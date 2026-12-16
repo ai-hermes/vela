@@ -17,6 +17,11 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 )
 
+// ErrSubmissionNotFound means the Actor answered, but its durable harness has
+// no record of the submission. It is a property of one submission, not of the
+// Actor connection, so callers may keep using the same runtime.
+var ErrSubmissionNotFound = errors.New("actor does not know this submission")
+
 type Client struct {
 	baseURL  string
 	token    string
@@ -145,6 +150,9 @@ func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		return nil, "", err
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return nil, "", fmt.Errorf("%w: %d", ErrSubmissionNotFound, response.StatusCode)
 	}
 	if response.StatusCode/100 != 2 {
 		return nil, "", fmt.Errorf("actor query returned %d", response.StatusCode)

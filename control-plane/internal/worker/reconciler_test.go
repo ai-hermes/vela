@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,13 @@ type reconcileStoreStub struct {
 	requests  []domain.Request
 	mu        sync.Mutex
 	completed []uuid.UUID
+	failed    []failedRecord
+}
+
+type failedRecord struct {
+	id      uuid.UUID
+	result  json.RawMessage
+	message string
 }
 
 func (s *reconcileStoreStub) ListAdmitted(_ context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {
@@ -36,7 +44,10 @@ func (s *reconcileStoreStub) MarkCompleted(_ context.Context, id uuid.UUID, _ js
 	s.completed = append(s.completed, id)
 	return nil
 }
-func (s *reconcileStoreStub) MarkFailed(context.Context, uuid.UUID, json.RawMessage, string) error {
+func (s *reconcileStoreStub) MarkFailed(_ context.Context, id uuid.UUID, result json.RawMessage, message string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failed = append(s.failed, failedRecord{id: id, result: result, message: message})
 	return nil
 }
 
@@ -80,5 +91,146 @@ func TestReconciliationCursorPassesUnavailableFrontPage(t *testing.T) {
 	r.once(context.Background())
 	if r.cursor != uuid.Nil {
 		t.Fatal("cursor did not wrap")
+	}
+}
+
+// scriptedRuntime answers per submission ID so one group can mix terminal,
+// in-flight, and lost submissions.
+type scriptedRuntime struct {
+	answers map[int64]scriptedAnswer
+	queried []int64
+}
+
+type scriptedAnswer struct {
+	raw    string
+	status string
+	err    error
+}
+
+func (scriptedRuntime) Ready(context.Context) error { return nil }
+func (scriptedRuntime) Submit(context.Context, string, string) (actor.Submission, error) {
+	return actor.Submission{}, nil
+}
+func (s *scriptedRuntime) Query(_ context.Context, id int64) (json.RawMessage, string, error) {
+	s.queried = append(s.queried, id)
+	answer := s.answers[id]
+	if answer.err != nil {
+		return nil, "", answer.err
+	}
+	return json.RawMessage(answer.raw), answer.status, nil
+}
+
+type fixedRuntimeResolver struct{ runtime actor.Runtime }
+
+func (r fixedRuntimeResolver) Resolve(context.Context, domain.Request) (actor.Runtime, error) {
+	return r.runtime, nil
+}
+
+func newTestReconciler(store ReconcileStore, runtime actor.Runtime) *Reconciler {
+	return &Reconciler{
+		Store: store, Resolver: fixedRuntimeResolver{runtime},
+		Interval: time.Millisecond, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+}
+
+func admitted(binding uuid.UUID, submissions ...int64) []domain.Request {
+	requests := make([]domain.Request, 0, len(submissions))
+	for _, submission := range submissions {
+		id := submission
+		requests = append(requests, domain.Request{
+			ID: uuid.New(), BindingID: binding, ActorSubmissionID: &id,
+		})
+	}
+	return requests
+}
+
+func TestUnansweredSubmissionFailsRequestWithoutLeakingDetail(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 1, 2)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		1: {raw: `{"status":"unanswered","reason":"nothing_to_answer","detail":{"internalPath":"/etc/secret"}}`, status: "unanswered"},
+		2: {raw: `{"status":"done"}`, status: "done"},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.failed) != 1 || store.failed[0].id != requests[0].ID {
+		t.Fatalf("unanswered submission was not failed: %+v", store.failed)
+	}
+	failure := store.failed[0]
+	if !strings.Contains(failure.message, "nothing_to_answer") {
+		t.Fatalf("failure message lost the reason: %q", failure.message)
+	}
+	if strings.Contains(string(failure.result), "internalPath") || strings.Contains(string(failure.result), "detail") {
+		t.Fatalf("tenant-visible result leaked Actor detail: %s", failure.result)
+	}
+	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {
+		t.Fatal("a later request in the same binding was not reconciled")
+	}
+}
+
+func TestUnknownSubmissionDoesNotStallItsBinding(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 1, 2)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		1: {err: actor.ErrSubmissionNotFound},
+		2: {raw: `{"status":"done"}`, status: "done"},
+	}}
+	r := newTestReconciler(store, runtime)
+	r.NotFoundLimit = 2
+
+	r.reconcileGroup(context.Background(), requests)
+	if len(store.failed) != 0 {
+		t.Fatalf("first miss failed the request too early: %+v", store.failed)
+	}
+	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {
+		t.Fatal("unknown submission stalled the rest of its binding")
+	}
+
+	r.reconcileGroup(context.Background(), requests)
+	if len(store.failed) != 1 || store.failed[0].id != requests[0].ID {
+		t.Fatalf("repeated miss did not fail the request: %+v", store.failed)
+	}
+	if !strings.Contains(store.failed[0].message, "no longer has this submission") {
+		t.Fatalf("unexpected failure message: %q", store.failed[0].message)
+	}
+}
+
+func TestTransportErrorStillStopsTheGroup(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 1, 2)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		1: {err: errors.New("actor query returned 503")},
+		2: {raw: `{"status":"done"}`, status: "done"},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(runtime.queried) != 1 {
+		t.Fatalf("broken Actor was queried %d times, want 1", len(runtime.queried))
+	}
+	if len(store.completed) != 0 || len(store.failed) != 0 {
+		t.Fatal("broken Actor settled requests")
+	}
+}
+
+func TestInFlightSubmissionKeepsWaiting(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 1)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		1: {raw: `{"status":"placed"}`, status: "placed"},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.completed) != 0 || len(store.failed) != 0 {
+		t.Fatal("an in-flight submission was settled")
 	}
 }

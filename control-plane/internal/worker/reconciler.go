@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -18,12 +19,30 @@ type ReconcileStore interface {
 	MarkFailed(context.Context, uuid.UUID, json.RawMessage, string) error
 }
 
+const (
+	// defaultNotFoundLimit bounds consecutive "unknown submission" answers
+	// before a request is failed. An admitted submission is durable, so a
+	// repeated miss means the Actor lost it (restored snapshot, recreated
+	// schema), not that it is still in flight.
+	defaultNotFoundLimit = 3
+	// maxTrackedNotFound caps the per-request miss counters. Overflowing it
+	// only resets counters, which delays a failure instead of hiding one.
+	maxTrackedNotFound = 4096
+	// maxReasonLength bounds the Actor-supplied reason stored for tenants.
+	maxReasonLength = 128
+)
+
 type Reconciler struct {
 	Store    ReconcileStore
 	Resolver actor.RequestResolver
 	Interval time.Duration
 	Logger   *slog.Logger
+	// NotFoundLimit overrides defaultNotFoundLimit when positive.
+	NotFoundLimit int
+
 	cursor   uuid.UUID
+	mu       sync.Mutex
+	notFound map[uuid.UUID]int
 }
 
 func (r *Reconciler) Run(ctx context.Context) error {
@@ -92,20 +111,93 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		}
 		result, status, err := runtime.Query(ctx, *request.ActorSubmissionID)
 		if err != nil {
+			if errors.Is(err, actor.ErrSubmissionNotFound) {
+				// One lost submission must not stall the rest of this binding.
+				if r.noteNotFound(request.ID) {
+					logger.Warn("actor lost the submission; failing the request",
+						"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
+					r.fail(ctx, logger, request,
+						json.RawMessage(`{"status":"unknown_submission"}`),
+						"actor no longer has this submission")
+					r.forget(request.ID)
+					continue
+				}
+				logger.Warn("actor does not know the submission yet",
+					"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
+				continue
+			}
 			logger.Warn("query actor submission", "request_id", request.ID, "error", err)
-			// Do not spend one full timeout per request on a broken Actor.
-			// The scan cursor still advances, so other routes cannot starve.
+			// Transport or unavailable Actor: do not spend one full timeout per
+			// request on a broken Actor. The scan cursor still advances, so
+			// other routes cannot starve.
 			return
 		}
+		r.forget(request.ID)
 		switch status {
 		case "done":
 			if err := r.Store.MarkCompleted(ctx, request.ID, result); err != nil {
 				logger.Error("mark request completed", "request_id", request.ID, "error", err)
 			}
+		case "unanswered":
+			// Terminal in the Actor: this submission can never receive an answer.
+			sanitized, message := unanswered(result)
+			logger.Warn("actor submission is unanswered", "request_id", request.ID, "reason", message)
+			r.fail(ctx, logger, request, sanitized, message)
 		case "failed":
-			if err := r.Store.MarkFailed(ctx, request.ID, result, "actor submission failed"); err != nil {
-				logger.Error("mark request failed", "request_id", request.ID, "error", err)
-			}
+			r.fail(ctx, logger, request, result, "actor submission failed")
+		default:
+			// queued, placed, or a status this binary does not know: keep waiting.
 		}
 	}
+}
+
+func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request domain.Request, result json.RawMessage, message string) {
+	if err := r.Store.MarkFailed(ctx, request.ID, result, message); err != nil {
+		logger.Error("mark request failed", "request_id", request.ID, "error", err)
+	}
+}
+
+// noteNotFound counts consecutive unknown-submission answers for one request
+// and reports whether the request exhausted its allowance. Groups reconcile
+// concurrently, so the counters are guarded.
+func (r *Reconciler) noteNotFound(id uuid.UUID) bool {
+	limit := r.NotFoundLimit
+	if limit <= 0 {
+		limit = defaultNotFoundLimit
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notFound == nil || len(r.notFound) >= maxTrackedNotFound {
+		r.notFound = make(map[uuid.UUID]int)
+	}
+	r.notFound[id]++
+	return r.notFound[id] >= limit
+}
+
+func (r *Reconciler) forget(id uuid.UUID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.notFound, id)
+}
+
+// unanswered reduces an Actor record to what a tenant may see. The record's
+// `detail` is arbitrary Actor-side JSON and stays in operator logs only; the
+// durable reason code is enough to explain the terminal state.
+func unanswered(raw json.RawMessage) (json.RawMessage, string) {
+	var record struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(raw, &record)
+	reason := record.Reason
+	if reason == "" {
+		reason = "unspecified"
+	}
+	if len(reason) > maxReasonLength {
+		reason = reason[:maxReasonLength]
+	}
+	sanitized, err := json.Marshal(map[string]string{"status": "unanswered", "reason": reason})
+	if err != nil {
+		sanitized = json.RawMessage(`{"status":"unanswered"}`)
+	}
+	return sanitized, "actor submission unanswered: " + reason
 }

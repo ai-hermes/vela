@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -185,3 +186,60 @@ func newTunnelServer(t *testing.T, responseBody string) *tunnelServer {
 }
 
 func (s *tunnelServer) Close() { _ = s.Listener.Close() }
+
+func TestQueryReportsUnknownSubmission(t *testing.T) {
+	server := newQueryServer(t, http.StatusNotFound, `{"error":"Unknown submission"}`)
+	defer server.Close()
+	client, err := NewClient(server.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, _, err := client.Query(context.Background(), 7); !errors.Is(err, ErrSubmissionNotFound) {
+		t.Fatalf("expected ErrSubmissionNotFound, got %v", err)
+	}
+}
+
+func TestQueryKeepsOtherStatusesAsTransportErrors(t *testing.T) {
+	server := newQueryServer(t, http.StatusServiceUnavailable, `{"error":"Runtime is not ready"}`)
+	defer server.Close()
+	client, err := NewClient(server.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	_, _, err = client.Query(context.Background(), 7)
+	if err == nil || errors.Is(err, ErrSubmissionNotFound) {
+		t.Fatalf("expected an unavailable-Actor error, got %v", err)
+	}
+}
+
+func newQueryServer(t *testing.T, status int, body string) *tunnelServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &tunnelServer{Listener: listener}
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(reader); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		if _, err := http.ReadRequest(reader); err != nil {
+			return
+		}
+		writeResponse(conn, status, body)
+	}()
+	return server
+}
