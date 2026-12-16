@@ -1,0 +1,98 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Mode                string
+	ListenAddr          string
+	AdminToken          string
+	ProfilesFile        string
+	BootstrapFile       string
+	DatabaseURL         string
+	RedisAddr           string
+	RedisPassword       string
+	RedisDB             int
+	Stream              string
+	ConsumerGroup       string
+	ConsumerName        string
+	PollInterval        time.Duration
+	ReconcileInterval   time.Duration
+	PendingMinIdle      time.Duration
+	ActorRequestTimeout time.Duration
+}
+
+func Load() (Config, error) {
+	cfg := Config{
+		Mode:                env("CONTROL_MODE", "all"),
+		ListenAddr:          env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
+		AdminToken:          os.Getenv("CONTROL_ADMIN_TOKEN"),
+		ProfilesFile:        os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
+		BootstrapFile:       os.Getenv("CONTROL_BOOTSTRAP_FILE"),
+		DatabaseURL:         env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
+		RedisAddr:           env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
+		RedisPassword:       os.Getenv("CONTROL_REDIS_PASSWORD"),
+		Stream:              env("CONTROL_REDIS_STREAM", "vela:requests"),
+		ConsumerGroup:       env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
+		ConsumerName:        env("CONTROL_REDIS_CONSUMER", hostname()),
+		PollInterval:        duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
+		ReconcileInterval:   duration("CONTROL_RECONCILE_INTERVAL", time.Second),
+		PendingMinIdle:      duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
+		ActorRequestTimeout: duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+	}
+	var err error
+	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))
+	if err != nil {
+		return Config{}, fmt.Errorf("CONTROL_REDIS_DB: %w", err)
+	}
+	switch cfg.Mode {
+	case "all", "api", "relay", "dispatcher", "reconciler", "migrate":
+	default:
+		return Config{}, fmt.Errorf("unsupported CONTROL_MODE %q", cfg.Mode)
+	}
+	if (cfg.Mode == "all" || cfg.Mode == "api") && len(cfg.AdminToken) < 32 {
+		return Config{}, fmt.Errorf("CONTROL_ADMIN_TOKEN must contain at least 32 characters")
+	}
+	if cfg.AdminToken != "" && cfg.AdminToken == os.Getenv("CONTROL_API_TOKEN") {
+		return Config{}, fmt.Errorf("admin and legacy tenant tokens must differ")
+	}
+	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
+		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")
+	}
+	if strings.Contains(cfg.DatabaseURL, "sslmode=disable") && os.Getenv("CONTROL_ALLOW_INSECURE_PG") != "1" {
+		return Config{}, fmt.Errorf("insecure PostgreSQL requires CONTROL_ALLOW_INSECURE_PG=1")
+	}
+	return cfg, nil
+}
+
+func env(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func duration(name string, fallback time.Duration) time.Duration {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+func hostname() string {
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		return "dispatcher"
+	}
+	return name
+}

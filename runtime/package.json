@@ -1,0 +1,31 @@
+{
+  "name": "vela-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.10.0" },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "start": "node dist/server.js",
+    "migrate": "node dist/migrate.js",
+    "pretest": "npm run build",
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
+    "pg:up": "docker compose up -d --wait pg",
+    "pg:stop": "docker compose stop pg"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
+    "pg": "8.23.1",
+    "pi-durable-pg": "file:vendor/pi-durable-pg-0.1.0.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "tsx": "4.23.12",
+    "typescript": "~5.9.3"
+  }
+}

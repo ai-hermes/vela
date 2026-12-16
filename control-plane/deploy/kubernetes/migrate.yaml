@@ -1,0 +1,88 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: control-plane-migrate-v3
+  namespace: vela-control-plane
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app: vela-control-plane
+        component: migrate
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: control-plane-config
+          env:
+            - name: CONTROL_MODE
+              value: migrate
+            - name: CONTROL_BOOTSTRAP_FILE
+              value: /etc/control-plane/bootstrap.json
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: database-url
+            - name: CONTROL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: api-token
+            - name: CONTROL_ACTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: actor-token
+            - name: CONTROL_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: admin-token
+          volumeMounts:
+            - name: routing
+              mountPath: /etc/control-plane
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+      volumes:
+        - name: routing
+          configMap:
+            name: control-plane-routing
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-migration
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels: {app: vela-control-plane, component: migrate}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: postgres}
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ate-system}
+          podSelector:
+            matchLabels: {app: atenet-router}
+      ports:
+        - {protocol: TCP, port: 8081}

@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vela-runtime
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pg-direct-tls
+  namespace: vela-runtime
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pg-direct-tls
+  template:
+    metadata:
+      labels:
+        app: pg-direct-tls
+    spec:
+      initContainers:
+      - name: prepare-tls
+        image: localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+        command:
+        - sh
+        - -ec
+        - |
+          cp /source/server.crt /tls/server.crt
+          cp /source/server.key /tls/server.key
+          chown 70:70 /tls/server.crt /tls/server.key
+          chmod 0644 /tls/server.crt
+          chmod 0600 /tls/server.key
+        volumeMounts:
+        - name: source
+          mountPath: /source
+          readOnly: true
+        - name: tls
+          mountPath: /tls
+      containers:
+      - name: postgres
+        image: localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+        args:
+        - -c
+        - ssl=on
+        - -c
+        - ssl_cert_file=/tls/server.crt
+        - -c
+        - ssl_key_file=/tls/server.key
+        envFrom:
+        - secretRef:
+            name: pg-auth
+        ports:
+        - name: postgres
+          containerPort: 5432
+        readinessProbe:
+          exec:
+            command: ["sh", "-ec", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+          initialDelaySeconds: 2
+          periodSeconds: 2
+        volumeMounts:
+        - name: tls
+          mountPath: /tls
+          readOnly: true
+        - name: data
+          mountPath: /var/lib/postgresql
+      volumes:
+      - name: source
+        secret:
+          secretName: pg-tls
+          defaultMode: 384
+      - name: tls
+        emptyDir: {}
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg-direct-tls
+  namespace: vela-runtime
+spec:
+  selector:
+    app: pg-direct-tls
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: postgres
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg-wrong
+  namespace: vela-runtime
+spec:
+  selector:
+    app: pg-direct-tls
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: postgres

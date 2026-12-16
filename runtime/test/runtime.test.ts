@@ -1,0 +1,265 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { test, before, after } from "node:test";
+import { Pool } from "pg";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import {
+  applyPgMigrations, createPgSchema, fromPgPool, createPostgresStoragePool,
+  PostgresStorageLeaseLostError, PostgresStorageLocked,
+} from "pi-durable-pg";
+import { LOCAL_DATABASE } from "../src/config.js";
+
+// Hardcoded isolated Compose endpoint. Neither DATABASE_URL nor VELA_DATABASE_URL
+// can redirect this suite to an existing business database.
+const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
+const schema = `vela_test_${randomUUID().replaceAll("-", "")}`;
+const token = "local-test-token-not-for-production";
+const children = new Set<ChildProcess>();
+
+async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000): Promise<T> {
+  const end = Date.now() + timeout;
+  do {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await delay(50);
+  } while (Date.now() < end);
+  throw new Error(`Condition did not become true within ${timeout}ms`);
+}
+
+before(async () => {
+  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+});
+after(async () => {
+  for (const child of children) await terminate(child, "SIGKILL");
+  // Exactly the randomly generated schema this suite created, never public/business data.
+  try { await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); }
+  finally { await db.end(); }
+});
+
+async function terminate(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill(signal);
+  const killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+  try { await exited; }
+  finally { clearTimeout(killTimer); children.delete(child); }
+}
+
+async function launch(harnessId: string, hold = "") {
+  const child = spawn(process.execPath, ["dist/server.js"], {
+    cwd: new URL("..", import.meta.url),
+    env: {
+      ...process.env,
+      DATABASE_URL: "",
+      VELA_DATABASE_URL: LOCAL_DATABASE,
+      VELA_PG_DIRECT_TLS: "0",
+      VELA_SCHEMA: schema,
+      VELA_API_TOKEN: token,
+      VELA_HARNESS_ID: harnessId,
+      VELA_HOST: "127.0.0.1",
+      VELA_PORT: "0",
+      VELA_LEASE_MS: "2000",
+      VELA_TEST_HOLD: hold,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.add(child);
+  const events: any[] = [];
+  let buffer = "";
+  let stderr = "";
+  child.stderr!.on("data", (chunk) => { stderr += chunk; });
+  child.stdout!.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop()!;
+    for (const line of lines) {
+      try { events.push(JSON.parse(line)); } catch { /* unrelated library logging */ }
+    }
+  });
+  const ready = await eventually(async () => {
+    if (child.exitCode !== null) throw new Error(`Child exited: ${stderr}`);
+    return events.find((event) => event.event === "listening");
+  });
+  const base = `http://127.0.0.1:${ready.address.port}`;
+  async function api(path: string, data?: unknown, expected = 200) {
+    const res = await fetch(base + path, {
+      method: data === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: data === undefined ? undefined : JSON.stringify(data),
+      signal: AbortSignal.timeout(10000),
+    });
+    const result: any = await res.json();
+    assert.equal(res.status, expected, JSON.stringify(result));
+    return result;
+  }
+  return { child, base, events, api, ready, stop: () => terminate(child) };
+}
+
+async function done(actor: Awaited<ReturnType<typeof launch>>, id: number) {
+  return eventually(async () => {
+    const record = await actor.api(`/submissions/${id}`);
+    assert.notEqual(record.status, "unanswered", JSON.stringify(record));
+    return record.status === "done" ? record : undefined;
+  });
+}
+
+function answer(record: any) {
+  return record.answerEntry.model.flatMap((message: any) => message.content)
+    .filter((item: any) => item.type === "text").map((item: any) => item.text).join("");
+}
+
+test("HTTP guards, concurrent duplicate admission, isolation, sleep/reopen preserves history", { timeout: 30000 }, async () => {
+  const a = await launch("actor-a");
+  const b = await launch("actor-b");
+  try {
+    assert.equal((await fetch(a.base + "/health")).status, 401);
+    await a.api("/submissions", { prompt: "missing request ID" }, 400);
+    const submissions = await Promise.all(Array.from({ length: 8 }, () =>
+      a.api("/submissions", { requestId: "same-request", prompt: "你好🙂" }, 202)));
+    assert.equal(new Set(submissions.map((s) => s.submissionId)).size, 1);
+    const id = submissions[0].submissionId;
+    assert.equal(answer(await done(a, id)), "length=3");
+    const other = await b.api("/submissions", { requestId: "same-request", prompt: "abcd" }, 202);
+    assert.equal(answer(await done(b, other.submissionId)), "length=4");
+    assert.equal(answer(await a.api(`/submissions/${id}`)), "length=3");
+    await eventually(async () => {
+      // After answer persistence, scheduler may still be retiring the run.
+      const res = await fetch(a.base + "/prepare-sleep", {
+        method: "POST", headers: { authorization: `Bearer ${token}` },
+      });
+      if (res.status === 409) return undefined;
+      assert.equal(res.status, 200);
+      return true;
+    });
+    await a.api("/submissions", { requestId: "while-asleep", prompt: "no" }, 503);
+    const next = await a.api("/wake", {});
+    assert.ok(next.epoch > a.ready.epoch);
+    assert.equal(answer(await a.api(`/submissions/${id}`)), "length=3");
+    const replay = await a.api("/submissions", { requestId: "same-request", prompt: "你好🙂" }, 202);
+    assert.equal(replay.submissionId, id);
+    const later = await a.api("/submissions", { requestId: "next-turn", prompt: "xyz" }, 202);
+    assert.equal(answer(await done(a, later.submissionId)), "length=3");
+  } finally { await a.stop(); await b.stop(); }
+});
+
+for (const phase of ["model", "tool"]) {
+  test(`SIGKILL during ${phase}: new process resumes without resubmit; request ID survives`, { timeout: 30000 }, async () => {
+    const harnessId = `crash-${phase}`;
+    const a = await launch(harnessId, phase);
+    const submitted = await a.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
+    await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
+    await a.api("/prepare-sleep", {}, 409);
+    await terminate(a.child, "SIGKILL");
+    await eventually(async () => {
+      const result = await db.query(
+        `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = $1`,
+        [harnessId],
+      );
+      return result.rows[0]?.expired ? true : undefined;
+    });
+    const b = await launch(harnessId);
+    try {
+      assert.ok(b.ready.epoch > a.ready.epoch);
+      assert.equal(answer(await done(b, submitted.submissionId)), "length=7");
+      const duplicate = await b.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
+      assert.equal(duplicate.submissionId, submitted.submissionId);
+      assert.ok(b.events.some((event) => event.event === "tool-started"));
+    } finally { await b.stop(); }
+  });
+}
+
+test("SIGTERM during a tool releases the lease; another process recovers queued turns", { timeout: 30000 }, async () => {
+  const a = await launch("graceful-recovery", "tool");
+  const first = await a.api("/submissions", { requestId: "first", prompt: "aa" }, 202);
+  await eventually(async () => a.events.find((event) => event.event === "tool-started"));
+  const second = await a.api("/submissions", { requestId: "second", prompt: "bbbbb" }, 202);
+  assert.notEqual(first.submissionId, second.submissionId);
+  await a.stop();
+  assert.equal(a.child.exitCode, 0);
+  const lease = await db.query(`SELECT owner_id FROM "${schema}".durable_leases WHERE harness_id = 'graceful-recovery'`);
+  assert.equal(lease.rows[0].owner_id, "");
+  const b = await launch("graceful-recovery");
+  try {
+    assert.equal(answer(await done(b, first.submissionId)), "length=2");
+    assert.equal(answer(await done(b, second.submissionId)), "length=5");
+  } finally { await b.stop(); }
+});
+
+test("frozen old process cannot write or release its replacement's lease", { timeout: 30000 }, async () => {
+  const a = await launch("freeze-takeover", "model");
+  let b: Awaited<ReturnType<typeof launch>> | undefined;
+  try {
+    const submitted = await a.api("/submissions", { requestId: "before-freeze", prompt: "abc" }, 202);
+    await eventually(async () => a.events.find((event) => event.event === "model-started"));
+    a.child.kill("SIGSTOP");
+    await eventually(async () => {
+      const lease = await db.query(
+        `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = 'freeze-takeover'`,
+      );
+      return lease.rows[0]?.expired ? true : undefined;
+    });
+    b = await launch("freeze-takeover");
+    assert.equal(answer(await done(b, submitted.submissionId)), "length=3");
+    a.child.kill("SIGCONT");
+    await a.api("/submissions", { requestId: "stale-write", prompt: "must-not-write" }, 503);
+    await a.stop();
+    const next = await b.api("/submissions", { requestId: "new-owner", prompt: "abcd" }, 202);
+    assert.equal(answer(await done(b, next.submissionId)), "length=4");
+  } finally {
+    a.child.kill("SIGCONT");
+    await a.stop();
+    await b?.stop();
+  }
+});
+
+test("real PG fencing: exclusion, 1→2→3, stale commit/close, shared pool remains usable", async () => {
+  const pool = await createPostgresStoragePool(LOCAL_DATABASE, {
+    schema, autoMigrate: false, leaseRenewIntervalMs: 0, leaseDurationMs: 60000,
+  });
+  const opened: Awaited<ReturnType<typeof pool.open>>[] = [];
+  const open = async () => {
+    const s = await pool.open("aba"); opened.push(s); return s;
+  };
+  try {
+    const a = await open();
+    await assert.rejects(pool.open("aba"), PostgresStorageLocked);
+    await db.query(`UPDATE "${schema}".durable_leases SET expires_at = CLOCK_TIMESTAMP() - INTERVAL '1 second' WHERE harness_id = 'aba'`);
+    const b = await open();
+    await b.close(ctx);
+    const c = await open();
+    assert.deepEqual([a.fencingToken, b.fencingToken, c.fencingToken], [1, 2, 3]);
+    await assert.rejects(a.commit([[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }]], () => {}, ctx),
+      PostgresStorageLeaseLostError);
+    await a.close(ctx);
+    const lease = await db.query(`SELECT fencing_token, owner_id FROM "${schema}".durable_leases WHERE harness_id = 'aba'`);
+    assert.equal(Number(lease.rows[0].fencing_token), 3);
+    assert.ok(lease.rows[0].owner_id);
+    await c.commit([[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }]], () => {}, ctx);
+    assert.ok(await c.conversation(ROOT_CONVERSATION_ID, ctx));
+  } finally {
+    for (const s of opened) await s.close(ctx);
+    await pool.close();
+  }
+});
+
+test("real PG owner fencing rejects old owner even if generation is reset by deletion", async () => {
+  const pool = await createPostgresStoragePool(LOCAL_DATABASE, {
+    schema, autoMigrate: false, leaseRenewIntervalMs: 0,
+  });
+  const a = await pool.open("generation-reset");
+  let b: typeof a | undefined;
+  try {
+    // Fault injection in this test's isolated schema only.
+    await db.query(`DELETE FROM "${schema}".durable_leases WHERE harness_id = 'generation-reset'`);
+    b = await pool.open("generation-reset");
+    assert.equal(a.fencingToken, b.fencingToken);
+    await assert.rejects(a.commit([[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }]], () => {}, ctx),
+      PostgresStorageLeaseLostError);
+    await a.close(ctx);
+    await b.commit([[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }]], () => {}, ctx);
+  } finally { await a.close(ctx); await b?.close(ctx); await pool.close(); }
+});

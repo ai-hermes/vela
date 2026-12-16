@@ -1,0 +1,52 @@
+-- name: InsertTenant :exec
+INSERT INTO vela.tenants(id) VALUES ($1);
+
+-- name: EnsureTenant :exec
+INSERT INTO vela.tenants(id) VALUES ($1) ON CONFLICT DO NOTHING;
+
+-- name: InsertAPIKey :exec
+INSERT INTO vela.tenant_api_keys(id, tenant_id, key_hash) VALUES ($1, $2, $3);
+
+-- name: AuthenticateKey :one
+SELECT tenant_id FROM vela.tenant_api_keys WHERE key_hash = $1 AND revoked_at IS NULL;
+
+-- name: RevokeAPIKey :execrows
+UPDATE vela.tenant_api_keys SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+WHERE tenant_id = $1 AND id = $2;
+
+-- name: InsertAgent :one
+INSERT INTO vela.agents(id, tenant_id, name, is_default)
+VALUES ($1, $2, $3, $4) RETURNING *;
+
+-- name: InsertBinding :exec
+INSERT INTO vela.actor_bindings
+(id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+
+-- name: GetAgent :one
+SELECT * FROM vela.agents WHERE tenant_id = $1 AND id = $2;
+
+-- name: GetAgentForUpdate :one
+SELECT * FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE;
+
+-- name: GetAgentByName :one
+SELECT * FROM vela.agents WHERE tenant_id = $1 AND name = $2;
+
+-- name: ListAgents :many
+SELECT * FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id;
+
+-- name: GetDefaultAgent :one
+SELECT id FROM vela.agents WHERE tenant_id = $1 AND is_default;
+
+-- name: SetAgentEnabled :one
+UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING *;
+
+-- name: GetBinding :one
+SELECT * FROM vela.actor_bindings WHERE id = $1;
+
+-- name: GetAgentBinding :one
+SELECT * FROM vela.actor_bindings WHERE tenant_id = $1 AND agent_id = $2;
+
+-- name: BackfillBinding :exec
+UPDATE vela.agent_requests SET agent_id = $3, binding_id = $4
+WHERE tenant_id = $1 AND harness_id = $2 AND agent_id IS NULL;

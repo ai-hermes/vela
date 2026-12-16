@@ -1,0 +1,52 @@
+-- name: InsertRequest :execrows
+INSERT INTO vela.agent_requests
+    (id, tenant_id, harness_id, request_id, prompt, prompt_hash, agent_id, binding_id, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued')
+ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING;
+
+-- name: GetRequestByNaturalKey :one
+SELECT *
+FROM vela.agent_requests
+WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3;
+
+-- name: GetRequestForTenant :one
+SELECT *
+FROM vela.agent_requests
+WHERE tenant_id = $1 AND id = $2;
+
+-- name: GetRequestByID :one
+SELECT *
+FROM vela.agent_requests
+WHERE id = $1;
+
+-- name: MarkAdmitted :execrows
+UPDATE vela.agent_requests
+SET status = 'admitted', actor_submission_id = $2, last_error = NULL,
+    updated_at = clock_timestamp()
+WHERE id = $1
+  AND status IN ('queued', 'dispatching', 'admitted')
+  AND (actor_submission_id IS NULL OR actor_submission_id = $2);
+
+-- name: MarkDispatchError :exec
+UPDATE vela.agent_requests
+SET last_error = $2, updated_at = clock_timestamp()
+WHERE id = $1 AND status IN ('queued', 'dispatching');
+
+-- name: ListAdmitted :many
+SELECT *
+FROM vela.agent_requests
+WHERE status = 'admitted' AND id > sqlc.arg(after_id)::uuid
+ORDER BY id
+LIMIT sqlc.arg(batch_limit);
+
+-- name: MarkCompleted :exec
+UPDATE vela.agent_requests
+SET status = 'completed', result = $2, last_error = NULL,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'admitted';
+
+-- name: MarkFailed :exec
+UPDATE vela.agent_requests
+SET status = 'failed', result = $2, last_error = $3,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'admitted';

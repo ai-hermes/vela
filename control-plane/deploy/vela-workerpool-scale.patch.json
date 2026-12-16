@@ -1,0 +1,4 @@
+[
+  {"op": "test", "path": "/spec/replicas", "value": 2},
+  {"op": "replace", "path": "/spec/replicas", "value": 3}
+]

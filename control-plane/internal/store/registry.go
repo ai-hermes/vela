@@ -1,0 +1,148 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"strings"
+
+	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+var (
+	ErrAgentDisabled = errors.New("agent is disabled")
+	ErrConflict      = errors.New("registration conflicts with an existing resource")
+	ErrInvalid       = errors.New("invalid registry input")
+)
+
+func registryError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			return pgx.ErrNoRows
+		}
+	}
+	return err
+}
+
+func (s *Store) CreateTenant(ctx context.Context, tenantID string) error {
+	if strings.TrimSpace(tenantID) == "" || len(tenantID) > 128 {
+		return ErrInvalid
+	}
+	return registryError(s.queries.InsertTenant(ctx, tenantID))
+}
+
+func (s *Store) IssueKey(ctx context.Context, tenantID string) (domain.APIKey, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return domain.APIKey{}, err
+	}
+	key := domain.APIKey{ID: uuid.New(), TenantID: tenantID, Key: "acp_" + base64.RawURLEncoding.EncodeToString(raw)}
+	if err := s.queries.InsertAPIKey(ctx, db.InsertAPIKeyParams{ID: key.ID, TenantID: tenantID, KeyHash: domain.HashPrompt(key.Key)}); err != nil {
+		return domain.APIKey{}, registryError(err)
+	}
+	return key, nil
+}
+
+func (s *Store) Authenticate(ctx context.Context, token string) (string, error) {
+	if token == "" || len(token) > 512 {
+		return "", pgx.ErrNoRows
+	}
+	return s.queries.AuthenticateKey(ctx, domain.HashPrompt(token))
+}
+
+func (s *Store) RevokeKey(ctx context.Context, tenantID string, id uuid.UUID) error {
+	n, err := s.queries.RevokeAPIKey(ctx, db.RevokeAPIKeyParams{TenantID: tenantID, ID: id})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return pgx.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) RegisterAgent(ctx context.Context, tenantID string, input domain.Registration, binding domain.Binding) (domain.RegisteredAgent, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.RegisteredAgent{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := registerAgent(ctx, s.queries.WithTx(tx), tenantID, input, binding)
+	if err != nil {
+		return domain.RegisteredAgent{}, registryError(err)
+	}
+	return result, tx.Commit(ctx)
+}
+
+func registerAgent(ctx context.Context, q *db.Queries, tenantID string, input domain.Registration, binding domain.Binding) (domain.RegisteredAgent, error) {
+	if strings.TrimSpace(input.Name) == "" || len(input.Name) > 200 ||
+		binding.ActorUID == "" || binding.HarnessID == "" || binding.ClusterID != input.ClusterID ||
+		binding.Atespace != input.Atespace || binding.ActorName != input.ActorName || binding.CredentialRef != input.CredentialRef {
+		return domain.RegisteredAgent{}, ErrInvalid
+	}
+	row, err := q.InsertAgent(ctx, db.InsertAgentParams{ID: uuid.New(), TenantID: tenantID, Name: input.Name, IsDefault: input.IsDefault})
+	if err != nil {
+		return domain.RegisteredAgent{}, err
+	}
+	binding.ID, binding.AgentID, binding.TenantID = uuid.New(), row.ID, tenantID
+	err = q.InsertBinding(ctx, db.InsertBindingParams{
+		ID: binding.ID, TenantID: tenantID, AgentID: row.ID, ClusterID: binding.ClusterID,
+		Atespace: binding.Atespace, ActorName: binding.ActorName, ActorUid: binding.ActorUID,
+		HarnessID: binding.HarnessID, CredentialRef: binding.CredentialRef,
+	})
+	return domain.RegisteredAgent{Agent: agentFromDB(row), Binding: binding}, err
+}
+
+func (s *Store) GetAgent(ctx context.Context, tenantID string, id uuid.UUID) (domain.Agent, error) {
+	row, err := s.queries.GetAgent(ctx, db.GetAgentParams{TenantID: tenantID, ID: id})
+	return agentFromDB(row), err
+}
+
+func (s *Store) ListAgents(ctx context.Context, tenantID string) ([]domain.Agent, error) {
+	rows, err := s.queries.ListAgents(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]domain.Agent, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, agentFromDB(row))
+	}
+	return result, nil
+}
+
+func (s *Store) DefaultAgent(ctx context.Context, tenantID string) (uuid.UUID, error) {
+	return s.queries.GetDefaultAgent(ctx, tenantID)
+}
+
+func (s *Store) SetAgentEnabled(ctx context.Context, tenantID string, id uuid.UUID, enabled bool) (domain.Agent, error) {
+	row, err := s.queries.SetAgentEnabled(ctx, db.SetAgentEnabledParams{TenantID: tenantID, ID: id, Enabled: enabled})
+	return agentFromDB(row), err
+}
+
+func (s *Store) GetBinding(ctx context.Context, id uuid.UUID) (domain.Binding, error) {
+	row, err := s.queries.GetBinding(ctx, id)
+	return bindingFromDB(row), err
+}
+
+func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uuid.UUID) (domain.Binding, error) {
+	row, err := s.queries.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
+	return bindingFromDB(row), err
+}
+
+func agentFromDB(row db.AgentControlAgent) domain.Agent {
+	return domain.Agent{ID: row.ID, TenantID: row.TenantID, Name: row.Name, Enabled: row.Enabled, IsDefault: row.IsDefault, CreatedAt: row.CreatedAt.Time}
+}
+
+func bindingFromDB(row db.AgentControlActorBinding) domain.Binding {
+	return domain.Binding{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, ClusterID: row.ClusterID,
+		Atespace: row.Atespace, ActorName: row.ActorName, ActorUID: row.ActorUid, HarnessID: row.HarnessID, CredentialRef: row.CredentialRef}
+}

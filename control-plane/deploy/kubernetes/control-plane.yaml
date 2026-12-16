@@ -1,0 +1,639 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vela-control-plane
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: vela-control-plane
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: vela-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          imagePullPolicy: Always
+          env:
+            - name: POSTGRES_USER
+              value: vela
+            - name: POSTGRES_DB
+              value: vela
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: pg-password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, vela, -d, vela]
+            initialDelaySeconds: 3
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: vela-control-plane
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+  namespace: vela-control-plane
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: vela-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: redis
+          image: localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2
+          imagePullPolicy: Always
+          args: [redis-server, --appendonly, "yes"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: [redis-cli, ping]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redis-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: vela-control-plane
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: control-plane-config
+  namespace: vela-control-plane
+data:
+  CONTROL_ALLOW_INSECURE_PG: "1"
+  CONTROL_REDIS_ADDR: redis.vela-control-plane.svc:6379
+  CONTROL_ACTOR_PROFILES_FILE: /etc/control-plane/profiles.json
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: control-plane-routing
+  namespace: vela-control-plane
+data:
+  profiles.json: |
+    {
+      "substrate": {
+        "routerAddr": "atenet-router.ate-system.svc:8081",
+        "port": 8787,
+        "atespaces": ["vela-runtime"],
+        "credentialEnv": {"vela": "CONTROL_ACTOR_TOKEN"}
+      }
+    }
+  bootstrap.json: |
+    [{
+      "tenantId": "vela",
+      "name": "runtime-1",
+      "clusterId": "substrate",
+      "atespace": "vela-runtime",
+      "actorName": "runtime-1",
+      "credentialRef": "vela",
+      "isDefault": true,
+      "legacyTokenEnv": "CONTROL_API_TOKEN"
+    }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane-api
+  namespace: vela-control-plane
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vela-control-plane
+      component: api
+  template:
+    metadata:
+      labels:
+        app: vela-control-plane
+        component: api
+    spec:
+      containers:
+        - name: api
+          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: control-plane-config
+          env:
+            - name: CONTROL_MODE
+              value: api
+            - name: CONTROL_LISTEN_ADDR
+              value: 0.0.0.0:8080
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: database-url
+            - name: CONTROL_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: admin-token
+            - name: CONTROL_ACTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: actor-token
+          volumeMounts:
+            - name: routing
+              mountPath: /etc/control-plane
+              readOnly: true
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+      volumes:
+        - name: routing
+          configMap:
+            name: control-plane-routing
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane-relay
+  namespace: vela-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vela-control-plane
+      component: relay
+  template:
+    metadata:
+      labels:
+        app: vela-control-plane
+        component: relay
+    spec:
+      containers:
+        - name: relay
+          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: control-plane-config
+          env:
+            - name: CONTROL_MODE
+              value: relay
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: database-url
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane-dispatcher
+  namespace: vela-control-plane
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vela-control-plane
+      component: dispatcher
+  template:
+    metadata:
+      labels:
+        app: vela-control-plane
+        component: dispatcher
+    spec:
+      containers:
+        - name: dispatcher
+          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: control-plane-config
+          env:
+            - name: CONTROL_MODE
+              value: dispatcher
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: database-url
+            - name: CONTROL_ACTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: actor-token
+          volumeMounts:
+            - name: routing
+              mountPath: /etc/control-plane
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+      volumes:
+        - name: routing
+          configMap:
+            name: control-plane-routing
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane-reconciler
+  namespace: vela-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vela-control-plane
+      component: reconciler
+  template:
+    metadata:
+      labels:
+        app: vela-control-plane
+        component: reconciler
+    spec:
+      containers:
+        - name: reconciler
+          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: control-plane-config
+          env:
+            - name: CONTROL_MODE
+              value: reconciler
+            - name: CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: database-url
+            - name: CONTROL_ACTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: actor-token
+          volumeMounts:
+            - name: routing
+              mountPath: /etc/control-plane
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+      volumes:
+        - name: routing
+          configMap:
+            name: control-plane-routing
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: control-plane
+  namespace: vela-control-plane
+spec:
+  selector:
+    app: vela-control-plane
+    component: api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: vela-control-plane
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: vela-control-plane
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: vela-control-plane
+      component: api
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-router
+      ports:
+        - {protocol: TCP, port: 8081}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-relay
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: vela-control-plane
+      component: relay
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - {protocol: TCP, port: 6379}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dispatcher
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: vela-control-plane
+      component: dispatcher
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - {protocol: TCP, port: 6379}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-router
+      ports:
+        - {protocol: TCP, port: 8081}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-reconciler
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: vela-control-plane
+      component: reconciler
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-router
+      ports:
+        - {protocol: TCP, port: 8081}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: vela-control-plane
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-redis
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: component
+                operator: In
+                values: [relay, dispatcher]
+      ports:
+        - {protocol: TCP, port: 6379}

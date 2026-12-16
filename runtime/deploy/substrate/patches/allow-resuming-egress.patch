@@ -1,0 +1,18 @@
+diff --git a/cmd/atenet/internal/router/egress/egress.go b/cmd/atenet/internal/router/egress/egress.go
+--- a/cmd/atenet/internal/router/egress/egress.go
++++ b/cmd/atenet/internal/router/egress/egress.go
+@@ -268,7 +268,11 @@ func (h *Handler) validateActor(ctx context.Context, actorRef resources.ActorRef
+-	// The actor performing egress must actually be running.
+-	if actor.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_RUNNING {
++	// Wakeup probes may need egress to make the actor ready. The actor's
++	// certificate and policy still bind this connection to the assigned actor,
++	// so allow the transient RESUMING state as well as RUNNING.
++	state := actor.GetStatus().GetState()
++	if state != ateapipb.ActorState_ACTOR_STATE_RUNNING &&
++		state != ateapipb.ActorState_ACTOR_STATE_RESUMING {
+ 		return extproc.NewReqError(envoy_type.StatusCode_Forbidden,
+-			"egress denied: actor %q/%q is %s, not running", actorRef.Atespace, actorRef.Name, actor.GetStatus().GetState())
++			"egress denied: actor %q/%q is %s, not running or resuming", actorRef.Atespace, actorRef.Name, state)
+ 	}
+ 	return nil
+ }

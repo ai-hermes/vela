@@ -1,0 +1,8 @@
+{
+  "substrate": {
+    "routerAddr": "127.0.0.1:18088",
+    "port": 8787,
+    "atespaces": ["vela-runtime"],
+    "credentialEnv": {"vela": "CONTROL_ACTOR_TOKEN"}
+  }
+}

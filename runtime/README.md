@@ -1,0 +1,229 @@
+# Vela runtime: stage 1 experiment
+
+Goal: validate the execution and recovery contract of **Harness + pg-storage
+inside an Actor → external shared PostgreSQL**, and support AgentGateway calls
+through pi-ai. This is a standalone experiment, not a production platform.
+
+Pinned dependencies: pi-durable / pi-ai / chord `1.8.0`; pg-storage comes from
+`ai-hermes/pi-lessons@9bd5fcaffc528a5f2651fff2738d4868612b5c8f`, which already
+includes the ABA fix. The local package is built from unmodified upstream
+source; see `vendor/README.md`. It does not depend on a `/tmp` checkout.
+
+Acceptance status: runtime real-PG tests **7/7**, upstream real-PG tests
+**36/36**, typecheck, OCI image smoke test, real Substrate direct TLS, and
+prepare-then-suspend/resume all pass. See `VERIFICATION.md` and `SUBSTRATE.md`.
+
+## Local run
+
+Requires Node 24.10+, npm, and a running Docker Compose.
+
+```bash
+npm ci --ignore-scripts
+npm run pg:up
+npm run build
+npm run migrate
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+```
+
+In another terminal:
+
+```bash
+curl -s http://127.0.0.1:8787/submissions \
+  -H 'Authorization: Bearer local-demo-token-change-me' \
+  -H 'Content-Type: application/json' \
+  -d '{"requestId":"demo-1","prompt":"你好🙂"}'
+
+# Replace <id> with the submissionId from the response
+curl -s http://127.0.0.1:8787/submissions/<id> \
+  -H 'Authorization: Bearer local-demo-token-change-me'
+```
+
+The deterministic model calls `text_length`; the result should be `length=3`.
+No model credentials or cost are required.
+
+## AgentGateway models
+
+pi-ai registers all 19 AgentGateway models from the uploaded config, using the
+`openai-completions` protocol and a fixed server URL:
+
+```text
+https://agentgateway-aii.datarangers-onpremise.volces.com/v1
+```
+
+The key is never written to code, images, or the model catalog; it is read
+only from the `AGENTGATEWAY_API_KEY` environment variable. Example startup:
+
+```bash
+export AGENTGATEWAY_API_KEY='<your key>'
+export VELA_MODEL_PROVIDER=agentgateway
+export VELA_MODEL_ID=gpt-6-astra
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+```
+
+When `VELA_MODEL_ID` is omitted, AgentGateway defaults to `gpt-6-astra`.
+Available models:
+
+```text
+deepseek-v4-flash       deepseek-v4-pro          deepseek-v4.1-flash
+doubao-seed-2.0-mini    doubao-seed-2.1-lite     doubao-seed-2.1-pro
+doubao-seed-evolving    glm-5.2                  glm-5.3-flash
+glm-5.3                 glm-5.4                  kimi-k3.1-pro
+kimi-k3                 minimax-m4               claude-fable-5.1
+claude-opus-5.5         claude-sonnet-5.5        gpt-6-astra
+gpt-6.1-sol
+```
+
+When `VELA_MODEL_PROVIDER` / `VELA_MODEL_ID` are unset, new and existing
+deterministic conversations keep using `vela/deterministic`, so local failure
+tests never accidentally call real models. A conversation already persisted
+as AgentGateway keeps that selection after restart and still requires the key.
+Explicit model selection validates the model name and key, and updates the
+existing root conversation's model configuration to the selected model;
+Harness history, submissions, and PG state are neither migrated nor cleared.
+Before switching an existing Actor, call `/prepare-sleep` first, then update
+the Secret/template and suspend/resume, so in-flight requests never cross
+models.
+
+```bash
+npm test
+npm run typecheck
+npm run pg:stop
+```
+
+`pg:stop` keeps the experiment database volume. Tests only connect to the
+fixed local port `55439` and database `vela`; they never read an ambient
+`DATABASE_URL` or `VELA_DATABASE_URL`. Each run creates an isolated random
+`vela_test_*` schema and drops only that schema afterwards. Do not let other
+databases occupy this experiment endpoint.
+
+## API contract
+
+All endpoints require a Bearer token and listen only on IPv4 loopback by
+default. One process serves exactly one stable `VELA_HARNESS_ID`; clients
+cannot select another Harness through the request.
+
+| Endpoint | Semantics |
+| --- | --- |
+| `POST /submissions` | `{requestId,prompt}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
+| `GET /submissions/:id` | Returns durable submission state; includes `answerEntry` once done |
+| `GET /health` | `200` when ready, `503` otherwise; includes the current epoch |
+| `POST /prepare-sleep` | Closes admission, closes Harness/storage/pool; returns `409` if work is running or a future wake point exists |
+| `POST /wake` | Creates a new pool, reacquires the lease, reopens the Harness from PG, and calls resume; idempotent when already ready |
+
+The stable `harness_id` is separate from the per-open owner UUID and fencing
+generation. Multiple processes may share one PG schema, but a Harness allows
+only one live writer. HTTP admission and lifecycle operations for the same
+Harness are serialized; running work does not hold the HTTP queue lock.
+Follow-up inputs use the Harness `followUp` queue.
+
+`requestId` is scoped to the current Harness root conversation; duplicate
+requests return the original submission. This stage keeps upstream
+first-write-wins behavior: the same ID with a different prompt does not create
+a new task and does not yet return a payload-conflict `409`. Clients must
+retry only identical input; integrating with the BFF requires adding payload
+digest validation to the durable idempotency contract.
+
+`202` means durable admission only — not tool completion, and certainly not
+exactly-once external side effects. If a Dispatcher ACKs on this response,
+there must also be an external Actor recovery/wakeup mechanism; never ACK and
+then rely only on Actor memory that may be killed.
+
+## Failure tests
+
+`test/runtime.test.ts` uses real PG and isolated Node child processes and
+covers:
+
+- Rejecting unauthenticated and missing-requestId requests.
+- Concurrent retries returning the same submission; two Harnesses sharing PG
+  keep separate histories.
+- Normal sleep preparation, writes rejected after sleep refusal, reopened
+  epoch increment, history queries, and continued conversation.
+- `SIGKILL` during a model call; the new process automatically recovers once
+  PG expires the lease, without resubmitting input.
+- `SIGKILL` during a replay-safe tool call; after reopen, the tool reruns and
+  completes the original submission.
+- Normal `SIGTERM` during a tool call; the lease is released immediately and
+  the successor recovers current and queued input.
+- `SIGSTOP` freezes the old process; after lease expiry a new process takes
+  over, then `SIGCONT`; old-process writes must fail and its exit must not
+  affect the new owner.
+- Exclusive write lock per Harness; ABA `1 → 2 → 3`; stale commits are
+  rejected and stale closes do not affect the new owner.
+- When fault injection deletes the lease row and resets the token, the owner
+  UUID still blocks stale writes.
+
+Test tools are pure computation with no real external side effects. Do not
+mark payment, messaging, shell, or arbitrary HTTP tools as
+`replay: "safe"` based on this.
+
+## Configuration and security boundaries
+
+- `VELA_DATABASE_URL`: only the runtime/migrate command may override it;
+  defaults to the local experiment PG; `DATABASE_URL` is ignored.
+- `VELA_SCHEMA`: defaults to `vela`; migrations run separately and the runtime
+  always uses `autoMigrate:false`.
+- `VELA_HARNESS_ID`: required explicitly; must not change randomly across
+  restarts.
+- `VELA_API_TOKEN`: at least 16 characters; this is an experiment API gate,
+  not a tenant auth system.
+- `VELA_HOST` / `VELA_PORT`: default `127.0.0.1:8787`; the image listens on
+  `0.0.0.0`.
+- `VELA_LEASE_MS`: default 30000; tests shorten it to 2000; do not copy that
+  value into production as-is.
+- `VELA_TEST_HOLD=model|tool`: fault-injection switch; never set it in normal
+  environments.
+- `VELA_MODEL_PROVIDER`: defaults to `vela`; set `agentgateway` for real
+  models.
+- `VELA_MODEL_ID`: AgentGateway defaults to `gpt-6-astra`; must be a
+  registered model ID.
+- `AGENTGATEWAY_API_KEY`: required only when selecting AgentGateway; read only
+  from the environment.
+- `VELA_PG_DIRECT_TLS=1` + `VELA_PG_CA_FILE`: passes `sslnegotiation: "direct"`
+  to pg and requires server certificate verification; SSL parameters mixed
+  into the URL are rejected. This path has been verified in a real Substrate
+  Actor; the current gateway policy supports only wildcard hostname + exact
+  port, while the PG client still verifies the exact hostname.
+
+The local PG user is for experiments and has migration privileges. Production
+must separate migration and runtime roles. `harness_id` is a logical
+partition, not a security boundary against malicious Actors; never give an
+Actor that can run untrusted shells a PG credential that can read all tenant
+data. Roles/RLS/identity binding still need separate acceptance.
+
+Leases protect PG writes but do not revoke already-issued external side
+effects. The adapter has no background lease-loss callback that cancels all
+tools; this runtime can only mark the Harness failed after closure and cannot
+claim "lease loss immediately terminates external calls".
+
+Substrate must also allow per-Actor TCP 443 egress to the AgentGateway domain.
+The current experiment Actor's PG egress policy only opens 5432 and cannot
+directly reach the model gateway. Inject the key via a Kubernetes Secret
+referenced by the Actor template; never place it in egress policies, Actor
+registration data, the control-plane database, or ordinary logs. The current
+patched gateway has limited precision for exact TLS hostname policies;
+widening to wildcard 443 expands the egress boundary and needs separate review
+— it is not a production multi-tenant isolation solution.
+
+## Image and next Substrate steps
+
+```bash
+docker build -t vela-runtime:stage1 .
+node scripts/smoke-container.mjs
+```
+
+The image smoke test requires the experiment PG to be started and migrated
+first; it creates an isolated test container, verifies the non-root user and
+the model/tool loop, then stops and removes that container automatically.
+
+The image contains Harness and pg-storage and runs as non-root. The experiment
+deployment completed real Substrate direct TLS and prepare-sleep →
+suspend/resume verification, but the related platform patches still need to be
+upstreamed and must not be treated as a production deployment package.
+
+See `SUBSTRATE.md` for integration results, platform patches, and remaining
+gates. What is verified is checkpoint/restore after an explicit
+`prepare-sleep`; abnormal freeze is still unverified.
+
+Same-transaction platform outbox and Harness state is currently a design goal,
+not something this adapter provides. This stage has neither a platform outbox
+table nor any wrapping of two independent transactions into an "atomic commit".

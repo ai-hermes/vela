@@ -1,0 +1,4 @@
+FROM scratch
+COPY control-plane /control-plane
+USER 65532:65532
+ENTRYPOINT ["/control-plane"]

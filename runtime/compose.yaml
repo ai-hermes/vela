@@ -1,0 +1,20 @@
+name: vela-runtime
+services:
+  pg:
+    image: postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+    environment:
+      POSTGRES_USER: vela
+      POSTGRES_PASSWORD: local-vela-only
+      POSTGRES_DB: vela
+    ports:
+      - "127.0.0.1:55439:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vela -d vela"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    shm_size: 128mb
+volumes:
+  pg-data:

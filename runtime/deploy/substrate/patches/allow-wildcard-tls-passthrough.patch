@@ -1,0 +1,104 @@
+diff --git a/internal/egresspolicy/egresspolicy.go b/internal/egresspolicy/egresspolicy.go
+--- a/internal/egresspolicy/egresspolicy.go
++++ b/internal/egresspolicy/egresspolicy.go
+@@ -206,6 +206,29 @@ func (p *Policy) EvaluateRequest(dest Destination, decrypted bool) Decision {
+ 	return best
+ }
+ 
++// EvaluateTLSPassthroughAtConnect decides the subset of TLS passthrough rules
++// that can be enforced before the gateway reads a ClientHello. At CONNECT the
++// gateway knows only the destination IP and port, so only the "*" hostname
++// pattern can match; exact and labeled-wildcard names remain fail-closed.
++func (p *Policy) EvaluateTLSPassthroughAtConnect(dest Destination) Decision {
++	best, bestRank := Decision{RuleIndex: -1}, matchRank{}
++	for i, rule := range p.rules {
++		if rule.protocol != protocolTLSPassthrough ||
++			(dest.Port != 0 && !rule.matchesPort(dest.Port)) {
++			continue
++		}
++		name, ok := rule.matchName(dest)
++		if !ok {
++			continue
++		}
++		rank := matchRank{name: name, port: rule.portRank()}
++		if best.RuleIndex == -1 || rank.beats(bestRank) {
++			best, bestRank = Decision{Allowed: true, RuleIndex: i}, rank
++		}
++	}
++	return best
++}
++
+ // matchName reports whether any pattern matches dest, and how specific the
+ // best one is. A destination named by an IP literal is matched by "*" alone.
+ func (r compiledRule) matchName(dest Destination) (int, bool) {
+diff --git a/cmd/atenet/internal/router/egress/egress.go b/cmd/atenet/internal/router/egress/egress.go
+--- a/cmd/atenet/internal/router/egress/egress.go
++++ b/cmd/atenet/internal/router/egress/egress.go
+@@ -187,6 +187,18 @@ func (h *Handler) handleConnect(ctx context.Context, md *extproc.RequestMetadata
+ 	slog.InfoContext(ctx, "egress tunnel opened: requests inside it are decided one by one",
+ 		slog.Any("actor", ref), slog.String("leg", leg), slog.String("destination", md.Host))
+ 	res := allow()
+-	res.DynamicMetadata = connectMetadata(policy.HostnamePatterns())
++	metadata := connectMetadata(policy.HostnamePatterns())
++	if decision := policy.EvaluateTLSPassthroughAtConnect(egresspolicy.Destination{
++		IP: dest.IP, Port: dest.Port,
++	}); decision.Allowed {
++		metadata.Fields[extproc.EgressMetadataNamespace] = structpb.NewStructValue(&structpb.Struct{
++			Fields: map[string]*structpb.Value{
++				extproc.EgressPassthroughDestinationKey: structpb.NewStringValue(md.Host),
++			},
++		})
++		slog.InfoContext(ctx, "egress tunnel opened for wildcard TLS passthrough",
++			slog.Any("actor", ref), slog.String("destination", md.Host), slog.Int("rule", decision.RuleIndex))
++	}
++	res.DynamicMetadata = metadata
+ 	return res, nil
+ }
+diff --git a/cmd/atenet/internal/router/egress/egress_test.go b/cmd/atenet/internal/router/egress/egress_test.go
+--- a/cmd/atenet/internal/router/egress/egress_test.go
++++ b/cmd/atenet/internal/router/egress/egress_test.go
+@@ -330,21 +330,22 @@ func passthroughDestinationOf(res extproc.Result) string {
+ 	return res.DynamicMetadata.GetFields()[extproc.EgressMetadataNamespace].GetStructValue().GetFields()[extproc.EgressPassthroughDestinationKey].GetStringValue()
+ }
+ 
+-// The CONNECT opens for any policy with rules, with nothing to dial: every
+-// connection is decided on the request legs behind it. Nothing is decided
+-// here yet, a tls_passthrough rule included.
++// The CONNECT opens for any policy with rules. A wildcard tls_passthrough rule
++// can be decided from the destination IP and port alone; hostname-specific
++// rules remain fail-closed until ClientHello enforcement is implemented.
+ func TestConnectLegOpensForAnyRules(t *testing.T) {
+ 	ca := newTestCA(t, "actor-identity-ca")
+ 	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/ateom-for-actor/foo/bar", actorCertOptions{})
+ 
+ 	tests := []struct {
+-		name     string
+-		policy   *ateapipb.EgressPolicy
+-		wantSNIs []string
++		name            string
++		policy          *ateapipb.EgressPolicy
++		wantSNIs        []string
++		wantPassthrough bool
+ 	}{
+ 		{name: "http", policy: httpPolicy("api.example.com")},
+ 		{name: "https", policy: httpsPolicy("api.example.com"), wantSNIs: []string{"api.example.com"}},
+-		{name: "tls passthrough", policy: passthroughPolicy(ports(443), "*"), wantSNIs: []string{"*"}},
++		{name: "tls passthrough", policy: passthroughPolicy(ports(443), "*"), wantSNIs: []string{"*"}, wantPassthrough: true},
+ 		{name: "allow all", policy: allowAllPolicy(), wantSNIs: []string{"*"}},
+ 		{
+ 			name: "multiple https and tls passthrough rules",
+@@ -366,8 +367,12 @@ func TestConnectLegOpensForAnyRules(t *testing.T) {
+ 			if err != nil {
+ 				t.Fatalf("HandleRequestHeaders() error = %v, want the tunnel to open", err)
+ 			}
+-			if got := passthroughDestinationOf(res); got != "" {
+-				t.Errorf("passthrough destination = %q, want none", got)
++			wantDestination := ""
++			if tc.wantPassthrough {
++				wantDestination = md.Host
++			}
++			if got := passthroughDestinationOf(res); got != wantDestination {
++				t.Errorf("passthrough destination = %q, want %q", got, wantDestination)
+ 			}
+ 			if got := allowedSNIsOf(t, res); !slices.Equal(got, tc.wantSNIs) {
+ 				t.Errorf("allowed SNIs = %v, want %v", got, tc.wantSNIs)

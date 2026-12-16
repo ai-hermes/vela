@@ -1,0 +1,165 @@
+package actor
+
+import (
+	"container/list"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+)
+
+type Runtime interface {
+	Ready(context.Context) error
+	Submit(context.Context, string, string) (Submission, error)
+	Query(context.Context, int64) (json.RawMessage, string, error)
+}
+
+type RequestResolver interface {
+	Resolve(context.Context, domain.Request) (Runtime, error)
+}
+
+type BindingStore interface {
+	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
+}
+
+// Profiles are operator-controlled; credential values are never read from PG.
+type Profile struct {
+	RouterAddr    string            `json:"routerAddr"`
+	Port          int               `json:"port"`
+	Atespaces     []string          `json:"atespaces"`
+	CredentialEnv map[string]string `json:"credentialEnv"`
+}
+
+type cachedClient struct {
+	binding domain.Binding
+	client  *Client
+}
+type Resolver struct {
+	store    BindingStore
+	profiles map[string]Profile
+	tokens   map[string]map[string]string
+	timeout  time.Duration
+	mu       sync.Mutex
+	cache    map[uuid.UUID]*list.Element
+	lru      *list.List
+}
+
+var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var ErrRoute = errors.New("invalid or unavailable actor route")
+
+func LoadProfiles(path string) (map[string]Profile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("cannot read actor profiles file")
+	}
+	var result map[string]Profile
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, errors.New("invalid actor profiles JSON")
+	}
+	return result, nil
+}
+
+func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration) (*Resolver, error) {
+	r := &Resolver{store: store, profiles: profiles, timeout: timeout, tokens: make(map[string]map[string]string),
+		cache: make(map[uuid.UUID]*list.Element), lru: list.New()}
+	if len(profiles) == 0 {
+		return nil, ErrRoute
+	}
+	for id, p := range profiles {
+		if id == "" || p.RouterAddr == "" || p.Port < 1 || p.Port > 65535 || len(p.Atespaces) == 0 || len(p.CredentialEnv) == 0 {
+			return nil, ErrRoute
+		}
+		r.tokens[id] = make(map[string]string)
+		for ref, env := range p.CredentialEnv {
+			token := os.Getenv(env)
+			if ref == "" || len(token) < 16 {
+				return nil, fmt.Errorf("actor credential reference %q is not configured", ref)
+			}
+			r.tokens[id][ref] = token
+		}
+	}
+	return r, nil
+}
+
+func (r *Resolver) clientFor(b domain.Binding) (*Client, error) {
+	p, ok := r.profiles[b.ClusterID]
+	if !ok || !label.MatchString(b.Atespace) || !label.MatchString(b.ActorName) || !slices.Contains(p.Atespaces, b.Atespace) {
+		return nil, ErrRoute
+	}
+	token := r.tokens[b.ClusterID][b.CredentialRef]
+	if token == "" {
+		return nil, ErrRoute
+	}
+	return NewClient(p.RouterAddr, b.Atespace+"/"+b.ActorName,
+		fmt.Sprintf("http://%s:%d", b.ActorName, p.Port), token, r.timeout)
+}
+
+func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain.Binding, error) {
+	b := domain.Binding{ClusterID: input.ClusterID, Atespace: input.Atespace, ActorName: input.ActorName, CredentialRef: input.CredentialRef}
+	c, err := r.clientFor(b)
+	if err != nil {
+		return domain.Binding{}, err
+	}
+	defer c.Close()
+	health, err := c.Inspect(ctx)
+	if err != nil {
+		return domain.Binding{}, err
+	}
+	if health.Identity.Atespace != b.Atespace || health.Identity.Name != b.ActorName {
+		return domain.Binding{}, ErrRoute
+	}
+	b.ActorUID, b.HarnessID = health.Identity.UID, health.HarnessID
+	return b, nil
+}
+
+func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, error) {
+	b, err := r.store.GetBinding(ctx, req.BindingID)
+	if err != nil {
+		return nil, err
+	}
+	if b.ID != req.BindingID || b.AgentID != req.AgentID || b.TenantID != req.TenantID || b.HarnessID != req.HarnessID {
+		return nil, errors.New("request does not match pinned binding")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if entry := r.cache[b.ID]; entry != nil {
+		cached := entry.Value.(cachedClient)
+		if cached.binding != b {
+			return nil, errors.New("binding changed unexpectedly")
+		}
+		r.lru.MoveToFront(entry)
+		return cached.client, nil
+	}
+	c, err := r.clientFor(b)
+	if err != nil {
+		return nil, err
+	}
+	c.expected = &b
+	r.cache[b.ID] = r.lru.PushFront(cachedClient{binding: b, client: c})
+	if r.lru.Len() > 128 {
+		last := r.lru.Back()
+		old := last.Value.(cachedClient)
+		old.client.Close()
+		delete(r.cache, old.binding.ID)
+		r.lru.Remove(last)
+	}
+	return c, nil
+}
+
+func (r *Resolver) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, entry := range r.cache {
+		entry.Value.(cachedClient).client.Close()
+	}
+	r.cache = make(map[uuid.UUID]*list.Element)
+	r.lru.Init()
+}

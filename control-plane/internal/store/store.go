@@ -1,0 +1,238 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var ErrPayloadConflict = errors.New("requestId already exists with different payload")
+
+type Store struct {
+	pool    *pgxpool.Pool
+	queries *db.Queries
+}
+
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		// pgx parse errors may include the original DSN and its password.
+		return nil, errors.New("invalid PostgreSQL connection configuration")
+	}
+	config.MaxConns = 8
+	config.MinConns = 1
+	config.MaxConnIdleTime = 5 * time.Minute
+	config.ConnConfig.RuntimeParams["application_name"] = "vela-control-plane"
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("open PostgreSQL: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
+	}
+	return &Store{pool: pool, queries: db.New(pool)}, nil
+}
+
+func (s *Store) Close() { s.pool.Close() }
+
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
+func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, prompt string) (domain.Request, bool, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	// Serializes submissions with disable and other submissions for this Agent.
+	agent, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	hash := domain.HashPrompt(prompt)
+	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if err == nil {
+		if existing.PromptHash != hash {
+			return domain.Request{}, false, ErrPayloadConflict
+		}
+		return requestFromDB(existing), false, tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Request{}, false, err
+	}
+	if !agent.Enabled {
+		return domain.Request{}, false, ErrAgentDisabled
+	}
+	binding, err := q.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	harnessID := binding.HarnessID
+
+	id := uuid.New()
+	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
+		ID: id, TenantID: tenantID, HarnessID: harnessID,
+		RequestID: requestID, Prompt: prompt, PromptHash: hash,
+		AgentID: agentID, BindingID: binding.ID,
+	})
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
+	}
+	created := rows == 1
+	if created {
+		payload, err := json.Marshal(domain.QueuedEvent{
+			RequestDBID: id, TenantID: tenantID, HarnessID: harnessID,
+			RequestID: requestID, Prompt: prompt, PromptHash: hash,
+		})
+		if err != nil {
+			return domain.Request{}, false, err
+		}
+		if err := q.InsertOutbox(ctx, db.InsertOutboxParams{
+			AggregateID: id, EventType: domain.RequestQueuedEvent, Payload: payload,
+		}); err != nil {
+			return domain.Request{}, false, fmt.Errorf("insert outbox: %w", err)
+		}
+	}
+	row, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	request := requestFromDB(row)
+	if request.PromptHash != hash {
+		return domain.Request{}, false, ErrPayloadConflict
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Request{}, false, err
+	}
+	return request, created, nil
+}
+
+func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {
+	row, err := s.queries.GetRequestForTenant(ctx, db.GetRequestForTenantParams{TenantID: tenantID, ID: id})
+	if err != nil {
+		return domain.Request{}, err
+	}
+	return requestFromDB(row), nil
+}
+
+func (s *Store) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Request, error) {
+	row, err := s.queries.GetRequestByID(ctx, id)
+	if err != nil {
+		return domain.Request{}, err
+	}
+	return requestFromDB(row), nil
+}
+
+func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(context.Context, domain.OutboxEvent) error) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	rows, err := q.ClaimOutbox(ctx, int32(limit))
+	if err != nil {
+		return 0, err
+	}
+	for _, row := range rows {
+		event := domain.OutboxEvent{
+			ID: row.ID, AggregateID: row.AggregateID,
+			EventType: row.EventType, Payload: row.Payload,
+		}
+		if err := publish(ctx, event); err != nil {
+			if deferErr := q.DeferOutbox(ctx, row.ID); deferErr != nil {
+				return 0, errors.Join(err, deferErr)
+			}
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return 0, errors.Join(err, commitErr)
+			}
+			return 0, err
+		}
+		if err := q.MarkOutboxPublished(ctx, row.ID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+func (s *Store) MarkAdmitted(ctx context.Context, id uuid.UUID, submissionID int64) error {
+	rows, err := s.queries.MarkAdmitted(ctx, db.MarkAdmittedParams{
+		ID: id, ActorSubmissionID: pgtype.Int8{Int64: submissionID, Valid: true},
+	})
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("request %s cannot accept submission %d", id, submissionID)
+	}
+	return nil
+}
+
+func (s *Store) MarkDispatchError(ctx context.Context, id uuid.UUID, message string) error {
+	return s.queries.MarkDispatchError(ctx, db.MarkDispatchErrorParams{
+		ID: id, LastError: pgtype.Text{String: message, Valid: true},
+	})
+}
+
+func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {
+	rows, err := s.queries.ListAdmitted(ctx, db.ListAdmittedParams{AfterID: after, BatchLimit: int32(limit)})
+	if err != nil {
+		return nil, err
+	}
+	requests := make([]domain.Request, 0, len(rows))
+	for _, row := range rows {
+		requests = append(requests, requestFromDB(row))
+	}
+	return requests, nil
+}
+
+func (s *Store) MarkCompleted(ctx context.Context, id uuid.UUID, result json.RawMessage) error {
+	return s.queries.MarkCompleted(ctx, db.MarkCompletedParams{ID: id, Result: result})
+}
+
+func (s *Store) MarkFailed(ctx context.Context, id uuid.UUID, result json.RawMessage, message string) error {
+	return s.queries.MarkFailed(ctx, db.MarkFailedParams{
+		ID: id, Result: result, LastError: pgtype.Text{String: message, Valid: true},
+	})
+}
+
+func requestFromDB(row db.AgentControlAgentRequest) domain.Request {
+	request := domain.Request{
+		ID: row.ID, TenantID: row.TenantID, HarnessID: row.HarnessID,
+		AgentID: row.AgentID, BindingID: row.BindingID,
+		RequestID: row.RequestID, Prompt: row.Prompt, PromptHash: row.PromptHash,
+		Status: row.Status, Result: row.Result,
+	}
+	if row.ActorSubmissionID.Valid {
+		value := row.ActorSubmissionID.Int64
+		request.ActorSubmissionID = &value
+	}
+	if row.LastError.Valid {
+		value := row.LastError.String
+		request.LastError = &value
+	}
+	if row.CreatedAt.Valid {
+		request.CreatedAt = row.CreatedAt.Time
+	}
+	if row.UpdatedAt.Valid {
+		request.UpdatedAt = row.UpdatedAt.Time
+	}
+	return request
+}

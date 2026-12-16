@@ -1,0 +1,249 @@
+package actor
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+)
+
+type Client struct {
+	baseURL  string
+	token    string
+	http     *http.Client
+	expected *domain.Binding
+}
+
+type Submission struct {
+	SubmissionID int64  `json:"submissionId"`
+	RequestID    string `json:"requestId"`
+}
+
+func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration) (*Client, error) {
+	if timeout <= 0 {
+		return nil, errors.New("actor timeout must be positive")
+	}
+	if _, err := url.ParseRequestURI(baseURL); err != nil {
+		return nil, fmt.Errorf("actor base URL: %w", err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			// net/http may detach the dial context from a request deadline.
+			// Bound CONNECT itself so a silent router cannot leak dialing
+			// goroutines/sockets after the HTTP request has timed out.
+			ctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			conn, err := dialer.DialContext(ctx, "tcp", routerAddr)
+			if err != nil {
+				return nil, err
+			}
+			tunneled, err := connect(ctx, conn, target, hostFromBaseURL(baseURL))
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return tunneled, nil
+		},
+		MaxIdleConns:          16,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		http:    &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
+}
+
+func (c *Client) Ready(ctx context.Context) error {
+	if c.expected != nil {
+		health, err := c.Inspect(ctx)
+		if err != nil {
+			c.Close()
+			return err
+		}
+		b := c.expected
+		if health.Identity.Atespace != b.Atespace || health.Identity.Name != b.ActorName ||
+			health.Identity.UID != b.ActorUID || health.HarnessID != b.HarnessID {
+			// Do not repeatedly reuse a tunnel which reported another identity.
+			// The immutable binding remains authoritative; reconnecting is not
+			// permission to follow the unexpected Actor.
+			c.Close()
+			return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
+				b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
+				health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+		}
+		return nil
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/readyz", nil)
+	if err != nil {
+		return err
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode/100 != 2 {
+		return fmt.Errorf("actor ready returned %d", response.StatusCode)
+	}
+	return nil
+}
+
+func (c *Client) Submit(ctx context.Context, requestID, prompt string) (Submission, error) {
+	body, err := json.Marshal(map[string]string{"requestId": requestID, "prompt": prompt})
+	if err != nil {
+		return Submission{}, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/submissions", strings.NewReader(string(body)))
+	if err != nil {
+		return Submission{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := c.http.Do(request)
+	if err != nil {
+		return Submission{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusAccepted {
+		return Submission{}, fmt.Errorf("actor admission returned %d", response.StatusCode)
+	}
+	var submission Submission
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&submission); err != nil {
+		return Submission{}, fmt.Errorf("decode actor admission: %w", err)
+	}
+	if submission.SubmissionID <= 0 || submission.RequestID != requestID {
+		return Submission{}, errors.New("actor admission returned inconsistent identity")
+	}
+	return submission, nil
+}
+
+func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage, string, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		c.baseURL+"/submissions/"+strconv.FormatInt(submissionID, 10), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	response, err := c.http.Do(request)
+	if err != nil {
+		return nil, "", err
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	if response.StatusCode/100 != 2 {
+		return nil, "", fmt.Errorf("actor query returned %d", response.StatusCode)
+	}
+	var envelope struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, "", err
+	}
+	return raw, envelope.Status, nil
+}
+
+func connect(ctx context.Context, conn net.Conn, target, authority string) (net.Conn, error) {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		_ = conn.SetDeadline(deadline)
+		defer conn.SetDeadline(time.Time{})
+	}
+	if _, err := fmt.Fprintf(conn,
+		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nate-target-actor: %s\r\n\r\n",
+		authority, authority, target); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(conn)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return nil, fmt.Errorf("read CONNECT response: %w", err)
+	}
+	if response.StatusCode/100 != 2 {
+		defer response.Body.Close()
+		return nil, fmt.Errorf("actor CONNECT returned %d", response.StatusCode)
+	}
+	return &bufferedConn{Conn: conn, reader: reader}, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func hostFromBaseURL(baseURL string) string {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	return parsed.Host
+}
+
+type Health struct {
+	State     string `json:"state"`
+	HarnessID string `json:"harnessId"`
+	Identity  struct {
+		Atespace string `json:"atespace"`
+		Name     string `json:"name"`
+		UID      string `json:"uid"`
+	} `json:"identity"`
+}
+
+// Inspect wakes the Actor and authenticates without creating a submission.
+func (c *Client) Inspect(ctx context.Context) (Health, error) {
+	var ready Health
+	if err := c.readHealth(ctx, "/readyz", &ready); err != nil {
+		return Health{}, err
+	}
+	if ready.State != "ready" || ready.HarnessID == "" || ready.Identity.Atespace == "" ||
+		ready.Identity.Name == "" || ready.Identity.UID == "" {
+		return Health{}, errors.New("actor returned incomplete or non-ready identity")
+	}
+	var authenticated Health
+	if err := c.readHealth(ctx, "/health", &authenticated); err != nil {
+		return Health{}, err
+	}
+	if authenticated.State != "ready" || authenticated.HarnessID != ready.HarnessID {
+		return Health{}, errors.New("authenticated actor health does not match readiness")
+	}
+	return ready, nil
+}
+
+func (c *Client) readHealth(ctx context.Context, path string, output *Health) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("actor health returned %d", res.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(output); err != nil {
+		return errors.New("invalid actor health response")
+	}
+	return nil
+}
+
+func (c *Client) Close() { c.http.CloseIdleConnections() }

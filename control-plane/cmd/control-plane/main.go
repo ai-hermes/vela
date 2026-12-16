@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/api"
+	"github.com/ai-hermes/vela/control-plane/internal/config"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/ai-hermes/vela/control-plane/internal/stream"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	db, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("open store", "error", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	var resolver *actor.Resolver
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "" {
+		profiles, err := actor.LoadProfiles(cfg.ProfilesFile)
+		if err != nil {
+			logger.Error("load actor profiles", "error", err)
+			os.Exit(1)
+		}
+		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout)
+		if err != nil {
+			logger.Error("create resolver", "error", err)
+			os.Exit(1)
+		}
+		defer resolver.Close()
+	}
+	if cfg.Mode == "migrate" {
+		var mappings []domain.Bootstrap
+		if cfg.BootstrapFile != "" {
+			data, err := os.ReadFile(cfg.BootstrapFile)
+			if err != nil {
+				logger.Error("cannot read bootstrap mappings")
+				os.Exit(1)
+			}
+			if err := json.Unmarshal(data, &mappings); err != nil {
+				logger.Error("invalid bootstrap mappings")
+				os.Exit(1)
+			}
+			for i := range mappings {
+				binding, err := resolver.Probe(ctx, mappings[i].Registration)
+				if err != nil {
+					logger.Error("bootstrap identity probe failed", "error", err)
+					os.Exit(1)
+				}
+				mappings[i].Binding = binding
+				if mappings[i].LegacyTokenEnv != "" {
+					mappings[i].Token = os.Getenv(mappings[i].LegacyTokenEnv)
+					if len(mappings[i].Token) < 16 || mappings[i].Token == cfg.AdminToken {
+						logger.Error("missing or invalid legacy tenant token")
+						os.Exit(1)
+					}
+				}
+			}
+		}
+		if err := db.MigrateWithBootstrap(ctx, mappings); err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("schema migration complete")
+		return
+	}
+	if err := db.CheckSchema(ctx); err != nil {
+		logger.Error("check schema", "error", err)
+		os.Exit(1)
+	}
+
+	var redisStream *stream.Redis
+	if cfg.Mode == "all" || cfg.Mode == "relay" || cfg.Mode == "dispatcher" {
+		redisStream, err = stream.Open(ctx, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB,
+			cfg.Stream, cfg.ConsumerGroup, cfg.ConsumerName)
+		if err != nil {
+			logger.Error("open stream", "error", err)
+			os.Exit(1)
+		}
+		defer redisStream.Close()
+	}
+	var wg sync.WaitGroup
+	run := func(name string, fn func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("component stopped", "component", name, "error", err)
+				stop()
+			}
+		}()
+	}
+	if cfg.Mode == "all" || cfg.Mode == "relay" {
+		relay := &worker.Relay{Store: db, Stream: redisStream, Interval: cfg.PollInterval, Logger: logger}
+		run("relay", relay.Run)
+	}
+	if cfg.Mode == "all" || cfg.Mode == "dispatcher" {
+		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, MinIdle: cfg.PendingMinIdle, Logger: logger}
+		run("dispatcher", dispatcher.Run)
+	}
+	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
+		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Interval: cfg.ReconcileInterval, Logger: logger}
+		run("reconciler", reconciler.Run)
+	}
+	if cfg.Mode == "all" || cfg.Mode == "api" {
+		server := &http.Server{
+			Addr: cfg.ListenAddr,
+			Handler: api.API{
+				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver,
+			}.Router(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			// SSE responses intentionally outlive normal request timeouts.
+			WriteTimeout: 0,
+			IdleTimeout:  60 * time.Second,
+		}
+		run("api", func(context.Context) error {
+			err := server.ListenAndServe()
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		})
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		}()
+	}
+	<-ctx.Done()
+	wg.Wait()
+}

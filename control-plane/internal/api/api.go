@@ -1,0 +1,343 @@
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type RequestStore interface {
+	CreateRequest(context.Context, string, uuid.UUID, string, string) (domain.Request, bool, error)
+	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
+	Authenticate(context.Context, string) (string, error)
+	DefaultAgent(context.Context, string) (uuid.UUID, error)
+	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
+	ListAgents(context.Context, string) ([]domain.Agent, error)
+	GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error)
+	CreateTenant(context.Context, string) error
+	IssueKey(context.Context, string) (domain.APIKey, error)
+	RevokeKey(context.Context, string, uuid.UUID) error
+	RegisterAgent(context.Context, string, domain.Registration, domain.Binding) (domain.RegisteredAgent, error)
+	SetAgentEnabled(context.Context, string, uuid.UUID, bool) (domain.Agent, error)
+}
+
+type Prober interface {
+	Probe(context.Context, domain.Registration) (domain.Binding, error)
+}
+type HealthStore interface {
+	Ping(context.Context) error
+}
+
+type API struct {
+	Store             RequestStore
+	Health            HealthStore
+	AdminToken        string
+	Prober            Prober
+	EventPollInterval time.Duration
+	HeartbeatInterval time.Duration
+}
+
+func (a API) Router() http.Handler {
+	gin.SetMode(gin.ReleaseMode)
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 70<<10)
+		c.Next()
+	})
+	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
+	router.GET("/readyz", a.ready)
+	v1 := router.Group("/v1", a.authorize)
+	v1.POST("/requests", a.create)
+	v1.POST("/agents/:agentId/requests", a.create)
+	v1.GET("/agents", a.listAgents)
+	v1.GET("/agents/:agentId", a.getAgent)
+	v1.GET("/requests/:id", a.get)
+	v1.GET("/requests/:id/events", a.events)
+	admin := router.Group("/admin/v1", a.authorizeAdmin)
+	admin.POST("/tenants", a.createTenant)
+	admin.POST("/tenants/:tenantId/api-keys", a.issueKey)
+	admin.DELETE("/tenants/:tenantId/api-keys/:keyId", a.revokeKey)
+	admin.POST("/tenants/:tenantId/agents", a.registerAgent)
+	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
+	admin.PATCH("/tenants/:tenantId/agents/:agentId", a.setAgentEnabled)
+	return router
+}
+
+func (a API) ready(c *gin.Context) {
+	if a.Health == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "health store is not configured"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
+	defer cancel()
+	if err := a.Health.Ping(ctx); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database is unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ready"})
+}
+
+func (a API) authorize(c *gin.Context) {
+	token := bearer(c)
+	if a.AdminToken != "" && constantEqual(token, a.AdminToken) {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
+		return
+	}
+	tenant, err := a.Store.Authenticate(c.Request.Context(), token)
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+		return
+	}
+	c.Set("tenant", tenant)
+	c.Next()
+}
+
+func (a API) create(c *gin.Context) {
+	var input struct {
+		RequestID string `json:"requestId"`
+		Prompt    string `json:"prompt"`
+	}
+	if err := decode(c, &input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	input.RequestID = strings.TrimSpace(input.RequestID)
+	input.Prompt = strings.TrimSpace(input.Prompt)
+	if input.RequestID == "" {
+		input.RequestID = uuid.NewString()
+	}
+	if len(input.RequestID) > 200 || input.Prompt == "" || len(input.Prompt) > 64<<10 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "requestId must be at most 200 characters and prompt is required"})
+		return
+	}
+	var agentID uuid.UUID
+	var err error
+	if c.Param("agentId") == "" {
+		agentID, err = a.Store.DefaultAgent(c.Request.Context(), tenant(c))
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusConflict, gin.H{"error": "no default agent configured; use /v1/agents/:agentId/requests"})
+			return
+		}
+		if !writeRegistryError(c, err) {
+			return
+		}
+	} else {
+		var ok bool
+		agentID, ok = pathUUID(c, "agentId")
+		if !ok {
+			return
+		}
+	}
+	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, input.Prompt)
+	if errors.Is(err, store.ErrPayloadConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if !writeRegistryError(c, err) {
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"request": request, "created": created})
+}
+
+func (a API) get(c *gin.Context) {
+	id, ok := requestUUID(c)
+	if !ok {
+		return
+	}
+	request, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
+	if !writeRequestError(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"request": request})
+}
+
+func (a API) events(c *gin.Context) {
+	id, ok := requestUUID(c)
+	if !ok {
+		return
+	}
+	request, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
+	if !writeRequestError(c, err) {
+		return
+	}
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "streaming is unavailable"})
+		return
+	}
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache, no-transform")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+
+	poll := a.EventPollInterval
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	heartbeat := a.HeartbeatInterval
+	if heartbeat <= 0 {
+		heartbeat = 15 * time.Second
+	}
+	version := requestVersion(request)
+	if version != c.GetHeader("Last-Event-ID") {
+		if err := writeSSE(c.Writer, flusher, version, request); err != nil {
+			return
+		}
+	}
+	if terminal(request.Status) {
+		return
+	}
+
+	pollTicker := time.NewTicker(poll)
+	heartbeatTicker := time.NewTicker(heartbeat)
+	defer pollTicker.Stop()
+	defer heartbeatTicker.Stop()
+	for {
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case <-heartbeatTicker.C:
+			if _, err := c.Writer.WriteString(": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-pollTicker.C:
+			currentTenant, err := a.Store.Authenticate(c.Request.Context(), bearer(c))
+			if err != nil || currentTenant != tenant(c) {
+				return
+			}
+			next, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
+			if err != nil {
+				return
+			}
+			nextVersion := requestVersion(next)
+			if nextVersion == version {
+				continue
+			}
+			if err := writeSSE(c.Writer, flusher, nextVersion, next); err != nil {
+				return
+			}
+			version = nextVersion
+			if terminal(next.Status) {
+				return
+			}
+		}
+	}
+}
+
+func tenant(c *gin.Context) string { return c.GetString("tenant") }
+func bearer(c *gin.Context) string {
+	header := c.GetHeader("Authorization")
+	if !strings.HasPrefix(header, "Bearer ") {
+		return ""
+	}
+	return strings.TrimPrefix(header, "Bearer ")
+}
+func constantEqual(a, b string) bool {
+	return len(a) == len(b) && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+func decode(c *gin.Context, value any) error {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return errors.New("expected one JSON value")
+	}
+	return nil
+}
+func pathUUID(c *gin.Context, name string) (uuid.UUID, bool) {
+	id, err := uuid.Parse(c.Param(name))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid identifier"})
+		return uuid.Nil, false
+	}
+	return id, true
+}
+func (a API) authorizeAdmin(c *gin.Context) {
+	if a.AdminToken == "" || !constantEqual(bearer(c), a.AdminToken) {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Next()
+}
+func writeRegistryError(c *gin.Context, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, pgx.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrAgentDisabled):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, store.ErrInvalid), errors.Is(err, actor.ErrRoute):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid registry input"})
+	default:
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+	}
+	return false
+}
+
+func requestUUID(c *gin.Context) (uuid.UUID, bool) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request id"})
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+func writeRequestError(c *gin.Context, err error) bool {
+	if errors.Is(err, pgx.ErrNoRows) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "request not found"})
+		return false
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+		return false
+	}
+	return true
+}
+
+func requestVersion(request domain.Request) string {
+	return fmt.Sprintf("%d-%s", request.UpdatedAt.UnixNano(), request.Status)
+}
+
+func terminal(status string) bool {
+	return status == "completed" || status == "failed"
+}
+
+func writeSSE(writer gin.ResponseWriter, flusher http.Flusher, id string, request domain.Request) error {
+	data, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(writer, "id: %s\nevent: request\ndata: %s\n\n", id, data); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}

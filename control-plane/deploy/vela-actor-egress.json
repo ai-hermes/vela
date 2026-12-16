@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "tlsPassthrough": {
+        "hostnames": ["*"],
+        "ports": {"numbers": [5432]}
+      }
+    }
+  ]
+}

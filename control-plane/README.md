@@ -1,0 +1,145 @@
+# Vela control plane
+
+Gin + PostgreSQL outbox + Redis Streams, routing authenticated tenants and
+Agents to existing Substrate Actors. Each Agent permanently owns one Actor
+and its actual `pi-durable` Harness. The Harness and `pg-storage` stay inside
+the Actor; PostgreSQL is shared externally.
+
+PostgreSQL is the source of truth. Requests pin an immutable binding before
+publishing their outbox event. Redis messages contain request locators, not
+trusted prompts or routing decisions. A Dispatcher ACKs only after durable
+Actor admission is recorded in PostgreSQL. Reconciliation groups by binding
+with bounded concurrency and a rotating keyset scan.
+
+## Local startup
+
+Requires Go, Docker, and access to the configured Substrate router/Actors.
+Docker Compose supplies dedicated lab PG/Redis; it does not use `DATABASE_URL`.
+
+```bash
+docker compose up -d --wait
+export CONTROL_ALLOW_INSECURE_PG=1
+export CONTROL_ACTOR_PROFILES_FILE="$PWD/deploy/profiles.local.json"
+# Supply CONTROL_ACTOR_TOKEN and CONTROL_ADMIN_TOKEN through your secret
+# manager. Admin token must be >=32 characters and distinct from tenant keys.
+CONTROL_MODE=migrate go run ./cmd/control-plane
+go run ./cmd/control-plane
+```
+
+For the example profile, forward the router in another terminal:
+
+```bash
+kubectl --context kind-substrate -n ate-system \
+  port-forward service/atenet-router 18088:8081
+```
+
+An empty database migration creates schema v3, not a default tenant, Agent,
+or API key. Use the admin API below to register them. Migrating historical
+requests instead requires explicit bootstrap mappings; see
+[deployment instructions](deploy/kubernetes/README.md).
+
+Runtime modes: `all`, `api`, `relay`, `dispatcher`, `reconciler`, `migrate`.
+Only `migrate` executes DDL; all other modes check the schema version.
+SQL uses generated `sqlc` queries over `pgx/v5`; transactions use `WithTx`.
+
+```bash
+docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.27.0 generate
+```
+
+## Authentication and APIs
+
+All authenticated requests use `Authorization: Bearer <token>`. Tenant keys
+and the independent admin token cannot substitute for one another. Tenant
+identity comes from key authentication, never from request parameters.
+
+Admin endpoints:
+
+| Method / path | Body / behavior |
+| --- | --- |
+| `POST /admin/v1/tenants` | `{"id":"team-a"}` |
+| `POST /admin/v1/tenants/:tenantId/api-keys` | Returns `{id,tenantId,key}`; plaintext key returned only once |
+| `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | Revoke immediately; 204 |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register existing Actor; see below |
+| `GET /admin/v1/tenants/:tenantId/agents` | Agents with binding details |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true` |
+
+Registration example (201 response contains `agent` and `binding`):
+
+```json
+{
+  "name": "assistant-a",
+  "clusterId": "substrate",
+  "atespace": "vela-runtime",
+  "actorName": "runtime-routing-2",
+  "credentialRef": "vela",
+  "isDefault": false
+}
+```
+
+Registration probes CONNECT, readiness identity, and authenticated health
+before opening a DB transaction. It may wake the Actor but submits no task.
+The database arbitrates concurrent registration; a conflict leaves no partial
+Agent. Actor coordinates/UID and Harness are exclusive even after disabling.
+Bindings cannot be deleted or changed. This API does not provision Actors.
+Only one explicitly registered default Agent is allowed per tenant.
+
+Tenant endpoints:
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /v1/agents` | List authenticated tenant's Agents |
+| `GET /v1/agents/:agentId` | Agent state, no routing configuration |
+| `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","prompt":"你好🙂"}` |
+| `POST /v1/requests` | Legacy endpoint; requires an explicit default Agent |
+| `GET /v1/requests/:id` | Read durable state |
+| `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
+
+Submission returns 202 with `{request,created}`. `request.agentId` identifies
+the logical Agent; `request.id` is the request UUID used for GET/SSE.
+Idempotency is scoped to `(tenant_id, agent_id, request_id)`:
+same normalized prompt returns the existing request without another outbox;
+different prompt returns 409. Missing `requestId` is generated server-side.
+Disabling an Agent prevents new requests (409), but identical retries and
+historical execution/GET/SSE continue. No default Agent returns 409, not an
+implicit selection. Cross-tenant resources return 404; invalid/revoked keys
+return 401. SSE checks key validity every poll and closes upon revocation;
+already persisted work is not cancelled.
+
+New tenant keys contain 32 cryptographically random bytes. Only SHA-256 hashes
+are stored in PG. Multiple active keys permit rotation. Do not log/store
+plaintext issuance responses in ordinary application logs.
+
+## Controlled routing configuration
+
+`CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
+atespace allowlist, and credential-reference → environment-variable mapping.
+Neither URLs nor filesystem paths are accepted by registration. Credentials
+are resolved at startup, never from DB values. For Actor credential rotation,
+update the referenced Secret and restart API/Dispatcher/Reconciler.
+The Resolver caches at most 128 clients and closes idle connections on
+eviction/shutdown. A failed readiness check also closes idle connections so
+the next attempt reconnects. Actor UID/Harness mismatch is fail-closed:
+no submit/query, no automatic rebinding, no redirect to another Actor.
+Expected/observed identities appear only in operator diagnostics; tenant
+request errors do not expose routing or transport details.
+
+## Verification
+
+```bash
+go test -race ./...
+go vet ./...
+docker compose up -d --wait
+go test -race -tags=integration ./integration
+docker compose down
+```
+
+Integration tests target only dedicated local test PG/Redis. They cover
+same-number Actor submissions, tenant boundaries, atomic registration,
+request/outbox idempotency, key revocation/SSE, immutable routes, migration
+rollback, pending reclaim, and reconciliation scan fairness.
+Cluster scripts and operational steps are in `deploy/kubernetes/`;
+observed results are in [VERIFICATION.md](VERIFICATION.md).
+
+This is control-plane logical isolation, not production isolation of
+untrusted tenants. RLS, independent DB roles, enforced NetworkPolicy, OIDC,
+and stronger per-Actor credential isolation remain separate work.

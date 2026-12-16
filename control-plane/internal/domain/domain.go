@@ -1,0 +1,50 @@
+package domain
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+const RequestQueuedEvent = "agent.request.queued.v1"
+
+type Request struct {
+	ID                uuid.UUID       `json:"id"`
+	TenantID          string          `json:"tenantId"`
+	AgentID           uuid.UUID       `json:"agentId"`
+	BindingID         uuid.UUID       `json:"-"`
+	HarnessID         string          `json:"harnessId"`
+	RequestID         string          `json:"requestId"`
+	Prompt            string          `json:"-"`
+	PromptHash        string          `json:"promptHash"`
+	Status            string          `json:"status"`
+	ActorSubmissionID *int64          `json:"actorSubmissionId,omitempty"`
+	Result            json.RawMessage `json:"result,omitempty"`
+	LastError         *string         `json:"lastError,omitempty"`
+	CreatedAt         time.Time       `json:"createdAt"`
+	UpdatedAt         time.Time       `json:"updatedAt"`
+}
+
+type QueuedEvent struct {
+	RequestDBID uuid.UUID `json:"requestDbId"`
+	TenantID    string    `json:"tenantId"`
+	HarnessID   string    `json:"harnessId"`
+	RequestID   string    `json:"requestId"`
+	Prompt      string    `json:"prompt"`
+	PromptHash  string    `json:"promptHash"`
+}
+
+type OutboxEvent struct {
+	ID          int64
+	AggregateID uuid.UUID
+	EventType   string
+	Payload     json.RawMessage
+}
+
+func HashPrompt(prompt string) string {
+	sum := sha256.Sum256([]byte(prompt))
+	return hex.EncodeToString(sum[:])
+}
