@@ -11,6 +11,22 @@ trusted prompts or routing decisions. A Dispatcher ACKs only after durable
 Actor admission is recorded in PostgreSQL. Reconciliation groups by binding
 with bounded concurrency and a rotating keyset scan.
 
+## Request lifecycle
+
+A request moves `queued → admitted → completed | failed`. Only the Actor's
+durable submission decides the outcome:
+
+| Actor answer | Control-plane result |
+| --- | --- |
+| `done` | `completed`, with the Actor result stored verbatim |
+| `unanswered` | `failed`; the tenant sees only the durable reason code, the Actor's `detail` stays in operator logs |
+| `queued` / `placed` / unknown | still in flight; the request stays `admitted` |
+| HTTP 404 (unknown submission) | retried per request without stalling its binding; `failed` after `NotFoundLimit` (default 3) consecutive misses |
+| transport error / 5xx | the whole binding group is skipped for this pass, so a broken Actor cannot burn one timeout per request |
+
+A lost submission is a property of one request, never of the Actor connection,
+so the reconciler keeps going through the rest of the group.
+
 ## Local startup
 
 Requires Go, Docker, and access to the configured Substrate router/Actors.
