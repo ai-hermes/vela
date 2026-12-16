@@ -1,5 +1,7 @@
 # Vela
 
+[![CI](https://github.com/ai-hermes/vela/actions/workflows/ci.yml/badge.svg)](https://github.com/ai-hermes/vela/actions/workflows/ci.yml)
+
 Enterprise-grade, high-availability managed Agent runtime: durable execution on
 `pi-durable`, Substrate Actors, and a Gin control plane.
 

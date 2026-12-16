@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime:
+    name: Runtime (build, typecheck, real-PG tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: runtime
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: vela
+          POSTGRES_PASSWORD: local-vela-only
+          POSTGRES_DB: vela
+        ports:
+          - 55439:5432
+        options: >-
+          --health-cmd "pg_isready -U vela -d vela"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.10"
+          cache: npm
+          cache-dependency-path: runtime/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Migrate
+        run: npm run migrate
+
+      - name: Test (real PostgreSQL + fault injection)
+        run: npm test
+
+  control-plane:
+    name: Control plane (build, vet, unit + integration)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control-plane
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: vela
+          POSTGRES_PASSWORD: local-vela-only
+          POSTGRES_DB: vela
+        ports:
+          - 55440:5432
+        options: >-
+          --health-cmd "pg_isready -U vela -d vela"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+      redis:
+        image: redis:7-bookworm
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.5"
+          cache-dependency-path: control-plane/go.sum
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -race -count=1 ./...
+
+      - name: Integration tests (real PostgreSQL + Redis)
+        run: go test -race -count=1 -tags=integration ./integration
+
+  images:
+    name: OCI images (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: runtime
+            dockerfile: runtime/Dockerfile
+          - module: control-plane
+            dockerfile: control-plane/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.module }}
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: vela-${{ matrix.module }}:ci
+          cache-from: type=gha,scope=${{ matrix.module }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.module }}
+
+  smoke-image:
+    name: Runtime image smoke test
+    runs-on: ubuntu-latest
+    needs: runtime
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start dedicated PostgreSQL on the Compose network
+        run: |
+          docker network create vela-runtime_default
+          docker run -d --name pg --network vela-runtime_default \
+            -e POSTGRES_USER=vela -e POSTGRES_PASSWORD=local-vela-only -e POSTGRES_DB=vela \
+            -p 127.0.0.1:55439:5432 postgres:17-bookworm
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -U vela -d vela && break
+            sleep 2
+          done
+          docker exec pg pg_isready -U vela -d vela
+
+      - name: Build runtime image
+        run: docker build -t vela-runtime:stage1 runtime
+
+      - name: Build and migrate
+        working-directory: runtime
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm run migrate
+
+      - name: Smoke test container
+        working-directory: runtime
+        run: node scripts/smoke-container.mjs
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f pg || true
+          docker network rm vela-runtime_default || true
+
+  deploy-scripts:
+    name: Deployment scripts syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: py_compile deploy scripts
+        working-directory: control-plane
+        run: python3 -m py_compile deploy/*.py
