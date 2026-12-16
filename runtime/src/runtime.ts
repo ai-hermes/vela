@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { AssistantEntry, Harness, type SubmissionId } from "@earendil-works/pi-durable";
 import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
-import { assertModelCredentials, selectedModel } from "./agentgateway.js";
+import { assertModelCredentials, selectedModel } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 
 export class HttpError extends Error {
