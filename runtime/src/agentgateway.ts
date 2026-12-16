@@ -160,39 +160,3 @@ export function installAgentGateway(models: MutableModels): void {
     api: openAICompletionsApi(),
   }));
 }
-
-export function selectedModel(): {
-  provider: string;
-  modelId: string;
-  explicitlyConfigured: boolean;
-} {
-  const configuredProvider = process.env.VELA_MODEL_PROVIDER?.trim();
-  const configuredModel = process.env.VELA_MODEL_ID?.trim();
-  const provider = configuredProvider || "vela";
-  const modelId = configuredModel ||
-    (provider === AGENTGATEWAY_PROVIDER ? DEFAULT_AGENTGATEWAY_MODEL : "deterministic");
-
-  if (provider === "vela" && modelId === "deterministic") {
-    return {
-      provider,
-      modelId,
-      explicitlyConfigured: configuredProvider !== undefined || configuredModel !== undefined,
-    };
-  }
-  if (provider !== AGENTGATEWAY_PROVIDER ||
-      !agentGatewayModels.some((model) => model.id === modelId)) {
-    throw new Error(`Unsupported LAB model selection: ${provider}/${modelId}`);
-  }
-  assertModelCredentials({ provider, modelId });
-  return { provider, modelId, explicitlyConfigured: true };
-}
-
-export function assertModelCredentials(model: {
-  provider: string;
-  modelId: string;
-}): void {
-  if (model.provider === AGENTGATEWAY_PROVIDER &&
-      !process.env.AGENTGATEWAY_API_KEY?.trim()) {
-    throw new Error("AGENTGATEWAY_API_KEY is required when Agent Gateway is selected");
-  }
-}

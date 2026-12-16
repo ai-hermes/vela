@@ -7,7 +7,7 @@ import {
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
-import { installAgentGateway } from "./agentgateway.js";
+import { installConfiguredProviders } from "./llm.js";
 
 export type Hold = "model" | "tool" | undefined;
 export type EventSink = (event: string) => void;
@@ -104,6 +104,6 @@ export function deterministicDependencies(hold: Hold, event: EventSink) {
     models: [model],
     api: { stream: run, streamSimple: run },
   }));
-  installAgentGateway(models);
+  installConfiguredProviders(models);
   return { models, registry };
 }

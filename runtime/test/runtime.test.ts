@@ -49,22 +49,39 @@ async function terminate(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"
   finally { clearTimeout(killTimer); children.delete(child); }
 }
 
+// Model selection must never leak in from the caller's shell: this suite
+// asserts deterministic answers and must not call a real model.
+const MODEL_ENV = [
+  "AGENTGATEWAY_API_KEY",
+  "VELA_MODEL_PROVIDER",
+  "VELA_MODEL_ID",
+  "VELA_LLM_BASE_URL",
+  "VELA_LLM_PROVIDER",
+  "VELA_LLM_MODEL",
+  "VELA_LLM_API_KEY",
+  "VELA_LLM_API",
+  "VELA_LLM_CONTEXT_WINDOW",
+  "VELA_LLM_MAX_TOKENS",
+];
+
 async function launch(harnessId: string, hold = "") {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DATABASE_URL: "",
+    VELA_DATABASE_URL: LOCAL_DATABASE,
+    VELA_PG_DIRECT_TLS: "0",
+    VELA_SCHEMA: schema,
+    VELA_API_TOKEN: token,
+    VELA_HARNESS_ID: harnessId,
+    VELA_HOST: "127.0.0.1",
+    VELA_PORT: "0",
+    VELA_LEASE_MS: "2000",
+    VELA_TEST_HOLD: hold,
+  };
+  for (const name of MODEL_ENV) delete env[name];
   const child = spawn(process.execPath, ["dist/server.js"], {
     cwd: new URL("..", import.meta.url),
-    env: {
-      ...process.env,
-      DATABASE_URL: "",
-      VELA_DATABASE_URL: LOCAL_DATABASE,
-      VELA_PG_DIRECT_TLS: "0",
-      VELA_SCHEMA: schema,
-      VELA_API_TOKEN: token,
-      VELA_HARNESS_ID: harnessId,
-      VELA_HOST: "127.0.0.1",
-      VELA_PORT: "0",
-      VELA_LEASE_MS: "2000",
-      VELA_TEST_HOLD: hold,
-    },
+    env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   children.add(child);

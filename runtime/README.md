@@ -84,6 +84,50 @@ Before switching an existing Actor, call `/prepare-sleep` first, then update
 the Secret/template and suspend/resume, so in-flight requests never cross
 models.
 
+## OpenAI-compatible providers
+
+Any endpoint that speaks the OpenAI API is configured with environment
+variables only — no code change and no model catalog. Setting a base URL
+selects it:
+
+```bash
+export VELA_LLM_BASE_URL='https://llm.example.com/v1'
+export VELA_LLM_API_KEY='<your key>'
+export VELA_LLM_MODEL='qwen-max'
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+```
+
+| Variable | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `VELA_LLM_BASE_URL` | yes | — | absolute `http(s)` URL; setting it selects this provider |
+| `VELA_LLM_MODEL` | yes | — | model ID sent to the endpoint |
+| `VELA_LLM_API_KEY` | yes | — | read only from the environment |
+| `VELA_LLM_PROVIDER` | no | `openai-compatible` | provider ID; must not be `vela` or `agentgateway` |
+| `VELA_LLM_API` | no | `openai-completions` | or `openai-responses` |
+| `VELA_LLM_CONTEXT_WINDOW` | no | `128000` | positive integer; pi-durable uses it for compaction decisions |
+| `VELA_LLM_MAX_TOKENS` | no | `8192` | positive integer |
+
+Behaviour:
+
+- `VELA_LLM_BASE_URL` cannot be combined with `VELA_MODEL_PROVIDER` /
+  `VELA_MODEL_ID`. An incomplete or contradictory configuration fails at
+  startup, not at the first model call.
+- The model is registered as text-only and non-reasoning, and `compat` is
+  auto-detected from the base URL. The endpoint's real limits are unknown, so
+  override `VELA_LLM_CONTEXT_WINDOW` / `VELA_LLM_MAX_TOKENS` when the defaults
+  are wrong — an overestimate turns into provider-side request errors.
+- A key is always required; a keyless local endpoint still needs a non-empty
+  `VELA_LLM_API_KEY`.
+- Like the AgentGateway selection, this updates the existing root
+  conversation's model configuration and leaves history and submissions
+  untouched. Call `/prepare-sleep` before switching a live Actor.
+- A conversation persisted with an OpenAI-compatible model keeps that selection
+  after restart and still requires `VELA_LLM_BASE_URL`, `VELA_LLM_PROVIDER` and
+  `VELA_LLM_API_KEY`. Removing them fails the Actor loudly instead of silently
+  answering with a different model.
+- The Actor needs per-Actor egress to the endpoint host (TCP 443 for HTTPS) in
+  addition to PostgreSQL.
+
 ```bash
 npm test
 npm run typecheck
@@ -173,11 +217,15 @@ mark payment, messaging, shell, or arbitrary HTTP tools as
 - `VELA_TEST_HOLD=model|tool`: fault-injection switch; never set it in normal
   environments.
 - `VELA_MODEL_PROVIDER`: defaults to `vela`; set `agentgateway` for real
-  models.
+  models. Rejected when `VELA_LLM_BASE_URL` is set.
 - `VELA_MODEL_ID`: AgentGateway defaults to `gpt-6-astra`; must be a
   registered model ID.
 - `AGENTGATEWAY_API_KEY`: required only when selecting AgentGateway; read only
   from the environment.
+- `VELA_LLM_BASE_URL` / `VELA_LLM_MODEL` / `VELA_LLM_API_KEY`: select one
+  OpenAI-compatible endpoint instead; see the section above.
+- `VELA_LLM_PROVIDER` / `VELA_LLM_API` / `VELA_LLM_CONTEXT_WINDOW` /
+  `VELA_LLM_MAX_TOKENS`: optional overrides for that endpoint.
 - `VELA_PG_DIRECT_TLS=1` + `VELA_PG_CA_FILE`: passes `sslnegotiation: "direct"`
   to pg and requires server certificate verification; SSL parameters mixed
   into the URL are rejected. This path has been verified in a real Substrate
