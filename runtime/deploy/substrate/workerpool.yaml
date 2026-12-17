@@ -1,0 +1,31 @@
+# WorkerPool for the Vela Actor runtime, Substrate >= v1.1.0.
+#
+# `sandboxClasses` is required since v1.1.0 and names the sandbox family the
+# pool runs; without `configRef` it follows the class default (the newest
+# SandboxConfig annotated sandboxconfig.ate.dev/is-class-default=true, which an
+# install ships as gvisor-default). `workerImage` carries the worker binary —
+# the release publishes it as ghcr.io/agent-substrate/substrate/ateworker-gvisor.
+#
+# The pool's NetworkPolicy (created by ate-controller) is enforced on a CNI
+# that implements it. Worker egress is limited to atenet-egress (443/8443) and
+# DNS; an OTLP exporter on another port needs its own NetworkPolicy.
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: runtime
+  namespace: vela-runtime
+  labels:
+    workload: vela-runtime
+spec:
+  replicas: 1
+  workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.1.0
+  sandboxClasses:
+    - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi

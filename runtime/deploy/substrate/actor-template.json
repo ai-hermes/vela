@@ -1,0 +1,51 @@
+{
+  "metadata": { "atespace": "vela-runtime", "name": "runtime" },
+  "workerSelector": { "matchLabels": { "workload": "vela-runtime" } },
+  "containers": [
+    {
+      "name": "runtime",
+      "image": "<RUNTIME_IMAGE>@<RUNTIME_IMAGE_DIGEST>",
+      "command": ["/usr/local/bin/node", "/app/dist/server.js"],
+      "env": [
+        { "name": "VELA_DATABASE_URL", "value": "<DATABASE_URL>" },
+        { "name": "VELA_PG_DIRECT_TLS", "value": "1" },
+        { "name": "VELA_PG_CA_FILE", "value": "/app/certs/pg-ca.crt" },
+        { "name": "VELA_SCHEMA", "value": "vela" },
+        { "name": "VELA_API_TOKEN", "value": "<ACTOR_TOKEN>" },
+        { "name": "VELA_ACTOR_METADATA_DIR", "value": "/run/ate" },
+        { "name": "VELA_HARNESS_PREFIX", "value": "substrate-lab" },
+        { "name": "VELA_LEASE_MS", "value": "10000" },
+        { "name": "VELA_HOST", "value": "0.0.0.0" },
+        { "name": "VELA_PORT", "value": "8787" }
+      ],
+      "volumeMounts": [{ "mountPath": "/run/ate", "name": "system-info" }],
+      "wakeupProbe": {
+        "httpGet": { "path": "/readyz", "port": 8787 },
+        "timeoutSeconds": 60
+      }
+    }
+  ],
+  "resources": { "limits": { "cpuMillicores": 1000, "memoryBytes": 536870912 } },
+  "snapshotConfig": {
+    "preferredFidelity": "SNAPSHOT_FIDELITY_MEMORY",
+    "goldenSnapshotConfig": { "mode": "GOLDEN_SNAPSHOT_MODE_DISABLED" }
+  },
+  "volumes": [
+    {
+      "name": "system-info",
+      "systemInfo": {
+        "dataSources": [
+          {
+            "actorMetadata": {
+              "items": [
+                { "field": "ACTOR_METADATA_FIELD_NAME", "path": "actor-name" },
+                { "field": "ACTOR_METADATA_FIELD_ATESPACE", "path": "atespace" },
+                { "field": "ACTOR_METADATA_FIELD_UID", "path": "actor-uid" }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

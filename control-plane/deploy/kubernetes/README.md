@@ -4,7 +4,23 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 `vela-control-plane`, Actor atespace `vela-runtime`. Never target
 `ax-demo`, ambient databases, or business workloads.
 
-Runtime deployments:
+## Prerequisites
+
+- **Substrate v1.1.0 or later** (`runtime/deploy/substrate/README.md`). The
+  control plane reaches the router's mTLS `connect-tls` listener on port 8444
+  with its Pod identity, so the install must be given
+  `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
+- **A CNI that enforces NetworkPolicy** (Calico is verified). The manifests
+  below ship `default-deny` plus per-component allowances, and Substrate's
+  WorkerPool NetworkPolicy depends on the same enforcement.
+- `PodCertificateRequest`, `ClusterTrustBundle` and
+  `ClusterTrustBundleProjection` enabled; API, Dispatcher, Reconciler and the
+  migration Job mount projected Pod identity and Service DNS certificates.
+- The images are pinned to `ghcr.io/ai-hermes/vela-control-plane` by digest;
+  update both `control-plane.yaml` and `migrate.yaml` from the same job's step
+  summary when deploying a new revision.
+
+## Runtime deployments
 
 - `control-plane-api`: 2 replicas, Gin tenant/admin/GET/SSE APIs
 - `control-plane-relay`: 1 replica, PostgreSQL outbox → Redis
