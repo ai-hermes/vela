@@ -1,0 +1,234 @@
+# Vela API contract (console-facing)
+
+Status: **frozen for console development** (v2, 2026-12-17). Frontend and
+backend code against this document. Changing it requires review from both
+sides, because the console pages and the list endpoints are developed in
+parallel.
+
+Additive only: every field and endpoint below extends the existing API; no
+existing path, field, or status changes meaning.
+
+## 1. Conventions
+
+- Base URL: the control-plane HTTP API (local default `http://127.0.0.1:8080`).
+- Auth: `Authorization: Bearer <token>` on every `/v1` and `/admin/v1` call.
+  - `/v1/*` requires a **tenant key**. The admin token is rejected with `401`.
+  - `/admin/v1/*` requires the **admin token** (at least 32 characters).
+- Errors: `{"error": "<message>"}` with `400` invalid input, `401`
+  unauthorized, `404` not found (also used for cross-tenant resources),
+  `409` conflict, `503` unavailable.
+- Request bodies are strict JSON: unknown fields are rejected. Body limit is
+  70 KiB; `prompt` is at most 64 KiB; `requestId` at most 200 characters.
+- Timestamps are RFC 3339 with nanoseconds.
+- The server sends **no CORS headers**. Browsers must call it same-origin; in
+  development that is the Vite dev proxy (section 8).
+
+## 2. Request object
+
+Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid | Control-plane row ID. The only ID accepted by `GET /v1/requests/:id`. |
+| `tenantId` | string | |
+| `agentId` | uuid | Logical Agent that owns the request. |
+| `harnessId` | string | Internal Actor harness; operator/debug display only. |
+| `requestId` | string | Client-supplied idempotency key, scoped to `(tenantId, agentId)`. |
+| `aggregateId` | string | **New.** Client-supplied grouping key, scoped to `(tenantId, agentId)`; DNS-1123 label, default `"default"` (section 4). |
+| `promptHash` | string | SHA-256 hex of the stored prompt. |
+| `promptPreview` | string | **New.** First 200 runes of the prompt. |
+| `promptTruncated` | boolean | **New.** True when the prompt is longer than 200 runes. |
+| `prompt` | string | **New.** Full prompt. Present **only** in `GET /v1/requests/:id`. |
+| `status` | string | `queued` \| `admitted` \| `completed` \| `failed`. |
+| `actorSubmissionId` | integer | Present once durably admitted to the Actor. |
+| `answer` | object | **New.** Present when `status = completed` **and** the Actor result has an `answerEntry` (section 3). May be absent. |
+| `failure` | object | **New.** Present when `status = failed` (section 3). |
+| `result` | object | Raw Actor JSON, diagnostics only. Do not parse it in the UI. |
+| `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
+| `createdAt` / `updatedAt` | timestamp | |
+
+`status` values `dispatching` exists in the database constraint but is never
+written; clients must not wait for or display it.
+
+## 3. Derived fields
+
+The control plane derives these from `result` so the UI never parses pi-durable
+internals.
+
+`answer` (only when `status = completed`):
+
+```json
+{ "text": "length=5", "provider": "agentgateway", "model": "gpt-6-astra" }
+```
+
+- `text`: concatenation, in order, of `result.answerEntry.model[].content[]`
+  entries whose `type` is `"text"`. May be an empty string for a tool-only
+  answer. `content[]` may contain `thinking` entries before the `text` one;
+  consumers must filter by `type`.
+- `provider` / `model`: taken from the first message in
+  `result.answerEntry.model[]`; both are optional and omitted when `model[]` is
+  empty.
+- **Omitted** when the Actor result has no `answerEntry` (a completed request
+  is not guaranteed to have a displayable answer; the UI shows an empty state,
+  not an error).
+
+`failure` (only when `status = failed`):
+
+```json
+{ "kind": "unanswered", "reason": "nothing_to_answer" }
+```
+
+| `kind` | Source | `reason` |
+| --- | --- | --- |
+| `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
+| `unknown_submission` | `result.status = "unknown_submission"` | omitted |
+| `actor_failed` | any other failed row | omitted |
+
+The Actor's `detail` payload is never exposed; it stays in operator logs.
+
+## 4. Endpoints
+
+### Existing (unchanged)
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /healthz`, `GET /readyz` | Liveness; readiness pings PostgreSQL. |
+| `POST /v1/requests` | Legacy submit through the tenant's default Agent; `409` when none exists. |
+| `POST /v1/agents/:agentId/requests` | Submit. Body `{"requestId","aggregateId","prompt"}` — `requestId` and `aggregateId` are optional. |
+| `GET /v1/agents` | `{"agents":[Agent]}`. |
+| `GET /v1/agents/:agentId` | `{"agent":Agent}`. |
+| `GET /v1/requests/:id` | `{"request":Request}` — the only response carrying the full `prompt`. |
+| `GET /v1/requests/:id/events` | SSE (section 6). |
+| `POST /admin/v1/tenants` | Body `{"id"}`. |
+| `POST /admin/v1/tenants/:tenantId/api-keys` | `201 {id,tenantId,key}`; plaintext key returned once. |
+| `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | `204`. |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register an existing Actor; `201 {agent,binding}`. |
+| `GET /admin/v1/tenants/:tenantId/agents` | `{"agents":[{agent,binding}]}`. |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Body `{"enabled":bool}`. |
+
+Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
+to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
+`aggregateId`** returns the existing request with `created:false`; a different
+prompt or `aggregateId` returns `409`.
+
+### New: `aggregateId`
+
+`aggregateId` groups requests: requests in one `(tenantId, agentId,
+aggregateId)` are guaranteed to land in the same execution context (serialized,
+sharing history); different values are isolated from each other. The API does
+not name what that context is (conversation, actor, …) — how a group maps to an
+Actor or a conversation is an Agent-level isolation policy, not part of this
+HTTP contract.
+
+- Omitted: the server treats it as `"default"` and echoes that back.
+- Value: a Kubernetes **DNS-1123 label** — 1..63 characters,
+  `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`: lowercase ASCII letters, digits and
+  `-`, starting and ending with a letter or digit. No dots, colons,
+  underscores, uppercase, or leading/trailing `-`. No case folding: uppercase
+  is rejected, not lowercased.
+- An explicit empty string is invalid (use `"default"` or omit the field).
+- Invalid value: `400 {"error":"invalid aggregateId"}`, checked before a
+  request is created.
+- Scope is `(tenantId, agentId)`: different Agents or tenants may reuse one
+  value independently.
+- Stored on `agent_requests.aggregate_id text NOT NULL DEFAULT 'default'` and
+  echoed on every Request object (submit, detail, list items, SSE `data`).
+
+### New: request lists
+
+```
+GET /v1/requests?agentId=<uuid>&status=<status>&aggregateId=<id>&limit=<n>&cursor=<opaque>
+GET /v1/agents/:agentId/requests?status=<status>&aggregateId=<id>&limit=<n>&cursor=<opaque>
+```
+
+```json
+{ "items": [ /* Request objects, newest first */ ], "nextCursor": "<opaque>" }
+```
+
+- `agentId` is accepted only by the tenant-wide endpoint. An unknown or
+  cross-tenant Agent returns `404`.
+- `status` is one of `queued`, `admitted`, `completed`, `failed`.
+- `aggregateId` filters to one group (same DNS-1123 label validation).
+- `limit` is `1..100`, default `20`.
+- `cursor` is opaque; clients must not parse or construct it.
+- `nextCursor` is `null` when the page is the last one.
+- Invalid `limit`, `cursor`, `status`, `agentId`, or `aggregateId` returns
+  `400 {"error":"invalid query"}`.
+- Items never carry the full `prompt`.
+
+### New: admin lists
+
+```
+GET /admin/v1/tenants                          → {"tenants":[{"id","createdAt"}]}
+GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","createdAt","revokedAt"}]}
+```
+
+Tenant and key counts are small, so these are unpaginated. A key's plaintext
+value is never returned after issuance.
+
+## 5. Pagination
+
+- Order: `createdAt DESC, id DESC`. `id` breaks ties so the order is total.
+- Keyset, not offset: the next page uses
+  `(created_at, id) < (cursor.createdAt, cursor.id)`. New rows inserted while
+  paging never shift or duplicate earlier pages.
+- Cursor encoding: base64url (no padding) of
+  `{"createdAt":"<RFC3339Nano>","id":"<uuid>"}`. Opaque to clients.
+- Required indexes (migration 004):
+
+```sql
+CREATE INDEX requests_tenant_created_idx
+    ON vela.agent_requests (tenant_id, created_at DESC, id DESC);
+CREATE INDEX requests_tenant_agent_created_idx
+    ON vela.agent_requests (tenant_id, agent_id, created_at DESC, id DESC);
+CREATE INDEX requests_tenant_agent_aggregate_created_idx
+    ON vela.agent_requests (tenant_id, agent_id, aggregate_id, created_at DESC, id DESC);
+```
+
+Migration 004 adds the `aggregate_id` column and these indexes.
+
+## 6. SSE
+
+- `GET /v1/requests/:id/events` with `Accept: text/event-stream`.
+- The `Authorization` header is required, so browsers must use a fetch-based
+  stream reader. `EventSource` cannot be used.
+- Frame: `event: request`, `id: <updatedAt-unixnano>-<status>`,
+  `data: <Request JSON>` (same object as the detail response, without `prompt`).
+- `: keepalive` comment every 15 seconds.
+- The stream ends when the request reaches `completed` or `failed`. The server
+  re-authenticates on every poll and closes the stream when the key is revoked.
+- `Last-Event-ID` resumes: the server re-sends the current state when it
+  differs from the supplied ID.
+- Frames are **status snapshots only**. This stream does not carry model token
+deltas, thinking content, or tool progress (section 9).
+
+## 7. Status semantics for the UI
+
+| `status` | Meaning | UI |
+| --- | --- | --- |
+| `queued` | Persisted, not yet admitted to an Actor. `lastError` may hold "dispatch deferred; retrying the pinned Actor" — a retry notice, **not** a failure. | Pending with a retry hint. |
+| `admitted` | Durably admitted to the Actor; waiting for the answer. | Running. |
+| `completed` | Answer stored. Show `answer.text`. | Success. |
+| `failed` | Terminal. Show `failure.kind` / `failure.reason` and `lastError`. | Error. |
+
+## 8. Dev auth and proxy
+
+- Vite dev proxy: `/api` → `http://127.0.0.1:8080`, `changeOrigin: true`,
+  forwarding `Authorization`. This keeps the browser same-origin, so no server
+  CORS support is needed.
+- Tokens live in `sessionStorage` only — never `localStorage`, never in a
+  committed file, never in the bundle. A fixed dev token in `.env.local` is
+  acceptable for local testing only.
+- An admin token in a browser is a development affordance. Production needs a
+  real session or BFF; that is out of scope here.
+
+## 9. Not in this contract
+
+- Dispatcher retry limits, backoff, and a dead-letter stream.
+- Removal of the unused `dispatching` status.
+- A read-only path for `runtime.query()`.
+- Rate limiting and audit logging.
+- An OpenAPI document and generated client types.
+- A tenant-visible Agent/Actor health endpoint.
+- Live progress: token deltas, thinking/reasoning content, tool call progress.
+  The SSE stream in section 6 is status snapshots only.
