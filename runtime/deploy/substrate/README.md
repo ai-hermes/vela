@@ -80,6 +80,50 @@ Notes:
   asset cache is content-addressed under
   `/var/lib/ate/sandbox-asset-cache/entries/`, so it can be pre-seeded.
 
+## Changing the Actor template or model
+
+An Actor's UID is written into the control plane's immutable `actor_bindings` row.
+Deleting and recreating the Actor (`kubectl-ate delete actor` + `create actor`)
+gives it a new UID, and every dispatch then fails the pinned-identity check:
+
+```text
+actor ready: actor identity does not match pinned binding:
+  expected ... uid="04193066-..."
+  observed ... uid="6c991401-..."
+```
+
+Requests stay `queued` with `lastError = "dispatch deferred; retrying the pinned
+Actor"` forever.
+
+Use a new template instead of recreating the Actor:
+
+```bash
+kubectl-ate create actor-template -f deploy/substrate/actor-template.json   # with a new metadata.name
+kubectl-ate update actor runtime-1 -a vela-runtime --template runtime-llm
+```
+
+`kubectl-ate update actor --template` only repoints the Actor; its UID (and the
+binding) stay valid. `runtime-1` then picks up the new env on its next resume —
+suspend it first so in-flight requests never cross models.
+
+If the Actor was already recreated, update the binding to the new UID (the table
+is guarded by an immutability trigger) and restart the workers that cache the
+binding:
+
+```sql
+ALTER TABLE vela.actor_bindings DISABLE TRIGGER immutable_binding;
+UPDATE vela.actor_bindings SET actor_uid = '<new-uid>' WHERE id = '<binding-id>';
+ALTER TABLE vela.actor_bindings ENABLE TRIGGER immutable_binding;
+```
+
+```bash
+kubectl -n vela-control-plane rollout restart \
+  deploy/control-plane-dispatcher deploy/control-plane-reconciler
+```
+
+Without the restart the resolver keeps its cached client and reports
+`binding changed unexpectedly`.
+
 ## Control plane
 
 See `../../../control-plane/deploy/kubernetes/`.

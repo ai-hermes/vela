@@ -11,6 +11,15 @@ trusted prompts or routing decisions. A Dispatcher ACKs only after durable
 Actor admission is recorded in PostgreSQL. Reconciliation groups by binding
 with bounded concurrency and a rotating keyset scan.
 
+An Actor's UID is part of that binding: the Dispatcher checks the identity the
+Actor reports against the pinned one before dispatching. Recreating a
+Substrate Actor (`kubectl-ate delete actor` + `create actor`) assigns a new UID,
+so the binding no longer matches and every request stays `queued` with
+`lastError = "dispatch deferred; retrying the pinned Actor"`. Change an Actor's
+template with `kubectl-ate update actor --template` instead of recreating it; if
+it was already recreated, update `vela.actor_bindings.actor_uid` and restart the
+Dispatcher and Reconciler. See `runtime/deploy/substrate/README.md`.
+
 ## Request lifecycle
 
 A request moves `queued → admitted → completed | failed`. Only the Actor's
