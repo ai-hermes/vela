@@ -1,24 +1,24 @@
 # Substrate real-cluster integration
 
-Verified on 2026-12-16, Asia/Shanghai.
+Verified on 2026-12-16, Asia/Shanghai; re-verified on Substrate v1.1.0 on
+2026-12-17.
 
 ## Environment
 
 - Host: `aiinsight-cubesandbox`
 - Kind cluster: `substrate`
 - kubectl context: `kind-substrate`
-- Substrate commit: `b5c09f0c6071db1b1642c7b393cf4b8b0cd0c46e`
-- Install directory: `/root/workspace/substrate-b5c09f0-r1`
+- Substrate: **v1.1.0** (release `16a64bf`; the earlier verification used the
+  `b5c09f0` snapshot, see "Retired patches" below)
+- CNI: Calico v3.31.0 (VXLAN), because kindnet does not enforce NetworkPolicy
 - Experiment namespace / atespace: `vela-runtime`
 - Actor: `runtime-1`
 - sandbox class: gVisor
 
-Install command:
-
-```bash
-cd /root/workspace/substrate-b5c09f0-r1
-CLUSTER_NAME=substrate ./bin/install.sh
-```
+Install: see `deploy/substrate/README.md`. On kind the cluster must be created
+with `disableDefaultCNI: true` and a CNI that enforces NetworkPolicy, then
+`ate-setup deploy ate-system --kind --context kind-substrate` with
+`--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
 
 `ax-demo` was neither modified nor depended on.
 
@@ -43,18 +43,10 @@ egress: passthrough=<service-ip>:5432 code=200
 Standard PostgreSQL SSLRequest-first is still unsupported and is not
 equivalent to direct TLS.
 
-The current Substrate Envoy dataplane source explicitly marks exact-SNI
-`tls_passthrough` as unimplemented. The experiment fills in the subset that
-can be safely decided at CONNECT time: passthrough targets are written only
-when `hostnames: ["*"]` and the port matches. The PG client still verifies the
-CA and hostname against the exact DNS name. This result does not mean the
-gateway implements an exact-SNI policy.
-
-Related patches:
-
-- `deploy/substrate/patches/allow-resuming-egress.patch`
-- `deploy/substrate/patches/activate-networking-before-wakeup.patch`
-- `deploy/substrate/patches/allow-wildcard-tls-passthrough.patch`
+The current Substrate release enforces passthrough on the ClientHello SNI
+(`SNIRules` on CONNECT); v1.1.0 therefore needs the exact Service DNS name in
+the policy (`deploy/substrate/egress-policy.json`), not a wildcard. The PG
+client still verifies the CA and hostname against the exact DNS name.
 
 ## Passed: prepare-sleep → suspend/resume
 
@@ -83,7 +75,19 @@ This proves the "prepare then sleep" contract. Freezing a snapshot that
 contains live PG connections and a Harness without calling `/prepare-sleep`
 is still not declared safe.
 
-## Platform gaps found and fixed
+## Retired patches
+
+The earlier snapshots (`b5c09f0` and the local bundle built from it) needed
+three patches that are **all in upstream v1.1.0**; the patch files and the two
+custom substrate images are gone from this repository:
+
+| Patch | Upstream v1.1.0 |
+| --- | --- |
+| `allow-resuming-egress` | `validateActor` allows `RESUMING` |
+| `activate-networking-before-wakeup` | `ActivateEgress` before `WaitAll`, `ActivateIngress` after |
+| `allow-wildcard-tls-passthrough` | SNI rules enforced at ClientHello |
+
+## Platform gaps found (in the old snapshot)
 
 The original implementation had a two-layer wakeup-egress deadlock:
 
@@ -92,15 +96,7 @@ The original implementation had a two-layer wakeup-egress deadlock:
 2. `ateom-gvisor` activated Actor networking only after the wakeup probe
    succeeded, while the probe itself needed egress to restore durable state.
 
-After the fix:
-
-- Authenticated Actors can use egress in `RUNNING` or `RESUMING`.
-- Run/Restore activates networking before the probe; the existing failure
-  cleanup still tears networking down.
-- Wildcard TLS passthrough allows only `* + port` at CONNECT time.
-
-The patches are deployed only to the experiment WorkerPool / egress gateway in
-the dedicated `substrate` cluster.
+Both are fixed upstream; nothing in this repository patches Substrate any more.
 
 ## Next gates
 
@@ -140,6 +136,7 @@ Enabling requires all of the following:
    suspend/resume with a new requestId; do not use deterministic `length=N`
    as real-model acceptance.
 
-The current platform patch limitation for exact TLS hostname passthrough
-remains. If only wildcard 443 is possible, record it as an experiment-level
-egress expansion; it must not be claimed as production isolation.
+The current gateway enforces passthrough on the exact SNI hostname, so an
+expansion to wildcard 443 is no longer forced by the platform; it must still
+be recorded as an experiment-level egress expansion and never claimed as
+production isolation.

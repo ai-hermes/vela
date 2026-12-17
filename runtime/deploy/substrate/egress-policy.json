@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "tlsPassthrough": {
+        "hostnames": ["pg-direct-tls.vela-runtime.svc.cluster.local"],
+        "ports": { "numbers": [5432] }
+      }
+    }
+  ]
+}

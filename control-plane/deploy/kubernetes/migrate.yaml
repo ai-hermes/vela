@@ -16,7 +16,7 @@ spec:
       serviceAccountName: vela-control-plane
       containers:
         - name: migrate
-          image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
+          image: ghcr.io/ai-hermes/vela-control-plane@sha256:7689e13f6c9ba37ccf73d76ffdee215612de269cc21895d06f7e4ad728d83c23
           imagePullPolicy: Always
           envFrom:
             - configMapRef:
