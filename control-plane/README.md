@@ -32,6 +32,12 @@ so the reconciler keeps going through the rest of the group.
 Requires Go, Docker, and access to the configured Substrate router/Actors.
 Docker Compose supplies dedicated lab PG/Redis; it does not use `DATABASE_URL`.
 
+The router's CONNECT listener is mTLS-only: it serves clients whose Pod
+identity SPIFFE ID the install allowlists, and presents a Service DNS
+certificate. A process outside the cluster has no Pod identity, so an
+end-to-end run against a real router happens inside the cluster; the unit
+tests cover the client with generated certificates.
+
 ```bash
 docker compose up -d --wait
 export CONTROL_ALLOW_INSECURE_PG=1
@@ -42,12 +48,18 @@ CONTROL_MODE=migrate go run ./cmd/control-plane
 go run ./cmd/control-plane
 ```
 
-For the example profile, forward the router in another terminal:
+For the example profile, forward the router's connect-tls listener in another
+terminal (the client still needs Pod identity material, which a forwarded
+local process does not have):
 
 ```bash
 kubectl --context kind-substrate -n ate-system \
-  port-forward service/atenet-router 18088:8081
+  port-forward service/atenet-router 18088:8444
 ```
+
+`CONTROL_ACTOR_CLIENT_CERT` and `CONTROL_ACTOR_SERVER_CA` point at the
+projected Pod identity credential bundle and the Service DNS trust bundle;
+both are re-read per handshake, so certificate rotation needs no restart.
 
 An empty database migration creates schema v3, not a default tenant, Agent,
 or API key. Use the admin API below to register them. Migrating historical
@@ -129,6 +141,15 @@ plaintext issuance responses in ordinary application logs.
 
 `CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
 atespace allowlist, and credential-reference → environment-variable mapping.
+The router address is its `connect-tls` listener (Service port 8444), reached
+over mTLS: this process presents its Pod identity credential bundle
+(`CONTROL_ACTOR_CLIENT_CERT`, default
+`/run/podidentity.podcert.ate.dev/credential-bundle.pem`) and verifies the
+router against the Service DNS trust bundle (`CONTROL_ACTOR_SERVER_CA`,
+default `/run/servicedns.podcert.ate.dev/trust-bundle.pem`). The install must
+allowlist this workload's SPIFFE ID
+(`--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/<ns>/sa/<sa>`), or the
+router serves no traffic at all.
 Neither URLs nor filesystem paths are accepted by registration. Credentials
 are resolved at startup, never from DB values. For Actor credential rotation,
 update the referenced Secret and restart API/Dispatcher/Reconciler.
