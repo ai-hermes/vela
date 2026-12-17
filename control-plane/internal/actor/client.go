@@ -3,6 +3,7 @@ package actor
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,9 +35,12 @@ type Submission struct {
 	RequestID    string `json:"requestId"`
 }
 
-func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration) (*Client, error) {
+func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration, routerTLS *RouterTLS) (*Client, error) {
 	if timeout <= 0 {
 		return nil, errors.New("actor timeout must be positive")
+	}
+	if routerTLS == nil {
+		return nil, errors.New("router TLS material is required")
 	}
 	if _, err := url.ParseRequestURI(baseURL); err != nil {
 		return nil, fmt.Errorf("actor base URL: %w", err)
@@ -45,17 +49,22 @@ func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration)
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			// net/http may detach the dial context from a request deadline.
-			// Bound CONNECT itself so a silent router cannot leak dialing
-			// goroutines/sockets after the HTTP request has timed out.
+			// Bound the handshake and CONNECT itself so a silent router cannot
+			// leak dialing goroutines/sockets after the HTTP request has timed out.
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			conn, err := dialer.DialContext(ctx, "tcp", routerAddr)
 			if err != nil {
 				return nil, err
 			}
-			tunneled, err := connect(ctx, conn, target, hostFromBaseURL(baseURL))
+			secured, err := secure(ctx, conn, routerTLS, routerAddr)
 			if err != nil {
 				_ = conn.Close()
+				return nil, err
+			}
+			tunneled, err := connect(ctx, secured, target, hostFromBaseURL(baseURL))
+			if err != nil {
+				_ = secured.Close()
 				return nil, err
 			}
 			return tunneled, nil
@@ -202,6 +211,29 @@ func hostFromBaseURL(baseURL string) string {
 		return baseURL
 	}
 	return parsed.Host
+}
+
+// secure completes the router's mTLS handshake on a freshly dialed connection.
+// The router serves its CONNECT listener only to clients whose Pod identity
+// SPIFFE ID the install allowlists, and presents a Service DNS certificate for
+// its own name.
+func secure(ctx context.Context, conn net.Conn, material *RouterTLS, routerAddr string) (net.Conn, error) {
+	config, err := material.config(hostFromAddr(routerAddr))
+	if err != nil {
+		return nil, err
+	}
+	secured := tls.Client(conn, config)
+	if err := secured.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("router TLS handshake: %w", err)
+	}
+	return secured, nil
+}
+
+func hostFromAddr(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 type Health struct {

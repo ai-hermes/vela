@@ -43,13 +43,14 @@ type cachedClient struct {
 	client  *Client
 }
 type Resolver struct {
-	store    BindingStore
-	profiles map[string]Profile
-	tokens   map[string]map[string]string
-	timeout  time.Duration
-	mu       sync.Mutex
-	cache    map[uuid.UUID]*list.Element
-	lru      *list.List
+	store     BindingStore
+	profiles  map[string]Profile
+	tokens    map[string]map[string]string
+	timeout   time.Duration
+	routerTLS *RouterTLS
+	mu        sync.Mutex
+	cache     map[uuid.UUID]*list.Element
+	lru       *list.List
 }
 
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -67,8 +68,11 @@ func LoadProfiles(path string) (map[string]Profile, error) {
 	return result, nil
 }
 
-func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration) (*Resolver, error) {
-	r := &Resolver{store: store, profiles: profiles, timeout: timeout, tokens: make(map[string]map[string]string),
+func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration, routerTLS *RouterTLS) (*Resolver, error) {
+	if routerTLS == nil {
+		return nil, errors.New("router TLS material is required")
+	}
+	r := &Resolver{store: store, profiles: profiles, timeout: timeout, routerTLS: routerTLS, tokens: make(map[string]map[string]string),
 		cache: make(map[uuid.UUID]*list.Element), lru: list.New()}
 	if len(profiles) == 0 {
 		return nil, ErrRoute
@@ -99,7 +103,7 @@ func (r *Resolver) clientFor(b domain.Binding) (*Client, error) {
 		return nil, ErrRoute
 	}
 	return NewClient(p.RouterAddr, b.Atespace+"/"+b.ActorName,
-		fmt.Sprintf("http://%s:%d", b.ActorName, p.Port), token, r.timeout)
+		fmt.Sprintf("http://%s:%d", b.ActorName, p.Port), token, r.timeout, r.routerTLS)
 }
 
 func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain.Binding, error) {

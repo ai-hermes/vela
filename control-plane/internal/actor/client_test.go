@@ -3,22 +3,23 @@ package actor
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestClientCONNECTAndAdmission(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
 	defer listener.Close()
 	errors := make(chan error, 1)
 	go func() {
@@ -26,6 +27,12 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 			conn, err := listener.Accept()
 			if err != nil {
 				errors <- err
+				return
+			}
+			secureConn, ok := conn.(*tls.Conn)
+			if !ok {
+				_ = conn.Close()
+				errors <- fmt.Errorf("router connection is not TLS")
 				return
 			}
 			reader := bufio.NewReader(conn)
@@ -40,6 +47,14 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 				connectRequest.Header.Get("ate-target-actor") != "vela-runtime/runtime-1" {
 				_ = conn.Close()
 				errors <- fmt.Errorf("unexpected CONNECT request: %#v", connectRequest)
+				return
+			}
+			// The router authorizes this connection by the Pod identity in the
+			// client certificate, so the tunnel must not open without it.
+			peers := secureConn.ConnectionState().PeerCertificates
+			if len(peers) == 0 || len(peers[0].URIs) != 1 || peers[0].URIs[0].String() != testSPIFFEID {
+				_ = conn.Close()
+				errors <- fmt.Errorf("router did not receive the Pod identity certificate")
 				return
 			}
 			if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -83,7 +98,7 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 	}()
 
 	client, err := NewClient(listener.Addr().String(), "vela-runtime/runtime-1",
-		"http://runtime-1:8787", "actor-secret-token", 5*time.Second)
+		"http://runtime-1:8787", "actor-secret-token", 5*time.Second, pki.routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +118,113 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 	}
 }
 
+func TestRouterTLSRejectsUnusableMaterial(t *testing.T) {
+	if _, err := LoadRouterTLS("", ""); err == nil {
+		t.Fatal("empty material paths accepted")
+	}
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.pem")
+	if _, err := LoadRouterTLS(missing, missing); err == nil {
+		t.Fatal("missing material accepted")
+	}
+	garbage := filepath.Join(dir, "garbage.pem")
+	if err := os.WriteFile(garbage, []byte("not a PEM file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRouterTLS(garbage, garbage); err == nil {
+		t.Fatal("malformed material accepted")
+	}
+}
+
+func TestClientRejectsUntrustedRouter(t *testing.T) {
+	router := newTestPKI(t)
+	client := newTestPKI(t) // a different CA, so the serving certificate does not chain
+	listener := router.listen(t)
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				// Completing the handshake is what lets the client verify us.
+				if _, err := http.ReadRequest(reader); err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			}()
+		}
+	}()
+
+	c, err := NewClient(listener.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second, client.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Ready(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "router TLS handshake") {
+		t.Fatalf("untrusted router accepted: %v", err)
+	}
+}
+
+func TestClientPresentsRotatedPodIdentity(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
+	defer listener.Close()
+	presented := make(chan string, 2)
+	go func() {
+		for index := 0; index < 2; index++ {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			reader := bufio.NewReader(conn)
+			if _, err := http.ReadRequest(reader); err != nil {
+				_ = conn.Close()
+				return
+			}
+			peers := conn.(*tls.Conn).ConnectionState().PeerCertificates
+			if len(peers) > 0 && len(peers[0].URIs) == 1 {
+				presented <- peers[0].URIs[0].String()
+			} else {
+				presented <- ""
+			}
+			_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			_, _ = http.ReadRequest(reader)
+			writeResponse(conn, http.StatusOK, `{"state":"ready"}`)
+			_ = conn.Close()
+		}
+	}()
+
+	client, err := NewClient(listener.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", 2*time.Second, pki.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if first := <-presented; first != testSPIFFEID {
+		t.Fatalf("first connection presented %q", first)
+	}
+
+	// The kubelet rotates the projected bundle; the next handshake must use it
+	// without a restart.
+	const rotated = "spiffe://cluster.local/ns/vela-control-plane/sa/rotated"
+	pki.rotateIdentity(t, rotated)
+	client.Close()
+	if err := client.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if second := <-presented; second != rotated {
+		t.Fatalf("rotated identity not presented: %q", second)
+	}
+}
+
 func writeResponse(writer io.Writer, status int, body string) {
 	_, _ = fmt.Fprintf(writer,
 		"HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
@@ -114,7 +236,7 @@ func TestSubmissionRejectsMismatchedRequestID(t *testing.T) {
 	server := newTunnelServer(t, body)
 	defer server.Close()
 	client, err := NewClient(server.Addr().String(), "space/actor",
-		"http://actor:8787", "actor-secret-token", time.Second)
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,10 +247,8 @@ func TestSubmissionRejectsMismatchedRequestID(t *testing.T) {
 }
 
 func TestSilentCONNECTIsBoundedAndClosesSocket(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
 	defer listener.Close()
 	closed := make(chan error, 1)
 	go func() {
@@ -143,7 +263,7 @@ func TestSilentCONNECTIsBoundedAndClosesSocket(t *testing.T) {
 		closed <- err
 	}()
 	client, err := NewClient(listener.Addr().String(), "space/actor",
-		"http://actor:8787", "actor-secret-token", 50*time.Millisecond)
+		"http://actor:8787", "actor-secret-token", 50*time.Millisecond, pki.routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,15 +281,16 @@ func TestSilentCONNECTIsBoundedAndClosesSocket(t *testing.T) {
 	}
 }
 
-type tunnelServer struct{ net.Listener }
+type tunnelServer struct {
+	net.Listener
+	routerTLS *RouterTLS
+}
 
 func newTunnelServer(t *testing.T, responseBody string) *tunnelServer {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &tunnelServer{Listener: listener}
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
+	server := &tunnelServer{Listener: listener, routerTLS: pki.routerTLS}
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -191,7 +312,7 @@ func TestQueryReportsUnknownSubmission(t *testing.T) {
 	server := newQueryServer(t, http.StatusNotFound, `{"error":"Unknown submission"}`)
 	defer server.Close()
 	client, err := NewClient(server.Addr().String(), "space/actor",
-		"http://actor:8787", "actor-secret-token", time.Second)
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +327,7 @@ func TestQueryKeepsOtherStatusesAsTransportErrors(t *testing.T) {
 	server := newQueryServer(t, http.StatusServiceUnavailable, `{"error":"Runtime is not ready"}`)
 	defer server.Close()
 	client, err := NewClient(server.Addr().String(), "space/actor",
-		"http://actor:8787", "actor-secret-token", time.Second)
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,11 +341,9 @@ func TestQueryKeepsOtherStatusesAsTransportErrors(t *testing.T) {
 
 func newQueryServer(t *testing.T, status int, body string) *tunnelServer {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &tunnelServer{Listener: listener}
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
+	server := &tunnelServer{Listener: listener, routerTLS: pki.routerTLS}
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {

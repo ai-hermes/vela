@@ -3,6 +3,7 @@ package actor
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,11 +55,11 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	router := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
 	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding)}
 	resolver, err := NewResolver(store, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
-	}}, time.Second)
+	}}, time.Second, routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,12 +137,14 @@ func (t *closeTrackingTransport) CloseIdleConnections() {
 	}
 }
 
-func forwardingRouter(t *testing.T, backend string) net.Listener {
+func forwardingRouter(t *testing.T, backend string) (net.Listener, *RouterTLS) {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	pki := newTestPKI(t)
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	l := tls.NewListener(raw, pki.server)
 	t.Cleanup(func() { _ = l.Close() })
 	go func() {
 		for {
@@ -173,13 +176,13 @@ func forwardingRouter(t *testing.T, backend string) net.Listener {
 			}()
 		}
 	}()
-	return l
+	return l, pki.routerTLS
 }
 
 func TestResolverCacheBound(t *testing.T) {
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
 	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding)}
-	r, err := NewResolver(store, map[string]Profile{"test": {RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}}, time.Second)
+	r, err := NewResolver(store, map[string]Profile{"test": {RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}}, time.Second, newTestPKI(t).routerTLS)
 	if err != nil {
 		t.Fatal(err)
 	}

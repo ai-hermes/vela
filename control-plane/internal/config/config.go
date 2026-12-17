@@ -25,6 +25,11 @@ type Config struct {
 	ReconcileInterval   time.Duration
 	PendingMinIdle      time.Duration
 	ActorRequestTimeout time.Duration
+	// Projected Pod identity credential bundle presented to the Substrate
+	// router, and the Service DNS trust bundle that signs its serving
+	// certificate. Both rotate; the client re-reads them per handshake.
+	ActorClientCert string
+	ActorServerCA   string
 }
 
 func Load() (Config, error) {
@@ -44,6 +49,8 @@ func Load() (Config, error) {
 		ReconcileInterval:   duration("CONTROL_RECONCILE_INTERVAL", time.Second),
 		PendingMinIdle:      duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
 		ActorRequestTimeout: duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		ActorClientCert:     env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
+		ActorServerCA:       env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
 	}
 	var err error
 	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))

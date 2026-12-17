@@ -43,7 +43,12 @@ func main() {
 			logger.Error("load actor profiles", "error", err)
 			os.Exit(1)
 		}
-		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout)
+		routerTLS, err := actor.LoadRouterTLS(cfg.ActorClientCert, cfg.ActorServerCA)
+		if err != nil {
+			logger.Error("load router TLS material", "error", err)
+			os.Exit(1)
+		}
+		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout, routerTLS)
 		if err != nil {
 			logger.Error("create resolver", "error", err)
 			os.Exit(1)

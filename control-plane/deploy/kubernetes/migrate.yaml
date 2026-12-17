@@ -13,6 +13,7 @@ spec:
         component: migrate
     spec:
       restartPolicy: Never
+      serviceAccountName: vela-control-plane
       containers:
         - name: migrate
           image: localhost:5001/vela/vela-control-plane@sha256:935f63349a4f8a8b96b34d7b251aad5ce973e41bb218f4041e44098b1caddf20
@@ -49,6 +50,12 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: podidentity
+              mountPath: /run/podidentity.podcert.ate.dev
+              readOnly: true
+            - name: servicedns-ca
+              mountPath: /run/servicedns.podcert.ate.dev
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -63,6 +70,22 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: podidentity
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: servicedns-ca
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -85,4 +108,4 @@ spec:
           podSelector:
             matchLabels: {app: atenet-router}
       ports:
-        - {protocol: TCP, port: 8081}
+        - {protocol: TCP, port: 8444}
