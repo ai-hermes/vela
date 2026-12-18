@@ -362,3 +362,97 @@ func newQueryServer(t *testing.T, status int, body string) *tunnelServer {
 	}()
 	return server
 }
+
+func TestStreamUsesTunnelWithoutOverallTimeout(t *testing.T) {
+	pki := newTestPKI(t)
+	listener := pki.listen(t)
+	defer listener.Close()
+	result := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			result <- err
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		connectRequest, err := http.ReadRequest(reader)
+		if err != nil {
+			result <- err
+			return
+		}
+		if connectRequest.Method != http.MethodConnect || connectRequest.Header.Get("ate-target-actor") != "space/actor" {
+			result <- fmt.Errorf("unexpected CONNECT: %#v", connectRequest)
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			result <- err
+			return
+		}
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			result <- err
+			return
+		}
+		if request.URL.Path != "/submissions/42/stream" ||
+			request.Header.Get("Authorization") != "Bearer actor-secret-token" ||
+			request.Header.Get("Accept") != "text/event-stream" {
+			result <- fmt.Errorf("unexpected stream request: path=%s auth=%q accept=%q",
+				request.URL.Path, request.Header.Get("Authorization"), request.Header.Get("Accept"))
+			return
+		}
+		request.Body.Close()
+		body := "event: progress\ndata: {\"seq\":1}\n\n"
+		if _, err := fmt.Fprintf(conn,
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			len(body)); err != nil {
+			result <- err
+			return
+		}
+		// The headers arrive immediately, but the body outlives the client's
+		// normal request timeout. A streaming request must keep reading.
+		time.Sleep(150 * time.Millisecond)
+		if _, err := io.WriteString(conn, body); err != nil {
+			result <- err
+			return
+		}
+		result <- nil
+	}()
+
+	client, err := NewClient(listener.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", 50*time.Millisecond, pki.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	body, err := client.Stream(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(body)
+	_ = body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "event: progress\ndata: {\"seq\":1}\n\n" {
+		t.Fatalf("unexpected stream body: %q", raw)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStreamRejectsNon200(t *testing.T) {
+	server := newQueryServer(t, http.StatusNotFound, `{"error":"Unknown submission"}`)
+	defer server.Close()
+	client, err := NewClient(server.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	body, err := client.Stream(context.Background(), 7)
+	if body != nil || err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 error and nil body, got body=%v err=%v", body, err)
+	}
+}

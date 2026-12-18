@@ -50,6 +50,7 @@ type API struct {
 	Health            HealthStore
 	AdminToken        string
 	Prober            Prober
+	Resolver          actor.RequestResolver
 	EventPollInterval time.Duration
 	HeartbeatInterval time.Duration
 }
@@ -211,15 +212,20 @@ func (a API) events(c *gin.Context) {
 	if heartbeat <= 0 {
 		heartbeat = 15 * time.Second
 	}
+	stream := &sseStream{writer: c.Writer, flusher: flusher}
+	relay := newProgressRelay(c.Request.Context(), a.Resolver, stream)
+	defer relay.stop()
+
 	version := requestVersion(request)
 	if version != c.GetHeader("Last-Event-ID") {
-		if err := writeSSE(c.Writer, flusher, version, request); err != nil {
+		if err := stream.writeRequest(version, request); err != nil {
 			return
 		}
 	}
 	if terminal(request.Status) {
 		return
 	}
+	relay.start(request)
 
 	pollTicker := time.NewTicker(poll)
 	heartbeatTicker := time.NewTicker(heartbeat)
@@ -230,10 +236,9 @@ func (a API) events(c *gin.Context) {
 		case <-c.Request.Context().Done():
 			return
 		case <-heartbeatTicker.C:
-			if _, err := c.Writer.WriteString(": keepalive\n\n"); err != nil {
+			if err := stream.keepalive(); err != nil {
 				return
 			}
-			flusher.Flush()
 		case <-pollTicker.C:
 			currentTenant, err := a.Store.Authenticate(c.Request.Context(), bearer(c))
 			if err != nil || currentTenant != tenant(c) {
@@ -247,13 +252,20 @@ func (a API) events(c *gin.Context) {
 			if nextVersion == version {
 				continue
 			}
-			if err := writeSSE(c.Writer, flusher, nextVersion, next); err != nil {
+			if terminal(next.Status) {
+				// Stop progress before publishing the terminal frame so no
+				// progress snapshot can follow it, then close the stream.
+				relay.stop()
+				if err := stream.writeRequest(nextVersion, next); err != nil {
+					return
+				}
+				return
+			}
+			if err := stream.writeRequest(nextVersion, next); err != nil {
 				return
 			}
 			version = nextVersion
-			if terminal(next.Status) {
-				return
-			}
+			relay.start(next)
 		}
 	}
 }
@@ -339,16 +351,4 @@ func requestVersion(request domain.Request) string {
 
 func terminal(status string) bool {
 	return status == "completed" || status == "failed"
-}
-
-func writeSSE(writer gin.ResponseWriter, flusher http.Flusher, id string, request domain.Request) error {
-	data, err := json.Marshal(presentRequest(request, false))
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(writer, "id: %s\nevent: request\ndata: %s\n\n", id, data); err != nil {
-		return err
-	}
-	flusher.Flush()
-	return nil
 }
