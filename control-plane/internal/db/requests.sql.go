@@ -13,14 +13,14 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
 FROM vela.agent_requests
 WHERE id = $1
 `
 
-func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (AgentControlAgentRequest, error) {
+func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRequest, error) {
 	row := q.db.QueryRow(ctx, getRequestByID, id)
-	var i AgentControlAgentRequest
+	var i VelaAgentRequest
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -36,12 +36,13 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (AgentContro
 		&i.UpdatedAt,
 		&i.AgentID,
 		&i.BindingID,
+		&i.AggregateID,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
 `
@@ -52,9 +53,9 @@ type GetRequestByNaturalKeyParams struct {
 	RequestID string    `json:"request_id"`
 }
 
-func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNaturalKeyParams) (AgentControlAgentRequest, error) {
+func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNaturalKeyParams) (VelaAgentRequest, error) {
 	row := q.db.QueryRow(ctx, getRequestByNaturalKey, arg.TenantID, arg.AgentID, arg.RequestID)
-	var i AgentControlAgentRequest
+	var i VelaAgentRequest
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -70,12 +71,13 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.UpdatedAt,
 		&i.AgentID,
 		&i.BindingID,
+		&i.AggregateID,
 	)
 	return i, err
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -85,9 +87,9 @@ type GetRequestForTenantParams struct {
 	ID       uuid.UUID `json:"id"`
 }
 
-func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTenantParams) (AgentControlAgentRequest, error) {
+func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTenantParams) (VelaAgentRequest, error) {
 	row := q.db.QueryRow(ctx, getRequestForTenant, arg.TenantID, arg.ID)
-	var i AgentControlAgentRequest
+	var i VelaAgentRequest
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -103,26 +105,28 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.UpdatedAt,
 		&i.AgentID,
 		&i.BindingID,
+		&i.AggregateID,
 	)
 	return i, err
 }
 
 const insertRequest = `-- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
-    (id, tenant_id, harness_id, request_id, prompt, prompt_hash, agent_id, binding_id, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued')
+    (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash, agent_id, binding_id, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued')
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING
 `
 
 type InsertRequestParams struct {
-	ID         uuid.UUID `json:"id"`
-	TenantID   string    `json:"tenant_id"`
-	HarnessID  string    `json:"harness_id"`
-	RequestID  string    `json:"request_id"`
-	Prompt     string    `json:"prompt"`
-	PromptHash string    `json:"prompt_hash"`
-	AgentID    uuid.UUID `json:"agent_id"`
-	BindingID  uuid.UUID `json:"binding_id"`
+	ID          uuid.UUID `json:"id"`
+	TenantID    string    `json:"tenant_id"`
+	HarnessID   string    `json:"harness_id"`
+	RequestID   string    `json:"request_id"`
+	AggregateID string    `json:"aggregate_id"`
+	Prompt      string    `json:"prompt"`
+	PromptHash  string    `json:"prompt_hash"`
+	AgentID     uuid.UUID `json:"agent_id"`
+	BindingID   uuid.UUID `json:"binding_id"`
 }
 
 func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error) {
@@ -131,6 +135,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 		arg.TenantID,
 		arg.HarnessID,
 		arg.RequestID,
+		arg.AggregateID,
 		arg.Prompt,
 		arg.PromptHash,
 		arg.AgentID,
@@ -143,7 +148,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 }
 
 const listAdmitted = `-- name: ListAdmitted :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
 FROM vela.agent_requests
 WHERE status = 'admitted' AND id > $1::uuid
 ORDER BY id
@@ -155,15 +160,15 @@ type ListAdmittedParams struct {
 	BatchLimit int32     `json:"batch_limit"`
 }
 
-func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]AgentControlAgentRequest, error) {
+func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]VelaAgentRequest, error) {
 	rows, err := q.db.Query(ctx, listAdmitted, arg.AfterID, arg.BatchLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []AgentControlAgentRequest{}
+	items := []VelaAgentRequest{}
 	for rows.Next() {
-		var i AgentControlAgentRequest
+		var i VelaAgentRequest
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -179,6 +184,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]A
 			&i.UpdatedAt,
 			&i.AgentID,
 			&i.BindingID,
+			&i.AggregateID,
 		); err != nil {
 			return nil, err
 		}

@@ -63,7 +63,7 @@ func (r fairResolver) Resolve(_ context.Context, req domain.Request) (actor.Runt
 type doneRuntime struct{}
 
 func (doneRuntime) Ready(context.Context) error { return nil }
-func (doneRuntime) Submit(context.Context, string, string) (actor.Submission, error) {
+func (doneRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
 	return actor.Submission{}, nil
 }
 func (doneRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
@@ -108,7 +108,7 @@ type scriptedAnswer struct {
 }
 
 func (scriptedRuntime) Ready(context.Context) error { return nil }
-func (scriptedRuntime) Submit(context.Context, string, string) (actor.Submission, error) {
+func (scriptedRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
 	return actor.Submission{}, nil
 }
 func (s *scriptedRuntime) Query(_ context.Context, id int64) (json.RawMessage, string, error) {

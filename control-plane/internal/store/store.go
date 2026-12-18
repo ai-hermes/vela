@@ -47,7 +47,10 @@ func (s *Store) Close() { s.pool.Close() }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, prompt string) (domain.Request, bool, error) {
+func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string) (domain.Request, bool, error) {
+	if aggregateID == "" {
+		aggregateID = "default"
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.Request{}, false, err
@@ -64,7 +67,7 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
 	})
 	if err == nil {
-		if existing.PromptHash != hash {
+		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
 			return domain.Request{}, false, ErrPayloadConflict
 		}
 		return requestFromDB(existing), false, tx.Commit(ctx)
@@ -84,7 +87,7 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 	id := uuid.New()
 	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
 		ID: id, TenantID: tenantID, HarnessID: harnessID,
-		RequestID: requestID, Prompt: prompt, PromptHash: hash,
+		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
 	})
 	if err != nil {
@@ -112,7 +115,7 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 		return domain.Request{}, false, err
 	}
 	request := requestFromDB(row)
-	if request.PromptHash != hash {
+	if request.PromptHash != hash || request.AggregateID != aggregateID {
 		return domain.Request{}, false, ErrPayloadConflict
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -213,11 +216,12 @@ func (s *Store) MarkFailed(ctx context.Context, id uuid.UUID, result json.RawMes
 	})
 }
 
-func requestFromDB(row db.AgentControlAgentRequest) domain.Request {
+func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	request := domain.Request{
 		ID: row.ID, TenantID: row.TenantID, HarnessID: row.HarnessID,
 		AgentID: row.AgentID, BindingID: row.BindingID,
-		RequestID: row.RequestID, Prompt: row.Prompt, PromptHash: row.PromptHash,
+		RequestID: row.RequestID, AggregateID: row.AggregateID,
+		Prompt: row.Prompt, PromptHash: row.PromptHash,
 		Status: row.Status, Result: row.Result,
 	}
 	if row.ActorSubmissionID.Valid {

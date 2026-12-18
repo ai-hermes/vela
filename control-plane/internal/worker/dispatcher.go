@@ -118,7 +118,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, request, fmt.Errorf("actor ready: %w", err))
 		return
 	}
-	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt)
+	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
 	if err != nil {
 		d.recordError(ctx, request, fmt.Errorf("actor admission: %w", err))
 		return

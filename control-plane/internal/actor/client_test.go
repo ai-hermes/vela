@@ -81,7 +81,7 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 					errors <- err
 					return
 				}
-				if input["requestId"] != "request-1" || input["prompt"] != "hello" {
+				if input["requestId"] != "request-1" || input["prompt"] != "hello" || input["aggregateId"] != "conversation-1" {
 					errors <- fmt.Errorf("unexpected admission payload: %#v", input)
 					return
 				}
@@ -106,7 +106,7 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 	if err := client.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
-	submission, err := client.Submit(ctx, "request-1", "hello")
+	submission, err := client.Submit(ctx, "request-1", "hello", "conversation-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestSubmissionRejectsMismatchedRequestID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Submit(context.Background(), "expected", "prompt"); err == nil ||
+	if _, err := client.Submit(context.Background(), "expected", "prompt", "default"); err == nil ||
 		!strings.Contains(err.Error(), "inconsistent identity") {
 		t.Fatalf("expected identity error, got %v", err)
 	}

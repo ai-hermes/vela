@@ -70,7 +70,7 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v3, not a default tenant, Agent,
+An empty database migration creates schema v4, not a default tenant, Agent,
 or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
@@ -126,7 +126,7 @@ Tenant endpoints:
 | --- | --- |
 | `GET /v1/agents` | List authenticated tenant's Agents |
 | `GET /v1/agents/:agentId` | Agent state, no routing configuration |
-| `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","prompt":"你好🙂"}` |
+| `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","aggregateId":"default","prompt":"你好🙂"}` |
 | `POST /v1/requests` | Legacy endpoint; requires an explicit default Agent |
 | `GET /v1/requests/:id` | Read durable state |
 | `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
@@ -134,8 +134,12 @@ Tenant endpoints:
 Submission returns 202 with `{request,created}`. `request.agentId` identifies
 the logical Agent; `request.id` is the request UUID used for GET/SSE.
 Idempotency is scoped to `(tenant_id, agent_id, request_id)`:
-same normalized prompt returns the existing request without another outbox;
-different prompt returns 409. Missing `requestId` is generated server-side.
+same normalized prompt and `aggregateId` returns the existing request without
+another outbox; a different prompt or `aggregateId` returns 409. Missing
+`requestId` is generated server-side. `aggregateId` is a DNS-1123 label
+(1..63 lowercase characters/digits/`-`, no case folding); omitting it uses
+`"default"`, and an explicit empty or invalid value returns
+`400 {"error":"invalid aggregateId"}`.
 Disabling an Agent prevents new requests (409), but identical retries and
 historical execution/GET/SSE continue. No default Agent returns 409, not an
 implicit selection. Cross-tenant resources return 404; invalid/revoked keys

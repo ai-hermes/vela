@@ -115,8 +115,8 @@ func (c *Client) Ready(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) Submit(ctx context.Context, requestID, prompt string) (Submission, error) {
-	body, err := json.Marshal(map[string]string{"requestId": requestID, "prompt": prompt})
+func (c *Client) Submit(ctx context.Context, requestID, prompt, aggregateID string) (Submission, error) {
+	body, err := json.Marshal(map[string]string{"requestId": requestID, "prompt": prompt, "aggregateId": aggregateID})
 	if err != nil {
 		return Submission{}, err
 	}

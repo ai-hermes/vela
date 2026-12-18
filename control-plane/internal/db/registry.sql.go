@@ -62,9 +62,9 @@ type GetAgentParams struct {
 	ID       uuid.UUID `json:"id"`
 }
 
-func (q *Queries) GetAgent(ctx context.Context, arg GetAgentParams) (AgentControlAgent, error) {
+func (q *Queries) GetAgent(ctx context.Context, arg GetAgentParams) (VelaAgent, error) {
 	row := q.db.QueryRow(ctx, getAgent, arg.TenantID, arg.ID)
-	var i AgentControlAgent
+	var i VelaAgent
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -85,9 +85,9 @@ type GetAgentBindingParams struct {
 	AgentID  uuid.UUID `json:"agent_id"`
 }
 
-func (q *Queries) GetAgentBinding(ctx context.Context, arg GetAgentBindingParams) (AgentControlActorBinding, error) {
+func (q *Queries) GetAgentBinding(ctx context.Context, arg GetAgentBindingParams) (VelaActorBinding, error) {
 	row := q.db.QueryRow(ctx, getAgentBinding, arg.TenantID, arg.AgentID)
-	var i AgentControlActorBinding
+	var i VelaActorBinding
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -112,9 +112,9 @@ type GetAgentByNameParams struct {
 	Name     string `json:"name"`
 }
 
-func (q *Queries) GetAgentByName(ctx context.Context, arg GetAgentByNameParams) (AgentControlAgent, error) {
+func (q *Queries) GetAgentByName(ctx context.Context, arg GetAgentByNameParams) (VelaAgent, error) {
 	row := q.db.QueryRow(ctx, getAgentByName, arg.TenantID, arg.Name)
-	var i AgentControlAgent
+	var i VelaAgent
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -135,9 +135,9 @@ type GetAgentForUpdateParams struct {
 	ID       uuid.UUID `json:"id"`
 }
 
-func (q *Queries) GetAgentForUpdate(ctx context.Context, arg GetAgentForUpdateParams) (AgentControlAgent, error) {
+func (q *Queries) GetAgentForUpdate(ctx context.Context, arg GetAgentForUpdateParams) (VelaAgent, error) {
 	row := q.db.QueryRow(ctx, getAgentForUpdate, arg.TenantID, arg.ID)
-	var i AgentControlAgent
+	var i VelaAgent
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -153,9 +153,9 @@ const getBinding = `-- name: GetBinding :one
 SELECT id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, created_at FROM vela.actor_bindings WHERE id = $1
 `
 
-func (q *Queries) GetBinding(ctx context.Context, id uuid.UUID) (AgentControlActorBinding, error) {
+func (q *Queries) GetBinding(ctx context.Context, id uuid.UUID) (VelaActorBinding, error) {
 	row := q.db.QueryRow(ctx, getBinding, id)
-	var i AgentControlActorBinding
+	var i VelaActorBinding
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -209,14 +209,14 @@ type InsertAgentParams struct {
 	IsDefault bool      `json:"is_default"`
 }
 
-func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (AgentControlAgent, error) {
+func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaAgent, error) {
 	row := q.db.QueryRow(ctx, insertAgent,
 		arg.ID,
 		arg.TenantID,
 		arg.Name,
 		arg.IsDefault,
 	)
-	var i AgentControlAgent
+	var i VelaAgent
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -274,15 +274,15 @@ const listAgents = `-- name: ListAgents :many
 SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
 `
 
-func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]AgentControlAgent, error) {
+func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent, error) {
 	rows, err := q.db.Query(ctx, listAgents, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []AgentControlAgent{}
+	items := []VelaAgent{}
 	for rows.Next() {
-		var i AgentControlAgent
+		var i VelaAgent
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -329,9 +329,9 @@ type SetAgentEnabledParams struct {
 	Enabled  bool      `json:"enabled"`
 }
 
-func (q *Queries) SetAgentEnabled(ctx context.Context, arg SetAgentEnabledParams) (AgentControlAgent, error) {
+func (q *Queries) SetAgentEnabled(ctx context.Context, arg SetAgentEnabledParams) (VelaAgent, error) {
 	row := q.db.QueryRow(ctx, setAgentEnabled, arg.TenantID, arg.ID, arg.Enabled)
-	var i AgentControlAgent
+	var i VelaAgent
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
