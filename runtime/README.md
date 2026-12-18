@@ -149,6 +149,7 @@ cannot select another Harness through the request.
 | --- | --- |
 | `POST /submissions` | `{requestId,prompt,aggregateId?}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
 | `GET /submissions/:id` | Returns durable submission state; includes `answerEntry` once done |
+| `GET /submissions/:id/stream` | Internal SSE endpoint for control-plane forwarding; emits full live progress snapshots (see below) |
 | `GET /health` | `200` when ready, `503` otherwise; includes the current epoch |
 | `POST /prepare-sleep` | Closes admission, closes Harness/storage/pool; returns `409` if work is running or a future wake point exists |
 | `POST /wake` | Creates a new pool, reacquires the lease, reopens the Harness from PG, and calls resume; idempotent when already ready |
@@ -186,6 +187,34 @@ conversations for one aggregate.
 - A new aggregate conversation selects the same model as the root conversation
 (`selectedModel()`), and an explicit operator selection also configures an
 existing aggregate conversation when its persisted model differs.
+
+### Live progress stream (internal)
+
+`GET /submissions/:id/stream` is an internal endpoint consumed by the
+control-plane, which re-publishes it to the console. It uses the same Bearer
+auth as the other endpoints and returns `404 {"error":"Unknown submission"}`
+for an unknown ID. The response is `200 text/event-stream` with
+`Cache-Control: no-cache` and `Connection: keep-alive`; it sends
+`event: progress` frames (no `id:`) whose `data` is one full Progress snapshot
+JSON matching contract §6 (`seq`, `submissionId`, `state`, `thinking`, `text`,
+`tools`, `updatedAt`). Every frame replaces the previous progress state; it is
+not a delta, and `seq` starts at 1 per connection and increases strictly.
+
+The first frame is sent immediately on connect, then one full snapshot per
+change of the conversation's `pi.live` document (the durable harness's
+throttled partial, roughly 1 s cadence, not per token). `state` is `running`
+while `pi.live.run.inputs` contains this submission and `waiting` otherwise;
+waiting snapshots always have empty `thinking`/`text` and an empty `tools`
+array. `thinking` and `text` concatenate the matching content items of
+`generation.message`; `tools` lists only model-issued `pi.live.tools` calls in
+call order with `callId`, `name`, `status`, optional live `output` /
+`droppedBytes` / `droppedLines`, and a best-effort per-connection `elapsedMs`
+from first observation to now or completion. `nestedTools`, arguments,
+`details`, `diagnostics`, `taskId`, and other internal fields are never
+exposed. When the submission settles (`done` or `unanswered`), a final
+snapshot is sent and the stream closes; a client disconnect stops the document
+watch and timers. Streaming connections do not hold the runtime's admission
+lock.
 
 `202` means durable admission only — not tool completion, and certainly not
 exactly-once external side effects. If a Dispatcher ACKs on this response,

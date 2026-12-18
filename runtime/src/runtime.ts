@@ -1,7 +1,8 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, Harness, defineDocFamily,
-  type Conversation, type ConversationId, type SubmissionId,
+  AssistantEntry, Harness, LiveDoc, defineDocFamily,
+  type Conversation, type ConversationId, type DocumentWatch,
+  type LiveState, type Submission, type SubmissionId, type ToolSlot,
 } from "@earendil-works/pi-durable";
 import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
@@ -10,6 +11,277 @@ import { deterministicDependencies, type EventSink, type Hold } from "./determin
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
+}
+
+export interface ProgressTool {
+  callId: string;
+  name: string;
+  status: ToolSlot["status"];
+  output?: string;
+  droppedBytes?: number;
+  droppedLines?: number;
+  elapsedMs?: number;
+}
+
+export interface ProgressSnapshot {
+  seq: number;
+  submissionId: number;
+  state: "running" | "waiting";
+  thinking: string;
+  text: string;
+  tools: ProgressTool[];
+  updatedAt: string;
+}
+
+export interface ElapsedEntry {
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export type ElapsedTracker = Map<string, ElapsedEntry>;
+
+/**
+ * Build one complete progress snapshot for `/submissions/:id/stream`. `elapsed` is the per-connection tracker:
+ * first seen non-done records `startedAt`, first transition to done records `finishedAt`, and a call first seen done
+ * has no elapsedMs. Waiting submissions never expose the active run's generation or tools.
+ */
+export function progressSnapshot(
+  live: Readonly<LiveState> | undefined,
+  submissionId: number,
+  seq: number,
+  elapsed: ElapsedTracker,
+  now: number,
+): ProgressSnapshot {
+  const running = Array.isArray(live?.run?.inputs)
+    && live.run.inputs.some((input) => Number(input) === submissionId);
+  if (!running) {
+    return {
+      seq, submissionId, state: "waiting", thinking: "", text: "", tools: [],
+      updatedAt: new Date(now).toISOString(),
+    };
+  }
+
+  let thinking = "";
+  let text = "";
+  const message = live?.generation?.message as unknown as
+    { content?: ReadonlyArray<Record<string, unknown>> } | undefined;
+  if (Array.isArray(message?.content)) {
+    for (const item of message.content) {
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "thinking" && typeof item.thinking === "string") thinking += item.thinking;
+      else if (item.type === "text" && typeof item.text === "string") text += item.text;
+    }
+  }
+
+  const tools: ProgressTool[] = [];
+  const slots = Array.isArray(live?.tools) ? live.tools : [];
+  for (const slot of slots) {
+    const entry: ProgressTool = {
+      callId: slot.callId,
+      name: slot.name,
+      status: slot.status,
+    };
+    let seen = elapsed.get(slot.callId);
+    if (slot.status === "done") {
+      if (seen) {
+        if (seen.finishedAt === undefined) seen.finishedAt = now;
+      }
+    } else if (!seen) {
+      seen = { startedAt: now };
+      elapsed.set(slot.callId, seen);
+    }
+    if (typeof slot.output === "string" && slot.output.length > 0) entry.output = slot.output;
+    if (typeof slot.droppedBytes === "number") entry.droppedBytes = slot.droppedBytes;
+    if (typeof slot.droppedLines === "number") entry.droppedLines = slot.droppedLines;
+    if (seen) {
+      const end = seen.finishedAt ?? now;
+      entry.elapsedMs = Math.max(0, end - seen.startedAt);
+    }
+    tools.push(entry);
+  }
+
+  return {
+    seq, submissionId, state: "running", thinking, text, tools,
+    updatedAt: new Date(now).toISOString(),
+  };
+}
+
+export interface ProgressListeners {
+  onSnapshot(snapshot: ProgressSnapshot): void;
+  onEnd(): void;
+}
+
+const STREAM_STATUS_POLL_MS = 300;
+const STREAM_WATCH_RETRY_MS = 100;
+
+/**
+ * One `/submissions/:id/stream` connection. It holds no runtime `serial` lock while watching: the initial lookup is
+ * done by `AgentRuntime.openProgress`, and all subsequent reads/watch/status polls run directly against the Session.
+ */
+export class ProgressFeed {
+  private state: "active" | "ending" | "stopped" = "active";
+  private started = false;
+  private sequence = 0;
+  private readonly elapsed: ElapsedTracker = new Map();
+  private watch?: DocumentWatch<LiveState>;
+  private statusTimer?: ReturnType<typeof setTimeout>;
+  private watchTimer?: ReturnType<typeof setTimeout>;
+  private listeners?: ProgressListeners;
+  private lastLiveSignature?: string;
+  private sawRunning = false;
+
+  constructor(
+    private readonly h: Harness,
+    private readonly sub: Submission,
+    private readonly conversationId: ConversationId,
+    private readonly submissionId: number,
+    private terminal: boolean,
+  ) {}
+
+  start(listeners: ProgressListeners): void {
+    if (this.started) return;
+    this.started = true;
+    this.listeners = listeners;
+    void this.run();
+  }
+
+  async stop(): Promise<void> {
+    if (this.state === "stopped") return;
+    this.state = "stopped";
+    this.clearTimers();
+    const watch = this.watch;
+    this.watch = undefined;
+    try { await watch?.stop(); } catch { /* client already gone */ }
+  }
+
+  private async run(): Promise<void> {
+    try {
+      const live = await this.readLive();
+      if (this.state !== "active") return;
+      this.emit(live ?? ({} as Readonly<LiveState>));
+      if (this.terminal) {
+        await this.finish(false);
+        return;
+      }
+      this.scheduleStatusPoll();
+      await this.attachWatch();
+    } catch {
+      await this.finish(false);
+    }
+  }
+
+  private async readLive(): Promise<Readonly<LiveState> | undefined> {
+    return await this.h.snapshot(LiveDoc, this.conversationId, ctx);
+  }
+
+  private emit(live: Readonly<LiveState>, force = false): void {
+    if (this.state === "stopped" || !this.listeners) return;
+    const signature = JSON.stringify(live);
+    if (!force && signature === this.lastLiveSignature) return;
+    this.lastLiveSignature = signature;
+    const snapshot = progressSnapshot(live, this.submissionId, this.sequence + 1, this.elapsed, Date.now());
+    if (snapshot.state === "waiting" && this.sawRunning) {
+      // The run this connection was following has ended. Do not flash "waiting"
+      // after the answer: keep the last running snapshot until the status poll
+      // closes the stream (the terminal request frame is authoritative).
+      return;
+    }
+    this.sequence += 1;
+    if (snapshot.state === "running") this.sawRunning = true;
+    this.listeners.onSnapshot(snapshot);
+  }
+
+  private clearTimers(): void {
+    if (this.statusTimer) clearTimeout(this.statusTimer);
+    if (this.watchTimer) clearTimeout(this.watchTimer);
+    this.statusTimer = undefined;
+    this.watchTimer = undefined;
+  }
+
+  private scheduleStatusPoll(): void {
+    if (this.state !== "active") return;
+    this.statusTimer = setTimeout(() => { void this.pollStatus(); }, STREAM_STATUS_POLL_MS);
+    this.statusTimer.unref?.();
+  }
+
+  private async pollStatus(): Promise<void> {
+    if (this.state !== "active") return;
+    try {
+      const record = await this.sub.status(ctx);
+      if (record.status === "done" || record.status === "unanswered") {
+        await this.finish(true);
+        return;
+      }
+    } catch {
+      // Transient read errors are retried until the stream closes.
+    }
+    this.scheduleStatusPoll();
+  }
+
+  private async attachWatch(): Promise<void> {
+    if (this.state !== "active") return;
+    let watch: DocumentWatch<LiveState> | undefined;
+    try {
+      watch = await this.h.watchDoc(LiveDoc, this.conversationId, ctx);
+    } catch {
+      watch = undefined;
+    }
+    if (this.state !== "active") {
+      try { await watch?.stop(); } catch { /* ignore */ }
+      return;
+    }
+    if (!watch) {
+      this.watchTimer = setTimeout(() => { void this.retryWatch(); }, STREAM_WATCH_RETRY_MS);
+      this.watchTimer.unref?.();
+      return;
+    }
+    this.watch = watch;
+    this.emit(watch.value);
+    watch.start(async (call) => {
+      if (this.state !== "active" || call.kind !== "value") return;
+      this.emit(call.value);
+    });
+    void watch.closed.then(() => {
+      if (this.state === "active" && this.watch === watch) {
+        void this.finish(false);
+      }
+    });
+  }
+
+  private async retryWatch(): Promise<void> {
+    if (this.state !== "active") return;
+    try {
+      const live = await this.readLive();
+      if (live && this.state === "active") this.emit(live);
+    } catch {
+      // keep retrying the watch below
+    }
+    await this.attachWatch();
+  }
+
+  private isStopped(): boolean {
+    return this.state === "stopped";
+  }
+
+  private async finish(sendFinal: boolean): Promise<void> {
+    if (this.state !== "active") return;
+    this.state = "ending";
+    this.clearTimers();
+    if (sendFinal) {
+      try {
+        const live = await this.readLive();
+        if (this.isStopped()) return;
+        if (live) this.emit(live, true);
+        else if (this.lastLiveSignature === undefined) this.emit({} as Readonly<LiveState>, true);
+      } catch { /* best effort final snapshot */ }
+    }
+    if (this.isStopped()) return;
+    this.state = "stopped";
+    const watch = this.watch;
+    this.watch = undefined;
+    try { await watch?.stop(); } catch { /* ignore */ }
+    this.listeners?.onEnd();
+  }
 }
 
 export const DEFAULT_AGGREGATE_ID = "default";
@@ -178,6 +450,17 @@ export class AgentRuntime {
         return { ...record, answerEntry: answer };
       }
       return record;
+    });
+  }
+
+  openProgress(id: number): Promise<ProgressFeed> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) throw new HttpError(404, "Unknown submission");
+      const record = await sub.status(ctx);
+      const terminal = record.status === "done" || record.status === "unanswered";
+      return new ProgressFeed(h, sub, record.conversationId, id, terminal);
     });
   }
 

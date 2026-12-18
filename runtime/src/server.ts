@@ -50,6 +50,7 @@ function newRuntime(harnessId: string) {
 }
 
 let runtime = staticHarnessId ? newRuntime(staticHarnessId) : undefined;
+const activeStreams = new Set<() => void>();
 let activation: Promise<ReturnType<AgentRuntime["health"]>> | undefined;
 let lastHealth: ReturnType<AgentRuntime["health"]> | undefined;
 let activationRetryAt = 0;
@@ -116,6 +117,7 @@ async function body(req: IncomingMessage) {
 }
 
 const server = createServer(async (req, res) => {
+  let streaming = false;
   try {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     let result: unknown;
@@ -141,6 +143,39 @@ const server = createServer(async (req, res) => {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
         result = await readyRuntime().query(id);
+      } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/stream$/.test(path)) {
+        const id = Number(path.split("/").at(-2));
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        const feed = await readyRuntime().openProgress(id);
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          "connection": "keep-alive",
+        });
+        streaming = true;
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          activeStreams.delete(cleanup);
+          void feed.stop();
+        };
+        activeStreams.add(cleanup);
+        res.on("close", cleanup);
+        feed.start({
+          onSnapshot(snapshot) {
+            if (!res.writableEnded) {
+              res.write(`event: progress\ndata: ${JSON.stringify(snapshot)}\n\n`);
+            }
+          },
+          onEnd() {
+            if (cleaned) return;
+            cleaned = true;
+            activeStreams.delete(cleanup);
+            if (!res.writableEnded) res.end();
+          },
+        });
+        return;
       } else if (req.method === "POST" && path === "/prepare-sleep") {
         const sleeping = runtime;
         if (!sleeping) throw new HttpError(503, "Runtime is not ready");
@@ -154,6 +189,7 @@ const server = createServer(async (req, res) => {
         throw new HttpError(404, "Not found");
       }
     }
+    if (streaming) return;
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(result));
   } catch (error) {
@@ -166,6 +202,10 @@ const server = createServer(async (req, res) => {
         code: cause.code,
         message: cause.message,
       }));
+    }
+    if (streaming || res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
     }
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: error instanceof HttpError ? error.message : "Runtime unavailable; retry safely with the same requestId" }));
@@ -183,6 +223,7 @@ let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
+  for (const cleanup of [...activeStreams]) cleanup();
   server.close();
   const timeout = setTimeout(() => process.exit(1), 15000);
   timeout.unref();
