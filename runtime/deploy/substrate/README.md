@@ -79,6 +79,22 @@ Notes:
   `--sandbox-asset-fetch-timeout` (5m) and leave the Worker `UNAVAILABLE`; the
   asset cache is content-addressed under
   `/var/lib/ate/sandbox-asset-cache/entries/`, so it can be pre-seeded.
+- `postgres.yaml` keeps the runtime PostgreSQL data — the pi-durable harness
+  state — on the `postgres-data` PVC (5 GiB, `Recreate` strategy because the
+  claim is ReadWriteOnce). An existing install that ran with the old
+  `emptyDir` loses that state when the Deployment is replaced; dump and restore
+  it around the switch:
+
+  ```bash
+  kubectl -n vela-runtime exec deploy/pg-direct-tls -- \
+    sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > runtime-pg.dump
+  kubectl -n vela-runtime apply -f deploy/substrate/postgres.yaml
+  kubectl -n vela-runtime rollout status deploy/pg-direct-tls
+  kubectl -n vela-runtime exec -i deploy/pg-direct-tls -- \
+    sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner' < runtime-pg.dump
+  ```
+
+  Then resume the Actor if it crashed while PostgreSQL was replaced.
 
 ## Changing the Actor template or model
 
