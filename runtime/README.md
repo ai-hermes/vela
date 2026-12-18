@@ -275,8 +275,11 @@ mark payment, messaging, shell, or arbitrary HTTP tools as
   OpenAI-compatible endpoint instead; see the section above.
 - `VELA_LLM_PROVIDER` / `VELA_LLM_API` / `VELA_LLM_CONTEXT_WINDOW` /
   `VELA_LLM_MAX_TOKENS`: optional overrides for that endpoint.
-- `VELA_PG_DIRECT_TLS=1` + `VELA_PG_CA_FILE`: passes `sslnegotiation: "direct"`
-  to pg and requires server certificate verification; SSL parameters mixed
+- `VELA_PG_DIRECT_TLS=1` + `VELA_PG_CA_FILE` or `VELA_PG_CA_PEM`: passes
+  `sslnegotiation: "direct"` to pg and requires server certificate
+  verification; exactly one CA source must be set (`VELA_PG_CA_FILE` reads the
+  PEM from a file, `VELA_PG_CA_PEM` takes PEM text from the environment and
+  accepts literal `\n` escapes for single-line values). SSL parameters mixed
   into the URL are rejected. This path has been verified in a real Substrate
   Actor; the current gateway policy supports only wildcard hostname + exact
   port, while the PG client still verifies the exact hostname.
