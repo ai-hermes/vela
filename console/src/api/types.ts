@@ -122,6 +122,16 @@ export interface APIKeysResponse {
   keys: APIKey[];
 }
 
+export interface IssueKeyResponse {
+  id: string;
+  tenantId: string;
+  key: string;
+}
+
+export interface CreateTenantResponse {
+  id: string;
+}
+
 export const REQUEST_STATUSES: RequestStatus[] = ['queued', 'admitted', 'completed', 'failed'];
 
 export const TERMINAL_STATUSES: RequestStatus[] = ['completed', 'failed'];

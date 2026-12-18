@@ -1,6 +1,9 @@
 import type {
   AgentListResponse,
+  AgentResponse,
   APIKeysResponse,
+  CreateTenantResponse,
+  IssueKeyResponse,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
@@ -146,4 +149,45 @@ export function listApiKeys(adminToken: string, tenantId: string): Promise<APIKe
   return apiFetch<APIKeysResponse>(`/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys`, {
     token: adminToken,
   });
+}
+
+export function createTenant(adminToken: string, id: string): Promise<CreateTenantResponse> {
+  return apiFetch<CreateTenantResponse>('/admin/v1/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: { id },
+  });
+}
+
+export function issueKey(adminToken: string, tenantId: string): Promise<IssueKeyResponse> {
+  return apiFetch<IssueKeyResponse>(`/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys`, {
+    method: 'POST',
+    token: adminToken,
+  });
+}
+
+export function revokeKey(adminToken: string, tenantId: string, keyId: string): Promise<void> {
+  return apiFetch<void>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys/${encodeURIComponent(keyId)}`,
+    {
+      method: 'DELETE',
+      token: adminToken,
+    },
+  );
+}
+
+export function patchAgentEnabled(
+  adminToken: string,
+  tenantId: string,
+  agentId: string,
+  enabled: boolean,
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}`,
+    {
+      method: 'PATCH',
+      token: adminToken,
+      body: { enabled },
+    },
+  );
 }

@@ -9,6 +9,7 @@ interface AgentsState {
   loaded: boolean;
   error: string;
   load: (token: string) => Promise<void>;
+  updateAgent: (agent: Agent) => void;
   reset: () => void;
 }
 
@@ -26,5 +27,9 @@ export const useAgentsStore = create<AgentsState>((set) => ({
       set({ loading: false, loaded: true, error: errorMessage(error) });
     }
   },
+  updateAgent: (agent) =>
+    set((state) => ({
+      agents: state.agents.map((item) => (item.id === agent.id ? agent : item)),
+    })),
   reset: () => set({ agents: [], loading: false, loaded: false, error: '' }),
 }));
