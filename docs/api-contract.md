@@ -190,15 +190,70 @@ Migration 004 adds the `aggregate_id` column and these indexes.
 - `GET /v1/requests/:id/events` with `Accept: text/event-stream`.
 - The `Authorization` header is required, so browsers must use a fetch-based
   stream reader. `EventSource` cannot be used.
-- Frame: `event: request`, `id: <updatedAt-unixnano>-<status>`,
-  `data: <Request JSON>` (same object as the detail response, without `prompt`).
+- Two event types share the stream:
+  - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
+    (same object as the detail response, without `prompt`). Status snapshots;
+    the terminal `completed` / `failed` frame is authoritative for `answer` and
+    `failure`.
+  - `event: progress`, `data: <Progress snapshot>` (below). Live progress of the
+    in-flight generation.
 - `: keepalive` comment every 15 seconds.
 - The stream ends when the request reaches `completed` or `failed`. The server
   re-authenticates on every poll and closes the stream when the key is revoked.
-- `Last-Event-ID` resumes: the server re-sends the current state when it
-  differs from the supplied ID.
-- Frames are **status snapshots only**. This stream does not carry model token
-deltas, thinking content, or tool progress (section 9).
+- `Last-Event-ID` resumes: the server re-sends the current `request` state when
+  it differs from the supplied ID. Progress is never replayed; a reconnecting
+  client receives the current snapshot when one is available.
+- `progress` frames may be absent — the request is not admitted yet, or the
+  Actor stream is unavailable. Clients must not wait for them.
+
+### Progress snapshot (`event: progress`)
+
+Sent only while the request is admitted and not terminal. **Every frame is a
+full snapshot**: replace the client's progress state, do not accumulate
+deltas. `seq` increases strictly per connection; a client ignores frames with
+`seq <= last`.
+
+```json
+{
+  "seq": 3,
+  "submissionId": 139,
+  "state": "running",
+  "thinking": "The user asks ...",
+  "text": "gVisor 是",
+  "tools": [
+    {
+      "callId": "call-1",
+      "name": "text_length",
+      "status": "running",
+      "output": "partial output...",
+      "droppedBytes": 0,
+      "droppedLines": 0,
+      "elapsedMs": 812
+    }
+  ],
+  "updatedAt": "2026-12-19T00:00:00.000Z"
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `seq` | integer, strictly increasing per connection |
+| `submissionId` | integer; the Actor submission of this request |
+| `state` | `running` — this request is the active run; `waiting` — admitted, but the conversation is busy with an earlier submission, so `thinking` / `text` are empty and `tools` is empty |
+| `thinking` | reasoning text the model has produced so far; only when the model provides reasoning, may be empty, never fabricated |
+| `text` | assistant text produced so far; may be empty |
+| `tools` | tool calls of the current run in call order; no arguments, no nested tools, no diagnostics |
+| `tools[].status` | `pending` \| `running` \| `sleeping` \| `waiting` \| `done` |
+| `tools[].output` | bounded live output while running; omitted when empty |
+| `tools[].droppedBytes` / `droppedLines` | present when the live output was truncated |
+| `tools[].elapsedMs` | observed runtime duration, best effort; omitted when unknown |
+| `updatedAt` | timestamp of this snapshot |
+
+Progress is a consistent snapshot produced by the durable harness's throttled
+partial (~1 s cadence), not a per-token stream; treat it as a series of
+replacements. It is not persisted and never replayed: after the terminal
+`request` frame, or after a reconnect, the authoritative result is `answer` /
+`failure` — never the last progress frame.
 
 ## 7. Status semantics for the UI
 
@@ -227,5 +282,5 @@ deltas, thinking content, or tool progress (section 9).
 - Rate limiting and audit logging.
 - An OpenAPI document and generated client types.
 - A tenant-visible Agent/Actor health endpoint.
-- Live progress: token deltas, thinking/reasoning content, tool call progress.
-  The SSE stream in section 6 is status snapshots only.
+- Persisted or replayed live progress: the `progress` snapshots in section 6
+  are transient; history is the terminal `answer` / `failure`.
