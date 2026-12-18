@@ -1,0 +1,27 @@
+# Worker egress allowance for OTLP export.
+#
+# Substrate's own NetworkPolicy for the WorkerPool allows egress only to
+# atenet-egress (443/8443) and DNS. NetworkPolicy rules are additive, so this
+# policy adds egress to the OTel collector in `otel-system` without relaxing
+# any Substrate rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-otlp-egress
+  namespace: vela-runtime
+spec:
+  podSelector:
+    matchLabels:
+      ate.dev/worker-pool: runtime
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: otel-system
+          podSelector:
+            matchLabels:
+              app: opentelemetry-collector
+      ports:
+        - {protocol: TCP, port: 4317}
+        - {protocol: TCP, port: 4318}

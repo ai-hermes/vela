@@ -31,14 +31,77 @@ Control-plane components use a non-root, read-only-root image pinned by digest.
 They **do not migrate on startup**: the schema must already be at the version
 the binary expects (currently **v5**).
 
-Create `control-plane-secrets` out of band:
+Create `control-plane-secrets` and `pg-tls` out of band:
 
-- `pg-password`: dedicated control-plane PG password
-- `database-url`: dedicated control-plane connection string
-- `actor-token`: credential for the runtime Actor template
-- `admin-token`: independent random token, at least 32 characters
+- `control-plane-secrets`:
+  - `pg-password`: dedicated control-plane PG password
+  - `database-url`: dedicated control-plane connection string (TLS, see below)
+  - `actor-token`: credential for the runtime Actor template
+  - `admin-token`: independent random token, at least 32 characters
+- `pg-tls` (same namespace, `vela-control-plane`): server certificate and key for
+  the `postgres` pod, plus the CA the control-plane clients trust:
+  - `server.crt`: postgres server certificate (SAN
+    `postgres.vela-control-plane.svc.cluster.local`)
+  - `server.key`: matching postgres server private key
+  - `ca.crt`: CA certificate used to verify the server
 
-Never print or commit values.
+Never print or commit values or certificate/key material.
+
+### PostgreSQL TLS certificates
+
+The control-plane components and the migration Job connect to PostgreSQL with
+`sslmode=verify-full`, and the `postgres` container serves TLS from `/tls`
+(mounted from `pg-tls`, copied to an `emptyDir` by the `prepare-tls`
+initContainer so the key is readable by the postgres user). Generate a
+throwaway CA and a server certificate once per cluster (or reuse your internal
+CA) in a temporary directory outside the repository:
+
+```bash
+TLS_DIR=$(mktemp -d)
+cat > "$TLS_DIR/server.ext" <<'EOF'
+subjectAltName=DNS:postgres.vela-control-plane.svc.cluster.local,DNS:postgres.vela-control-plane.svc,DNS:postgres
+EOF
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout "$TLS_DIR/ca.key" -out "$TLS_DIR/ca.crt" \
+  -subj "/CN=vela-control-plane-pg-ca"
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.csr" \
+  -subj "/CN=postgres.vela-control-plane.svc.cluster.local"
+openssl x509 -req -in "$TLS_DIR/server.csr" -days 3650 \
+  -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAcreateserial \
+  -extfile "$TLS_DIR/server.ext" -out "$TLS_DIR/server.crt"
+
+kubectl -n vela-control-plane create secret generic pg-tls \
+  --from-file=server.crt="$TLS_DIR/server.crt" \
+  --from-file=server.key="$TLS_DIR/server.key" \
+  --from-file=ca.crt="$TLS_DIR/ca.crt"
+```
+
+The `pg-tls` secret is namespace-scoped; `runtime/deploy/substrate/postgres.yaml`
+uses a separate `pg-tls` secret in `vela-runtime`.
+
+The `database-url` value must use TLS with certificate verification (pgx
+accepts URL query parameters):
+
+```text
+postgresql://vela:<password>@postgres.vela-control-plane.svc:5432/vela?sslmode=verify-full&sslrootcert=/etc/control-plane-pg/ca.crt
+```
+
+Only `ca.crt` is projected into the control-plane and migrate pods, at
+`/etc/control-plane-pg/ca.crt`; `server.key` stays mounted only in the
+`postgres` pod. (In YAML, quote the URL or escape `&` as `&amp;` if embedding it
+in an env value; when creating the secret with `kubectl --from-literal`, put
+the whole URL in single quotes in the shell.)
+
+Example (with the password already stored in `pg-password`):
+
+```bash
+PG_PASSWORD=$(kubectl -n vela-control-plane get secret control-plane-secrets \
+  -o jsonpath='{.data.pg-password}' | base64 -d)
+kubectl -n vela-control-plane patch secret control-plane-secrets \
+  --type=merge -p "{\"stringData\":{\"database-url\":\"postgresql://vela:${PG_PASSWORD}@postgres.vela-control-plane.svc:5432/vela?sslmode=verify-full&sslrootcert=/etc/control-plane-pg/ca.crt\"}}"
+```
 
 `control-plane-routing` holds:
 
