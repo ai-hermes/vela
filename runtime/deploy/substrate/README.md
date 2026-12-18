@@ -66,14 +66,22 @@ Notes:
 - The egress policy names the PostgreSQL ClusterIP Service's exact DNS name.
   v1.1.0 decides passthrough on the ClientHello SNI, so a bare `"*"` is no
   longer needed and should not be used.
+- WorkerPool capacity: a worker schedules Actors against its
+  `template.resources.limits`, so one 1000m/1Gi worker holds one 1000m Actor at
+  a time and concurrent Actor capacity is `replicas × per-worker capacity`.
+  `deploy/substrate/workerpool.yaml` sets `replicas: 3`; scale with
+  `kubectl -n vela-runtime patch workerpool runtime --type=merge -p '{"spec":{"replicas":3}}'`
+  or by editing the manifest.
 - `goldenSnapshotConfig` is disabled because golden snapshot creation wakes a
   golden Actor without the per-Actor egress policy, so a runtime that needs
   PostgreSQL before `/readyz` can never come up.
 - The Actor template's `resources.limits` uses the v1.1.0 fields
   `cpuMillicores` and `memoryBytes`; the older `cpu`/`memory` strings are gone.
 - The Actor image is pinned by digest. The upstream CI image does not carry the
-  PostgreSQL CA; `Dockerfile` builds a derived image with it under
-  `/app/certs/pg-ca.crt`.
+  PostgreSQL CA. You can use the ghcr runtime image directly and put the CA in
+  the template env as `VELA_PG_CA_PEM` (multi-line text or `\n`-escaped), so
+  no derived image is needed; alternatively `Dockerfile` still builds a
+  derived image with the CA at `/app/certs/pg-ca.crt` for `VELA_PG_CA_FILE`.
 - `atelet` downloads the gVisor release from `storage.googleapis.com` the first
   time a Worker needs it. On a slow link that download can exceed
   `--sandbox-asset-fetch-timeout` (5m) and leave the Worker `UNAVAILABLE`; the

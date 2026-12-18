@@ -6,6 +6,12 @@
 # install ships as gvisor-default). `workerImage` carries the worker binary —
 # the release publishes it as ghcr.io/agent-substrate/substrate/ateworker-gvisor.
 #
+# Capacity: a worker can schedule Actors up to `template.resources.limits` in
+# total (one 1000m/1Gi worker holds one 1000m Actor at a time), so concurrent
+# Actor capacity is `replicas × per-worker capacity`. Scale with
+#   kubectl -n vela-runtime patch workerpool runtime --type=merge -p '{"spec":{"replicas":3}}'
+# or by editing `spec.replicas` here.
+#
 # The pool's NetworkPolicy (created by ate-controller) is enforced on a CNI
 # that implements it. Worker egress is limited to atenet-egress (443/8443) and
 # DNS; an OTLP exporter on another port needs its own NetworkPolicy.
@@ -17,7 +23,7 @@ metadata:
   labels:
     workload: vela-runtime
 spec:
-  replicas: 1
+  replicas: 3
   workerImage: ghcr.io/agent-substrate/substrate/ateworker-gvisor:v1.1.0
   sandboxClasses:
     - name: gvisor
