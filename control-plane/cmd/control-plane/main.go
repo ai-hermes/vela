@@ -125,7 +125,7 @@ func main() {
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{
-				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver,
+				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,

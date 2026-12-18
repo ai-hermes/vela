@@ -27,6 +27,7 @@ type Client struct {
 	baseURL  string
 	token    string
 	http     *http.Client
+	stream   *http.Client
 	expected *domain.Binding
 }
 
@@ -73,10 +74,15 @@ func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: timeout,
 	}
+	redirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
-		http:    &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		http:    &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: redirect},
+		// SSE responses can stay open far longer than a normal request. The
+		// streaming client shares the mTLS CONNECT transport but has no
+		// overall request deadline; callers cancel through the context.
+		stream: &http.Client{Transport: transport, Timeout: 0, CheckRedirect: redirect},
 	}, nil
 }
 
@@ -142,6 +148,26 @@ func (c *Client) Submit(ctx context.Context, requestID, prompt, aggregateID stri
 		return Submission{}, errors.New("actor admission returned inconsistent identity")
 	}
 	return submission, nil
+}
+
+// Stream opens the Actor's progress SSE stream for one submission.
+func (c *Client) Stream(ctx context.Context, submissionID int64) (io.ReadCloser, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		c.baseURL+"/submissions/"+strconv.FormatInt(submissionID, 10)+"/stream", nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	request.Header.Set("Accept", "text/event-stream")
+	response, err := c.stream.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		_ = response.Body.Close()
+		return nil, fmt.Errorf("actor stream returned %d", response.StatusCode)
+	}
+	return response.Body, nil
 }
 
 func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage, string, error) {
