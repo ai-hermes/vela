@@ -27,6 +27,10 @@ type Request struct {
 	LastError         *string         `json:"lastError,omitempty"`
 	CreatedAt         time.Time       `json:"createdAt"`
 	UpdatedAt         time.Time       `json:"updatedAt"`
+	// Dispatch retry bookkeeping stays internal; tenants only see status
+	// and lastError.
+	DispatchAttempts      int        `json:"-"`
+	DispatchNextAttemptAt *time.Time `json:"-"`
 }
 
 type RequestFilter struct {

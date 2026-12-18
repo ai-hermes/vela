@@ -32,6 +32,26 @@ UPDATE vela.agent_requests
 SET last_error = $2, updated_at = clock_timestamp()
 WHERE id = $1 AND status = 'queued';
 
+-- name: GetRequestDispatchState :one
+SELECT dispatch_attempts, dispatch_next_attempt_at
+FROM vela.agent_requests
+WHERE id = $1;
+
+-- name: RecordDispatchFailure :one
+UPDATE vela.agent_requests
+SET dispatch_attempts = dispatch_attempts + 1,
+    dispatch_next_attempt_at = $2,
+    last_error = $3,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued'
+RETURNING dispatch_attempts;
+
+-- name: MarkQueuedFailed :execrows
+UPDATE vela.agent_requests
+SET status = 'failed', result = NULL, last_error = $2,
+    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued';
+
 -- name: ListAdmitted :many
 SELECT *
 FROM vela.agent_requests

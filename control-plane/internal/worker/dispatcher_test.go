@@ -13,6 +13,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestDispatcherACKsOnlyAfterAdmissionIsRecorded(t *testing.T) {
@@ -37,6 +38,9 @@ func TestDispatcherACKsOnlyAfterAdmissionIsRecorded(t *testing.T) {
 	if len(streamStub.acks) != 1 || streamStub.acks[0] != "1-0" {
 		t.Fatalf("unexpected ACKs: %#v", streamStub.acks)
 	}
+	if store.dispatchCalls != 0 {
+		t.Fatalf("successful dispatch recorded %d failures", store.dispatchCalls)
+	}
 }
 
 func TestDispatcherDoesNotACKWhenAdmissionRecordFails(t *testing.T) {
@@ -55,6 +59,12 @@ func TestDispatcherDoesNotACKWhenAdmissionRecordFails(t *testing.T) {
 
 	if len(streamStub.acks) != 0 {
 		t.Fatalf("message was ACKed before durable admission record: %#v", streamStub.acks)
+	}
+	if store.dispatchCalls != 1 || store.request.DispatchAttempts != 1 {
+		t.Fatalf("dispatch failure was not recorded: calls=%d attempts=%d", store.dispatchCalls, store.request.DispatchAttempts)
+	}
+	if store.nextAttemptAt.IsZero() || !store.nextAttemptAt.After(time.Now()) {
+		t.Fatalf("next attempt was not scheduled in the future: %v", store.nextAttemptAt)
 	}
 }
 
@@ -75,6 +85,9 @@ func TestDispatcherDoesNotACKUncertainActorResult(t *testing.T) {
 	}
 	if store.lastError == "" {
 		t.Fatal("dispatch error was not recorded")
+	}
+	if store.dispatchCalls != 1 || store.request.DispatchAttempts != 1 {
+		t.Fatalf("attempt not incremented: calls=%d attempts=%d", store.dispatchCalls, store.request.DispatchAttempts)
 	}
 }
 
@@ -98,6 +111,9 @@ func TestDispatcherReadinessFailureNeverSubmitsOrACKs(t *testing.T) {
 			if s.lastError != "dispatch deferred; retrying the pinned Actor" {
 				t.Fatal("tenant error must not expose transport diagnostics")
 			}
+			if s.request.DispatchAttempts != 1 {
+				t.Fatalf("attempts = %d, want 1", s.request.DispatchAttempts)
+			}
 		})
 	}
 }
@@ -120,8 +136,13 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	if len(queue.acks) != 0 || len(runtime.submissions) != 1 {
 		t.Fatal("uncertain admission was ACKed or was not accepted by Actor")
 	}
+	if s.request.DispatchAttempts != 1 {
+		t.Fatalf("attempts = %d, want 1", s.request.DispatchAttempts)
+	}
 	// Simulate a replacement dispatcher reclaiming the same message after
-	// the first died between durable Actor admission and the PG update.
+	// the first died between durable Actor admission and the PG update, and
+	// after the retry backoff has elapsed.
+	s.request.DispatchNextAttemptAt = nil
 	s.admissionError = nil
 	replacement := testDispatcher(s, queue, runtime)
 	replacement.process(context.Background(), message)
@@ -130,6 +151,128 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	}
 	if _, ok := runtime.submissions["original:persisted prompt:default"]; !ok {
 		t.Fatal("redis payload overrode PG request identity or prompt")
+	}
+}
+
+func TestDispatcherSkipsAttemptBeforeBackoffElapses(t *testing.T) {
+	id := uuid.New()
+	next := time.Now().Add(time.Minute)
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued",
+		DispatchAttempts: 2, DispatchNextAttemptAt: &next,
+	}}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 1, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 0 || store.admitted || len(queue.acks) != 0 {
+		t.Fatal("request was dispatched before its backoff elapsed")
+	}
+	if store.dispatchCalls != 0 || store.request.DispatchAttempts != 2 {
+		t.Fatalf("skipped request changed attempts: calls=%d attempts=%d", store.dispatchCalls, store.request.DispatchAttempts)
+	}
+}
+
+func TestDispatcherRetriesAfterBackoffElapses(t *testing.T) {
+	id := uuid.New()
+	next := time.Now().Add(-time.Second)
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued",
+		DispatchAttempts: 1, DispatchNextAttemptAt: &next,
+	}}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 4, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if !store.admitted || len(queue.acks) != 1 {
+		t.Fatal("request was not admitted after backoff elapsed")
+	}
+}
+
+func TestDispatcherFailsRequestOnceMaxAttemptsReached(t *testing.T) {
+	id := uuid.New()
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", DispatchAttempts: 2,
+	}}
+	queue := &dispatchStreamStub{}
+	dispatcher := testDispatcher(store, queue, &actorStub{readyError: errors.New("offline")})
+	dispatcher.MaxAttempts = 3
+
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+
+	if !store.failed {
+		t.Fatal("request was not marked failed at the retry limit")
+	}
+	if store.request.DispatchAttempts != 3 {
+		t.Fatalf("attempts = %d, want 3", store.request.DispatchAttempts)
+	}
+	want := "dispatch failed after 3 attempts; the pinned Actor is unavailable"
+	if store.lastError != want || store.failureMessage != want {
+		t.Fatalf("terminal lastError = %q / %q, want %q", store.lastError, store.failureMessage, want)
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("terminal failure was not ACKed: %#v", queue.acks)
+	}
+}
+
+func TestDispatcherBackoffIsExponentialAndCapped(t *testing.T) {
+	d := &Dispatcher{RetryBase: 2 * time.Second, RetryMax: 10 * time.Second}
+	cases := map[int]time.Duration{
+		0:  2 * time.Second,
+		1:  2 * time.Second,
+		2:  4 * time.Second,
+		3:  8 * time.Second,
+		4:  10 * time.Second,
+		5:  10 * time.Second,
+		40: 10 * time.Second,
+	}
+	for attempts, want := range cases {
+		if got := d.backoff(attempts); got != want {
+			t.Errorf("backoff(%d) = %v, want %v", attempts, got, want)
+		}
+	}
+}
+
+func TestDispatcherACKsMalformedMessages(t *testing.T) {
+	cases := []struct {
+		name   string
+		values map[string]any
+		getErr error
+	}{
+		{name: "missing aggregate_id", values: map[string]any{}},
+		{name: "invalid aggregate_id", values: map[string]any{"aggregate_id": "not-a-uuid"}},
+		{name: "missing request", values: map[string]any{"aggregate_id": uuid.NewString()}, getErr: pgx.ErrNoRows},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &dispatchStoreStub{getError: tc.getErr}
+			queue := &dispatchStreamStub{}
+			runtime := &actorStub{}
+			testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+				ID: "9-0", Values: tc.values,
+			})
+			if len(queue.acks) != 1 || queue.acks[0] != "9-0" {
+				t.Fatalf("malformed message was not ACKed: %#v", queue.acks)
+			}
+			if runtime.submitCalls != 0 || store.dispatchCalls != 0 {
+				t.Fatal("malformed message reached dispatch")
+			}
+		})
+	}
+}
+
+func TestDispatcherDoesNotACKTransientLoadFailure(t *testing.T) {
+	store := &dispatchStoreStub{getError: errors.New("postgres unavailable")}
+	queue := &dispatchStreamStub{}
+	testDispatcher(store, queue, &actorStub{}).process(context.Background(), stream.Message{
+		ID: "9-0", Values: map[string]any{"aggregate_id": uuid.NewString()},
+	})
+	if len(queue.acks) != 0 {
+		t.Fatalf("transient load failure ACKed message: %#v", queue.acks)
 	}
 }
 
@@ -168,10 +311,19 @@ type dispatchStoreStub struct {
 	request        domain.Request
 	admitted       bool
 	admissionError error
+	getError       error
+	failureError   error
 	lastError      string
+	failed         bool
+	failureMessage string
+	dispatchCalls  int
+	nextAttemptAt  time.Time
 }
 
 func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
+	if s.getError != nil {
+		return domain.Request{}, s.getError
+	}
 	return s.request, nil
 }
 
@@ -180,11 +332,29 @@ func (s *dispatchStoreStub) MarkAdmitted(context.Context, uuid.UUID, int64) erro
 		return s.admissionError
 	}
 	s.admitted = true
+	s.request.Status = "admitted"
 	return nil
 }
 
-func (s *dispatchStoreStub) MarkDispatchError(_ context.Context, _ uuid.UUID, message string) error {
+func (s *dispatchStoreStub) RecordDispatchFailure(_ context.Context, _ uuid.UUID, message string, next time.Time) (int, error) {
+	if s.failureError != nil {
+		return 0, s.failureError
+	}
+	s.dispatchCalls++
 	s.lastError = message
+	s.nextAttemptAt = next
+	s.request.DispatchAttempts++
+	value := next
+	s.request.DispatchNextAttemptAt = &value
+	return s.request.DispatchAttempts, nil
+}
+
+func (s *dispatchStoreStub) MarkQueuedFailed(_ context.Context, _ uuid.UUID, message string) error {
+	s.failed = true
+	s.failureMessage = message
+	s.lastError = message
+	s.request.Status = "failed"
+	s.request.DispatchNextAttemptAt = nil
 	return nil
 }
 

@@ -32,21 +32,23 @@ type VelaAgent struct {
 }
 
 type VelaAgentRequest struct {
-	ID                uuid.UUID          `json:"id"`
-	TenantID          string             `json:"tenant_id"`
-	HarnessID         string             `json:"harness_id"`
-	RequestID         string             `json:"request_id"`
-	Prompt            string             `json:"prompt"`
-	PromptHash        string             `json:"prompt_hash"`
-	Status            string             `json:"status"`
-	ActorSubmissionID pgtype.Int8        `json:"actor_submission_id"`
-	Result            []byte             `json:"result"`
-	LastError         pgtype.Text        `json:"last_error"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-	AgentID           uuid.UUID          `json:"agent_id"`
-	BindingID         uuid.UUID          `json:"binding_id"`
-	AggregateID       string             `json:"aggregate_id"`
+	ID                    uuid.UUID          `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	HarnessID             string             `json:"harness_id"`
+	RequestID             string             `json:"request_id"`
+	Prompt                string             `json:"prompt"`
+	PromptHash            string             `json:"prompt_hash"`
+	Status                string             `json:"status"`
+	ActorSubmissionID     pgtype.Int8        `json:"actor_submission_id"`
+	Result                []byte             `json:"result"`
+	LastError             pgtype.Text        `json:"last_error"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	AgentID               uuid.UUID          `json:"agent_id"`
+	BindingID             uuid.UUID          `json:"binding_id"`
+	AggregateID           string             `json:"aggregate_id"`
+	DispatchAttempts      int32              `json:"dispatch_attempts"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
 }
 
 type VelaOutbox struct {
