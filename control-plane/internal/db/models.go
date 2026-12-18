@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type AgentControlActorBinding struct {
+type VelaActorBinding struct {
 	ID            uuid.UUID          `json:"id"`
 	TenantID      string             `json:"tenant_id"`
 	AgentID       uuid.UUID          `json:"agent_id"`
@@ -22,7 +22,7 @@ type AgentControlActorBinding struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
-type AgentControlAgent struct {
+type VelaAgent struct {
 	ID        uuid.UUID          `json:"id"`
 	TenantID  string             `json:"tenant_id"`
 	Name      string             `json:"name"`
@@ -31,7 +31,7 @@ type AgentControlAgent struct {
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
-type AgentControlAgentRequest struct {
+type VelaAgentRequest struct {
 	ID                uuid.UUID          `json:"id"`
 	TenantID          string             `json:"tenant_id"`
 	HarnessID         string             `json:"harness_id"`
@@ -46,9 +46,10 @@ type AgentControlAgentRequest struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 	AgentID           uuid.UUID          `json:"agent_id"`
 	BindingID         uuid.UUID          `json:"binding_id"`
+	AggregateID       string             `json:"aggregate_id"`
 }
 
-type AgentControlOutbox struct {
+type VelaOutbox struct {
 	ID            int64              `json:"id"`
 	AggregateID   uuid.UUID          `json:"aggregate_id"`
 	EventType     string             `json:"event_type"`
@@ -59,12 +60,12 @@ type AgentControlOutbox struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
-type AgentControlTenant struct {
+type VelaTenant struct {
 	ID        string             `json:"id"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
-type AgentControlTenantApiKey struct {
+type VelaTenantApiKey struct {
 	ID        uuid.UUID          `json:"id"`
 	TenantID  string             `json:"tenant_id"`
 	KeyHash   string             `json:"key_hash"`

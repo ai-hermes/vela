@@ -18,6 +18,7 @@ type Request struct {
 	BindingID         uuid.UUID       `json:"-"`
 	HarnessID         string          `json:"harnessId"`
 	RequestID         string          `json:"requestId"`
+	AggregateID       string          `json:"aggregateId"`
 	Prompt            string          `json:"-"`
 	PromptHash        string          `json:"promptHash"`
 	Status            string          `json:"status"`

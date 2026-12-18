@@ -138,11 +138,11 @@ func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uu
 	return bindingFromDB(row), err
 }
 
-func agentFromDB(row db.AgentControlAgent) domain.Agent {
+func agentFromDB(row db.VelaAgent) domain.Agent {
 	return domain.Agent{ID: row.ID, TenantID: row.TenantID, Name: row.Name, Enabled: row.Enabled, IsDefault: row.IsDefault, CreatedAt: row.CreatedAt.Time}
 }
 
-func bindingFromDB(row db.AgentControlActorBinding) domain.Binding {
+func bindingFromDB(row db.VelaActorBinding) domain.Binding {
 	return domain.Binding{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, ClusterID: row.ClusterID,
 		Atespace: row.Atespace, ActorName: row.ActorName, ActorUID: row.ActorUid, HarnessID: row.HarnessID, CredentialRef: row.CredentialRef}
 }

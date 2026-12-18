@@ -147,7 +147,7 @@ func TestDispatcherReclaimsPendingMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, created, err := db.CreateRequest(ctx, "integration", agentID, "reclaim-request", "hello")
+	request, created, err := db.CreateRequest(ctx, "integration", agentID, "reclaim-request", "default", "hello")
 	if err != nil || !created {
 		t.Fatalf("create request: created=%v err=%v", created, err)
 	}
@@ -313,7 +313,7 @@ func testBootstrap() []domain.Bootstrap {
 
 func (completedActor) Ready(context.Context) error { return nil }
 
-func (completedActor) Submit(_ context.Context, requestID, _ string) (actor.Submission, error) {
+func (completedActor) Submit(_ context.Context, requestID, _, _ string) (actor.Submission, error) {
 	return actor.Submission{SubmissionID: 91, RequestID: requestID}, nil
 }
 

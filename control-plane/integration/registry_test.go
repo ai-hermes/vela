@@ -47,7 +47,7 @@ func (r routedRuntime) Ready(context.Context) error {
 	}
 	return nil
 }
-func (r routedRuntime) Submit(_ context.Context, id, _ string) (actor.Submission, error) {
+func (r routedRuntime) Submit(_ context.Context, id, _, _ string) (actor.Submission, error) {
 	return actor.Submission{RequestID: id, SubmissionID: 1}, nil
 }
 func (r routedRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
@@ -200,6 +200,117 @@ func TestRegistryTenantIsolationAndDynamicPipeline(t *testing.T) {
 		map[string]any{"enabled": false, "actorName": "other"}, 400, nil)
 }
 
+func TestAggregateIDValidationDefaultAndIdempotency(t *testing.T) {
+	ctx, db, server := newRegistry(t)
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPath := "/v1/agents/" + agentID.String() + "/requests"
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+
+	invalid := []string{
+		"",
+		"Upper",
+		"-lead",
+		"trail-",
+		"a.b",
+		"a_b",
+		"a:b",
+		"has space",
+		strings.Repeat("a", 64),
+	}
+	for _, aggregateID := range invalid {
+		for _, path := range []string{"/v1/requests", agentPath} {
+			raw, _ := json.Marshal(map[string]string{
+				"requestId": "invalid", "prompt": "hello", "aggregateId": aggregateID,
+			})
+			req, err := http.NewRequest(http.MethodPost, server.URL+path, bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+testAPIToken)
+			req.Header.Set("Content-Type", "application/json")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				Error string `json:"error"`
+			}
+			decodeErr := json.NewDecoder(res.Body).Decode(&body)
+			res.Body.Close()
+			if res.StatusCode != http.StatusBadRequest || decodeErr != nil || body.Error != "invalid aggregateId" {
+				t.Fatalf("aggregateId %q on %s: status=%d error=%q decode=%v",
+					aggregateID, path, res.StatusCode, body.Error, decodeErr)
+			}
+		}
+	}
+	var persisted int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM vela.agent_requests").Scan(&persisted); err != nil || persisted != 0 {
+		t.Fatalf("invalid aggregateId persisted %d requests, err=%v", persisted, err)
+	}
+
+	var omitted struct {
+		Request domain.Request `json:"request"`
+		Created bool           `json:"created"`
+	}
+	call(t, server.URL, "POST", agentPath, testAPIToken,
+		map[string]string{"requestId": "omitted", "prompt": "hello"}, 202, &omitted)
+	if !omitted.Created || omitted.Request.AggregateID != "default" {
+		t.Fatalf("omitted aggregateId response = %#v", omitted)
+	}
+	var detail struct {
+		Request domain.Request `json:"request"`
+	}
+	call(t, server.URL, "GET", "/v1/requests/"+omitted.Request.ID.String(), testAPIToken, nil, 200, &detail)
+	if detail.Request.AggregateID != "default" {
+		t.Fatalf("detail aggregateId = %q", detail.Request.AggregateID)
+	}
+
+	var retry struct {
+		Request domain.Request `json:"request"`
+		Created bool           `json:"created"`
+	}
+	call(t, server.URL, "POST", agentPath, testAPIToken,
+		map[string]string{"requestId": "omitted", "prompt": "hello", "aggregateId": "default"}, 202, &retry)
+	if retry.Created || retry.Request.ID != omitted.Request.ID || retry.Request.AggregateID != "default" {
+		t.Fatalf("explicit default retry = %#v", retry)
+	}
+	call(t, server.URL, "POST", agentPath, testAPIToken,
+		map[string]string{"requestId": "omitted", "prompt": "hello", "aggregateId": "other"}, 409, nil)
+
+	var explicit struct {
+		Request domain.Request `json:"request"`
+		Created bool           `json:"created"`
+	}
+	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-a"}, 202, &explicit)
+	if !explicit.Created || explicit.Request.AggregateID != "team-a" {
+		t.Fatalf("explicit aggregateId response = %#v", explicit)
+	}
+	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-a"}, 202, &retry)
+	if retry.Created || retry.Request.ID != explicit.Request.ID || retry.Request.AggregateID != "team-a" {
+		t.Fatalf("same payload retry = %#v", retry)
+	}
+	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-b"}, 409, nil)
+	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+		map[string]string{"requestId": "grouped", "prompt": "changed", "aggregateId": "team-a"}, 409, nil)
+
+	maxLabel := strings.Repeat("a", 63)
+	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+		map[string]string{"requestId": "max-label", "prompt": "hello", "aggregateId": maxLabel}, 202, &explicit)
+	if explicit.Request.AggregateID != maxLabel {
+		t.Fatalf("max label aggregateId = %q", explicit.Request.AggregateID)
+	}
+}
+
 func TestConcurrentSubmissionDisableAndImmutableRoutes(t *testing.T) {
 	ctx, db, server := newRegistry(t)
 	a := register(t, server.URL, "integration", "concurrent")
@@ -210,7 +321,7 @@ func TestConcurrentSubmissionDisableAndImmutableRoutes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "shared", "hello")
+			req, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "shared", "default", "hello")
 			if err != nil {
 				failures <- err
 				return
@@ -243,10 +354,10 @@ func TestConcurrentSubmissionDisableAndImmutableRoutes(t *testing.T) {
 	if _, err := db.SetAgentEnabled(ctx, "integration", a.Agent.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	if req, created, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "shared", "hello"); err != nil || created || req.ID != id {
+	if req, created, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "shared", "default", "hello"); err != nil || created || req.ID != id {
 		t.Fatal("disabled retry must preserve request")
 	}
-	if _, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "new", "hello"); !errors.Is(err, store.ErrAgentDisabled) {
+	if _, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "new", "default", "hello"); !errors.Is(err, store.ErrAgentDisabled) {
 		t.Fatalf("expected disabled, got %v", err)
 	}
 	if _, err := conn.Exec(ctx, "UPDATE vela.actor_bindings SET actor_name='replacement' WHERE id=$1", a.Binding.ID); err == nil {
@@ -270,7 +381,7 @@ func TestKeyRevocationClosesSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _, err := db.CreateRequest(ctx, "integration", id, "stream", "hello")
+	req, _, err := db.CreateRequest(ctx, "integration", id, "stream", "default", "hello")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +438,7 @@ func TestDisableCommitSerializesWithNewSubmission(t *testing.T) {
 	}
 	submitted := make(chan error, 1)
 	go func() {
-		_, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "race", "hello")
+		_, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "race", "default", "hello")
 		submitted <- err
 	}()
 	eventually(t, 3*time.Second, func() bool {
@@ -392,7 +503,7 @@ VALUES($1,'integration','substrate-vela:vela-runtime/runtime-1','legacy','hello'
 	if err != nil || req.ActorSubmissionID == nil || *req.ActorSubmissionID != 53 || req.BindingID == uuid.Nil {
 		t.Fatalf("lost legacy identity: %v", err)
 	}
-	retry, created, err := db.CreateRequest(ctx, "integration", req.AgentID, "legacy", "hello")
+	retry, created, err := db.CreateRequest(ctx, "integration", req.AgentID, "legacy", "default", "hello")
 	if err != nil || created || retry.ID != id {
 		t.Fatal("legacy idempotency changed")
 	}

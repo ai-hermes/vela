@@ -18,7 +18,7 @@ import (
 func TestDispatcherACKsOnlyAfterAdmissionIsRecorded(t *testing.T) {
 	id := uuid.New()
 	store := &dispatchStoreStub{
-		request: domain.Request{ID: id, RequestID: "req-1", Prompt: "hello", Status: "queued"},
+		request: domain.Request{ID: id, RequestID: "req-1", AggregateID: "group-a", Prompt: "hello", Status: "queued"},
 	}
 	streamStub := &dispatchStreamStub{}
 	actorStub := &actorStub{submission: actor.Submission{SubmissionID: 7, RequestID: "req-1"}}
@@ -30,6 +30,9 @@ func TestDispatcherACKsOnlyAfterAdmissionIsRecorded(t *testing.T) {
 
 	if !store.admitted {
 		t.Fatal("admission was not recorded")
+	}
+	if actorStub.lastAggregateID != "group-a" {
+		t.Fatalf("aggregateId passed to actor = %q, want group-a", actorStub.lastAggregateID)
 	}
 	if len(streamStub.acks) != 1 || streamStub.acks[0] != "1-0" {
 		t.Fatalf("unexpected ACKs: %#v", streamStub.acks)
@@ -58,7 +61,7 @@ func TestDispatcherDoesNotACKWhenAdmissionRecordFails(t *testing.T) {
 func TestDispatcherDoesNotACKUncertainActorResult(t *testing.T) {
 	id := uuid.New()
 	store := &dispatchStoreStub{
-		request: domain.Request{ID: id, RequestID: "req-1", Prompt: "hello", Status: "queued"},
+		request: domain.Request{ID: id, RequestID: "req-1", AggregateID: "group-a", Prompt: "hello", Status: "queued"},
 	}
 	streamStub := &dispatchStreamStub{}
 	dispatcher := testDispatcher(store, streamStub, &actorStub{submitError: context.DeadlineExceeded})
@@ -103,7 +106,7 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	id := uuid.New()
 	s := &dispatchStoreStub{
 		request: domain.Request{ID: id, TenantID: "tenant", AgentID: uuid.New(), BindingID: uuid.New(),
-			RequestID: "original", Prompt: "persisted prompt", Status: "queued"},
+			RequestID: "original", AggregateID: "default", Prompt: "persisted prompt", Status: "queued"},
 		admissionError: errors.New("postgres unavailable"),
 	}
 	queue := &dispatchStreamStub{}
@@ -125,7 +128,7 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	if len(queue.acks) != 1 || !s.admitted || len(runtime.submissions) != 1 || runtime.calls != 2 {
 		t.Fatal("reclaim did not recover a single durable submission")
 	}
-	if _, ok := runtime.submissions["original:persisted prompt"]; !ok {
+	if _, ok := runtime.submissions["original:persisted prompt:default"]; !ok {
 		t.Fatal("redis payload overrode PG request identity or prompt")
 	}
 }
@@ -139,9 +142,9 @@ func (a *deduplicatingActor) Ready(context.Context) error { return nil }
 func (a *deduplicatingActor) Query(context.Context, int64) (json.RawMessage, string, error) {
 	return nil, "", nil
 }
-func (a *deduplicatingActor) Submit(_ context.Context, id, prompt string) (actor.Submission, error) {
+func (a *deduplicatingActor) Submit(_ context.Context, id, prompt, aggregateID string) (actor.Submission, error) {
 	a.calls++
-	key := id + ":" + prompt
+	key := id + ":" + prompt + ":" + aggregateID
 	if _, ok := a.submissions[key]; !ok {
 		a.submissions[key] = int64(len(a.submissions) + 1)
 	}
@@ -201,10 +204,11 @@ func (s *dispatchStreamStub) Ack(_ context.Context, id string) error {
 }
 
 type actorStub struct {
-	submission  actor.Submission
-	readyError  error
-	submitError error
-	submitCalls int
+	submission      actor.Submission
+	readyError      error
+	submitError     error
+	submitCalls     int
+	lastAggregateID string
 }
 
 func (a *actorStub) Ready(context.Context) error { return a.readyError }
@@ -212,7 +216,8 @@ func (a *actorStub) Query(context.Context, int64) (json.RawMessage, string, erro
 	return nil, "", nil
 }
 
-func (a *actorStub) Submit(context.Context, string, string) (actor.Submission, error) {
+func (a *actorStub) Submit(_ context.Context, _ string, _ string, aggregateID string) (actor.Submission, error) {
 	a.submitCalls++
+	a.lastAggregateID = aggregateID
 	return a.submission, a.submitError
 }

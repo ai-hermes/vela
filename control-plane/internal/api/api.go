@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 )
 
 type RequestStore interface {
-	CreateRequest(context.Context, string, uuid.UUID, string, string) (domain.Request, bool, error)
+	CreateRequest(context.Context, string, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
 	Authenticate(context.Context, string) (string, error)
 	DefaultAgent(context.Context, string) (uuid.UUID, error)
@@ -110,13 +111,31 @@ func (a API) authorize(c *gin.Context) {
 	c.Next()
 }
 
+var aggregateIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+func parseAggregateID(input *string) (string, bool) {
+	if input == nil {
+		return "default", true
+	}
+	if !aggregateIDPattern.MatchString(*input) {
+		return "", false
+	}
+	return *input, true
+}
+
 func (a API) create(c *gin.Context) {
 	var input struct {
-		RequestID string `json:"requestId"`
-		Prompt    string `json:"prompt"`
+		RequestID   string  `json:"requestId"`
+		AggregateID *string `json:"aggregateId"`
+		Prompt      string  `json:"prompt"`
 	}
 	if err := decode(c, &input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	aggregateID, ok := parseAggregateID(input.AggregateID)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
 		return
 	}
 	input.RequestID = strings.TrimSpace(input.RequestID)
@@ -146,7 +165,7 @@ func (a API) create(c *gin.Context) {
 			return
 		}
 	}
-	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, input.Prompt)
+	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt)
 	if errors.Is(err, store.ErrPayloadConflict) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return

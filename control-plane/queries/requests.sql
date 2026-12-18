@@ -1,7 +1,7 @@
 -- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
-    (id, tenant_id, harness_id, request_id, prompt, prompt_hash, agent_id, binding_id, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued')
+    (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash, agent_id, binding_id, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued')
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING;
 
 -- name: GetRequestByNaturalKey :one
