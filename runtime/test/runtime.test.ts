@@ -422,3 +422,145 @@ test("aggregateId conversation mapping survives a hard restart", { timeout: 3000
     assert.notEqual(freshConv, Number(ROOT_CONVERSATION_ID));
   } finally { await second.stop(); }
 });
+
+
+async function* sseFrames(response: Response) {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary: number;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        let event = "";
+        let data = "";
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (event && data) yield { event, data };
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+test("progress stream: auth required and unknown submission returns 404", { timeout: 30000 }, async () => {
+  const actor = await launch("stream-404");
+  try {
+    const unauthorized = await fetch(actor.base + "/submissions/999999/stream");
+    assert.equal(unauthorized.status, 401);
+    const missing = await fetch(actor.base + "/submissions/999999/stream", {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { error: "Unknown submission" });
+  } finally { await actor.stop(); }
+});
+
+test("progress stream: running tool reports elapsedMs, waiting is empty, disconnect cleans up", { timeout: 30000 }, async () => {
+  const actor = await launch("stream-hold", "tool");
+  try {
+    const first = await actor.api("/submissions", { requestId: "stream-hold-1", prompt: "你好🙂" }, 202);
+    const controller = new AbortController();
+    const response = await fetch(`${actor.base}/submissions/${first.submissionId}/stream`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.equal(response.headers.get("cache-control"), "no-cache");
+    const frames: any[] = [];
+    for await (const frame of sseFrames(response)) {
+      assert.equal(frame.event, "progress");
+      const snapshot = JSON.parse(frame.data);
+      frames.push(snapshot);
+      assert.equal(snapshot.submissionId, first.submissionId);
+      assert.ok(["running", "waiting"].includes(snapshot.state));
+      assert.equal(typeof snapshot.updatedAt, "string");
+      assert.ok(!Number.isNaN(Date.parse(snapshot.updatedAt)));
+      const tool = snapshot.tools.find((item: any) => item.name === "text_length");
+      if (snapshot.state === "running" && tool?.status === "running") {
+        assert.equal(typeof tool.elapsedMs, "number");
+        assert.ok(tool.elapsedMs >= 0);
+        for (const key of Object.keys(tool)) {
+          assert.ok(
+            ["callId", "name", "status", "output", "droppedBytes", "droppedLines", "elapsedMs"].includes(key),
+            `unexpected tool field ${key}`,
+          );
+        }
+        break;
+      }
+    }
+    controller.abort();
+    assert.ok(frames.length >= 1);
+    for (let index = 1; index < frames.length; index++) {
+      assert.ok(frames[index].seq > frames[index - 1].seq, JSON.stringify(frames.map((item) => item.seq)));
+    }
+    assert.equal(frames[0].seq, 1);
+    assert.ok(frames.some((snapshot) => snapshot.state === "running"
+      && snapshot.tools.some((tool: any) => tool.name === "text_length" && tool.status === "running")));
+
+    const health = await actor.api("/health");
+    assert.equal(health.state, "ready");
+
+    const second = await actor.api("/submissions", { requestId: "stream-hold-2", prompt: "queued" }, 202);
+    assert.notEqual(second.submissionId, first.submissionId);
+    const waitingResponse = await fetch(`${actor.base}/submissions/${second.submissionId}/stream`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(waitingResponse.status, 200);
+    for await (const frame of sseFrames(waitingResponse)) {
+      const snapshot = JSON.parse(frame.data);
+      assert.equal(snapshot.seq, 1);
+      assert.equal(snapshot.submissionId, second.submissionId);
+      assert.equal(snapshot.state, "waiting");
+      assert.equal(snapshot.thinking, "");
+      assert.equal(snapshot.text, "");
+      assert.deepEqual(snapshot.tools, []);
+      break;
+    }
+  } finally { await actor.stop(); }
+});
+
+test("progress stream: emits snapshots and closes after submission completes", { timeout: 30000 }, async () => {
+  const actor = await launch("stream-done");
+  try {
+    const submitted = await actor.api("/submissions", { requestId: "stream-done-1", prompt: "abcd" }, 202);
+    const response = await fetch(`${actor.base}/submissions/${submitted.submissionId}/stream`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(response.status, 200);
+    const frames: any[] = [];
+    for await (const frame of sseFrames(response)) {
+      assert.equal(frame.event, "progress");
+      const snapshot = JSON.parse(frame.data);
+      frames.push(snapshot);
+      assert.equal(snapshot.submissionId, submitted.submissionId);
+      assert.deepEqual(
+        Object.keys(snapshot).sort(),
+        ["seq", "state", "submissionId", "text", "thinking", "tools", "updatedAt"],
+      );
+      assert.ok(["running", "waiting"].includes(snapshot.state));
+      assert.ok(Array.isArray(snapshot.tools));
+    }
+    assert.ok(frames.length >= 1);
+    for (let index = 1; index < frames.length; index++) {
+      assert.ok(frames[index].seq > frames[index - 1].seq);
+    }
+    assert.equal(frames[0].seq, 1);
+    assert.equal(frames.at(-1).state, "waiting");
+    assert.deepEqual(frames.at(-1).tools, []);
+    const record = await done(actor, submitted.submissionId);
+    assert.equal(answer(record), "length=4");
+  } finally { await actor.stop(); }
+});
