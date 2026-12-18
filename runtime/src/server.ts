@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { AgentRuntime, HttpError } from "./runtime.js";
+import { AgentRuntime, DEFAULT_AGGREGATE_ID, HttpError, isValidAggregateId } from "./runtime.js";
 import { databaseConfig, schemaName } from "./config.js";
 import type { Hold } from "./deterministic.js";
 
@@ -133,7 +133,9 @@ const server = createServer(async (req, res) => {
             input.requestId.length > 200 || typeof input.prompt !== "string" || !input.prompt.trim()) {
           throw new HttpError(400, "requestId (1–200 chars) and prompt are required");
         }
-        result = await readyRuntime().submit(input.requestId, input.prompt);
+        const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
+        if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
+        result = await readyRuntime().submit(input.requestId, input.prompt, aggregateId);
         status = 202;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
