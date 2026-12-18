@@ -128,6 +128,7 @@ export class ProgressFeed {
   private watchTimer?: ReturnType<typeof setTimeout>;
   private listeners?: ProgressListeners;
   private lastLiveSignature?: string;
+  private sawRunning = false;
 
   constructor(
     private readonly h: Harness,
@@ -178,8 +179,16 @@ export class ProgressFeed {
     const signature = JSON.stringify(live);
     if (!force && signature === this.lastLiveSignature) return;
     this.lastLiveSignature = signature;
+    const snapshot = progressSnapshot(live, this.submissionId, this.sequence + 1, this.elapsed, Date.now());
+    if (snapshot.state === "waiting" && this.sawRunning) {
+      // The run this connection was following has ended. Do not flash "waiting"
+      // after the answer: keep the last running snapshot until the status poll
+      // closes the stream (the terminal request frame is authoritative).
+      return;
+    }
     this.sequence += 1;
-    this.listeners.onSnapshot(progressSnapshot(live, this.submissionId, this.sequence, this.elapsed, Date.now()));
+    if (snapshot.state === "running") this.sawRunning = true;
+    this.listeners.onSnapshot(snapshot);
   }
 
   private clearTimers(): void {
