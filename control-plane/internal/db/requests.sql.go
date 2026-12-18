@@ -13,7 +13,7 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -37,12 +37,14 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.AgentID,
 		&i.BindingID,
 		&i.AggregateID,
+		&i.DispatchAttempts,
+		&i.DispatchNextAttemptAt,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
 `
@@ -72,12 +74,32 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.AgentID,
 		&i.BindingID,
 		&i.AggregateID,
+		&i.DispatchAttempts,
+		&i.DispatchNextAttemptAt,
 	)
 	return i, err
 }
 
+const getRequestDispatchState = `-- name: GetRequestDispatchState :one
+SELECT dispatch_attempts, dispatch_next_attempt_at
+FROM vela.agent_requests
+WHERE id = $1
+`
+
+type GetRequestDispatchStateRow struct {
+	DispatchAttempts      int32              `json:"dispatch_attempts"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+}
+
+func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (GetRequestDispatchStateRow, error) {
+	row := q.db.QueryRow(ctx, getRequestDispatchState, id)
+	var i GetRequestDispatchStateRow
+	err := row.Scan(&i.DispatchAttempts, &i.DispatchNextAttemptAt)
+	return i, err
+}
+
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -106,6 +128,8 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.AgentID,
 		&i.BindingID,
 		&i.AggregateID,
+		&i.DispatchAttempts,
+		&i.DispatchNextAttemptAt,
 	)
 	return i, err
 }
@@ -148,7 +172,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 }
 
 const listAdmitted = `-- name: ListAdmitted :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
 FROM vela.agent_requests
 WHERE status = 'admitted' AND id > $1::uuid
 ORDER BY id
@@ -185,6 +209,8 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]V
 			&i.AgentID,
 			&i.BindingID,
 			&i.AggregateID,
+			&i.DispatchAttempts,
+			&i.DispatchNextAttemptAt,
 		); err != nil {
 			return nil, err
 		}
@@ -197,7 +223,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]V
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
 FROM vela.agent_requests
 WHERE tenant_id = $1
   AND agent_id = COALESCE($2::uuid, agent_id)
@@ -254,6 +280,8 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]V
 			&i.AgentID,
 			&i.BindingID,
 			&i.AggregateID,
+			&i.DispatchAttempts,
+			&i.DispatchNextAttemptAt,
 		); err != nil {
 			return nil, err
 		}
@@ -336,4 +364,47 @@ type MarkFailedParams struct {
 func (q *Queries) MarkFailed(ctx context.Context, arg MarkFailedParams) error {
 	_, err := q.db.Exec(ctx, markFailed, arg.ID, arg.Result, arg.LastError)
 	return err
+}
+
+const markQueuedFailed = `-- name: MarkQueuedFailed :execrows
+UPDATE vela.agent_requests
+SET status = 'failed', result = NULL, last_error = $2,
+    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued'
+`
+
+type MarkQueuedFailedParams struct {
+	ID        uuid.UUID   `json:"id"`
+	LastError pgtype.Text `json:"last_error"`
+}
+
+func (q *Queries) MarkQueuedFailed(ctx context.Context, arg MarkQueuedFailedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markQueuedFailed, arg.ID, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordDispatchFailure = `-- name: RecordDispatchFailure :one
+UPDATE vela.agent_requests
+SET dispatch_attempts = dispatch_attempts + 1,
+    dispatch_next_attempt_at = $2,
+    last_error = $3,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued'
+RETURNING dispatch_attempts
+`
+
+type RecordDispatchFailureParams struct {
+	ID                    uuid.UUID          `json:"id"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+	LastError             pgtype.Text        `json:"last_error"`
+}
+
+func (q *Queries) RecordDispatchFailure(ctx context.Context, arg RecordDispatchFailureParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordDispatchFailure, arg.ID, arg.DispatchNextAttemptAt, arg.LastError)
+	var dispatch_attempts int32
+	err := row.Scan(&dispatch_attempts)
+	return dispatch_attempts, err
 }

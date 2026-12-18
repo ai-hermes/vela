@@ -25,6 +25,9 @@ type Config struct {
 	ReconcileInterval   time.Duration
 	PendingMinIdle      time.Duration
 	ActorRequestTimeout time.Duration
+	DispatchMaxAttempts int
+	DispatchRetryBase   time.Duration
+	DispatchRetryMax    time.Duration
 	// Projected Pod identity credential bundle presented to the Substrate
 	// router, and the Service DNS trust bundle that signs its serving
 	// certificate. Both rotate; the client re-reads them per handshake.
@@ -49,6 +52,9 @@ func Load() (Config, error) {
 		ReconcileInterval:   duration("CONTROL_RECONCILE_INTERVAL", time.Second),
 		PendingMinIdle:      duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
 		ActorRequestTimeout: duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		DispatchMaxAttempts: 5,
+		DispatchRetryBase:   duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
+		DispatchRetryMax:    duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
 		ActorClientCert:     env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
 		ActorServerCA:       env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
 	}
@@ -56,6 +62,13 @@ func Load() (Config, error) {
 	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))
 	if err != nil {
 		return Config{}, fmt.Errorf("CONTROL_REDIS_DB: %w", err)
+	}
+	cfg.DispatchMaxAttempts, err = strconv.Atoi(env("CONTROL_DISPATCH_MAX_ATTEMPTS", "5"))
+	if err != nil || cfg.DispatchMaxAttempts < 1 {
+		return Config{}, fmt.Errorf("CONTROL_DISPATCH_MAX_ATTEMPTS must be a positive integer")
+	}
+	if cfg.DispatchRetryMax < cfg.DispatchRetryBase {
+		cfg.DispatchRetryMax = cfg.DispatchRetryBase
 	}
 	switch cfg.Mode {
 	case "all", "api", "relay", "dispatcher", "reconciler", "migrate":

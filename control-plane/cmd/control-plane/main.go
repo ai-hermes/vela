@@ -114,7 +114,7 @@ func main() {
 		run("relay", relay.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "dispatcher" {
-		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, MinIdle: cfg.PendingMinIdle, Logger: logger}
+		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {

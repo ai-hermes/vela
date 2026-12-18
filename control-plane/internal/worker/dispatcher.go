@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -12,12 +13,21 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	defaultMaxAttempts = 5
+	defaultRetryBase   = 2 * time.Second
+	defaultRetryMax    = time.Minute
+	retryNotice        = "dispatch deferred; retrying the pinned Actor"
 )
 
 type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
-	MarkDispatchError(context.Context, uuid.UUID, string) error
+	RecordDispatchFailure(context.Context, uuid.UUID, string, time.Time) (int, error)
+	MarkQueuedFailed(context.Context, uuid.UUID, string) error
 }
 
 type DispatchStream interface {
@@ -27,11 +37,15 @@ type DispatchStream interface {
 }
 
 type Dispatcher struct {
-	Store    DispatchStore
-	Stream   DispatchStream
-	Resolver actor.RequestResolver
-	MinIdle  time.Duration
-	Logger   *slog.Logger
+	Store       DispatchStore
+	Stream      DispatchStream
+	Resolver    actor.RequestResolver
+	MinIdle     time.Duration
+	Logger      *slog.Logger
+	MaxAttempts int
+	RetryBase   time.Duration
+	RetryMax    time.Duration
+	Now         func() time.Time
 }
 
 func (d *Dispatcher) Run(ctx context.Context) error {
@@ -86,45 +100,53 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	idText, ok := stringValue(message.Values["aggregate_id"])
 	if !ok {
 		d.Logger.Error("stream message has no aggregate_id", "message_id", message.ID)
+		d.ack(ctx, message.ID, d.Logger, "ack malformed message")
 		return
 	}
 	id, err := uuid.Parse(idText)
 	if err != nil {
-		d.Logger.Error("stream message has invalid aggregate_id", "message_id", message.ID)
+		d.Logger.Error("stream message has invalid aggregate_id", "message_id", message.ID, "error", err)
+		d.ack(ctx, message.ID, d.Logger, "ack malformed message")
 		return
 	}
 	request, err := d.Store.GetRequestByID(ctx, id)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.Logger.Error("stream message references missing request", "request_id", id, "message_id", message.ID)
+			d.ack(ctx, message.ID, d.Logger, "ack missing request message")
+			return
+		}
 		d.Logger.Error("load request", "request_id", id, "error", err)
 		return
 	}
 	if request.Status == "admitted" || request.Status == "completed" || request.Status == "failed" {
-		if err := d.Stream.Ack(ctx, message.ID); err != nil {
-			d.Logger.Error("ack already admitted request", "request_id", id, "error", err)
-		}
+		d.ack(ctx, message.ID, d.Logger, "ack already admitted request")
 		return
 	}
 	if request.Status != "queued" {
 		d.Logger.Warn("request is not dispatchable", "request_id", id, "status", request.Status)
 		return
 	}
+	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
+		return
+	}
 	runtime, err := d.Resolver.Resolve(ctx, request)
 	if err != nil {
-		d.recordError(ctx, request, fmt.Errorf("resolve pinned route: %w", err))
+		d.recordError(ctx, message, request, fmt.Errorf("resolve pinned route: %w", err))
 		return
 	}
 	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "request_id", request.ID)
 	if err := runtime.Ready(ctx); err != nil {
-		d.recordError(ctx, request, fmt.Errorf("actor ready: %w", err))
+		d.recordError(ctx, message, request, fmt.Errorf("actor ready: %w", err))
 		return
 	}
 	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
 	if err != nil {
-		d.recordError(ctx, request, fmt.Errorf("actor admission: %w", err))
+		d.recordError(ctx, message, request, fmt.Errorf("actor admission: %w", err))
 		return
 	}
 	if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
-		d.recordError(ctx, request, fmt.Errorf("record admission: %w", err))
+		d.recordError(ctx, message, request, fmt.Errorf("record admission: %w", err))
 		return
 	}
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
@@ -132,12 +154,78 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 }
 
-func (d *Dispatcher) recordError(ctx context.Context, request domain.Request, err error) {
+func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, request domain.Request, err error) {
 	d.Logger.Warn("dispatch deferred", "request_id", request.ID, "tenant_id", request.TenantID,
 		"agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
+	maxAttempts := d.maxAttempts()
 	// lastError is exposed by tenant GET/SSE. Detailed transport errors can
 	// include router addresses; retain those only in operator logs.
-	_ = d.Store.MarkDispatchError(ctx, request.ID, "dispatch deferred; retrying the pinned Actor")
+	nextAttemptAt := d.now().Add(d.backoff(request.DispatchAttempts + 1))
+	attempts, storeErr := d.Store.RecordDispatchFailure(ctx, request.ID, retryNotice, nextAttemptAt)
+	if storeErr != nil {
+		if errors.Is(storeErr, pgx.ErrNoRows) {
+			// Another dispatcher or the API already moved the request out of
+			// queued; the message no longer needs redelivery.
+			d.ack(ctx, message.ID, d.Logger, "ack settled request message")
+			return
+		}
+		d.Logger.Error("record dispatch failure", "request_id", request.ID, "error", storeErr)
+		return
+	}
+	if attempts >= maxAttempts {
+		reason := fmt.Sprintf("dispatch failed after %d attempts; the pinned Actor is unavailable", attempts)
+		if failErr := d.Store.MarkQueuedFailed(ctx, request.ID, reason); failErr != nil {
+			d.Logger.Error("mark queued request failed", "request_id", request.ID, "error", failErr)
+			return
+		}
+		d.Logger.Warn("dispatch failed permanently", "request_id", request.ID, "attempts", attempts)
+		d.ack(ctx, message.ID, d.Logger, "ack failed request")
+	}
+}
+
+func (d *Dispatcher) ack(ctx context.Context, id string, logger *slog.Logger, event string) {
+	if err := d.Stream.Ack(ctx, id); err != nil {
+		logger.Error(event, "message_id", id, "error", err)
+	}
+}
+
+func (d *Dispatcher) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func (d *Dispatcher) maxAttempts() int {
+	if d.MaxAttempts > 0 {
+		return d.MaxAttempts
+	}
+	return defaultMaxAttempts
+}
+
+func (d *Dispatcher) backoff(attempts int) time.Duration {
+	base := d.RetryBase
+	if base <= 0 {
+		base = defaultRetryBase
+	}
+	limit := d.RetryMax
+	if limit <= 0 {
+		limit = defaultRetryMax
+	}
+	if limit < base {
+		limit = base
+	}
+	delay := base
+	for i := 1; i < attempts; i++ {
+		if delay >= limit/2 {
+			return limit
+		}
+		delay *= 2
+	}
+	if delay > limit {
+		return limit
+	}
+	return delay
 }
 
 func stringValue(value any) (string, bool) {

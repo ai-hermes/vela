@@ -222,6 +222,40 @@ func (s *Store) MarkDispatchError(ctx context.Context, id uuid.UUID, message str
 	})
 }
 
+func (s *Store) GetDispatchState(ctx context.Context, id uuid.UUID) (int, *time.Time, error) {
+	row, err := s.queries.GetRequestDispatchState(ctx, id)
+	if err != nil {
+		return 0, nil, err
+	}
+	var next *time.Time
+	if row.DispatchNextAttemptAt.Valid {
+		value := row.DispatchNextAttemptAt.Time
+		next = &value
+	}
+	return int(row.DispatchAttempts), next, nil
+}
+
+func (s *Store) RecordDispatchFailure(ctx context.Context, id uuid.UUID, message string, nextAttemptAt time.Time) (int, error) {
+	attempts, err := s.queries.RecordDispatchFailure(ctx, db.RecordDispatchFailureParams{
+		ID: id, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+		LastError: pgtype.Text{String: message, Valid: true},
+	})
+	return int(attempts), err
+}
+
+func (s *Store) MarkQueuedFailed(ctx context.Context, id uuid.UUID, message string) error {
+	rows, err := s.queries.MarkQueuedFailed(ctx, db.MarkQueuedFailedParams{
+		ID: id, LastError: pgtype.Text{String: message, Valid: true},
+	})
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("request %s cannot be failed from queued", id)
+	}
+	return nil
+}
+
 func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {
 	rows, err := s.queries.ListAdmitted(ctx, db.ListAdmittedParams{AfterID: after, BatchLimit: int32(limit)})
 	if err != nil {
@@ -265,6 +299,11 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	}
 	if row.UpdatedAt.Valid {
 		request.UpdatedAt = row.UpdatedAt.Time
+	}
+	request.DispatchAttempts = int(row.DispatchAttempts)
+	if row.DispatchNextAttemptAt.Valid {
+		value := row.DispatchNextAttemptAt.Time
+		request.DispatchNextAttemptAt = &value
 	}
 	return request
 }

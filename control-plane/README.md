@@ -14,11 +14,12 @@ with bounded concurrency and a rotating keyset scan.
 An Actor's UID is part of that binding: the Dispatcher checks the identity the
 Actor reports against the pinned one before dispatching. Recreating a
 Substrate Actor (`kubectl-ate delete actor` + `create actor`) assigns a new UID,
-so the binding no longer matches and every request stays `queued` with
-`lastError = "dispatch deferred; retrying the pinned Actor"`. Change an Actor's
-template with `kubectl-ate update actor --template` instead of recreating it; if
-it was already recreated, update `vela.actor_bindings.actor_uid` and restart the
-Dispatcher and Reconciler. See `runtime/deploy/substrate/README.md`.
+so the binding no longer matches and dispatch retries keep the request `queued`
+with `lastError = "dispatch deferred; retrying the pinned Actor"` until the
+attempt limit is reached, after which the request fails terminally. Change an
+Actor's template with `kubectl-ate update actor --template` instead of recreating
+it; if it was already recreated, update `vela.actor_bindings.actor_uid` and
+restart the Dispatcher and Reconciler. See `runtime/deploy/substrate/README.md`.
 
 ## Request lifecycle
 
@@ -35,6 +36,16 @@ durable submission decides the outcome:
 
 A lost submission is a property of one request, never of the Actor connection,
 so the reconciler keeps going through the rest of the group.
+
+A queued request that fails to dispatch (route resolution, Actor readiness or
+identity, submission, or recording admission) is retried with exponential
+backoff: `CONTROL_DISPATCH_RETRY_BASE` (default `2s`) doubling up to
+`CONTROL_DISPATCH_RETRY_MAX` (default `1m`). Once
+`CONTROL_DISPATCH_MAX_ATTEMPTS` (default `5`) failures have accumulated, the
+request moves `queued → failed` (`failure.kind = actor_failed`), `lastError`
+becomes `dispatch failed after N attempts; the pinned Actor is unavailable`,
+and the Dispatcher ACKs the stream message. Malformed or orphaned stream
+messages are logged and ACKed instead of staying pending.
 
 ## Local startup
 
@@ -70,7 +81,7 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v4, not a default tenant, Agent,
+An empty database migration creates schema v6, not a default tenant, Agent,
 or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
