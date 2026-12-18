@@ -558,7 +558,9 @@ test("progress stream: emits snapshots and closes after submission completes", {
       assert.ok(frames[index].seq > frames[index - 1].seq);
     }
     assert.equal(frames[0].seq, 1);
-    assert.equal(frames.at(-1).state, "waiting");
+    // The stream ends once the submission completes; after the followed run
+    // finishes no trailing "waiting" snapshot is emitted.
+    assert.ok(frames.every((frame) => frame.state === "running"));
     assert.deepEqual(frames.at(-1).tools, []);
     const record = await done(actor, submitted.submissionId);
     assert.equal(answer(record), "length=4");
