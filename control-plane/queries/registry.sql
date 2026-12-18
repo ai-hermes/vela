@@ -50,3 +50,15 @@ SELECT * FROM vela.actor_bindings WHERE tenant_id = $1 AND agent_id = $2;
 -- name: BackfillBinding :exec
 UPDATE vela.agent_requests SET agent_id = $3, binding_id = $4
 WHERE tenant_id = $1 AND harness_id = $2 AND agent_id IS NULL;
+
+-- name: ListTenants :many
+SELECT id, created_at FROM vela.tenants ORDER BY created_at, id;
+
+-- name: GetTenant :one
+SELECT id, created_at FROM vela.tenants WHERE id = $1;
+
+-- name: ListAPIKeys :many
+SELECT id, tenant_id, created_at, revoked_at
+FROM vela.tenant_api_keys
+WHERE tenant_id = $1
+ORDER BY created_at, id;

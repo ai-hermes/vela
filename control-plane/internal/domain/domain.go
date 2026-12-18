@@ -29,6 +29,14 @@ type Request struct {
 	UpdatedAt         time.Time       `json:"updatedAt"`
 }
 
+type RequestFilter struct {
+	AgentID     *uuid.UUID
+	Status      *string
+	AggregateID *string
+	CursorTime  *time.Time
+	CursorID    *uuid.UUID
+}
+
 type QueuedEvent struct {
 	RequestDBID uuid.UUID `json:"requestDbId"`
 	TenantID    string    `json:"tenantId"`

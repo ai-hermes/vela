@@ -54,3 +54,15 @@ type APIKey struct {
 	TenantID string    `json:"tenantId"`
 	Key      string    `json:"key,omitempty"`
 }
+
+type Tenant struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type APIKeySummary struct {
+	ID        uuid.UUID  `json:"id"`
+	TenantID  string     `json:"tenantId"`
+	CreatedAt time.Time  `json:"createdAt"`
+	RevokedAt *time.Time `json:"revokedAt"`
+}

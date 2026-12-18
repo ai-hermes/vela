@@ -23,12 +23,16 @@ import (
 type RequestStore interface {
 	CreateRequest(context.Context, string, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
+	ListRequests(context.Context, string, domain.RequestFilter, int) ([]domain.Request, error)
 	Authenticate(context.Context, string) (string, error)
 	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 	ListAgents(context.Context, string) ([]domain.Agent, error)
 	GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error)
 	CreateTenant(context.Context, string) error
+	ListTenants(context.Context) ([]domain.Tenant, error)
+	GetTenant(context.Context, string) (domain.Tenant, error)
 	IssueKey(context.Context, string) (domain.APIKey, error)
+	ListAPIKeys(context.Context, string) ([]domain.APIKeySummary, error)
 	RevokeKey(context.Context, string, uuid.UUID) error
 	RegisterAgent(context.Context, string, domain.Registration, domain.Binding) (domain.RegisteredAgent, error)
 	SetAgentEnabled(context.Context, string, uuid.UUID, bool) (domain.Agent, error)
@@ -64,11 +68,15 @@ func (a API) Router() http.Handler {
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
 	v1.GET("/agents/:agentId", a.getAgent)
+	v1.GET("/agents/:agentId/requests", a.listAgentRequests)
+	v1.GET("/requests", a.listRequests)
 	v1.GET("/requests/:id", a.get)
 	v1.GET("/requests/:id/events", a.events)
 	admin := router.Group("/admin/v1", a.authorizeAdmin)
 	admin.POST("/tenants", a.createTenant)
+	admin.GET("/tenants", a.listTenants)
 	admin.POST("/tenants/:tenantId/api-keys", a.issueKey)
+	admin.GET("/tenants/:tenantId/api-keys", a.listAPIKeys)
 	admin.DELETE("/tenants/:tenantId/api-keys/:keyId", a.revokeKey)
 	admin.POST("/tenants/:tenantId/agents", a.registerAgent)
 	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
@@ -161,7 +169,7 @@ func (a API) create(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
 		return
 	}
-	c.JSON(http.StatusAccepted, gin.H{"request": request, "created": created})
+	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
 func (a API) get(c *gin.Context) {
@@ -173,7 +181,7 @@ func (a API) get(c *gin.Context) {
 	if !writeRequestError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"request": request})
+	c.JSON(http.StatusOK, gin.H{"request": presentRequest(request, true)})
 }
 
 func (a API) events(c *gin.Context) {
@@ -334,7 +342,7 @@ func terminal(status string) bool {
 }
 
 func writeSSE(writer gin.ResponseWriter, flusher http.Flusher, id string, request domain.Request) error {
-	data, err := json.Marshal(request)
+	data, err := json.Marshal(presentRequest(request, false))
 	if err != nil {
 		return err
 	}

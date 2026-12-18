@@ -132,6 +132,34 @@ func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (
 	return requestFromDB(row), nil
 }
 
+func (s *Store) ListRequests(ctx context.Context, tenantID string, filter domain.RequestFilter, limit int) ([]domain.Request, error) {
+	params := db.ListRequestsParams{TenantID: tenantID, LimitCount: int32(limit)}
+	if filter.AgentID != nil {
+		params.AgentID = uuid.NullUUID{UUID: *filter.AgentID, Valid: true}
+	}
+	if filter.Status != nil {
+		params.Status = pgtype.Text{String: *filter.Status, Valid: true}
+	}
+	if filter.AggregateID != nil {
+		params.AggregateID = pgtype.Text{String: *filter.AggregateID, Valid: true}
+	}
+	if filter.CursorTime != nil {
+		params.CursorCreatedAt = pgtype.Timestamptz{Time: *filter.CursorTime, Valid: true}
+	}
+	if filter.CursorID != nil {
+		params.CursorID = uuid.NullUUID{UUID: *filter.CursorID, Valid: true}
+	}
+	rows, err := s.queries.ListRequests(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	requests := make([]domain.Request, 0, len(rows))
+	for _, row := range rows {
+		requests = append(requests, requestFromDB(row))
+	}
+	return requests, nil
+}
+
 func (s *Store) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Request, error) {
 	row, err := s.queries.GetRequestByID(ctx, id)
 	if err != nil {

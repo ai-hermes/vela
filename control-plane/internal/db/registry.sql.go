@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const authenticateKey = `-- name: AuthenticateKey :one
@@ -182,6 +183,17 @@ func (q *Queries) GetDefaultAgent(ctx context.Context, tenantID string) (uuid.UU
 	return id, err
 }
 
+const getTenant = `-- name: GetTenant :one
+SELECT id, created_at FROM vela.tenants WHERE id = $1
+`
+
+func (q *Queries) GetTenant(ctx context.Context, id string) (VelaTenant, error) {
+	row := q.db.QueryRow(ctx, getTenant, id)
+	var i VelaTenant
+	err := row.Scan(&i.ID, &i.CreatedAt)
+	return i, err
+}
+
 const insertAPIKey = `-- name: InsertAPIKey :exec
 INSERT INTO vela.tenant_api_keys(id, tenant_id, key_hash) VALUES ($1, $2, $3)
 `
@@ -270,6 +282,45 @@ func (q *Queries) InsertTenant(ctx context.Context, id string) error {
 	return err
 }
 
+const listAPIKeys = `-- name: ListAPIKeys :many
+SELECT id, tenant_id, created_at, revoked_at
+FROM vela.tenant_api_keys
+WHERE tenant_id = $1
+ORDER BY created_at, id
+`
+
+type ListAPIKeysRow struct {
+	ID        uuid.UUID          `json:"id"`
+	TenantID  string             `json:"tenant_id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	RevokedAt pgtype.Timestamptz `json:"revoked_at"`
+}
+
+func (q *Queries) ListAPIKeys(ctx context.Context, tenantID string) ([]ListAPIKeysRow, error) {
+	rows, err := q.db.Query(ctx, listAPIKeys, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAPIKeysRow{}
+	for rows.Next() {
+		var i ListAPIKeysRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.CreatedAt,
+			&i.RevokedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgents = `-- name: ListAgents :many
 SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
 `
@@ -291,6 +342,30 @@ func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent,
 			&i.IsDefault,
 			&i.CreatedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenants = `-- name: ListTenants :many
+SELECT id, created_at FROM vela.tenants ORDER BY created_at, id
+`
+
+func (q *Queries) ListTenants(ctx context.Context) ([]VelaTenant, error) {
+	rows, err := q.db.Query(ctx, listTenants)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaTenant{}
+	for rows.Next() {
+		var i VelaTenant
+		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -42,6 +42,24 @@ func (a API) createTenant(c *gin.Context) {
 	}
 }
 
+func (a API) listTenants(c *gin.Context) {
+	tenants, err := a.Store.ListTenants(c.Request.Context())
+	if writeRegistryError(c, err) {
+		c.JSON(http.StatusOK, gin.H{"tenants": tenants})
+	}
+}
+
+func (a API) listAPIKeys(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if _, err := a.Store.GetTenant(c.Request.Context(), tenantID); !writeRegistryError(c, err) {
+		return
+	}
+	keys, err := a.Store.ListAPIKeys(c.Request.Context(), tenantID)
+	if writeRegistryError(c, err) {
+		c.JSON(http.StatusOK, gin.H{"keys": keys})
+	}
+}
+
 func (a API) issueKey(c *gin.Context) {
 	key, err := a.Store.IssueKey(c.Request.Context(), c.Param("tenantId"))
 	if writeRegistryError(c, err) {
