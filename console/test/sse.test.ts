@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ApiError } from '../src/api/client.ts';
 import { parseSSE, streamRequestEvents, type SSEEvent } from '../src/api/sse.ts';
-import type { Request } from '../src/api/types.ts';
+import type { ProgressSnapshot, Request } from '../src/api/types.ts';
 
 function streamFromChunks(chunks: Array<string | Uint8Array>): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -149,4 +149,82 @@ test('streamRequestEvents throws ApiError on non-2xx responses', async () => {
       return true;
     },
   );
+});
+
+
+function makeProgress(seq: number, overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
+  return {
+    seq,
+    submissionId: 139,
+    state: 'running',
+    thinking: '',
+    text: '',
+    tools: [],
+    updatedAt: '2026-12-19T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+test('streamRequestEvents handles progress frames without invoking onEvent', async () => {
+  const queued = makeRequest({ status: 'queued' });
+  const admitted = makeRequest({ status: 'admitted' });
+  const completed = makeRequest({ status: 'completed', answer: { text: 'done' } });
+  const progress = makeProgress(3, {
+    thinking: 'thinking...',
+    text: 'partial',
+    tools: [{ callId: 'call-1', name: 'text_length', status: 'running', elapsedMs: 812 }],
+  });
+
+  const body = streamFromChunks([
+    `event: request\nid: 1-queued\ndata: ${JSON.stringify(queued)}\n\n`,
+    `event: progress\ndata: ${JSON.stringify(progress)}\n\n`,
+    `event: request\nid: 2-admitted\ndata: ${JSON.stringify(admitted)}\n\n`,
+    `event: request\nid: 3-completed\ndata: ${JSON.stringify(completed)}\n\n`,
+    `event: progress\ndata: ${JSON.stringify(makeProgress(4))}\n\n`,
+  ]);
+
+  const fakeFetch: typeof fetch = async () =>
+    new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const requestEvents: string[] = [];
+  const progressEvents: ProgressSnapshot[] = [];
+  await streamRequestEvents({
+    token: 'token',
+    requestId: 'req-1',
+    fetchImpl: fakeFetch,
+    onEvent: (request) => requestEvents.push(request.status),
+    onProgress: (p) => progressEvents.push(p),
+  });
+
+  assert.deepEqual(requestEvents, ['queued', 'admitted', 'completed']);
+  assert.deepEqual(progressEvents, [progress]);
+});
+
+test('streamRequestEvents preserves mixed progress/request order and ignores unknown events', async () => {
+  const queued = makeRequest({ status: 'queued' });
+  const completed = makeRequest({ status: 'completed', answer: { text: 'ok' } });
+  const progress1 = makeProgress(1, { text: 'a' });
+  const progress2 = makeProgress(2, { text: 'ab' });
+
+  const body = streamFromChunks([
+    `event: request\nid: 1-queued\ndata: ${JSON.stringify(queued)}\n\n`,
+    `event: progress\ndata: ${JSON.stringify(progress1)}\n\n`,
+    `event: unknown\ndata: ignore-me\n\n`,
+    `event: progress\ndata: ${JSON.stringify(progress2)}\n\n`,
+    `event: request\nid: 2-completed\ndata: ${JSON.stringify(completed)}\n\n`,
+  ]);
+
+  const fakeFetch: typeof fetch = async () =>
+    new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const order: string[] = [];
+  await streamRequestEvents({
+    token: 'token',
+    requestId: 'req-1',
+    fetchImpl: fakeFetch,
+    onEvent: (request) => order.push(`request:${request.status}`),
+    onProgress: (p) => order.push(`progress:${p.seq}`),
+  });
+
+  assert.deepEqual(order, ['request:queued', 'progress:1', 'progress:2', 'request:completed']);
 });

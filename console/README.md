@@ -31,8 +31,9 @@ npm run dev
 
 - `/` **Playground**：选择 Agent → 输入 prompt、可选 aggregateId（DNS-1123 label，留空为
   `default`）→ 提交请求 → 通过 SSE（fetch + ReadableStream，支持 `Authorization` 与
-  `Last-Event-ID`）跟进到终态，失败时回退轮询。展示 `answer.text` / provider / model，或
-  `failure.kind` / `failure.reason` / `lastError`。不解析 raw `result`。
+  `Last-Event-ID`）跟进到终态，失败时回退轮询；SSE 期间按 `event: progress` 完整快照展示
+  实时进度（排队、思考过程、生成中文本、工具调用输出），终态后以 `answer` 为准。展示
+  `answer.text` / provider / model，或 `failure.kind` / `failure.reason` / `lastError`。不解析 raw `result`。
 - `/requests`：`GET /v1/requests?limit=&status=&aggregateId=&cursor=` 分页表格，支持
   上一页/下一页；后端接口未部署时优雅展示错误。
 - `/agents`：`GET /v1/agents` 列表。
