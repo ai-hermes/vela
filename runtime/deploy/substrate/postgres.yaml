@@ -3,6 +3,19 @@ kind: Namespace
 metadata:
   name: vela-runtime
 ---
+# Actor runtime state (pi-durable harness) must survive the PostgreSQL pod; it
+# used to be an emptyDir.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: vela-runtime
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,6 +23,10 @@ metadata:
   namespace: vela-runtime
 spec:
   replicas: 1
+  # The volume is ReadWriteOnce: a rolling update would start the new pod while
+  # the old one still holds the claim.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: pg-direct-tls
@@ -71,7 +88,8 @@ spec:
       - name: tls
         emptyDir: {}
       - name: data
-        emptyDir: {}
+        persistentVolumeClaim:
+          claimName: postgres-data
 ---
 apiVersion: v1
 kind: Service
