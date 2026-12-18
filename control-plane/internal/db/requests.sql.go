@@ -196,6 +196,75 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]V
 	return items, nil
 }
 
+const listRequests = `-- name: ListRequests :many
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id
+FROM vela.agent_requests
+WHERE tenant_id = $1
+  AND agent_id = COALESCE($2::uuid, agent_id)
+  AND status = COALESCE($3::text, status)
+  AND aggregate_id = COALESCE($4::text, aggregate_id)
+  AND (created_at, id) < (
+      COALESCE($5::timestamptz, 'infinity'::timestamptz),
+      COALESCE($6::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT $7::int
+`
+
+type ListRequestsParams struct {
+	TenantID        string             `json:"tenant_id"`
+	AgentID         uuid.NullUUID      `json:"agent_id"`
+	Status          pgtype.Text        `json:"status"`
+	AggregateID     pgtype.Text        `json:"aggregate_id"`
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        uuid.NullUUID      `json:"cursor_id"`
+	LimitCount      int32              `json:"limit_count"`
+}
+
+func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]VelaAgentRequest, error) {
+	rows, err := q.db.Query(ctx, listRequests,
+		arg.TenantID,
+		arg.AgentID,
+		arg.Status,
+		arg.AggregateID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaAgentRequest{}
+	for rows.Next() {
+		var i VelaAgentRequest
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.HarnessID,
+			&i.RequestID,
+			&i.Prompt,
+			&i.PromptHash,
+			&i.Status,
+			&i.ActorSubmissionID,
+			&i.Result,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.AgentID,
+			&i.BindingID,
+			&i.AggregateID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markAdmitted = `-- name: MarkAdmitted :execrows
 UPDATE vela.agent_requests
 SET status = 'admitted', actor_submission_id = $2, last_error = NULL,

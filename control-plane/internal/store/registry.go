@@ -52,6 +52,45 @@ func (s *Store) IssueKey(ctx context.Context, tenantID string) (domain.APIKey, e
 	return key, nil
 }
 
+func (s *Store) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
+	rows, err := s.queries.ListTenants(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tenants := make([]domain.Tenant, 0, len(rows))
+	for _, row := range rows {
+		tenants = append(tenants, domain.Tenant{ID: row.ID, CreatedAt: row.CreatedAt.Time})
+	}
+	return tenants, nil
+}
+
+func (s *Store) GetTenant(ctx context.Context, id string) (domain.Tenant, error) {
+	row, err := s.queries.GetTenant(ctx, id)
+	if err != nil {
+		return domain.Tenant{}, err
+	}
+	return domain.Tenant{ID: row.ID, CreatedAt: row.CreatedAt.Time}, nil
+}
+
+func (s *Store) ListAPIKeys(ctx context.Context, tenantID string) ([]domain.APIKeySummary, error) {
+	rows, err := s.queries.ListAPIKeys(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]domain.APIKeySummary, 0, len(rows))
+	for _, row := range rows {
+		key := domain.APIKeySummary{
+			ID: row.ID, TenantID: row.TenantID, CreatedAt: row.CreatedAt.Time,
+		}
+		if row.RevokedAt.Valid {
+			value := row.RevokedAt.Time
+			key.RevokedAt = &value
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
 func (s *Store) Authenticate(ctx context.Context, token string) (string, error) {
 	if token == "" || len(token) > 512 {
 		return "", pgx.ErrNoRows

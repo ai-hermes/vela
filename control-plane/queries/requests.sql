@@ -50,3 +50,17 @@ UPDATE vela.agent_requests
 SET status = 'failed', result = $2, last_error = $3,
     updated_at = clock_timestamp()
 WHERE id = $1 AND status = 'admitted';
+
+-- name: ListRequests :many
+SELECT *
+FROM vela.agent_requests
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND agent_id = COALESCE(sqlc.narg(agent_id)::uuid, agent_id)
+  AND status = COALESCE(sqlc.narg(status)::text, status)
+  AND aggregate_id = COALESCE(sqlc.narg(aggregate_id)::text, aggregate_id)
+  AND (created_at, id) < (
+      COALESCE(sqlc.narg(cursor_created_at)::timestamptz, 'infinity'::timestamptz),
+      COALESCE(sqlc.narg(cursor_id)::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(limit_count)::int;
