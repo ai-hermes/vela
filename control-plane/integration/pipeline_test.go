@@ -62,7 +62,13 @@ func TestEndToEndPipelineAndIdempotency(t *testing.T) {
 	}.Router())
 	defer server.Close()
 
-	first := postRequest(t, server.URL, "stable-request", "hello")
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPath := "/v1/agents/" + agentID.String() + "/requests"
+
+	first := postRequest(t, server.URL+agentPath, "stable-request", "hello")
 	requestID := first.Request.ID
 	if !first.Created || first.Request.Status != "queued" {
 		t.Fatalf("unexpected first response: %#v", first)
@@ -76,12 +82,12 @@ func TestEndToEndPipelineAndIdempotency(t *testing.T) {
 	})
 	assertTerminalSSE(t, server.URL, requestID)
 
-	duplicate := postRequest(t, server.URL, "stable-request", "hello")
+	duplicate := postRequest(t, server.URL+agentPath, "stable-request", "hello")
 	if duplicate.Created || duplicate.Request.ID != requestID {
 		t.Fatalf("idempotent retry created a new request: %#v", duplicate)
 	}
 
-	request, err := http.NewRequest(http.MethodPost, server.URL+"/v1/requests",
+	request, err := http.NewRequest(http.MethodPost, server.URL+agentPath,
 		bytes.NewBufferString(`{"requestId":"stable-request","prompt":"different"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -136,6 +142,7 @@ func TestDispatcherReclaimsPendingMessage(t *testing.T) {
 	if err := db.MigrateWithBootstrap(ctx, testBootstrap()); err != nil {
 		t.Fatal(err)
 	}
+	seedTestAPIKey(t, ctx)
 	redisStream, err := stream.Open(ctx, testRedisAddr, "", 0,
 		"test:vela:requests", "test-dispatchers", "replacement-consumer")
 	if err != nil {
@@ -208,7 +215,7 @@ type requestEnvelope struct {
 func postRequest(t *testing.T, baseURL, requestID, prompt string) requestEnvelope {
 	t.Helper()
 	payload, _ := json.Marshal(map[string]string{"requestId": requestID, "prompt": prompt})
-	request, err := http.NewRequest(http.MethodPost, baseURL+"/v1/requests", bytes.NewReader(payload))
+	request, err := http.NewRequest(http.MethodPost, baseURL, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +284,23 @@ func migrateConcurrently(t *testing.T, ctx context.Context, db *store.Store) {
 			t.Fatalf("concurrent migration: %v", err)
 		}
 	}
+	seedTestAPIKey(t, ctx)
+}
+
+// seedTestAPIKey inserts a known API key for the integration tenant, as an
+// operator would through the admin API after migration.
+func seedTestAPIKey(t *testing.T, ctx context.Context) {
+	t.Helper()
+	connection, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close(ctx)
+	if _, err := connection.Exec(ctx,
+		`INSERT INTO vela.tenant_api_keys (id, tenant_id, key_hash) VALUES ($1, 'integration', $2)`,
+		uuid.New(), domain.HashPrompt(testAPIToken)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func resetInfrastructure(t *testing.T, ctx context.Context) {
@@ -305,7 +329,7 @@ func (r fixedResolver) Resolve(context.Context, domain.Request) (actor.Runtime, 
 
 func testBootstrap() []domain.Bootstrap {
 	return []domain.Bootstrap{{
-		TenantID: "integration", Token: testAPIToken,
+		TenantID:     "integration",
 		Registration: domain.Registration{Name: "legacy", ClusterID: "substrate", Atespace: "vela-runtime", ActorName: "runtime-1", CredentialRef: "vela", IsDefault: true},
 		Binding:      domain.Binding{ClusterID: "substrate", Atespace: "vela-runtime", ActorName: "runtime-1", ActorUID: "uid-1", HarnessID: "substrate-vela:vela-runtime/runtime-1", CredentialRef: "vela"},
 	}}

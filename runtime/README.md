@@ -9,9 +9,8 @@ Pinned dependencies: pi-durable / pi-ai / chord `1.8.0`; pg-storage comes from
 includes the ABA fix. The local package is built from unmodified upstream
 source; see `vendor/README.md`. It does not depend on a `/tmp` checkout.
 
-Acceptance status: runtime real-PG tests **7/7**, upstream real-PG tests
-**36/36**, typecheck, OCI image smoke test, real Substrate direct TLS, and
-prepare-then-suspend/resume all pass. See `VERIFICATION.md` and `SUBSTRATE.md`.
+Acceptance: `npm test` (real PostgreSQL + fault injection), typecheck, and the
+OCI image smoke test pass. Real-cluster notes are in `SUBSTRATE.md`.
 
 ## Local run
 

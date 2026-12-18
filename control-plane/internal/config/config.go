@@ -65,9 +65,6 @@ func Load() (Config, error) {
 	if (cfg.Mode == "all" || cfg.Mode == "api") && len(cfg.AdminToken) < 32 {
 		return Config{}, fmt.Errorf("CONTROL_ADMIN_TOKEN must contain at least 32 characters")
 	}
-	if cfg.AdminToken != "" && cfg.AdminToken == os.Getenv("CONTROL_API_TOKEN") {
-		return Config{}, fmt.Errorf("admin and legacy tenant tokens must differ")
-	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
 		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")
 	}

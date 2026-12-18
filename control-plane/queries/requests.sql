@@ -24,13 +24,13 @@ UPDATE vela.agent_requests
 SET status = 'admitted', actor_submission_id = $2, last_error = NULL,
     updated_at = clock_timestamp()
 WHERE id = $1
-  AND status IN ('queued', 'dispatching', 'admitted')
+  AND status IN ('queued', 'admitted')
   AND (actor_submission_id IS NULL OR actor_submission_id = $2);
 
 -- name: MarkDispatchError :exec
 UPDATE vela.agent_requests
 SET last_error = $2, updated_at = clock_timestamp()
-WHERE id = $1 AND status IN ('queued', 'dispatching');
+WHERE id = $1 AND status = 'queued';
 
 -- name: ListAdmitted :many
 SELECT *
