@@ -1,13 +1,36 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { AssistantEntry, Harness, type SubmissionId } from "@earendil-works/pi-durable";
+import {
+  AssistantEntry, Harness, defineDocFamily,
+  type Conversation, type ConversationId, type SubmissionId,
+} from "@earendil-works/pi-durable";
 import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
-import { assertModelCredentials, selectedModel } from "./llm.js";
+import { assertModelCredentials, selectedModel, type ModelSelection } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
+
+export const DEFAULT_AGGREGATE_ID = "default";
+const AGGREGATE_ID_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+export function isValidAggregateId(value: unknown): value is string {
+  return typeof value === "string" && AGGREGATE_ID_PATTERN.test(value);
+}
+
+/**
+ * Session-scoped mapping from aggregateId to the conversation created for it. Session documents are partitioned by
+ * the storage harness_id, so this key never crosses harnesses even when many harnesses share one PG schema.
+ */
+const AggregateConversationDoc = defineDocFamily({
+  kind: "vela.aggregate-conversation",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed: number) => ({ conversationId: seed }),
+  checkpointWhen: () => true,
+});
 
 export class AgentRuntime {
   private pool?: PostgresStoragePool;
@@ -15,6 +38,7 @@ export class AgentRuntime {
   private state: "closed" | "opening" | "ready" | "quiescing" | "sleeping" | "failed" = "closed";
   private tail: Promise<unknown> = Promise.resolve();
   private epoch?: number;
+  private selection?: ModelSelection;
 
   constructor(private options: {
     connection: PoolConfig;
@@ -61,22 +85,13 @@ export class AgentRuntime {
         }
         const h = this.harness;
         const selection = selectedModel();
+        this.selection = selection;
         const root = await h.root(ctx, {
           agent: { model: { provider: selection.provider, modelId: selection.modelId } },
         });
         // root() only applies options when creating the root. An explicit
         // operator selection also migrates an existing durable conversation.
-        let effective = (await root.agent(ctx)).model;
-        if (selection.explicitlyConfigured) {
-          const current = effective;
-          if (current?.provider !== selection.provider || current.modelId !== selection.modelId) {
-            await root.configure({
-              model: { provider: selection.provider, modelId: selection.modelId },
-            }, ctx);
-            effective = { provider: selection.provider, modelId: selection.modelId };
-          }
-        }
-        if (effective) assertModelCredentials(effective);
+        await this.ensureConversationModel(root, selection);
         this.state = "ready";
         void h.closed.then(() => {
           if (this.harness === h && this.state === "ready") this.state = "failed";
@@ -96,15 +111,60 @@ export class AgentRuntime {
     return this.harness;
   }
 
-  submit(requestId: string, prompt: string) {
+  submit(requestId: string, prompt: string, aggregateId: string = DEFAULT_AGGREGATE_ID) {
     return this.serial(async () => {
-      const root = await this.ready().root(ctx);
-      const sub = await root.submit({
+      if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
+      const h = this.ready();
+      const conversation = aggregateId === DEFAULT_AGGREGATE_ID
+        ? await h.root(ctx)
+        : await this.aggregateConversation(h, aggregateId);
+      const sub = await conversation.submit({
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       }, ctx);
       // submit resolves after durable admission; no wait for the model here.
       return { submissionId: sub.id, requestId };
     });
+  }
+
+  /**
+   * Resolve the durable conversation for a non-default aggregateId, creating it (and its mapping) atomically in one
+   * commit on first use. Admission is serialized per runtime and one process owns the harness lease, so concurrent
+   * requests for the same aggregate cannot mint two conversations.
+   */
+  private async aggregateConversation(h: Harness, aggregateId: string): Promise<Conversation> {
+    const selection = this.selection ?? selectedModel();
+    const mapped = await h.snapshot(AggregateConversationDoc, aggregateId, ctx);
+    if (mapped !== undefined) {
+      const existing = await h.conversation(mapped.conversationId as ConversationId, ctx);
+      if (existing) return this.ensureConversationModel(existing, selection);
+    }
+    const created = await h.createConversation({
+      ownership: { kind: "ownerless" },
+      agent: { model: { provider: selection.provider, modelId: selection.modelId } },
+      init: async (tx, conversationId) => {
+        const draft = await tx.doc(AggregateConversationDoc, aggregateId, 0);
+        draft.conversationId = conversationId;
+      },
+    }, ctx);
+    return this.ensureConversationModel(created, selection);
+  }
+
+  /** Same model policy as the root conversation: select on creation, migrate when explicitly configured. */
+  private async ensureConversationModel(
+    conversation: Conversation,
+    selection: ModelSelection,
+  ): Promise<Conversation> {
+    let effective = (await conversation.agent(ctx)).model;
+    if (selection.explicitlyConfigured) {
+      if (effective?.provider !== selection.provider || effective.modelId !== selection.modelId) {
+        await conversation.configure({
+          model: { provider: selection.provider, modelId: selection.modelId },
+        }, ctx);
+        effective = { provider: selection.provider, modelId: selection.modelId };
+      }
+    }
+    if (effective) assertModelCredentials(effective);
+    return conversation;
   }
 
   query(id: number) {

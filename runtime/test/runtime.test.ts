@@ -280,3 +280,145 @@ test("real PG owner fencing rejects old owner even if generation is reset by del
     await b.commit([[{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }]], () => {}, ctx);
   } finally { await a.close(ctx); await b?.close(ctx); await pool.close(); }
 });
+
+async function submissionRows(harnessId: string, ...ids: number[]) {
+  const result = await db.query(
+    `SELECT id, conversation_id FROM "${schema}".submissions WHERE harness_id = $1 AND id = ANY($2::bigint[])`,
+    [harnessId, ids],
+  );
+  return new Map(result.rows.map((row) => [Number(row.id), Number(row.conversation_id)]));
+}
+
+async function conversationText(harnessId: string, conversationId: number) {
+  const result = await db.query(
+    `SELECT record FROM "${schema}".entries WHERE harness_id = $1 AND conversation_id = $2 ORDER BY id`,
+    [harnessId, conversationId],
+  );
+  return result.rows.map((row) => {
+    const messages = Array.isArray(row.record?.model) ? row.record.model : [];
+    return messages.map((message: any) => typeof message.content === "string"
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content.map((item: any) => item.text ?? "").join("")
+        : "").join("");
+  }).join("\n");
+}
+
+test("aggregateId: default uses root; other values isolate conversations and share history", { timeout: 30000 }, async () => {
+  const harnessId = "aggregate-isolation";
+  const actor = await launch(harnessId);
+  try {
+    for (const [index, aggregateId] of ["Bad", "", "-bad", "bad-", "a_b", "a.b", "a/b", "a".repeat(64), 123, null].entries()) {
+      const result = await actor.api("/submissions", {
+        requestId: `invalid-${index}`, prompt: "x", aggregateId,
+      }, 400);
+      assert.match(result.error, /aggregateId/);
+    }
+
+    const rootImplicit = await actor.api("/submissions", { requestId: "root-implicit", prompt: "aa" }, 202);
+    const rootExplicit = await actor.api("/submissions", {
+      requestId: "root-explicit", prompt: "bbbbb", aggregateId: "default",
+    }, 202);
+    assert.equal(answer(await done(actor, rootImplicit.submissionId)), "length=2");
+    assert.equal(answer(await done(actor, rootExplicit.submissionId)), "length=5");
+    const rootRows = await submissionRows(harnessId, rootImplicit.submissionId, rootExplicit.submissionId);
+    assert.deepEqual([...rootRows.values()], [Number(ROOT_CONVERSATION_ID), Number(ROOT_CONVERSATION_ID)]);
+
+    const alphaFirst = await actor.api("/submissions", {
+      requestId: "alpha-1", prompt: "alpha-one", aggregateId: "alpha",
+    }, 202);
+    assert.equal(answer(await done(actor, alphaFirst.submissionId)), "length=9");
+    const alphaSecond = await actor.api("/submissions", {
+      requestId: "alpha-2", prompt: "alpha-two", aggregateId: "alpha",
+    }, 202);
+    assert.equal(answer(await done(actor, alphaSecond.submissionId)), "length=9");
+    const alphaRows = await submissionRows(harnessId, alphaFirst.submissionId, alphaSecond.submissionId);
+    const [alphaFirstConv, alphaSecondConv] = [...alphaRows.values()];
+    assert.equal(alphaFirstConv, alphaSecondConv);
+    assert.notEqual(alphaFirstConv, Number(ROOT_CONVERSATION_ID));
+
+    const gammaRequests = await Promise.all(Array.from({ length: 6 }, (_, index) =>
+      actor.api("/submissions", { requestId: `gamma-${index}`, prompt: "g", aggregateId: "gamma" }, 202)));
+    for (const request of gammaRequests) await done(actor, request.submissionId);
+    const gammaRows = await submissionRows(harnessId, ...gammaRequests.map((item) => item.submissionId));
+    assert.equal(new Set(gammaRows.values()).size, 1);
+    const gammaConv = [...gammaRows.values()][0];
+    assert.notEqual(gammaConv, Number(ROOT_CONVERSATION_ID));
+    assert.notEqual(gammaConv, alphaFirstConv);
+
+    const beta = await actor.api("/submissions", {
+      requestId: "beta-1", prompt: "beta-one", aggregateId: "beta",
+    }, 202);
+    assert.equal(answer(await done(actor, beta.submissionId)), "length=8");
+    const betaConv = (await submissionRows(harnessId, beta.submissionId)).get(beta.submissionId)!;
+    assert.notEqual(betaConv, alphaFirstConv);
+    assert.notEqual(betaConv, gammaConv);
+    assert.notEqual(betaConv, Number(ROOT_CONVERSATION_ID));
+
+    const alphaText = await conversationText(harnessId, alphaFirstConv);
+    assert.match(alphaText, /alpha-one/);
+    assert.match(alphaText, /alpha-two/);
+    assert.doesNotMatch(alphaText, /beta-one/);
+    const betaText = await conversationText(harnessId, betaConv);
+    assert.match(betaText, /beta-one/);
+    assert.doesNotMatch(betaText, /alpha-one|alpha-two/);
+
+    const long63 = `a${"b".repeat(61)}c`;
+    const longRequest = await actor.api("/submissions", {
+      requestId: "long-label", prompt: "ccc", aggregateId: long63,
+    }, 202);
+    assert.equal(answer(await done(actor, longRequest.submissionId)), "length=3");
+
+    const duplicate = await Promise.all(Array.from({ length: 4 }, () =>
+      actor.api("/submissions", { requestId: "alpha-dup", prompt: "dup", aggregateId: "alpha" }, 202)));
+    assert.equal(new Set(duplicate.map((item) => item.submissionId)).size, 1);
+    assert.equal(
+      (await submissionRows(harnessId, duplicate[0].submissionId)).get(duplicate[0].submissionId),
+      alphaFirstConv,
+    );
+  } finally { await actor.stop(); }
+});
+
+test("aggregateId conversation mapping survives a hard restart", { timeout: 30000 }, async () => {
+  const harnessId = "aggregate-restart";
+  const first = await launch(harnessId);
+  let before: number;
+  try {
+    const submitted = await first.api("/submissions", {
+      requestId: "before-restart", prompt: "first-prompt", aggregateId: "sticky",
+    }, 202);
+    assert.equal(answer(await done(first, submitted.submissionId)), "length=12");
+    before = (await submissionRows(harnessId, submitted.submissionId)).get(submitted.submissionId)!;
+    assert.notEqual(before, Number(ROOT_CONVERSATION_ID));
+    await terminate(first.child, "SIGKILL");
+    await eventually(async () => {
+      const result = await db.query(
+        `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = $1`,
+        [harnessId],
+      );
+      return result.rows[0]?.expired ? true : undefined;
+    });
+  } finally { await first.stop(); }
+
+  const second = await launch(harnessId);
+  try {
+    assert.ok(second.ready.epoch > first.ready.epoch);
+    const submitted = await second.api("/submissions", {
+      requestId: "after-restart", prompt: "second-prompt", aggregateId: "sticky",
+    }, 202);
+    assert.equal(answer(await done(second, submitted.submissionId)), "length=13");
+    const after = (await submissionRows(harnessId, submitted.submissionId)).get(submitted.submissionId)!;
+    assert.equal(after, before);
+    const text = await conversationText(harnessId, before);
+    assert.match(text, /first-prompt/);
+    assert.match(text, /second-prompt/);
+
+    const fresh = await second.api("/submissions", {
+      requestId: "after-restart-fresh", prompt: "fresh", aggregateId: "fresh",
+    }, 202);
+    assert.equal(answer(await done(second, fresh.submissionId)), "length=5");
+    const freshConv = (await submissionRows(harnessId, fresh.submissionId)).get(fresh.submissionId)!;
+    assert.notEqual(freshConv, before);
+    assert.notEqual(freshConv, Number(ROOT_CONVERSATION_ID));
+  } finally { await second.stop(); }
+});

@@ -148,7 +148,7 @@ cannot select another Harness through the request.
 
 | Endpoint | Semantics |
 | --- | --- |
-| `POST /submissions` | `{requestId,prompt}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
+| `POST /submissions` | `{requestId,prompt,aggregateId?}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
 | `GET /submissions/:id` | Returns durable submission state; includes `answerEntry` once done |
 | `GET /health` | `200` when ready, `503` otherwise; includes the current epoch |
 | `POST /prepare-sleep` | Closes admission, closes Harness/storage/pool; returns `409` if work is running or a future wake point exists |
@@ -160,12 +160,33 @@ only one live writer. HTTP admission and lifecycle operations for the same
 Harness are serialized; running work does not hold the HTTP queue lock.
 Follow-up inputs use the Harness `followUp` queue.
 
-`requestId` is scoped to the current Harness root conversation; duplicate
-requests return the original submission. This stage keeps upstream
-first-write-wins behavior: the same ID with a different prompt does not create
-a new task and does not yet return a payload-conflict `409`. Clients must
-retry only identical input; integrating with the BFF requires adding payload
-digest validation to the durable idempotency contract.
+`requestId` is scoped to the conversation that admits the request; duplicate
+requests in that conversation return the original submission. This stage keeps
+upstream first-write-wins behavior: the same ID with a different prompt does
+not create a new task and does not yet return a payload-conflict `409`. Clients
+must retry only identical input; integrating with the BFF requires adding
+payload digest validation to the durable idempotency contract.
+
+`aggregateId` is an optional DNS-1123 label (1–63 chars,
+`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`). Omitted defaults to `"default"`.
+Invalid values (including an explicit empty string) return
+`400 {"error":"invalid aggregateId"}` before admission.
+
+- `"default"` uses the Harness root conversation (`ROOT_CONVERSATION_ID`), so
+existing durable root history and existing clients keep working unchanged.
+- Every other `aggregateId` maps to one dedicated conversation inside the same
+Harness. Requests with the same `aggregateId` are serialized through that
+conversation and share its history; different values get separate
+conversations and model contexts.
+- The `(harnessId, aggregateId) → conversationId` mapping is stored durably in
+the Harness's session document family (`vela.aggregate-conversation`), which
+is partitioned by `harness_id` in PostgreSQL. It survives Actor restarts and
+suspend/resume, and the mapping is created atomically with the conversation in
+one commit; admission is serialized so concurrent requests cannot create two
+conversations for one aggregate.
+- A new aggregate conversation selects the same model as the root conversation
+(`selectedModel()`), and an explicit operator selection also configures an
+existing aggregate conversation when its persisted model differs.
 
 `202` means durable admission only — not tool completion, and certainly not
 exactly-once external side effects. If a Dispatcher ACKs on this response,
