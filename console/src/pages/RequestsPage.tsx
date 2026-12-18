@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import { listRequests } from '../api/client';
 import {
@@ -202,6 +203,7 @@ export function RequestsPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>status</TableHead>
+                <TableHead>id</TableHead>
                 <TableHead>agent</TableHead>
                 <TableHead>aggregateId</TableHead>
                 <TableHead>promptPreview</TableHead>
@@ -212,14 +214,14 @@ export function RequestsPage() {
             <TableBody>
               {loading && items.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                  <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                     正在加载…
                   </TableCell>
                 </TableRow>
               )}
               {!loading && !error && items.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                  <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                     暂无请求
                   </TableCell>
                 </TableRow>
@@ -228,6 +230,15 @@ export function RequestsPage() {
                 <TableRow key={item.id}>
                   <TableCell>
                     <StatusBadge status={item.status} />
+                  </TableCell>
+                  <TableCell>
+                    <Link
+                      to={`/requests/${encodeURIComponent(item.id)}`}
+                      className="font-mono text-xs underline underline-offset-4"
+                      title={item.id}
+                    >
+                      {item.id}
+                    </Link>
                   </TableCell>
                   <TableCell className="max-w-40">
                     <div className="truncate" title={item.agentId}>

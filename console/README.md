@@ -35,10 +35,14 @@ npm run dev
   实时进度（排队、思考过程、生成中文本、工具调用输出），终态后以 `answer` 为准。展示
   `answer.text` / provider / model，或 `failure.kind` / `failure.reason` / `lastError`。不解析 raw `result`。
 - `/requests`：`GET /v1/requests?limit=&status=&aggregateId=&cursor=` 分页表格，支持
-  上一页/下一页；后端接口未部署时优雅展示错误。
-- `/agents`：`GET /v1/agents` 列表。
-- `/admin`：admin token → `GET /admin/v1/tenants` 与
-  `GET /admin/v1/tenants/:tenantId/api-keys`，401/404 友好提示。
+  上一页/下一页；后端接口未部署时优雅展示错误。点击 id 进入请求详情。
+- `/requests/:id`：`GET /v1/requests/:id` 请求详情页（含完整 prompt 与复制按钮、answer、
+  failure、lastError，原始 result 仅折叠诊断显示），支持刷新与返回列表；404/错误单独提示。
+- `/agents`：`GET /v1/agents` 列表；配置 admin token 后可通过行内按钮启用/禁用
+  （`PATCH /admin/v1/tenants/:tenantId/agents/:agentId`）。
+- `/admin`：admin token → 租户列表/创建（`POST /admin/v1/tenants`）、API key 列表/签发
+  （`POST .../api-keys`，明文 key 仅展示一次且不持久化）/撤销（`DELETE .../api-keys/:keyId`），
+  401/404 友好提示。
 
 ## 脚本
 
@@ -56,6 +60,6 @@ src/
   api/          types.ts（契约类型）、client.ts（fetch 封装）、sse.ts（SSE 解析器）
   stores/       auth（sessionStorage token）、agents、playground（Zustand）
   components/   Layout、StatusBadge、TokenRequired、ui/（button/input/textarea/card/badge/select/table/label）
-  pages/        PlaygroundPage、RequestsPage、AgentsPage、AdminPage
+  pages/        PlaygroundPage、RequestsPage、RequestDetailPage、AgentsPage、AdminPage
 test/           sse.test.ts
 ```
