@@ -104,7 +104,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 		return
 	}
-	if request.Status != "queued" && request.Status != "dispatching" {
+	if request.Status != "queued" {
 		d.Logger.Warn("request is not dispatchable", "request_id", id, "status", request.Status)
 		return
 	}

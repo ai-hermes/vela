@@ -24,7 +24,6 @@ type RequestStore interface {
 	CreateRequest(context.Context, string, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
 	Authenticate(context.Context, string) (string, error)
-	DefaultAgent(context.Context, string) (uuid.UUID, error)
 	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 	ListAgents(context.Context, string) ([]domain.Agent, error)
 	GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error)
@@ -62,7 +61,6 @@ func (a API) Router() http.Handler {
 	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	router.GET("/readyz", a.ready)
 	v1 := router.Group("/v1", a.authorize)
-	v1.POST("/requests", a.create)
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
 	v1.GET("/agents/:agentId", a.getAgent)
@@ -147,23 +145,9 @@ func (a API) create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "requestId must be at most 200 characters and prompt is required"})
 		return
 	}
-	var agentID uuid.UUID
-	var err error
-	if c.Param("agentId") == "" {
-		agentID, err = a.Store.DefaultAgent(c.Request.Context(), tenant(c))
-		if errors.Is(err, pgx.ErrNoRows) {
-			c.JSON(http.StatusConflict, gin.H{"error": "no default agent configured; use /v1/agents/:agentId/requests"})
-			return
-		}
-		if !writeRegistryError(c, err) {
-			return
-		}
-	} else {
-		var ok bool
-		agentID, ok = pathUUID(c, "agentId")
-		if !ok {
-			return
-		}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
 	}
 	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt)
 	if errors.Is(err, store.ErrPayloadConflict) {

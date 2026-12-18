@@ -118,7 +118,6 @@ before opening a DB transaction. It may wake the Actor but submits no task.
 The database arbitrates concurrent registration; a conflict leaves no partial
 Agent. Actor coordinates/UID and Harness are exclusive even after disabling.
 Bindings cannot be deleted or changed. This API does not provision Actors.
-Only one explicitly registered default Agent is allowed per tenant.
 
 Tenant endpoints:
 
@@ -127,7 +126,6 @@ Tenant endpoints:
 | `GET /v1/agents` | List authenticated tenant's Agents |
 | `GET /v1/agents/:agentId` | Agent state, no routing configuration |
 | `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","aggregateId":"default","prompt":"你好🙂"}` |
-| `POST /v1/requests` | Legacy endpoint; requires an explicit default Agent |
 | `GET /v1/requests/:id` | Read durable state |
 | `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
 
@@ -141,9 +139,8 @@ another outbox; a different prompt or `aggregateId` returns 409. Missing
 `"default"`, and an explicit empty or invalid value returns
 `400 {"error":"invalid aggregateId"}`.
 Disabling an Agent prevents new requests (409), but identical retries and
-historical execution/GET/SSE continue. No default Agent returns 409, not an
-implicit selection. Cross-tenant resources return 404; invalid/revoked keys
-return 401. SSE checks key validity every poll and closes upon revocation;
+historical execution/GET/SSE continue. Cross-tenant resources return 404;
+invalid/revoked keys return 401. SSE checks key validity every poll and closes upon revocation;
 already persisted work is not cancelled.
 
 New tenant keys contain 32 cryptographically random bytes. Only SHA-256 hashes
@@ -187,8 +184,7 @@ Integration tests target only dedicated local test PG/Redis. They cover
 same-number Actor submissions, tenant boundaries, atomic registration,
 request/outbox idempotency, key revocation/SSE, immutable routes, migration
 rollback, pending reclaim, and reconciliation scan fairness.
-Cluster scripts and operational steps are in `deploy/kubernetes/`;
-observed results are in [VERIFICATION.md](VERIFICATION.md).
+Operational steps are in `deploy/kubernetes/`.
 
 This is control-plane logical isolation, not production isolation of
 untrusted tenants. RLS, independent DB roles, enforced NetworkPolicy, OIDC,

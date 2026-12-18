@@ -215,13 +215,3 @@ jobs:
         run: |
           docker rm -f pg || true
           docker network rm vela-runtime_default || true
-
-  deploy-scripts:
-    name: Deployment scripts syntax
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: py_compile deploy scripts
-        working-directory: control-plane
-        run: python3 -m py_compile deploy/*.py

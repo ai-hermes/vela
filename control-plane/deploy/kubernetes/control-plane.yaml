@@ -189,8 +189,7 @@ data:
       "atespace": "vela-runtime",
       "actorName": "runtime-1",
       "credentialRef": "vela",
-      "isDefault": true,
-      "legacyTokenEnv": "CONTROL_API_TOKEN"
+      "isDefault": true
     }]
 ---
 apiVersion: apps/v1

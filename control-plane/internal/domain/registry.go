@@ -45,10 +45,8 @@ type RegisteredAgent struct {
 type Bootstrap struct {
 	TenantID string `json:"tenantId"`
 	Registration
-	LegacyTokenEnv string `json:"legacyTokenEnv"`
 	// Filled by an authenticated probe before opening the migration transaction.
 	Binding Binding `json:"-"`
-	Token   string  `json:"-"`
 }
 
 type APIKey struct {

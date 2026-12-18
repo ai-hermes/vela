@@ -74,13 +74,6 @@ func main() {
 					os.Exit(1)
 				}
 				mappings[i].Binding = binding
-				if mappings[i].LegacyTokenEnv != "" {
-					mappings[i].Token = os.Getenv(mappings[i].LegacyTokenEnv)
-					if len(mappings[i].Token) < 16 || mappings[i].Token == cfg.AdminToken {
-						logger.Error("missing or invalid legacy tenant token")
-						os.Exit(1)
-					}
-				}
 			}
 		}
 		if err := db.MigrateWithBootstrap(ctx, mappings); err != nil {

@@ -12,9 +12,8 @@ Enterprise-grade, high-availability managed Agent runtime: durable execution on
 | [`control-plane/`](control-plane/README.md) | Gin BFF / control plane (Go): tenant authentication, Agent registry and routing, PostgreSQL outbox, Redis Streams dispatch and reconciliation |
 | [`runtime/`](runtime/README.md) | Agent runtime (TypeScript): `pi-durable` Harness + `pg-storage` inside a Substrate Actor, shared external PostgreSQL, calling AgentGateway through `pi-ai` |
 
-Both modules build and deploy independently. Detailed docs, verification
-records, and deployment manifests live in each directory (`README.md`,
-`SUBSTRATE.md`, `VERIFICATION.md`, and `deploy/`).
+Both modules build and deploy independently. Detailed docs and deployment
+manifests live in each directory (`README.md`, `SUBSTRATE.md`, and `deploy/`).
 
 ## Local quick start
 

@@ -110,6 +110,7 @@ func newRegistry(t *testing.T) (context.Context, *store.Store, *httptest.Server)
 	if err := db.MigrateWithBootstrap(ctx, testBootstrap()); err != nil {
 		t.Fatal(err)
 	}
+	seedTestAPIKey(t, ctx)
 	server := httptest.NewServer(api.API{Store: db, Health: db, AdminToken: adminToken, Prober: fakeProber{}, EventPollInterval: 10 * time.Millisecond}.Router())
 	t.Cleanup(server.Close)
 	return ctx, db, server
@@ -139,7 +140,6 @@ func TestRegistryTenantIsolationAndDynamicPipeline(t *testing.T) {
 	call(t, server.URL, "POST", "/v1/agents/"+a.Agent.ID.String()+"/requests", otherKey.Key, map[string]string{"prompt": "hello"}, 404, nil)
 	call(t, server.URL, "GET", "/admin/v1/tenants/integration/agents", testAPIToken, nil, 401, nil)
 	call(t, server.URL, "GET", "/v1/agents", adminToken, nil, 401, nil)
-	call(t, server.URL, "POST", "/v1/requests", otherKey.Key, map[string]string{"prompt": "hello"}, 409, nil)
 	call(t, server.URL, "POST", "/v1/agents/"+a.Agent.ID.String()+"/requests", testAPIToken,
 		map[string]string{"prompt": "hello", "tenantId": "other"}, 400, nil)
 
@@ -225,7 +225,7 @@ func TestAggregateIDValidationDefaultAndIdempotency(t *testing.T) {
 		strings.Repeat("a", 64),
 	}
 	for _, aggregateID := range invalid {
-		for _, path := range []string{"/v1/requests", agentPath} {
+		for _, path := range []string{agentPath} {
 			raw, _ := json.Marshal(map[string]string{
 				"requestId": "invalid", "prompt": "hello", "aggregateId": aggregateID,
 			})
@@ -288,23 +288,23 @@ func TestAggregateIDValidationDefaultAndIdempotency(t *testing.T) {
 		Request domain.Request `json:"request"`
 		Created bool           `json:"created"`
 	}
-	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+	call(t, server.URL, "POST", agentPath, testAPIToken,
 		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-a"}, 202, &explicit)
 	if !explicit.Created || explicit.Request.AggregateID != "team-a" {
 		t.Fatalf("explicit aggregateId response = %#v", explicit)
 	}
-	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+	call(t, server.URL, "POST", agentPath, testAPIToken,
 		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-a"}, 202, &retry)
 	if retry.Created || retry.Request.ID != explicit.Request.ID || retry.Request.AggregateID != "team-a" {
 		t.Fatalf("same payload retry = %#v", retry)
 	}
-	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+	call(t, server.URL, "POST", agentPath, testAPIToken,
 		map[string]string{"requestId": "grouped", "prompt": "hello", "aggregateId": "team-b"}, 409, nil)
-	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+	call(t, server.URL, "POST", agentPath, testAPIToken,
 		map[string]string{"requestId": "grouped", "prompt": "changed", "aggregateId": "team-a"}, 409, nil)
 
 	maxLabel := strings.Repeat("a", 63)
-	call(t, server.URL, "POST", "/v1/requests", testAPIToken,
+	call(t, server.URL, "POST", agentPath, testAPIToken,
 		map[string]string{"requestId": "max-label", "prompt": "hello", "aggregateId": maxLabel}, 202, &explicit)
 	if explicit.Request.AggregateID != maxLabel {
 		t.Fatalf("max label aggregateId = %q", explicit.Request.AggregateID)
@@ -407,7 +407,7 @@ func TestKeyRevocationClosesSSE(t *testing.T) {
 		t.Fatal("revoked SSE stayed open")
 	}
 	call(t, server.URL, "GET", "/v1/requests/"+req.ID.String(), key.Key, nil, 401, nil)
-	call(t, server.URL, "POST", "/v1/requests", key.Key, map[string]string{"prompt": "hello"}, 401, nil)
+	call(t, server.URL, "POST", "/v1/agents/"+id.String()+"/requests", key.Key, map[string]string{"prompt": "hello"}, 401, nil)
 	if _, err := db.Authenticate(ctx, testAPIToken); err != nil {
 		t.Fatal("revoking one key affected other key")
 	}

@@ -47,8 +47,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
 | `createdAt` / `updatedAt` | timestamp | |
 
-`status` values `dispatching` exists in the database constraint but is never
-written; clients must not wait for or display it.
+`status` is one of the four values above; there are no other states.
 
 ## 3. Derived fields
 
@@ -93,7 +92,6 @@ The Actor's `detail` payload is never exposed; it stays in operator logs.
 | Method / path | Behavior |
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Liveness; readiness pings PostgreSQL. |
-| `POST /v1/requests` | Legacy submit through the tenant's default Agent; `409` when none exists. |
 | `POST /v1/agents/:agentId/requests` | Submit. Body `{"requestId","aggregateId","prompt"}` — `requestId` and `aggregateId` are optional. |
 | `GET /v1/agents` | `{"agents":[Agent]}`. |
 | `GET /v1/agents/:agentId` | `{"agent":Agent}`. |
@@ -225,7 +223,6 @@ deltas, thinking content, or tool progress (section 9).
 ## 9. Not in this contract
 
 - Dispatcher retry limits, backoff, and a dead-letter stream.
-- Removal of the unused `dispatching` status.
 - A read-only path for `runtime.query()`.
 - Rate limiting and audit logging.
 - An OpenAPI document and generated client types.
