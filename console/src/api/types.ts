@@ -1,0 +1,117 @@
+export type RequestStatus = 'queued' | 'admitted' | 'completed' | 'failed';
+
+export interface Agent {
+  id: string;
+  tenantId: string;
+  name: string;
+  enabled: boolean;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface AgentListResponse {
+  agents: Agent[];
+}
+
+export interface AgentResponse {
+  agent: Agent;
+}
+
+export interface Answer {
+  text: string;
+  provider?: string;
+  model?: string;
+}
+
+export type FailureKind = 'unanswered' | 'unknown_submission' | 'actor_failed';
+
+export interface Failure {
+  kind: FailureKind;
+  reason?: string;
+}
+
+/** Control-plane Request object (docs/api-contract.md §2). */
+export interface Request {
+  id: string;
+  tenantId: string;
+  agentId: string;
+  harnessId: string;
+  requestId: string;
+  aggregateId: string;
+  promptHash: string;
+  promptPreview: string;
+  promptTruncated: boolean;
+  /** Present only in GET /v1/requests/:id. */
+  prompt?: string;
+  status: RequestStatus;
+  actorSubmissionId?: number;
+  answer?: Answer;
+  failure?: Failure;
+  /** Raw Actor JSON, diagnostics only. Never parsed by the UI. */
+  result?: unknown;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RequestResponse {
+  request: Request;
+}
+
+export interface RequestListResponse {
+  items: Request[];
+  nextCursor: string | null;
+}
+
+export interface SubmitRequestInput {
+  prompt: string;
+  aggregateId?: string;
+  requestId?: string;
+}
+
+export interface SubmitRequestResponse {
+  request: Request;
+  created: boolean;
+}
+
+export interface RequestListQuery {
+  agentId?: string;
+  status?: RequestStatus | '';
+  aggregateId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface Tenant {
+  id: string;
+  createdAt: string;
+}
+
+export interface TenantsResponse {
+  tenants: Tenant[];
+}
+
+export interface APIKey {
+  id: string;
+  tenantId: string;
+  createdAt: string;
+  revokedAt?: string | null;
+}
+
+export interface APIKeysResponse {
+  keys: APIKey[];
+}
+
+export const REQUEST_STATUSES: RequestStatus[] = ['queued', 'admitted', 'completed', 'failed'];
+
+export const TERMINAL_STATUSES: RequestStatus[] = ['completed', 'failed'];
+
+export function isTerminalStatus(status: string | undefined): boolean {
+  return status === 'completed' || status === 'failed';
+}
+
+export const AGGREGATE_ID_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+export function isValidAggregateId(value: string): boolean {
+  return AGGREGATE_ID_PATTERN.test(value);
+}
