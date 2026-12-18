@@ -1,5 +1,5 @@
 import { ApiError } from './client.ts';
-import type { Request } from './types.ts';
+import type { ProgressSnapshot, Request } from './types.ts';
 import { isTerminalStatus } from './types.ts';
 
 export interface SSEEvent {
@@ -119,6 +119,7 @@ export interface StreamRequestEventsOptions {
   signal?: AbortSignal;
   baseUrl?: string;
   onEvent: (request: Request, eventId?: string) => void;
+  onProgress?: (progress: ProgressSnapshot) => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -167,6 +168,17 @@ export async function streamRequestEvents(options: StreamRequestEventsOptions): 
   }
 
   for await (const event of parseSSE(response.body)) {
+    if (event.event === 'progress') {
+      if (!options.onProgress) continue;
+      let progress: ProgressSnapshot;
+      try {
+        progress = JSON.parse(event.data) as ProgressSnapshot;
+      } catch {
+        continue;
+      }
+      options.onProgress(progress);
+      continue;
+    }
     if (event.event !== 'request') continue;
     let request: Request;
     try {

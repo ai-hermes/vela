@@ -2,7 +2,13 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Loader2, Play, RotateCcw } from 'lucide-react';
 import { submitRequest, getRequest } from '../api/client';
 import { streamRequestEvents } from '../api/sse';
-import { isTerminalStatus, isValidAggregateId, type Request as VelaRequest } from '../api/types';
+import {
+  isTerminalStatus,
+  isValidAggregateId,
+  type ProgressSnapshot,
+  type ProgressTool,
+  type Request as VelaRequest,
+} from '../api/types';
 import { useAuthStore } from '../stores/auth';
 import { useAgentsStore } from '../stores/agents';
 import { usePlaygroundStore } from '../stores/playground';
@@ -28,6 +34,96 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
       { once: true },
     );
   });
+}
+
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function ToolRow({ tool }: { tool: ProgressTool }) {
+  const droppedBytes = tool.droppedBytes ?? 0;
+  const droppedLines = tool.droppedLines ?? 0;
+  const truncated = droppedBytes > 0 || droppedLines > 0;
+  return (
+    <div className="rounded-md border bg-muted/20 p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">{tool.name || tool.callId}</span>
+        <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">{tool.status}</span>
+        {typeof tool.elapsedMs === 'number' && (
+          <span className="text-muted-foreground">{formatElapsed(tool.elapsedMs)}</span>
+        )}
+      </div>
+      {tool.output && (
+        <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-background/60 p-2 text-xs">
+          {tool.output}
+        </pre>
+      )}
+      {truncated && (
+        <div className="mt-1 text-[11px] text-amber-700">
+          输出已截断
+          {droppedBytes > 0 ? `（丢弃 ${droppedBytes} 字节` : '（'}
+          {droppedBytes > 0 && droppedLines > 0 ? '，' : ''}
+          {droppedLines > 0 ? `丢弃 ${droppedLines} 行` : ''}
+          ）
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProgressPanel({ progress }: { progress: ProgressSnapshot }) {
+  const { state, thinking, text, tools } = progress;
+  const waiting = state === 'waiting';
+  const hasThinking = Boolean(thinking);
+  const hasText = Boolean(text);
+  const hasTools = tools.length > 0;
+  if (!waiting && !hasThinking && !hasText && !hasTools) return null;
+
+  return (
+    <div className="space-y-3 rounded-md border bg-muted/10 p-3">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Loader2 className="h-3 w-3 animate-spin" />
+        <span>实时进度</span>
+        {state && <span className="rounded bg-muted px-1.5 py-0.5">{state}</span>}
+      </div>
+
+      {waiting && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          已排队，等待前一条请求完成
+        </div>
+      )}
+
+      {hasThinking && (
+        <div className="space-y-1">
+          <div className="text-xs text-muted-foreground">思考过程</div>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background/60 p-3 text-xs">
+            {thinking}
+          </pre>
+        </div>
+      )}
+
+      {hasText && (
+        <div className="space-y-1">
+          <div className="text-xs text-muted-foreground">生成中</div>
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-background/60 p-3 text-sm">
+            {text}
+          </pre>
+        </div>
+      )}
+
+      {hasTools && (
+        <div className="space-y-1.5">
+          <div className="text-xs text-muted-foreground">工具调用</div>
+          <div className="space-y-1.5">
+            {tools.map((tool, index) => (
+              <ToolRow key={tool.callId || `${tool.name}-${index}`} tool={tool} />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function AnswerPanel({ request }: { request: VelaRequest }) {
@@ -91,12 +187,14 @@ export function PlaygroundPage() {
   const resetAgents = useAgentsStore((s) => s.reset);
 
   const request = usePlaygroundStore((s) => s.request);
+  const progress = usePlaygroundStore((s) => s.progress);
   const created = usePlaygroundStore((s) => s.created);
   const submitting = usePlaygroundStore((s) => s.submitting);
   const following = usePlaygroundStore((s) => s.following);
   const error = usePlaygroundStore((s) => s.error);
   const followError = usePlaygroundStore((s) => s.followError);
   const setRequest = usePlaygroundStore((s) => s.setRequest);
+  const setProgress = usePlaygroundStore((s) => s.setProgress);
   const setCreated = usePlaygroundStore((s) => s.setCreated);
   const setSubmitting = usePlaygroundStore((s) => s.setSubmitting);
   const setFollowing = usePlaygroundStore((s) => s.setFollowing);
@@ -108,6 +206,8 @@ export function PlaygroundPage() {
   const [prompt, setPrompt] = useState('');
   const [aggregateId, setAggregateId] = useState('');
   const abortRef = useRef<AbortController | null>(null);
+  const lastSeqRef = useRef(0);
+  const [live, setLive] = useState(false);
 
   useEffect(() => {
     if (token) {
@@ -145,6 +245,7 @@ export function PlaygroundPage() {
     abortRef.current = controller;
     setFollowing(true);
     setFollowError('');
+    setLive(true);
     let lastEventId: string | undefined;
     let sseError: unknown = null;
 
@@ -157,6 +258,11 @@ export function PlaygroundPage() {
         onEvent: (next, eventId) => {
           if (eventId) lastEventId = eventId;
           setRequest(next);
+        },
+        onProgress: (p) => {
+          if (p.seq <= lastSeqRef.current) return;
+          lastSeqRef.current = p.seq;
+          setProgress(p);
         },
       });
 
@@ -178,10 +284,12 @@ export function PlaygroundPage() {
     if (controller.signal.aborted) return;
     const latest = usePlaygroundStore.getState().request;
     if (latest && isTerminalStatus(latest.status)) {
+      setLive(false);
       setFollowing(false);
       return;
     }
 
+    setLive(false);
     setFollowError(
       sseError
         ? `SSE 不可用（${errorMessage(sseError)}），切换为轮询`
@@ -192,7 +300,10 @@ export function PlaygroundPage() {
     } catch (err) {
       if (!controller.signal.aborted) setFollowError(errorMessage(err));
     } finally {
-      if (!controller.signal.aborted) setFollowing(false);
+      if (!controller.signal.aborted) {
+        setLive(false);
+        setFollowing(false);
+      }
     }
   };
 
@@ -223,6 +334,8 @@ export function PlaygroundPage() {
 
     setSubmitting(true);
     setCreated(null);
+    setProgress(null);
+    lastSeqRef.current = 0;
     try {
       const response = await submitRequest(token, agentId, {
         prompt: trimmedPrompt,
@@ -240,6 +353,8 @@ export function PlaygroundPage() {
 
   const onReset = () => {
     abortRef.current?.abort();
+    lastSeqRef.current = 0;
+    setLive(false);
     reset();
     setPrompt('');
   };
@@ -395,6 +510,10 @@ export function PlaygroundPage() {
                   {formatTimestamp(request.updatedAt)}
                 </div>
               </div>
+
+              {live && !isTerminalStatus(request.status) && progress && (
+                <ProgressPanel progress={progress} />
+              )}
 
               {pendingHint && (
                 <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">

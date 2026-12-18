@@ -54,6 +54,26 @@ export interface Request {
   updatedAt: string;
 }
 
+export interface ProgressTool {
+  callId: string;
+  name: string;
+  status: 'pending' | 'running' | 'sleeping' | 'waiting' | 'done' | string;
+  output?: string;
+  droppedBytes?: number;
+  droppedLines?: number;
+  elapsedMs?: number;
+}
+
+export interface ProgressSnapshot {
+  seq: number;
+  submissionId: number;
+  state: 'running' | 'waiting' | string;
+  thinking: string;
+  text: string;
+  tools: ProgressTool[];
+  updatedAt: string;
+}
+
 export interface RequestResponse {
   request: Request;
 }
