@@ -49,6 +49,11 @@ type Config struct {
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
+	// MetricsEnabled toggles GET /metrics on the HTTP API.
+	MetricsEnabled bool
+	// MetricsListenAddr, when non-empty, exposes /metrics on a dedicated
+	// listener for every control-plane process (including worker-only modes).
+	MetricsListenAddr string
 }
 
 func Load() (Config, error) {
@@ -81,8 +86,13 @@ func Load() (Config, error) {
 		FailedRetryBase:       duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
 		FailedRetryMax:        duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
 		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
+		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
 	}
 	var err error
+	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.IdleSuspendAfter, err = durationAllowZero("CONTROL_IDLE_SUSPEND_AFTER", 10*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -188,6 +198,18 @@ func cookieSecureMode(name, fallback string) (string, error) {
 	default:
 		return "", fmt.Errorf("%s must be one of auto, true, false", name)
 	}
+}
+
+func boolEnv(name string, fallback bool) (bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", name)
+	}
+	return parsed, nil
 }
 
 func nonNegativeInt(name string, fallback int) (int, error) {

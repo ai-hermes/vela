@@ -1,0 +1,291 @@
+// Package metrics owns the control-plane Prometheus registry and its
+// low-cardinality instrument definitions. It intentionally avoids tenant,
+// agent, request, and aggregate identifiers as label values.
+package metrics
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+// Histogram buckets cover typical API latencies and provisioning timings.
+var defaultBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+// Metrics holds one isolated Prometheus registry and its collectors.
+type Metrics struct {
+	Registry *prometheus.Registry
+
+	HTTPRequests        *prometheus.CounterVec
+	HTTPRequestDuration *prometheus.HistogramVec
+
+	RequestsSubmitted *prometheus.CounterVec
+	RequestsTerminal  *prometheus.CounterVec
+
+	DispatchAttempts prometheus.Counter
+	DispatchFailures *prometheus.CounterVec
+	DispatchDeferred *prometheus.CounterVec
+
+	ProvisionTotal             *prometheus.CounterVec
+	ProvisionDuration          prometheus.Histogram
+	AggregateResumeTotal       *prometheus.CounterVec
+	AggregateSuspendTotal      *prometheus.CounterVec
+	AggregateEgressUpdateTotal *prometheus.CounterVec
+	ProvisioningReclaimed      prometheus.Counter
+	FailedRetryTotal           *prometheus.CounterVec
+
+	SSEConnectionsActive prometheus.Gauge
+}
+
+// New builds a fresh registry with Go/process collectors and all Vela
+// instruments. Each call is independent, which keeps tests isolated.
+func New() *Metrics {
+	registry := prometheus.NewRegistry()
+	m := &Metrics{
+		Registry: registry,
+		HTTPRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_http_requests_total",
+			Help: "Total HTTP requests handled by the control-plane API.",
+		}, []string{"method", "route", "status"}),
+		HTTPRequestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "vela_http_request_duration_seconds",
+			Help:    "HTTP request latency in seconds.",
+			Buckets: defaultBuckets,
+		}, []string{"method", "route"}),
+		RequestsSubmitted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_requests_submitted_total",
+			Help: "Total requests created by the API, partitioned by isolation policy.",
+		}, []string{"isolation_policy"}),
+		RequestsTerminal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_requests_terminal_total",
+			Help: "Total requests marked terminal by the reconciler.",
+		}, []string{"status"}),
+		DispatchAttempts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_dispatch_attempts_total",
+			Help: "Total dispatcher attempts to submit queued requests.",
+		}),
+		DispatchFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_dispatch_failures_total",
+			Help: "Total dispatcher failures by low-cardinality reason.",
+		}, []string{"reason"}),
+		DispatchDeferred: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_dispatch_deferred_total",
+			Help: "Total dispatcher attempts deferred for retry by reason.",
+		}, []string{"reason"}),
+		ProvisionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_provision_total",
+			Help: "Total dedicated actor provisioning outcomes.",
+		}, []string{"outcome"}),
+		ProvisionDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "vela_provision_duration_seconds",
+			Help:    "End-to-end dedicated actor provisioning duration in seconds.",
+			Buckets: defaultBuckets,
+		}),
+		AggregateResumeTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_resume_total",
+			Help: "Total dedicated aggregate resume outcomes.",
+		}, []string{"outcome"}),
+		AggregateSuspendTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_suspend_total",
+			Help: "Total dedicated aggregate suspend outcomes.",
+		}, []string{"outcome"}),
+		AggregateEgressUpdateTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_egress_update_total",
+			Help: "Total dedicated aggregate egress policy update outcomes.",
+		}, []string{"outcome"}),
+		ProvisioningReclaimed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_provisioning_reclaimed_total",
+			Help: "Total expired dedicated provisioning leases reclaimed.",
+		}),
+		FailedRetryTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_failed_retry_total",
+			Help: "Total automatic retries of failed dedicated aggregates.",
+		}, []string{"outcome"}),
+		SSEConnectionsActive: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_sse_connections_active",
+			Help: "Current number of active SSE progress streams.",
+		}),
+	}
+	registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		m.HTTPRequests,
+		m.HTTPRequestDuration,
+		m.RequestsSubmitted,
+		m.RequestsTerminal,
+		m.DispatchAttempts,
+		m.DispatchFailures,
+		m.DispatchDeferred,
+		m.ProvisionTotal,
+		m.ProvisionDuration,
+		m.AggregateResumeTotal,
+		m.AggregateSuspendTotal,
+		m.AggregateEgressUpdateTotal,
+		m.ProvisioningReclaimed,
+		m.FailedRetryTotal,
+		m.SSEConnectionsActive,
+	)
+	m.initSeries()
+	return m
+}
+
+// initSeries materializes the finite label sets at zero so a scrape always
+// exposes every documented metric, including before the first event.
+func (m *Metrics) initSeries() {
+	for _, route := range []string{"/healthz", "/metrics"} {
+		m.HTTPRequests.WithLabelValues("GET", route, "200")
+		m.HTTPRequestDuration.WithLabelValues("GET", route)
+	}
+	for _, policy := range []string{"shared", "dedicated"} {
+		m.RequestsSubmitted.WithLabelValues(policy)
+	}
+	for _, status := range []string{"completed", "failed"} {
+		m.RequestsTerminal.WithLabelValues(status)
+	}
+	for _, reason := range []string{"resolve", "ready", "admission", "resume", "other"} {
+		m.DispatchFailures.WithLabelValues(reason)
+		m.DispatchDeferred.WithLabelValues(reason)
+	}
+	for _, outcome := range []string{"success", "failed", "quota", "capacity", "timeout"} {
+		m.ProvisionTotal.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"success", "failed", "capacity"} {
+		m.AggregateResumeTotal.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"success", "busy", "failed"} {
+		m.AggregateSuspendTotal.WithLabelValues(outcome)
+		m.AggregateEgressUpdateTotal.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"success", "failed", "skipped"} {
+		m.FailedRetryTotal.WithLabelValues(outcome)
+	}
+}
+
+// Handler returns the Prometheus text exposition handler for this registry.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{})
+}
+
+// Gatherer returns the registry as a prometheus.Gatherer.
+func (m *Metrics) Gatherer() prometheus.Gatherer { return m.Registry }
+
+var (
+	defaultOnce sync.Once
+	defaultM    *Metrics
+)
+
+// Default returns the process-wide metrics singleton used by background
+// workers and package-level helpers.
+func Default() *Metrics {
+	defaultOnce.Do(func() { defaultM = New() })
+	return defaultM
+}
+
+// Handler exposes the default registry.
+func Handler() http.Handler { return Default().Handler() }
+
+// GinMiddleware records HTTP request count and latency using the matched
+// route template (never raw paths with identifiers). Unmatched requests are
+// normalized to "unmatched".
+func (m *Metrics) GinMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		route := c.FullPath()
+		if route == "" {
+			route = "unmatched"
+		}
+		m.ObserveHTTP(c.Request.Method, route, c.Writer.Status(), time.Since(start))
+	}
+}
+
+// ObserveHTTP records one HTTP request using normalized label values.
+func (m *Metrics) ObserveHTTP(method, route string, status int, duration time.Duration) {
+	if route == "" {
+		route = "unmatched"
+	}
+	if status == 0 {
+		status = http.StatusOK
+	}
+	method = normalizeMethod(method)
+	statusLabel := strconv.Itoa(status)
+	m.HTTPRequests.WithLabelValues(method, route, statusLabel).Inc()
+	m.HTTPRequestDuration.WithLabelValues(method, route).Observe(duration.Seconds())
+}
+
+func normalizeMethod(method string) string {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+		return strings.ToUpper(method)
+	default:
+		return "OTHER"
+	}
+}
+
+func normalizeOneOf(value string, allowed ...string) string {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return value
+		}
+	}
+	return "other"
+}
+
+// Package-level helpers instrument background components with the default
+// registry. API handlers use the injected *Metrics when provided.
+
+func IncRequestSubmitted(isolationPolicy string) {
+	Default().RequestsSubmitted.WithLabelValues(normalizeOneOf(isolationPolicy, "shared", "dedicated")).Inc()
+}
+
+func IncRequestTerminal(status string) {
+	Default().RequestsTerminal.WithLabelValues(normalizeOneOf(status, "completed", "failed")).Inc()
+}
+
+func IncDispatchAttempt() { Default().DispatchAttempts.Inc() }
+
+func IncDispatchFailure(reason string) {
+	Default().DispatchFailures.WithLabelValues(normalizeOneOf(reason, "resolve", "ready", "admission", "resume", "other")).Inc()
+}
+
+func IncDispatchDeferred(reason string) {
+	Default().DispatchDeferred.WithLabelValues(normalizeOneOf(reason, "resolve", "ready", "admission", "resume", "other")).Inc()
+}
+
+func ObserveProvision(outcome string, duration time.Duration) {
+	m := Default()
+	m.ProvisionTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed", "quota", "capacity", "timeout")).Inc()
+	m.ProvisionDuration.Observe(duration.Seconds())
+}
+
+func IncAggregateResume(outcome string) {
+	Default().AggregateResumeTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed", "capacity")).Inc()
+}
+
+func IncAggregateSuspend(outcome string) {
+	Default().AggregateSuspendTotal.WithLabelValues(normalizeOneOf(outcome, "success", "busy", "failed")).Inc()
+}
+
+func IncAggregateEgressUpdate(outcome string) {
+	Default().AggregateEgressUpdateTotal.WithLabelValues(normalizeOneOf(outcome, "success", "busy", "failed")).Inc()
+}
+
+func AddProvisioningReclaimed(count int) {
+	if count > 0 {
+		Default().ProvisioningReclaimed.Add(float64(count))
+	}
+}
+
+func IncFailedRetry(outcome string) {
+	Default().FailedRetryTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed", "skipped")).Inc()
+}
+
+func IncSSEConnectionsActive() { Default().SSEConnectionsActive.Inc() }
+func DecSSEConnectionsActive() { Default().SSEConnectionsActive.Dec() }

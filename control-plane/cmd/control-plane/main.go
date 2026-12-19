@@ -17,6 +17,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
@@ -134,6 +135,26 @@ func main() {
 			}
 		}()
 	}
+	if cfg.MetricsEnabled && cfg.MetricsListenAddr != "" {
+		metricsServer := &http.Server{
+			Addr:              cfg.MetricsListenAddr,
+			Handler:           metrics.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		run("metrics", func(context.Context) error {
+			err := metricsServer.ListenAndServe()
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		})
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
+		}()
+	}
 	if cfg.Mode == "all" || cfg.Mode == "relay" {
 		relay := &worker.Relay{Store: db, Stream: redisStream, Interval: cfg.PollInterval, Logger: logger}
 		run("relay", relay.Run)
@@ -160,6 +181,7 @@ func main() {
 				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
+				MetricsDisabled: !cfg.MetricsEnabled,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,

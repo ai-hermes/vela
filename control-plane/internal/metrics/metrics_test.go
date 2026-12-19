@@ -1,0 +1,150 @@
+package metrics
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+func scrape(t *testing.T, m *Metrics) (int, string, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	m.Handler().ServeHTTP(rec, req)
+	return rec.Code, rec.Header().Get("Content-Type"), rec.Body.String()
+}
+
+func TestHandlerExposesRegistry(t *testing.T) {
+	m := New()
+	code, contentType, body := scrape(t, m)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d", code)
+	}
+	if !strings.Contains(contentType, "text/plain") {
+		t.Fatalf("content-type = %q", contentType)
+	}
+	for _, name := range []string{
+		"vela_http_requests_total",
+		"vela_http_request_duration_seconds",
+		"vela_requests_submitted_total",
+		"vela_requests_terminal_total",
+		"vela_dispatch_attempts_total",
+		"vela_dispatch_failures_total",
+		"vela_dispatch_deferred_total",
+		"vela_provision_total",
+		"vela_provision_duration_seconds",
+		"vela_aggregate_resume_total",
+		"vela_aggregate_suspend_total",
+		"vela_aggregate_egress_update_total",
+		"vela_provisioning_reclaimed_total",
+		"vela_failed_retry_total",
+		"vela_sse_connections_active",
+		"go_goroutines",
+	} {
+		if !strings.Contains(body, name) {
+			t.Errorf("metrics output missing %s", name)
+		}
+	}
+}
+
+func TestGinMiddlewareNormalizesRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	m := New()
+	router := gin.New()
+	router.Use(m.GinMiddleware())
+	router.GET("/v1/requests/:id", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	uuidValue := "3f1d8e4a-6f0f-4f43-9d8f-2f7a4f3a1b2c"
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/requests/"+uuidValue, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := testutil.ToFloat64(m.HTTPRequests.WithLabelValues("GET", "/v1/requests/:id", "200")); got != 1 {
+		t.Fatalf("matched route counter = %v, want 1", got)
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/no/such/"+uuidValue, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched status = %d", rec.Code)
+	}
+	if got := testutil.ToFloat64(m.HTTPRequests.WithLabelValues("GET", "unmatched", "404")); got != 1 {
+		t.Fatalf("unmatched route counter = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.HTTPRequests.WithLabelValues("GET", "/v1/requests/:id", "200")); got != 1 {
+		t.Fatalf("unmatched request changed matched counter: %v", got)
+	}
+
+	_, _, body := scrape(t, m)
+	if strings.Contains(body, uuidValue) {
+		t.Fatal("raw UUID leaked into metrics labels")
+	}
+	if !strings.Contains(body, `route="/v1/requests/:id"`) {
+		t.Fatal("normalized route label missing")
+	}
+	if !strings.Contains(body, `route="unmatched"`) {
+		t.Fatal("unmatched route label missing")
+	}
+}
+
+func TestObserveHTTPMethodAndDuration(t *testing.T) {
+	m := New()
+	m.ObserveHTTP("BREW", "/custom", 0, 25*time.Millisecond)
+	if got := testutil.ToFloat64(m.HTTPRequests.WithLabelValues("OTHER", "/custom", "200")); got != 1 {
+		t.Fatalf("normalized method counter = %v, want 1", got)
+	}
+	families, err := m.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, family := range families {
+		if family.GetName() != "vela_http_request_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if metric.GetHistogram().GetSampleCount() == 1 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("histogram observation was not recorded")
+	}
+}
+
+func TestPackageHelpersUseDefaultRegistry(t *testing.T) {
+	m := Default()
+	beforeSSE := testutil.ToFloat64(m.SSEConnectionsActive)
+	IncSSEConnectionsActive()
+	if got := testutil.ToFloat64(m.SSEConnectionsActive); got != beforeSSE+1 {
+		t.Fatalf("SSE gauge = %v, want %v", got, beforeSSE+1)
+	}
+	DecSSEConnectionsActive()
+	if got := testutil.ToFloat64(m.SSEConnectionsActive); got != beforeSSE {
+		t.Fatalf("SSE gauge after dec = %v, want %v", got, beforeSSE)
+	}
+
+	beforeSubmitted := testutil.ToFloat64(m.RequestsSubmitted.WithLabelValues("dedicated"))
+	IncRequestSubmitted("dedicated")
+	if got := testutil.ToFloat64(m.RequestsSubmitted.WithLabelValues("dedicated")); got != beforeSubmitted+1 {
+		t.Fatalf("submitted counter = %v, want %v", got, beforeSubmitted+1)
+	}
+	beforeQuota := testutil.ToFloat64(m.ProvisionTotal.WithLabelValues("quota"))
+	ObserveProvision("quota", time.Millisecond)
+	if got := testutil.ToFloat64(m.ProvisionTotal.WithLabelValues("quota")); got != beforeQuota+1 {
+		t.Fatalf("provision quota counter = %v, want %v", got, beforeQuota+1)
+	}
+	// Unknown label values must collapse into "other" rather than creating
+	// unbounded series.
+	IncDispatchFailure("tenant-specific-error")
+	if got := testutil.ToFloat64(m.DispatchFailures.WithLabelValues("other")); got < 1 {
+		t.Fatalf("unexpected reason did not normalize to other: %v", got)
+	}
+}

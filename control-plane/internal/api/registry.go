@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/gin-gonic/gin"
 )
@@ -40,8 +41,12 @@ func (a API) createTenant(c *gin.Context) {
 		return
 	}
 	input.ID = strings.TrimSpace(input.ID)
-	if writeRegistryError(c, a.Store.CreateTenant(c.Request.Context(), input.ID)) {
+	err := a.Store.CreateTenant(c.Request.Context(), input.ID)
+	if ok := writeRegistryError(c, err); ok {
+		audit.Log(a.logger(), "tenant.create", audit.ResultSuccess, "tenant_id", input.ID)
 		c.JSON(http.StatusCreated, gin.H{"id": input.ID})
+	} else {
+		audit.Log(a.logger(), "tenant.create", audit.ResultFailure, "tenant_id", input.ID, "error", audit.Error(err))
 	}
 }
 
@@ -64,23 +69,34 @@ func (a API) listAPIKeys(c *gin.Context) {
 }
 
 func (a API) issueKey(c *gin.Context) {
-	key, err := a.Store.IssueKey(c.Request.Context(), c.Param("tenantId"))
-	if writeRegistryError(c, err) {
+	tenantID := c.Param("tenantId")
+	key, err := a.Store.IssueKey(c.Request.Context(), tenantID)
+	if ok := writeRegistryError(c, err); ok {
+		audit.Log(a.logger(), "api_key.issue", audit.ResultSuccess, "tenant_id", tenantID, "key_id", key.ID.String())
 		c.JSON(http.StatusCreated, key)
+	} else {
+		audit.Log(a.logger(), "api_key.issue", audit.ResultFailure, "tenant_id", tenantID, "error", audit.Error(err))
 	}
 }
 
 func (a API) revokeKey(c *gin.Context) {
+	tenantID := c.Param("tenantId")
 	id, ok := pathUUID(c, "keyId")
 	if !ok {
+		audit.Log(a.logger(), "api_key.revoke", audit.ResultFailure, "tenant_id", tenantID)
 		return
 	}
-	if writeRegistryError(c, a.Store.RevokeKey(c.Request.Context(), c.Param("tenantId"), id)) {
+	err := a.Store.RevokeKey(c.Request.Context(), tenantID, id)
+	if ok := writeRegistryError(c, err); ok {
+		audit.Log(a.logger(), "api_key.revoke", audit.ResultSuccess, "tenant_id", tenantID, "key_id", id.String())
 		c.Status(http.StatusNoContent)
+	} else {
+		audit.Log(a.logger(), "api_key.revoke", audit.ResultFailure, "tenant_id", tenantID, "key_id", id.String(), "error", audit.Error(err))
 	}
 }
 
 func (a API) registerAgent(c *gin.Context) {
+	tenantID := c.Param("tenantId")
 	var input domain.Registration
 	if decode(c, &input) != nil || strings.TrimSpace(input.Name) == "" || len(input.Name) > 200 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid registration"})
@@ -93,7 +109,14 @@ func (a API) registerAgent(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid isolationPolicy"})
 		return
 	}
+	actorName := input.ActorName
+	if actorName == "" {
+		actorName = input.Name
+	}
 	if a.Prober == nil {
+		audit.Log(a.logger(), "agent.register", audit.ResultFailure,
+			"tenant_id", tenantID, "actor_name", actorName, "isolation_policy", input.IsolationPolicy,
+			"error", "registration probe is unavailable")
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "registration probe is unavailable"})
 		return
 	}
@@ -101,11 +124,21 @@ func (a API) registerAgent(c *gin.Context) {
 	defer cancel()
 	binding, err := a.Prober.Probe(ctx, input)
 	if !writeRegistryError(c, err) {
+		audit.Log(a.logger(), "agent.register", audit.ResultFailure,
+			"tenant_id", tenantID, "actor_name", actorName, "isolation_policy", input.IsolationPolicy,
+			"error", audit.Error(err))
 		return
 	}
-	result, err := a.Store.RegisterAgent(ctx, c.Param("tenantId"), input, binding)
-	if writeRegistryError(c, err) {
+	result, err := a.Store.RegisterAgent(ctx, tenantID, input, binding)
+	if ok := writeRegistryError(c, err); ok {
+		audit.Log(a.logger(), "agent.register", audit.ResultSuccess,
+			"tenant_id", tenantID, "agent_id", result.Agent.ID.String(), "actor_name", actorName,
+			"isolation_policy", result.Agent.IsolationPolicy)
 		c.JSON(http.StatusCreated, result)
+	} else {
+		audit.Log(a.logger(), "agent.register", audit.ResultFailure,
+			"tenant_id", tenantID, "actor_name", actorName, "isolation_policy", input.IsolationPolicy,
+			"error", audit.Error(err))
 	}
 }
 
@@ -154,9 +187,17 @@ func (a API) setAgentEnabled(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "only enabled is accepted and required"})
 		return
 	}
-	agent, err := a.Store.SetAgentEnabled(c.Request.Context(), c.Param("tenantId"), id, *input.Enabled)
-	if writeRegistryError(c, err) {
+	tenantID := c.Param("tenantId")
+	agent, err := a.Store.SetAgentEnabled(c.Request.Context(), tenantID, id, *input.Enabled)
+	event := "agent.disable"
+	if *input.Enabled {
+		event = "agent.enable"
+	}
+	if ok := writeRegistryError(c, err); ok {
+		audit.Log(a.logger(), event, audit.ResultSuccess, "tenant_id", tenantID, "agent_id", id.String())
 		c.JSON(http.StatusOK, gin.H{"agent": agent})
+	} else {
+		audit.Log(a.logger(), event, audit.ResultFailure, "tenant_id", tenantID, "agent_id", id.String(), "error", audit.Error(err))
 	}
 }
 
