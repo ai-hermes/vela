@@ -1,0 +1,489 @@
+import { create } from 'zustand';
+import { ApiError, listAgents, listRequests, submitRequest } from '@/api/client';
+import { streamRequestEvents } from '@/api/sse';
+import { isTerminalStatus, type ProgressSnapshot, type VelaRequest } from '@/api/types';
+import { AGENTS, INITIAL_SESSIONS } from '@/data/mock';
+import { mockStream, type StreamEvent } from '@/data/stream';
+import {
+  agentFromVela,
+  formatTimestamp,
+  groupSessions,
+  newAggregateId,
+  newRequestId,
+  progressBlocks,
+  sessionFromRequests,
+  sessionStatus,
+  terminalBlocks,
+} from '@/data/vela';
+import type { Agent, AssistantMessage, Block, Message, Session } from '@/data/types';
+import { useAuthStore } from './auth';
+import { useUiStore } from './ui';
+
+export type DataSourceMode = 'mock' | 'vela';
+
+interface ChatState {
+  mode: DataSourceMode;
+  ready: boolean;
+  agents: Agent[];
+  sessions: Session[];
+  streamingSessionId: string | null;
+  loadingSessionId: string | null;
+  error: string | null;
+
+  init: () => Promise<void>;
+  setMode: (mode: DataSourceMode) => Promise<void>;
+  refreshHistory: () => Promise<void>;
+  loadSession: (sessionId: string) => Promise<void>;
+  startSession: (prompt: string, agentId: string) => Promise<string>;
+  sendInSession: (sessionId: string, prompt: string) => Promise<void>;
+  removeSession: (sessionId: string) => void;
+  abort: () => void;
+}
+
+let controller: AbortController | null = null;
+
+function uid(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function nowLabel(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function patchSession(
+  sessions: Session[],
+  sessionId: string,
+  patch: (session: Session) => Session,
+): Session[] {
+  return sessions.map((session) => (session.id === sessionId ? patch(session) : session));
+}
+
+function patchAssistant(
+  sessions: Session[],
+  sessionId: string,
+  messageId: string,
+  patch: (message: AssistantMessage) => AssistantMessage,
+): Session[] {
+  return patchSession(sessions, sessionId, (session) => ({
+    ...session,
+    messages: session.messages.map((message) =>
+      message.id === messageId && message.role === 'assistant' ? patch(message) : message,
+    ),
+  }));
+}
+
+function upsertSession(sessions: Session[], next: Session): Session[] {
+  const exists = sessions.some((session) => session.id === next.id);
+  if (!exists) return [next, ...sessions];
+  return sessions.map((session) => (session.id === next.id ? next : session));
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof ApiError) return `${error.message}（HTTP ${error.status}）`;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+export const useChatStore = create<ChatState>((set, get) => {
+  /* ------------------------------ mock 流式 ------------------------------ */
+
+  const runMock = (sessionId: string, messageId: string, prompt: string) => {
+    controller?.abort();
+    controller = new AbortController();
+    const signal = controller.signal;
+    set({ streamingSessionId: sessionId, error: null });
+
+    const onEvent = (event: StreamEvent) => {
+      set((state) => ({
+        sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => {
+          switch (event.type) {
+            case 'block':
+              return { ...message, blocks: [...message.blocks, event.block] };
+            case 'step':
+              return {
+                ...message,
+                blocks: message.blocks.map((block) =>
+                  block.id === event.blockId && block.type === 'thinking'
+                    ? { ...block, steps: [...block.steps, event.step] }
+                    : block,
+                ),
+              };
+            case 'step-done':
+              return {
+                ...message,
+                blocks: message.blocks.map((block) =>
+                  block.id === event.blockId && block.type === 'thinking'
+                    ? {
+                        ...block,
+                        steps: block.steps.map((step) =>
+                          step.id === event.stepId ? { ...step, done: true } : step,
+                        ),
+                      }
+                    : block,
+                ),
+              };
+            case 'delta':
+              return {
+                ...message,
+                blocks: message.blocks.map((block) => {
+                  if (block.id !== event.blockId) return block;
+                  if (block.type === 'sql') return { ...block, code: block.code + event.delta };
+                  if (block.type === 'answer') {
+                    return { ...block, markdown: block.markdown + event.delta };
+                  }
+                  return block;
+                }),
+              };
+            case 'block-done':
+              return {
+                ...message,
+                blocks: message.blocks.map((block) =>
+                  block.id === event.blockId && (block.type === 'sql' || block.type === 'answer')
+                    ? { ...block, done: true }
+                    : block,
+                ),
+              };
+            case 'done':
+              return { ...message, status: 'done' };
+            default:
+              return message;
+          }
+        }),
+      }));
+    };
+
+    void mockStream(prompt, onEvent, signal)
+      .catch(() => {
+        set((state) => ({
+          sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => ({
+            ...message,
+            status: 'done',
+          })),
+        }));
+      })
+      .finally(() => {
+        set((state) => ({
+          streamingSessionId:
+            state.streamingSessionId === sessionId ? null : state.streamingSessionId,
+          sessions: patchSession(state.sessions, sessionId, (session) => ({
+            ...session,
+            status: 'idle',
+            updatedAt: nowLabel(),
+          })),
+        }));
+      });
+  };
+
+  /* ------------------------------ Vela 流式 ------------------------------ */
+
+  const runVela = async (
+    sessionId: string,
+    messageId: string,
+    agentId: string,
+    aggregateId: string,
+    prompt: string,
+  ) => {
+    controller?.abort();
+    controller = new AbortController();
+    const signal = controller.signal;
+    set({ streamingSessionId: sessionId, error: null });
+
+    let lastBlocks: Block[] = [];
+
+    const applyBlocks = (blocks: Block[], status: AssistantMessage['status']) => {
+      lastBlocks = blocks;
+      set((state) => ({
+        sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => ({
+          ...message,
+          blocks,
+          status,
+        })),
+      }));
+    };
+
+    const finish = (request: VelaRequest) => {
+      applyBlocks(terminalBlocks(request, lastBlocks), 'done');
+      set((state) => ({
+        sessions: patchSession(state.sessions, sessionId, (session) => ({
+          ...session,
+          status: sessionStatus(request.status),
+          updatedAt: formatTimestamp(request.updatedAt) || nowLabel(),
+        })),
+      }));
+    };
+
+    try {
+      const { request } = await submitRequest(agentId, {
+        prompt,
+        aggregateId,
+        requestId: newRequestId(),
+      });
+
+      if (isTerminalStatus(request.status)) {
+        finish(request);
+        return;
+      }
+
+      applyBlocks(
+        [
+          {
+            type: 'notice',
+            id: 'notice-queued',
+            text: request.lastError
+              ? `已提交，排队中：${request.lastError}`
+              : '已提交，等待执行…',
+            tone: request.lastError ? 'warning' : 'info',
+          },
+        ],
+        'streaming',
+      );
+
+      await streamRequestEvents({
+        requestId: request.id,
+        signal,
+        onProgress: (progress: ProgressSnapshot) => {
+          applyBlocks(progressBlocks(progress), 'streaming');
+        },
+        onEvent: (next: VelaRequest) => {
+          if (isTerminalStatus(next.status)) {
+            finish(next);
+            return;
+          }
+          if (next.lastError) {
+            applyBlocks(
+              [
+                ...lastBlocks.filter((block) => block.type !== 'notice'),
+                {
+                  type: 'notice',
+                  id: 'notice-retry',
+                  text: next.lastError,
+                  tone: 'warning',
+                },
+              ],
+              'streaming',
+            );
+          }
+        },
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        applyBlocks(lastBlocks, 'done');
+      } else {
+        const message = errorText(error);
+        applyBlocks(
+          [
+            ...lastBlocks,
+            { type: 'failure', id: 'failure', kind: 'actor_failed', lastError: message },
+          ],
+          'error',
+        );
+        set({ error: message });
+      }
+    } finally {
+      set((state) => ({
+        streamingSessionId:
+          state.streamingSessionId === sessionId ? null : state.streamingSessionId,
+      }));
+    }
+  };
+
+  /* ------------------------------ 公共 ------------------------------ */
+
+  const appendTurn = (sessionId: string, prompt: string) => {
+    const userMessage: Message = {
+      id: uid('m'),
+      role: 'user',
+      createdAt: nowLabel(),
+      text: prompt,
+    };
+    const assistantMessage: AssistantMessage = {
+      id: uid('m'),
+      role: 'assistant',
+      createdAt: nowLabel(),
+      status: 'streaming',
+      blocks: [],
+    };
+    set((state) => ({
+      sessions: patchSession(state.sessions, sessionId, (session) => ({
+        ...session,
+        updatedAt: nowLabel(),
+        status: 'running',
+        messages: [...session.messages, userMessage, assistantMessage],
+      })),
+    }));
+    return assistantMessage.id;
+  };
+
+  const ensureAgent = (agents: Agent[]) => {
+    const ui = useUiStore.getState();
+    if (agents.some((agent) => agent.id === ui.agentId)) return;
+    const preferred = agents.find((agent) => agent.isDefault && agent.enabled !== false) ?? agents[0];
+    if (preferred) ui.setAgentId(preferred.id);
+  };
+
+  const loadVela = async () => {
+    const [{ agents }, { items }] = await Promise.all([
+      listAgents(),
+      listRequests({ limit: 100 }),
+    ]);
+    const mapped = agents.map(agentFromVela);
+    set({ agents: mapped, sessions: groupSessions(items), ready: true, error: null });
+    ensureAgent(mapped);
+  };
+
+  return {
+    mode: 'mock',
+    ready: false,
+    agents: AGENTS,
+    sessions: INITIAL_SESSIONS,
+    streamingSessionId: null,
+    loadingSessionId: null,
+    error: null,
+
+    init: async () => {
+      const env = import.meta.env.VITE_DATA_SOURCE ?? 'auto';
+      await useAuthStore.getState().refreshSession();
+      const tenant = useAuthStore.getState().tenantSession;
+      const wantVela = env === 'vela' || (env === 'auto' && !!tenant);
+      await get().setMode(wantVela ? 'vela' : 'mock');
+    },
+
+    setMode: async (mode) => {
+      controller?.abort();
+      if (mode === 'mock') {
+        set({
+          mode: 'mock',
+          ready: true,
+          agents: AGENTS,
+          sessions: INITIAL_SESSIONS,
+          streamingSessionId: null,
+          error: null,
+        });
+        ensureAgent(AGENTS);
+        return;
+      }
+
+      set({ mode: 'vela', ready: false, error: null, sessions: [], streamingSessionId: null });
+      try {
+        await loadVela();
+      } catch (error) {
+        // 控制面不可用 / 未登录：回落到演示数据，并保留错误信息供 UI 提示。
+        set({
+          mode: 'mock',
+          ready: true,
+          agents: AGENTS,
+          sessions: INITIAL_SESSIONS,
+          error: `无法接入 Vela：${errorText(error)}`,
+        });
+        ensureAgent(AGENTS);
+      }
+    },
+
+    refreshHistory: async () => {
+      if (get().mode !== 'vela') return;
+      try {
+        const { items } = await listRequests({ limit: 100 });
+        const grouped = groupSessions(items);
+        set((state) => {
+          const local = new Map(state.sessions.map((session) => [session.id, session]));
+          const merged = grouped.map((session) => {
+            const existing = local.get(session.id);
+            // 保留已加载完整对话 / 正在流式的本地会话
+            if (existing && (existing.hydrated || state.streamingSessionId === session.id)) {
+              return { ...session, messages: existing.messages, hydrated: existing.hydrated };
+            }
+            return session;
+          });
+          const known = new Set(grouped.map((session) => session.id));
+          const extra = state.sessions.filter(
+            (session) => !known.has(session.id) && state.streamingSessionId === session.id,
+          );
+          return { sessions: [...extra, ...merged] };
+        });
+      } catch (error) {
+        set({ error: errorText(error) });
+      }
+    },
+
+    loadSession: async (sessionId) => {
+      if (get().mode !== 'vela') return;
+      const existing = get().sessions.find((session) => session.id === sessionId);
+      if (existing?.hydrated) return;
+      set({ loadingSessionId: sessionId });
+      try {
+        const { items } = await listRequests({ aggregateId: sessionId, limit: 100 });
+        const session = sessionFromRequests(sessionId, items);
+        if (session) {
+          set((state) => ({ sessions: upsertSession(state.sessions, session) }));
+        }
+      } catch (error) {
+        set({ error: errorText(error) });
+      } finally {
+        set({ loadingSessionId: null });
+      }
+    },
+
+    startSession: async (prompt, agentId) => {
+      if (get().mode === 'mock') {
+        const id = uid('s');
+        const session: Session = {
+          id,
+          agentId,
+          title: prompt.trim().slice(0, 28) || '新对话',
+          updatedAt: nowLabel(),
+          status: 'running',
+          messages: [],
+          hydrated: true,
+        };
+        set((state) => ({ sessions: [session, ...state.sessions] }));
+        const messageId = appendTurn(id, prompt);
+        runMock(id, messageId, prompt);
+        return id;
+      }
+
+      const aggregateId = newAggregateId();
+      const session: Session = {
+        id: aggregateId,
+        aggregateId,
+        agentId,
+        title: prompt.trim().slice(0, 28) || '新对话',
+        updatedAt: nowLabel(),
+        status: 'running',
+        messages: [],
+        hydrated: true,
+      };
+      set((state) => ({ sessions: [session, ...state.sessions] }));
+      const messageId = appendTurn(aggregateId, prompt);
+      void runVela(aggregateId, messageId, agentId, aggregateId, prompt);
+      return aggregateId;
+    },
+
+    sendInSession: async (sessionId, prompt) => {
+      const session = get().sessions.find((item) => item.id === sessionId);
+      if (!session) return;
+      const messageId = appendTurn(sessionId, prompt);
+      if (get().mode === 'mock') {
+        runMock(sessionId, messageId, prompt);
+        return;
+      }
+      void runVela(
+        sessionId,
+        messageId,
+        session.agentId,
+        session.aggregateId ?? sessionId,
+        prompt,
+      );
+    },
+
+    removeSession: (sessionId) => {
+      set((state) => ({ sessions: state.sessions.filter((session) => session.id !== sessionId) }));
+    },
+
+    abort: () => {
+      controller?.abort();
+      controller = null;
+    },
+  };
+});

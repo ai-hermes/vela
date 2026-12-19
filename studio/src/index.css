@@ -1,0 +1,820 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+ * Design tokens. Light theme only.
+ * ------------------------------------------------------------------------- */
+:root {
+  /* brand */
+  --brand-primary: #3772ff;
+  --brand-primary-light: #c3d4ff;
+  --brand-primary-extra-light: #e5ecff;
+  --brand-secondary: #5cb855;
+  --brand-error: #f5222d;
+  --brand-warning: #eeb641;
+  --brand-success: #5cb855;
+
+  /* text / line / fill */
+  --text-1: #0c0d0e;
+  --text-2: #42464e;
+  --text-3: #737a87;
+  --text-4: #8c8f8f;
+  --text-disabled: #b2b7c2;
+  --line-1: #e3e5eb;
+  --line-2: #dde2e9;
+  --line-3: #dde2e9;
+  --fill-1: #f8f9fb;
+  --fill-2: #f1f3f5;
+  --fill-3: #f6f8fa;
+  --fill-hover: #f2f2f2;
+
+  /* frame surfaces */
+  --app-bg: #f0f2f5;
+  --app-bg-inner: #fafbfc;
+  --sidebar-bg: #f9f9f9;
+  --main-frame-bg: #f9f9f9;
+  --card-bg: #ffffff;
+  --input-bg: #f9fafc;
+  --scrollbar-thumb: #d7dbdb;
+
+  /* geometry */
+  --sidebar-w: 280px;
+  --sidebar-collapsed-w: 60px;
+  --header-h: 50px;
+  --frame-pad: 12px;
+  --card-radius: 20px;
+  --home-col: 800px;
+  --chat-col: 848px;
+  --chat-col-outer: 920px;
+  --list-col: 1600px;
+
+  /* radii */
+  --radius-item: 8px;
+  --radius-pill: 12px;
+  --radius-card: 16px;
+  --radius-input: 16px;
+  --radius-input-inner: 17px;
+
+  /* shadows */
+  --shadow-sidebar: 0 2px 15px rgba(0, 0, 0, 0.15);
+  --shadow-item-active: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --shadow-hairline: inset 0 0 0 0.5px rgba(216, 218, 221, 0.6);
+  --shadow-prompt: 0 10px 30px -2px #f0f0f0;
+  --shadow-popover: 0 4px 12px rgba(28, 31, 36, 0.06);
+  --shadow-modal: 0 10px 30px rgba(0, 0, 0, 0.03);
+
+  /* motion */
+  --ease-sidebar: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* shadcn/ui variables, mapped onto the palette above */
+  --background: #ffffff;
+  --foreground: #0c0d0e;
+  --card: #ffffff;
+  --card-foreground: #0c0d0e;
+  --popover: #ffffff;
+  --popover-foreground: #0c0d0e;
+  --primary: #3772ff;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f3f5;
+  --secondary-foreground: #0c0d0e;
+  --muted: #f8f9fb;
+  --muted-foreground: #737a87;
+  --accent: #f1f3f5;
+  --accent-foreground: #0c0d0e;
+  --destructive: #f5222d;
+  --destructive-foreground: #ffffff;
+  --border: #dde2e9;
+  --input: #dde2e9;
+  --ring: #3772ff;
+  --radius: 0.75rem;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    background-color: var(--app-bg);
+    color: var(--text-1);
+    font-family: "PingFang SC", -apple-system, "Helvetica Neue", Arial, "Microsoft YaHei",
+      "Hiragino Sans GB", Helvetica, sans-serif;
+    font-size: 14px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+  button {
+    cursor: pointer;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * App shell
+ * ------------------------------------------------------------------------- */
+.vs-app {
+  background-color: var(--app-bg-inner);
+}
+
+.vs-sidebar-outer {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: var(--sidebar-collapsed-w);
+  background: #fff;
+}
+
+.vs-sidebar {
+  position: relative;
+  z-index: 99;
+  display: flex;
+  flex-direction: column;
+  width: var(--sidebar-w);
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--sidebar-bg);
+  box-shadow: var(--shadow-sidebar);
+  transition:
+    width 320ms var(--ease-sidebar),
+    background-color 0.2s,
+    box-shadow 0.2s;
+}
+
+.vs-sidebar[data-collapsed="true"] {
+  width: var(--sidebar-collapsed-w);
+}
+
+.vs-main {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--main-frame-bg);
+  padding: var(--frame-pad) var(--frame-pad) var(--frame-pad) 0;
+}
+
+.vs-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--card-bg);
+  border-radius: var(--card-radius);
+}
+
+.vs-header {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: var(--header-h);
+  gap: 10px;
+  padding: 12px 20px;
+  z-index: 9;
+}
+
+.vs-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* custom scrollbars: 8px track, thumb inset by a 4px transparent left border */
+.vs-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.vs-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.vs-scroll::-webkit-scrollbar-track,
+.vs-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.vs-scroll::-webkit-scrollbar-thumb {
+  border: 0 0 0 4px solid transparent;
+  border-radius: 6px 2px 2px 6px / 2px;
+  background: padding-box var(--scrollbar-thumb);
+}
+
+/* ---------------------------------------------------------------------------
+ * Sidebar pieces
+ * ------------------------------------------------------------------------- */
+.vs-agent-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  margin: 4px;
+  padding: 6px 12px 6px 8px;
+  border: 0.5px solid rgba(26, 41, 40, 0.17);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.vs-agent-pill:hover,
+.vs-agent-pill[aria-expanded="true"] {
+  border-color: rgba(26, 41, 40, 0.24);
+  background: #f8fafa;
+}
+
+.vs-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: #0c0d0d;
+  font-size: 14px;
+  line-height: 20px;
+  white-space: nowrap;
+  transition:
+    background-color 0.2s,
+    box-shadow 0.2s;
+}
+.vs-nav-item:hover {
+  background: var(--fill-hover);
+}
+.vs-nav-item[aria-current="page"] {
+  background: #fff;
+  box-shadow: var(--shadow-item-active);
+  font-weight: 500;
+}
+.vs-nav-item svg {
+  flex: 0 0 auto;
+  color: #3b3d3d;
+}
+
+.vs-new-chat {
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 12px 4px;
+}
+
+.vs-history-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 6px 32px 6px 8px;
+  border-radius: var(--radius-item);
+  color: var(--text-1);
+  font-size: 14px;
+  line-height: 22px;
+  transition:
+    background-color 0.2s,
+    box-shadow 0.2s;
+}
+.vs-history-item:hover {
+  background: #f1f1f1;
+}
+.vs-history-item[aria-current="page"] {
+  background: #fff;
+  box-shadow: var(--shadow-item-active);
+  font-weight: 500;
+}
+
+.vs-footer-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  color: #88919c;
+  font-size: 20px;
+  transition:
+    background-color 0.2s,
+    opacity 0.2s,
+    transform 0.2s;
+}
+.vs-footer-btn:hover {
+  background: #f1f1f1;
+}
+
+/* ---------------------------------------------------------------------------
+ * Header pills / toolbar controls
+ * ------------------------------------------------------------------------- */
+.vs-header-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 8px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: #fff;
+  box-shadow: var(--shadow-hairline);
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 24px;
+  transition:
+    background-color 0.2s,
+    color 0.2s;
+}
+.vs-header-pill:hover {
+  background: var(--fill-2);
+  color: var(--text-1);
+}
+.vs-header-pill svg {
+  color: #0c0d0e;
+}
+
+.vs-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  width: 32px;
+  height: 32px;
+  border: 0.5px solid var(--line-2);
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: var(--text-3);
+  transition: background-color 0.2s;
+}
+.vs-toolbar-btn:hover,
+.vs-toolbar-btn[data-active="true"] {
+  background: var(--fill-3);
+}
+
+.vs-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 6px 10px;
+  border: 0.5px solid var(--line-2);
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: #0c0d0e;
+  font-size: 14px;
+  line-height: 24px;
+  user-select: none;
+  transition: background-color 0.2s;
+}
+.vs-mode-pill:hover {
+  background: var(--fill-3);
+}
+
+/* ---------------------------------------------------------------------------
+ * Prompt composer (home + session)
+ * ------------------------------------------------------------------------- */
+@property --vs-border-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes vs-border-rotate {
+  to {
+    --vs-border-angle: 360deg;
+  }
+}
+
+.vs-prompt-ring {
+  position: relative;
+  isolation: isolate;
+  padding: 0.5px;
+  border-radius: var(--radius-input);
+  background: conic-gradient(
+    from var(--vs-border-angle) at 50% 50%,
+    #dedede 0deg,
+    #0ac2cc 30deg,
+    #fff870 60deg,
+    #dedede 90deg,
+    #dedede 200deg,
+    #fff870 220deg,
+    #0bdbe5 250deg,
+    #dedede 280deg,
+    #dedede 360deg
+  );
+  box-shadow: var(--shadow-prompt);
+  animation: vs-border-rotate 10s linear infinite;
+}
+.vs-prompt-ring::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: inherit;
+  filter: blur(14px);
+  opacity: 0.4;
+  pointer-events: none;
+  transition:
+    opacity 0.8s ease-out,
+    filter 0.8s ease-out;
+}
+.vs-prompt-ring[data-state="streaming"] {
+  animation-duration: 4s;
+}
+.vs-prompt-ring[data-state="streaming"]::after {
+  filter: blur(18px);
+  opacity: 0.7;
+}
+.vs-prompt-ring[data-variant="session"] {
+  background: #dde2e9;
+  box-shadow: rgba(0, 0, 0, 0.03) 0 10px 30px -2px;
+  animation: none;
+}
+.vs-prompt-ring[data-variant="session"]::after {
+  display: none;
+}
+
+.vs-prompt-surface {
+  position: relative;
+  z-index: 2;
+  padding: 12px 16px;
+  border-radius: var(--radius-input-inner);
+  background: #fff;
+}
+.vs-prompt-surface[data-variant="session"] {
+  background: var(--input-bg);
+}
+
+.vs-editor {
+  min-height: 84px;
+  font-size: 15px;
+  line-height: 26px;
+  color: #0c0d0e;
+  word-break: break-all;
+}
+
+.vs-send-btn {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(0deg, rgba(25, 43, 41, 0.8), rgba(25, 43, 41, 0.8));
+  color: #fff;
+  transition:
+    box-shadow 0.42s var(--ease-out),
+    filter 0.42s var(--ease-out);
+}
+.vs-send-btn::before,
+.vs-send-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  transition:
+    opacity 0.42s var(--ease-out),
+    transform 0.52s var(--ease-out);
+}
+.vs-send-btn::before {
+  background: linear-gradient(
+    224.5deg,
+    rgba(10, 194, 204, 0.6) -28.14%,
+    rgba(10, 194, 204, 0.48) 9.59%,
+    rgba(10, 194, 204, 0.24) 25.82%,
+    rgba(10, 194, 204, 0.12) 38.7%,
+    rgba(10, 194, 204, 0) 61.71%
+  );
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.vs-send-btn::after {
+  background: linear-gradient(
+    44.5deg,
+    rgba(10, 194, 204, 0.6) -28.14%,
+    rgba(10, 194, 204, 0.48) 9.59%,
+    rgba(10, 194, 204, 0.24) 25.82%,
+    rgba(10, 194, 204, 0.12) 38.7%,
+    rgba(10, 194, 204, 0) 61.71%
+  );
+  opacity: 0;
+  transform: translate3d(-16%, 16%, 0);
+}
+.vs-send-btn > * {
+  position: relative;
+  z-index: 1;
+}
+.vs-send-btn svg {
+  transform-origin: center;
+  transition: transform 0.42s var(--ease-out);
+}
+.vs-send-btn:hover::before {
+  opacity: 0;
+  transform: translate3d(16%, -16%, 0);
+}
+.vs-send-btn:hover::after {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.vs-send-btn:hover svg {
+  transform: scale(1.1);
+}
+.vs-send-btn[data-disabled="true"] {
+  cursor: not-allowed;
+}
+
+/* ---------------------------------------------------------------------------
+ * Chat messages
+ * ------------------------------------------------------------------------- */
+.vs-msg-user {
+  padding: 8px 16px;
+  border-radius: 24px;
+  background: #f0f1f3;
+  color: #161718;
+  font-size: 15px;
+  line-height: 26px;
+}
+
+.vs-answer-card {
+  padding: 8px 24px;
+  border-radius: 10px;
+  background: #fafbfc;
+  box-shadow: rgba(28, 31, 36, 0.03) 0 1px 2px;
+}
+
+.vs-markdown {
+  color: #42464e;
+  font-family: Inter, "PingFang SC", -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 21px;
+}
+.vs-markdown p {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 24px;
+}
+.vs-markdown h2,
+.vs-markdown h3 {
+  margin: 8px 0;
+  color: rgba(0, 0, 0, 0.85);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 21px;
+}
+.vs-markdown ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  list-style: disc;
+}
+.vs-markdown ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+  list-style: decimal;
+}
+.vs-markdown li {
+  padding-left: 4px;
+}
+.vs-markdown strong {
+  font-weight: 500;
+  color: #42464e;
+}
+.vs-markdown a {
+  color: var(--brand-primary);
+}
+
+.vs-sql {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 20px;
+  color: #383a42;
+}
+
+/* ---------------------------------------------------------------------------
+ * List pages
+ * ------------------------------------------------------------------------- */
+.vs-page {
+  padding: 24px 40px 32px;
+}
+
+.vs-title {
+  color: #0c0d0d;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 32px;
+}
+
+.vs-subtitle {
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.vs-tab {
+  position: relative;
+  padding: 8px 0;
+  color: var(--text-4);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+  transition: color 0.2s;
+}
+.vs-tab:hover {
+  color: var(--text-1);
+}
+.vs-tab[data-state="active"] {
+  color: var(--text-1);
+}
+
+.vs-ink {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 20px;
+  height: 3px;
+  border-radius: 10px;
+  background: #0c0d0d;
+  transition:
+    transform 0.2s var(--ease-out),
+    width 0.2s var(--ease-out);
+}
+
+.vs-input {
+  height: 32px;
+  padding: 5px 12px;
+  border: 0.5px solid var(--line-2);
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: #21252c;
+  font-size: 14px;
+  line-height: 22px;
+  outline: none;
+  transition: border-color 0.2s;
+}
+.vs-input::placeholder {
+  color: var(--text-disabled);
+}
+.vs-input:focus {
+  border-color: var(--brand-primary);
+}
+
+.vs-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgba(26, 41, 40, 0.17);
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: #3b3d3d;
+  font-size: 14px;
+  line-height: 30px;
+  transition: border-color 0.2s;
+}
+.vs-select:hover {
+  border-color: rgba(26, 41, 40, 0.24);
+}
+
+.vs-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgba(26, 41, 40, 0.17);
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: #89909d;
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.vs-icon-btn:hover {
+  background: var(--fill-3);
+  border-color: rgba(26, 41, 40, 0.24);
+}
+
+.vs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.vs-table th {
+  height: 47px;
+  padding: 7px 12px;
+  color: #606673;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18.2px;
+  text-align: left;
+}
+.vs-table td {
+  height: 47px;
+  padding: 0 12px;
+  color: #21252c;
+  font-size: 13px;
+  line-height: 20.4px;
+}
+.vs-table tbody tr {
+  transition: background-color 0.2s;
+}
+.vs-table tbody tr:hover {
+  background: var(--fill-3);
+}
+
+.vs-surface-card {
+  border: 0.5px solid rgba(26, 41, 40, 0.15);
+  border-radius: var(--radius-card);
+  background: #fff;
+  transition:
+    box-shadow 0.2s,
+    border-color 0.2s,
+    transform 0.2s var(--ease-out);
+}
+.vs-surface-card:hover {
+  border-color: rgba(26, 41, 40, 0.24);
+  box-shadow: 0 4px 16px rgba(28, 31, 36, 0.06);
+}
+
+.vs-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 0.5px solid var(--line-2);
+  border-radius: var(--radius-item);
+  background: #fff;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 20px;
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.vs-chip:hover {
+  background: var(--fill-3);
+}
+.vs-chip[data-active="true"] {
+  border-color: transparent;
+  background: #f5f7f7;
+  color: var(--text-1);
+}
+
+.vs-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--fill-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.vs-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(227, 229, 235, 0.35) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(227, 229, 235, 0.35) 1px, transparent 1px);
+  background-size: 32px 32px;
+}

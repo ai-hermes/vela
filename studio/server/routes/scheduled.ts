@@ -1,0 +1,268 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import {
+  HttpError,
+  idParam,
+  optionalString,
+  pick,
+  readJson,
+  requireString,
+  sendJson,
+  sendNoContent,
+} from '../http.ts';
+import { describeCron, isValidCron, nextRun } from '../cron.ts';
+import { getRun, getTask, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
+import { SCHEDULED_TEMPLATE_SEED } from '../seed.ts';
+import { assertAggregateId, iso, type RouteContext } from '../route-context.ts';
+
+const TASK_FIELDS = ['name', 'agentId', 'agentName', 'cron', 'prompt', 'aggregateId', 'status'] as const;
+
+function taskDto(row: TaskRow, now: Date) {
+  const status =
+    row.status === 'paused'
+      ? 'paused'
+      : row.last_run_status === 'failed'
+        ? 'failed'
+        : row.last_run_status === 'queued'
+          ? 'running'
+          : 'success';
+
+  let nextRunAt: string | null = null;
+  if (row.status === 'active') {
+    try {
+      nextRunAt = nextRun(row.cron, now)?.toISOString() ?? null;
+    } catch {
+      nextRunAt = null;
+    }
+  }
+
+  return {
+    id: row.id,
+    name: row.name,
+    agentId: row.agent_id,
+    agent: row.agent_name,
+    cron: row.cron,
+    cronLabel: safeDescribe(row.cron),
+    prompt: row.prompt,
+    aggregateId: row.aggregate_id,
+    enabled: row.status === 'active',
+    status,
+    lastRunAt: iso(row.last_run_at),
+    nextRunAt,
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  };
+}
+
+function safeDescribe(cron: string): string {
+  try {
+    return describeCron(cron);
+  } catch {
+    return cron;
+  }
+}
+
+function runDto(row: RunRow) {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    taskName: row.task_name,
+    startedAt: iso(row.started_at),
+    finishedAt: iso(row.finished_at),
+    status: row.status,
+    summary: row.summary,
+    requestId: row.request_id,
+    aggregateId: row.aggregate_id,
+  };
+}
+
+export async function scheduledRoutes(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  rest: string[],
+): Promise<void> {
+  const [head, rawId, action] = rest;
+
+  if (head === 'templates' && !rawId) {
+    if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
+    sendJson(res, 200, { items: SCHEDULED_TEMPLATE_SEED });
+    return;
+  }
+
+  if (head === 'runs' && !rawId) {
+    if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
+    const taskId = url.searchParams.get('taskId');
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50) || 50, 1), 200);
+    const rows = taskId
+      ? await ctx.db.query<RunRow>(
+          `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
+           FROM scheduled_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT $2`,
+          [taskId, limit],
+        )
+      : await ctx.db.query<RunRow>(
+          `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
+           FROM scheduled_runs ORDER BY started_at DESC LIMIT $1`,
+          [limit],
+        );
+    sendJson(res, 200, { items: rows.map(runDto) });
+    return;
+  }
+
+  if (head !== 'tasks') throw new HttpError(404, 'not found');
+
+  /* ---- 集合 ---- */
+  if (!rawId) {
+    if (req.method === 'GET') {
+      const q = url.searchParams.get('q')?.trim();
+      const agentId = url.searchParams.get('agentId');
+      const status = url.searchParams.get('status');
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (q) {
+        params.push(`%${q}%`);
+        where.push(`name ILIKE $${params.length}`);
+      }
+      if (agentId) {
+        params.push(agentId);
+        where.push(`agent_id = $${params.length}`);
+      }
+      if (status === 'active' || status === 'paused') {
+        params.push(status);
+        where.push(`status = $${params.length}`);
+      }
+      const rows = await ctx.db.query<TaskRow>(
+        `SELECT * FROM scheduled_tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY created_at DESC`,
+        params,
+      );
+      const now = ctx.now();
+      sendJson(res, 200, { items: rows.map((row) => taskDto(row, now)) });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      const body = pick<{
+        name: string;
+        agentId: string;
+        agentName?: string;
+        cron: string;
+        prompt: string;
+        aggregateId?: string;
+      }>(await readJson(req), TASK_FIELDS);
+      const name = requireString(body.name, 'name', 120);
+      const agentId = requireString(body.agentId, 'agentId', 200);
+      const cron = requireString(body.cron, 'cron', 120);
+      const prompt = requireString(body.prompt, 'prompt', 64 * 1024);
+      if (!isValidCron(cron)) throw new HttpError(400, 'invalid cron');
+      const id = `task-${randomUUID().slice(0, 8)}`;
+      let aggregateId: string;
+      try {
+        aggregateId = assertAggregateId(body.aggregateId ?? `scheduled-${id}`);
+      } catch {
+        throw new HttpError(400, 'invalid aggregateId');
+      }
+      const row = await ctx.db.one<TaskRow>(
+        `INSERT INTO scheduled_tasks (id, name, agent_id, agent_name, cron, prompt, aggregate_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
+         RETURNING *`,
+        [id, name, agentId, optionalString(body.agentName, 'agentName', 120) ?? '', cron, prompt, aggregateId],
+      );
+      sendJson(res, 201, { task: taskDto(row!, ctx.now()) });
+      return;
+    }
+
+    throw new HttpError(405, 'method not allowed');
+  }
+
+  /* ---- 单个任务 ---- */
+  const id = idParam(rawId);
+  const task = await getTask(ctx.db, id);
+  if (!task) throw new HttpError(404, 'not found');
+
+  if (action === 'run') {
+    if (req.method !== 'POST') throw new HttpError(405, 'method not allowed');
+    const result = await triggerRun(ctx.vela, ctx.db, task, {
+      cookie: ctx.cookie,
+      csrfToken: ctx.csrfToken,
+    });
+    sendJson(res, 202, { run: runDto(result.run), request: result.request ?? null, error: result.error ?? null });
+    return;
+  }
+
+  if (action) throw new HttpError(404, 'not found');
+
+  if (req.method === 'GET') {
+    const runs = await ctx.db.query<RunRow>(
+      `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
+       FROM scheduled_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT 20`,
+      [id],
+    );
+    sendJson(res, 200, { task: taskDto(task, ctx.now()), runs: runs.map(runDto) });
+    return;
+  }
+
+  if (req.method === 'PATCH') {
+    const body = pick<{
+      name?: string;
+      agentId?: string;
+      agentName?: string;
+      cron?: string;
+      prompt?: string;
+      aggregateId?: string;
+      status?: string;
+    }>(await readJson(req), TASK_FIELDS);
+
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const push = (column: string, value: unknown) => {
+      params.push(value);
+      sets.push(`${column} = $${params.length}`);
+    };
+
+    if (body.name !== undefined) push('name', requireString(body.name, 'name', 120));
+    if (body.agentId !== undefined) push('agent_id', requireString(body.agentId, 'agentId', 200));
+    if (body.agentName !== undefined) push('agent_name', optionalString(body.agentName, 'agentName', 120) ?? '');
+    if (body.prompt !== undefined) push('prompt', requireString(body.prompt, 'prompt', 64 * 1024));
+    if (body.cron !== undefined) {
+      const cron = requireString(body.cron, 'cron', 120);
+      if (!isValidCron(cron)) throw new HttpError(400, 'invalid cron');
+      push('cron', cron);
+    }
+    if (body.aggregateId !== undefined) {
+      try {
+        push('aggregate_id', assertAggregateId(body.aggregateId));
+      } catch {
+        throw new HttpError(400, 'invalid aggregateId');
+      }
+    }
+    if (body.status !== undefined) {
+      if (body.status !== 'active' && body.status !== 'paused') {
+        throw new HttpError(400, 'status must be active or paused');
+      }
+      push('status', body.status);
+    }
+    if (sets.length === 0) throw new HttpError(400, 'no fields to update');
+
+    params.push(id);
+    const row = await ctx.db.one<TaskRow>(
+      `UPDATE scheduled_tasks SET ${sets.join(', ')}, updated_at = now() WHERE id = $${params.length} RETURNING *`,
+      params,
+    );
+    if (!row) throw new HttpError(404, 'not found');
+    sendJson(res, 200, { task: taskDto(row, ctx.now()) });
+    return;
+  }
+
+  if (req.method === 'DELETE') {
+    await ctx.db.query('DELETE FROM scheduled_tasks WHERE id = $1', [id]);
+    sendNoContent(res);
+    return;
+  }
+
+  throw new HttpError(405, 'method not allowed');
+}
+
+// 供测试断言使用
+export const __internal = { getRun };
