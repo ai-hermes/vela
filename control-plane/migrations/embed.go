@@ -10,4 +10,4 @@ var Initial string
 //go:embed *.sql
 var Files embed.FS
 
-const Version = 10
+const Version = 11

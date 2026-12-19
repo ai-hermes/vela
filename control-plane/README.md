@@ -81,8 +81,9 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v10 (adds `vela.console_sessions`
-to schema v9), not a default tenant, Agent, or API key. Use the admin API below to register them. Migrating historical
+An empty database migration creates schema v11 (phase 3 adds
+`aggregate_bindings.generation` and relaxed immutable-binding unique constraints;
+v10 added `vela.console_sessions`), not a default tenant, Agent, or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
 
@@ -193,6 +194,8 @@ Admin endpoints:
 | `GET /admin/v1/tenants/:tenantId/agents` | Agents with binding details |
 | `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true`; `isolationPolicy` is immutable (`409`) |
 | `GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings` | Dedicated per-aggregate bindings (see below) |
+| `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire` | Retire aggregate (409 if in-flight; idempotent; deletes Actor; keeps history) |
+| `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset` | Reset aggregate (409 if in-flight; `generation += 1`, new actor name, clean reprovision on next request; keeps history) |
 
 Registration example (201 response contains `agent` and `binding`):
 
@@ -279,13 +282,28 @@ per `(tenantId, agentId, aggregateId)`; `shared` (default) keeps one Actor per
 Agent. Naming is deterministic and immutable once rolled out:
 
 ```text
-canonical = "v1:" + itoa(len(clusterID)) + ":" + clusterID
-          + itoa(len(atespace)) + ":" + atespace
-          + itoa(len(tenantID)) + ":" + tenantID
-          + itoa(len(agentID)) + ":" + agentID
-          + itoa(len(aggregateID)) + ":" + aggregateID
-name = "agg-" + hex(sha256(canonical))[:32]
+# generation <= 1 (missing/0 normalized to 1): frozen v1
+canonicalV1 = "v1:" + itoa(len(clusterID)) + ":" + clusterID
+            + itoa(len(atespace)) + ":" + atespace
+            + itoa(len(tenantID)) + ":" + tenantID
+            + itoa(len(agentID)) + ":" + agentID
+            + itoa(len(aggregateID)) + ":" + aggregateID
+name = "agg-" + hex(sha256(canonicalV1))[:32]
+
+# generation > 1: v2 length-prefixed generation field ("3:gen" + decimal generation)
+canonicalV2 = "v2:" + itoa(len(clusterID)) + ":" + clusterID
+            + itoa(len(atespace)) + ":" + atespace
+            + itoa(len(tenantID)) + ":" + tenantID
+            + itoa(len(agentID)) + ":" + agentID
+            + itoa(len(aggregateID)) + ":" + aggregateID
+            + itoa(len("gen")) + ":" + "gen" + itoa(generation)
+name = "agg-" + hex(sha256(canonicalV2))[:32]
 ```
+
+Example vectors (`agentID = 00000000-0000-4000-8000-000000000001`):
+generation 1 `substrate/vela-runtime/acme/default` =
+`agg-3397973c390bba2e376ae50b005d4458`; generation 2 =
+`agg-389a8423c87ea781f0d5e9097e07801a`.
 
 Lazy provisioning flow (API mode, synchronous on the first request for an
 aggregate): insert/claim a `vela.aggregate_bindings` `provisioning` placeholder
@@ -300,7 +318,7 @@ means the atespace AccessPolicy is missing. Any failure returns
 the request; provisioning failures are recorded as `failed` with
 `retry_count`/`next_retry_at` exponential backoff.
 
-Phase 2 lifecycle (schema v9; schema v10 adds console sessions):
+Phase 3 lifecycle (schema v11; schema v10 adds console sessions):
 
 - **Quota**: before creating a new aggregate mapping (missing row or
   reclaiming failed/retired) the claim transaction checks the Agent's
@@ -329,7 +347,53 @@ Phase 2 lifecycle (schema v9; schema v10 adds console sessions):
 - **Capacity**: `ErrCapacity` during provision/resume logs structured
   `capacity_exhausted` warnings/errors (tenant/agent/aggregate/actor_name) and
   keeps `last_error`; there is no external metrics integration.
-- **Deletion**: still manual (phase 3 adds automatic delete/generation names).
+- **Binding constraints (schema v11)**: `actor_bindings` keeps its immutable
+  trigger and history, but drops the unique constraints on
+  `(cluster_id, atespace, actor_name)`, `(tenant_id, agent_id, aggregate_id)`
+  and global `harness_id` so same-name recovery/rotation can append a new
+  binding row and switch `active_binding_id`. Registration still returns 409
+  against active/in-use actor names (`ActorNameInUse`, serialized per actor
+  name by an advisory lock); `UNIQUE (cluster_id, actor_uid)`, Agent-level
+  partial unique `(agent_id) WHERE aggregate_id IS NULL` and composite
+  unique keys remain.
+- **Actor loss / UID drift**: Reconciler `ReconcileIdentity` batches
+  active/suspended aggregates (bounded per tick), calls `GetActor`, and on
+  `NotFound` or UID mismatch marks the aggregate `failed` with `last_error`
+  `actor not found`/`actor uid drift`, schedules the normal retry backoff, and
+  fails queued/admitted requests on the old binding with result
+  `{"status":"actor_failed","reason":"actor_lost"|"actor_uid_drift"}`
+  (`GET /v1/requests/:id` exposes `failure.reason`). `SUSPENDED` is normal and
+  `Unavailable`/`PermissionDenied` are logged and skipped. The existing failed
+  retry flow recreates the same actor name (new UID; `AlreadyExists` reuses),
+  probes new UID/harness, inserts a new binding row (new UID, same harness),
+  switches `active_binding_id`, and fails any remaining old-binding requests
+  with reason `actor_replaced`. Old binding rows/history stay forever.
+- **Automatic delete / retention**: `CONTROL_AGGREGATE_DELETE_AFTER` (default
+  `0` disabled; e.g. `24h`) makes the reconciler delete idle `suspended`
+  aggregates with no `queued/admitted` requests once
+  `COALESCE(last_activity_at, suspended_at, updated_at)` is older than the
+  threshold (plus `deleting` compensation retries). It conditionally moves
+  `suspended -> deleting`, calls `DeleteActor` (`NotFound` tolerated), then
+  marks `retired` while keeping `active_binding_id`/binding history; failures
+  keep `deleting` with `last_error` and retry next tick. It deletes only the
+  Substrate Actor, never external PG pi-durable harness data. Metrics
+  `vela_aggregate_delete_total{outcome="success"|"failed"|"not_found"}` and
+  audit `aggregate.delete`.
+- **Manual retire/reset (admin)**: both return
+  `200 {"aggregateBinding":{...,"generation":N}}`, `404` for missing
+  aggregate/agent, `409 {"error":"aggregate has in-flight requests"}` when
+  queued/admitted requests exist, and `503` on ate-api/DB failures.
+  `retire` is idempotent (already `retired` returns 200 without deleting),
+  calls `DeleteActor` (`NotFound` tolerated), clears lease/suspended/last_error
+  and keeps `active_binding_id`/history; audited as `aggregate.retire` and
+  **not** counted in `vela_aggregate_delete_total`. `reset` deletes the old
+  actor, fails raced old-binding requests (`aggregate_reset`), increments
+  `generation`, recomputes `desired_actor_name`, clears live state/lease/
+  retry/last_activity and sets `state='retired'` with `active_binding_id=NULL`;
+  the next request provisions a brand-new actor name/harness and binding row
+  (old rows retained). Metrics `vela_aggregate_reset_total{outcome}` and audit
+  `aggregate.reset`. Actor loss/drift audits are `aggregate.actor_lost` /
+  `aggregate.uid_drift` with `vela_aggregate_lost_total{reason}`.
 
 ate-api client environment variables (profile values take precedence over
 `CONTROL_ATE_API_ADDR` where noted):
@@ -341,6 +405,7 @@ ate-api client environment variables (profile values take precedence over
 - `CONTROL_PROVISION_LEASE` (default `90s`)
 - `CONTROL_PROVISION_WAIT_POLL` (default `250ms`)
 - `CONTROL_IDLE_SUSPEND_AFTER` (default `10m`; `0`/`0s` disables automatic idle suspend)
+- `CONTROL_AGGREGATE_DELETE_AFTER` (default `0`/disabled; non-negative duration; `0s` disables automatic delete)
 - `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT` (default `20`; `0` unlimited)
 - `CONTROL_FAILED_RETRY_MAX_ATTEMPTS` (default `5`; `0` disables automatic retry)
 - `CONTROL_FAILED_RETRY_BASE` (default `30s`)
@@ -355,14 +420,15 @@ Admin inspection of dedicated bindings:
 ```
 GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 → 200 {"aggregateBindings":[{tenantId, agentId, aggregateId, state,
-     actorName, actorUid?, bindingId?, harnessId?, lastActivityAt?,
-     lastError?, createdAt, updatedAt}]}
+     actorName, generation, actorUid?, bindingId?, harnessId?,
+     lastActivityAt?, lastError?, createdAt, updatedAt}]}
 ```
 
 `state ∈ provisioning|active|suspended|deleting|failed|retired`. Automatic
-suspension and failed retries are handled by the reconciler in phase 2;
-automatic deletion is still phase 3 and remains manual (confirm no in-flight
-requests first). Full design and decisions: [docs/dedicated-actors.md](../docs/dedicated-actors.md).
+suspension, failed retries, actor-loss/UID-drift recovery and automatic
+deletion are handled by the reconciler; use the admin `retire`/`reset`
+endpoints above for manual lifecycle operations. Full design and decisions:
+[docs/dedicated-actors.md](../docs/dedicated-actors.md).
 
 ## Controlled routing configuration
 

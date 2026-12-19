@@ -73,3 +73,27 @@ SELECT id, tenant_id, created_at, revoked_at
 FROM vela.tenant_api_keys
 WHERE tenant_id = $1
 ORDER BY created_at, id;
+
+-- name: ActorNameInUse :one
+SELECT (
+    EXISTS (
+        SELECT 1 FROM vela.actor_bindings b
+        WHERE b.cluster_id = $1 AND b.atespace = $2 AND b.actor_name = $3
+          AND b.aggregate_id IS NULL
+    )
+    OR EXISTS (
+        SELECT 1 FROM vela.aggregate_bindings ab
+        JOIN vela.actor_bindings b
+          ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.id = ab.active_binding_id
+        WHERE b.cluster_id = $1 AND b.atespace = $2 AND b.actor_name = $3
+          AND ab.state <> 'retired'
+    )
+    OR EXISTS (
+        SELECT 1 FROM vela.aggregate_bindings ab
+        JOIN vela.actor_bindings b
+          ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.aggregate_id IS NULL
+        WHERE b.cluster_id = $1 AND b.atespace = $2
+          AND ab.desired_actor_name = $3
+          AND ab.state NOT IN ('retired', 'failed')
+    )
+)::boolean;

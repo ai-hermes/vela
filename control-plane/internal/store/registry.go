@@ -125,6 +125,13 @@ func (s *Store) RegisterAgent(ctx context.Context, tenantID string, input domain
 		return domain.RegisteredAgent{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// The DB unique constraint on actor coordinates was relaxed in schema v11
+	// to allow immutable binding history. Serialize active-name conflict checks
+	// per (cluster, atespace, actor_name) instead.
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+		"actor:"+binding.ClusterID+":"+binding.Atespace+":"+binding.ActorName); err != nil {
+		return domain.RegisteredAgent{}, err
+	}
 	result, err := registerAgent(ctx, s.queries.WithTx(tx), tenantID, input, binding)
 	if err != nil {
 		return domain.RegisteredAgent{}, registryError(err)
@@ -151,6 +158,17 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 		binding.ActorUID == "" || binding.HarnessID == "" || binding.ClusterID != input.ClusterID ||
 		binding.Atespace != input.Atespace || binding.ActorName != input.ActorName || binding.CredentialRef != input.CredentialRef {
 		return domain.RegisteredAgent{}, ErrInvalid
+	}
+	if includeIsolationPolicy {
+		inUse, err := q.ActorNameInUse(ctx, db.ActorNameInUseParams{
+			ClusterID: binding.ClusterID, Atespace: binding.Atespace, ActorName: binding.ActorName,
+		})
+		if err != nil {
+			return domain.RegisteredAgent{}, err
+		}
+		if inUse {
+			return domain.RegisteredAgent{}, ErrConflict
+		}
 	}
 	var row db.VelaAgent
 	var err error

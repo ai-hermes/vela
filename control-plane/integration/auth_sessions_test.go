@@ -855,14 +855,14 @@ func TestAuthAuditLogsNeverContainSecrets(t *testing.T) {
 	}
 }
 
-func TestConsoleSessionsMigrationV10(t *testing.T) {
+func TestConsoleSessionsMigrationCurrentVersion(t *testing.T) {
 	env := newAuthEnv(t, nil)
 	var version int
 	if err := env.conn.QueryRow(env.ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("schema version = %d, want 11", version)
 	}
 	var table *string
 	if err := env.conn.QueryRow(env.ctx, `SELECT to_regclass('vela.console_sessions')::text`).Scan(&table); err != nil {

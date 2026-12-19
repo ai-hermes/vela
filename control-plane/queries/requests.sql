@@ -84,3 +84,16 @@ WHERE tenant_id = sqlc.arg(tenant_id)
   )
 ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(limit_count)::int;
+
+-- name: FailBindingRequests :execrows
+UPDATE vela.agent_requests
+SET status = 'failed', result = $2, last_error = $3,
+    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
+WHERE binding_id = $1 AND status IN ('queued', 'admitted');
+
+-- name: AggregateHasInFlight :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.agent_requests
+    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+      AND status IN ('queued', 'admitted')
+)::boolean;

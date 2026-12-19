@@ -408,3 +408,49 @@ func (q *Queries) RecordDispatchFailure(ctx context.Context, arg RecordDispatchF
 	err := row.Scan(&dispatch_attempts)
 	return dispatch_attempts, err
 }
+
+const failBindingRequests = `-- name: FailBindingRequests :execrows
+UPDATE vela.agent_requests
+SET status = 'failed', result = $2, last_error = $3,
+    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
+WHERE binding_id = $1 AND status IN ('queued', 'admitted')
+`
+
+type FailBindingRequestsParams struct {
+	BindingID uuid.UUID   `json:"binding_id"`
+	Result    []byte      `json:"result"`
+	LastError pgtype.Text `json:"last_error"`
+}
+
+func (q *Queries) FailBindingRequests(ctx context.Context, arg FailBindingRequestsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failBindingRequests,
+		arg.BindingID,
+		arg.Result,
+		arg.LastError,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const aggregateHasInFlight = `-- name: AggregateHasInFlight :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.agent_requests
+    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+      AND status IN ('queued', 'admitted')
+)::boolean
+`
+
+type AggregateHasInFlightParams struct {
+	TenantID    string    `json:"tenant_id"`
+	AgentID     uuid.UUID `json:"agent_id"`
+	AggregateID string    `json:"aggregate_id"`
+}
+
+func (q *Queries) AggregateHasInFlight(ctx context.Context, arg AggregateHasInFlightParams) (bool, error) {
+	row := q.db.QueryRow(ctx, aggregateHasInFlight, arg.TenantID, arg.AgentID, arg.AggregateID)
+	var column bool
+	err := row.Scan(&column)
+	return column, err
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type claimCall struct {
@@ -50,6 +51,16 @@ type fakeStore struct {
 	resumed        []uuid.UUID
 	resumeErr      error
 	failResumeLogs []resumeFailCall
+
+	inFlight        bool
+	inFlightErr     error
+	retiredID       uuid.UUID
+	retireErr       error
+	resetGeneration int
+	resetName       string
+	resetErr        error
+	view            domain.AggregateBinding
+	viewErr         error
 }
 
 func (s *fakeStore) GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error) {
@@ -78,7 +89,7 @@ func (s *fakeStore) GetAggregateBinding(context.Context, string, uuid.UUID, stri
 		return domain.AggregateBindingRecord{}, s.getErr
 	}
 	if len(s.records) == 0 {
-		return domain.AggregateBindingRecord{}, errors.New("no record")
+		return domain.AggregateBindingRecord{}, pgx.ErrNoRows
 	}
 	if index >= len(s.records) {
 		index = len(s.records) - 1
@@ -121,6 +132,35 @@ func (s *fakeStore) FailAggregateResume(_ context.Context, _ string, _ uuid.UUID
 	return s.failErr
 }
 
+func (s *fakeStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
+	return s.view, s.viewErr
+}
+
+func (s *fakeStore) AggregateHasInFlight(context.Context, string, uuid.UUID, string) (bool, error) {
+	return s.inFlight, s.inFlightErr
+}
+
+func (s *fakeStore) RetireAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
+	if s.retireErr != nil {
+		return domain.AggregateBindingRecord{}, s.retireErr
+	}
+	s.retiredID = uuid.New()
+	return domain.AggregateBindingRecord{AggregateID: aggregateID, State: "retired", Generation: 1}, nil
+}
+
+func (s *fakeStore) ResetAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
+	if s.resetErr != nil {
+		return domain.AggregateBindingRecord{}, s.resetErr
+	}
+	if s.resetGeneration == 0 {
+		s.resetGeneration = 2
+	}
+	if s.resetName == "" {
+		s.resetName = domain.DedicatedActorNameForGeneration("substrate", "space", "acme", uuid.MustParse("00000000-0000-4000-8000-000000000001"), aggregateID, s.resetGeneration)
+	}
+	return domain.AggregateBindingRecord{AggregateID: aggregateID, State: "retired", Generation: s.resetGeneration, DesiredActorName: s.resetName}, nil
+}
+
 type fakeAte struct {
 	calls      []string
 	createUID  string
@@ -137,6 +177,34 @@ type fakeAte struct {
 	updateEgressRules []actor.EgressRule
 	updateEgressErr   error
 	updateEgressCalls int
+
+	getActorActor ateapi.Actor
+	getActorErr   error
+	deleteErr     error
+	deleteCalls   int
+	deleted       []string
+}
+
+func (a *fakeAte) GetActor(_ context.Context, atespace, name string) (ateapi.Actor, error) {
+	a.calls = append(a.calls, "get:"+atespace+"/"+name)
+	if a.getActorErr != nil {
+		return ateapi.Actor{}, a.getActorErr
+	}
+	if a.getActorActor.UID != "" || a.getActorActor.Name != "" {
+		return a.getActorActor, nil
+	}
+	uid := a.createUID
+	if uid == "" {
+		uid = "uid-1"
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: uid, State: "ACTOR_STATE_RUNNING"}, nil
+}
+
+func (a *fakeAte) DeleteActor(_ context.Context, atespace, name string) error {
+	a.calls = append(a.calls, "delete:"+atespace+"/"+name)
+	a.deleteCalls++
+	a.deleted = append(a.deleted, atespace+"/"+name)
+	return a.deleteErr
 }
 
 func (a *fakeAte) CreateActor(_ context.Context, atespace, name, template string) (ateapi.Actor, error) {

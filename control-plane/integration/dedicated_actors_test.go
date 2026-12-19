@@ -52,6 +52,13 @@ type fakeDedicatedAte struct {
 	delay             time.Duration
 	actors            map[string]fakeActorState
 	policies          map[string]fakePolicyState
+
+	getActorCalls int
+	getActorErr   error
+	deleteCalls   int
+	deleteErr     error
+	deletedActors []string
+	nextCreateUID string
 }
 
 func (f *fakeDedicatedAte) ensureMapsLocked() {
@@ -73,6 +80,55 @@ func (f *fakeDedicatedAte) setDelay(delay time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.delay = delay
+}
+
+func (f *fakeDedicatedAte) setGetActorErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getActorErr = err
+}
+
+func (f *fakeDedicatedAte) setDeleteErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteErr = err
+}
+
+func (f *fakeDedicatedAte) setNextCreateUID(uid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextCreateUID = uid
+}
+
+func (f *fakeDedicatedAte) removeActor(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureMapsLocked()
+	delete(f.actors, name)
+}
+
+func (f *fakeDedicatedAte) setActorUID(name, uid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureMapsLocked()
+	entry := f.actors[name]
+	entry.UID = uid
+	if entry.State == "" {
+		entry.State = "ACTOR_STATE_RUNNING"
+	}
+	f.actors[name] = entry
+}
+
+func (f *fakeDedicatedAte) deleteCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls
+}
+
+func (f *fakeDedicatedAte) getActorCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getActorCalls
 }
 
 func (f *fakeDedicatedAte) counts() (create, egress, resume int) {
@@ -112,6 +168,41 @@ func (f *fakeDedicatedAte) policyRules(name string) []actor.EgressRule {
 	return append([]actor.EgressRule(nil), f.policies[name].Rules...)
 }
 
+func (f *fakeDedicatedAte) GetActor(_ context.Context, atespace, name string) (ateapi.Actor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getActorCalls++
+	if f.getActorErr != nil {
+		return ateapi.Actor{}, f.getActorErr
+	}
+	f.ensureMapsLocked()
+	entry, ok := f.actors[name]
+	if !ok {
+		return ateapi.Actor{}, fmt.Errorf("%w: actor %s/%s is missing", ateapi.ErrNotFound, atespace, name)
+	}
+	state := entry.State
+	if state == "" {
+		state = "ACTOR_STATE_RUNNING"
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: state}, nil
+}
+
+func (f *fakeDedicatedAte) DeleteActor(_ context.Context, atespace, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCalls++
+	f.deletedActors = append(f.deletedActors, atespace+"/"+name)
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.ensureMapsLocked()
+	if _, ok := f.actors[name]; !ok {
+		return fmt.Errorf("%w: actor %s/%s is missing", ateapi.ErrNotFound, atespace, name)
+	}
+	delete(f.actors, name)
+	return nil
+}
+
 func (f *fakeDedicatedAte) CreateActor(ctx context.Context, atespace, name, template string) (ateapi.Actor, error) {
 	f.mu.Lock()
 	delay := f.delay
@@ -134,7 +225,12 @@ func (f *fakeDedicatedAte) CreateActor(ctx context.Context, atespace, name, temp
 	f.ensureMapsLocked()
 	entry, ok := f.actors[name]
 	if !ok {
-		entry = fakeActorState{UID: "uid-" + name, State: "ACTOR_STATE_SUSPENDED"}
+		uid := "uid-" + name
+		if f.nextCreateUID != "" {
+			uid = f.nextCreateUID
+			f.nextCreateUID = ""
+		}
+		entry = fakeActorState{UID: uid, State: "ACTOR_STATE_SUSPENDED"}
 		f.actors[name] = entry
 	}
 	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED"}, nil

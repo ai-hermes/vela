@@ -47,6 +47,8 @@ type RequestStore interface {
 
 type Provisioner interface {
 	EnsureAggregateBinding(context.Context, string, uuid.UUID, string) (uuid.UUID, error)
+	RetireAggregate(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
+	ResetAggregate(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
 }
 
 type Prober interface {
@@ -135,6 +137,8 @@ func (a API) engine() *gin.Engine {
 	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
 	admin.PATCH("/tenants/:tenantId/agents/:agentId", a.setAgentEnabled)
 	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
+	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire", a.retireAggregateBinding)
+	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)
 	router.NoRoute(notFound)
 	router.NoMethod(methodNotAllowed)
 	return router

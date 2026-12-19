@@ -104,6 +104,27 @@ func TestDedicatedPhase2ConfigOverridesAndValidation(t *testing.T) {
 	}
 }
 
+func TestAggregateDeleteAfterConfig(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.AggregateDeleteAfter != 0 {
+		t.Fatalf("AggregateDeleteAfter default = %v, want 0 (disabled)", cfg.AggregateDeleteAfter)
+	}
+	t.Setenv("CONTROL_AGGREGATE_DELETE_AFTER", "1h")
+	cfg = loadDefaults(t)
+	if cfg.AggregateDeleteAfter != time.Hour {
+		t.Fatalf("AggregateDeleteAfter override = %v, want 1h", cfg.AggregateDeleteAfter)
+	}
+	t.Setenv("CONTROL_AGGREGATE_DELETE_AFTER", "0s")
+	cfg = loadDefaults(t)
+	if cfg.AggregateDeleteAfter != 0 {
+		t.Fatalf("AggregateDeleteAfter 0s = %v, want 0", cfg.AggregateDeleteAfter)
+	}
+	t.Setenv("CONTROL_AGGREGATE_DELETE_AFTER", "-1s")
+	if _, err := Load(); err == nil {
+		t.Fatal("negative aggregate delete duration accepted")
+	}
+}
+
 func TestRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
 	cfg := loadDefaults(t)
 	if cfg.RateLimitRPS != 0 || cfg.RateLimitBurst != 0 {

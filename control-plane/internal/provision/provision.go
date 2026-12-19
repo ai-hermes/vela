@@ -34,12 +34,14 @@ var (
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 type AteAPI interface {
+	GetActor(ctx context.Context, atespace, name string) (ateapi.Actor, error)
 	CreateActor(ctx context.Context, atespace, name, templateName string) (ateapi.Actor, error)
 	CreateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error
 	GetActorEgressPolicy(ctx context.Context, atespace, actorName string) (ateapi.EgressPolicy, error)
 	UpdateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error
 	ResumeActor(ctx context.Context, atespace, name string) (ateapi.Actor, bool, error)
 	SuspendActor(ctx context.Context, atespace, name string) (ateapi.Actor, error)
+	DeleteActor(ctx context.Context, atespace, name string) error
 }
 
 type Prober interface {
@@ -55,6 +57,10 @@ type Store interface {
 	CommitAggregateResume(context.Context, string, uuid.UUID, string, string, uuid.UUID) error
 	FailAggregateBinding(context.Context, string, uuid.UUID, string, string, string, time.Duration, time.Duration) error
 	FailAggregateResume(context.Context, string, uuid.UUID, string, string, string) error
+	GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
+	AggregateHasInFlight(context.Context, string, uuid.UUID, string) (bool, error)
+	RetireAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
+	ResetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 }
 
 type Provisioner struct {
@@ -216,7 +222,26 @@ type target struct {
 	actorName    string
 }
 
-func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (target, error) {
+func normalizeGeneration(generation int) int {
+	if generation <= 0 {
+		return 1
+	}
+	return generation
+}
+
+func (p *Provisioner) loadGeneration(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (int, *domain.AggregateBindingRecord, error) {
+	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 1, nil, nil
+		}
+		return 0, nil, err
+	}
+	generation := normalizeGeneration(record.Generation)
+	return generation, &record, nil
+}
+
+func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, generation int) (target, error) {
 	if p.Store == nil || p.Prober == nil {
 		return target{}, fmt.Errorf("%w: provisioner is not configured", ErrProvisionFailed)
 	}
@@ -247,7 +272,7 @@ func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentI
 	if err != nil {
 		return target{}, fmt.Errorf("%w: %v", ErrProvisionFailed, err)
 	}
-	actorName := domain.DedicatedActorName(agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID)
+	actorName := domain.DedicatedActorNameForGeneration(agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, generation)
 	if !label.MatchString(actorName) {
 		return target{}, fmt.Errorf("%w: derived actor name %q is not a DNS-1123 label", ErrProvisionFailed, actorName)
 	}
@@ -262,7 +287,14 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		aggregateID = "default"
 	}
 	start := time.Now()
-	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID)
+	generation, existing, err := p.loadGeneration(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		metrics.ObserveProvision("failed", time.Since(start))
+		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", audit.Error(err))
+		return uuid.Nil, fmt.Errorf("%w: load aggregate binding: %w", ErrProvisionFailed, err)
+	}
+	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
 		metrics.ObserveProvision("failed", time.Since(start))
 		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
@@ -270,6 +302,15 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		return uuid.Nil, err
 	}
 	agentBinding, profile, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
+	if existing != nil && existing.DesiredActorName != "" && existing.DesiredActorName != actorName {
+		err := fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
+			ErrProvisionFailed, existing.DesiredActorName, generation, actorName)
+		metrics.ObserveProvision("failed", time.Since(start))
+		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(err))
+		return uuid.Nil, err
+	}
 	owner := p.owner()
 	lease, poll := p.lease(), p.poll()
 	claim, err := p.Store.ClaimAggregateBinding(ctx, tenantID, agentID, aggregateID, actorName, owner, lease, p.MaxAggregatesPerAgent)
@@ -562,11 +603,22 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
-	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID)
+	generation, existing, err := p.loadGeneration(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return fmt.Errorf("load aggregate binding: %w", err)
+	}
+	if existing == nil {
+		return fmt.Errorf("%w: aggregate binding does not exist", ErrProvisionFailed)
+	}
+	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
 		return err
 	}
 	agentBinding, profile, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
+	if existing.DesiredActorName != "" && existing.DesiredActorName != actorName {
+		return fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
+			ErrProvisionFailed, existing.DesiredActorName, generation, actorName)
+	}
 	owner := p.owner()
 	lease, poll := p.lease(), p.poll()
 	for {
@@ -621,14 +673,22 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
-	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID)
+	generation, loaded, err := p.loadGeneration(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return fmt.Errorf("load aggregate binding: %w", err)
+	}
+	if loaded == nil {
+		return fmt.Errorf("%w: aggregate binding does not exist", ErrProvisionFailed)
+	}
+	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
 		return err
 	}
 	agentBinding, _, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
-	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
-	if err != nil {
-		return fmt.Errorf("load aggregate binding: %w", err)
+	record := *loaded
+	if record.DesiredActorName != "" && record.DesiredActorName != actorName {
+		return fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
+			ErrProvisionFailed, record.DesiredActorName, generation, actorName)
 	}
 	if record.State == "suspended" {
 		return p.ResumeAggregate(ctx, tenantID, agentID, aggregateID)
@@ -682,6 +742,158 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	}
 	logger.Info("recovered dedicated actor", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
 	return nil
+}
+
+func (p *Provisioner) deleteAggregateActor(ctx context.Context, tenantID string, agentID uuid.UUID, record domain.AggregateBindingRecord) (string, error) {
+	agentBinding, err := p.Store.GetAgentBinding(ctx, tenantID, agentID)
+	if err != nil {
+		return "", fmt.Errorf("load agent binding: %w", err)
+	}
+	profile, ok := p.Profiles[agentBinding.ClusterID]
+	if !ok {
+		return "", fmt.Errorf("cluster profile %q is not configured", agentBinding.ClusterID)
+	}
+	ateClient, err := p.ateFor(profile)
+	if err != nil {
+		return "", err
+	}
+	actorName := record.DesiredActorName
+	if actorName == "" && record.ActiveBindingID != nil {
+		binding, err := p.Store.GetBinding(ctx, *record.ActiveBindingID)
+		if err != nil {
+			return "", fmt.Errorf("load active binding: %w", err)
+		}
+		actorName = binding.ActorName
+	}
+	if actorName == "" {
+		return "", errors.New("aggregate binding has no actor name")
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := ateClient.DeleteActor(opCtx, agentBinding.Atespace, actorName); err != nil {
+		if errors.Is(err, ateapi.ErrNotFound) {
+			return "not_found", nil
+		}
+		return "", fmt.Errorf("delete actor: %w", err)
+	}
+	return "success", nil
+}
+
+// RetireAggregate manually retires an aggregate: no in-flight requests, delete
+// its Actor (NotFound tolerated), mark state retired, keep binding history. It
+// is idempotent and audited as aggregate.retire (not counted in the automatic
+// delete metric).
+func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBinding, error) {
+	if aggregateID == "" {
+		aggregateID = "default"
+	}
+	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, err
+	}
+	actorName := record.DesiredActorName
+	if record.State == "retired" {
+		view, err := p.Store.GetAggregateBindingView(ctx, tenantID, agentID, aggregateID)
+		if err != nil {
+			return domain.AggregateBinding{}, err
+		}
+		audit.Log(p.logger(), "aggregate.retire", audit.ResultSuccess,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "idempotent", true)
+		return view, nil
+	}
+	inFlight, err := p.Store.AggregateHasInFlight(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
+	}
+	if inFlight {
+		audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(domain.ErrAggregateInFlight))
+		return domain.AggregateBinding{}, domain.ErrAggregateInFlight
+	}
+	outcome, err := p.deleteAggregateActor(ctx, tenantID, agentID, record)
+	if err != nil {
+		wrapped := fmt.Errorf("%w: %w", ErrProvisionFailed, err)
+		audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(wrapped))
+		return domain.AggregateBinding{}, wrapped
+	}
+	if _, err := p.Store.RetireAggregateBinding(ctx, tenantID, agentID, aggregateID); err != nil {
+		if errors.Is(err, domain.ErrAggregateInFlight) {
+			audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+				"actor_name", actorName, "error", audit.Error(err))
+			return domain.AggregateBinding{}, err
+		}
+		wrapped := fmt.Errorf("%w: retire aggregate binding: %w", ErrProvisionFailed, err)
+		audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(wrapped))
+		return domain.AggregateBinding{}, wrapped
+	}
+	view, err := p.Store.GetAggregateBindingView(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, err
+	}
+	audit.Log(p.logger(), "aggregate.retire", audit.ResultSuccess,
+		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+		"actor_name", actorName, "outcome", outcome, "state", view.State)
+	return view, nil
+}
+
+// ResetAggregate manually rotates an aggregate to a new generation: delete the
+// old Actor (NotFound tolerated), increment generation and desired actor name,
+// clear live state, fail raced requests on the old binding, and leave state
+// retired so the next request provisions a clean Actor/harness namespace.
+func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBinding, error) {
+	if aggregateID == "" {
+		aggregateID = "default"
+	}
+	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, err
+	}
+	previousName := record.DesiredActorName
+	inFlight, err := p.Store.AggregateHasInFlight(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
+	}
+	if inFlight {
+		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", previousName, "error", audit.Error(domain.ErrAggregateInFlight))
+		return domain.AggregateBinding{}, domain.ErrAggregateInFlight
+	}
+	outcome, err := p.deleteAggregateActor(ctx, tenantID, agentID, record)
+	if err != nil {
+		wrapped := fmt.Errorf("%w: %w", ErrProvisionFailed, err)
+		metrics.IncAggregateReset("failed")
+		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", previousName, "error", audit.Error(wrapped))
+		return domain.AggregateBinding{}, wrapped
+	}
+	updated, err := p.Store.ResetAggregateBinding(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		wrapped := fmt.Errorf("%w: reset aggregate binding: %w", ErrProvisionFailed, err)
+		metrics.IncAggregateReset("failed")
+		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", previousName, "error", audit.Error(wrapped))
+		return domain.AggregateBinding{}, wrapped
+	}
+	view, err := p.Store.GetAggregateBindingView(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return domain.AggregateBinding{}, err
+	}
+	metrics.IncAggregateReset("success")
+	audit.Log(p.logger(), "aggregate.reset", audit.ResultSuccess,
+		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+		"actor_name", updated.DesiredActorName, "previous_actor_name", previousName,
+		"generation", updated.Generation, "outcome", outcome, "state", updated.State)
+	return view, nil
 }
 
 func (p *Provisioner) logCapacity(logger *slog.Logger, tenantID string, agentID uuid.UUID, aggregateID, actorName string, err error) {

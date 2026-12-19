@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -24,7 +25,7 @@ func (s *Store) ListAggregateBindings(ctx context.Context, tenantID string, agen
 	for _, row := range rows {
 		binding := domain.AggregateBinding{
 			TenantID: row.TenantID, AgentID: row.AgentID, AggregateID: row.AggregateID,
-			State: row.State, ActorName: row.DesiredActorName,
+			State: row.State, ActorName: row.DesiredActorName, Generation: int(row.Generation),
 		}
 		if row.ActorUid.Valid {
 			binding.ActorUID = row.ActorUid.String
@@ -57,7 +58,7 @@ func (s *Store) ListAggregateBindings(ctx context.Context, tenantID string, agen
 func aggregateBindingRecordFromDB(row db.VelaAggregateBinding) domain.AggregateBindingRecord {
 	record := domain.AggregateBindingRecord{
 		TenantID: row.TenantID, AgentID: row.AgentID, AggregateID: row.AggregateID,
-		DesiredActorName: row.DesiredActorName, State: row.State,
+		DesiredActorName: row.DesiredActorName, Generation: int(row.Generation), State: row.State,
 	}
 	if row.ActiveBindingID.Valid {
 		value := row.ActiveBindingID.UUID
@@ -201,7 +202,7 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 			}
 			return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, Record: record}, nil
 		}
-	case "failed", "retired", "deleting":
+	case "failed", "retired":
 		if maxAggregates > 0 {
 			count, countErr := q.CountOtherNonRetiredAggregateBindings(ctx, db.CountOtherNonRetiredAggregateBindingsParams{
 				TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
@@ -213,6 +214,8 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 				return domain.AggregateClaim{}, domain.ErrAggregateQuota
 			}
 		}
+	case "deleting":
+		return domain.AggregateClaim{}, errors.New("aggregate binding is being deleted")
 	default:
 		return domain.AggregateClaim{}, fmt.Errorf("aggregate binding has unknown state %q", row.State)
 	}
@@ -240,7 +243,11 @@ func (s *Store) GetAggregateBinding(ctx context.Context, tenantID string, agentI
 }
 
 // CommitAggregateBinding inserts the immutable aggregate binding row and
-// points aggregate_bindings at it in one transaction.
+// points aggregate_bindings at it in one transaction. The stored
+// desired_actor_name must match both the committed Actor name and the current
+// generation's deterministic name. When switching away from an older active
+// binding, queued/admitted requests pinned to that old binding are explicitly
+// failed so they cannot retry forever.
 func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, owner, egressTemplateHash string) (uuid.UUID, error) {
 	if binding.AggregateID == "" {
 		return uuid.Nil, errors.New("aggregate binding requires aggregate_id")
@@ -260,6 +267,16 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}
 	if row.DesiredActorName != binding.ActorName {
 		return uuid.Nil, fmt.Errorf("aggregate binding actor name mismatch: stored %q expected %q", row.DesiredActorName, binding.ActorName)
+	}
+	generation := int(row.Generation)
+	if generation <= 0 {
+		generation = 1
+	}
+	expectedName := domain.DedicatedActorNameForGeneration(
+		binding.ClusterID, binding.Atespace, binding.TenantID, binding.AgentID, aggregateID, generation)
+	if row.DesiredActorName != expectedName || binding.ActorName != expectedName {
+		return uuid.Nil, fmt.Errorf("aggregate binding generation name mismatch: stored %q committed %q expected %q (generation %d)",
+			row.DesiredActorName, binding.ActorName, expectedName, generation)
 	}
 	switch row.State {
 	case "active", "suspended":
@@ -288,6 +305,15 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
+	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
+		if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
+			BindingID: row.ActiveBindingID.UUID,
+			Result:    failureResult("actor_replaced"),
+			LastError: pgtype.Text{String: "aggregate actor replaced", Valid: true},
+		}); err != nil {
+			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", err)
+		}
+	}
 	if err := q.SetAggregateBindingActive(ctx, db.SetAggregateBindingActiveParams{
 		TenantID: binding.TenantID, AgentID: binding.AgentID, AggregateID: aggregateID,
 		ActiveBindingID:    binding.ID,
@@ -299,6 +325,14 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 		return uuid.Nil, err
 	}
 	return binding.ID, nil
+}
+
+func failureResult(reason string) []byte {
+	payload, err := json.Marshal(map[string]string{"status": "actor_failed", "reason": reason})
+	if err != nil {
+		return []byte(`{"status":"actor_failed"}`)
+	}
+	return payload
 }
 
 func retryMicros(value time.Duration) int64 {
@@ -415,4 +449,238 @@ func (s *Store) UpdateAggregateEgressHash(ctx context.Context, tenantID string, 
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
 		ActiveBindingID: bindingID, EgressTemplateHash: hash,
 	})
+}
+
+// FailBindingRequests marks queued/admitted requests pinned to a binding as
+// failed with a sanitized actor_failed result. The UPDATE trigger notifies SSE
+// subscribers.
+func (s *Store) FailBindingRequests(ctx context.Context, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+	if len(result) == 0 {
+		result = failureResult("actor_failed")
+	}
+	return s.queries.FailBindingRequests(ctx, db.FailBindingRequestsParams{
+		BindingID: bindingID, Result: result,
+		LastError: pgtype.Text{String: lastError, Valid: true},
+	})
+}
+
+func (s *Store) AggregateHasInFlight(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (bool, error) {
+	return s.queries.AggregateHasInFlight(ctx, db.AggregateHasInFlightParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+}
+
+func (s *Store) GetAggregateBindingView(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBinding, error) {
+	row, err := s.queries.GetAggregateBindingView(ctx, db.GetAggregateBindingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if err != nil {
+		return domain.AggregateBinding{}, err
+	}
+	return aggregateBindingFromView(domain.AggregateBinding{
+		TenantID: row.TenantID, AgentID: row.AgentID, AggregateID: row.AggregateID,
+		State: row.State, ActorName: row.DesiredActorName, Generation: int(row.Generation),
+	}, row.ActorUid, row.ActiveBindingID, row.HarnessID, row.LastActivityAt, row.LastError, row.CreatedAt, row.UpdatedAt), nil
+}
+
+func aggregateBindingFromView(binding domain.AggregateBinding, actorUID pgtype.Text, activeBindingID uuid.NullUUID, harnessID pgtype.Text, lastActivityAt pgtype.Timestamptz, lastError pgtype.Text, createdAt, updatedAt pgtype.Timestamptz) domain.AggregateBinding {
+	if actorUID.Valid {
+		binding.ActorUID = actorUID.String
+	}
+	if activeBindingID.Valid {
+		value := activeBindingID.UUID
+		binding.BindingID = &value
+	}
+	if harnessID.Valid {
+		binding.HarnessID = harnessID.String
+	}
+	if lastActivityAt.Valid {
+		value := lastActivityAt.Time
+		binding.LastActivityAt = &value
+	}
+	if lastError.Valid {
+		binding.LastError = lastError.String
+	}
+	if createdAt.Valid {
+		binding.CreatedAt = createdAt.Time
+	}
+	if updatedAt.Valid {
+		binding.UpdatedAt = updatedAt.Time
+	}
+	return binding
+}
+
+// RetireAggregateBinding marks the aggregate retired while keeping its active
+// binding for audit/history. It is idempotent and rejects in-flight requests.
+func (s *Store) RetireAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	params := db.GetAggregateBindingForUpdateParams{TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID}
+	row, err := q.GetAggregateBindingForUpdate(ctx, params)
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	if row.State == "retired" {
+		if err := tx.Commit(ctx); err != nil {
+			return domain.AggregateBindingRecord{}, err
+		}
+		return aggregateBindingRecordFromDB(row), nil
+	}
+	inFlight, err := q.AggregateHasInFlight(ctx, db.AggregateHasInFlightParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	if inFlight {
+		return domain.AggregateBindingRecord{}, domain.ErrAggregateInFlight
+	}
+	updated, err := q.RetireAggregateBinding(ctx, db.GetAggregateBindingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	return aggregateBindingRecordFromDB(updated), nil
+}
+
+// ResetAggregateBinding increments generation, derives the new deterministic
+// actor name, clears live state, and fails any raced requests on the old active
+// binding with reason aggregate_reset. Historical bindings are untouched.
+func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.GetAggregateBindingForUpdate(ctx, db.GetAggregateBindingForUpdateParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	agentBinding, err := q.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, fmt.Errorf("load agent binding for reset: %w", err)
+	}
+	generation := int(row.Generation)
+	if generation <= 0 {
+		generation = 1
+	}
+	newGeneration := generation + 1
+	newName := domain.DedicatedActorNameForGeneration(
+		agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, newGeneration)
+	if row.ActiveBindingID.Valid {
+		if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
+			BindingID: row.ActiveBindingID.UUID,
+			Result:    failureResult("aggregate_reset"),
+			LastError: pgtype.Text{String: "aggregate reset", Valid: true},
+		}); err != nil {
+			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", err)
+		}
+	}
+	updated, err := q.ResetAggregateBinding(ctx, db.ResetAggregateBindingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		DesiredActorName: newName,
+	})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.AggregateBindingRecord{}, err
+	}
+	return aggregateBindingRecordFromDB(updated), nil
+}
+
+// MarkAggregateBindingLost marks an active/suspended aggregate failed after
+// Actor loss or UID drift, schedules the normal failed-retry backoff, and
+// fails queued/admitted requests on that old binding in the same transaction.
+func (s *Store) MarkAggregateBindingLost(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, resultReason, message string, retryBase, retryMax time.Duration) (int64, error) {
+	if len([]rune(message)) > 1000 {
+		message = string([]rune(message)[:1000])
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	rows, err := q.FailLostAggregateBinding(ctx, db.FailLostAggregateBindingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LastError: message,
+		RetryBaseMicros: retryMicros(retryBase), RetryMaxMicros: retryMicros(retryMax),
+	})
+	if err != nil {
+		return 0, err
+	}
+	if rows == 0 {
+		return 0, nil
+	}
+	if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
+		BindingID: bindingID,
+		Result:    failureResult(resultReason),
+		LastError: pgtype.Text{String: message, Valid: true},
+	}); err != nil {
+		return 0, fmt.Errorf("fail lost binding requests: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return rows, nil
+}
+
+func (s *Store) ListIdentityCandidates(ctx context.Context, limit int) ([]domain.AggregateBindingRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.queries.ListIdentityCandidates(ctx, int32(limit))
+	if err != nil {
+		return nil, err
+	}
+	return aggregateBindingRecordsFromDB(rows), nil
+}
+
+func (s *Store) ListDeleteCandidates(ctx context.Context, olderThan time.Time, limit int) ([]domain.AggregateBindingRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.queries.ListDeleteCandidates(ctx, db.ListDeleteCandidatesParams{
+		OlderThan: pgtype.Timestamptz{Time: olderThan, Valid: true},
+		Limit:     int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return aggregateBindingRecordsFromDB(rows), nil
+}
+
+func (s *Store) ClaimAggregateDeleting(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
+	return s.queries.ClaimAggregateDeleting(ctx, db.ClaimAggregateDeletingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
+	})
+}
+
+func (s *Store) MarkAggregateRetired(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
+	return s.queries.RetireAggregateBindingAfterDelete(ctx, db.RetireAggregateBindingAfterDeleteParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
+	})
+}
+
+func (s *Store) FailAggregateDelete(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, message string) error {
+	if len([]rune(message)) > 1000 {
+		message = string([]rune(message)[:1000])
+	}
+	_, err := s.queries.FailAggregateDelete(ctx, db.FailAggregateDeleteParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LastError: message,
+	})
+	return err
 }

@@ -27,6 +27,12 @@ type MaintainerStore interface {
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
 	UpdateAggregateEgressHash(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
+	ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
+	ListDeleteCandidates(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error)
+	MarkAggregateBindingLost(context.Context, string, uuid.UUID, string, uuid.UUID, string, string, time.Duration, time.Duration) (int64, error)
+	ClaimAggregateDeleting(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+	MarkAggregateRetired(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+	FailAggregateDelete(context.Context, string, uuid.UUID, string, uuid.UUID, string) error
 }
 
 // Maintainer runs the phase 2 background lifecycle tasks: provisioning lease
@@ -38,12 +44,13 @@ type Maintainer struct {
 	Resolver    BindingResolver
 	Logger      *slog.Logger
 
-	IdleSuspendAfter time.Duration
-	RetryMaxAttempts int
-	PrepareTimeout   time.Duration
-	OperationTimeout time.Duration
-	ProvisionTimeout time.Duration
-	Now              func() time.Time
+	IdleSuspendAfter     time.Duration
+	AggregateDeleteAfter time.Duration
+	RetryMaxAttempts     int
+	PrepareTimeout       time.Duration
+	OperationTimeout     time.Duration
+	ProvisionTimeout     time.Duration
+	Now                  func() time.Time
 }
 
 func (m *Maintainer) logger() *slog.Logger {
@@ -272,6 +279,187 @@ func (m *Maintainer) recordSuspend(record domain.AggregateBindingRecord, binding
 		attrs = append(attrs, "error", audit.Error(err))
 	}
 	audit.Log(m.logger(), "aggregate.suspend", outcome, attrs...)
+}
+
+// ReconcileIdentity detects dedicated Actor loss or UID drift for
+// active/suspended aggregates. NotFound or UID mismatch marks the aggregate
+// failed with normal retry backoff and fails queued/admitted requests on the
+// old binding; other ate-api errors are logged and skipped to avoid false
+// positives.
+func (m *Maintainer) ReconcileIdentity(ctx context.Context, limit int) (int, error) {
+	if m.Provisioner == nil {
+		return 0, errors.New("provisioner is not configured")
+	}
+	records, err := m.Store.ListIdentityCandidates(ctx, limit)
+	if err != nil {
+		return 0, fmt.Errorf("list identity candidates: %w", err)
+	}
+	lost := 0
+	for _, record := range records {
+		if record.ActiveBindingID == nil {
+			continue
+		}
+		logger := m.logger().With(
+			"tenant_id", record.TenantID, "agent_id", record.AgentID,
+			"aggregate_id", record.AggregateID, "actor_name", record.DesiredActorName,
+		)
+		binding, err := m.Store.GetBinding(ctx, *record.ActiveBindingID)
+		if err != nil {
+			logger.Warn("load aggregate binding for identity check", "error", err)
+			continue
+		}
+		if binding.TenantID != record.TenantID || binding.AgentID != record.AgentID ||
+			binding.AggregateID != record.AggregateID ||
+			(record.DesiredActorName != "" && binding.ActorName != record.DesiredActorName) {
+			logger.Warn("aggregate binding does not match aggregate mapping", "binding_id", binding.ID)
+			continue
+		}
+		profile, ok := m.Provisioner.Profiles[binding.ClusterID]
+		if !ok {
+			logger.Warn("identity check cluster profile is not configured", "cluster_id", binding.ClusterID)
+			continue
+		}
+		ateClient, err := m.Provisioner.ateFor(profile)
+		if err != nil {
+			logger.Warn("resolve ate-api client for identity check", "error", err)
+			continue
+		}
+		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
+		actor, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
+		cancel()
+		if err != nil {
+			if errors.Is(err, ateapi.ErrNotFound) {
+				if m.markLost(ctx, logger, record, binding, "not_found", "actor_lost", "actor not found", "aggregate.actor_lost") {
+					lost++
+				}
+				continue
+			}
+			logger.Warn("check dedicated actor identity", "error", err)
+			continue
+		}
+		if actor.UID != binding.ActorUID {
+			if m.markLost(ctx, logger, record, binding, "uid_drift", "actor_uid_drift", "actor uid drift", "aggregate.uid_drift") {
+				lost++
+			}
+		}
+	}
+	return lost, nil
+}
+
+func (m *Maintainer) markLost(ctx context.Context, logger *slog.Logger, record domain.AggregateBindingRecord, binding domain.Binding, reasonKey, resultReason, message, event string) bool {
+	rows, err := m.Store.MarkAggregateBindingLost(ctx, record.TenantID, record.AgentID, record.AggregateID,
+		binding.ID, resultReason, message, m.retryBase(), m.retryMax())
+	if err != nil {
+		logger.Warn("mark dedicated aggregate actor lost", "reason", reasonKey, "error", err)
+		return false
+	}
+	if rows == 0 {
+		logger.Info("dedicated aggregate changed before actor-loss mark", "reason", reasonKey)
+		return false
+	}
+	metrics.IncAggregateLost(reasonKey)
+	audit.Log(m.logger(), event, audit.ResultFailure,
+		"tenant_id", record.TenantID, "agent_id", record.AgentID,
+		"aggregate_id", record.AggregateID, "actor_name", binding.ActorName,
+		"binding_id", binding.ID, "reason", reasonKey, "error", message)
+	logger.Warn("dedicated actor identity lost; aggregate marked failed", "reason", reasonKey, "binding_id", binding.ID)
+	return true
+}
+
+// DeleteIdle deletes suspended aggregates whose idle time exceeds
+// AggregateDeleteAfter, plus deleting rows left for compensation retry. It
+// deletes only the Substrate Actor; pi-durable harness data in external PG is
+// intentionally retained.
+func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
+	if m.AggregateDeleteAfter <= 0 {
+		return 0, nil
+	}
+	if m.Provisioner == nil {
+		return 0, errors.New("provisioner is not configured")
+	}
+	cutoff := m.now().Add(-m.AggregateDeleteAfter)
+	records, err := m.Store.ListDeleteCandidates(ctx, cutoff, limit)
+	if err != nil {
+		return 0, fmt.Errorf("list delete candidates: %w", err)
+	}
+	deleted := 0
+	for _, record := range records {
+		if record.ActiveBindingID == nil {
+			continue
+		}
+		logger := m.logger().With(
+			"tenant_id", record.TenantID, "agent_id", record.AgentID,
+			"aggregate_id", record.AggregateID, "actor_name", record.DesiredActorName,
+		)
+		binding, err := m.Store.GetBinding(ctx, *record.ActiveBindingID)
+		if err != nil {
+			logger.Warn("load delete candidate binding", "error", err)
+			continue
+		}
+		if binding.TenantID != record.TenantID || binding.AgentID != record.AgentID ||
+			binding.AggregateID != record.AggregateID ||
+			(record.DesiredActorName != "" && binding.ActorName != record.DesiredActorName) {
+			logger.Warn("delete candidate binding does not match mapping", "binding_id", binding.ID)
+			continue
+		}
+		profile, ok := m.Provisioner.Profiles[binding.ClusterID]
+		if !ok {
+			logger.Warn("delete candidate cluster profile is not configured", "cluster_id", binding.ClusterID)
+			continue
+		}
+		ateClient, err := m.Provisioner.ateFor(profile)
+		if err != nil {
+			logger.Warn("resolve ate-api client for delete", "error", err)
+			continue
+		}
+		rows, err := m.Store.ClaimAggregateDeleting(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		if err != nil {
+			logger.Warn("claim aggregate for deletion", "error", err)
+			continue
+		}
+		if rows == 0 {
+			continue
+		}
+		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
+		deleteErr := ateClient.DeleteActor(opCtx, binding.Atespace, binding.ActorName)
+		cancel()
+		if deleteErr != nil && !errors.Is(deleteErr, ateapi.ErrNotFound) {
+			_ = m.Store.FailAggregateDelete(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, deleteErr.Error())
+			metrics.IncAggregateDelete("failed")
+			audit.Log(m.logger(), "aggregate.delete", audit.ResultFailure,
+				"tenant_id", record.TenantID, "agent_id", record.AgentID,
+				"aggregate_id", record.AggregateID, "actor_name", binding.ActorName,
+				"binding_id", binding.ID, "outcome", "failed", "error", audit.Error(deleteErr))
+			logger.Warn("delete idle dedicated actor", "error", deleteErr)
+			continue
+		}
+		outcome := "success"
+		if errors.Is(deleteErr, ateapi.ErrNotFound) {
+			outcome = "not_found"
+		}
+		rows, err = m.Store.MarkAggregateRetired(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		if err != nil || rows == 0 {
+			cause := err
+			if cause == nil {
+				cause = errors.New("aggregate delete conditional update missed")
+			}
+			metrics.IncAggregateDelete("failed")
+			audit.Log(m.logger(), "aggregate.delete", audit.ResultFailure,
+				"tenant_id", record.TenantID, "agent_id", record.AgentID,
+				"aggregate_id", record.AggregateID, "actor_name", binding.ActorName,
+				"binding_id", binding.ID, "outcome", "failed", "error", audit.Error(cause))
+			logger.Warn("mark deleted dedicated aggregate retired", "error", cause)
+			continue
+		}
+		metrics.IncAggregateDelete(outcome)
+		audit.Log(m.logger(), "aggregate.delete", audit.ResultSuccess,
+			"tenant_id", record.TenantID, "agent_id", record.AgentID,
+			"aggregate_id", record.AggregateID, "actor_name", binding.ActorName,
+			"binding_id", binding.ID, "outcome", outcome)
+		logger.Info("deleted idle dedicated actor", "actor_uid", binding.ActorUID, "binding_id", binding.ID, "outcome", outcome)
+		deleted++
+	}
+	return deleted, nil
 }
 
 func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error) {

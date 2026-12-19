@@ -27,6 +27,8 @@ type Lifecycle interface {
 	RetryFailed(context.Context, int) (int, error)
 	SuspendIdle(context.Context, int) (int, error)
 	ReconcileEgress(context.Context, int) (int, error)
+	ReconcileIdentity(context.Context, int) (int, error)
+	DeleteIdle(context.Context, int) (int, error)
 }
 
 const (
@@ -102,6 +104,16 @@ func (r *Reconciler) runLifecycle(ctx context.Context) {
 		logger.Error("reconcile dedicated actor egress templates", "error", err)
 	} else if count > 0 {
 		logger.Info("updated dedicated actor egress policies", "count", count)
+	}
+	if count, err := r.Lifecycle.ReconcileIdentity(ctx, 20); err != nil {
+		logger.Error("reconcile dedicated actor identities", "error", err)
+	} else if count > 0 {
+		logger.Info("marked lost dedicated actors failed", "count", count)
+	}
+	if count, err := r.Lifecycle.DeleteIdle(ctx, 20); err != nil {
+		logger.Error("delete idle dedicated aggregates", "error", err)
+	} else if count > 0 {
+		logger.Info("deleted idle dedicated aggregates", "count", count)
 	}
 }
 

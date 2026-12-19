@@ -166,10 +166,11 @@ func main() {
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
-			IdleSuspendAfter: cfg.IdleSuspendAfter,
-			RetryMaxAttempts: cfg.FailedRetryMaxAttempts,
-			PrepareTimeout:   cfg.SuspendPrepareTimeout,
-			ProvisionTimeout: cfg.ProvisionTimeout,
+			IdleSuspendAfter:     cfg.IdleSuspendAfter,
+			AggregateDeleteAfter: cfg.AggregateDeleteAfter,
+			RetryMaxAttempts:     cfg.FailedRetryMaxAttempts,
+			PrepareTimeout:       cfg.SuspendPrepareTimeout,
+			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
 		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
 		run("reconciler", reconciler.Run)
