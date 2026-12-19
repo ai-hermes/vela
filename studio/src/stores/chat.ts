@@ -7,6 +7,7 @@ import { mockStream, type StreamEvent } from '@/data/stream';
 import {
   agentFromVela,
   formatTimestamp,
+  pendingBlocks,
   groupSessions,
   newAggregateId,
   newRequestId,
@@ -178,6 +179,64 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   /* ------------------------------ Vela 流式 ------------------------------ */
 
+  const streamHandlers = (sessionId: string, messageId: string) => {
+    let lastBlocks: Block[] = [];
+    const applyBlocks = (blocks: Block[], status: AssistantMessage['status']) => {
+      lastBlocks = blocks;
+      set((state) => ({
+        sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => ({
+          ...message,
+          blocks,
+          status,
+        })),
+      }));
+    };
+    const finish = (request: VelaRequest) => {
+      applyBlocks(terminalBlocks(request, lastBlocks), 'done');
+      set((state) => ({
+        sessions: patchSession(state.sessions, sessionId, (session) => ({
+          ...session,
+          status: sessionStatus(request.status),
+          updatedAt: formatTimestamp(request.updatedAt) || nowLabel(),
+        })),
+      }));
+    };
+    return {
+      applyBlocks,
+      finish,
+      lastBlocks: () => lastBlocks,
+      setLast: (blocks: Block[]) => {
+        lastBlocks = blocks;
+      },
+    };
+  };
+
+  const handleStreamError = (
+    sessionId: string,
+    messageId: string,
+    error: unknown,
+    lastBlocks: Block[],
+  ) => {
+    const { applyBlocks } = streamHandlers(sessionId, messageId);
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      applyBlocks(lastBlocks, 'done');
+      return;
+    }
+    const message = errorText(error);
+    applyBlocks(
+      [...lastBlocks, { type: 'failure', id: 'failure', kind: 'actor_failed', lastError: message }],
+      'error',
+    );
+    set({ error: message });
+  };
+
+  const clearStreaming = (sessionId: string) => {
+    set((state) => ({
+      streamingSessionId: state.streamingSessionId === sessionId ? null : state.streamingSessionId,
+    }));
+  };
+
+
   const runVela = async (
     sessionId: string,
     messageId: string,
@@ -190,29 +249,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const signal = controller.signal;
     set({ streamingSessionId: sessionId, error: null });
 
-    let lastBlocks: Block[] = [];
-
-    const applyBlocks = (blocks: Block[], status: AssistantMessage['status']) => {
-      lastBlocks = blocks;
-      set((state) => ({
-        sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => ({
-          ...message,
-          blocks,
-          status,
-        })),
-      }));
-    };
-
-    const finish = (request: VelaRequest) => {
-      applyBlocks(terminalBlocks(request, lastBlocks), 'done');
-      set((state) => ({
-        sessions: patchSession(state.sessions, sessionId, (session) => ({
-          ...session,
-          status: sessionStatus(request.status),
-          updatedAt: formatTimestamp(request.updatedAt) || nowLabel(),
-        })),
-      }));
-    };
+    const { applyBlocks, finish, lastBlocks: getLast } = streamHandlers(sessionId, messageId);
 
     try {
       const { request } = await submitRequest(agentId, {
@@ -226,22 +263,26 @@ export const useChatStore = create<ChatState>((set, get) => {
         return;
       }
 
-      applyBlocks(
-        [
-          {
-            type: 'notice',
-            id: 'notice-queued',
-            text: request.lastError
-              ? `已提交，排队中：${request.lastError}`
-              : '已提交，等待执行…',
-            tone: request.lastError ? 'warning' : 'info',
-          },
-        ],
-        'streaming',
-      );
+      applyBlocks(pendingBlocks(request), 'streaming');
+      await followRequest(sessionId, messageId, request.id, signal);
+    } catch (error) {
+      handleStreamError(sessionId, messageId, error, getLast());
+    } finally {
+      clearStreaming(sessionId);
+    }
+  };
 
+  /** 跟随一条已存在请求的 SSE（提交后、以及刷新历史时续订都用它） */
+  const followRequest = async (
+    sessionId: string,
+    messageId: string,
+    requestId: string,
+    signal: AbortSignal,
+  ) => {
+    const { applyBlocks, finish, lastBlocks: getLast, setLast } = streamHandlers(sessionId, messageId);
+    try {
       await streamRequestEvents({
-        requestId: request.id,
+        requestId,
         signal,
         onProgress: (progress: ProgressSnapshot) => {
           applyBlocks(progressBlocks(progress), 'streaming');
@@ -252,40 +293,19 @@ export const useChatStore = create<ChatState>((set, get) => {
             return;
           }
           if (next.lastError) {
+            const kept = getLast().filter((block) => block.type !== 'notice');
+            setLast(kept);
             applyBlocks(
-              [
-                ...lastBlocks.filter((block) => block.type !== 'notice'),
-                {
-                  type: 'notice',
-                  id: 'notice-retry',
-                  text: next.lastError,
-                  tone: 'warning',
-                },
-              ],
+              [...kept, { type: 'notice', id: 'notice-retry', text: next.lastError, tone: 'warning' }],
               'streaming',
             );
           }
         },
       });
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        applyBlocks(lastBlocks, 'done');
-      } else {
-        const message = errorText(error);
-        applyBlocks(
-          [
-            ...lastBlocks,
-            { type: 'failure', id: 'failure', kind: 'actor_failed', lastError: message },
-          ],
-          'error',
-        );
-        set({ error: message });
-      }
+      handleStreamError(sessionId, messageId, error, getLast());
     } finally {
-      set((state) => ({
-        streamingSessionId:
-          state.streamingSessionId === sessionId ? null : state.streamingSessionId,
-      }));
+      clearStreaming(sessionId);
     }
   };
 
@@ -417,6 +437,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         const session = sessionFromRequests(sessionId, items);
         if (session) {
           set((state) => ({ sessions: upsertSession(state.sessions, session) }));
+          // 还没结束的请求：续订 SSE，刷新页面也能接着看
+          for (const item of items) {
+            if (isTerminalStatus(item.status)) continue;
+            set({ streamingSessionId: sessionId });
+            void followRequest(sessionId, `a-${item.id}`, item.id, new AbortController().signal);
+          }
         }
       } catch (error) {
         set({ error: errorText(error) });

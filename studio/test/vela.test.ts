@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   groupSessions,
+  pendingBlocks,
   newAggregateId,
   progressBlocks,
   requestToMessages,
@@ -133,4 +134,23 @@ test('requestToMessages uses full prompt when available', () => {
   const [user] = requestToMessages(baseRequest({ prompt: '完整提示词' }));
   assert.ok(user.role === 'user');
   assert.equal(user.text, '完整提示词');
+});
+
+test('queued / admitted requests render a pending notice, not a completion', () => {
+  const queued = pendingBlocks(baseRequest({ status: 'queued' }));
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].type, 'notice');
+  assert.ok(queued[0].type === 'notice' && queued[0].text.includes('排队'));
+  assert.equal(queued[0].type === 'notice' ? queued[0].tone : null, 'info');
+
+  const retry = pendingBlocks(baseRequest({ status: 'queued', lastError: 'dispatch deferred' }));
+  assert.ok(retry[0].type === 'notice' && retry[0].tone === 'warning');
+
+  const admitted = pendingBlocks(baseRequest({ status: 'admitted' }));
+  assert.ok(admitted[0].type === 'notice' && admitted[0].text.includes('执行中'));
+
+  const [, assistant] = requestToMessages(baseRequest({ status: 'queued' }));
+  assert.ok(assistant.role === 'assistant');
+  assert.equal(assistant.status, 'streaming');
+  assert.equal(assistant.blocks[0].type, 'notice');
 });

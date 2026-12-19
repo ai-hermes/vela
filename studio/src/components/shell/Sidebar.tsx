@@ -59,7 +59,7 @@ export function Sidebar() {
           to="/"
           end
           title="新对话"
-          className={`vs-nav-item vs-new-chat ${collapsed ? 'mx-[12px] w-auto justify-center px-0' : ''}`}
+          className={`vs-nav-item ${collapsed ? 'justify-center px-0' : 'vs-new-chat'}`}
         >
           <span className="flex items-center gap-[8px]">
             <Plus className="h-[18px] w-[18px]" />

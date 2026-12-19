@@ -139,6 +139,18 @@
   }
 }
 
+@property --vs-border-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+@keyframes vs-border-rotate {
+  to {
+    --vs-border-angle: 360deg;
+  }
+}
+
+@layer components {
 /* ---------------------------------------------------------------------------
  * App shell
  * ------------------------------------------------------------------------- */
@@ -235,7 +247,7 @@
   justify-content: space-between;
   gap: 6px;
   box-sizing: border-box;
-  width: 100%;
+  width: calc(100% - 8px);
   min-width: 0;
   height: 36px;
   margin: 4px;
@@ -286,6 +298,7 @@
 }
 
 .vs-new-chat {
+  width: auto;
   justify-content: space-between;
   gap: 12px;
   margin: 0 12px 4px;
@@ -407,17 +420,9 @@
 /* ---------------------------------------------------------------------------
  * Prompt composer (home + session)
  * ------------------------------------------------------------------------- */
-@property --vs-border-angle {
-  syntax: "<angle>";
-  initial-value: 0deg;
-  inherits: false;
-}
 
-@keyframes vs-border-rotate {
-  to {
-    --vs-border-angle: 360deg;
-  }
-}
+
+
 
 .vs-prompt-ring {
   position: relative;
@@ -817,4 +822,5 @@
     linear-gradient(to right, rgba(227, 229, 235, 0.35) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(227, 229, 235, 0.35) 1px, transparent 1px);
   background-size: 32px 32px;
+}
 }

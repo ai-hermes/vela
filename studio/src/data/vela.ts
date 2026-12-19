@@ -146,6 +146,25 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
   return blocks;
 }
 
+/** 非终态（queued / admitted）→ 过程提示块；不要用「已完成」文案 */
+export function pendingBlocks(request: VelaRequest): Block[] {
+  if (request.status === 'queued') {
+    return [
+      {
+        type: 'notice',
+        id: 'notice-queued',
+        text: request.lastError ? `已提交，排队中：${request.lastError}` : '已提交，排队等待执行…',
+        tone: request.lastError ? 'warning' : 'info',
+      },
+    ];
+  }
+  return [{ type: 'notice', id: 'notice-admitted', text: '已受理，执行中…', tone: 'info' }];
+}
+
+export function isTerminal(request: VelaRequest): boolean {
+  return request.status === 'completed' || request.status === 'failed';
+}
+
 /** 单个请求 → 一轮对话（user + assistant） */
 export function requestToMessages(request: VelaRequest, prompt?: string): Message[] {
   const user: Message = {
@@ -158,8 +177,8 @@ export function requestToMessages(request: VelaRequest, prompt?: string): Messag
     id: `a-${request.id}`,
     role: 'assistant',
     createdAt: formatTimestamp(request.createdAt),
-    status: request.status === 'completed' || request.status === 'failed' ? 'done' : 'streaming',
-    blocks: terminalBlocks(request, []),
+    status: isTerminal(request) ? 'done' : 'streaming',
+    blocks: isTerminal(request) ? terminalBlocks(request, []) : pendingBlocks(request),
   };
   return [user, assistant];
 }
