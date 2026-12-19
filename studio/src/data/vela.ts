@@ -1,4 +1,10 @@
-import type { ProgressSnapshot, RequestStatus, VelaAgent, VelaRequest } from '@/api/types';
+import type {
+  ProgressSnapshot,
+  ProgressTool,
+  RequestStatus,
+  VelaAgent,
+  VelaRequest,
+} from '@/api/types';
 import type { Agent, AssistantMessage, Block, Message, Session } from './types';
 
 /**
@@ -49,6 +55,17 @@ export function sessionStatus(status: RequestStatus): Session['status'] {
   if (status === 'failed') return 'failed';
   if (status === 'queued' || status === 'admitted') return 'running';
   return 'idle';
+}
+
+/**
+ * 工具轨迹累积：progress 是全量快照，工具执行完后的快照可能不再带 tools，
+ * 但 UI 上希望保留「调过哪些工具」。按 callId 合并，后出现的状态覆盖先前的。
+ */
+export function mergeTools(previous: ProgressTool[], next: ProgressTool[]): ProgressTool[] {
+  const byId = new Map<string, ProgressTool>();
+  for (const tool of previous) byId.set(tool.callId, tool);
+  for (const tool of next) byId.set(tool.callId, { ...byId.get(tool.callId), ...tool });
+  return [...byId.values()];
 }
 
 /** progress 快照 → 过程块（每次都是全量替换，不做增量） */

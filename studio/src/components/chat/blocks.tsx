@@ -298,7 +298,7 @@ export function DividerWithText({ text }: { text: string }) {
 export function ReasoningBlock({ block }: { block: Extract<Block, { type: 'reasoning' }> }) {
   const [open, setOpen] = useState(true);
   return (
-    <div>
+    <div data-block="reasoning">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -328,7 +328,7 @@ const TOOL_STATUS_LABEL: Record<string, string> = {
 /** progress.tools：工具调用列表（无参数，只有名称/状态/输出/耗时） */
 export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }> }) {
   return (
-    <div className="flex flex-col gap-[8px]">
+    <div data-block="tools" className="flex flex-col gap-[8px]">
       {block.tools.map((tool) => {
         const done = tool.status === 'done';
         return (
@@ -427,7 +427,7 @@ export function BlockRenderer({ block }: { block: Block }) {
       return <ChartBlock block={block} />;
     case 'answer':
       return (
-        <div className={cn('vs-answer-card', !block.done && 'animate-pulse')}>
+        <div data-block="answer" className={cn('vs-answer-card', !block.done && 'animate-pulse')}>
           <Markdown source={block.markdown} />
         </div>
       );

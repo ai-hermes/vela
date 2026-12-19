@@ -1,12 +1,18 @@
 import { create } from 'zustand';
 import { ApiError, listAgents, listRequests, submitRequest } from '@/api/client';
 import { streamRequestEvents } from '@/api/sse';
-import { isTerminalStatus, type ProgressSnapshot, type VelaRequest } from '@/api/types';
+import {
+  isTerminalStatus,
+  type ProgressSnapshot,
+  type ProgressTool,
+  type VelaRequest,
+} from '@/api/types';
 import { AGENTS, INITIAL_SESSIONS } from '@/data/mock';
 import { mockStream, type StreamEvent } from '@/data/stream';
 import {
   agentFromVela,
   formatTimestamp,
+  mergeTools,
   pendingBlocks,
   groupSessions,
   newAggregateId,
@@ -280,12 +286,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     signal: AbortSignal,
   ) => {
     const { applyBlocks, finish, lastBlocks: getLast, setLast } = streamHandlers(sessionId, messageId);
+    let seenTools: ProgressTool[] = [];
     try {
       await streamRequestEvents({
         requestId,
         signal,
         onProgress: (progress: ProgressSnapshot) => {
-          applyBlocks(progressBlocks(progress), 'streaming');
+          seenTools = mergeTools(seenTools, progress.tools);
+          applyBlocks(progressBlocks({ ...progress, tools: seenTools }), 'streaming');
         },
         onEvent: (next: VelaRequest) => {
           if (isTerminalStatus(next.status)) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   groupSessions,
+  mergeTools,
   pendingBlocks,
   newAggregateId,
   progressBlocks,
@@ -153,4 +154,23 @@ test('queued / admitted requests render a pending notice, not a completion', () 
   assert.ok(assistant.role === 'assistant');
   assert.equal(assistant.status, 'streaming');
   assert.equal(assistant.blocks[0].type, 'notice');
+});
+
+test('mergeTools keeps finished tool calls that later snapshots drop', () => {
+  const running = [{ callId: 'c1', name: 'text_length', status: 'running', output: 'partial' }];
+  const done = [{ callId: 'c1', name: 'text_length', status: 'done', output: '27', elapsedMs: 812 }];
+  const merged = mergeTools(running, done);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, 'done');
+  assert.equal(merged[0].output, '27');
+
+  const afterDrop = mergeTools(merged, []);
+  assert.equal(afterDrop.length, 1);
+  assert.equal(afterDrop[0].status, 'done');
+
+  const two = mergeTools(afterDrop, [{ callId: 'c2', name: 'search', status: 'running' }]);
+  assert.deepEqual(two.map((tool) => tool.callId), ['c1', 'c2']);
+
+  const blocks = progressBlocks({ ...progress, tools: two });
+  assert.ok(blocks.some((block) => block.type === 'tools'));
 });
