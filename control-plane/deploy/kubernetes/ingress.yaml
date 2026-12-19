@@ -1,0 +1,53 @@
+# Optional Kubernetes Ingress for clusters that already run ingress-nginx.
+#
+# Choose ONE external exposure path:
+#   - no Ingress Controller (e.g. kind-substrate): use gateway.yaml and
+#     port-forward / a NodePort/LB in front of Service `gateway` port 443.
+#   - ingress-nginx available: keep gateway.yaml deployed (the console
+#     NetworkPolicy only allows ingress on port 80 from pods labeled
+#     `app: gateway`) and apply this Ingress. The Ingress terminates browser
+#     TLS with `vela-tls` and re-encrypts to Service `gateway:443`, which then
+#     proxies to console. Do NOT point the Ingress directly at the console
+#     Service: the console NetworkPolicy would drop traffic from the
+#     ingress-nginx namespace.
+#
+# Production notes:
+#   - Replace the example host `vela.example.com` with your real hostname and
+#     issue `vela-tls` with a trusted certificate (cert-manager ClusterIssuer or
+#     your internal CA). The certificate must cover the Ingress host.
+#   - `proxy-ssl-verify: "off"` skips verification of the gateway's backend
+#     certificate (lab self-signed). Set it to "on" and use a trusted/CA-signed
+#     cert for the gateway when available (add `vela.example.com` to its SAN).
+#   - If your ingress-nginx runs with `--enable-ssl-passthrough`, you can skip
+#     Ingress TLS termination and pass through to the gateway instead; the
+#     backend-protocol annotation below is the safer default.
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vela
+  namespace: vela-control-plane
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+    nginx.ingress.kubernetes.io/proxy-ssl-verify: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - vela.example.com
+      secretName: vela-tls
+  rules:
+    - host: vela.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 443
