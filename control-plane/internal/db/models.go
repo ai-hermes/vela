@@ -24,18 +24,22 @@ type VelaActorBinding struct {
 }
 
 type VelaAggregateBinding struct {
-	TenantID         string             `json:"tenant_id"`
-	AgentID          uuid.UUID          `json:"agent_id"`
-	AggregateID      string             `json:"aggregate_id"`
-	ActiveBindingID  uuid.NullUUID      `json:"active_binding_id"`
-	DesiredActorName string             `json:"desired_actor_name"`
-	State            string             `json:"state"`
-	LeaseOwner       pgtype.Text        `json:"lease_owner"`
-	LeaseExpiresAt   pgtype.Timestamptz `json:"lease_expires_at"`
-	LastActivityAt   pgtype.Timestamptz `json:"last_activity_at"`
-	LastError        pgtype.Text        `json:"last_error"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	TenantID           string             `json:"tenant_id"`
+	AgentID            uuid.UUID          `json:"agent_id"`
+	AggregateID        string             `json:"aggregate_id"`
+	ActiveBindingID    uuid.NullUUID      `json:"active_binding_id"`
+	DesiredActorName   string             `json:"desired_actor_name"`
+	State              string             `json:"state"`
+	LeaseOwner         pgtype.Text        `json:"lease_owner"`
+	LeaseExpiresAt     pgtype.Timestamptz `json:"lease_expires_at"`
+	LastActivityAt     pgtype.Timestamptz `json:"last_activity_at"`
+	LastError          pgtype.Text        `json:"last_error"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	RetryCount         int32              `json:"retry_count"`
+	NextRetryAt        pgtype.Timestamptz `json:"next_retry_at"`
+	EgressTemplateHash pgtype.Text        `json:"egress_template_hash"`
+	SuspendedAt        pgtype.Timestamptz `json:"suspended_at"`
 }
 
 type VelaAgent struct {

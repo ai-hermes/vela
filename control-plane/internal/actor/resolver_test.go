@@ -205,3 +205,54 @@ func TestResolverCacheBound(t *testing.T) {
 		t.Fatal("client cache is not bounded LRU")
 	}
 }
+
+func TestResolverClientForBindingCachesAndPinsIdentity(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	var mu sync.Mutex
+	uid := "actor-uid"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "ready", "harnessId": "test:space/runtime",
+				"identity": map[string]string{"atespace": "space", "name": "runtime", "uid": uid}})
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"state": "ready", "harnessId": "test:space/runtime"})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	binding := domain.Binding{
+		ID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a",
+		ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		ActorUID: "actor-uid", HarnessID: "test:space/runtime", CredentialRef: "vela",
+	}
+	first, err := resolver.ClientForBinding(context.Background(), binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := resolver.ClientForBinding(context.Background(), binding)
+	if err != nil || first != second {
+		t.Fatalf("ClientForBinding did not reuse cache: second=%v err=%v", second, err)
+	}
+	if err := first.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	uid = "replacement-uid"
+	mu.Unlock()
+	if err := first.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "replacement-uid") {
+		t.Fatalf("ClientForBinding client did not pin expected binding identity: %v", err)
+	}
+}

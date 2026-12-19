@@ -1,0 +1,248 @@
+package provision
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+)
+
+func TestEnsureAggregateBindingQuotaMapping(t *testing.T) {
+	agentID := uuid.New()
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claimErr:     domain.ErrAggregateQuota,
+	}
+	ate := &fakeAte{}
+	provisioner := testProvisioner(store, ate, &fakeProber{})
+	provisioner.MaxAggregatesPerAgent = 1
+	_, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", agentID, "default")
+	if !errors.Is(err, ErrQuota) {
+		t.Fatalf("error = %v, want ErrQuota", err)
+	}
+	if len(store.claimLogs) != 1 || store.claimLogs[0].maxAggregates != 1 {
+		t.Fatalf("claim calls = %+v", store.claimLogs)
+	}
+	if len(ate.calls) != 0 || len(store.failLogs) != 0 || store.committed != nil {
+		t.Fatalf("quota rejection reached RPC/commit/fail: ate=%v fail=%v committed=%v", ate.calls, store.failLogs, store.committed)
+	}
+}
+
+func suspendedFixture(t *testing.T, bindingID uuid.UUID) (string, uuid.UUID, *fakeStore, *fakeAte, *fakeProber, string) {
+	t.Helper()
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	actorName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	binding := domain.Binding{
+		ID: bindingID, TenantID: tenantID, AgentID: agentID, AggregateID: "default",
+		ClusterID: "substrate", Atespace: "space", ActorName: actorName,
+		ActorUID: "uid-1", HarnessID: "harness-1", CredentialRef: "vela",
+	}
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimResume, BindingID: bindingID}},
+		bindings:     map[uuid.UUID]domain.Binding{bindingID: binding},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumeUID: "uid-1"}
+	prober := &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "harness-1"}}
+	return tenantID, agentID, store, ate, prober, actorName
+}
+
+func TestEnsureAggregateBindingResumesSuspendedWithoutNewBinding(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID, agentID, store, ate, prober, actorName := suspendedFixture(t, bindingID)
+	provisioner := testProvisioner(store, ate, prober)
+	got, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != bindingID {
+		t.Fatalf("binding id = %s, want %s", got, bindingID)
+	}
+	if len(store.resumed) != 1 || store.resumed[0] != bindingID {
+		t.Fatalf("resume commits = %v, want %s", store.resumed, bindingID)
+	}
+	if store.committed != nil {
+		t.Fatal("resume created a new binding row")
+	}
+	if strings.Join(ate.calls, "|") != "resume:space/"+actorName {
+		t.Fatalf("ate calls = %v", ate.calls)
+	}
+	if len(store.failResumeLogs) != 0 || len(store.failLogs) != 0 {
+		t.Fatalf("unexpected failure records: resume=%v fail=%v", store.failResumeLogs, store.failLogs)
+	}
+}
+
+func TestEnsureAggregateBindingResumeMismatchFailsClosed(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID, agentID, store, ate, _, _ := suspendedFixture(t, bindingID)
+	ate.resumeUID = "uid-other"
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "harness-1"}})
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default"); !errors.Is(err, ErrProvisionFailed) {
+		t.Fatalf("error = %v, want ErrProvisionFailed", err)
+	}
+	if len(store.resumed) != 0 || len(store.failResumeLogs) != 1 {
+		t.Fatalf("mismatched resume was not failed closed: resumed=%v failResume=%v", store.resumed, store.failResumeLogs)
+	}
+}
+
+func TestEnsureAggregateBindingResumeProbeMismatchFailsClosed(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID, agentID, store, ate, _, _ := suspendedFixture(t, bindingID)
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "other-harness"}})
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default"); !errors.Is(err, ErrProvisionFailed) {
+		t.Fatalf("error = %v, want ErrProvisionFailed", err)
+	}
+	if len(store.resumed) != 0 || len(store.failResumeLogs) != 1 {
+		t.Fatalf("probe mismatch not failed closed: resumed=%v failResume=%v", store.resumed, store.failResumeLogs)
+	}
+}
+
+func TestEnsureAggregateBindingResumeLeaseWaitTimeout(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID, agentID, store, ate, prober, _ := suspendedFixture(t, bindingID)
+	owner := "other-owner"
+	expires := time.Now().Add(time.Hour)
+	store.claims = []domain.AggregateClaim{{Outcome: domain.AggregateClaimWait, BindingID: bindingID}}
+	store.records = []domain.AggregateBindingRecord{{
+		State: "suspended", ActiveBindingID: &bindingID,
+		LeaseOwner: &owner, LeaseExpiresAt: &expires,
+	}}
+	provisioner := testProvisioner(store, ate, prober)
+	provisioner.WaitPoll = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := provisioner.EnsureAggregateBinding(ctx, tenantID, agentID, "default"); !errors.Is(err, ErrProvisionTimeout) {
+		t.Fatalf("error = %v, want ErrProvisionTimeout", err)
+	}
+	if len(ate.calls) != 0 || len(store.resumed) != 0 {
+		t.Fatalf("waiter performed resume: ate=%v resumed=%v", ate.calls, store.resumed)
+	}
+}
+
+func TestEnsureAggregateBindingFailureRecordsRetryBackoff(t *testing.T) {
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createErr: errors.New("boom")}
+	provisioner := testProvisioner(store, ate, &fakeProber{})
+	provisioner.RetryBase = 30 * time.Second
+	provisioner.RetryMax = 10 * time.Minute
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionFailed) {
+		t.Fatalf("error = %v", err)
+	}
+	if len(store.failLogs) != 1 {
+		t.Fatalf("fail log = %+v", store.failLogs)
+	}
+	if store.failLogs[0].retryBase != 30*time.Second || store.failLogs[0].retryMax != 10*time.Minute {
+		t.Fatalf("retry backoff not passed to store: %+v", store.failLogs[0])
+	}
+}
+
+type fakeMaintainerStore struct {
+	reclaimCalls int
+	reclaimBase  time.Duration
+	reclaimMax   time.Duration
+	failed       []domain.AggregateBindingRecord
+	idle         []domain.AggregateBindingRecord
+	egress       []domain.AggregateBindingRecord
+	bindings     map[uuid.UUID]domain.Binding
+	suspended    []uuid.UUID
+	egressHashes map[uuid.UUID]string
+}
+
+func (s *fakeMaintainerStore) ReclaimExpiredProvisioning(_ context.Context, base, max time.Duration) (int, error) {
+	s.reclaimCalls++
+	s.reclaimBase, s.reclaimMax = base, max
+	return 2, nil
+}
+func (s *fakeMaintainerStore) ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error) {
+	return s.failed, nil
+}
+func (s *fakeMaintainerStore) ListIdleActive(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error) {
+	return s.idle, nil
+}
+func (s *fakeMaintainerStore) ListEgressCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error) {
+	return s.egress, nil
+}
+func (s *fakeMaintainerStore) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
+	binding, ok := s.bindings[id]
+	if !ok {
+		return domain.Binding{}, errors.New("missing")
+	}
+	return binding, nil
+}
+func (s *fakeMaintainerStore) SuspendAggregateBinding(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID) (int64, error) {
+	s.suspended = append(s.suspended, bindingID)
+	return 1, nil
+}
+func (s *fakeMaintainerStore) UpdateAggregateEgressHash(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID, hash string) (int64, error) {
+	if s.egressHashes == nil {
+		s.egressHashes = make(map[uuid.UUID]string)
+	}
+	s.egressHashes[bindingID] = hash
+	return 1, nil
+}
+
+func TestMaintainerReclaimAndSuspendedEgressUpdate(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID := "acme"
+	agentID := uuid.New()
+	actorName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	binding := domain.Binding{
+		ID: bindingID, TenantID: tenantID, AgentID: agentID, AggregateID: "default",
+		ClusterID: "substrate", Atespace: "space", ActorName: actorName,
+		ActorUID: "uid-1", HarnessID: "harness-1", CredentialRef: "vela",
+	}
+	store := &fakeMaintainerStore{
+		bindings: map[uuid.UUID]domain.Binding{bindingID: binding},
+		egress: []domain.AggregateBindingRecord{{
+			TenantID: tenantID, AgentID: agentID, AggregateID: "default",
+			State: "suspended", ActiveBindingID: &bindingID,
+		}},
+	}
+	ate := &fakeAte{}
+	provisioner := testProvisioner(&fakeStore{}, ate, &fakeProber{})
+	provisioner.RetryBase = 30 * time.Second
+	provisioner.RetryMax = 10 * time.Minute
+	maintainer := &Maintainer{
+		Store: store, Provisioner: provisioner,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	count, err := maintainer.ReclaimExpiredProvisioning(context.Background())
+	if err != nil || count != 2 || store.reclaimBase != 30*time.Second || store.reclaimMax != 10*time.Minute {
+		t.Fatalf("reclaim count=%d err=%v base=%v max=%v", count, err, store.reclaimBase, store.reclaimMax)
+	}
+	updated, err := maintainer.ReconcileEgress(context.Background(), 10)
+	if err != nil || updated != 1 {
+		t.Fatalf("reconcile egress updated=%d err=%v", updated, err)
+	}
+	if ate.updateEgressCalls != 1 || ate.suspendCalls != 0 {
+		t.Fatalf("suspended egress calls update=%d suspend=%d", ate.updateEgressCalls, ate.suspendCalls)
+	}
+	wantHash, _ := EgressTemplateHash(testProfile().EgressRules)
+	if store.egressHashes[bindingID] != wantHash {
+		t.Fatalf("stored hash = %q, want %q", store.egressHashes[bindingID], wantHash)
+	}
+	// Matching hash means no further update call.
+	store.egress[0].EgressTemplateHash = &wantHash
+	if updated, err := maintainer.ReconcileEgress(context.Background(), 10); err != nil || updated != 0 || ate.updateEgressCalls != 1 {
+		t.Fatalf("no-drift egress updated=%d calls=%d err=%v", updated, ate.updateEgressCalls, err)
+	}
+}
+
+func TestMaintainerRetryRespectsDisabledAttempts(t *testing.T) {
+	store := &fakeMaintainerStore{}
+	maintainer := &Maintainer{Store: store, Provisioner: testProvisioner(&fakeStore{}, &fakeAte{}, &fakeProber{}), RetryMaxAttempts: 0}
+	count, err := maintainer.RetryFailed(context.Background(), 10)
+	if err != nil || count != 0 {
+		t.Fatalf("disabled retry count=%d err=%v", count, err)
+	}
+}

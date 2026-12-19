@@ -33,6 +33,17 @@ type Actor struct {
 	State    string
 }
 
+// EgressPolicy is the control-plane view of an Actor's default egress policy.
+// UID and Version are the optimistic-concurrency preconditions required by
+// UpdateActorEgressPolicy.
+type EgressPolicy struct {
+	Atespace string
+	Name     string
+	UID      string
+	Version  int64
+	Rules    []EgressRule
+}
+
 // Egress rule types are shared with the cluster profile configuration.
 type (
 	EgressRule         = actor.EgressRule
@@ -164,20 +175,17 @@ func (c *Client) CreateActor(ctx context.Context, atespace, name, templateName s
 	return actorFromProto(actor, atespace, name)
 }
 
-func (c *Client) CreateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error {
-	if atespace == "" || actorName == "" {
-		return fmt.Errorf("%w: atespace and actor name are required", ErrInvalidArgument)
-	}
+func protoEgressRules(rules []actor.EgressRule) ([]*ateapipb.EgressRule, error) {
 	if len(rules) == 0 {
-		return fmt.Errorf("%w: egress rules are required", ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: egress rules are required", ErrInvalidArgument)
 	}
 	protoRules := make([]*ateapipb.EgressRule, 0, len(rules))
 	for _, rule := range rules {
 		if rule.TlsPassthrough == nil {
-			return fmt.Errorf("%w: only tlsPassthrough egress rules are supported", ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: only tlsPassthrough egress rules are supported", ErrInvalidArgument)
 		}
 		if len(rule.TlsPassthrough.Hostnames) == 0 || len(rule.TlsPassthrough.Ports.Numbers) == 0 {
-			return fmt.Errorf("%w: tlsPassthrough requires hostnames and port numbers", ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: tlsPassthrough requires hostnames and port numbers", ErrInvalidArgument)
 		}
 		protoRules = append(protoRules, &ateapipb.EgressRule{
 			TlsPassthrough: &ateapipb.TlsPassthroughRule{
@@ -186,7 +194,48 @@ func (c *Client) CreateActorEgressPolicy(ctx context.Context, atespace, actorNam
 			},
 		})
 	}
-	_, err := c.rpc.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{
+	return protoRules, nil
+}
+
+func egressPolicyFromProto(policy *ateapipb.EgressPolicy, atespace string) (EgressPolicy, error) {
+	if policy == nil || policy.GetMetadata() == nil {
+		return EgressPolicy{}, errors.New("ate-api returned an egress policy without metadata")
+	}
+	metadata := policy.GetMetadata()
+	if metadata.GetAtespace() != atespace || metadata.GetName() != "default" {
+		return EgressPolicy{}, fmt.Errorf("ate-api returned unexpected egress policy identity %q/%q", metadata.GetAtespace(), metadata.GetName())
+	}
+	if metadata.GetUid() == "" || metadata.GetVersion() < 1 {
+		return EgressPolicy{}, errors.New("ate-api returned an egress policy without uid or version")
+	}
+	result := EgressPolicy{
+		Atespace: metadata.GetAtespace(), Name: metadata.GetName(),
+		UID: metadata.GetUid(), Version: metadata.GetVersion(),
+	}
+	for _, rule := range policy.GetRules() {
+		if rule.GetTlsPassthrough() == nil {
+			return EgressPolicy{}, errors.New("ate-api returned an unsupported egress rule")
+		}
+		tls := rule.GetTlsPassthrough()
+		result.Rules = append(result.Rules, actor.EgressRule{
+			TlsPassthrough: &actor.TlsPassthroughRule{
+				Hostnames: append([]string(nil), tls.GetHostnames()...),
+				Ports:     actor.EgressPorts{Numbers: append([]int32(nil), tls.GetPorts().GetNumbers()...)},
+			},
+		})
+	}
+	return result, nil
+}
+
+func (c *Client) CreateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error {
+	if atespace == "" || actorName == "" {
+		return fmt.Errorf("%w: atespace and actor name are required", ErrInvalidArgument)
+	}
+	protoRules, err := protoEgressRules(rules)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{
 		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
 		EgressPolicy: &ateapipb.EgressPolicy{
 			Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: "default"},
@@ -201,6 +250,73 @@ func (c *Client) CreateActorEgressPolicy(ctx context.Context, atespace, actorNam
 		return mapped
 	}
 	return nil
+}
+
+func (c *Client) GetActorEgressPolicy(ctx context.Context, atespace, actorName string) (EgressPolicy, error) {
+	if atespace == "" || actorName == "" {
+		return EgressPolicy{}, fmt.Errorf("%w: atespace and actor name are required", ErrInvalidArgument)
+	}
+	policy, err := c.rpc.GetActorEgressPolicy(ctx, &ateapipb.GetActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		Name:  "default",
+	})
+	if err != nil {
+		return EgressPolicy{}, mapError(err)
+	}
+	return egressPolicyFromProto(policy, atespace)
+}
+
+// UpdateActorEgressPolicy replaces an Actor's default egress policy. It first
+// reads the current policy so the update carries the required metadata UID and
+// version preconditions; an ABORTED conflict is mapped to ErrUnavailable so
+// callers retry on the next reconciliation pass.
+func (c *Client) UpdateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error {
+	if atespace == "" || actorName == "" {
+		return fmt.Errorf("%w: atespace and actor name are required", ErrInvalidArgument)
+	}
+	protoRules, err := protoEgressRules(rules)
+	if err != nil {
+		return err
+	}
+	current, err := c.GetActorEgressPolicy(ctx, atespace, actorName)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.UpdateActorEgressPolicy(ctx, &ateapipb.UpdateActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		EgressPolicy: &ateapipb.EgressPolicy{
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace: current.Atespace, Name: current.Name,
+				Uid: current.UID, Version: current.Version,
+			},
+			Rules: protoRules,
+		},
+	})
+	if err != nil {
+		return mapError(err)
+	}
+	return nil
+}
+
+func (c *Client) SuspendActor(ctx context.Context, atespace, name string) (Actor, error) {
+	if atespace == "" || name == "" {
+		return Actor{}, fmt.Errorf("%w: atespace and name are required", ErrInvalidArgument)
+	}
+	response, err := c.rpc.SuspendActor(ctx, &ateapipb.SuspendActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
+	})
+	if err != nil {
+		return Actor{}, mapError(err)
+	}
+	suspended, err := actorFromProto(response.GetActor(), atespace, name)
+	if err != nil {
+		return Actor{}, err
+	}
+	state := response.GetActor().GetStatus().GetState()
+	if state != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		return Actor{}, fmt.Errorf("actor %s/%s suspend returned state %s", atespace, name, state.String())
+	}
+	return suspended, nil
 }
 
 func (c *Client) ResumeActor(ctx context.Context, atespace, name string) (Actor, bool, error) {

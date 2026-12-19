@@ -1,6 +1,7 @@
 # Dedicated Actors per aggregate
 
-状态：**已评审，阶段 1 实施中**（决策记录 2026-12-19）。不改变
+状态：**阶段 1 已上线，阶段 2 实施完成（分支 `feat/dedicated-phase2`）**
+（决策记录 2026-12-19）。不改变
 `docs/api-contract.md`（v2）的租户 API 语义；范围仅控制面与 Substrate 集成，
 不改 runtime 内部 conversation 语义（见 §1）。决策 1–4 已拍板（§9），
 ate-api 接入已由 spike 实测验证（§5）。
@@ -88,7 +89,11 @@ UID 会导致 `dispatch deferred`。
    ```
 
    它是 aggregate→当前 Actor 的权威指针，也是生命周期、并发控制（租约）与
-   失败记录的集中点。
+   失败记录的集中点。阶段 2 的 schema **v9**（migration 009，Non-destructive）
+   增加：`retry_count`（默认 0）、`next_retry_at`、`egress_template_hash`、
+   `suspended_at`，并为 failed 重试与 provisioning 租约各建 partial index；
+   阶段 1 存量行的新列取默认值/NULL（NULL hash 视为 egress 模板漂移，后续由
+   reconciler 补齐）。
 4. API 提交时：`shared` 仍钉 Agent 的 binding；`dedicated` 钉该 aggregate 当前
    active binding 的 `binding_id`。`agent_requests.binding_id/harness_id` 继续
    记录实际路由，请求路由不可变触发器不变；历史请求永久留在旧 binding，新
@@ -126,18 +131,62 @@ dedicated binding 由控制面创建。
    同 aggregate 请求（或重试）接管过期租约并重新执行 provision 流程
    （`AlreadyExists` 幂等，见 §5）。
 6. **Resume 语义**：v1.1.0 已实测 create → create egress policy → 显式 resume，
-   阶段 1 显式 `ResumeActor` 并等待 ready（`ResumeActor` 同步返回 `RUNNING`）。
-   空闲 suspend 后由现有 Dispatcher `Ready`/`Inspect` 路径尝试经 router 唤醒；
-   阶段 1 不自动 suspend（见 §8）。
+   控制面显式 `ResumeActor` 并等待 ready（`ResumeActor` 同步返回 `RUNNING`）。
+   阶段 2 不依赖 router 自动唤醒：
+   - API `EnsureAggregateBinding` 遇到 `state='suspended'` 且
+     `active_binding_id` 非空时，用 `lease_owner/lease_expires_at` 作为
+     **resume 租约**（`state` 保持 `suspended` 直到成功/失败），调用
+     `ResumeActor(atespace, actorName)` → 校验 UID 与 binding 的 `actor_uid`
+     一致（不一致 fail-closed，不写 active）→ `Probe` 校验 UID/Harness 与既有
+     binding 一致 → 条件更新 `state='active'`、清租约、`suspended_at=NULL`、
+     `last_activity_at=now()`。失败清租约并保持 `suspended`、记录 `last_error`，
+     不覆盖 active 映射；resume 不新建 binding 行、不换 UID。并发请求按
+     `CONTROL_PROVISION_WAIT_POLL` 轮询等待，超时/失败语义与 provision 一致。
+   - Dispatcher 在 dispatch 前对 dedicated binding 检查 aggregate 状态；若
+     `suspended` 则调用共享 resume 逻辑再 dispatch。若 DB 仍为 `active` 但
+     Actor 已被外部 suspend（条件更新未命中的竞态），`Ready`/`Submit` 失败
+     路径会调用强制恢复（`ResumeActor` + `Probe` 校验 UID/Harness）后重试一次；
+     仍失败则走既有 dispatch 退避/重试上限，不破坏终态语义。
+   - Reconciler 的 failed 自动重试/egress 更新也复用同一套 provision/resume
+     校验逻辑。
 
 ### 空闲回收
 
-- **suspend**：阶段 1 不做自动 suspend。手动/后续自动 suspend 仅当该 binding
-  没有 `queued/admitted` 请求且超过空闲阈值时，先调 runtime
-  `POST /prepare-sleep`（有未完成工作时返回 409），成功后再 `SuspendActor`；
-  保留快照、`aggregate_bindings` 映射和 binding UID。UID 在 suspend/resume
-  中不变（已验证）。新请求到来时由现有路径唤醒。
-- **delete**：阶段 1 不做自动删除。手动/后续自动删除前必须确认无在途请求，
+- **自动 suspend（阶段 2）**：Reconciler 周期任务遍历满足以下条件的 active
+  aggregate：`active_binding_id` 非空、`COALESCE(last_activity_at, created_at)`
+  早于 `now() - CONTROL_IDLE_SUSPEND_AFTER`（默认 `10m`，设为 `0`/`0s` 禁用），
+  且该 active binding 没有 `queued/admitted` 请求。处理步骤：
+  1. 按 binding 通过 Resolver 取得 Actor client（`ClientForBinding`，复用有界
+     LRU 并 pin 住 binding UID/Harness），带 `CONTROL_SUSPEND_PREPARE_TIMEOUT`
+     （默认 `5s`）调用 runtime `POST /prepare-sleep`；
+  2. `409`（`ErrActorBusy`，有未完成工作）只记 debug 并跳过，不标记 suspended；
+  3. `200` 后调用 ate-api `SuspendActor`，校验返回 UID/状态为
+     `ACTOR_STATE_SUSPENDED`；
+  4. 条件更新 `state='suspended', suspended_at=now(), updated_at=now()`
+     （`WHERE state='active' AND active_binding_id=...`）。若条件更新未命中
+     （并发恢复/状态已变），Actor 已 suspend 而 DB 可能仍为 active，由
+     Dispatcher 失败路径/API 下一次请求的 resume 逻辑恢复一致；
+  5. 挂起后保留 binding 行/UID 不变，不删除 Actor；单个候选失败记 warn 继续。
+- **provisioning 租约回收与 failed 自动重试**：Reconciler 将
+  `state='provisioning'` 且 `lease_expires_at < now()`（或为空）的行回收为
+  `failed`，`last_error='provisioning lease expired'`、清租约、
+  `retry_count+1` 并设置退避 `next_retry_at`。任何 provision 失败同样写
+  `state='failed'`、`retry_count+1`、`next_retry_at=now()+min(base*2^(retry_count-1), max)`
+  （`CONTROL_FAILED_RETRY_BASE=30s`、`CONTROL_FAILED_RETRY_MAX=10m`）；
+  成功 active 时重置 `retry_count=0, next_retry_at=NULL`。
+  Reconciler 自动重试仅取 `retry_count < CONTROL_FAILED_RETRY_MAX_ATTEMPTS`
+  （默认 `5`）且已到 `next_retry_at` 的行并复用 provision 流程；达到上限后
+  不再自动重试，但客户端新请求仍可立即 claim 触发 provision（API 触发忽略
+  `next_retry_at`）。
+- **容量告警与 quota**：provision 前在 claim 事务内（per-agent advisory lock）
+  检查该 Agent 非 `retired` 的 aggregate 数量；新建或 claim failed/retired 时
+  若达到 `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT`（默认 `20`，`0` 表示
+  不限制）则返回 quota 错误（API 仍为 503，日志含 `reason=quota_exceeded`），
+  不插入 placeholder、不调用 RPC；已有 active/suspended aggregate 直接复用
+  不受限。provision/resume 遇到 `ResourceExhausted`（`ErrCapacity`）记录结构化
+  日志（tenant_id/agent_id/aggregate_id/actor_name/error/reason=capacity_exhausted），
+  `last_error` 保留，不引入外部 metrics 系统。
+- **delete**：阶段 2 仍不做自动删除（留待阶段 3）。手动/后续自动删除前必须确认无在途请求，
   将 `aggregate_bindings` 置 `retired`，保留旧 binding 行与历史请求。删除
   Actor **不会删除外部 PG 中 pi-durable 的 harness 数据**；同名重建会复用旧
   harness 状态（决策 1），若需要干净状态必须换 actor 名（阶段 3 generation）
@@ -181,8 +230,9 @@ dedicated binding 由控制面创建。
 - **前置条件**：
   1. namespace `vela-control-plane` 带 label `ate.dev/api-access: "true"`；
   2. NetworkPolicy 允许到 `ate-system` / `app: ate-api-server` 的 TCP 443
-     （阶段 1 只给 `allow-api` 开；dispatcher/reconciler 阶段 1 不调 ate-api，
-     阶段 2 再开）；
+     （阶段 2 已给 `allow-api`、`allow-dispatcher`、`allow-reconciler` 全部
+     放开；dispatcher 调 resume、reconciler 调 reclaim 重试/空闲 suspend/
+     egress 更新）；
   3. atespace `vela-runtime` 的 AccessPolicy 给
      `user:spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`
      授 `editor`；无 AccessPolicy 时 ate-api 返回 `PermissionDenied`。
@@ -225,9 +275,21 @@ dedicated binding 由控制面创建。
 
   `runtime/deploy/substrate/egress-policy.json` 与 control-plane profile 模板
   保持一致。
+- **动态更新（阶段 2）**：provision 成功写 active 时计算 profile `egressRules`
+  的规范化 hash（固定字段/hostname 保序、ports numbers 排序后
+  sha256(canonical JSON)）写入 `egress_template_hash`。Reconciler 周期比较
+  active/suspended aggregate 的 hash 与当前 cluster profile：
+  - running（state=active）：`PrepareSleep`（409 busy 跳过本轮）→ `SuspendActor`
+    → `UpdateActorEgressPolicy`（客户端先 `GetActorEgressPolicy` 取 metadata
+    UID/version 作为 precondition 做 full replacement；`Aborted`/冲突映射为
+    可重试 `ErrUnavailable`）→ `ResumeActor` → `Probe` 校验 UID/Harness →
+    条件更新 `egress_template_hash`；不刷新 `last_activity_at`，避免对象永不
+    suspend；更新失败时尽量恢复 Actor 运行，下轮重试。
+  - suspended：直接 `UpdateActorEgressPolicy` 并更新 hash，不 resume。
+  - Actor NotFound 记录 warn 跳过（阶段 3 处理）；hash 为 NULL 的存量行视为
+    drift。
 - credential（API key）仍通过 ActorTemplate 的 Secret env 注入，不放进
-  egress policy。禁止使用通配 `*` 或扩大到未声明 host。阶段 1 模板固定，
-  不做动态更新（见 §8）。
+  egress policy。禁止使用通配 `*` 或扩大到未声明 host。
 
 ## 7. 运维 / 可观测 / 列出与清理
 
@@ -244,17 +306,36 @@ dedicated binding 由控制面创建。
 
   可选字段在尚无对应记录时省略。日志/metrics 带
   tenant/agent/aggregate/binding 标签，不打 prompt。
-- Reconciler 扩展（阶段 2）：现有按 binding 的查询分组可直接复用；新增租约
-  过期的 `provisioning` 回收、`failed` 重试（指数退避）、Actor 丢失/UID 漂移
-  标记、空闲 suspend 候选。阶段 1 不自动回收，崩溃占位行由租约过期后的下一次
-  请求接管（§4）。
+- Reconciler 扩展（阶段 2 已实现）：保留现有按 binding 的 admitted 请求对账，
+  每个 tick 额外执行彼此独立的生命周期任务（单个失败不阻塞其它）：过期
+  `provisioning` 租约回收、`failed` 指数退避自动重试、空闲 active 自动 suspend、
+  egress 模板漂移更新；单个候选操作都有超时，per-agent 租约/条件更新保证
+  幂等。
 - 手动清理：确认无在途请求后手动 `kubectl-ate suspend/delete actor`，将
   `aggregate_bindings.state` 置 `suspended`/`retired`（保留旧 binding 行与
   历史请求）。
 
 ## 8. 分阶段落地
 
-- **阶段 1（最小可用，当前实施中）**：
+- **阶段 2（本分支实施完成）**：
+  - schema v9：`retry_count`、`next_retry_at`、`egress_template_hash`、
+    `suspended_at` + failed retry / provisioning lease partial indexes；
+  - 自动空闲 suspend（`CONTROL_IDLE_SUSPEND_AFTER`，默认 `10m`，`0` 禁用）、
+    `prepare-sleep` 409 跳过、条件更新与竞态恢复；
+  - provisioning 租约回收、failed 自动重试（指数退避
+    `CONTROL_FAILED_RETRY_BASE=30s` / `CONTROL_FAILED_RETRY_MAX=10m` /
+    `CONTROL_FAILED_RETRY_MAX_ATTEMPTS=5`），成功重置；
+  - per-Agent aggregate quota
+    `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT`（默认 `20`，`0` 不限），
+    超限 503 + `reason=quota_exceeded`，不写 placeholder/请求；
+  - egress 模板 hash 与动态对账更新（active 走 suspend→update→resume→probe，
+    suspended 仅 update）；
+  - dispatcher/reconciler 接入 ate-api（NetworkPolicy 已放开），Dispatcher
+    在 dispatch 前/Ready/Submit 失败时显式 resume；
+  - provision/resume 的 `ErrCapacity` 结构化容量告警日志；
+  - 新环境变量全部有默认值，见 `control-plane/README.md` 与
+    `control-plane/deploy/kubernetes/README.md`。
+- **阶段 1（已上线）**：
   - schema v8（migration 008）：`isolation_policy`、`actor_bindings.aggregate_id`
     + partial unique indexes、`aggregate_bindings`（含租约字段）；
   - 确定性命名（§2 v1 规则）+ 子 binding 行；
@@ -266,11 +347,9 @@ dedicated binding 由控制面创建。
   - admin 列出 `aggregate-bindings`；`isolationPolicy` 注册后不可变；
   - worker 容量手工扩容；先选一个小流量 Agent 灰度，现有 Agent 全保持
     `shared`。
-- **阶段 2**：自动空闲 suspend、provisioning 租约回收/失败补偿自动化、
-  egress 模板动态更新、容量告警与 quota、dispatcher/reconciler 接入 ate-api
-  （NetworkPolicy 相应放开）。
-- **阶段 3**：自动删除与 harness 数据保留策略、删除/重建流程（generation
-  换名）、跨 Actor 数据清理工具、并发更高场景的 provisioner 独立部署。
+- **阶段 3（剩余）**：自动删除与 harness 数据保留策略、删除/重建流程
+  （generation 换名）、跨 Actor 数据清理工具、Actor 丢失/UID 漂移的自动修复
+  或标记（当前仅 warn/跳过）、并发更高场景的 provisioner 独立部署。
 
 ## 9. 风险与未决问题
 

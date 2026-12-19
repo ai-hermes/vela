@@ -102,6 +102,27 @@ func main() {
 		}
 		defer redisStream.Close()
 	}
+	var provisioner *provision.Provisioner
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" {
+		ateClient, err := ateapi.NewClient(cfg.AteAPIAddr, cfg.AteAPIServerName, routerTLS)
+		if err != nil {
+			logger.Error("create ate-api client", "error", err)
+			os.Exit(1)
+		}
+		defer ateClient.Close()
+		provisioner = &provision.Provisioner{
+			Store: db, Ate: ateClient, Prober: resolver, Profiles: profiles, Logger: logger,
+			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
+			MaxAggregatesPerAgent: cfg.MaxAggregatesPerAgent,
+			RetryBase:             cfg.FailedRetryBase,
+			RetryMax:              cfg.FailedRetryMax,
+			DefaultAteAddr:        cfg.AteAPIAddr,
+			NewAte: func(addr string) (provision.AteAPI, error) {
+				return ateapi.NewClient(addr, cfg.AteAPIServerName, routerTLS)
+			},
+		}
+		defer provisioner.Close()
+	}
 	var wg sync.WaitGroup
 	run := func(name string, fn func(context.Context) error) {
 		wg.Add(1)
@@ -118,29 +139,21 @@ func main() {
 		run("relay", relay.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "dispatcher" {
-		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
+		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, Resumer: provisioner, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
-		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Interval: cfg.ReconcileInterval, Logger: logger}
+		maintainer := &provision.Maintainer{
+			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
+			IdleSuspendAfter: cfg.IdleSuspendAfter,
+			RetryMaxAttempts: cfg.FailedRetryMaxAttempts,
+			PrepareTimeout:   cfg.SuspendPrepareTimeout,
+			ProvisionTimeout: cfg.ProvisionTimeout,
+		}
+		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
 		run("reconciler", reconciler.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		ateClient, err := ateapi.NewClient(cfg.AteAPIAddr, cfg.AteAPIServerName, routerTLS)
-		if err != nil {
-			logger.Error("create ate-api client", "error", err)
-			os.Exit(1)
-		}
-		defer ateClient.Close()
-		provisioner := &provision.Provisioner{
-			Store: db, Ate: ateClient, Prober: resolver, Profiles: profiles, Logger: logger,
-			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
-			DefaultAteAddr: cfg.AteAPIAddr,
-			NewAte: func(addr string) (provision.AteAPI, error) {
-				return ateapi.NewClient(addr, cfg.AteAPIServerName, routerTLS)
-			},
-		}
-		defer provisioner.Close()
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{

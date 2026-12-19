@@ -65,6 +65,15 @@ type fakeControl struct {
 	resumed     bool
 
 	deleteErr error
+
+	suspendActor     *ateapipb.Actor
+	suspendErr       error
+	suspendRequests  []*ateapipb.SuspendActorRequest
+	egressPolicy     *ateapipb.EgressPolicy
+	getEgressErr     error
+	getEgressReqs    []*ateapipb.GetActorEgressPolicyRequest
+	updateEgressErr  error
+	updateEgressReqs []*ateapipb.UpdateActorEgressPolicyRequest
 }
 
 func (f *fakeControl) CreateActor(_ context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error) {
@@ -122,6 +131,45 @@ func (f *fakeControl) ResumeActor(_ context.Context, req *ateapipb.ResumeActorRe
 		}
 	}
 	return &ateapipb.ResumeActorResponse{Actor: actor, Resumed: f.resumed}, nil
+}
+
+func (f *fakeControl) SuspendActor(_ context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.suspendRequests = append(f.suspendRequests, req)
+	if f.suspendErr != nil {
+		return nil, f.suspendErr
+	}
+	actor := f.suspendActor
+	if actor == nil {
+		actor = &ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace: req.GetActor().GetAtespace(), Name: req.GetActor().GetName(), Uid: "uid-1",
+			},
+			Status: &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		}
+	}
+	return &ateapipb.SuspendActorResponse{Actor: actor}, nil
+}
+
+func (f *fakeControl) GetActorEgressPolicy(_ context.Context, req *ateapipb.GetActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getEgressReqs = append(f.getEgressReqs, req)
+	if f.getEgressErr != nil {
+		return nil, f.getEgressErr
+	}
+	return f.egressPolicy, nil
+}
+
+func (f *fakeControl) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateEgressReqs = append(f.updateEgressReqs, req)
+	if f.updateEgressErr != nil {
+		return nil, f.updateEgressErr
+	}
+	return req.GetEgressPolicy(), nil
 }
 
 func (f *fakeControl) DeleteActor(_ context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
@@ -257,5 +305,118 @@ func TestDeleteActorErrorMapping(t *testing.T) {
 	client := startFake(t, fake)
 	if err := client.DeleteActor(context.Background(), "space", "agg-name"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("delete error = %v", err)
+	}
+}
+
+func TestSuspendActorValidatesStateAndMapsErrors(t *testing.T) {
+	fake := &fakeControl{}
+	client := startFake(t, fake)
+	suspended, err := client.SuspendActor(context.Background(), "space", "agg-name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suspended.State != "ACTOR_STATE_SUSPENDED" || suspended.UID != "uid-1" {
+		t.Fatalf("suspended actor = %+v", suspended)
+	}
+	if len(fake.suspendRequests) != 1 ||
+		fake.suspendRequests[0].GetActor().GetAtespace() != "space" ||
+		fake.suspendRequests[0].GetActor().GetName() != "agg-name" {
+		t.Fatalf("suspend requests = %+v", fake.suspendRequests)
+	}
+	fake.suspendActor = &ateapipb.Actor{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "space", Name: "agg-name", Uid: "uid-1"},
+		Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING},
+	}
+	if _, err := client.SuspendActor(context.Background(), "space", "agg-name"); err == nil || !strings.Contains(err.Error(), "ACTOR_STATE_RUNNING") {
+		t.Fatalf("running state error = %v", err)
+	}
+	fake.suspendErr = status.Error(codes.NotFound, "missing")
+	if _, err := client.SuspendActor(context.Background(), "space", "agg-name"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("not found error = %v", err)
+	}
+	if _, err := client.SuspendActor(context.Background(), "", "agg-name"); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid argument error = %v", err)
+	}
+}
+
+func validEgressPolicy() *ateapipb.EgressPolicy {
+	return &ateapipb.EgressPolicy{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "space", Name: "default", Uid: "policy-uid", Version: 7},
+		Rules: []*ateapipb.EgressRule{{
+			TlsPassthrough: &ateapipb.TlsPassthroughRule{
+				Hostnames: []string{"pg.example.svc"},
+				Ports:     &ateapipb.Ports{Numbers: []int32{5432}},
+			},
+		}},
+	}
+}
+
+func TestGetActorEgressPolicyValidatesMetadata(t *testing.T) {
+	fake := &fakeControl{egressPolicy: validEgressPolicy()}
+	client := startFake(t, fake)
+	policy, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.UID != "policy-uid" || policy.Version != 7 || policy.Name != "default" || len(policy.Rules) != 1 {
+		t.Fatalf("policy = %+v", policy)
+	}
+	if len(fake.getEgressReqs) != 1 || fake.getEgressReqs[0].GetActor().GetName() != "agg-name" ||
+		fake.getEgressReqs[0].GetName() != "default" {
+		t.Fatalf("get egress requests = %+v", fake.getEgressReqs)
+	}
+	fake.egressPolicy = validEgressPolicy()
+	fake.egressPolicy.Metadata.Version = 0
+	if _, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name"); err == nil {
+		t.Fatal("policy without version accepted")
+	}
+	fake.egressPolicy = validEgressPolicy()
+	fake.egressPolicy.Metadata.Name = "other"
+	if _, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name"); err == nil {
+		t.Fatal("non-default policy accepted")
+	}
+	fake.egressPolicy = nil
+	if _, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name"); err == nil {
+		t.Fatal("nil policy accepted")
+	}
+}
+
+func TestUpdateActorEgressPolicyUsesMetadataPrecondition(t *testing.T) {
+	fake := &fakeControl{egressPolicy: validEgressPolicy()}
+	client := startFake(t, fake)
+	rules := []actor.EgressRule{{
+		TlsPassthrough: &actor.TlsPassthroughRule{
+			Hostnames: []string{"llm.example.com"},
+			Ports:     actor.EgressPorts{Numbers: []int32{443}},
+		},
+	}}
+	if err := client.UpdateActorEgressPolicy(context.Background(), "space", "agg-name", rules); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.getEgressReqs) != 1 || len(fake.updateEgressReqs) != 1 {
+		t.Fatalf("get=%d update=%d", len(fake.getEgressReqs), len(fake.updateEgressReqs))
+	}
+	req := fake.updateEgressReqs[0]
+	metadata := req.GetEgressPolicy().GetMetadata()
+	if req.GetActor().GetAtespace() != "space" || req.GetActor().GetName() != "agg-name" ||
+		metadata.GetAtespace() != "space" || metadata.GetName() != "default" ||
+		metadata.GetUid() != "policy-uid" || metadata.GetVersion() != 7 {
+		t.Fatalf("update request metadata = %+v", req)
+	}
+	gotRule := req.GetEgressPolicy().GetRules()[0].GetTlsPassthrough()
+	if len(gotRule.GetHostnames()) != 1 || gotRule.GetHostnames()[0] != "llm.example.com" ||
+		gotRule.GetPorts().GetNumbers()[0] != 443 {
+		t.Fatalf("update rules = %+v", gotRule)
+	}
+	fake.updateEgressErr = status.Error(codes.Aborted, "version conflict")
+	if err := client.UpdateActorEgressPolicy(context.Background(), "space", "agg-name", rules); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("aborted conflict error = %v", err)
+	}
+	fake.getEgressErr = status.Error(codes.NotFound, "missing")
+	if err := client.UpdateActorEgressPolicy(context.Background(), "space", "agg-name", rules); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing policy error = %v", err)
+	}
+	if err := client.UpdateActorEgressPolicy(context.Background(), "space", "agg-name", nil); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("empty rules error = %v", err)
 	}
 }

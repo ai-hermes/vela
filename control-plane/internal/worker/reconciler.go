@@ -19,6 +19,15 @@ type ReconcileStore interface {
 	MarkFailed(context.Context, uuid.UUID, json.RawMessage, string) error
 }
 
+// Lifecycle runs the dedicated-actor phase 2 maintenance tasks. Each method
+// is independent so one failing task never blocks the others.
+type Lifecycle interface {
+	ReclaimExpiredProvisioning(context.Context) (int, error)
+	RetryFailed(context.Context, int) (int, error)
+	SuspendIdle(context.Context, int) (int, error)
+	ReconcileEgress(context.Context, int) (int, error)
+}
+
 const (
 	// defaultNotFoundLimit bounds consecutive "unknown submission" answers
 	// before a request is failed. An admitted submission is durable, so a
@@ -33,10 +42,11 @@ const (
 )
 
 type Reconciler struct {
-	Store    ReconcileStore
-	Resolver actor.RequestResolver
-	Interval time.Duration
-	Logger   *slog.Logger
+	Store     ReconcileStore
+	Resolver  actor.RequestResolver
+	Lifecycle Lifecycle
+	Interval  time.Duration
+	Logger    *slog.Logger
 	// NotFoundLimit overrides defaultNotFoundLimit when positive.
 	NotFoundLimit int
 
@@ -60,6 +70,41 @@ func (r *Reconciler) Run(ctx context.Context) error {
 }
 
 func (r *Reconciler) once(ctx context.Context) {
+	r.reconcileAdmitted(ctx)
+	r.runLifecycle(ctx)
+}
+
+func (r *Reconciler) runLifecycle(ctx context.Context) {
+	if r.Lifecycle == nil {
+		return
+	}
+	logger := r.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if count, err := r.Lifecycle.ReclaimExpiredProvisioning(ctx); err != nil {
+		logger.Error("reclaim expired provisioning leases", "error", err)
+	} else if count > 0 {
+		logger.Info("reclaimed expired provisioning leases", "count", count)
+	}
+	if count, err := r.Lifecycle.RetryFailed(ctx, 20); err != nil {
+		logger.Error("retry failed dedicated aggregates", "error", err)
+	} else if count > 0 {
+		logger.Info("retried failed dedicated aggregates", "count", count)
+	}
+	if count, err := r.Lifecycle.SuspendIdle(ctx, 20); err != nil {
+		logger.Error("suspend idle dedicated actors", "error", err)
+	} else if count > 0 {
+		logger.Info("suspended idle dedicated actors", "count", count)
+	}
+	if count, err := r.Lifecycle.ReconcileEgress(ctx, 20); err != nil {
+		logger.Error("reconcile dedicated actor egress templates", "error", err)
+	} else if count > 0 {
+		logger.Info("updated dedicated actor egress policies", "count", count)
+	}
+}
+
+func (r *Reconciler) reconcileAdmitted(ctx context.Context) {
 	requests, err := r.Store.ListAdmitted(ctx, r.cursor, 100)
 	if err != nil {
 		r.Logger.Error("list admitted requests", "error", err)

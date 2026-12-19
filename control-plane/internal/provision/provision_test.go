@@ -18,9 +18,15 @@ import (
 type claimCall struct {
 	aggregateID, desired, owner string
 	lease                       time.Duration
+	maxAggregates               int
 }
 
 type failCall struct {
+	aggregateID, owner, message string
+	retryBase, retryMax         time.Duration
+}
+
+type resumeFailCall struct {
 	aggregateID, owner, message string
 }
 
@@ -32,21 +38,26 @@ type fakeStore struct {
 	claimErr  error
 	claimLogs []claimCall
 
-	records   []domain.AggregateBindingRecord
-	getErr    error
-	getCalls  int
-	committed *domain.Binding
-	commitErr error
-	failLogs  []failCall
-	failErr   error
+	records        []domain.AggregateBindingRecord
+	getErr         error
+	getCalls       int
+	committed      *domain.Binding
+	commitHash     string
+	commitErr      error
+	failLogs       []failCall
+	failErr        error
+	bindings       map[uuid.UUID]domain.Binding
+	resumed        []uuid.UUID
+	resumeErr      error
+	failResumeLogs []resumeFailCall
 }
 
 func (s *fakeStore) GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error) {
 	return s.agentBinding, s.agentBindingErr
 }
 
-func (s *fakeStore) ClaimAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, desired, owner string, lease time.Duration) (domain.AggregateClaim, error) {
-	s.claimLogs = append(s.claimLogs, claimCall{aggregateID: aggregateID, desired: desired, owner: owner, lease: lease})
+func (s *fakeStore) ClaimAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, desired, owner string, lease time.Duration, maxAggregates int) (domain.AggregateClaim, error) {
+	s.claimLogs = append(s.claimLogs, claimCall{aggregateID: aggregateID, desired: desired, owner: owner, lease: lease, maxAggregates: maxAggregates})
 	if s.claimErr != nil {
 		return domain.AggregateClaim{}, s.claimErr
 	}
@@ -75,17 +86,38 @@ func (s *fakeStore) GetAggregateBinding(context.Context, string, uuid.UUID, stri
 	return s.records[index], nil
 }
 
-func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Binding, owner string) (uuid.UUID, error) {
+func (s *fakeStore) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
+	if binding, ok := s.bindings[id]; ok {
+		return binding, nil
+	}
+	return domain.Binding{}, errors.New("binding not found")
+}
+
+func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Binding, owner, egressHash string) (uuid.UUID, error) {
 	if s.commitErr != nil {
 		return uuid.Nil, s.commitErr
 	}
 	copyBinding := binding
 	s.committed = &copyBinding
+	s.commitHash = egressHash
 	return binding.ID, nil
 }
 
-func (s *fakeStore) FailAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string) error {
-	s.failLogs = append(s.failLogs, failCall{aggregateID: aggregateID, owner: owner, message: message})
+func (s *fakeStore) CommitAggregateResume(_ context.Context, _ string, _ uuid.UUID, _ string, _ string, bindingID uuid.UUID) error {
+	if s.resumeErr != nil {
+		return s.resumeErr
+	}
+	s.resumed = append(s.resumed, bindingID)
+	return nil
+}
+
+func (s *fakeStore) FailAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string, retryBase, retryMax time.Duration) error {
+	s.failLogs = append(s.failLogs, failCall{aggregateID: aggregateID, owner: owner, message: message, retryBase: retryBase, retryMax: retryMax})
+	return s.failErr
+}
+
+func (s *fakeStore) FailAggregateResume(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string) error {
+	s.failResumeLogs = append(s.failResumeLogs, resumeFailCall{aggregateID: aggregateID, owner: owner, message: message})
 	return s.failErr
 }
 
@@ -98,6 +130,13 @@ type fakeAte struct {
 	resumeErr  error
 	resumed    bool
 	egressSeen []actor.EgressRule
+
+	suspendErr        error
+	suspendUID        string
+	suspendCalls      int
+	updateEgressRules []actor.EgressRule
+	updateEgressErr   error
+	updateEgressCalls int
 }
 
 func (a *fakeAte) CreateActor(_ context.Context, atespace, name, template string) (ateapi.Actor, error) {
@@ -116,6 +155,33 @@ func (a *fakeAte) CreateActorEgressPolicy(_ context.Context, atespace, actorName
 	a.calls = append(a.calls, "egress:"+atespace+"/"+actorName)
 	a.egressSeen = rules
 	return a.egressErr
+}
+
+func (a *fakeAte) GetActorEgressPolicy(_ context.Context, atespace, actorName string) (ateapi.EgressPolicy, error) {
+	return ateapi.EgressPolicy{Atespace: atespace, Name: "default", UID: "uid-policy", Version: 1}, nil
+}
+
+func (a *fakeAte) UpdateActorEgressPolicy(_ context.Context, atespace, actorName string, rules []actor.EgressRule) error {
+	a.calls = append(a.calls, "update-egress:"+atespace+"/"+actorName)
+	a.updateEgressCalls++
+	a.updateEgressRules = rules
+	return a.updateEgressErr
+}
+
+func (a *fakeAte) SuspendActor(_ context.Context, atespace, name string) (ateapi.Actor, error) {
+	a.calls = append(a.calls, "suspend:"+atespace+"/"+name)
+	a.suspendCalls++
+	if a.suspendErr != nil {
+		return ateapi.Actor{}, a.suspendErr
+	}
+	uid := a.suspendUID
+	if uid == "" {
+		uid = a.createUID
+		if uid == "" {
+			uid = "uid-1"
+		}
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: uid, State: "ACTOR_STATE_SUSPENDED"}, nil
 }
 
 func (a *fakeAte) ResumeActor(_ context.Context, atespace, name string) (ateapi.Actor, bool, error) {
@@ -209,6 +275,10 @@ func TestEnsureAggregateBindingSuccess(t *testing.T) {
 	}
 	if len(store.failLogs) != 0 {
 		t.Fatalf("unexpected failure marks: %+v", store.failLogs)
+	}
+	wantHash, _ := EgressTemplateHash(testProfile().EgressRules)
+	if store.commitHash != wantHash || store.commitHash == "" {
+		t.Fatalf("committed egress hash = %q, want %q", store.commitHash, wantHash)
 	}
 }
 
