@@ -54,6 +54,10 @@ type Config struct {
 	// MetricsListenAddr, when non-empty, exposes /metrics on a dedicated
 	// listener for every control-plane process (including worker-only modes).
 	MetricsListenAddr string
+	// Per-identity API rate limiting. RateLimitRPS=0 disables limiting;
+	// RateLimitBurst=0 defaults to max(1, RateLimitRPS*2).
+	RateLimitRPS   int
+	RateLimitBurst int
 }
 
 func Load() (Config, error) {
@@ -112,6 +116,20 @@ func Load() (Config, error) {
 	cfg.SessionCookieSecure, err = cookieSecureMode("CONTROL_SESSION_COOKIE_SECURE", "auto")
 	if err != nil {
 		return Config{}, err
+	}
+	cfg.RateLimitRPS, err = nonNegativeInt("CONTROL_RATE_LIMIT_RPS", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.RateLimitBurst, err = nonNegativeInt("CONTROL_RATE_LIMIT_BURST", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitRPS > 0 && cfg.RateLimitBurst == 0 {
+		cfg.RateLimitBurst = cfg.RateLimitRPS * 2
+		if cfg.RateLimitBurst < 1 {
+			cfg.RateLimitBurst = 1
+		}
 	}
 	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))
 	if err != nil {

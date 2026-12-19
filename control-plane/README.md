@@ -150,6 +150,38 @@ is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
   overrides). Production should terminate TLS and forward
   `X-Forwarded-Proto: https` or set the flag to `true`.
 
+### API hardening (rate limit, OpenAPI, headers)
+
+- **OpenAPI**: `GET /openapi.yaml` serves the embedded OpenAPI 3.0.3 document
+  without authentication (`Content-Type: application/yaml; charset=utf-8`,
+  `Cache-Control: no-store`). The source lives at
+  `internal/api/openapi.yaml` and is updated with the API.
+- **Rate limiting** (default disabled): `CONTROL_RATE_LIMIT_RPS` is the
+  per-identity token refill rate (tokens/second; `0` = disabled; negative or
+  non-integer fails startup). `CONTROL_RATE_LIMIT_BURST` is the bucket
+  capacity (`0` = default `max(1, rps*2)`; negative or non-integer fails
+  startup). It applies only to authenticated `/v1/*` (one bucket per
+  `tenantId`, shared by bearer keys and console cookies of that tenant) and
+  `/admin/v1/*` (one shared admin bucket for the admin token and admin
+  cookie). `/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, and `/auth/*`
+  are exempt; `401` authentication failures happen before rate limiting.
+  Exceeding a bucket returns `429 {"error":"rate limit exceeded"}` with
+  `Retry-After: 1` and `X-RateLimit-Limit` / `X-RateLimit-Remaining` /
+  `X-RateLimit-Reset` headers. Buckets are in-memory **per API instance**:
+  the deployment runs 2 API replicas, so each replica enforces the full
+  configured rate independently and no Redis/DB dependency is added. Idle
+  buckets are evicted to bound memory. The Kubernetes ConfigMap sets
+  `CONTROL_RATE_LIMIT_RPS=50`, `CONTROL_RATE_LIMIT_BURST=100`.
+- **Security headers**: all responses set `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and
+  `Content-Security-Policy: frame-ancestors 'none'`.
+- **Request ID**: all responses include `X-Request-Id`; a valid request
+  header (1–128 visible ASCII, no spaces/control characters) is echoed,
+  otherwise a UUID is generated. Never used as a logging format change.
+- **Unknown routes / methods**: unmatched paths return
+  `404 {"error":"not found"}` and wrong methods on known paths return
+  `405 {"error":"method not allowed"}` as JSON.
+
 Admin endpoints:
 
 | Method / path | Body / behavior |

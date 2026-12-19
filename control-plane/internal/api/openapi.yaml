@@ -1,0 +1,1373 @@
+openapi: 3.0.3
+info:
+  title: Vela control-plane API
+  version: 2.0.0
+  description: |
+    Tenant, admin, console-session and observability HTTP API for the Vela
+    control plane. Authentication is either `Authorization: Bearer <token>`
+    or a server-side browser session cookie (`vela_tenant_session` for `/v1/*`,
+    `vela_admin_session` for `/admin/v1/*`). Cookie-authenticated writes also
+    require `X-CSRF-Token`.
+
+    Responses default to `application/json` errors `{"error":"<message>"}`.
+    Unknown routes return `404 {"error":"not found"}` and unsupported methods
+    on known routes return `405 {"error":"method not allowed"}`. Every
+    response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+    `Referrer-Policy: no-referrer`, `Content-Security-Policy: frame-ancestors 'none'`
+    and an `X-Request-Id` (echoed when the request supplies a valid one,
+    otherwise generated).
+
+    Rate limiting is optional (disabled by default). When enabled it applies
+    only to authenticated `/v1/*` (per tenant) and `/admin/v1/*` (one shared
+    admin bucket). Exceeding it returns `429 {"error":"rate limit exceeded"}`
+    with `Retry-After` and `X-RateLimit-Limit` / `X-RateLimit-Remaining` /
+    `X-RateLimit-Reset`.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local control-plane listener
+tags:
+  - name: health
+  - name: auth
+  - name: tenant
+  - name: admin
+  - name: observability
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness probe (pings PostgreSQL)
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /metrics:
+    get:
+      tags: [observability]
+      summary: Prometheus metrics
+      description: |
+        Prometheus text exposition. Returns `404 {"error":"metrics are disabled"}`
+        when `CONTROL_METRICS_ENABLED=false` on the API listener. Not rate limited.
+      security: []
+      responses:
+        '200':
+          description: Prometheus metrics
+          content:
+            text/plain:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /openapi.yaml:
+    get:
+      tags: [observability]
+      summary: This OpenAPI specification
+      description: Embedded YAML document. Not rate limited.
+      security: []
+      responses:
+        '200':
+          description: OpenAPI document
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /auth/tenant/login:
+    post:
+      tags: [auth]
+      summary: Log in a tenant browser session with an API key
+      description: |
+        Exchanges a tenant API key for a server-side session. Sets
+        `Set-Cookie: vela_tenant_session=<opaque>; Path=/; HttpOnly; SameSite=Lax; Max-Age=...`
+        (`Secure` when configured/TLS). Never rate limited.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantLoginRequest'
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantLoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/admin/login:
+    post:
+      tags: [auth]
+      summary: Log in an admin browser session
+      description: |
+        Exchanges the admin token for a server-side session. Sets
+        `Set-Cookie: vela_admin_session=<opaque>; ...`. Never rate limited.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminLoginRequest'
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminLoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/session:
+    get:
+      tags: [auth]
+      summary: Inspect current browser sessions
+      description: |
+        Always `200`. Invalid, expired, or revoked cookies are reported as
+        `null` and cleared. Never rate limited.
+      security: []
+      responses:
+        '200':
+          description: Current session state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Revoke browser session(s) and clear cookies
+      description: |
+        Optional body `{"scope":"tenant"|"admin"|"all"}` (default `"all"`).
+        Requires `X-CSRF-Token` matching any valid session in scope; when no
+        valid session is present logout is idempotent. Never rate limited.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoutRequest'
+      responses:
+        '204':
+          description: Logged out
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/agents:
+    get:
+      tags: [tenant]
+      summary: List Agents of the authenticated tenant
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      responses:
+        '200':
+          description: Tenant Agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/agents/{agentId}:
+    get:
+      tags: [tenant]
+      summary: Read one Agent (no routing configuration)
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/agents/{agentId}/requests:
+    post:
+      tags: [tenant]
+      summary: Submit a request
+      description: |
+        Body `{"requestId","aggregateId","prompt"}`; `requestId` and
+        `aggregateId` are optional (`aggregateId` defaults to `"default"`).
+        Idempotency is scoped to `(tenantId, agentId, requestId)`: same prompt
+        and aggregateId returns the existing request with `created:false`; a
+        different prompt/aggregateId returns `409`. For a `dedicated` Agent,
+        provisioning failures return `503` without creating a request.
+        Cookie-authenticated writes require `X-CSRF-Token`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestSubmission'
+      responses:
+        '202':
+          description: Request accepted or existing idempotent request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [tenant]
+      summary: List requests of one Agent
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/AggregateFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of requests, newest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests:
+    get:
+      tags: [tenant]
+      summary: List requests of the authenticated tenant
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - name: agentId
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/AggregateFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of requests, newest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}:
+    get:
+      tags: [tenant]
+      summary: Read a request (the only response carrying the full prompt)
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Request detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestDetailResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/events:
+    get:
+      tags: [tenant]
+      summary: Server-sent events for a request
+      description: |
+        `Accept: text/event-stream`. Shares the tenant rate-limit bucket used
+        for the initial request; once established the stream is not further
+        rate limited. Emits `event: request` (Request JSON snapshots, terminal
+        frame authoritative) and `event: progress` (full Progress snapshots),
+        plus `: keepalive` comments. Supports `Last-Event-ID`. Stream ends on
+        `completed`/`failed` or when credentials/session are revoked.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants:
+    post:
+      tags: [admin]
+      summary: Create a tenant
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              additionalProperties: false
+              properties:
+                id:
+                  type: string
+      responses:
+        '201':
+          description: Tenant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List tenants
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      responses:
+        '200':
+          description: Tenants
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/api-keys:
+    post:
+      tags: [admin]
+      summary: Issue a tenant API key
+      description: Plaintext key is returned once and never shown again.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '201':
+          description: API key issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List tenant API keys (no plaintext)
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: API keys
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKeysResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/api-keys/{keyId}:
+    delete:
+      tags: [admin]
+      summary: Revoke a tenant API key (also revokes its console sessions)
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: keyId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Revoked
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents:
+    post:
+      tags: [admin]
+      summary: Register an existing Actor as an Agent
+      description: |
+        Probes CONNECT, readiness identity and authenticated health before
+        inserting. Conflicting coordinates/UID/Harness return `409`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Registration'
+      responses:
+        '201':
+          description: Registered Agent with its binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisteredAgent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List Agents with bindings
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Registered Agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisteredAgentsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}:
+    patch:
+      tags: [admin]
+      summary: Enable or disable an Agent
+      description: |
+        Body `{"enabled": bool}`. `isolationPolicy` is immutable after
+        registration; sending it returns `409`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              additionalProperties: false
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated Agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings:
+    get:
+      tags: [admin]
+      summary: List dedicated per-aggregate bindings
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Aggregate bindings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateBindingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/retire:
+    post:
+      tags: [admin]
+      summary: Retire a dedicated aggregate binding
+      description: |
+        Marks the aggregate binding retired so its dedicated Actor is no longer
+        reused by new requests (generation/name semantics are owned by the
+        dedicated-actors lifecycle). Admin token or admin cookie required;
+        cookie sessions must send `X-CSRF-Token`. Returns `404` for an unknown
+        or cross-tenant Agent/aggregate and `409` when the binding cannot be
+        retired in its current state (e.g. in-flight work or already retired).
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/AggregateIdPath'
+      responses:
+        '200':
+          description: Binding retired or retirement accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateBindingActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/reset:
+    post:
+      tags: [admin]
+      summary: Reset a dedicated aggregate binding for re-provisioning
+      description: |
+        Resets a failed/retired dedicated aggregate mapping so a later request
+        can provision a fresh Actor/generation. Admin token or admin cookie
+        required; cookie sessions must send `X-CSRF-Token`. Returns `404` for
+        an unknown or cross-tenant Agent/aggregate and `409` when the binding's
+        current state does not allow reset.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/AggregateIdPath'
+      responses:
+        '200':
+          description: Binding reset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateBindingActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        `Authorization: Bearer <token>`. Tenant API key on `/v1/*`; admin token
+        on `/admin/v1/*`. Bearer requests never require CSRF.
+    tenantCookieAuth:
+      type: apiKey
+      in: cookie
+      name: vela_tenant_session
+      description: Server-side tenant console session; only valid on `/v1/*`.
+    adminCookieAuth:
+      type: apiKey
+      in: cookie
+      name: vela_admin_session
+      description: Server-side admin console session; only valid on `/admin/v1/*`.
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: |
+        Required on cookie-authenticated writes (methods other than GET/HEAD/OPTIONS),
+        matching the session's `csrfToken`.
+  parameters:
+    TenantId:
+      name: tenantId
+      in: path
+      required: true
+      schema:
+        type: string
+    AgentId:
+      name: agentId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RequestId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    AggregateIdPath:
+      name: aggregateId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [queued, admitted, completed, failed]
+    AggregateFilter:
+      name: aggregateId
+      in: query
+      required: false
+      schema:
+        type: string
+        pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Opaque keyset cursor from `nextCursor`.
+  responses:
+    BadRequest:
+      description: Invalid input, JSON or query
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Invalid CSRF token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found (also used for cross-tenant resources)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    MethodNotAllowed:
+      description: Method not allowed on a known route
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Conflict (payload/idempotency, duplicate registration, immutable policy, invalid lifecycle transition)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TooManyRequests:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Whole seconds before retrying
+        X-RateLimit-Limit:
+          schema:
+            type: integer
+          description: Bucket capacity (burst)
+        X-RateLimit-Remaining:
+          schema:
+            type: integer
+          description: Tokens remaining (0 when limited)
+        X-RateLimit-Reset:
+          schema:
+            type: integer
+          description: Unix seconds when the bucket is full again
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ServiceUnavailable:
+      description: Dependency unavailable, provisioning unavailable, or feature disabled
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+    RequestSubmission:
+      type: object
+      required: [prompt]
+      additionalProperties: false
+      properties:
+        requestId:
+          type: string
+          maxLength: 200
+          description: Client idempotency key scoped to (tenantId, agentId); generated server-side when omitted.
+        aggregateId:
+          type: string
+          pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+          default: default
+          description: DNS-1123 label grouping requests; omitted means "default".
+        prompt:
+          type: string
+          maxLength: 65536
+    Request:
+      type: object
+      required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, status, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        harnessId:
+          type: string
+        requestId:
+          type: string
+        aggregateId:
+          type: string
+        promptHash:
+          type: string
+        promptPreview:
+          type: string
+        promptTruncated:
+          type: boolean
+        prompt:
+          type: string
+          description: Present only in `GET /v1/requests/{id}`.
+        status:
+          type: string
+          enum: [queued, admitted, completed, failed]
+        actorSubmissionId:
+          type: integer
+          format: int64
+          description: Present once durably admitted to the Actor.
+        answer:
+          $ref: '#/components/schemas/Answer'
+        failure:
+          $ref: '#/components/schemas/Failure'
+        result:
+          type: object
+          additionalProperties: true
+          description: Raw Actor JSON (diagnostics only; top-level `detail` is stripped).
+        lastError:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    Answer:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+        provider:
+          type: string
+        model:
+          type: string
+    Failure:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [unanswered, unknown_submission, actor_failed]
+        reason:
+          type: string
+    Progress:
+      type: object
+      description: "Full snapshot sent as `event: progress` data."
+      required: [seq, submissionId, state, thinking, text, tools, updatedAt]
+      properties:
+        seq:
+          type: integer
+          description: Strictly increasing per connection.
+        submissionId:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum: [running, waiting]
+        thinking:
+          type: string
+        text:
+          type: string
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProgressTool'
+        updatedAt:
+          type: string
+          format: date-time
+    ProgressTool:
+      type: object
+      required: [callId, name, status]
+      properties:
+        callId:
+          type: string
+        name:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, sleeping, waiting, done]
+        output:
+          type: string
+        droppedBytes:
+          type: integer
+        droppedLines:
+          type: integer
+        elapsedMs:
+          type: integer
+    SubmitResponse:
+      type: object
+      required: [request, created]
+      properties:
+        request:
+          $ref: '#/components/schemas/Request'
+        created:
+          type: boolean
+    RequestDetailResponse:
+      type: object
+      required: [request]
+      properties:
+        request:
+          $ref: '#/components/schemas/Request'
+    RequestListResponse:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Request'
+        nextCursor:
+          type: string
+          nullable: true
+    Agent:
+      type: object
+      required: [id, tenantId, name, enabled, isDefault, isolationPolicy, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        isDefault:
+          type: boolean
+        isolationPolicy:
+          type: string
+          enum: [shared, dedicated]
+        createdAt:
+          type: string
+          format: date-time
+    Binding:
+      type: object
+      required: [id, tenantId, agentId, clusterId, atespace, actorName, actorUid, harnessId, credentialRef]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        aggregateId:
+          type: string
+        clusterId:
+          type: string
+        atespace:
+          type: string
+        actorName:
+          type: string
+        actorUid:
+          type: string
+        harnessId:
+          type: string
+        credentialRef:
+          type: string
+    Registration:
+      type: object
+      required: [name, clusterId, atespace, actorName, credentialRef]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          maxLength: 200
+        clusterId:
+          type: string
+        atespace:
+          type: string
+        actorName:
+          type: string
+        credentialRef:
+          type: string
+        isDefault:
+          type: boolean
+        isolationPolicy:
+          type: string
+          enum: [shared, dedicated]
+          default: shared
+    RegisteredAgent:
+      type: object
+      required: [agent, binding]
+      properties:
+        agent:
+          $ref: '#/components/schemas/Agent'
+        binding:
+          $ref: '#/components/schemas/Binding'
+    RegisteredAgentsResponse:
+      type: object
+      required: [agents]
+      properties:
+        agents:
+          type: array
+          items:
+            $ref: '#/components/schemas/RegisteredAgent'
+    AgentsResponse:
+      type: object
+      required: [agents]
+      properties:
+        agents:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent'
+    AgentResponse:
+      type: object
+      required: [agent]
+      properties:
+        agent:
+          $ref: '#/components/schemas/Agent'
+    Tenant:
+      type: object
+      required: [id, createdAt]
+      properties:
+        id:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    TenantsResponse:
+      type: object
+      required: [tenants]
+      properties:
+        tenants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tenant'
+    APIKey:
+      type: object
+      required: [id, tenantId, key]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        key:
+          type: string
+          description: Plaintext key; returned only once on issuance.
+    APIKeySummary:
+      type: object
+      required: [id, tenantId, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        revokedAt:
+          type: string
+          format: date-time
+          nullable: true
+    APIKeysResponse:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/APIKeySummary'
+    AggregateBinding:
+      type: object
+      required: [tenantId, agentId, aggregateId, state, actorName, createdAt, updatedAt]
+      properties:
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        aggregateId:
+          type: string
+        state:
+          type: string
+          enum: [provisioning, active, suspended, deleting, failed, retired]
+        actorName:
+          type: string
+        actorUid:
+          type: string
+        bindingId:
+          type: string
+          format: uuid
+        harnessId:
+          type: string
+        lastActivityAt:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+        generation:
+          type: integer
+          description: Optional dedicated actor generation (phase 3 lifecycle); omitted when not tracked.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AggregateBindingsResponse:
+      type: object
+      required: [aggregateBindings]
+      properties:
+        aggregateBindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/AggregateBinding'
+    AggregateBindingActionResponse:
+      type: object
+      description: |
+        Result of an admin retire/reset action. `aggregateBinding` carries the
+        updated operator view when present; the exact transition result is
+        additive and may include lifecycle metadata.
+      additionalProperties: true
+      properties:
+        aggregateBinding:
+          $ref: '#/components/schemas/AggregateBinding'
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        aggregateId:
+          type: string
+        state:
+          type: string
+          enum: [provisioning, active, suspended, deleting, failed, retired]
+        generation:
+          type: integer
+    TenantLoginRequest:
+      type: object
+      required: [apiKey]
+      additionalProperties: false
+      properties:
+        apiKey:
+          type: string
+    TenantLoginResponse:
+      type: object
+      required: [kind, tenantId, csrfToken, expiresAt]
+      properties:
+        kind:
+          type: string
+          enum: [tenant]
+        tenantId:
+          type: string
+        csrfToken:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    AdminLoginRequest:
+      type: object
+      required: [adminToken]
+      additionalProperties: false
+      properties:
+        adminToken:
+          type: string
+    AdminLoginResponse:
+      type: object
+      required: [kind, csrfToken, expiresAt]
+      properties:
+        kind:
+          type: string
+          enum: [admin]
+        csrfToken:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    TenantSessionState:
+      type: object
+      required: [tenantId, csrfToken, expiresAt]
+      properties:
+        tenantId:
+          type: string
+        csrfToken:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    AdminSessionState:
+      type: object
+      required: [csrfToken, expiresAt]
+      properties:
+        csrfToken:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    SessionResponse:
+      type: object
+      required: [tenant, admin]
+      properties:
+        tenant:
+          allOf:
+            - $ref: '#/components/schemas/TenantSessionState'
+          nullable: true
+        admin:
+          allOf:
+            - $ref: '#/components/schemas/AdminSessionState'
+          nullable: true
+    LogoutRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        scope:
+          type: string
+          enum: [tenant, admin, all]
+          default: all

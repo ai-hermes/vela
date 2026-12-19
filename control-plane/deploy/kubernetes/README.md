@@ -225,6 +225,26 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
    Each entry shows `aggregateId`, `state`, `actorName`, optional `actorUid`,
    `bindingId`, `harnessId`, `lastActivityAt`, `lastError`.
 
+## API rate limiting and hardening
+
+`control-plane-config` sets `CONTROL_RATE_LIMIT_RPS=50` and
+`CONTROL_RATE_LIMIT_BURST=100` for the API deployments. Limits apply only to
+authenticated `/v1/*` (per tenant) and `/admin/v1/*` (shared admin bucket);
+`/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, and `/auth/*` are exempt.
+Exceeded buckets return `429 {"error":"rate limit exceeded"}` with
+`Retry-After` and `X-RateLimit-*` headers. Defaults in code are `0`/`0`
+(disabled); `CONTROL_RATE_LIMIT_BURST=0` uses `max(1, rps*2)`. Counters are
+in-memory per API replica: with `control-plane-api` at 2 replicas each replica
+enforces the configured rate independently (effectively 2x aggregate capacity)
+and there is no Redis/DB dependency. Lower the values if you need a tighter
+effective cluster rate.
+
+`GET /openapi.yaml` serves the embedded OpenAPI document without auth. Every
+response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, `Content-Security-Policy: frame-ancestors 'none'`,
+and `X-Request-Id` (echoed when valid, else generated); unknown paths return
+`404 {"error":"not found"}` and wrong methods `405 {"error":"method not allowed"}`.
+
 ## Dedicated actors phase 2 controls
 
 Defaults are sufficient for the lab; override via the `control-plane-config`
