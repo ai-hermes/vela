@@ -133,11 +133,30 @@ Playground 表单校验与真实的 SSE 终态等待。e2e 不包含在 `npm tes
 - 部署契约：TLS 由 gateway 终止，gateway 转发到 `console` Service 的 80 端口并携带
   `X-Forwarded-Proto: https`（nginx 会保留并转给 control-plane），从而保证
   `vela_tenant_session` / `vela_admin_session` cookie 在 `CONTROL_SESSION_COOKIE_SECURE=auto`
-  下带 `Secure`。镜像构建后由部署方替换 manifest 中的占位镜像 digest，例如：
+  下带 `Secure`。
+- CI 镜像：`.github/workflows/ci.yml` 的 `images` matrix 包含 `console`
+  （`dockerfile: console/Dockerfile`，context `console`），推送 `ghcr.io/<owner>/vela-console`：
+  PR 只 build 不 push，`main` / 手动触发推送 `sha-*`、`main`、`latest` tag 并把 digest
+  输出到 job summary。
+- 服务器 lab 部署：将 ghcr 镜像 mirror 到本地 registry 后，用一键脚本部署（见仓库
+  `docs/operations-runbook.md` §1.2 与 `control-plane/deploy/kubernetes/README.md`）：
 
 ```bash
-docker build -t localhost:5001/vela-console:dev console/
-docker push localhost:5001/vela-console:dev
+control-plane/deploy/scripts/deploy-all.sh \
+  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+# 或只更新 console（跳过 control-plane/migrate/gateway/monitoring）：
+control-plane/deploy/scripts/deploy-all.sh --skip-control-plane \
+  --skip-gateway --skip-monitoring \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+# 仅预演：加 --dry-run
+```
+
+  若手工部署，构建/推送后替换 manifest 中的占位镜像 digest（脚本会渲染并覆盖该镜像）：
+
+```bash
+docker build -t localhost:5001/vela/vela-console:dev console/
+docker push localhost:5001/vela/vela-console:dev
 # 将 console/deploy/kubernetes/console.yaml 中的 image 替换为推送后的 digest 后 apply
 kubectl apply -f console/deploy/kubernetes/console.yaml
 ```

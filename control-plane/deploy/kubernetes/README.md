@@ -419,6 +419,89 @@ Grafana dashboard JSON: `control-plane/deploy/monitoring/grafana-dashboard.json`
 `${DS_PROMETHEUS}`). Full target/rule/dashboard and troubleshooting
 instructions are in `docs/operations-runbook.md` §3 and §7.
 
+## One-shot deployment (deploy-all.sh / Makefile)
+
+`control-plane/deploy/scripts/deploy-all.sh` deploys an already-initialized
+cluster in a safe, idempotent order. It can be run from any working directory:
+
+```bash
+control-plane/deploy/scripts/deploy-all.sh --help
+
+# Plan only: prints planned steps/commands, never contacts or changes the cluster
+control-plane/deploy/scripts/deploy-all.sh --dry-run \
+  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+
+# Full deploy
+control-plane/deploy/scripts/deploy-all.sh \
+  --context kind-substrate --namespace vela-control-plane \
+  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha> \
+  --gateway-image localhost:5001/vendor/nginx:1.27-alpine \
+  --prometheus-image localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae \
+  --timeout 180s
+```
+
+Deployment order:
+
+1. **Preflight**: kubectl/context reachable, namespace exists; when deploying
+   control-plane, requires Secrets `control-plane-secrets` and `pg-tls` and
+   ConfigMap `control-plane-routing` (fail with instructions if missing).
+2. **Control-plane base**: applies the safe parts of `control-plane.yaml`
+   (Namespace, ServiceAccount, PVCs, postgres/redis, `control-plane-config`,
+   Services, NetworkPolicies). The script filters out ConfigMap
+   `control-plane-routing`, every `Secret`, and the four control-plane app
+   Deployments before apply. Existing `control-plane-config` is applied from the
+   repo template (metrics/rate-limit env).
+3. **Migration Job** (`migrate.yaml`, `control-plane-migrate-v11`): old Job is
+   deleted, the manifest is rendered with `--control-plane-image`, applied, and
+   waited on with logs printed (non-zero on failure/timeout).
+4. **Control-plane rollout**: the four app Deployments are rendered from
+   `control-plane.yaml` with `--control-plane-image`, applied, `kubectl set
+   image` is run, and each `rollout status` is awaited. Migration always runs
+   before this rollout.
+5. **Console** (`console/deploy/kubernetes/console.yaml`): rendered with
+   `--console-image`, applied, and `deployment/console` rollout awaited.
+6. **Gateway/TLS** (`gateway.yaml`): reuses Secret `vela-tls` if present; if
+   missing, uses `--tls-cert-dir` (`/root/workspace/vela-deploy/secrets/tls`)
+   `tls.crt`/`tls.key` if both exist, otherwise generates a self-signed cert via
+   `gen-self-signed-cert.sh` and creates the Secret. `--no-self-signed-tls`
+   fails instead of generating. Gateway image comes from `--gateway-image`.
+7. **Monitoring** (`monitoring.yaml`): applies the dedicated `vela-monitoring`
+   stack (manifest includes its own namespace) with `--prometheus-image`, waits
+   for `deployment/prometheus`.
+8. Prints rollout summary, current images, pods and next verification steps.
+
+Safety invariants:
+
+- `control-plane-routing` (profiles/bootstrap) and all Secrets are never
+  overwritten; repository manifests' `Secret` documents are filtered out.
+- `control-plane-secrets` and `pg-tls` are never created or modified by the
+  script (preflight only checks they exist).
+- `vela-tls` is reused if present; it is created only when missing.
+- `--dry-run` does not call kubectl or modify the cluster.
+- All steps are idempotent; re-running with the same images is safe.
+
+Makefile wrapper (`control-plane/deploy/Makefile`, works from any directory
+with `-f control-plane/deploy/Makefile`):
+
+```bash
+make -f control-plane/deploy/Makefile help
+make -f control-plane/deploy/Makefile deploy \
+  CP_IMAGE=localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  CONSOLE_IMAGE=localhost:5001/vela/vela-console:ghcr-<sha>
+make -f control-plane/deploy/Makefile deploy-control-plane CP_IMAGE=...
+make -f control-plane/deploy/Makefile deploy-console CONSOLE_IMAGE=...
+make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
+make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
+```
+
+Other targets: `backup`, `restore-drill`, `rotate-admin-token`,
+`gc-registry` (dry-run by default; `APPLY=1` adds `--apply`). Variables
+(`CONTEXT`, `NAMESPACE`, `CP_IMAGE`, `CONSOLE_IMAGE`, `GATEWAY_IMAGE`,
+`PROM_IMAGE`, `TLS_CERT_DIR`, `TIMEOUT`, `BACKUP_DIR`, `EXTRA_ARGS`) can be
+overridden on the command line or via the environment.
+
 ## Operations scripts (backup, restore, rotation, registry GC)
 
 Scripts live in `control-plane/deploy/scripts/` and only require
@@ -427,6 +510,7 @@ manually for registry blob GC):
 
 | Script | Purpose |
 | --- | --- |
+| `deploy-all.sh` | One-shot idempotent deployment (preflight → migration → control-plane → console → gateway/TLS → monitoring; `--dry-run`, skip flags, image/context overrides) |
 | `gen-self-signed-cert.sh` | Generate `tls.crt`/`tls.key` + print `vela-tls` Secret apply command (OUT_DIR defaults to `/root/workspace/vela-deploy/secrets/tls`) |
 | `backup-postgres.sh` | `pg_dump -Fc` from the postgres pod to `/root/workspace/vela-deploy/backup/vela-<UTC>.dump` (binary-safe, `pg_restore --list` validated, chmod 600, `--keep 7` retention, `--dry-run`) |
 | `restore-postgres.sh` | `--drill <dump>` restores into a temp DB, runs schema/agents/requests sanity checks and drops it (never touches live `vela`); `--live <dump> --yes` is gated and staggers via a staging DB with old DB preserved as `vela_pre_restore_*` |
@@ -446,9 +530,18 @@ GC + blob GC, and failure playbook).
   `skopeo`/`docker save`+`load`/`push`).
 - `monitoring.yaml` uses the existing vendor Prometheus digest already on the
   server registry: `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
+- Console image is built and pushed by CI (`.github/workflows/ci.yml` OCI
+  images matrix entry `console`, Dockerfile `console/Dockerfile`, context
+  `console`) to `ghcr.io/<owner>/vela-console`: pull requests only build; `main`
+  and manual runs push `sha-*`, branch, and `latest` tags. For the lab mirror
+  it to `localhost:5001/vela/vela-console:ghcr-<sha>` and pass it through
+  `--console-image`/`CONSOLE_IMAGE`. `console/deploy/kubernetes/console.yaml`
+  keeps `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
+  `deploy-all.sh` overrides it when deploying.
 - Control-plane/runtime images remain pinned as described above; re-pin
   `control-plane.yaml` and `migrate.yaml` together when deploying a new
-  revision.
+  revision, or pass the mirrored image to `deploy-all.sh` (which renders both
+  manifests with `--control-plane-image`).
 
 ## Cleanup (manual)
 
@@ -474,7 +567,10 @@ retrying forever.
 ## Updating a release
 
 1. Let CI build and push the new image, then pin its digest in both
-   `control-plane.yaml` and `migrate.yaml`.
+   `control-plane.yaml` and `migrate.yaml` (or pass the mirrored image to
+   `control-plane/deploy/scripts/deploy-all.sh --control-plane-image ...`,
+   which re-runs the migration Job and rolls the control-plane Deployments in
+   the safe order).
 2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
    currently `control-plane-migrate-v11`) with the new image, and verify the
    schema version before starting them again.
