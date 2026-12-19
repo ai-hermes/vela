@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -214,4 +215,57 @@ func (a API) listAggregateBindings(c *gin.Context) {
 	if writeRegistryError(c, err) {
 		c.JSON(http.StatusOK, gin.H{"aggregateBindings": bindings})
 	}
+}
+
+func (a API) retireAggregateBinding(c *gin.Context) {
+	aggregateID := c.Param("aggregateId")
+	if _, ok := parseAggregateID(&aggregateID); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
+		return
+	}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	if a.Provisioner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	view, err := a.Provisioner.RetireAggregate(c.Request.Context(), c.Param("tenantId"), agentID, aggregateID)
+	if !a.writeAggregateAdminResult(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
+}
+
+func (a API) resetAggregateBinding(c *gin.Context) {
+	aggregateID := c.Param("aggregateId")
+	if _, ok := parseAggregateID(&aggregateID); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
+		return
+	}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	if a.Provisioner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	view, err := a.Provisioner.ResetAggregate(c.Request.Context(), c.Param("tenantId"), agentID, aggregateID)
+	if !a.writeAggregateAdminResult(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
+}
+
+func (a API) writeAggregateAdminResult(c *gin.Context, err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, domain.ErrAggregateInFlight) {
+		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateInFlight.Error()})
+		return false
+	}
+	return writeRegistryError(c, err)
 }

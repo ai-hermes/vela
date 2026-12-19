@@ -40,6 +40,9 @@ type Metrics struct {
 	AggregateEgressUpdateTotal *prometheus.CounterVec
 	ProvisioningReclaimed      prometheus.Counter
 	FailedRetryTotal           *prometheus.CounterVec
+	AggregateDeleteTotal       *prometheus.CounterVec
+	AggregateResetTotal        *prometheus.CounterVec
+	AggregateLostTotal         *prometheus.CounterVec
 
 	SSEConnectionsActive prometheus.Gauge
 }
@@ -108,6 +111,18 @@ func New() *Metrics {
 			Name: "vela_failed_retry_total",
 			Help: "Total automatic retries of failed dedicated aggregates.",
 		}, []string{"outcome"}),
+		AggregateDeleteTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_delete_total",
+			Help: "Total automatic dedicated aggregate deletion outcomes.",
+		}, []string{"outcome"}),
+		AggregateResetTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_reset_total",
+			Help: "Total manual dedicated aggregate reset outcomes.",
+		}, []string{"outcome"}),
+		AggregateLostTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_aggregate_lost_total",
+			Help: "Total dedicated aggregate actor loss/drift detections by reason.",
+		}, []string{"reason"}),
 		SSEConnectionsActive: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "vela_sse_connections_active",
 			Help: "Current number of active SSE progress streams.",
@@ -130,6 +145,9 @@ func New() *Metrics {
 		m.AggregateEgressUpdateTotal,
 		m.ProvisioningReclaimed,
 		m.FailedRetryTotal,
+		m.AggregateDeleteTotal,
+		m.AggregateResetTotal,
+		m.AggregateLostTotal,
 		m.SSEConnectionsActive,
 	)
 	m.initSeries()
@@ -165,6 +183,15 @@ func (m *Metrics) initSeries() {
 	}
 	for _, outcome := range []string{"success", "failed", "skipped"} {
 		m.FailedRetryTotal.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"success", "failed", "not_found"} {
+		m.AggregateDeleteTotal.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"success", "failed"} {
+		m.AggregateResetTotal.WithLabelValues(outcome)
+	}
+	for _, reason := range []string{"not_found", "uid_drift"} {
+		m.AggregateLostTotal.WithLabelValues(reason)
 	}
 }
 
@@ -285,6 +312,18 @@ func AddProvisioningReclaimed(count int) {
 
 func IncFailedRetry(outcome string) {
 	Default().FailedRetryTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed", "skipped")).Inc()
+}
+
+func IncAggregateDelete(outcome string) {
+	Default().AggregateDeleteTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed", "not_found")).Inc()
+}
+
+func IncAggregateReset(outcome string) {
+	Default().AggregateResetTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed")).Inc()
+}
+
+func IncAggregateLost(reason string) {
+	Default().AggregateLostTotal.WithLabelValues(normalizeOneOf(reason, "not_found", "uid_drift")).Inc()
 }
 
 func IncSSEConnectionsActive() { Default().SSEConnectionsActive.Inc() }

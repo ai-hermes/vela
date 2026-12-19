@@ -152,6 +152,14 @@ func (l *lifecycleStub) ReconcileEgress(context.Context, int) (int, error) {
 	l.calls = append(l.calls, "egress")
 	return 1, nil
 }
+func (l *lifecycleStub) ReconcileIdentity(context.Context, int) (int, error) {
+	l.calls = append(l.calls, "identity")
+	return 1, nil
+}
+func (l *lifecycleStub) DeleteIdle(context.Context, int) (int, error) {
+	l.calls = append(l.calls, "delete")
+	return 1, nil
+}
 
 func TestReconcilerRunsLifecycleTasksIndependently(t *testing.T) {
 	store := &reconcileStoreStub{}
@@ -162,7 +170,7 @@ func TestReconcilerRunsLifecycleTasksIndependently(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	r.once(context.Background())
-	want := []string{"reclaim", "retry", "suspend", "egress"}
+	want := []string{"reclaim", "retry", "suspend", "egress", "identity", "delete"}
 	if len(lifecycle.calls) != len(want) {
 		t.Fatalf("lifecycle calls = %v, want %v", lifecycle.calls, want)
 	}

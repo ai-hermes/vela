@@ -156,6 +156,17 @@ type fakeMaintainerStore struct {
 	bindings     map[uuid.UUID]domain.Binding
 	suspended    []uuid.UUID
 	egressHashes map[uuid.UUID]string
+
+	identityCandidates []domain.AggregateBindingRecord
+	deleteCandidates   []domain.AggregateBindingRecord
+	lostBindings       []uuid.UUID
+	lostReasons        []string
+	claimedDeleting    []uuid.UUID
+	retiredAfterDelete []uuid.UUID
+	deleteFailures     []string
+	deleteFailureErr   error
+	claimDeletingRows  int64
+	retireRows         int64
 }
 
 func (s *fakeMaintainerStore) ReclaimExpiredProvisioning(_ context.Context, base, max time.Duration) (int, error) {
@@ -189,6 +200,42 @@ func (s *fakeMaintainerStore) UpdateAggregateEgressHash(_ context.Context, _ str
 	}
 	s.egressHashes[bindingID] = hash
 	return 1, nil
+}
+
+func (s *fakeMaintainerStore) ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error) {
+	return s.identityCandidates, nil
+}
+func (s *fakeMaintainerStore) ListDeleteCandidates(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error) {
+	return s.deleteCandidates, nil
+}
+func (s *fakeMaintainerStore) MarkAggregateBindingLost(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID, resultReason, _ string, _ time.Duration, _ time.Duration) (int64, error) {
+	s.lostBindings = append(s.lostBindings, bindingID)
+	s.lostReasons = append(s.lostReasons, resultReason)
+	return 1, nil
+}
+func (s *fakeMaintainerStore) ClaimAggregateDeleting(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID) (int64, error) {
+	rows := s.claimDeletingRows
+	if rows == 0 {
+		rows = 1
+	}
+	if rows > 0 {
+		s.claimedDeleting = append(s.claimedDeleting, bindingID)
+	}
+	return rows, nil
+}
+func (s *fakeMaintainerStore) MarkAggregateRetired(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID) (int64, error) {
+	rows := s.retireRows
+	if rows == 0 {
+		rows = 1
+	}
+	if rows > 0 {
+		s.retiredAfterDelete = append(s.retiredAfterDelete, bindingID)
+	}
+	return rows, nil
+}
+func (s *fakeMaintainerStore) FailAggregateDelete(_ context.Context, _ string, _ uuid.UUID, _ string, _ uuid.UUID, message string) error {
+	s.deleteFailures = append(s.deleteFailures, message)
+	return s.deleteFailureErr
 }
 
 func TestMaintainerReclaimAndSuspendedEgressUpdate(t *testing.T) {

@@ -43,6 +43,9 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_aggregate_egress_update_total",
 		"vela_provisioning_reclaimed_total",
 		"vela_failed_retry_total",
+		"vela_aggregate_delete_total",
+		"vela_aggregate_reset_total",
+		"vela_aggregate_lost_total",
 		"vela_sse_connections_active",
 		"go_goroutines",
 	} {
@@ -146,5 +149,44 @@ func TestPackageHelpersUseDefaultRegistry(t *testing.T) {
 	IncDispatchFailure("tenant-specific-error")
 	if got := testutil.ToFloat64(m.DispatchFailures.WithLabelValues("other")); got < 1 {
 		t.Fatalf("unexpected reason did not normalize to other: %v", got)
+	}
+}
+
+func TestAggregatePhase3MetricsRegisteredAndNormalized(t *testing.T) {
+	m := New()
+	_, _, body := scrape(t, m)
+	for _, want := range []string{
+		`vela_aggregate_delete_total{outcome="success"} 0`,
+		`vela_aggregate_delete_total{outcome="failed"} 0`,
+		`vela_aggregate_delete_total{outcome="not_found"} 0`,
+		`vela_aggregate_reset_total{outcome="success"} 0`,
+		`vela_aggregate_reset_total{outcome="failed"} 0`,
+		`vela_aggregate_lost_total{reason="not_found"} 0`,
+		`vela_aggregate_lost_total{reason="uid_drift"} 0`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q", want)
+		}
+	}
+	def := Default()
+	beforeDelete := testutil.ToFloat64(def.AggregateDeleteTotal.WithLabelValues("not_found"))
+	IncAggregateDelete("not_found")
+	if got := testutil.ToFloat64(def.AggregateDeleteTotal.WithLabelValues("not_found")); got != beforeDelete+1 {
+		t.Fatalf("delete not_found counter = %v", got)
+	}
+	beforeReset := testutil.ToFloat64(def.AggregateResetTotal.WithLabelValues("success"))
+	IncAggregateReset("success")
+	if got := testutil.ToFloat64(def.AggregateResetTotal.WithLabelValues("success")); got != beforeReset+1 {
+		t.Fatalf("reset success counter = %v", got)
+	}
+	beforeLost := testutil.ToFloat64(def.AggregateLostTotal.WithLabelValues("uid_drift"))
+	IncAggregateLost("uid_drift")
+	if got := testutil.ToFloat64(def.AggregateLostTotal.WithLabelValues("uid_drift")); got != beforeLost+1 {
+		t.Fatalf("lost uid_drift counter = %v", got)
+	}
+	// Unknown values collapse into other instead of creating unbounded series.
+	IncAggregateLost("tenant-specific")
+	if got := testutil.ToFloat64(def.AggregateLostTotal.WithLabelValues("other")); got < 1 {
+		t.Fatalf("unexpected lost reason did not normalize to other: %v", got)
 	}
 }

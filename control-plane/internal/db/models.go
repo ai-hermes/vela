@@ -40,6 +40,7 @@ type VelaAggregateBinding struct {
 	NextRetryAt        pgtype.Timestamptz `json:"next_retry_at"`
 	EgressTemplateHash pgtype.Text        `json:"egress_template_hash"`
 	SuspendedAt        pgtype.Timestamptz `json:"suspended_at"`
+	Generation         int32              `json:"generation"`
 }
 
 type VelaAgent struct {
