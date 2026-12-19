@@ -1,4 +1,5 @@
 import type {
+  AggregateBindingListResponse,
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
@@ -173,6 +174,17 @@ export function revokeKey(adminToken: string, tenantId: string, keyId: string): 
       method: 'DELETE',
       token: adminToken,
     },
+  );
+}
+
+export function listAggregateBindings(
+  adminToken: string,
+  tenantId: string,
+  agentId: string,
+): Promise<AggregateBindingListResponse> {
+  return apiFetch<AggregateBindingListResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/aggregate-bindings`,
+    { token: adminToken },
   );
 }
 
