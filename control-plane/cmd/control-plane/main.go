@@ -180,6 +180,7 @@ func main() {
 			Handler: api.API{
 				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
+				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
 				MetricsDisabled: !cfg.MetricsEnabled,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,

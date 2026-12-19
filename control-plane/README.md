@@ -81,8 +81,8 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v9, not a default tenant, Agent,
-or API key. Use the admin API below to register them. Migrating historical
+An empty database migration creates schema v10 (adds `vela.console_sessions`
+to schema v9), not a default tenant, Agent, or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
 
@@ -96,9 +96,59 @@ docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.27.0 generate
 
 ## Authentication and APIs
 
-All authenticated requests use `Authorization: Bearer <token>`. Tenant keys
-and the independent admin token cannot substitute for one another. Tenant
-identity comes from key authentication, never from request parameters.
+Machine clients use `Authorization: Bearer <token>` on every `/v1` and
+`/admin/v1` call. Tenant keys and the independent admin token cannot
+substitute for one another. Tenant identity comes from key authentication,
+never from request parameters. Bearer behavior, status codes, and response
+shapes are unchanged.
+
+### Browser console sessions (additive)
+
+The console authenticates browsers with server-side sessions stored in
+`vela.console_sessions` (schema v10). Only the SHA-256 hash of the cookie token
+is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
+`Path=/`, `SameSite=Lax`, and `Secure` follows
+`CONTROL_SESSION_COOKIE_SECURE`.
+
+| Method / path | Behavior |
+| --- | --- |
+| `POST /auth/tenant/login` | `{"apiKey":"..."}` → `200 {kind,tenantId,csrfToken,expiresAt}` + `vela_tenant_session` cookie; invalid/revoked key `401 {"error":"unauthorized"}`; malformed JSON `400` |
+| `POST /auth/admin/login` | `{"adminToken":"..."}` → `200 {kind,csrfToken,expiresAt}` + `vela_admin_session` cookie; wrong token `401`; admin token unset `503 {"error":"admin authentication is unavailable"}` |
+| `GET /auth/session` | `200 {"tenant":{...}|null,"admin":{...}|null}`; invalid/expired/revoked cookies become `null` and are cleared |
+| `POST /auth/logout` | optional `{"scope":"tenant"|"admin"|"all"}` (default `all`) → `204`; revokes sessions and clears cookies; requires `X-CSRF-Token` for any valid session in scope |
+
+- When `Authorization` is present, `/v1/*` and `/admin/v1/*` use the existing
+  bearer path and never require CSRF.
+- Otherwise `/v1/*` accepts only `vela_tenant_session` and `/admin/v1/*`
+  accepts only `vela_admin_session`. Admin sessions cannot call `/v1/*` and
+  tenant sessions cannot call `/admin/v1/*` (`401`).
+- Cookie-authenticated writes (any method other than `GET`/`HEAD`/`OPTIONS`)
+  require `X-CSRF-Token` matching the session's CSRF token (constant-time
+  comparison); missing/wrong → `403 {"error":"invalid csrf token"}`.
+- Tenant sessions bind their `tenant_api_keys.id`; revoking the key
+  immediately invalidates the session (session rows are also revoked in the
+  same transaction). Admin sessions bind `sha256(CONTROL_ADMIN_TOKEN)`, so
+  rotating the admin token invalidates existing admin sessions.
+- Expiry is checked in SQL on every request and SSE re-auth; `last_seen_at` is
+  touched at most once per minute. Login/logout opportunistically delete rows
+  expired or revoked more than 24h ago.
+- If the API is constructed without a session store, cookie login returns
+  `503` while bearer auth keeps working.
+- SSE (`GET /v1/requests/:id/events`) re-authenticates on every notification,
+  fallback poll, and heartbeat. Cookie sessions are re-validated (expiry,
+  revocation, API key revocation) at the same cadence and the stream closes
+  when the session becomes invalid; bearer re-auth is unchanged.
+- Audit events are emitted as structured JSON logs via `slog` with
+  `audit: true`, `audit_event` (`session.login`, `session.login_denied`,
+  `session.logout`, `csrf.rejected`), `audit_result`
+  (`success|denied|failure`), and `tenant_id` when available. API keys, admin
+  tokens, cookie values, CSRF tokens, and `Authorization` headers are never
+  logged.
+- Configuration: `CONTROL_SESSION_TTL` (default `12h`, must be >0) and
+  `CONTROL_SESSION_COOKIE_SECURE` (`auto|true|false`, default `auto`: `Secure`
+  when the request is TLS or `X-Forwarded-Proto: https`; explicit true/false
+  overrides). Production should terminate TLS and forward
+  `X-Forwarded-Proto: https` or set the flag to `true`.
 
 Admin endpoints:
 
@@ -218,7 +268,7 @@ means the atespace AccessPolicy is missing. Any failure returns
 the request; provisioning failures are recorded as `failed` with
 `retry_count`/`next_retry_at` exponential backoff.
 
-Phase 2 lifecycle (schema v9):
+Phase 2 lifecycle (schema v9; schema v10 adds console sessions):
 
 - **Quota**: before creating a new aggregate mapping (missing row or
   reclaiming failed/retired) the claim transaction checks the Agent's

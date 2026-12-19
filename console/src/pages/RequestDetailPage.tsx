@@ -47,7 +47,9 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export function RequestDetailPage() {
-  const token = useAuthStore((s) => s.token);
+  const tenantSession = useAuthStore((s) => s.tenantSession);
+  const authLoading = useAuthStore((s) => s.loading);
+  const tenantId = tenantSession?.tenantId ?? '';
   const { id = '' } = useParams();
   const [request, setRequest] = useState<VelaRequest | null>(null);
   const [loading, setLoading] = useState(false);
@@ -56,12 +58,12 @@ export function RequestDetailPage() {
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
-      if (!token || !id) return;
+      if (!tenantId || !id) return;
       setLoading(true);
       setError('');
       setNotFound(false);
       try {
-        const response = await getRequest(token, id);
+        const response = await getRequest(id);
         if (signal?.aborted) return;
         setRequest(response.request);
       } catch (err) {
@@ -77,7 +79,7 @@ export function RequestDetailPage() {
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [token, id],
+    [tenantId, id],
   );
 
   useEffect(() => {
@@ -86,8 +88,18 @@ export function RequestDetailPage() {
     return () => controller.abort();
   }, [load]);
 
-  if (!token) {
-    return <TokenRequired hint="配置 token 后可查看请求详情（含完整 prompt）。" />;
+  if (authLoading) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          正在恢复会话…
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!tenantSession) {
+    return <TokenRequired hint="登录后可查看请求详情（含完整 prompt）。" />;
   }
 
   return (

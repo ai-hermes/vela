@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { Bot, FlaskConical, KeyRound, ListChecks, ShieldCheck } from 'lucide-react';
+import { ApiError } from '../api/client';
+import type { LogoutScope } from '../api/types';
 import { useAuthStore } from '../stores/auth';
+import { cn, errorMessage, formatTimestamp } from '../lib/utils';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { cn } from '../lib/utils';
 
 const NAV_ITEMS = [
   { to: '/', label: 'Playground', icon: FlaskConical, end: true },
@@ -14,17 +16,51 @@ const NAV_ITEMS = [
 ];
 
 export function Layout() {
-  const token = useAuthStore((s) => s.token);
-  const setToken = useAuthStore((s) => s.setToken);
-  const clearToken = useAuthStore((s) => s.clearToken);
-  const [draft, setDraft] = useState(token);
-  const [saved, setSaved] = useState(false);
+  const tenantSession = useAuthStore((s) => s.tenantSession);
+  const adminSession = useAuthStore((s) => s.adminSession);
+  const loading = useAuthStore((s) => s.loading);
+  const refreshSession = useAuthStore((s) => s.refreshSession);
+  const loginTenant = useAuthStore((s) => s.loginTenant);
+  const logout = useAuthStore((s) => s.logout);
+  const [draft, setDraft] = useState('');
   const [showToken, setShowToken] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [logoutError, setLogoutError] = useState('');
 
-  const save = () => {
-    setToken(draft);
-    setSaved(true);
-    window.setTimeout(() => setSaved(false), 1500);
+  useEffect(() => {
+    void refreshSession();
+  }, [refreshSession]);
+
+  const onLogin = async () => {
+    setLoginError('');
+    setLogoutError('');
+    if (!draft.trim()) {
+      setLoginError('请输入 tenant API key');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await loginTenant(draft);
+      setDraft('');
+    } catch (err) {
+      setLoginError(
+        err instanceof ApiError && err.status === 401
+          ? 'tenant API key 无效或已撤销（401）'
+          : `登录失败：${errorMessage(err)}`,
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const onLogout = async (scope: LogoutScope) => {
+    setLogoutError('');
+    try {
+      await logout(scope);
+    } catch (err) {
+      setLogoutError(`退出失败：${errorMessage(err)}`);
+    }
   };
 
   return (
@@ -60,43 +96,77 @@ export function Layout() {
           ))}
         </nav>
         <div className="mt-auto p-3 text-[11px] leading-relaxed text-muted-foreground">
-          Tenant token 保存在 sessionStorage，关闭标签页即清除。
+          浏览器仅使用 HttpOnly 会话 cookie（不写入 sessionStorage / localStorage），刷新页面保持登录。
         </div>
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 items-center gap-3 border-b bg-background px-4">
+        <header className="flex min-h-14 flex-wrap items-center gap-2 border-b bg-background px-4 py-2">
           <KeyRound className="h-4 w-4 text-muted-foreground" />
-          <span className="whitespace-nowrap text-sm font-medium">Tenant token</span>
-          <Input
-            className="max-w-md flex-1"
-            type={showToken ? 'text' : 'password'}
-            placeholder="粘贴 tenant API key（sessionStorage）"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') save();
-            }}
-          />
-          <Button size="sm" onClick={save}>
-            保存
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              setDraft('');
-              clearToken();
-            }}
-            disabled={!token && !draft}
-          >
-            清除
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setShowToken((v) => !v)}>
-            {showToken ? '隐藏' : '显示'}
-          </Button>
-          {saved && <span className="text-xs text-emerald-600">已保存</span>}
-          {!token && <span className="text-xs text-amber-600">未配置 token</span>}
+          {loading ? (
+            <span className="text-sm text-muted-foreground">正在恢复会话…</span>
+          ) : (
+            <>
+              {tenantSession ? (
+                <span className="whitespace-nowrap text-sm">
+                  Tenant：<code className="rounded bg-muted px-1 text-xs">{tenantSession.tenantId}</code>
+                  <span
+                    className="ml-1 text-xs text-muted-foreground"
+                    title={`会话过期时间：${formatTimestamp(tenantSession.expiresAt)}`}
+                  >
+                    （已登录）
+                  </span>
+                </span>
+              ) : (
+                <>
+                  <span className="whitespace-nowrap text-sm font-medium">Tenant 登录</span>
+                  <Input
+                    className="max-w-md flex-1"
+                    type={showToken ? 'text' : 'password'}
+                    placeholder="粘贴 tenant API key（登录）"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void onLogin();
+                    }}
+                    autoComplete="off"
+                  />
+                  <Button size="sm" onClick={() => void onLogin()} disabled={submitting}>
+                    {submitting ? '登录中…' : '登录'}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setShowToken((v) => !v)}>
+                    {showToken ? '隐藏' : '显示'}
+                  </Button>
+                </>
+              )}
+              {adminSession && (
+                <span className="whitespace-nowrap text-sm">
+                  <code className="rounded bg-muted px-1 text-xs">Admin</code> 已登录
+                </span>
+              )}
+              {tenantSession && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void onLogout('tenant')}
+                >
+                  退出 Tenant
+                </Button>
+              )}
+              {adminSession && (
+                <Button size="sm" variant="outline" onClick={() => void onLogout('admin')}>
+                  退出 Admin
+                </Button>
+              )}
+              {tenantSession && adminSession && (
+                <Button size="sm" variant="ghost" onClick={() => void onLogout('all')}>
+                  全部退出
+                </Button>
+              )}
+            </>
+          )}
+          {loginError && <span className="text-xs text-red-600">{loginError}</span>}
+          {logoutError && <span className="text-xs text-red-600">{logoutError}</span>}
         </header>
         <main className="flex-1 p-6">
           <Outlet />

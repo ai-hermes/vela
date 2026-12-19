@@ -100,14 +100,23 @@ func (s *Store) Authenticate(ctx context.Context, token string) (string, error) 
 }
 
 func (s *Store) RevokeKey(ctx context.Context, tenantID string, id uuid.UUID) error {
-	n, err := s.queries.RevokeAPIKey(ctx, db.RevokeAPIKeyParams{TenantID: tenantID, ID: id})
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	n, err := q.RevokeAPIKey(ctx, db.RevokeAPIKeyParams{TenantID: tenantID, ID: id})
 	if err != nil {
 		return err
 	}
 	if n == 0 {
 		return pgx.ErrNoRows
 	}
-	return nil
+	if err := q.RevokeConsoleSessionsByAPIKey(ctx, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) RegisterAgent(ctx context.Context, tenantID string, input domain.Registration, binding domain.Binding) (domain.RegisteredAgent, error) {

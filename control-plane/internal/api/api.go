@@ -65,6 +65,12 @@ type RequestNotifier interface {
 type API struct {
 	Store  RequestStore
 	Health HealthStore
+	// Sessions backs browser cookie authentication. When nil the Store is
+	// used if it implements SessionStore; otherwise cookie endpoints report
+	// unavailable while bearer authentication keeps working.
+	Sessions            SessionStore
+	SessionTTL          time.Duration
+	SessionCookieSecure string
 	// Notifier is optional; when nil the Store is used if it implements
 	// RequestNotifier. Otherwise SSE falls back to EventPollInterval polling.
 	Notifier          RequestNotifier
@@ -95,6 +101,10 @@ func (a API) Router() http.Handler {
 	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	router.GET("/readyz", a.ready)
 	router.GET("/metrics", a.serveMetrics)
+	router.POST("/auth/tenant/login", a.tenantLogin)
+	router.POST("/auth/admin/login", a.adminLogin)
+	router.GET("/auth/session", a.sessionStatus)
+	router.POST("/auth/logout", a.logout)
 	v1 := router.Group("/v1", a.authorize)
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
@@ -131,14 +141,42 @@ func (a API) ready(c *gin.Context) {
 }
 
 func (a API) authorize(c *gin.Context) {
-	token := bearer(c)
-	if a.AdminToken != "" && constantEqual(token, a.AdminToken) {
-		a.auditDenied(c, http.StatusUnauthorized)
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
+	if c.GetHeader("Authorization") != "" {
+		token := bearer(c)
+		if a.AdminToken != "" && constantEqual(token, a.AdminToken) {
+			a.auditDenied(c, http.StatusUnauthorized)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
+			return
+		}
+		tenant, err := a.Store.Authenticate(c.Request.Context(), token)
+		if errors.Is(err, pgx.ErrNoRows) {
+			a.auditDenied(c, http.StatusUnauthorized)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+			return
+		}
+		c.Set(ctxAuthMode, authModeBearer)
+		c.Set("tenant", tenant)
+		c.Next()
 		return
 	}
-	tenant, err := a.Store.Authenticate(c.Request.Context(), token)
+	token, err := c.Cookie(tenantSessionCookie)
+	if err != nil || token == "" {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	sessions := a.sessionStore()
+	if sessions == nil {
+		a.clearSessionCookie(c, tenantSessionCookie)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	session, err := sessions.GetTenantSession(c.Request.Context(), token)
 	if errors.Is(err, pgx.ErrNoRows) {
+		a.clearSessionCookie(c, tenantSessionCookie)
 		a.auditDenied(c, http.StatusUnauthorized)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
@@ -147,7 +185,19 @@ func (a API) authorize(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
 		return
 	}
-	c.Set("tenant", tenant)
+	if session.TenantID == "" {
+		a.clearSessionCookie(c, tenantSessionCookie)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if isWriteMethod(c.Request.Method) && !validCSRF(c, session) {
+		a.logAudit(c, auditEventCSRFRejected, "denied", session.TenantID, "method", c.Request.Method)
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "invalid csrf token"})
+		return
+	}
+	c.Set(ctxAuthMode, authModeCookie)
+	c.Set(ctxSessionToken, token)
+	c.Set("tenant", session.TenantID)
 	c.Next()
 }
 
@@ -352,6 +402,15 @@ func (a API) events(c *gin.Context) {
 	relay.start(request)
 
 	reauthorize := func() bool {
+		if c.GetString(ctxAuthMode) == authModeCookie {
+			sessions := a.sessionStore()
+			token := c.GetString(ctxSessionToken)
+			if sessions == nil || token == "" {
+				return false
+			}
+			session, err := sessions.GetTenantSession(c.Request.Context(), token)
+			return err == nil && session.TenantID == tenant(c)
+		}
 		currentTenant, err := a.Store.Authenticate(c.Request.Context(), bearer(c))
 		return err == nil && currentTenant == tenant(c)
 	}
@@ -444,11 +503,44 @@ func pathUUID(c *gin.Context, name string) (uuid.UUID, bool) {
 	return id, true
 }
 func (a API) authorizeAdmin(c *gin.Context) {
-	if a.AdminToken == "" || !constantEqual(bearer(c), a.AdminToken) {
-		a.auditDenied(c, http.StatusUnauthorized)
+	if c.GetHeader("Authorization") != "" {
+		if a.AdminToken == "" || !constantEqual(bearer(c), a.AdminToken) {
+			a.auditDenied(c, http.StatusUnauthorized)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		c.Set(ctxAuthMode, authModeBearer)
+		c.Header("Cache-Control", "no-store")
+		c.Next()
+		return
+	}
+	token, err := c.Cookie(adminSessionCookie)
+	if err != nil || token == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
+	sessions := a.sessionStore()
+	if sessions == nil || a.AdminToken == "" {
+		a.clearSessionCookie(c, adminSessionCookie)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	session, err := sessions.GetAdminSession(c.Request.Context(), token, hashCredential(a.AdminToken))
+	if errors.Is(err, pgx.ErrNoRows) {
+		a.clearSessionCookie(c, adminSessionCookie)
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+		return
+	}
+	if isWriteMethod(c.Request.Method) && !validCSRF(c, session) {
+		a.logAudit(c, auditEventCSRFRejected, "denied", "", "method", c.Request.Method)
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "invalid csrf token"})
+		return
+	}
+	c.Set(ctxAuthMode, authModeCookie)
 	c.Header("Cache-Control", "no-store")
 	c.Next()
 }

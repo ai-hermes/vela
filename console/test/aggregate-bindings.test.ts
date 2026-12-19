@@ -73,7 +73,7 @@ test('describeAggregateBindingsError distinguishes 401, 404 and generic errors',
   );
 });
 
-test('listAggregateBindings encodes path segments, sends admin bearer token, and parses response', async () => {
+test('listAggregateBindings encodes path segments, uses cookie credentials, and parses response', async () => {
   const payload: AggregateBindingListResponse = {
     aggregateBindings: [
       {
@@ -113,7 +113,7 @@ test('listAggregateBindings encodes path segments, sends admin bearer token, and
   };
 
   const result = await withFetchStub(fakeFetch, () =>
-    listAggregateBindings('admin-token', 'tenant a/b', 'agent/1 x'),
+    listAggregateBindings('tenant a/b', 'agent/1 x'),
   );
 
   assert.equal(
@@ -121,10 +121,9 @@ test('listAggregateBindings encodes path segments, sends admin bearer token, and
     '/api/admin/v1/tenants/tenant%20a%2Fb/agents/agent%2F1%20x/aggregate-bindings',
   );
   assert.equal(capturedInit?.method, 'GET');
-  assert.equal(
-    (capturedInit?.headers as Record<string, string>).Authorization,
-    'Bearer admin-token',
-  );
+  assert.equal(capturedInit?.credentials, 'include');
+  assert.equal((capturedInit?.headers as Record<string, string>).Authorization, undefined);
+  assert.equal((capturedInit?.headers as Record<string, string>)['X-CSRF-Token'], undefined);
   assert.equal((capturedInit?.headers as Record<string, string>).Accept, 'application/json');
   assert.deepEqual(result, payload);
 });
@@ -141,7 +140,7 @@ test('listAggregateBindings surfaces 401 and 404 as ApiError with server message
       });
 
     await assert.rejects(
-      withFetchStub(fakeFetch, () => listAggregateBindings('bad-token', 'vela', 'agent-1')),
+      withFetchStub(fakeFetch, () => listAggregateBindings('vela', 'agent-1')),
       (error: unknown) => {
         assert.ok(error instanceof ApiError);
         assert.equal(error.status, status);

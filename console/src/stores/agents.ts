@@ -8,7 +8,7 @@ interface AgentsState {
   loading: boolean;
   loaded: boolean;
   error: string;
-  load: (token: string) => Promise<void>;
+  load: () => Promise<void>;
   updateAgent: (agent: Agent) => void;
   reset: () => void;
 }
@@ -18,10 +18,10 @@ export const useAgentsStore = create<AgentsState>((set) => ({
   loading: false,
   loaded: false,
   error: '',
-  load: async (token) => {
+  load: async () => {
     set({ loading: true, error: '' });
     try {
-      const response = await listAgents(token);
+      const response = await listAgents();
       set({ agents: response.agents ?? [], loading: false, loaded: true });
     } catch (error) {
       set({ loading: false, loaded: true, error: errorMessage(error) });

@@ -1,16 +1,20 @@
 import type {
+  AdminLoginResponse,
   AggregateBindingListResponse,
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
   CreateTenantResponse,
   IssueKeyResponse,
+  LogoutScope,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
+  SessionStatusResponse,
   SubmitRequestInput,
   SubmitRequestResponse,
   TenantsResponse,
+  TenantLoginResponse,
 } from './types.ts';
 
 export const API_BASE = '/api';
@@ -25,12 +29,41 @@ export class ApiError extends Error {
   }
 }
 
+export type AuthScope = 'tenant' | 'admin' | 'none';
+type CSRFScope = 'tenant' | 'admin';
+
+// Session CSRF tokens are held in memory only; the cookie itself is HttpOnly
+// and never readable from JavaScript.
+const csrfTokens: Record<CSRFScope, string | null> = { tenant: null, admin: null };
+
+export function setCSRFTokens(tokens: { tenant?: string | null; admin?: string | null }): void {
+  if (tokens.tenant !== undefined) csrfTokens.tenant = tokens.tenant ?? null;
+  if (tokens.admin !== undefined) csrfTokens.admin = tokens.admin ?? null;
+}
+
+export function getCSRFToken(scope: CSRFScope): string | null {
+  return csrfTokens[scope];
+}
+
+let unauthorizedHandler: ((scope: CSRFScope) => void) | null = null;
+
+/** Registers the store callback invoked when a cookie session gets a 401. */
+export function setUnauthorizedHandler(handler: ((scope: CSRFScope) => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export interface RequestOptions {
   method?: string;
-  token?: string;
+  auth?: AuthScope;
+  csrfToken?: string | null;
   body?: unknown;
   query?: Record<string, string | number | undefined | null>;
   signal?: AbortSignal;
+}
+
+function isWriteMethod(method: string): boolean {
+  const upper = method.toUpperCase();
+  return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
 }
 
 function buildUrl(path: string, query?: RequestOptions['query']): string {
@@ -47,24 +80,35 @@ function buildUrl(path: string, query?: RequestOptions['query']): string {
 }
 
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const method = options.method ?? 'GET';
+  const auth = options.auth ?? 'none';
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
   let body: string | undefined;
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(options.body);
   }
+  if (isWriteMethod(method)) {
+    const csrfToken =
+      options.csrfToken !== undefined
+        ? options.csrfToken
+        : auth !== 'none'
+          ? csrfTokens[auth]
+          : null;
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
+  }
 
   let response: Response;
   try {
     response = await fetch(buildUrl(path, options.query), {
-      method: options.method ?? 'GET',
+      method,
       headers,
       body,
       signal: options.signal,
       cache: 'no-store',
+      credentials: 'include',
     });
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
@@ -86,6 +130,11 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   }
 
   if (!response.ok) {
+    if (response.status === 401 && auth !== 'none') {
+      // The server rejected the cookie session: clear local state once so
+      // pages prompt for login instead of retrying in a loop.
+      unauthorizedHandler?.(auth);
+    }
     const message =
       payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string'
         ? payload.error
@@ -102,12 +151,40 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   return payload as T;
 }
 
-export function listAgents(token: string): Promise<AgentListResponse> {
-  return apiFetch<AgentListResponse>('/v1/agents', { token });
+export function loginTenant(apiKey: string): Promise<TenantLoginResponse> {
+  return apiFetch<TenantLoginResponse>('/auth/tenant/login', {
+    method: 'POST',
+    auth: 'none',
+    body: { apiKey },
+  });
+}
+
+export function loginAdmin(adminToken: string): Promise<AdminLoginResponse> {
+  return apiFetch<AdminLoginResponse>('/auth/admin/login', {
+    method: 'POST',
+    auth: 'none',
+    body: { adminToken },
+  });
+}
+
+export function fetchSession(): Promise<SessionStatusResponse> {
+  return apiFetch<SessionStatusResponse>('/auth/session', { auth: 'none' });
+}
+
+export function logoutRequest(scope: LogoutScope, csrfToken?: string | null): Promise<void> {
+  return apiFetch<void>('/auth/logout', {
+    method: 'POST',
+    auth: 'none',
+    csrfToken: csrfToken ?? null,
+    body: { scope },
+  });
+}
+
+export function listAgents(): Promise<AgentListResponse> {
+  return apiFetch<AgentListResponse>('/v1/agents', { auth: 'tenant' });
 }
 
 export function submitRequest(
-  token: string,
   agentId: string,
   input: SubmitRequestInput,
 ): Promise<SubmitRequestResponse> {
@@ -120,18 +197,18 @@ export function submitRequest(
   }
   return apiFetch<SubmitRequestResponse>(`/v1/agents/${encodeURIComponent(agentId)}/requests`, {
     method: 'POST',
-    token,
+    auth: 'tenant',
     body,
   });
 }
 
-export function getRequest(token: string, id: string): Promise<RequestResponse> {
-  return apiFetch<RequestResponse>(`/v1/requests/${encodeURIComponent(id)}`, { token });
+export function getRequest(id: string): Promise<RequestResponse> {
+  return apiFetch<RequestResponse>(`/v1/requests/${encodeURIComponent(id)}`, { auth: 'tenant' });
 }
 
-export function listRequests(token: string, query: RequestListQuery = {}): Promise<RequestListResponse> {
+export function listRequests(query: RequestListQuery = {}): Promise<RequestListResponse> {
   return apiFetch<RequestListResponse>('/v1/requests', {
-    token,
+    auth: 'tenant',
     query: {
       agentId: query.agentId,
       status: query.status,
@@ -142,54 +219,52 @@ export function listRequests(token: string, query: RequestListQuery = {}): Promi
   });
 }
 
-export function listTenants(adminToken: string): Promise<TenantsResponse> {
-  return apiFetch<TenantsResponse>('/admin/v1/tenants', { token: adminToken });
+export function listTenants(): Promise<TenantsResponse> {
+  return apiFetch<TenantsResponse>('/admin/v1/tenants', { auth: 'admin' });
 }
 
-export function listApiKeys(adminToken: string, tenantId: string): Promise<APIKeysResponse> {
+export function listApiKeys(tenantId: string): Promise<APIKeysResponse> {
   return apiFetch<APIKeysResponse>(`/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys`, {
-    token: adminToken,
+    auth: 'admin',
   });
 }
 
-export function createTenant(adminToken: string, id: string): Promise<CreateTenantResponse> {
+export function createTenant(id: string): Promise<CreateTenantResponse> {
   return apiFetch<CreateTenantResponse>('/admin/v1/tenants', {
     method: 'POST',
-    token: adminToken,
+    auth: 'admin',
     body: { id },
   });
 }
 
-export function issueKey(adminToken: string, tenantId: string): Promise<IssueKeyResponse> {
+export function issueKey(tenantId: string): Promise<IssueKeyResponse> {
   return apiFetch<IssueKeyResponse>(`/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys`, {
     method: 'POST',
-    token: adminToken,
+    auth: 'admin',
   });
 }
 
-export function revokeKey(adminToken: string, tenantId: string, keyId: string): Promise<void> {
+export function revokeKey(tenantId: string, keyId: string): Promise<void> {
   return apiFetch<void>(
     `/admin/v1/tenants/${encodeURIComponent(tenantId)}/api-keys/${encodeURIComponent(keyId)}`,
     {
       method: 'DELETE',
-      token: adminToken,
+      auth: 'admin',
     },
   );
 }
 
 export function listAggregateBindings(
-  adminToken: string,
   tenantId: string,
   agentId: string,
 ): Promise<AggregateBindingListResponse> {
   return apiFetch<AggregateBindingListResponse>(
     `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/aggregate-bindings`,
-    { token: adminToken },
+    { auth: 'admin' },
   );
 }
 
 export function patchAgentEnabled(
-  adminToken: string,
   tenantId: string,
   agentId: string,
   enabled: boolean,
@@ -198,7 +273,7 @@ export function patchAgentEnabled(
     `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}`,
     {
       method: 'PATCH',
-      token: adminToken,
+      auth: 'admin',
       body: { enabled },
     },
   );

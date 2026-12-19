@@ -38,13 +38,29 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 
 Control-plane components use a non-root, read-only-root image pinned by digest.
 They **do not migrate on startup**: the schema must already be at the version
-the binary expects (currently **v9**, dedicated actors phase 2:
+the binary expects (currently **v10**: v10 adds `vela.console_sessions` for
+server-side browser console sessions; v9 added dedicated actors phase 2:
 `aggregate_bindings` adds `retry_count`, `next_retry_at`,
 `egress_template_hash`, `suspended_at` plus failed-retry/provisioning-lease
 partial indexes; phase 1 added `agents.isolation_policy`,
 `actor_bindings.aggregate_id` + partial unique indexes, and
 `aggregate_bindings`).
-Run the migration Job `control-plane-migrate-v9` from `migrate.yaml`.
+Run the migration Job `control-plane-migrate-v10` from `migrate.yaml`.
+
+### Console sessions and proxy TLS
+
+- Schema v10 adds `vela.console_sessions`; bearer API clients are unchanged.
+- The in-cluster lab is currently reached through `kubectl port-forward` over
+  plain HTTP, so the default `CONTROL_SESSION_COOKIE_SECURE=auto` omits the
+  cookie `Secure` attribute. Production TLS termination must either forward
+  `X-Forwarded-Proto: https` or set `CONTROL_SESSION_COOKIE_SECURE=true`; do
+  not run production console sessions over plain HTTP.
+- `CONTROL_SESSION_TTL` (default `12h`) controls browser session lifetime.
+  `POST /auth/logout`, tenant API key revocation, and admin token rotation
+  invalidate sessions immediately. Session cookies are `HttpOnly`,
+  `Path=/`, `SameSite=Lax`; writes from cookie sessions require
+  `X-CSRF-Token`. Never log cookie values, CSRF tokens, API keys, or admin
+  tokens.
 
 Create `control-plane-secrets` and `pg-tls` out of band:
 
@@ -160,7 +176,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
    `actorTemplate`, and `egressRules` (see above); keep
    `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
-4. **Schema v9** — run the `control-plane-migrate-v9` Job from `migrate.yaml`
+4. **Schema v10** — run the `control-plane-migrate-v10` Job from `migrate.yaml`
    before starting the control-plane deployments.
 5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
    active aggregate count (plus Agent-level Actors). Scale the workerpool
@@ -175,7 +191,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 
 1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
 2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`, `control-plane-migrate-v9`). It registers the bootstrap
+   Job (`migrate.yaml`, `control-plane-migrate-v10`). It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
    transaction.
 3. Issue a tenant API key through the admin API
@@ -273,7 +289,7 @@ Dispatcher until they fail.
 1. Let CI build and push the new image, then pin its digest in both
    `control-plane.yaml` and `migrate.yaml`.
 2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
-   currently `control-plane-migrate-v9`) with the new image, and verify the
+   currently `control-plane-migrate-v10`) with the new image, and verify the
    schema version before starting them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is
