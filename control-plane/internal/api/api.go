@@ -89,12 +89,22 @@ type API struct {
 	Metrics *metrics.Metrics
 	// MetricsDisabled makes GET /metrics return 404 when configured off.
 	MetricsDisabled bool
+	// RateLimitRPS enables per-identity token buckets when > 0 (0 disables).
+	// RateLimitBurst defaults to max(1, RateLimitRPS*2) when <= 0.
+	// RateLimiter, when set, overrides both fields (primarily for tests).
+	RateLimitRPS   int
+	RateLimitBurst int
+	RateLimiter    *RateLimiter
 }
 
-func (a API) Router() http.Handler {
+func (a API) Router() http.Handler { return a.engine() }
+
+func (a API) engine() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
+	router.HandleMethodNotAllowed = true
 	router.Use(gin.Recovery())
+	router.Use(a.hardening())
 	router.Use(a.metrics().GinMiddleware())
 	router.Use(func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 70<<10)
@@ -103,11 +113,13 @@ func (a API) Router() http.Handler {
 	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	router.GET("/readyz", a.ready)
 	router.GET("/metrics", a.serveMetrics)
+	router.GET("/openapi.yaml", serveOpenAPI)
 	router.POST("/auth/tenant/login", a.tenantLogin)
 	router.POST("/auth/admin/login", a.adminLogin)
 	router.GET("/auth/session", a.sessionStatus)
 	router.POST("/auth/logout", a.logout)
-	v1 := router.Group("/v1", a.authorize)
+	limiter := a.buildRateLimiter()
+	v1 := router.Group("/v1", a.authorize, a.rateLimitTenant(limiter))
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
 	v1.GET("/agents/:agentId", a.getAgent)
@@ -115,7 +127,7 @@ func (a API) Router() http.Handler {
 	v1.GET("/requests", a.listRequests)
 	v1.GET("/requests/:id", a.get)
 	v1.GET("/requests/:id/events", a.events)
-	admin := router.Group("/admin/v1", a.authorizeAdmin)
+	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
 	admin.POST("/tenants", a.createTenant)
 	admin.GET("/tenants", a.listTenants)
 	admin.POST("/tenants/:tenantId/api-keys", a.issueKey)
@@ -127,6 +139,8 @@ func (a API) Router() http.Handler {
 	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire", a.retireAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)
+	router.NoRoute(notFound)
+	router.NoMethod(methodNotAllowed)
 	return router
 }
 

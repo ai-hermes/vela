@@ -62,6 +62,45 @@ existing path, field, or status changes meaning.
 - The server sends **no CORS headers**. Browsers must call it same-origin; in
   development that is the Vite dev proxy (section 8).
 
+### API hardening (additive)
+
+- **OpenAPI**: `GET /openapi.yaml` serves the embedded OpenAPI 3.0.3 document
+  (`Content-Type: application/yaml; charset=utf-8`, `Cache-Control: no-store`)
+  without authentication. It describes every `/v1`, `/admin/v1`, and `/auth`
+  endpoint, including the admin aggregate-binding `retire`/`reset` actions and
+  the `429` rate-limit response.
+- **Rate limiting** (optional, disabled by default):
+  - `CONTROL_RATE_LIMIT_RPS` is the per-identity refill rate in tokens per
+    second; `0` (default) disables limiting, negative or non-integer values
+    fail startup.
+  - `CONTROL_RATE_LIMIT_BURST` is the bucket capacity; `0` (default) means
+    `max(1, rps*2)`, negative or non-integer values fail startup.
+  - Applies only to **authenticated** `/v1/*` (one bucket per `tenantId`;
+    bearer key and cookie session share it) and `/admin/v1/*` (one shared
+    admin bucket for admin token and admin cookie). `/healthz`, `/readyz`,
+    `/metrics`, `/openapi.yaml`, and `/auth/*` are never rate limited.
+    Authentication runs first, so missing/invalid credentials still return
+    `401`, not `429`.
+  - Exceeding a bucket returns `429 {"error":"rate limit exceeded"}` with
+    `Retry-After: <integer seconds>` (currently always `1`). Responses include
+    `X-RateLimit-Limit` (burst), `X-RateLimit-Remaining`, and
+    `X-RateLimit-Reset` (Unix seconds when the bucket is full again).
+  - Buckets are in-memory per API process and instance-local: with the two API
+    replicas each replica counts independently, and there is no Redis/DB
+    dependency. Idle buckets are evicted to bound memory.
+- **Security headers**: every response (including `404`/`405` and
+  unauthenticated endpoints) carries `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a conservative
+  `Content-Security-Policy: frame-ancestors 'none'`.
+- **Request ID**: every response carries `X-Request-Id`. A request-supplied
+  value is echoed when it is 1–128 visible ASCII characters with no spaces or
+  control characters; otherwise the server generates a UUID.
+- **Unknown routes / methods**: unmatched paths return
+  `404 {"error":"not found"}`; unsupported methods on a known path return
+  `405 {"error":"method not allowed"}`. Both are JSON and go through the same
+  headers middleware. Authentication still takes precedence on matched
+  routes (an unauthenticated call to a matched route remains `401`).
+
 ## 2. Request object
 
 Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
@@ -389,8 +428,8 @@ replacements. It is not persisted and never replayed: after the terminal
 
 - Dispatcher retry limits, backoff, and a dead-letter stream.
 - A read-only path for `runtime.query()`.
-- Rate limiting and audit log storage/retention (structured audit log events are emitted by the server, but their format is not a client contract).
-- An OpenAPI document and generated client types.
+- Audit log storage/retention (structured audit log events are emitted by the server, but their format is not a client contract).
+- Generated client types (the OpenAPI document itself is served at `GET /openapi.yaml`, section 1).
 - A tenant-visible Agent/Actor health endpoint.
 - Persisted or replayed live progress: the `progress` snapshots in section 6
   are transient; history is the terminal `answer` / `failure`.

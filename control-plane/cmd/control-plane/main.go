@@ -183,6 +183,7 @@ func main() {
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
 				MetricsDisabled: !cfg.MetricsEnabled,
+				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,

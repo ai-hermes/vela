@@ -124,3 +124,42 @@ func TestAggregateDeleteAfterConfig(t *testing.T) {
 		t.Fatal("negative aggregate delete duration accepted")
 	}
 }
+
+func TestRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.RateLimitRPS != 0 || cfg.RateLimitBurst != 0 {
+		t.Fatalf("rate limit defaults = %d/%d, want 0/0", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+	t.Setenv("CONTROL_RATE_LIMIT_RPS", "50")
+	t.Setenv("CONTROL_RATE_LIMIT_BURST", "100")
+	cfg = loadDefaults(t)
+	if cfg.RateLimitRPS != 50 || cfg.RateLimitBurst != 100 {
+		t.Fatalf("rate limit overrides = %d/%d", cfg.RateLimitRPS, cfg.RateLimitBurst)
+	}
+	t.Setenv("CONTROL_RATE_LIMIT_RPS", "10")
+	t.Setenv("CONTROL_RATE_LIMIT_BURST", "0")
+	cfg = loadDefaults(t)
+	if cfg.RateLimitBurst != 20 {
+		t.Fatalf("default burst = %d, want max(1, rps*2)=20", cfg.RateLimitBurst)
+	}
+	t.Setenv("CONTROL_RATE_LIMIT_RPS", "0")
+	t.Setenv("CONTROL_RATE_LIMIT_BURST", "5")
+	cfg = loadDefaults(t)
+	if cfg.RateLimitRPS != 0 {
+		t.Fatalf("rps 0 should disable limiting")
+	}
+	for _, invalid := range []string{"-1", "abc", "1.5"} {
+		t.Setenv("CONTROL_RATE_LIMIT_RPS", invalid)
+		t.Setenv("CONTROL_RATE_LIMIT_BURST", "10")
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid RPS %q accepted", invalid)
+		}
+	}
+	t.Setenv("CONTROL_RATE_LIMIT_RPS", "10")
+	for _, invalid := range []string{"-1", "abc"} {
+		t.Setenv("CONTROL_RATE_LIMIT_BURST", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid BURST %q accepted", invalid)
+		}
+	}
+}
