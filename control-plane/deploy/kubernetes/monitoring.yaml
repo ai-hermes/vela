@@ -488,3 +488,10 @@ spec:
               app: prometheus
       ports:
         - {protocol: TCP, port: 9090}
+    # Kubernetes API server (HTTPS) for pod service discovery. In production
+    # restrict this ipBlock to the control-plane / API server CIDR.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 443}
