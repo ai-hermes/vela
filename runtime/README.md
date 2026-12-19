@@ -37,8 +37,46 @@ curl -s http://127.0.0.1:8787/submissions/<id> \
   -H 'Authorization: Bearer local-demo-token-change-me'
 ```
 
-The deterministic model calls `text_length`; the result should be `length=3`.
-No model credentials or cost are required.
+The deterministic model calls the test-only `echo` tool; the result should be
+`length=3`. No model credentials or cost are required.
+
+## Tools and workspace
+
+The runtime always installs the full pi-durable tool set for real models — there is no
+`VELA_PI_TOOLS`-style switch:
+
+- `read`, `write`, `edit`, `bash` (`createCodingTools`), with images prepared by
+  `createNodePiImages({ worker: true })` so `read` can downscale and re-encode image files. If
+  the image processor cannot initialize, a warning is logged and coding tools are installed
+  without it (images pass through untouched); the runtime still opens.
+- `tool_search` (`createToolSearchExtension`), installed for deferred / future MCP-style tools.
+- `codemode` (`createCodemodeExtension`), running model-written JavaScript in a QuickJS sandbox
+  with a hard budget of 60 s and 256 MiB per script so a runaway script cannot pin the Actor.
+
+`powershell` and any MCP bridge are deliberately not installed: Linux Actors have no `pwsh`, and
+pi-durable ships no MCP extension.
+
+Every harness — including the deterministic provider — gets an execution environment from
+`Harness.open({ env })`. Each conversation gets its own working directory:
+
+```text
+$VELA_WORKSPACE_ROOT (default $HOME/workspace)
+└── <conversationId>/      # created recursively on first use; one NodeExecutionEnv per id
+```
+
+`VELA_WORKSPACE_ROOT` is not a switch: it exists so a Substrate Actor template can point the
+root at a durable volume and keep conversation workspaces across suspend/resume. The shell is
+`$SHELL` (default `/bin/bash`) and child processes inherit the runtime's environment. The
+per-conversation environments are cached by `conversationId`, and their child processes are
+killed on runtime dispose, best-effort.
+
+### Deterministic (test/demo) tools
+
+When no real model is configured, `selectedModel()` resolves to `vela/deterministic` and the
+runtime installs a separate, minimal registry whose only tool is `echo`: a pure, replay-safe
+helper that returns `length=<code points>`. It drives the deterministic tool/progress tests. It
+is never part of the production registry, and the production coding tools are never installed
+for the deterministic model. The old `text_length` tool has been removed entirely.
 
 ## AgentGateway models
 
@@ -245,9 +283,10 @@ covers:
 - When fault injection deletes the lease row and resets the token, the owner
   UUID still blocks stale writes.
 
-Test tools are pure computation with no real external side effects. Do not
-mark payment, messaging, shell, or arbitrary HTTP tools as
-`replay: "safe"` based on this.
+Test tools are pure computation with no real external side effects; the deterministic `echo`
+tool is the only test tool. Do not mark payment, messaging, shell, or arbitrary HTTP tools as
+`replay: "safe"` based on this. The production `bash`/`write`/`edit`/`codemode` tools do have
+real side effects and must be validated against a real model before they are trusted.
 
 ## Configuration and security boundaries
 
@@ -265,6 +304,9 @@ mark payment, messaging, shell, or arbitrary HTTP tools as
   value into production as-is.
 - `VELA_TEST_HOLD=model|tool`: fault-injection switch; never set it in normal
   environments.
+- `VELA_WORKSPACE_ROOT`: root that holds one `<conversationId>` workspace directory per
+  conversation; default `$HOME/workspace`. Not a feature switch — set it to a durable volume
+  path so workspaces survive suspend/resume.
 - `VELA_MODEL_PROVIDER`: defaults to `vela`; set `agentgateway` for real
   models. Rejected when `VELA_LLM_BASE_URL` is set.
 - `VELA_MODEL_ID`: AgentGateway defaults to `gpt-6-astra`; must be a

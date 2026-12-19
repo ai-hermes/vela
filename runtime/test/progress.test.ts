@@ -28,7 +28,7 @@ test("progressSnapshot: running generation and tools are filtered and concatenat
     },
     tools: [
       {
-        callId: "call-1", name: "text_length", status: "running",
+        callId: "call-1", name: "echo", status: "running",
         output: "partial output...", droppedBytes: 0, droppedLines: 2,
         details: { secret: "details" }, diagnostics: [{ secret: "diagnostic" }],
         taskId: 7, entry: 8,
@@ -56,7 +56,7 @@ test("progressSnapshot: running generation and tools are filtered and concatenat
       text: "gVisor 是",
       tools: [
         {
-          callId: "call-1", name: "text_length", status: "running",
+          callId: "call-1", name: "echo", status: "running",
           output: "partial output...", droppedBytes: 0, droppedLines: 2, elapsedMs: 0,
         },
         { callId: "call-2", name: "already_done", status: "done" },
@@ -84,7 +84,7 @@ test("progressSnapshot: elapsedMs tracks first observation and completion per ca
   const at = (ms: number, status: "running" | "done") => liveState({
     run: { inputs: [7], taskId: 1, turns: 1 },
     tools: [
-      { callId: "call-1", name: "text_length", status, output: status === "done" ? "" : "working" },
+      { callId: "call-1", name: "echo", status, output: status === "done" ? "" : "working" },
       { callId: "call-2", name: "already_done", status: "done" },
     ],
   });
@@ -108,7 +108,7 @@ test("progressSnapshot: waiting submissions expose no generation or tools", () =
   const busyWithAnother = liveState({
     run: { inputs: [100], taskId: 1, turns: 1 },
     generation: { attempt: 1, message: { content: [{ type: "text", text: "other run" }] } },
-    tools: [{ callId: "call-1", name: "text_length", status: "running" }],
+    tools: [{ callId: "call-1", name: "echo", status: "running" }],
     nestedTools: [{ callId: "call-1/x", name: "nested", status: "running" }],
   });
   const waiting = progressSnapshot(busyWithAnother, 139, 1, elapsed, now);
