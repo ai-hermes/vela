@@ -119,7 +119,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22.5"
+          go-version: "1.23.x"
           cache-dependency-path: control-plane/go.sum
 
       - name: Check formatting

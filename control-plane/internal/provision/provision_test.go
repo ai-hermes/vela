@@ -1,0 +1,347 @@
+package provision
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+)
+
+type claimCall struct {
+	aggregateID, desired, owner string
+	lease                       time.Duration
+}
+
+type failCall struct {
+	aggregateID, owner, message string
+}
+
+type fakeStore struct {
+	agentBinding    domain.Binding
+	agentBindingErr error
+
+	claims    []domain.AggregateClaim
+	claimErr  error
+	claimLogs []claimCall
+
+	records   []domain.AggregateBindingRecord
+	getErr    error
+	getCalls  int
+	committed *domain.Binding
+	commitErr error
+	failLogs  []failCall
+	failErr   error
+}
+
+func (s *fakeStore) GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error) {
+	return s.agentBinding, s.agentBindingErr
+}
+
+func (s *fakeStore) ClaimAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, desired, owner string, lease time.Duration) (domain.AggregateClaim, error) {
+	s.claimLogs = append(s.claimLogs, claimCall{aggregateID: aggregateID, desired: desired, owner: owner, lease: lease})
+	if s.claimErr != nil {
+		return domain.AggregateClaim{}, s.claimErr
+	}
+	if len(s.claims) == 0 {
+		return domain.AggregateClaim{Outcome: domain.AggregateClaimWait}, nil
+	}
+	claim := s.claims[0]
+	if len(s.claims) > 1 {
+		s.claims = s.claims[1:]
+	}
+	return claim, nil
+}
+
+func (s *fakeStore) GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error) {
+	index := s.getCalls
+	s.getCalls++
+	if s.getErr != nil {
+		return domain.AggregateBindingRecord{}, s.getErr
+	}
+	if len(s.records) == 0 {
+		return domain.AggregateBindingRecord{}, errors.New("no record")
+	}
+	if index >= len(s.records) {
+		index = len(s.records) - 1
+	}
+	return s.records[index], nil
+}
+
+func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Binding, owner string) (uuid.UUID, error) {
+	if s.commitErr != nil {
+		return uuid.Nil, s.commitErr
+	}
+	copyBinding := binding
+	s.committed = &copyBinding
+	return binding.ID, nil
+}
+
+func (s *fakeStore) FailAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string) error {
+	s.failLogs = append(s.failLogs, failCall{aggregateID: aggregateID, owner: owner, message: message})
+	return s.failErr
+}
+
+type fakeAte struct {
+	calls      []string
+	createUID  string
+	createErr  error
+	egressErr  error
+	resumeUID  string
+	resumeErr  error
+	resumed    bool
+	egressSeen []actor.EgressRule
+}
+
+func (a *fakeAte) CreateActor(_ context.Context, atespace, name, template string) (ateapi.Actor, error) {
+	a.calls = append(a.calls, "create:"+atespace+"/"+name+":"+template)
+	if a.createErr != nil {
+		return ateapi.Actor{}, a.createErr
+	}
+	uid := a.createUID
+	if uid == "" {
+		uid = "uid-1"
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: uid, State: "ACTOR_STATE_SUSPENDED"}, nil
+}
+
+func (a *fakeAte) CreateActorEgressPolicy(_ context.Context, atespace, actorName string, rules []actor.EgressRule) error {
+	a.calls = append(a.calls, "egress:"+atespace+"/"+actorName)
+	a.egressSeen = rules
+	return a.egressErr
+}
+
+func (a *fakeAte) ResumeActor(_ context.Context, atespace, name string) (ateapi.Actor, bool, error) {
+	a.calls = append(a.calls, "resume:"+atespace+"/"+name)
+	if a.resumeErr != nil {
+		return ateapi.Actor{}, false, a.resumeErr
+	}
+	uid := a.resumeUID
+	if uid == "" {
+		uid = a.createUID
+		if uid == "" {
+			uid = "uid-1"
+		}
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: uid, State: "ACTOR_STATE_RUNNING"}, a.resumed, nil
+}
+
+type fakeProber struct {
+	input   domain.Registration
+	calls   int
+	binding domain.Binding
+	err     error
+}
+
+func (p *fakeProber) Probe(_ context.Context, input domain.Registration) (domain.Binding, error) {
+	p.calls++
+	p.input = input
+	if p.err != nil {
+		return domain.Binding{}, p.err
+	}
+	return p.binding, nil
+}
+
+func testProfile() actor.Profile {
+	return actor.Profile{
+		ActorTemplate: "runtime-template",
+		EgressRules: []actor.EgressRule{{
+			TlsPassthrough: &actor.TlsPassthroughRule{
+				Hostnames: []string{"pg.example.svc"},
+				Ports:     actor.EgressPorts{Numbers: []int32{5432}},
+			},
+		}},
+	}
+}
+
+func testProvisioner(store Store, ate AteAPI, prober Prober) *Provisioner {
+	return &Provisioner{
+		Store: store, Ate: ate, Prober: prober,
+		Profiles: map[string]actor.Profile{"substrate": testProfile()},
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Lease:    time.Minute, WaitPoll: time.Millisecond,
+	}
+}
+
+func TestEnsureAggregateBindingSuccess(t *testing.T) {
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", ActorName: "agent-actor", ActorUID: "agent-uid", HarnessID: "agent-harness", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumed: true}
+	expectedName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	prober := &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "test:space/" + expectedName}}
+	provisioner := testProvisioner(store, ate, prober)
+	bindingID, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bindingID == uuid.Nil || store.committed == nil || store.committed.ID != bindingID {
+		t.Fatalf("binding not committed: id=%s committed=%+v", bindingID, store.committed)
+	}
+	if store.committed.ActorName != expectedName || store.committed.ActorUID != "uid-1" ||
+		store.committed.HarnessID != "test:space/"+expectedName ||
+		store.committed.AggregateID == nil || *store.committed.AggregateID != "default" ||
+		store.committed.ClusterID != "substrate" || store.committed.Atespace != "space" ||
+		store.committed.CredentialRef != "vela" {
+		t.Fatalf("unexpected committed binding: %+v", store.committed)
+	}
+	wantCalls := []string{
+		"create:space/" + expectedName + ":runtime-template",
+		"egress:space/" + expectedName,
+		"resume:space/" + expectedName,
+	}
+	if strings.Join(ate.calls, "|") != strings.Join(wantCalls, "|") {
+		t.Fatalf("RPC order = %v, want %v", ate.calls, wantCalls)
+	}
+	if prober.calls != 1 || prober.input.ActorName != expectedName || prober.input.Atespace != "space" ||
+		prober.input.ClusterID != "substrate" || prober.input.CredentialRef != "vela" {
+		t.Fatalf("unexpected probe input: %+v", prober.input)
+	}
+	if len(store.failLogs) != 0 {
+		t.Fatalf("unexpected failure marks: %+v", store.failLogs)
+	}
+}
+
+func TestEnsureAggregateBindingProbeUIDMismatchFailsClosed(t *testing.T) {
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1"}
+	prober := &fakeProber{binding: domain.Binding{ActorUID: "uid-other", HarnessID: "h"}}
+	provisioner := testProvisioner(store, ate, prober)
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionFailed) {
+		t.Fatalf("error = %v, want ErrProvisionFailed", err)
+	}
+	if store.committed != nil {
+		t.Fatal("mismatched probe committed an active binding")
+	}
+	if len(store.failLogs) != 1 || store.failLogs[0].message == "" || store.failLogs[0].owner == "" {
+		t.Fatalf("failure was not recorded: %+v", store.failLogs)
+	}
+}
+
+func TestEnsureAggregateBindingResumeUIDMismatchFailsClosed(t *testing.T) {
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumeUID: "uid-2"}
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "h"}})
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionFailed) {
+		t.Fatalf("error = %v", err)
+	}
+	if store.committed != nil || len(store.failLogs) != 1 {
+		t.Fatalf("resume mismatch not failed closed: committed=%v fails=%v", store.committed, store.failLogs)
+	}
+}
+
+func TestEnsureAggregateBindingValidatesProfileBeforeClaim(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		profile actor.Profile
+	}{
+		{"missing template", actor.Profile{EgressRules: testProfile().EgressRules}},
+		{"missing egress", actor.Profile{ActorTemplate: "template"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := &fakeStore{agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space"}}
+			provisioner := testProvisioner(store, &fakeAte{}, &fakeProber{})
+			provisioner.Profiles = map[string]actor.Profile{"substrate": test.profile}
+			if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionFailed) {
+				t.Fatalf("error = %v", err)
+			}
+			if len(store.claimLogs) != 0 {
+				t.Fatal("invalid profile reached claim")
+			}
+		})
+	}
+}
+
+func TestEnsureAggregateBindingWaitsForActiveBinding(t *testing.T) {
+	activeID := uuid.New()
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimWait}},
+		records:      []domain.AggregateBindingRecord{{State: "provisioning"}, {State: "active", ActiveBindingID: &activeID}},
+	}
+	ate := &fakeAte{}
+	provisioner := testProvisioner(store, ate, &fakeProber{})
+	got, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default")
+	if err != nil || got != activeID {
+		t.Fatalf("EnsureAggregateBinding = %s, %v; want %s", got, err, activeID)
+	}
+	if len(ate.calls) != 0 {
+		t.Fatalf("waiter called ate-api: %v", ate.calls)
+	}
+}
+
+func TestEnsureAggregateBindingWaitReturnsFailedState(t *testing.T) {
+	message := "boom"
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimWait}},
+		records:      []domain.AggregateBindingRecord{{State: "failed", LastError: &message}},
+	}
+	provisioner := testProvisioner(store, &fakeAte{}, &fakeProber{})
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionFailed) || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestEnsureAggregateBindingWaitTimeout(t *testing.T) {
+	leaseUntil := time.Now().Add(time.Hour)
+	owner := "other-owner"
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimWait}},
+		records: []domain.AggregateBindingRecord{{
+			State: "provisioning", LeaseOwner: &owner, LeaseExpiresAt: &leaseUntil,
+		}},
+	}
+	provisioner := testProvisioner(store, &fakeAte{}, &fakeProber{})
+	provisioner.WaitPoll = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := provisioner.EnsureAggregateBinding(ctx, "acme", uuid.New(), "default"); !errors.Is(err, ErrProvisionTimeout) {
+		t.Fatalf("error = %v, want ErrProvisionTimeout", err)
+	}
+}
+
+func TestEnsureAggregateBindingReclaimsExpiredLeaseWhileWaiting(t *testing.T) {
+	expired := time.Now().Add(-time.Second)
+	owner := "dead-owner"
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims: []domain.AggregateClaim{
+			{Outcome: domain.AggregateClaimWait},
+			{Outcome: domain.AggregateClaimClaimed},
+		},
+		records: []domain.AggregateBindingRecord{{
+			State: "provisioning", LeaseOwner: &owner, LeaseExpiresAt: &expired,
+		}},
+	}
+	ate := &fakeAte{createUID: "uid-1"}
+	agentID := uuid.New()
+	expectedName := domain.DedicatedActorName("substrate", "space", "acme", agentID, "default")
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "h"}})
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", agentID, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.claimLogs) != 2 {
+		t.Fatalf("claim calls = %d, want 2", len(store.claimLogs))
+	}
+	if len(ate.calls) != 3 || ate.calls[0] != "create:space/"+expectedName+":runtime-template" {
+		t.Fatalf("unexpected ate calls: %v", ate.calls)
+	}
+}

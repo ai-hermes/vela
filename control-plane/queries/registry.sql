@@ -15,10 +15,20 @@ UPDATE vela.tenant_api_keys SET revoked_at = COALESCE(revoked_at, clock_timestam
 WHERE tenant_id = $1 AND id = $2;
 
 -- name: InsertAgent :one
+INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy)
+VALUES ($1, $2, $3, $4, $5) RETURNING *;
+
+-- name: InsertAgentLegacy :one
 INSERT INTO vela.agents(id, tenant_id, name, is_default)
-VALUES ($1, $2, $3, $4) RETURNING *;
+VALUES ($1, $2, $3, $4)
+RETURNING id, tenant_id, name, enabled, is_default, created_at, 'shared'::text AS isolation_policy;
 
 -- name: InsertBinding :exec
+INSERT INTO vela.actor_bindings
+(id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, aggregate_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+
+-- name: InsertBindingLegacy :exec
 INSERT INTO vela.actor_bindings
 (id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
@@ -45,7 +55,8 @@ UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING *
 SELECT * FROM vela.actor_bindings WHERE id = $1;
 
 -- name: GetAgentBinding :one
-SELECT * FROM vela.actor_bindings WHERE tenant_id = $1 AND agent_id = $2;
+SELECT * FROM vela.actor_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id IS NULL;
 
 -- name: BackfillBinding :exec
 UPDATE vela.agent_requests SET agent_id = $3, binding_id = $4

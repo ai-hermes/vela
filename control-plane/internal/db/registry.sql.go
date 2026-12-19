@@ -55,7 +55,7 @@ func (q *Queries) EnsureTenant(ctx context.Context, id string) error {
 }
 
 const getAgent = `-- name: GetAgent :one
-SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 AND id = $2
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND id = $2
 `
 
 type GetAgentParams struct {
@@ -73,12 +73,13 @@ func (q *Queries) GetAgent(ctx context.Context, arg GetAgentParams) (VelaAgent, 
 		&i.Enabled,
 		&i.IsDefault,
 		&i.CreatedAt,
+		&i.IsolationPolicy,
 	)
 	return i, err
 }
 
 const getAgentBinding = `-- name: GetAgentBinding :one
-SELECT id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, created_at FROM vela.actor_bindings WHERE tenant_id = $1 AND agent_id = $2
+SELECT id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, created_at, aggregate_id FROM vela.actor_bindings WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id IS NULL
 `
 
 type GetAgentBindingParams struct {
@@ -100,12 +101,13 @@ func (q *Queries) GetAgentBinding(ctx context.Context, arg GetAgentBindingParams
 		&i.HarnessID,
 		&i.CredentialRef,
 		&i.CreatedAt,
+		&i.AggregateID,
 	)
 	return i, err
 }
 
 const getAgentByName = `-- name: GetAgentByName :one
-SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 AND name = $2
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND name = $2
 `
 
 type GetAgentByNameParams struct {
@@ -123,12 +125,13 @@ func (q *Queries) GetAgentByName(ctx context.Context, arg GetAgentByNameParams) 
 		&i.Enabled,
 		&i.IsDefault,
 		&i.CreatedAt,
+		&i.IsolationPolicy,
 	)
 	return i, err
 }
 
 const getAgentForUpdate = `-- name: GetAgentForUpdate :one
-SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetAgentForUpdateParams struct {
@@ -146,12 +149,13 @@ func (q *Queries) GetAgentForUpdate(ctx context.Context, arg GetAgentForUpdatePa
 		&i.Enabled,
 		&i.IsDefault,
 		&i.CreatedAt,
+		&i.IsolationPolicy,
 	)
 	return i, err
 }
 
 const getBinding = `-- name: GetBinding :one
-SELECT id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, created_at FROM vela.actor_bindings WHERE id = $1
+SELECT id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, created_at, aggregate_id FROM vela.actor_bindings WHERE id = $1
 `
 
 func (q *Queries) GetBinding(ctx context.Context, id uuid.UUID) (VelaActorBinding, error) {
@@ -168,6 +172,7 @@ func (q *Queries) GetBinding(ctx context.Context, id uuid.UUID) (VelaActorBindin
 		&i.HarnessID,
 		&i.CredentialRef,
 		&i.CreatedAt,
+		&i.AggregateID,
 	)
 	return i, err
 }
@@ -210,19 +215,54 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) erro
 }
 
 const insertAgent = `-- name: InsertAgent :one
-INSERT INTO vela.agents(id, tenant_id, name, is_default)
-VALUES ($1, $2, $3, $4) RETURNING id, tenant_id, name, enabled, is_default, created_at
+INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy)
+VALUES ($1, $2, $3, $4, $5) RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy
 `
 
 type InsertAgentParams struct {
+	ID              uuid.UUID `json:"id"`
+	TenantID        string    `json:"tenant_id"`
+	Name            string    `json:"name"`
+	IsDefault       bool      `json:"is_default"`
+	IsolationPolicy string    `json:"isolation_policy"`
+}
+
+func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaAgent, error) {
+	row := q.db.QueryRow(ctx, insertAgent,
+		arg.ID,
+		arg.TenantID,
+		arg.Name,
+		arg.IsDefault,
+		arg.IsolationPolicy,
+	)
+	var i VelaAgent
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Name,
+		&i.Enabled,
+		&i.IsDefault,
+		&i.CreatedAt,
+		&i.IsolationPolicy,
+	)
+	return i, err
+}
+
+const insertAgentLegacy = `-- name: InsertAgentLegacy :one
+INSERT INTO vela.agents(id, tenant_id, name, is_default)
+VALUES ($1, $2, $3, $4)
+RETURNING id, tenant_id, name, enabled, is_default, created_at, 'shared'::text AS isolation_policy
+`
+
+type InsertAgentLegacyParams struct {
 	ID        uuid.UUID `json:"id"`
 	TenantID  string    `json:"tenant_id"`
 	Name      string    `json:"name"`
 	IsDefault bool      `json:"is_default"`
 }
 
-func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaAgent, error) {
-	row := q.db.QueryRow(ctx, insertAgent,
+func (q *Queries) InsertAgentLegacy(ctx context.Context, arg InsertAgentLegacyParams) (VelaAgent, error) {
+	row := q.db.QueryRow(ctx, insertAgentLegacy,
 		arg.ID,
 		arg.TenantID,
 		arg.Name,
@@ -236,17 +276,53 @@ func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaA
 		&i.Enabled,
 		&i.IsDefault,
 		&i.CreatedAt,
+		&i.IsolationPolicy,
 	)
 	return i, err
 }
 
 const insertBinding = `-- name: InsertBinding :exec
 INSERT INTO vela.actor_bindings
+(id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, aggregate_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+`
+
+type InsertBindingParams struct {
+	ID            uuid.UUID   `json:"id"`
+	TenantID      string      `json:"tenant_id"`
+	AgentID       uuid.UUID   `json:"agent_id"`
+	ClusterID     string      `json:"cluster_id"`
+	Atespace      string      `json:"atespace"`
+	ActorName     string      `json:"actor_name"`
+	ActorUid      string      `json:"actor_uid"`
+	HarnessID     string      `json:"harness_id"`
+	CredentialRef string      `json:"credential_ref"`
+	AggregateID   pgtype.Text `json:"aggregate_id"`
+}
+
+func (q *Queries) InsertBinding(ctx context.Context, arg InsertBindingParams) error {
+	_, err := q.db.Exec(ctx, insertBinding,
+		arg.ID,
+		arg.TenantID,
+		arg.AgentID,
+		arg.ClusterID,
+		arg.Atespace,
+		arg.ActorName,
+		arg.ActorUid,
+		arg.HarnessID,
+		arg.CredentialRef,
+		arg.AggregateID,
+	)
+	return err
+}
+
+const insertBindingLegacy = `-- name: InsertBindingLegacy :exec
+INSERT INTO vela.actor_bindings
 (id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 `
 
-type InsertBindingParams struct {
+type InsertBindingLegacyParams struct {
 	ID            uuid.UUID `json:"id"`
 	TenantID      string    `json:"tenant_id"`
 	AgentID       uuid.UUID `json:"agent_id"`
@@ -258,8 +334,8 @@ type InsertBindingParams struct {
 	CredentialRef string    `json:"credential_ref"`
 }
 
-func (q *Queries) InsertBinding(ctx context.Context, arg InsertBindingParams) error {
-	_, err := q.db.Exec(ctx, insertBinding,
+func (q *Queries) InsertBindingLegacy(ctx context.Context, arg InsertBindingLegacyParams) error {
+	_, err := q.db.Exec(ctx, insertBindingLegacy,
 		arg.ID,
 		arg.TenantID,
 		arg.AgentID,
@@ -322,7 +398,7 @@ func (q *Queries) ListAPIKeys(ctx context.Context, tenantID string) ([]ListAPIKe
 }
 
 const listAgents = `-- name: ListAgents :many
-SELECT id, tenant_id, name, enabled, is_default, created_at FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
 `
 
 func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent, error) {
@@ -341,6 +417,7 @@ func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent,
 			&i.Enabled,
 			&i.IsDefault,
 			&i.CreatedAt,
+			&i.IsolationPolicy,
 		); err != nil {
 			return nil, err
 		}
@@ -395,7 +472,7 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (int
 }
 
 const setAgentEnabled = `-- name: SetAgentEnabled :one
-UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING id, tenant_id, name, enabled, is_default, created_at
+UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy
 `
 
 type SetAgentEnabledParams struct {
@@ -414,6 +491,7 @@ func (q *Queries) SetAgentEnabled(ctx context.Context, arg SetAgentEnabledParams
 		&i.Enabled,
 		&i.IsDefault,
 		&i.CreatedAt,
+		&i.IsolationPolicy,
 	)
 	return i, err
 }

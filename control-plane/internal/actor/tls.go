@@ -43,9 +43,10 @@ func LoadRouterTLS(certPath, caPath string) (*RouterTLS, error) {
 	return material, nil
 }
 
-// config builds the client configuration for one connection. serverName is the
-// router's Service DNS name, which its serving certificate carries as a SAN.
-func (t *RouterTLS) config(serverName string) (*tls.Config, error) {
+// Config builds the client configuration for one connection. serverName is the
+// router or ate-api Service DNS name, which its serving certificate carries as
+// a SAN.
+func (t *RouterTLS) Config(serverName string) (*tls.Config, error) {
 	roots, err := t.roots.get()
 	if err != nil {
 		return nil, fmt.Errorf("load router trust bundle: %w", err)

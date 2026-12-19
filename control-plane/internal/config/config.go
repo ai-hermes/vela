@@ -33,6 +33,12 @@ type Config struct {
 	// certificate. Both rotate; the client re-reads them per handshake.
 	ActorClientCert string
 	ActorServerCA   string
+	// Dedicated actor provisioning against ate-api.
+	AteAPIAddr        string
+	AteAPIServerName  string
+	ProvisionTimeout  time.Duration
+	ProvisionLease    time.Duration
+	ProvisionWaitPoll time.Duration
 }
 
 func Load() (Config, error) {
@@ -57,6 +63,11 @@ func Load() (Config, error) {
 		DispatchRetryMax:    duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
 		ActorClientCert:     env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
 		ActorServerCA:       env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
+		AteAPIAddr:          env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
+		AteAPIServerName:    env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
+		ProvisionTimeout:    duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
+		ProvisionLease:      duration("CONTROL_PROVISION_LEASE", 90*time.Second),
+		ProvisionWaitPoll:   duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
 	}
 	var err error
 	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))

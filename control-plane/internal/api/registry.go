@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -83,6 +86,13 @@ func (a API) registerAgent(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid registration"})
 		return
 	}
+	if input.IsolationPolicy == "" {
+		input.IsolationPolicy = "shared"
+	}
+	if input.IsolationPolicy != "shared" && input.IsolationPolicy != "dedicated" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid isolationPolicy"})
+		return
+	}
 	if a.Prober == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "registration probe is unavailable"})
 		return
@@ -121,15 +131,46 @@ func (a API) setAgentEnabled(c *gin.Context) {
 	if !ok {
 		return
 	}
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	if _, present := raw["isolationPolicy"]; present {
+		c.JSON(http.StatusConflict, gin.H{"error": "isolationPolicy is immutable after registration"})
+		return
+	}
 	var input struct {
 		Enabled *bool `json:"enabled"`
 	}
-	if decode(c, &input) != nil || input.Enabled == nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || input.Enabled == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "only enabled is accepted and required"})
 		return
 	}
 	agent, err := a.Store.SetAgentEnabled(c.Request.Context(), c.Param("tenantId"), id, *input.Enabled)
 	if writeRegistryError(c, err) {
 		c.JSON(http.StatusOK, gin.H{"agent": agent})
+	}
+}
+
+func (a API) listAggregateBindings(c *gin.Context) {
+	id, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	tenantID := c.Param("tenantId")
+	if _, err := a.Store.GetAgent(c.Request.Context(), tenantID, id); !writeRegistryError(c, err) {
+		return
+	}
+	bindings, err := a.Store.ListAggregateBindings(c.Request.Context(), tenantID, id)
+	if writeRegistryError(c, err) {
+		c.JSON(http.StatusOK, gin.H{"aggregateBindings": bindings})
 	}
 }
