@@ -11,6 +11,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -139,9 +140,10 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
 		return
 	}
+	metrics.IncDispatchAttempt()
 	binding, err := d.Store.GetBinding(ctx, request.BindingID)
 	if err != nil {
-		d.recordError(ctx, message, request, fmt.Errorf("load pinned binding: %w", err))
+		d.recordError(ctx, message, request, "resolve", fmt.Errorf("load pinned binding: %w", err))
 		return
 	}
 	dedicated := binding.AggregateID != "" && d.Resumer != nil
@@ -151,13 +153,13 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		logger = logger.With("aggregate_id", binding.AggregateID)
 		if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
 			logger.Warn("resume dedicated actor before dispatch", "error", err)
-			d.recordError(ctx, message, request, fmt.Errorf("resume dedicated actor: %w", err))
+			d.recordError(ctx, message, request, "resume", fmt.Errorf("resume dedicated actor: %w", err))
 			return
 		}
 	}
 	runtime, err := d.Resolver.Resolve(ctx, request)
 	if err != nil {
-		d.recordError(ctx, message, request, fmt.Errorf("resolve pinned route: %w", err))
+		d.recordError(ctx, message, request, "resolve", fmt.Errorf("resolve pinned route: %w", err))
 		return
 	}
 	if readyErr := runtime.Ready(ctx); readyErr != nil {
@@ -170,7 +172,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			}
 		}
 		if readyErr != nil {
-			d.recordError(ctx, message, request, fmt.Errorf("actor ready: %w", readyErr))
+			d.recordError(ctx, message, request, "ready", fmt.Errorf("actor ready: %w", readyErr))
 			return
 		}
 	}
@@ -183,11 +185,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 	}
 	if err != nil {
-		d.recordError(ctx, message, request, fmt.Errorf("actor admission: %w", err))
+		d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
 		return
 	}
 	if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
-		d.recordError(ctx, message, request, fmt.Errorf("record admission: %w", err))
+		d.recordError(ctx, message, request, "other", fmt.Errorf("record admission: %w", err))
 		return
 	}
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
@@ -195,7 +197,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 }
 
-func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, request domain.Request, err error) {
+func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, request domain.Request, reason string, err error) {
+	metrics.IncDispatchFailure(reason)
 	d.Logger.Warn("dispatch deferred", "request_id", request.ID, "tenant_id", request.TenantID,
 		"agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
 	maxAttempts := d.maxAttempts()
@@ -221,7 +224,9 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 		}
 		d.Logger.Warn("dispatch failed permanently", "request_id", request.ID, "attempts", attempts)
 		d.ack(ctx, message.ID, d.Logger, "ack failed request")
+		return
 	}
+	metrics.IncDispatchDeferred(reason)
 }
 
 func (d *Dispatcher) ack(ctx context.Context, id string, logger *slog.Logger, event string) {

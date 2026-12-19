@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 )
 
@@ -182,6 +183,8 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		case "done":
 			if err := r.Store.MarkCompleted(ctx, request.ID, result); err != nil {
 				logger.Error("mark request completed", "request_id", request.ID, "error", err)
+			} else {
+				metrics.IncRequestTerminal("completed")
 			}
 		case "unanswered":
 			// Terminal in the Actor: this submission can never receive an answer.
@@ -199,6 +202,8 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request domain.Request, result json.RawMessage, message string) {
 	if err := r.Store.MarkFailed(ctx, request.ID, result, message); err != nil {
 		logger.Error("mark request failed", "request_id", request.ID, "error", err)
+	} else {
+		metrics.IncRequestTerminal("failed")
 	}
 }
 

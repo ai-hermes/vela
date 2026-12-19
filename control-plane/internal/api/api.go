@@ -16,6 +16,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
@@ -75,18 +76,25 @@ type API struct {
 	Logger            *slog.Logger
 	EventPollInterval time.Duration
 	HeartbeatInterval time.Duration
+	// Metrics overrides the process-wide Prometheus registry in tests. When
+	// nil the default registry is used.
+	Metrics *metrics.Metrics
+	// MetricsDisabled makes GET /metrics return 404 when configured off.
+	MetricsDisabled bool
 }
 
 func (a API) Router() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.Use(gin.Recovery())
+	router.Use(a.metrics().GinMiddleware())
 	router.Use(func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 70<<10)
 		c.Next()
 	})
 	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	router.GET("/readyz", a.ready)
+	router.GET("/metrics", a.serveMetrics)
 	v1 := router.Group("/v1", a.authorize)
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
@@ -125,11 +133,13 @@ func (a API) ready(c *gin.Context) {
 func (a API) authorize(c *gin.Context) {
 	token := bearer(c)
 	if a.AdminToken != "" && constantEqual(token, a.AdminToken) {
+		a.auditDenied(c, http.StatusUnauthorized)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
 		return
 	}
 	tenant, err := a.Store.Authenticate(c.Request.Context(), token)
 	if errors.Is(err, pgx.ErrNoRows) {
+		a.auditDenied(c, http.StatusUnauthorized)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
@@ -201,6 +211,9 @@ func (a API) create(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
 		return
 	}
+	if created {
+		a.metrics().RequestsSubmitted.WithLabelValues("shared").Inc()
+	}
 	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
@@ -237,10 +250,6 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 	defer cancel()
 	bindingID, err := a.Provisioner.EnsureAggregateBinding(provisionCtx, tenant(c), agent.ID, aggregateID)
 	if err != nil {
-		logger := a.Logger
-		if logger == nil {
-			logger = slog.Default()
-		}
 		reason := "provisioning_failed"
 		switch {
 		case errors.Is(err, provision.ErrQuota):
@@ -248,7 +257,7 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		case errors.Is(err, ateapi.ErrCapacity):
 			reason = "capacity_exhausted"
 		}
-		logger.Warn("dedicated actor provisioning unavailable",
+		a.logger().Warn("dedicated actor provisioning unavailable",
 			"tenant_id", tenant(c), "agent_id", agent.ID, "aggregate_id", aggregateID,
 			"reason", reason, "error", err)
 		c.Header("Retry-After", "5")
@@ -267,6 +276,9 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
 		return
 	}
+	if created {
+		a.metrics().RequestsSubmitted.WithLabelValues("dedicated").Inc()
+	}
 	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
@@ -283,6 +295,9 @@ func (a API) get(c *gin.Context) {
 }
 
 func (a API) events(c *gin.Context) {
+	active := a.metrics().SSEConnectionsActive
+	active.Inc()
+	defer active.Dec()
 	id, ok := requestUUID(c)
 	if !ok {
 		return
@@ -430,6 +445,7 @@ func pathUUID(c *gin.Context, name string) (uuid.UUID, bool) {
 }
 func (a API) authorizeAdmin(c *gin.Context) {
 	if a.AdminToken == "" || !constantEqual(bearer(c), a.AdminToken) {
+		a.auditDenied(c, http.StatusUnauthorized)
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}

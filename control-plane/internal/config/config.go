@@ -46,6 +46,8 @@ type Config struct {
 	FailedRetryBase        time.Duration
 	FailedRetryMax         time.Duration
 	SuspendPrepareTimeout  time.Duration
+	// MetricsEnabled toggles GET /metrics on the HTTP API.
+	MetricsEnabled bool
 }
 
 func Load() (Config, error) {
@@ -80,6 +82,10 @@ func Load() (Config, error) {
 		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
 	}
 	var err error
+	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.IdleSuspendAfter, err = durationAllowZero("CONTROL_IDLE_SUSPEND_AFTER", 10*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -150,6 +156,18 @@ func durationAllowZero(name string, fallback time.Duration) (time.Duration, erro
 	parsed, err := time.ParseDuration(value)
 	if err != nil || parsed < 0 {
 		return 0, fmt.Errorf("%s must be a non-negative duration", name)
+	}
+	return parsed, nil
+}
+
+func boolEnv(name string, fallback bool) (bool, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", name)
 	}
 	return parsed, nil
 }

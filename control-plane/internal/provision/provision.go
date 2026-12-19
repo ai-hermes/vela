@@ -16,7 +16,9 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -259,8 +261,12 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
+	start := time.Now()
 	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID)
 	if err != nil {
+		metrics.ObserveProvision("failed", time.Since(start))
+		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", audit.Error(err))
 		return uuid.Nil, err
 	}
 	agentBinding, profile, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
@@ -269,12 +275,24 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 	claim, err := p.Store.ClaimAggregateBinding(ctx, tenantID, agentID, aggregateID, actorName, owner, lease, p.MaxAggregatesPerAgent)
 	if err != nil {
 		if errors.Is(err, domain.ErrAggregateQuota) {
+			metrics.ObserveProvision("quota", time.Since(start))
+			audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+				"actor_name", actorName, "error", audit.Error(err))
+			audit.Log(p.logger(), "aggregate.quota_exceeded", audit.ResultDenied,
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+				"actor_name", actorName, "max_aggregates_per_agent", p.MaxAggregatesPerAgent,
+				"reason", "quota_exceeded", "error", audit.Error(err))
 			p.logger().Warn("dedicated actor aggregate quota exceeded",
 				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 				"actor_name", actorName, "reason", "quota_exceeded",
 				"max_aggregates_per_agent", p.MaxAggregatesPerAgent)
 			return uuid.Nil, fmt.Errorf("%w: %v", ErrQuota, err)
 		}
+		metrics.ObserveProvision("failed", time.Since(start))
+		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(err))
 		return uuid.Nil, fmt.Errorf("claim aggregate binding: %w", err)
 	}
 	switch claim.Outcome {
@@ -285,6 +303,14 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 	case domain.AggregateClaimWait:
 		resolvedClaim, err := p.waitForClaim(ctx, tenantID, agentID, aggregateID, actorName, owner, lease, poll)
 		if err != nil {
+			outcome := "failed"
+			if errors.Is(err, ErrProvisionTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				outcome = "timeout"
+			}
+			metrics.ObserveProvision(outcome, time.Since(start))
+			audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+				"actor_name", actorName, "error", audit.Error(err))
 			return uuid.Nil, err
 		}
 		switch resolvedClaim.Outcome {
@@ -311,11 +337,26 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		// actor names are deterministic and CreateActor is idempotent via
 		// GetActor, so a retry reuses a partially created actor instead of
 		// leaving a growing set of orphans.
+		outcome := "failed"
+		switch {
+		case errors.Is(err, ateapi.ErrCapacity):
+			outcome = "capacity"
+		case errors.Is(err, ErrProvisionTimeout), errors.Is(err, context.DeadlineExceeded):
+			outcome = "timeout"
+		}
+		metrics.ObserveProvision(outcome, time.Since(start))
+		audit.Log(p.logger(), "aggregate.provision", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "error", audit.Error(err))
 		p.markFailed(tenantID, agentID, aggregateID, owner, err)
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
 		logger.Warn("dedicated actor provisioning failed", "error", err)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, err)
 	}
+	metrics.ObserveProvision("success", time.Since(start))
+	audit.Log(p.logger(), "aggregate.provision", audit.ResultSuccess,
+		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+		"actor_name", actorName, "binding_id", bindingID, "actor_uid", actorUID)
 	logger.Info("dedicated actor provisioned", "actor_uid", actorUID, "binding_id", bindingID)
 	return bindingID, nil
 }
@@ -446,7 +487,25 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	return bindingID, expectedUID, nil
 }
 
-func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner string, bindingID uuid.UUID) (uuid.UUID, error) {
+func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner string, bindingID uuid.UUID) (resultID uuid.UUID, resultErr error) {
+	defer func() {
+		outcome := "success"
+		result := audit.ResultSuccess
+		if resultErr != nil {
+			outcome = "failed"
+			result = audit.ResultFailure
+			if errors.Is(resultErr, ateapi.ErrCapacity) {
+				outcome = "capacity"
+			}
+		}
+		metrics.IncAggregateResume(outcome)
+		attrs := []any{"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "binding_id", bindingID}
+		if resultErr != nil {
+			attrs = append(attrs, "error", audit.Error(resultErr))
+		}
+		audit.Log(p.logger(), "aggregate.resume", result, attrs...)
+	}()
 	logger := p.logger().With(
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
@@ -558,7 +617,7 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 // RecoverAggregate force-resumes a dedicated Actor even when the DB still says
 // active, covering the race where an external suspend succeeded but its
 // conditional DB update missed. It validates UID/Harness before returning.
-func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error {
+func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (resultErr error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -584,6 +643,24 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if binding.ID != *record.ActiveBindingID || !bindingMatches(binding, tenantID, agentID, aggregateID, actorName, agentBinding) {
 		return fmt.Errorf("%w: active aggregate binding does not match aggregate mapping", ErrProvisionFailed)
 	}
+	defer func() {
+		outcome := "success"
+		result := audit.ResultSuccess
+		if resultErr != nil {
+			outcome = "failed"
+			result = audit.ResultFailure
+			if errors.Is(resultErr, ateapi.ErrCapacity) {
+				outcome = "capacity"
+			}
+		}
+		metrics.IncAggregateResume(outcome)
+		attrs := []any{"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "binding_id", binding.ID}
+		if resultErr != nil {
+			attrs = append(attrs, "error", audit.Error(resultErr))
+		}
+		audit.Log(p.logger(), "aggregate.resume", result, attrs...)
+	}()
 	logger := p.logger().With(
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
@@ -609,6 +686,9 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 
 func (p *Provisioner) logCapacity(logger *slog.Logger, tenantID string, agentID uuid.UUID, aggregateID, actorName string, err error) {
 	if errors.Is(err, ateapi.ErrCapacity) {
+		audit.Log(p.logger(), "aggregate.capacity_exhausted", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+			"actor_name", actorName, "reason", "capacity_exhausted", "error", audit.Error(err))
 		logger.Error("dedicated actor capacity exhausted",
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"actor_name", actorName, "reason", "capacity_exhausted", "error", err)
