@@ -70,6 +70,9 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 		t.Fatalf("probe failed: %v", err)
 	}
 	b.ID, b.AgentID, b.TenantID = uuid.New(), uuid.New(), "tenant"
+	// Dedicated bindings carry an aggregate_id. Binding must stay comparable
+	// so the resolver cache detects real changes instead of pointer identity.
+	b.AggregateID = "aggregate-a"
 	store.bindings[b.ID] = b
 	req := domain.Request{BindingID: b.ID, AgentID: b.AgentID, TenantID: b.TenantID, HarnessID: b.HarnessID}
 	client, err := resolver.Resolve(context.Background(), req)

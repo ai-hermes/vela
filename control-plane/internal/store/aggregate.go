@@ -176,10 +176,10 @@ func (s *Store) GetAggregateBinding(ctx context.Context, tenantID string, agentI
 // CommitAggregateBinding inserts the immutable aggregate binding row and
 // points aggregate_bindings at it in one transaction.
 func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, owner string) (uuid.UUID, error) {
-	if binding.AggregateID == nil || *binding.AggregateID == "" {
+	if binding.AggregateID == "" {
 		return uuid.Nil, errors.New("aggregate binding requires aggregate_id")
 	}
-	aggregateID := *binding.AggregateID
+	aggregateID := binding.AggregateID
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return uuid.Nil, err

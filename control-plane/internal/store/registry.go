@@ -162,8 +162,8 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 	}
 	binding.ID, binding.AgentID, binding.TenantID = uuid.New(), row.ID, tenantID
 	var aggregateID pgtype.Text
-	if binding.AggregateID != nil {
-		aggregateID = pgtype.Text{String: *binding.AggregateID, Valid: true}
+	if binding.AggregateID != "" {
+		aggregateID = pgtype.Text{String: binding.AggregateID, Valid: true}
 	}
 	if includeIsolationPolicy {
 		err = q.InsertBinding(ctx, db.InsertBindingParams{
@@ -228,8 +228,7 @@ func bindingFromDB(row db.VelaActorBinding) domain.Binding {
 	binding := domain.Binding{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, ClusterID: row.ClusterID,
 		Atespace: row.Atespace, ActorName: row.ActorName, ActorUID: row.ActorUid, HarnessID: row.HarnessID, CredentialRef: row.CredentialRef}
 	if row.AggregateID.Valid {
-		value := row.AggregateID.String
-		binding.AggregateID = &value
+		binding.AggregateID = row.AggregateID.String
 	}
 	return binding
 }

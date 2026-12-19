@@ -190,7 +190,7 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 	if binding.ID != bindingID || binding.TenantID != tenantID || binding.AgentID != agentID {
 		return domain.Request{}, false, errors.New("binding does not belong to this agent")
 	}
-	if binding.AggregateID == nil || *binding.AggregateID != aggregateID {
+	if binding.AggregateID == "" || binding.AggregateID != aggregateID {
 		return domain.Request{}, false, errors.New("binding does not match aggregate")
 	}
 	id := uuid.New()

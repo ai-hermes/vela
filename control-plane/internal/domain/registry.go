@@ -23,7 +23,7 @@ type Binding struct {
 	ID            uuid.UUID `json:"id"`
 	TenantID      string    `json:"tenantId"`
 	AgentID       uuid.UUID `json:"agentId"`
-	AggregateID   *string   `json:"aggregateId,omitempty"`
+	AggregateID   string    `json:"aggregateId,omitempty"`
 	ClusterID     string    `json:"clusterId"`
 	Atespace      string    `json:"atespace"`
 	ActorName     string    `json:"actorName"`

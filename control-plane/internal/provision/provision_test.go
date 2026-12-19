@@ -190,7 +190,7 @@ func TestEnsureAggregateBindingSuccess(t *testing.T) {
 	}
 	if store.committed.ActorName != expectedName || store.committed.ActorUID != "uid-1" ||
 		store.committed.HarnessID != "test:space/"+expectedName ||
-		store.committed.AggregateID == nil || *store.committed.AggregateID != "default" ||
+		store.committed.AggregateID != "default" ||
 		store.committed.ClusterID != "substrate" || store.committed.Atespace != "space" ||
 		store.committed.CredentialRef != "vela" {
 		t.Fatalf("unexpected committed binding: %+v", store.committed)

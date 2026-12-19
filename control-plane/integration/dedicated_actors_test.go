@@ -162,8 +162,8 @@ func TestDedicatedActorLazyProvisionReuseAndIsolation(t *testing.T) {
 	if agent.Agent.IsolationPolicy != "dedicated" {
 		t.Fatalf("agent isolationPolicy = %q", agent.Agent.IsolationPolicy)
 	}
-	if agent.Binding.AggregateID != nil {
-		t.Fatalf("agent-level binding has aggregateId %q", *agent.Binding.AggregateID)
+	if agent.Binding.AggregateID != "" {
+		t.Fatalf("agent-level binding has aggregateId %q", agent.Binding.AggregateID)
 	}
 	agentPath := "/v1/agents/" + agent.Agent.ID.String() + "/requests"
 

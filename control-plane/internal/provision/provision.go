@@ -292,7 +292,7 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	}
 	binding := domain.Binding{
 		ID: uuid.New(), TenantID: tenantID, AgentID: agentID,
-		AggregateID: &aggregateID, ClusterID: agentBinding.ClusterID,
+		AggregateID: aggregateID, ClusterID: agentBinding.ClusterID,
 		Atespace: agentBinding.Atespace, ActorName: actorName,
 		ActorUID: probed.ActorUID, HarnessID: probed.HarnessID,
 		CredentialRef: agentBinding.CredentialRef,
