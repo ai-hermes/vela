@@ -206,7 +206,6 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
       "bindingId": "<uuid>",
       "harnessId": "substrate-lab:vela-runtime/agg-0123...",
       "lastActivityAt": "2026-12-19T00:00:00.000Z",
-      "lastError": null,
       "createdAt": "2026-12-19T00:00:00.000Z",
       "updatedAt": "2026-12-19T00:00:00.000Z"
     }
