@@ -279,3 +279,11 @@ Dispatcher until they fail.
    `kubectl-ate update actor <name> --template <new>` while the Actor is
    suspended; see `runtime/deploy/substrate/README.md` for the Actor UID
    pinning in `actor_bindings`.
+
+## Metrics
+
+`control-plane-config` sets `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`;
+every control-plane Deployment exposes container port `metrics` (9090) and its
+NetworkPolicy allows ingress to 9090 for scraping. `/metrics` on the API port
+(8080) remains available. Restrict port 9090 to your monitoring system in
+production. See `docs/observability.md`.

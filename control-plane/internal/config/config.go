@@ -48,6 +48,9 @@ type Config struct {
 	SuspendPrepareTimeout  time.Duration
 	// MetricsEnabled toggles GET /metrics on the HTTP API.
 	MetricsEnabled bool
+	// MetricsListenAddr, when non-empty, exposes /metrics on a dedicated
+	// listener for every control-plane process (including worker-only modes).
+	MetricsListenAddr string
 }
 
 func Load() (Config, error) {
@@ -80,6 +83,7 @@ func Load() (Config, error) {
 		FailedRetryBase:       duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
 		FailedRetryMax:        duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
 		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
+		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
 	}
 	var err error
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)

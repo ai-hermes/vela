@@ -15,19 +15,38 @@ Control-plane 在现有 HTTP API 和结构化日志（`slog` JSON）之上提供
 
 - 路径：`GET /metrics`
 - 鉴权：与 `/healthz`、`/readyz` 同级，**不需要** tenant API Key 或 admin token。
-- 暴露面：复用 control-plane 现有 HTTP listener（`CONTROL_LISTEN_ADDR`，默认 `127.0.0.1:8080`）。当前不内置额外网络隔离，生产环境应通过 NetworkPolicy / Ingress 限制仅监控系统可访问，**不要把 `/metrics` 暴露到公网**。
+- 暴露面：
+  - API 进程（`CONTROL_MODE=api|all`）：复用现有 HTTP listener（`CONTROL_LISTEN_ADDR`，默认 `127.0.0.1:8080`）的 `/metrics`。
+  - **所有进程**（含 `dispatcher`、`reconciler`、`relay` 等 worker-only 部署）：设置 `CONTROL_METRICS_LISTEN_ADDR`（如 `0.0.0.0:9090`）后会额外启动独立 metrics listener 暴露同一份本进程 registry。worker 指标（dispatch、suspend/resume、egress、terminal 等）只在对应进程的 `/metrics` 中出现，必须分别抓取。
+  - 部署清单（`control-plane/deploy/kubernetes/control-plane.yaml`）默认在 `control-plane-config` 设置 `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`，各 Deployment 暴露 `metrics` 容器端口 9090，NetworkPolicy 允许 9090 入站；生产环境应把 9090 入站限制到监控系统（当前示例为方便 scrape 允许集群内访问，**不要把 `/metrics` 暴露到公网**）。
 - 内容：自定义独立 `prometheus.Registry`，不污染 Go 全局 default registry；包含 Go runtime / process collectors（`go_*`、`process_*`）和所有 `vela_*` 指标。
-- 开关：`CONTROL_METRICS_ENABLED`（默认 `true`）。设置为 `false`（或 `0`、`f` 等 Go bool 值）时 `GET /metrics` 返回 `404`，其余 API 不受影响。
+- 开关：`CONTROL_METRICS_ENABLED`（默认 `true`）。设置为 `false`（或 `0`、`f` 等 Go bool 值）时 `GET /metrics` 返回 `404`，且不启动独立 metrics listener；其余 API 不受影响。
 
 Scrape 示例：
 
 ```yaml
 scrape_configs:
-  - job_name: vela-control-plane
+  - job_name: vela-control-plane-api
     metrics_path: /metrics
     scrape_interval: 15s
     static_configs:
       - targets: ["vela-control-plane:8080"]
+  # 每个组件（dispatcher/reconciler/relay）的 Pod IP 或 headless Service 的 9090 端口：
+  - job_name: vela-control-plane-workers
+    metrics_path: /metrics
+    scrape_interval: 15s
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace]
+        regex: vela-control-plane
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        regex: vela-control-plane
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_number]
+        regex: "9090"
+        action: keep
 ```
 
 ### 1.2 低基数约定
@@ -208,3 +227,4 @@ jq 'select(.audit == true and .tenant_id == "acme" and (.audit_event | startswit
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CONTROL_METRICS_ENABLED` | `true` | 是否暴露 `GET /metrics`。`false` 时该路径返回 `404`；不影响内部指标采集或其它 API。 |
+| `CONTROL_METRICS_LISTEN_ADDR` | 空（禁用） | 非空时（如 `0.0.0.0:9090`）为每个 control-plane 进程启动独立 `/metrics` listener；Kubernetes 部署清单设为 `0.0.0.0:9090` 以采集 dispatcher/reconciler/relay 进程指标。 |

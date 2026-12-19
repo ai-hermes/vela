@@ -17,6 +17,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
@@ -132,6 +133,26 @@ func main() {
 				logger.Error("component stopped", "component", name, "error", err)
 				stop()
 			}
+		}()
+	}
+	if cfg.MetricsEnabled && cfg.MetricsListenAddr != "" {
+		metricsServer := &http.Server{
+			Addr:              cfg.MetricsListenAddr,
+			Handler:           metrics.Handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		run("metrics", func(context.Context) error {
+			err := metricsServer.ListenAndServe()
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		})
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
 		}()
 	}
 	if cfg.Mode == "all" || cfg.Mode == "relay" {

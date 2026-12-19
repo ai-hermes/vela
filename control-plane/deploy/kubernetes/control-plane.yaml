@@ -201,6 +201,7 @@ metadata:
 data:
   CONTROL_REDIS_ADDR: redis.vela-control-plane.svc:6379
   CONTROL_ACTOR_PROFILES_FILE: /etc/control-plane/profiles.json
+  CONTROL_METRICS_LISTEN_ADDR: 0.0.0.0:9090
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -295,6 +296,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: 9090
           livenessProbe:
             httpGet:
               path: /healthz
@@ -384,6 +387,9 @@ spec:
             - name: pg-ca
               mountPath: /etc/control-plane-pg
               readOnly: true
+          ports:
+            - name: metrics
+              containerPort: 9090
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -457,6 +463,9 @@ spec:
             - name: servicedns-ca
               mountPath: /run/servicedns.podcert.ate.dev
               readOnly: true
+          ports:
+            - name: metrics
+              containerPort: 9090
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -549,6 +558,9 @@ spec:
             - name: servicedns-ca
               mountPath: /run/servicedns.podcert.ate.dev
               readOnly: true
+          ports:
+            - name: metrics
+              containerPort: 9090
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -650,6 +662,11 @@ spec:
             cidr: 0.0.0.0/0
       ports:
         - {protocol: TCP, port: 8080}
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 9090}
   egress:
     - to:
         - podSelector:
@@ -686,7 +703,13 @@ spec:
     matchLabels:
       app: vela-control-plane
       component: relay
-  policyTypes: [Egress]
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 9090}
   egress:
     - to:
         - podSelector:
@@ -711,7 +734,13 @@ spec:
     matchLabels:
       app: vela-control-plane
       component: dispatcher
-  policyTypes: [Egress]
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 9090}
   egress:
     - to:
         - podSelector:
@@ -754,7 +783,13 @@ spec:
     matchLabels:
       app: vela-control-plane
       component: reconciler
-  policyTypes: [Egress]
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 9090}
   egress:
     - to:
         - podSelector:

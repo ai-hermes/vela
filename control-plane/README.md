@@ -174,6 +174,22 @@ New tenant keys contain 32 cryptographically random bytes. Only SHA-256 hashes
 are stored in PG. Multiple active keys permit rotation. Do not log/store
 plaintext issuance responses in ordinary application logs.
 
+### Observability (metrics + audit)
+
+- Prometheus metrics: `GET /metrics` on the API listener (`CONTROL_LISTEN_ADDR`)
+  and, when `CONTROL_METRICS_LISTEN_ADDR` is set (e.g. `0.0.0.0:9090`), on a
+  dedicated listener in every control-plane process so dispatcher/reconciler/
+  relay worker metrics are scrapeable. `CONTROL_METRICS_ENABLED=false` disables
+  both (`404`). See [docs/observability.md](../docs/observability.md) for the
+  full metric catalog and PromQL examples.
+- Audit log: structured JSON log lines with `audit: true`, `audit_event`,
+  `audit_result` for admin mutations, session events, and dedicated actor
+  lifecycle/quota/capacity events; tokens, cookies, prompts, and certificates
+  are never logged. See [docs/observability.md](../docs/observability.md).
+- Kubernetes manifests set `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`, expose
+  container port `metrics` (9090), and allow ingress to 9090; restrict that
+  port to your monitoring system in production.
+
 ## Dedicated actors
 
 Agents registered with `isolationPolicy: "dedicated"` get one Substrate Actor
