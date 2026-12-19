@@ -90,7 +90,7 @@ function makeRequest(overrides: Partial<Request> = {}): Request {
   };
 }
 
-test('streamRequestEvents sends auth headers, stops at terminal status, and supports Last-Event-ID', async () => {
+test('streamRequestEvents sends cookie credentials, stops at terminal status, and supports Last-Event-ID', async () => {
   const queued = makeRequest({ status: 'queued' });
   const completed = makeRequest({ status: 'completed', answer: { text: 'ok' } });
   const body = streamFromChunks([
@@ -102,9 +102,11 @@ test('streamRequestEvents sends auth headers, stops at terminal status, and supp
 
   let capturedUrl = '';
   let capturedHeaders: Record<string, string> = {};
+  let capturedCredentials: RequestCredentials | undefined;
   const fakeFetch: typeof fetch = async (input, init) => {
     capturedUrl = String(input);
     capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+    capturedCredentials = init?.credentials;
     return new Response(body, {
       status: 200,
       headers: { 'Content-Type': 'text/event-stream' },
@@ -113,7 +115,6 @@ test('streamRequestEvents sends auth headers, stops at terminal status, and supp
 
   const seen: string[] = [];
   await streamRequestEvents({
-    token: 'tenant-token',
     requestId: 'req-1',
     lastEventId: '0-queued',
     baseUrl: '/api',
@@ -122,7 +123,8 @@ test('streamRequestEvents sends auth headers, stops at terminal status, and supp
   });
 
   assert.equal(capturedUrl, '/api/v1/requests/req-1/events');
-  assert.equal(capturedHeaders.Authorization, 'Bearer tenant-token');
+  assert.equal(capturedCredentials, 'include');
+  assert.equal(capturedHeaders.Authorization, undefined);
   assert.equal(capturedHeaders['Last-Event-ID'], '0-queued');
   assert.equal(capturedHeaders.Accept, 'text/event-stream');
   assert.deepEqual(seen, ['queued', 'completed']);
@@ -137,7 +139,6 @@ test('streamRequestEvents throws ApiError on non-2xx responses', async () => {
 
   await assert.rejects(
     streamRequestEvents({
-      token: 'bad',
       requestId: 'req-1',
       fetchImpl: fakeFetch,
       onEvent: () => {},
@@ -189,7 +190,6 @@ test('streamRequestEvents handles progress frames without invoking onEvent', asy
   const requestEvents: string[] = [];
   const progressEvents: ProgressSnapshot[] = [];
   await streamRequestEvents({
-    token: 'token',
     requestId: 'req-1',
     fetchImpl: fakeFetch,
     onEvent: (request) => requestEvents.push(request.status),
@@ -219,7 +219,6 @@ test('streamRequestEvents preserves mixed progress/request order and ignores unk
 
   const order: string[] = [];
   await streamRequestEvents({
-    token: 'token',
     requestId: 'req-1',
     fetchImpl: fakeFetch,
     onEvent: (request) => order.push(`request:${request.status}`),

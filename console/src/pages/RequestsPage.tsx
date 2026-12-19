@@ -50,7 +50,9 @@ function resultSummary(request: VelaRequest): string {
 }
 
 export function RequestsPage() {
-  const token = useAuthStore((s) => s.token);
+  const tenantSession = useAuthStore((s) => s.tenantSession);
+  const authLoading = useAuthStore((s) => s.loading);
+  const tenantId = tenantSession?.tenantId ?? '';
   const agents = useAgentsStore((s) => s.agents);
   const loadAgents = useAgentsStore((s) => s.load);
   const resetAgents = useAgentsStore((s) => s.reset);
@@ -68,9 +70,9 @@ export function RequestsPage() {
   const cursor = history[history.length - 1];
 
   useEffect(() => {
-    if (token) void loadAgents(token);
+    if (tenantId) void loadAgents();
     else resetAgents();
-  }, [token, loadAgents, resetAgents]);
+  }, [tenantId, loadAgents, resetAgents]);
 
   const agentNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -81,7 +83,7 @@ export function RequestsPage() {
   const trimmedAggregate = aggregateId.trim();
 
   useEffect(() => {
-    if (!token) return;
+    if (!tenantId) return;
     if (trimmedAggregate && !isValidAggregateId(trimmedAggregate)) {
       setError('aggregateId 必须是 DNS-1123 label（小写字母、数字、-，1..63 位）');
       setItems([]);
@@ -92,7 +94,7 @@ export function RequestsPage() {
     const controller = new AbortController();
     setLoading(true);
     setError('');
-    listRequests(token, {
+    listRequests({
       status: status || undefined,
       aggregateId: trimmedAggregate || undefined,
       limit,
@@ -115,12 +117,22 @@ export function RequestsPage() {
       });
 
     return () => controller.abort();
-  }, [token, status, trimmedAggregate, limit, cursor, refreshKey]);
+  }, [tenantId, status, trimmedAggregate, limit, cursor, refreshKey]);
 
   const resetPaging = () => setHistory(['']);
 
-  if (!token) {
-    return <TokenRequired hint="配置 token 后可查看该租户的请求列表。" />;
+  if (authLoading) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          正在恢复会话…
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!tenantSession) {
+    return <TokenRequired hint="登录后可查看该租户的请求列表。" />;
   }
 
   return (

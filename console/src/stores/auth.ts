@@ -1,53 +1,100 @@
 import { create } from 'zustand';
+import {
+  ApiError,
+  fetchSession,
+  loginAdmin as loginAdminRequest,
+  loginTenant as loginTenantRequest,
+  logoutRequest,
+  setCSRFTokens,
+  setUnauthorizedHandler,
+} from '../api/client.ts';
+import type { AdminSession, LogoutScope, TenantSession } from '../api/types.ts';
 
-const TENANT_TOKEN_KEY = 'vela.tenantToken';
-const ADMIN_TOKEN_KEY = 'vela.adminToken';
-
-function readSession(key: string): string {
-  try {
-    return sessionStorage.getItem(key) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-function writeSession(key: string, value: string): void {
-  try {
-    if (value) sessionStorage.setItem(key, value);
-    else sessionStorage.removeItem(key);
-  } catch {
-    // sessionStorage may be unavailable (private mode); keep in-memory state.
-  }
+function syncCSRFTokens(tenant: TenantSession | null, admin: AdminSession | null): void {
+  setCSRFTokens({
+    tenant: tenant?.csrfToken ?? null,
+    admin: admin?.csrfToken ?? null,
+  });
 }
 
 interface AuthState {
-  token: string;
-  adminToken: string;
-  setToken: (token: string) => void;
-  clearToken: () => void;
-  setAdminToken: (token: string) => void;
-  clearAdminToken: () => void;
+  tenantSession: TenantSession | null;
+  adminSession: AdminSession | null;
+  loading: boolean;
+  refreshSession: () => Promise<void>;
+  loginTenant: (apiKey: string) => Promise<void>;
+  loginAdmin: (adminToken: string) => Promise<void>;
+  logout: (scope?: LogoutScope) => Promise<void>;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
-  token: readSession(TENANT_TOKEN_KEY),
-  adminToken: readSession(ADMIN_TOKEN_KEY),
-  setToken: (token) => {
-    const trimmed = token.trim();
-    writeSession(TENANT_TOKEN_KEY, trimmed);
-    set({ token: trimmed });
+let refreshInFlight: Promise<void> | null = null;
+
+export const useAuthStore = create<AuthState>((set, get) => ({
+  tenantSession: null,
+  adminSession: null,
+  loading: true,
+  refreshSession: () => {
+    if (refreshInFlight) return refreshInFlight;
+    set({ loading: true });
+    refreshInFlight = (async () => {
+      try {
+        const response = await fetchSession();
+        const tenant = response.tenant ?? null;
+        const admin = response.admin ?? null;
+        syncCSRFTokens(tenant, admin);
+        set({ tenantSession: tenant, adminSession: admin, loading: false });
+      } catch {
+        // Keep any in-memory session on transient errors; startup starts null.
+        set({ loading: false });
+      }
+    })().finally(() => {
+      refreshInFlight = null;
+    });
+    return refreshInFlight;
   },
-  clearToken: () => {
-    writeSession(TENANT_TOKEN_KEY, '');
-    set({ token: '' });
+  loginTenant: async (apiKey) => {
+    const trimmed = apiKey.trim();
+    if (!trimmed) throw new ApiError(401, 'unauthorized');
+    const response = await loginTenantRequest(trimmed);
+    const session: TenantSession = {
+      tenantId: response.tenantId,
+      csrfToken: response.csrfToken,
+      expiresAt: response.expiresAt,
+    };
+    syncCSRFTokens(session, get().adminSession);
+    set({ tenantSession: session });
   },
-  setAdminToken: (token) => {
-    const trimmed = token.trim();
-    writeSession(ADMIN_TOKEN_KEY, trimmed);
-    set({ adminToken: trimmed });
+  loginAdmin: async (adminToken) => {
+    const trimmed = adminToken.trim();
+    if (!trimmed) throw new ApiError(401, 'unauthorized');
+    const response = await loginAdminRequest(trimmed);
+    const session: AdminSession = {
+      csrfToken: response.csrfToken,
+      expiresAt: response.expiresAt,
+    };
+    syncCSRFTokens(get().tenantSession, session);
+    set({ adminSession: session });
   },
-  clearAdminToken: () => {
-    writeSession(ADMIN_TOKEN_KEY, '');
-    set({ adminToken: '' });
+  logout: async (scope = 'all') => {
+    const { tenantSession, adminSession } = get();
+    const csrfToken =
+      scope === 'tenant'
+        ? tenantSession?.csrfToken
+        : scope === 'admin'
+          ? adminSession?.csrfToken
+          : tenantSession?.csrfToken ?? adminSession?.csrfToken;
+    await logoutRequest(scope, csrfToken ?? null);
+    const nextTenant = scope === 'tenant' || scope === 'all' ? null : tenantSession;
+    const nextAdmin = scope === 'admin' || scope === 'all' ? null : adminSession;
+    syncCSRFTokens(nextTenant, nextAdmin);
+    set({ tenantSession: nextTenant, adminSession: nextAdmin });
   },
 }));
+
+setUnauthorizedHandler((scope) => {
+  const state = useAuthStore.getState();
+  const tenant = scope === 'tenant' ? null : state.tenantSession;
+  const admin = scope === 'admin' ? null : state.adminSession;
+  syncCSRFTokens(tenant, admin);
+  useAuthStore.setState({ tenantSession: tenant, adminSession: admin });
+});

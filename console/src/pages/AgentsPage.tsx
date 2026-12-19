@@ -31,8 +31,10 @@ interface BindingsPanelState {
 }
 
 export function AgentsPage() {
-  const token = useAuthStore((s) => s.token);
-  const adminToken = useAuthStore((s) => s.adminToken);
+  const tenantSession = useAuthStore((s) => s.tenantSession);
+  const authLoading = useAuthStore((s) => s.loading);
+  const adminSession = useAuthStore((s) => s.adminSession);
+  const tenantId = tenantSession?.tenantId ?? '';
   const agents = useAgentsStore((s) => s.agents);
   const loading = useAgentsStore((s) => s.loading);
   const error = useAgentsStore((s) => s.error);
@@ -56,30 +58,30 @@ export function AgentsPage() {
     bindingsRequestRef.current += 1;
     setExpandedAgentId('');
     setBindingsPanel(null);
-    if (token) void load(token);
+    if (tenantId) void load();
     else reset();
-  }, [token, load, reset]);
+  }, [tenantId, load, reset]);
 
   const onRefreshAgents = () => {
     closeBindingsPanel();
-    void load(token);
+    void load();
   };
 
-  const onToggle = async (agentId: string, tenantId: string, enabled: boolean) => {
-    if (!adminToken) {
-      setToggleError('请先在 /admin 或 Admin 页配置 admin token');
+  const onToggle = async (agentId: string, agentTenantId: string, enabled: boolean) => {
+    if (!adminSession) {
+      setToggleError('请先在 Admin 页登录 admin');
       return;
     }
     setPendingId(agentId);
     setToggleError('');
     setToggleMessage('');
     try {
-      const response = await patchAgentEnabled(adminToken, tenantId, agentId, enabled);
+      const response = await patchAgentEnabled(agentTenantId, agentId, enabled);
       updateAgent(response.agent);
       setToggleMessage(`Agent ${response.agent.name} 已${enabled ? '启用' : '禁用'}`);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
-        setToggleError('启用/禁用失败：管理员 token 无效或未授权（401）');
+        setToggleError('启用/禁用失败：管理员会话无效或已过期（401）');
       } else if (error instanceof ApiError && error.status === 404) {
         setToggleError('启用/禁用失败：Agent 不存在或不属于该租户（404）');
       } else {
@@ -94,13 +96,13 @@ export function AgentsPage() {
     const requestId = bindingsRequestRef.current + 1;
     bindingsRequestRef.current = requestId;
     setExpandedAgentId(agent.id);
-    if (!adminToken) {
+    if (!adminSession) {
       setBindingsPanel({ agentId: agent.id, loading: false, bindings: [], error: '' });
       return;
     }
     setBindingsPanel({ agentId: agent.id, loading: true, bindings: [], error: '' });
     try {
-      const response = await listAggregateBindings(adminToken, agent.tenantId, agent.id);
+      const response = await listAggregateBindings(agent.tenantId, agent.id);
       if (bindingsRequestRef.current !== requestId) return;
       setBindingsPanel({
         agentId: agent.id,
@@ -127,8 +129,18 @@ export function AgentsPage() {
     void loadBindings(agent);
   };
 
-  if (!token) {
-    return <TokenRequired hint="配置 token 后可查看该租户注册的 Agent。" />;
+  if (authLoading) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          正在恢复会话…
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!tenantSession) {
+    return <TokenRequired hint="登录后可查看该租户注册的 Agent。" />;
   }
 
   const expandedAgent = expandedAgentId
@@ -159,10 +171,10 @@ export function AgentsPage() {
               加载 Agent 列表失败：{error}
             </div>
           )}
-          {!adminToken && (
+          {!adminSession && (
             <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-              未配置 admin token：启用/禁用 Agent 与查看 aggregate bindings 需要 admin token，请先到
-              Admin 页配置。
+              未登录 admin：启用/禁用 Agent 与查看 aggregate bindings 需要 admin 会话，请先到 Admin
+              页登录。
             </div>
           )}
           {toggleError && (
@@ -239,8 +251,8 @@ export function AgentsPage() {
                         <Button
                           size="sm"
                           variant={agent.enabled ? 'outline' : 'default'}
-                          disabled={!adminToken || pendingId === agent.id}
-                          title={!adminToken ? '请先在 Admin 页配置 admin token' : undefined}
+                          disabled={!adminSession || pendingId === agent.id}
+                          title={!adminSession ? '请先在 Admin 页登录 admin' : undefined}
                           onClick={() => void onToggle(agent.id, agent.tenantId, !agent.enabled)}
                         >
                           {pendingId === agent.id ? '提交中…' : agent.enabled ? '禁用' : '启用'}
@@ -251,8 +263,8 @@ export function AgentsPage() {
                             variant="outline"
                             aria-expanded={expanded}
                             title={
-                              !adminToken
-                                ? '请先在 Admin 页配置 admin token'
+                              !adminSession
+                                ? '请先在 Admin 页登录 admin'
                                 : '查看该 Agent 的 aggregate bindings'
                             }
                             onClick={() => onViewBindings(agent)}
@@ -287,8 +299,8 @@ export function AgentsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!adminToken || panel?.loading}
-                title={!adminToken ? '请先在 Admin 页配置 admin token' : undefined}
+                disabled={!adminSession || panel?.loading}
+                title={!adminSession ? '请先在 Admin 页登录 admin' : undefined}
                 onClick={() => void loadBindings(expandedAgent)}
               >
                 <RefreshCw className={`h-4 w-4 ${panel?.loading ? 'animate-spin' : ''}`} />
@@ -300,9 +312,9 @@ export function AgentsPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
-            {!adminToken ? (
+            {!adminSession ? (
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
-                未配置 admin token：查看 aggregate bindings 需要 admin token，请先到 Admin 页配置。
+                未登录 admin：查看 aggregate bindings 需要 admin 会话，请先到 Admin 页登录。
               </div>
             ) : panel?.loading || !panel ? (
               <div className="py-6 text-center text-sm text-muted-foreground">正在加载 aggregate bindings…</div>
