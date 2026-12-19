@@ -137,6 +137,9 @@ jobs:
       - name: Integration tests (real PostgreSQL + Redis)
         run: go test -race -count=1 -tags=integration ./integration
 
+      - name: Check deploy scripts syntax
+        run: bash -n deploy/scripts/*.sh
+
   images:
     name: OCI images (${{ matrix.module }})
     runs-on: ubuntu-latest
@@ -153,6 +156,8 @@ jobs:
             dockerfile: runtime/Dockerfile
           - module: control-plane
             dockerfile: control-plane/Dockerfile
+          - module: console
+            dockerfile: console/Dockerfile
     env:
       # GHCR requires a lowercase image path; the owner is already lowercase.
       REGISTRY: ghcr.io

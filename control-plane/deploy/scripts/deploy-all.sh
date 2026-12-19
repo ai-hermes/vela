@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# One-shot, idempotent deployment for the Vela lab stack:
+#   preflight -> migration Job -> control-plane -> console -> gateway/TLS -> monitoring
+#
+# Safety properties:
+#   - Never creates/overwrites the operational Secrets `control-plane-secrets`,
+#     `pg-tls`, or `vela-tls` (vela-tls is created only when missing).
+#   - Never overwrites the live `control-plane-routing` ConfigMap (profiles /
+#     bootstrap are operational data). The manifest is filtered before apply.
+#   - Never applies any `Secret` resource from the repository manifests.
+#   - `--dry-run` prints the plan and does not contact or modify the cluster.
+#
+# Prerequisites: kubectl, python3 (manifest filtering), bash; openssl only if a
+# self-signed certificate must be generated. See
+# control-plane/deploy/kubernetes/README.md for initial Secret/ConfigMap setup.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd)"
+K8S_DIR="$REPO_ROOT/control-plane/deploy/kubernetes"
+CONTROL_PLANE_MANIFEST="$K8S_DIR/control-plane.yaml"
+MIGRATE_MANIFEST="$K8S_DIR/migrate.yaml"
+GATEWAY_MANIFEST="$K8S_DIR/gateway.yaml"
+MONITORING_MANIFEST="$K8S_DIR/monitoring.yaml"
+CONSOLE_MANIFEST="$REPO_ROOT/console/deploy/kubernetes/console.yaml"
+GEN_CERT_SCRIPT="$SCRIPT_DIR/gen-self-signed-cert.sh"
+
+CONTEXT="${KUBE_CONTEXT:-kind-substrate}"
+NAMESPACE="${VELA_NAMESPACE:-vela-control-plane}"
+CONTROL_PLANE_IMAGE="${CONTROL_PLANE_IMAGE:-}"
+CONSOLE_IMAGE="${CONSOLE_IMAGE:-ghcr.io/ai-hermes/vela-console:main}"
+GATEWAY_IMAGE="${GATEWAY_IMAGE:-localhost:5001/vendor/nginx:1.27-alpine}"
+PROMETHEUS_IMAGE="${PROMETHEUS_IMAGE:-localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae}"
+TLS_CERT_DIR="${TLS_CERT_DIR:-/root/workspace/vela-deploy/secrets/tls}"
+TIMEOUT="${DEPLOY_TIMEOUT:-180s}"
+
+DRY_RUN=0
+NO_SELF_SIGNED_TLS=0
+SKIP_CONTROL_PLANE=0
+SKIP_CONSOLE=0
+SKIP_GATEWAY=0
+SKIP_MONITORING=0
+SKIP_MIGRATE=0
+
+usage() {
+  cat <<EOF
+Deploy the Vela stack to a Kubernetes context in a safe, idempotent order.
+
+Usage:
+  deploy-all.sh [options]
+
+Options (CLI overrides environment, environment overrides defaults):
+  --context CTX                 kubectl context (default: ${CONTEXT}; env KUBE_CONTEXT)
+  --namespace NS                namespace (default: ${NAMESPACE}; env VELA_NAMESPACE)
+  --control-plane-image IMAGE   control-plane image (required unless
+                                --skip-control-plane; env CONTROL_PLANE_IMAGE)
+  --console-image IMAGE         console image (default: ${CONSOLE_IMAGE};
+                                env CONSOLE_IMAGE)
+  --gateway-image IMAGE         gateway nginx image (default: ${GATEWAY_IMAGE};
+                                env GATEWAY_IMAGE)
+  --prometheus-image IMAGE      Prometheus image (default: ${PROMETHEUS_IMAGE};
+                                env PROMETHEUS_IMAGE)
+  --tls-cert-dir DIR            directory holding tls.crt/tls.key
+                                (default: ${TLS_CERT_DIR}; env TLS_CERT_DIR)
+  --no-self-signed-tls          if Secret vela-tls is missing and DIR has no
+                                cert/key, fail instead of generating a self-signed cert
+  --skip-control-plane          skip control-plane base apply, migration Job and rollouts
+                                (also allows omitting --control-plane-image)
+  --skip-migrate                skip the migration Job (still rolls control-plane)
+  --skip-console                skip console deployment
+  --skip-gateway                skip TLS gateway/vela-tls deployment
+  --skip-monitoring             skip vela-monitoring Prometheus deployment
+  --timeout DURATION            rollout / Job timeout, e.g. 180s or 5m
+                                (default: ${TIMEOUT}; env DEPLOY_TIMEOUT)
+  --dry-run                     print the planned steps/commands only; never
+                                contacts or modifies the cluster
+  -h, --help                    show this help
+
+Deployment order:
+  1. Preflight: kubectl/context reachable; namespace, required Secrets
+     (control-plane-secrets, pg-tls) and ConfigMap control-plane-routing exist.
+  2. Control-plane base resources from control-plane.yaml (everything except
+     ConfigMap control-plane-routing, Secrets, and the four app Deployments).
+  3. Migration Job from migrate.yaml (control-plane-migrate-v11), image replaced
+     with --control-plane-image; waits for completion and prints logs.
+  4. Control-plane app Deployments (api/relay/dispatcher/reconciler) with
+     --control-plane-image, then waits for rollout.
+  5. Console from console/deploy/kubernetes/console.yaml with --console-image.
+  6. Gateway/TLS: reuse Secret vela-tls if present; otherwise use
+     DIR/tls.crt+DIR/tls.key or generate a self-signed cert, create the Secret,
+     then apply gateway.yaml with --gateway-image.
+  7. Monitoring: apply monitoring.yaml with --prometheus-image (its own
+     vela-monitoring namespace) and wait for deployment/prometheus.
+
+Notes:
+  - Existing control-plane-routing profiles/bootstrap and all Secrets are
+    preserved; the script filters them out of the manifests before apply.
+  - Existing Secret vela-tls is reused and never overwritten.
+  - All steps are idempotent and safe to re-run.
+EOF
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+log() { echo "==> $*"; }
+warn() { echo "WARN: $*" >&2; }
+
+require_value() {
+  [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --context)
+      require_value "$1" "${2:-}"; CONTEXT="$2"; shift 2 ;;
+    --context=*) CONTEXT="${1#*=}"; shift ;;
+    --namespace)
+      require_value "$1" "${2:-}"; NAMESPACE="$2"; shift 2 ;;
+    --namespace=*) NAMESPACE="${1#*=}"; shift ;;
+    --control-plane-image)
+      require_value "$1" "${2:-}"; CONTROL_PLANE_IMAGE="$2"; shift 2 ;;
+    --control-plane-image=*) CONTROL_PLANE_IMAGE="${1#*=}"; shift ;;
+    --console-image)
+      require_value "$1" "${2:-}"; CONSOLE_IMAGE="$2"; shift 2 ;;
+    --console-image=*) CONSOLE_IMAGE="${1#*=}"; shift ;;
+    --gateway-image)
+      require_value "$1" "${2:-}"; GATEWAY_IMAGE="$2"; shift 2 ;;
+    --gateway-image=*) GATEWAY_IMAGE="${1#*=}"; shift ;;
+    --prometheus-image)
+      require_value "$1" "${2:-}"; PROMETHEUS_IMAGE="$2"; shift 2 ;;
+    --prometheus-image=*) PROMETHEUS_IMAGE="${1#*=}"; shift ;;
+    --tls-cert-dir)
+      require_value "$1" "${2:-}"; TLS_CERT_DIR="$2"; shift 2 ;;
+    --tls-cert-dir=*) TLS_CERT_DIR="${1#*=}"; shift ;;
+    --no-self-signed-tls) NO_SELF_SIGNED_TLS=1; shift ;;
+    --skip-control-plane) SKIP_CONTROL_PLANE=1; shift ;;
+    --skip-console) SKIP_CONSOLE=1; shift ;;
+    --skip-gateway) SKIP_GATEWAY=1; shift ;;
+    --skip-monitoring) SKIP_MONITORING=1; shift ;;
+    --skip-migrate) SKIP_MIGRATE=1; shift ;;
+    --timeout)
+      require_value "$1" "${2:-}"; TIMEOUT="$2"; shift 2 ;;
+    --timeout=*) TIMEOUT="${1#*=}"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --) shift; break ;;
+    -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *) die "unexpected argument: $1" ;;
+  esac
+done
+
+[[ -n "$CONTEXT" ]] || die "--context must not be empty"
+[[ -n "$NAMESPACE" ]] || die "--namespace must not be empty"
+
+# Parse timeout (integer seconds, <N>s, or <N>m) into TIMEOUT_SECS.
+parse_timeout_secs() {
+  local raw="$1"
+  if [[ "$raw" =~ ^([0-9]+)s?$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)m$ ]]; then
+    echo "$((BASH_REMATCH[1] * 60))"
+  else
+    die "invalid --timeout '${raw}' (use e.g. 180s, 5m, or a number of seconds)"
+  fi
+}
+TIMEOUT_SECS="$(parse_timeout_secs "$TIMEOUT")"
+(( TIMEOUT_SECS > 0 )) || die "--timeout must be positive"
+
+# Effective toggles. Skipping control-plane includes its migration Job.
+RUN_CONTROL_PLANE=$((1 - SKIP_CONTROL_PLANE))
+RUN_MIGRATE=$(( SKIP_CONTROL_PLANE == 1 ? 0 : 1 - SKIP_MIGRATE ))
+RUN_CONSOLE=$((1 - SKIP_CONSOLE))
+RUN_GATEWAY=$((1 - SKIP_GATEWAY))
+RUN_MONITORING=$((1 - SKIP_MONITORING))
+
+if (( RUN_CONTROL_PLANE == 1 )) && [[ -z "$CONTROL_PLANE_IMAGE" ]]; then
+  die "--control-plane-image (or env CONTROL_PLANE_IMAGE) is required unless --skip-control-plane is given"
+fi
+
+# Resolve the migration Job name from the manifest (fallback to the v11 name).
+JOB_NAME="$(awk '
+  /^kind:[[:space:]]*Job[[:space:]]*$/ { in_job=1; next }
+  in_job && /^[[:space:]]+name:[[:space:]]*/ {
+    sub(/^[[:space:]]+name:[[:space:]]*/, "")
+    print
+    exit
+  }
+' "$MIGRATE_MANIFEST" 2>/dev/null || true)"
+[[ -n "$JOB_NAME" ]] || JOB_NAME="control-plane-migrate-v11"
+
+require_manifest() {
+  local f="$1"
+  [[ -f "$f" ]] || die "manifest not found: $f"
+}
+if (( RUN_CONTROL_PLANE == 1 )); then
+  require_manifest "$CONTROL_PLANE_MANIFEST"
+  (( RUN_MIGRATE == 1 )) && require_manifest "$MIGRATE_MANIFEST"
+fi
+(( RUN_CONSOLE == 1 )) && require_manifest "$CONSOLE_MANIFEST"
+if (( RUN_GATEWAY == 1 )); then
+  require_manifest "$GATEWAY_MANIFEST"
+  [[ -x "$GEN_CERT_SCRIPT" ]] || [[ -f "$GEN_CERT_SCRIPT" ]] || die "certificate script not found: $GEN_CERT_SCRIPT"
+fi
+(( RUN_MONITORING == 1 )) && require_manifest "$MONITORING_MANIFEST"
+
+k() { kubectl --context "$CONTEXT" "$@"; }
+kn() { kubectl --context "$CONTEXT" -n "$NAMESPACE" "$@"; }
+
+# Render a repository manifest with safe filtering and image overrides.
+# Usage: render_manifest <file> <base|apps|migrate|all> [image]
+#   base    - control-plane.yaml minus Secrets, ConfigMap control-plane-routing
+#             and the four control-plane app Deployments (keeps postgres/redis,
+#             control-plane-config, Services, PVCs, ServiceAccounts, NetworkPolicies)
+#   apps    - only control-plane-{api,relay,dispatcher,reconciler} Deployments,
+#             with all image lines replaced by [image]
+#   migrate - all docs (Job image replaced by [image], NetworkPolicies kept)
+#   all     - all docs except Secrets and ConfigMap control-plane-routing;
+#             image lines replaced by [image] when given
+render_manifest() {
+  local file="$1" mode="$2" image="${3:-}"
+  python3 - "$file" "$mode" "$image" <<'PY'
+import re
+import sys
+
+path, mode, image = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    text = fh.read()
+
+docs = re.split(r"(?m)^---[ \t]*$", text)
+APP_DEPLOYS = {
+    "control-plane-api",
+    "control-plane-relay",
+    "control-plane-dispatcher",
+    "control-plane-reconciler",
+}
+
+
+def kind(doc):
+    m = re.search(r"(?m)^kind:\s*(\S+)\s*$", doc)
+    return m.group(1) if m else ""
+
+
+def meta_name(doc):
+    m = re.search(
+        r"(?ms)^metadata:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*(\S+)\s*$", doc
+    )
+    return m.group(1) if m else ""
+
+
+def replace_images(doc):
+    return re.sub(
+        r"(?m)^([ \t]*image:\s*).*$",
+        lambda m: m.group(1) + image,
+        doc,
+    )
+
+
+out = []
+for raw in docs:
+    doc = raw.strip("\n")
+    if not doc.strip():
+        continue
+    k = kind(doc)
+    name = meta_name(doc)
+    if not k:
+        # Comment-only document (e.g. header before the first `---`).
+        continue
+    # Never apply Secrets from repository manifests.
+    if k == "Secret":
+        continue
+    # Operational data: never overwrite live routing profiles/bootstrap.
+    if k == "ConfigMap" and name == "control-plane-routing":
+        continue
+    if mode == "base":
+        if k == "Deployment" and name in APP_DEPLOYS:
+            continue
+        out.append(doc)
+    elif mode == "apps":
+        if k == "Deployment" and name in APP_DEPLOYS:
+            out.append(replace_images(doc))
+    elif mode == "migrate":
+        out.append(replace_images(doc))
+    elif mode == "all":
+        out.append(replace_images(doc) if image else doc)
+    else:
+        raise SystemExit(f"unknown render mode: {mode}")
+
+if out:
+    sys.stdout.write("---\n" + "\n---\n".join(out) + "\n")
+PY
+}
+
+preflight() {
+  log "preflight: context=${CONTEXT} namespace=${NAMESPACE}"
+  if (( DRY_RUN == 1 )); then
+    log "[dry-run] would require kubectl in PATH and a reachable context"
+    if (( RUN_CONTROL_PLANE == 1 )); then
+      echo "[dry-run] would check namespace ${NAMESPACE}, Secrets ${NAMESPACE}/{control-plane-secrets,pg-tls}, ConfigMap ${NAMESPACE}/control-plane-routing"
+      echo "[dry-run] would NOT create or overwrite those Secrets/ConfigMap"
+    elif (( RUN_CONSOLE == 1 || RUN_GATEWAY == 1 )); then
+      echo "[dry-run] would check namespace ${NAMESPACE} exists"
+    fi
+    return 0
+  fi
+  command -v kubectl >/dev/null 2>&1 || die "kubectl not found in PATH"
+  command -v python3 >/dev/null 2>&1 || die "python3 not found in PATH (required to render manifests safely)"
+  kubectl --context "$CONTEXT" get ns >/dev/null 2>&1 \
+    || die "cannot reach cluster context '${CONTEXT}' with kubectl"
+  if (( RUN_CONTROL_PLANE || RUN_CONSOLE || RUN_GATEWAY )); then
+    k get ns "$NAMESPACE" >/dev/null 2>&1 \
+      || die "namespace '${NAMESPACE}' not found in context '${CONTEXT}' (initialize the lab namespace first; see control-plane/deploy/kubernetes/README.md)"
+  fi
+  if (( RUN_CONTROL_PLANE == 1 )); then
+    local item
+    for item in control-plane-secrets pg-tls; do
+      kn get secret "$item" >/dev/null 2>&1 \
+        || die "required Secret '${NAMESPACE}/${item}' not found; initialize it per control-plane/deploy/kubernetes/README.md (this script never creates or overwrites it)"
+    done
+    kn get configmap control-plane-routing >/dev/null 2>&1 \
+      || die "ConfigMap '${NAMESPACE}/control-plane-routing' not found; initialize routing profiles/bootstrap first (see control-plane/deploy/kubernetes/README.md). The script will not overwrite existing control-plane-routing data."
+  fi
+  log "preflight: ok"
+}
+
+control_plane_base() {
+  log "control-plane: applying base resources from control-plane.yaml (routing ConfigMap, Secrets and app Deployments excluded)"
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would run: render control-plane.yaml base | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    echo "[dry-run] would preserve existing ConfigMap ${NAMESPACE}/control-plane-routing and all Secrets"
+    if (( RUN_MIGRATE == 1 )); then
+      echo "[dry-run] would wait for deployment/postgres and deployment/redis rollout before migration"
+    fi
+    return 0
+  fi
+  render_manifest "$CONTROL_PLANE_MANIFEST" base "" | kn apply -f -
+  if (( RUN_MIGRATE == 1 )); then
+    log "control-plane: waiting for postgres and redis before migration"
+    kn rollout status deployment/postgres --timeout="$TIMEOUT"
+    kn rollout status deployment/redis --timeout="$TIMEOUT"
+  fi
+}
+
+wait_for_job() {
+  local name="$1"
+  local deadline=$((SECONDS + TIMEOUT_SECS))
+  local succeeded failed
+  while :; do
+    succeeded="$(kn get job "$name" -o jsonpath='{.status.succeeded}' 2>/dev/null || true)"
+    failed="$(kn get job "$name" -o jsonpath='{.status.failed}' 2>/dev/null || true)"
+    [[ "$succeeded" =~ ^[0-9]+$ ]] || succeeded=0
+    [[ "$failed" =~ ^[0-9]+$ ]] || failed=0
+    if (( succeeded >= 1 )); then
+      return 0
+    fi
+    if (( failed >= 1 )); then
+      echo "ERROR: migration Job ${name} failed (failed=${failed}); logs (tail):" >&2
+      kn logs "job/${name}" --tail=100 >&2 2>/dev/null || true
+      exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "ERROR: timed out waiting for Job ${name} after ${TIMEOUT}; logs (tail):" >&2
+      kn logs "job/${name}" --tail=100 >&2 2>/dev/null || true
+      exit 1
+    fi
+    sleep 2
+  done
+}
+
+run_migration() {
+  log "migration: running Job ${JOB_NAME} with image ${CONTROL_PLANE_IMAGE}"
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} delete job ${JOB_NAME} --ignore-not-found"
+    echo "[dry-run] would run: render migrate.yaml (image=${CONTROL_PLANE_IMAGE}) | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    echo "[dry-run] would wait up to ${TIMEOUT} for Job ${JOB_NAME} to complete; print logs and abort on failure"
+    return 0
+  fi
+  kn delete job "$JOB_NAME" --ignore-not-found >/dev/null
+  render_manifest "$MIGRATE_MANIFEST" migrate "$CONTROL_PLANE_IMAGE" | kn apply -f -
+  wait_for_job "$JOB_NAME"
+  log "migration: Job ${JOB_NAME} completed; logs (tail):"
+  kn logs "job/${JOB_NAME}" --tail=50 2>/dev/null || true
+}
+
+control_plane_rollout() {
+  log "control-plane: applying app Deployments with image ${CONTROL_PLANE_IMAGE}"
+  local container dep
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would run: render control-plane.yaml apps (image=${CONTROL_PLANE_IMAGE}) | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    for container in api relay dispatcher reconciler; do
+      dep="control-plane-${container}"
+      echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} set image deployment/${dep} ${container}=${CONTROL_PLANE_IMAGE}"
+    done
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/<api,relay,dispatcher,reconciler> --timeout=${TIMEOUT}"
+    return 0
+  fi
+  render_manifest "$CONTROL_PLANE_MANIFEST" apps "$CONTROL_PLANE_IMAGE" | kn apply -f -
+  for container in api relay dispatcher reconciler; do
+    dep="control-plane-${container}"
+    kn set image "deployment/${dep}" "${container}=${CONTROL_PLANE_IMAGE}" >/dev/null
+  done
+  for container in api relay dispatcher reconciler; do
+    dep="control-plane-${container}"
+    log "waiting for deployment/${dep} rollout (timeout ${TIMEOUT})"
+    kn rollout status "deployment/${dep}" --timeout="$TIMEOUT"
+  done
+}
+
+deploy_console() {
+  log "console: deploying image ${CONSOLE_IMAGE}"
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would run: render console/deploy/kubernetes/console.yaml (image=${CONSOLE_IMAGE}) | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} set image deployment/console console=${CONSOLE_IMAGE}"
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/console --timeout=${TIMEOUT}"
+    return 0
+  fi
+  render_manifest "$CONSOLE_MANIFEST" all "$CONSOLE_IMAGE" | kn apply -f -
+  kn set image deployment/console "console=${CONSOLE_IMAGE}" >/dev/null
+  kn rollout status deployment/console --timeout="$TIMEOUT"
+}
+
+deploy_gateway() {
+  log "gateway/TLS: ensuring Secret vela-tls and deploying gateway image ${GATEWAY_IMAGE}"
+  local cert="$TLS_CERT_DIR/tls.crt" key="$TLS_CERT_DIR/tls.key"
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would check Secret ${NAMESPACE}/vela-tls and reuse it if present"
+    if (( NO_SELF_SIGNED_TLS == 1 )); then
+      echo "[dry-run] if missing: use ${cert} + ${key} if present, otherwise fail (--no-self-signed-tls)"
+    else
+      echo "[dry-run] if missing: use ${cert} + ${key} if present, otherwise run ${GEN_CERT_SCRIPT} ${TLS_CERT_DIR}"
+    fi
+    echo "[dry-run] would create/apply Secret vela-tls only when missing"
+    echo "[dry-run] would run: render gateway.yaml (image=${GATEWAY_IMAGE}) | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/gateway --timeout=${TIMEOUT}"
+    return 0
+  fi
+  if kn get secret vela-tls >/dev/null 2>&1; then
+    log "gateway/TLS: reusing existing Secret ${NAMESPACE}/vela-tls"
+  else
+    if [[ -f "$cert" && -f "$key" ]]; then
+      log "gateway/TLS: creating Secret vela-tls from existing files in ${TLS_CERT_DIR}"
+    elif (( NO_SELF_SIGNED_TLS == 1 )); then
+      die "Secret ${NAMESPACE}/vela-tls is missing and --no-self-signed-tls was set; provide ${cert} and ${key} (or drop --no-self-signed-tls to generate a self-signed certificate)"
+    else
+      log "gateway/TLS: Secret vela-tls missing; generating self-signed certificate in ${TLS_CERT_DIR}"
+      # The generator prints manual kubectl next steps; this script applies the
+      # Secret itself, so keep its stdout out of the deployment log.
+      bash "$GEN_CERT_SCRIPT" "$TLS_CERT_DIR" >/dev/null
+    fi
+    [[ -f "$cert" && -f "$key" ]] || die "TLS certificate/key not found: ${cert} / ${key}"
+    kn create secret tls vela-tls --cert="$cert" --key="$key" --dry-run=client -o yaml | kn apply -f -
+  fi
+  render_manifest "$GATEWAY_MANIFEST" all "$GATEWAY_IMAGE" | kn apply -f -
+  kn rollout status deployment/gateway --timeout="$TIMEOUT"
+}
+
+deploy_monitoring() {
+  log "monitoring: applying monitoring.yaml (namespace vela-monitoring, image ${PROMETHEUS_IMAGE})"
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] would run: render monitoring.yaml (image=${PROMETHEUS_IMAGE}) | kubectl --context ${CONTEXT} apply -f -"
+    echo "[dry-run] would run: kubectl --context ${CONTEXT} -n vela-monitoring rollout status deployment/prometheus --timeout=${TIMEOUT}"
+    return 0
+  fi
+  render_manifest "$MONITORING_MANIFEST" all "$PROMETHEUS_IMAGE" | k apply -f -
+  k -n vela-monitoring rollout status deployment/prometheus --timeout="$TIMEOUT"
+}
+
+print_summary() {
+  echo
+  log "deployment summary"
+  printf '  context:        %s\n' "$CONTEXT"
+  printf '  namespace:      %s\n' "$NAMESPACE"
+  printf '  control-plane:  %s\n' "$( ((RUN_CONTROL_PLANE)) && echo "$CONTROL_PLANE_IMAGE" || echo skipped )"
+  printf '  migration job:  %s\n' "$( ((RUN_MIGRATE)) && echo "$JOB_NAME" || echo skipped )"
+  printf '  console:        %s\n' "$( ((RUN_CONSOLE)) && echo "$CONSOLE_IMAGE" || echo skipped )"
+  printf '  gateway:        %s\n' "$( ((RUN_GATEWAY)) && echo "$GATEWAY_IMAGE" || echo skipped )"
+  printf '  prometheus:     %s\n' "$( ((RUN_MONITORING)) && echo "$PROMETHEUS_IMAGE" || echo skipped )"
+
+  if (( DRY_RUN == 1 )); then
+    echo
+    log "[dry-run] no cluster changes were made"
+    return 0
+  fi
+
+  echo
+  log "current deployments/images:"
+  local dep imgs
+  while IFS= read -r dep; do
+    [[ -n "$dep" ]] || continue
+    imgs="$(kn get deployment "$dep" -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.image}{" "}{end}' 2>/dev/null || true)"
+    printf '  %-32s %s\n' "$dep" "$imgs"
+  done < <(kn get deployments -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+
+  echo
+  log "pods (${NAMESPACE} and vela-monitoring):"
+  kn get pods -o wide 2>/dev/null || true
+  k -n vela-monitoring get pods -o wide 2>/dev/null || true
+
+  cat <<EOF
+
+Next steps:
+  - Gateway check: kubectl --context ${CONTEXT} -n ${NAMESPACE} port-forward svc/gateway 8443:443
+    curl --cacert ${TLS_CERT_DIR}/tls.crt https://127.0.0.1:8443/healthz
+  - Prometheus UI: kubectl --context ${CONTEXT} -n vela-monitoring port-forward svc/prometheus 9090:9090
+  - Console E2E:   cd console && E2E_BASE_URL=https://<host> E2E_TENANT_KEY=... E2E_ADMIN_TOKEN=... npm run test:e2e
+  - Runbook:       docs/operations-runbook.md (deployment, TLS, monitoring, backup/rotation)
+EOF
+}
+
+main() {
+  log "Vela deploy-all: context=${CONTEXT} namespace=${NAMESPACE} dry-run=${DRY_RUN}"
+  preflight
+  if (( RUN_CONTROL_PLANE == 1 )); then
+    control_plane_base
+    if (( RUN_MIGRATE == 1 )); then
+      run_migration
+    fi
+    control_plane_rollout
+  fi
+  if (( RUN_CONSOLE == 1 )); then
+    deploy_console
+  fi
+  if (( RUN_GATEWAY == 1 )); then
+    deploy_gateway
+  fi
+  if (( RUN_MONITORING == 1 )); then
+    deploy_monitoring
+  fi
+  print_summary
+}
+
+main "$@"

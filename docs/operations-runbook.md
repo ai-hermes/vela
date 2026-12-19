@@ -15,6 +15,8 @@
 | `control-plane/deploy/kubernetes/ingress.yaml` | 可选 Ingress（有 ingress-nginx 时使用） |
 | `control-plane/deploy/kubernetes/monitoring.yaml` | 专用 Prometheus + 告警规则 + `vela-monitoring` |
 | `control-plane/deploy/monitoring/grafana-dashboard.json` | Grafana dashboard（Import 即可用） |
+| `control-plane/deploy/scripts/deploy-all.sh` | 一键幂等部署（preflight → migrate → control-plane → console → gateway/TLS → monitoring；支持 `--dry-run`） |
+| `control-plane/deploy/Makefile` | 常用部署/备份/恢复演练/轮换/GC make 目标（`make -f control-plane/deploy/Makefile help`） |
 | `control-plane/deploy/scripts/gen-self-signed-cert.sh` | 生成自签证书（不 apply） |
 | `control-plane/deploy/scripts/backup-postgres.sh` | PostgreSQL custom-format 备份 |
 | `control-plane/deploy/scripts/restore-postgres.sh` | 恢复演练（`--drill`）/ 受控生产恢复（`--live --yes`） |
@@ -72,6 +74,9 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
    `vela-monitoring` 访问。
 6. 按 §2–§7 做健康检查与演练。
 
+以上顺序已由 `control-plane/deploy/scripts/deploy-all.sh` 一键串联（幂等），
+生产/lab 部署优先使用脚本，详见 §1.2。
+
 ### 1.1 镜像准备（主 agent / 服务器本地 registry `localhost:5001`）
 
 - `gateway.yaml` 使用 `localhost:5001/vendor/nginx:1.27-alpine`
@@ -82,7 +87,109 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
   `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
   （与 `otel-system` vendor Prometheus 相同；若服务器 registry 尚无该 digest，
   可从现有集群/registry 镜像或 `skopeo copy` 补入）。
-- control-plane / runtime 镜像仍按现有 README 流程准备。
+- control-plane / runtime / console 镜像由 CI 构建并推送到 ghcr：
+  - console 镜像：`ghcr.io/<owner>/vela-console`（`ci.yml` 的 OCI images
+    matrix 已包含 `console`；PR 仅 build，不登录/不 push；`main` 与手动
+    `workflow_dispatch` 推送 `sha-*`、`main`、`latest` tag，并输出 digest 到
+    job summary）。
+  - 服务器 lab 使用前将 ghcr 镜像 mirror 到本地 registry，例如
+    `localhost:5001/vela/vela-control-plane:ghcr-<sha>`、
+    `localhost:5001/vela/vela-console:ghcr-<sha>`；具体 mirror 由主 agent/
+    镜像准备步骤完成。
+- `deploy-all.sh` 通过 `--control-plane-image` / `--console-image` /
+  `--gateway-image` / `--prometheus-image`（或同名/对应环境变量）接收镜像引用，
+  不硬编码 ghcr digest；默认 gateway/prometheus 使用上述本地 registry 镜像。
+
+### 1.2 一键部署脚本与 Makefile
+
+脚本位于 `control-plane/deploy/scripts/deploy-all.sh`（`--help` 查看完整参数），
+支持从任意当前目录运行；CLI 参数优先于环境变量，其次默认值。
+
+```bash
+# 查看用法 / 仅打印计划（不访问、不修改集群）
+control-plane/deploy/scripts/deploy-all.sh --help
+control-plane/deploy/scripts/deploy-all.sh --dry-run \
+  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+
+# 全量幂等部署（preflight → migrate → control-plane → console → gateway/TLS → monitoring）
+control-plane/deploy/scripts/deploy-all.sh \
+  --context kind-substrate --namespace vela-control-plane \
+  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  --console-image localhost:5001/vela/vela-console:ghcr-<sha> \
+  --timeout 180s
+```
+
+常用参数/环境变量：
+
+- `--context`（默认 `kind-substrate`，env `KUBE_CONTEXT`）、`--namespace`
+  （默认 `vela-control-plane`，env `VELA_NAMESPACE`）。
+- `--control-plane-image`（env `CONTROL_PLANE_IMAGE`）：未指定 `--skip-control-plane`
+  时必填；`--skip-control-plane` 同时跳过迁移 Job 和 control-plane 四个 Deployment。
+- `--console-image`（env `CONSOLE_IMAGE`，默认 `ghcr.io/ai-hermes/vela-console:main`）、
+  `--gateway-image`（env `GATEWAY_IMAGE`，默认 `localhost:5001/vendor/nginx:1.27-alpine`）、
+  `--prometheus-image`（env `PROMETHEUS_IMAGE`，默认本地 vendor Prometheus digest）。
+- `--skip-control-plane`、`--skip-migrate`、`--skip-console`、`--skip-gateway`、
+  `--skip-monitoring`：按组件跳过（可重复幂等重跑单个组件）。
+- `--tls-cert-dir`（默认 `/root/workspace/vela-deploy/secrets/tls`）、
+  `--no-self-signed-tls`：Secret `vela-tls` 已存在则复用；不存在时使用目录中已有的
+  `tls.crt`/`tls.key`，否则默认调用 `gen-self-signed-cert.sh` 生成并创建 Secret；
+  加 `--no-self-signed-tls` 时证书缺失直接失败，不自签。
+- `--dry-run`：只打印高层步骤与将要执行的命令，不调用 kubectl 修改集群，也不要求
+  集群可达（用于本地验证）。
+
+部署顺序与安全语义：
+
+1. **Preflight**：检查 `kubectl`、context 可达、namespace；如部署 control-plane，
+   检查 Secret `control-plane-secrets`、`pg-tls` 和 ConfigMap
+   `control-plane-routing` 存在（缺失直接报错并提示按
+   `control-plane/deploy/kubernetes/README.md` 初始化）。
+2. **Control-plane base**：apply `control-plane.yaml` 中安全的基础资源（Namespace、
+   ServiceAccount、PVC、postgres/redis、`control-plane-config`、Service、
+   NetworkPolicy）；**过滤掉 `control-plane-routing` ConfigMap、所有 Secret 以及
+   control-plane 应用 Deployment**，不会覆盖线上 routing profiles/bootstrap，也不会
+   触碰 `control-plane-secrets`/`pg-tls`。
+3. **Migration Job**：删除旧 Job 后从 `migrate.yaml` 渲染（镜像替换为
+   `--control-plane-image`）并 apply `control-plane-migrate-v11`，等待完成并打印日志；
+   失败/超时会带日志尾部并退出非 0。**先迁移再滚动应用 Deployment**。
+4. **Control-plane rollout**：从 `control-plane.yaml` 渲染四个应用 Deployment
+   （镜像替换为 `--control-plane-image`）并 `set image` + `rollout status`。
+5. **Console**：渲染并 apply `console/deploy/kubernetes/console.yaml`（仅
+   Deployment/Service/NetworkPolicy），替换 console 镜像后等待 rollout。
+6. **Gateway/TLS**：确保 `vela-tls`（复用/已有证书/自签）后渲染并 apply
+   `gateway.yaml`（替换 gateway 镜像），等待 rollout。
+7. **Monitoring**：渲染并 apply `monitoring.yaml`（包含 `vela-monitoring` namespace；
+   替换 Prometheus 镜像），等待 `deployment/prometheus` rollout。
+8. 打印 rollout 状态/当前镜像/pod 列表与下一步验证提示。
+
+Makefile（同样可从任意目录用 `-f control-plane/deploy/Makefile` 调用，
+建议 `cd control-plane/deploy` 后直接 `make <target>`）：
+
+```bash
+make -f control-plane/deploy/Makefile help
+
+# 全量部署（deploy-all.sh 的参数透传；CP_IMAGE 仅 deploy/deploy-control-plane 必需）
+make -f control-plane/deploy/Makefile deploy \
+  CP_IMAGE=localhost:5001/vela/vela-control-plane:ghcr-<sha> \
+  CONSOLE_IMAGE=localhost:5001/vela/vela-console:ghcr-<sha>
+make -f control-plane/deploy/Makefile deploy-control-plane CP_IMAGE=...
+make -f control-plane/deploy/Makefile deploy-console CONSOLE_IMAGE=...
+make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
+
+# 先预演（额外参数透传）
+make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
+```
+
+其它常用目标（详见 `make -f control-plane/deploy/Makefile help`）：
+`backup`（§4.1）、`restore-drill`（§4.2，取 `BACKUP_DIR` 最新备份）、
+`rotate-admin-token`（§5.2，等价于 `rotate-admin-token.sh --apply`）、
+`gc-registry`（默认 dry-run，`APPLY=1` 才 `--apply`，详见 §6）。
+
+> 注意：脚本不会覆盖 `control-plane-secrets`、`pg-tls`、`vela-tls`（仅缺失时创建）
+> 和现有 `control-plane-routing`；`control-plane-config` 仍按仓库模板 apply
+> （metrics/rate limit 等 env 来自模板）。不要直接对线上集群整文件
+> `kubectl apply -f control-plane.yaml`，否则会用模板 profiles/bootstrap 覆盖线上
+> routing 数据；如需修改 Profiles/bootstrap 请单独编辑/apply `control-plane-routing`。
 
 ---
 
@@ -350,6 +457,8 @@ control-plane/deploy/scripts/backup-postgres.sh
 # 常用参数: --context kind-substrate --namespace vela-control-plane \
 #   --deploy postgres --dir /root/workspace/vela-deploy/backup --keep 7
 # 支持 --dry-run（只打印计划，不访问集群）
+# 或使用 Makefile 目标（BACKUP_DIR 可覆盖）：
+#   make -f control-plane/deploy/Makefile backup
 ```
 
 脚本行为与验证点：
@@ -378,6 +487,8 @@ control-plane/deploy/scripts/backup-postgres.sh
 # 取最新备份文件
 DUMP=$(ls -1t /root/workspace/vela-deploy/backup/vela-*.dump | head -1)
 control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
+# 或使用 Makefile 目标（自动取 BACKUP_DIR 中最新的 vela-*.dump）：
+#   make -f control-plane/deploy/Makefile restore-drill
 ```
 
 脚本行为：
@@ -481,6 +592,8 @@ control-plane/deploy/scripts/rotate-admin-token.sh
 
 # 2) 正式轮换（更新 Secret control-plane-secrets 的 admin-token，滚动重启 control-plane-api）
 control-plane/deploy/scripts/rotate-admin-token.sh --apply
+# 或使用 Makefile 目标（等价于 --apply，可加 EXTRA_ARGS=--print/--verify）：
+#   make -f control-plane/deploy/Makefile rotate-admin-token
 # 需要把新明文记录给操作员时额外加 --print（只打印一次）；可选 --verify 做 /readyz 校验
 
 # 3) 需要时从 Secret 取回明文（注意终端/历史安全）：
