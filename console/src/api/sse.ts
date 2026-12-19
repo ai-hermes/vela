@@ -113,7 +113,6 @@ export async function* parseSSE(
 }
 
 export interface StreamRequestEventsOptions {
-  token: string;
   requestId: string;
   lastEventId?: string;
   signal?: AbortSignal;
@@ -124,16 +123,16 @@ export interface StreamRequestEventsOptions {
 }
 
 /**
- * Follow a request's SSE stream using fetch (EventSource cannot send the
- * Authorization header). Resolves when the request reaches a terminal status
- * or the stream closes.
+ * Follow a request's SSE stream using fetch and the browser cookie session
+ * (EventSource cannot send custom headers such as Last-Event-ID). GET needs
+ * no CSRF token. Resolves when the request reaches a terminal status or the
+ * stream closes.
  */
 export async function streamRequestEvents(options: StreamRequestEventsOptions): Promise<void> {
   const base = options.baseUrl ?? '/api';
   const doFetch = options.fetchImpl ?? fetch;
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
-    Authorization: `Bearer ${options.token}`,
     'Cache-Control': 'no-cache',
   };
   if (options.lastEventId) {
@@ -147,6 +146,7 @@ export async function streamRequestEvents(options: StreamRequestEventsOptions): 
       headers,
       signal: options.signal,
       cache: 'no-store',
+      credentials: 'include',
     },
   );
 

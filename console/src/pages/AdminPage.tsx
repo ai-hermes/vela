@@ -44,11 +44,16 @@ function adminError(prefix: string, error: unknown): string {
 }
 
 export function AdminPage() {
-  const adminToken = useAuthStore((s) => s.adminToken);
-  const setAdminToken = useAuthStore((s) => s.setAdminToken);
-  const clearAdminToken = useAuthStore((s) => s.clearAdminToken);
-  const [draft, setDraft] = useState(adminToken);
+  const adminSession = useAuthStore((s) => s.adminSession);
+  const authLoading = useAuthStore((s) => s.loading);
+  const loginAdmin = useAuthStore((s) => s.loginAdmin);
+  const logout = useAuthStore((s) => s.logout);
+  const adminLoggedIn = Boolean(adminSession);
+  const [draft, setDraft] = useState('');
   const [showToken, setShowToken] = useState(false);
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [logoutError, setLogoutError] = useState('');
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [tenantsLoading, setTenantsLoading] = useState(false);
   const [tenantsError, setTenantsError] = useState('');
@@ -65,15 +70,15 @@ export function AdminPage() {
   const [revokingKeyId, setRevokingKeyId] = useState('');
   const [copiedKey, setCopiedKey] = useState(false);
 
-  const loadTenants = async (token: string) => {
-    if (!token) {
-      setTenantsError('请先输入管理员 token');
+  const loadTenants = async () => {
+    if (!useAuthStore.getState().adminSession) {
+      setTenantsError('请先登录 admin');
       return;
     }
     setTenantsLoading(true);
     setTenantsError('');
     try {
-      const response = await listTenants(token);
+      const response = await listTenants();
       setTenants(response.tenants ?? []);
     } catch (error) {
       setTenants([]);
@@ -83,12 +88,12 @@ export function AdminPage() {
     }
   };
 
-  const loadKeys = async (token: string, tenantId: string) => {
-    if (!token || !tenantId) return;
+  const loadKeys = async (tenantId: string) => {
+    if (!useAuthStore.getState().adminSession || !tenantId) return;
     setKeysLoading(true);
     setKeysError('');
     try {
-      const response = await listApiKeys(token, tenantId);
+      const response = await listApiKeys(tenantId);
       setKeys(response.keys ?? []);
     } catch (error) {
       setKeys([]);
@@ -99,14 +104,53 @@ export function AdminPage() {
   };
 
   useEffect(() => {
-    if (adminToken) void loadTenants(adminToken);
-    // Only auto-load once for the token present at mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (adminLoggedIn) {
+      void loadTenants();
+    } else if (!authLoading) {
+      setTenants([]);
+      setKeys([]);
+      setSelectedTenantId('');
+      setIssuedKey(null);
+    }
+  }, [adminLoggedIn]);
 
-  const saveAdminToken = () => {
-    setAdminToken(draft);
-    void loadTenants(draft.trim());
+  const onLoginAdmin = async () => {
+    setLoginError('');
+    setLogoutError('');
+    const token = draft.trim();
+    if (!token) {
+      setLoginError('请输入 admin token');
+      return;
+    }
+    setLoginSubmitting(true);
+    try {
+      await loginAdmin(token);
+      setDraft('');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setLoginError('管理员 token 无效或未授权（401）');
+      } else if (error instanceof ApiError && error.status === 503) {
+        setLoginError('admin 认证不可用（503）');
+      } else {
+        setLoginError(`登录失败：${errorMessage(error)}`);
+      }
+    } finally {
+      setLoginSubmitting(false);
+    }
+  };
+
+  const onLogoutAdmin = async () => {
+    setLogoutError('');
+    try {
+      await logout('admin');
+      setKeys([]);
+      setSelectedTenantId('');
+      setIssuedKey(null);
+      setTenantMessage('');
+      setKeyMessage('');
+    } catch (error) {
+      setLogoutError(`退出失败：${errorMessage(error)}`);
+    }
   };
 
   const selectTenant = (tenantId: string) => {
@@ -114,15 +158,15 @@ export function AdminPage() {
     setIssuedKey(null);
     setKeyMessage('');
     setKeysError('');
-    void loadKeys(adminToken, tenantId);
+    void loadKeys(tenantId);
   };
 
   const onCreateTenant = async () => {
     const id = newTenantId.trim();
     setTenantMessage('');
     setTenantsError('');
-    if (!adminToken) {
-      setTenantsError('请先配置 admin token');
+    if (!useAuthStore.getState().adminSession) {
+      setTenantsError('请先登录 admin');
       return;
     }
     if (!id) {
@@ -131,10 +175,10 @@ export function AdminPage() {
     }
     setCreatingTenant(true);
     try {
-      await createTenant(adminToken, id);
+      await createTenant(id);
       setNewTenantId('');
       setTenantMessage(`租户 ${id} 创建成功`);
-      await loadTenants(adminToken);
+      await loadTenants();
     } catch (error) {
       setTenantsError(adminError('创建租户失败', error));
     } finally {
@@ -143,16 +187,16 @@ export function AdminPage() {
   };
 
   const onIssueKey = async () => {
-    if (!adminToken || !selectedTenantId) return;
+    if (!useAuthStore.getState().adminSession || !selectedTenantId) return;
     setIssuingKey(true);
     setKeysError('');
     setKeyMessage('');
     setCopiedKey(false);
     try {
-      const issued = await issueKey(adminToken, selectedTenantId);
+      const issued = await issueKey(selectedTenantId);
       setIssuedKey(issued);
       setKeyMessage('API key 签发成功');
-      await loadKeys(adminToken, selectedTenantId);
+      await loadKeys(selectedTenantId);
     } catch (error) {
       setKeysError(adminError('签发 API key 失败', error));
     } finally {
@@ -161,15 +205,15 @@ export function AdminPage() {
   };
 
   const onRevokeKey = async (key: APIKey) => {
-    if (!adminToken || !selectedTenantId) return;
+    if (!useAuthStore.getState().adminSession || !selectedTenantId) return;
     if (!window.confirm(`确定撤销 API key ${key.id}？撤销后使用该 key 的请求将被拒绝。`)) return;
     setRevokingKeyId(key.id);
     setKeysError('');
     setKeyMessage('');
     try {
-      await revokeKey(adminToken, selectedTenantId, key.id);
+      await revokeKey(selectedTenantId, key.id);
       setKeyMessage(`API key ${key.id} 已撤销`);
-      await loadKeys(adminToken, selectedTenantId);
+      await loadKeys(selectedTenantId);
     } catch (error) {
       setKeysError(adminError('撤销 API key 失败', error));
     } finally {
@@ -188,55 +232,65 @@ export function AdminPage() {
     }
   };
 
+  if (authLoading) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          正在恢复会话…
+        </CardContent>
+      </Card>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <Card>
         <CardHeader>
           <CardTitle>Admin</CardTitle>
           <CardDescription>
-            浏览器内保存 admin token 仅用于本地开发便利（sessionStorage）。admin token 至少 32 位。
+            登录 admin 以创建服务端 Admin 会话（HttpOnly cookie）。浏览器不会保存 admin token，刷新页面保持登录。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <Label htmlFor="admin-token">Admin token</Label>
-          <div className="flex flex-wrap items-center gap-2">
-            <Input
-              id="admin-token"
-              className="max-w-xl flex-1"
-              type={showToken ? 'text' : 'password'}
-              placeholder="粘贴 admin token"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') saveAdminToken();
-              }}
-            />
-            <Button onClick={saveAdminToken}>保存并加载</Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setDraft('');
-                clearAdminToken();
-                setTenants([]);
-                setKeys([]);
-                setTenantsError('');
-                setKeysError('');
-                setIssuedKey(null);
-                setTenantMessage('');
-                setKeyMessage('');
-                setSelectedTenantId('');
-              }}
-              disabled={!adminToken && !draft}
-            >
-              清除
-            </Button>
-            <Button variant="ghost" onClick={() => setShowToken((v) => !v)}>
-              {showToken ? '隐藏' : '显示'}
-            </Button>
-          </div>
-          {adminToken && (
-            <p className="text-xs text-muted-foreground">当前已配置 admin token（sessionStorage）。</p>
+          {adminSession ? (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span>
+                <code className="rounded bg-muted px-1 text-xs">Admin</code> 已登录
+              </span>
+              <span className="text-xs text-muted-foreground">
+                会话过期时间：{formatTimestamp(adminSession.expiresAt)}
+              </span>
+              <Button size="sm" variant="outline" onClick={() => void onLogoutAdmin()}>
+                退出 Admin
+              </Button>
+            </div>
+          ) : (
+            <>
+              <Label htmlFor="admin-token">Admin token</Label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="admin-token"
+                  className="max-w-xl flex-1"
+                  type={showToken ? 'text' : 'password'}
+                  placeholder="粘贴 admin token"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void onLoginAdmin();
+                  }}
+                  autoComplete="off"
+                />
+                <Button onClick={() => void onLoginAdmin()} disabled={loginSubmitting}>
+                  {loginSubmitting ? '登录中…' : '登录'}
+                </Button>
+                <Button variant="ghost" onClick={() => setShowToken((v) => !v)}>
+                  {showToken ? '隐藏' : '显示'}
+                </Button>
+              </div>
+            </>
           )}
+          {loginError && <p className="text-xs text-red-600">{loginError}</p>}
+          {logoutError && <p className="text-xs text-red-600">{logoutError}</p>}
         </CardContent>
       </Card>
 
@@ -251,8 +305,8 @@ export function AdminPage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void loadTenants(adminToken)}
-            disabled={!adminToken || tenantsLoading}
+            onClick={() => void loadTenants()}
+            disabled={!adminLoggedIn || tenantsLoading}
           >
             <RefreshCw className={`h-4 w-4 ${tenantsLoading ? 'animate-spin' : ''}`} />
             刷新
@@ -269,8 +323,8 @@ export function AdminPage() {
               {tenantMessage}
             </div>
           )}
-          {!adminToken && (
-            <p className="text-sm text-muted-foreground">请先在上方填写并保存 admin token。</p>
+          {!adminLoggedIn && (
+            <p className="text-sm text-muted-foreground">请先在上方登录 admin。</p>
           )}
 
           <div className="flex flex-wrap items-end gap-2">
@@ -287,13 +341,16 @@ export function AdminPage() {
                 }}
               />
             </div>
-            <Button onClick={() => void onCreateTenant()} disabled={!adminToken || creatingTenant}>
+            <Button
+              onClick={() => void onCreateTenant()}
+              disabled={!adminLoggedIn || creatingTenant}
+            >
               <Plus className="h-4 w-4" />
               {creatingTenant ? '创建中…' : '创建租户'}
             </Button>
           </div>
 
-          {adminToken && (
+          {adminLoggedIn && (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -361,7 +418,7 @@ export function AdminPage() {
               <Button
                 size="sm"
                 onClick={() => void onIssueKey()}
-                disabled={!adminToken || issuingKey}
+                disabled={!adminLoggedIn || issuingKey}
               >
                 <Plus className="h-3.5 w-3.5" />
                 {issuingKey ? '签发中…' : '签发 API key'}
@@ -369,8 +426,8 @@ export function AdminPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void loadKeys(adminToken, selectedTenantId)}
-                disabled={!adminToken || keysLoading}
+                onClick={() => void loadKeys(selectedTenantId)}
+                disabled={!adminLoggedIn || keysLoading}
               >
                 <RefreshCw className={`h-4 w-4 ${keysLoading ? 'animate-spin' : ''}`} />
                 刷新
@@ -468,7 +525,7 @@ export function AdminPage() {
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={revoked || revokingKeyId === key.id || !adminToken}
+                          disabled={revoked || revokingKeyId === key.id || !adminLoggedIn}
                           onClick={() => void onRevokeKey(key)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />

@@ -179,7 +179,9 @@ function FailurePanel({ request }: { request: VelaRequest }) {
 }
 
 export function PlaygroundPage() {
-  const token = useAuthStore((s) => s.token);
+  const tenantSession = useAuthStore((s) => s.tenantSession);
+  const authLoading = useAuthStore((s) => s.loading);
+  const tenantId = tenantSession?.tenantId ?? '';
   const agents = useAgentsStore((s) => s.agents);
   const agentsLoading = useAgentsStore((s) => s.loading);
   const agentsError = useAgentsStore((s) => s.error);
@@ -210,12 +212,12 @@ export function PlaygroundPage() {
   const [live, setLive] = useState(false);
 
   useEffect(() => {
-    if (token) {
-      void loadAgents(token);
+    if (tenantId) {
+      void loadAgents();
     } else {
       resetAgents();
     }
-  }, [token, loadAgents, resetAgents]);
+  }, [tenantId, loadAgents, resetAgents]);
 
   useEffect(() => {
     return () => {
@@ -229,17 +231,17 @@ export function PlaygroundPage() {
     if (preferred) setAgentId(preferred.id);
   }, [agents, agentId]);
 
-  const poll = async (id: string, currentToken: string, signal: AbortSignal) => {
+  const poll = async (id: string, signal: AbortSignal) => {
     for (;;) {
       if (signal.aborted) return;
-      const response = await getRequest(currentToken, id);
+      const response = await getRequest(id);
       setRequest(response.request);
       if (isTerminalStatus(response.request.status)) return;
       await sleep(1000, signal);
     }
   };
 
-  const follow = async (id: string, currentToken: string) => {
+  const follow = async (id: string) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -251,7 +253,6 @@ export function PlaygroundPage() {
 
     const openStream = (resume?: string) =>
       streamRequestEvents({
-        token: currentToken,
         requestId: id,
         lastEventId: resume,
         signal: controller.signal,
@@ -296,7 +297,7 @@ export function PlaygroundPage() {
         : 'SSE 流已结束，切换为轮询',
     );
     try {
-      await poll(id, currentToken, controller.signal);
+      await poll(id, controller.signal);
     } catch (err) {
       if (!controller.signal.aborted) setFollowError(errorMessage(err));
     } finally {
@@ -311,8 +312,8 @@ export function PlaygroundPage() {
     event.preventDefault();
     setError('');
     setFollowError('');
-    if (!token) {
-      setError('请先配置 tenant token');
+    if (!tenantSession) {
+      setError('请先登录 tenant');
       return;
     }
     if (!agentId) {
@@ -337,13 +338,13 @@ export function PlaygroundPage() {
     setProgress(null);
     lastSeqRef.current = 0;
     try {
-      const response = await submitRequest(token, agentId, {
+      const response = await submitRequest(agentId, {
         prompt: trimmedPrompt,
         aggregateId: trimmedAggregate || undefined,
       });
       setRequest(response.request);
       setCreated(response.created);
-      void follow(response.request.id, token);
+      void follow(response.request.id);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -359,8 +360,18 @@ export function PlaygroundPage() {
     setPrompt('');
   };
 
-  if (!token) {
-    return <TokenRequired hint="配置 token 后即可选择 Agent 并提交请求。" />;
+  if (authLoading) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          正在恢复会话…
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (!tenantSession) {
+    return <TokenRequired hint="登录后即可选择 Agent 并提交请求。" />;
   }
 
   const pendingHint =
@@ -405,7 +416,7 @@ export function PlaygroundPage() {
                   <button
                     type="button"
                     className="underline"
-                    onClick={() => void loadAgents(token)}
+                    onClick={() => void loadAgents()}
                   >
                     重试
                   </button>

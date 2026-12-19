@@ -37,6 +37,31 @@ func TestDedicatedPhase2ConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestSessionConfigDefaultsAndOverrides(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.SessionTTL != 12*time.Hour {
+		t.Fatalf("SessionTTL = %v, want 12h", cfg.SessionTTL)
+	}
+	if cfg.SessionCookieSecure != "auto" {
+		t.Fatalf("SessionCookieSecure = %q, want auto", cfg.SessionCookieSecure)
+	}
+	t.Setenv("CONTROL_SESSION_TTL", "2h")
+	t.Setenv("CONTROL_SESSION_COOKIE_SECURE", "TRUE")
+	cfg = loadDefaults(t)
+	if cfg.SessionTTL != 2*time.Hour || cfg.SessionCookieSecure != "true" {
+		t.Fatalf("session overrides = %v / %q", cfg.SessionTTL, cfg.SessionCookieSecure)
+	}
+	t.Setenv("CONTROL_SESSION_TTL", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("non-positive session TTL accepted")
+	}
+	t.Setenv("CONTROL_SESSION_TTL", "12h")
+	t.Setenv("CONTROL_SESSION_COOKIE_SECURE", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid cookie secure mode accepted")
+	}
+}
+
 func TestDedicatedPhase2ConfigZeroDisables(t *testing.T) {
 	t.Setenv("CONTROL_IDLE_SUSPEND_AFTER", "0")
 	t.Setenv("CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT", "0")

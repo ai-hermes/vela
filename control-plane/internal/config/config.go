@@ -46,6 +46,9 @@ type Config struct {
 	FailedRetryBase        time.Duration
 	FailedRetryMax         time.Duration
 	SuspendPrepareTimeout  time.Duration
+	// Console browser sessions.
+	SessionTTL          time.Duration
+	SessionCookieSecure string
 }
 
 func Load() (Config, error) {
@@ -89,6 +92,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.FailedRetryMaxAttempts, err = nonNegativeInt("CONTROL_FAILED_RETRY_MAX_ATTEMPTS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SessionTTL, err = positiveDuration("CONTROL_SESSION_TTL", 12*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SessionCookieSecure, err = cookieSecureMode("CONTROL_SESSION_COOKIE_SECURE", "auto")
 	if err != nil {
 		return Config{}, err
 	}
@@ -152,6 +163,31 @@ func durationAllowZero(name string, fallback time.Duration) (time.Duration, erro
 		return 0, fmt.Errorf("%s must be a non-negative duration", name)
 	}
 	return parsed, nil
+}
+
+func positiveDuration(name string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return parsed, nil
+}
+
+func cookieSecureMode(name, fallback string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	if value == "" {
+		return fallback, nil
+	}
+	switch value {
+	case "auto", "true", "false":
+		return value, nil
+	default:
+		return "", fmt.Errorf("%s must be one of auto, true, false", name)
+	}
 }
 
 func nonNegativeInt(name string, fallback int) (int, error) {

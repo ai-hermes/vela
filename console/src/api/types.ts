@@ -164,6 +164,33 @@ export interface CreateTenantResponse {
   id: string;
 }
 
+export interface TenantSession {
+  tenantId: string;
+  csrfToken: string;
+  expiresAt: string;
+}
+
+export interface AdminSession {
+  csrfToken: string;
+  expiresAt: string;
+}
+
+export interface SessionStatusResponse {
+  tenant: TenantSession | null;
+  admin: AdminSession | null;
+}
+
+export interface TenantLoginResponse extends TenantSession {
+  kind: 'tenant';
+}
+
+export interface AdminLoginResponse extends AdminSession {
+  kind: 'admin';
+}
+
+export type LogoutScope = 'tenant' | 'admin' | 'all';
+
+
 export const REQUEST_STATUSES: RequestStatus[] = ['queued', 'admitted', 'completed', 'failed'];
 
 export const TERMINAL_STATUSES: RequestStatus[] = ['completed', 'failed'];

@@ -11,12 +11,51 @@ existing path, field, or status changes meaning.
 ## 1. Conventions
 
 - Base URL: the control-plane HTTP API (local default `http://127.0.0.1:8080`).
-- Auth: `Authorization: Bearer <token>` on every `/v1` and `/admin/v1` call.
+- Auth (machine clients): `Authorization: Bearer <token>` on every `/v1` and
+  `/admin/v1` call. This remains the standard for scripts and services.
   - `/v1/*` requires a **tenant key**. The admin token is rejected with `401`.
   - `/admin/v1/*` requires the **admin token** (at least 32 characters).
+  - Bearer requests never require a CSRF token; existing bearer behavior and
+    `/v1` / `/admin/v1` response shapes are unchanged.
+- Auth (browser sessions, additive): the console logs in once and then relies
+  on server-side session cookies. No token is stored in browser storage.
+  - `POST /auth/tenant/login` — body `{"apiKey":"..."}`. Success:
+    `200 {"kind":"tenant","tenantId":"...","csrfToken":"...","expiresAt":"..."}`
+    plus `Set-Cookie: vela_tenant_session=<opaque>; Path=/; HttpOnly; SameSite=Lax; Max-Age=...`
+    (`Secure` when enabled by configuration/TLS). Unknown/revoked key:
+    `401 {"error":"unauthorized"}`; malformed JSON or unknown fields:
+    `400 {"error":"invalid JSON"}`.
+  - `POST /auth/admin/login` — body `{"adminToken":"..."}`. Success:
+    `200 {"kind":"admin","csrfToken":"...","expiresAt":"..."}` plus
+    `Set-Cookie: vela_admin_session=<opaque>; ...`. Wrong token:
+    `401 {"error":"unauthorized"}`; admin token not configured:
+    `503 {"error":"admin authentication is unavailable"}`.
+  - `GET /auth/session` — always `200`:
+    `{"tenant":{"tenantId","csrfToken","expiresAt"}|null,"admin":{"csrfToken","expiresAt"}|null}`.
+    Invalid, expired, or revoked cookies are reported as `null` and cleared.
+  - `POST /auth/logout` — optional body `{"scope":"tenant"|"admin"|"all"}`
+    (default `"all"`). Revokes the matching sessions, clears their cookies
+    (`Max-Age=0`), and returns `204`. If a valid session is present,
+    `X-CSRF-Token` matching that session is required (`403
+    {"error":"invalid csrf token"}`); with no valid session logout is
+    idempotent `204`. Invalid scope returns `400 {"error":"invalid scope"}`.
+  - Cookie attributes: `HttpOnly`, `Path=/`, `SameSite=Lax`; `Secure` follows
+    `CONTROL_SESSION_COOKIE_SECURE` (`auto|true|false`, default `auto`:
+    `Secure` on TLS or `X-Forwarded-Proto: https`).
+  - When a request has no `Authorization` header, `/v1/*` authenticates with
+    `vela_tenant_session` and `/admin/v1/*` with `vela_admin_session`. Tenant
+    and admin sessions are isolated: the admin cookie cannot call `/v1/*` and
+    the tenant cookie cannot call `/admin/v1/*` (both `401`).
+  - Cookie-authenticated writes (methods other than `GET`/`HEAD`/`OPTIONS`)
+    must send `X-CSRF-Token` equal to the matching session's `csrfToken`.
+    Missing or wrong token returns `403 {"error":"invalid csrf token"}`.
+    Reads and SSE `GET`s do not require CSRF.
+  - Sessions are stored server-side by token hash, expire after
+    `CONTROL_SESSION_TTL` (default `12h`), and are revoked immediately by
+    logout, tenant API key revocation, or admin token rotation.
 - Errors: `{"error": "<message>"}` with `400` invalid input, `401`
-  unauthorized, `404` not found (also used for cross-tenant resources),
-  `409` conflict, `503` unavailable.
+  unauthorized, `403` invalid CSRF token, `404` not found (also used for
+  cross-tenant resources), `409` conflict, `503` unavailable.
 - Request bodies are strict JSON: unknown fields are rejected. Body limit is
   70 KiB; `prompt` is at most 64 KiB; `requestId` at most 200 characters.
 - Timestamps are RFC 3339 with nanoseconds.
@@ -243,8 +282,10 @@ Migration 004 adds the `aggregate_id` column and these indexes.
 ## 6. SSE
 
 - `GET /v1/requests/:id/events` with `Accept: text/event-stream`.
-- The `Authorization` header is required, so browsers must use a fetch-based
-  stream reader. `EventSource` cannot be used.
+- Authentication is either `Authorization: Bearer` (machine clients) or the
+  `vela_tenant_session` cookie (browsers; GET needs no CSRF token). Browsers
+  must use a fetch-based stream reader with `credentials: 'include'`;
+  `EventSource` cannot send `Last-Event-ID` explicitly or custom headers.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
     (same object as the detail response, without `prompt`). Status snapshots;
@@ -257,7 +298,9 @@ Migration 004 adds the `aggregate_id` column and these indexes.
   state changes are pushed promptly via PostgreSQL notifications, backed by a
   low-frequency fallback poll and the 15-second heartbeat. The server
   re-authenticates on every notification, fallback poll, and heartbeat, and
-  closes the stream within a few seconds when the key is revoked.
+  closes the stream within a few seconds when the bearer key is revoked or the
+  cookie session expires/is revoked (including its tenant API key being
+  revoked).
 - `Last-Event-ID` resumes: the server re-sends the current `request` state when
   it differs from the supplied ID. Progress is never replayed; a reconnecting
   client receives the current snapshot when one is available.
@@ -325,19 +368,28 @@ replacements. It is not persisted and never replayed: after the terminal
 ## 8. Dev auth and proxy
 
 - Vite dev proxy: `/api` → `http://127.0.0.1:8080`, `changeOrigin: true`,
-  forwarding `Authorization`. This keeps the browser same-origin, so no server
-  CORS support is needed.
-- Tokens live in `sessionStorage` only — never `localStorage`, never in a
-  committed file, never in the bundle. A fixed dev token in `.env.local` is
-  acceptable for local testing only.
-- An admin token in a browser is a development affordance. Production needs a
-  real session or BFF; that is out of scope here.
+  forwarding cookies for same-origin browser requests. This keeps the browser
+  same-origin, so no server CORS support is needed. The console calls
+  `fetch(..., { credentials: 'include' })` for both JSON requests and the SSE
+  fetch reader.
+- The console stores no tenant or admin credentials in `sessionStorage` or
+  `localStorage`. Login exchanges the credential once for an HttpOnly session
+  cookie; a page refresh restores the session via `GET /api/auth/session`.
+  CSRF tokens returned by the session endpoints stay in memory only and are
+  sent as `X-CSRF-Token` on writes.
+- `CONTROL_SESSION_COOKIE_SECURE=auto` (default) omits `Secure` on local plain
+  HTTP, so the Vite proxy works without TLS. Production must be served over
+  HTTPS (directly or via a reverse proxy) and forward
+  `X-Forwarded-Proto: https`, or set `CONTROL_SESSION_COOKIE_SECURE=true`.
+  Never disable `Secure` in production.
+- `CONTROL_SESSION_TTL` (default `12h`) controls session lifetime;
+  `POST /auth/logout` revokes server-side sessions immediately.
 
 ## 9. Not in this contract
 
 - Dispatcher retry limits, backoff, and a dead-letter stream.
 - A read-only path for `runtime.query()`.
-- Rate limiting and audit logging.
+- Rate limiting and audit log storage/retention (structured audit log events are emitted by the server, but their format is not a client contract).
 - An OpenAPI document and generated client types.
 - A tenant-visible Agent/Actor health endpoint.
 - Persisted or replayed live progress: the `progress` snapshots in section 6
