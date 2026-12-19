@@ -1,0 +1,66 @@
+-- name: InsertAggregateBindingPlaceholder :exec
+INSERT INTO vela.aggregate_bindings
+    (tenant_id, agent_id, aggregate_id, desired_actor_name, state, lease_owner, lease_expires_at, updated_at)
+VALUES ($1, $2, $3, $4, 'provisioning', $5,
+        clock_timestamp() + ($6::bigint * interval '1 microsecond'), clock_timestamp())
+ON CONFLICT (tenant_id, agent_id, aggregate_id) DO NOTHING;
+
+-- name: GetAggregateBindingForUpdate :one
+SELECT * FROM vela.aggregate_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+FOR UPDATE;
+
+-- name: GetAggregateBinding :one
+SELECT * FROM vela.aggregate_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
+
+-- name: ClaimAggregateBinding :one
+UPDATE vela.aggregate_bindings
+SET state = 'provisioning',
+    lease_owner = $4,
+    lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+    last_error = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+RETURNING *;
+
+-- name: TouchAggregateBinding :exec
+UPDATE vela.aggregate_bindings
+SET last_activity_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
+
+-- name: SetAggregateBindingActive :exec
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    active_binding_id = $4,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_error = NULL,
+    last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
+
+-- name: FailAggregateBinding :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'failed',
+    last_error = $5,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'provisioning' AND lease_owner = $4;
+
+-- name: TouchAggregateBindingForBinding :execrows
+UPDATE vela.aggregate_bindings
+SET last_activity_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4;
+
+-- name: ListAggregateBindings :many
+SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.state,
+       ab.desired_actor_name, b.actor_uid, ab.active_binding_id, b.harness_id,
+       ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at
+FROM vela.aggregate_bindings ab
+LEFT JOIN vela.actor_bindings b
+    ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.id = ab.active_binding_id
+WHERE ab.tenant_id = $1 AND ab.agent_id = $2
+ORDER BY ab.aggregate_id;

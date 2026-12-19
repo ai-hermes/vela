@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 var (
@@ -123,21 +124,60 @@ func (s *Store) RegisterAgent(ctx context.Context, tenantID string, input domain
 }
 
 func registerAgent(ctx context.Context, q *db.Queries, tenantID string, input domain.Registration, binding domain.Binding) (domain.RegisteredAgent, error) {
+	return registerAgentWith(ctx, q, tenantID, input, binding, true)
+}
+
+func registerAgentBootstrap(ctx context.Context, q *db.Queries, tenantID string, input domain.Registration, binding domain.Binding) (domain.RegisteredAgent, error) {
+	return registerAgentWith(ctx, q, tenantID, input, binding, false)
+}
+
+func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, input domain.Registration, binding domain.Binding, includeIsolationPolicy bool) (domain.RegisteredAgent, error) {
+	if input.IsolationPolicy == "" {
+		input.IsolationPolicy = "shared"
+	}
+	if input.IsolationPolicy != "shared" && input.IsolationPolicy != "dedicated" {
+		return domain.RegisteredAgent{}, ErrInvalid
+	}
 	if strings.TrimSpace(input.Name) == "" || len(input.Name) > 200 ||
 		binding.ActorUID == "" || binding.HarnessID == "" || binding.ClusterID != input.ClusterID ||
 		binding.Atespace != input.Atespace || binding.ActorName != input.ActorName || binding.CredentialRef != input.CredentialRef {
 		return domain.RegisteredAgent{}, ErrInvalid
 	}
-	row, err := q.InsertAgent(ctx, db.InsertAgentParams{ID: uuid.New(), TenantID: tenantID, Name: input.Name, IsDefault: input.IsDefault})
+	var row db.VelaAgent
+	var err error
+	if includeIsolationPolicy {
+		row, err = q.InsertAgent(ctx, db.InsertAgentParams{
+			ID: uuid.New(), TenantID: tenantID, Name: input.Name, IsDefault: input.IsDefault,
+			IsolationPolicy: input.IsolationPolicy,
+		})
+	} else {
+		// Bootstrap runs while applying migration 003, before migration 008
+		// adds agents.isolation_policy. The column defaults to shared.
+		row, err = q.InsertAgentLegacy(ctx, db.InsertAgentLegacyParams{
+			ID: uuid.New(), TenantID: tenantID, Name: input.Name, IsDefault: input.IsDefault,
+		})
+	}
 	if err != nil {
 		return domain.RegisteredAgent{}, err
 	}
 	binding.ID, binding.AgentID, binding.TenantID = uuid.New(), row.ID, tenantID
-	err = q.InsertBinding(ctx, db.InsertBindingParams{
-		ID: binding.ID, TenantID: tenantID, AgentID: row.ID, ClusterID: binding.ClusterID,
-		Atespace: binding.Atespace, ActorName: binding.ActorName, ActorUid: binding.ActorUID,
-		HarnessID: binding.HarnessID, CredentialRef: binding.CredentialRef,
-	})
+	var aggregateID pgtype.Text
+	if binding.AggregateID != "" {
+		aggregateID = pgtype.Text{String: binding.AggregateID, Valid: true}
+	}
+	if includeIsolationPolicy {
+		err = q.InsertBinding(ctx, db.InsertBindingParams{
+			ID: binding.ID, TenantID: tenantID, AgentID: row.ID, ClusterID: binding.ClusterID,
+			Atespace: binding.Atespace, ActorName: binding.ActorName, ActorUid: binding.ActorUID,
+			HarnessID: binding.HarnessID, CredentialRef: binding.CredentialRef, AggregateID: aggregateID,
+		})
+	} else {
+		err = q.InsertBindingLegacy(ctx, db.InsertBindingLegacyParams{
+			ID: binding.ID, TenantID: tenantID, AgentID: row.ID, ClusterID: binding.ClusterID,
+			Atespace: binding.Atespace, ActorName: binding.ActorName, ActorUid: binding.ActorUID,
+			HarnessID: binding.HarnessID, CredentialRef: binding.CredentialRef,
+		})
+	}
 	return domain.RegisteredAgent{Agent: agentFromDB(row), Binding: binding}, err
 }
 
@@ -178,10 +218,17 @@ func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uu
 }
 
 func agentFromDB(row db.VelaAgent) domain.Agent {
-	return domain.Agent{ID: row.ID, TenantID: row.TenantID, Name: row.Name, Enabled: row.Enabled, IsDefault: row.IsDefault, CreatedAt: row.CreatedAt.Time}
+	return domain.Agent{
+		ID: row.ID, TenantID: row.TenantID, Name: row.Name, Enabled: row.Enabled,
+		IsDefault: row.IsDefault, IsolationPolicy: row.IsolationPolicy, CreatedAt: row.CreatedAt.Time,
+	}
 }
 
 func bindingFromDB(row db.VelaActorBinding) domain.Binding {
-	return domain.Binding{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, ClusterID: row.ClusterID,
+	binding := domain.Binding{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, ClusterID: row.ClusterID,
 		Atespace: row.Atespace, ActorName: row.ActorName, ActorUID: row.ActorUid, HarnessID: row.HarnessID, CredentialRef: row.CredentialRef}
+	if row.AggregateID.Valid {
+		binding.AggregateID = row.AggregateID.String
+	}
+	return binding
 }

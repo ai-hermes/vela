@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -22,7 +23,9 @@ import (
 
 type RequestStore interface {
 	CreateRequest(context.Context, string, uuid.UUID, string, string, string) (domain.Request, bool, error)
+	CreateRequestWithBinding(context.Context, string, uuid.UUID, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
+	GetRequestByNaturalKey(context.Context, string, uuid.UUID, string) (domain.Request, error)
 	ListRequests(context.Context, string, domain.RequestFilter, int) ([]domain.Request, error)
 	Authenticate(context.Context, string) (string, error)
 	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
@@ -36,6 +39,11 @@ type RequestStore interface {
 	RevokeKey(context.Context, string, uuid.UUID) error
 	RegisterAgent(context.Context, string, domain.Registration, domain.Binding) (domain.RegisteredAgent, error)
 	SetAgentEnabled(context.Context, string, uuid.UUID, bool) (domain.Agent, error)
+	ListAggregateBindings(context.Context, string, uuid.UUID) ([]domain.AggregateBinding, error)
+}
+
+type Provisioner interface {
+	EnsureAggregateBinding(context.Context, string, uuid.UUID, string) (uuid.UUID, error)
 }
 
 type Prober interface {
@@ -59,7 +67,10 @@ type API struct {
 	Notifier          RequestNotifier
 	AdminToken        string
 	Prober            Prober
+	Provisioner       Provisioner
+	ProvisionTimeout  time.Duration
 	Resolver          actor.RequestResolver
+	Logger            *slog.Logger
 	EventPollInterval time.Duration
 	HeartbeatInterval time.Duration
 }
@@ -91,6 +102,7 @@ func (a API) Router() http.Handler {
 	admin.POST("/tenants/:tenantId/agents", a.registerAgent)
 	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
 	admin.PATCH("/tenants/:tenantId/agents/:agentId", a.setAgentEnabled)
+	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
 	return router
 }
 
@@ -167,7 +179,73 @@ func (a API) create(c *gin.Context) {
 	if !ok {
 		return
 	}
+	agent, err := a.Store.GetAgent(c.Request.Context(), tenant(c), agentID)
+	if !writeRegistryError(c, err) {
+		return
+	}
+	if agent.IsolationPolicy == "dedicated" {
+		a.createDedicated(c, agent, input.RequestID, aggregateID, input.Prompt)
+		return
+	}
 	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt)
+	if errors.Is(err, store.ErrPayloadConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if !writeRegistryError(c, err) {
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
+}
+
+func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string) {
+	ctx := c.Request.Context()
+	hash := domain.HashPrompt(prompt)
+	existing, err := a.Store.GetRequestByNaturalKey(ctx, tenant(c), agent.ID, requestID)
+	if err == nil {
+		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
+			c.JSON(http.StatusConflict, gin.H{"error": store.ErrPayloadConflict.Error()})
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(existing, false), "created": false})
+		return
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		writeRegistryError(c, err)
+		return
+	}
+	if !agent.Enabled {
+		writeRegistryError(c, store.ErrAgentDisabled)
+		return
+	}
+	if a.Provisioner == nil {
+		c.Header("Retry-After", "5")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "dedicated actor provisioning is unavailable"})
+		return
+	}
+	timeout := a.ProvisionTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	provisionCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	bindingID, err := a.Provisioner.EnsureAggregateBinding(provisionCtx, tenant(c), agent.ID, aggregateID)
+	if err != nil {
+		logger := a.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("dedicated actor provisioning unavailable",
+			"tenant_id", tenant(c), "agent_id", agent.ID, "aggregate_id", aggregateID, "error", err)
+		c.Header("Retry-After", "5")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "dedicated actor provisioning is unavailable"})
+		return
+	}
+	request, created, err := a.Store.CreateRequestWithBinding(ctx, tenant(c), agent.ID, bindingID, requestID, aggregateID, prompt)
 	if errors.Is(err, store.ErrPayloadConflict) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return

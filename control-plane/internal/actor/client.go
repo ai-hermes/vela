@@ -244,7 +244,7 @@ func hostFromBaseURL(baseURL string) string {
 // SPIFFE ID the install allowlists, and presents a Service DNS certificate for
 // its own name.
 func secure(ctx context.Context, conn net.Conn, material *RouterTLS, routerAddr string) (net.Conn, error) {
-	config, err := material.config(hostFromAddr(routerAddr))
+	config, err := material.Config(hostFromAddr(routerAddr))
 	if err != nil {
 		return nil, err
 	}

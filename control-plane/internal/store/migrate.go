@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 	if version > migrations.Version {
 		return fmt.Errorf("database schema is newer than this binary")
 	}
-	files := []string{"001_initial.sql", "002_registry.sql", "003_pinned_routes.sql", "004_aggregate_id.sql", "005_drop_legacy.sql", "006_dispatch_retry.sql", "007_request_notify.sql"}
+	files := []string{"001_initial.sql", "002_registry.sql", "003_pinned_routes.sql", "004_aggregate_id.sql", "005_drop_legacy.sql", "006_dispatch_retry.sql", "007_request_notify.sql", "008_dedicated_actors.sql"}
 	for i, file := range files {
 		if i+1 <= version {
 			continue
@@ -70,6 +70,16 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 			return err
 		}
 	}
+	for _, mapping := range mappings {
+		if mapping.IsolationPolicy == "" || mapping.IsolationPolicy == "shared" {
+			continue
+		}
+		if _, err = tx.Exec(ctx,
+			"UPDATE vela.agents SET isolation_policy = $3 WHERE tenant_id = $1 AND name = $2",
+			mapping.TenantID, mapping.Name, mapping.IsolationPolicy); err != nil {
+			return err
+		}
+	}
 	return tx.Commit(ctx)
 }
 
@@ -79,7 +89,7 @@ func bootstrap(ctx context.Context, q *db.Queries, mappings []domain.Bootstrap) 
 			return err
 		}
 		// A mapping is imported once in the same transaction as schema migration.
-		result, err := registerAgent(ctx, q, mapping.TenantID, mapping.Registration, mapping.Binding)
+		result, err := registerAgentBootstrap(ctx, q, mapping.TenantID, mapping.Registration, mapping.Binding)
 		if err != nil {
 			return fmt.Errorf("bootstrap registration: %w", registryError(err))
 		}

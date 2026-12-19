@@ -20,15 +20,32 @@ type VelaActorBinding struct {
 	HarnessID     string             `json:"harness_id"`
 	CredentialRef string             `json:"credential_ref"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	AggregateID   pgtype.Text        `json:"aggregate_id"`
+}
+
+type VelaAggregateBinding struct {
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.UUID          `json:"agent_id"`
+	AggregateID      string             `json:"aggregate_id"`
+	ActiveBindingID  uuid.NullUUID      `json:"active_binding_id"`
+	DesiredActorName string             `json:"desired_actor_name"`
+	State            string             `json:"state"`
+	LeaseOwner       pgtype.Text        `json:"lease_owner"`
+	LeaseExpiresAt   pgtype.Timestamptz `json:"lease_expires_at"`
+	LastActivityAt   pgtype.Timestamptz `json:"last_activity_at"`
+	LastError        pgtype.Text        `json:"last_error"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
 type VelaAgent struct {
-	ID        uuid.UUID          `json:"id"`
-	TenantID  string             `json:"tenant_id"`
-	Name      string             `json:"name"`
-	Enabled   bool               `json:"enabled"`
-	IsDefault bool               `json:"is_default"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID              uuid.UUID          `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	Name            string             `json:"name"`
+	Enabled         bool               `json:"enabled"`
+	IsDefault       bool               `json:"is_default"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	IsolationPolicy string             `json:"isolation_policy"`
 }
 
 type VelaAgentRequest struct {

@@ -36,6 +36,22 @@ type Profile struct {
 	Port          int               `json:"port"`
 	Atespaces     []string          `json:"atespaces"`
 	CredentialEnv map[string]string `json:"credentialEnv"`
+	AteAPIAddr    string            `json:"ateApiAddr,omitempty"`
+	ActorTemplate string            `json:"actorTemplate,omitempty"`
+	EgressRules   []EgressRule      `json:"egressRules,omitempty"`
+}
+
+type EgressRule struct {
+	TlsPassthrough *TlsPassthroughRule `json:"tlsPassthrough,omitempty"`
+}
+
+type TlsPassthroughRule struct {
+	Hostnames []string    `json:"hostnames"`
+	Ports     EgressPorts `json:"ports"`
+}
+
+type EgressPorts struct {
+	Numbers []int32 `json:"numbers,omitempty"`
 }
 
 type cachedClient struct {

@@ -152,6 +152,106 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 	return request, created, nil
 }
 
+func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, agentID, bindingID uuid.UUID, requestID, aggregateID, prompt string) (domain.Request, bool, error) {
+	if aggregateID == "" {
+		aggregateID = "default"
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	agent, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	hash := domain.HashPrompt(prompt)
+	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if err == nil {
+		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
+			return domain.Request{}, false, ErrPayloadConflict
+		}
+		return requestFromDB(existing), false, tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.Request{}, false, err
+	}
+	if !agent.Enabled {
+		return domain.Request{}, false, ErrAgentDisabled
+	}
+	bindingRow, err := q.GetBinding(ctx, bindingID)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	binding := bindingFromDB(bindingRow)
+	if binding.ID != bindingID || binding.TenantID != tenantID || binding.AgentID != agentID {
+		return domain.Request{}, false, errors.New("binding does not belong to this agent")
+	}
+	if binding.AggregateID == "" || binding.AggregateID != aggregateID {
+		return domain.Request{}, false, errors.New("binding does not match aggregate")
+	}
+	id := uuid.New()
+	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
+		ID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
+		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
+		AgentID: agentID, BindingID: binding.ID,
+	})
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
+	}
+	created := rows == 1
+	if created {
+		payload, err := json.Marshal(domain.QueuedEvent{
+			RequestDBID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
+			RequestID: requestID, Prompt: prompt, PromptHash: hash,
+		})
+		if err != nil {
+			return domain.Request{}, false, err
+		}
+		if err := q.InsertOutbox(ctx, db.InsertOutboxParams{
+			AggregateID: id, EventType: domain.RequestQueuedEvent, Payload: payload,
+		}); err != nil {
+			return domain.Request{}, false, fmt.Errorf("insert outbox: %w", err)
+		}
+		updated, err := q.TouchAggregateBindingForBinding(ctx, db.TouchAggregateBindingForBindingParams{
+			TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: binding.ID,
+		})
+		if err != nil {
+			return domain.Request{}, false, err
+		}
+		if updated != 1 {
+			return domain.Request{}, false, errors.New("aggregate binding is not active for this request")
+		}
+	}
+	row, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	request := requestFromDB(row)
+	if request.PromptHash != hash || request.AggregateID != aggregateID {
+		return domain.Request{}, false, ErrPayloadConflict
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Request{}, false, err
+	}
+	return request, created, nil
+}
+
+func (s *Store) GetRequestByNaturalKey(ctx context.Context, tenantID string, agentID uuid.UUID, requestID string) (domain.Request, error) {
+	row, err := s.queries.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if err != nil {
+		return domain.Request{}, err
+	}
+	return requestFromDB(row), nil
+}
+
 func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {
 	row, err := s.queries.GetRequestForTenant(ctx, db.GetRequestForTenantParams{TenantID: tenantID, ID: id})
 	if err != nil {

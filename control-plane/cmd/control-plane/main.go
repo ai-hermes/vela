@@ -14,8 +14,10 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/api"
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
@@ -37,13 +39,15 @@ func main() {
 	}
 	defer db.Close()
 	var resolver *actor.Resolver
+	var profiles map[string]actor.Profile
+	var routerTLS *actor.RouterTLS
 	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "" {
-		profiles, err := actor.LoadProfiles(cfg.ProfilesFile)
+		profiles, err = actor.LoadProfiles(cfg.ProfilesFile)
 		if err != nil {
 			logger.Error("load actor profiles", "error", err)
 			os.Exit(1)
 		}
-		routerTLS, err := actor.LoadRouterTLS(cfg.ActorClientCert, cfg.ActorServerCA)
+		routerTLS, err = actor.LoadRouterTLS(cfg.ActorClientCert, cfg.ActorServerCA)
 		if err != nil {
 			logger.Error("load router TLS material", "error", err)
 			os.Exit(1)
@@ -122,10 +126,26 @@ func main() {
 		run("reconciler", reconciler.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
+		ateClient, err := ateapi.NewClient(cfg.AteAPIAddr, cfg.AteAPIServerName, routerTLS)
+		if err != nil {
+			logger.Error("create ate-api client", "error", err)
+			os.Exit(1)
+		}
+		defer ateClient.Close()
+		provisioner := &provision.Provisioner{
+			Store: db, Ate: ateClient, Prober: resolver, Profiles: profiles, Logger: logger,
+			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
+			DefaultAteAddr: cfg.AteAPIAddr,
+			NewAte: func(addr string) (provision.AteAPI, error) {
+				return ateapi.NewClient(addr, cfg.AteAPIServerName, routerTLS)
+			},
+		}
+		defer provisioner.Close()
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{
 				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
+				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
