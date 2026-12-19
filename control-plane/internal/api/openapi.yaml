@@ -754,6 +754,95 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/suspend:
+    post:
+      tags: [admin]
+      summary: Manually suspend an active dedicated aggregate binding
+      description: |
+        Suspends an active dedicated aggregate's Actor. Admin token or admin
+        cookie required; cookie sessions must send `X-CSRF-Token`. Returns
+        `200 {"aggregateBinding": ...}` with the updated admin view. An already
+        `suspended` aggregate is idempotent and returns `200` without an RPC.
+        Returns `404` for an unknown or cross-tenant Agent/aggregate, `409`
+        `{"error":"aggregate is not active"}` when the aggregate is not active,
+        `409` `{"error":"aggregate has in-flight requests"}` when queued or
+        admitted requests remain, `409` `{"error":"actor is busy"}` when the
+        Actor refuses prepare-sleep, and `409` if the conditional state update
+        misses concurrently. Audited as `aggregate.suspend` and counted in
+        `vela_aggregate_suspend_total{outcome}`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/AggregateIdPath'
+      responses:
+        '200':
+          description: Aggregate suspended (or already suspended)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateBindingActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/resume:
+    post:
+      tags: [admin]
+      summary: Manually resume a suspended dedicated aggregate binding
+      description: |
+        Wakes a suspended dedicated aggregate using the lease/ResumeActor/probe
+        flow so its pinned UID and Harness are verified before it becomes
+        active again. Admin token or admin cookie required; cookie sessions
+        must send `X-CSRF-Token`. Returns `200 {"aggregateBinding": ...}` with
+        the latest admin view. An already `active` aggregate is idempotent
+        (`200`, no RPC). Returns `404` for an unknown or cross-tenant
+        Agent/aggregate, `409` `{"error":"aggregate is not suspended"}` for
+        other states (`failed`, `retired`, `provisioning`, `deleting`), and
+        `503` when the Actor/ate-api resume fails. Audited as
+        `aggregate.resume` and counted in `vela_aggregate_resume_total{outcome}`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/AggregateIdPath'
+      responses:
+        '200':
+          description: Aggregate resumed (or already active)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AggregateBindingActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     bearerAuth:

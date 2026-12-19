@@ -28,6 +28,8 @@ export interface AggregateBinding {
   aggregateId: string;
   state: AggregateBindingState;
   actorName: string;
+  /** Dedicated actor generation, starting at 1. */
+  generation?: number;
   actorUid?: string;
   bindingId?: string;
   harnessId?: string;
@@ -39,6 +41,38 @@ export interface AggregateBinding {
 
 export interface AggregateBindingListResponse {
   aggregateBindings: AggregateBinding[];
+}
+
+export interface AggregateBindingActionResponse {
+  aggregateBinding: AggregateBinding;
+}
+
+export interface AgentBinding {
+  id: string;
+  tenantId: string;
+  agentId: string;
+  aggregateId?: string;
+  clusterId: string;
+  atespace: string;
+  actorName: string;
+  actorUid: string;
+  harnessId: string;
+  credentialRef: string;
+}
+
+export interface RegisterAgentInput {
+  name: string;
+  clusterId?: string;
+  atespace?: string;
+  actorName?: string;
+  credentialRef?: string;
+  isDefault?: boolean;
+  isolationPolicy?: IsolationPolicy;
+}
+
+export interface RegisterAgentResponse {
+  agent: Agent;
+  binding: AgentBinding;
 }
 
 export interface AgentListResponse {

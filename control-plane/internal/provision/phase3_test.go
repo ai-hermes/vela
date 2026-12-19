@@ -11,6 +11,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
@@ -258,5 +259,80 @@ func TestProvisionerRetireAndResetAuditMetrics(t *testing.T) {
 	}
 	if ate.deleteCalls != 0 {
 		t.Fatal("in-flight rejections deleted the actor")
+	}
+}
+
+func TestProvisionerSuspendAggregatePreconditionsAuditMetrics(t *testing.T) {
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	actorName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	bindingID := uuid.New()
+	baseRecord := domain.AggregateBindingRecord{
+		TenantID: tenantID, AgentID: agentID, AggregateID: "default",
+		DesiredActorName: actorName, Generation: 1, ActiveBindingID: &bindingID,
+	}
+
+	// Already suspended is idempotent: no actor/ate RPC, success audit.
+	record := baseRecord
+	record.State = "suspended"
+	store := &fakeStore{
+		records: []domain.AggregateBindingRecord{record},
+		view: domain.AggregateBinding{
+			TenantID: tenantID, AgentID: agentID, AggregateID: "default",
+			State: "suspended", ActorName: actorName, Generation: 1, BindingID: &bindingID,
+		},
+	}
+	ate := &fakeAte{}
+	logger, buf := jsonLogger()
+	provisioner := testProvisioner(store, ate, &fakeProber{})
+	provisioner.Logger = logger
+	beforeSuccess := testutil.ToFloat64(metrics.Default().AggregateSuspendTotal.WithLabelValues("success"))
+	if err := provisioner.SuspendAggregate(context.Background(), tenantID, agentID, "default"); err != nil {
+		t.Fatalf("idempotent suspend error = %v", err)
+	}
+	if ate.suspendCalls != 0 || store.suspendCalls != 0 {
+		t.Fatalf("idempotent suspend performed RPC/update: ate=%d store=%d", ate.suspendCalls, store.suspendCalls)
+	}
+	if got := testutil.ToFloat64(metrics.Default().AggregateSuspendTotal.WithLabelValues("success")); got != beforeSuccess+1 {
+		t.Fatalf("suspend success metric = %v, want %v", got, beforeSuccess+1)
+	}
+	entry := findAudit(auditEvents(t, buf), "aggregate.suspend", "success")
+	if entry == nil || entry["idempotent"] != true {
+		t.Fatalf("missing idempotent suspend audit: %v", auditEvents(t, buf))
+	}
+
+	// Non-active state conflicts with aggregate is not active.
+	record.State = "failed"
+	store = &fakeStore{records: []domain.AggregateBindingRecord{record}}
+	logger, buf = jsonLogger()
+	provisioner = testProvisioner(store, &fakeAte{}, &fakeProber{})
+	provisioner.Logger = logger
+	beforeFailed := testutil.ToFloat64(metrics.Default().AggregateSuspendTotal.WithLabelValues("failed"))
+	if err := provisioner.SuspendAggregate(context.Background(), tenantID, agentID, "default"); !errors.Is(err, domain.ErrAggregateNotActive) {
+		t.Fatalf("non-active suspend error = %v, want ErrAggregateNotActive", err)
+	}
+	if got := testutil.ToFloat64(metrics.Default().AggregateSuspendTotal.WithLabelValues("failed")); got != beforeFailed+1 {
+		t.Fatalf("suspend failed metric = %v, want %v", got, beforeFailed+1)
+	}
+	if findAudit(auditEvents(t, buf), "aggregate.suspend", "failure") == nil {
+		t.Fatalf("missing suspend failure audit: %v", auditEvents(t, buf))
+	}
+
+	// In-flight requests conflict before any actor RPC.
+	record.State = "active"
+	store = &fakeStore{records: []domain.AggregateBindingRecord{record}, inFlight: true}
+	ate = &fakeAte{}
+	provisioner = testProvisioner(store, ate, &fakeProber{})
+	if err := provisioner.SuspendAggregate(context.Background(), tenantID, agentID, "default"); !errors.Is(err, domain.ErrAggregateInFlight) {
+		t.Fatalf("in-flight suspend error = %v, want ErrAggregateInFlight", err)
+	}
+	if ate.suspendCalls != 0 || store.suspendCalls != 0 {
+		t.Fatalf("in-flight suspend performed RPC/update: ate=%d store=%d", ate.suspendCalls, store.suspendCalls)
+	}
+
+	// Missing aggregate propagates not found.
+	provisioner = testProvisioner(&fakeStore{}, &fakeAte{}, &fakeProber{})
+	if err := provisioner.SuspendAggregate(context.Background(), tenantID, agentID, "default"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("missing suspend error = %v, want pgx.ErrNoRows", err)
 	}
 }

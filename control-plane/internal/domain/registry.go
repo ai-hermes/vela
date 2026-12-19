@@ -125,9 +125,21 @@ const (
 // non-retired dedicated aggregate bindings.
 var ErrAggregateQuota = errors.New("aggregate quota exceeded")
 
-// ErrAggregateInFlight means a retire/reset was rejected because the aggregate
-// still has queued or admitted requests.
+// ErrAggregateInFlight means a retire/reset/suspend was rejected because the
+// aggregate still has queued or admitted requests.
 var ErrAggregateInFlight = errors.New("aggregate has in-flight requests")
+
+// ErrAggregateNotActive means a manual suspend was rejected because the
+// aggregate is not in the active state.
+var ErrAggregateNotActive = errors.New("aggregate is not active")
+
+// ErrAggregateNotSuspended means a manual resume was rejected because the
+// aggregate is not in the suspended state.
+var ErrAggregateNotSuspended = errors.New("aggregate is not suspended")
+
+// ErrAggregateStateChanged means a conditional aggregate update missed because
+// the row changed concurrently. The caller may retry or inspect the view.
+var ErrAggregateStateChanged = errors.New("aggregate state changed concurrently")
 
 type AggregateClaim struct {
 	Outcome   string

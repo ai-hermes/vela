@@ -1,20 +1,29 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { KeyRound, Plus, RefreshCw, Trash2, UserPlus } from 'lucide-react';
 import {
   ApiError,
   createTenant,
   issueKey,
   listApiKeys,
   listTenants,
+  registerAgent,
   revokeKey,
 } from '../api/client';
-import type { APIKey, IssueKeyResponse, Tenant } from '../api/types';
+import type {
+  APIKey,
+  IssueKeyResponse,
+  IsolationPolicy,
+  RegisterAgentResponse,
+  Tenant,
+} from '../api/types';
 import { useAuthStore } from '../stores/auth';
+import { useAgentsStore } from '../stores/agents';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import { Select } from '../components/ui/select';
 import {
   Table,
   TableBody,
@@ -43,6 +52,28 @@ function adminError(prefix: string, error: unknown): string {
   return `${prefix}：${errorMessage(error)}`;
 }
 
+function registerAgentError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401) {
+      return '注册 Agent 失败：管理员会话无效或已过期（401），请重新登录 admin';
+    }
+    if (error.status === 400) {
+      return `注册 Agent 失败：请求参数无效（400）：${error.message}`;
+    }
+    if (error.status === 404) {
+      return '注册 Agent 失败：租户不存在（404）';
+    }
+    if (error.status === 409) {
+      return `注册 Agent 失败：Actor 名称/身份已被占用或注册冲突（409）：${error.message}`;
+    }
+    if (error.status === 503) {
+      return `注册 Agent 失败：注册探测不可用（503）：${error.message}`;
+    }
+    return `注册 Agent 失败（HTTP ${error.status}）：${error.message}`;
+  }
+  return `注册 Agent 失败：${errorMessage(error)}`;
+}
+
 export function AdminPage() {
   const adminSession = useAuthStore((s) => s.adminSession);
   const authLoading = useAuthStore((s) => s.loading);
@@ -69,6 +100,18 @@ export function AdminPage() {
   const [keyMessage, setKeyMessage] = useState('');
   const [revokingKeyId, setRevokingKeyId] = useState('');
   const [copiedKey, setCopiedKey] = useState(false);
+  const [agentTenantId, setAgentTenantId] = useState('');
+  const [agentName, setAgentName] = useState('');
+  const [agentClusterId, setAgentClusterId] = useState('substrate');
+  const [agentAtespace, setAgentAtespace] = useState('vela-runtime');
+  const [agentActorName, setAgentActorName] = useState('');
+  const [agentCredentialRef, setAgentCredentialRef] = useState('vela');
+  const [agentIsDefault, setAgentIsDefault] = useState(false);
+  const [agentIsolationPolicy, setAgentIsolationPolicy] = useState<IsolationPolicy>('shared');
+  const [registeringAgent, setRegisteringAgent] = useState(false);
+  const [agentError, setAgentError] = useState('');
+  const [agentMessage, setAgentMessage] = useState('');
+  const [registeredAgent, setRegisteredAgent] = useState<RegisterAgentResponse | null>(null);
 
   const loadTenants = async () => {
     if (!useAuthStore.getState().adminSession) {
@@ -80,6 +123,8 @@ export function AdminPage() {
     try {
       const response = await listTenants();
       setTenants(response.tenants ?? []);
+      const firstTenant = response.tenants?.[0]?.id ?? '';
+      if (firstTenant) setAgentTenantId((current) => current || firstTenant);
     } catch (error) {
       setTenants([]);
       setTenantsError(adminError('加载租户列表失败', error));
@@ -111,6 +156,9 @@ export function AdminPage() {
       setKeys([]);
       setSelectedTenantId('');
       setIssuedKey(null);
+      setAgentError('');
+      setAgentMessage('');
+      setRegisteredAgent(null);
     }
   }, [adminLoggedIn]);
 
@@ -155,6 +203,7 @@ export function AdminPage() {
 
   const selectTenant = (tenantId: string) => {
     setSelectedTenantId(tenantId);
+    setAgentTenantId(tenantId);
     setIssuedKey(null);
     setKeyMessage('');
     setKeysError('');
@@ -221,6 +270,61 @@ export function AdminPage() {
     }
   };
 
+  const onRegisterAgent = async () => {
+    setAgentError('');
+    setAgentMessage('');
+    setRegisteredAgent(null);
+    if (!useAuthStore.getState().adminSession) {
+      setAgentError('请先登录 admin');
+      return;
+    }
+    const tenantIdForAgent = agentTenantId.trim();
+    const name = agentName.trim();
+    const clusterId = agentClusterId.trim();
+    const atespace = agentAtespace.trim();
+    if (!tenantIdForAgent) {
+      setAgentError('请输入 tenantId');
+      return;
+    }
+    if (!name) {
+      setAgentError('请输入 Agent name');
+      return;
+    }
+    if (!clusterId) {
+      setAgentError('请输入 clusterId');
+      return;
+    }
+    if (!atespace) {
+      setAgentError('请输入 atespace');
+      return;
+    }
+    setRegisteringAgent(true);
+    try {
+      const result = await registerAgent(tenantIdForAgent, {
+        name,
+        clusterId,
+        atespace,
+        actorName: agentActorName.trim() || undefined,
+        credentialRef: agentCredentialRef.trim() || undefined,
+        isDefault: agentIsDefault,
+        isolationPolicy: agentIsolationPolicy,
+      });
+      setRegisteredAgent(result);
+      setAgentMessage(`Agent ${result.agent.name} 注册成功`);
+      setAgentName('');
+      setAgentActorName('');
+      setAgentIsDefault(false);
+      const tenantSession = useAuthStore.getState().tenantSession;
+      if (tenantSession && tenantSession.tenantId === tenantIdForAgent) {
+        void useAgentsStore.getState().load();
+      }
+    } catch (error) {
+      setAgentError(registerAgentError(error));
+    } finally {
+      setRegisteringAgent(false);
+    }
+  };
+
   const copyIssuedKey = async () => {
     if (!issuedKey) return;
     try {
@@ -280,7 +384,11 @@ export function AdminPage() {
                   }}
                   autoComplete="off"
                 />
-                <Button onClick={() => void onLoginAdmin()} disabled={loginSubmitting}>
+                <Button
+                  id="admin-login-submit"
+                  onClick={() => void onLoginAdmin()}
+                  disabled={loginSubmitting}
+                >
                   {loginSubmitting ? '登录中…' : '登录'}
                 </Button>
                 <Button variant="ghost" onClick={() => setShowToken((v) => !v)}>
@@ -395,6 +503,138 @@ export function AdminPage() {
                 ))}
               </TableBody>
             </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>注册 Agent</CardTitle>
+          <CardDescription>
+            <code>POST /admin/v1/tenants/:tenantId/agents</code>。需要 admin 会话；注册会探测
+            Actor 的 CONNECT/readiness/health 身份，不会提交任务。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {!adminLoggedIn && (
+            <p className="text-sm text-muted-foreground">请先在上方登录 admin 后再注册 Agent。</p>
+          )}
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-tenant">tenantId</Label>
+              <Input
+                id="register-agent-tenant"
+                list="register-agent-tenant-options"
+                placeholder="tenant id（可从列表选择）"
+                value={agentTenantId}
+                onChange={(e) => setAgentTenantId(e.target.value)}
+              />
+              <datalist id="register-agent-tenant-options">
+                {tenants.map((tenant) => (
+                  <option key={tenant.id} value={tenant.id} />
+                ))}
+              </datalist>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-name">name</Label>
+              <Input
+                id="register-agent-name"
+                placeholder="Agent 名称（必填）"
+                value={agentName}
+                onChange={(e) => setAgentName(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-cluster">clusterId</Label>
+              <Input
+                id="register-agent-cluster"
+                value={agentClusterId}
+                onChange={(e) => setAgentClusterId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-atespace">atespace</Label>
+              <Input
+                id="register-agent-atespace"
+                value={agentAtespace}
+                onChange={(e) => setAgentAtespace(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-actor">actorName（可选，默认同 name）</Label>
+              <Input
+                id="register-agent-actor"
+                placeholder="现有 Actor 名称"
+                value={agentActorName}
+                onChange={(e) => setAgentActorName(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-credential">credentialRef</Label>
+              <Input
+                id="register-agent-credential"
+                value={agentCredentialRef}
+                onChange={(e) => setAgentCredentialRef(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="register-agent-policy">isolationPolicy</Label>
+              <Select
+                id="register-agent-policy"
+                value={agentIsolationPolicy}
+                onChange={(e) => setAgentIsolationPolicy(e.target.value as IsolationPolicy)}
+              >
+                <option value="shared">shared（所有 aggregate 共享 Actor）</option>
+                <option value="dedicated">dedicated（每个 aggregate 独立 Actor）</option>
+              </Select>
+            </div>
+            <div className="flex items-end pb-2">
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  id="register-agent-default"
+                  type="checkbox"
+                  className="h-4 w-4 rounded border-input"
+                  checked={agentIsDefault}
+                  onChange={(e) => setAgentIsDefault(e.target.checked)}
+                />
+                isDefault（设为租户默认 Agent）
+              </label>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              id="register-agent-submit"
+              onClick={() => void onRegisterAgent()}
+              disabled={!adminLoggedIn || registeringAgent}
+            >
+              <UserPlus className="h-4 w-4" />
+              {registeringAgent ? '注册中…' : '注册 Agent'}
+            </Button>
+          </div>
+          {agentError && (
+            <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+              {agentError}
+            </div>
+          )}
+          {agentMessage && (
+            <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+              {agentMessage}
+            </div>
+          )}
+          {registeredAgent && (
+            <div className="space-y-1 rounded-md border bg-muted/30 p-3 text-xs">
+              <div>
+                agentId：<code className="rounded bg-muted px-1">{registeredAgent.agent.id}</code> ·
+                isolationPolicy：
+                <code className="rounded bg-muted px-1">{registeredAgent.agent.isolationPolicy}</code>
+              </div>
+              <div>
+                binding：clusterId={registeredAgent.binding.clusterId} · atespace=
+                {registeredAgent.binding.atespace} · actorName=
+                {registeredAgent.binding.actorName} · actorUid={registeredAgent.binding.actorUid} ·
+                harnessId={registeredAgent.binding.harnessId}
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>

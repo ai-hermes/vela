@@ -12,7 +12,9 @@
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "playwright test",
+    "test:e2e:list": "playwright test --list"
   },
   "dependencies": {
     "class-variance-authority": "0.7.1",
@@ -25,6 +27,7 @@
     "zustand": "5.0.8"
   },
   "devDependencies": {
+    "@playwright/test": "1.57.0",
     "@tailwindcss/postcss": "4.1.17",
     "@types/node": "24.10.0",
     "@types/react": "19.2.14",

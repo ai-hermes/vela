@@ -1,5 +1,6 @@
 import type {
   AdminLoginResponse,
+  AggregateBindingActionResponse,
   AggregateBindingListResponse,
   AgentListResponse,
   AgentResponse,
@@ -7,6 +8,8 @@ import type {
   CreateTenantResponse,
   IssueKeyResponse,
   LogoutScope,
+  RegisterAgentInput,
+  RegisterAgentResponse,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
@@ -276,5 +279,77 @@ export function patchAgentEnabled(
       auth: 'admin',
       body: { enabled },
     },
+  );
+}
+
+
+function aggregateBindingPath(
+  tenantId: string,
+  agentId: string,
+  aggregateId: string,
+): string {
+  return `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents/${encodeURIComponent(agentId)}/aggregate-bindings/${encodeURIComponent(aggregateId)}`;
+}
+
+export function suspendAggregateBinding(
+  tenantId: string,
+  agentId: string,
+  aggregateId: string,
+): Promise<AggregateBindingActionResponse> {
+  return apiFetch<AggregateBindingActionResponse>(
+    `${aggregateBindingPath(tenantId, agentId, aggregateId)}/suspend`,
+    { method: 'POST', auth: 'admin' },
+  );
+}
+
+export function resumeAggregateBinding(
+  tenantId: string,
+  agentId: string,
+  aggregateId: string,
+): Promise<AggregateBindingActionResponse> {
+  return apiFetch<AggregateBindingActionResponse>(
+    `${aggregateBindingPath(tenantId, agentId, aggregateId)}/resume`,
+    { method: 'POST', auth: 'admin' },
+  );
+}
+
+export function retireAggregateBinding(
+  tenantId: string,
+  agentId: string,
+  aggregateId: string,
+): Promise<AggregateBindingActionResponse> {
+  return apiFetch<AggregateBindingActionResponse>(
+    `${aggregateBindingPath(tenantId, agentId, aggregateId)}/retire`,
+    { method: 'POST', auth: 'admin' },
+  );
+}
+
+export function resetAggregateBinding(
+  tenantId: string,
+  agentId: string,
+  aggregateId: string,
+): Promise<AggregateBindingActionResponse> {
+  return apiFetch<AggregateBindingActionResponse>(
+    `${aggregateBindingPath(tenantId, agentId, aggregateId)}/reset`,
+    { method: 'POST', auth: 'admin' },
+  );
+}
+
+export function registerAgent(
+  tenantId: string,
+  input: RegisterAgentInput,
+): Promise<RegisterAgentResponse> {
+  const body: RegisterAgentInput = {
+    name: input.name,
+    clusterId: input.clusterId,
+    atespace: input.atespace,
+    credentialRef: input.credentialRef,
+    isDefault: input.isDefault,
+    isolationPolicy: input.isolationPolicy,
+  };
+  if (input.actorName) body.actorName = input.actorName;
+  return apiFetch<RegisterAgentResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents`,
+    { method: 'POST', auth: 'admin', body },
   );
 }

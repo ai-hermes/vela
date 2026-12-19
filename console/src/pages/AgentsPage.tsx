@@ -1,12 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { ApiError, listAggregateBindings, patchAgentEnabled } from '../api/client';
+import {
+  ApiError,
+  listAggregateBindings,
+  patchAgentEnabled,
+  resetAggregateBinding,
+  retireAggregateBinding,
+  resumeAggregateBinding,
+  suspendAggregateBinding,
+} from '../api/client';
 import type { Agent, AggregateBinding } from '../api/types';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import {
   aggregateBindingStateMeta,
+  availableBindingActions,
+  bindingActionConfirm,
+  bindingActionDisabledReason,
+  bindingActionLabel,
   describeAggregateBindingsError,
+  describeBindingActionError,
   normalizeIsolationPolicy,
+  type AggregateBindingAction,
 } from '../lib/aggregateBindings';
 import { useAuthStore } from '../stores/auth';
 import { useAgentsStore } from '../stores/agents';
@@ -46,18 +60,34 @@ export function AgentsPage() {
   const [toggleMessage, setToggleMessage] = useState('');
   const [expandedAgentId, setExpandedAgentId] = useState('');
   const [bindingsPanel, setBindingsPanel] = useState<BindingsPanelState | null>(null);
+  const [actionPending, setActionPending] = useState<{
+    agentId: string;
+    aggregateId: string;
+    action: AggregateBindingAction;
+  } | null>(null);
+  const [actionError, setActionError] = useState('');
+  const [actionMessage, setActionMessage] = useState('');
   const bindingsRequestRef = useRef(0);
+  const expandedAgentIdRef = useRef('');
 
   const closeBindingsPanel = () => {
     bindingsRequestRef.current += 1;
+    expandedAgentIdRef.current = '';
     setExpandedAgentId('');
     setBindingsPanel(null);
+    setActionPending(null);
+    setActionError('');
+    setActionMessage('');
   };
 
   useEffect(() => {
     bindingsRequestRef.current += 1;
+    expandedAgentIdRef.current = '';
     setExpandedAgentId('');
     setBindingsPanel(null);
+    setActionPending(null);
+    setActionError('');
+    setActionMessage('');
     if (tenantId) void load();
     else reset();
   }, [tenantId, load, reset]);
@@ -92,10 +122,13 @@ export function AgentsPage() {
     }
   };
 
-  const loadBindings = async (agent: Agent) => {
+  const loadBindings = async (agent: Agent, options: { preserveActionMessage?: boolean } = {}) => {
     const requestId = bindingsRequestRef.current + 1;
     bindingsRequestRef.current = requestId;
+    expandedAgentIdRef.current = agent.id;
     setExpandedAgentId(agent.id);
+    setActionError('');
+    if (!options.preserveActionMessage) setActionMessage('');
     if (!adminSession) {
       setBindingsPanel({ agentId: agent.id, loading: false, bindings: [], error: '' });
       return;
@@ -118,6 +151,57 @@ export function AgentsPage() {
         bindings: [],
         error: describeAggregateBindingsError(err),
       });
+    }
+  };
+
+  const runBindingAction = async (
+    agent: Agent,
+    binding: AggregateBinding,
+    action: AggregateBindingAction,
+  ) => {
+    if (!adminSession) {
+      setActionError('请先在 Admin 页登录 admin');
+      return;
+    }
+    if (!window.confirm(bindingActionConfirm(action, binding))) return;
+    setActionPending({ agentId: agent.id, aggregateId: binding.aggregateId, action });
+    setActionError('');
+    setActionMessage('');
+    try {
+      switch (action) {
+        case 'suspend':
+          await suspendAggregateBinding(agent.tenantId, agent.id, binding.aggregateId);
+          break;
+        case 'resume':
+          await resumeAggregateBinding(agent.tenantId, agent.id, binding.aggregateId);
+          break;
+        case 'retire':
+          await retireAggregateBinding(agent.tenantId, agent.id, binding.aggregateId);
+          break;
+        case 'reset':
+          await resetAggregateBinding(agent.tenantId, agent.id, binding.aggregateId);
+          break;
+      }
+      if (expandedAgentIdRef.current !== agent.id) return;
+      await loadBindings(agent, { preserveActionMessage: true });
+      if (expandedAgentIdRef.current !== agent.id) return;
+      setActionMessage(
+        `${bindingActionLabel(action)} 成功：aggregate「${binding.aggregateId}」已更新`,
+      );
+      // Refresh the Agent list too so enabled/policy state stays current.
+      void load();
+    } catch (error) {
+      if (expandedAgentIdRef.current !== agent.id) return;
+      setActionError(describeBindingActionError(action, error));
+    } finally {
+      setActionPending((current) =>
+        current &&
+        current.agentId === agent.id &&
+        current.aggregateId === binding.aggregateId &&
+        current.action === action
+          ? null
+          : current,
+      );
     }
   };
 
@@ -312,6 +396,16 @@ export function AgentsPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
+            {actionError && (
+              <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                {actionError}
+              </div>
+            )}
+            {actionMessage && (
+              <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+                {actionMessage}
+              </div>
+            )}
             {!adminSession ? (
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 未登录 admin：查看 aggregate bindings 需要 admin 会话，请先到 Admin 页登录。
@@ -332,17 +426,24 @@ export function AgentsPage() {
                   <TableRow>
                     <TableHead>aggregateId</TableHead>
                     <TableHead>state</TableHead>
+                    <TableHead>generation</TableHead>
                     <TableHead>actorName</TableHead>
                     <TableHead>actorUid</TableHead>
                     <TableHead>bindingId</TableHead>
                     <TableHead>lastActivityAt</TableHead>
                     <TableHead>lastError</TableHead>
                     <TableHead>updatedAt</TableHead>
+                    <TableHead>操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {panel.bindings.map((binding) => {
                     const meta = aggregateBindingStateMeta(binding.state);
+                    const actions = availableBindingActions(binding.state);
+                    const rowPending = actionPending?.agentId === expandedAgent.id &&
+                      actionPending?.aggregateId === binding.aggregateId
+                      ? actionPending.action
+                      : null;
                     return (
                       <TableRow key={`${binding.aggregateId}:${binding.bindingId ?? binding.actorName}`}>
                         <TableCell>
@@ -351,6 +452,7 @@ export function AgentsPage() {
                         <TableCell>
                           <Badge variant={meta.variant}>{meta.label}</Badge>
                         </TableCell>
+                        <TableCell className="text-xs">{binding.generation ?? '—'}</TableCell>
                         <TableCell>
                           <code className="break-all rounded bg-muted px-1 text-xs">
                             {binding.actorName}
@@ -391,6 +493,45 @@ export function AgentsPage() {
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                           {formatTimestamp(binding.updatedAt)}
+                        </TableCell>
+                        <TableCell>
+                          {actions.length === 0 ? (
+                            <span
+                              className="text-xs text-muted-foreground"
+                              title={bindingActionDisabledReason(binding.state)}
+                            >
+                              {binding.state === 'provisioning' || binding.state === 'deleting'
+                                ? `${binding.state} 中，操作暂不可用`
+                                : bindingActionDisabledReason(binding.state)}
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {actions.map((action) => {
+                                const label = bindingActionLabel(action);
+                                const pending = rowPending === action;
+                                const disabled =
+                                  rowPending !== null ||
+                                  !adminSession ||
+                                  panel.loading;
+                                return (
+                                  <Button
+                                    key={action}
+                                    size="sm"
+                                    variant={
+                                      action === 'retire' || action === 'reset'
+                                        ? 'outline'
+                                        : 'default'
+                                    }
+                                    disabled={disabled}
+                                    title={!adminSession ? '请先在 Admin 页登录 admin' : undefined}
+                                    onClick={() => void runBindingAction(expandedAgent, binding, action)}
+                                  >
+                                    {pending ? `${label}中…` : label}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </TableCell>
                       </TableRow>
                     );

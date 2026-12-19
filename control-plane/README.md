@@ -194,6 +194,8 @@ Admin endpoints:
 | `GET /admin/v1/tenants/:tenantId/agents` | Agents with binding details |
 | `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true`; `isolationPolicy` is immutable (`409`) |
 | `GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings` | Dedicated per-aggregate bindings (see below) |
+| `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/suspend` | Manual suspend (idempotent if already suspended; `409` if in-flight / not active / actor busy; audited `aggregate.suspend`, metric `vela_aggregate_suspend_total{outcome}`) |
+| `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume` | Manual resume (idempotent if active; `409` if not suspended; reuses lease/ResumeActor/probe UID+Harness verification; audited `aggregate.resume`, metric `vela_aggregate_resume_total{outcome}`) |
 | `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire` | Retire aggregate (409 if in-flight; idempotent; deletes Actor; keeps history) |
 | `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset` | Reset aggregate (409 if in-flight; `generation += 1`, new actor name, clean reprovision on next request; keeps history) |
 
@@ -379,6 +381,20 @@ Phase 3 lifecycle (schema v11; schema v10 adds console sessions):
   Substrate Actor, never external PG pi-durable harness data. Metrics
   `vela_aggregate_delete_total{outcome="success"|"failed"|"not_found"}` and
   audit `aggregate.delete`.
+- **Manual suspend/resume (admin)**: both return
+  `200 {"aggregateBinding":{...,"state":...,"generation":N}}`, `404` for a
+  missing agent/aggregate and `503` on ate-api/DB failures. `suspend` is
+  idempotent when already `suspended` (no RPC), calls prepare-sleep then
+  `SuspendActor` and conditionally updates `active -> suspended`, sharing the
+  actor-side helper and `vela_aggregate_suspend_total{outcome}` metric with
+  automatic idle suspension (`409 {"error":"aggregate is not active"}`,
+  `409 {"error":"aggregate has in-flight requests"}`,
+  `409 {"error":"actor is busy"}` and `409` when the conditional update misses;
+  audited `aggregate.suspend`). `resume` is idempotent when already `active`
+  (no RPC); a `suspended` aggregate reuses `Provisioner.ResumeAggregate`
+  (lease, `ResumeActor`, pinned UID/Harness probe, conditional commit to active)
+  and other states return `409 {"error":"aggregate is not suspended"}`. Cookie
+  admin sessions require `X-CSRF-Token`; tenant sessions/keys get `401`.
 - **Manual retire/reset (admin)**: both return
   `200 {"aggregateBinding":{...,"generation":N}}`, `404` for missing
   aggregate/agent, `409 {"error":"aggregate has in-flight requests"}` when
@@ -426,8 +442,8 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 
 `state ∈ provisioning|active|suspended|deleting|failed|retired`. Automatic
 suspension, failed retries, actor-loss/UID-drift recovery and automatic
-deletion are handled by the reconciler; use the admin `retire`/`reset`
-endpoints above for manual lifecycle operations. Full design and decisions:
+deletion are handled by the reconciler; use the admin `suspend`/`resume`/
+`retire`/`reset` endpoints above for manual lifecycle operations. Full design and decisions:
 [docs/dedicated-actors.md](../docs/dedicated-actors.md).
 
 ## Controlled routing configuration

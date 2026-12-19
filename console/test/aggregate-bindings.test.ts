@@ -1,10 +1,28 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ApiError, listAggregateBindings } from '../src/api/client.ts';
-import type { AggregateBindingListResponse } from '../src/api/types.ts';
+import {
+  ApiError,
+  listAggregateBindings,
+  registerAgent,
+  resetAggregateBinding,
+  retireAggregateBinding,
+  resumeAggregateBinding,
+  setCSRFTokens,
+  suspendAggregateBinding,
+} from '../src/api/client.ts';
+import type {
+  AggregateBindingActionResponse,
+  AggregateBindingListResponse,
+  RegisterAgentResponse,
+} from '../src/api/types.ts';
 import {
   aggregateBindingStateMeta,
+  availableBindingActions,
+  bindingActionConfirm,
+  bindingActionDisabledReason,
+  bindingActionLabel,
   describeAggregateBindingsError,
+  describeBindingActionError,
   normalizeIsolationPolicy,
 } from '../src/lib/aggregateBindings.ts';
 
@@ -149,4 +167,165 @@ test('listAggregateBindings surfaces 401 and 404 as ApiError with server message
       },
     );
   }
+});
+
+
+test('availableBindingActions maps each state to allowed lifecycle actions', () => {
+  assert.deepEqual(availableBindingActions('active'), ['suspend', 'retire', 'reset']);
+  assert.deepEqual(availableBindingActions('suspended'), ['resume', 'retire', 'reset']);
+  assert.deepEqual(availableBindingActions('failed'), ['retire', 'reset']);
+  assert.deepEqual(availableBindingActions('retired'), ['reset']);
+  assert.deepEqual(availableBindingActions('provisioning'), []);
+  assert.deepEqual(availableBindingActions('deleting'), []);
+  assert.match(bindingActionDisabledReason('provisioning'), /provisioning/);
+  assert.match(bindingActionDisabledReason('deleting'), /deleting/);
+  assert.match(bindingActionConfirm('suspend', { aggregateId: 'a', state: 'active' }), /在途/);
+  assert.match(bindingActionConfirm('retire', { aggregateId: 'a', state: 'active' }), /保留/);
+  assert.match(bindingActionConfirm('reset', { aggregateId: 'a', state: 'failed' }), /generation/);
+  assert.equal(bindingActionLabel('resume'), 'Resume');
+});
+
+test('describeBindingActionError gives friendly messages for 409/404/503/401', () => {
+  assert.match(
+    describeBindingActionError('suspend', new ApiError(409, 'aggregate has in-flight requests')),
+    /存在在途请求/,
+  );
+  assert.match(
+    describeBindingActionError('suspend', new ApiError(409, 'aggregate is not active')),
+    /不是 active/,
+  );
+  assert.match(
+    describeBindingActionError('resume', new ApiError(409, 'aggregate is not suspended')),
+    /不是 suspended/,
+  );
+  assert.match(
+    describeBindingActionError('suspend', new ApiError(409, 'actor is busy')),
+    /actor is busy/,
+  );
+  assert.match(
+    describeBindingActionError('reset', new ApiError(404, 'resource not found')),
+    /不存在（404）/,
+  );
+  assert.match(
+    describeBindingActionError('retire', new ApiError(503, 'operation unavailable')),
+    /暂不可用（503）/,
+  );
+  assert.match(
+    describeBindingActionError('suspend', new ApiError(401, 'unauthorized')),
+    /管理员会话无效/,
+  );
+});
+
+test('binding action clients POST admin paths with CSRF and cookie credentials', async () => {
+  setCSRFTokens({ admin: 'admin-csrf' });
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const actionResponse: AggregateBindingActionResponse = {
+    aggregateBinding: {
+      tenantId: 'vela',
+      agentId: 'agent-1',
+      aggregateId: 'agg/1 x',
+      state: 'suspended',
+      actorName: 'agg-1',
+      generation: 2,
+      createdAt: '2026-12-19T00:00:00Z',
+      updatedAt: '2026-12-19T00:00:00Z',
+    },
+  };
+  const fakeFetch: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(JSON.stringify(actionResponse), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    await withFetchStub(fakeFetch, async () => {
+      await suspendAggregateBinding('tenant a/b', 'agent/1', 'agg/1 x');
+      await resumeAggregateBinding('vela', 'agent-1', 'agg-1');
+      await retireAggregateBinding('vela', 'agent-1', 'agg-1');
+      await resetAggregateBinding('vela', 'agent-1', 'agg-1');
+    });
+  } finally {
+    setCSRFTokens({ admin: null });
+  }
+  assert.equal(calls.length, 4);
+  const basePath =
+    '/api/admin/v1/tenants/tenant%20a%2Fb/agents/agent%2F1/aggregate-bindings/agg%2F1%20x';
+  assert.equal(calls[0].url, `${basePath}/suspend`);
+  assert.equal(calls[1].url, '/api/admin/v1/tenants/vela/agents/agent-1/aggregate-bindings/agg-1/resume');
+  assert.equal(calls[2].url, '/api/admin/v1/tenants/vela/agents/agent-1/aggregate-bindings/agg-1/retire');
+  assert.equal(calls[3].url, '/api/admin/v1/tenants/vela/agents/agent-1/aggregate-bindings/agg-1/reset');
+  for (const call of calls) {
+    assert.equal(call.init?.method, 'POST');
+    assert.equal(call.init?.credentials, 'include');
+    const headers = (call.init?.headers ?? {}) as Record<string, string>;
+    assert.equal(headers['X-CSRF-Token'], 'admin-csrf');
+    assert.equal(headers.Authorization, undefined);
+  }
+});
+
+test('registerAgent posts the admin registration payload and returns agent+binding', async () => {
+  setCSRFTokens({ admin: 'admin-csrf' });
+  const response: RegisterAgentResponse = {
+    agent: {
+      id: 'agent-new',
+      tenantId: 'vela',
+      name: 'assistant-a',
+      enabled: true,
+      isDefault: false,
+      isolationPolicy: 'dedicated',
+      createdAt: '2026-12-19T00:00:00Z',
+    },
+    binding: {
+      id: 'binding-new',
+      tenantId: 'vela',
+      agentId: 'agent-new',
+      clusterId: 'substrate',
+      atespace: 'vela-runtime',
+      actorName: 'assistant-a',
+      actorUid: 'uid-1',
+      harnessId: 'substrate-lab:vela-runtime/assistant-a',
+      credentialRef: 'vela',
+    },
+  };
+  let capturedUrl = '';
+  let capturedInit: RequestInit | undefined;
+  const fakeFetch: typeof fetch = async (input, init) => {
+    capturedUrl = String(input);
+    capturedInit = init;
+    return new Response(JSON.stringify(response), {
+      status: 201,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    const result = await withFetchStub(fakeFetch, () =>
+      registerAgent('tenant a/b', {
+        name: 'assistant-a',
+        clusterId: 'substrate',
+        atespace: 'vela-runtime',
+        actorName: '',
+        credentialRef: 'vela',
+        isDefault: false,
+        isolationPolicy: 'dedicated',
+      }),
+    );
+    assert.deepEqual(result, response);
+  } finally {
+    setCSRFTokens({ admin: null });
+  }
+  assert.equal(capturedUrl, '/api/admin/v1/tenants/tenant%20a%2Fb/agents');
+  assert.equal(capturedInit?.method, 'POST');
+  assert.equal(capturedInit?.credentials, 'include');
+  const headers = (capturedInit?.headers ?? {}) as Record<string, string>;
+  assert.equal(headers['X-CSRF-Token'], 'admin-csrf');
+  const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown>;
+  assert.deepEqual(body, {
+    name: 'assistant-a',
+    clusterId: 'substrate',
+    atespace: 'vela-runtime',
+    credentialRef: 'vela',
+    isDefault: false,
+    isolationPolicy: 'dedicated',
+  });
 });

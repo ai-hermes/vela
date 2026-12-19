@@ -92,12 +92,14 @@ func TestOpenAPICoversRouterRoutes(t *testing.T) {
 		"/v1/requests/{id}/events":              {"get"},
 		"/admin/v1/tenants":                     {"get", "post"},
 		"/admin/v1/tenants/{tenantId}/api-keys": {"get", "post"},
-		"/admin/v1/tenants/{tenantId}/api-keys/{keyId}":                                         {"delete"},
-		"/admin/v1/tenants/{tenantId}/agents":                                                   {"get", "post"},
-		"/admin/v1/tenants/{tenantId}/agents/{agentId}":                                         {"patch"},
-		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings":                      {"get"},
-		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/retire": {"post"},
-		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/reset":  {"post"},
+		"/admin/v1/tenants/{tenantId}/api-keys/{keyId}":                                          {"delete"},
+		"/admin/v1/tenants/{tenantId}/agents":                                                    {"get", "post"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}":                                          {"patch"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings":                       {"get"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/retire":  {"post"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/reset":   {"post"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/suspend": {"post"},
+		"/admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/resume":  {"post"},
 	}
 	for path, methods := range required {
 		item, ok := spec.Paths[path]

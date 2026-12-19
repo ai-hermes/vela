@@ -112,8 +112,9 @@ func main() {
 		}
 		defer ateClient.Close()
 		provisioner = &provision.Provisioner{
-			Store: db, Ate: ateClient, Prober: resolver, Profiles: profiles, Logger: logger,
+			Store: db, Ate: ateClient, Prober: resolver, Resolver: resolver, Profiles: profiles, Logger: logger,
 			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
+			PrepareTimeout:        cfg.SuspendPrepareTimeout,
 			MaxAggregatesPerAgent: cfg.MaxAggregatesPerAgent,
 			RetryBase:             cfg.FailedRetryBase,
 			RetryMax:              cfg.FailedRetryMax,

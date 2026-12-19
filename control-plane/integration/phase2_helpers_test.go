@@ -395,7 +395,7 @@ func newPhase2Env(t *testing.T, maxAggregates int) *phase2Env {
 	}
 	t.Cleanup(resolver.Close)
 	provisioner := &provision.Provisioner{
-		Store: db, Ate: ate, Prober: stubProber{stub: stub}, Profiles: profiles,
+		Store: db, Ate: ate, Prober: stubProber{stub: stub}, Resolver: resolver, Profiles: profiles,
 		Logger: logger, Lease: time.Minute, WaitPoll: 5 * time.Millisecond,
 		MaxAggregatesPerAgent: maxAggregates,
 		RetryBase:             30 * time.Second,
