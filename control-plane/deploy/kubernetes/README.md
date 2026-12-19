@@ -10,6 +10,13 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
   control plane reaches the router's mTLS `connect-tls` listener on port 8444
   with its Pod identity, so the install must be given
   `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
+- **Dedicated actors (phase 1)**: the `vela-control-plane` namespace carries
+  the label `ate.dev/api-access: "true"` (already in `control-plane.yaml`),
+  the API pod's `allow-api` NetworkPolicy allows TCP 443 to `ate-system` /
+  `app: ate-api-server`, and the `vela-runtime` atespace grants the control
+  plane's Pod identity `editor` via an AccessPolicy. Without the AccessPolicy,
+  ate-api answers `PermissionDenied`. Phase 1 only the API pod calls ate-api;
+  dispatcher/reconciler egress to `ate-api-server` stays closed until phase 2.
 - **A CNI that enforces NetworkPolicy** (Calico is verified). The manifests
   below ship `default-deny` plus per-component allowances, and Substrate's
   WorkerPool NetworkPolicy depends on the same enforcement.
@@ -29,7 +36,9 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 
 Control-plane components use a non-root, read-only-root image pinned by digest.
 They **do not migrate on startup**: the schema must already be at the version
-the binary expects (currently **v5**).
+the binary expects (currently **v8**, dedicated actors: `agents.isolation_policy`,
+`actor_bindings.aggregate_id` + partial unique indexes, `aggregate_bindings`).
+Run the migration Job `control-plane-migrate-v8` from `migrate.yaml`.
 
 Create `control-plane-secrets` and `pg-tls` out of band:
 
@@ -106,29 +115,121 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 `control-plane-routing` holds:
 
 - `profiles.json`: the controlled router profile (router address, port, allowed
-  atespaces, credential reference).
+  atespaces, credential reference). For dedicated actors the `substrate` profile
+  also carries:
+  - `ateApiAddr`: `api.ate-system.svc:443` (overrides
+    `CONTROL_ATE_API_ADDR`; TLS ServerName defaults to
+    `CONTROL_ATE_API_SERVER_NAME=api.ate-system.svc`, dialed as
+    `dns:///api.ate-system.svc:443` with `round_robin`);
+  - `actorTemplate`: `runtime-v9`, the ActorTemplate used for lazily created
+    per-aggregate Actors;
+  - `egressRules`: the per-Actor EgressPolicy template, two `tlsPassthrough`
+    rules — PostgreSQL 5432 exact SNI
+    `pg-direct-tls.vela-runtime.svc.cluster.local` and LLM host 443 exact
+    hostname `agentgateway-aii.datarangers-onpremise.volces.com`.
 - `bootstrap.json`: the mapping the migration Job uses to register the tenant
   and the `runtime-1` Agent from the authenticated Actor probe. It does not
   carry or import any API key.
+
+## Dedicated actors prerequisites
+
+1. **Namespace label** — `vela-control-plane` must have
+   `ate.dev/api-access: "true"` (included in `control-plane.yaml`; verify with
+   `kubectl get ns vela-control-plane --show-labels`).
+2. **atespace AccessPolicy** — grant the control plane's Pod identity `editor`
+   on atespace `vela-runtime` (run with a personal token, see note below):
+
+   ```bash
+   kubectl-ate --context kind-substrate --token-file "$HOME/.ate/token" \
+     create access-policy -a vela-runtime -f - <<'EOF'
+   members:
+     - user:spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
+   role: editor
+   EOF
+   ```
+
+   Do **not** use a shared `ate-client` ServiceAccount token in production;
+   use an individual user token (`--token-file`) so the grant is attributable
+   and revocable. The `--context` is the lab context (`kind-substrate`).
+3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
+   `actorTemplate`, and `egressRules` (see above); keep
+   `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
+4. **Schema v8** — run the `control-plane-migrate-v8` Job from `migrate.yaml`
+   before starting the control-plane deployments.
+5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
+   active aggregate count (plus Agent-level Actors). Scale the workerpool
+   `replicas` to the expected active aggregates:
+   `kubectl -n vela-runtime patch workerpool runtime --type=merge -p '{"spec":{"replicas":8}}'`.
+   When capacity is exhausted, `CreateActor`/`ResumeActor` returns
+   `ResourceExhausted` and the tenant request fails with retryable
+   `503 {"error":"dedicated actor provisioning is unavailable"}` (no request
+   row is written).
 
 ## Fresh deployment
 
 1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
 2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`). It registers the bootstrap tenant/Agent and records
-   versioned migrations under one advisory-locked transaction.
+   Job (`migrate.yaml`, `control-plane-migrate-v8`). It registers the bootstrap
+   tenant/Agent and records versioned migrations under one advisory-locked
+   transaction.
 3. Issue a tenant API key through the admin API
    (`POST /admin/v1/tenants/vela/api-keys`, plaintext returned once), then
    start the four deployments.
 4. Register further Agents with `POST /admin/v1/tenants/:tenantId/agents`;
-   registration probes an existing Substrate Actor.
+   registration probes an existing Substrate Actor. For per-aggregate
+   isolation add `"isolationPolicy": "dedicated"` (default `"shared"`):
+
+   ```json
+   {
+     "name": "assistant-dedicated",
+     "clusterId": "substrate",
+     "atespace": "vela-runtime",
+     "actorName": "runtime-routing-3",
+     "credentialRef": "vela",
+     "isDefault": false,
+     "isolationPolicy": "dedicated"
+   }
+   ```
+
+   `isolationPolicy` is immutable after registration (`PATCH` with it returns
+   `409`); switch policies by registering a new Agent.
+5. Inspect per-aggregate bindings (admin token required):
+
+   ```bash
+   curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" \
+     "$BASE/admin/v1/tenants/vela/agents/$AGENT_ID/aggregate-bindings" | jq .
+   ```
+
+   Each entry shows `aggregateId`, `state`, `actorName`, optional `actorUid`,
+   `bindingId`, `harnessId`, `lastActivityAt`, `lastError`.
+
+## Phase 1 cleanup (manual)
+
+Phase 1 does **not** auto-suspend or auto-delete Actors and does not run a
+reclaiming reconciler. A crashed `provisioning` placeholder row is taken over
+by the next request for that aggregate once its lease expires
+(`CONTROL_PROVISION_LEASE`, default 90s). To clean up manually, confirm no
+in-flight requests for the aggregate, then suspend or delete the Actor:
+
+```bash
+kubectl-ate --context kind-substrate suspend actor <actor-name> -a vela-runtime
+kubectl-ate --context kind-substrate delete actor <actor-name> -a vela-runtime
+```
+
+and update `vela.aggregate_bindings.state` to `suspended` / `retired`. Deleting
+an Actor does not delete its pi-durable harness state in the runtime
+PostgreSQL; recreating the same name reattaches that state (deterministic
+naming, phase 3 adds generation). Old binding rows and their historical
+requests are kept; queued/admitted requests on an old binding retry per the
+Dispatcher until they fail.
 
 ## Updating a release
 
 1. Let CI build and push the new image, then pin its digest in both
    `control-plane.yaml` and `migrate.yaml`.
-2. Scale the four deployments to 0, run the migration Job with the new image,
-   and verify the schema version before starting them again.
+2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
+   currently `control-plane-migrate-v8`) with the new image, and verify the
+   schema version before starting them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is
    suspended; see `runtime/deploy/substrate/README.md` for the Actor UID

@@ -63,9 +63,17 @@ kubectl-ate resume actor runtime-1 -a vela-runtime
 
 Notes:
 
-- The egress policy names the PostgreSQL ClusterIP Service's exact DNS name.
-  v1.1.0 decides passthrough on the ClientHello SNI, so a bare `"*"` is no
-  longer needed and should not be used.
+- `deploy/substrate/egress-policy.json` contains two `tlsPassthrough` rules:
+  1. PostgreSQL 5432 by exact SNI
+     (`pg-direct-tls.vela-runtime.svc.cluster.local`, port 5432);
+  2. the LLM host by exact hostname
+     (`agentgateway-aii.datarangers-onpremise.volces.com`, port 443).
+  v1.1.0 decides passthrough on the ClientHello SNI, so a bare `"*"` is not
+  needed and must not be used. Each Actor gets its own EgressPolicy created
+  by the control plane (it is not inherited from another Actor); the rules
+  template is the `egressRules` field of the control-plane cluster profile
+  (`control-plane/deploy/kubernetes/control-plane.yaml`), kept in sync with
+  this file.
 - WorkerPool capacity: a worker schedules Actors against its
   `template.resources.limits`, so one 1000m/1Gi worker holds one 1000m Actor at
   a time and concurrent Actor capacity is `replicas × per-worker capacity`.

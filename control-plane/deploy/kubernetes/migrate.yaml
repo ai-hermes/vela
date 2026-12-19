@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: control-plane-migrate-v5
+  name: control-plane-migrate-v8
   namespace: vela-control-plane
 spec:
   backoffLimit: 0
