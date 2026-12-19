@@ -1,12 +1,44 @@
 export type RequestStatus = 'queued' | 'admitted' | 'completed' | 'failed';
 
+export type IsolationPolicy = 'shared' | 'dedicated';
+
 export interface Agent {
   id: string;
   tenantId: string;
   name: string;
   enabled: boolean;
   isDefault: boolean;
+  /** Missing/unknown values are treated as `shared` by the UI. */
+  isolationPolicy?: IsolationPolicy;
   createdAt: string;
+}
+
+export type AggregateBindingState =
+  | 'provisioning'
+  | 'active'
+  | 'suspended'
+  | 'deleting'
+  | 'failed'
+  | 'retired';
+
+/** Dedicated actor binding for one aggregate of a dedicated Agent. */
+export interface AggregateBinding {
+  tenantId: string;
+  agentId: string;
+  aggregateId: string;
+  state: AggregateBindingState;
+  actorName: string;
+  actorUid?: string;
+  bindingId?: string;
+  harnessId?: string;
+  lastActivityAt?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AggregateBindingListResponse {
+  aggregateBindings: AggregateBinding[];
 }
 
 export interface AgentListResponse {

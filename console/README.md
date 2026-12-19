@@ -38,8 +38,18 @@ npm run dev
   上一页/下一页；后端接口未部署时优雅展示错误。点击 id 进入请求详情。
 - `/requests/:id`：`GET /v1/requests/:id` 请求详情页（含完整 prompt 与复制按钮、answer、
   failure、lastError，原始 result 仅折叠诊断显示），支持刷新与返回列表；404/错误单独提示。
-- `/agents`：`GET /v1/agents` 列表；配置 admin token 后可通过行内按钮启用/禁用
+- `/agents`：`GET /v1/agents` 列表，展示 `isolationPolicy` 列（`shared` / `dedicated`；缺失时按
+  `shared` 处理）；配置 admin token 后可通过行内按钮启用/禁用
   （`PATCH /admin/v1/tenants/:tenantId/agents/:agentId`）。
+  - `dedicated` Agent 会为每个 aggregate 懒创建独立 Actor（首次请求时创建），行内提供
+    「查看 aggregates」入口展开 aggregate bindings 面板
+    （`GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings`，需 admin token）。
+  - 面板展示 aggregateId / state（Badge 区分 active、provisioning、suspended、failed、
+    deleting/retired）/ actorName / actorUid / bindingId / lastActivityAt / lastError /
+    updatedAt；支持刷新与关闭。未配置 admin token 时提示且不发请求；空状态提示「暂无
+    aggregate binding（首个请求时懒创建）」；401 提示管理员 token 无效或未授权，404 提示
+    Agent 不存在或不属于该租户。切换 Agent、刷新 Agent 列表或关闭面板会清理旧数据与错误。
+  - `shared` Agent 不显示 aggregate bindings 入口。
 - `/admin`：admin token → 租户列表/创建（`POST /admin/v1/tenants`）、API key 列表/签发
   （`POST .../api-keys`，明文 key 仅展示一次且不持久化）/撤销（`DELETE .../api-keys/:keyId`），
   401/404 友好提示。
@@ -50,7 +60,7 @@ npm run dev
 npm run dev        # 开发服务器（含 /api 代理）
 npm run build      # tsc --noEmit && vite build
 npm run typecheck  # tsc --noEmit
-npm test           # node:test 运行 SSE 解析器单测
+npm test           # node:test 运行 SSE 解析器与 aggregate bindings 单测
 ```
 
 ## 目录
@@ -61,5 +71,5 @@ src/
   stores/       auth（sessionStorage token）、agents、playground（Zustand）
   components/   Layout、StatusBadge、TokenRequired、ui/（button/input/textarea/card/badge/select/table/label）
   pages/        PlaygroundPage、RequestsPage、RequestDetailPage、AgentsPage、AdminPage
-test/           sse.test.ts
+test/           sse.test.ts、aggregate-bindings.test.ts
 ```
