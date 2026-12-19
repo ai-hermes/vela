@@ -75,6 +75,26 @@ This proves the "prepare then sleep" contract. Freezing a snapshot that
 contains live PG connections and a Harness without calling `/prepare-sleep`
 is still not declared safe.
 
+## Actor workspace and durable volumes
+
+The runtime installs the full pi coding tool set (`read`/`write`/`edit`/`bash`, `tool_search`,
+and `codemode`) for real models. Each conversation runs in its own directory under
+`VELA_WORKSPACE_ROOT` (default `$HOME/workspace`):
+
+```text
+$VELA_WORKSPACE_ROOT/<conversationId>/
+```
+
+The directory is created recursively on first tool use, and one `NodeExecutionEnv` per
+conversation is cached for the runtime's lifetime; its child processes are killed on dispose.
+The Actor template should set `VELA_WORKSPACE_ROOT` to a mounted durable volume so files written
+by `bash`/`write`/`edit`/`codemode` survive suspend/resume. On the kind experiment the default
+`$HOME/workspace` lives in the Actor's writable layer and is lost on suspend; mounting a volume
+and pointing the variable at it is a follow-up, not part of the checks above.
+
+The earlier round-trip output `length=N` comes from the deterministic test-only `echo` tool; real
+acceptance must exercise `read`/`write`/`bash`/`codemode` under an AgentGateway model.
+
 ## Retired patches
 
 The earlier snapshots (`b5c09f0` and the local bundle built from it) needed

@@ -1,16 +1,69 @@
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, Harness, LiveDoc, defineDocFamily,
-  type Conversation, type ConversationId, type DocumentWatch,
-  type LiveState, type Submission, type SubmissionId, type ToolSlot,
+  type Conversation, type ConversationId, type DocumentWatch, type EnvTarget,
+  type LiveState, type Registry, type Submission, type SubmissionId, type ToolSlot,
 } from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
-import { assertModelCredentials, selectedModel, type ModelSelection } from "./llm.js";
+import { workspaceRoot } from "./config.js";
+import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProviders, selectedModel, type ModelSelection } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
+import { createProductionRegistry } from "./tools.js";
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
+}
+
+/** Factory for per-conversation execution environments; see {@link createExecutionEnvironments}. */
+export type ExecutionEnvironmentFactory = {
+  get(target: EnvTarget): Promise<ExecutionEnv>;
+  cleanup(context: Context): Promise<void>;
+};
+
+/**
+ * One `NodeExecutionEnv` per conversation, rooted at `<root>/<conversationId>` (`root` defaults to
+ * `workspaceRoot()`, i.e. `$VELA_WORKSPACE_ROOT` or `$HOME/workspace`). Conversation directories
+ * are created on first use (recursively, so the root too) and environments are cached by
+ * `conversationId` so concurrent and repeated calls share one instance. `cleanup` kills child
+ * processes any environment still runs; it is best-effort and never fails the caller.
+ */
+export function createExecutionEnvironments(root: string = workspaceRoot()): ExecutionEnvironmentFactory {
+  const environments = new Map<string, Promise<NodeExecutionEnv>>();
+  const ensure = (conversationId: ConversationId): Promise<NodeExecutionEnv> => {
+    const key = String(conversationId);
+    let pending = environments.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const cwd = join(root, key);
+        await mkdir(cwd, { recursive: true });
+        return new NodeExecutionEnv({
+          cwd,
+          shellPath: process.env.SHELL || "/bin/bash",
+          shellEnv: process.env,
+        });
+      })();
+      // Never cache a failed initialization; the next call retries.
+      pending.catch(() => environments.delete(key));
+      environments.set(key, pending);
+    }
+    return pending;
+  };
+  return {
+    get: (target) => ensure(target.conversationId),
+    async cleanup(context) {
+      const pending = [...environments.values()];
+      environments.clear();
+      await Promise.allSettled(pending.map(async (entry) => {
+        try { await (await entry).cleanup(context); } catch { /* best effort */ }
+      }));
+    },
+  };
 }
 
 export interface ProgressTool {
@@ -311,6 +364,8 @@ export class AgentRuntime {
   private tail: Promise<unknown> = Promise.resolve();
   private epoch?: number;
   private selection?: ModelSelection;
+  private environments?: ExecutionEnvironmentFactory;
+  private dependencies?: Promise<{ models: MutableModels; registry: Registry }>;
 
   constructor(private options: {
     connection: PoolConfig;
@@ -326,6 +381,27 @@ export class AgentRuntime {
     const next = this.tail.then(fn);
     this.tail = next.catch(() => {});
     return next;
+  }
+
+  /**
+   * Build the model catalog and tool registry once per runtime and reuse them: the image worker
+   * and QuickJS/sandbox initialization must not run per conversation. The deterministic provider
+   * gets the `echo` registry; every real model gets the full pi production registry. A failed
+   * build is not cached, so a later open can retry.
+   */
+  private dependencyBundle(selection: ModelSelection): Promise<{ models: MutableModels; registry: Registry }> {
+    if (this.dependencies) return this.dependencies;
+    const pending = (async () => {
+      if (selection.provider === DETERMINISTIC_PROVIDER) {
+        return deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+      }
+      const models = createModels();
+      installConfiguredProviders(models);
+      return { models, registry: await createProductionRegistry() };
+    })();
+    pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
+    this.dependencies = pending;
+    return pending;
   }
 
   health() {
@@ -347,17 +423,21 @@ export class AgentRuntime {
         });
         const storage = await this.pool.open(this.options.harnessId);
         this.epoch = storage.fencingToken;
+        const selection = selectedModel();
+        this.selection = selection;
+        const environments = this.environments ??= createExecutionEnvironments();
+        let harness: Harness;
         try {
-          this.harness = await Harness.open(storage, {
-            ...deterministicDependencies(this.options.hold, this.options.event ?? (() => {})),
+          harness = await Harness.open(storage, {
+            ...(await this.dependencyBundle(selection)),
+            env: (target) => environments.get(target),
           }, ctx);
         } catch (error) {
           await storage.close(ctx);
           throw error;
         }
-        const h = this.harness;
-        const selection = selectedModel();
-        this.selection = selection;
+        this.harness = harness;
+        const h = harness;
         const root = await h.root(ctx, {
           agent: { model: { provider: selection.provider, modelId: selection.modelId } },
         });
@@ -490,9 +570,15 @@ export class AgentRuntime {
   private async dispose() {
     const h = this.harness;
     const p = this.pool;
+    const environments = this.environments;
     this.harness = undefined;
     this.pool = undefined;
     try { await h?.close(ctx); }
-    finally { await p?.close(); }
+    finally {
+      try { await p?.close(); }
+      // Best-effort: kill child processes the per-conversation environments still run. A failure
+      // here must never block or fail closing the runtime.
+      finally { await environments?.cleanup(ctx); }
+    }
   }
 }

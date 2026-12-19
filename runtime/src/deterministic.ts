@@ -4,8 +4,8 @@ import {
   type Model,
   type ProviderStreams,
 } from "@earendil-works/pi-ai";
-import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, defineExtension, defineTool, type Registry } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { installConfiguredProviders } from "./llm.js";
 
@@ -32,22 +32,12 @@ function untilAborted(signal?: AbortSignal): Promise<never> {
   });
 }
 
-export function deterministicDependencies(hold: Hold, event: EventSink) {
-  const registry = createRegistry();
-  registry.install(defineExtension({
-    name: "vela",
-    tools: [defineTool({
-      name: "text_length",
-      description: "Count Unicode code points; pure and replay-safe, no external side effects",
-      parameters: obj({ text: str() }),
-      replay: "safe",
-      execute: async ({ text }, _api, ctx) => {
-        event("tool-started");
-        if (hold === "tool") await untilAborted(ctx.abortSignal);
-        return { output: [{ type: "text", text: `length=${Array.from(text).length}` }] };
-      },
-    })],
-  }));
+/**
+ * Models for the deterministic provider: the local `vela/deterministic` model plus every
+ * operator-configured provider, so a conversation persisted against a real model still resolves.
+ * `hold`/`event` are the fault-injection and progress hooks used by tests and demos.
+ */
+export function createDeterministicModels(hold: Hold, event: EventSink): MutableModels {
   const run: ProviderStreams["stream"] = (_model, aiCtx, options) => {
     const stream = createAssistantMessageEventStream();
     const message = (content: AssistantMessage["content"], reason: AssistantMessage["stopReason"]): AssistantMessage => ({
@@ -79,7 +69,7 @@ export function deterministicDependencies(hold: Hold, event: EventSink) {
             type: "done",
             reason: "toolUse",
             message: message([{
-              type: "toolCall", id: `length-${aiCtx.messages.length}`, name: "text_length",
+              type: "toolCall", id: `echo-${aiCtx.messages.length}`, name: "echo",
               arguments: { text },
             }], "toolUse"),
           });
@@ -105,5 +95,38 @@ export function deterministicDependencies(hold: Hold, event: EventSink) {
     api: { stream: run, streamSimple: run },
   }));
   installConfiguredProviders(models);
-  return { models, registry };
+  return models;
+}
+
+/**
+ * The deterministic registry. It contains exactly one tool, `echo`: a pure, replay-safe helper that
+ * returns `length=<code points>`. It exists for tests and local demos and must never appear in the
+ * production registry.
+ */
+export function createDeterministicRegistry(hold: Hold, event: EventSink): Registry {
+  const registry = createRegistry();
+  registry.install(defineExtension({
+    name: "vela",
+    tools: [defineTool({
+      name: "echo",
+      description: "Echo the length of the input text; pure and replay-safe, test/demo only",
+      parameters: obj({ text: str() }),
+      replay: "safe",
+      execute: async ({ text }, _api, ctx) => {
+        event("tool-started");
+        if (hold === "tool") await untilAborted(ctx.abortSignal);
+        return { output: [{ type: "text", text: `length=${Array.from(text).length}` }] };
+      },
+    })],
+  }));
+  return registry;
+}
+
+/**
+ * The deterministic dependency bundle: the local model and the `echo` registry. Used only when
+ * `selectedModel()` resolves to the deterministic provider; real models get the production
+ * registry from `tools.ts`.
+ */
+export function deterministicDependencies(hold: Hold, event: EventSink) {
+  return { models: createDeterministicModels(hold, event), registry: createDeterministicRegistry(hold, event) };
 }

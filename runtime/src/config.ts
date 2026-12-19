@@ -1,8 +1,19 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { PoolConfig } from "pg";
 
 export const LOCAL_DATABASE =
   "postgresql://vela:local-vela-only@127.0.0.1:55439/vela";
+
+/**
+ * Root directory that holds one workspace directory per conversation. `VELA_WORKSPACE_ROOT`
+ * overrides it (the Substrate Actor template points it at a mounted, durable volume); the
+ * default is `$HOME/workspace`.
+ */
+export function workspaceRoot(): string {
+  return process.env.VELA_WORKSPACE_ROOT?.trim() || join(homedir(), "workspace");
+}
 
 export function databaseConfig(): PoolConfig {
   // Deliberately never use ambient DATABASE_URL (possibly a business database).

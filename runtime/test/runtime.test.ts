@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after } from "node:test";
 import { Pool } from "pg";
@@ -18,6 +21,7 @@ import { LOCAL_DATABASE } from "../src/config.js";
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
 const schema = `vela_test_${randomUUID().replaceAll("-", "")}`;
 const token = "local-test-token-not-for-production";
+const workspaceRoot = mkdtempSync(join(tmpdir(), "vela-runtime-workspaces-"));
 const children = new Set<ChildProcess>();
 
 async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000): Promise<T> {
@@ -38,6 +42,7 @@ after(async () => {
   // Exactly the randomly generated schema this suite created, never public/business data.
   try { await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); }
   finally { await db.end(); }
+  rmSync(workspaceRoot, { recursive: true, force: true });
 });
 
 async function terminate(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
@@ -77,6 +82,8 @@ async function launch(harnessId: string, hold = "") {
     VELA_PORT: "0",
     VELA_LEASE_MS: "2000",
     VELA_TEST_HOLD: hold,
+    // Keep deterministic tool runs out of the real $HOME/workspace.
+    VELA_WORKSPACE_ROOT: workspaceRoot,
   };
   for (const name of MODEL_ENV) delete env[name];
   const child = spawn(process.execPath, ["dist/server.js"], {
@@ -486,7 +493,7 @@ test("progress stream: running tool reports elapsedMs, waiting is empty, disconn
       assert.ok(["running", "waiting"].includes(snapshot.state));
       assert.equal(typeof snapshot.updatedAt, "string");
       assert.ok(!Number.isNaN(Date.parse(snapshot.updatedAt)));
-      const tool = snapshot.tools.find((item: any) => item.name === "text_length");
+      const tool = snapshot.tools.find((item: any) => item.name === "echo");
       if (snapshot.state === "running" && tool?.status === "running") {
         assert.equal(typeof tool.elapsedMs, "number");
         assert.ok(tool.elapsedMs >= 0);
@@ -506,7 +513,7 @@ test("progress stream: running tool reports elapsedMs, waiting is empty, disconn
     }
     assert.equal(frames[0].seq, 1);
     assert.ok(frames.some((snapshot) => snapshot.state === "running"
-      && snapshot.tools.some((tool: any) => tool.name === "text_length" && tool.status === "running")));
+      && snapshot.tools.some((tool: any) => tool.name === "echo" && tool.status === "running")));
 
     const health = await actor.api("/health");
     assert.equal(health.state, "ready");
