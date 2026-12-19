@@ -81,7 +81,7 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v7, not a default tenant, Agent,
+An empty database migration creates schema v8, not a default tenant, Agent,
 or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
@@ -107,9 +107,10 @@ Admin endpoints:
 | `POST /admin/v1/tenants` | `{"id":"team-a"}` |
 | `POST /admin/v1/tenants/:tenantId/api-keys` | Returns `{id,tenantId,key}`; plaintext key returned only once |
 | `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | Revoke immediately; 204 |
-| `POST /admin/v1/tenants/:tenantId/agents` | Register existing Actor; see below |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register existing Actor; optional `isolationPolicy`; see below |
 | `GET /admin/v1/tenants/:tenantId/agents` | Agents with binding details |
-| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true` |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true`; `isolationPolicy` is immutable (`409`) |
+| `GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings` | Dedicated per-aggregate bindings (see below) |
 
 Registration example (201 response contains `agent` and `binding`):
 
@@ -120,7 +121,8 @@ Registration example (201 response contains `agent` and `binding`):
   "atespace": "vela-runtime",
   "actorName": "runtime-routing-2",
   "credentialRef": "vela",
-  "isDefault": false
+  "isDefault": false,
+  "isolationPolicy": "shared"
 }
 ```
 
@@ -129,6 +131,14 @@ before opening a DB transaction. It may wake the Actor but submits no task.
 The database arbitrates concurrent registration; a conflict leaves no partial
 Agent. Actor coordinates/UID and Harness are exclusive even after disabling.
 Bindings cannot be deleted or changed. This API does not provision Actors.
+
+`isolationPolicy` is optional: `"shared"` (default, one Actor per Agent) or
+`"dedicated"` (one lazily provisioned Actor per `(tenantId, agentId,
+aggregateId)`). Any other value returns `400`. Agent responses include
+`isolationPolicy`. It is immutable after registration: `PATCH` carrying
+`isolationPolicy` returns
+`409 {"error":"isolationPolicy is immutable after registration"}`; register a
+new Agent to change it. See [docs/dedicated-actors.md](../docs/dedicated-actors.md).
 
 Tenant endpoints:
 
@@ -140,7 +150,13 @@ Tenant endpoints:
 | `GET /v1/requests/:id` | Read durable state |
 | `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
 
-Submission returns 202 with `{request,created}`. `request.agentId` identifies
+Submission returns 202 with `{request,created}`. For a `dedicated` Agent the
+first request for an `aggregateId` provisions its Actor synchronously; if
+provisioning is unavailable the API returns
+`503 {"error":"dedicated actor provisioning is unavailable"}`, writes no
+`agent_requests` row, and consumes no dispatch retry; clients may retry the same
+`requestId` (idempotent). Concurrency and lease takeover are described in
+[docs/dedicated-actors.md](../docs/dedicated-actors.md). `request.agentId` identifies
 the logical Agent; `request.id` is the request UUID used for GET/SSE.
 Idempotency is scoped to `(tenant_id, agent_id, request_id)`:
 same normalized prompt and `aggregateId` returns the existing request without
@@ -158,10 +174,69 @@ New tenant keys contain 32 cryptographically random bytes. Only SHA-256 hashes
 are stored in PG. Multiple active keys permit rotation. Do not log/store
 plaintext issuance responses in ordinary application logs.
 
+## Dedicated actors
+
+Agents registered with `isolationPolicy: "dedicated"` get one Substrate Actor
+per `(tenantId, agentId, aggregateId)`; `shared` (default) keeps one Actor per
+Agent. Naming is deterministic and immutable once rolled out:
+
+```text
+canonical = "v1:" + itoa(len(clusterID)) + ":" + clusterID
+          + itoa(len(atespace)) + ":" + atespace
+          + itoa(len(tenantID)) + ":" + tenantID
+          + itoa(len(agentID)) + ":" + agentID
+          + itoa(len(aggregateID)) + ":" + aggregateID
+name = "agg-" + hex(sha256(canonical))[:32]
+```
+
+Lazy provisioning flow (API mode, synchronous on the first request for an
+aggregate): insert/claim a `vela.aggregate_bindings` `provisioning` placeholder
+with a lease (`CONTROL_PROVISION_LEASE`, default `90s`) → ate-api
+`CreateActor` (profile `actorTemplate`) → `CreateActorEgressPolicy` (profile
+`egressRules`) → `ResumeActor` → commit a child `actor_bindings` row and point
+`active_binding_id` at it → insert `agent_requests` and outbox. `AlreadyExists`
+is idempotent (`GetActor` reuse); `ResourceExhausted` is retryable capacity
+pressure; `PermissionDenied` means the atespace AccessPolicy is missing. Any
+failure returns `503 {"error":"dedicated actor provisioning is unavailable"}`
+without creating the request; an expired lease is taken over by the next
+request. Phase 1 does not auto-suspend, auto-delete, or reconcile
+`aggregate_bindings`; dispatcher and reconciler do not call ate-api until
+phase 2.
+
+ate-api client environment variables (profile values take precedence over
+`CONTROL_ATE_API_ADDR` where noted):
+
+- `CONTROL_ATE_API_ADDR` (default `api.ate-system.svc:443`; profile
+  `ateApiAddr` overrides it)
+- `CONTROL_ATE_API_SERVER_NAME` (default `api.ate-system.svc`, TLS ServerName)
+- `CONTROL_PROVISION_TIMEOUT` (default `60s`)
+- `CONTROL_PROVISION_LEASE` (default `90s`)
+- `CONTROL_PROVISION_WAIT_POLL` (default `250ms`)
+- mTLS reuses `CONTROL_ACTOR_CLIENT_CERT` / `CONTROL_ACTOR_SERVER_CA` (Pod
+  identity + Service DNS trust bundle), dialed `dns:///api.ate-system.svc:443`
+  with `round_robin`.
+
+Admin inspection of dedicated bindings:
+
+```
+GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
+→ 200 {"aggregateBindings":[{tenantId, agentId, aggregateId, state,
+     actorName, actorUid?, bindingId?, harnessId?, lastActivityAt?,
+     lastError?, createdAt, updatedAt}]}
+```
+
+`state ∈ provisioning|active|suspended|deleting|failed|retired`. Phase 1
+creates no automatic cleanup; clean up manually after confirming no in-flight
+requests. Full design and decisions: [docs/dedicated-actors.md](../docs/dedicated-actors.md).
+
 ## Controlled routing configuration
 
 `CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
 atespace allowlist, and credential-reference → environment-variable mapping.
+Dedicated actors add the optional profile fields `ateApiAddr`, `actorTemplate`,
+and `egressRules` (two `tlsPassthrough` rules: PostgreSQL 5432 exact SNI and
+LLM host 443 exact hostname). `deploy/profiles.local.json` omits them and runs
+`shared`-only mode locally (no local ate-api).
 The router address is its `connect-tls` listener (Service port 8444), reached
 over mTLS: this process presents its Pod identity credential bundle
 (`CONTROL_ACTOR_CLIENT_CERT`, default

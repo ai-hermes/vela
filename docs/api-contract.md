@@ -100,14 +100,21 @@ The Actor's `detail` payload is never exposed; it stays in operator logs.
 | `POST /admin/v1/tenants` | Body `{"id"}`. |
 | `POST /admin/v1/tenants/:tenantId/api-keys` | `201 {id,tenantId,key}`; plaintext key returned once. |
 | `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | `204`. |
-| `POST /admin/v1/tenants/:tenantId/agents` | Register an existing Actor; `201 {agent,binding}`. |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register an existing Actor; `201 {agent,binding}`. Optional `isolationPolicy` (see below). |
 | `GET /admin/v1/tenants/:tenantId/agents` | `{"agents":[{agent,binding}]}`. |
-| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Body `{"enabled":bool}`. |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Body `{"enabled":bool}`; `isolationPolicy` is immutable (`409`, see below). |
 
 Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
+
+For a `dedicated` Agent, the first request for an `aggregateId` provisions its
+Actor synchronously. If provisioning is unavailable (timeout, capacity,
+permission, readiness), submit returns
+`503 {"error":"dedicated actor provisioning is unavailable"}` and **no request
+is created**; the client may retry the same `requestId` (idempotent). The tenant
+API still never exposes session/conversation/actor naming.
 
 ### New: `aggregateId`
 
@@ -163,6 +170,55 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
+
+### New: Agent isolation policy (admin only)
+
+Agent registration accepts an optional `isolationPolicy`:
+
+- `"shared"` (default): all aggregates share the Agent's single Actor.
+- `"dedicated"`: each `(tenantId, agentId, aggregateId)` gets its own Actor,
+  lazily provisioned on its first request.
+- Any other value returns `400 {"error":"invalid isolationPolicy"}`.
+
+The Agent object in admin responses includes `isolationPolicy` (`"shared"` or
+`"dedicated"`). It is immutable after registration:
+`PATCH /admin/v1/tenants/:tenantId/agents/:agentId` carrying `isolationPolicy`
+returns `409 {"error":"isolationPolicy is immutable after registration"}`.
+Switching policy requires registering a new Agent. This field is admin-only and
+does not appear in tenant `/v1` responses.
+
+### New: admin aggregate bindings
+
+```
+GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
+```
+
+```json
+{
+  "aggregateBindings": [
+    {
+      "tenantId": "vela",
+      "agentId": "<uuid>",
+      "aggregateId": "default",
+      "state": "active",
+      "actorName": "agg-0123456789abcdef0123456789abcdef",
+      "actorUid": "<uuid>",
+      "bindingId": "<uuid>",
+      "harnessId": "substrate-lab:vela-runtime/agg-0123...",
+      "lastActivityAt": "2026-12-19T00:00:00.000Z",
+      "lastError": null,
+      "createdAt": "2026-12-19T00:00:00.000Z",
+      "updatedAt": "2026-12-19T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+- `state`: `provisioning` | `active` | `suspended` | `deleting` | `failed` |
+  `retired`.
+- `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
+  optional and omitted when no value exists yet (e.g. while `provisioning`).
+- Returns `404` for an unknown or cross-tenant Agent. Admin token required.
 
 ## 5. Pagination
 

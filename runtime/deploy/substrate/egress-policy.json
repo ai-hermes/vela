@@ -5,6 +5,12 @@
         "hostnames": ["pg-direct-tls.vela-runtime.svc.cluster.local"],
         "ports": { "numbers": [5432] }
       }
+    },
+    {
+      "tlsPassthrough": {
+        "hostnames": ["agentgateway-aii.datarangers-onpremise.volces.com"],
+        "ports": { "numbers": [443] }
+      }
     }
   ]
 }

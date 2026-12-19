@@ -2,6 +2,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: vela-control-plane
+  labels:
+    ate.dev/api-access: "true"
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -212,7 +214,13 @@ data:
         "routerAddr": "atenet-router.ate-system.svc:8444",
         "port": 8787,
         "atespaces": ["vela-runtime"],
-        "credentialEnv": {"vela": "CONTROL_ACTOR_TOKEN"}
+        "credentialEnv": {"vela": "CONTROL_ACTOR_TOKEN"},
+        "ateApiAddr": "api.ate-system.svc:443",
+        "actorTemplate": "runtime-v9",
+        "egressRules": [
+          {"tlsPassthrough": {"hostnames": ["pg-direct-tls.vela-runtime.svc.cluster.local"], "ports": {"numbers": [5432]}}},
+          {"tlsPassthrough": {"hostnames": ["agentgateway-aii.datarangers-onpremise.volces.com"], "ports": {"numbers": [443]}}}
+        ]
       }
     }
   bootstrap.json: |
@@ -658,6 +666,15 @@ spec:
               app: atenet-router
       ports:
         - {protocol: TCP, port: 8444}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: ate-api-server
+      ports:
+        - {protocol: TCP, port: 443}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
