@@ -14,7 +14,7 @@ const TABS = [
     label: (
       <span className="flex items-center gap-[4px]">
         精选模板
-        <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#07a35a]">
+        <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#046c3c]">
           NEW
         </span>
       </span>
@@ -113,10 +113,10 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
             aria-label="模板推荐"
             className="group flex h-[32px] w-[32px] items-center justify-center rounded-[10px] border-[0.7px] border-transparent transition-colors hover:bg-[#f6f8fa]"
           >
-            <Sparkles className="h-[18px] w-[18px] text-[#737a87] transition-transform duration-300 group-hover:scale-110" />
+            <Sparkles className="h-[18px] w-[18px] text-[#5f6672] transition-transform duration-300 group-hover:scale-110" />
           </button>
           <div className="relative w-[180px]">
-            <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#b2b7c2]" />
+            <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -145,9 +145,9 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
           <button
             type="button"
             onClick={() => void createDraft()}
-            className="flex h-[158px] w-[240px] flex-col justify-between rounded-[16px] border border-dashed border-[#dde2e9] bg-[#fafbfc] p-[16px] text-left transition-colors hover:border-[#b2b7c2] hover:bg-[#f6f8fa]"
+            className="flex h-[158px] w-[240px] flex-col justify-between rounded-[16px] border border-dashed border-[#dde2e9] bg-[#fafbfc] p-[16px] text-left transition-colors hover:border-[#5f6672] hover:bg-[#f6f8fa]"
           >
-            <span className="text-[14px] leading-[22px] text-[#8c8f8f]">沉淀可复用的提问模板</span>
+            <span className="text-[14px] leading-[22px] text-[#666d77]">沉淀可复用的提问模板</span>
             <span className="inline-flex h-[28px] w-fit items-center gap-[4px] rounded-[8px] border border-[#dde2e9] bg-white px-[8px] text-[12px] leading-[18px] text-[#42464e]">
               <Plus className="h-3.5 w-3.5" />
               创建
@@ -163,15 +163,15 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
               onClick={() => pick(template)}
               className="vs-surface-card flex h-[56px] w-full items-center gap-[12px] px-[16px] text-left"
             >
-              <Sparkles className="h-4 w-4 shrink-0 text-[#b2b7c2]" />
+              <Sparkles className="h-4 w-4 shrink-0 text-[#5f6672]" />
               <span className="w-[220px] shrink-0 truncate text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
                 {template.title}
               </span>
-              <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-[#8c8f8f]">
+              <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-[#666d77]">
                 {template.summary}
               </span>
               <span className="vs-tag shrink-0">{template.category}</span>
-              <span className="w-[48px] shrink-0 text-right text-[12px] text-[#8c8f8f]">
+              <span className="w-[48px] shrink-0 text-right text-[12px] text-[#666d77]">
                 {template.uses < 100 ? '<100' : template.uses}
               </span>
             </button>
@@ -186,7 +186,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
                   'radial-gradient(120px 80px at 100% 0%, rgba(10,194,204,0.12), transparent 70%)',
               }}
             >
-              <span className="flex items-center gap-[6px] text-[12px] leading-[18px] text-[#8c8f8f]">
+              <span className="flex items-center gap-[6px] text-[12px] leading-[18px] text-[#666d77]">
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{template.title}</span>
               </span>
@@ -201,7 +201,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
                 </span>
                 <span className="flex items-center justify-between">
                   <span className="vs-tag">{template.category}</span>
-                  <span className="flex items-center gap-[4px] text-[12px] leading-[20px] text-[#8c8f8f]">
+                  <span className="flex items-center gap-[4px] text-[12px] leading-[20px] text-[#666d77]">
                     <span className="h-[16px] w-[16px] rounded-full bg-[#e5ecff]" />
                     {template.uses < 100 ? '<100' : template.uses}
                   </span>
@@ -212,7 +212,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
         )}
 
         {visible.length === 0 && (
-          <div className="w-full py-[32px] text-center text-[14px] leading-[22px] text-[#8c8f8f]">
+          <div className="w-full py-[32px] text-center text-[14px] leading-[22px] text-[#666d77]">
             没有符合条件的模板
           </div>
         )}

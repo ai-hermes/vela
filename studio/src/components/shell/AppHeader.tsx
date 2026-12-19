@@ -23,7 +23,7 @@ export function AppHeader() {
         <div className="flex min-w-0 flex-1 items-center gap-[10px]">
           <button type="button" className="vs-header-pill" title={agent.name}>
             <span className="truncate">{agent.name}</span>
-            <ChevronDown className="h-[14px] w-[14px] text-[#737a87]" />
+            <ChevronDown className="h-[14px] w-[14px] text-[#5f6672]" />
           </button>
           <Tooltip>
             <TooltipTrigger asChild>

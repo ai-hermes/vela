@@ -15,11 +15,12 @@ export function ThinkingBlock({ block }: { block: Extract<Block, { type: 'thinki
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#3772ff]"
+        aria-expanded={open}
+        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#2563eb]"
       >
         {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         <span>{block.title}</span>
-        {running && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#737a87]" />}
+        {running && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />}
       </button>
 
       {open && (
@@ -28,9 +29,9 @@ export function ThinkingBlock({ block }: { block: Extract<Block, { type: 'thinki
             <div key={step.id} className="flex gap-[8px]">
               <span className="mt-[5px] flex h-[14px] w-[14px] shrink-0 items-center justify-center">
                 {step.done ? (
-                  <Check className="h-3.5 w-3.5 text-[#07a35a]" />
+                  <Check className="h-3.5 w-3.5 text-[#046c3c]" />
                 ) : (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#737a87]" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />
                 )}
               </span>
               <div className="min-w-0">
@@ -38,7 +39,7 @@ export function ThinkingBlock({ block }: { block: Extract<Block, { type: 'thinki
                   {step.title}
                 </div>
                 {step.detail && (
-                  <div className="text-[14px] leading-[24px] text-[#737a87]">{step.detail}</div>
+                  <div className="text-[14px] leading-[24px] text-[#5f6672]">{step.detail}</div>
                 )}
               </div>
             </div>
@@ -56,7 +57,7 @@ export function RecallBlock({ block }: { block: Extract<Block, { type: 'recall' 
     <div>
       <div className="text-[12px] leading-[18px] text-[#42464e]">分析过程</div>
       <div className="mt-[4px] flex flex-wrap items-center gap-[12px] text-[14px] leading-[22px]">
-        <span className="text-[#737a87]">{block.summary}</span>
+        <span className="text-[#5f6672]">{block.summary}</span>
         {block.items.map((item) => (
           <span key={item.label} className="text-[#42464e]">
             {item.label}({item.count})
@@ -88,15 +89,15 @@ function highlightSql(code: string) {
     if (match.index > last) nodes.push(code.slice(last, match.index));
     const [token, comment, str, num, keyword, fn] = match;
     const className = comment
-      ? 'text-[#a0a1a7]'
+      ? 'text-[#5f6672]'
       : str
-        ? 'text-[#50a14f]'
+        ? 'text-[#2f7d32]'
         : num
-          ? 'text-[#b76b01]'
+          ? 'text-[#8a5a00]'
           : keyword
             ? 'text-[#a626a4]'
             : fn
-              ? 'text-[#4078f2]'
+              ? 'text-[#2456d6]'
               : undefined;
     nodes.push(
       <span key={key++} className={className}>
@@ -118,7 +119,8 @@ export function SqlBlock({ block }: { block: Extract<Block, { type: 'sql' }> }) 
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="inline-flex h-[26px] items-center gap-[6px] rounded-[4px] bg-[#fafafa] px-[8px] text-[12px] leading-[26px] text-[#737a87] transition-colors hover:bg-[#f1f3f5]"
+        aria-expanded={open}
+        className="inline-flex h-[26px] items-center gap-[6px] rounded-[4px] bg-[#fafafa] px-[8px] text-[12px] leading-[26px] text-[#5f6672] transition-colors hover:bg-[#f1f3f5]"
       >
         <span>{block.label}</span>
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -129,7 +131,7 @@ export function SqlBlock({ block }: { block: Extract<Block, { type: 'sql' }> }) 
           <pre className="vs-sql m-0">
             {lines.map((line, index) => (
               <div key={index} className="flex px-[12px]">
-                <span className="w-[26px] shrink-0 pr-[12px] text-right text-[#a0a1a7] select-none">
+                <span className="w-[26px] shrink-0 pr-[12px] text-right text-[#5f6672] select-none">
                   {index + 1}
                 </span>
                 <span className="whitespace-pre">{highlightSql(line)}</span>
@@ -147,7 +149,7 @@ export function SqlBlock({ block }: { block: Extract<Block, { type: 'sql' }> }) 
 export function TableBlock({ block }: { block: Extract<Block, { type: 'table' }> }) {
   return (
     <div>
-      <div className="text-[14px] leading-[22px] font-medium text-[#737a87]">{block.label}</div>
+      <div className="text-[14px] leading-[22px] font-medium text-[#5f6672]">{block.label}</div>
       <div className="mt-[6px] overflow-x-auto rounded-[8px] border border-[#e3e5eb]">
         <table className="w-full border-collapse text-[15px] leading-[24px]">
           <thead>
@@ -178,7 +180,7 @@ export function TableBlock({ block }: { block: Extract<Block, { type: 'table' }>
       {block.total && (
         <button
           type="button"
-          className="mt-[6px] font-mono text-[12px] leading-[20px] text-[#21252c] hover:text-[#3772ff]"
+          className="mt-[6px] font-mono text-[12px] leading-[20px] text-[#21252c] hover:text-[#2563eb]"
         >
           {block.total}
         </button>
@@ -216,9 +218,14 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
 
   return (
     <div>
-      <div className="text-[14px] leading-[22px] font-medium text-[#737a87]">{block.title}</div>
+      <div className="text-[14px] leading-[22px] font-medium text-[#5f6672]">{block.title}</div>
       <div className="mt-[6px] rounded-[8px] border border-[#e3e5eb] bg-white p-[8px]">
-        <svg viewBox={`0 0 ${width} ${height}`} className="h-auto w-full" role="img">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="h-auto w-full"
+          role="img"
+          aria-label={block.title}
+        >
           {ticks.map((tick, index) => {
             const y = padTop + plotH - ((tick - min) / span) * plotH;
             return (
@@ -235,7 +242,7 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
                   x={padLeft - 8}
                   y={y + 4}
                   textAnchor="end"
-                  className="fill-[#8c8f8f] text-[11px]"
+                  className="fill-[#666d77] text-[11px]"
                 >
                   {tick.toFixed(1)}
                   {block.unit}
@@ -243,9 +250,9 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
               </g>
             );
           })}
-          <path d={path} fill="none" stroke="#3772ff" strokeWidth="1.6" strokeLinejoin="round" />
+          <path d={path} fill="none" stroke="#2563eb" strokeWidth="1.6" strokeLinejoin="round" />
           {coords.map((c) => (
-            <circle key={c.label} cx={c.cx} cy={c.cy} r="2.5" fill="#3772ff" />
+            <circle key={c.label} cx={c.cx} cy={c.cy} r="2.5" fill="#2563eb" />
           ))}
           {coords.map((c) => (
             <text
@@ -253,7 +260,7 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
               x={c.cx}
               y={height - 10}
               textAnchor="middle"
-              className="fill-[#8c8f8f] text-[11px]"
+              className="fill-[#666d77] text-[11px]"
             >
               {c.label}
             </text>
@@ -268,11 +275,11 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
 
 export function DisclaimerBlock({ block }: { block: Extract<Block, { type: 'disclaimer' }> }) {
   return (
-    <div className="flex items-center gap-[4px] pl-[4px] text-[14px] leading-[24px] text-[#737a87]">
+    <div className="flex items-center gap-[4px] pl-[4px] text-[14px] leading-[24px] text-[#5f6672]">
       <Info className="h-4 w-4 shrink-0" />
       <span>{block.text}</span>
       {block.actionLabel && (
-        <button type="button" className="ml-[8px] text-[#737a87] underline-offset-2 hover:underline">
+        <button type="button" className="ml-[8px] text-[#5f6672] underline-offset-2 hover:underline">
           {block.actionLabel}
         </button>
       )}
@@ -285,7 +292,7 @@ export function DividerWithText({ text }: { text: string }) {
     <div className="rounded-[16px] py-[14px]">
       <div className="flex items-center">
         <span className="h-px flex-1 bg-[#e3e5eb]" />
-        <span className="px-[16px] text-[14px] leading-[24px] text-[#737a87]">{text}</span>
+        <span className="px-[16px] text-[14px] leading-[24px] text-[#5f6672]">{text}</span>
         <span className="h-px flex-1 bg-[#e3e5eb]" />
       </div>
     </div>
@@ -302,14 +309,15 @@ export function ReasoningBlock({ block }: { block: Extract<Block, { type: 'reaso
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#3772ff]"
+        aria-expanded={open}
+        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#2563eb]"
       >
         {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
         <span>思考推理</span>
-        {!block.done && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#737a87]" />}
+        {!block.done && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />}
       </button>
       {open && (
-        <div className="mt-[6px] pl-[6px] text-[14px] leading-[24px] whitespace-pre-wrap text-[#737a87]">
+        <div className="mt-[6px] pl-[6px] text-[14px] leading-[24px] whitespace-pre-wrap text-[#5f6672]">
           {block.text}
         </div>
       )}
@@ -328,16 +336,16 @@ const TOOL_STATUS_LABEL: Record<string, string> = {
 /** progress.tools：工具调用列表（无参数，只有名称/状态/输出/耗时） */
 export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }> }) {
   return (
-    <div data-block="tools" className="flex flex-col gap-[8px]">
+    <div data-block="tools" role="group" aria-label="工具调用" className="flex flex-col gap-[8px]">
       {block.tools.map((tool) => {
         const done = tool.status === 'done';
         return (
           <div key={tool.callId} className="flex gap-[8px]">
             <span className="mt-[5px] flex h-[14px] w-[14px] shrink-0 items-center justify-center">
               {done ? (
-                <Check className="h-3.5 w-3.5 text-[#07a35a]" />
+                <Check className="h-3.5 w-3.5 text-[#046c3c]" />
               ) : (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#737a87]" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />
               )}
             </span>
             <div className="min-w-0 flex-1">
@@ -347,7 +355,7 @@ export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }>
                 </span>
                 <span className="vs-tag">{TOOL_STATUS_LABEL[tool.status] ?? tool.status}</span>
                 {tool.elapsedMs !== undefined && (
-                  <span className="text-[12px] leading-[18px] text-[#8c8f8f]">
+                  <span className="text-[12px] leading-[18px] text-[#666d77]">
                     {tool.elapsedMs >= 1000
                       ? `${(tool.elapsedMs / 1000).toFixed(1)}s`
                       : `${tool.elapsedMs}ms`}
@@ -360,7 +368,7 @@ export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }>
                 </pre>
               )}
               {(tool.droppedBytes || tool.droppedLines) && (
-                <div className="mt-[2px] text-[12px] leading-[18px] text-[#8c8f8f]">
+                <div className="mt-[2px] text-[12px] leading-[18px] text-[#666d77]">
                   输出已截断
                   {tool.droppedLines ? ` ${tool.droppedLines} 行` : ''}
                   {tool.droppedBytes ? ` ${tool.droppedBytes} 字节` : ''}
@@ -384,12 +392,12 @@ const FAILURE_LABEL: Record<string, string> = {
 export function FailureBlock({ block }: { block: Extract<Block, { type: 'failure' }> }) {
   return (
     <div className="rounded-[10px] border border-[#f9c8c1] bg-[#fff5f3] px-[16px] py-[12px]">
-      <div className="text-[14px] leading-[22px] font-medium text-[#e33232]">
+      <div className="text-[14px] leading-[22px] font-medium text-[#b42318]">
         {FAILURE_LABEL[block.kind] ?? block.kind}
         {block.reason ? ` · ${block.reason}` : ''}
       </div>
       {block.lastError && (
-        <div className="mt-[4px] text-[13px] leading-[20px] text-[#737a87]">{block.lastError}</div>
+        <div className="mt-[4px] text-[13px] leading-[20px] text-[#5f6672]">{block.lastError}</div>
       )}
     </div>
   );
@@ -402,7 +410,7 @@ export function NoticeBlock({ block }: { block: Extract<Block, { type: 'notice' 
     <div
       className={cn(
         'flex items-center gap-[6px] rounded-[8px] px-[12px] py-[8px] text-[13px] leading-[20px]',
-        warning ? 'bg-[#fff8e6] text-[#b76b01]' : 'bg-[#f1f3f5] text-[#737a87]',
+        warning ? 'bg-[#fff8e6] text-[#8a5a00]' : 'bg-[#f1f3f5] text-[#5f6672]',
       )}
     >
       <Info className="h-4 w-4 shrink-0" />
@@ -427,7 +435,12 @@ export function BlockRenderer({ block }: { block: Block }) {
       return <ChartBlock block={block} />;
     case 'answer':
       return (
-        <div data-block="answer" className={cn('vs-answer-card', !block.done && 'animate-pulse')}>
+        <div
+          data-block="answer"
+          aria-live="polite"
+          aria-busy={!block.done}
+          className={cn('vs-answer-card', !block.done && 'animate-pulse')}
+        >
           <Markdown source={block.markdown} />
         </div>
       );

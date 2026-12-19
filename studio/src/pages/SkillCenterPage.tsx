@@ -42,7 +42,7 @@ const ICONS = {
 
 function SkillIcon({ name }: { name: string }) {
   const Icon = ICONS[name as keyof typeof ICONS] ?? Sparkles;
-  return <Icon className="h-4 w-4 text-[#737a87]" />;
+  return <Icon className="h-4 w-4 text-[#5f6672]" />;
 }
 
 function toUiSkill(skill: SkillDto): Skill {
@@ -76,9 +76,9 @@ function SkillCard({
         <span className="truncate text-[14px] leading-[22px] font-semibold text-[#0c0d0d]">
           {skill.name}
         </span>
-        {skill.verified && <BadgeCheck className="h-4 w-4 shrink-0 text-[#0ac2cc]" />}
+        {skill.verified && <BadgeCheck className="h-4 w-4 shrink-0 text-[#0e7490]" />}
         {skill.isNew && (
-          <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#07a35a]">
+          <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#046c3c]">
             NEW
           </span>
         )}
@@ -92,12 +92,12 @@ function SkillCard({
         ))}
       </span>
 
-      <span className="mt-[8px] line-clamp-2 text-[12px] leading-[20px] text-[#8c8f8f]">
+      <span className="mt-[8px] line-clamp-2 text-[12px] leading-[20px] text-[#666d77]">
         {skill.description}
       </span>
 
       {!compact && (
-        <span className="mt-[12px] flex items-center gap-[6px] text-[12px] leading-[20px] text-[#8c8f8f]">
+        <span className="mt-[12px] flex items-center gap-[6px] text-[12px] leading-[20px] text-[#666d77]">
           <SkillIcon name={skill.icon} />
           {skill.installs}
         </span>
@@ -200,7 +200,7 @@ export function SkillCenterPage() {
           subtitle={
             <>
               <span>发现更多好用技能，让你的智能体越来越高效！</span>
-              <span className="inline-flex h-[22px] items-center gap-[4px] rounded-[6px] bg-[#e8fff0] px-[6px] text-[12px] leading-[18px] text-[#07a35a]">
+              <span className="inline-flex h-[22px] items-center gap-[4px] rounded-[6px] bg-[#e8fff0] px-[6px] text-[12px] leading-[18px] text-[#046c3c]">
                 <BookOpen className="h-3.5 w-3.5" />
                 技能使用手册
               </span>
@@ -231,7 +231,7 @@ export function SkillCenterPage() {
 
           <div className="flex items-center gap-[12px]">
             <div className="relative w-[180px]">
-              <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#b2b7c2]" />
+              <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -287,7 +287,7 @@ export function SkillCenterPage() {
         </div>
 
         {studio.error && (
-          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#e33232]">
+          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
             {studio.error}
           </div>
         )}
@@ -316,7 +316,7 @@ export function SkillCenterPage() {
         </div>
 
         {visible.length === 0 && !loading && (
-          <div className="py-[48px] text-center text-[14px] leading-[22px] text-[#8c8f8f]">
+          <div className="py-[48px] text-center text-[14px] leading-[22px] text-[#666d77]">
             没有符合条件的技能
           </div>
         )}

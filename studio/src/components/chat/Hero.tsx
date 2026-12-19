@@ -11,7 +11,7 @@ export function Hero({ agent }: HeroProps) {
       <div className="relative mb-[12px] flex h-[117px] w-[223px] items-start justify-center pt-[45px]">
         {/* 装饰星点 */}
         <svg
-          className="pointer-events-none absolute top-[8px] left-[18px] text-[#0ac2cc]"
+          className="pointer-events-none absolute top-[8px] left-[18px] text-[#0e7490]"
           width="14"
           height="14"
           viewBox="0 0 14 14"
@@ -24,7 +24,7 @@ export function Hero({ agent }: HeroProps) {
           />
         </svg>
         <svg
-          className="pointer-events-none absolute top-[26px] right-[14px] text-[#b2b7c2]"
+          className="pointer-events-none absolute top-[26px] right-[14px] text-[#5f6672]"
           width="16"
           height="16"
           viewBox="0 0 16 16"
@@ -49,7 +49,7 @@ export function Hero({ agent }: HeroProps) {
       <div className="flex w-full items-center justify-center px-[100px] text-[24px] leading-[32px] font-light text-[#0c0d0e]">
         <span className="truncate">{agent.name}</span>
       </div>
-      <p className="mt-[4px] text-[14px] leading-[22px] font-light text-[#737a87]">
+      <p className="mt-[4px] text-[14px] leading-[22px] font-light text-[#5f6672]">
         {agent.description}
       </p>
     </div>

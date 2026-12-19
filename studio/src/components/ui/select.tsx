@@ -13,7 +13,7 @@ export const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger ref={ref} className={cn('vs-select w-[180px]', className)} {...props}>
     {children}
     <SelectPrimitive.Icon asChild>
-      <ChevronDown className="h-4 w-4 shrink-0 text-[#89909d]" />
+      <ChevronDown className="h-4 w-4 shrink-0 text-[#5f6672]" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ));
@@ -57,7 +57,7 @@ export const SelectItem = React.forwardRef<
     <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
     <span className="absolute right-2 flex h-4 w-4 items-center justify-center">
       <SelectPrimitive.ItemIndicator>
-        <Check className="h-4 w-4 text-[#3772ff]" />
+        <Check className="h-4 w-4 text-[#2563eb]" />
       </SelectPrimitive.ItemIndicator>
     </span>
   </SelectPrimitive.Item>

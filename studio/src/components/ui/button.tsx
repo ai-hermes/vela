@@ -11,7 +11,7 @@ const buttonVariants = cva(
         default: 'bg-primary text-primary-foreground hover:bg-[#3765d3]',
         dark: 'bg-[#212326] text-white hover:bg-[#2e3034]',
         secondary: 'bg-secondary text-secondary-foreground hover:bg-[#e3e5eb]',
-        outline: 'border border-[#dde2e9] bg-background text-[#737a87] hover:bg-[#f6f8fa]',
+        outline: 'border border-[#dde2e9] bg-background text-[#5f6672] hover:bg-[#f6f8fa]',
         ghost: 'text-[#42464e] hover:bg-[#f1f3f5]',
         destructive: 'bg-destructive text-destructive-foreground hover:bg-[#bd1f25]',
       },

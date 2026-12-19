@@ -40,7 +40,7 @@ export function AgentSelector({ agent, collapsed = false }: AgentSelectorProps) 
               <span className="truncate text-[14px] leading-[21px] text-[#0c0d0e]">{agent.name}</span>
             )}
           </span>
-          {!collapsed && <ChevronDown className="h-3 w-3 shrink-0 text-[#737a87]" />}
+          {!collapsed && <ChevronDown className="h-3 w-3 shrink-0 text-[#5f6672]" />}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-[260px]">
@@ -63,11 +63,11 @@ export function AgentSelector({ agent, collapsed = false }: AgentSelectorProps) 
                 <span className="truncate">{item.name}</span>
                 {item.enabled === false && <span className="vs-tag">已停用</span>}
               </span>
-              <span className="block truncate text-[12px] leading-[18px] text-[#8c8f8f]">
+              <span className="block truncate text-[12px] leading-[18px] text-[#666d77]">
                 {item.description}
               </span>
             </span>
-            {item.id === agent.id && <Check className="h-4 w-4 shrink-0 text-[#3772ff]" />}
+            {item.id === agent.id && <Check className="h-4 w-4 shrink-0 text-[#2563eb]" />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

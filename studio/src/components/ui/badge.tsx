@@ -6,9 +6,9 @@ const badgeVariants = cva('inline-flex items-center gap-1 rounded-[6px] text-[12
   variants: {
     variant: {
       default: 'bg-[#f1f3f5] px-1.5 text-[#42464e]',
-      brand: 'bg-[#e5ecff] px-1.5 text-[#3772ff]',
-      new: 'bg-[#e8fff0] px-1 text-[#07a35a]',
-      outline: 'border border-[#dde2e9] px-1.5 text-[#737a87]',
+      brand: 'bg-[#e5ecff] px-1.5 text-[#2563eb]',
+      new: 'bg-[#e8fff0] px-1 text-[#046c3c]',
+      outline: 'border border-[#dde2e9] px-1.5 text-[#5f6672]',
     },
   },
   defaultVariants: { variant: 'default' },

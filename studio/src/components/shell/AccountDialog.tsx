@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { KeyRound, ShieldCheck } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { useAuthStore } from '@/stores/auth';
@@ -40,6 +40,9 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
   const [adminToken, setAdminToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+
+  const focusError = () => requestAnimationFrame(() => errorRef.current?.focus());
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -52,6 +55,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
           ? '凭据无效或已撤销（401）'
           : `操作失败：${error instanceof Error ? error.message : String(error)}`,
       );
+      focusError();
     } finally {
       setBusy(false);
     }
@@ -72,7 +76,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
           {/* Tenant */}
           <section className="flex flex-col gap-[8px]">
             <div className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
-              <KeyRound className="h-4 w-4 text-[#737a87]" />
+              <KeyRound className="h-4 w-4 text-[#5f6672]" />
               Tenant 会话
             </div>
             {tenantSession ? (
@@ -81,7 +85,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                   <div className="truncate text-[13px] leading-[20px] text-[#0c0d0e]">
                     tenant：{tenantSession.tenantId}
                   </div>
-                  <div className="text-[12px] leading-[18px] text-[#8c8f8f]">
+                  <div className="text-[12px] leading-[18px] text-[#666d77]">
                     到期：{new Date(tenantSession.expiresAt).toLocaleString('zh-CN', { hour12: false })}
                   </div>
                 </div>
@@ -100,28 +104,43 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                 </Button>
               </div>
             ) : (
-              <div className="flex items-center gap-[8px]">
-                <input
-                  value={apiKey}
-                  onChange={(event) => setApiKey(event.target.value)}
-                  placeholder="tenant API key"
-                  type="password"
-                  className="vs-input min-w-0 flex-1"
-                />
-                <Button
-                  variant="dark"
-                  size="pill"
-                  disabled={busy || !apiKey.trim()}
-                  onClick={() =>
-                    run(async () => {
-                      await loginTenant(apiKey);
-                      setApiKey('');
-                      await setMode('vela');
-                    })
-                  }
+              <div className="flex flex-col gap-[6px]">
+                <label
+                  htmlFor="tenant-api-key"
+                  className="text-[12px] leading-[18px] text-[#5f6672]"
                 >
-                  登录并接入
-                </Button>
+                  Tenant API key
+                </label>
+                <div className="flex items-center gap-[8px]">
+                  <input
+                    id="tenant-api-key"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                    placeholder="acp_..."
+                    type="password"
+                    autoComplete="off"
+                    className="vs-input min-w-0 flex-1"
+                  />
+                  <Button
+                    variant="dark"
+                    size="pill"
+                    disabled={busy}
+                    onClick={() => {
+                      if (!apiKey.trim()) {
+                        setMessage('请输入 tenant API key');
+                        focusError();
+                        return;
+                      }
+                      void run(async () => {
+                        await loginTenant(apiKey);
+                        setApiKey('');
+                        await setMode('vela');
+                      });
+                    }}
+                  >
+                    登录并接入
+                  </Button>
+                </div>
               </div>
             )}
           </section>
@@ -129,12 +148,12 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
           {/* Admin */}
           <section className="flex flex-col gap-[8px]">
             <div className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
-              <ShieldCheck className="h-4 w-4 text-[#737a87]" />
+              <ShieldCheck className="h-4 w-4 text-[#5f6672]" />
               Admin 会话
             </div>
             {adminSession ? (
               <div className="flex items-center justify-between gap-[12px] rounded-[12px] bg-[#f8f9fb] px-[12px] py-[10px]">
-                <div className="text-[12px] leading-[18px] text-[#8c8f8f]">
+                <div className="text-[12px] leading-[18px] text-[#666d77]">
                   到期：{new Date(adminSession.expiresAt).toLocaleString('zh-CN', { hour12: false })}
                 </div>
                 <Button
@@ -147,33 +166,50 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                 </Button>
               </div>
             ) : (
-              <div className="flex items-center gap-[8px]">
-                <input
-                  value={adminToken}
-                  onChange={(event) => setAdminToken(event.target.value)}
-                  placeholder="admin token（可选）"
-                  type="password"
-                  className="vs-input min-w-0 flex-1"
-                />
-                <Button
-                  variant="outline"
-                  size="pill"
-                  disabled={busy || !adminToken.trim()}
-                  onClick={() =>
-                    run(async () => {
-                      await loginAdmin(adminToken);
-                      setAdminToken('');
-                    })
-                  }
-                >
-                  登录
-                </Button>
+              <div className="flex flex-col gap-[6px]">
+                <label htmlFor="admin-token" className="text-[12px] leading-[18px] text-[#5f6672]">
+                  Admin token（可选）
+                </label>
+                <div className="flex items-center gap-[8px]">
+                  <input
+                    id="admin-token"
+                    value={adminToken}
+                    onChange={(event) => setAdminToken(event.target.value)}
+                    placeholder="至少 32 位"
+                    type="password"
+                    autoComplete="off"
+                    className="vs-input min-w-0 flex-1"
+                  />
+                  <Button
+                    variant="outline"
+                    size="pill"
+                    disabled={busy}
+                    onClick={() => {
+                      if (!adminToken.trim()) {
+                        setMessage('请输入 admin token');
+                        focusError();
+                        return;
+                      }
+                      void run(async () => {
+                        await loginAdmin(adminToken);
+                        setAdminToken('');
+                      });
+                    }}
+                  >
+                    登录
+                  </Button>
+                </div>
               </div>
             )}
           </section>
 
           {(message || chatError) && (
-            <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#e33232]">
+            <div
+              ref={errorRef}
+              role="alert"
+              tabIndex={-1}
+              className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]"
+            >
               {message ?? chatError}
             </div>
           )}

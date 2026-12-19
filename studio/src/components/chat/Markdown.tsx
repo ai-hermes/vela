@@ -17,7 +17,7 @@ function renderInlines(tokens: InlineToken[]): ReactNode {
     }
     if (token.href) {
       return (
-        <a key={index} href={token.href} className="text-[#3772ff] hover:underline">
+        <a key={index} href={token.href} className="text-[#2563eb] hover:underline">
           {token.text}
         </a>
       );

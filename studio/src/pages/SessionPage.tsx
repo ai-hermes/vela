@@ -50,7 +50,7 @@ export function SessionPage() {
   if (!session) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-[12px]">
-        <div className="text-[14px] leading-[22px] text-[#8c8f8f]">
+        <div className="text-[14px] leading-[22px] text-[#666d77]">
           {loading ? '加载会话…' : '会话不存在或已被删除'}
         </div>
         {!loading && (
@@ -100,7 +100,7 @@ export function SessionPage() {
             type="button"
             onClick={scrollToBottom}
             aria-label="回到底部"
-            className="absolute bottom-[12px] left-1/2 flex h-[24px] w-[24px] -translate-x-1/2 items-center justify-center rounded-full border border-[#eaedf1] bg-white text-[#737a87] shadow-[0_4px_8px_rgba(0,0,0,0.04)] transition-transform hover:scale-110"
+            className="absolute bottom-[12px] left-1/2 flex h-[24px] w-[24px] -translate-x-1/2 items-center justify-center rounded-full border border-[#eaedf1] bg-white text-[#5f6672] shadow-[0_4px_8px_rgba(0,0,0,0.04)] transition-transform hover:scale-110"
           >
             <ChevronDown className="h-3.5 w-3.5" />
           </button>
@@ -116,7 +116,7 @@ export function SessionPage() {
                 setSaved(true);
                 setTimeout(() => setSaved(false), 1500);
               }}
-              className="flex h-[32px] items-center gap-[6px] rounded-[12px] border border-[#dde2e9] bg-[#f6f8fa] px-[12px] text-[14px] leading-[22px] text-[#737a87] transition-colors hover:bg-[#eef1f4]"
+              className="flex h-[32px] items-center gap-[6px] rounded-[12px] border border-[#dde2e9] bg-[#f6f8fa] px-[12px] text-[14px] leading-[22px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
             >
               <Bookmark className="h-4 w-4" />
               {saved ? '已保存' : '保存为模板'}

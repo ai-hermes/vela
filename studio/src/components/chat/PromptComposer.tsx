@@ -68,14 +68,17 @@ export function PromptComposer({
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              if (canSend) onSubmit();
+            // Enter 提交；Shift/修饰键换行；IME 组字中的 Enter 只确认候选（isComposing / keyCode 229）
+            if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) {
+              return;
             }
+            event.preventDefault();
+            if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+            if (canSend) onSubmit();
           }}
           placeholder={placeholder}
           rows={1}
-          className="vs-editor block w-full resize-none bg-transparent outline-none placeholder:text-[#b2b7c2]"
+          className="vs-editor block w-full resize-none bg-transparent outline-none placeholder:text-[#5f6672]"
         />
 
         <div className="mt-[12px] flex items-end justify-between gap-[8px]">
@@ -90,7 +93,7 @@ export function PromptComposer({
                   >
                     <span className="h-[16px] w-[16px] rounded-[4px] bg-[#0c0d0e]" />
                     <span>{currentMode.label}</span>
-                    <svg width="10" height="10" viewBox="0 0 10 10" className="text-[#737a87]">
+                    <svg width="10" height="10" viewBox="0 0 10 10" className="text-[#5f6672]">
                       <path
                         d="M2 4l3 3 3-3"
                         fill="none"
@@ -107,7 +110,7 @@ export function PromptComposer({
                     <DropdownMenuItem key={item.id} onSelect={() => onModeChange(item.id)}>
                       <span className="min-w-0 flex-1">
                         <span className="block">{item.label}</span>
-                        <span className="block text-[12px] leading-[18px] text-[#8c8f8f]">
+                        <span className="block text-[12px] leading-[18px] text-[#666d77]">
                           {item.hint}
                         </span>
                       </span>

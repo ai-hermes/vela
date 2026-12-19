@@ -5,20 +5,20 @@
  * ------------------------------------------------------------------------- */
 :root {
   /* brand */
-  --brand-primary: #3772ff;
+  --brand-primary: #2563eb;
   --brand-primary-light: #c3d4ff;
   --brand-primary-extra-light: #e5ecff;
-  --brand-secondary: #5cb855;
-  --brand-error: #f5222d;
-  --brand-warning: #eeb641;
-  --brand-success: #5cb855;
+  --brand-secondary: #2f7d32;
+  --brand-error: #d92d20;
+  --brand-warning: #b45309;
+  --brand-success: #2f7d32;
 
   /* text / line / fill */
   --text-1: #0c0d0e;
   --text-2: #42464e;
-  --text-3: #737a87;
-  --text-4: #8c8f8f;
-  --text-disabled: #b2b7c2;
+  --text-3: #5f6672;
+  --text-4: #666d77;
+  --text-disabled: #5f6672;
   --line-1: #e3e5eb;
   --line-2: #dde2e9;
   --line-3: #dde2e9;
@@ -73,19 +73,19 @@
   --card-foreground: #0c0d0e;
   --popover: #ffffff;
   --popover-foreground: #0c0d0e;
-  --primary: #3772ff;
+  --primary: #2563eb;
   --primary-foreground: #ffffff;
   --secondary: #f1f3f5;
   --secondary-foreground: #0c0d0e;
   --muted: #f8f9fb;
-  --muted-foreground: #737a87;
+  --muted-foreground: #5f6672;
   --accent: #f1f3f5;
   --accent-foreground: #0c0d0e;
-  --destructive: #f5222d;
+  --destructive: #d92d20;
   --destructive-foreground: #ffffff;
   --border: #dde2e9;
   --input: #dde2e9;
-  --ring: #3772ff;
+  --ring: #2563eb;
   --radius: 0.75rem;
 }
 
@@ -119,6 +119,12 @@
   * {
     border-color: var(--border);
   }
+  /* 键盘焦点必须可见（WCAG 2.4.7 / focus-states） */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
   html,
   body,
   #root {
@@ -151,6 +157,35 @@
 }
 
 @layer components {
+  /* 跳到主内容：默认视觉隐藏，聚焦时可见 */
+  .vs-skip-link {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 100;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-radius: 8px;
+    background: #fff;
+    color: #0c0d0e;
+    font-size: 14px;
+    line-height: 22px;
+    box-shadow: 0 4px 12px rgba(28, 31, 36, 0.12);
+  }
+  .vs-skip-link:focus {
+    width: auto;
+    height: auto;
+    padding: 8px 12px;
+    margin: 0;
+    overflow: visible;
+    clip-path: none;
+  }
+
 /* ---------------------------------------------------------------------------
  * App shell
  * ------------------------------------------------------------------------- */
@@ -729,7 +764,7 @@
   border: 1px solid rgba(26, 41, 40, 0.17);
   border-radius: var(--radius-pill);
   background: #fff;
-  color: #89909d;
+  color: #5f6672;
   transition:
     background-color 0.2s,
     border-color 0.2s;
@@ -823,4 +858,22 @@
     linear-gradient(to bottom, rgba(227, 229, 235, 0.35) 1px, transparent 1px);
   background-size: 32px 32px;
 }
+}
+
+/* 尊重系统「减少动态效果」：关闭无限描边动画、辉光与过渡 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .vs-prompt-ring {
+    animation: none !important;
+  }
+  .vs-prompt-ring::after {
+    display: none;
+  }
 }

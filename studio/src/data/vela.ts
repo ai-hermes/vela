@@ -14,7 +14,7 @@ import type { Agent, AssistantMessage, Block, Message, Session } from './types';
  * （串行、共享历史），所以多轮对话用同一个 aggregateId，新会话换一个新的。
  */
 
-const ACCENTS = ['#3772ff', '#5cb855', '#605db3', '#eeb641', '#0ac2cc'];
+const ACCENTS = ['#2563eb', '#2f7d32', '#605db3', '#b45309', '#0e7490'];
 
 export function newAggregateId(): string {
   const bytes = new Uint8Array(6);

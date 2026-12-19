@@ -15,14 +15,14 @@ export const AGENTS: Agent[] = [
     name: 'Vela 数据助手',
     description: '基于 Vela 指标与数据集的官方分析智能体',
     avatarText: 'V',
-    accent: '#3772ff',
+    accent: '#2563eb',
   },
   {
     id: 'vela-ops',
     name: '运营分析助手',
     description: '围绕留存、转化、渠道 ROI 的运营分析智能体',
     avatarText: '运',
-    accent: '#5cb855',
+    accent: '#2f7d32',
   },
   {
     id: 'vela-docs',

@@ -16,13 +16,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
-  success: { label: '成功', className: 'bg-[#e8fff0] text-[#07a35a]' },
-  failed: { label: '失败', className: 'bg-[#ffece8] text-[#e33232]' },
-  running: { label: '运行中', className: 'bg-[#e8f4ff] text-[#3073f2]' },
-  paused: { label: '已暂停', className: 'bg-[#f1f3f5] text-[#737a87]' },
-  skipped: { label: '已跳过', className: 'bg-[#fff8e6] text-[#b76b01]' },
+  success: { label: '成功', className: 'bg-[#e8fff0] text-[#046c3c]' },
+  failed: { label: '失败', className: 'bg-[#ffece8] text-[#b42318]' },
+  running: { label: '运行中', className: 'bg-[#e8f4ff] text-[#1d4ed8]' },
+  paused: { label: '已暂停', className: 'bg-[#f1f3f5] text-[#5f6672]' },
+  skipped: { label: '已跳过', className: 'bg-[#fff8e6] text-[#8a5a00]' },
 };
 
 function fmt(iso: string | null): string {
@@ -75,12 +85,12 @@ function TemplateCover({ cover }: { cover: ScheduledTemplate['cover'] }) {
     >
       <svg viewBox="0 0 388 120" className="h-full w-full" aria-hidden>
         <rect x="24" y="22" width="120" height="76" rx="8" fill="#fff" opacity="0.85" />
-        <rect x="36" y="36" width="60" height="8" rx="4" fill="#3772ff" opacity="0.55" />
+        <rect x="36" y="36" width="60" height="8" rx="4" fill="#2563eb" opacity="0.55" />
         <rect x="36" y="52" width="92" height="6" rx="3" fill="#94a3b8" opacity="0.45" />
         <rect x="36" y="66" width="76" height="6" rx="3" fill="#94a3b8" opacity="0.35" />
         <rect x="180" y="30" width="150" height="60" rx="8" fill="#fff" opacity="0.7" />
-        <path d="M196 76l24-20 22 12 26-26 30 20" stroke="#3772ff" strokeWidth="2.5" fill="none" />
-        <circle cx="318" cy="34" r="10" fill="#3772ff" opacity="0.35" />
+        <path d="M196 76l24-20 22 12 26-26 30 20" stroke="#2563eb" strokeWidth="2.5" fill="none" />
+        <circle cx="318" cy="34" r="10" fill="#2563eb" opacity="0.35" />
       </svg>
     </div>
   );
@@ -97,6 +107,7 @@ export function ScheduledTaskPage() {
   const [agentFilter, setAgentFilter] = useState('all');
   const [view, setView] = useState<'grid' | 'list'>('list');
   const [localTasks, setLocalTasks] = useState<ScheduledTask[]>(SCHEDULED_TASKS);
+  const [pendingDelete, setPendingDelete] = useState<ScheduledTask | null>(null);
 
   const remote = studio.available;
 
@@ -217,7 +228,7 @@ export function ScheduledTaskPage() {
                 <div className="text-[14px] leading-[22px] font-semibold text-[#0c0d0d]">
                   {template.title}
                 </div>
-                <div className="mt-[6px] line-clamp-2 text-[12px] leading-[20px] text-[#8c8f8f]">
+                <div className="mt-[6px] line-clamp-2 text-[12px] leading-[20px] text-[#666d77]">
                   {template.description}
                 </div>
               </div>
@@ -248,7 +259,7 @@ export function ScheduledTaskPage() {
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-[8px] transition-all ${
                     view === 'grid'
                       ? 'bg-white text-[#3b3d3d] shadow-[0_2px_6px_rgba(0,0,0,0.05)]'
-                      : 'text-[#8c8f8f]'
+                      : 'text-[#666d77]'
                   }`}
                 >
                   <LayoutGrid className="h-4 w-4" />
@@ -260,7 +271,7 @@ export function ScheduledTaskPage() {
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-[8px] transition-all ${
                     view === 'list'
                       ? 'bg-white text-[#3b3d3d] shadow-[0_2px_6px_rgba(0,0,0,0.05)]'
-                      : 'text-[#8c8f8f]'
+                      : 'text-[#666d77]'
                   }`}
                 >
                   <List className="h-4 w-4" />
@@ -268,7 +279,7 @@ export function ScheduledTaskPage() {
               </div>
 
               <div className="relative w-[180px]">
-                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#b2b7c2]" />
+                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
                 <input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
@@ -303,7 +314,7 @@ export function ScheduledTaskPage() {
         </div>
 
         {studio.error && (
-          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#e33232]">
+          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
             {studio.error}
           </div>
         )}
@@ -317,7 +328,7 @@ export function ScheduledTaskPage() {
                   <button
                     type="button"
                     onClick={() => void createDraft()}
-                    className="text-[#8c8f8f] underline underline-offset-2 hover:text-[#3772ff]"
+                    className="text-[#666d77] underline underline-offset-2 hover:text-[#2563eb]"
                   >
                     新建定时任务
                   </button>
@@ -325,6 +336,7 @@ export function ScheduledTaskPage() {
               }
             />
           ) : view === 'list' ? (
+            <div className="overflow-x-auto">
             <table className="vs-table">
               <thead>
                 <tr>
@@ -360,7 +372,7 @@ export function ScheduledTaskPage() {
                             aria-label="立即运行"
                             title="立即运行"
                             onClick={() => void runNow(task)}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#737a87] transition-colors hover:bg-[#eef1f4]"
+                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                           >
                             <RefreshCw className="h-4 w-4" />
                           </button>
@@ -370,7 +382,7 @@ export function ScheduledTaskPage() {
                           aria-label={task.status === 'paused' ? '恢复' : '暂停'}
                           title={task.status === 'paused' ? '恢复' : '暂停'}
                           onClick={() => void togglePause(task)}
-                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#737a87] transition-colors hover:bg-[#eef1f4]"
+                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                         >
                           {task.status === 'paused' ? (
                             <Play className="h-4 w-4" />
@@ -382,8 +394,8 @@ export function ScheduledTaskPage() {
                           type="button"
                           aria-label="删除"
                           title="删除"
-                          onClick={() => void remove(task)}
-                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#737a87] transition-colors hover:bg-[#eef1f4]"
+                          onClick={() => setPendingDelete(task)}
+                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -393,6 +405,7 @@ export function ScheduledTaskPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           ) : (
             <div className="grid grid-cols-4 gap-[16px]">
               {visible.map((task) => (
@@ -407,10 +420,10 @@ export function ScheduledTaskPage() {
                       {STATUS_META[task.status].label}
                     </span>
                   </div>
-                  <div className="mt-[8px] text-[12px] leading-[20px] text-[#8c8f8f]">{task.agent}</div>
+                  <div className="mt-[8px] text-[12px] leading-[20px] text-[#666d77]">{task.agent}</div>
                   <div className="mt-[12px] flex items-center justify-between text-[12px] leading-[20px] text-[#42464e]">
                     <span>{task.cron}</span>
-                    <span className="flex items-center gap-[4px] text-[#737a87]">
+                    <span className="flex items-center gap-[4px] text-[#5f6672]">
                       <RefreshCw className="h-3.5 w-3.5" />
                       {task.nextRun}
                     </span>
@@ -420,6 +433,7 @@ export function ScheduledTaskPage() {
             </div>
           )
         ) : (
+          <div className="overflow-x-auto">
           <table className="vs-table">
             <thead>
               <tr>
@@ -443,13 +457,41 @@ export function ScheduledTaskPage() {
                       {STATUS_META[record.status].label}
                     </span>
                   </td>
-                  <td className="text-[#737a87]">{record.summary}</td>
+                  <td className="text-[#5f6672]">{record.summary}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
+
+      <AlertDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除定时任务？</AlertDialogTitle>
+            <AlertDialogDescription>
+              「{pendingDelete?.name}」及其运行记录会被永久删除，此操作无法撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (pendingDelete) void remove(pendingDelete);
+                setPendingDelete(null);
+              }}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </PageContainer>
   );
 }

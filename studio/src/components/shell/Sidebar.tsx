@@ -65,7 +65,7 @@ export function Sidebar() {
             <Plus className="h-[18px] w-[18px]" />
             {!collapsed && <span>新对话</span>}
           </span>
-          {!collapsed && <span className="text-[12px] leading-[20px] text-[#737a87]">⌘ J</span>}
+          {!collapsed && <span className="text-[12px] leading-[20px] text-[#5f6672]">⌘ J</span>}
         </NavLink>
 
         {/* 导航 */}

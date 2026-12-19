@@ -46,7 +46,7 @@ export function NewChatPage() {
 
   if (!agent) {
     return (
-      <div className="flex h-full items-center justify-center text-[14px] leading-[22px] text-[#8c8f8f]">
+      <div className="flex h-full items-center justify-center text-[14px] leading-[22px] text-[#666d77]">
         {ready ? '当前没有可用的智能体' : '加载中…'}
       </div>
     );
@@ -56,7 +56,7 @@ export function NewChatPage() {
     <div className="flex flex-col items-center pt-[24px]">
       {error && (
         <div className="mb-[12px] w-full max-w-[800px] px-[40px]">
-          <div className="rounded-[8px] bg-[#fff8e6] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b76b01]">
+          <div className="rounded-[8px] bg-[#fff8e6] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#8a5a00]">
             {error}
           </div>
         </div>

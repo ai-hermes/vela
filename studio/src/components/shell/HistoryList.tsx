@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { Filter, MoreHorizontal, Trash2 } from 'lucide-react';
 import { HISTORY_FILTERS } from '@/data/mock';
@@ -10,6 +11,16 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 
 interface HistoryListProps {
   sessions: Session[];
@@ -19,6 +30,7 @@ export function HistoryList({ sessions }: HistoryListProps) {
   const filter = useUiStore((s) => s.historyFilter);
   const setFilter = useUiStore((s) => s.setHistoryFilter);
   const removeSession = useChatStore((s) => s.removeSession);
+  const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
 
   const visible = sessions.filter((session) => {
     if (filter === '进行中') return session.status === 'running';
@@ -28,7 +40,7 @@ export function HistoryList({ sessions }: HistoryListProps) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col pt-[8px]">
-      <div className="flex h-[28px] shrink-0 items-center justify-between pr-[12px] pl-[8px] text-[12px] leading-[28px] font-medium text-[#8c8f8f]">
+      <div className="flex h-[28px] shrink-0 items-center justify-between pr-[12px] pl-[8px] text-[12px] leading-[28px] font-medium text-[#666d77]">
         <span>历史对话</span>
         <span className="flex items-center gap-[4px]">
           <DropdownMenu>
@@ -67,7 +79,9 @@ export function HistoryList({ sessions }: HistoryListProps) {
                 <span className="min-w-0 flex-1 truncate">{session.title}</span>
                 {session.status === 'failed' && (
                   <span
-                    className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full bg-[#f5222d] text-[10px] leading-none font-bold text-white"
+                    role="img"
+                    aria-label="失败"
+                    className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full bg-[#d92d20] text-[10px] leading-none font-bold text-white"
                     title="失败"
                   >
                     !
@@ -75,7 +89,9 @@ export function HistoryList({ sessions }: HistoryListProps) {
                 )}
                 {session.status === 'running' && (
                   <span
-                    className="h-[8px] w-[8px] shrink-0 rounded-full bg-[#0ac2cc]"
+                    role="img"
+                    aria-label="进行中"
+                    className="h-[8px] w-[8px] shrink-0 rounded-full bg-[#0e7490]"
                     title="进行中"
                   />
                 )}
@@ -85,13 +101,13 @@ export function HistoryList({ sessions }: HistoryListProps) {
                   <button
                     type="button"
                     aria-label="更多操作"
-                    className="absolute top-[5px] right-[4px] hidden h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#737a87] group-hover:flex hover:bg-[#f1f1f1]"
+                    className="absolute top-[5px] right-[4px] hidden h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#5f6672] group-hover:flex group-focus-within:flex hover:bg-[#f1f1f1]"
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => removeSession(session.id)}>
+                  <DropdownMenuItem onSelect={() => setPendingDelete(session)}>
                     <Trash2 className="h-4 w-4" />
                     删除会话
                   </DropdownMenuItem>
@@ -100,12 +116,39 @@ export function HistoryList({ sessions }: HistoryListProps) {
             </li>
           ))}
           {visible.length === 0 && (
-            <li className="px-[8px] py-[12px] text-[12px] leading-[18px] text-[#8c8f8f]">
+            <li className="px-[8px] py-[12px] text-[12px] leading-[18px] text-[#666d77]">
               没有符合筛选条件的会话
             </li>
           )}
         </ul>
       </div>
+
+      <AlertDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除会话？</AlertDialogTitle>
+            <AlertDialogDescription>
+              「{pendingDelete?.title}」会从当前列表移除，此操作无法撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (pendingDelete) removeSession(pendingDelete.id);
+                setPendingDelete(null);
+              }}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

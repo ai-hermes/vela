@@ -19,7 +19,7 @@ export function SceneChips() {
           <DropdownMenuTrigger asChild>
             <button type="button" className="vs-mode-pill">
               <span>{chip.label}</span>
-              <ChevronDown className="h-3 w-3 text-[#737a87]" />
+              <ChevronDown className="h-3 w-3 text-[#5f6672]" />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="center" className="min-w-[120px]">

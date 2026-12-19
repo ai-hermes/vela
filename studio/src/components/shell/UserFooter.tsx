@@ -34,7 +34,7 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
           className="flex min-w-0 flex-1 items-center gap-[8px] rounded-[8px] pl-[8px] text-left transition-colors hover:bg-[#f1f1f1]"
           title="数据源与账号"
         >
-          <span className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full bg-[#e5ecff] text-[12px] font-medium text-[#3772ff]">
+          <span className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full bg-[#e5ecff] text-[12px] font-medium text-[#2563eb]">
             我
           </span>
           {!collapsed && (

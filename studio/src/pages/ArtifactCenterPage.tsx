@@ -6,6 +6,7 @@ import {
   ChevronDown,
   File,
   FileText,
+  PanelRight,
   RefreshCw,
   Search,
   Star,
@@ -31,6 +32,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 
 const KIND_ICON = {
   table: Table2,
@@ -79,6 +90,8 @@ export function ArtifactCenterPage() {
   const [sortDesc, setSortDesc] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(ARTIFACTS[0].id);
   const [width, setWidth] = useState(420);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [pendingDelete, setPendingDelete] = useState<Artifact | null>(null);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
 
   // Vela 模式：筛选交给后端
@@ -187,7 +200,7 @@ export function ArtifactCenterPage() {
                           : (AGENTS.find((item) => item.id === agent)?.name ?? '全部智能体')}
                       </span>
                     </span>
-                    <ChevronDown className="h-4 w-4 text-[#89909d]" />
+                    <ChevronDown className="h-4 w-4 text-[#5f6672]" />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-[200px]">
@@ -201,7 +214,7 @@ export function ArtifactCenterPage() {
               </DropdownMenu>
 
               <div className="relative w-[180px]">
-                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#b2b7c2]" />
+                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
                 <input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
@@ -217,6 +230,16 @@ export function ArtifactCenterPage() {
                 className="vs-icon-btn"
               >
                 <ArrowUpDown className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                aria-label={panelOpen ? '收起详情栏' : '展开详情栏'}
+                aria-expanded={panelOpen}
+                onClick={() => setPanelOpen((value) => !value)}
+                className="vs-icon-btn hidden lg:inline-flex"
+              >
+                <PanelRight className="h-4 w-4" />
               </button>
 
               {remote && (
@@ -235,7 +258,7 @@ export function ArtifactCenterPage() {
           </div>
 
           {studio.error && (
-            <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#e33232]">
+            <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
               {studio.error}
             </div>
           )}
@@ -253,7 +276,8 @@ export function ArtifactCenterPage() {
               }
             />
           ) : (
-            <table className="vs-table">
+            <div className="overflow-x-auto">
+              <table className="vs-table">
               <thead>
                 <tr>
                   <th className="w-[30%] rounded-tl-[6px]">名称</th>
@@ -268,43 +292,54 @@ export function ArtifactCenterPage() {
                   return (
                     <tr
                       key={item.id}
-                      onClick={() => setSelectedId(item.id)}
+                      tabIndex={0}
+                      aria-selected={item.id === selectedId}
+                      onClick={() => {
+                        setSelectedId(item.id);
+                        setPanelOpen(true);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        setSelectedId(item.id);
+                        setPanelOpen(true);
+                      }}
                       data-selected={item.id === selectedId}
                       className="cursor-pointer data-[selected=true]:bg-[#f1f3f5]"
                     >
                       <td>
                         <span className="flex items-center gap-[8px]">
-                          <Icon className="h-4 w-4 shrink-0 text-[#737a87]" />
+                          <Icon className="h-4 w-4 shrink-0 text-[#5f6672]" />
                           <span className="truncate">{item.name}</span>
                         </span>
                       </td>
-                      <td className="max-w-0 truncate text-[#737a87]">{item.session}</td>
-                      <td className="text-[#737a87]">{item.updatedAt}</td>
+                      <td className="max-w-0 truncate text-[#5f6672]">{item.session}</td>
+                      <td className="text-[#5f6672]">{item.updatedAt}</td>
                       <td onClick={(event) => event.stopPropagation()}>
                         <span className="flex items-center gap-[4px]">
                           <button
                             type="button"
                             aria-label="收藏"
                             onClick={() => void toggle(item.id, { favorite: !item.favorite })}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#89909d] transition-colors hover:bg-[#eef1f4]"
+                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                           >
                             <Star
-                              className={`h-4 w-4 ${item.favorite ? 'fill-[#eeb641] text-[#eeb641]' : ''}`}
+                              className={`h-4 w-4 ${item.favorite ? 'fill-[#b45309] text-[#b45309]' : ''}`}
                             />
                           </button>
                           <button
                             type="button"
                             aria-label={item.archived ? '取消归档' : '归档'}
                             onClick={() => void toggle(item.id, { archived: !item.archived })}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#89909d] transition-colors hover:bg-[#eef1f4]"
+                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                           >
                             <Archive className="h-4 w-4" />
                           </button>
                           <button
                             type="button"
                             aria-label="删除"
-                            onClick={() => void remove(item.id)}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#89909d] transition-colors hover:bg-[#eef1f4]"
+                            onClick={() => setPendingDelete(item)}
+                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
                           >
                             <X className="h-4 w-4" />
                           </button>
@@ -314,12 +349,14 @@ export function ArtifactCenterPage() {
                   );
                 })}
               </tbody>
-            </table>
+              </table>
+            </div>
           )}
         </PageContainer>
       </div>
 
       {/* 右侧可拖拽详情侧栏 */}
+      {panelOpen && (
       <aside
         data-panel="artifact"
         style={{ width }}
@@ -327,8 +364,23 @@ export function ArtifactCenterPage() {
       >
         <div
           data-panel-handle
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整详情栏宽度"
+          aria-valuenow={width}
+          aria-valuemin={320}
+          aria-valuemax={640}
+          tabIndex={0}
           onPointerDown={startDrag}
-          className="absolute top-0 -left-[2px] h-full w-[4px] cursor-col-resize transition-colors hover:bg-[#3772ff]/40"
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowLeft') setWidth((value) => Math.min(640, value + 16));
+            else if (event.key === 'ArrowRight') setWidth((value) => Math.max(320, value - 16));
+            else if (event.key === 'Home') setWidth(320);
+            else if (event.key === 'End') setWidth(640);
+            else return;
+            event.preventDefault();
+          }}
+          className="absolute top-0 -left-[2px] h-full w-[4px] cursor-col-resize transition-colors hover:bg-[#2563eb]/40"
         />
         {selected ? (
           <div className="flex h-full flex-col">
@@ -339,8 +391,11 @@ export function ArtifactCenterPage() {
               <button
                 type="button"
                 aria-label="关闭"
-                onClick={() => setSelectedId(null)}
-                className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#737a87] transition-colors hover:bg-[#f1f1f1]"
+                onClick={() => {
+                  setSelectedId(null);
+                  setPanelOpen(false);
+                }}
+                className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#f1f1f1]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -350,18 +405,18 @@ export function ArtifactCenterPage() {
               <div className="flex h-[160px] items-center justify-center rounded-[12px] border border-[#e3e5eb] bg-[#fafbfc]">
                 {(() => {
                   const Icon = KIND_ICON[selected.kind];
-                  return <Icon className="h-10 w-10 text-[#b2b7c2]" />;
+                  return <Icon className="h-10 w-10 text-[#5f6672]" />;
                 })()}
               </div>
 
               <dl className="grid grid-cols-[72px_1fr] gap-y-[8px] text-[13px] leading-[20px]">
-                <dt className="text-[#8c8f8f]">类型</dt>
+                <dt className="text-[#666d77]">类型</dt>
                 <dd className="text-[#21252c]">{KIND_LABEL[selected.kind]}</dd>
-                <dt className="text-[#8c8f8f]">来源会话</dt>
+                <dt className="text-[#666d77]">来源会话</dt>
                 <dd className="text-[#21252c]">{selected.session}</dd>
-                <dt className="text-[#8c8f8f]">更新时间</dt>
+                <dt className="text-[#666d77]">更新时间</dt>
                 <dd className="text-[#21252c]">{selected.updatedAt}</dd>
-                <dt className="text-[#8c8f8f]">大小</dt>
+                <dt className="text-[#666d77]">大小</dt>
                 <dd className="text-[#21252c]">{selected.size}</dd>
               </dl>
 
@@ -384,11 +439,39 @@ export function ArtifactCenterPage() {
             </div>
           </div>
         ) : (
-          <div className="flex h-full items-center justify-center px-[24px] text-center text-[13px] leading-[20px] text-[#8c8f8f]">
+          <div className="flex h-full items-center justify-center px-[24px] text-center text-[13px] leading-[20px] text-[#666d77]">
             选择左侧产物查看详情
           </div>
         )}
       </aside>
+      )}
+
+      <AlertDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除产物？</AlertDialogTitle>
+            <AlertDialogDescription>
+              「{pendingDelete?.name}」会被永久删除，此操作无法撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (pendingDelete) void remove(pendingDelete.id);
+                setPendingDelete(null);
+              }}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
