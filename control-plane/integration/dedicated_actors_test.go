@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -26,13 +27,40 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type fakeActorState struct {
+	UID   string
+	State string
+}
+
+type fakePolicyState struct {
+	UID     string
+	Version int64
+	Rules   []actor.EgressRule
+}
+
 type fakeDedicatedAte struct {
-	mu          sync.Mutex
-	createCalls int
-	egressCalls int
-	resumeCalls int
-	createErr   error
-	delay       time.Duration
+	mu                sync.Mutex
+	createCalls       int
+	egressCalls       int
+	resumeCalls       int
+	suspendCalls      int
+	updateEgressCalls int
+	createErr         error
+	suspendErr        error
+	resumeErr         error
+	updateEgressErr   error
+	delay             time.Duration
+	actors            map[string]fakeActorState
+	policies          map[string]fakePolicyState
+}
+
+func (f *fakeDedicatedAte) ensureMapsLocked() {
+	if f.actors == nil {
+		f.actors = make(map[string]fakeActorState)
+	}
+	if f.policies == nil {
+		f.policies = make(map[string]fakePolicyState)
+	}
 }
 
 func (f *fakeDedicatedAte) setCreateErr(err error) {
@@ -51,6 +79,37 @@ func (f *fakeDedicatedAte) counts() (create, egress, resume int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.createCalls, f.egressCalls, f.resumeCalls
+}
+
+func (f *fakeDedicatedAte) phase2Counts() (suspend, update int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.suspendCalls, f.updateEgressCalls
+}
+
+func (f *fakeDedicatedAte) actorState(name string) (uid, state string, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry, exists := f.actors[name]
+	return entry.UID, entry.State, exists
+}
+
+func (f *fakeDedicatedAte) forceActorState(name, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureMapsLocked()
+	entry := f.actors[name]
+	if entry.UID == "" {
+		entry.UID = "uid-" + name
+	}
+	entry.State = state
+	f.actors[name] = entry
+}
+
+func (f *fakeDedicatedAte) policyRules(name string) []actor.EgressRule {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]actor.EgressRule(nil), f.policies[name].Rules...)
 }
 
 func (f *fakeDedicatedAte) CreateActor(ctx context.Context, atespace, name, template string) (ateapi.Actor, error) {
@@ -72,13 +131,53 @@ func (f *fakeDedicatedAte) CreateActor(ctx context.Context, atespace, name, temp
 	if f.createErr != nil {
 		return ateapi.Actor{}, f.createErr
 	}
-	return ateapi.Actor{Atespace: atespace, Name: name, UID: "uid-" + name, State: "ACTOR_STATE_SUSPENDED"}, nil
+	f.ensureMapsLocked()
+	entry, ok := f.actors[name]
+	if !ok {
+		entry = fakeActorState{UID: "uid-" + name, State: "ACTOR_STATE_SUSPENDED"}
+		f.actors[name] = entry
+	}
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED"}, nil
 }
 
-func (f *fakeDedicatedAte) CreateActorEgressPolicy(_ context.Context, _, _ string, _ []actor.EgressRule) error {
+func (f *fakeDedicatedAte) CreateActorEgressPolicy(_ context.Context, atespace, actorName string, rules []actor.EgressRule) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.egressCalls++
+	if _, ok := f.policies[actorName]; !ok {
+		f.ensureMapsLocked()
+		f.policies[actorName] = fakePolicyState{
+			UID: "policy-" + actorName, Version: 1, Rules: append([]actor.EgressRule(nil), rules...),
+		}
+	}
+	return nil
+}
+
+func (f *fakeDedicatedAte) GetActorEgressPolicy(_ context.Context, atespace, actorName string) (ateapi.EgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	policy, ok := f.policies[actorName]
+	if !ok {
+		return ateapi.EgressPolicy{}, fmt.Errorf("%w: missing policy", ateapi.ErrNotFound)
+	}
+	return ateapi.EgressPolicy{Atespace: atespace, Name: "default", UID: policy.UID, Version: policy.Version, Rules: append([]actor.EgressRule(nil), policy.Rules...)}, nil
+}
+
+func (f *fakeDedicatedAte) UpdateActorEgressPolicy(_ context.Context, atespace, actorName string, rules []actor.EgressRule) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateEgressCalls++
+	if f.updateEgressErr != nil {
+		return f.updateEgressErr
+	}
+	f.ensureMapsLocked()
+	policy, ok := f.policies[actorName]
+	if !ok {
+		return fmt.Errorf("%w: missing policy", ateapi.ErrNotFound)
+	}
+	policy.Version++
+	policy.Rules = append([]actor.EgressRule(nil), rules...)
+	f.policies[actorName] = policy
 	return nil
 }
 
@@ -86,7 +185,34 @@ func (f *fakeDedicatedAte) ResumeActor(_ context.Context, atespace, name string)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resumeCalls++
-	return ateapi.Actor{Atespace: atespace, Name: name, UID: "uid-" + name, State: "ACTOR_STATE_RUNNING"}, true, nil
+	if f.resumeErr != nil {
+		return ateapi.Actor{}, false, f.resumeErr
+	}
+	f.ensureMapsLocked()
+	entry, ok := f.actors[name]
+	if !ok {
+		entry = fakeActorState{UID: "uid-" + name}
+	}
+	entry.State = "ACTOR_STATE_RUNNING"
+	f.actors[name] = entry
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_RUNNING"}, true, nil
+}
+
+func (f *fakeDedicatedAte) SuspendActor(_ context.Context, atespace, name string) (ateapi.Actor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.suspendCalls++
+	if f.suspendErr != nil {
+		return ateapi.Actor{}, f.suspendErr
+	}
+	f.ensureMapsLocked()
+	entry, ok := f.actors[name]
+	if !ok {
+		entry = fakeActorState{UID: "uid-" + name}
+	}
+	entry.State = "ACTOR_STATE_SUSPENDED"
+	f.actors[name] = entry
+	return ateapi.Actor{Atespace: atespace, Name: name, UID: entry.UID, State: "ACTOR_STATE_SUSPENDED"}, nil
 }
 
 type dedicatedProber struct{}

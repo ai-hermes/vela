@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -239,8 +241,16 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		if logger == nil {
 			logger = slog.Default()
 		}
+		reason := "provisioning_failed"
+		switch {
+		case errors.Is(err, provision.ErrQuota):
+			reason = "quota_exceeded"
+		case errors.Is(err, ateapi.ErrCapacity):
+			reason = "capacity_exhausted"
+		}
 		logger.Warn("dedicated actor provisioning unavailable",
-			"tenant_id", tenant(c), "agent_id", agent.ID, "aggregate_id", aggregateID, "error", err)
+			"tenant_id", tenant(c), "agent_id", agent.ID, "aggregate_id", aggregateID,
+			"reason", reason, "error", err)
 		c.Header("Retry-After", "5")
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "dedicated actor provisioning is unavailable"})
 		return

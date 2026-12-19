@@ -39,37 +39,59 @@ type Config struct {
 	ProvisionTimeout  time.Duration
 	ProvisionLease    time.Duration
 	ProvisionWaitPoll time.Duration
+	// Dedicated actor phase 2 lifecycle controls.
+	IdleSuspendAfter       time.Duration
+	MaxAggregatesPerAgent  int
+	FailedRetryMaxAttempts int
+	FailedRetryBase        time.Duration
+	FailedRetryMax         time.Duration
+	SuspendPrepareTimeout  time.Duration
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		Mode:                env("CONTROL_MODE", "all"),
-		ListenAddr:          env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
-		AdminToken:          os.Getenv("CONTROL_ADMIN_TOKEN"),
-		ProfilesFile:        os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
-		BootstrapFile:       os.Getenv("CONTROL_BOOTSTRAP_FILE"),
-		DatabaseURL:         env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
-		RedisAddr:           env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
-		RedisPassword:       os.Getenv("CONTROL_REDIS_PASSWORD"),
-		Stream:              env("CONTROL_REDIS_STREAM", "vela:requests"),
-		ConsumerGroup:       env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
-		ConsumerName:        env("CONTROL_REDIS_CONSUMER", hostname()),
-		PollInterval:        duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
-		ReconcileInterval:   duration("CONTROL_RECONCILE_INTERVAL", time.Second),
-		PendingMinIdle:      duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
-		ActorRequestTimeout: duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
-		DispatchMaxAttempts: 5,
-		DispatchRetryBase:   duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
-		DispatchRetryMax:    duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
-		ActorClientCert:     env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
-		ActorServerCA:       env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
-		AteAPIAddr:          env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
-		AteAPIServerName:    env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
-		ProvisionTimeout:    duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
-		ProvisionLease:      duration("CONTROL_PROVISION_LEASE", 90*time.Second),
-		ProvisionWaitPoll:   duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
+		Mode:                  env("CONTROL_MODE", "all"),
+		ListenAddr:            env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
+		AdminToken:            os.Getenv("CONTROL_ADMIN_TOKEN"),
+		ProfilesFile:          os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
+		BootstrapFile:         os.Getenv("CONTROL_BOOTSTRAP_FILE"),
+		DatabaseURL:           env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
+		RedisAddr:             env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
+		RedisPassword:         os.Getenv("CONTROL_REDIS_PASSWORD"),
+		Stream:                env("CONTROL_REDIS_STREAM", "vela:requests"),
+		ConsumerGroup:         env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
+		ConsumerName:          env("CONTROL_REDIS_CONSUMER", hostname()),
+		PollInterval:          duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
+		ReconcileInterval:     duration("CONTROL_RECONCILE_INTERVAL", time.Second),
+		PendingMinIdle:        duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
+		ActorRequestTimeout:   duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		DispatchMaxAttempts:   5,
+		DispatchRetryBase:     duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
+		DispatchRetryMax:      duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
+		ActorClientCert:       env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
+		ActorServerCA:         env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
+		AteAPIAddr:            env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
+		AteAPIServerName:      env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
+		ProvisionTimeout:      duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
+		ProvisionLease:        duration("CONTROL_PROVISION_LEASE", 90*time.Second),
+		ProvisionWaitPoll:     duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
+		FailedRetryBase:       duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
+		FailedRetryMax:        duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
+		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
 	}
 	var err error
+	cfg.IdleSuspendAfter, err = durationAllowZero("CONTROL_IDLE_SUSPEND_AFTER", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.MaxAggregatesPerAgent, err = nonNegativeInt("CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FailedRetryMaxAttempts, err = nonNegativeInt("CONTROL_FAILED_RETRY_MAX_ATTEMPTS", 5)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.RedisDB, err = strconv.Atoi(env("CONTROL_REDIS_DB", "0"))
 	if err != nil {
 		return Config{}, fmt.Errorf("CONTROL_REDIS_DB: %w", err)
@@ -80,6 +102,9 @@ func Load() (Config, error) {
 	}
 	if cfg.DispatchRetryMax < cfg.DispatchRetryBase {
 		cfg.DispatchRetryMax = cfg.DispatchRetryBase
+	}
+	if cfg.FailedRetryMax < cfg.FailedRetryBase {
+		cfg.FailedRetryMax = cfg.FailedRetryBase
 	}
 	switch cfg.Mode {
 	case "all", "api", "relay", "dispatcher", "reconciler", "migrate":
@@ -115,6 +140,30 @@ func duration(name string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return parsed
+}
+
+func durationAllowZero(name string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative duration", name)
+	}
+	return parsed, nil
+}
+
+func nonNegativeInt(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return parsed, nil
 }
 
 func hostname() string {

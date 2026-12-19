@@ -17,12 +17,30 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
 -- name: ClaimAggregateBinding :one
 UPDATE vela.aggregate_bindings
 SET state = 'provisioning',
+    active_binding_id = NULL,
     lease_owner = $4,
     lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
     last_error = NULL,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 RETURNING *;
+
+-- name: ClaimAggregateResumeLease :one
+UPDATE vela.aggregate_bindings
+SET lease_owner = $4,
+    lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspended' AND active_binding_id IS NOT NULL
+RETURNING *;
+
+-- name: CountNonRetiredAggregateBindings :one
+SELECT count(*)::integer FROM vela.aggregate_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND state <> 'retired';
+
+-- name: CountOtherNonRetiredAggregateBindings :one
+SELECT count(*)::integer FROM vela.aggregate_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id <> $3 AND state <> 'retired';
 
 -- name: TouchAggregateBinding :exec
 UPDATE vela.aggregate_bindings
@@ -36,9 +54,34 @@ SET state = 'active',
     lease_owner = NULL,
     lease_expires_at = NULL,
     last_error = NULL,
+    retry_count = 0,
+    next_retry_at = NULL,
+    egress_template_hash = $5,
+    suspended_at = NULL,
     last_activity_at = clock_timestamp(),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
+
+-- name: CommitAggregateResume :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_error = NULL,
+    suspended_at = NULL,
+    last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspended' AND active_binding_id = $4 AND lease_owner = $5;
+
+-- name: FailAggregateResume :execrows
+UPDATE vela.aggregate_bindings
+SET lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_error = $5,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspended' AND lease_owner = $4;
 
 -- name: FailAggregateBinding :execrows
 UPDATE vela.aggregate_bindings
@@ -46,9 +89,64 @@ SET state = 'failed',
     last_error = $5,
     lease_owner = NULL,
     lease_expires_at = NULL,
+    retry_count = retry_count + 1,
+    next_retry_at = clock_timestamp() + (LEAST($7::double precision, $6::double precision * power(2, LEAST(retry_count, 30)))::bigint * interval '1 microsecond'),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'provisioning' AND lease_owner = $4;
+
+-- name: ReclaimExpiredProvisioning :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'failed',
+    last_error = 'provisioning lease expired',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    retry_count = retry_count + 1,
+    next_retry_at = clock_timestamp() + (LEAST($2::double precision, $1::double precision * power(2, LEAST(retry_count, 30)))::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE state = 'provisioning'
+  AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp());
+
+-- name: SuspendAggregateBinding :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'suspended',
+    suspended_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'active' AND active_binding_id = $4;
+
+-- name: UpdateAggregateEgressHash :execrows
+UPDATE vela.aggregate_bindings
+SET egress_template_hash = $5,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state IN ('active', 'suspended');
+
+-- name: ListRetryableFailed :many
+SELECT * FROM vela.aggregate_bindings
+WHERE state = 'failed'
+  AND retry_count < $1
+  AND (next_retry_at IS NULL OR next_retry_at <= $2)
+ORDER BY COALESCE(next_retry_at, 'epoch'::timestamptz), tenant_id, agent_id, aggregate_id
+LIMIT $3;
+
+-- name: ListIdleActive :many
+SELECT ab.* FROM vela.aggregate_bindings ab
+WHERE ab.state = 'active'
+  AND ab.active_binding_id IS NOT NULL
+  AND COALESCE(ab.last_activity_at, ab.created_at) < $1
+  AND NOT EXISTS (
+      SELECT 1 FROM vela.agent_requests r
+      WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+  )
+ORDER BY COALESCE(ab.last_activity_at, ab.created_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
+LIMIT $2;
+
+-- name: ListEgressCandidates :many
+SELECT * FROM vela.aggregate_bindings
+WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+ORDER BY updated_at, tenant_id, agent_id, aggregate_id
+LIMIT $1;
 
 -- name: TouchAggregateBindingForBinding :execrows
 UPDATE vela.aggregate_bindings

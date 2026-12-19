@@ -85,12 +85,27 @@ func aggregateBindingRecordFromDB(row db.VelaAggregateBinding) domain.AggregateB
 	if row.UpdatedAt.Valid {
 		record.UpdatedAt = row.UpdatedAt.Time
 	}
+	record.RetryCount = int(row.RetryCount)
+	if row.NextRetryAt.Valid {
+		value := row.NextRetryAt.Time
+		record.NextRetryAt = &value
+	}
+	if row.EgressTemplateHash.Valid {
+		value := row.EgressTemplateHash.String
+		record.EgressTemplateHash = &value
+	}
+	if row.SuspendedAt.Valid {
+		value := row.SuspendedAt.Time
+		record.SuspendedAt = &value
+	}
 	return record
 }
 
 // ClaimAggregateBinding creates or locks the aggregate mapping row in a short
-// transaction. It never holds the row lock across ate-api RPCs.
-func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, desiredActorName, owner string, lease time.Duration) (domain.AggregateClaim, error) {
+// transaction. It never holds the row lock across ate-api RPCs. Quota checks
+// run under a per-agent advisory transaction lock so concurrent claims cannot
+// exceed the configured aggregate limit.
+func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, desiredActorName, owner string, lease time.Duration, maxAggregates int) (domain.AggregateClaim, error) {
 	if lease <= 0 {
 		return domain.AggregateClaim{}, errors.New("provision lease must be positive")
 	}
@@ -103,15 +118,32 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 		return domain.AggregateClaim{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	q := s.queries.WithTx(tx)
-	if err := q.InsertAggregateBindingPlaceholder(ctx, db.InsertAggregateBindingPlaceholderParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		DesiredActorName: desiredActorName, LeaseOwner: owner, LeaseMicros: micros,
-	}); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", tenantID+":"+agentID.String()); err != nil {
 		return domain.AggregateClaim{}, err
 	}
+	q := s.queries.WithTx(tx)
 	params := db.GetAggregateBindingForUpdateParams{TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID}
 	row, err := q.GetAggregateBindingForUpdate(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if maxAggregates > 0 {
+			count, countErr := q.CountNonRetiredAggregateBindings(ctx, db.CountNonRetiredAggregateBindingsParams{
+				TenantID: tenantID, AgentID: agentID,
+			})
+			if countErr != nil {
+				return domain.AggregateClaim{}, countErr
+			}
+			if int(count) >= maxAggregates {
+				return domain.AggregateClaim{}, domain.ErrAggregateQuota
+			}
+		}
+		if err := q.InsertAggregateBindingPlaceholder(ctx, db.InsertAggregateBindingPlaceholderParams{
+			TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+			DesiredActorName: desiredActorName, LeaseOwner: owner, LeaseMicros: micros,
+		}); err != nil {
+			return domain.AggregateClaim{}, err
+		}
+		row, err = q.GetAggregateBindingForUpdate(ctx, params)
+	}
 	if err != nil {
 		return domain.AggregateClaim{}, err
 	}
@@ -124,7 +156,7 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 	}
 	record := aggregateBindingRecordFromDB(row)
 	switch row.State {
-	case "active", "suspended":
+	case "active":
 		if !row.ActiveBindingID.Valid {
 			return domain.AggregateClaim{}, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
 		}
@@ -137,16 +169,50 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 			return domain.AggregateClaim{}, err
 		}
 		return domain.AggregateClaim{Outcome: domain.AggregateClaimReuse, BindingID: row.ActiveBindingID.UUID, Record: record}, nil
+	case "suspended":
+		if !row.ActiveBindingID.Valid {
+			return domain.AggregateClaim{}, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
+		}
+		leaseValid := row.LeaseExpiresAt.Valid && row.LeaseExpiresAt.Time.After(now) &&
+			row.LeaseOwner.Valid && row.LeaseOwner.String != "" && row.LeaseOwner.String != owner
+		if leaseValid {
+			if err := tx.Commit(ctx); err != nil {
+				return domain.AggregateClaim{}, err
+			}
+			return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, BindingID: row.ActiveBindingID.UUID, Record: record}, nil
+		}
+		resumed, err := q.ClaimAggregateResumeLease(ctx, db.ClaimAggregateResumeLeaseParams{
+			TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+			LeaseOwner: owner, LeaseMicros: micros,
+		})
+		if err != nil {
+			return domain.AggregateClaim{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return domain.AggregateClaim{}, err
+		}
+		return domain.AggregateClaim{Outcome: domain.AggregateClaimResume, BindingID: row.ActiveBindingID.UUID, Record: aggregateBindingRecordFromDB(resumed)}, nil
 	case "provisioning":
-		leaseValid := row.LeaseExpiresAt.Valid && row.LeaseExpiresAt.Time.After(now)
-		if leaseValid && row.LeaseOwner.Valid && row.LeaseOwner.String != "" && row.LeaseOwner.String != owner {
+		leaseValid := row.LeaseExpiresAt.Valid && row.LeaseExpiresAt.Time.After(now) &&
+			row.LeaseOwner.Valid && row.LeaseOwner.String != "" && row.LeaseOwner.String != owner
+		if leaseValid {
 			if err := tx.Commit(ctx); err != nil {
 				return domain.AggregateClaim{}, err
 			}
 			return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, Record: record}, nil
 		}
 	case "failed", "retired", "deleting":
-		// Reclaimable below.
+		if maxAggregates > 0 {
+			count, countErr := q.CountOtherNonRetiredAggregateBindings(ctx, db.CountOtherNonRetiredAggregateBindingsParams{
+				TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+			})
+			if countErr != nil {
+				return domain.AggregateClaim{}, countErr
+			}
+			if int(count) >= maxAggregates {
+				return domain.AggregateClaim{}, domain.ErrAggregateQuota
+			}
+		}
 	default:
 		return domain.AggregateClaim{}, fmt.Errorf("aggregate binding has unknown state %q", row.State)
 	}
@@ -175,7 +241,7 @@ func (s *Store) GetAggregateBinding(ctx context.Context, tenantID string, agentI
 
 // CommitAggregateBinding inserts the immutable aggregate binding row and
 // points aggregate_bindings at it in one transaction.
-func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, owner string) (uuid.UUID, error) {
+func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, owner, egressTemplateHash string) (uuid.UUID, error) {
 	if binding.AggregateID == "" {
 		return uuid.Nil, errors.New("aggregate binding requires aggregate_id")
 	}
@@ -224,7 +290,8 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}
 	if err := q.SetAggregateBindingActive(ctx, db.SetAggregateBindingActiveParams{
 		TenantID: binding.TenantID, AgentID: binding.AgentID, AggregateID: aggregateID,
-		ActiveBindingID: binding.ID,
+		ActiveBindingID:    binding.ID,
+		EgressTemplateHash: egressTemplateHash,
 	}); err != nil {
 		return uuid.Nil, err
 	}
@@ -234,13 +301,118 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	return binding.ID, nil
 }
 
-func (s *Store) FailAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner, message string) error {
+func retryMicros(value time.Duration) int64 {
+	micros := value.Microseconds()
+	if micros <= 0 {
+		micros = 1
+	}
+	return micros
+}
+
+func (s *Store) FailAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner, message string, retryBase, retryMax time.Duration) error {
 	if len([]rune(message)) > 1000 {
 		message = string([]rune(message)[:1000])
 	}
 	_, err := s.queries.FailAggregateBinding(ctx, db.FailAggregateBindingParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
 		LeaseOwner: owner, LastError: message,
+		RetryBaseMicros: retryMicros(retryBase), RetryMaxMicros: retryMicros(retryMax),
 	})
 	return err
+}
+
+func (s *Store) FailAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner, message string) error {
+	if len([]rune(message)) > 1000 {
+		message = string([]rune(message)[:1000])
+	}
+	_, err := s.queries.FailAggregateResume(ctx, db.FailAggregateResumeParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		LeaseOwner: owner, LastError: message,
+	})
+	return err
+}
+
+func (s *Store) CommitAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID) error {
+	rows, err := s.queries.CommitAggregateResume(ctx, db.CommitAggregateResumeParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LeaseOwner: owner,
+	})
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return errors.New("aggregate resume lease was lost or state changed")
+	}
+	return nil
+}
+
+func (s *Store) ReclaimExpiredProvisioning(ctx context.Context, retryBase, retryMax time.Duration) (int, error) {
+	rows, err := s.queries.ReclaimExpiredProvisioning(ctx, db.ReclaimExpiredProvisioningParams{
+		RetryBaseMicros: retryMicros(retryBase), RetryMaxMicros: retryMicros(retryMax),
+	})
+	return int(rows), err
+}
+
+func aggregateBindingRecordsFromDB(rows []db.VelaAggregateBinding) []domain.AggregateBindingRecord {
+	records := make([]domain.AggregateBindingRecord, 0, len(rows))
+	for _, row := range rows {
+		records = append(records, aggregateBindingRecordFromDB(row))
+	}
+	return records
+}
+
+func (s *Store) ListRetryableFailed(ctx context.Context, now time.Time, maxAttempts, limit int) ([]domain.AggregateBindingRecord, error) {
+	if maxAttempts <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.queries.ListRetryableFailed(ctx, db.ListRetryableFailedParams{
+		MaxRetryCount: int32(maxAttempts),
+		Now:           pgtype.Timestamptz{Time: now, Valid: true},
+		Limit:         int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return aggregateBindingRecordsFromDB(rows), nil
+}
+
+func (s *Store) ListIdleActive(ctx context.Context, olderThan time.Time, limit int) ([]domain.AggregateBindingRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.queries.ListIdleActive(ctx, db.ListIdleActiveParams{
+		OlderThan: pgtype.Timestamptz{Time: olderThan, Valid: true},
+		Limit:     int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return aggregateBindingRecordsFromDB(rows), nil
+}
+
+func (s *Store) ListEgressCandidates(ctx context.Context, limit int) ([]domain.AggregateBindingRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.queries.ListEgressCandidates(ctx, int32(limit))
+	if err != nil {
+		return nil, err
+	}
+	return aggregateBindingRecordsFromDB(rows), nil
+}
+
+func (s *Store) SuspendAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
+	return s.queries.SuspendAggregateBinding(ctx, db.SuspendAggregateBindingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
+	})
+}
+
+func (s *Store) UpdateAggregateEgressHash(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, hash string) (int64, error) {
+	return s.queries.UpdateAggregateEgressHash(ctx, db.UpdateAggregateEgressHashParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, EgressTemplateHash: hash,
+	})
 }

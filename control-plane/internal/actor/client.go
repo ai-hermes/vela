@@ -23,6 +23,10 @@ import (
 // Actor connection, so callers may keep using the same runtime.
 var ErrSubmissionNotFound = errors.New("actor does not know this submission")
 
+// ErrActorBusy means POST /prepare-sleep refused because the Actor still has
+// outstanding work. Callers must leave the Actor running and retry later.
+var ErrActorBusy = errors.New("actor still has outstanding work")
+
 type Client struct {
 	baseURL  string
 	token    string
@@ -168,6 +172,29 @@ func (c *Client) Stream(ctx context.Context, submissionID int64) (io.ReadCloser,
 		return nil, fmt.Errorf("actor stream returned %d", response.StatusCode)
 	}
 	return response.Body, nil
+}
+
+// PrepareSleep asks the Actor's runtime to quiesce before an external
+// SuspendActor. A 409 response maps to ErrActorBusy.
+func (c *Client) PrepareSleep(ctx context.Context) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/prepare-sleep", nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	response, err := c.http.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusConflict:
+		return fmt.Errorf("%w: %d", ErrActorBusy, response.StatusCode)
+	default:
+		return fmt.Errorf("actor prepare-sleep returned %d", response.StatusCode)
+	}
 }
 
 func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage, string, error) {

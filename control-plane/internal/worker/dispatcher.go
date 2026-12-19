@@ -25,9 +25,17 @@ const (
 
 type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
+	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, uuid.UUID, string, time.Time) (int, error)
 	MarkQueuedFailed(context.Context, uuid.UUID, string) error
+}
+
+// DedicatedResumer resumes suspended per-aggregate Actors before dispatch.
+// Provisioner implements it; shared Agents never call it.
+type DedicatedResumer interface {
+	ResumeAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error
+	RecoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error
 }
 
 type DispatchStream interface {
@@ -40,6 +48,7 @@ type Dispatcher struct {
 	Store       DispatchStore
 	Stream      DispatchStream
 	Resolver    actor.RequestResolver
+	Resumer     DedicatedResumer
 	MinIdle     time.Duration
 	Logger      *slog.Logger
 	MaxAttempts int
@@ -130,17 +139,49 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
 		return
 	}
+	binding, err := d.Store.GetBinding(ctx, request.BindingID)
+	if err != nil {
+		d.recordError(ctx, message, request, fmt.Errorf("load pinned binding: %w", err))
+		return
+	}
+	dedicated := binding.AggregateID != "" && d.Resumer != nil
+	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID,
+		"binding_id", request.BindingID, "request_id", request.ID)
+	if dedicated {
+		logger = logger.With("aggregate_id", binding.AggregateID)
+		if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
+			logger.Warn("resume dedicated actor before dispatch", "error", err)
+			d.recordError(ctx, message, request, fmt.Errorf("resume dedicated actor: %w", err))
+			return
+		}
+	}
 	runtime, err := d.Resolver.Resolve(ctx, request)
 	if err != nil {
 		d.recordError(ctx, message, request, fmt.Errorf("resolve pinned route: %w", err))
 		return
 	}
-	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "request_id", request.ID)
-	if err := runtime.Ready(ctx); err != nil {
-		d.recordError(ctx, message, request, fmt.Errorf("actor ready: %w", err))
-		return
+	if readyErr := runtime.Ready(ctx); readyErr != nil {
+		if dedicated {
+			if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
+				readyErr = runtime.Ready(ctx)
+			} else {
+				logger.Warn("recover dedicated actor after readiness failure", "error", recoverErr)
+				readyErr = fmt.Errorf("%w; resume fallback: %w", readyErr, recoverErr)
+			}
+		}
+		if readyErr != nil {
+			d.recordError(ctx, message, request, fmt.Errorf("actor ready: %w", readyErr))
+			return
+		}
 	}
 	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+	if err != nil && dedicated {
+		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
+			submission, err = runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+		} else {
+			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
+		}
+	}
 	if err != nil {
 		d.recordError(ctx, message, request, fmt.Errorf("actor admission: %w", err))
 		return

@@ -140,16 +140,7 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	return b, nil
 }
 
-func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, error) {
-	b, err := r.store.GetBinding(ctx, req.BindingID)
-	if err != nil {
-		return nil, err
-	}
-	if b.ID != req.BindingID || b.AgentID != req.AgentID || b.TenantID != req.TenantID || b.HarnessID != req.HarnessID {
-		return nil, errors.New("request does not match pinned binding")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *Resolver) cachedClientLocked(b domain.Binding) (*Client, error) {
 	if entry := r.cache[b.ID]; entry != nil {
 		cached := entry.Value.(cachedClient)
 		if cached.binding != b {
@@ -172,6 +163,40 @@ func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, er
 		r.lru.Remove(last)
 	}
 	return c, nil
+}
+
+// ClientForBinding returns a client for an already-loaded binding, reusing the
+// same bounded LRU cache as Resolve. It does not perform request binding
+// checks; the caller owns that authorization. The client still pins the
+// binding identity, so Ready fails closed on UID/Harness drift.
+func (r *Resolver) ClientForBinding(ctx context.Context, b domain.Binding) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.ID == uuid.Nil {
+		c, err := r.clientFor(b)
+		if err != nil {
+			return nil, err
+		}
+		c.expected = &b
+		return c, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cachedClientLocked(b)
+}
+
+func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, error) {
+	b, err := r.store.GetBinding(ctx, req.BindingID)
+	if err != nil {
+		return nil, err
+	}
+	if b.ID != req.BindingID || b.AgentID != req.AgentID || b.TenantID != req.TenantID || b.HarnessID != req.HarnessID {
+		return nil, errors.New("request does not match pinned binding")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cachedClientLocked(b)
 }
 
 func (r *Resolver) Close() {

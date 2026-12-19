@@ -10,13 +10,15 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
   control plane reaches the router's mTLS `connect-tls` listener on port 8444
   with its Pod identity, so the install must be given
   `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
-- **Dedicated actors (phase 1)**: the `vela-control-plane` namespace carries
+- **Dedicated actors (phase 2)**: the `vela-control-plane` namespace carries
   the label `ate.dev/api-access: "true"` (already in `control-plane.yaml`),
-  the API pod's `allow-api` NetworkPolicy allows TCP 443 to `ate-system` /
-  `app: ate-api-server`, and the `vela-runtime` atespace grants the control
-  plane's Pod identity `editor` via an AccessPolicy. Without the AccessPolicy,
-  ate-api answers `PermissionDenied`. Phase 1 only the API pod calls ate-api;
-  dispatcher/reconciler egress to `ate-api-server` stays closed until phase 2.
+  the `allow-api`, `allow-dispatcher` and `allow-reconciler` NetworkPolicies
+  allow TCP 443 to `ate-system` / `app: ate-api-server`, and the
+  `vela-runtime` atespace grants the control plane's Pod identity `editor` via
+  an AccessPolicy. Without the AccessPolicy, ate-api answers
+  `PermissionDenied`. API provisions/resumes suspended actors; dispatcher
+  resumes them before dispatch; reconciler reclaims leases, retries failed
+  provisions, suspends idle actors, and updates drifted egress policies.
 - **A CNI that enforces NetworkPolicy** (Calico is verified). The manifests
   below ship `default-deny` plus per-component allowances, and Substrate's
   WorkerPool NetworkPolicy depends on the same enforcement.
@@ -36,9 +38,13 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 
 Control-plane components use a non-root, read-only-root image pinned by digest.
 They **do not migrate on startup**: the schema must already be at the version
-the binary expects (currently **v8**, dedicated actors: `agents.isolation_policy`,
-`actor_bindings.aggregate_id` + partial unique indexes, `aggregate_bindings`).
-Run the migration Job `control-plane-migrate-v8` from `migrate.yaml`.
+the binary expects (currently **v9**, dedicated actors phase 2:
+`aggregate_bindings` adds `retry_count`, `next_retry_at`,
+`egress_template_hash`, `suspended_at` plus failed-retry/provisioning-lease
+partial indexes; phase 1 added `agents.isolation_policy`,
+`actor_bindings.aggregate_id` + partial unique indexes, and
+`aggregate_bindings`).
+Run the migration Job `control-plane-migrate-v9` from `migrate.yaml`.
 
 Create `control-plane-secrets` and `pg-tls` out of band:
 
@@ -154,7 +160,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
    `actorTemplate`, and `egressRules` (see above); keep
    `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
-4. **Schema v8** — run the `control-plane-migrate-v8` Job from `migrate.yaml`
+4. **Schema v9** — run the `control-plane-migrate-v9` Job from `migrate.yaml`
    before starting the control-plane deployments.
 5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
    active aggregate count (plus Agent-level Actors). Scale the workerpool
@@ -169,7 +175,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 
 1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
 2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`, `control-plane-migrate-v8`). It registers the bootstrap
+   Job (`migrate.yaml`, `control-plane-migrate-v9`). It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
    transaction.
 3. Issue a tenant API key through the admin API
@@ -203,13 +209,52 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
    Each entry shows `aggregateId`, `state`, `actorName`, optional `actorUid`,
    `bindingId`, `harnessId`, `lastActivityAt`, `lastError`.
 
-## Phase 1 cleanup (manual)
+## Dedicated actors phase 2 controls
 
-Phase 1 does **not** auto-suspend or auto-delete Actors and does not run a
-reclaiming reconciler. A crashed `provisioning` placeholder row is taken over
-by the next request for that aggregate once its lease expires
-(`CONTROL_PROVISION_LEASE`, default 90s). To clean up manually, confirm no
-in-flight requests for the aggregate, then suspend or delete the Actor:
+Defaults are sufficient for the lab; override via the `control-plane-config`
+ConfigMap or deployment env:
+
+- `CONTROL_IDLE_SUSPEND_AFTER` (default `10m`; `0`/`0s` disables automatic
+  idle suspend). Reconciler suspends active aggregates with no
+  `queued/admitted` requests whose `last_activity_at` (or `created_at`) is
+  older than the threshold. It first calls runtime `POST /prepare-sleep`
+  (`CONTROL_SUSPEND_PREPARE_TIMEOUT`, default `5s`); a 409 means the Actor is
+  busy and the candidate is skipped. `SuspendActor` is followed by a
+  conditional DB update; a missed update is recovered by the dispatcher/API
+  resume path.
+- `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT` (default `20`; `0` unlimited):
+  new aggregate mappings beyond the quota fail with `503` and
+  `reason=quota_exceeded`, without inserting a placeholder or request. Reusing
+  an existing active/suspended aggregate is not limited.
+- Failed provisioning backoff/retry:
+  `CONTROL_FAILED_RETRY_MAX_ATTEMPTS` (default `5`; `0` disables automatic
+  retry), `CONTROL_FAILED_RETRY_BASE` (default `30s`),
+  `CONTROL_FAILED_RETRY_MAX` (default `10m`). Expired `provisioning` leases
+  are reclaimed to `failed` by the reconciler; successful provisioning resets
+  `retry_count`/`next_retry_at`. A client request still retries a failed
+  aggregate immediately.
+- Egress template drift: provisioning records `egress_template_hash`;
+  reconciler compares it with the profile's `egressRules` and updates the
+  ate-api policy. Running actors use prepare-sleep → `SuspendActor` →
+  `UpdateActorEgressPolicy` → `ResumeActor` → probe; suspended actors update
+  in place. Busy actors are skipped and retried next pass; `NotFound` is
+  logged and skipped.
+- Dispatcher resume fallback: before dispatching a dedicated binding the
+  dispatcher explicitly resumes `suspended` aggregates; when the DB still says
+  `active` but the Actor was suspended externally, `Ready`/`Submit` failures
+  trigger a forced `ResumeActor` + probe and one retry.
+- Capacity: `ResourceExhausted` from ate-api during provision/resume emits
+  structured `capacity_exhausted` logs with tenant/agent/aggregate/actor_name
+  and keeps `last_error`; no external metrics system is used.
+
+## Cleanup (manual)
+
+Phase 2 auto-suspends idle Actors and reconciles failed provisions/egress
+drift, but still does **not** auto-delete Actors or their bindings. A crashed
+`provisioning` placeholder is reclaimed by the reconciler after
+`CONTROL_PROVISION_LEASE` (default 90s), and retried with backoff. To clean up
+manually, confirm no in-flight requests for the aggregate, then suspend or
+delete the Actor:
 
 ```bash
 kubectl-ate --context kind-substrate suspend actor <actor-name> -a vela-runtime
@@ -228,7 +273,7 @@ Dispatcher until they fail.
 1. Let CI build and push the new image, then pin its digest in both
    `control-plane.yaml` and `migrate.yaml`.
 2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
-   currently `control-plane-migrate-v8`) with the new image, and verify the
+   currently `control-plane-migrate-v9`) with the new image, and verify the
    schema version before starting them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is

@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"time"
 
@@ -93,25 +94,34 @@ type AggregateBinding struct {
 // AggregateBindingRecord is the internal aggregate_bindings row used by the
 // lazy provisioning state machine.
 type AggregateBindingRecord struct {
-	TenantID         string
-	AgentID          uuid.UUID
-	AggregateID      string
-	ActiveBindingID  *uuid.UUID
-	DesiredActorName string
-	State            string
-	LeaseOwner       *string
-	LeaseExpiresAt   *time.Time
-	LastActivityAt   *time.Time
-	LastError        *string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	TenantID           string
+	AgentID            uuid.UUID
+	AggregateID        string
+	ActiveBindingID    *uuid.UUID
+	DesiredActorName   string
+	State              string
+	LeaseOwner         *string
+	LeaseExpiresAt     *time.Time
+	LastActivityAt     *time.Time
+	LastError          *string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	RetryCount         int
+	NextRetryAt        *time.Time
+	EgressTemplateHash *string
+	SuspendedAt        *time.Time
 }
 
 const (
 	AggregateClaimReuse   = "reuse"
 	AggregateClaimClaimed = "claimed"
+	AggregateClaimResume  = "resume"
 	AggregateClaimWait    = "wait"
 )
+
+// ErrAggregateQuota means the agent already has the maximum number of
+// non-retired dedicated aggregate bindings.
+var ErrAggregateQuota = errors.New("aggregate quota exceeded")
 
 type AggregateClaim struct {
 	Outcome   string

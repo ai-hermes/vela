@@ -81,7 +81,7 @@ kubectl --context kind-substrate -n ate-system \
 projected Pod identity credential bundle and the Service DNS trust bundle;
 both are re-read per handshake, so certificate rotation needs no restart.
 
-An empty database migration creates schema v8, not a default tenant, Agent,
+An empty database migration creates schema v9, not a default tenant, Agent,
 or API key. Use the admin API below to register them. Migrating historical
 requests instead requires explicit bootstrap mappings; see
 [deployment instructions](deploy/kubernetes/README.md).
@@ -193,15 +193,45 @@ Lazy provisioning flow (API mode, synchronous on the first request for an
 aggregate): insert/claim a `vela.aggregate_bindings` `provisioning` placeholder
 with a lease (`CONTROL_PROVISION_LEASE`, default `90s`) → ate-api
 `CreateActor` (profile `actorTemplate`) → `CreateActorEgressPolicy` (profile
-`egressRules`) → `ResumeActor` → commit a child `actor_bindings` row and point
-`active_binding_id` at it → insert `agent_requests` and outbox. `AlreadyExists`
-is idempotent (`GetActor` reuse); `ResourceExhausted` is retryable capacity
-pressure; `PermissionDenied` means the atespace AccessPolicy is missing. Any
-failure returns `503 {"error":"dedicated actor provisioning is unavailable"}`
-without creating the request; an expired lease is taken over by the next
-request. Phase 1 does not auto-suspend, auto-delete, or reconcile
-`aggregate_bindings`; dispatcher and reconciler do not call ate-api until
-phase 2.
+`egressRules`) → `ResumeActor` → probe → commit a child `actor_bindings` row and
+point `active_binding_id` at it, recording the profile egress template hash →
+insert `agent_requests` and outbox. `AlreadyExists` is idempotent (`GetActor`
+reuse); `ResourceExhausted` is retryable capacity pressure; `PermissionDenied`
+means the atespace AccessPolicy is missing. Any failure returns
+`503 {"error":"dedicated actor provisioning is unavailable"}` without creating
+the request; provisioning failures are recorded as `failed` with
+`retry_count`/`next_retry_at` exponential backoff.
+
+Phase 2 lifecycle (schema v9):
+
+- **Quota**: before creating a new aggregate mapping (missing row or
+  reclaiming failed/retired) the claim transaction checks the Agent's
+  non-retired aggregate count. At `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT`
+  (default `20`; `0` unlimited) provisioning fails with quota semantics
+  (`503`, `reason=quota_exceeded`, no placeholder/request/RPC). Existing
+  active/suspended aggregates always reuse without the quota check.
+- **Resume suspended**: an API request or dispatcher hitting `state=suspended`
+  claims a resume lease (`lease_owner`/`lease_expires_at`), calls
+  `ResumeActor`, verifies UID against the pinned binding, probes UID/Harness,
+  then conditionally sets `state=active`, clears `suspended_at`/lease and
+  touches `last_activity_at`. Failures clear the lease, keep `suspended`, and
+  record `last_error`. No new binding row/UID is created.
+- **Reconciler tasks** (each tick, independently; failures do not block other
+  tasks): reclaim expired `provisioning` leases to `failed`; automatically
+  retry due `failed` rows while `retry_count < max` (default base `30s`,
+  max `10m`, max attempts `5`; success resets `retry_count=0`/`next_retry_at`); suspend idle active aggregates after
+  `CONTROL_IDLE_SUSPEND_AFTER` (default `10m`; `0`/`0s` disables) when there
+  are no `queued/admitted` requests and runtime `POST /prepare-sleep` returns
+  200 (409 busy is skipped at debug level), then call `SuspendActor` and
+  conditionally mark `suspended`; reconcile `egress_template_hash` drift by
+  updating the ate-api egress policy (running actors go
+  prepare-sleep→suspend→update→resume→probe; suspended actors update in place).
+  Dispatcher also resumes suspended dedicated bindings before dispatch and
+  recovers the "DB active, Actor suspended" race on `Ready`/`Submit` failure.
+- **Capacity**: `ErrCapacity` during provision/resume logs structured
+  `capacity_exhausted` warnings/errors (tenant/agent/aggregate/actor_name) and
+  keeps `last_error`; there is no external metrics integration.
+- **Deletion**: still manual (phase 3 adds automatic delete/generation names).
 
 ate-api client environment variables (profile values take precedence over
 `CONTROL_ATE_API_ADDR` where noted):
@@ -212,6 +242,12 @@ ate-api client environment variables (profile values take precedence over
 - `CONTROL_PROVISION_TIMEOUT` (default `60s`)
 - `CONTROL_PROVISION_LEASE` (default `90s`)
 - `CONTROL_PROVISION_WAIT_POLL` (default `250ms`)
+- `CONTROL_IDLE_SUSPEND_AFTER` (default `10m`; `0`/`0s` disables automatic idle suspend)
+- `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT` (default `20`; `0` unlimited)
+- `CONTROL_FAILED_RETRY_MAX_ATTEMPTS` (default `5`; `0` disables automatic retry)
+- `CONTROL_FAILED_RETRY_BASE` (default `30s`)
+- `CONTROL_FAILED_RETRY_MAX` (default `10m`)
+- `CONTROL_SUSPEND_PREPARE_TIMEOUT` (default `5s`)
 - mTLS reuses `CONTROL_ACTOR_CLIENT_CERT` / `CONTROL_ACTOR_SERVER_CA` (Pod
   identity + Service DNS trust bundle), dialed `dns:///api.ate-system.svc:443`
   with `round_robin`.
@@ -225,9 +261,10 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
      lastError?, createdAt, updatedAt}]}
 ```
 
-`state ∈ provisioning|active|suspended|deleting|failed|retired`. Phase 1
-creates no automatic cleanup; clean up manually after confirming no in-flight
-requests. Full design and decisions: [docs/dedicated-actors.md](../docs/dedicated-actors.md).
+`state ∈ provisioning|active|suspended|deleting|failed|retired`. Automatic
+suspension and failed retries are handled by the reconciler in phase 2;
+automatic deletion is still phase 3 and remains manual (confirm no in-flight
+requests first). Full design and decisions: [docs/dedicated-actors.md](../docs/dedicated-actors.md).
 
 ## Controlled routing configuration
 

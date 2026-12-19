@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -454,5 +455,39 @@ func TestStreamRejectsNon200(t *testing.T) {
 	body, err := client.Stream(context.Background(), 7)
 	if body != nil || err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("expected 404 error and nil body, got body=%v err=%v", body, err)
+	}
+}
+
+func TestClientPrepareSleepStatuses(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	var status int
+	var gotPath, gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	client, err := NewClient(router.Addr().String(), "space/runtime", "http://runtime:8787", "actor-secret-token", 2*time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	status = http.StatusOK
+	if err := client.PrepareSleep(context.Background()); err != nil {
+		t.Fatalf("prepare-sleep 200: %v", err)
+	}
+	if gotPath != "/prepare-sleep" || gotAuth != "Bearer actor-secret-token" {
+		t.Fatalf("prepare-sleep path=%q auth=%q", gotPath, gotAuth)
+	}
+	status = http.StatusConflict
+	if err := client.PrepareSleep(context.Background()); !errors.Is(err, ErrActorBusy) {
+		t.Fatalf("prepare-sleep 409 error = %v, want ErrActorBusy", err)
+	}
+	status = http.StatusServiceUnavailable
+	if err := client.PrepareSleep(context.Background()); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("prepare-sleep 503 error = %v", err)
 	}
 }

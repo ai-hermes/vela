@@ -309,6 +309,7 @@ func (r staticResolver) Resolve(context.Context, domain.Request) (actor.Runtime,
 
 type dispatchStoreStub struct {
 	request        domain.Request
+	binding        domain.Binding
 	admitted       bool
 	admissionError error
 	getError       error
@@ -325,6 +326,13 @@ func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.R
 		return domain.Request{}, s.getError
 	}
 	return s.request, nil
+}
+
+func (s *dispatchStoreStub) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
+	if s.binding.ID == uuid.Nil {
+		return domain.Binding{ID: id}, nil
+	}
+	return s.binding, nil
 }
 
 func (s *dispatchStoreStub) MarkAdmitted(context.Context, uuid.UUID, int64) error {
