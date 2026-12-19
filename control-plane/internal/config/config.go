@@ -39,8 +39,9 @@ type Config struct {
 	ProvisionTimeout  time.Duration
 	ProvisionLease    time.Duration
 	ProvisionWaitPoll time.Duration
-	// Dedicated actor phase 2 lifecycle controls.
+	// Dedicated actor phase 2/3 lifecycle controls.
 	IdleSuspendAfter       time.Duration
+	AggregateDeleteAfter   time.Duration
 	MaxAggregatesPerAgent  int
 	FailedRetryMaxAttempts int
 	FailedRetryBase        time.Duration
@@ -94,6 +95,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.IdleSuspendAfter, err = durationAllowZero("CONTROL_IDLE_SUSPEND_AFTER", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AggregateDeleteAfter, err = durationAllowZero("CONTROL_AGGREGATE_DELETE_AFTER", 0)
 	if err != nil {
 		return Config{}, err
 	}

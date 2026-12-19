@@ -187,6 +187,7 @@ type phase2ActorStub struct {
 	submitCalls   int
 	nextID        int64
 	submissions   map[int64]string
+	uids          map[string]string
 }
 
 func newPhase2ActorStub(t *testing.T, atespace, token string) *phase2ActorStub {
@@ -214,6 +215,24 @@ func (s *phase2ActorStub) prepareCount() int {
 	return s.prepareCalls
 }
 
+func (s *phase2ActorStub) setUID(name, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uids == nil {
+		s.uids = make(map[string]string)
+	}
+	s.uids[name] = uid
+}
+
+func (s *phase2ActorStub) uidFor(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if uid := s.uids[name]; uid != "" {
+		return uid
+	}
+	return "uid-" + name
+}
+
 func (s *phase2ActorStub) actorNameFromHost(host string) string {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		return name
@@ -226,7 +245,7 @@ func (s *phase2ActorStub) health(name string) map[string]any {
 		"state":     "ready",
 		"harnessId": "test:" + s.atespace + "/" + name,
 		"identity": map[string]string{
-			"atespace": s.atespace, "name": name, "uid": "uid-" + name,
+			"atespace": s.atespace, "name": name, "uid": s.uidFor(name),
 		},
 	}
 }
@@ -309,6 +328,20 @@ func phase2EgressRules(host string) []actor.EgressRule {
 	}}
 }
 
+type stubProber struct{ stub *phase2ActorStub }
+
+func (p stubProber) Probe(_ context.Context, in domain.Registration) (domain.Binding, error) {
+	uid := "uid-" + in.ActorName
+	if p.stub != nil {
+		uid = p.stub.uidFor(in.ActorName)
+	}
+	return domain.Binding{
+		ClusterID: in.ClusterID, Atespace: in.Atespace, ActorName: in.ActorName,
+		ActorUID: uid, HarnessID: "test:" + in.Atespace + "/" + in.ActorName,
+		CredentialRef: in.CredentialRef,
+	}, nil
+}
+
 type phase2Env struct {
 	ctx         context.Context
 	db          *store.Store
@@ -362,7 +395,7 @@ func newPhase2Env(t *testing.T, maxAggregates int) *phase2Env {
 	}
 	t.Cleanup(resolver.Close)
 	provisioner := &provision.Provisioner{
-		Store: db, Ate: ate, Prober: dedicatedProber{}, Profiles: profiles,
+		Store: db, Ate: ate, Prober: stubProber{stub: stub}, Profiles: profiles,
 		Logger: logger, Lease: time.Minute, WaitPoll: 5 * time.Millisecond,
 		MaxAggregatesPerAgent: maxAggregates,
 		RetryBase:             30 * time.Second,

@@ -82,6 +82,7 @@ type AggregateBinding struct {
 	AggregateID    string     `json:"aggregateId"`
 	State          string     `json:"state"`
 	ActorName      string     `json:"actorName"`
+	Generation     int        `json:"generation"`
 	ActorUID       string     `json:"actorUid,omitempty"`
 	BindingID      *uuid.UUID `json:"bindingId,omitempty"`
 	HarnessID      string     `json:"harnessId,omitempty"`
@@ -99,6 +100,7 @@ type AggregateBindingRecord struct {
 	AggregateID        string
 	ActiveBindingID    *uuid.UUID
 	DesiredActorName   string
+	Generation         int
 	State              string
 	LeaseOwner         *string
 	LeaseExpiresAt     *time.Time
@@ -123,6 +125,10 @@ const (
 // non-retired dedicated aggregate bindings.
 var ErrAggregateQuota = errors.New("aggregate quota exceeded")
 
+// ErrAggregateInFlight means a retire/reset was rejected because the aggregate
+// still has queued or admitted requests.
+var ErrAggregateInFlight = errors.New("aggregate has in-flight requests")
+
 type AggregateClaim struct {
 	Outcome   string
 	BindingID uuid.UUID
@@ -133,13 +139,34 @@ type AggregateClaim struct {
 // actor. The canonical encoding and hash version are permanent: changing them
 // would orphan pi-durable harness state.
 func DedicatedActorName(clusterID, atespace, tenantID string, agentID uuid.UUID, aggregateID string) string {
+	return DedicatedActorNameForGeneration(clusterID, atespace, tenantID, agentID, aggregateID, 1)
+}
+
+// DedicatedActorNameForGeneration derives the DNS-1123 label for a dedicated
+// aggregate actor at a given generation. Generation <= 1 preserves the frozen
+// v1 encoding byte-for-byte. Generation > 1 uses a versioned, length-prefixed
+// v2 canonical encoding that adds the generation so a reset can provision a
+// clean Actor/harness namespace without changing historical bindings.
+func DedicatedActorNameForGeneration(clusterID, atespace, tenantID string, agentID uuid.UUID, aggregateID string, generation int) string {
 	agent := agentID.String()
-	canonical := "v1:" +
+	if generation <= 1 {
+		canonical := "v1:" +
+			strconv.Itoa(len(clusterID)) + ":" + clusterID +
+			strconv.Itoa(len(atespace)) + ":" + atespace +
+			strconv.Itoa(len(tenantID)) + ":" + tenantID +
+			strconv.Itoa(len(agent)) + ":" + agent +
+			strconv.Itoa(len(aggregateID)) + ":" + aggregateID
+		sum := sha256.Sum256([]byte(canonical))
+		return "agg-" + hex.EncodeToString(sum[:])[:32]
+	}
+	canonical := "v2:" +
 		strconv.Itoa(len(clusterID)) + ":" + clusterID +
 		strconv.Itoa(len(atespace)) + ":" + atespace +
 		strconv.Itoa(len(tenantID)) + ":" + tenantID +
 		strconv.Itoa(len(agent)) + ":" + agent +
-		strconv.Itoa(len(aggregateID)) + ":" + aggregateID
+		strconv.Itoa(len(aggregateID)) + ":" + aggregateID +
+		strconv.Itoa(len("gen")) + ":" + "gen" +
+		strconv.Itoa(generation)
 	sum := sha256.Sum256([]byte(canonical))
 	return "agg-" + hex.EncodeToString(sum[:])[:32]
 }

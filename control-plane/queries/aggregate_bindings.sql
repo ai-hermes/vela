@@ -17,7 +17,6 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3;
 -- name: ClaimAggregateBinding :one
 UPDATE vela.aggregate_bindings
 SET state = 'provisioning',
-    active_binding_id = NULL,
     lease_owner = $4,
     lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
     last_error = NULL,
@@ -95,6 +94,19 @@ SET state = 'failed',
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'provisioning' AND lease_owner = $4;
 
+-- name: FailLostAggregateBinding :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'failed',
+    last_error = $5,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    suspended_at = NULL,
+    retry_count = retry_count + 1,
+    next_retry_at = clock_timestamp() + (LEAST($7::double precision, $6::double precision * power(2, LEAST(retry_count, 30)))::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state IN ('active', 'suspended');
+
 -- name: ReclaimExpiredProvisioning :execrows
 UPDATE vela.aggregate_bindings
 SET state = 'failed',
@@ -122,6 +134,63 @@ SET egress_template_hash = $5,
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $4 AND state IN ('active', 'suspended');
 
+-- name: ClaimAggregateDeleting :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'deleting',
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4
+  AND (state = 'deleting' OR (state = 'suspended' AND NOT EXISTS (
+      SELECT 1 FROM vela.agent_requests r
+      WHERE r.binding_id = $4 AND r.status IN ('queued', 'admitted')
+  )));
+
+-- name: RetireAggregateBindingAfterDelete :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'retired',
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state IN ('deleting', 'suspended');
+
+-- name: FailAggregateDelete :execrows
+UPDATE vela.aggregate_bindings
+SET last_error = $5,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state = 'deleting';
+
+-- name: RetireAggregateBinding :one
+UPDATE vela.aggregate_bindings
+SET state = 'retired',
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+RETURNING *;
+
+-- name: ResetAggregateBinding :one
+UPDATE vela.aggregate_bindings
+SET generation = generation + 1,
+    desired_actor_name = $4,
+    state = 'retired',
+    active_binding_id = NULL,
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    retry_count = 0,
+    next_retry_at = NULL,
+    last_activity_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+RETURNING *;
+
 -- name: ListRetryableFailed :many
 SELECT * FROM vela.aggregate_bindings
 WHERE state = 'failed'
@@ -148,6 +217,27 @@ WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1;
 
+-- name: ListIdentityCandidates :many
+SELECT * FROM vela.aggregate_bindings
+WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+ORDER BY updated_at, tenant_id, agent_id, aggregate_id
+LIMIT $1;
+
+-- name: ListDeleteCandidates :many
+SELECT ab.* FROM vela.aggregate_bindings ab
+WHERE ab.active_binding_id IS NOT NULL
+  AND (
+      ab.state = 'deleting'
+      OR (ab.state = 'suspended'
+          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1
+          AND NOT EXISTS (
+              SELECT 1 FROM vela.agent_requests r
+              WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+          ))
+  )
+ORDER BY COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
+LIMIT $2;
+
 -- name: TouchAggregateBindingForBinding :execrows
 UPDATE vela.aggregate_bindings
 SET last_activity_at = clock_timestamp()
@@ -155,10 +245,19 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_
 
 -- name: ListAggregateBindings :many
 SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.state,
-       ab.desired_actor_name, b.actor_uid, ab.active_binding_id, b.harness_id,
+       ab.desired_actor_name, ab.generation, b.actor_uid, ab.active_binding_id, b.harness_id,
        ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at
 FROM vela.aggregate_bindings ab
 LEFT JOIN vela.actor_bindings b
     ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.id = ab.active_binding_id
 WHERE ab.tenant_id = $1 AND ab.agent_id = $2
 ORDER BY ab.aggregate_id;
+
+-- name: GetAggregateBindingView :one
+SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.state,
+       ab.desired_actor_name, ab.generation, b.actor_uid, ab.active_binding_id, b.harness_id,
+       ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at
+FROM vela.aggregate_bindings ab
+LEFT JOIN vela.actor_bindings b
+    ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.id = ab.active_binding_id
+WHERE ab.tenant_id = $1 AND ab.agent_id = $2 AND ab.aggregate_id = $3;

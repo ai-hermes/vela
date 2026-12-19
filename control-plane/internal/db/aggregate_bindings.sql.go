@@ -15,13 +15,12 @@ import (
 const claimAggregateBinding = `-- name: ClaimAggregateBinding :one
 UPDATE vela.aggregate_bindings
 SET state = 'provisioning',
-    active_binding_id = NULL,
     lease_owner = $4,
     lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
     last_error = NULL,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at
+RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation
 `
 
 type ClaimAggregateBindingParams struct {
@@ -58,6 +57,7 @@ func (q *Queries) ClaimAggregateBinding(ctx context.Context, arg ClaimAggregateB
 		&i.NextRetryAt,
 		&i.EgressTemplateHash,
 		&i.SuspendedAt,
+		&i.Generation,
 	)
 	return i, err
 }
@@ -69,7 +69,7 @@ SET lease_owner = $4,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'suspended' AND active_binding_id IS NOT NULL
-RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at
+RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation
 `
 
 type ClaimAggregateResumeLeaseParams struct {
@@ -106,6 +106,7 @@ func (q *Queries) ClaimAggregateResumeLease(ctx context.Context, arg ClaimAggreg
 		&i.NextRetryAt,
 		&i.EgressTemplateHash,
 		&i.SuspendedAt,
+		&i.Generation,
 	)
 	return i, err
 }
@@ -256,7 +257,7 @@ func (q *Queries) FailAggregateResume(ctx context.Context, arg FailAggregateResu
 }
 
 const getAggregateBinding = `-- name: GetAggregateBinding :one
-SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at FROM vela.aggregate_bindings
+SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation FROM vela.aggregate_bindings
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 `
 
@@ -286,12 +287,13 @@ func (q *Queries) GetAggregateBinding(ctx context.Context, arg GetAggregateBindi
 		&i.NextRetryAt,
 		&i.EgressTemplateHash,
 		&i.SuspendedAt,
+		&i.Generation,
 	)
 	return i, err
 }
 
 const getAggregateBindingForUpdate = `-- name: GetAggregateBindingForUpdate :one
-SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at FROM vela.aggregate_bindings
+SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation FROM vela.aggregate_bindings
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 FOR UPDATE
 `
@@ -322,6 +324,7 @@ func (q *Queries) GetAggregateBindingForUpdate(ctx context.Context, arg GetAggre
 		&i.NextRetryAt,
 		&i.EgressTemplateHash,
 		&i.SuspendedAt,
+		&i.Generation,
 	)
 	return i, err
 }
@@ -357,7 +360,7 @@ func (q *Queries) InsertAggregateBindingPlaceholder(ctx context.Context, arg Ins
 
 const listAggregateBindings = `-- name: ListAggregateBindings :many
 SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.state,
-       ab.desired_actor_name, b.actor_uid, ab.active_binding_id, b.harness_id,
+       ab.desired_actor_name, ab.generation, b.actor_uid, ab.active_binding_id, b.harness_id,
        ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at
 FROM vela.aggregate_bindings ab
 LEFT JOIN vela.actor_bindings b
@@ -372,6 +375,7 @@ type ListAggregateBindingsRow struct {
 	AggregateID      string             `json:"aggregate_id"`
 	State            string             `json:"state"`
 	DesiredActorName string             `json:"desired_actor_name"`
+	Generation       int32              `json:"generation"`
 	ActorUid         pgtype.Text        `json:"actor_uid"`
 	ActiveBindingID  uuid.NullUUID      `json:"active_binding_id"`
 	HarnessID        pgtype.Text        `json:"harness_id"`
@@ -396,6 +400,7 @@ func (q *Queries) ListAggregateBindings(ctx context.Context, arg ListAggregateBi
 			&i.AggregateID,
 			&i.State,
 			&i.DesiredActorName,
+			&i.Generation,
 			&i.ActorUid,
 			&i.ActiveBindingID,
 			&i.HarnessID,
@@ -420,7 +425,7 @@ type ListAggregateBindingsParams struct {
 }
 
 const listEgressCandidates = `-- name: ListEgressCandidates :many
-SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at FROM vela.aggregate_bindings
+SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation FROM vela.aggregate_bindings
 WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1
@@ -452,6 +457,7 @@ func (q *Queries) ListEgressCandidates(ctx context.Context, limit int32) ([]Vela
 			&i.NextRetryAt,
 			&i.EgressTemplateHash,
 			&i.SuspendedAt,
+			&i.Generation,
 		); err != nil {
 			return nil, err
 		}
@@ -464,7 +470,7 @@ func (q *Queries) ListEgressCandidates(ctx context.Context, limit int32) ([]Vela
 }
 
 const listIdleActive = `-- name: ListIdleActive :many
-SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.active_binding_id, ab.desired_actor_name, ab.state, ab.lease_owner, ab.lease_expires_at, ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at, ab.retry_count, ab.next_retry_at, ab.egress_template_hash, ab.suspended_at FROM vela.aggregate_bindings ab
+SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.active_binding_id, ab.desired_actor_name, ab.state, ab.lease_owner, ab.lease_expires_at, ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at, ab.retry_count, ab.next_retry_at, ab.egress_template_hash, ab.suspended_at, ab.generation FROM vela.aggregate_bindings ab
 WHERE ab.state = 'active'
   AND ab.active_binding_id IS NOT NULL
   AND COALESCE(ab.last_activity_at, ab.created_at) < $1
@@ -507,6 +513,7 @@ func (q *Queries) ListIdleActive(ctx context.Context, arg ListIdleActiveParams) 
 			&i.NextRetryAt,
 			&i.EgressTemplateHash,
 			&i.SuspendedAt,
+			&i.Generation,
 		); err != nil {
 			return nil, err
 		}
@@ -519,7 +526,7 @@ func (q *Queries) ListIdleActive(ctx context.Context, arg ListIdleActiveParams) 
 }
 
 const listRetryableFailed = `-- name: ListRetryableFailed :many
-SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at FROM vela.aggregate_bindings
+SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation FROM vela.aggregate_bindings
 WHERE state = 'failed'
   AND retry_count < $1
   AND (next_retry_at IS NULL OR next_retry_at <= $2)
@@ -559,6 +566,7 @@ func (q *Queries) ListRetryableFailed(ctx context.Context, arg ListRetryableFail
 			&i.NextRetryAt,
 			&i.EgressTemplateHash,
 			&i.SuspendedAt,
+			&i.Generation,
 		); err != nil {
 			return nil, err
 		}
@@ -725,4 +733,381 @@ func (q *Queries) UpdateAggregateEgressHash(ctx context.Context, arg UpdateAggre
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const claimAggregateDeleting = `-- name: ClaimAggregateDeleting :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'deleting',
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4
+  AND (state = 'deleting' OR (state = 'suspended' AND NOT EXISTS (
+      SELECT 1 FROM vela.agent_requests r
+      WHERE r.binding_id = $4 AND r.status IN ('queued', 'admitted')
+  )))
+`
+
+type ClaimAggregateDeletingParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+}
+
+func (q *Queries) ClaimAggregateDeleting(ctx context.Context, arg ClaimAggregateDeletingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimAggregateDeleting,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const retireAggregateBindingAfterDelete = `-- name: RetireAggregateBindingAfterDelete :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'retired',
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state IN ('deleting', 'suspended')
+`
+
+type RetireAggregateBindingAfterDeleteParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+}
+
+func (q *Queries) RetireAggregateBindingAfterDelete(ctx context.Context, arg RetireAggregateBindingAfterDeleteParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retireAggregateBindingAfterDelete,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const failAggregateDelete = `-- name: FailAggregateDelete :execrows
+UPDATE vela.aggregate_bindings
+SET last_error = $5,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state = 'deleting'
+`
+
+type FailAggregateDeleteParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+	LastError       string    `json:"last_error"`
+}
+
+func (q *Queries) FailAggregateDelete(ctx context.Context, arg FailAggregateDeleteParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failAggregateDelete,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+		arg.LastError,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const retireAggregateBinding = `-- name: RetireAggregateBinding :one
+UPDATE vela.aggregate_bindings
+SET state = 'retired',
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation
+`
+
+func (q *Queries) RetireAggregateBinding(ctx context.Context, arg GetAggregateBindingParams) (VelaAggregateBinding, error) {
+	row := q.db.QueryRow(ctx, retireAggregateBinding, arg.TenantID, arg.AgentID, arg.AggregateID)
+	var i VelaAggregateBinding
+	err := row.Scan(
+		&i.TenantID,
+		&i.AgentID,
+		&i.AggregateID,
+		&i.ActiveBindingID,
+		&i.DesiredActorName,
+		&i.State,
+		&i.LeaseOwner,
+		&i.LeaseExpiresAt,
+		&i.LastActivityAt,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
+		&i.EgressTemplateHash,
+		&i.SuspendedAt,
+		&i.Generation,
+	)
+	return i, err
+}
+
+const resetAggregateBinding = `-- name: ResetAggregateBinding :one
+UPDATE vela.aggregate_bindings
+SET generation = generation + 1,
+    desired_actor_name = $4,
+    state = 'retired',
+    active_binding_id = NULL,
+    suspended_at = NULL,
+    last_error = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    retry_count = 0,
+    next_retry_at = NULL,
+    last_activity_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation
+`
+
+type ResetAggregateBindingParams struct {
+	TenantID         string    `json:"tenant_id"`
+	AgentID          uuid.UUID `json:"agent_id"`
+	AggregateID      string    `json:"aggregate_id"`
+	DesiredActorName string    `json:"desired_actor_name"`
+}
+
+func (q *Queries) ResetAggregateBinding(ctx context.Context, arg ResetAggregateBindingParams) (VelaAggregateBinding, error) {
+	row := q.db.QueryRow(ctx, resetAggregateBinding,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.DesiredActorName,
+	)
+	var i VelaAggregateBinding
+	err := row.Scan(
+		&i.TenantID,
+		&i.AgentID,
+		&i.AggregateID,
+		&i.ActiveBindingID,
+		&i.DesiredActorName,
+		&i.State,
+		&i.LeaseOwner,
+		&i.LeaseExpiresAt,
+		&i.LastActivityAt,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.RetryCount,
+		&i.NextRetryAt,
+		&i.EgressTemplateHash,
+		&i.SuspendedAt,
+		&i.Generation,
+	)
+	return i, err
+}
+
+const failLostAggregateBinding = `-- name: FailLostAggregateBinding :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'failed',
+    last_error = $5,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    suspended_at = NULL,
+    retry_count = retry_count + 1,
+    next_retry_at = clock_timestamp() + (LEAST($7::double precision, $6::double precision * power(2, LEAST(retry_count, 30)))::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND active_binding_id = $4 AND state IN ('active', 'suspended')
+`
+
+type FailLostAggregateBindingParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+	LastError       string    `json:"last_error"`
+	RetryBaseMicros int64     `json:"retry_base_micros"`
+	RetryMaxMicros  int64     `json:"retry_max_micros"`
+}
+
+func (q *Queries) FailLostAggregateBinding(ctx context.Context, arg FailLostAggregateBindingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failLostAggregateBinding,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+		arg.LastError,
+		arg.RetryBaseMicros,
+		arg.RetryMaxMicros,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const listIdentityCandidates = `-- name: ListIdentityCandidates :many
+SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation FROM vela.aggregate_bindings
+WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+ORDER BY updated_at, tenant_id, agent_id, aggregate_id
+LIMIT $1
+`
+
+func (q *Queries) ListIdentityCandidates(ctx context.Context, limit int32) ([]VelaAggregateBinding, error) {
+	rows, err := q.db.Query(ctx, listIdentityCandidates, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaAggregateBinding{}
+	for rows.Next() {
+		var i VelaAggregateBinding
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.AgentID,
+			&i.AggregateID,
+			&i.ActiveBindingID,
+			&i.DesiredActorName,
+			&i.State,
+			&i.LeaseOwner,
+			&i.LeaseExpiresAt,
+			&i.LastActivityAt,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RetryCount,
+			&i.NextRetryAt,
+			&i.EgressTemplateHash,
+			&i.SuspendedAt,
+			&i.Generation,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDeleteCandidates = `-- name: ListDeleteCandidates :many
+SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.active_binding_id, ab.desired_actor_name, ab.state, ab.lease_owner, ab.lease_expires_at, ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at, ab.retry_count, ab.next_retry_at, ab.egress_template_hash, ab.suspended_at, ab.generation FROM vela.aggregate_bindings ab
+WHERE ab.active_binding_id IS NOT NULL
+  AND (
+      ab.state = 'deleting'
+      OR (ab.state = 'suspended'
+          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1
+          AND NOT EXISTS (
+              SELECT 1 FROM vela.agent_requests r
+              WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+          ))
+  )
+ORDER BY COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
+LIMIT $2
+`
+
+type ListDeleteCandidatesParams struct {
+	OlderThan pgtype.Timestamptz `json:"older_than"`
+	Limit     int32              `json:"limit"`
+}
+
+func (q *Queries) ListDeleteCandidates(ctx context.Context, arg ListDeleteCandidatesParams) ([]VelaAggregateBinding, error) {
+	rows, err := q.db.Query(ctx, listDeleteCandidates, arg.OlderThan, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaAggregateBinding{}
+	for rows.Next() {
+		var i VelaAggregateBinding
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.AgentID,
+			&i.AggregateID,
+			&i.ActiveBindingID,
+			&i.DesiredActorName,
+			&i.State,
+			&i.LeaseOwner,
+			&i.LeaseExpiresAt,
+			&i.LastActivityAt,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RetryCount,
+			&i.NextRetryAt,
+			&i.EgressTemplateHash,
+			&i.SuspendedAt,
+			&i.Generation,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getAggregateBindingView = `-- name: GetAggregateBindingView :one
+SELECT ab.tenant_id, ab.agent_id, ab.aggregate_id, ab.state,
+       ab.desired_actor_name, ab.generation, b.actor_uid, ab.active_binding_id, b.harness_id,
+       ab.last_activity_at, ab.last_error, ab.created_at, ab.updated_at
+FROM vela.aggregate_bindings ab
+LEFT JOIN vela.actor_bindings b
+    ON b.tenant_id = ab.tenant_id AND b.agent_id = ab.agent_id AND b.id = ab.active_binding_id
+WHERE ab.tenant_id = $1 AND ab.agent_id = $2 AND ab.aggregate_id = $3
+`
+
+type GetAggregateBindingViewRow struct {
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.UUID          `json:"agent_id"`
+	AggregateID      string             `json:"aggregate_id"`
+	State            string             `json:"state"`
+	DesiredActorName string             `json:"desired_actor_name"`
+	Generation       int32              `json:"generation"`
+	ActorUid         pgtype.Text        `json:"actor_uid"`
+	ActiveBindingID  uuid.NullUUID      `json:"active_binding_id"`
+	HarnessID        pgtype.Text        `json:"harness_id"`
+	LastActivityAt   pgtype.Timestamptz `json:"last_activity_at"`
+	LastError        pgtype.Text        `json:"last_error"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetAggregateBindingView(ctx context.Context, arg GetAggregateBindingParams) (GetAggregateBindingViewRow, error) {
+	row := q.db.QueryRow(ctx, getAggregateBindingView, arg.TenantID, arg.AgentID, arg.AggregateID)
+	var i GetAggregateBindingViewRow
+	err := row.Scan(
+		&i.TenantID,
+		&i.AgentID,
+		&i.AggregateID,
+		&i.State,
+		&i.DesiredActorName,
+		&i.Generation,
+		&i.ActorUid,
+		&i.ActiveBindingID,
+		&i.HarnessID,
+		&i.LastActivityAt,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }

@@ -114,6 +114,10 @@ func presentRequest(request domain.Request, includePrompt bool) requestResponse 
 			}
 		case "unknown_submission":
 			failure.Kind = "unknown_submission"
+		default:
+			if parsed.Reason != "" {
+				failure.Reason = parsed.Reason
+			}
 		}
 		response.Failure = failure
 	}

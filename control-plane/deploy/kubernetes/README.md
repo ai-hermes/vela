@@ -10,7 +10,7 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
   control plane reaches the router's mTLS `connect-tls` listener on port 8444
   with its Pod identity, so the install must be given
   `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
-- **Dedicated actors (phase 2)**: the `vela-control-plane` namespace carries
+- **Dedicated actors (phase 2/3)**: the `vela-control-plane` namespace carries
   the label `ate.dev/api-access: "true"` (already in `control-plane.yaml`),
   the `allow-api`, `allow-dispatcher` and `allow-reconciler` NetworkPolicies
   allow TCP 443 to `ate-system` / `app: ate-api-server`, and the
@@ -38,14 +38,16 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 
 Control-plane components use a non-root, read-only-root image pinned by digest.
 They **do not migrate on startup**: the schema must already be at the version
-the binary expects (currently **v10**: v10 adds `vela.console_sessions` for
-server-side browser console sessions; v9 added dedicated actors phase 2:
-`aggregate_bindings` adds `retry_count`, `next_retry_at`,
+the binary expects (currently **v11**: v11 adds dedicated actors phase 3
+`aggregate_bindings.generation` and relaxes `actor_bindings` unique constraints
+for immutable history while preserving registration conflict semantics; v10
+adds `vela.console_sessions` for server-side browser console sessions; v9 adds
+dedicated actors phase 2 `retry_count`, `next_retry_at`,
 `egress_template_hash`, `suspended_at` plus failed-retry/provisioning-lease
-partial indexes; phase 1 added `agents.isolation_policy`,
+partial indexes; v8 adds `agents.isolation_policy`,
 `actor_bindings.aggregate_id` + partial unique indexes, and
 `aggregate_bindings`).
-Run the migration Job `control-plane-migrate-v10` from `migrate.yaml`.
+Run the migration Job `control-plane-migrate-v11` from `migrate.yaml`.
 
 ### Console sessions and proxy TLS
 
@@ -176,7 +178,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
    `actorTemplate`, and `egressRules` (see above); keep
    `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
-4. **Schema v10** — run the `control-plane-migrate-v10` Job from `migrate.yaml`
+4. **Schema v11** — run the `control-plane-migrate-v11` Job from `migrate.yaml`
    before starting the control-plane deployments.
 5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
    active aggregate count (plus Agent-level Actors). Scale the workerpool
@@ -191,7 +193,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 
 1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
 2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`, `control-plane-migrate-v10`). It registers the bootstrap
+   Job (`migrate.yaml`, `control-plane-migrate-v11`). It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
    transaction.
 3. Issue a tenant API key through the admin API
@@ -222,10 +224,10 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
      "$BASE/admin/v1/tenants/vela/agents/$AGENT_ID/aggregate-bindings" | jq .
    ```
 
-   Each entry shows `aggregateId`, `state`, `actorName`, optional `actorUid`,
-   `bindingId`, `harnessId`, `lastActivityAt`, `lastError`.
+   Each entry shows `aggregateId`, `state`, `actorName`, `generation`, optional
+   `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError`.
 
-## Dedicated actors phase 2 controls
+## Dedicated actors phase 2/3 controls
 
 Defaults are sufficient for the lab; override via the `control-plane-config`
 ConfigMap or deployment env:
@@ -263,33 +265,66 @@ ConfigMap or deployment env:
   structured `capacity_exhausted` logs with tenant/agent/aggregate/actor_name
   and keeps `last_error`; no external metrics system is used.
 
+Phase 3 controls (schema v11; defaults are sufficient for the lab, override via
+`control-plane-config` ConfigMap or deployment env — note
+`control-plane.yaml` is intentionally unchanged in this branch, add the env key
+to the ConfigMap before enabling):
+
+- `CONTROL_AGGREGATE_DELETE_AFTER` (default `0` disabled; non-negative
+  duration such as `24h`; `0`/`0s` disables). Reconciler moves idle
+  `suspended` aggregates with no `queued/admitted` requests and
+  `COALESCE(last_activity_at, suspended_at, updated_at)` older than the
+  threshold to `deleting`, calls `DeleteActor` (`NotFound` tolerated), and marks
+  them `retired` while keeping binding/history. Failures keep `deleting` with
+  `last_error` for next-tick compensation. It deletes only the Substrate Actor;
+  pi-durable harness data in the runtime PostgreSQL is **never** deleted
+  automatically.
+- Actor loss / UID drift: reconciler `ReconcileIdentity` checks active/suspended
+  aggregates in bounded batches via ate-api `GetActor`. `NotFound` or UID
+  mismatch marks `failed` (`actor not found` / `actor uid drift`), fails
+  queued/admitted requests on the old binding (`actor_lost` /
+  `actor_uid_drift`), and the existing failed retry flow recreates the same
+  actor name with a new UID and new binding row (`actor_replaced` fails any
+  remaining old-binding requests). `SUSPENDED` is normal; transient ate-api
+  errors are logged and skipped.
+- Manual admin lifecycle: `POST .../aggregate-bindings/:aggregateId/retire`
+  (idempotent, 409 on in-flight, deletes Actor, state `retired`, keeps history)
+  and `POST .../aggregate-bindings/:aggregateId/reset` (409 on in-flight,
+  deletes old Actor, increments `generation`, computes a new deterministic v2
+  actor name, sets `state=retired`/`active_binding_id=NULL`; the next request
+  provisions a fresh Actor/harness namespace; old bindings retained).
+- Metrics/audit: `vela_aggregate_delete_total{outcome}`,
+  `vela_aggregate_reset_total{outcome}`, `vela_aggregate_lost_total{reason}`;
+  audit events `aggregate.delete`, `aggregate.retire`, `aggregate.reset`,
+  `aggregate.actor_lost`, `aggregate.uid_drift`. See `docs/observability.md`.
+
 ## Cleanup (manual)
 
-Phase 2 auto-suspends idle Actors and reconciles failed provisions/egress
-drift, but still does **not** auto-delete Actors or their bindings. A crashed
-`provisioning` placeholder is reclaimed by the reconciler after
-`CONTROL_PROVISION_LEASE` (default 90s), and retried with backoff. To clean up
-manually, confirm no in-flight requests for the aggregate, then suspend or
-delete the Actor:
+Preferred: use the admin `retire` / `reset` endpoints above (no direct SQL).
+A crashed `provisioning` placeholder is still reclaimed by the reconciler after
+`CONTROL_PROVISION_LEASE` (default 90s) and retried with backoff. For emergency
+cleanup without the API, confirm no in-flight requests, then delete the Actor
+and mark the binding retired:
 
 ```bash
-kubectl-ate --context kind-substrate suspend actor <actor-name> -a vela-runtime
 kubectl-ate --context kind-substrate delete actor <actor-name> -a vela-runtime
 ```
 
-and update `vela.aggregate_bindings.state` to `suspended` / `retired`. Deleting
-an Actor does not delete its pi-durable harness state in the runtime
-PostgreSQL; recreating the same name reattaches that state (deterministic
-naming, phase 3 adds generation). Old binding rows and their historical
-requests are kept; queued/admitted requests on an old binding retry per the
-Dispatcher until they fail.
+and update `vela.aggregate_bindings.state` to `retired` (keep
+`active_binding_id`/old binding rows for history). Deleting an Actor does not
+delete its pi-durable harness state in the runtime PostgreSQL; recreating the
+same name reattaches that state (deterministic naming), while `reset` (new
+generation/name) creates a clean harness namespace. Old queued/admitted
+requests on a replaced/lost/reset binding are failed explicitly by phase 3
+(`actor_replaced`/`actor_lost`/`actor_uid_drift`/`aggregate_reset`) instead of
+retrying forever.
 
 ## Updating a release
 
 1. Let CI build and push the new image, then pin its digest in both
    `control-plane.yaml` and `migrate.yaml`.
 2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
-   currently `control-plane-migrate-v10`) with the new image, and verify the
+   currently `control-plane-migrate-v11`) with the new image, and verify the
    schema version before starting them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is

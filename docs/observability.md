@@ -88,6 +88,9 @@ scrape_configs:
 | `vela_aggregate_egress_update_total` | counter | `outcome` | egress policy 漂移更新结果：`success`、`busy`、`failed`。 |
 | `vela_provisioning_reclaimed_total` | counter | — | maintainer 回收过期 provisioning lease 的 aggregate 数量累计。 |
 | `vela_failed_retry_total` | counter | `outcome` | 失败 aggregate 自动重试结果：`success`、`failed`、`skipped`（保留值，当前实现主要产生 `success`/`failed`）。 |
+| `vela_aggregate_delete_total` | counter | `outcome` | 自动删除（`CONTROL_AGGREGATE_DELETE_AFTER`）结果：`success`（DeleteActor 成功）、`not_found`（DeleteActor 返回 NotFound 但按成功退休）、`failed`（DeleteActor/状态更新失败，保留 `deleting` 下轮补偿）。手动 retire 不计入本指标（仅审计 `aggregate.retire`）。 |
+| `vela_aggregate_reset_total` | counter | `outcome` | 手动 reset（`POST .../reset`）结果：`success`、`failed`。404/409 等前置校验拒绝不计入。 |
+| `vela_aggregate_lost_total` | counter | `reason` | identify 对账检测到 dedicated Actor 丢失或 UID 漂移并标记 failed 的次数：`not_found`、`uid_drift`。 |
 
 > 指标数值可通过 `curl -s http://127.0.0.1:8080/metrics | grep '^vela_'` 快速检查。
 
@@ -114,6 +117,15 @@ sum(increase(vela_aggregate_suspend_total{outcome="failed"}[10m])) > 0
 
 # egress 更新失败
 sum(increase(vela_aggregate_egress_update_total{outcome="failed"}[10m])) > 0
+
+# dedicated Actor 丢失或 UID 漂移（会触发同名重建 + 旧 binding 请求失败）
+sum by (reason) (increase(vela_aggregate_lost_total[10m])) > 0
+
+# 自动删除失败（Aggregate 留在 deleting，等待 reconciler 补偿重试）
+sum(increase(vela_aggregate_delete_total{outcome="failed"}[10m])) > 0
+
+# 手动 reset 失败
+sum(increase(vela_aggregate_reset_total{outcome="failed"}[10m])) > 0
 
 # dispatcher 失败按原因分解
 sum by (reason) (rate(vela_dispatch_failures_total[5m]))
@@ -180,7 +192,14 @@ sum(rate(vela_http_requests_total{status=~"5.."}[5m]))
 | `provisioning.reclaim` | `Maintainer.ReclaimExpiredProvisioning` 回收到期 lease | `count`, `reason` | `success` |
 | `aggregate.quota_exceeded` | per-agent aggregate 配额拒绝 | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `max_aggregates_per_agent`, `reason`, `error?` | `denied` |
 | `aggregate.capacity_exhausted` | ate-api 返回容量不足 | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `reason`, `error?` | `failure` |
+| `aggregate.actor_lost` | `Maintainer.ReconcileIdentity` 检测到 `GetActor` NotFound，aggregate 标记 failed 且旧 binding 未完成请求失败（reason `actor_lost`） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `reason`（`not_found`）, `error?` | `failure` |
+| `aggregate.uid_drift` | `Maintainer.ReconcileIdentity` 检测到 Actor UID 与绑定不符，aggregate 标记 failed 且旧 binding 未完成请求失败（reason `actor_uid_drift`） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `reason`（`uid_drift`）, `error?` | `failure` |
+| `aggregate.delete` | `Maintainer.DeleteIdle` 自动删除空闲 suspended aggregate 的 Actor | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `outcome`（`success`/`not_found`/`failed`）, `error?` | `success` / `failure` |
+| `aggregate.retire` | `POST .../aggregate-bindings/:aggregateId/retire`（含幂等重放） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `outcome?`, `idempotent?`, `error?` | `success` / `failure` |
+| `aggregate.reset` | `POST .../aggregate-bindings/:aggregateId/reset` | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`（新名称）, `previous_actor_name`, `generation`, `outcome?`, `error?` | `success` / `failure` |
 
+> `aggregate.actor_lost` / `aggregate.uid_drift` / `aggregate.delete` 的字段与 Prometheus 指标互补：指标只保留固定小集合 label，审计日志保留 tenant/agent/aggregate/actor/binding 标识。手动 retire 不计入 `vela_aggregate_delete_total`，仅记录 `aggregate.retire`。
+>
 > 并行开发的控制台会话鉴权使用相同 envelope，事件名为 `session.login`、`session.login_denied`、`session.logout`、`csrf.rejected`；字段约定同上（`audit=true`、`audit_event`、`audit_result`）。
 
 ### 2.3 示例日志行
@@ -228,3 +247,4 @@ jq 'select(.audit == true and .tenant_id == "acme" and (.audit_event | startswit
 | --- | --- | --- |
 | `CONTROL_METRICS_ENABLED` | `true` | 是否暴露 `GET /metrics`。`false` 时该路径返回 `404`；不影响内部指标采集或其它 API。 |
 | `CONTROL_METRICS_LISTEN_ADDR` | 空（禁用） | 非空时（如 `0.0.0.0:9090`）为每个 control-plane 进程启动独立 `/metrics` listener；Kubernetes 部署清单设为 `0.0.0.0:9090` 以采集 dispatcher/reconciler/relay 进程指标。 |
+| `CONTROL_AGGREGATE_DELETE_AFTER` | `0`（禁用） | 自动删除空闲 suspended aggregate 的阈值（如 `24h`）；`0`/`0s` 禁用。必须是非负 duration，负值启动失败。reconciler 只删除 Substrate Actor 并置 `retired`，不删除外部 PG 的 pi-durable harness 数据。 |
