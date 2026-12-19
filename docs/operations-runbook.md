@@ -534,8 +534,9 @@ kubectl --context kind-substrate -n vela-control-plane get secret control-plane-
 ## 6. 本地 Registry tag 清理与 blob GC
 
 脚本：`control-plane/deploy/scripts/gc-registry.sh`（默认 `--registry
-http://localhost:5001`，默认 repo `vela/vela-control-plane` 与
-`vela/vela-runtime`；依赖 bash + curl + python3，无需 jq）。
+http://localhost:5001`，默认 repo `vela/vela-control-plane`、
+`vela/vela-runtime` 与 `vela/vela-console`；依赖 bash + curl + python3，无需
+jq）。
 
 ### 6.1 清理规则
 
@@ -557,10 +558,11 @@ http://localhost:5001`，默认 repo `vela/vela-control-plane` 与
 ### 6.2 使用示例
 
 ```bash
-# 1) 预演：按显式 tag 保留
+# 1) 预演：按显式 tag 保留（默认覆盖三个 repo，含 console）
 control-plane/deploy/scripts/gc-registry.sh \
   --keep vela/vela-control-plane:sha-abc1234 \
   --keep vela/vela-runtime:sha-def5678 \
+  --keep vela/vela-console:sha-console1234 \
   --dry-run
 
 # 2) 预演：每个 repo 保留 latest + 最新创建时间的 tag
@@ -601,6 +603,21 @@ docker exec <registry-container> bin/registry garbage-collect --delete-untagged 
 
 执行前用 `docker inspect <registry-container>` 确认配置文件路径与 volume，
 必要时先备份 registry 数据目录；GC 期间避免并发 push/删除。
+
+### 6.4 脚本回归测试（本地伪造 registry，无需集群）
+
+`gc-registry.sh` 的回归测试会在 `127.0.0.1` 临时端口启动 Python 标准库伪造的
+registry HTTP 服务（覆盖 `/v2/_catalog`、`tags/list`、manifest HEAD/GET/DELETE、
+config blob），不会访问真实 registry 或集群：
+
+```bash
+bash control-plane/deploy/scripts/tests/gc-registry-test.sh
+```
+
+覆盖：默认三个 repo（含 `vela/vela-console`）dry-run 不发送 DELETE、`--apply`
+仅删除未保留 digest 且保护共享 digest、无匹配保留 tag 的 repo 跳过不删空、
+`--keep-latest`（按 config `created` 取最新 tag + `latest`）、显式 `--repo`
+只处理指定 repo、`--help` 列出默认 repo。测试结束会清理临时目录与后台进程。
 
 ---
 

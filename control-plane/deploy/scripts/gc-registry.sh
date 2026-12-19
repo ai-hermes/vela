@@ -2,7 +2,8 @@
 # Garbage-collect old tags/manifests in the local container registry.
 #
 # Targets the registry HTTP API (default http://localhost:5001) and the Vela
-# repositories (default: vela/vela-control-plane and vela/vela-runtime).
+# repositories (default: vela/vela-control-plane, vela/vela-runtime, and
+# vela/vela-console).
 #
 # Usage:
 #   gc-registry.sh --keep <repo:tag> [--keep <repo:tag> ...] [options]
@@ -11,9 +12,11 @@
 # Options:
 #   --registry URL       Registry base URL (default: http://localhost:5001)
 #   --repo NAME          Repository to process (repeatable; default:
-#                        vela/vela-control-plane and vela/vela-runtime)
+#                        vela/vela-control-plane, vela/vela-runtime, and
+#                        vela/vela-console)
 #   --keep REPO:TAG      Exact tag to keep (repeatable, e.g.
-#                        vela/vela-control-plane:sha-abc1234)
+#                        vela/vela-control-plane:sha-abc1234,
+#                        vela/vela-console:sha-abc1234)
 #   --keep-latest        Per repository keep:
 #                          1) tag `latest` if it exists, and
 #                          2) the tag whose image config `created` timestamp
@@ -56,15 +59,26 @@ Usage:
 Options:
   --registry URL       Registry base URL (default: http://localhost:5001)
   --repo NAME          Repository to process (repeatable; default:
-                       vela/vela-control-plane and vela/vela-runtime)
-  --keep REPO:TAG      Exact tag to keep (repeatable)
+                       vela/vela-control-plane, vela/vela-runtime, and
+                       vela/vela-console)
+  --keep REPO:TAG      Exact tag to keep (repeatable, e.g.
+                       vela/vela-console:sha-abc1234)
   --keep-latest        Per repository keep `latest` if present and the tag with
                        the newest image config `created` timestamp (UTC).
   --apply              Actually DELETE manifests (default is dry-run)
   --dry-run            Explicit dry-run (default)
   -h, --help           Show this help
 
-Default repositories: vela/vela-control-plane, vela/vela-runtime.
+Default repositories: vela/vela-control-plane, vela/vela-runtime,
+vela/vela-console.
+
+Examples:
+  gc-registry.sh --keep vela/vela-control-plane:sha-abc1234 \
+    --keep vela/vela-runtime:sha-def5678 \
+    --keep vela/vela-console:sha-ghi9012 --dry-run
+  gc-registry.sh --keep-latest --dry-run
+  gc-registry.sh --keep-latest --apply
+  gc-registry.sh --repo vela/vela-console --keep vela/vela-console:latest --apply
 Deletion is by manifest digest; digests referenced by any kept tag are never
 deleted. A repo with no matching kept tag is skipped to avoid deleting all tags.
 Blob GC is NOT performed by this script; manual docker exec instructions are
@@ -101,7 +115,7 @@ done
 
 REGISTRY="${REGISTRY%/}"
 if [[ ${#REPOS[@]} -eq 0 ]]; then
-  REPOS=("vela/vela-control-plane" "vela/vela-runtime")
+  REPOS=("vela/vela-control-plane" "vela/vela-runtime" "vela/vela-console")
 fi
 
 command -v curl >/dev/null 2>&1 || die "curl not found in PATH"
