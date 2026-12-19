@@ -59,22 +59,98 @@ npm run dev
     「查看 aggregates」入口展开 aggregate bindings 面板
     （`GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings`，需 admin 会话）。
   - 面板展示 aggregateId / state（Badge 区分 active、provisioning、suspended、failed、
-    deleting/retired）/ actorName / actorUid / bindingId / lastActivityAt / lastError /
-    updatedAt；支持刷新与关闭。未登录 admin 时提示且不发请求；空状态提示「暂无
+    deleting/retired）/ generation / actorName / actorUid / bindingId / lastActivityAt /
+    lastError / updatedAt；支持刷新与关闭。未登录 admin 时提示且不发请求；空状态提示「暂无
     aggregate binding（首个请求时懒创建）」；401 提示管理员会话无效或未授权，404 提示
     Agent 不存在或不属于该租户。切换 Agent、刷新 Agent 列表或关闭面板会清理旧数据与错误。
+  - 每行按 state 提供生命周期操作（admin 会话 + 自动 `X-CSRF-Token`，操作前 `window.confirm`
+    说明后果，操作中 loading/禁用，成功后刷新该 Agent 的 bindings 与 Agent 列表）：
+    `active` → Suspend / Retire / Reset；`suspended` → Resume / Retire / Reset；
+    `failed` → Retire / Reset；`retired` → Reset；`provisioning` / `deleting` 操作禁用并提示
+    状态。409（in-flight / not active / not suspended / actor busy / 状态并发变化）、404、
+    503、401 均映射为友好中文提示。
   - `shared` Agent 不显示 aggregate bindings 入口。
 - `/admin`：admin 登录/登出 → 租户列表/创建（`POST /admin/v1/tenants`）、API key 列表/签发
   （`POST .../api-keys`，明文 key 仅展示一次且不持久化）/撤销（`DELETE .../api-keys/:keyId`），
-  401/404 友好提示。
+  以及「注册 Agent」表单（tenantId 可从已加载租户选择/输入，字段 name、clusterId 默认
+  `substrate`、atespace 默认 `vela-runtime`、actorName、credentialRef 默认 `vela`、
+  isDefault、isolationPolicy 选择 `shared`/`dedicated`；`POST /admin/v1/tenants/:tenantId/agents`，
+  成功展示 agent id 与 binding 信息并按需刷新 agents store），401/400/409/503 友好提示。
+
+## 浏览器端到端测试（Playwright）
+
+`e2e/` 下的 Playwright 用例可针对本地 `npm run dev` + 本地 control-plane，或已部署的
+console/gateway 环境运行。默认只读：只有显式开启 `E2E_ALLOW_MUTATIONS=1` 才执行
+Reset/Retire、签发/撤销 API key 等变更类操作；只有 `E2E_RUN_LLM=1` 才真正提交 LLM prompt。
+
+```bash
+cd console
+npm install
+npx playwright install chromium   # 首次需要下载浏览器
+npm run test:e2e:list             # 只列出用例（不启动浏览器）
+E2E_BASE_URL=http://127.0.0.1:5173 \
+E2E_TENANT_KEY=... \
+E2E_ADMIN_TOKEN=... \
+npm run test:e2e
+```
+
+环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `E2E_BASE_URL` | 目标地址，默认 `http://127.0.0.1:5173`（本地 Vite dev）；部署环境填 gateway/console 的 HTTPS 地址 |
+| `E2E_TENANT_KEY` | tenant API key（登录/会话恢复/Playground 用例需要，缺失时 `test.skip`） |
+| `E2E_ADMIN_TOKEN` | admin token（Admin/Agents bindings 用例需要，缺失时 `test.skip`） |
+| `E2E_AGENT_ID` | 可选，指定 dedicated Agent；缺省选择页面中第一个 dedicated Agent |
+| `E2E_AGGREGATE_ID` | 可选，变更类用例（`E2E_ALLOW_MUTATIONS=1`）要操作的 aggregateId |
+| `E2E_ALLOW_MUTATIONS` | 设为 `1` 时才执行 Reset/Retire 与 API key 签发/撤销 |
+| `E2E_RUN_LLM` | 设为 `1` 时才运行 Playground 真实提交并等待 SSE 终态 |
+
+用例覆盖：tenant 登录/刷新 cookie 会话恢复/登出/错误 key 401 提示；admin 登录、租户与
+API key 列表、注册 Agent 表单校验（允许变更时签发并撤销 API key）；Agents 页 dedicated
+bindings 展开与字段展示（允许变更时对指定 aggregate 执行 Reset/Retire 并验证刷新）；
+Playground 表单校验与真实的 SSE 终态等待。e2e 不包含在 `npm test` 中。
+
+## 生产构建与 Kubernetes 部署
+
+- `Dockerfile`：多阶段构建。`node:24-alpine` 执行 `npm ci && npm run build`，运行阶段使用
+  `nginx:1.27-alpine`，静态产物拷贝到 `/usr/share/nginx/html`，使用 `nginx.conf`。
+- `nginx.conf`：监听 80；`/healthz` 返回 200（k8s readiness/liveness）；SPA fallback 到
+  `/index.html`；带指纹的 `/assets/` 长缓存；`/api/` 反代到
+  `http://control-plane.vela-control-plane.svc.cluster.local:8080/`（去掉 `/api` 前缀），
+  保留 `Authorization`/`Cookie`/`X-CSRF-Token`/`X-Request-Id`，转发
+  `X-Forwarded-Proto`（上游有则保留，否则用 `$scheme`）与 `X-Forwarded-For`；SSE 路径关闭
+  `proxy_buffering`/`proxy_request_buffering`/`proxy_cache`/`gzip`，设置
+  `proxy_http_version 1.1`、`Connection ""`、`proxy_read_timeout 3600s` 与
+  `proxy_send_timeout 3600s`，`client_max_body_size 1m`；静态响应附带
+  `X-Content-Type-Options nosniff`、`X-Frame-Options DENY`、`Referrer-Policy no-referrer`。
+- `deploy/kubernetes/console.yaml`：namespace `vela-control-plane` 内的 Deployment `console`
+  （label `app: console`，1 replica，占位镜像 `ghcr.io/ai-hermes/vela-console:main`，
+  containerPort 80，`/healthz` probes，resources）、Service `console`（port 80）以及
+  NetworkPolicy `allow-console`：ingress 80 仅允许同 namespace 的 `app: gateway`（TLS
+  网关）；egress 仅允许 DNS 与到 `app: vela-control-plane, component: api` pod 的 8080。
+  namespace 由 control-plane 清单创建，本文件不重建。
+- 部署契约：TLS 由 gateway 终止，gateway 转发到 `console` Service 的 80 端口并携带
+  `X-Forwarded-Proto: https`（nginx 会保留并转给 control-plane），从而保证
+  `vela_tenant_session` / `vela_admin_session` cookie 在 `CONTROL_SESSION_COOKIE_SECURE=auto`
+  下带 `Secure`。镜像构建后由部署方替换 manifest 中的占位镜像 digest，例如：
+
+```bash
+docker build -t localhost:5001/vela-console:dev console/
+docker push localhost:5001/vela-console:dev
+# 将 console/deploy/kubernetes/console.yaml 中的 image 替换为推送后的 digest 后 apply
+kubectl apply -f console/deploy/kubernetes/console.yaml
+```
 
 ## 脚本
 
 ```bash
-npm run dev        # 开发服务器（含 /api 代理）
-npm run build      # tsc --noEmit && vite build
-npm run typecheck  # tsc --noEmit
-npm test           # node:test 运行 SSE、aggregate bindings、会话与 CSRF 单测
+npm run dev             # 开发服务器（含 /api 代理）
+npm run build           # tsc --noEmit && vite build
+npm run typecheck       # tsc --noEmit
+npm test                # node:test 运行 SSE、aggregate bindings、会话与 CSRF 单测
+npm run test:e2e        # Playwright 端到端测试（需环境变量与浏览器）
+npm run test:e2e:list   # 列出 Playwright 用例
 ```
 
 ## 目录
@@ -86,4 +162,7 @@ src/
   components/   Layout、StatusBadge、TokenRequired、ui/（button/input/textarea/card/badge/select/table/label）
   pages/        PlaygroundPage、RequestsPage、RequestDetailPage、AgentsPage、AdminPage
 test/           sse.test.ts、aggregate-bindings.test.ts、auth-session.test.ts
+e2e/            Playwright 端到端用例与 helpers
+deploy/kubernetes/console.yaml  Console Deployment/Service/NetworkPolicy
+Dockerfile, nginx.conf          生产镜像与 nginx 反代配置
 ```

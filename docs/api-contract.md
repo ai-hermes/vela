@@ -67,8 +67,8 @@ existing path, field, or status changes meaning.
 - **OpenAPI**: `GET /openapi.yaml` serves the embedded OpenAPI 3.0.3 document
   (`Content-Type: application/yaml; charset=utf-8`, `Cache-Control: no-store`)
   without authentication. It describes every `/v1`, `/admin/v1`, and `/auth`
-  endpoint, including the admin aggregate-binding `retire`/`reset` actions and
-  the `429` rate-limit response.
+  endpoint, including the admin aggregate-binding `suspend`/`resume`/
+  `retire`/`reset` actions and the `429` rate-limit response.
 - **Rate limiting** (optional, disabled by default):
   - `CONTROL_RATE_LIMIT_RPS` is the per-identity refill rate in tokens per
     second; `0` (default) disables limiting, negative or non-integer values
@@ -295,7 +295,48 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
   `retired`.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
+- `generation` (additive): dedicated Actor generation, starting at `1`,
+  incremented by `reset`.
 - Returns `404` for an unknown or cross-tenant Agent. Admin token required.
+
+### New: admin aggregate binding actions (additive)
+
+```
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/suspend
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset
+```
+
+All four actions require the admin token (`Authorization: Bearer`) or the
+admin console cookie (`vela_admin_session`); cookie sessions must send
+`X-CSRF-Token` (missing/wrong → `403 {"error":"invalid csrf token"}`). Tenant
+sessions and tenant keys cannot call them (`401`). Success returns
+`200 {"aggregateBinding": AggregateBinding}` with the latest admin view, and
+unknown/cross-tenant Agent or aggregate returns `404`.
+
+- `suspend`: manually suspends an `active` aggregate Actor (prepare-sleep →
+  `SuspendActor` → conditional `active -> suspended` update). An already
+  `suspended` aggregate is idempotent `200` with no RPC. Errors:
+  `409 {"error":"aggregate has in-flight requests"}` when queued/admitted
+  requests exist; `409 {"error":"aggregate is not active"}` for other states;
+  `409 {"error":"actor is busy"}` when the Actor refuses `prepare-sleep`;
+  `409 {"error":"aggregate state changed concurrently"}` if the conditional
+  update misses; `503` on ate-api/DB failure. Audited as `aggregate.suspend`
+  and counted in `vela_aggregate_suspend_total{outcome}` (shared with automatic
+  idle suspension, counted once per attempt).
+- `resume`: resumes a `suspended` aggregate through the lease/`ResumeActor`/
+  probe flow, verifying the pinned UID and Harness before it becomes `active`.
+  An already `active` aggregate is idempotent `200` with no RPC. Other states
+  (`failed`, `retired`, `provisioning`, `deleting`) return
+  `409 {"error":"aggregate is not suspended"}`; actor/ate-api failures return
+  `503`. Audited as `aggregate.resume` and counted in
+  `vela_aggregate_resume_total{outcome}`.
+- `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
+  binding history; idempotent for already `retired`; `409` when in-flight.
+- `reset`: deletes the old Actor, increments `generation`, derives a new actor
+  name, clears live state and sets `retired` so the next request provisions a
+  fresh Actor/harness; `409` when in-flight.
 
 ## 5. Pagination
 

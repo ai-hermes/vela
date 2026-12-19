@@ -61,17 +61,24 @@ type Store interface {
 	AggregateHasInFlight(context.Context, string, uuid.UUID, string) (bool, error)
 	RetireAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 	ResetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
+	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
 }
 
 type Provisioner struct {
 	Store    Store
 	Ate      AteAPI
 	Prober   Prober
+	Resolver BindingResolver
 	Profiles map[string]actor.Profile
 	Logger   *slog.Logger
 	Lease    time.Duration
 	WaitPoll time.Duration
 	Now      func() time.Time
+
+	// PrepareTimeout and OperationTimeout bound the actor prepare-sleep and
+	// ate-api suspend RPCs during manual/admin suspension. Zero uses defaults.
+	PrepareTimeout   time.Duration
+	OperationTimeout time.Duration
 
 	MaxAggregatesPerAgent int
 	RetryBase             time.Duration
@@ -131,6 +138,20 @@ func (p *Provisioner) poll() time.Duration {
 		return p.WaitPoll
 	}
 	return 250 * time.Millisecond
+}
+
+func (p *Provisioner) prepareTimeout() time.Duration {
+	if p.PrepareTimeout > 0 {
+		return p.PrepareTimeout
+	}
+	return 5 * time.Second
+}
+
+func (p *Provisioner) operationTimeout() time.Duration {
+	if p.OperationTimeout > 0 {
+		return p.OperationTimeout
+	}
+	return 30 * time.Second
 }
 
 func (p *Provisioner) retryBase() time.Duration {
@@ -894,6 +915,162 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 		"actor_name", updated.DesiredActorName, "previous_actor_name", previousName,
 		"generation", updated.Generation, "outcome", outcome, "state", updated.State)
 	return view, nil
+}
+
+type suspendBindingStore interface {
+	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
+	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+}
+
+// suspendActiveBinding performs the shared actor-side half of suspension
+// (binding validation, prepare-sleep, ate-api suspend, conditional DB update).
+// It is used by both the automatic idle maintainer and the manual admin API.
+// The caller records audit/metrics exactly once.
+func (p *Provisioner) suspendActiveBinding(
+	ctx context.Context,
+	bindings suspendBindingStore,
+	resolver BindingResolver,
+	record domain.AggregateBindingRecord,
+	expected *domain.Binding,
+	prepareTimeout, operationTimeout time.Duration,
+) (domain.Binding, int64, error) {
+	if record.ActiveBindingID == nil {
+		return domain.Binding{}, 0, errors.New("aggregate binding has no active binding")
+	}
+	binding, err := bindings.GetBinding(ctx, *record.ActiveBindingID)
+	if err != nil {
+		return domain.Binding{}, 0, fmt.Errorf("load aggregate binding: %w", err)
+	}
+	if binding.ID != *record.ActiveBindingID || binding.TenantID != record.TenantID ||
+		binding.AgentID != record.AgentID || binding.AggregateID != record.AggregateID ||
+		(record.DesiredActorName != "" && binding.ActorName != record.DesiredActorName) {
+		return binding, 0, errors.New("aggregate binding does not match aggregate mapping")
+	}
+	if expected != nil && (binding.ClusterID != expected.ClusterID || binding.Atespace != expected.Atespace) {
+		return binding, 0, errors.New("aggregate binding does not match agent binding")
+	}
+	if resolver == nil {
+		return binding, 0, errors.New("actor resolver is not configured")
+	}
+	client, err := resolver.ClientForBinding(ctx, binding)
+	if err != nil {
+		return binding, 0, fmt.Errorf("resolve actor route: %w", err)
+	}
+	if prepareTimeout <= 0 {
+		prepareTimeout = p.prepareTimeout()
+	}
+	prepareCtx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	prepareErr := client.PrepareSleep(prepareCtx)
+	cancel()
+	if prepareErr != nil {
+		if errors.Is(prepareErr, actor.ErrActorBusy) {
+			return binding, 0, fmt.Errorf("%w: %v", actor.ErrActorBusy, prepareErr)
+		}
+		return binding, 0, fmt.Errorf("prepare actor for sleep: %w", prepareErr)
+	}
+	profile, ok := p.Profiles[binding.ClusterID]
+	if !ok {
+		return binding, 0, errors.New("actor cluster profile is not configured")
+	}
+	ateClient, err := p.ateFor(profile)
+	if err != nil {
+		return binding, 0, err
+	}
+	if operationTimeout <= 0 {
+		operationTimeout = p.operationTimeout()
+	}
+	opCtx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
+	if err != nil {
+		return binding, 0, fmt.Errorf("suspend actor: %w", err)
+	}
+	if suspended.UID != binding.ActorUID || suspended.State != "ACTOR_STATE_SUSPENDED" {
+		return binding, 0, fmt.Errorf("suspend actor returned unexpected identity or state: expected_uid=%q observed_uid=%q state=%q",
+			binding.ActorUID, suspended.UID, suspended.State)
+	}
+	rows, err := bindings.SuspendAggregateBinding(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+	if err != nil {
+		return binding, 0, fmt.Errorf("mark aggregate binding suspended: %w", err)
+	}
+	return binding, rows, nil
+}
+
+func (p *Provisioner) recordAdminSuspend(record domain.AggregateBindingRecord, bindingID *uuid.UUID, outcome, result string, err error, extra ...any) {
+	metrics.IncAggregateSuspend(outcome)
+	attrs := []any{
+		"tenant_id", record.TenantID, "agent_id", record.AgentID,
+		"aggregate_id", record.AggregateID, "actor_name", record.DesiredActorName,
+	}
+	if bindingID != nil {
+		attrs = append(attrs, "binding_id", *bindingID)
+	}
+	if err != nil {
+		attrs = append(attrs, "error", audit.Error(err))
+	}
+	attrs = append(attrs, extra...)
+	audit.Log(p.logger(), "aggregate.suspend", result, attrs...)
+}
+
+// SuspendAggregate manually suspends an active dedicated aggregate. It is
+// idempotent for already-suspended aggregates (no RPC), rejects non-active
+// aggregates and in-flight requests with recognizable conflict errors, and
+// shares the actor-side logic and metrics with the automatic idle maintainer.
+func (p *Provisioner) SuspendAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error {
+	if aggregateID == "" {
+		aggregateID = "default"
+	}
+	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		return err
+	}
+	bindingID := record.ActiveBindingID
+	if record.State == "suspended" {
+		p.recordAdminSuspend(record, bindingID, "success", audit.ResultSuccess, nil, "idempotent", true)
+		return nil
+	}
+	if record.State != "active" {
+		p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, domain.ErrAggregateNotActive)
+		return domain.ErrAggregateNotActive
+	}
+	inFlight, err := p.Store.AggregateHasInFlight(ctx, tenantID, agentID, aggregateID)
+	if err != nil {
+		wrapped := fmt.Errorf("check aggregate in-flight requests: %w", err)
+		p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, wrapped)
+		return wrapped
+	}
+	if inFlight {
+		p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, domain.ErrAggregateInFlight)
+		return domain.ErrAggregateInFlight
+	}
+	agentBinding, err := p.Store.GetAgentBinding(ctx, tenantID, agentID)
+	if err != nil {
+		wrapped := fmt.Errorf("load agent binding: %w", err)
+		p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, wrapped)
+		return wrapped
+	}
+	binding, rows, err := p.suspendActiveBinding(ctx, p.Store, p.Resolver, record, &agentBinding, p.prepareTimeout(), p.operationTimeout())
+	if err != nil {
+		outcome := "failed"
+		if errors.Is(err, actor.ErrActorBusy) {
+			outcome = "busy"
+		}
+		recordBindingID := bindingID
+		if binding.ID != uuid.Nil {
+			recordBindingID = &binding.ID
+		}
+		p.recordAdminSuspend(record, recordBindingID, outcome, audit.ResultFailure, err)
+		return err
+	}
+	if rows == 0 {
+		p.recordAdminSuspend(record, &binding.ID, "failed", audit.ResultFailure, domain.ErrAggregateStateChanged)
+		return domain.ErrAggregateStateChanged
+	}
+	p.recordAdminSuspend(record, &binding.ID, "success", audit.ResultSuccess, nil, "outcome", "success")
+	p.logger().Info("dedicated actor suspended",
+		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
+		"actor_name", binding.ActorName, "actor_uid", binding.ActorUID, "binding_id", binding.ID)
+	return nil
 }
 
 func (p *Provisioner) logCapacity(logger *slog.Logger, tenantID string, agentID uuid.UUID, aggregateID, actorName string, err error) {

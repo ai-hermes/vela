@@ -61,6 +61,9 @@ type fakeStore struct {
 	resetErr        error
 	view            domain.AggregateBinding
 	viewErr         error
+	suspendCalls    int
+	suspendErr      error
+	suspendRows     *int64
 }
 
 func (s *fakeStore) GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error) {
@@ -146,6 +149,17 @@ func (s *fakeStore) RetireAggregateBinding(_ context.Context, _ string, _ uuid.U
 	}
 	s.retiredID = uuid.New()
 	return domain.AggregateBindingRecord{AggregateID: aggregateID, State: "retired", Generation: 1}, nil
+}
+
+func (s *fakeStore) SuspendAggregateBinding(_ context.Context, _ string, _ uuid.UUID, _ string, _ uuid.UUID) (int64, error) {
+	s.suspendCalls++
+	if s.suspendErr != nil {
+		return 0, s.suspendErr
+	}
+	if s.suspendRows != nil {
+		return *s.suspendRows, nil
+	}
+	return 1, nil
 }
 
 func (s *fakeStore) ResetAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {

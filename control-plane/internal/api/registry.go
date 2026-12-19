@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/gin-gonic/gin"
@@ -259,13 +260,85 @@ func (a API) resetAggregateBinding(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
 }
 
+func (a API) suspendAggregateBinding(c *gin.Context) {
+	aggregateID := c.Param("aggregateId")
+	if _, ok := parseAggregateID(&aggregateID); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
+		return
+	}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	if a.Provisioner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	tenantID := c.Param("tenantId")
+	if err := a.Provisioner.SuspendAggregate(c.Request.Context(), tenantID, agentID, aggregateID); !a.writeAggregateAdminResult(c, err) {
+		return
+	}
+	view, err := a.Store.GetAggregateBindingView(c.Request.Context(), tenantID, agentID, aggregateID)
+	if !writeRegistryError(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
+}
+
+func (a API) resumeAggregateBinding(c *gin.Context) {
+	aggregateID := c.Param("aggregateId")
+	if _, ok := parseAggregateID(&aggregateID); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
+		return
+	}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	if a.Provisioner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	tenantID := c.Param("tenantId")
+	view, err := a.Store.GetAggregateBindingView(c.Request.Context(), tenantID, agentID, aggregateID)
+	if !writeRegistryError(c, err) {
+		return
+	}
+	switch view.State {
+	case "active":
+		c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
+		return
+	case "suspended":
+		if err := a.Provisioner.ResumeAggregate(c.Request.Context(), tenantID, agentID, aggregateID); !a.writeAggregateAdminResult(c, err) {
+			return
+		}
+		view, err = a.Store.GetAggregateBindingView(c.Request.Context(), tenantID, agentID, aggregateID)
+		if !writeRegistryError(c, err) {
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
+	default:
+		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateNotSuspended.Error()})
+	}
+}
+
 func (a API) writeAggregateAdminResult(c *gin.Context, err error) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, domain.ErrAggregateInFlight) {
+	switch {
+	case errors.Is(err, domain.ErrAggregateInFlight):
 		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateInFlight.Error()})
-		return false
+	case errors.Is(err, domain.ErrAggregateNotActive):
+		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateNotActive.Error()})
+	case errors.Is(err, domain.ErrAggregateNotSuspended):
+		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateNotSuspended.Error()})
+	case errors.Is(err, domain.ErrAggregateStateChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": domain.ErrAggregateStateChanged.Error()})
+	case errors.Is(err, actor.ErrActorBusy):
+		c.JSON(http.StatusConflict, gin.H{"error": "actor is busy"})
+	default:
+		return writeRegistryError(c, err)
 	}
-	return writeRegistryError(c, err)
+	return false
 }

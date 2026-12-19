@@ -186,71 +186,21 @@ func (m *Maintainer) SuspendIdle(ctx context.Context, limit int) (int, error) {
 			"tenant_id", record.TenantID, "agent_id", record.AgentID,
 			"aggregate_id", record.AggregateID, "actor_name", record.DesiredActorName,
 		)
-		binding, err := m.Store.GetBinding(ctx, *record.ActiveBindingID)
+		binding, rows, err := m.Provisioner.suspendActiveBinding(
+			ctx, m.Store, m.Resolver, record, nil, m.prepareTimeout(), m.operationTimeout(),
+		)
 		if err != nil {
+			if errors.Is(err, actor.ErrActorBusy) {
+				m.recordSuspend(record, record.ActiveBindingID, "busy", nil)
+				logger.Debug("idle suspend skipped: actor busy", "reason", "actor_busy")
+				continue
+			}
 			m.recordSuspend(record, record.ActiveBindingID, "failed", err)
-			logger.Warn("load idle aggregate binding", "error", err)
-			continue
-		}
-		if binding.TenantID != record.TenantID || binding.AgentID != record.AgentID ||
-			binding.AggregateID != record.AggregateID || binding.ActorName != record.DesiredActorName {
-			m.recordSuspend(record, &binding.ID, "failed", errors.New("idle aggregate binding does not match mapping"))
-			logger.Warn("idle aggregate binding does not match mapping", "binding_id", binding.ID)
-			continue
-		}
-		client, err := m.Resolver.ClientForBinding(ctx, binding)
-		if err != nil {
-			m.recordSuspend(record, &binding.ID, "failed", err)
-			logger.Warn("resolve idle actor route", "error", err)
-			continue
-		}
-		prepareCtx, cancel := context.WithTimeout(ctx, m.prepareTimeout())
-		prepareErr := client.PrepareSleep(prepareCtx)
-		cancel()
-		if errors.Is(prepareErr, actor.ErrActorBusy) {
-			m.recordSuspend(record, &binding.ID, "busy", nil)
-			logger.Debug("idle suspend skipped: actor busy", "reason", "actor_busy")
-			continue
-		}
-		if prepareErr != nil {
-			m.recordSuspend(record, &binding.ID, "failed", prepareErr)
-			logger.Warn("prepare idle actor for sleep", "error", prepareErr)
-			continue
-		}
-		profile, ok := m.Provisioner.Profiles[binding.ClusterID]
-		if !ok {
-			m.recordSuspend(record, &binding.ID, "failed", errors.New("idle actor cluster profile is not configured"))
-			logger.Warn("idle actor cluster profile is not configured", "cluster_id", binding.ClusterID)
-			continue
-		}
-		ateClient, err := m.Provisioner.ateFor(profile)
-		if err != nil {
-			m.recordSuspend(record, &binding.ID, "failed", err)
-			logger.Warn("resolve ate-api client for idle actor", "error", err)
-			continue
-		}
-		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
-		suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
-		cancel()
-		if err != nil {
-			m.recordSuspend(record, &binding.ID, "failed", err)
 			if errors.Is(err, ateapi.ErrNotFound) {
 				logger.Warn("idle actor is missing; skipping suspend", "error", err)
 			} else {
 				logger.Warn("suspend idle actor", "error", err)
 			}
-			continue
-		}
-		if suspended.UID != binding.ActorUID || suspended.State != "ACTOR_STATE_SUSPENDED" {
-			m.recordSuspend(record, &binding.ID, "failed", errors.New("suspend actor returned unexpected identity or state"))
-			logger.Warn("suspend idle actor returned unexpected identity or state",
-				"expected_uid", binding.ActorUID, "observed_uid", suspended.UID, "state", suspended.State)
-			continue
-		}
-		rows, err := m.Store.SuspendAggregateBinding(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
-		if err != nil {
-			m.recordSuspend(record, &binding.ID, "failed", err)
-			logger.Warn("mark aggregate binding suspended", "error", err)
 			continue
 		}
 		if rows == 0 {

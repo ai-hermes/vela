@@ -94,6 +94,12 @@ func (f *fakeDedicatedAte) setDeleteErr(err error) {
 	f.deleteErr = err
 }
 
+func (f *fakeDedicatedAte) setSuspendErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.suspendErr = err
+}
+
 func (f *fakeDedicatedAte) setNextCreateUID(uid string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

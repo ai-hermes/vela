@@ -43,12 +43,15 @@ type RequestStore interface {
 	RegisterAgent(context.Context, string, domain.Registration, domain.Binding) (domain.RegisteredAgent, error)
 	SetAgentEnabled(context.Context, string, uuid.UUID, bool) (domain.Agent, error)
 	ListAggregateBindings(context.Context, string, uuid.UUID) ([]domain.AggregateBinding, error)
+	GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
 }
 
 type Provisioner interface {
 	EnsureAggregateBinding(context.Context, string, uuid.UUID, string) (uuid.UUID, error)
 	RetireAggregate(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
 	ResetAggregate(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
+	SuspendAggregate(context.Context, string, uuid.UUID, string) error
+	ResumeAggregate(context.Context, string, uuid.UUID, string) error
 }
 
 type Prober interface {
@@ -139,6 +142,8 @@ func (a API) engine() *gin.Engine {
 	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire", a.retireAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)
+	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/suspend", a.suspendAggregateBinding)
+	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume", a.resumeAggregateBinding)
 	router.NoRoute(notFound)
 	router.NoMethod(methodNotAllowed)
 	return router

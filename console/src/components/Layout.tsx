@@ -121,6 +121,7 @@ export function Layout() {
                 <>
                   <span className="whitespace-nowrap text-sm font-medium">Tenant 登录</span>
                   <Input
+                    id="tenant-header-login"
                     className="max-w-md flex-1"
                     type={showToken ? 'text' : 'password'}
                     placeholder="粘贴 tenant API key（登录）"
@@ -131,7 +132,12 @@ export function Layout() {
                     }}
                     autoComplete="off"
                   />
-                  <Button size="sm" onClick={() => void onLogin()} disabled={submitting}>
+                  <Button
+                    id="tenant-header-login-submit"
+                    size="sm"
+                    onClick={() => void onLogin()}
+                    disabled={submitting}
+                  >
                     {submitting ? '登录中…' : '登录'}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => setShowToken((v) => !v)}>
