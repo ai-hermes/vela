@@ -1,0 +1,498 @@
+# Vela dedicated monitoring stack (Prometheus + alert rules).
+#
+# Lives in its own namespace `vela-monitoring` so scraping credentials/RBAC
+# and network policy are separated from the control-plane namespace. The
+# control-plane NetworkPolicies allow metrics port 9090 only from this
+# namespace (`kubernetes.io/metadata.name: vela-monitoring`).
+#
+# Image: reuses the vendor Prometheus image already present on the server's
+# local registry (localhost:5001) by digest. The nginx gateway image in
+# gateway.yaml follows the same vendor-mirror convention.
+#
+# Access (lab):
+#   kubectl --context kind-substrate -n vela-monitoring port-forward svc/prometheus 9090:9090
+#   open http://127.0.0.1:9090/targets and http://127.0.0.1:9090/alerts
+#
+# Grafana dashboard: control-plane/deploy/monitoring/grafana-dashboard.json.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vela-monitoring
+  labels:
+    kubernetes.io/metadata.name: vela-monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: vela-monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vela-prometheus
+rules:
+  # kubernetes_sd_configs (role: pod) needs list/watch on pods. services and
+  # endpoints are included for future service-based discovery; nodes are not
+  # needed (pod node name comes from the pod spec).
+  - apiGroups: [""]
+    resources: ["pods", "services", "endpoints"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vela-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vela-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: vela-monitoring
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: vela-monitoring
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        cluster: kind-substrate
+        system: vela
+
+    rule_files:
+      - /etc/prometheus/rules/*.yml
+
+    scrape_configs:
+      # API metrics on the control-plane Service (port 8080, /metrics on the
+      # main HTTP listener). This job intentionally uses the ClusterIP
+      # Service; the separate 9090 listener on api pods is not scraped to
+      # avoid double counting API metrics.
+      - job_name: vela-api
+        metrics_path: /metrics
+        static_configs:
+          - targets:
+              - control-plane.vela-control-plane.svc.cluster.local:8080
+            labels:
+              component: api
+
+      # Worker metrics (dispatcher/reconciler/relay) via pod discovery on the
+      # dedicated metrics listener (9090). Only pods labeled
+      # app=vela-control-plane with component in dispatcher|reconciler|relay
+      # are kept; api pods are excluded (they are covered by vela-api).
+      - job_name: vela-workers
+        metrics_path: /metrics
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - vela-control-plane
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: vela-control-plane
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_component]
+            regex: dispatcher|reconciler|relay
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_number]
+            regex: "9090"
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_container_port_number]
+            separator: ":"
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_component]
+            target_label: component
+
+      # Prometheus self-scrape.
+      - job_name: prometheus
+        static_configs:
+          - targets:
+              - localhost:9090
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vela-alert-rules
+  namespace: vela-monitoring
+data:
+  vela-alerts.yml: |
+    groups:
+      - name: vela
+        rules:
+          - alert: VelaProvisionCapacityExhausted
+            expr: sum(increase(vela_provision_total{outcome="capacity"}[10m])) > 0
+            labels:
+              severity: critical
+            annotations:
+              summary: "Vela dedicated actor capacity exhausted"
+              description: >-
+                ate-api returned ResourceExhausted for dedicated actor
+                provisioning in the last 10m. Requests are failing with 503
+                (no request row written). Scale the runtime WorkerPool replicas
+                or reduce active aggregate count. See docs/operations-runbook.md.
+
+          - alert: VelaProvisionQuotaExceeded
+            expr: sum(increase(vela_provision_total{outcome="quota"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela per-agent aggregate quota exceeded"
+              description: >-
+                A tenant hit CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT in the
+                last 10m. Check audit event aggregate.quota_exceeded for the
+                tenant/agent/aggregate; raise the limit if legitimate.
+
+          - alert: VelaProvisionFailures
+            expr: sum(rate(vela_provision_total{outcome=~"failed|timeout"}[5m])) > 0.01
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela dedicated actor provisioning failures"
+              description: >-
+                Provisioning failed or timed out on average > 0.01/s over 5m.
+                Inspect audit events aggregate.provision (failure) and
+                reconcile logs; check ate-api AccessPolicy and worker capacity.
+
+          - alert: VelaProvisionDurationHigh
+            expr: >-
+              histogram_quantile(0.95,
+                sum by (le) (rate(vela_provision_duration_seconds_bucket[10m]))
+              ) > 30
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela provisioning latency P95 > 30s"
+              description: >-
+                Dedicated aggregate provisioning P95 is above 30s. Check
+                Substrate worker availability and ate-api latency.
+
+          - alert: VelaActorLost
+            expr: sum by (reason) (increase(vela_aggregate_lost_total[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela dedicated actor lost/UID drift ({{ $labels.reason }})"
+              description: >-
+                Reconciler detected a dedicated Actor missing (not_found) or
+                with a drifted UID (uid_drift). Binding was marked failed and
+                queued requests were failed; the retry flow recreates the same
+                actor name. Check audit events aggregate.actor_lost /
+                aggregate.uid_drift.
+
+          - alert: VelaAggregateResumeFailed
+            expr: sum(increase(vela_aggregate_resume_total{outcome=~"failed|capacity"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela aggregate resume failed"
+              description: >-
+                Suspended aggregate resume failed or hit capacity in the last
+                10m. Check audit event aggregate.resume and WorkerPool capacity.
+
+          - alert: VelaAggregateSuspendFailed
+            expr: sum(increase(vela_aggregate_suspend_total{outcome="failed"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela aggregate suspend failed"
+              description: >-
+                Idle suspend failed in the last 10m (busy skips are excluded).
+                Check audit event aggregate.suspend and reconcile logs.
+
+          - alert: VelaEgressUpdateFailed
+            expr: sum(increase(vela_aggregate_egress_update_total{outcome="failed"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela aggregate egress policy update failed"
+              description: >-
+                Egress template drift update failed in the last 10m (busy skips
+                are excluded). Check audit event aggregate.egress_update.
+
+          - alert: VelaAggregateDeleteFailed
+            expr: sum(increase(vela_aggregate_delete_total{outcome="failed"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela aggregate auto-delete failed"
+              description: >-
+                DeleteActor or state update failed; aggregates remain in
+                `deleting` for reconciler compensation. Check audit event
+                aggregate.delete and ate-api reachability.
+
+          - alert: VelaAggregateResetFailed
+            expr: sum(increase(vela_aggregate_reset_total{outcome="failed"}[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela manual aggregate reset failed"
+              description: >-
+                Admin aggregate reset failed in the last 10m. Check audit event
+                aggregate.reset for the error.
+
+          - alert: VelaDispatchFailures
+            expr: sum by (reason) (increase(vela_dispatch_failures_total[10m])) > 0
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela dispatch failures ({{ $labels.reason }})"
+              description: >-
+                Dispatcher failed to dispatch queued requests in the last 10m
+                (reason resolve/ready/admission/resume/other). Check dispatcher
+                logs and Actor health.
+
+          - alert: VelaDispatchDeferred
+            expr: sum by (reason) (increase(vela_dispatch_deferred_total[10m])) > 0
+            labels:
+              severity: info
+            annotations:
+              summary: "Vela dispatch deferred retries ({{ $labels.reason }})"
+              description: >-
+                Dispatcher deferred requests for backoff retry in the last
+                10m. Investigate if sustained; requests fail terminally after
+                CONTROL_DISPATCH_MAX_ATTEMPTS.
+
+          - alert: VelaHTTP5xxRate
+            expr: >-
+              sum(rate(vela_http_requests_total{status=~"5.."}[5m]))
+              /
+              clamp_min(sum(rate(vela_http_requests_total[5m])), 1e-9)
+              > 0.05
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Vela API 5xx ratio > 5%"
+              description: >-
+                More than 5% of API responses over 5m are 5xx. Check API logs,
+                control-plane pods, PostgreSQL/Redis and audit auth.denied.
+
+          - alert: VelaTargetDown
+            expr: up{job=~"vela-api|vela-workers"} == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Vela scrape target down ({{ $labels.job }}/{{ $labels.instance }})"
+              description: >-
+                Prometheus cannot scrape {{ $labels.job }} target
+                {{ $labels.instance }} for 2m. Check pod status, metrics port
+                9090, NetworkPolicies (vela-monitoring scrape allowance) and
+                CONTROL_METRICS_ENABLED.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: vela-monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName intentionally empty: use the cluster default (local-path).
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: vela-monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      securityContext:
+        # The Prometheus image runs as nobody (65534). fsGroup lets it write
+        # the PVC and /tmp.
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          # Vendor Prometheus image already present on the server's local
+          # registry (same digest as otel-system's vendor Prometheus).
+          image: localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
+            - --web.listen-address=:9090
+          ports:
+            - name: http
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+              readOnly: true
+            - name: rules
+              mountPath: /etc/prometheus/rules
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: rules
+          configMap:
+            name: vela-alert-rules
+        - name: data
+          persistentVolumeClaim:
+            claimName: prometheus-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: vela-monitoring
+spec:
+  type: ClusterIP
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: vela-monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: vela-monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-ingress
+  namespace: vela-monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: prometheus
+  policyTypes: [Ingress]
+  ingress:
+    # Lab convenience: allows `kubectl port-forward` and direct UI access.
+    # Production: restrict to the ingress/LB or an operator range.
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 9090}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-egress
+  namespace: vela-monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: prometheus
+  policyTypes: [Egress]
+  egress:
+    # Scrape API (8080) and worker metrics (9090) in vela-control-plane.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-control-plane
+          podSelector:
+            matchLabels:
+              app: vela-control-plane
+      ports:
+        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 9090}
+    # Self-scrape (localhost:9090).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - {protocol: TCP, port: 9090}
+    # Kubernetes API server (HTTPS) for pod service discovery. In production
+    # restrict this ipBlock to the control-plane / API server CIDR.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}

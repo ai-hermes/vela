@@ -664,9 +664,11 @@ spec:
             cidr: 0.0.0.0/0
       ports:
         - {protocol: TCP, port: 8080}
+    # Metrics port 9090 is scrape-only: restrict to the monitoring namespace.
     - from:
-        - ipBlock:
-            cidr: 0.0.0.0/0
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-monitoring
       ports:
         - {protocol: TCP, port: 9090}
   egress:
@@ -707,9 +709,11 @@ spec:
       component: relay
   policyTypes: [Ingress, Egress]
   ingress:
+    # Metrics port 9090 is scrape-only: restrict to the monitoring namespace.
     - from:
-        - ipBlock:
-            cidr: 0.0.0.0/0
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-monitoring
       ports:
         - {protocol: TCP, port: 9090}
   egress:
@@ -738,9 +742,11 @@ spec:
       component: dispatcher
   policyTypes: [Ingress, Egress]
   ingress:
+    # Metrics port 9090 is scrape-only: restrict to the monitoring namespace.
     - from:
-        - ipBlock:
-            cidr: 0.0.0.0/0
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-monitoring
       ports:
         - {protocol: TCP, port: 9090}
   egress:
@@ -787,9 +793,11 @@ spec:
       component: reconciler
   policyTypes: [Ingress, Egress]
   ingress:
+    # Metrics port 9090 is scrape-only: restrict to the monitoring namespace.
     - from:
-        - ipBlock:
-            cidr: 0.0.0.0/0
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-monitoring
       ports:
         - {protocol: TCP, port: 9090}
   egress:

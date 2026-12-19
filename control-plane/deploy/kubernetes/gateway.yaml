@@ -1,0 +1,264 @@
+# TLS gateway for the Vela console/API.
+#
+# Why this exists: the kind-substrate lab has no Ingress Controller. This
+# nginx gateway terminates TLS with the `vela-tls` Secret and proxies every
+# request to the `console` Service (port 80). The console nginx already proxies
+# `/api/` to the control-plane API, so the gateway only needs to talk to
+# console and set `X-Forwarded-Proto: https` (the control-plane uses it for
+# `CONTROL_SESSION_COOKIE_SECURE=auto`).
+#
+# Contract with the console manifest:
+#   - namespace: vela-control-plane
+#   - Service `console`, port 80
+#   - pod label `app: console`
+#   - console NetworkPolicy allows ingress on 80 only from pods labeled
+#     `app: gateway` in the same namespace (this Deployment).
+#
+# The TLS Secret `vela-tls` (type kubernetes.io/tls, keys tls.crt/tls.key) is
+# NOT committed to git. Generate and apply it with:
+#   control-plane/deploy/scripts/gen-self-signed-cert.sh
+#
+# For clusters that DO have ingress-nginx, see ingress.yaml (mutually
+# exclusive with this gateway's external exposure).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-nginx
+  namespace: vela-control-plane
+data:
+  # Mounted as /etc/nginx/nginx.conf (replaces the image default, so there is
+  # no `user nginx;` directive: the master process runs as uid 101 / nginx
+  # and must not try to setuid). All writable paths live under /tmp.
+  nginx.conf: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      include       /etc/nginx/mime.types;
+      default_type  application/octet-stream;
+
+      server_tokens off;
+      sendfile on;
+      tcp_nopush on;
+      keepalive_timeout 65;
+
+      log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                      '$status $body_bytes_sent "$http_referer" '
+                      '"$http_user_agent" "$http_x_forwarded_for" '
+                      'rt=$request_time urt=$upstream_response_time';
+
+      access_log /dev/stdout main;
+
+      # readOnlyRootFilesystem: keep every nginx temp path under the /tmp emptyDir.
+      client_body_temp_path /tmp/client_temp;
+      proxy_temp_path       /tmp/proxy_temp;
+      fastcgi_temp_path     /tmp/fastcgi_temp;
+      uwsgi_temp_path       /tmp/uwsgi_temp;
+      scgi_temp_path        /tmp/scgi_temp;
+
+      client_max_body_size 1m;
+
+      # Compress static assets and JSON only. `text/event-stream` is
+      # intentionally absent so SSE (/api/v1/requests/:id/events) is never
+      # buffered by the gzip filter.
+      gzip on;
+      gzip_vary on;
+      gzip_min_length 1024;
+      gzip_proxied any;
+      gzip_types application/json application/javascript text/css text/plain text/javascript image/svg+xml;
+
+      upstream console_upstream {
+        server console.vela-control-plane.svc.cluster.local:80;
+        keepalive 16;
+      }
+
+      server {
+        listen 8443 ssl;
+        http2 on;
+        server_name _;
+
+        ssl_certificate     /etc/nginx/tls/tls.crt;
+        ssl_certificate_key /etc/nginx/tls/tls.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384;
+        ssl_prefer_server_ciphers off;
+        ssl_session_cache shared:SSL:10m;
+        ssl_session_timeout 1d;
+        ssl_session_tickets off;
+
+        # Plain 200 over TLS; kubelet probes use tcpSocket so they do not
+        # depend on certificate verification. Handy for port-forward checks:
+        #   curl --cacert tls.crt https://127.0.0.1:8443/healthz
+        location = /healthz {
+          access_log off;
+          default_type text/plain;
+          return 200 "ok\n";
+        }
+
+        location / {
+          proxy_pass http://console_upstream;
+          proxy_http_version 1.1;
+
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          # TLS terminates here, so always tell upstream it was HTTPS. This is
+          # what makes CONTROL_SESSION_COOKIE_SECURE=auto set Secure cookies.
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header X-Forwarded-Port 443;
+          # Empty Connection keeps the upstream keepalive pool working.
+          proxy_set_header Connection "";
+
+          # Streaming/SSE friendliness (console handles SSE to the API too).
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+          # Upstream is plain HTTP; never send SNI.
+          proxy_ssl_server_name off;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: vela-control-plane
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      securityContext:
+        # nginx:1.27-alpine ships the `nginx` user/group as uid/gid 101.
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        # fsGroup makes the emptyDir /tmp and the 0440 TLS Secret readable by
+        # gid 101 without granting any capabilities.
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: localhost:5001/vendor/nginx:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          # Override ENTRYPOINT: the image's /docker-entrypoint.d scripts expect
+          # a writable rootfs and root privileges. Run nginx directly instead.
+          command: ["nginx", "-g", "daemon off;"]
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            # tcpSocket avoids kubelet HTTPS probe certificate verification
+            # concerns and still proves the TLS listener is up.
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 101
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: tls
+              mountPath: /etc/nginx/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: gateway-nginx
+        - name: tls
+          secret:
+            secretName: vela-tls
+            # tls.crt/tls.key are root:101 (fsGroup) mode 0440 (decimal 288):
+            # readable by nginx (uid/gid 101) without making the key world-readable.
+            defaultMode: 288
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: vela-control-plane
+spec:
+  type: ClusterIP
+  selector:
+    app: gateway
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway
+  namespace: vela-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Lab: allow any source so `kubectl port-forward` and ad-hoc curl work.
+    # Production: replace with the ingress controller / LB source range
+    # (and use ingress.yaml where applicable).
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 8443}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # The only allowed backend: the console Service pods (same namespace).
+    - to:
+        - podSelector:
+            matchLabels:
+              app: console
+      ports:
+        - {protocol: TCP, port: 80}

@@ -52,11 +52,14 @@ Run the migration Job `control-plane-migrate-v11` from `migrate.yaml`.
 ### Console sessions and proxy TLS
 
 - Schema v10 adds `vela.console_sessions`; bearer API clients are unchanged.
-- The in-cluster lab is currently reached through `kubectl port-forward` over
-  plain HTTP, so the default `CONTROL_SESSION_COOKIE_SECURE=auto` omits the
-  cookie `Secure` attribute. Production TLS termination must either forward
-  `X-Forwarded-Proto: https` or set `CONTROL_SESSION_COOKIE_SECURE=true`; do
-  not run production console sessions over plain HTTP.
+- Plain `kubectl port-forward` over HTTP makes the default
+  `CONTROL_SESSION_COOKIE_SECURE=auto` omit the cookie `Secure` attribute.
+  Production TLS termination must either forward `X-Forwarded-Proto: https` or
+  set `CONTROL_SESSION_COOKIE_SECURE=true`; do not run production console
+  sessions over plain HTTP. The TLS gateway (`gateway.yaml`, see below)
+  terminates TLS with `vela-tls` and always forwards
+  `X-Forwarded-Proto: https` to console, so `auto` sets `Secure` cookies over
+  the gateway.
 - `CONTROL_SESSION_TTL` (default `12h`) controls browser session lifetime.
   `POST /auth/logout`, tenant API key revocation, and admin token rotation
   invalidate sessions immediately. Session cookies are `HttpOnly`,
@@ -318,6 +321,135 @@ to the ConfigMap before enabling):
   audit events `aggregate.delete`, `aggregate.retire`, `aggregate.reset`,
   `aggregate.actor_lost`, `aggregate.uid_drift`. See `docs/observability.md`.
 
+## TLS gateway and optional Ingress
+
+`gateway.yaml` adds a non-root nginx TLS gateway for the kind lab (which has
+no Ingress Controller). Contract with the console manifest (owned by the
+console branch / main agent):
+
+- Console Deployment/Service `console` in `vela-control-plane`, Service port
+  `80`, pod label `app: console`; console nginx proxies `/api/` to the
+  control-plane API.
+- Console NetworkPolicy allows ingress on port 80 only from pods labeled
+  `app: gateway` in the same namespace.
+- Gateway Deployment `gateway` (pod label `app: gateway`, Service
+  `gateway:443 -> 8443`, image `localhost:5001/vendor/nginx:1.27-alpine`)
+  proxies everything to `http://console.vela-control-plane.svc.cluster.local:80`
+  and sets `X-Forwarded-Proto: https`.
+- The gateway mounts the TLS Secret `vela-tls` (`kubernetes.io/tls`, keys
+  `tls.crt`/`tls.key`) at `/etc/nginx/tls` with `defaultMode: 0440` and
+  `fsGroup: 101`; it runs with `readOnlyRootFilesystem: true`, `/tmp` as an
+  emptyDir, and nginx config from ConfigMap `gateway-nginx`. It skips the
+  image entrypoint (`command: ["nginx", "-g", "daemon off;"]`) because the
+  official entrypoint scripts expect root/writable rootfs.
+- **Deploy console before gateway**: nginx resolves the `console` Service name
+  at startup; if the console Service does not exist the gateway pod
+  crashloops until it does.
+
+Generate the self-signed certificate and Secret (not committed to git):
+
+```bash
+control-plane/deploy/scripts/gen-self-signed-cert.sh
+# prints the kubectl create secret tls vela-tls ... | kubectl apply -f - command
+kubectl --context kind-substrate -n vela-control-plane create secret tls vela-tls \
+  --cert=/root/workspace/vela-deploy/secrets/tls/tls.crt \
+  --key=/root/workspace/vela-deploy/secrets/tls/tls.key \
+  --dry-run=client -o yaml | kubectl --context kind-substrate apply -f -
+kubectl --context kind-substrate apply -f control-plane/deploy/kubernetes/gateway.yaml
+```
+
+Verify through a port-forward (`curl --cacert ... https://127.0.0.1:8443/healthz`
+and `/api/auth/session`; the cert SANs include `127.0.0.1`, `localhost`,
+`gateway`, `gateway.vela-control-plane.svc[.cluster.local]`, `vela.local`, and
+`*.vela-control-plane.svc.cluster.local`). See `docs/operations-runbook.md`
+§2 for Secure cookie verification and production cert-manager/real-certificate
+rotation.
+
+`ingress.yaml` is the optional production path when ingress-nginx exists. It
+is mutually exclusive as the *external* exposure path with port-forwarding to
+`gateway`: the Ingress terminates browser TLS with `vela-tls` and re-encrypts
+(`backend-protocol: HTTPS`, lab `proxy-ssl-verify: "off"`) to Service
+`gateway:443`, preserving the `app: gateway` console NetworkPolicy contract.
+Do not point the Ingress directly at the console Service unless you also
+allow ingress-controller pods in the console NetworkPolicy. Replace the
+example host `vela.example.com` and use a trusted certificate for production.
+
+## Monitoring and alerting
+
+`monitoring.yaml` deploys a dedicated Prometheus in its own namespace
+`vela-monitoring` (kept separate from `vela-control-plane` to isolate RBAC and
+NetworkPolicies):
+
+- ServiceAccount `prometheus` + ClusterRole/ClusterRoleBinding with minimal
+  `get/list/watch` on `pods`, `services`, `endpoints` (pod SD needs pods).
+- ConfigMap `prometheus-config`: `vela-api` scrapes
+  `control-plane.vela-control-plane.svc.cluster.local:8080/metrics`;
+  `vela-workers` uses pod SD in `vela-control-plane` for pods labeled
+  `app=vela-control-plane` with `component in dispatcher|reconciler|relay`
+  on port 9090; plus Prometheus self-scrape.
+- ConfigMap `vela-alert-rules`: 14 rules (capacity/quota/provisioning failures
+  and latency, actor lost, suspend/resume/egress/delete/reset failures,
+  dispatch failures/deferred, HTTP 5xx ratio, target down).
+- Deployment `prometheus` uses the server's existing vendor image
+  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
+  (same digest as `otel-system`'s vendor Prometheus), runs as non-root uid
+  65534 with `fsGroup: 65534`, read-only rootfs, `/prometheus` on PVC
+  `prometheus-data` (5Gi, default local-path storage class) and `/tmp` emptyDir.
+- Service `prometheus:9090` (ClusterIP) and NetworkPolicies: `default-deny`,
+  `allow-dns`, `allow-prometheus-ingress` (TCP 9090, lab from 0.0.0.0/0 for
+  port-forward/UI; restrict in production), `allow-prometheus-egress` (DNS,
+  TCP 8080/9090 to `vela-control-plane` pods labeled `app: vela-control-plane`,
+  and self 9090).
+
+`control-plane.yaml` was tightened accordingly: `allow-api` keeps 8080 open
+from `0.0.0.0/0` but 9090, and all of `allow-relay`/`allow-dispatcher`/
+`allow-reconciler` 9090 ingress now only allow the `vela-monitoring`
+namespace. Apply the updated `control-plane.yaml` together with
+`monitoring.yaml`.
+
+```bash
+kubectl --context kind-substrate apply -f control-plane/deploy/kubernetes/control-plane.yaml
+kubectl --context kind-substrate apply -f control-plane/deploy/kubernetes/monitoring.yaml
+kubectl --context kind-substrate -n vela-monitoring port-forward svc/prometheus 9090:9090
+# inspect http://127.0.0.1:9090/targets and /alerts
+```
+
+Grafana dashboard JSON: `control-plane/deploy/monitoring/grafana-dashboard.json`
+(import via Grafana Dashboards → Import; it declares `__inputs` datasource
+`${DS_PROMETHEUS}`). Full target/rule/dashboard and troubleshooting
+instructions are in `docs/operations-runbook.md` §3 and §7.
+
+## Operations scripts (backup, restore, rotation, registry GC)
+
+Scripts live in `control-plane/deploy/scripts/` and only require
+bash/coreutils/openssl/curl/kubectl/python3 (the server also has docker, used
+manually for registry blob GC):
+
+| Script | Purpose |
+| --- | --- |
+| `gen-self-signed-cert.sh` | Generate `tls.crt`/`tls.key` + print `vela-tls` Secret apply command (OUT_DIR defaults to `/root/workspace/vela-deploy/secrets/tls`) |
+| `backup-postgres.sh` | `pg_dump -Fc` from the postgres pod to `/root/workspace/vela-deploy/backup/vela-<UTC>.dump` (binary-safe, `pg_restore --list` validated, chmod 600, `--keep 7` retention, `--dry-run`) |
+| `restore-postgres.sh` | `--drill <dump>` restores into a temp DB, runs schema/agents/requests sanity checks and drops it (never touches live `vela`); `--live <dump> --yes` is gated and staggers via a staging DB with old DB preserved as `vela_pre_restore_*` |
+| `gc-registry.sh` | Registry tag cleanup on `http://localhost:5001` for `vela/vela-control-plane` & `vela/vela-runtime`; default dry-run, requires `--keep <repo:tag>` or `--keep-latest`, `--apply` to delete manifests; prints manual blob GC commands |
+| `rotate-admin-token.sh` | Generate 64-char hex admin token; default dry-run prints length/SHA-256 fingerprint only; `--apply` patches Secret `control-plane-secrets` `admin-token`, restarts `deployment/control-plane-api`, optional `--print`/`--verify` |
+
+Backups and secrets stay on the server under `/root/workspace/vela-deploy/`
+(secrets dir 700/files 600, backup dir 700/files 600); never commit them.
+See `docs/operations-runbook.md` for full procedures (TLS rotation, backup
+drills, live restore preconditions, key/cert/Pod identity rotation, registry
+GC + blob GC, and failure playbook).
+
+## Image preparation
+
+- `gateway.yaml` expects `localhost:5001/vendor/nginx:1.27-alpine` (retag/mirror
+  upstream `nginx:1.27-alpine` into the server's local registry with
+  `skopeo`/`docker save`+`load`/`push`).
+- `monitoring.yaml` uses the existing vendor Prometheus digest already on the
+  server registry: `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
+- Control-plane/runtime images remain pinned as described above; re-pin
+  `control-plane.yaml` and `migrate.yaml` together when deploying a new
+  revision.
+
 ## Cleanup (manual)
 
 Preferred: use the admin `retire` / `reset` endpoints above (no direct SQL).
@@ -355,6 +487,8 @@ retrying forever.
 
 `control-plane-config` sets `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`;
 every control-plane Deployment exposes container port `metrics` (9090) and its
-NetworkPolicy allows ingress to 9090 for scraping. `/metrics` on the API port
-(8080) remains available. Restrict port 9090 to your monitoring system in
-production. See `docs/observability.md`.
+NetworkPolicy allows ingress to 9090 **only from the `vela-monitoring`
+namespace** (`kubernetes.io/metadata.name: vela-monitoring`). `/metrics` on the
+API port (8080) remains available. Deploy `monitoring.yaml` (see below) or
+allow your own monitoring namespace in the four `allow-*` NetworkPolicies. See
+`docs/observability.md` and `docs/operations-runbook.md`.
