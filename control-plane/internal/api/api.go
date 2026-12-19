@@ -45,9 +45,18 @@ type HealthStore interface {
 	Ping(context.Context) error
 }
 
+// RequestNotifier wakes a subscriber when the stored request may have changed.
+// The signal is advisory and coalesced; callers re-read the request.
+type RequestNotifier interface {
+	SubscribeRequest(uuid.UUID) (<-chan struct{}, func())
+}
+
 type API struct {
-	Store             RequestStore
-	Health            HealthStore
+	Store  RequestStore
+	Health HealthStore
+	// Notifier is optional; when nil the Store is used if it implements
+	// RequestNotifier. Otherwise SSE falls back to EventPollInterval polling.
+	Notifier          RequestNotifier
 	AdminToken        string
 	Prober            Prober
 	Resolver          actor.RequestResolver
@@ -190,6 +199,18 @@ func (a API) events(c *gin.Context) {
 	if !ok {
 		return
 	}
+	notifier := a.Notifier
+	if notifier == nil {
+		notifier, _ = a.Store.(RequestNotifier)
+	}
+	var notifications <-chan struct{}
+	if notifier != nil {
+		// Subscribe before the initial read so updates between the read and
+		// entering the loop are not missed.
+		channel, unsubscribe := notifier.SubscribeRequest(id)
+		notifications = channel
+		defer unsubscribe()
+	}
 	request, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
 	if !writeRequestError(c, err) {
 		return
@@ -206,7 +227,7 @@ func (a API) events(c *gin.Context) {
 
 	poll := a.EventPollInterval
 	if poll <= 0 {
-		poll = 500 * time.Millisecond
+		poll = 5 * time.Second
 	}
 	heartbeat := a.HeartbeatInterval
 	if heartbeat <= 0 {
@@ -227,6 +248,41 @@ func (a API) events(c *gin.Context) {
 	}
 	relay.start(request)
 
+	reauthorize := func() bool {
+		currentTenant, err := a.Store.Authenticate(c.Request.Context(), bearer(c))
+		return err == nil && currentTenant == tenant(c)
+	}
+	// refresh re-authenticates, reloads the request, and emits a frame when
+	// its version changed. It returns true when the stream should end.
+	refresh := func() bool {
+		if !reauthorize() {
+			return true
+		}
+		next, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
+		if err != nil {
+			return true
+		}
+		nextVersion := requestVersion(next)
+		if nextVersion == version {
+			return false
+		}
+		if terminal(next.Status) {
+			// Stop progress before publishing the terminal frame so no
+			// progress snapshot can follow it, then close the stream.
+			relay.stop()
+			if err := stream.writeRequest(nextVersion, next); err != nil {
+				return true
+			}
+			return true
+		}
+		if err := stream.writeRequest(nextVersion, next); err != nil {
+			return true
+		}
+		version = nextVersion
+		relay.start(next)
+		return false
+	}
+
 	pollTicker := time.NewTicker(poll)
 	heartbeatTicker := time.NewTicker(heartbeat)
 	defer pollTicker.Stop()
@@ -236,36 +292,20 @@ func (a API) events(c *gin.Context) {
 		case <-c.Request.Context().Done():
 			return
 		case <-heartbeatTicker.C:
+			if !reauthorize() {
+				return
+			}
 			if err := stream.keepalive(); err != nil {
 				return
 			}
+		case <-notifications:
+			if refresh() {
+				return
+			}
 		case <-pollTicker.C:
-			currentTenant, err := a.Store.Authenticate(c.Request.Context(), bearer(c))
-			if err != nil || currentTenant != tenant(c) {
+			if refresh() {
 				return
 			}
-			next, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
-			if err != nil {
-				return
-			}
-			nextVersion := requestVersion(next)
-			if nextVersion == version {
-				continue
-			}
-			if terminal(next.Status) {
-				// Stop progress before publishing the terminal frame so no
-				// progress snapshot can follow it, then close the stream.
-				relay.stop()
-				if err := stream.writeRequest(nextVersion, next); err != nil {
-					return
-				}
-				return
-			}
-			if err := stream.writeRequest(nextVersion, next); err != nil {
-				return
-			}
-			version = nextVersion
-			relay.start(next)
 		}
 	}
 }

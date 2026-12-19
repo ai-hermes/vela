@@ -198,8 +198,11 @@ Migration 004 adds the `aggregate_id` column and these indexes.
   - `event: progress`, `data: <Progress snapshot>` (below). Live progress of the
     in-flight generation.
 - `: keepalive` comment every 15 seconds.
-- The stream ends when the request reaches `completed` or `failed`. The server
-  re-authenticates on every poll and closes the stream when the key is revoked.
+- The stream ends when the request reaches `completed` or `failed`. Request
+  state changes are pushed promptly via PostgreSQL notifications, backed by a
+  low-frequency fallback poll and the 15-second heartbeat. The server
+  re-authenticates on every notification, fallback poll, and heartbeat, and
+  closes the stream within a few seconds when the key is revoked.
 - `Last-Event-ID` resumes: the server re-sends the current `request` state when
   it differs from the supplied ID. Progress is never replayed; a reconnecting
   client receives the current snapshot when one is available.

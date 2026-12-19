@@ -20,6 +20,11 @@ var ErrPayloadConflict = errors.New("requestId already exists with different pay
 type Store struct {
 	pool    *pgxpool.Pool
 	queries *db.Queries
+	hub     *notifyHub
+
+	listenerConfig *pgx.ConnConfig
+	listenerCancel context.CancelFunc
+	listenerDone   chan struct{}
 }
 
 func Open(ctx context.Context, databaseURL string) (*Store, error) {
@@ -40,10 +45,33 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
 	}
-	return &Store{pool: pool, queries: db.New(pool)}, nil
+	listenerConfig := config.ConnConfig.Copy()
+	listenerConfig.RuntimeParams["application_name"] = "vela-control-plane-listener"
+	listenerCtx, listenerCancel := context.WithCancel(context.Background())
+	s := &Store{
+		pool:           pool,
+		queries:        db.New(pool),
+		hub:            newNotifyHub(),
+		listenerConfig: listenerConfig,
+		listenerCancel: listenerCancel,
+		listenerDone:   make(chan struct{}),
+	}
+	go func() {
+		defer close(s.listenerDone)
+		s.runListener(listenerCtx)
+	}()
+	return s, nil
 }
 
-func (s *Store) Close() { s.pool.Close() }
+func (s *Store) Close() {
+	if s.listenerCancel != nil {
+		s.listenerCancel()
+	}
+	s.pool.Close()
+	if s.listenerDone != nil {
+		<-s.listenerDone
+	}
+}
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
