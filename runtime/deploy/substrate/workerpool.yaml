@@ -14,7 +14,8 @@
 #
 # The pool's NetworkPolicy (created by ate-controller) is enforced on a CNI
 # that implements it. Worker egress is limited to atenet-egress (443/8443) and
-# DNS; an OTLP exporter on another port needs its own NetworkPolicy.
+# DNS; an OTLP exporter on another port needs its own NetworkPolicy, see
+# worker-otlp-egress.yaml in this directory.
 apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:

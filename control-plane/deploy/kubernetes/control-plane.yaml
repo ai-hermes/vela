@@ -37,10 +37,36 @@ spec:
     spec:
       securityContext:
         fsGroup: 999
+      initContainers:
+        - name: prepare-tls
+          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -ec
+            - |
+              cp /source/server.crt /tls/server.crt
+              cp /source/server.key /tls/server.key
+              chown 70:70 /tls/server.crt /tls/server.key
+              chmod 0644 /tls/server.crt
+              chmod 0600 /tls/server.key
+          volumeMounts:
+            - name: tls-source
+              mountPath: /source
+              readOnly: true
+            - name: tls
+              mountPath: /tls
       containers:
         - name: postgres
           image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
           imagePullPolicy: Always
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/tls/server.crt
+            - -c
+            - ssl_key_file=/tls/server.key
           env:
             - name: POSTGRES_USER
               value: vela
@@ -67,9 +93,18 @@ spec:
               cpu: "2"
               memory: 2Gi
           volumeMounts:
+            - name: tls
+              mountPath: /tls
+              readOnly: true
             - name: data
               mountPath: /var/lib/postgresql
       volumes:
+        - name: tls-source
+          secret:
+            secretName: pg-tls
+            defaultMode: 384
+        - name: tls
+          emptyDir: {}
         - name: data
           persistentVolumeClaim:
             claimName: postgres-data
@@ -162,7 +197,6 @@ metadata:
   name: control-plane-config
   namespace: vela-control-plane
 data:
-  CONTROL_ALLOW_INSECURE_PG: "1"
   CONTROL_REDIS_ADDR: redis.vela-control-plane.svc:6379
   CONTROL_ACTOR_PROFILES_FILE: /etc/control-plane/profiles.json
 ---
@@ -241,6 +275,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: pg-ca
+              mountPath: /etc/control-plane-pg
+              readOnly: true
             - name: podidentity
               mountPath: /run/podidentity.podcert.ate.dev
               readOnly: true
@@ -280,6 +317,12 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: pg-ca
+          secret:
+            secretName: pg-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: podidentity
           projected:
             sources:
@@ -329,6 +372,10 @@ spec:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: database-url
+          volumeMounts:
+            - name: pg-ca
+              mountPath: /etc/control-plane-pg
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -343,6 +390,13 @@ spec:
             limits:
               cpu: "1"
               memory: 256Mi
+      volumes:
+        - name: pg-ca
+          secret:
+            secretName: pg-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -386,6 +440,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: pg-ca
+              mountPath: /etc/control-plane-pg
+              readOnly: true
             - name: podidentity
               mountPath: /run/podidentity.podcert.ate.dev
               readOnly: true
@@ -410,6 +467,12 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: pg-ca
+          secret:
+            secretName: pg-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: podidentity
           projected:
             sources:
@@ -469,6 +532,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: pg-ca
+              mountPath: /etc/control-plane-pg
+              readOnly: true
             - name: podidentity
               mountPath: /run/podidentity.podcert.ate.dev
               readOnly: true
@@ -493,6 +559,12 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: pg-ca
+          secret:
+            secretName: pg-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: podidentity
           projected:
             sources:

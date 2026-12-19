@@ -45,6 +45,9 @@ spec:
             - name: routing
               mountPath: /etc/control-plane
               readOnly: true
+            - name: pg-ca
+              mountPath: /etc/control-plane-pg
+              readOnly: true
             - name: podidentity
               mountPath: /run/podidentity.podcert.ate.dev
               readOnly: true
@@ -65,6 +68,12 @@ spec:
         - name: routing
           configMap:
             name: control-plane-routing
+        - name: pg-ca
+          secret:
+            secretName: pg-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: podidentity
           projected:
             sources:

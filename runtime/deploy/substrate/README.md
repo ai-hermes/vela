@@ -72,6 +72,14 @@ Notes:
   `deploy/substrate/workerpool.yaml` sets `replicas: 3`; scale with
   `kubectl -n vela-runtime patch workerpool runtime --type=merge -p '{"spec":{"replicas":3}}'`
   or by editing the manifest.
+- Worker egress is restricted by Substrate's WorkerPool NetworkPolicy
+  (atenet-egress 443/8443 plus DNS). To export OTLP metrics/traces from a
+  worker to the collector in `otel-system`, apply the additional policy
+  (NetworkPolicy rules are additive and do not lift the Substrate rules):
+
+  ```bash
+  kubectl apply -f deploy/substrate/worker-otlp-egress.yaml
+  ```
 - `goldenSnapshotConfig` is disabled because golden snapshot creation wakes a
   golden Actor without the per-Actor egress policy, so a runtime that needs
   PostgreSQL before `/readyz` can never come up.
