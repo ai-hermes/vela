@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/c
 import {
   AssistantEntry, Harness, LiveDoc, defineDocFamily,
   type Conversation, type ConversationId, type DocumentWatch, type EnvTarget,
-  type LiveState, type Registry, type Submission, type SubmissionId, type ToolSlot,
+  type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type ToolSlot,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -15,6 +15,17 @@ import { workspaceRoot } from "./config.js";
 import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProviders, selectedModel, type ModelSelection } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 import { createProductionRegistry } from "./tools.js";
+import { type ProtocolJson, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "./protocol.js";
+import {
+  boundDiagnostics,
+  boundProtocolJson,
+  boundToolCallRecord,
+  deriveCallIdentity,
+  paginateByStartedAt,
+  ToolCallDoc,
+  ToolCallIndexDoc,
+  type ToolCallIndexEntry,
+} from "./tool-audit.js";
 
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -66,6 +77,10 @@ export function createExecutionEnvironments(root: string = workspaceRoot()): Exe
   };
 }
 
+/** Budgets for the additive `progress` fields; large live details must not force a full copy. */
+const PROGRESS_ARGUMENTS_BYTES = 4 * 1024;
+const PROGRESS_DETAILS_BYTES = 8 * 1024;
+
 export interface ProgressTool {
   callId: string;
   name: string;
@@ -74,6 +89,12 @@ export interface ProgressTool {
   droppedBytes?: number;
   droppedLines?: number;
   elapsedMs?: number;
+  /** Model-issued arguments, mapped from the generation's tool calls by call id; bounded. */
+  arguments?: ProtocolObject;
+  /** The last running details; bounded, opaque. */
+  details?: ProtocolJson;
+  /** Diagnostics recorded through the tool api; bounded. */
+  diagnostics?: ToolCallDiagnostic[];
 }
 
 export interface ProgressSnapshot {
@@ -116,6 +137,8 @@ export function progressSnapshot(
 
   let thinking = "";
   let text = "";
+  // Model-issued arguments, by call id, from the in-flight assistant message.
+  const generationArguments = new Map<string, ProtocolObject>();
   const message = live?.generation?.message as unknown as
     { content?: ReadonlyArray<Record<string, unknown>> } | undefined;
   if (Array.isArray(message?.content)) {
@@ -123,6 +146,10 @@ export function progressSnapshot(
       if (!item || typeof item !== "object") continue;
       if (item.type === "thinking" && typeof item.thinking === "string") thinking += item.thinking;
       else if (item.type === "text" && typeof item.text === "string") text += item.text;
+      else if (item.type === "toolCall" && typeof item.id === "string"
+        && typeof item.arguments === "object" && item.arguments !== null && !Array.isArray(item.arguments)) {
+        generationArguments.set(item.id, item.arguments as ProtocolObject);
+      }
     }
   }
 
@@ -149,6 +176,13 @@ export function progressSnapshot(
     if (seen) {
       const end = seen.finishedAt ?? now;
       entry.elapsedMs = Math.max(0, end - seen.startedAt);
+    }
+    const args = generationArguments.get(slot.callId);
+    if (args !== undefined) entry.arguments = boundProtocolJson(args, PROGRESS_ARGUMENTS_BYTES).value as ProtocolObject;
+    if (slot.details !== undefined) entry.details = boundProtocolJson(slot.details as ProtocolJson, PROGRESS_DETAILS_BYTES).value;
+    if (Array.isArray(slot.diagnostics) && slot.diagnostics.length > 0) {
+      const bounded = boundDiagnostics(slot.diagnostics);
+      if (bounded.diagnostics.length > 0) entry.diagnostics = bounded.diagnostics;
     }
     tools.push(entry);
   }
@@ -335,6 +369,73 @@ export class ProgressFeed {
     try { await watch?.stop(); } catch { /* ignore */ }
     this.listeners?.onEnd();
   }
+}
+
+/** A plain JSON object, as the fallback transcript path expects from an entry's model message. */
+function isPlainJsonObject(value: unknown): value is ProtocolObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function fallbackContent(message: Record<string, unknown>): ToolCallRecord["output"] {
+  const content = Array.isArray(message.content) ? message.content : [];
+  const out: ToolCallRecord["output"] = [];
+  for (const item of content) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.type !== "string") continue;
+    if (record.type === "text" && typeof record.text === "string") out.push({ type: "text", text: record.text });
+    else out.push(record as unknown as ToolCallRecord["output"][number]);
+  }
+  return out;
+}
+
+function fallbackDiagnostics(data: unknown, message: Record<string, unknown>): ToolCallDiagnostic[] {
+  const raw = isPlainJsonObject(data) && Array.isArray((data as Record<string, unknown>).diagnostics)
+    ? (data as Record<string, unknown>).diagnostics as unknown[]
+    : Array.isArray(message.diagnostics) ? message.diagnostics as unknown[] : [];
+  const out: ToolCallDiagnostic[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    const severity = record.severity;
+    if (severity !== "info" && severity !== "warn" && severity !== "error") continue;
+    const diagnostic: ToolCallDiagnostic = {
+      severity,
+      message: typeof record.message === "string" ? record.message : String(record.message ?? ""),
+    };
+    if (typeof record.code === "string") diagnostic.code = record.code;
+    out.push(diagnostic);
+  }
+  return out;
+}
+
+/** Derive one model-issued record from a `pi.tool-result` entry for the transcript fallback path. */
+export function fallbackRecord(message: Record<string, unknown>, args: ProtocolObject | undefined, data: unknown): ToolCallRecord {
+  const callId = String(message.toolCallId);
+  const identity = deriveCallIdentity(callId);
+  const diagnostics = fallbackDiagnostics(data, message);
+  const timestamp = typeof message.timestamp === "number" ? message.timestamp : undefined;
+  const durationMs = typeof message.durationMs === "number" ? message.durationMs : undefined;
+  const isError = message.isError === true;
+  const record: ToolCallRecord = {
+    callId,
+    name: typeof message.toolName === "string" ? message.toolName : "",
+    kind: identity.kind,
+    parentCallId: identity.parentCallId,
+    status: isError ? "error" : "done",
+    isError,
+    error: diagnostics.find((diagnostic) => diagnostic.severity === "error")?.message ?? null,
+    arguments: args ?? {},
+    output: fallbackContent(message),
+    details: message.details as ProtocolJson | undefined,
+    diagnostics,
+    usage: isPlainJsonObject(message.usage) ? message.usage : undefined,
+    startedAt: timestamp === undefined ? 0 : timestamp - (durationMs ?? 0),
+    endedAt: timestamp ?? null,
+    durationMs: durationMs ?? null,
+    truncated: false,
+  };
+  return boundToolCallRecord(record);
 }
 
 export const DEFAULT_AGGREGATE_ID = "default";
@@ -542,6 +643,98 @@ export class AgentRuntime {
       const terminal = record.status === "done" || record.status === "unanswered";
       return new ProgressFeed(h, sub, record.conversationId, id, terminal);
     });
+  }
+
+  /**
+   * Retained tool history for one submission.
+   *
+   * Primary path: the conversation's `vela.tool-call-index`, filtered by `submissionIds`. Rows are
+   * paged by `startedAt` and their detail documents loaded. Fallback: when no index row names this
+   * submission (a conversation whose tools ran before the audit existed), derive records from the
+   * transcript range `[submission.entry, submission.answer]`'s `pi.tool-result` entries; that path
+   * has no nested calls and no retained details.
+   */
+  listToolCalls(id: number, limit: number, cursor: string | undefined): Promise<ToolCallPage> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) throw new HttpError(404, "submission not found");
+      const record = await sub.status(ctx);
+      const conversationId = record.conversationId;
+      const index = await h.snapshot(ToolCallIndexDoc, conversationId, ctx);
+      const matched = Array.isArray(index?.calls)
+        ? index.calls.filter((entry) => entry.submissionIds.includes(id))
+        : [];
+      if (matched.length > 0) return this.pageFromIndex(h, conversationId, matched, limit, cursor);
+      return this.pageFromTranscript(h, conversationId, record, limit, cursor);
+    });
+  }
+
+  private async pageFromIndex(
+    h: Harness,
+    conversationId: ConversationId,
+    entries: readonly ToolCallIndexEntry[],
+    limit: number,
+    cursor: string | undefined,
+  ): Promise<ToolCallPage> {
+    const { page, nextCursor } = paginateByStartedAt(entries, limit, cursor);
+    const tools: ToolCallRecord[] = [];
+    const seen = new Set<string>();
+    for (const entry of page) {
+      const doc = await h.snapshot(ToolCallDoc, conversationId, entry.taskId, ctx);
+      const record = doc?.record as unknown as ToolCallRecord | undefined;
+      if (!record || typeof record.callId !== "string" || seen.has(record.callId)) continue;
+      seen.add(record.callId);
+      tools.push(record);
+    }
+    return { tools, nextCursor };
+  }
+
+  private async pageFromTranscript(
+    h: Harness,
+    conversationId: ConversationId,
+    record: { type: string; entry?: EntryId; answer?: EntryId },
+    limit: number,
+    cursor: string | undefined,
+  ): Promise<ToolCallPage> {
+    if (record.type !== "input" || record.entry === undefined) return { tools: [], nextCursor: null };
+    const conversation = await h.conversation(conversationId, ctx);
+    if (!conversation) return { tools: [], nextCursor: null };
+    const page = await conversation.entries(
+      {
+        minEntryId: record.entry,
+        ...(record.answer === undefined ? {} : { maxEntryId: record.answer }),
+        order: "ascending",
+      },
+      1000,
+      undefined,
+      ctx,
+    );
+    const argsById = new Map<string, ProtocolObject>();
+    for (const entry of page.items) {
+      if (entry.kind !== "pi.assistant") continue;
+      for (const message of entry.model ?? []) {
+        const content = (message as { content?: unknown }).content;
+        if (!Array.isArray(content)) continue;
+        for (const item of content) {
+          const call = item as { type?: unknown; id?: unknown; arguments?: unknown };
+          if (call.type !== "toolCall" || typeof call.id !== "string") continue;
+          argsById.set(call.id, isPlainJsonObject(call.arguments) ? call.arguments : {});
+        }
+      }
+    }
+    const records: ToolCallRecord[] = [];
+    for (const entry of page.items) {
+      if (entry.kind !== "pi.tool-result") continue;
+      const message = (entry.model ?? [])[0] as
+        | { toolCallId?: unknown; toolName?: unknown; content?: unknown; details?: unknown; usage?: unknown; isError?: unknown; durationMs?: unknown; timestamp?: unknown }
+        | undefined;
+      if (!message || typeof message.toolCallId !== "string") continue;
+      records.push(fallbackRecord(message as Record<string, unknown>, argsById.get(message.toolCallId), entry.data));
+    }
+    const items = records.map((rec) => ({ startedAt: rec.startedAt, taskId: rec.callId, record: rec }));
+    const { page: selected, nextCursor } = paginateByStartedAt(items, limit, cursor);
+    return { tools: selected.map((item) => item.record), nextCursor };
   }
 
   prepareSleep() {

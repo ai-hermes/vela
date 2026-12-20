@@ -8,6 +8,7 @@ import { createModels, createProvider, type MutableModels } from "@earendil-work
 import { createRegistry, defineExtension, defineTool, type Registry } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { installConfiguredProviders } from "./llm.js";
+import { createToolAuditExtension } from "./tool-audit.js";
 
 export type Hold = "model" | "tool" | undefined;
 export type EventSink = (event: string) => void;
@@ -58,13 +59,19 @@ export function createDeterministicModels(hold: Hold, event: EventSink): Mutable
         event("model-started");
         if (hold === "model") await untilAborted(options?.signal);
         const last = aiCtx.messages.at(-1);
-        if (last?.role === "toolResult") {
+        const user = aiCtx.messages.findLast((item) => item.role === "user");
+        const text = typeof user?.content === "string" ? user.content :
+          user?.content.filter((item) => item.type === "text").map((item) => item.text).join("") ?? "";
+        // Prompts starting with `multi` ask for two `echo` calls, so integration tests can exercise
+        // retained-history pagination with more than one record per submission. Every other prompt
+        // answers in one round. Rounds are counted since the current user message so earlier
+        // submissions in the same conversation do not end the loop early.
+        const userIndex = aiCtx.messages.findLastIndex((item) => item.role === "user");
+        const rounds = aiCtx.messages.slice(userIndex + 1).filter((item) => item.role === "toolResult").length;
+        if (last?.role === "toolResult" && !(text.startsWith("multi") && rounds < 2)) {
           const content = last.content.filter((item) => item.type === "text");
           stream.push({ type: "done", reason: "stop", message: message(content, "stop") });
         } else {
-          const user = aiCtx.messages.findLast((item) => item.role === "user");
-          const text = typeof user?.content === "string" ? user.content :
-            user?.content.filter((item) => item.type === "text").map((item) => item.text).join("") ?? "";
           stream.push({
             type: "done",
             reason: "toolUse",
@@ -119,6 +126,8 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink): Regis
       },
     })],
   }));
+  // The audit extension adds wraps, not tools: the deterministic registry still exposes `echo` only.
+  registry.install(createToolAuditExtension());
   return registry;
 }
 

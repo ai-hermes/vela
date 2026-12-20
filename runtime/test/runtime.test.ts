@@ -497,9 +497,16 @@ test("progress stream: running tool reports elapsedMs, waiting is empty, disconn
       if (snapshot.state === "running" && tool?.status === "running") {
         assert.equal(typeof tool.elapsedMs, "number");
         assert.ok(tool.elapsedMs >= 0);
+        // The additive arguments are mapped from the generation's tool calls by call id. A single-shot
+        // provider has already cleared the partial message by the time the tool runs, so they may be absent;
+        // when present they must be the model's arguments.
+        if (tool.arguments !== undefined) assert.deepEqual(tool.arguments, { text: "你好🙂" });
         for (const key of Object.keys(tool)) {
           assert.ok(
-            ["callId", "name", "status", "output", "droppedBytes", "droppedLines", "elapsedMs"].includes(key),
+            [
+              "callId", "name", "status", "output", "droppedBytes", "droppedLines", "elapsedMs",
+              "arguments", "details", "diagnostics",
+            ].includes(key),
             `unexpected tool field ${key}`,
           );
         }
