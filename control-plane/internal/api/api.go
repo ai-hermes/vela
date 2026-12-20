@@ -98,12 +98,24 @@ type API struct {
 	RateLimitRPS   int
 	RateLimitBurst int
 	RateLimiter    *RateLimiter
-	// AuthRateLimitRPS/AuthRateLimitBurst limit /auth/* per client IP.
+	// AuthRateLimitRPS/AuthRateLimitBurst limit the credential endpoints
+	// (/auth/tenant/login, /auth/admin/login, /auth/logout) per client IP.
 	// AuthRateLimitRPS=0 disables. AuthRateLimiter, when set, overrides both
 	// fields (primarily for tests).
 	AuthRateLimitRPS   int
 	AuthRateLimitBurst int
 	AuthRateLimiter    *RateLimiter
+	// AuthSessionRateLimitRPS/AuthSessionRateLimitBurst limit GET
+	// /auth/session per client IP in a bucket separate from the login bucket.
+	// AuthSessionRateLimitRPS=0 disables. AuthSessionRateLimiter, when set,
+	// overrides both fields (primarily for tests).
+	AuthSessionRateLimitRPS   int
+	AuthSessionRateLimitBurst int
+	AuthSessionRateLimiter    *RateLimiter
+	// TrustedProxies lists reverse-proxy IPs/CIDRs whose Forwarded-For
+	// headers are honored for client IP extraction. Empty (nil) trusts no
+	// proxy, so X-Forwarded-For cannot spoof the rate-limit bucket key.
+	TrustedProxies []string
 }
 
 func (a API) Router() http.Handler { return a.engine() }
@@ -111,6 +123,10 @@ func (a API) Router() http.Handler { return a.engine() }
 func (a API) engine() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
+	// gin.New() trusts every proxy by default, so c.ClientIP() would return a
+	// caller-supplied X-Forwarded-For. Pin it to the configured list: nil means
+	// no proxy is trusted and the direct peer (RemoteAddr) is used.
+	_ = router.SetTrustedProxies(a.TrustedProxies)
 	router.HandleMethodNotAllowed = true
 	router.Use(gin.Recovery())
 	router.Use(a.hardening())
@@ -125,11 +141,16 @@ func (a API) engine() *gin.Engine {
 	router.GET("/openapi.yaml", serveOpenAPI)
 	limiter := a.buildRateLimiter()
 	authLimiter := a.buildAuthRateLimiter()
-	auth := router.Group("/auth", a.rateLimitAuth(authLimiter))
-	auth.POST("/tenant/login", a.tenantLogin)
-	auth.POST("/admin/login", a.adminLogin)
-	auth.GET("/session", a.sessionStatus)
-	auth.POST("/logout", a.logout)
+	sessionLimiter := a.buildAuthSessionRateLimiter()
+	auth := router.Group("/auth")
+	// Credential guessing shares the login bucket.
+	auth.POST("/tenant/login", a.rateLimitAuth(authLimiter), a.tenantLogin)
+	auth.POST("/admin/login", a.rateLimitAuth(authLimiter), a.adminLogin)
+	auth.POST("/logout", a.rateLimitAuth(authLimiter), a.logout)
+	// Session reads are high-volume (one per BFF request) and share the BFF
+	// egress IP, so they get their own, larger bucket and never consume the
+	// login bucket.
+	auth.GET("/session", a.rateLimitAuthSession(sessionLimiter), a.sessionStatus)
 	v1 := router.Group("/v1", a.authorize, a.rateLimitTenant(limiter))
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)

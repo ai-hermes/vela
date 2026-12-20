@@ -254,13 +254,31 @@ enforces the configured rate independently (effectively 2x aggregate capacity)
 and there is no Redis/DB dependency. Lower the values if you need a tighter
 effective cluster rate.
 
-`/auth/*` has its own token bucket keyed by client IP (brute-force protection
-for login): `CONTROL_AUTH_RATE_LIMIT_RPS` (default `5`, `0` disables) and
-`CONTROL_AUTH_RATE_LIMIT_BURST` (default `10`; `0` uses `max(1, rps*2)`). It
-is independent from the tenant/admin buckets, so exhausting logins never
-blocks normal API traffic (and vice versa). The gateway must set/overwrite
-`X-Forwarded-For` (`gateway.yaml` does) or restrict trusted proxies, otherwise
-a client can spoof the bucket key.
+The credential endpoints (`POST /auth/tenant/login`,
+`POST /auth/admin/login`, `POST /auth/logout`) share one token bucket keyed by
+client IP (brute-force protection for login): `CONTROL_AUTH_RATE_LIMIT_RPS`
+(default `5`, `0` disables) and `CONTROL_AUTH_RATE_LIMIT_BURST` (default `10`;
+`0` uses `max(1, rps*2)`). `GET /auth/session` is deliberately split into its
+own bucket (`CONTROL_AUTH_SESSION_RATE_LIMIT_RPS`, default `50`, `0` disables;
+`CONTROL_AUTH_SESSION_RATE_LIMIT_BURST`, default `100`, `0` uses
+`max(1, rps*2)`) because the Studio BFF resolves it server-side for every
+browser, so all browsers behind one Studio pod share that pod's egress IP.
+Both buckets are independent from the tenant/admin buckets, so exhausting
+logins never blocks normal API traffic or session resolution (and vice
+versa).
+
+**Trusted proxies (production must configure explicitly):** gin trusts every
+proxy by default, so client IPs come from a caller-supplied
+`X-Forwarded-For` unless restricted. `CONTROL_TRUSTED_PROXIES` (comma-separated
+IPs/CIDRs, default empty = trust no proxy) controls this; invalid entries fail
+startup. With it unset the control plane uses the direct peer `RemoteAddr`
+and ignores `X-Forwarded-For`, so XFF cannot spoof the rate-limit bucket key
+even in the lab. In production set
+`CONTROL_TRUSTED_PROXIES` to the ingress/gateway source addresses (e.g. the
+gateway Service CIDR) so each bucket reflects the real client; the gateway
+must still set/overwrite `X-Forwarded-For` (`gateway.yaml` does) rather than
+append untrusted values. Add the value to the `control-plane-config`
+ConfigMap alongside the other rate-limit keys.
 
 `CONTROL_DB_MAX_CONNS` (default `16`, must be >0) sets the pgx pool per process.
 The lab ConfigMap sets `CONTROL_DB_MAX_CONNS=12`: 6 long-lived processes ×

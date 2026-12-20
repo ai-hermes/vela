@@ -17,7 +17,7 @@ npm install
 npm run server       # 后端 http://127.0.0.1:8787（PostgreSQL + 自动迁移）
 npm run dev          # 前端 http://localhost:5174（/api/studio → 后端，/api → Vela 控制面）
 npm run build        # tsc --noEmit && vite build
-npm test             # 51 个用例（前端纯函数 + 后端 API）；后端用例需要 STUDIO_TEST_DATABASE_URL
+npm test             # 59 个用例（前端纯函数 + 后端 API）；后端用例需要 STUDIO_TEST_DATABASE_URL
 ```
 
 
@@ -95,8 +95,9 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 - **非 OIDC = 单租户模式**（桥接控制面）：可配置 `VELA_TENANT_ID` 锁定唯一租户，登录会话的 `tenantId` 必须与其一致，否则写请求 403。选定方案是「单租户锁定」而不是给每张表加 `tenant_id`——非 OIDC 桥接本来只有一个租户；需要真正多租户时再给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤（见 [server/README.md](server/README.md)）。OIDC 模式下会话固定携带 `STUDIO_VELA_TENANT_ID`。
 - **CSRF**：非 OIDC 写请求（POST/PUT/PATCH/DELETE）必须带 `X-CSRF-Token`，并与控制面会话返回的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验（含 Origin）。
 - **`VELA_TENANT_KEY` 与 Cookie 语义**：`resolveTenant` 调控制面 `GET /auth/session` 时必须用浏览器 Cookie（该接口只认 Cookie，不认 `Bearer`）。即使配了 `VELA_TENANT_KEY`，会话解析也强制走 Cookie，否则会出现「配了 key 后非 OIDC 会话永远解析失败、写操作全 401」。其它服务端调用（调度器自动触发 / `artifacts/sync`）默认仍优先用 key。
+- **Session 限流与正缓存**：Studio BFF 为每个浏览器请求服务端解析会话，所有浏览器共享 Studio Pod 的出口 IP，因此控制面把 `GET /auth/session` 与登录分桶：登录/退出用 `CONTROL_AUTH_RATE_LIMIT_*`，会话用独立且更大的 `CONTROL_AUTH_SESSION_RATE_LIMIT_*`（默认 `50`/`100`，`RPS=0` 禁用），避免会话高频把登录桶打满。BFF 端只**正缓存**成功解析到的 tenant（5s）；`429`/`5xx`/网络异常/无 tenant **不写缓存**，直接返回 null，下一次请求立即重试，不把一次限流或抖动放大成整段 401。
 - **代理体积上限**：`proxyToVela` 转发 `/api/*` 时对请求体设上限（默认 1 MiB，`VELA_PROXY_MAX_BYTES` 可调），超限返回 413。
-- **调度去重 / UTC**：`scheduled_runs` 有 `(task_id, scheduled_minute)` 部分唯一约束，调度器插入时 `ON CONFLICT DO NOTHING` 抢占执行权，多副本或并发同一分钟只会触发一次；cron 命中判定与分钟槽位都按 **UTC** 计算。
+- **调度去重 / UTC / 补跑**：`scheduled_runs` 有 `(task_id, scheduled_minute)` 部分唯一约束，调度器插入时 `ON CONFLICT DO NOTHING` 抢占执行权，多副本或并发同一分钟只会触发一次；cron 命中判定与分钟槽位都按 **UTC** 计算。分钟标记 `lastMinute` 只在本分钟任务**查询+触发都成功结束之后**才更新：PG 瞬断或触发异常时保持旧值，同一分钟的下一次 tick 会补跑（已抢到的任务靠唯一约束不会重复提交），避免同分钟永久漏跑。
 
 ## 未做 / 限制
 

@@ -175,18 +175,39 @@ is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
   configured rate independently and no Redis/DB dependency is added. Idle
   buckets are evicted to bound memory. The Kubernetes ConfigMap sets
   `CONTROL_RATE_LIMIT_RPS=50`, `CONTROL_RATE_LIMIT_BURST=100`.
-- **Login rate limiting** (default enabled): `/auth/*` (login, session, logout)
-  has a separate token bucket keyed by **client IP**, configured with
+- **Login rate limiting** (default enabled): the credential endpoints
+  (`POST /auth/tenant/login`, `POST /auth/admin/login`, `POST /auth/logout`)
+  share one token bucket keyed by **client IP**, configured with
   `CONTROL_AUTH_RATE_LIMIT_RPS` (default `5`, `0` = disabled; negative or
   non-integer fails startup) and `CONTROL_AUTH_RATE_LIMIT_BURST` (default
   `10`; `0` = default `max(1, rps*2)`; negative or non-integer fails
   startup). It throttles brute-force credential guessing independently from
   the tenant/admin buckets (a login attempt never consumes those, and vice
   versa). Exceeding it returns `429` with `Retry-After` and the same
-  `X-RateLimit-*` headers. `ClientIP()` follows `X-Forwarded-For` when the
-  connection peer is trusted, so a reverse proxy must set/overwrite that
-  header rather than appending untrusted values. The Kubernetes ConfigMap
-  sets `CONTROL_AUTH_RATE_LIMIT_RPS=5`, `CONTROL_AUTH_RATE_LIMIT_BURST=10`.
+  `X-RateLimit-*` headers. The Kubernetes ConfigMap sets
+  `CONTROL_AUTH_RATE_LIMIT_RPS=5`, `CONTROL_AUTH_RATE_LIMIT_BURST=10`.
+- **Session rate limiting** (default enabled, separate bucket): `GET
+  /auth/session` does **not** share the login bucket. The Studio BFF resolves
+  the session server-side for every browser request, so all browsers behind
+  one Studio pod egress through the same IP; consuming the login bucket would
+  turn normal traffic into `429` and, before this split, into cached `401`s.
+  `CONTROL_AUTH_SESSION_RATE_LIMIT_RPS` (default `50`, `0` = disabled;
+  negative or non-integer fails startup) and
+  `CONTROL_AUTH_SESSION_RATE_LIMIT_BURST` (default `100`; `0` = default
+  `max(1, rps*2)`; negative or non-integer fails startup) bound it with its
+  own `auth-session:<clientIP>` bucket. `0` disables the session limiter
+  entirely; it never consumes the login bucket, so a login flood cannot
+  block session resolution and vice versa.
+- **Trusted proxies**: gin defaults to trusting **every** proxy, so
+  `c.ClientIP()` would accept a caller-supplied `X-Forwarded-For` and let a
+  client choose its rate-limit bucket. `CONTROL_TRUSTED_PROXIES` (default
+  empty) is a comma-separated list of proxy IPs/CIDRs honored for client-IP
+  extraction; invalid entries fail startup. Empty means **no proxy is
+  trusted**: the direct peer (`RemoteAddr`) is used and `X-Forwarded-For` is
+  ignored. Set it to the gateway/LB source addresses in production so the
+  limit is per real client; behind a proxy, a real client's `X-Forwarded-For`
+  is only used when the immediate peer is in the trusted list (so a spoofed
+  header from an untrusted peer is dropped).
 - **Security headers**: all responses set `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and
   `Content-Security-Policy: frame-ancestors 'none'`.

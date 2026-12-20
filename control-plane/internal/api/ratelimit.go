@@ -161,9 +161,20 @@ func (a API) buildAuthRateLimiter() *RateLimiter {
 	return NewRateLimiter(a.AuthRateLimitRPS, a.AuthRateLimitBurst)
 }
 
-// rateLimitAuth limits /auth/* (login, session, logout) per client IP. It is a
-// separate bucket map from the tenant/admin limits so login attempts never
-// consume the authenticated buckets and vice versa.
+func (a API) buildAuthSessionRateLimiter() *RateLimiter {
+	if a.AuthSessionRateLimiter != nil {
+		return a.AuthSessionRateLimiter
+	}
+	if a.AuthSessionRateLimitRPS < 1 {
+		return nil
+	}
+	return NewRateLimiter(a.AuthSessionRateLimitRPS, a.AuthSessionRateLimitBurst)
+}
+
+// rateLimitAuth limits the credential endpoints (/auth/tenant/login,
+// /auth/admin/login, /auth/logout) per client IP. It is a separate bucket map
+// from the tenant/admin limits so login attempts never consume the
+// authenticated buckets and vice versa.
 func (a API) rateLimitAuth(limiter *RateLimiter) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if limiter == nil {
@@ -171,6 +182,21 @@ func (a API) rateLimitAuth(limiter *RateLimiter) gin.HandlerFunc {
 			return
 		}
 		a.enforceRateLimit(c, limiter, "auth:"+c.ClientIP())
+	}
+}
+
+// rateLimitAuthSession limits GET /auth/session per client IP in its own
+// bucket, keyed separately from the login bucket. The Studio BFF resolves the
+// session server-side for every browser, so all browsers share the Studio
+// egress IP; this bucket is deliberately larger (and independently
+// configurable) than the login bucket.
+func (a API) rateLimitAuthSession(limiter *RateLimiter) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if limiter == nil {
+			c.Next()
+			return
+		}
+		a.enforceRateLimit(c, limiter, "auth-session:"+c.ClientIP())
 	}
 }
 
