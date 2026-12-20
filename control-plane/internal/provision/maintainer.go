@@ -561,12 +561,17 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, logger *slog.Log
 		resumeErr = fmt.Errorf("resume actor uid %q does not match bound uid %q", resumed.UID, binding.ActorUID)
 	}
 	if resumeErr == nil {
-		probed, probeErr := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding))
-		if probeErr != nil {
-			resumeErr = fmt.Errorf("probe actor: %w", probeErr)
-		} else if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
-			resumeErr = fmt.Errorf("probed actor identity uid=%q harness=%q does not match pinned binding",
-				probed.ActorUID, probed.HarnessID)
+		adapter, adapterErr := m.Provisioner.HarnessAdapter(ctx, record.TenantID, record.AgentID)
+		if adapterErr != nil {
+			resumeErr = fmt.Errorf("resolve harness adapter: %w", adapterErr)
+		} else {
+			probed, probeErr := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding, adapter))
+			if probeErr != nil {
+				resumeErr = fmt.Errorf("probe actor: %w", probeErr)
+			} else if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
+				resumeErr = fmt.Errorf("probed actor identity uid=%q harness=%q does not match pinned binding",
+					probed.ActorUID, probed.HarnessID)
+			}
 		}
 	}
 	if updateErr != nil {
