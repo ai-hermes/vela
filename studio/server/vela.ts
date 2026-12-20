@@ -134,6 +134,7 @@ export async function velaJson<T>(ctx: VelaContext, options: VelaCallOptions): P
     method: options.method ?? 'GET',
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    signal: withTimeout(),
   });
 
   const text = await response.text();
@@ -159,6 +160,13 @@ export async function velaJson<T>(ctx: VelaContext, options: VelaCallOptions): P
 
 const tenantCache = new Map<string, { tenant: Tenant | null; expires: number }>();
 const TENANT_TTL_MS = 5_000;
+
+/** 控制面请求统一超时：默认 8s，避免隧道/上游卡住时把 BFF 也拖死 */
+const VELA_TIMEOUT_MS = Number(process.env.STUDIO_VELA_TIMEOUT_MS ?? 8000);
+
+function withTimeout(signal?: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal ?? new AbortController().signal, AbortSignal.timeout(VELA_TIMEOUT_MS)]);
+}
 
 /** 用浏览器 cookie 问控制面「当前是谁」，结果缓存 5s */
 export async function resolveTenant(ctx: VelaContext, cookie: string | undefined): Promise<Tenant | null> {

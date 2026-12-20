@@ -59,6 +59,9 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** 控制面 JSON 调用统一超时（默认 10s），避免代理/隧道挂起时整个初始化被拖死 */
+const CLIENT_TIMEOUT_MS = 10_000;
+
 function isWriteMethod(method: string): boolean {
   const upper = method.toUpperCase();
   return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
@@ -98,11 +101,14 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
 
   let response: Response;
   try {
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)])
+      : AbortSignal.timeout(CLIENT_TIMEOUT_MS);
     response = await fetch(buildUrl(path, options.query), {
       method,
       headers,
       body,
-      signal: options.signal,
+      signal,
       cache: 'no-store',
       credentials: 'include',
     });
