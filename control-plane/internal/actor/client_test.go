@@ -340,6 +340,45 @@ func TestQueryKeepsOtherStatusesAsTransportErrors(t *testing.T) {
 	}
 }
 
+func TestQueryFailsWhenResponseExceedsConfiguredLimit(t *testing.T) {
+	body := `{"status":"completed","result":"` + strings.Repeat("x", 4096) + `"}`
+	server := newQueryServer(t, http.StatusOK, body)
+	defer server.Close()
+	client, err := NewClient(server.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.maxResponseBytes = 512
+
+	_, _, err = client.Query(context.Background(), 7)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 512 bytes") {
+		t.Fatalf("expected explicit oversize error, got %v", err)
+	}
+}
+
+func TestQueryAcceptsResponseAtConfiguredBoundary(t *testing.T) {
+	body := `{"status":"completed","result":"ok"}`
+	server := newQueryServer(t, http.StatusOK, body)
+	defer server.Close()
+	client, err := NewClient(server.Addr().String(), "space/actor",
+		"http://actor:8787", "actor-secret-token", time.Second, server.routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.maxResponseBytes = int64(len(body))
+
+	raw, status, err := client.Query(context.Background(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "completed" || string(raw) != body {
+		t.Fatalf("status=%q raw=%s", status, raw)
+	}
+}
+
 func newQueryServer(t *testing.T, status int, body string) *tunnelServer {
 	t.Helper()
 	pki := newTestPKI(t)

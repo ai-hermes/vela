@@ -107,7 +107,9 @@ data:
 
           proxy_set_header Host $host;
           proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          # Overwrite (not append) so clients cannot spoof the per-IP auth
+          # rate-limit bucket through an untrusted X-Forwarded-For.
+          proxy_set_header X-Forwarded-For $remote_addr;
           # TLS terminates here, so always tell upstream it was HTTPS. This is
           # what makes CONTROL_SESSION_COOKIE_SECURE=auto set Secure cookies.
           proxy_set_header X-Forwarded-Proto https;

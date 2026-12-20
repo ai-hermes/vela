@@ -27,15 +27,31 @@ type Store struct {
 	listenerDone   chan struct{}
 }
 
-func Open(ctx context.Context, databaseURL string) (*Store, error) {
+// OpenOption customizes the pgx pool before it is created.
+type OpenOption func(*pgxpool.Config)
+
+// WithMaxConns overrides the default pool size for a single control-plane
+// process. A non-positive value keeps the default.
+func WithMaxConns(n int) OpenOption {
+	return func(config *pgxpool.Config) {
+		if n > 0 {
+			config.MaxConns = int32(n)
+		}
+	}
+}
+
+func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Store, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		// pgx parse errors may include the original DSN and its password.
 		return nil, errors.New("invalid PostgreSQL connection configuration")
 	}
-	config.MaxConns = 8
+	config.MaxConns = 16
 	config.MinConns = 1
 	config.MaxConnIdleTime = 5 * time.Minute
+	for _, option := range options {
+		option(config)
+	}
 	config.ConnConfig.RuntimeParams["application_name"] = "vela-control-plane"
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

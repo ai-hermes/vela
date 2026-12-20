@@ -163,3 +163,78 @@ func TestRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.AuthRateLimitRPS != 5 || cfg.AuthRateLimitBurst != 10 {
+		t.Fatalf("auth rate limit defaults = %d/%d, want 5/10", cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_RPS", "20")
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_BURST", "30")
+	cfg = loadDefaults(t)
+	if cfg.AuthRateLimitRPS != 20 || cfg.AuthRateLimitBurst != 30 {
+		t.Fatalf("auth rate limit overrides = %d/%d", cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_RPS", "4")
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_BURST", "0")
+	cfg = loadDefaults(t)
+	if cfg.AuthRateLimitBurst != 8 {
+		t.Fatalf("auth default burst = %d, want max(1, rps*2)=8", cfg.AuthRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_RPS", "0")
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_BURST", "10")
+	cfg = loadDefaults(t)
+	if cfg.AuthRateLimitRPS != 0 {
+		t.Fatal("auth rps 0 should disable limiting")
+	}
+	for _, invalid := range []string{"-1", "abc", "1.5"} {
+		t.Setenv("CONTROL_AUTH_RATE_LIMIT_RPS", invalid)
+		t.Setenv("CONTROL_AUTH_RATE_LIMIT_BURST", "10")
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid auth RPS %q accepted", invalid)
+		}
+	}
+	t.Setenv("CONTROL_AUTH_RATE_LIMIT_RPS", "5")
+	for _, invalid := range []string{"-1", "abc"} {
+		t.Setenv("CONTROL_AUTH_RATE_LIMIT_BURST", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid auth BURST %q accepted", invalid)
+		}
+	}
+}
+
+func TestActorResponseMaxBytesConfig(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.ActorResponseMaxBytes != 8<<20 {
+		t.Fatalf("ActorResponseMaxBytes default = %d, want 8MiB", cfg.ActorResponseMaxBytes)
+	}
+	t.Setenv("CONTROL_ACTOR_RESPONSE_MAX_BYTES", "1048576")
+	cfg = loadDefaults(t)
+	if cfg.ActorResponseMaxBytes != 1<<20 {
+		t.Fatalf("ActorResponseMaxBytes override = %d", cfg.ActorResponseMaxBytes)
+	}
+	for _, invalid := range []string{"0", "-1", "abc"} {
+		t.Setenv("CONTROL_ACTOR_RESPONSE_MAX_BYTES", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid CONTROL_ACTOR_RESPONSE_MAX_BYTES %q accepted", invalid)
+		}
+	}
+}
+
+func TestDatabaseMaxConnsConfig(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.DatabaseMaxConns != 16 {
+		t.Fatalf("DatabaseMaxConns default = %d, want 16", cfg.DatabaseMaxConns)
+	}
+	t.Setenv("CONTROL_DB_MAX_CONNS", "32")
+	cfg = loadDefaults(t)
+	if cfg.DatabaseMaxConns != 32 {
+		t.Fatalf("DatabaseMaxConns override = %d", cfg.DatabaseMaxConns)
+	}
+	for _, invalid := range []string{"0", "-1", "abc"} {
+		t.Setenv("CONTROL_DB_MAX_CONNS", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid CONTROL_DB_MAX_CONNS %q accepted", invalid)
+		}
+	}
+}

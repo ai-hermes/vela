@@ -84,9 +84,11 @@ type Resolver struct {
 	tokens    map[string]map[string]string
 	timeout   time.Duration
 	routerTLS *RouterTLS
-	mu        sync.Mutex
-	cache     map[uuid.UUID]*list.Element
-	lru       *list.List
+	// responseMaxBytes bounds JSON bodies read from Actor /submissions/:id.
+	responseMaxBytes int64
+	mu               sync.Mutex
+	cache            map[uuid.UUID]*list.Element
+	lru              *list.List
 }
 
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -104,12 +106,29 @@ func LoadProfiles(path string) (map[string]Profile, error) {
 	return result, nil
 }
 
-func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration, routerTLS *RouterTLS) (*Resolver, error) {
+// ResolverOption customizes runtime clients created by the resolver.
+type ResolverOption func(*Resolver)
+
+// WithResponseMaxBytes bounds actor JSON response bodies read by Client.Query.
+// A non-positive value keeps the default (defaultResponseMaxBytes).
+func WithResponseMaxBytes(bytes int64) ResolverOption {
+	return func(r *Resolver) {
+		if bytes > 0 {
+			r.responseMaxBytes = bytes
+		}
+	}
+}
+
+func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.Duration, routerTLS *RouterTLS, options ...ResolverOption) (*Resolver, error) {
 	if routerTLS == nil {
 		return nil, errors.New("router TLS material is required")
 	}
 	r := &Resolver{store: store, profiles: profiles, timeout: timeout, routerTLS: routerTLS, tokens: make(map[string]map[string]string),
-		cache: make(map[uuid.UUID]*list.Element), lru: list.New()}
+		responseMaxBytes: defaultResponseMaxBytes,
+		cache:            make(map[uuid.UUID]*list.Element), lru: list.New()}
+	for _, option := range options {
+		option(r)
+	}
 	if len(profiles) == 0 {
 		return nil, ErrRoute
 	}
@@ -146,8 +165,13 @@ func (r *Resolver) clientFor(b domain.Binding) (*Client, error) {
 	if token == "" {
 		return nil, ErrRoute
 	}
-	return NewClient(p.RouterAddr, b.Atespace+"/"+b.ActorName,
+	client, err := NewClient(p.RouterAddr, b.Atespace+"/"+b.ActorName,
 		fmt.Sprintf("http://%s:%d", b.ActorName, p.Port), token, r.timeout, r.routerTLS)
+	if err != nil {
+		return nil, err
+	}
+	client.maxResponseBytes = r.responseMaxBytes
+	return client, nil
 }
 
 func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain.Binding, error) {

@@ -251,3 +251,57 @@ func TestRateLimitDisabledByDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthRateLimitPerClientIP(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	server := httptest.NewServer(API{Store: store, AuthRateLimiter: NewRateLimiter(1, 1)}.Router())
+	defer server.Close()
+
+	// First request from one client IP is admitted and reports the bucket.
+	status, headers, _ := rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
+		map[string]string{"X-Forwarded-For": "203.0.113.10"})
+	if status != http.StatusOK {
+		t.Fatalf("first auth request status = %d", status)
+	}
+	if headers.Get("X-RateLimit-Limit") != "1" || headers.Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("missing rate limit headers: %v", headers)
+	}
+
+	// Second request from the same client IP is throttled.
+	status, headers, body := rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
+		map[string]string{"X-Forwarded-For": "203.0.113.10"})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("second auth request status = %d, want 429 (body=%s)", status, body)
+	}
+	if headers.Get("Retry-After") == "" || headers.Get("X-RateLimit-Limit") != "1" {
+		t.Fatalf("missing 429 headers: %v", headers)
+	}
+
+	// A different client IP has its own bucket.
+	status, _, _ = rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
+		map[string]string{"X-Forwarded-For": "203.0.113.11"})
+	if status != http.StatusOK {
+		t.Fatalf("different client IP status = %d, want 200", status)
+	}
+
+	// Exhausting the auth bucket must not consume the tenant bucket.
+	status, _, _ = rateLimitRequest(t, http.MethodGet, server.URL+"/v1/agents", "tenant-a-token", nil)
+	if status != http.StatusOK {
+		t.Fatalf("tenant call status = %d, want 200", status)
+	}
+}
+
+func TestAuthRateLimitDisabledDoesNotBlock(t *testing.T) {
+	server := httptest.NewServer(API{Store: &rateLimitStore{}}.Router())
+	defer server.Close()
+	for i := 0; i < 5; i++ {
+		status, headers, body := rateLimitRequest(t, http.MethodPost, server.URL+"/auth/logout", "",
+			map[string]string{"X-Forwarded-For": "203.0.113.10"})
+		if status != http.StatusNoContent {
+			t.Fatalf("logout %d status = %d body=%s", i, status, body)
+		}
+		if headers.Get("X-RateLimit-Limit") != "" {
+			t.Fatalf("rate limit headers present when auth limiting disabled: %v", headers)
+		}
+	}
+}
