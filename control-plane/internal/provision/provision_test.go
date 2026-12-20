@@ -32,6 +32,8 @@ type resumeFailCall struct {
 }
 
 type fakeStore struct {
+	agent           domain.Agent
+	agentErr        error
 	agentBinding    domain.Binding
 	agentBindingErr error
 
@@ -64,6 +66,10 @@ type fakeStore struct {
 	suspendCalls    int
 	suspendErr      error
 	suspendRows     *int64
+}
+
+func (s *fakeStore) GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error) {
+	return s.agent, s.agentErr
 }
 
 func (s *fakeStore) GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error) {
@@ -495,5 +501,73 @@ func TestEnsureAggregateBindingReclaimsExpiredLeaseWhileWaiting(t *testing.T) {
 	}
 	if len(ate.calls) != 3 || ate.calls[0] != "create:space/"+expectedName+":runtime-template" {
 		t.Fatalf("unexpected ate calls: %v", ate.calls)
+	}
+}
+
+func TestEnsureAggregateBindingUsesAdapterTemplate(t *testing.T) {
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	expectedName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	store := &fakeStore{
+		agent:        domain.Agent{HarnessAdapter: domain.HarnessAdapterOpenAIAgents},
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", ActorName: "agent-actor", ActorUID: "agent-uid", HarnessID: "agent-harness", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumed: true}
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "test:space/" + expectedName}})
+	provisioner.Profiles["substrate"] = actor.Profile{
+		ActorTemplate:    "runtime-v13",
+		AdapterTemplates: map[string]string{"openai-agents": "runtime-openai-v1"},
+		EgressRules:      testProfile().EgressRules,
+	}
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ate.calls) == 0 || ate.calls[0] != "create:space/"+expectedName+":runtime-openai-v1" {
+		t.Fatalf("CreateActor calls = %v, want openai template", ate.calls)
+	}
+}
+
+func TestEnsureAggregateBindingPiDurablePrefersAdapterTemplate(t *testing.T) {
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	expectedName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	store := &fakeStore{
+		agent:        domain.Agent{HarnessAdapter: domain.HarnessAdapterPiDurable},
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumed: true}
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "h"}})
+	provisioner.Profiles["substrate"] = actor.Profile{
+		ActorTemplate:    "legacy-template",
+		AdapterTemplates: map[string]string{"pi-durable": "runtime-v13", "openai-agents": "runtime-openai-v1"},
+		EgressRules:      testProfile().EgressRules,
+	}
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ate.calls) == 0 || ate.calls[0] != "create:space/"+expectedName+":runtime-v13" {
+		t.Fatalf("CreateActor calls = %v, want pi adapterTemplates template", ate.calls)
+	}
+}
+
+func TestEnsureAggregateBindingMissingAdapterTemplateFailsClosed(t *testing.T) {
+	store := &fakeStore{
+		agent:        domain.Agent{HarnessAdapter: domain.HarnessAdapterOpenAIAgents},
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+	}
+	provisioner := testProvisioner(store, &fakeAte{}, &fakeProber{})
+	// The legacy actorTemplate must not be reused for openai-agents.
+	provisioner.Profiles["substrate"] = actor.Profile{
+		ActorTemplate: "runtime-v13",
+		EgressRules:   testProfile().EgressRules,
+	}
+	_, err := provisioner.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default")
+	if !errors.Is(err, ErrProvisionFailed) || !strings.Contains(err.Error(), "openai-agents") {
+		t.Fatalf("error = %v, want ErrProvisionFailed mentioning openai-agents", err)
+	}
+	if len(store.claimLogs) != 0 {
+		t.Fatal("missing adapter template reached claim")
 	}
 }

@@ -15,13 +15,14 @@ UPDATE vela.tenant_api_keys SET revoked_at = COALESCE(revoked_at, clock_timestam
 WHERE tenant_id = $1 AND id = $2;
 
 -- name: InsertAgent :one
-INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy)
-VALUES ($1, $2, $3, $4, $5) RETURNING *;
+INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy, harness_adapter)
+VALUES ($1, $2, $3, $4, $5, $6) RETURNING *;
 
 -- name: InsertAgentLegacy :one
 INSERT INTO vela.agents(id, tenant_id, name, is_default)
 VALUES ($1, $2, $3, $4)
-RETURNING id, tenant_id, name, enabled, is_default, created_at, 'shared'::text AS isolation_policy;
+RETURNING id, tenant_id, name, enabled, is_default, created_at,
+          'shared'::text AS isolation_policy, 'pi-durable'::text AS harness_adapter;
 
 -- name: InsertBinding :exec
 INSERT INTO vela.actor_bindings

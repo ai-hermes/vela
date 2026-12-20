@@ -219,7 +219,8 @@ data:
         "atespaces": ["vela-runtime"],
         "credentialEnv": {"vela": "CONTROL_ACTOR_TOKEN"},
         "ateApiAddr": "api.ate-system.svc:443",
-        "actorTemplate": "runtime-v9",
+        "actorTemplate": "runtime-v13",
+        "adapterTemplates": {"pi-durable": "runtime-v13", "openai-agents": "runtime-openai-v1"},
         "egressRules": [
           {"tlsPassthrough": {"hostnames": ["pg-direct-tls.vela-runtime.svc.cluster.local"], "ports": {"numbers": [5432]}}},
           {"tlsPassthrough": {"hostnames": ["agentgateway-aii.datarangers-onpremise.volces.com"], "ports": {"numbers": [443]}}}

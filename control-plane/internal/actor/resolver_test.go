@@ -47,6 +47,8 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 				"identity": map[string]string{"atespace": "space", "name": "runtime", "uid": uid}})
 		case "/health":
 			_ = json.NewEncoder(w).Encode(map[string]string{"state": "ready", "harnessId": harness})
+		case "/capabilities":
+			_ = json.NewEncoder(w).Encode(map[string]string{"protocolVersion": "1", "harness": "pi-durable"})
 		case "/submissions":
 			w.WriteHeader(202)
 			_, _ = io.WriteString(w, `{"submissionId":1,"requestId":"one"}`)
@@ -254,5 +256,147 @@ func TestResolverClientForBindingCachesAndPinsIdentity(t *testing.T) {
 	mu.Unlock()
 	if err := first.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "replacement-uid") {
 		t.Fatalf("ClientForBinding client did not pin expected binding identity: %v", err)
+	}
+}
+
+func TestProfileAdapterTemplateSelection(t *testing.T) {
+	profile := Profile{
+		ActorTemplate:    "runtime-v13",
+		AdapterTemplates: map[string]string{"openai-agents": "runtime-openai-v1"},
+	}
+	if got := profile.AdapterTemplate(""); got != "runtime-v13" {
+		t.Fatalf("pi-durable (empty) template = %q, want fallback actorTemplate", got)
+	}
+	if got := profile.AdapterTemplate("pi-durable"); got != "runtime-v13" {
+		t.Fatalf("pi-durable template = %q, want fallback actorTemplate", got)
+	}
+	if got := profile.AdapterTemplate("openai-agents"); got != "runtime-openai-v1" {
+		t.Fatalf("openai-agents template = %q", got)
+	}
+	// An explicit pi-durable entry wins over the legacy fallback.
+	explicit := Profile{ActorTemplate: "legacy", AdapterTemplates: map[string]string{"pi-durable": "runtime-v13"}}
+	if got := explicit.AdapterTemplate("pi-durable"); got != "runtime-v13" {
+		t.Fatalf("explicit pi-durable template = %q", got)
+	}
+	// No mapping and no fallback for openai-agents fails closed with an empty
+	// result so the provisioner errors instead of using another adapter.
+	missing := Profile{ActorTemplate: "runtime-v13"}
+	if got := missing.AdapterTemplate("openai-agents"); got != "" {
+		t.Fatalf("missing openai template = %q, want empty", got)
+	}
+}
+
+func TestNewResolverRejectsInvalidAdapterTemplates(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	base := Profile{RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}
+	for _, templates := range []map[string]string{
+		{"unknown": "template"},
+		{"pi-durable": ""},
+	} {
+		profile := base
+		profile.AdapterTemplates = templates
+		if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
+			map[string]Profile{"test": profile}, time.Second, newTestPKI(t).routerTLS); err == nil {
+			t.Fatalf("NewResolver accepted adapterTemplates %v", templates)
+		}
+	}
+	if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
+		map[string]Profile{"test": base}, time.Second, newTestPKI(t).routerTLS); err != nil {
+		t.Fatalf("NewResolver rejected a profile without adapterTemplates: %v", err)
+	}
+}
+
+func newHarnessProbeServer(t *testing.T, harness string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer safe-test-actor-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "ready", "harnessId": "test:space/runtime",
+				"identity": map[string]string{"atespace": "space", "name": "runtime", "uid": "uid-1"}})
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"state": "ready", "harnessId": "test:space/runtime"})
+		case "/capabilities":
+			if harness == "" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"protocolVersion": "1"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"protocolVersion": "1", "harness": harness})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestResolverProbeHarnessAdapterMatch(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	server := newHarnessProbeServer(t, "openai-agents")
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	input := domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		CredentialRef: "vela", HarnessAdapter: "openai-agents"}
+	if _, err := resolver.Probe(context.Background(), input); err != nil {
+		t.Fatalf("matching harness rejected: %v", err)
+	}
+}
+
+func TestResolverProbeHarnessAdapterMismatchFailsClosed(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	server := newHarnessProbeServer(t, "openai-agents")
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	input := domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		CredentialRef: "vela", HarnessAdapter: "pi-durable"}
+	if _, err := resolver.Probe(context.Background(), input); !errors.Is(err, ErrHarnessConflict) {
+		t.Fatalf("mismatched harness error = %v, want ErrHarnessConflict", err)
+	}
+}
+
+func TestResolverProbeCapabilitiesUnavailable(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	for name, test := range map[string]struct {
+		harness string
+		want    error
+	}{
+		"missing harness": {"", ErrCapabilitiesUnavailable},
+		"invalid harness": {"pi", ErrHarnessConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newHarnessProbeServer(t, test.harness)
+			router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+			resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+				RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+				CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+			}}, time.Second, routerTLS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resolver.Close()
+			input := domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+				CredentialRef: "vela", HarnessAdapter: "openai-agents"}
+			if _, err := resolver.Probe(context.Background(), input); !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+		})
 	}
 }

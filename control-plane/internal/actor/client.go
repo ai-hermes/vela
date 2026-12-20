@@ -27,6 +27,17 @@ var ErrSubmissionNotFound = errors.New("actor does not know this submission")
 // outstanding work. Callers must leave the Actor running and retry later.
 var ErrActorBusy = errors.New("actor still has outstanding work")
 
+// ErrHarnessConflict means the Actor answered /capabilities with a harness
+// label that does not match the harnessAdapter declared at registration. The
+// mismatch is permanent for this Actor/Agent pair: switching adapters requires
+// registering a new Agent against an Actor of the other harness.
+var ErrHarnessConflict = errors.New("actor harness does not match the requested harnessAdapter")
+
+// ErrCapabilitiesUnavailable means /capabilities could not be read (non-200,
+// malformed body, or a missing harness label). It is retryable and maps to a
+// 503 on the registration API.
+var ErrCapabilitiesUnavailable = errors.New("actor capabilities are unavailable")
+
 type Client struct {
 	baseURL  string
 	token    string
@@ -297,6 +308,40 @@ type Health struct {
 		Name     string `json:"name"`
 		UID      string `json:"uid"`
 	} `json:"identity"`
+}
+
+// Capabilities is the subset of the runtime /capabilities document the control
+// plane negotiates on. harness is the frozen adapter label ("pi-durable" or
+// "openai-agents").
+type Capabilities struct {
+	ProtocolVersion string `json:"protocolVersion"`
+	Harness         string `json:"harness"`
+}
+
+// Capabilities reads the Actor's static /capabilities document. It never wakes
+// the harness and requires the same bearer token as the other endpoints.
+func (c *Client) Capabilities(ctx context.Context) (Capabilities, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/capabilities", nil)
+	if err != nil {
+		return Capabilities{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	res, err := c.http.Do(req)
+	if err != nil {
+		return Capabilities{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return Capabilities{}, fmt.Errorf("%w: status %d", ErrCapabilitiesUnavailable, res.StatusCode)
+	}
+	var capabilities Capabilities
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&capabilities); err != nil {
+		return Capabilities{}, fmt.Errorf("%w: invalid response", ErrCapabilitiesUnavailable)
+	}
+	if capabilities.Harness == "" {
+		return Capabilities{}, fmt.Errorf("%w: missing harness", ErrCapabilitiesUnavailable)
+	}
+	return capabilities, nil
 }
 
 // Inspect wakes the Actor and authenticates without creating a submission.

@@ -93,6 +93,28 @@ func TestDedicatedActorNameGenerationVectors(t *testing.T) {
 	}
 }
 
+func TestHarnessAdapterValidationAndDefault(t *testing.T) {
+	if DefaultHarnessAdapter != HarnessAdapterPiDurable {
+		t.Fatalf("default harness adapter = %q", DefaultHarnessAdapter)
+	}
+	if got := NormalizeHarnessAdapter(""); got != HarnessAdapterPiDurable {
+		t.Fatalf("NormalizeHarnessAdapter(\"\") = %q", got)
+	}
+	if got := NormalizeHarnessAdapter("openai-agents"); got != HarnessAdapterOpenAIAgents {
+		t.Fatalf("NormalizeHarnessAdapter(openai-agents) = %q", got)
+	}
+	for _, valid := range []string{HarnessAdapterPiDurable, HarnessAdapterOpenAIAgents} {
+		if !ValidHarnessAdapter(valid) {
+			t.Fatalf("ValidHarnessAdapter(%q) = false", valid)
+		}
+	}
+	for _, invalid := range []string{"", "pi", "Pi-durable", "openai", "other"} {
+		if ValidHarnessAdapter(invalid) {
+			t.Fatalf("ValidHarnessAdapter(%q) = true", invalid)
+		}
+	}
+}
+
 func TestDedicatedActorNameGenerationSensitivity(t *testing.T) {
 	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 	base := DedicatedActorNameForGeneration("substrate", "vela-runtime", "acme", agentID, "default", 2)

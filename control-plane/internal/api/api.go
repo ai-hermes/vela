@@ -574,6 +574,8 @@ func writeRegistryError(c *gin.Context, err error) bool {
 		return true
 	case errors.Is(err, pgx.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
+	case errors.Is(err, actor.ErrHarnessConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": actor.ErrHarnessConflict.Error()})
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrAgentDisabled):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrInvalid), errors.Is(err, actor.ErrRoute):

@@ -111,6 +111,11 @@ func (a API) registerAgent(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid isolationPolicy"})
 		return
 	}
+	input.HarnessAdapter = domain.NormalizeHarnessAdapter(input.HarnessAdapter)
+	if !domain.ValidHarnessAdapter(input.HarnessAdapter) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid harnessAdapter"})
+		return
+	}
 	actorName := input.ActorName
 	if actorName == "" {
 		actorName = input.Name
@@ -178,6 +183,10 @@ func (a API) setAgentEnabled(c *gin.Context) {
 	}
 	if _, present := raw["isolationPolicy"]; present {
 		c.JSON(http.StatusConflict, gin.H{"error": "isolationPolicy is immutable after registration"})
+		return
+	}
+	if _, present := raw["harnessAdapter"]; present {
+		c.JSON(http.StatusConflict, gin.H{"error": "harnessAdapter is immutable after registration"})
 		return
 	}
 	var input struct {

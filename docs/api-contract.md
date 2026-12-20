@@ -178,9 +178,9 @@ The Actor's `detail` payload is never exposed; it stays in operator logs.
 | `POST /admin/v1/tenants` | Body `{"id"}`. |
 | `POST /admin/v1/tenants/:tenantId/api-keys` | `201 {id,tenantId,key}`; plaintext key returned once. |
 | `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | `204`. |
-| `POST /admin/v1/tenants/:tenantId/agents` | Register an existing Actor; `201 {agent,binding}`. Optional `isolationPolicy` (see below). |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register an existing Actor; `201 {agent,binding}`. Optional `isolationPolicy` and `harnessAdapter` (see below). |
 | `GET /admin/v1/tenants/:tenantId/agents` | `{"agents":[{agent,binding}]}`. |
-| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Body `{"enabled":bool}`; `isolationPolicy` is immutable (`409`, see below). |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Body `{"enabled":bool}`; `isolationPolicy` and `harnessAdapter` are immutable (`409`, see below). |
 
 Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
@@ -300,6 +300,41 @@ The Agent object in admin responses includes `isolationPolicy` (`"shared"` or
 returns `409 {"error":"isolationPolicy is immutable after registration"}`.
 Switching policy requires registering a new Agent. This field is admin-only and
 does not appear in tenant `/v1` responses.
+
+### New: Agent harness adapter (admin only)
+
+Agent registration accepts an optional `harnessAdapter`:
+
+- `"pi-durable"` (default): the Actor runs the durable pi harness.
+- `"openai-agents"`: the Actor runs the OpenAI Agents SDK adapter.
+- Any other value returns `400 {"error":"invalid harnessAdapter"}`.
+
+Registration probes the Actor and fails closed: the `harness` label returned by
+the runtime's `GET /capabilities` must equal the requested `harnessAdapter`.
+
+- Mismatch: `409 {"error":"actor harness does not match the requested harnessAdapter"}`.
+- `/capabilities` non-200, unreadable, or missing the `harness` field:
+  `503 {"error":"operation unavailable"}` (retryable).
+
+A `dedicated` Agent uses `harnessAdapter` to pick the ActorTemplate when it
+lazily creates a per-aggregate Actor: the cluster profile's
+`adapterTemplates[harnessAdapter]` (for example
+`{"pi-durable":"runtime-v13","openai-agents":"runtime-openai-v1"}`). When the
+mapping is absent, `pi-durable` falls back to the legacy `actorTemplate`;
+`openai-agents` has no fallback. A missing template for the Agent's adapter
+makes provisioning fail closed with `503` — it never falls back to another
+adapter's template.
+
+The Agent object in admin responses includes `harnessAdapter` (`"pi-durable"`
+or `"openai-agents"`). It is immutable after registration:
+`PATCH /admin/v1/tenants/:tenantId/agents/:agentId` carrying `harnessAdapter`
+returns `409 {"error":"harnessAdapter is immutable after registration"}`.
+Switching adapter requires registering a new Agent against an Actor of the
+other harness — history is not migrated. Like `isolationPolicy`, the field is
+part of the shared Agent schema, so it also appears on tenant `GET /v1/agents`
+and `GET /v1/agents/:agentId` responses; only routing/credential fields
+(`clusterId`, `actorName`, `actorUid`, `harnessId`, `credentialRef`) are
+admin-only.
 
 ### New: admin aggregate bindings
 

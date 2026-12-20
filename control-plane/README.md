@@ -190,9 +190,9 @@ Admin endpoints:
 | `POST /admin/v1/tenants` | `{"id":"team-a"}` |
 | `POST /admin/v1/tenants/:tenantId/api-keys` | Returns `{id,tenantId,key}`; plaintext key returned only once |
 | `DELETE /admin/v1/tenants/:tenantId/api-keys/:keyId` | Revoke immediately; 204 |
-| `POST /admin/v1/tenants/:tenantId/agents` | Register existing Actor; optional `isolationPolicy`; see below |
+| `POST /admin/v1/tenants/:tenantId/agents` | Register existing Actor; optional `isolationPolicy` and `harnessAdapter`; see below |
 | `GET /admin/v1/tenants/:tenantId/agents` | Agents with binding details |
-| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true`; `isolationPolicy` is immutable (`409`) |
+| `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` | Only `{"enabled":false}` or `true`; `isolationPolicy` and `harnessAdapter` are immutable (`409`) |
 | `GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings` | Dedicated per-aggregate bindings (see below) |
 | `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/suspend` | Manual suspend (idempotent if already suspended; `409` if in-flight / not active / actor busy; audited `aggregate.suspend`, metric `vela_aggregate_suspend_total{outcome}`) |
 | `POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume` | Manual resume (idempotent if active; `409` if not suspended; reuses lease/ResumeActor/probe UID+Harness verification; audited `aggregate.resume`, metric `vela_aggregate_resume_total{outcome}`) |
@@ -209,7 +209,8 @@ Registration example (201 response contains `agent` and `binding`):
   "actorName": "runtime-routing-2",
   "credentialRef": "vela",
   "isDefault": false,
-  "isolationPolicy": "shared"
+  "isolationPolicy": "shared",
+  "harnessAdapter": "pi-durable"
 }
 ```
 
@@ -226,6 +227,19 @@ aggregateId)`). Any other value returns `400`. Agent responses include
 `isolationPolicy` returns
 `409 {"error":"isolationPolicy is immutable after registration"}`; register a
 new Agent to change it. See [docs/dedicated-actors.md](../docs/dedicated-actors.md).
+
+`harnessAdapter` is optional: `"pi-durable"` (default) or
+`"openai-agents"`. Any other value returns `400`. Registration probes the
+Actor's `/capabilities` and fails closed when the reported `harness` differs
+from the requested adapter:
+`409 {"error":"actor harness does not match the requested harnessAdapter"}`;
+an unreadable/missing capabilities document is a retryable `503`. Agent
+responses include `harnessAdapter`. It is immutable after registration: `PATCH`
+carrying `harnessAdapter` returns
+`409 {"error":"harnessAdapter is immutable after registration"}`. Switching
+adapter means registering a new Agent against an Actor of the other harness;
+history is not migrated. For `dedicated` Agents the adapter also selects the
+`adapterTemplates` entry used to lazily create per-aggregate Actors (below).
 
 Tenant endpoints:
 
@@ -310,7 +324,10 @@ generation 1 `substrate/vela-runtime/acme/default` =
 Lazy provisioning flow (API mode, synchronous on the first request for an
 aggregate): insert/claim a `vela.aggregate_bindings` `provisioning` placeholder
 with a lease (`CONTROL_PROVISION_LEASE`, default `90s`) → ate-api
-`CreateActor` (profile `actorTemplate`) → `CreateActorEgressPolicy` (profile
+`CreateActor` (the profile template selected by the Agent's
+`harnessAdapter`: `adapterTemplates[harnessAdapter]`, with `pi-durable` falling
+back to the legacy `actorTemplate`; a missing entry for the Agent's adapter
+fails closed) → `CreateActorEgressPolicy` (profile
 `egressRules`) → `ResumeActor` → probe → commit a child `actor_bindings` row and
 point `active_binding_id` at it, recording the profile egress template hash →
 insert `agent_requests` and outbox. `AlreadyExists` is idempotent (`GetActor`
@@ -451,9 +468,15 @@ deletion are handled by the reconciler; use the admin `suspend`/`resume`/
 `CONTROL_ACTOR_PROFILES_FILE` maps cluster IDs to a fixed router, port,
 atespace allowlist, and credential-reference → environment-variable mapping.
 Dedicated actors add the optional profile fields `ateApiAddr`, `actorTemplate`,
-and `egressRules` (two `tlsPassthrough` rules: PostgreSQL 5432 exact SNI and
-LLM host 443 exact hostname). `deploy/profiles.local.json` omits them and runs
-`shared`-only mode locally (no local ate-api).
+`adapterTemplates`, and `egressRules` (two `tlsPassthrough` rules: PostgreSQL
+5432 exact SNI and LLM host 443 exact hostname). `adapterTemplates` maps a
+harness adapter to the ActorTemplate used for lazily created Actors, e.g.
+`{"pi-durable":"runtime-v13","openai-agents":"runtime-openai-v1"}`; template
+names are environment-configurable. `pi-durable` falls back to `actorTemplate`
+when the mapping is absent, so existing single-template profiles keep working;
+any other adapter requires an explicit entry and otherwise fails closed.
+`deploy/profiles.local.json` omits them and runs `shared`-only mode locally (no
+local ate-api).
 The router address is its `connect-tls` listener (Service port 8444), reached
 over mTLS: this process presents its Pod identity credential bundle
 (`CONTROL_ACTOR_CLIENT_CERT`, default

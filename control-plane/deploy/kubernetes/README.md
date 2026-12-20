@@ -47,7 +47,7 @@ dedicated actors phase 2 `retry_count`, `next_retry_at`,
 partial indexes; v8 adds `agents.isolation_policy`,
 `actor_bindings.aggregate_id` + partial unique indexes, and
 `aggregate_bindings`).
-Run the migration Job `control-plane-migrate-v11` from `migrate.yaml`.
+Run the migration Job `control-plane-migrate-v12` from `migrate.yaml`.
 
 ### Console sessions and proxy TLS
 
@@ -148,8 +148,11 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
     `CONTROL_ATE_API_ADDR`; TLS ServerName defaults to
     `CONTROL_ATE_API_SERVER_NAME=api.ate-system.svc`, dialed as
     `dns:///api.ate-system.svc:443` with `round_robin`);
-  - `actorTemplate`: `runtime-v9`, the ActorTemplate used for lazily created
-    per-aggregate Actors;
+  - `actorTemplate`: `runtime-v13`, the legacy/pi ActorTemplate used for
+    lazily created per-aggregate Actors (fallback for `pi-durable`);
+  - `adapterTemplates`: `{"pi-durable":"runtime-v13","openai-agents":"runtime-openai-v1"}`,
+    the ActorTemplate per harness adapter selected by an Agent's
+    `harnessAdapter` (template names are environment-configurable);
   - `egressRules`: the per-Actor EgressPolicy template, two `tlsPassthrough`
     rules — PostgreSQL 5432 exact SNI
     `pg-direct-tls.vela-runtime.svc.cluster.local` and LLM host 443 exact
@@ -179,9 +182,9 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
    use an individual user token (`--token-file`) so the grant is attributable
    and revocable. The `--context` is the lab context (`kind-substrate`).
 3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
-   `actorTemplate`, and `egressRules` (see above); keep
+   `actorTemplate`, `adapterTemplates`, and `egressRules` (see above); keep
    `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
-4. **Schema v11** — run the `control-plane-migrate-v11` Job from `migrate.yaml`
+4. **Schema v12** — run the `control-plane-migrate-v12` Job from `migrate.yaml`
    before starting the control-plane deployments.
 5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
    active aggregate count (plus Agent-level Actors). Scale the workerpool
@@ -196,7 +199,7 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 
 1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
 2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`, `control-plane-migrate-v11`). It registers the bootstrap
+   Job (`migrate.yaml`, `control-plane-migrate-v12`). It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
    transaction.
 3. Issue a tenant API key through the admin API
@@ -214,12 +217,18 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
      "actorName": "runtime-routing-3",
      "credentialRef": "vela",
      "isDefault": false,
-     "isolationPolicy": "dedicated"
+     "isolationPolicy": "dedicated",
+     "harnessAdapter": "openai-agents"
    }
    ```
 
-   `isolationPolicy` is immutable after registration (`PATCH` with it returns
-   `409`); switch policies by registering a new Agent.
+   `isolationPolicy` and `harnessAdapter` are immutable after registration
+   (`PATCH` with either returns `409`); switch them by registering a new Agent.
+   `harnessAdapter` defaults to `pi-durable` and is validated against the
+   probed Actor's `/capabilities.harness` (mismatch → `409`, unreadable →
+   `503`). For `dedicated` Agents it also selects the
+   `adapterTemplates[harnessAdapter]` ActorTemplate used for per-aggregate
+   Actors.
 5. Inspect per-aggregate bindings (admin token required):
 
    ```bash
@@ -453,7 +462,7 @@ Deployment order:
    `control-plane-routing`, every `Secret`, and the four control-plane app
    Deployments before apply. Existing `control-plane-config` is applied from the
    repo template (metrics/rate-limit env).
-3. **Migration Job** (`migrate.yaml`, `control-plane-migrate-v11`): old Job is
+3. **Migration Job** (`migrate.yaml`, `control-plane-migrate-v12`): old Job is
    deleted, the manifest is rendered with `--control-plane-image`, applied, and
    waited on with logs printed (non-zero on failure/timeout).
 4. **Control-plane rollout**: the four app Deployments are rendered from
@@ -572,7 +581,7 @@ retrying forever.
    which re-runs the migration Job and rolls the control-plane Deployments in
    the safe order).
 2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
-   currently `control-plane-migrate-v11`) with the new image, and verify the
+   currently `control-plane-migrate-v12`) with the new image, and verify the
    schema version before starting them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is
