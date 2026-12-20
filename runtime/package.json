@@ -8,6 +8,7 @@
     "build": "tsc",
     "typecheck": "tsc -p tsconfig.test.json",
     "start": "node dist/server.js",
+    "start:openai-agents": "node dist/adapters/openai-agents/server.js",
     "migrate": "node dist/migrate.js",
     "pretest": "npm run build",
     "test": "tsx --test --test-concurrency=1 test/*.test.ts",
@@ -20,8 +21,10 @@
     "@earendil-works/pi-codemode": "1.8.0",
     "@earendil-works/pi-durable": "1.8.0",
     "@earendil-works/pi-schema": "1.8.0",
+    "@openai/agents": "0.24.0",
     "pg": "8.23.1",
-    "pi-durable-pg": "file:vendor/pi-durable-pg-0.1.0.tgz"
+    "pi-durable-pg": "file:vendor/pi-durable-pg-0.1.0.tgz",
+    "zod": "4.1.12"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

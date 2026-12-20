@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ConfigError, DEFAULT_INSTRUCTIONS, parseApi, resolveConfig } from "../src/adapters/openai-agents/config.js";
+
+test("resolveConfig maps explicit options and defaults to Responses", () => {
+  const config = resolveConfig({
+    baseURL: "http://127.0.0.1:9000/v1",
+    apiKey: "k",
+    model: "m",
+    workspaceRoot: "/tmp/vela-oa",
+  }, {});
+  assert.equal(config.baseURL, "http://127.0.0.1:9000/v1");
+  assert.equal(config.apiKey, "k");
+  assert.equal(config.model, "m");
+  assert.equal(config.api, "responses");
+  assert.equal(config.workspaceRoot, "/tmp/vela-oa");
+  assert.equal(config.adapterRoot, "/tmp/vela-oa/.openai-agents");
+  assert.equal(config.harnessId, "openai-agents");
+  assert.equal(config.instructions, DEFAULT_INSTRUCTIONS);
+});
+
+test("resolveConfig reads Vela env and explicit options win", () => {
+  const env: NodeJS.ProcessEnv = {
+    VELA_LLM_BASE_URL: "https://lab.example/v1",
+    VELA_LLM_API_KEY: "env-key",
+    VELA_LLM_MODEL: "env-model",
+    VELA_LLM_API: "chat_completions",
+    VELA_WORKSPACE_ROOT: "/tmp/env-root",
+    VELA_HARNESS_ID: "custom-harness",
+  };
+  const fromEnv = resolveConfig({}, env);
+  assert.equal(fromEnv.baseURL, "https://lab.example/v1");
+  assert.equal(fromEnv.api, "chat_completions");
+  assert.equal(fromEnv.workspaceRoot, "/tmp/env-root");
+  assert.equal(fromEnv.harnessId, "custom-harness");
+
+  const overridden = resolveConfig({ model: "explicit-model", api: "responses" }, env);
+  assert.equal(overridden.model, "explicit-model");
+  assert.equal(overridden.api, "responses");
+});
+
+test("resolveConfig rejects missing or invalid configuration with a clear message", () => {
+  assert.throws(() => resolveConfig({ apiKey: "k", model: "m" }, {}), /VELA_LLM_BASE_URL is required/);
+  assert.throws(
+    () => resolveConfig({ baseURL: "not-a-url", apiKey: "k", model: "m" }, {}),
+    /absolute http\(s\) URL/,
+  );
+  assert.throws(
+    () => resolveConfig({ baseURL: "ftp://x/v1", apiKey: "k", model: "m" }, {}),
+    /absolute http\(s\) URL/,
+  );
+  assert.throws(
+    () => resolveConfig({ baseURL: "http://x/v1", model: "m" }, {}),
+    /VELA_LLM_API_KEY is required/,
+  );
+  assert.throws(
+    () => resolveConfig({ baseURL: "http://x/v1", apiKey: "k" }, {}),
+    /VELA_LLM_MODEL is required/,
+  );
+  assert.throws(
+    () => resolveConfig({ baseURL: "http://x/v1", apiKey: "k", model: "m" }, { VELA_LLM_API: "grpc" }),
+    /VELA_LLM_API must be/,
+  );
+});
+
+test("parseApi accepts the documented aliases", () => {
+  assert.equal(parseApi(undefined), "responses");
+  assert.equal(parseApi("responses"), "responses");
+  assert.equal(parseApi("openai-responses"), "responses");
+  assert.equal(parseApi("chat_completions"), "chat_completions");
+  assert.equal(parseApi("chat-completions"), "chat_completions");
+  assert.equal(parseApi("openai-completions"), "chat_completions");
+  assert.throws(() => parseApi("bogus"), ConfigError);
+});

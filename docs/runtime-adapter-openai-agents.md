@@ -1,13 +1,114 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**调研/设计稿**（2026-12-20，分支 `docs/openai-agents-adapter`，基于 `origin/main` `f1c3368`）。
-本文只做第三方 harness 适配调研，不含实现计划之外的改动；引用但不修改
-`docs/runtime-protocol.md`（Runtime 中立协议 v1，由 runtime agent 编写/冻结）、
-`docs/api-contract.md`、`docs/dedicated-actors.md`、`runtime/src/*`。
+状态：**spike 已实测**（`@openai/agents@0.24.0`，分支 `spike/openai-agents-adapter`）。
+实现位于 `runtime/src/adapters/openai-agents/`，适配器专属测试位于
+`runtime/test/openai-agents-*.test.ts`（本地 mock Chat Completions，无外网即可跑），并导出
+`createOpenAIHarnessAdapter(options)` 供框架 agent 用 `VELA_HARNESS_ADAPTER=openai-agents` 接线。
+本文的「调研/待验证」段落保留为历史背景；**以 §0「spike 结果」和 §3/§6 的实测修正为准**。
+引用但不修改 `docs/runtime-protocol.md`（Runtime 中立协议 v1，由 runtime agent 编写/冻结）、
+`docs/api-contract.md`、`docs/dedicated-actors.md`。
 
 调研对象：`@openai/agents` / `@openai/agents-core`（Agents SDK for TypeScript），
-实测文档对应 npm `@openai/agents@0.24.0`（`llms-full.txt`，2026-12）。文中标
-「待验证」的条目是基于当前文档的推断，落地前需以对应版本源码 spike 复核。
+实测版本 npm `@openai/agents@0.24.0`（依赖 `openai@^7`、`@openai/agents-core@0.24.0`，
+peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「待验证」。
+
+---
+
+## 0. spike 结果（实测）
+
+本节是实现的实测结论；§1–§9 是原始调研，冲突处以本节与 §3/§6 的实测修正为准。
+
+### 0.1 实际可用 API / 类型（`@openai/agents@0.24.0`）
+
+| 用途 | 实测 API / 类型 |
+| --- | --- |
+| Agent | `new Agent({ name, instructions, model, tools })`；`model` 可为模型实例或字符串 |
+| 执行 | `new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false })`；`runner.run(agent, input, { stream: true, session, signal })` |
+| 工具 | `tool({ name, description, parameters: <zod>, execute })`；`execute(input, runContext, details)`，`details.toolCall.callId` 拿到模型侧 callId |
+| Provider | `new OpenAIProvider({ apiKey, baseURL, useResponses })` → `await provider.getModel(modelId)` 返回 `Model` 实例；`useResponses:false` 走 Chat Completions |
+| Session | `Session` 接口：`getSessionId` / `getItems(limit?)` / `addItems(items)` / `popItem` / `clearSession`；可选 run-context / transaction / compaction hooks 本 spike 不实现 |
+| RunResult | `finalOutput`、`newItems: RunItem[]`、`rawResponses`、`state.usage: Usage`、`interruptions: RunToolApprovalItem[]`、`history` |
+| StreamedRunResult | `AsyncIterable<RunStreamEvent>`、`completed: Promise<void>`、`cancelled: boolean`、`state.toString()` |
+| RunState | `state.toString()`；`RunState.fromString(agent, str)` / `fromStringWithContext` |
+| 流事件 | `raw_model_stream_event`（含归一化 `output_text_delta` / `response.reasoning_summary_text.delta`）、`run_item_stream_event`（`tool_called` / `tool_output` / `message_output_created` / `reasoning_item_created` / …）、`agent_updated_stream_event` |
+| RunItem 判别 | `item.type`：`tool_call_item`、`tool_call_output_item`、`message_output_item`、`reasoning_item`、`handoff_call_item`、`handoff_output_item`、`tool_approval_item`、`tool_search_*` |
+| 工具字段 | `RunToolCallItem.rawItem`（`FunctionCallItem`：`callId/name/arguments(JSON 字符串)/status`）；`RunToolCallOutputItem.rawItem`（`FunctionCallResultItem`：`callId/name/status/output`）+ `.output` |
+| tracing | `setTraceProcessors([])` + `setTracingDisabled(true)`（全局）；`RunConfig.tracingDisabled` / `traceIncludeSensitiveData` |
+
+模块布局（`runtime/src/adapters/openai-agents/`）：
+
+- `types.ts`：适配器对外接口/选项（`OpenAIHarnessAdapter`、`OpenAIAdapterOptions`、错误类型对齐的方法面）；
+- `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT` → Provider 映射与校验、`applyTracingPolicy`；
+- `session.ts`：本地文件 `FileSession`；
+- `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink）；
+- `store.ts`：durable dir 持久层（原子写 + per-path 锁）；
+- `adapter.ts`：`createOpenAIHarnessAdapter`；
+- `server.ts`：自包含 HTTP server + 鉴权（spike 专用，不改共享 `src/server.ts`）；
+- `index.ts`：导出。
+
+### 0.2 Run / stream / items → 协议映射（实测）
+
+- 一次 `submit` = 一次 `Runner.run(..., { stream: true, session })` = 一个 submission。
+- `progress` 快照（完整替换，非 delta）：
+  - `state` 恒为 `running`（终态以 `GET /submissions/:id` 为准，与本仓库 pi adapter 约定一致）；
+  - `text` 来自归一化 `raw_model_stream_event.data.type === "output_text_delta"` 的 `delta` 累加，`message_output_item` 到达时用其完整文本覆盖当前轮；
+  - `thinking` 来自 `response.reasoning_summary_text.delta` 与 `reasoning_item`（仅 reasoning 模型有，缺失即空，不伪造）；
+  - `tools[]`：`tool_call_item` 提供 `running` + `arguments`；自定义工具 sink 在 settle 时提供 `done`/`error`、`output`、`details`、`elapsedMs`；
+  - 相同内容的快照做去重，避免重复帧。
+- 工具记录的**权威来源是 adapter 自己的工具 sink**，不是 SDK 的 `tool_output` 事件：`execute` 内计时与捕获 `details`/`structuredOutput`/`isError`，再经 `boundToolCallRecord` 套用 v1 预算后落盘。
+- 终态：`answer = finalOutput`（text agent 为 string）；`usage = state.usage`（归一化 `requests/inputTokens/outputTokens/totalTokens`）；`interruptions` 非空记 `status="interrupted"`（本 spike 不消费）。
+
+### 0.3 工具历史持久化（实测）
+
+- 每个工具 settle 追加一行到 `<conversationDir>/.openai-agents/tools.jsonl`（`{ submissionId, record }`）。
+- `GET /submissions/:id/tools` 复用 runtime 既有的 `paginateByStartedAt` / cursor 编码，因此 cursor 语义与 pi adapter 完全一致；`limit` 默认 50、范围 `1..200`、非法 cursor → 400。
+- bash 输出超过 2000 行 / 50KB 时截尾并把完整输出写到临时 spill 文件，路径进 `details.fullOutputPath` / `structuredOutput.fullOutputPath` → `toolCallFullOutput = "path-only"`。
+- 进程重启后，新 adapter 实例可读回 `submissions.json` / `tools.jsonl` / `session.jsonl`（实测通过）。
+
+### 0.4 Session / 状态恢复（实测结论）
+
+- 本地 `FileSession`（JSONL + 原子 rename + per-file 锁）满足 SDK `Session`；跨进程读回 items 通过；损坏文件报错不静默。
+- `RunState.toString()` 对**已完成**的 run 也能序列化（实测约 4KB），但 `RunState.fromString` 后再 `runner.run(agent, restored)` **抛 `UserError: Accepted final output cannot be resumed directly from serialized terminal state. Start a new run from persisted session history.`** → **完成态不可 resume**；跨 run 记忆只能靠 Session 历史 + 新 run。
+- 进行中的 run 可 `abort()`（`StreamedRunResult.cancelled === true`）并 `.state.toString()`（实测）；审批/中断态理论上可 `fromString` 恢复，但本 spike 不使用 approval，也不实现 resume。
+- 结论：`durableResume = false`。`prepareSleep` 有 in-flight run → `BusyError`(409)；`wake` 遇到持久化的 `running` submission → `UnsupportedError`(501)。
+
+### 0.5 capabilities 实测值
+
+```json
+{
+  "protocolVersion": "1",
+  "harness": "openai-agents",
+  "features": {
+    "toolCallArguments": "live+history",
+    "toolCallDetails": "live+history",
+    "toolCallOutput": "live+history",
+    "nestedToolCalls": false,
+    "toolCallHistory": true,
+    "toolCallPagination": true,
+    "toolCallFullOutput": "path-only",
+    "thinking": "live",
+    "images": false,
+    "usage": true,
+    "cancel": false,
+    "suspend": true,
+    "durableResume": false
+  }
+}
+```
+
+`thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。
+
+### 0.6 完成 / 未完成 / 待验证
+
+**已完成（实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射；22 个本地测试（mock Chat Completions 跑通 submit→tool→answer、工具记录、分页、busy 409、wake unsupported）。
+
+**未完成**：Responses 真机 e2e（mock 用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；协议 v2 的 cancel 端点；hosted 工具；图片；外部 PG；多 agent 图。
+
+**待验证（需连真机/Responses 端点）**：Responses 流事件、usage、reasoning 字段细节；`thinking` 在不同模型上的实际可得性；hosted 工具的可观测性；Responses 下 `previousResponseId` / compaction 的隔离影响（本 adapter 不使用）。
+
+### 0.7 Responses vs Chat Completions（实测降级说明）
+
+adapter 默认 `api="responses"`（`VELA_LLM_API` 不设时），符合任务决策 G。但本地 mock（Node http + SSE）对 Responses 协议过于复杂，**HTTP e2e 测试显式使用 `api="chat_completions"` 降级**（`test/openai-agents-e2e.test.ts`、`test/openai-agents-server.test.ts`）。adapter 到协议的映射代码两条路径共用，只有 SDK Provider 的 `useResponses` 不同；Responses 路径已随生产代码编译与 typecheck，但**真机行为待验证**。
 
 ---
 
@@ -118,6 +219,19 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | MCP / built-in tools | `MCPServer*`、`computerTool`/`shellTool`/`applyPatchTool` | 转换 | 经 SDK 转换后成为普通 tool call，可映射；`computer` 的批量 actions、安全校验细节进 `extra`。 |
 | progress SSE 形状 | `RunStreamEvent`（raw_run_item/agent_updated） | 转换 | 需把事件重编码为完整替换快照（`state/text/thinking/tools`），与现有 pi adapter 的「full snapshot，非 delta」约定一致。 |
 
+**实测修正（以 spike 实现为准）**：
+
+- **Responses vs Chat Completions**：默认 Responses（决策 G），Chat Completions 为显式降级项；mock e2e 用后者（§0.7）。
+- **thinking**：SDK 无独立 `RunReasoningItem` 文本入口的统一保证；归一化流事件 `response.reasoning_summary_text.delta` 与 `reasoning_item` 可提取，**仅 reasoning 模型有**，否则为空（不伪造）。
+- **nested（agent.asTool）**：本 spike **未实现**，capabilities `nestedToolCalls:false`；`parentCallId` 恒 `null`。
+- **handoff**：**未实现**；不产生 `transfer_to_*` 记录。
+- **cancel**：`AbortController` 实测可 abort（`cancelled===true`），但 v1 无 cancel 端点 → capabilities `cancel:false`（v2 候选）。
+- **suspend / durableResume**：`prepareSleep` 仅在**无 in-flight run**时成功（否则 409）；`RunState` **无法 resume 已完成的 run**，`wake` 遇到持久化 `running` submission 抛 501 → `durableResume:false`。
+- **tracing**：全局 `setTraceProcessors([])` + `setTracingDisabled(true)`，RunConfig 双保险；**不外发**。
+- **approval/HITL、guardrails**：**未实现**；无 approval 交互（工具不需要审批）。
+- **hosted tools / MCP / computer**：**未实现**；capabilities 无对应声明。
+- **多模态输出（图片）**：`read` 只返回文本；`images:false`。
+
 ---
 
 ## 4. 工具调用历史（`ToolCallRecord`）
@@ -205,63 +319,34 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 
 ## 6. capabilities 设计
 
-OpenAI adapter 的 `/capabilities`（示例；字段名以 `docs/runtime-protocol.md`
-为准）：
+**实测已经落地**：字段名以 `docs/runtime-protocol.md` 的冻结 v1 字段为准（`CapabilitiesFeatures`），
+实现值与 JSON 见 §0.5。下方早期草稿用了 `submit` / `progress.text` / `tools.*` 等**非 v1 自造字段名**，
+保留仅作历史；不要按它实现。
 
-```json
-{
-  "protocolVersion": "1",
-  "harness": "openai-agents",
-  "features": {
-    "submit": true,
-    "progress.text": "live",
-    "progress.thinking": "live",
-    "progress.tools": "live",
-    "tools.history": "live+history",
-    "tools.nested": true,
-    "tools.diagnostics": "path-only",
-    "usage": "live+history",
-    "cancel": "none",
-    "suspend": "live",
-    "resume": "live",
-    "approvals": "none",
-    "multimodal.input": "path-only",
-    "multimodal.output": "path-only",
-    "handoff": "none",
-    "tracing.export": "none"
-  }
-}
-```
+§0.5 的实测值对照：
 
-建议取值与「总是缺失」清单：
-
-| feature | 建议值 | 依据 / 诚实声明 |
+| v1 feature | 实测值 | 依据 / 诚实声明 |
 | --- | --- | --- |
-| `submit` | `"live"` | 能接受并持久化 admission |
-| `progress.text` | `"live"` | 文本 delta 可实时映射 |
-| `progress.thinking` | `"live"` | 但**仅 reasoning 模型**有；否则空（不伪造） |
-| `progress.tools` | `"live"` | 工具实时快照 |
-| `tools.history` | `"live+history"` | adapter 持久层保证刷新/历史查询 |
-| `tools.nested` | `true` | `parentCallId` 可表达嵌套 |
-| `tools.diagnostics` | `"path-only"` | guardrail/脱敏后仅部分；hosted 细节缺 |
-| `usage` | `"live+history"` | `state.usage` 持久化即可 |
-| `cancel` | `"none"` | v1 无 cancel 端点 |
-| `suspend`/`resume` | `"live"` | 仅限无 in-flight run / 中断边界；否则 `409` |
-| `approvals` | `"none"` | v1 无决策载荷（§7） |
-| `multimodal.input` | `"path-only"` | 依赖 assert 的输入面（v1 只有 prompt） |
-| `multimodal.output` | `"path-only"` | `ContentItem[]` image/file 需协议约定 |
-| `handoff` | `"none"`（或 `path-only`） | 只有近似（§7） |
-| `hostedTools` | `"none"`/`"path-only"` | 结果在 OpenAI 侧，观测有限 |
-| `session.resume` | `"live"` | 进程内恢复；跨重启为 `"history"` |
-| `tracing.export` | `"none"` | 默认禁用 OpenAI 导出，改内部存储 |
+| `toolCallArguments` | `"live+history"` | `tool_call_item.arguments` 解析 + sink 落盘 |
+| `toolCallDetails` | `"live+history"` | 工具 sink 的 `details`（bash 含 `fullOutputPath`） |
+| `toolCallOutput` | `"live+history"` | 模型可见输出 |
+| `nestedToolCalls` | `false` | 未实现 agent-as-tool |
+| `toolCallHistory` | `true` | `tools.jsonl` 持久层 |
+| `toolCallPagination` | `true` | 复用 `paginateByStartedAt` + cursor |
+| `toolCallFullOutput` | `"path-only"` | bash spill 路径，字节不服务 |
+| `thinking` | `"live"` | 透传 reasoning（仅 reasoning 模型有内容） |
+| `images` | `false` | `read` 只返回文本 |
+| `usage` | `true` | `state.usage` 持久化 |
+| `cancel` | `false` | v1 无端点；SDK `AbortController` 留作 v2 |
+| `suspend` | `true` | 仅无 in-flight run 时可 park；否则 409 |
+| `durableResume` | `false` | 完成态 `RunState` 不可 resume；`wake` 对未完成 run 抛 501 |
 
-**总是缺失**：cancel、approval 交互、一等 handoff、hosted tool 内部细节、
-mid-model-call 的确定性 checkpoint、exactly-once 副作用。
+**总是缺失**：cancel 端点、approval 交互、一等 handoff、hosted tool 内部细节、
+嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 
-**控制面/Console 降级**：凭 `features` 隐藏/禁用 cancel 与 approval UI；把
-handoff 显示为普通工具调用；`thinking` 为空照常渲染；`tools.diagnostics`
-缺失时只显示名称/状态/输出；不把 progress 当权威（终态 `answer`/`failure`
-才是）。
+**控制面/Console 降级**：凭 `features` 隐藏/禁用 cancel 与 approval UI；本 adapter
+本来就不产生 handoff/approval；`thinking` 为空照常渲染；不把 progress 当权威
+（终态 `answer`/`failure` 才是）。
 
 ---
 
@@ -286,13 +371,19 @@ handoff 显示为普通工具调用；`thinking` 为空照常渲染；`tools.dia
 
 ## 8. 分阶段计划
 
-| 阶段 | 内容 | 验收点 |
-| --- | --- | --- |
-| **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 |
-| **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 |
-| **2 session/恢复** | 自定义 Durability `Session` + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、suspend/resume、幂等去重表。 | 中断(approval/取消)后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（幂等键）；`409` 守卫。 |
-| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 |
-| **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 |
+| 阶段 | 内容 | 验收点 | spike 状态 |
+| --- | --- | --- | --- |
+| **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 | **已完成**（mock Chat Completions） |
+| **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 | **已完成（模型工具）**；未用 TraceProcessor，改用工具 sink；nested/handoff 未实现 |
+| **2 session/恢复** | 自定义 Durability `Session` + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、suspend/resume、幂等去重表。 | 中断(approval/取消)后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（幂等键）；`409` 守卫。 | **部分**：本地 Session、`requestId` 幂等、`409` 守卫已完成；**`RunState` resume 不可行**（完成态报错）→ 未经协议 v2 不做 |
+| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 未开始（依赖协议 v2） |
+| **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 | 部分：tracing 已禁用；外部 PG/control-plane 未做 |
+
+**下一阶段建议**：
+1. 框架 agent 接线 `VELA_HARNESS_ADAPTER=openai-agents`，复用共享 server（本 spike 的 `server.ts` 只在 spike 期自包含）。
+2. 接一个真实 Responses/AgentGateway 端点，验证 §0.6「待验证」项，并用它替换 mock 做 e2e。
+3. 阶段 2 持久层迁到外部 PG（与 pi adapter 同 schema、不同表族），并把「崩溃后同 `requestId` 重放」做成真契约。
+4. 待协议 v2 定义后再做 cancel 端点与 approval 载负（SDK `AbortController` / `interruptions` 已就绪）。
 
 ---
 
@@ -301,33 +392,27 @@ handoff 显示为普通工具调用；`thinking` 为空照常渲染；`tools.dia
 **风险**
 
 - **版本/API 稳定性**：`@openai/agents@0.24.0` 迭代快，`RunState`/`RunItem`/
-  streaming 形状可能变动；必须 pin 版本并把映射集中在 adapter 一层，加契约测试。
-- **hosted vs local runner 与数据驻留**：`OpenAIConversationsSession`、
-  `conversationId`、`previousResponseId` 把状态放在 OpenAI 侧，和租户隔离/
-  数据驻留冲突。**建议只用本地自定义 Session，禁 hosted 会话状态**（待拍板）。
-- **模型/提供商差异**：Responses 才是完整能力面；Chat Completions 缺 deferred
-  tool / tool search / 部分多模态，`strictFeatureValidation` 可能直接拒绝。
-  reasoning 文本只在部分模型有。adapter 需按 provider 动态降级 capabilities。
-- **tracing 数据隐私**：默认导出到 OpenAI Traces dashboard（含 LLM/tool 输入
-  输出，可能含敏感数据）。必须 `setTraceProcessors` 自定义或
-  `tracingDisabled`，并设 `traceIncludeSensitiveData:false`；用内部存储。
-- **依赖/供应链**：新增 `@openai/agents`（含 `openai` client、Zod 系）；
-  需评估体积、License、CVE、镜像构建可复现性与离线可用性。
-- **AsyncLocalStorage/网络不被快照**：`prepare-sleep` 语义必须严格；异常
-  冻结不承诺（与 pi adapter 一致）。
+  streaming 形状可能变动；已 pin 精确版本并把映射集中在 adapter 一层，后续加契约测试。
+- **hosted vs local runner 与数据驻留**：已按决策 C① **只用地本地 Session，禁 hosted 会话**；
+  `conversationId`/`previousResponseId` 未使用。
+- **模型/提供商差异**：Responses 才是完整能力面；Chat Completions 为显式降级项。
+  reasoning 文本只在部分模型有（`thinking` 不伪造）。
+- **tracing 数据隐私**：已全局 `setTraceProcessors([])` + `setTracingDisabled(true)`，
+  外加 RunConfig 双保险，不外发。
+- **依赖/供应链**：新增 `@openai/agents@0.24.0`（含 `openai@^7`、`@openai/agents-core/openai/realtime`）
+  与 peer `zod@4.1.12`；共新增 ~165 packages。需关注体积/License/CVE/离线构建。
+- **AsyncLocalStorage/网络不被快照**：`prepare-sleep` 严格（有 in-flight run 即 409）；
+  异常冻结不承诺。
 - **副作用 at-least-once**：崩溃重放可能重复调用外部工具；只能靠业务幂等键。
 
-**未决问题（需 spike 复核，标「待验证」）**
+**未决问题（spike 复核结果）**
 
-1. `RunState` 在 completed（非暂停）run 的序列化覆盖度；工具历史是否需要
-   完全依赖自定义存储 + TraceProcessor。
-2. `RunToolCallOutputItem` 对 hosted/MCP 输出的 `ContentItem[]` 可用字段。
-3. abort 后 `stream.state` 恢复的限制（`maxTurns`、首个模型事件前后差异）。
-4. `outputSchema`/`structuredOutput` 与协议 `structuredOutput` 的精确对齐。
-5. `/capabilities`、`suspend/resume`、`cancel`、approval 载荷在
-   `docs/runtime-protocol.md` 中的确切字段名与语义（本文按任务描述推断）。
-6. control-plane 如何为 OpenAI adapter 的 Agent 选择 Actor 模板 / 注册字段
-   （是否需要新的 `harnessAdapter` 概念）。
+1. `RunState` completed 序列化：**已复核** —— 可序列化但**不可 resume**；工具历史确实必须依赖 adapter 自有存储。
+2. `RunToolCallOutputItem` 对 hosted/MCP 输出的字段：**未复核**（本 spike 未实现 hosted，待验证）。
+3. abort 后 `stream.state` 恢复：**部分复核** —— abort 后 `cancelled=true` 且 `state.toString()` 可用；审批态 resume 未测。
+4. `outputSchema`/`structuredOutput` 对齐：**未用**（自身工具通过字符串返回模型可见输出，结构化结果进 `details`/`structuredOutput`）。
+5. capabilities 字段名：**已定** —— 使用冻结的 v1 `CapabilitiesFeatures`（§0.5）。
+6. control-plane 如何选择 Actor 模板：**未定**（需框架 agent/控制面拍板）。
 
 **需要主 agent / 用户拍板**
 
@@ -336,4 +421,5 @@ handoff 显示为普通工具调用；`thinking` 为空照常渲染；`tools.dia
 - C. 是否默认禁用 hosted OpenAI session 与 tracing 导出（数据驻留优先）。
 - D. 协议 v2 是否由本次采纳「cancel + approval 载荷 + 一等 handoff」，还是
   先用 `features` 降级、推迟到 runtime agent 统一排期。
-- E. 持久层方案：阶段 1 durably dir → 阶段 2 外部 PG 的迁移时点与表族归属。
+- E. 持久层方案：阶段 1 durable dir → 阶段 2 外部 PG 的迁移时点与表族归属。
+

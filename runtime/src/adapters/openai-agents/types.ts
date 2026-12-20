@@ -1,0 +1,163 @@
+/**
+ * Public types for the OpenAI Agents SDK harness adapter (spike).
+ *
+ * The shapes here are deliberately a *local* declaration of the framework agent's future
+ * `HarnessAdapter`: the method names (`capabilities/open/close/health/ready/submit/status/
+ * progress/toolCalls/prepareSleep/wake`) are chosen to line up with it, but this spike does not
+ * import the shared harness types so it stays decoupled while the adapter framework is built in
+ * parallel. When the framework lands, `OpenAIHarnessAdapter` should `implements HarnessAdapter`
+ * (only the `capabilities()` contract is frozen).
+ *
+ * Everything that crosses the wire is described by `runtime/src/protocol.ts` (Runtime Protocol
+ * v1) and must not be redefined here.
+ */
+
+import type {
+  Capabilities,
+  ProtocolObject,
+  ToolCallRecord,
+  ToolCallContent,
+  ToolCallPage,
+  ToolCallStatus,
+} from "../../protocol.js";
+
+/** The harness label this adapter reports on `/capabilities`. */
+export const OPENAI_HARNESS = "openai-agents";
+
+export type OpenAIAdapterApi = "responses" | "chat_completions";
+
+/** Options accepted by {@link createOpenAIHarnessAdapter}. Every field falls back to a Vela env var. */
+export interface OpenAIAdapterOptions {
+  /** `VELA_LLM_BASE_URL`: an OpenAI-compatible base URL (AgentGateway or a local lab endpoint). */
+  baseURL?: string;
+  /** `VELA_LLM_API_KEY`: the API key sent to the base URL. Required. */
+  apiKey?: string;
+  /** `VELA_LLM_MODEL`: the model id passed to the provider. Required. */
+  model?: string;
+  /**
+   * `VELA_LLM_API`: which OpenAI capability surface to use. Defaults to `responses` (the full
+   * surface); `chat_completions` is an explicit, documented downgrade for endpoints that only
+   * speak Chat Completions.
+   */
+  api?: OpenAIAdapterApi;
+  /** `VELA_WORKSPACE_ROOT`: root that holds one working directory per conversation. */
+  workspaceRoot?: string;
+  /** `VELA_HARNESS_ID`: the harness id reported in `health()`. Defaults to `openai-agents`. */
+  harnessId?: string;
+  /** System instructions for the single spike agent. */
+  instructions?: string;
+  /** Clock injection for deterministic tests. */
+  now?: () => number;
+}
+
+/** Health snapshot. `state` mirrors the pi adapter lifecycle states. */
+export interface AdapterHealth {
+  state: "closed" | "opening" | "ready" | "quiescing" | "sleeping" | "failed";
+  harness: string;
+  harnessId: string;
+  model?: string;
+  api?: OpenAIAdapterApi;
+  baseURL?: string;
+}
+
+export interface SubmitResult {
+  submissionId: number;
+  requestId: string;
+}
+
+export type SubmissionState = "running" | "done" | "error" | "interrupted" | "unanswered";
+
+/** One admitted submission. Persisted in `submissions.json`. */
+export interface SubmissionRecord {
+  submissionId: number;
+  requestId: string;
+  conversationId: string;
+  aggregateId: string;
+  prompt: string;
+  type: "input";
+  status: SubmissionState;
+  answer: string | null;
+  error: string | null;
+  usage?: ProtocolObject;
+  model: string;
+  api: OpenAIAdapterApi;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
+export type SubmissionStatus = SubmissionRecord;
+
+/** One live tool slot in a progress snapshot. Mirrors the pi adapter's `ProgressTool`. */
+export interface ProgressTool {
+  callId: string;
+  name: string;
+  status: ToolCallStatus;
+  output?: string;
+  elapsedMs?: number;
+  arguments?: ProtocolObject;
+  details?: import("../../protocol.js").ProtocolJson;
+  diagnostics?: import("../../protocol.js").ToolCallDiagnostic[];
+}
+
+/** One complete progress snapshot (full replacement, not a delta). Mirrors `ProgressSnapshot`. */
+export interface ProgressSnapshot {
+  seq: number;
+  submissionId: number;
+  state: "running" | "waiting";
+  thinking: string;
+  text: string;
+  tools: ProgressTool[];
+  updatedAt: string;
+}
+
+export interface ProgressListeners {
+  onSnapshot(snapshot: ProgressSnapshot): void;
+  onEnd(): void;
+}
+
+/** A progress subscription for one submission. `start` is idempotent; `stop` detaches. */
+export interface ProgressFeed {
+  start(listeners: ProgressListeners): void;
+  stop(): Promise<void>;
+}
+
+/**
+ * The adapter surface. `capabilities` is the frozen v1 contract; the rest is the lifecycle,
+ * admission, progress and history surface the future framework wires HTTP to.
+ */
+export interface OpenAIHarnessAdapter {
+  capabilities(): Capabilities;
+  open(): Promise<AdapterHealth>;
+  close(): Promise<void>;
+  health(): AdapterHealth;
+  ready(): boolean;
+  submit(requestId: string, prompt: string, aggregateId?: string): Promise<SubmitResult>;
+  status(submissionId: number): Promise<SubmissionStatus>;
+  progress(submissionId: number): Promise<ProgressFeed>;
+  toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage>;
+  prepareSleep(): Promise<AdapterHealth>;
+  wake(): Promise<AdapterHealth>;
+}
+
+/** A tool result captured by {@link ToolCallSink} before it is bounded and persisted. */
+export interface CapturedToolCall {
+  callId: string;
+  name: string;
+  arguments: ProtocolObject;
+  status: ToolCallStatus;
+  isError: boolean;
+  error: string | null;
+  output: ToolCallContent[];
+  details?: import("../../protocol.js").ProtocolJson;
+  structuredOutput?: import("../../protocol.js").ProtocolJson;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  /** Set when the adapter wrote the tool call to its retained history. */
+  record?: ToolCallRecord;
+}
+
+export interface ToolCallSink {
+  settle(captured: CapturedToolCall): void | Promise<void>;
+}
