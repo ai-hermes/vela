@@ -413,12 +413,13 @@ export const useChatStore = create<ChatState>((set, get) => {
       const env = import.meta.env.VITE_DATA_SOURCE ?? 'auto';
       await useAuthStore.getState().refreshSession();
       const auth = useAuthStore.getState();
+      // A failed session lookup must never replace a real conversation with demo data.
+      if (env !== 'mock' && !auth.backendReachable) {
+        set({ mode: 'vela', ready: true, error: '无法确认登录状态，请检查连接后刷新。未切换到演示数据。' });
+        return;
+      }
       const wantVela = env === 'vela' || (env === 'auto' && !!auth.tenantSession);
       await get().setMode(wantVela ? 'vela' : 'mock');
-      // 控制面不可达导致回落演示数据时，明确告诉用户（避免「怎么还是 mock」的困惑）
-      if (!wantVela && env !== 'mock' && !auth.backendReachable) {
-        set({ error: '未检测到控制面（/api 代理未配置或后端未启动），当前显示演示数据。' });
-      }
     },
 
     setMode: async (mode) => {
