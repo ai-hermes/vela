@@ -78,6 +78,89 @@ helper that returns `length=<code points>`. It drives the deterministic tool/pro
 is never part of the production registry, and the production coding tools are never installed
 for the deterministic model. The old `text_length` tool has been removed entirely.
 
+## Harness adapters (Runtime Protocol v1)
+
+`server.ts` is a **generic HTTP envelope**: it owns authentication, routing, request validation,
+JSON/SSE encoding, Substrate Actor activation and error mapping, and it never imports a
+harness-specific type. The harness behind those routes is selected at process start by
+`VELA_HARNESS_ADAPTER` (default `pi-durable`):
+
+| Value | Implementation | Location |
+| --- | --- | --- |
+| `pi-durable` (default) | wraps the existing `AgentRuntime` | `src/adapters/pi-durable/adapter.ts` |
+| `openai-agents` | `createOpenAIHarnessAdapter(options)`, dynamically loaded | `src/adapters/openai-agents/index.js` (provided separately) |
+
+Both implement the frozen `HarnessAdapter` interface in `src/harness/adapter.ts` and report their
+own `capabilities`. Selecting an unknown value fails at startup. `openai-agents` is loaded with a
+dynamic `import()` so the module is **not** a compile-time dependency: if it is absent or does not
+export the factory, startup fails with a clear error instead of a build failure.
+
+### The adapter seam (`src/harness/adapter.ts`)
+
+The envelope calls only these methods; harness-neutral shapes come from `src/protocol.ts`:
+
+```ts
+interface HarnessAdapter {
+  readonly harnessId: string;
+  capabilities(): ProtocolCapabilities;      // static; must not open the harness
+  open(): Promise<AdapterHealth>;
+  close(): Promise<void>;
+  health(): AdapterHealth;
+  ready(): Promise<void>;                     // /readyz semantics (env/model validation)
+  submit(input): Promise<AdapterSubmission>; // durable admission; `202`
+  status(submissionId): Promise<AdapterSubmission | undefined>;
+  progress(submissionId, signal, emit): Promise<void>; // envelope encodes SSE
+  toolCalls(submissionId, { limit, cursor }): Promise<ToolCallPage>;
+  prepareSleep(): Promise<void>;              // AdapterBusyError -> 409
+  wake(): Promise<void>;
+}
+```
+
+Errors are centralized in the same file and mapped by the envelope: `AdapterBusyError` → `409`,
+`AdapterNotFoundError` → `404`, `AdapterUnsupportedError` → `501`, and any other error → `503` with
+the existing safe-retry body. `answer` is opaque — the shape is adapter-defined and the envelope
+only passes it through; a pi-durable adapter also carries the durable `answerEntry` and record
+fields unchanged.
+
+### Choosing an adapter in a Substrate Actor template
+
+The adapter is part of the harness, not a per-request setting. Put the selection in the Actor
+template environment (see `deploy/substrate/actor-template.json`):
+
+```json
+{ "name": "VELA_HARNESS_ADAPTER", "value": "pi-durable" }
+```
+
+`harnessId` remains the stable `VELA_HARNESS_PREFIX:atespace/actorName` identity. **Switching
+adapter means a new Actor / new harness generation**; history and submissions are not migrated
+between adapters, and an adapter must not be switched inside a live Actor. The adapter is
+constructed (but not opened) at startup, so `/capabilities` is served statically and a Substrate
+`sleeping`/`dormant` Actor is not woken just to answer it.
+
+### Writing a future adapter
+
+1. Implement `HarnessAdapter` and export a side-effect-free factory:
+
+   ```ts
+   createOpenAIHarnessAdapter({ harnessId, connection?, workspaceRoot?, env? }): HarnessAdapter | Promise<HarnessAdapter>
+   ```
+
+   from `runtime/src/adapters/<name>/index.ts` (the envelope passes `workspaceRoot()` and,
+   optionally, a shared `pg` `PoolConfig`). Construction must not require credentials, network or
+   a database connection; those belong in `ready()`/`open()`.
+2. Report a distinct `capabilities().harness` and only claim features the adapter actually
+   supports (`cancel`, `suspend`, `durableResume`, …); unknown/absent features must be honest
+   (`false`/`"none"`), because the control plane keys its UI off them.
+3. Map harness errors onto `AdapterBusyError`/`AdapterNotFoundError`/`AdapterUnsupportedError` and
+   emit the neutral `ToolCallRecord`/progress snapshot shapes from `protocol.ts`.
+4. Add a contract test that drives the envelope (`dist/server.js`) with `VELA_HARNESS_ADAPTER` set,
+   exactly like `test/tool-history.test.ts` does for pi-durable.
+
+`docs/runtime-protocol.md` (v1, frozen) is the written contract; `docs/runtime-adapter-openai-agents.md`
+records the OpenAI Agents research. Tests may point the dynamic import at a throwaway path with
+`VELA_OPENAI_ADAPTER_MODULE` (or pass an `importModule` seam to `createAdapterFromEnv`) to assert a
+clear startup error when the module is missing.
+
 ## AgentGateway models
 
 pi-ai registers all 19 AgentGateway models from the uploaded config, using the
@@ -307,6 +390,11 @@ real side effects and must be validated against a real model before they are tru
 - `VELA_WORKSPACE_ROOT`: root that holds one `<conversationId>` workspace directory per
   conversation; default `$HOME/workspace`. Not a feature switch — set it to a durable volume
   path so workspaces survive suspend/resume.
+- `VELA_HARNESS_ADAPTER`: selects the harness adapter; `pi-durable` (default) or
+  `openai-agents`. Unknown values fail at startup. See "Harness adapters".
+- `VELA_OPENAI_ADAPTER_MODULE`: optional override of the dynamic module specifier used when
+  `VELA_HARNESS_ADAPTER=openai-agents` (default `../adapters/openai-agents/index.js` relative to
+  the compiled envelope). Intended for tests and out-of-tree module locations.
 - `VELA_MODEL_PROVIDER`: defaults to `vela`; set `agentgateway` for real
   models. Rejected when `VELA_LLM_BASE_URL` is set.
 - `VELA_MODEL_ID`: AgentGateway defaults to `gpt-6-astra`; must be a

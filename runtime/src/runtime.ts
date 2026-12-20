@@ -15,7 +15,15 @@ import { workspaceRoot } from "./config.js";
 import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProviders, selectedModel, type ModelSelection } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 import { createProductionRegistry } from "./tools.js";
-import { type ProtocolJson, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "./protocol.js";
+import {
+  DEFAULT_AGGREGATE_ID,
+  isValidAggregateId,
+  type ProtocolJson,
+  type ProtocolObject,
+  type ToolCallDiagnostic,
+  type ToolCallPage,
+  type ToolCallRecord,
+} from "./protocol.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -436,13 +444,6 @@ export function fallbackRecord(message: Record<string, unknown>, args: ProtocolO
     truncated: false,
   };
   return boundToolCallRecord(record);
-}
-
-export const DEFAULT_AGGREGATE_ID = "default";
-const AGGREGATE_ID_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
-
-export function isValidAggregateId(value: unknown): value is string {
-  return typeof value === "string" && AGGREGATE_ID_PATTERN.test(value);
 }
 
 /**

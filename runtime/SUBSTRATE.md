@@ -95,6 +95,24 @@ and pointing the variable at it is a follow-up, not part of the checks above.
 The earlier round-trip output `length=N` comes from the deterministic test-only `echo` tool; real
 acceptance must exercise `read`/`write`/`bash`/`codemode` under an AgentGateway model.
 
+## Harness adapter selection
+
+The runtime HTTP envelope (`runtime/src/server.ts`) is adapter-agnostic; `VELA_HARNESS_ADAPTER`
+selects the in-process harness behind it, and `harnessId` stays
+`<VELA_HARNESS_PREFIX>:<atespace>/<actorName>`:
+
+- `pi-durable` (default): the reference implementation in
+  `runtime/src/adapters/pi-durable/adapter.ts`. Set it explicitly in the Actor template, or omit
+  it, for the current behaviour.
+- `openai-agents`: dynamically loads `runtime/src/adapters/openai-agents/index.js` and calls
+  `createOpenAIHarnessAdapter(options)`. It needs its own Actor template/image plus per-Actor
+  egress/Secret handling; the module is not a build-time dependency.
+
+The adapter is **part of the harness**: switching adapters means a new Actor/harness generation,
+never a hot switch inside a live Actor, and history/submissions are not migrated. The adapter is
+constructed but not opened at startup, so `/readyz` remains the only wakeup path and
+`/capabilities` is still served statically.
+
 ## Retired patches
 
 The earlier snapshots (`b5c09f0` and the local bundle built from it) needed
