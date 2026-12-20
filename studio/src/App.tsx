@@ -17,7 +17,7 @@ export default function App() {
 
   useEffect(() => {
     void init();
-    // 探测后端；不可用时各页面回落到演示数据
+    // 探测后端；不可用时显示连接错误
     void useStudio.getState().probe();
   }, [init]);
 

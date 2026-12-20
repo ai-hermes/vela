@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { cn } from 'cn';
 import type { ArtifactDto } from '@/api/studio';
-import { AGENTS, ARTIFACTS } from '@/data/mock';
+import { useChatStore } from '@/stores/chat';
 import type { Artifact } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
@@ -97,14 +97,14 @@ const MAX_PANEL = 640;
 export function ArtifactCenterPage() {
   const studio = useStudio();
   const remote = studio.available;
+  const agents = useChatStore((s) => s.agents);
 
-  const [localArtifacts, setLocalArtifacts] = useState<Artifact[]>(ARTIFACTS);
   const [tab, setTab] = useState('all');
   const [kind, setKind] = useState('all');
   const [agent, setAgent] = useState('all');
   const [query, setQuery] = useState('');
   const [sortDesc, setSortDesc] = useState(true);
-  const [selectedId, setSelectedId] = useState<string | null>(ARTIFACTS[0].id);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [width, setWidth] = useState(420);
   const [panelOpen, setPanelOpen] = useState(true);
   const [pendingDelete, setPendingDelete] = useState<Artifact | null>(null);
@@ -123,18 +123,7 @@ export function ArtifactCenterPage() {
     });
   }, [remote, tab, kind, agent, query, sortDesc]);
 
-  const visible = useMemo(() => {
-    if (remote) return studio.artifacts.map(toUiArtifact);
-    const list = localArtifacts.filter((item) => {
-      if (tab === 'favorites' && !item.favorite) return false;
-      if (tab === 'archived' && !item.archived) return false;
-      if (tab === 'all' && item.archived) return false;
-      if (kind !== 'all' && item.kind !== kind) return false;
-      if (query.trim() && !item.name.toLowerCase().includes(query.trim().toLowerCase())) return false;
-      return true;
-    });
-    return sortDesc ? list : [...list].reverse();
-  }, [remote, studio.artifacts, localArtifacts, tab, kind, query, sortDesc]);
+  const visible = useMemo(() => studio.artifacts.map(toUiArtifact), [studio.artifacts]);
 
   const selected = visible.find((item) => item.id === selectedId) ?? null;
 
@@ -144,20 +133,10 @@ export function ArtifactCenterPage() {
   };
 
   const toggle = async (id: string, patch: Partial<Artifact>) => {
-    if (remote) {
-      await useStudio.getState().patchArtifact(id, patch as Record<string, unknown>);
-      return;
-    }
-    setLocalArtifacts((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+    if (remote) await useStudio.getState().patchArtifact(id, patch as Record<string, unknown>);
   };
-
   const remove = async (id: string) => {
-    if (remote) {
-      await useStudio.getState().deleteArtifact(id);
-    } else {
-      setLocalArtifacts((prev) => prev.filter((item) => item.id !== id));
-    }
-    if (selectedId === id) setSelectedId(null);
+    if (remote && await useStudio.getState().deleteArtifact(id) && selectedId === id) setSelectedId(null);
   };
 
   const startDrag = (event: React.PointerEvent) => {
@@ -184,7 +163,7 @@ export function ArtifactCenterPage() {
         <PageContainer>
           <PageHeader title="产物中心" subtitle="为你管理所有历史对话中生成的产物" />
 
-          <div className="flex h-[38px] items-center justify-between gap-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <UnderlineTabs
               ink="fixed"
               items={[
@@ -196,7 +175,7 @@ export function ArtifactCenterPage() {
               onValueChange={setTab}
             />
 
-            <div className="flex items-center gap-3">
+            <div className="flex max-w-full flex-wrap items-center gap-3">
               <Select value={kind} onValueChange={setKind}>
                 <SelectTrigger className="h-8 w-[180px] rounded-lg" aria-label="按类型筛选">
                   <SelectValue />
@@ -216,14 +195,14 @@ export function ArtifactCenterPage() {
                     <span className="truncate">
                       {agent === 'all'
                         ? '全部智能体'
-                        : (AGENTS.find((item) => item.id === agent)?.name ?? '全部智能体')}
+                        : (agents.find((item) => item.id === agent)?.name ?? '全部智能体')}
                     </span>
                     <ChevronDown className="size-4 opacity-70" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-[200px]">
                   <DropdownMenuItem onSelect={() => setAgent('all')}>全部智能体</DropdownMenuItem>
-                  {AGENTS.map((item) => (
+                  {agents.map((item) => (
                     <DropdownMenuItem key={item.id} onSelect={() => setAgent(item.id)}>
                       {item.name}
                     </DropdownMenuItem>
@@ -412,7 +391,7 @@ export function ArtifactCenterPage() {
           }
         }}
       >
-        <SheetContent side="right" className="w-[min(90vw,420px)] p-0 lg:hidden">
+        <SheetContent side="right" showCloseButton={false} className="w-[min(90vw,420px)] p-0 lg:hidden">
           <SheetHeader className="sr-only">
             <SheetTitle>{selected?.name ?? '产物详情'}</SheetTitle>
             <SheetDescription>产物详情</SheetDescription>

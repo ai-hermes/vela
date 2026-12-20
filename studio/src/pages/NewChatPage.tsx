@@ -5,7 +5,6 @@ import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
 import { Hero } from '@/components/chat/Hero';
 import { PromptComposer } from '@/components/chat/PromptComposer';
-import { SceneChips } from '@/components/chat/SceneChips';
 import { TemplateSection } from '@/components/chat/TemplateSection';
 
 export function NewChatPage() {
@@ -47,7 +46,7 @@ export function NewChatPage() {
   if (!agent) {
     return (
       <div className="flex h-full items-center justify-center text-sm leading-[22px] text-muted-foreground">
-        {ready ? '当前没有可用的智能体' : '加载中…'}
+        {!ready ? '正在连接…' : error ?? '当前没有可用的智能体'}
       </div>
     );
   }
@@ -73,7 +72,6 @@ export function NewChatPage() {
             onModeChange={setMode}
           />
         </div>
-        <SceneChips />
       </div>
 
       <div className="scrollbar w-full max-w-[1020px] overflow-x-auto px-3">

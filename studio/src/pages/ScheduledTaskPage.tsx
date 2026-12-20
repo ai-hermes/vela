@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronUp, LayoutGrid, List, Pause, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { cn } from 'cn';
 import type { RunDto, ScheduledTaskDto } from '@/api/studio';
-import { RUN_RECORDS, SCHEDULED_TASKS, SCHEDULED_TEMPLATES } from '@/data/mock';
 import type { RunRecord, ScheduledTask, ScheduledTemplate } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useStudio } from '@/stores/studio';
@@ -111,7 +110,6 @@ export function ScheduledTaskPage() {
   const [query, setQuery] = useState('');
   const [agentFilter, setAgentFilter] = useState('all');
   const [view, setView] = useState<'grid' | 'list'>('list');
-  const [localTasks, setLocalTasks] = useState<ScheduledTask[]>(SCHEDULED_TASKS);
   const [pendingDelete, setPendingDelete] = useState<ScheduledTask | null>(null);
 
   const remote = studio.available;
@@ -120,9 +118,9 @@ export function ScheduledTaskPage() {
     if (remote) void useStudio.getState().loadScheduled();
   }, [remote]);
 
-  const templates: ScheduledTemplate[] = remote ? studio.scheduledTemplates : SCHEDULED_TEMPLATES;
-  const tasks: ScheduledTask[] = remote ? studio.tasks.map(toUiTask) : localTasks;
-  const runs: RunRecord[] = remote ? studio.runs.map(toUiRun) : RUN_RECORDS;
+  const templates: ScheduledTemplate[] = studio.scheduledTemplates;
+  const tasks: ScheduledTask[] = studio.tasks.map(toUiTask);
+  const runs: RunRecord[] = studio.runs.map(toUiRun);
 
   const visible = useMemo(() => {
     return tasks.filter((task) => {
@@ -140,58 +138,19 @@ export function ScheduledTaskPage() {
   }, [tasks, agents]);
 
   const createDraft = async () => {
-    if (remote) {
-      const agent = agents.find((item) => item.id === agentId) ?? agents[0];
-      await useStudio.getState().createTask({
-        name: '未命名定时任务',
-        agentId: agent?.id ?? 'default-agent',
-        agentName: agent?.name,
-        cron: '0 9 * * *',
-        prompt: '执行定时任务：未命名定时任务',
-      });
-      setTab('tasks');
-      setView('list');
-      return;
-    }
-    const draft: ScheduledTask = {
-      id: `task-${Date.now()}`,
-      name: '未命名定时任务',
-      agent: agents[0]?.name ?? 'Vela 数据助手',
-      cron: '每天 09:00',
-      lastRun: '—',
-      status: 'paused',
-      nextRun: '—',
-    };
-    setLocalTasks((prev) => [draft, ...prev]);
-    setTab('tasks');
-    setView('list');
+    const agent = agents.find((item) => item.id === agentId) ?? agents[0];
+    if (!remote || !agent) return;
+    const saved = await useStudio.getState().createTask({name: '未命名定时任务', agentId: agent.id,
+      agentName: agent.name, cron: '0 9 * * *', prompt: '执行定时任务：未命名定时任务'});
+    if (saved) { setTab('tasks'); setView('list'); }
   };
-
   const togglePause = async (task: ScheduledTask) => {
-    if (remote) {
-      const dto = studio.tasks.find((item) => item.id === task.id);
-      await useStudio.getState().patchTask(task.id, { status: dto?.enabled === false ? 'active' : 'paused' });
-      return;
-    }
-    setLocalTasks((prev) =>
-      prev.map((item) =>
-        item.id === task.id
-          ? {
-              ...item,
-              status: item.status === 'paused' ? 'success' : 'paused',
-              nextRun: item.status === 'paused' ? '—' : '明天 09:00',
-            }
-          : item,
-      ),
-    );
+    if (!remote) return;
+    const dto = studio.tasks.find((item) => item.id === task.id);
+    await useStudio.getState().patchTask(task.id, {status: dto?.enabled === false ? 'active' : 'paused'});
   };
-
   const remove = async (task: ScheduledTask) => {
-    if (remote) {
-      await useStudio.getState().deleteTask(task.id);
-      return;
-    }
-    setLocalTasks((prev) => prev.filter((item) => item.id !== task.id));
+    if (remote) await useStudio.getState().deleteTask(task.id);
   };
 
   const runNow = async (task: ScheduledTask) => {
@@ -223,7 +182,7 @@ export function ScheduledTaskPage() {
       />
 
       {showTemplates && (
-        <div className="grid grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {templates.map((template) => (
             <button
               key={template.id}
@@ -246,7 +205,7 @@ export function ScheduledTaskPage() {
       )}
 
       <div className="flex flex-col gap-2.5">
-        <div className="flex h-[42px] items-center justify-between gap-4 pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-2.5">
           <UnderlineTabs
             items={[
               { value: 'tasks', label: '任务列表' },
@@ -257,8 +216,8 @@ export function ScheduledTaskPage() {
             className="gap-8"
           />
 
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-3">
+            <div className="flex max-w-full flex-wrap items-center gap-2">
               <div className="flex h-8 w-14 items-center rounded-lg bg-muted p-0.5" role="group" aria-label="视图">
                 <Button
                   variant={view === 'grid' ? 'default' : 'ghost'}
@@ -308,7 +267,7 @@ export function ScheduledTaskPage() {
               </Select>
             </div>
 
-            <Button variant="dark" size="pill" onClick={() => void createDraft()} disabled={studio.busy}>
+            <Button variant="dark" size="pill" onClick={() => void createDraft()} disabled={studio.busy || !remote || agents.length === 0}>
               <Plus className="size-4" />
               新建定时任务
             </Button>
@@ -393,7 +352,7 @@ export function ScheduledTaskPage() {
               data={visible}
             />
           ) : (
-            <div className="grid grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
               {visible.map((task) => (
                 <div key={task.id} className="surface-card p-4">
                   <div className="flex items-start justify-between gap-2">

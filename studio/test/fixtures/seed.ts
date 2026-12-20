@@ -1,12 +1,11 @@
-import type { Db } from './db.ts';
+import type { Db } from '../../server/db.ts';
 import {
   ARTIFACTS,
   RUN_RECORDS,
   SCHEDULED_TASKS,
-  SCHEDULED_TEMPLATES,
   SKILLS,
   TEMPLATES,
-} from '../src/data/mock.ts';
+} from './data.ts';
 
 /**
  * 首次启动时用前端 mock 数据播种，保证页面一上来就有内容。
@@ -154,4 +153,4 @@ function parseInstalls(value: string): number {
   return Math.round(base);
 }
 
-export const SCHEDULED_TEMPLATE_SEED = SCHEDULED_TEMPLATES;
+

@@ -1,7 +1,4 @@
-/**
- * 数据模型 —— 当前由 mock 提供；未来接入 Vela control-plane 时替换 data/mock.ts 的实现即可，
- * 组件层只依赖这里的类型。映射建议见 README「接入 Vela」。
- */
+/** Server-backed view models used by Studio. */
 
 export interface Agent {
   id: string;

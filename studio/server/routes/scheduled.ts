@@ -12,7 +12,6 @@ import {
 } from '../http.ts';
 import { describeCron, isValidCron, nextRun } from '../cron.ts';
 import { getRun, getTask, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
-import { SCHEDULED_TEMPLATE_SEED } from '../seed.ts';
 import { assertAggregateId, iso, type RouteContext } from '../route-context.ts';
 
 const TASK_FIELDS = ['name', 'agentId', 'agentName', 'cron', 'prompt', 'aggregateId', 'status'] as const;
@@ -87,7 +86,7 @@ export async function scheduledRoutes(
 
   if (head === 'templates' && !rawId) {
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
-    sendJson(res, 200, { items: SCHEDULED_TEMPLATE_SEED });
+    sendJson(res, 200, { items: [] });
     return;
   }
 

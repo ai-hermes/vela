@@ -7,8 +7,6 @@ import {
   type ProgressTool,
   type VelaRequest,
 } from '@/api/types';
-import { AGENTS, INITIAL_SESSIONS } from '@/data/mock';
-import { mockStream, type StreamEvent } from '@/data/stream';
 import {
   agentFromVela,
   formatTimestamp,
@@ -26,7 +24,7 @@ import type { Agent, AssistantMessage, Block, Message, Session } from '@/data/ty
 import { useAuthStore } from './auth';
 import { useUiStore } from './ui';
 
-export type DataSourceMode = 'mock' | 'vela';
+export type DataSourceMode = 'vela';
 
 interface ChatState {
   mode: DataSourceMode;
@@ -96,95 +94,6 @@ function errorText(error: unknown): string {
 }
 
 export const useChatStore = create<ChatState>((set, get) => {
-  /* ------------------------------ mock 流式 ------------------------------ */
-
-  const runMock = (sessionId: string, messageId: string, prompt: string) => {
-    controller?.abort();
-    controller = new AbortController();
-    const signal = controller.signal;
-    set({ streamingSessionId: sessionId, error: null });
-
-    const onEvent = (event: StreamEvent) => {
-      set((state) => ({
-        sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => {
-          switch (event.type) {
-            case 'block':
-              return { ...message, blocks: [...message.blocks, event.block] };
-            case 'step':
-              return {
-                ...message,
-                blocks: message.blocks.map((block) =>
-                  block.id === event.blockId && block.type === 'thinking'
-                    ? { ...block, steps: [...block.steps, event.step] }
-                    : block,
-                ),
-              };
-            case 'step-done':
-              return {
-                ...message,
-                blocks: message.blocks.map((block) =>
-                  block.id === event.blockId && block.type === 'thinking'
-                    ? {
-                        ...block,
-                        steps: block.steps.map((step) =>
-                          step.id === event.stepId ? { ...step, done: true } : step,
-                        ),
-                      }
-                    : block,
-                ),
-              };
-            case 'delta':
-              return {
-                ...message,
-                blocks: message.blocks.map((block) => {
-                  if (block.id !== event.blockId) return block;
-                  if (block.type === 'sql') return { ...block, code: block.code + event.delta };
-                  if (block.type === 'answer') {
-                    return { ...block, markdown: block.markdown + event.delta };
-                  }
-                  return block;
-                }),
-              };
-            case 'block-done':
-              return {
-                ...message,
-                blocks: message.blocks.map((block) =>
-                  block.id === event.blockId && (block.type === 'sql' || block.type === 'answer')
-                    ? { ...block, done: true }
-                    : block,
-                ),
-              };
-            case 'done':
-              return { ...message, status: 'done' };
-            default:
-              return message;
-          }
-        }),
-      }));
-    };
-
-    void mockStream(prompt, onEvent, signal)
-      .catch(() => {
-        set((state) => ({
-          sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => ({
-            ...message,
-            status: 'done',
-          })),
-        }));
-      })
-      .finally(() => {
-        set((state) => ({
-          streamingSessionId:
-            state.streamingSessionId === sessionId ? null : state.streamingSessionId,
-          sessions: patchSession(state.sessions, sessionId, (session) => ({
-            ...session,
-            status: 'idle',
-            updatedAt: nowLabel(),
-          })),
-        }));
-      });
-  };
-
   /* ------------------------------ Vela 流式 ------------------------------ */
 
   const streamHandlers = (sessionId: string, messageId: string) => {
@@ -401,50 +310,32 @@ export const useChatStore = create<ChatState>((set, get) => {
   };
 
   return {
-    mode: 'mock',
+    mode: 'vela',
     ready: false,
-    agents: AGENTS,
-    sessions: INITIAL_SESSIONS,
+    agents: [],
+    sessions: [],
     streamingSessionId: null,
     loadingSessionId: null,
     error: null,
 
     init: async () => {
-      const env = import.meta.env.VITE_DATA_SOURCE ?? 'auto';
       await useAuthStore.getState().refreshSession();
       const auth = useAuthStore.getState();
-      // A failed session lookup must never replace a real conversation with demo data.
-      if (env !== 'mock' && !auth.backendReachable) {
-        set({ mode: 'vela', ready: true, error: '无法确认登录状态，请检查连接后刷新。未切换到演示数据。' });
+      if (!auth.backendReachable || !auth.tenantSession) {
+        set({ ready: true, agents: [], sessions: [], error: auth.backendReachable
+          ? '请先在「数据源与账号」登录。'
+          : '无法连接 Vela 控制面，请检查连接后重试。' });
         return;
       }
-      const wantVela = env === 'vela' || (env === 'auto' && !!auth.tenantSession);
-      await get().setMode(wantVela ? 'vela' : 'mock');
+      await get().setMode('vela');
     },
 
-    setMode: async (mode) => {
+    setMode: async () => {
       controller?.abort();
       for (const subscription of activeStreams.values()) subscription.abort();
-      if (mode === 'mock') {
-        set({
-          mode: 'mock',
-          ready: true,
-          agents: AGENTS,
-          sessions: INITIAL_SESSIONS,
-          streamingSessionId: null,
-          error: null,
-        });
-        ensureAgent(AGENTS);
-        return;
-      }
-
-      set({ mode: 'vela', ready: false, error: null, sessions: [], streamingSessionId: null });
-      try {
-        await loadVela();
-      } catch (error) {
-        // 不静默回落演示数据：保留 Vela 模式并提示错误，用户可在「数据源与账号」里重试或手动切回。
-        set({ mode: 'vela', ready: true, error: `无法接入 Vela：${errorText(error)}` });
-      }
+      set({ mode: 'vela', ready: false, error: null, agents: [], sessions: [], streamingSessionId: null });
+      try { await loadVela(); }
+      catch (error) { set({ ready: true, error: `无法接入 Vela：${errorText(error)}` }); }
     },
 
     refreshHistory: async () => {
@@ -500,23 +391,6 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     startSession: async (prompt, agentId) => {
-      if (get().mode === 'mock') {
-        const id = uid('s');
-        const session: Session = {
-          id,
-          agentId,
-          title: prompt.trim().slice(0, 28) || '新对话',
-          updatedAt: nowLabel(),
-          status: 'running',
-          messages: [],
-          hydrated: true,
-        };
-        set((state) => ({ sessions: [session, ...state.sessions] }));
-        const messageId = appendTurn(id, prompt);
-        runMock(id, messageId, prompt);
-        return id;
-      }
-
       const aggregateId = newAggregateId();
       const session: Session = {
         id: aggregateId,
@@ -538,10 +412,6 @@ export const useChatStore = create<ChatState>((set, get) => {
       const session = get().sessions.find((item) => item.id === sessionId);
       if (!session) return;
       const messageId = appendTurn(sessionId, prompt);
-      if (get().mode === 'mock') {
-        runMock(sessionId, messageId, prompt);
-        return;
-      }
       void runVela(
         sessionId,
         messageId,

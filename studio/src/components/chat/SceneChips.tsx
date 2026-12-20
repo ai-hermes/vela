@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
-import { SCENE_CHIPS } from '@/data/mock';
+import { SCENE_CHIPS } from '@/data/options';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,

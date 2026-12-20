@@ -24,7 +24,7 @@ interface AccountDialogProps {
  * 账号 / 数据源面板：
  * - 用 tenant API key 登录控制面（cookie 会话 + CSRF），登录后切到 Vela 数据源
  * - 也可登录 admin（当前版本仅用于持有会话，admin 接口尚未接入页面）
- * - 未登录时保持演示数据
+ * - 未登录时显示登录状态
  */
 export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
   const tenantSession = useAuthStore((s) => s.tenantSession);
@@ -34,7 +34,6 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
   const loginAdmin = useAuthStore((s) => s.loginAdmin);
   const logout = useAuthStore((s) => s.logout);
 
-  const mode = useChatStore((s) => s.mode);
   const chatError = useChatStore((s) => s.error);
   const setMode = useChatStore((s) => s.setMode);
 
@@ -69,7 +68,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
         <DialogHeader>
           <DialogTitle>数据源与账号</DialogTitle>
           <DialogDescription>
-            当前数据源：{mode === 'vela' ? 'Vela 控制面' : '演示数据（mock）'}
+            数据源：Vela 控制面
             {backendReachable ? '' : ' · 未检测到控制面（/api 代理未配置或后端未启动）'}
           </DialogDescription>
         </DialogHeader>
@@ -98,7 +97,8 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                   onClick={() =>
                     void run(async () => {
                       await logout('tenant');
-                      await setMode('mock');
+                      useChatStore.getState().abort();
+                      useChatStore.setState({ agents: [], sessions: [], error: '请先登录。' });
                     })
                   }
                 >
@@ -210,21 +210,8 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
         </div>
 
         <DialogFooter>
-          {mode === 'vela' ? (
-            <Button variant="ghost" size="pill" disabled={busy} onClick={() => void run(() => setMode('mock'))}>
-              切回演示数据
-            </Button>
-          ) : (
-            <Button
-              variant="ghost"
-              size="pill"
-              disabled={busy || !tenantSession}
-              title={tenantSession ? undefined : '需要先登录 tenant'}
-              onClick={() => void run(() => setMode('vela'))}
-            >
-              使用 Vela 数据源
-            </Button>
-          )}
+          <Button variant="ghost" size="pill" disabled={busy || !tenantSession}
+            onClick={() => void run(() => setMode('vela'))}>重新连接</Button>
           <Button variant="dark" size="pill" onClick={() => onOpenChange(false)}>
             完成
           </Button>

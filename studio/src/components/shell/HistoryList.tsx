@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { Filter, Loader2, MoreHorizontal, Trash2 } from 'lucide-react';
-import { HISTORY_FILTERS } from '@/data/mock';
+import { HISTORY_FILTERS } from '@/data/options';
 import type { Session } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';

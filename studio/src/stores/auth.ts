@@ -18,7 +18,7 @@ interface AuthState {
   tenantSession: TenantSession | null;
   adminSession: AdminSession | null;
   loading: boolean;
-  /** 控制面是否可达（/auth/session 成功返回）。不可达时前端停留在演示数据。 */
+  /** 控制面是否可达（/auth/session 成功返回）。不可达时显示连接错误。 */
   backendReachable: boolean;
   refreshSession: () => Promise<void>;
   loginTenant: (apiKey: string) => Promise<void>;
@@ -45,7 +45,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         syncCSRFTokens(tenant, admin);
         set({ tenantSession: tenant, adminSession: admin, loading: false, backendReachable: true });
       } catch {
-        // 控制面不可达或代理未配置：保持演示数据，不清空已有内存会话。
+        // 控制面不可达或代理未配置：显示连接失败，不清空已有内存会话。
         set({ loading: false, backendReachable: false });
       }
     })().finally(() => {

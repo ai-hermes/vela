@@ -1,6 +1,5 @@
 import { createServer } from 'node:http';
 import { openDb } from './db.ts';
-import { seedIfEmpty } from './seed.ts';
 import { createApp } from './app.ts';
 import { startScheduler } from './scheduler.ts';
 
@@ -34,7 +33,6 @@ const config = {
 };
 
 const db = await openDb({ connectionString: config.databaseUrl, schema: config.schema });
-await seedIfEmpty(db);
 
 const app = createApp({
   db,

@@ -37,7 +37,7 @@ function UserMessageItem({ message }: { message: UserMessage }) {
             >
               复制问题
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => toast('编辑问题（演示）')}>编辑问题</DropdownMenuItem>
+            <DropdownMenuItem disabled>编辑问题尚未接入</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

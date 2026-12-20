@@ -1,4 +1,4 @@
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation } from 'react-router-dom';
 import { ChevronDown, Pencil, Share2, SlidersHorizontal, Users } from 'lucide-react';
 import { cn } from 'cn';
 import { useChatStore } from '@/stores/chat';
@@ -15,7 +15,6 @@ import { ThemeToggle } from '@/components/theme-toggle';
  */
 export function AppHeader() {
   const location = useLocation();
-  const navigate = useNavigate();
   const agentId = useUiStore((s) => s.agentId);
   const agents = useChatStore((s) => s.agents);
   const agent = agents.find((a) => a.id === agentId) ?? agents[0];
@@ -30,11 +29,11 @@ export function AppHeader() {
       {isChatRoute && (
         <TooltipProvider delayDuration={200}>
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <Button variant="outline" size="pill" className="max-w-[220px]" title={agent.name}>
-              <span className="truncate">{agent.name}</span>
-              {agent.isolationPolicy && (
+            <Button variant="outline" size="pill" className="max-w-[220px]" title={(agent?.name ?? 'Vela Studio')}>
+              <span className="truncate">{(agent?.name ?? 'Vela Studio')}</span>
+              {agent?.isolationPolicy && (
                 <Badge variant="secondary" className="text-[10px]">
-                  {agent.isolationPolicy === 'dedicated' ? '独立 Actor' : '共享 Actor'}
+                  {agent?.isolationPolicy === 'dedicated' ? '独立 Actor' : '共享 Actor'}
                 </Badge>
               )}
               <ChevronDown className="size-3.5 opacity-70" />
@@ -45,12 +44,12 @@ export function AppHeader() {
                   variant="outline"
                   size="icon-sm"
                   aria-label="编辑智能体"
-                  onClick={() => navigate('/')}
+                  disabled
                 >
                   <Pencil className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>编辑智能体</TooltipContent>
+              <TooltipContent>编辑智能体尚未接入</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -58,12 +57,12 @@ export function AppHeader() {
                   variant="outline"
                   size="icon-sm"
                   aria-label="协作成员"
-                  onClick={() => navigate('/skills')}
+                  disabled
                 >
                   <Users className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>协作成员</TooltipContent>
+              <TooltipContent>协作成员尚未接入</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -71,12 +70,12 @@ export function AppHeader() {
                   variant="outline"
                   size="icon-sm"
                   aria-label="会话设置"
-                  onClick={() => navigate('/scheduled')}
+                  disabled
                 >
                   <SlidersHorizontal className="size-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>会话设置</TooltipContent>
+              <TooltipContent>会话设置尚未接入</TooltipContent>
             </Tooltip>
           </div>
         </TooltipProvider>

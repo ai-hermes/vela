@@ -10,7 +10,7 @@ import {
 } from '@/api/studio';
 
 interface StudioState {
-  /** BFF 是否可用；不可用时页面回落到演示数据 */
+  /** BFF 是否可用；不可用时显示连接错误 */
   available: boolean;
   probed: boolean;
   busy: boolean;
@@ -107,10 +107,11 @@ export const useStudio = create<StudioState>((set, get) => {
     probe: async () => {
       if (get().probed) return get().available;
       try {
-        await studioApi.health();
+        const health = await studioApi.health();
+        if (health?.status !== 'ok' || !health.schema) throw new Error('Invalid Studio health response');
         set({ available: true, probed: true, error: null });
       } catch {
-        set({ available: false, probed: true });
+        set({ available: false, probed: true, error: '无法连接 Studio 后端，请检查服务后重试。' });
       }
       return get().available;
     },

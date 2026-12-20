@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, Globe, Settings, Sparkles } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth';
-import { useChatStore } from '@/stores/chat';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -23,11 +22,10 @@ interface UserFooterProps {
 
 /**
  * 底部用户区：头像 + 姓名 + 数据源标记 + 图标组 + 语言。
- * 点击左侧区域打开「数据源与账号」面板（登录 Vela / 切回演示数据）。
+ * 点击左侧区域打开「数据源与账号」面板（登录与管理 Vela 账号）。
  */
 export function UserFooter({ collapsed = false }: UserFooterProps) {
   const [open, setOpen] = useState(false);
-  const mode = useChatStore((s) => s.mode);
   const tenantId = useAuthStore((s) => s.tenantSession?.tenantId);
   const navigate = useNavigate();
 
@@ -51,7 +49,7 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
               variant="secondary"
               className="ml-auto shrink-0 group-data-[collapsible=icon]:hidden"
             >
-              {mode === 'vela' ? (tenantId ?? 'Vela') : '演示数据'}
+              {tenantId ?? '未登录'}
             </Badge>
           </SidebarMenuButton>
         </SidebarMenuItem>

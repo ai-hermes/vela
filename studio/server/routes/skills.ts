@@ -11,7 +11,6 @@ import {
   sendJson,
   sendNoContent,
 } from '../http.ts';
-import { SKILL_CATEGORIES } from '../../src/data/mock.ts';
 import { formatInstalls, iso, num, type RouteContext } from '../route-context.ts';
 
 interface SkillRow {
@@ -99,8 +98,8 @@ export async function skillRoutes(
     const rows = await ctx.db.query<{ tag: string }>(
       `SELECT DISTINCT jsonb_array_elements_text(tags) AS tag FROM skills ORDER BY tag`,
     );
-    const seen = new Set<string>(SKILL_CATEGORIES);
-    const items: string[] = [...SKILL_CATEGORIES];
+    const seen = new Set<string>();
+    const items: string[] = [];
     for (const row of rows) {
       if (!seen.has(row.tag)) {
         seen.add(row.tag);

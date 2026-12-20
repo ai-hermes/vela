@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { LayoutGrid, List, Plus, Search, Sparkles, Users } from 'lucide-react';
 import { cn } from 'cn';
 import type { TemplateDto } from '@/api/studio';
-import { TEMPLATES } from '@/data/mock';
 import type { PromptTemplate } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { Button } from '@/components/ui/button';
@@ -52,7 +51,6 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
   const studio = useStudio();
   const remote = studio.available;
 
-  const [localTemplates, setLocalTemplates] = useState<PromptTemplate[]>(TEMPLATES);
   const [tab, setTab] = useState('all');
   const [query, setQuery] = useState('');
   const [compact, setCompact] = useState(false);
@@ -63,44 +61,12 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
     void useStudio.getState().loadTemplates({ tab, q: query.trim() || undefined });
   }, [remote, tab, query]);
 
-  const visible = remote
-    ? studio.templates.map(toUiTemplate)
-    : localTemplates.filter((template) => {
-        if (tab === 'featured' && !template.featured) return false;
-        if (tab === 'favorited' && !template.favorited) return false;
-        if (tab === 'mine' && !template.mine) return false;
-        if (query.trim()) {
-          const q = query.trim().toLowerCase();
-          return (
-            template.title.toLowerCase().includes(q) || template.summary.toLowerCase().includes(q)
-          );
-        }
-        return true;
-      });
-
+  const visible = studio.templates.map(toUiTemplate);
   const createDraft = async () => {
-    if (remote) {
-      await useStudio.getState().createTemplate({
-        title: '未命名模板',
-        summary: '点击填充到输入框后继续编辑',
-        category: '数据分析',
-      });
-      setTab('mine');
-      return;
-    }
-    const draft: PromptTemplate = {
-      id: `tpl-${Date.now()}`,
-      title: '未命名模板',
-      summary: '点击填充到输入框后继续编辑',
-      category: '数据分析',
-      uses: 0,
-      author: '我',
-      favorited: false,
-      mine: true,
-      featured: false,
-    };
-    setLocalTemplates((prev) => [draft, ...prev]);
-    setTab('mine');
+    if (!remote) return;
+    const saved = await useStudio.getState().createTemplate({title: '未命名模板',
+      summary: '点击填充到输入框后继续编辑', category: '数据分析'});
+    if (saved) setTab('mine');
   };
 
   const pick = (template: PromptTemplate) => {

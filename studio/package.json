@@ -12,8 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
     "preview": "vite preview",
-    "server": "node server/index.ts",
-    "server:fake": "node scripts/fake-vela.mjs"
+    "server": "node server/index.ts"
   },
   "dependencies": {
     "@radix-ui/react-alert-dialog": "1.1.6",

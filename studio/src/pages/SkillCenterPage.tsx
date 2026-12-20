@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BadgeCheck, BookOpen, ChevronDown, Search } from 'lucide-react';
 import { cn } from 'cn';
 import type { SkillDto } from '@/api/studio';
-import { SKILL_CATEGORIES, SKILLS } from '@/data/mock';
 import type { Skill } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader } from '@/components/common/Page';
@@ -100,8 +99,7 @@ export function SkillCenterPage() {
   const [tab, setTab] = useState('all');
   const [category, setCategory] = useState<string>('所有场景');
   const [query, setQuery] = useState('');
-  const [count, setCount] = useState(PAGE_SIZE);
-  const [loading, setLoading] = useState(false);
+  const loading = studio.busy;
   const sentinelRef = useRef<HTMLDivElement>(null);
 
   // Vela 模式：筛选与分页都交给后端
@@ -115,30 +113,10 @@ export function SkillCenterPage() {
     });
   }, [remote, tab, category, query]);
 
-  const localFiltered = useMemo(() => {
-    return SKILLS.filter((skill) => {
-      if (tab === 'official' && !skill.official) return false;
-      if (tab === 'featured' && !skill.featured) return false;
-      if (tab === 'mine' && !skill.mine) return false;
-      if (category !== '所有场景' && !skill.tags.includes(category)) return false;
-      if (query.trim()) {
-        const q = query.trim().toLowerCase();
-        return skill.name.toLowerCase().includes(q) || skill.description.toLowerCase().includes(q);
-      }
-      return true;
-    });
-  }, [tab, category, query]);
-
-  useEffect(() => {
-    setCount(PAGE_SIZE);
-  }, [tab, category, query]);
-
-  const visible: Skill[] = remote ? studio.skills.map(toUiSkill) : localFiltered.slice(0, count);
-  const hasMore = remote ? studio.skillsCursor !== null : count < localFiltered.length;
-  const categories = remote && studio.categories.length > 0 ? studio.categories : SKILL_CATEGORIES;
-  const recommended: Skill[] = remote
-    ? studio.recommended.map(toUiSkill)
-    : SKILLS.filter((skill) => skill.featured).slice(0, 5);
+  const visible: Skill[] = studio.skills.map(toUiSkill);
+  const hasMore = studio.skillsCursor !== null;
+  const categories = ['所有场景', ...studio.categories.filter((item) => item !== '所有场景')];
+  const recommended: Skill[] = studio.recommended.map(toUiSkill);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -152,17 +130,13 @@ export function SkillCenterPage() {
             .loadSkills({ tab, category, q: query.trim() || undefined, limit: PAGE_SIZE }, { append: true });
           return;
         }
-        setLoading(true);
-        setTimeout(() => {
-          setCount((value) => value + PAGE_SIZE);
-          setLoading(false);
-        }, 600);
+
       },
       { rootMargin: '160px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMore, remote, tab, category, query, count]);
+  }, [hasMore, remote, tab, category, query]);
 
   const createSkill = async () => {
     if (!remote) return;
@@ -192,14 +166,14 @@ export function SkillCenterPage() {
 
         <section className="flex flex-col gap-3">
           <h2 className="text-base leading-6 font-semibold text-foreground">技能推荐</h2>
-          <div className="grid grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
             {recommended.map((skill) => (
               <SkillCard key={skill.id} skill={skill} compact />
             ))}
           </div>
         </section>
 
-        <div className="flex h-8 items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <UnderlineTabs
             items={[
               { value: 'all', label: '全部' },
@@ -211,7 +185,7 @@ export function SkillCenterPage() {
             onValueChange={setTab}
           />
 
-          <div className="flex items-center gap-3">
+          <div className="flex max-w-full flex-wrap items-center gap-3">
             <div className="relative w-[180px]">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -282,7 +256,7 @@ export function SkillCenterPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {visible.map((skill) => (
             <SkillCard
               key={skill.id}

@@ -3,7 +3,7 @@ import { after, before, describe, test } from 'node:test';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { openDb, type Db } from '../../server/db.ts';
-import { seedIfEmpty } from '../../server/seed.ts';
+import { seedIfEmpty } from '../fixtures/seed.ts';
 import { createApp } from '../../server/app.ts';
 import { startScheduler } from '../../server/scheduler.ts';
 
@@ -92,6 +92,10 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
 
   before(async () => {
     db = await openDb({ connectionString: DATABASE_URL!, schema });
+    for (const table of ['scheduled_tasks', 'scheduled_runs', 'artifacts', 'skills', 'prompt_templates']) {
+      const row = await db.one<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`);
+      assert.equal(row?.n, 0, `${table} must be empty after migration`);
+    }
     await seedIfEmpty(db);
     const app = createApp({
       db,
@@ -122,7 +126,7 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
   test('seeded data is served', async () => {
     const templates = await request('/studio/scheduled/templates');
     assert.equal(templates.status, 200);
-    assert.equal(templates.body.items.length, 4);
+    assert.equal(templates.body.items.length, 0);
 
     const tasks = await request('/studio/scheduled/tasks');
     assert.equal(tasks.status, 200);
@@ -293,7 +297,8 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.ok(recommended.body.items.length > 0 && recommended.body.items.length <= 5);
 
     const categories = await request('/studio/skills/categories');
-    assert.ok(categories.body.items.includes('所有场景'));
+    assert.ok(categories.body.items.includes('数据分析'));
+    assert.ok(!categories.body.items.includes('所有场景'), 'UI filter labels are not persisted categories');
   });
 
   test('prompt templates: create, use, patch, delete', async () => {

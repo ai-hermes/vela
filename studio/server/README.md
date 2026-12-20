@@ -30,7 +30,7 @@ npm run server
 | `STUDIO_SCHEDULER` | on | `off` 关闭进程内调度器 |
 
 启动时自动执行迁移（`server/migrations/*.sql`，记录在 `<schema>.schema_migrations`，用 `pg_advisory_xact_lock` 串行化），
-首次启动用 `src/data/mock.ts` 播种（全部 `ON CONFLICT DO NOTHING`，重复启动不会重复插入）。
+不执行业务数据播种；测试夹具仅在测试环境显式加载。
 
 ## 数据模型
 
@@ -96,5 +96,5 @@ Vela 用打桩 `fetchImpl`，不依赖真实控制面。
 
 - 加表/改表：在 `server/migrations/` 新增 `00N_xxx.sql`（只增不改），重启自动应用。
 - 加资源：`server/routes/` 新增模块，在 `server/app.ts` 的 `switch` 里挂上即可。
-- 多租户隔离：目前资源是全局的（演示阶段）；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
+- 多租户隔离：目前资源是全局的；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
 - 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网。
