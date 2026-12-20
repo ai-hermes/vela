@@ -216,8 +216,8 @@ async function main(): Promise<void> {
   const app = createOpenAIHarnessServer({ adapter });
   const port = Number(process.env.VELA_PORT ?? 8787);
   const host = process.env.VELA_HOST ?? "127.0.0.1";
-  await app.listen(port, host);
-  console.log(JSON.stringify({ event: "listening", harness: adapter.health().harness, port, host }));
+  const bound = await app.listen(port, host);
+  console.log(JSON.stringify({ event: "listening", harness: adapter.health().harness, ...bound }));
   const stop = () => {
     void app.close().finally(() => process.exit(0));
   };
