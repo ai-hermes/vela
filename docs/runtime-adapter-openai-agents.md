@@ -3,7 +3,9 @@
 状态：**spike 已实测**（`@openai/agents@0.24.0`，分支 `spike/openai-agents-adapter`）。
 实现位于 `runtime/src/adapters/openai-agents/`，适配器专属测试位于
 `runtime/test/openai-agents-*.test.ts`（本地 mock Chat Completions，无外网即可跑），并导出
-`createOpenAIHarnessAdapter(options)` 供框架 agent 用 `VELA_HARNESS_ADAPTER=openai-agents` 接线。
+`createOpenAISpikeHarnessAdapter(options)`（原 spike 工厂）与
+`createOpenAIHarnessAdapter(options)`（framework seam 兼容工厂）供框架 agent 用
+`VELA_HARNESS_ADAPTER=openai-agents` 接线（见 §0.8）。
 本文的「调研/待验证」段落保留为历史背景；**以 §0「spike 结果」和 §3/§6 的实测修正为准**。
 引用但不修改 `docs/runtime-protocol.md`（Runtime 中立协议 v1，由 runtime agent 编写/冻结）、
 `docs/api-contract.md`、`docs/dedicated-actors.md`。
@@ -109,6 +111,58 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 ### 0.7 Responses vs Chat Completions（实测降级说明）
 
 adapter 默认 `api="responses"`（`VELA_LLM_API` 不设时），符合任务决策 G。但本地 mock（Node http + SSE）对 Responses 协议过于复杂，**HTTP e2e 测试显式使用 `api="chat_completions"` 降级**（`test/openai-agents-e2e.test.ts`、`test/openai-agents-server.test.ts`）。adapter 到协议的映射代码两条路径共用，只有 SDK Provider 的 `useResponses` 不同；Responses 路径已随生产代码编译与 typecheck，但**真机行为待验证**。
+
+### 0.8 与 framework seam 的兼容工厂（`index.js`）
+
+framework agent 在 `runtime/src/harness/adapter.ts` 冻结了 `HarnessAdapter`（方法
+`capabilities/open/close/health/ready/submit({requestId,aggregateId,prompt})/status/progress/toolCalls/prepareSleep/wake`），
+并在 `VELA_HARNESS_ADAPTER=openai-agents` 时动态 `import("../adapters/openai-agents/index.js")`
+取 `createOpenAIHarnessAdapter(options)`（`AdapterFactoryOptions = {harnessId, env?, workspaceRoot?, connection?}`）。
+本 spike 分支没有该 seam 文件，因此 shim 用**结构类型** `FrameworkCompatibleAdapter` 实现、
+**不 import** `../../harness/adapter.js`。
+
+两个工厂：
+
+| 工厂 | 签名 | 用途 |
+| --- | --- | --- |
+| `createOpenAISpikeHarnessAdapter` | `(options: OpenAIAdapterOptions) => OpenAIHarnessAdapter` | 原 spike 工厂（`adapter.ts` 里 `createOpenAIHarnessAdapter` 的公开别名）；自包含 `server.ts` 与 standalone 测试使用。 |
+| `createOpenAIHarnessAdapter` | `(options?: {harnessId?; env?; workspaceRoot?}) => FrameworkCompatibleAdapter` | framework 动态装载器按名解析的工厂；返回结构化的 seam 面，不 import `harness/adapter.ts`。 |
+
+`FrameworkCompatibleAdapter` 与 seam 对齐：`harnessId` 为只读属性，`ready()` 为 `Promise<void>`，
+`submit` 接收 `{requestId?, aggregateId, prompt}`，`progress(submissionId, signal, emit)` 在流结束 /
+`signal` abort 时 resolve，`toolCalls(submissionId, {limit, cursor})`。
+
+**status 映射**（spike `SubmissionRecord.status` → seam `AdapterSubmission.status`）：
+
+| spike status | 中性 status | 附加字段 |
+| --- | --- | --- |
+| `done` | `done` | `answerEntry = {model:[{provider:"openai-agents", model, content:[{type:"text",text:answer}]}]}`（兼容 control-plane `actorAnswerEntry` 解析） |
+| `running` | `placed` | — |
+| `error` / `interrupted` / `unanswered` | `unanswered` | `reason`（error 文本，非空时） |
+| 其它 | `unanswered` | — |
+
+未知 submission：spike `status()` 抛 `NotFoundError` → shim 返回 `undefined`（seam 约定），
+envelope 据此 404；`progress()` 对未知 id 则抛出 `AdapterNotFoundError`（在发出第一帧前）。
+
+**错误名映射**（framework 的服务器按 `error.name` 映射 HTTP 状态，因此 shim 构造新 `Error` 并设 `name`）：
+
+| spike 错误 | shim `name` | HTTP |
+| --- | --- | --- |
+| `BusyError`（`status=409`） | `AdapterBusyError` | 409 |
+| `UnsupportedError`（`status=501`） | `AdapterUnsupportedError` | 501 |
+| `NotFoundError`（`status=404`） | `AdapterNotFoundError` | 404 |
+| 其它 `AdapterHttpError`（如 `BadRequestError` 400） | `HttpError` + `status` 字段 | 同 `status` |
+| 非 adapter 错误（如 `ConfigError`） | 原样抛出 | envelope 记为 unknown（默认 503） |
+
+`ready()`：`spike.ready()` 为真直接返回，否则抛 `name:"HttpError" status:503`；`open()` 仍是唯一
+读取凭证 / 建连的入口（工厂本身无副作用，`/capabilities` 与 `golden` actor 不需唤醒）。
+
+`env`：`OpenAIAdapterOptions` 新增可选 `env`；`resolveConfig(options, options.env ?? process.env)`
+与 `harnessId` 解析都优先使用它。framework 的 `AdapterFactoryOptions.env` 直接透传，因此测试 /
+多租户可注入配置而不改全局 `process.env`；standalone 测试的既有调用不受影响。
+
+**framework 服务器按名映射**：409/404/501 与 `HttpError.status` 的 HTTP 编码由 framework agent 的
+`runtime/src/server.ts` 负责（本分支不改该文件）；只要 `error.name` 命中上表即可按中立协议返回。
 
 ---
 

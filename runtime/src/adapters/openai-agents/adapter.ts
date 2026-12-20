@@ -1,5 +1,5 @@
 /**
- * `createOpenAIHarnessAdapter` — the spike implementation of the Runtime Protocol v1 harness
+ * `createOpenAISpikeHarnessAdapter` — the spike implementation of the Runtime Protocol v1 harness
  * surface on top of the OpenAI Agents SDK (`@openai/agents@0.24.0`).
  *
  * What this adapter is faithful about:
@@ -179,12 +179,13 @@ function finalAnswer(newItems: RunItem[], finalOutput: unknown): string {
 }
 
 /**
- * Create the adapter. The returned object is the live harness; `open()` must be called before
+ * Create the spike adapter. The returned object is the live harness; `open()` must be called before
  * `submit()`.
  */
-export function createOpenAIHarnessAdapter(options: OpenAIAdapterOptions = {}): OpenAIHarnessAdapter {
+export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = {}): OpenAIHarnessAdapter {
+  const env = options.env ?? process.env;
   const now = options.now ?? (() => Date.now());
-  const harnessId = options.harnessId ?? process.env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
+  const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
   let workspace: WorkspaceStore | undefined;
@@ -221,7 +222,7 @@ export function createOpenAIHarnessAdapter(options: OpenAIAdapterOptions = {}): 
     await dispose();
     state = "opening";
     try {
-      config = resolveConfig(options);
+      config = resolveConfig(options, env);
       applyTracingPolicy();
       workspace = new WorkspaceStore(config.adapterRoot);
       await workspace.resolveConversation(DEFAULT_AGGREGATE_ID, DEFAULT_AGGREGATE_ID).catch(() => undefined);
@@ -637,6 +638,14 @@ export function createOpenAIHarnessAdapter(options: OpenAIAdapterOptions = {}): 
     },
   };
 }
+
+/**
+ * Backwards-compatible alias for {@link createOpenAISpikeHarnessAdapter}, kept so the self-contained
+ * `server.ts` and the standalone adapter tests that import this module directly keep working. The
+ * framework-facing `createOpenAIHarnessAdapter` (structural `HarnessAdapter` seam) lives in
+ * `./framework-adapter.js` and is what `./index.js` exports under that name.
+ */
+export const createOpenAIHarnessAdapter = createOpenAISpikeHarnessAdapter;
 
 /** The default resumed-run error message, reused by tests. */
 export const WAKE_UNSUPPORTED_MESSAGE =

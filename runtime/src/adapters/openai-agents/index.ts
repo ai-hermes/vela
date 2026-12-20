@@ -1,13 +1,22 @@
 /**
  * OpenAI Agents SDK harness adapter (spike). Public entry point.
  *
- * The framework agent should import `createOpenAIHarnessAdapter` and wire its methods into the
- * shared runtime server selected by `VELA_HARNESS_ADAPTER=openai-agents`. `createOpenAIHarnessServer`
- * is a self-contained envelope for running/testing the adapter without the shared server.
+ * Two factories are exported under distinct names:
+ *
+ * - `createOpenAISpikeHarnessAdapter(options)` — the original spike factory
+ *   (`OpenAIAdapterOptions -> OpenAIHarnessAdapter`). It is what the self-contained
+ *   `server.ts` and the adapter test suite use.
+ * - `createOpenAIHarnessAdapter(options)` — the framework-facing factory
+ *   (`{harnessId?, env?, workspaceRoot?} -> FrameworkCompatibleAdapter`). It is the exact export
+ *   name the framework's dynamic loader resolves for `VELA_HARNESS_ADAPTER=openai-agents`, and it
+ *   returns the structural `HarnessAdapter` seam surface without importing the seam module.
+ *
+ * `createOpenAIHarnessServer` is a self-contained envelope for running/testing the spike without
+ * the shared framework server.
  */
 
 export {
-  createOpenAIHarnessAdapter,
+  createOpenAISpikeHarnessAdapter,
   AdapterHttpError,
   BusyError,
   UnsupportedError,
@@ -15,6 +24,15 @@ export {
   BadRequestError,
   WAKE_UNSUPPORTED_MESSAGE,
 } from "./adapter.js";
+export {
+  createOpenAIHarnessAdapter,
+  frameworkSubmissionView,
+  type CreateFrameworkAdapterOptions,
+  type FrameworkAdapterHealth,
+  type FrameworkCompatibleAdapter,
+  type FrameworkSubmission,
+  type FrameworkSubmissionStatus,
+} from "./framework-adapter.js";
 export {
   resolveConfig,
   parseApi,

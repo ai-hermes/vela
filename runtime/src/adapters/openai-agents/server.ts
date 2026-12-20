@@ -14,7 +14,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { createOpenAIHarnessAdapter, AdapterHttpError } from "./adapter.js";
+import { createOpenAISpikeHarnessAdapter, AdapterHttpError } from "./adapter.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -212,7 +212,7 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
 }
 
 async function main(): Promise<void> {
-  const adapter = createOpenAIHarnessAdapter();
+  const adapter = createOpenAISpikeHarnessAdapter();
   const app = createOpenAIHarnessServer({ adapter });
   const port = Number(process.env.VELA_PORT ?? 8787);
   const host = process.env.VELA_HOST ?? "127.0.0.1";

@@ -26,7 +26,7 @@ export const OPENAI_HARNESS = "openai-agents";
 
 export type OpenAIAdapterApi = "responses" | "chat_completions";
 
-/** Options accepted by {@link createOpenAIHarnessAdapter}. Every field falls back to a Vela env var. */
+/** Options accepted by {@link createOpenAISpikeHarnessAdapter}. Every field falls back to a Vela env var. */
 export interface OpenAIAdapterOptions {
   /** `VELA_LLM_BASE_URL`: an OpenAI-compatible base URL (AgentGateway or a local lab endpoint). */
   baseURL?: string;
@@ -46,6 +46,11 @@ export interface OpenAIAdapterOptions {
   harnessId?: string;
   /** System instructions for the single spike agent. */
   instructions?: string;
+  /**
+   * Environment to resolve `VELA_*` values from. Defaults to `process.env`; the framework shim
+   * passes its `env` here so a process can inject configuration without mutating global state.
+   */
+  env?: NodeJS.ProcessEnv;
   /** Clock injection for deterministic tests. */
   now?: () => number;
 }
