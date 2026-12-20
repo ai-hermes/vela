@@ -76,8 +76,10 @@ export function NewChatPage() {
         <SceneChips />
       </div>
 
-      <div className="w-full max-w-[1020px] px-3">
-        <TemplateSection onPick={pickTemplate} />
+      <div className="scrollbar w-full max-w-[1020px] overflow-x-auto px-3">
+        <div className="min-w-[320px]">
+          <TemplateSection onPick={pickTemplate} />
+        </div>
       </div>
     </div>
   );
