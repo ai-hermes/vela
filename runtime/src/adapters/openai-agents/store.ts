@@ -1,16 +1,17 @@
 /**
  * Local durable directory persistence for the OpenAI adapter (Phase 2).
  *
- * Layout (root = `VELA_WORKSPACE_ROOT` or `$HOME/workspace`):
+ * Layout (state root = `VELA_STATE_DIR` or `$HOME/.vela-state`; workspace root = `VELA_WORKSPACE_ROOT`
+ * or `$HOME/workspace`). Metadata lives **outside** the agent workspace so a file tool confined to
+ * `<workspaceRoot>/<conversationId>` cannot reach it, not even through a relative hop:
  *
- *   <root>/<conversationId>/                     tool working directory (cwd for the agent)
- *   <root>/<conversationId>/.openai-agents/
- *     session.jsonl                              conversation history (one AgentInputItem per line)
- *     submissions.json                           every admitted submission
- *     tools.jsonl                                one retained tool record per line
- *     runs/<submissionId>.state.json             serialized RunState checkpoint (resumable)
- *   <root>/.openai-agents/conversations.json     aggregateId -> conversationId
- *   <root>/.openai-agents/submissions-index.json submissionId -> conversationId (+ nextId)
+ *   <workspace>/<conversationId>/                       tool working directory (cwd for the agent)
+ *   <state>/openai-agents/conversations.json            aggregateId -> conversationId
+ *   <state>/openai-agents/submissions-index.json        submissionId -> conversationId (+ nextId)
+ *   <state>/openai-agents/<conversationId>/session.jsonl        conversation history
+ *   <state>/openai-agents/<conversationId>/submissions.json     every admitted submission
+ *   <state>/openai-agents/<conversationId>/tools.jsonl          one retained tool record per line
+ *   <state>/openai-agents/<conversationId>/runs/<id>.state.json RunState checkpoint (resumable)
  *
  * Every write is a temp-file + `fsync` + `rename` (durable on the same filesystem) under a per-path
  * async mutex, so a reader never sees a half-written file and concurrent appends do not interleave.
@@ -272,9 +273,10 @@ export class FileSessionStore implements SessionStorePort {
 
   constructor(
     readonly workspaceRoot: string,
+    readonly stateRoot: string,
     readonly conversationId: string,
   ) {
-    this.stateDir = join(workspaceRoot, conversationId, ".openai-agents");
+    this.stateDir = join(stateRoot, "openai-agents", conversationId);
     this.sessionFile = join(this.stateDir, "session.jsonl");
     this.submissionsFile = join(this.stateDir, "submissions.json");
     this.toolsFile = join(this.stateDir, "tools.jsonl");

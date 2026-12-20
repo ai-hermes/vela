@@ -92,6 +92,20 @@ by `bash`/`write`/`edit`/`codemode` survive suspend/resume. On the kind experime
 `$HOME/workspace` lives in the Actor's writable layer and is lost on suspend; mounting a volume
 and pointing the variable at it is a follow-up, not part of the checks above.
 
+The OpenAI Agents adapter stores its durable metadata (session history, submissions, retained
+tool records, `RunState` checkpoints) under `VELA_STATE_DIR` (default `$HOME/.vela-state`), which
+is deliberately **not** under `VELA_WORKSPACE_ROOT`: the agent's file tools are confined to its
+workspace, but `bash` is unsandboxed, so metadata must be a real path away rather than a relative
+hop. Point `VELA_STATE_DIR` at a durable volume as well, or the adapter loses the ability to
+resume a run after suspend.
+
+Tool hardening shared by both adapters: a shell gets only a benign system allow-list, never the
+host environment (`VELA_API_TOKEN`, `VELA_LLM_API_KEY`, `VELA_DATABASE_URL`, `VELA_PG_CA_PEM`,
+... are not visible to `env`); `read`/`write`/`edit` reject paths outside the conversation
+workspace, including symlink escapes; and `bash` always has a timeout (default 120 s, maximum
+600 s) that kills the whole process group. This is a credential/path boundary, not a container:
+`bash` can still read absolute host paths, so the Actor is the real isolation boundary.
+
 The earlier round-trip output `length=N` comes from the deterministic test-only `echo` tool; real
 acceptance must exercise `read`/`write`/`bash`/`codemode` under an AgentGateway model.
 

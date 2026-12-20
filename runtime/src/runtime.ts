@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
 import { workspaceRoot } from "./config.js";
+import { sanitizedShellEnv } from "./safe-env.js";
 import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProviders, selectedModel, type ModelSelection } from "./llm.js";
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 import { createProductionRegistry } from "./tools.js";
@@ -64,7 +65,12 @@ export function createExecutionEnvironments(root: string = workspaceRoot()): Exe
         return new NodeExecutionEnv({
           cwd,
           shellPath: process.env.SHELL || "/bin/bash",
-          shellEnv: process.env,
+          // Never hand the host environment to a shell: secrets (`VELA_API_TOKEN`,
+          // `VELA_LLM_API_KEY`, `VELA_DATABASE_URL`, `VELA_PG_CA_PEM`, ...) must not be readable
+          // with `env`. The `coding-tools` extension additionally forces `inheritEnv: false`, so
+          // this list is the environment even though pi-durable merges `process.env` when a shell
+          // call leaves inheritance on.
+          shellEnv: sanitizedShellEnv(),
         });
       })();
       // Never cache a failed initialization; the next call retries.

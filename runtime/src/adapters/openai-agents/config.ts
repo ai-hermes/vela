@@ -30,7 +30,9 @@ export interface ResolvedConfig {
   model: string;
   api: OpenAIAdapterApi;
   workspaceRoot: string;
-  /** Root that holds adapter metadata (`conversations.json`). */
+  /** Root that holds durable adapter metadata, separate from the agent's workspace (see `VELA_STATE_DIR`). */
+  stateRoot: string;
+  /** Root that holds global adapter metadata (`conversations.json`, `submissions-index.json`). */
   adapterRoot: string;
   harnessId: string;
   instructions: string;
@@ -74,6 +76,17 @@ function resolveWorkspaceRoot(explicit: string | undefined, env: NodeJS.ProcessE
 }
 
 /**
+ * Root for durable adapter metadata: sessions, submissions, retained tool records and `RunState`
+ * checkpoints. Deliberately **not** under `workspaceRoot`: the agent's `bash` can reach absolute
+ * paths and its file tools are confined to `<workspaceRoot>/<conversationId>`, so metadata must not
+ * be a relative hop away. Point `VELA_STATE_DIR` at a durable volume (and the Substrate Actor
+ * template does) so a suspend/resume keeps the state.
+ */
+function resolveStateRoot(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
+  return trimmed(explicit) ?? trimmed(env.VELA_STATE_DIR) ?? join(homedir(), ".vela-state");
+}
+
+/**
  * Map options + Vela env to a concrete configuration. Explicit options win over env.
  * Throws {@link ConfigError} on anything missing so a misconfigured Actor fails at `open()`,
  * not at the first model call.
@@ -110,6 +123,7 @@ export function resolveConfig(
 
   const api = options.api ?? parseApi(env.VELA_LLM_API);
   const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot, env);
+  const stateRoot = resolveStateRoot(options.stateRoot, env);
   const harnessId = trimmed(options.harnessId) ?? trimmed(env.VELA_HARNESS_ID) ?? OPENAI_HARNESS;
   const instructions = trimmed(options.instructions) ?? DEFAULT_INSTRUCTIONS;
 
@@ -119,7 +133,8 @@ export function resolveConfig(
     model,
     api,
     workspaceRoot,
-    adapterRoot: join(workspaceRoot, ".openai-agents"),
+    stateRoot,
+    adapterRoot: join(stateRoot, "openai-agents"),
     harnessId,
     instructions,
   };

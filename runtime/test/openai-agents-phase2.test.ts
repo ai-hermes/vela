@@ -110,12 +110,14 @@ test("a new adapter instance reads back session history, submissions and tool re
       : { text: "restart answer" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-restart-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const options = {
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions" as const,
     workspaceRoot,
+    stateRoot,
   };
   try {
     const first = createOpenAIHarnessAdapter(options);
@@ -125,7 +127,7 @@ test("a new adapter instance reads back session history, submissions and tool re
     assert.equal(done.status, "done");
     // The run persisted the full conversation history (user + function_call + result + assistant).
     const history = await createFileSession(
-      new FileSessionStore(workspaceRoot, "default").sessionFile,
+      new FileSessionStore(workspaceRoot, stateRoot, "default").sessionFile,
       "default",
     ).getItems();
     assert.ok(history.length >= 3, `history has ${history.length} items`);
@@ -139,7 +141,7 @@ test("a new adapter instance reads back session history, submissions and tool re
     assert.equal((await second.toolCalls(submissionId, 50)).tools.length, 1);
     // The history is still readable, so a follow-up submission continues the same conversation.
     const reopened = await createFileSession(
-      new FileSessionStore(workspaceRoot, "default").sessionFile,
+      new FileSessionStore(workspaceRoot, stateRoot, "default").sessionFile,
       "default",
     ).getItems();
     assert.equal(reopened.length, history.length);
@@ -153,12 +155,14 @@ test("a new adapter instance reads back session history, submissions and tool re
 test("submit is idempotent for the same requestId across a restart", async () => {
   const mock = await createMockModelServer(() => ({ text: "once" }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-idem-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const options = {
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions" as const,
     workspaceRoot,
+    stateRoot,
   };
   try {
     const first = createOpenAIHarnessAdapter(options);
@@ -236,10 +240,11 @@ test("a failed tool-record write is reported and recorded in health without fail
       : { text: "still done" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-persist-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const failures: string[] = [];
   const base: StorageBackend = {
-    workspaceStore: () => new FileWorkspaceStore(join(workspaceRoot, ".openai-agents")),
-    sessionStore: (conversationId) => new FileSessionStore(workspaceRoot, conversationId),
+    workspaceStore: () => new FileWorkspaceStore(join(stateRoot, "openai-agents")),
+    sessionStore: (conversationId) => new FileSessionStore(workspaceRoot, stateRoot, conversationId),
   };
   const failing: StorageBackend = {
     workspaceStore: base.workspaceStore,
@@ -261,6 +266,7 @@ test("a failed tool-record write is reported and recorded in health without fail
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
     storage: failing,
     onPersistenceError: (failure) => void failures.push(`${failure.operation}: ${failure.error.message}`),
   });
@@ -284,17 +290,19 @@ test("a failed tool-record write is reported and recorded in health without fail
 
 test("wake marks an unfinished run with a corrupt RunState as interrupted with a reason", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wake-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
-    const workspace = new WorkspaceStore(join(workspaceRoot, ".openai-agents"));
+    const workspace = new WorkspaceStore(join(stateRoot, "openai-agents"));
     const submissionId = await workspace.allocateSubmission("default");
-    const store = new ConversationStore(workspaceRoot, "default");
+    const store = new ConversationStore(workspaceRoot, stateRoot, "default");
     await store.upsertSubmission({
       submissionId,
       requestId: "corrupt-wake",
@@ -325,19 +333,21 @@ test("wake marks an unfinished run with a corrupt RunState as interrupted with a
 
 test("prepareSleep only parks when idle and the parked state survives a new instance", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-park-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();
     const health = await adapter.prepareSleep();
     assert.equal(health.state, "sleeping");
     // The conversation -> submission index is still on disk after parking.
-    const refs = await new WorkspaceStore(join(workspaceRoot, ".openai-agents")).listSubmissionRefs();
+    const refs = await new WorkspaceStore(join(stateRoot, "openai-agents")).listSubmissionRefs();
     assert.deepEqual(refs, []);
   } finally {
     await adapter.close();
@@ -363,6 +373,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
     return { text: "resumed answer" };
   });
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-crash-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   try {
     const child = spawn(process.execPath, ["--import", "tsx", join(testDir, "openai-agents-crash-child.ts")], {
       cwd: runtimeRoot,
@@ -373,6 +384,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
         VELA_LLM_MODEL: "m",
         VELA_LLM_API: "chat_completions",
         VELA_WORKSPACE_ROOT: workspaceRoot,
+        VELA_STATE_DIR: stateRoot,
       },
       stdio: ["ignore", "ignore", "inherit"],
     });
@@ -380,7 +392,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
     assert.equal(exitCode, 7, "child crashed after checkpointing");
 
     // State advanced past admission but the submission is still running with a checkpoint.
-    const store = new ConversationStore(workspaceRoot, "default");
+    const store = new ConversationStore(workspaceRoot, stateRoot, "default");
     const record = (await store.readSubmissions()).find((entry) => entry.requestId === "req-crash");
     assert.ok(record, "the crashed submission is persisted");
     assert.equal(record!.status, "running");
@@ -392,6 +404,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
       model: "m",
       api: "chat_completions",
       workspaceRoot,
+      stateRoot,
     });
     await adapter.open();
     await adapter.wake();

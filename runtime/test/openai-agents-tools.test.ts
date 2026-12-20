@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -106,6 +106,123 @@ test("edit rejects a non-unique or missing oldText as an error", async () => {
     const missing = captured.calls.at(-1)!;
     assert.equal(missing.isError, true);
     assert.match(missing.error ?? "", /not found/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("read/write/edit refuse relative and absolute paths outside the workspace", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "vela-oa-boundary-"));
+  const cwd = join(parent, "workspace");
+  try {
+    await mkdir(cwd, { recursive: true });
+    await writeFile(join(parent, "secret.txt"), "outside", "utf8");
+    const { tools, captured } = buildTools(cwd);
+    const ctx = new RunContext();
+
+    await toolByName(tools, "read").invoke(
+      ctx,
+      JSON.stringify({ path: "../secret.txt" }),
+      details("r-escape", "read", { path: "../secret.txt" }),
+    );
+    assert.equal(captured.calls.at(-1)!.isError, true);
+    assert.match(captured.calls.at(-1)!.error ?? "", /outside the conversation workspace/);
+
+    await toolByName(tools, "read").invoke(
+      ctx,
+      JSON.stringify({ path: join(parent, "secret.txt") }),
+      details("r-abs", "read", { path: join(parent, "secret.txt") }),
+    );
+    assert.equal(captured.calls.at(-1)!.isError, true);
+    assert.match(captured.calls.at(-1)!.error ?? "", /outside the conversation workspace/);
+
+    const write = toolByName(tools, "write");
+    await write.invoke(
+      ctx,
+      JSON.stringify({ path: "../escaped.txt", content: "nope" }),
+      details("w-escape", "write", { path: "../escaped.txt" }),
+    );
+    assert.equal(captured.calls.at(-1)!.isError, true);
+    await assert.rejects(() => readFile(join(parent, "escaped.txt"), "utf8"), /ENOENT/);
+
+    const edit = toolByName(tools, "edit");
+    await edit.invoke(
+      ctx,
+      JSON.stringify({ path: "../../etc/hosts", edits: [{ oldText: "a", newText: "b" }] }),
+      details("e-escape", "edit", { path: "../../etc/hosts" }),
+    );
+    assert.equal(captured.calls.at(-1)!.isError, true);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("read refuses a symlink inside the workspace that points outside", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-symlink-"));
+  const outside = await mkdtemp(join(tmpdir(), "vela-oa-symlink-out-"));
+  try {
+    await writeFile(join(outside, "target.txt"), "secret", "utf8");
+    await symlink(join(outside, "target.txt"), join(root, "link.txt"));
+    const { tools, captured } = buildTools(root);
+    const ctx = new RunContext();
+    await toolByName(tools, "read").invoke(
+      ctx,
+      JSON.stringify({ path: "link.txt" }),
+      details("r-link", "read", { path: "link.txt" }),
+    );
+    assert.equal(captured.calls.at(-1)!.isError, true);
+    assert.match(captured.calls.at(-1)!.error ?? "", /outside the conversation workspace/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("bash does not inherit host credentials through the environment", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "vela-oa-env-"));
+  const previous = new Map<string, string | undefined>();
+  const secrets: Record<string, string> = {
+    VELA_API_TOKEN: "api-token-leak",
+    VELA_LLM_API_KEY: "llm-key-leak",
+    VELA_DATABASE_URL: "postgres://leak",
+    VELA_PG_CA_PEM: "ca-leak",
+  };
+  for (const [key, value] of Object.entries(secrets)) {
+    previous.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  try {
+    const { tools } = buildTools(cwd);
+    const ctx = new RunContext();
+    const bash = toolByName(tools, "bash");
+    const command = `printf 't=%s db=%s pem=%s key=%s' "$VELA_API_TOKEN" "$VELA_DATABASE_URL" "$VELA_PG_CA_PEM" "$VELA_LLM_API_KEY"`;
+    let output = "";
+    try {
+      output = await bash.invoke(ctx, JSON.stringify({ command }), details("env", "bash", { command }));
+    } catch (error) {
+      output = String(error);
+    }
+    assert.doesNotMatch(output, /leak/, `credentials leaked to bash: ${output}`);
+    assert.match(output, /t= db= pem= key=/);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash enforces an explicit timeout and kills the command", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "vela-oa-timeout-"));
+  try {
+    const { tools, captured } = buildTools(cwd);
+    const ctx = new RunContext();
+    const bash = toolByName(tools, "bash");
+    await bash.invoke(ctx, JSON.stringify({ command: "sleep 5", timeout: 0.2 }), details("to", "bash", { command: "sleep 5" }));
+    const call = captured.calls.at(-1)!;
+    assert.equal(call.isError, true, "a timed-out command is an error result");
+    assert.match(call.error ?? "", /timed out after 0.2 seconds/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

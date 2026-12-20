@@ -16,6 +16,9 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { tool, type FunctionTool } from "@openai/agents";
 import type { ProtocolJson, ProtocolObject, ToolCallContent, ToolCallRecord } from "../../protocol.js";
+import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "../../bash-limits.js";
+import { sanitizedShellEnv } from "../../safe-env.js";
+import { assertWithinWorkspace } from "../../workspace-boundary.js";
 import { z } from "zod";
 import type { CapturedToolCall, ToolCallSink } from "./types.js";
 
@@ -23,14 +26,20 @@ export const READ_MAX_LINES = 2000;
 export const READ_MAX_BYTES = 50 * 1024;
 export const BASH_MAX_LINES = 2000;
 export const BASH_MAX_BYTES = 50 * 1024;
+export { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS };
 const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+
+/** The environment a `bash` child gets when the caller passes none: the shared whitelist, never `process.env`. */
+export function defaultShellEnv(): Record<string, string> {
+  return sanitizedShellEnv();
+}
 
 export interface CreateLocalToolsOptions {
   /** Working directory every relative path resolves against. */
   cwd: string;
   sink: ToolCallSink;
   now?: () => number;
-  /** Overrides for the shell environment. Defaults to the process env. */
+  /** Overrides for the shell environment. Defaults to the shared safe allow-list, never `process.env`. */
   env?: NodeJS.ProcessEnv;
   shellPath?: string;
   /**
@@ -139,8 +148,14 @@ async function spillFullOutput(callId: string, text: string): Promise<string | u
   return path;
 }
 
-function resolvePath(cwd: string, path: string): string {
-  return isAbsolute(path) ? path : resolve(cwd, path);
+/**
+ * Resolve a tool path and confine it to the conversation workspace. Symlinks (including dangling
+ * ones) are resolved before the containment check, so a link planted in the workspace cannot
+ * redirect a read/write/edit outside it. Returns the canonical absolute path that was checked.
+ */
+async function resolvePath(cwd: string, path: string): Promise<string> {
+  const absolute = isAbsolute(path) ? path : resolve(cwd, path);
+  return assertWithinWorkspace(cwd, absolute);
 }
 
 function messageOf(error: unknown): string {
@@ -155,24 +170,54 @@ interface ExecOutcome {
   timedOut: boolean;
 }
 
+/**
+ * Kill the command and everything it forked. The shell is started in its own process group
+ * (`detached`), so a timeout can signal the whole group; otherwise a daemonized grandchild would
+ * keep the stdio pipe open and the `close` callback (and the run) would hang until it exited.
+ */
+function killProcessTree(child: import("node:child_process").ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Fall through to a direct kill (for example when the child already exited).
+    }
+  }
+  try { child.kill("SIGKILL"); } catch { /* already gone */ }
+}
+
 function runShell(command: string, options: { cwd: string; timeoutMs?: number; shell: string; env?: NodeJS.ProcessEnv }): Promise<ExecOutcome> {
   return new Promise((resolvePromise) => {
-    exec(
+    let timedOut = false;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const child = exec(
       command,
       {
         cwd: options.cwd,
         shell: options.shell,
         maxBuffer: EXEC_MAX_BUFFER,
-        ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
         ...(options.env === undefined ? {} : { env: options.env }),
+        // POSIX: make the shell a process-group leader so a timeout can kill its whole tree.
+        ...(process.platform === "win32" ? {} : { detached: true }),
       },
       (error, stdout, stderr) => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
         const record = error as (Error & { code?: number | string; killed?: boolean; signal?: string }) | null;
-        const timedOut = record?.killed === true && record?.signal === "SIGTERM";
+        // Our own deadline wins even if the child ignored SIGTERM and only the group SIGKILL ended it.
+        const timedOutOutcome = timedOut || (record?.killed === true && record?.signal === "SIGTERM");
         const exitCode = typeof record?.code === "number" ? record.code : record === null ? 0 : 1;
-        resolvePromise({ stdout, stderr, exitCode, timedOut });
+        resolvePromise({ stdout, stderr, exitCode, timedOut: timedOutOutcome });
       },
     );
+    if (options.timeoutMs !== undefined) {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child);
+      }, options.timeoutMs);
+    }
   });
 }
 
@@ -183,7 +228,7 @@ function runShell(command: string, options: { cwd: string; timeoutMs?: number; s
 export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool<any, any, any>[] {
   const now = options.now ?? (() => Date.now());
   const shell = options.shellPath ?? process.env.SHELL ?? "/bin/bash";
-  const env = options.env ?? process.env;
+  const env = options.env ?? defaultShellEnv();
 
   /** Run one tool body and report the settled call to the sink exactly once. */
   const wrap = async (
@@ -245,7 +290,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
         ...(limit === undefined ? {} : { limit }),
       };
       return wrap("read", callId, args, async () => {
-        const absolute = resolvePath(options.cwd, path);
+        const absolute = await resolvePath(options.cwd, path);
         const content = await readFile(absolute, "utf8");
         const allLines = content.split("\n");
         const start = offset === undefined ? 0 : Math.max(0, offset - 1);
@@ -276,7 +321,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
     async execute({ path, content }, _context, details) {
       const callId = callIdOf(details, "write");
       return wrap("write", callId, { path, content }, async () => {
-        const absolute = resolvePath(options.cwd, path);
+        const absolute = await resolvePath(options.cwd, path);
         await mkdir(dirname(absolute), { recursive: true });
         await writeFile(absolute, content, "utf8");
         return { output: `Successfully wrote to ${path}`, structuredOutput: { path, bytes: utf8Bytes(content) } };
@@ -310,7 +355,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       };
       return wrap("edit", callId, args, async () => {
         if (edits.length === 0) throw new Error("edits must contain at least one replacement");
-        const absolute = resolvePath(options.cwd, path);
+        const absolute = await resolvePath(options.cwd, path);
         const original = await readFile(absolute, "utf8");
         interface Range {
           start: number;
@@ -354,18 +399,23 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       `in seconds.`,
     parameters: z.object({
       command: z.string().describe("Bash command to execute"),
-      timeout: z.number().optional().describe("Timeout in seconds (optional, no default timeout)"),
+      timeout: z
+        .number()
+        .optional()
+        .describe(
+          `Timeout in seconds (optional; defaults to ${DEFAULT_BASH_TIMEOUT_SECONDS}, capped at ${MAX_BASH_TIMEOUT_SECONDS})`,
+        ),
     }),
     async execute({ command, timeout }, _context, details) {
       const callId = callIdOf(details, "bash");
       const args: ProtocolObject = { command, ...(timeout === undefined ? {} : { timeout }) };
       return wrap("bash", callId, args, async () => {
-        if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
-          throw new Error("Invalid timeout: must be a finite number of seconds");
-        }
+        // A missing, zero, negative, or non-finite timeout uses the default; a value above the cap
+        // is clamped. The command is killed on timeout and the error result reports it.
+        const timeoutSeconds = normalizeBashTimeoutSeconds(timeout);
         const outcome = await runShell(command, {
           cwd: options.cwd,
-          ...(timeout === undefined ? {} : { timeoutMs: timeout * 1000 }),
+          timeoutMs: timeoutSeconds * 1000,
           shell,
           env,
         });
@@ -380,11 +430,11 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
         };
         if (outcome.timedOut) {
           return {
-            output: `Command timed out after ${timeout} seconds`,
+            output: `Command timed out after ${timeoutSeconds} seconds`,
             details: structuredOutput,
             structuredOutput,
             isError: true,
-            error: `Command timed out after ${timeout} seconds`,
+            error: `Command timed out after ${timeoutSeconds} seconds`,
           };
         }
         if (outcome.exitCode !== 0) {

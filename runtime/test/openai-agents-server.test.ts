@@ -27,12 +27,14 @@ test("server exposes the protocol endpoints end to end", async () => {
       : { text: "http answer" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-server-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   const app = createOpenAIHarnessServer({ adapter, token: TOKEN });
   const { port } = await app.listen(0, "127.0.0.1");
@@ -92,6 +94,7 @@ test("server exposes the protocol endpoints end to end", async () => {
 
 test("server maps BusyError to 409 and UnsupportedError to 501", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-server-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   void workspaceRoot;
   const fake = {
     capabilities: () => ({ protocolVersion: "1", harness: "openai-agents", features: {} }),
@@ -128,12 +131,14 @@ test("server maps BusyError to 409 and UnsupportedError to 501", async () => {
 test("server prepare-sleep returns 409 while a run is in flight", async () => {
   const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-server-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   const app = createOpenAIHarnessServer({ adapter, token: TOKEN });
   const { port } = await app.listen(0, "127.0.0.1");

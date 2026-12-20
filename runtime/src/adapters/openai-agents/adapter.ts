@@ -302,7 +302,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (options.storage) return options.storage;
     return {
       workspaceStore: () => new FileWorkspaceStore(resolved.adapterRoot),
-      sessionStore: (conversationId) => new FileSessionStore(resolved.workspaceRoot, conversationId),
+      sessionStore: (conversationId) => new FileSessionStore(resolved.workspaceRoot, resolved.stateRoot, conversationId),
     };
   }
 

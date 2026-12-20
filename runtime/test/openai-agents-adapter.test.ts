@@ -50,12 +50,14 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
 test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
   const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();
@@ -75,18 +77,20 @@ test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
 
 test("wake degrades an unfinished run with no RunState checkpoint to interrupted", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     // Simulate a process that crashed with an admitted-but-unfinished submission and no checkpoint.
-    const workspace = new WorkspaceStore(join(workspaceRoot, ".openai-agents"));
+    const workspace = new WorkspaceStore(join(stateRoot, "openai-agents"));
     const submissionId = await workspace.allocateSubmission("default");
-    const conversations = new ConversationStore(workspaceRoot, "default");
+    const conversations = new ConversationStore(workspaceRoot, stateRoot, "default");
     await conversations.upsertSubmission({
       submissionId,
       requestId: "crashed",
@@ -120,12 +124,14 @@ test("wake degrades an unfinished run with no RunState checkpoint to interrupted
 
 test("prepareSleep then wake reopens the adapter", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();
@@ -146,12 +152,14 @@ test("toolCalls paginates with an opaque cursor", async () => {
     return { text: "done" };
   });
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();
@@ -179,12 +187,14 @@ test("toolCalls paginates with an opaque cursor", async () => {
 
 test("status and toolCalls 404 for an unknown submission", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();

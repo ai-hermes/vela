@@ -40,11 +40,11 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 模块布局（`runtime/src/adapters/openai-agents/`）：
 
 - `types.ts`：适配器对外接口/选项（`OpenAIHarnessAdapter`、`OpenAIAdapterOptions`、错误类型对齐的方法面）；
-- `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT` → Provider 映射与校验、`applyTracingPolicy`；
+- `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT`、`VELA_STATE_DIR` → Provider 映射与校验、`applyTracingPolicy`；
 - `session.ts`：本地文件 `FileSession`（对话历史；Phase 2 由 adapter 自管，不再作为 SDK `Session` 传入）；
 - `store.ts`：durable dir 持久层（fsync + 原子写 + per-path 锁 + 截断 JSONL 自愈），实现 `storage.ts` 接口；
 - `storage.ts`：传输无关的 `WorkspaceStore`/`SessionStore`/`StorageBackend` 接口（PG 迁移点，§0.9）；
-- `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink + replay guard）；
+- `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink + replay guard），其中 `read/write/edit` 限在会话 workspace 内、`bash` 用白名单环境且有默认/上限超时（见 §0.10）；
 - `adapter.ts`：`createOpenAIHarnessAdapter`（生命周期/提交/进度/恢复）；
 - `server.ts`：自包含 HTTP server + 鉴权（spike 专用，不改共享 `src/server.ts`）；
 - `index.ts`：导出。
@@ -63,7 +63,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 ### 0.3 工具历史持久化（实测）
 
-- 每个工具 settle 追加一行到 `<conversationDir>/.openai-agents/tools.jsonl`（`{ submissionId, record }`）。
+- 每个工具 settle 追加一行到 `<stateRoot>/openai-agents/<conversationId>/tools.jsonl`（`{ submissionId, record }`）。
 - `GET /submissions/:id/tools` 复用 runtime 既有的 `paginateByStartedAt` / cursor 编码，因此 cursor 语义与 pi adapter 完全一致；`limit` 默认 50、范围 `1..200`、非法 cursor → 400。
 - bash 输出超过 2000 行 / 50KB 时截尾并把完整输出写到临时 spill 文件，路径进 `details.fullOutputPath` / `structuredOutput.fullOutputPath` → `toolCallFullOutput = "path-only"`。
 - 进程重启后，新 adapter 实例可读回 `submissions.json` / `tools.jsonl` / `session.jsonl`（实测通过）。
@@ -161,9 +161,9 @@ envelope 据此 404；`progress()` 对未知 id 则抛出 `AdapterNotFoundError`
 `ready()`：`spike.ready()` 为真直接返回，否则抛 `name:"HttpError" status:503`；`open()` 仍是唯一
 读取凭证 / 建连的入口（工厂本身无副作用，`/capabilities` 与 `golden` actor 不需唤醒）。
 
-`env`：`OpenAIAdapterOptions` 新增可选 `env`；`resolveConfig(options, options.env ?? process.env)`
-与 `harnessId` 解析都优先使用它。framework 的 `AdapterFactoryOptions.env` 直接透传，因此测试 /
-多租户可注入配置而不改全局 `process.env`；standalone 测试的既有调用不受影响。
+`env`：`OpenAIAdapterOptions` 新增可选 `env` 与 `stateRoot`；`resolveConfig(options, options.env ?? process.env)`
+与 `harnessId` 解析都优先使用它，`stateRoot` 也可从 `VELA_STATE_DIR` 读（见 §0.10）。framework 的
+`AdapterFactoryOptions.env` 直接透传，因此测试 / 多租户可注入配置而不改全局 `process.env`；standalone 测试的既有调用不受影响。
 
 **framework 服务器按名映射**：409/404/501 与 `HttpError.status` 的 HTTP 编码由 framework agent 的
 `runtime/src/server.ts` 负责（本分支不改该文件）；只要 `error.name` 命中上表即可按中立协议返回。
@@ -188,7 +188,44 @@ adapter 通过 `OpenAIAdapterOptions.storage` 接收 `StorageBackend`；默认�
 - `readJsonlTolerant`：崩溃截断的最后一行（无尾换行且不可解析）被丢弃并自愈重写；**完整但损坏**的行仍抛 `path:line is corrupt`；
 - 写失败不回静默：`OpenAIAdapterOptions.onPersistenceError`（默认 stderr）+ `health().lastPersistenceError`。
 
-**跨进程恢复**：新 adapter 实例指向同一 `VELA_WORKSPACE_ROOT` 即可读回 session/submissions/tools；`submissions.json` 的 `requestId` 去重使重启后重复 submit 返回原 submission，不重新调用模型。
+**跨进程恢复**：新 adapter 实例指向同一 `VELA_WORKSPACE_ROOT` 与 `VELA_STATE_DIR` 即可读回 session/submissions/tools；`submissions.json` 的 `requestId` 去重使重启后重复 submit 返回原 submission，不重新调用模型。
+
+### 0.10 Runtime hardening（审计优先级 ①）
+
+两类 adapter 共用 `runtime/src/safe-env.ts`、`runtime/src/workspace-boundary.ts`、
+`runtime/src/bash-limits.ts`。
+
+**环境变量白名单**：`sanitizedShellEnv()` 只保留一组良性系统变量（`PATH`、`HOME`、`LANG`、
+`TZ`、`TERM`、`USER`、`SHELL`、`TMPDIR`、`NODE_ENV` 等），绝不透传宿主 `process.env`。
+因此 agent 无法用 `env`/`printenv` 读到 `VELA_API_TOKEN`、`VELA_LLM_API_KEY`、
+`VELA_DATABASE_URL`、`VELA_PG_CA_PEM` 等部署密钥。需要子进程知道 `VELA_WORKSPACE_ROOT` 这类
+非敏感值时，通过 `sanitizedShellEnv(extra)` 显式加入，而不是透传整个环境。OpenAI adapter 的
+`bash` 在 `createLocalTools` 内把 `options.env` 默认设为白名单；pi-durable 侧除了把
+`NodeExecutionEnv.shellEnv` 换成白名单，还在 `bash` 的 `prepare` 钩子里强制
+`inheritEnv: false`（否则 `NodeExecutionEnv` 会把 `process.env` 合并回来）。**这是凭证边界，
+不是文件系统沙箱**。
+
+**状态目录移出 workspace**：metadata 根改为 `VELA_STATE_DIR`（默认 `$HOME/.vela-state`），
+即 `<stateRoot>/openai-agents/<conversationId>/{session.jsonl,submissions.json,tools.jsonl,runs/*}`
+与全局 `<stateRoot>/openai-agents/{conversations.json,submissions-index.json}`；agent cwd 仍是
+`<VELA_WORKSPACE_ROOT>/<conversationId>`。因此 agent 工具无法用 `../.openai-agents/...` 命中
+持久化状态（相对越界也会被下面的路径边界拒绝）。`VELA_STATE_DIR` 应指向持久卷，否则
+suspend/resume 会丢状态。
+
+**路径边界**：`read`/`write`/`edit` 先用 `assertWithinWorkspace(cwd, path)` 解析路径（逐段跟随
+符号链接，含悬空链接），越出 `<VELA_WORKSPACE_ROOT>/<conversationId>` 即返回错误结果；返回的
+canonical 路径就是实际读写路径，避免 check/use 之间的链接切换。对 pi-durable，这层校验作为
+`vela.coding-hardening` 扩展的 `wrapTool` 装在 `read/write/edit` 上。
+
+**bash 超时**：`normalizeBashTimeoutSeconds` 对缺省/非法/非正数用默认值 120s，超过 600s 则截到
+600s。OpenAI adapter 超时后用 `detached` 进程组 `SIGKILL` 整棵进程树（否则守护化子进程会握住
+stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-durable 侧由 `vela.coding-hardening`
+的 `bash` wrapper 注入同一默认/上限。这样挂起的命令不会永久占住 run、连带阻塞 `prepare-sleep`。
+
+**剩余风险（不夸大）**：`bash` 仍运行未受限的 shell，可读绝对宿主路径、`/proc/<pid>/environ`
+等，环境白名单只移除 `env` 这种最直接的泄漏；真正的隔离边界仍是 Substrate Actor/容器，而不是
+本 adapter。`read/write/edit` 的边界是 Node 本地文件系统的 lexical+realpath 校验，不是内核级
+沙箱；对同一主机上其它进程可直接访问的部分无能为力。
 
 ---
 

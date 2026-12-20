@@ -35,13 +35,14 @@ interface AnswerEntry {
   }>;
 }
 
-function mockEnv(baseURL: string, workspaceRoot: string): NodeJS.ProcessEnv {
+function mockEnv(baseURL: string, workspaceRoot: string, stateRoot: string): NodeJS.ProcessEnv {
   return {
     VELA_LLM_BASE_URL: baseURL,
     VELA_LLM_API_KEY: "test-key",
     VELA_LLM_MODEL: "mock-model",
     VELA_LLM_API: "chat_completions",
     VELA_WORKSPACE_ROOT: workspaceRoot,
+    VELA_STATE_DIR: stateRoot,
   };
 }
 
@@ -52,9 +53,10 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
       : { text: "wire answer" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     harnessId: "wire-harness",
-    env: mockEnv(mock.url, workspaceRoot),
+    env: mockEnv(mock.url, workspaceRoot, stateRoot),
     workspaceRoot,
   });
   try {
@@ -101,11 +103,13 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
     await adapter.close();
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });
 
 test("ready throws a 503 HttpError-named error when the harness is not configured", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     harnessId: "unconfigured",
     env: { VELA_WORKSPACE_ROOT: workspaceRoot },
@@ -124,15 +128,17 @@ test("ready throws a 503 HttpError-named error when the harness is not configure
   } finally {
     await adapter.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });
 
 test("prepareSleep and wake both map an in-flight run to AdapterBusyError", async () => {
   const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     harnessId: "busy-harness",
-    env: mockEnv(mock.url, workspaceRoot),
+    env: mockEnv(mock.url, workspaceRoot, stateRoot),
     workspaceRoot,
   });
   try {
@@ -159,15 +165,17 @@ test("prepareSleep and wake both map an in-flight run to AdapterBusyError", asyn
     await adapter.close();
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });
 
 test("progress resolves immediately when the signal is already aborted", async () => {
   const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     harnessId: "abort-harness",
-    env: mockEnv(mock.url, workspaceRoot),
+    env: mockEnv(mock.url, workspaceRoot, stateRoot),
     workspaceRoot,
   });
   try {
@@ -181,5 +189,6 @@ test("progress resolves immediately when the signal is already aborted", async (
     await adapter.close();
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });

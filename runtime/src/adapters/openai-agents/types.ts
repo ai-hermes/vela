@@ -43,6 +43,12 @@ export interface OpenAIAdapterOptions {
   api?: OpenAIAdapterApi;
   /** `VELA_WORKSPACE_ROOT`: root that holds one working directory per conversation. */
   workspaceRoot?: string;
+  /**
+   * `VELA_STATE_DIR`: root that holds durable adapter metadata (session/submissions/tools/RunState),
+   * separate from the agent workspace. Defaults to `$HOME/.vela-state`. Point it at a durable
+   * volume; the agent's file tools are confined to its workspace and cannot read this directory.
+   */
+  stateRoot?: string;
   /** `VELA_HARNESS_ID`: the harness id reported in `health()`. Defaults to `openai-agents`. */
   harnessId?: string;
   /** System instructions for the single spike agent. */
@@ -61,8 +67,8 @@ export interface OpenAIAdapterOptions {
   onPersistenceError?: (failure: PersistenceError) => void;
   /**
    * Storage backend override (Phase 2 seam). Defaults to the local file backend rooted at
-   * `VELA_WORKSPACE_ROOT`; a future PG backend implements the same `WorkspaceStore`/`SessionStore`
-   * interfaces without changing the adapter.
+   * `VELA_STATE_DIR` and `VELA_WORKSPACE_ROOT`; a future PG backend implements the same
+   * `WorkspaceStore`/`SessionStore` interfaces without changing the adapter.
    */
   storage?: StorageBackend;
 }
