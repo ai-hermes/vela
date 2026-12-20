@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -48,6 +49,15 @@ func (s *reconcileStoreStub) MarkFailed(_ context.Context, id uuid.UUID, result 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failed = append(s.failed, failedRecord{id: id, result: result, message: message})
+	// Mirror a durable store: a failed request is no longer admitted and must
+	// not be listed for reconciliation again.
+	kept := s.requests[:0]
+	for _, r := range s.requests {
+		if r.ID != id {
+			kept = append(kept, r)
+		}
+	}
+	s.requests = kept
 	return nil
 }
 
@@ -232,5 +242,41 @@ func TestInFlightSubmissionKeepsWaiting(t *testing.T) {
 
 	if len(store.completed) != 0 || len(store.failed) != 0 {
 		t.Fatal("an in-flight submission was settled")
+	}
+}
+
+func TestOversizeResponseFailsRequestAndContinuesBinding(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 1, 2)
+	store := &reconcileStoreStub{requests: append([]domain.Request(nil), requests...)}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		1: {err: fmt.Errorf("%w: 512 bytes", actor.ErrResponseTooLarge)},
+		2: {raw: `{"status":"done"}`, status: "done"},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.failed) != 1 || store.failed[0].id != requests[0].ID {
+		t.Fatalf("oversize submission was not failed: %+v", store.failed)
+	}
+	failure := store.failed[0]
+	if !strings.Contains(string(failure.result), "actor_failed") ||
+		failure.message != "actor response exceeded limit" {
+		t.Fatalf("unexpected oversize failure: result=%s message=%q", failure.result, failure.message)
+	}
+	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {
+		t.Fatal("oversize response stalled the rest of its binding")
+	}
+	if len(runtime.queried) != 2 || runtime.queried[0] != 1 || runtime.queried[1] != 2 {
+		t.Fatalf("queries = %v, want [1 2] exactly once each", runtime.queried)
+	}
+
+	// The failed request is terminal: the store no longer admits it, so a
+	// later pass must not query it again.
+	runtime.queried = nil
+	r.reconcileGroup(context.Background(), store.requests)
+	if len(runtime.queried) != 1 || runtime.queried[0] != 2 {
+		t.Fatalf("terminal request was queried again: %v", runtime.queried)
 	}
 }

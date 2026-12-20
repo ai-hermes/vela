@@ -353,8 +353,11 @@ func TestQueryFailsWhenResponseExceedsConfiguredLimit(t *testing.T) {
 	client.maxResponseBytes = 512
 
 	_, _, err = client.Query(context.Background(), 7)
-	if err == nil || !strings.Contains(err.Error(), "exceeds 512 bytes") {
-		t.Fatalf("expected explicit oversize error, got %v", err)
+	if err == nil || !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "512 bytes") {
+		t.Fatalf("oversize error lost the configured limit: %v", err)
 	}
 }
 
