@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { HttpError, sendError, sendJson } from './http.ts';
-import { proxyToVela, resolveTenant, velaReachable, type VelaContext } from './vela.ts';
+import { proxyToVela, resolveTenant, velaReachable, type Tenant, type VelaContext } from './vela.ts';
 import type { Db } from './db.ts';
-import type { StudioOidc } from './oidc.ts';
+import type { StudioIdentity, StudioOidc } from './oidc.ts';
 import type { RouteContext } from './route-context.ts';
 import { scheduledRoutes } from './routes/scheduled.ts';
 import { artifactRoutes } from './routes/artifacts.ts';
@@ -20,6 +21,8 @@ export interface AppOptions {
   requireAuth?: boolean;
   /** 允许未登录写（仅本地调试） */
   allowAnonWrites?: boolean;
+  /** 非 OIDC 单租户：会话 tenantId 必须等于此值，否则 403 */
+  tenantId?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
 }
@@ -28,16 +31,28 @@ const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const STUDIO_PREFIXES = ['/api/studio', '/studio', '/api/console', '/console'];
 
+/** 非 OIDC 写请求的 CSRF 校验：缺失、长度不符或值不同都 403。 */
+function assertTenantCsrf(req: IncomingMessage, tenant: Tenant): void {
+  const supplied = req.headers['x-csrf-token'];
+  const expected = tenant.csrfToken;
+  if (typeof supplied !== 'string' || !expected) throw new HttpError(403, 'invalid csrf token');
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) throw new HttpError(403, 'invalid csrf token');
+}
+
 /**
  * BFF：/studio/*（以及 /api/studio/*）是本服务自己的资源；
  * 其余 /api/* 原样透传给 Vela 控制面（cookie / SSE 都按流转发）。
  * `/console`、`/api/console` 作为改名前的旧路径继续可用（兼容别名）。
  */
 export function createApp(options: AppOptions) {
+  const configuredMax = Number(process.env.VELA_PROXY_MAX_BYTES ?? '');
   const vela: VelaContext = {
     base: options.velaBase.replace(/\/+$/, ''),
     key: options.velaKey,
     fetchImpl: options.fetchImpl ?? fetch,
+    maxProxyBytes: Number.isFinite(configuredMax) && configuredMax > 0 ? configuredMax : undefined,
   };
   const now = options.now ?? (() => new Date());
 
@@ -55,11 +70,12 @@ export function createApp(options: AppOptions) {
         return;
       }
 
+      let oidcUser: StudioIdentity | null = null;
       if (options.oidc) {
         if (await options.oidc.routes(req, res, path, url.searchParams)) return;
-        const user = await options.oidc.identity(req);
-        if (!user) throw new HttpError(401, 'login required');
-        options.oidc.assertWrite(req, user);
+        oidcUser = await options.oidc.identity(req);
+        if (!oidcUser) throw new HttpError(401, 'login required');
+        options.oidc.assertWrite(req, oidcUser);
         // Single-tenant bridge: no client-supplied Authorization/cookies reach Vela.
         if (path.startsWith('/api/v1/')) {
           if (!options.velaKey) throw new HttpError(503, 'Vela tenant credential is not configured');
@@ -89,9 +105,15 @@ export function createApp(options: AppOptions) {
 
       const needsTenant =
         options.requireAuth === true || (isWrite && options.allowAnonWrites !== true);
-      const oidcUser = options.oidc ? await options.oidc.identity(req) : null;
       const tenant = oidcUser ?? (needsTenant ? await resolveTenant(vela, cookie) : null);
       if (needsTenant && !tenant) throw new HttpError(401, 'unauthorized');
+
+      // 非 OIDC = 单租户：配置了 VELA_TENANT_ID 时，会话 tenantId 必须匹配。
+      if (!options.oidc && tenant && options.tenantId && tenant.tenantId !== options.tenantId) {
+        throw new HttpError(403, 'tenant not allowed');
+      }
+      // 非 OIDC 写请求：必须携带与本会话匹配的 CSRF token（常量时间比较）。
+      if (!options.oidc && isWrite && tenant) assertTenantCsrf(req, tenant);
 
       const ctx: RouteContext = {
         db: options.db,

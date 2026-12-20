@@ -25,6 +25,8 @@ npm run server
 | `STUDIO_DB_SCHEMA` | `studio` | 独立 schema，不碰控制面的 `vela.*` |
 | `VELA_CONTROL_URL` | `http://127.0.0.1:8080` | 控制面地址 |
 | `VELA_TENANT_KEY` | — | 服务端 tenant key：调度器自动触发时提交请求用 |
+| `VELA_TENANT_ID` | — | 非 OIDC 单租户：会话 tenantId 必须匹配此值，否则 403 |
+| `VELA_PROXY_MAX_BYTES` | `1048576` | 透传 `/api/*` 的请求体上限；超限返回 413 |
 | `STUDIO_REQUIRE_AUTH` | `false` | `true` 时读接口也要求 tenant 会话 |
 | `STUDIO_ALLOW_ANON_WRITES` | `false` | `true` 时允许未登录写（仅本地调试） |
 | `STUDIO_SCHEDULER` | on | `off` 关闭进程内调度器 |
@@ -37,7 +39,7 @@ npm run server
 | 表 | 说明 |
 | --- | --- |
 | `scheduled_tasks` | 定时任务：cron、prompt、agent、aggregateId、状态、最近运行 |
-| `scheduled_runs` | 运行记录：状态 `queued/success/failed/skipped`、摘要、关联的 Vela request id |
+| `scheduled_runs` | 运行记录：状态 `queued/success/failed/skipped`、摘要、关联的 Vela request id；`scheduled_minute`（UTC 分钟）+ `(task_id, scheduled_minute)` 部分唯一约束用于调度去重（手动触发为 NULL） |
 | `artifacts` | 产物：`manual`（手工）或 `vela`（从控制面已完成回答同步），`(source, source_id)` 唯一 |
 | `skills` | 技能：标签 jsonb、安装量、官方/精选/自建标记 |
 | `prompt_templates` | 提问模板：分类、使用次数、收藏/自建标记 |
@@ -71,13 +73,19 @@ npm run server
 ## 鉴权
 
 - 本服务**不存任何凭据**：用浏览器 cookie 调 Vela `GET /auth/session` 解析当前 tenant（结果缓存 5s）。
+  - 该调用始终用 **Cookie**（`authMode: 'cookie'`）：`/auth/session` 只认 Cookie，不认 `Authorization: Bearer`。即使配置了 `VELA_TENANT_KEY` 也不会被 key 抢走，避免非 OIDC 会话永远解析失败。
 - 默认：读接口公开，**写接口要求 tenant 会话**（401）。`STUDIO_REQUIRE_AUTH=true` 可让读接口也要求会话。
+- **非 OIDC = 单租户**：配置 `VELA_TENANT_ID` 后，会话 tenantId 必须等于该值，否则 403。表结构不含 `tenant_id`（桥接只有一个租户，选定方案是单租户锁定而非分表）；需要真正多租户时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
+- **非 OIDC 写请求 CSRF**：POST/PUT/PATCH/DELETE 必须带 `X-CSRF-Token`，并与控制面会话的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验。
+- **代理体积上限**：`proxyToVela` 转发 `/api/*` 的请求体上限默认 1 MiB（`VELA_PROXY_MAX_BYTES`），超限 413。
 - 代浏览器调 Vela 写接口时，BFF 带上会话里的 `csrfToken`（或请求头里的 `X-CSRF-Token`）。
 
 ## 定时任务
 
 - `server/cron.ts`：5 字段 cron（分 时 日 月 周），支持通配、步长、区间、列表；日/周同时限制时取并集。
 - `server/scheduler.ts`：每 30s 扫描一次，cron 命中且**本分钟还没跑过**的任务触发一次。
+  - 调度去重靠 `scheduled_runs (task_id, scheduled_minute)` 部分唯一约束 + `ON CONFLICT DO NOTHING`：多副本/并发同一分钟只有一个能插入并提交。
+  - cron 命中判定与分钟槽位都按 **UTC**（`getUTC*` / `setUTC*`），容器时区不影响调度。
 - 触发 = 写 `scheduled_runs` + `POST {vela}/v1/agents/:id/requests {prompt, aggregateId, requestId}`：
   - 手动触发：用调用者的 cookie + CSRF（不需要服务端 key）
   - 调度器触发：用 `VELA_TENANT_KEY`

@@ -1,6 +1,6 @@
 # Vela Studio
 
-OIDC / Dex login setup and local startup: [deploy/dex/README.md](deploy/dex/README.md). In OIDC mode all `/api/*` traffic must pass through the Studio BFF.
+OIDC / Dex login setup and local startup: [deploy/dex/README.md](deploy/dex/README.md). In OIDC mode all `/api/*` traffic must pass through the Studio BFF. Without OIDC the BFF is a **single-tenant bridge** to the control plane (see [安全与租户隔离](#安全与租户隔离)).
 
 Vela 的通用 Agent 工作台：对话、定时任务、产物、技能与提问模板，一套界面同时接 Vela 控制面与本仓库后端。
 
@@ -17,7 +17,7 @@ npm install
 npm run server       # 后端 http://127.0.0.1:8787（PostgreSQL + 自动迁移）
 npm run dev          # 前端 http://localhost:5174（/api/studio → 后端，/api → Vela 控制面）
 npm run build        # tsc --noEmit && vite build
-npm test             # 35 个用例（前端纯函数 + 后端 API）；后端用例需要 STUDIO_TEST_DATABASE_URL
+npm test             # 51 个用例（前端纯函数 + 后端 API）；后端用例需要 STUDIO_TEST_DATABASE_URL
 ```
 
 
@@ -90,13 +90,21 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 - **控制面联调**：cookie 登录 → agents → 提交（带 CSRF 成功、缺 CSRF 403）→ SSE `event: request` → 详情 → 按 aggregateId 列表；刷新恢复会话；退出回落空态或连接错误。
 - **后端 + PostgreSQL**：模板创建/使用计数、定时任务创建/暂停/恢复、「立即运行」经 BFF 用 cookie+CSRF 提交到控制面并拿到 request id、产物收藏与同步、技能创建与安装量 +1，刷新后全部持久化。
 
+## 安全与租户隔离
+
+- **非 OIDC = 单租户模式**（桥接控制面）：可配置 `VELA_TENANT_ID` 锁定唯一租户，登录会话的 `tenantId` 必须与其一致，否则写请求 403。选定方案是「单租户锁定」而不是给每张表加 `tenant_id`——非 OIDC 桥接本来只有一个租户；需要真正多租户时再给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤（见 [server/README.md](server/README.md)）。OIDC 模式下会话固定携带 `STUDIO_VELA_TENANT_ID`。
+- **CSRF**：非 OIDC 写请求（POST/PUT/PATCH/DELETE）必须带 `X-CSRF-Token`，并与控制面会话返回的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验（含 Origin）。
+- **`VELA_TENANT_KEY` 与 Cookie 语义**：`resolveTenant` 调控制面 `GET /auth/session` 时必须用浏览器 Cookie（该接口只认 Cookie，不认 `Bearer`）。即使配了 `VELA_TENANT_KEY`，会话解析也强制走 Cookie，否则会出现「配了 key 后非 OIDC 会话永远解析失败、写操作全 401」。其它服务端调用（调度器自动触发 / `artifacts/sync`）默认仍优先用 key。
+- **代理体积上限**：`proxyToVela` 转发 `/api/*` 时对请求体设上限（默认 1 MiB，`VELA_PROXY_MAX_BYTES` 可调），超限返回 413。
+- **调度去重 / UTC**：`scheduled_runs` 有 `(task_id, scheduled_minute)` 部分唯一约束，调度器插入时 `ON CONFLICT DO NOTHING` 抢占执行权，多副本或并发同一分钟只会触发一次；cron 命中判定与分钟槽位都按 **UTC** 计算。
+
 ## 未做 / 限制
 
 - 未做暗色模式。
 - 图表用内联 SVG 折线；SQL 高亮为自写正则；输入框是 `<textarea>`（无 `@` 唤起技能菜单）。
 - 未接入 i18n 与前端监控。
 - 控制面侧限制：progress 是快照且不重放（刷新后只剩终态答案）；列表接口只给 200 字 `promptPreview`；admin 接口（租户/API key/aggregate bindings）尚未接入页面。
-- 后端资源目前是**全局**的（没有按 tenant 隔离）；扩展方式见 `server/README.md`。
+- 后端资源为非 OIDC 单租户；未按 `tenant_id` 分表（隔离方案见上文「安全与租户隔离」，扩展方式见 `server/README.md`）。
 
 ## 数据规则
 

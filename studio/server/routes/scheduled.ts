@@ -186,6 +186,7 @@ export async function scheduledRoutes(
       cookie: ctx.cookie,
       csrfToken: ctx.csrfToken,
     });
+    if (!result.run) throw new HttpError(409, 'run already claimed');
     sendJson(res, 202, { run: runDto(result.run), request: result.request ?? null, error: result.error ?? null });
     return;
   }

@@ -85,6 +85,49 @@ jobs:
       - name: Test
         run: npm test
 
+  studio:
+    name: Studio (build, typecheck, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: studio
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: vela
+          POSTGRES_PASSWORD: local-vela-only
+          POSTGRES_DB: vela
+        ports:
+          - 55441:5432
+        options: >-
+          --health-cmd "pg_isready -U vela -d vela"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      STUDIO_TEST_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55441/vela
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test (PostgreSQL + Vela control-plane stub)
+        run: npm test
+
   control-plane:
     name: Control plane (build, vet, unit + integration)
     runs-on: ubuntu-latest

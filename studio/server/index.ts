@@ -16,6 +16,8 @@ import { startScheduler } from './scheduler.ts';
  *   STUDIO_DB_SCHEMA        默认 studio
  *   VELA_CONTROL_URL         默认 http://127.0.0.1:8080
  *   VELA_TENANT_KEY          服务端 tenant key（定时任务自动触发 / 无浏览器会话时使用）
+ *   VELA_TENANT_ID           非 OIDC 单租户：会话 tenantId 必须匹配此值（不配则不做租户锁定）
+ *   VELA_PROXY_MAX_BYTES     透传给控制面的请求体上限，默认 1 MiB
  *   STUDIO_REQUIRE_AUTH     true 时读接口也要求 tenant 会话
  *   STUDIO_ALLOW_ANON_WRITES true 时允许未登录写（仅本地调试）
  *   STUDIO_SCHEDULER        off 关闭进程内调度器
@@ -28,6 +30,7 @@ const config = {
   schema: process.env.STUDIO_DB_SCHEMA ?? 'studio',
   velaBase: process.env.VELA_CONTROL_URL ?? 'http://127.0.0.1:8080',
   velaKey: process.env.VELA_TENANT_KEY,
+  tenantId: process.env.VELA_TENANT_ID,
   requireAuth: process.env.STUDIO_REQUIRE_AUTH === 'true',
   allowAnonWrites: process.env.STUDIO_ALLOW_ANON_WRITES === 'true',
   scheduler: process.env.STUDIO_SCHEDULER !== 'off',
@@ -52,6 +55,7 @@ const app = createApp({
   db,
   velaBase: config.velaBase,
   velaKey: config.velaKey,
+  tenantId: config.tenantId,
   requireAuth: config.requireAuth,
   allowAnonWrites: config.allowAnonWrites,
 });

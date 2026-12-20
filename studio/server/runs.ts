@@ -35,6 +35,11 @@ export interface TriggerOptions {
   csrfToken?: string;
   /** 触发时刻（调度器注入自己的时钟，便于测试与去重） */
   now?: Date;
+  /**
+   * 调度触发的分钟槽（UTC，实际到分钟）。写入 `scheduled_runs.scheduled_minute`，
+   * 靠 `(task_id, scheduled_minute)` 唯一约束抢占执行权；并发/多副本下只有一个能插入。
+   */
+  scheduledMinute?: Date;
 }
 
 export interface VelaRequestRef {
@@ -44,24 +49,50 @@ export interface VelaRequestRef {
 
 const RUN_COLUMNS = `id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id`;
 
+export interface TriggerResult {
+  /** false 表示同分钟已有其他副本抢到执行权（唯一约束冲突），本次不提交 */
+  claimed: boolean;
+  run: RunRow | null;
+  request?: VelaRequestRef;
+  error?: string;
+}
+
+/** 把时刻对齐到 UTC 分钟（去重槽位） */
+export function utcMinuteStart(date: Date): Date {
+  return new Date(
+    Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate(),
+      date.getUTCHours(),
+      date.getUTCMinutes(),
+    ),
+  );
+}
+
 /**
  * 触发一次运行：写 run 记录，并尽量把 prompt 提交给 Vela 控制面。
  * 没有可用凭据时记为 skipped（不假装成功）。
+ * 带 `scheduledMinute` 时用 `ON CONFLICT DO NOTHING` 抢占，返回 `claimed: false` 表示同分钟已执行。
  */
 export async function triggerRun(
   ctx: VelaContext,
   db: Db,
   task: TaskRow,
   options: TriggerOptions = {},
-): Promise<{ run: RunRow; request?: VelaRequestRef; error?: string }> {
+): Promise<TriggerResult> {
   const runId = randomUUID();
   const startedAt = options.now ?? new Date();
+  const scheduledMinute = options.scheduledMinute ? utcMinuteStart(options.scheduledMinute) : null;
 
-  await db.query(
-    `INSERT INTO scheduled_runs (id, task_id, task_name, started_at, status, summary, aggregate_id)
-     VALUES ($1, $2, $3, $4, 'queued', '', $5)`,
-    [runId, task.id, task.name, startedAt.toISOString(), task.aggregate_id],
+  const inserted = await db.one<{ id: string }>(
+    `INSERT INTO scheduled_runs (id, task_id, task_name, started_at, status, summary, aggregate_id, scheduled_minute)
+     VALUES ($1, $2, $3, $4, 'queued', '', $5, $6)
+     ON CONFLICT (task_id, scheduled_minute) WHERE scheduled_minute IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [runId, task.id, task.name, startedAt.toISOString(), task.aggregate_id, scheduledMinute],
   );
+  if (!inserted) return { claimed: false, run: null };
 
   const finish = async (status: string, summary: string, requestId: string | null) => {
     await db.transaction(async (client) => {
@@ -78,7 +109,7 @@ export async function triggerRun(
 
   if (!ctx.key && !options.cookie) {
     await finish('skipped', '未配置 VELA_TENANT_KEY，且请求没有 tenant 会话，未提交', null);
-    return { run: (await getRun(db, runId))!, error: 'no credentials' };
+    return { claimed: true, run: (await getRun(db, runId))!, error: 'no credentials' };
   }
 
   try {
@@ -97,7 +128,7 @@ export async function triggerRun(
     if (!result.ok || !result.data?.request) {
       const message = result.error ?? `HTTP ${result.status}`;
       await finish('failed', `提交失败：${message}`, null);
-      return { run: (await getRun(db, runId))!, error: message };
+      return { claimed: true, run: (await getRun(db, runId))!, error: message };
     }
 
     await finish(
@@ -105,11 +136,11 @@ export async function triggerRun(
       `已提交到 Vela（request ${result.data.request.id.slice(0, 8)}）`,
       result.data.request.id,
     );
-    return { run: (await getRun(db, runId))!, request: result.data.request };
+    return { claimed: true, run: (await getRun(db, runId))!, request: result.data.request };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await finish('failed', `提交异常：${message}`, null);
-    return { run: (await getRun(db, runId))!, error: message };
+    return { claimed: true, run: (await getRun(db, runId))!, error: message };
   }
 }
 

@@ -11,8 +11,13 @@ Enterprise-grade, high-availability managed Agent runtime: durable execution on
 |---|---|
 | [`control-plane/`](control-plane/README.md) | Gin BFF / control plane (Go): tenant authentication, Agent registry and routing, PostgreSQL outbox, Redis Streams dispatch and reconciliation |
 | [`runtime/`](runtime/README.md) | Agent runtime (TypeScript): `pi-durable` Harness + `pg-storage` inside a Substrate Actor, shared external PostgreSQL, calling AgentGateway through `pi-ai` |
+| [`console/`](console/README.md) | Platform operator console (Vite + React): operating and debugging the control plane for the platform team |
+| [`studio/`](studio/README.md) | End-user Agent workspace (Vite + React + Node BFF + PostgreSQL) with Dex OIDC terminal-user login |
 
-Both modules build and deploy independently. Detailed docs and deployment
+`console/` and `studio/` are separate frontends with different audiences: `console/` is the
+platform operator / debugging surface, while `studio/` is the end-user Agent workspace.
+`runtime/`, `control-plane/`, `console/` and `studio/` build and deploy independently, except
+that the two frontends talk to the same control-plane API. Detailed docs and deployment
 manifests live in each directory (`README.md`, `SUBSTRATE.md`, and `deploy/`).
 
 ## Local quick start
