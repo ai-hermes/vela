@@ -42,7 +42,15 @@
  */
 
 import type { PoolConfig } from "pg";
-import type { ProtocolCapabilities, ToolCallPage } from "../protocol.js";
+import type {
+  CancelRequest,
+  CancelState,
+  ConfigRef,
+  InputRequest,
+  ProtocolCapabilities,
+  SubmissionV2Fields,
+  ToolCallPage,
+} from "../protocol.js";
 import { workspaceRoot } from "../config.js";
 
 /** Neutral harness health; `epoch` is the storage fencing generation when the harness has one. */
@@ -60,7 +68,13 @@ export type AdapterSubmission = {
   status: AdapterSubmissionStatus;
   answer?: unknown;
   reason?: string;
-} & { [key: string]: unknown };
+} & SubmissionV2Fields & { [key: string]: unknown };
+
+/** Result of {@link HarnessAdapter.cancel}; `settled` means the submission was already terminal. */
+export type AdapterCancelResult = { state: CancelState };
+
+/** Result of {@link HarnessAdapter.input}; repeating an idempotency key returns the same `inputId`. */
+export type AdapterInputResult = { inputId: string };
 
 /** One harness implementation behind the HTTP envelope. */
 export interface HarnessAdapter {
@@ -76,8 +90,16 @@ export interface HarnessAdapter {
   health(): AdapterHealth;
   /** `/readyz` semantics: validate env/model and make the harness ready. */
   ready(): Promise<void>;
-  /** Durable admission of one request; resolves without waiting for the model. */
-  submit(input: { requestId?: string; aggregateId: string; prompt: string }): Promise<AdapterSubmission>;
+  /**
+   * Durable admission of one request; resolves without waiting for the model. `config` (v2 §7.3)
+   * is optional; adapters that do not declare `features.configRevision` ignore it.
+   */
+  submit(input: {
+    requestId?: string;
+    aggregateId: string;
+    prompt: string;
+    config?: ConfigRef;
+  }): Promise<AdapterSubmission>;
   /** Durable status of a submission, or `undefined` when it is unknown. */
   status(submissionId: number): Promise<AdapterSubmission | undefined>;
   /**
@@ -97,6 +119,21 @@ export interface HarnessAdapter {
   prepareSleep(): Promise<void>;
   /** `POST /wake`: wake/resume. Throws {@link AdapterUnsupportedError} when unsupported. */
   wake(): Promise<void>;
+
+  // v2 RC optional methods (`docs/runtime-protocol-v2.md` §10.1). An adapter that omits one makes
+  // the envelope answer `501`; it must also not declare the matching capability.
+
+  /**
+   * v2 §3 `POST /submissions/:id/cancel`: cooperative, idempotent cancel. Throws
+   * {@link AdapterNotFoundError} for an unknown submission. Requires `features.cancel`.
+   */
+  cancel?(submissionId: number, options?: CancelRequest): Promise<AdapterCancelResult>;
+  /**
+   * v2 §4.2/§6 `POST /submissions/:id/input`: resolve a pending input or inject a message.
+   * Throws {@link AdapterNotFoundError} for an unknown submission or target, and
+   * {@link HttpError} `400`/`409` for kind mismatch / idempotency conflicts.
+   */
+  input?(submissionId: number, request: InputRequest): Promise<AdapterInputResult>;
 }
 
 /** A neutral, status-carrying error the envelope renders as `{ error }` with `status`. */
@@ -217,6 +254,9 @@ const REQUIRED_ADAPTER_METHODS = [
   "submit", "status", "progress", "toolCalls", "prepareSleep", "wake",
 ] as const;
 
+/** v2 optional methods: may be absent, but when present must be functions. */
+const OPTIONAL_ADAPTER_METHODS = ["cancel", "input"] as const;
+
 /**
  * Runtime (not compile-time) validation of an adapter returned by a dynamically imported factory.
  * The `openai-agents` module is not a build dependency, so its return value must be checked
@@ -238,6 +278,12 @@ export function assertHarnessAdapter(
   const missing = REQUIRED_ADAPTER_METHODS.filter((name) => typeof adapter[name] !== "function");
   if (missing.length > 0) {
     throw new Error(`${context} is missing required method(s): ${missing.join(", ")}`);
+  }
+  const invalid = OPTIONAL_ADAPTER_METHODS.filter(
+    (name) => adapter[name] !== undefined && typeof adapter[name] !== "function",
+  );
+  if (invalid.length > 0) {
+    throw new Error(`${context} exposes non-function optional method(s): ${invalid.join(", ")}`);
   }
 }
 

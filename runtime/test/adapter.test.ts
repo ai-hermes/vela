@@ -229,6 +229,15 @@ test("assertHarnessAdapter: minimal structural checks with clear failures", () =
   );
 });
 
+test("assertHarnessAdapter: v2 optional methods may be absent but must be functions when present", () => {
+  const base = fakeNamedErrorAdapter("unit-optional");
+  assertHarnessAdapter({ ...base, cancel: async () => ({ state: "settled" }) }, "./fake.js");
+  assert.throws(
+    () => assertHarnessAdapter({ ...base, cancel: true, input: "nope" }, "./fake.js"),
+    /non-function optional method\(s\): cancel, input/,
+  );
+});
+
 test("mapAdapterError: instanceof errors keep their original status and message", () => {
   assert.deepEqual(mapAdapterError(new HttpError(418, "teapot")), { status: 418, message: "teapot", known: true });
   assert.deepEqual(mapAdapterError(new AdapterBusyError("busy")), { status: 409, message: "busy", known: true });
