@@ -7,7 +7,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   BusyError,
   NotFoundError,
-  UnsupportedError,
   createOpenAIHarnessAdapter,
 } from "../src/adapters/openai-agents/adapter.js";
 import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
@@ -44,7 +43,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     usage: true,
     cancel: false,
     suspend: true,
-    durableResume: false,
+    durableResume: true,
   });
 });
 
@@ -74,7 +73,7 @@ test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
   }
 });
 
-test("wake refuses to resume an unfinished run (501 Unsupported)", async () => {
+test("wake degrades an unfinished run with no RunState checkpoint to interrupted", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -84,7 +83,7 @@ test("wake refuses to resume an unfinished run (501 Unsupported)", async () => {
     workspaceRoot,
   });
   try {
-    // Simulate a process that crashed with an admitted-but-unfinished submission.
+    // Simulate a process that crashed with an admitted-but-unfinished submission and no checkpoint.
     const workspace = new WorkspaceStore(join(workspaceRoot, ".openai-agents"));
     const submissionId = await workspace.allocateSubmission("default");
     const conversations = new ConversationStore(workspaceRoot, "default");
@@ -105,11 +104,14 @@ test("wake refuses to resume an unfinished run (501 Unsupported)", async () => {
     });
     // open() is only needed so wake() has a resolved config; it must not clear the state.
     await adapter.open();
-    await assert.rejects(() => adapter.wake(), (error: unknown) => {
-      assert.ok(error instanceof UnsupportedError);
-      assert.equal(error.status, 501);
-      return true;
-    });
+    const health = await adapter.wake();
+    assert.equal(health.state, "ready");
+    const status = await adapter.status(submissionId);
+    assert.equal(status.status, "interrupted");
+    assert.match(status.error ?? "", /RunState checkpoint/);
+    // Idempotent admission still returns the degraded submission, not a new run.
+    const again = await adapter.submit("crashed", "p");
+    assert.equal(again.submissionId, submissionId);
   } finally {
     await adapter.close();
     await rm(workspaceRoot, { recursive: true, force: true });

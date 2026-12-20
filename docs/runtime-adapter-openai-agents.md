@@ -1,6 +1,6 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**spike 已实测**（`@openai/agents@0.24.0`，分支 `spike/openai-agents-adapter`）。
+状态：**Phase 2 已实测**（`@openai/agents@0.24.0`，分支 `feat/openai-adapter-phase2`；Phase 1 spike 见 `spike/openai-agents-adapter`）。
 实现位于 `runtime/src/adapters/openai-agents/`，适配器专属测试位于
 `runtime/test/openai-agents-*.test.ts`（本地 mock Chat Completions，无外网即可跑），并导出
 `createOpenAISpikeHarnessAdapter(options)`（原 spike 工厂）与
@@ -41,10 +41,11 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 - `types.ts`：适配器对外接口/选项（`OpenAIHarnessAdapter`、`OpenAIAdapterOptions`、错误类型对齐的方法面）；
 - `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT` → Provider 映射与校验、`applyTracingPolicy`；
-- `session.ts`：本地文件 `FileSession`；
-- `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink）；
-- `store.ts`：durable dir 持久层（原子写 + per-path 锁）；
-- `adapter.ts`：`createOpenAIHarnessAdapter`；
+- `session.ts`：本地文件 `FileSession`（对话历史；Phase 2 由 adapter 自管，不再作为 SDK `Session` 传入）；
+- `store.ts`：durable dir 持久层（fsync + 原子写 + per-path 锁 + 截断 JSONL 自愈），实现 `storage.ts` 接口；
+- `storage.ts`：传输无关的 `WorkspaceStore`/`SessionStore`/`StorageBackend` 接口（PG 迁移点，§0.9）；
+- `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink + replay guard）；
+- `adapter.ts`：`createOpenAIHarnessAdapter`（生命周期/提交/进度/恢复）；
 - `server.ts`：自包含 HTTP server + 鉴权（spike 专用，不改共享 `src/server.ts`）；
 - `index.ts`：导出。
 
@@ -67,12 +68,15 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 - bash 输出超过 2000 行 / 50KB 时截尾并把完整输出写到临时 spill 文件，路径进 `details.fullOutputPath` / `structuredOutput.fullOutputPath` → `toolCallFullOutput = "path-only"`。
 - 进程重启后，新 adapter 实例可读回 `submissions.json` / `tools.jsonl` / `session.jsonl`（实测通过）。
 
-### 0.4 Session / 状态恢复（实测结论）
+### 0.4 Session / 状态恢复（Phase 2 实测结论）
 
-- 本地 `FileSession`（JSONL + 原子 rename + per-file 锁）满足 SDK `Session`；跨进程读回 items 通过；损坏文件报错不静默。
-- `RunState.toString()` 对**已完成**的 run 也能序列化（实测约 4KB），但 `RunState.fromString` 后再 `runner.run(agent, restored)` **抛 `UserError: Accepted final output cannot be resumed directly from serialized terminal state. Start a new run from persisted session history.`** → **完成态不可 resume**；跨 run 记忆只能靠 Session 历史 + 新 run。
-- 进行中的 run 可 `abort()`（`StreamedRunResult.cancelled === true`）并 `.state.toString()`（实测）；审批/中断态理论上可 `fromString` 恢复，但本 spike 不使用 approval，也不实现 resume。
-- 结论：`durableResume = false`。`prepareSleep` 有 in-flight run → `BusyError`(409)；`wake` 遇到持久化的 `running` submission → `UnsupportedError`(501)。
+- **会话记忆改为 adapter 自管，不再把 `FileSession` 作为 SDK `Session` 传入 `Runner.run`。** 根因：SDK 在 `RunState.fromString` 时拒绝「session-bound」快照 —— `UserError: Serialized output guardrail session transaction authority cannot be resumed safely. Start a new run from the persisted session history.`（`@openai/agents-core@0.24.0` `runState.ts` 的 `validateOutputGuardrailSessionPersistenceState`）。因此只要 run 绑定了 SDK `Session`，它产出的 `RunState` 永远不可恢复。改为：run 前读 `session.jsonl` 的 `AgentInputItem[]`，把 `[...history, userMessage]` 作为 input 传入；run 后把 `result.state.history` 原子写回 `session.jsonl`。跨 run 记忆语义不变（实测：第二轮 mock 请求能看到上一轮的 `user/assistant/tool` 消息）。
+- **`RunState` checkpoint 可恢复未完成的 run**（实测）：在 turn 边界（`tool_call_output_item` / `message_output_item`）、以及 run 开始与结束时把 `result.state.toString()` 落盘到 `runs/<id>.state.json`；`RunState.fromString(agent, str)` 后用 `runner.run(agent, restored)` 继续，若 checkpoint 已含 tool output 则工具**不会**重复执行，run 正常收尾（实测）。**完成态（terminal）仍不可 resume**（`Accepted final output cannot be resumed directly from serialized terminal state`）。
+- **安全降级**：`wake` 对每个持久化 `running` submission：无 checkpoint → 标 `interrupted` + `reason`；checkpoint 不可恢复（SDK 抛错）→ 标 `interrupted` + `reason`；两者都**不重跑**。只有恢复成功才继续 run 并写终态。
+- **工具副作用 at-least-once**：若 checkpoint 停在 tool 执行之前（崩溃窗口），resume 时 SDK 可能重新派发该 tool；adapter 用 `tools.jsonl` 的已存记录做 **replay guard**，命中已 settled 的 `callId` 时返回存量输出、不再执行 tool body。**不对 exactly-once 作承诺**。
+- `prepareSleep`：无 in-flight run → 持久化并 park（`state="sleeping"`，返回 success）；有 in-flight run → `BusyError`(409)（保持）。所有写入在 park 前均已 await，不丢 session/submissions/tools 索引。
+- `wake`：若本进程已有 in-flight run → `BusyError`(409)，避免两个 run 写同一 submission；否则 re-open 后扫描并恢复未完成的 run（后台继续，`wake` 返回 `ready`）。
+- 结论：`durableResume = true`（best-effort：仅当存在可恢复 checkpoint；否则安全降级）。
 
 ### 0.5 capabilities 实测值
 
@@ -93,18 +97,18 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
     "usage": true,
     "cancel": false,
     "suspend": true,
-    "durableResume": false
+    "durableResume": true
   }
 }
 ```
 
-`thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。
+`thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。`durableResume` 为 `true`：可以从 `RunState` checkpoint 恢复未完成的 run，但仅限有 checkpoint 的 turn/tool 边界，恢复失败则安全降级（见 §0.4），且工具副作用为 at-least-once。
 
 ### 0.6 完成 / 未完成 / 待验证
 
-**已完成（实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射；22 个本地测试（mock Chat Completions 跑通 submit→tool→answer、工具记录、分页、busy 409、wake unsupported）。
+**已完成（Phase 1 + Phase 2，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等。共 **37 个本地测试**（mock Chat Completions，无外网即可跑）。
 
-**未完成**：Responses 真机 e2e（mock 用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；协议 v2 的 cancel 端点；hosted 工具；图片；外部 PG；多 agent 图。
+**未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；协议 v2 的 cancel 端点；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。
 
 **待验证（需连真机/Responses 端点）**：Responses 流事件、usage、reasoning 字段细节；`thinking` 在不同模型上的实际可得性；hosted 工具的可观测性；Responses 下 `previousResponseId` / compaction 的隔离影响（本 adapter 不使用）。
 
@@ -163,6 +167,28 @@ envelope 据此 404；`progress()` 对未知 id 则抛出 `AdapterNotFoundError`
 
 **framework 服务器按名映射**：409/404/501 与 `HttpError.status` 的 HTTP 编码由 framework agent 的
 `runtime/src/server.ts` 负责（本分支不改该文件）；只要 `error.name` 命中上表即可按中立协议返回。
+
+### 0.9 Phase 2 持久层：存储抽象、恢复与 PG 迁移点
+
+**模块**：`runtime/src/adapters/openai-agents/storage.ts` 定义传输无关接口，`store.ts` 提供 file 实现。
+
+| 接口 | 职责 | file 实现 | 未来 PG 实现（设想） |
+| --- | --- | --- | --- |
+| `WorkspaceStore` | 全局身份：aggregate→conversation、submission id 分配、枚举未完成 ref | `FileWorkspaceStore`（`conversations.json`、`submissions-index.json`） | `conversations` / `submission_index` 表 |
+| `SessionStore` | 单会话持久状态：submissions、tool records、history、RunState checkpoint | `FileSessionStore`（`submissions.json`、`tools.jsonl`、`session.jsonl`、`runs/*.state.json`） | `submissions`、`tool_records`、`session_items`、`run_states` 表 |
+| `StorageBackend` | 上述两者的工厂 | 默认 file | 构造时注入 `PgWorkspaceStore`/`PgSessionStore` |
+
+adapter 通过 `OpenAIAdapterOptions.storage` 接收 `StorageBackend`；默认在 `openInternal()` 构造 file 后端。
+**迁移点**：换 PG 只需实现这两个接口并注入，adapter 代码不改（`wake` 通过 `WorkspaceStore.listSubmissionRefs()` 枚举，不假设文件布局）。表族建议与 pi-durable **同 schema 不同表**（`openai_*` 前缀），避免两 adapter 互相污染。
+
+**file 后端的可靠性**：
+
+- `atomicWrite` = 同目录 temp file → `fsync(file)` → `rename` → best-effort `fsync(dir)`；
+- `KeyedLock` 按路径串行化读改写（append-only JSONL 与 `submissions.json` 不交错）；
+- `readJsonlTolerant`：崩溃截断的最后一行（无尾换行且不可解析）被丢弃并自愈重写；**完整但损坏**的行仍抛 `path:line is corrupt`；
+- 写失败不回静默：`OpenAIAdapterOptions.onPersistenceError`（默认 stderr）+ `health().lastPersistenceError`。
+
+**跨进程恢复**：新 adapter 实例指向同一 `VELA_WORKSPACE_ROOT` 即可读回 session/submissions/tools；`submissions.json` 的 `requestId` 去重使重启后重复 submit 返回原 submission，不重新调用模型。
 
 ---
 
@@ -393,7 +419,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `usage` | `true` | `state.usage` 持久化 |
 | `cancel` | `false` | v1 无端点；SDK `AbortController` 留作 v2 |
 | `suspend` | `true` | 仅无 in-flight run 时可 park；否则 409 |
-| `durableResume` | `false` | 完成态 `RunState` 不可 resume；`wake` 对未完成 run 抛 501 |
+| `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级为 `interrupted`+reason，工具 at-least-once |
 
 **总是缺失**：cancel 端点、approval 交互、一等 handoff、hosted tool 内部细节、
 嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。
@@ -429,14 +455,14 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | --- | --- | --- | --- |
 | **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 | **已完成**（mock Chat Completions） |
 | **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 | **已完成（模型工具）**；未用 TraceProcessor，改用工具 sink；nested/handoff 未实现 |
-| **2 session/恢复** | 自定义 Durability `Session` + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、suspend/resume、幂等去重表。 | 中断(approval/取消)后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（幂等键）；`409` 守卫。 | **部分**：本地 Session、`requestId` 幂等、`409` 守卫已完成；**`RunState` resume 不可行**（完成态报错）→ 未经协议 v2 不做 |
+| **2 session/恢复** | adapter 自管历史 + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、`wake` resume + 安全降级、幂等去重表、存储抽象。 | 中断后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（replay guard）；`409` 守卫。 | **已完成（file 后端）**：历史自管、checkpoint 恢复、降级、幂等、replay guard、存储抽象（§0.9）；**外部 PG 未做** |
 | **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 未开始（依赖协议 v2） |
 | **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 | 部分：tracing 已禁用；外部 PG/control-plane 未做 |
 
 **下一阶段建议**：
 1. 框架 agent 接线 `VELA_HARNESS_ADAPTER=openai-agents`，复用共享 server（本 spike 的 `server.ts` 只在 spike 期自包含）。
 2. 接一个真实 Responses/AgentGateway 端点，验证 §0.6「待验证」项，并用它替换 mock 做 e2e。
-3. 阶段 2 持久层迁到外部 PG（与 pi adapter 同 schema、不同表族），并把「崩溃后同 `requestId` 重放」做成真契约。
+3. 阶段 2 持久层迁到外部 PG：实现 `storage.ts` 的 `WorkspaceStore`/`SessionStore`（`openai_*` 表族，与 pi adapter 同 schema 不同表），注入 `OpenAIAdapterOptions.storage`；把「崩溃后同 `requestId` 重放」做成真契约。
 4. 待协议 v2 定义后再做 cancel 端点与 approval 载负（SDK `AbortController` / `interruptions` 已就绪）。
 
 ---
@@ -457,7 +483,8 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
   与 peer `zod@4.1.12`；共新增 ~165 packages。需关注体积/License/CVE/离线构建。
 - **AsyncLocalStorage/网络不被快照**：`prepare-sleep` 严格（有 in-flight run 即 409）；
   异常冻结不承诺。
-- **副作用 at-least-once**：崩溃重放可能重复调用外部工具；只能靠业务幂等键。
+- **副作用 at-least-once**：崩溃重放可能重复调用外部工具；replay guard 只在 checkpoint 已含 tool call 时避免重跑，工具 body 本身可能已产生副作用；只能靠业务幂等键。
+- **resume 是 best-effort**：仅在 turn/tool 边界有 checkpoint 时可恢复，且依赖 `@openai/agents` 的 `RunState` schema；SDK 升级可能改变可恢复性，不可恢复时按设计降级为 `interrupted`（不静默重跑）。
 
 **未决问题（spike 复核结果）**
 
