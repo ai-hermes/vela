@@ -201,6 +201,8 @@ jobs:
             dockerfile: control-plane/Dockerfile
           - module: console
             dockerfile: console/Dockerfile
+          - module: studio
+            dockerfile: studio/Dockerfile
     env:
       # GHCR requires a lowercase image path; the owner is already lowercase.
       REGISTRY: ghcr.io
