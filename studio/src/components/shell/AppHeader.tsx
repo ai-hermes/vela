@@ -1,63 +1,74 @@
 import { useLocation } from 'react-router-dom';
 import { ChevronDown, Pencil, Share2, SlidersHorizontal, Users } from 'lucide-react';
-import { AGENTS } from '@/data/mock';
+import { cn } from 'cn';
+import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
+import { Button } from '@/components/ui/button';
+import { SidebarTrigger } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { ThemeToggle } from '@/components/theme-toggle';
 
 /**
- * 50px 顶部栏：仅在对话类页面（首页 / 会话页）出现，列表页不显示。
+ * 顶部栏：对话类页面（首页 / 会话页）显示智能体操作；列表页在桌面端隐藏，
+ * 只在移动端保留侧栏开关与主题切换。
  */
 export function AppHeader() {
   const location = useLocation();
   const agentId = useUiStore((s) => s.agentId);
-  const agent = AGENTS.find((a) => a.id === agentId) ?? AGENTS[0];
+  const agents = useChatStore((s) => s.agents);
+  const agent = agents.find((a) => a.id === agentId) ?? agents[0];
 
   const isChatRoute = location.pathname === '/' || location.pathname.startsWith('/session/');
-  if (!isChatRoute) return null;
-
   const isSession = location.pathname.startsWith('/session/');
 
   return (
-    <header className="vs-header">
-      <TooltipProvider delayDuration={200}>
-        <div className="flex min-w-0 flex-1 items-center gap-[10px]">
-          <button type="button" className="vs-header-pill" title={agent.name}>
-            <span className="truncate">{agent.name}</span>
-            <ChevronDown className="h-[14px] w-[14px] text-[#5f6672]" />
-          </button>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button type="button" className="vs-header-pill" aria-label="编辑智能体">
-                <Pencil className="h-4 w-4" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>编辑智能体</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button type="button" className="vs-header-pill" aria-label="协作成员">
-                <Users className="h-4 w-4" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>协作成员</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button type="button" className="vs-header-pill" aria-label="会话设置">
-                <SlidersHorizontal className="h-4 w-4" />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>会话设置</TooltipContent>
-          </Tooltip>
-        </div>
+    <header className={cn('app-header flex shrink-0 items-center gap-2.5', !isChatRoute && 'md:hidden')}>
+      <SidebarTrigger className="md:hidden" aria-label="展开侧栏" />
 
+      {isChatRoute && (
+        <TooltipProvider delayDuration={200}>
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <Button variant="outline" size="pill" className="max-w-[220px]" title={agent.name}>
+              <span className="truncate">{agent.name}</span>
+              <ChevronDown className="size-3.5 opacity-70" />
+            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="outline" size="icon-sm" aria-label="编辑智能体">
+                  <Pencil className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>编辑智能体</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="outline" size="icon-sm" aria-label="协作成员">
+                  <Users className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>协作成员</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="outline" size="icon-sm" aria-label="会话设置">
+                  <SlidersHorizontal className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>会话设置</TooltipContent>
+            </Tooltip>
+          </div>
+        </TooltipProvider>
+      )}
+
+      <div className="ml-auto flex items-center gap-2">
         {isSession && (
-          <button type="button" className="vs-header-pill px-[12px]">
-            <Share2 className="h-4 w-4" />
-            <span>分享</span>
-          </button>
+          <Button variant="outline" size="pill">
+            <Share2 className="size-4" />
+            分享
+          </Button>
         )}
-      </TooltipProvider>
+        <ThemeToggle />
+      </div>
     </header>
   );
 }

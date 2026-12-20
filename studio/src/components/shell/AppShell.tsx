@@ -1,22 +1,32 @@
+import type { CSSProperties } from 'react';
 import { Outlet } from 'react-router-dom';
-import { Sidebar } from './Sidebar';
+import { SidebarProvider } from '@/components/ui/sidebar';
+import { AppSidebar } from './Sidebar';
 import { AppHeader } from './AppHeader';
 
 export function AppShell() {
   return (
-    <div className="vs-app flex h-screen w-screen overflow-hidden">
-      <a href="#main-content" className="vs-skip-link">
+    <SidebarProvider
+      className="app-shell h-screen w-screen overflow-hidden"
+      style={
+        {
+          '--sidebar-width': '280px',
+          '--sidebar-width-icon': '60px',
+        } as CSSProperties
+      }
+    >
+      <a href="#main-content" className="skip-link">
         跳到主内容
       </a>
-      <Sidebar />
-      <main id="main-content" tabIndex={-1} className="vs-main outline-none">
-        <div className="vs-card">
+      <AppSidebar />
+      <main id="main-content" tabIndex={-1} className="app-main min-w-0 flex-1 outline-none">
+        <div className="app-card flex h-full flex-col overflow-hidden">
           <AppHeader />
-          <div className="vs-content vs-scroll">
+          <div className="scrollbar min-h-0 flex-1 overflow-y-auto">
             <Outlet />
           </div>
         </div>
       </main>
-    </div>
+    </SidebarProvider>
   );
 }

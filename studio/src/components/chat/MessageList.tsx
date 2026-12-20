@@ -1,21 +1,22 @@
 import { useState } from 'react';
 import { Check, Copy, MoreHorizontal, ThumbsDown } from 'lucide-react';
+import { toast } from 'sonner';
 import type { AssistantMessage, Message, UserMessage } from '@/data/types';
+import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { BlockRenderer, DividerWithText } from './blocks';
 
 function UserMessageItem({ message }: { message: UserMessage }) {
   return (
-    <div className="flex flex-col items-end pb-[32px]">
-      <div className="vs-msg-user max-w-[80%] whitespace-pre-wrap">{message.text}</div>
-      <div className="mt-[4px] flex items-center gap-[8px]">
-        <span className="text-[13px] leading-[22px] text-[#666d77]">{message.createdAt}</span>
-        <button
-          type="button"
-          aria-label="更多操作"
-          className="flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#f1f1f1]"
-        >
-          <MoreHorizontal className="h-4 w-4" />
-        </button>
+    <div className="flex flex-col items-end pb-8">
+      <div className="max-w-[80%] rounded-3xl bg-muted px-4 py-2 text-[15px] leading-[26px] whitespace-pre-wrap text-foreground">
+        {message.text}
+      </div>
+      <div className="mt-1 flex items-center gap-2">
+        <span className="text-[13px] leading-[22px] text-muted-foreground">{message.createdAt}</span>
+        <Button variant="ghost" size="icon-xs" aria-label="更多操作">
+          <MoreHorizontal className="size-4" />
+        </Button>
       </div>
     </div>
   );
@@ -34,43 +35,50 @@ function AssistantMessageItem({ message }: { message: AssistantMessage }) {
     try {
       await navigator.clipboard.writeText(answerText(message));
       setCopied(true);
+      toast.success('已复制到剪贴板');
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // 忽略剪贴板权限错误
+      toast.error('复制失败，请检查剪贴板权限');
     }
   };
 
   return (
-    <div className="pb-[32px]">
-      <div className="flex flex-col gap-[12px]">
+    <div className="pb-8">
+      <div className="flex flex-col gap-3">
         {message.blocks.map((block) => (
           <BlockRenderer key={block.id} block={block} />
         ))}
       </div>
 
-      <div className="mt-[8px] flex items-center gap-[8px] text-[13px] leading-[22px] text-[#666d77]">
+      <div className="mt-2 flex items-center gap-2 text-[13px] leading-[22px] text-muted-foreground">
         <span>{message.createdAt}</span>
-        {message.status === 'error' && <span className="text-[#b42318]">生成失败</span>}
+        {message.status === 'error' && <span className="text-destructive">生成失败</span>}
       </div>
 
-      <div className="mt-[4px] flex items-center gap-[8px]">
-        <button
-          type="button"
-          onClick={copy}
-          aria-label="复制"
-          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#f1f1f1]"
-        >
-          {copied ? <Check className="h-4 w-4 text-[#046c3c]" /> : <Copy className="h-4 w-4" />}
-        </button>
-        <button
-          type="button"
-          onClick={() => setDisliked((value) => !value)}
-          aria-label="点踩"
-          data-active={disliked}
-          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#f1f1f1] data-[active=true]:text-[#b42318]"
-        >
-          <ThumbsDown className="h-4 w-4" />
-        </button>
+      <div className="mt-1 flex items-center gap-2">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="icon-xs" onClick={() => void copy()} aria-label="复制">
+              {copied ? <Check className="size-4 text-[var(--chart-2)]" /> : <Copy className="size-4" />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>复制</TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => setDisliked((value) => !value)}
+              aria-pressed={disliked}
+              aria-label="点踩"
+              className={disliked ? 'text-destructive' : undefined}
+            >
+              <ThumbsDown className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>点踩</TooltipContent>
+        </Tooltip>
       </div>
 
       {message.expiredNote && <DividerWithText text={message.expiredNote} />}

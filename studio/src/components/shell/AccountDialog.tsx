@@ -12,6 +12,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
 
 interface AccountDialogProps {
   open: boolean;
@@ -72,20 +74,20 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
           </DialogDescription>
         </DialogHeader>
 
-        <div className="mt-[16px] flex flex-col gap-[16px]">
+        <div className="mt-4 flex flex-col gap-4">
           {/* Tenant */}
-          <section className="flex flex-col gap-[8px]">
-            <div className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
-              <KeyRound className="h-4 w-4 text-[#5f6672]" />
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <KeyRound className="size-4 text-muted-foreground" />
               Tenant 会话
             </div>
             {tenantSession ? (
-              <div className="flex items-center justify-between gap-[12px] rounded-[12px] bg-[#f8f9fb] px-[12px] py-[10px]">
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2.5">
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] leading-[20px] text-[#0c0d0e]">
+                  <div className="truncate text-[13px] leading-5 text-foreground">
                     tenant：{tenantSession.tenantId}
                   </div>
-                  <div className="text-[12px] leading-[18px] text-[#666d77]">
+                  <div className="text-xs leading-[18px] text-muted-foreground">
                     到期：{new Date(tenantSession.expiresAt).toLocaleString('zh-CN', { hour12: false })}
                   </div>
                 </div>
@@ -94,7 +96,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                   size="pill"
                   disabled={busy}
                   onClick={() =>
-                    run(async () => {
+                    void run(async () => {
                       await logout('tenant');
                       await setMode('mock');
                     })
@@ -104,22 +106,19 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                 </Button>
               </div>
             ) : (
-              <div className="flex flex-col gap-[6px]">
-                <label
-                  htmlFor="tenant-api-key"
-                  className="text-[12px] leading-[18px] text-[#5f6672]"
-                >
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="tenant-api-key" className="text-xs text-muted-foreground">
                   Tenant API key
-                </label>
-                <div className="flex items-center gap-[8px]">
-                  <input
+                </FieldLabel>
+                <div className="flex items-center gap-2">
+                  <Input
                     id="tenant-api-key"
                     value={apiKey}
                     onChange={(event) => setApiKey(event.target.value)}
                     placeholder="acp_..."
                     type="password"
                     autoComplete="off"
-                    className="vs-input min-w-0 flex-1"
+                    className="h-8 min-w-0 flex-1 rounded-lg"
                   />
                   <Button
                     variant="dark"
@@ -141,44 +140,39 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                     登录并接入
                   </Button>
                 </div>
-              </div>
+              </Field>
             )}
           </section>
 
           {/* Admin */}
-          <section className="flex flex-col gap-[8px]">
-            <div className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
-              <ShieldCheck className="h-4 w-4 text-[#5f6672]" />
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <ShieldCheck className="size-4 text-muted-foreground" />
               Admin 会话
             </div>
             {adminSession ? (
-              <div className="flex items-center justify-between gap-[12px] rounded-[12px] bg-[#f8f9fb] px-[12px] py-[10px]">
-                <div className="text-[12px] leading-[18px] text-[#666d77]">
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2.5">
+                <div className="text-xs leading-[18px] text-muted-foreground">
                   到期：{new Date(adminSession.expiresAt).toLocaleString('zh-CN', { hour12: false })}
                 </div>
-                <Button
-                  variant="outline"
-                  size="pill"
-                  disabled={busy}
-                  onClick={() => run(() => logout('admin'))}
-                >
+                <Button variant="outline" size="pill" disabled={busy} onClick={() => void run(() => logout('admin'))}>
                   退出
                 </Button>
               </div>
             ) : (
-              <div className="flex flex-col gap-[6px]">
-                <label htmlFor="admin-token" className="text-[12px] leading-[18px] text-[#5f6672]">
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="admin-token" className="text-xs text-muted-foreground">
                   Admin token（可选）
-                </label>
-                <div className="flex items-center gap-[8px]">
-                  <input
+                </FieldLabel>
+                <div className="flex items-center gap-2">
+                  <Input
                     id="admin-token"
                     value={adminToken}
                     onChange={(event) => setAdminToken(event.target.value)}
                     placeholder="至少 32 位"
                     type="password"
                     autoComplete="off"
-                    className="vs-input min-w-0 flex-1"
+                    className="h-8 min-w-0 flex-1 rounded-lg"
                   />
                   <Button
                     variant="outline"
@@ -199,7 +193,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                     登录
                   </Button>
                 </div>
-              </div>
+              </Field>
             )}
           </section>
 
@@ -208,7 +202,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
               ref={errorRef}
               role="alert"
               tabIndex={-1}
-              className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]"
+              className="rounded-lg bg-destructive/10 px-3 py-2 text-[13px] leading-5 text-destructive"
             >
               {message ?? chatError}
             </div>
@@ -217,7 +211,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
 
         <DialogFooter>
           {mode === 'vela' ? (
-            <Button variant="ghost" size="pill" disabled={busy} onClick={() => run(() => setMode('mock'))}>
+            <Button variant="ghost" size="pill" disabled={busy} onClick={() => void run(() => setMode('mock'))}>
               切回演示数据
             </Button>
           ) : (
@@ -226,7 +220,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
               size="pill"
               disabled={busy || !tenantSession}
               title={tenantSession ? undefined : '需要先登录 tenant'}
-              onClick={() => run(() => setMode('vela'))}
+              onClick={() => void run(() => setMode('vela'))}
             >
               使用 Vela 数据源
             </Button>

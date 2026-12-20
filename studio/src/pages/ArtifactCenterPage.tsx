@@ -13,25 +13,13 @@ import {
   Table2,
   X,
 } from 'lucide-react';
+import { cn } from 'cn';
 import type { ArtifactDto } from '@/api/studio';
 import { AGENTS, ARTIFACTS } from '@/data/mock';
 import type { Artifact } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -42,6 +30,30 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 const KIND_ICON = {
   table: Table2,
@@ -77,6 +89,9 @@ function toUiArtifact(item: ArtifactDto): Artifact {
     size: item.size,
   };
 }
+
+const MIN_PANEL = 320;
+const MAX_PANEL = 640;
 
 export function ArtifactCenterPage() {
   const studio = useStudio();
@@ -121,6 +136,11 @@ export function ArtifactCenterPage() {
 
   const selected = visible.find((item) => item.id === selectedId) ?? null;
 
+  const select = (id: string) => {
+    setSelectedId(id);
+    setPanelOpen(true);
+  };
+
   const toggle = async (id: string, patch: Partial<Artifact>) => {
     if (remote) {
       await useStudio.getState().patchArtifact(id, patch as Record<string, unknown>);
@@ -132,10 +152,9 @@ export function ArtifactCenterPage() {
   const remove = async (id: string) => {
     if (remote) {
       await useStudio.getState().deleteArtifact(id);
-      if (selectedId === id) setSelectedId(null);
-      return;
+    } else {
+      setLocalArtifacts((prev) => prev.filter((item) => item.id !== id));
     }
-    setLocalArtifacts((prev) => prev.filter((item) => item.id !== id));
     if (selectedId === id) setSelectedId(null);
   };
 
@@ -146,7 +165,7 @@ export function ArtifactCenterPage() {
       const drag = dragRef.current;
       if (!drag) return;
       const next = drag.startW + (drag.startX - moveEvent.clientX);
-      setWidth(Math.min(640, Math.max(320, next)));
+      setWidth(Math.min(MAX_PANEL, Math.max(MIN_PANEL, next)));
     };
     const onUp = () => {
       dragRef.current = null;
@@ -159,11 +178,11 @@ export function ArtifactCenterPage() {
 
   return (
     <div className="flex h-full">
-      <div className="vs-grid-bg vs-scroll min-w-0 flex-1 overflow-y-auto">
+      <div className="grid-bg scrollbar min-w-0 flex-1 overflow-y-auto">
         <PageContainer>
           <PageHeader title="产物中心" subtitle="为你管理所有历史对话中生成的产物" />
 
-          <div className="flex h-[38px] items-center justify-between gap-[24px]">
+          <div className="flex h-[38px] items-center justify-between gap-6">
             <UnderlineTabs
               ink="fixed"
               items={[
@@ -175,9 +194,9 @@ export function ArtifactCenterPage() {
               onValueChange={setTab}
             />
 
-            <div className="flex items-center gap-[12px]">
+            <div className="flex items-center gap-3">
               <Select value={kind} onValueChange={setKind}>
-                <SelectTrigger className="w-[180px]">
+                <SelectTrigger className="h-8 w-[180px] rounded-lg" aria-label="按类型筛选">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -191,17 +210,14 @@ export function ArtifactCenterPage() {
 
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button type="button" className="vs-select w-[180px]">
-                    <span className="flex items-center gap-[8px]">
-                      <span className="h-[24px] w-[24px] rounded-full bg-[#e5ecff]" />
-                      <span className="text-[14px] leading-[22px] text-[#3b3d3d]">
-                        {agent === 'all'
-                          ? '全部智能体'
-                          : (AGENTS.find((item) => item.id === agent)?.name ?? '全部智能体')}
-                      </span>
+                  <Button variant="outline" size="pill" className="w-[180px] justify-between font-normal">
+                    <span className="truncate">
+                      {agent === 'all'
+                        ? '全部智能体'
+                        : (AGENTS.find((item) => item.id === agent)?.name ?? '全部智能体')}
                     </span>
-                    <ChevronDown className="h-4 w-4 text-[#5f6672]" />
-                  </button>
+                    <ChevronDown className="size-4 opacity-70" />
+                  </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-[200px]">
                   <DropdownMenuItem onSelect={() => setAgent('all')}>全部智能体</DropdownMenuItem>
@@ -214,51 +230,63 @@ export function ArtifactCenterPage() {
               </DropdownMenu>
 
               <div className="relative w-[180px]">
-                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
-                <input
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="搜索产物名称"
-                  className="vs-input w-full pl-[32px]"
+                  aria-label="搜索产物名称"
+                  className="h-8 rounded-lg pl-8"
                 />
               </div>
 
-              <button
-                type="button"
-                aria-label="排序"
-                onClick={() => setSortDesc((value) => !value)}
-                className="vs-icon-btn"
-              >
-                <ArrowUpDown className="h-4 w-4" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label="排序"
+                    onClick={() => setSortDesc((value) => !value)}
+                  >
+                    <ArrowUpDown className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>按更新时间排序</TooltipContent>
+              </Tooltip>
 
-              <button
-                type="button"
-                aria-label={panelOpen ? '收起详情栏' : '展开详情栏'}
-                aria-expanded={panelOpen}
-                onClick={() => setPanelOpen((value) => !value)}
-                className="vs-icon-btn hidden lg:inline-flex"
-              >
-                <PanelRight className="h-4 w-4" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={panelOpen ? '收起详情栏' : '展开详情栏'}
+                    aria-expanded={panelOpen}
+                    onClick={() => setPanelOpen((value) => !value)}
+                    className="hidden lg:inline-flex"
+                  >
+                    <PanelRight className="size-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{panelOpen ? '收起详情栏' : '展开详情栏'}</TooltipContent>
+              </Tooltip>
 
               {remote && (
-                <button
-                  type="button"
+                <Button
+                  variant="outline"
+                  size="pill"
                   onClick={() => void useStudio.getState().syncArtifacts()}
                   disabled={studio.busy}
-                  className="vs-select gap-[6px]"
                   title="从 Vela 已完成的回答同步产物"
                 >
-                  <RefreshCw className={`h-4 w-4 ${studio.busy ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={cn('size-4', studio.busy && 'animate-spin')} />
                   同步 Vela
-                </button>
+                </Button>
               )}
             </div>
           </div>
 
           {studio.error && (
-            <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
+            <div className="rounded-lg bg-destructive/10 px-3 py-2 text-[13px] leading-5 text-destructive">
               {studio.error}
             </div>
           )}
@@ -267,89 +295,89 @@ export function ArtifactCenterPage() {
             <EmptyState
               title="暂无内容，快和 Vela 对话吧～"
               action={
-                <a
-                  href="/"
-                  className="rounded-[12px] bg-[#212326] px-[12px] py-[5px] text-[14px] leading-[22px] text-white transition-colors hover:bg-[#2e3034]"
-                >
-                  前往对话
-                </a>
+                <Button asChild variant="dark" size="pill">
+                  <a href="/">前往对话</a>
+                </Button>
               }
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="vs-table">
-              <thead>
-                <tr>
-                  <th className="w-[30%] rounded-tl-[6px]">名称</th>
-                  <th className="w-[30%]">来源会话</th>
-                  <th className="w-[30%]">更新时间</th>
-                  <th className="w-[150px] rounded-tr-[6px]">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((item) => {
-                  const Icon = KIND_ICON[item.kind];
-                  return (
-                    <tr
-                      key={item.id}
-                      tabIndex={0}
-                      aria-selected={item.id === selectedId}
-                      onClick={() => {
-                        setSelectedId(item.id);
-                        setPanelOpen(true);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return;
-                        event.preventDefault();
-                        setSelectedId(item.id);
-                        setPanelOpen(true);
-                      }}
-                      data-selected={item.id === selectedId}
-                      className="cursor-pointer data-[selected=true]:bg-[#f1f3f5]"
-                    >
-                      <td>
-                        <span className="flex items-center gap-[8px]">
-                          <Icon className="h-4 w-4 shrink-0 text-[#5f6672]" />
-                          <span className="truncate">{item.name}</span>
-                        </span>
-                      </td>
-                      <td className="max-w-0 truncate text-[#5f6672]">{item.session}</td>
-                      <td className="text-[#5f6672]">{item.updatedAt}</td>
-                      <td onClick={(event) => event.stopPropagation()}>
-                        <span className="flex items-center gap-[4px]">
-                          <button
-                            type="button"
-                            aria-label="收藏"
-                            onClick={() => void toggle(item.id, { favorite: !item.favorite })}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                          >
-                            <Star
-                              className={`h-4 w-4 ${item.favorite ? 'fill-[#b45309] text-[#b45309]' : ''}`}
-                            />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={item.archived ? '取消归档' : '归档'}
-                            onClick={() => void toggle(item.id, { archived: !item.archived })}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                          >
-                            <Archive className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="删除"
-                            onClick={() => setPendingDelete(item)}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-              </table>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-[30%]">名称</TableHead>
+                    <TableHead className="w-[30%]">来源会话</TableHead>
+                    <TableHead className="w-[30%]">更新时间</TableHead>
+                    <TableHead className="w-[150px]">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visible.map((item) => {
+                    const Icon = KIND_ICON[item.kind];
+                    return (
+                      <TableRow
+                        key={item.id}
+                        tabIndex={0}
+                        aria-selected={item.id === selectedId}
+                        data-selected={item.id === selectedId}
+                        onClick={() => select(item.id)}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter' && event.key !== ' ') return;
+                          event.preventDefault();
+                          select(item.id);
+                        }}
+                        className="cursor-pointer data-[selected=true]:bg-muted"
+                      >
+                        <TableCell>
+                          <span className="flex items-center gap-2">
+                            <Icon className="size-4 shrink-0 text-muted-foreground" />
+                            <span className="truncate">{item.name}</span>
+                          </span>
+                        </TableCell>
+                        <TableCell className="max-w-0 truncate text-muted-foreground">
+                          {item.session}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{item.updatedAt}</TableCell>
+                        <TableCell onClick={(event) => event.stopPropagation()}>
+                          <div className="flex items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={item.favorite ? '取消收藏' : '收藏'}
+                              aria-pressed={item.favorite}
+                              onClick={() => void toggle(item.id, { favorite: !item.favorite })}
+                            >
+                              <Star
+                                className={cn(
+                                  'size-4',
+                                  item.favorite && 'fill-[var(--status-warning)] text-[var(--status-warning)]',
+                                )}
+                              />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label={item.archived ? '取消归档' : '归档'}
+                              aria-pressed={item.archived}
+                              onClick={() => void toggle(item.id, { archived: !item.archived })}
+                            >
+                              <Archive className="size-4" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label="删除"
+                              onClick={() => setPendingDelete(item)}
+                            >
+                              <X className="size-4" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
             </div>
           )}
         </PageContainer>
@@ -357,93 +385,95 @@ export function ArtifactCenterPage() {
 
       {/* 右侧可拖拽详情侧栏 */}
       {panelOpen && (
-      <aside
-        data-panel="artifact"
-        style={{ width }}
-        className="relative hidden shrink-0 border-l border-[#e3e5eb] bg-white lg:block"
-      >
-        <div
-          data-panel-handle
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整详情栏宽度"
-          aria-valuenow={width}
-          aria-valuemin={320}
-          aria-valuemax={640}
-          tabIndex={0}
-          onPointerDown={startDrag}
-          onKeyDown={(event) => {
-            if (event.key === 'ArrowLeft') setWidth((value) => Math.min(640, value + 16));
-            else if (event.key === 'ArrowRight') setWidth((value) => Math.max(320, value - 16));
-            else if (event.key === 'Home') setWidth(320);
-            else if (event.key === 'End') setWidth(640);
-            else return;
-            event.preventDefault();
-          }}
-          className="absolute top-0 -left-[2px] h-full w-[4px] cursor-col-resize transition-colors hover:bg-[#2563eb]/40"
-        />
-        {selected ? (
-          <div className="flex h-full flex-col">
-            <div className="flex h-[50px] shrink-0 items-center justify-between px-[16px]">
-              <span className="truncate text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
-                {selected.name}
-              </span>
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={() => {
-                  setSelectedId(null);
-                  setPanelOpen(false);
-                }}
-                className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#f1f1f1]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-col gap-[12px] px-[16px] pb-[16px]">
-              <div className="flex h-[160px] items-center justify-center rounded-[12px] border border-[#e3e5eb] bg-[#fafbfc]">
-                {(() => {
-                  const Icon = KIND_ICON[selected.kind];
-                  return <Icon className="h-10 w-10 text-[#5f6672]" />;
-                })()}
+        <aside
+          data-panel="artifact"
+          style={{ width }}
+          className="relative hidden shrink-0 border-l border-border bg-card lg:block"
+        >
+          <div
+            data-panel-handle
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整详情栏宽度"
+            aria-valuenow={width}
+            aria-valuemin={MIN_PANEL}
+            aria-valuemax={MAX_PANEL}
+            tabIndex={0}
+            onPointerDown={startDrag}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft') setWidth((value) => Math.min(MAX_PANEL, value + 16));
+              else if (event.key === 'ArrowRight') setWidth((value) => Math.max(MIN_PANEL, value - 16));
+              else if (event.key === 'Home') setWidth(MIN_PANEL);
+              else if (event.key === 'End') setWidth(MAX_PANEL);
+              else return;
+              event.preventDefault();
+            }}
+            className="absolute top-0 -left-[2px] h-full w-[4px] cursor-col-resize transition-colors hover:bg-primary/40"
+          />
+          {selected ? (
+            <div className="flex h-full flex-col">
+              <div className="flex h-[50px] shrink-0 items-center justify-between px-4">
+                <span className="truncate text-sm leading-[22px] font-medium text-foreground">
+                  {selected.name}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="关闭"
+                  onClick={() => {
+                    setSelectedId(null);
+                    setPanelOpen(false);
+                  }}
+                >
+                  <X className="size-4" />
+                </Button>
               </div>
 
-              <dl className="grid grid-cols-[72px_1fr] gap-y-[8px] text-[13px] leading-[20px]">
-                <dt className="text-[#666d77]">类型</dt>
-                <dd className="text-[#21252c]">{KIND_LABEL[selected.kind]}</dd>
-                <dt className="text-[#666d77]">来源会话</dt>
-                <dd className="text-[#21252c]">{selected.session}</dd>
-                <dt className="text-[#666d77]">更新时间</dt>
-                <dd className="text-[#21252c]">{selected.updatedAt}</dd>
-                <dt className="text-[#666d77]">大小</dt>
-                <dd className="text-[#21252c]">{selected.size}</dd>
-              </dl>
+              <div className="flex flex-col gap-3 px-4 pb-4">
+                <div className="flex h-[160px] items-center justify-center rounded-xl border border-border bg-[var(--fill-1)]">
+                  {(() => {
+                    const Icon = KIND_ICON[selected.kind];
+                    return <Icon className="size-10 text-muted-foreground" />;
+                  })()}
+                </div>
 
-              <div className="mt-[8px] flex gap-[8px]">
-                <button
-                  type="button"
-                  onClick={() => void toggle(selected.id, { favorite: !selected.favorite })}
-                  className="vs-select flex-1 justify-center"
-                >
-                  {selected.favorite ? '取消收藏' : '收藏'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void toggle(selected.id, { archived: !selected.archived })}
-                  className="vs-select flex-1 justify-center"
-                >
-                  {selected.archived ? '取消归档' : '归档'}
-                </button>
+                <dl className="grid grid-cols-[72px_1fr] gap-y-2 text-[13px] leading-5">
+                  <dt className="text-muted-foreground">类型</dt>
+                  <dd className="text-foreground">{KIND_LABEL[selected.kind]}</dd>
+                  <dt className="text-muted-foreground">来源会话</dt>
+                  <dd className="text-foreground">{selected.session}</dd>
+                  <dt className="text-muted-foreground">更新时间</dt>
+                  <dd className="text-foreground">{selected.updatedAt}</dd>
+                  <dt className="text-muted-foreground">大小</dt>
+                  <dd className="text-foreground">{selected.size}</dd>
+                </dl>
+
+                <div className="mt-2 flex gap-2">
+                  <Button
+                    variant="outline"
+                    size="pill"
+                    className="flex-1"
+                    onClick={() => void toggle(selected.id, { favorite: !selected.favorite })}
+                  >
+                    {selected.favorite ? '取消收藏' : '收藏'}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="pill"
+                    className="flex-1"
+                    onClick={() => void toggle(selected.id, { archived: !selected.archived })}
+                  >
+                    {selected.archived ? '取消归档' : '归档'}
+                  </Button>
+                </div>
               </div>
             </div>
-          </div>
-        ) : (
-          <div className="flex h-full items-center justify-center px-[24px] text-center text-[13px] leading-[20px] text-[#666d77]">
-            选择左侧产物查看详情
-          </div>
-        )}
-      </aside>
+          ) : (
+            <div className="flex h-full items-center justify-center px-6 text-center text-[13px] leading-5 text-muted-foreground">
+              选择左侧产物查看详情
+            </div>
+          )}
+        </aside>
       )}
 
       <AlertDialog

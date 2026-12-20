@@ -1,16 +1,10 @@
 import { useState } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink, useLocation } from 'react-router-dom';
 import { Filter, MoreHorizontal, Trash2 } from 'lucide-react';
 import { HISTORY_FILTERS } from '@/data/mock';
 import type { Session } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,6 +15,21 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import {
+  SidebarGroup,
+  SidebarGroupLabel,
+  SidebarMenu,
+  SidebarMenuAction,
+  SidebarMenuButton,
+  SidebarMenuItem,
+} from '@/components/ui/sidebar';
 
 interface HistoryListProps {
   sessions: Session[];
@@ -30,6 +39,7 @@ export function HistoryList({ sessions }: HistoryListProps) {
   const filter = useUiStore((s) => s.historyFilter);
   const setFilter = useUiStore((s) => s.setHistoryFilter);
   const removeSession = useChatStore((s) => s.removeSession);
+  const location = useLocation();
   const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
 
   const visible = sessions.filter((session) => {
@@ -39,18 +49,15 @@ export function HistoryList({ sessions }: HistoryListProps) {
   });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col pt-[8px]">
-      <div className="flex h-[28px] shrink-0 items-center justify-between pr-[12px] pl-[8px] text-[12px] leading-[28px] font-medium text-[#666d77]">
+    <SidebarGroup className="min-h-0 flex-1 px-2 pt-2 group-data-[collapsible=icon]:hidden">
+      <SidebarGroupLabel className="h-7 px-2 text-[12px] text-[var(--text-4)]">
         <span>历史对话</span>
-        <span className="flex items-center gap-[4px]">
+        <span className="ml-auto flex items-center gap-1">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="flex h-[24px] items-center gap-[4px] rounded-[6px] px-[8px] text-[12px] leading-[22px] font-normal text-[#42464e] transition-colors hover:bg-[#f1f1f1]"
-              >
+              <Button variant="ghost" size="xs" className="h-6 px-2 text-[12px] font-normal">
                 {filter}
-              </button>
+              </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-[96px]">
               {HISTORY_FILTERS.map((item) => (
@@ -60,29 +67,34 @@ export function HistoryList({ sessions }: HistoryListProps) {
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon-xs"
             aria-label="来源筛选"
             onClick={() => setFilter(filter === '全部' ? '进行中' : '全部')}
-            className="flex h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#42464e] transition-colors hover:bg-[#f1f1f1]"
           >
-            <Filter className="h-4 w-4" />
-          </button>
+            <Filter className="size-4" />
+          </Button>
         </span>
-      </div>
+      </SidebarGroupLabel>
 
-      <div className="vs-scroll mt-[4px] min-h-[150px] flex-1 overflow-y-auto px-[12px]">
-        <ul className="flex flex-col">
-          {visible.map((session) => (
-            <li key={session.id} className="group relative">
-              <NavLink to={`/session/${session.id}`} className="vs-history-item">
-                <span className="min-w-0 flex-1 truncate">{session.title}</span>
+      <SidebarMenu className="scrollbar min-h-[150px] flex-1 gap-0 overflow-y-auto">
+        {visible.map((session) => (
+          <SidebarMenuItem key={session.id} className="group/item relative">
+            <SidebarMenuButton
+              asChild
+              isActive={location.pathname === `/session/${session.id}`}
+              tooltip={session.title}
+              className="h-[34px] pr-8"
+            >
+              <NavLink to={`/session/${session.id}`}>
+                <span className="truncate">{session.title}</span>
                 {session.status === 'failed' && (
                   <span
                     role="img"
                     aria-label="失败"
-                    className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full bg-[#d92d20] text-[10px] leading-none font-bold text-white"
                     title="失败"
+                    className="ml-auto flex size-4 shrink-0 items-center justify-center rounded-full bg-destructive text-[10px] leading-none font-bold text-white"
                   >
                     !
                   </span>
@@ -91,37 +103,35 @@ export function HistoryList({ sessions }: HistoryListProps) {
                   <span
                     role="img"
                     aria-label="进行中"
-                    className="h-[8px] w-[8px] shrink-0 rounded-full bg-[#0e7490]"
                     title="进行中"
+                    className="ml-auto size-2 shrink-0 rounded-full bg-[var(--chart-4)]"
                   />
                 )}
               </NavLink>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="更多操作"
-                    className="absolute top-[5px] right-[4px] hidden h-[24px] w-[24px] items-center justify-center rounded-[6px] text-[#5f6672] group-hover:flex group-focus-within:flex hover:bg-[#f1f1f1]"
-                  >
-                    <MoreHorizontal className="h-4 w-4" />
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => setPendingDelete(session)}>
-                    <Trash2 className="h-4 w-4" />
-                    删除会话
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </li>
-          ))}
-          {visible.length === 0 && (
-            <li className="px-[8px] py-[12px] text-[12px] leading-[18px] text-[#666d77]">
-              没有符合筛选条件的会话
-            </li>
-          )}
-        </ul>
-      </div>
+            </SidebarMenuButton>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <SidebarMenuAction showOnHover aria-label="更多操作">
+                  <MoreHorizontal className="size-4" />
+                </SidebarMenuAction>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => setPendingDelete(session)}>
+                  <Trash2 className="size-4" />
+                  删除会话
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </SidebarMenuItem>
+        ))}
+
+        {visible.length === 0 && (
+          <li className="px-2 py-3 text-[12px] leading-[18px] text-muted-foreground">
+            没有符合筛选条件的会话
+          </li>
+        )}
+      </SidebarMenu>
 
       <AlertDialog
         open={pendingDelete !== null}
@@ -149,6 +159,6 @@ export function HistoryList({ sessions }: HistoryListProps) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </SidebarGroup>
   );
 }

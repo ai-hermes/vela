@@ -1,14 +1,16 @@
 import { useEffect, useRef } from 'react';
 import { ArrowUp, Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
+import { cn } from 'cn';
 import { MODES } from '@/data/mock';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
 
 interface PromptComposerProps {
   value: string;
@@ -22,6 +24,12 @@ interface PromptComposerProps {
   placeholder?: string;
   className?: string;
 }
+
+const TOOL_BUTTONS = [
+  { icon: Plus, label: '添加附件' },
+  { icon: Zap, label: '选择技能' },
+  { icon: SlidersHorizontal, label: '参数设置' },
+] as const;
 
 export function PromptComposer({
   value,
@@ -41,8 +49,8 @@ export function PromptComposer({
   // ⌘J 之后聚焦输入框
   useEffect(() => {
     const focus = () => textareaRef.current?.focus();
-    window.addEventListener('vs:focus-composer', focus);
-    return () => window.removeEventListener('vs:focus-composer', focus);
+    window.addEventListener('studio:focus-composer', focus);
+    return () => window.removeEventListener('studio:focus-composer', focus);
   }, []);
 
   // 自适应高度（最多 8 行）
@@ -54,16 +62,21 @@ export function PromptComposer({
   }, [value]);
 
   const canSend = value.trim().length > 0 && !streaming;
-  const currentMode = MODES.find((m) => m.id === mode) ?? MODES[0];
+  const currentMode = MODES.find((item) => item.id === mode) ?? MODES[0];
 
   return (
     <div
-      className={cn('vs-prompt-ring', className)}
+      className={cn('prompt-ring', className)}
       data-state={streaming ? 'streaming' : 'idle'}
       data-variant={variant}
     >
-      <div className="vs-prompt-surface" data-variant={variant}>
-        <textarea
+      <div
+        className={cn(
+          'relative z-[2] rounded-[17px] px-4 py-3',
+          isSession ? 'bg-[var(--input-bg)]' : 'bg-[var(--card-bg)]',
+        )}
+      >
+        <Textarea
           ref={textareaRef}
           value={value}
           onChange={(event) => onChange(event.target.value)}
@@ -78,39 +91,26 @@ export function PromptComposer({
           }}
           placeholder={placeholder}
           rows={1}
-          className="vs-editor block w-full resize-none bg-transparent outline-none placeholder:text-[#5f6672]"
+          aria-label="输入消息"
+          className="field-sizing-fixed min-h-[84px] resize-none rounded-none border-0 bg-transparent px-0 py-0 text-[15px] leading-[26px] shadow-none focus-visible:ring-0"
         />
 
-        <div className="mt-[12px] flex items-end justify-between gap-[8px]">
+        <div className="mt-3 flex items-end justify-between gap-2">
           <TooltipProvider delayDuration={200}>
-            <div className="flex min-h-[32px] flex-wrap items-center gap-[8px]">
+            <div className="flex min-h-8 flex-wrap items-center gap-2">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    className={cn('vs-mode-pill', isSession && 'bg-[#f6f7f9]')}
-                    title={currentMode.hint}
-                  >
-                    <span className="h-[16px] w-[16px] rounded-[4px] bg-[#0c0d0e]" />
-                    <span>{currentMode.label}</span>
-                    <svg width="10" height="10" viewBox="0 0 10 10" className="text-[#5f6672]">
-                      <path
-                        d="M2 4l3 3 3-3"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </button>
+                  <Button variant="outline" size="pill" title={currentMode.hint}>
+                    <span className="size-4 rounded-[4px] bg-foreground" aria-hidden />
+                    {currentMode.label}
+                  </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" className="w-[200px]">
                   {MODES.map((item) => (
                     <DropdownMenuItem key={item.id} onSelect={() => onModeChange(item.id)}>
                       <span className="min-w-0 flex-1">
                         <span className="block">{item.label}</span>
-                        <span className="block text-[12px] leading-[18px] text-[#666d77]">
+                        <span className="block text-[12px] leading-[18px] text-muted-foreground">
                           {item.hint}
                         </span>
                       </span>
@@ -119,47 +119,33 @@ export function PromptComposer({
                 </DropdownMenuContent>
               </DropdownMenu>
 
-              {[
-                { icon: Plus, label: '添加附件' },
-                { icon: Zap, label: '选择技能' },
-                { icon: SlidersHorizontal, label: '参数设置' },
-              ].map(({ icon: Icon, label }) => (
+              {TOOL_BUTTONS.map(({ icon: Icon, label }) => (
                 <Tooltip key={label}>
                   <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={label}
-                      className={cn('vs-toolbar-btn', isSession && 'bg-[#f6f7f9]')}
-                    >
-                      <Icon className="h-4 w-4" />
-                    </button>
+                    <Button variant="outline" size="icon-sm" aria-label={label}>
+                      <Icon className="size-4" />
+                    </Button>
                   </TooltipTrigger>
                   <TooltipContent>{label}</TooltipContent>
                 </Tooltip>
               ))}
             </div>
 
-            <div className="flex items-center gap-[8px]">
+            <div className="flex items-center gap-2">
               {streaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  aria-label="停止生成"
-                  className="vs-send-btn"
-                >
-                  <Square className="h-[12px] w-[12px] fill-current" />
-                </button>
+                <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止生成">
+                  <Square className="size-3 fill-current" />
+                </Button>
               ) : (
-                <button
-                  type="button"
+                <Button
+                  variant="dark"
+                  size="icon-sm"
                   onClick={onSubmit}
                   disabled={!canSend}
-                  data-disabled={!canSend}
                   aria-label="发送"
-                  className="vs-send-btn disabled:opacity-60"
                 >
-                  <ArrowUp className="h-4 w-4" />
-                </button>
+                  <ArrowUp className="size-4" />
+                </Button>
               )}
             </div>
           </TooltipProvider>

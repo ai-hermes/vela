@@ -13,19 +13,23 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
+import { cn } from 'cn';
 import type { SkillDto } from '@/api/studio';
 import { SKILL_CATEGORIES, SKILLS } from '@/data/mock';
 import type { Skill } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
-import { Skeleton } from '@/components/ui/skeleton';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
 
 const ICONS = {
   chart: BarChart3,
@@ -42,7 +46,7 @@ const ICONS = {
 
 function SkillIcon({ name }: { name: string }) {
   const Icon = ICONS[name as keyof typeof ICONS] ?? Sparkles;
-  return <Icon className="h-4 w-4 text-[#5f6672]" />;
+  return <Icon className="size-4 text-muted-foreground" />;
 }
 
 function toUiSkill(skill: SkillDto): Skill {
@@ -71,33 +75,37 @@ function SkillCard({
   onClick?: () => void;
 }) {
   return (
-    <button type="button" onClick={onClick} className="vs-surface-card flex w-full flex-col p-[16px] text-left">
-      <span className="flex items-center gap-[6px]">
-        <span className="truncate text-[14px] leading-[22px] font-semibold text-[#0c0d0d]">
+    <button
+      type="button"
+      onClick={onClick}
+      className="surface-card flex w-full flex-col p-4 text-left"
+    >
+      <span className="flex items-center gap-1.5">
+        <span className="truncate text-sm leading-[22px] font-semibold text-foreground">
           {skill.name}
         </span>
-        {skill.verified && <BadgeCheck className="h-4 w-4 shrink-0 text-[#0e7490]" />}
+        {skill.verified && <BadgeCheck className="size-4 shrink-0 text-[var(--chart-4)]" />}
         {skill.isNew && (
-          <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#046c3c]">
+          <Badge variant="secondary" className="border-0 bg-[var(--status-success)]/10 text-[var(--status-success)]">
             NEW
-          </span>
+          </Badge>
         )}
       </span>
 
-      <span className="mt-[8px] flex flex-wrap gap-[6px]">
+      <span className="mt-2 flex flex-wrap gap-1.5">
         {skill.tags.map((tag) => (
-          <span key={tag} className="vs-tag">
+          <Badge key={tag} variant="secondary">
             {tag}
-          </span>
+          </Badge>
         ))}
       </span>
 
-      <span className="mt-[8px] line-clamp-2 text-[12px] leading-[20px] text-[#666d77]">
+      <span className="mt-2 line-clamp-2 text-xs leading-5 text-muted-foreground">
         {skill.description}
       </span>
 
       {!compact && (
-        <span className="mt-[12px] flex items-center gap-[6px] text-[12px] leading-[20px] text-[#666d77]">
+        <span className="mt-3 flex items-center gap-1.5 text-xs leading-5 text-muted-foreground">
           <SkillIcon name={skill.icon} />
           {skill.installs}
         </span>
@@ -148,9 +156,7 @@ export function SkillCenterPage() {
     setCount(PAGE_SIZE);
   }, [tab, category, query]);
 
-  const visible: Skill[] = remote
-    ? studio.skills.map(toUiSkill)
-    : localFiltered.slice(0, count);
+  const visible: Skill[] = remote ? studio.skills.map(toUiSkill) : localFiltered.slice(0, count);
   const hasMore = remote ? studio.skillsCursor !== null : count < localFiltered.length;
   const categories = remote && studio.categories.length > 0 ? studio.categories : SKILL_CATEGORIES;
   const recommended: Skill[] = remote
@@ -164,10 +170,9 @@ export function SkillCenterPage() {
       (entries) => {
         if (!entries[0]?.isIntersecting) return;
         if (remote) {
-          void useStudio.getState().loadSkills(
-            { tab, category, q: query.trim() || undefined, limit: PAGE_SIZE },
-            { append: true },
-          );
+          void useStudio
+            .getState()
+            .loadSkills({ tab, category, q: query.trim() || undefined, limit: PAGE_SIZE }, { append: true });
           return;
         }
         setLoading(true);
@@ -193,31 +198,31 @@ export function SkillCenterPage() {
   };
 
   return (
-    <div className="vs-grid-bg min-h-full">
+    <div className="grid-bg min-h-full">
       <PageContainer>
         <PageHeader
           title="技能市场"
           subtitle={
             <>
               <span>发现更多好用技能，让你的智能体越来越高效！</span>
-              <span className="inline-flex h-[22px] items-center gap-[4px] rounded-[6px] bg-[#e8fff0] px-[6px] text-[12px] leading-[18px] text-[#046c3c]">
-                <BookOpen className="h-3.5 w-3.5" />
+              <Badge variant="secondary" className="border-0 bg-[var(--status-success)]/10 text-[var(--status-success)]">
+                <BookOpen className="size-3.5" />
                 技能使用手册
-              </span>
+              </Badge>
             </>
           }
         />
 
-        <section className="flex flex-col gap-[12px]">
-          <h2 className="text-[16px] leading-[24px] font-semibold text-[#0c0d0d]">技能推荐</h2>
-          <div className="grid grid-cols-5 gap-[16px]">
+        <section className="flex flex-col gap-3">
+          <h2 className="text-base leading-6 font-semibold text-foreground">技能推荐</h2>
+          <div className="grid grid-cols-5 gap-4">
             {recommended.map((skill) => (
               <SkillCard key={skill.id} skill={skill} compact />
             ))}
           </div>
         </section>
 
-        <div className="flex h-[32px] items-center justify-between gap-[16px]">
+        <div className="flex h-8 items-center justify-between gap-4">
           <UnderlineTabs
             items={[
               { value: 'all', label: '全部' },
@@ -229,26 +234,24 @@ export function SkillCenterPage() {
             onValueChange={setTab}
           />
 
-          <div className="flex items-center gap-[12px]">
+          <div className="flex items-center gap-3">
             <div className="relative w-[180px]">
-              <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
-              <input
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="搜索技能"
-                className="vs-input w-full pl-[32px]"
+                aria-label="搜索技能"
+                className="h-8 rounded-lg pl-8"
               />
             </div>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="flex h-[32px] items-center gap-[6px] rounded-[12px] bg-[#212326] px-[12px] text-[14px] leading-[22px] text-white transition-colors hover:bg-[#2e3034]"
-                >
+                <Button variant="dark" size="pill">
                   创建技能
-                  <ChevronDown className="h-3.5 w-3.5" />
-                </button>
+                  <ChevronDown className="size-3.5" />
+                </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={() => void createSkill()}>从空白创建</DropdownMenuItem>
@@ -259,24 +262,34 @@ export function SkillCenterPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-[6px]">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="场景分类">
           {categories.map((item) => (
-            <button
+            <Button
               key={item}
-              type="button"
+              variant="ghost"
+              size="sm"
+              aria-pressed={category === item}
               onClick={() => setCategory(item)}
-              data-active={category === item}
-              className="vs-chip"
+              className={cn(
+                'h-[30px] rounded-lg border px-3 text-[13px] font-normal',
+                category === item
+                  ? 'border-transparent bg-[var(--fill-2)] text-foreground'
+                  : 'border-[var(--line-2)] text-[var(--text-2)]',
+              )}
             >
               {item}
-            </button>
+            </Button>
           ))}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <button type="button" className="vs-chip gap-[4px]">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-[30px] gap-1 rounded-lg border border-[var(--line-2)] px-3 text-[13px] font-normal text-[var(--text-2)]"
+              >
                 更多
-                <ChevronDown className="h-3 w-3" />
-              </button>
+                <ChevronDown className="size-3" />
+              </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start">
               <DropdownMenuItem onSelect={() => setCategory('所有场景')}>重置筛选</DropdownMenuItem>
@@ -287,12 +300,12 @@ export function SkillCenterPage() {
         </div>
 
         {studio.error && (
-          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
+          <div className="rounded-lg bg-destructive/10 px-3 py-2 text-[13px] leading-5 text-destructive">
             {studio.error}
           </div>
         )}
 
-        <div className="grid grid-cols-4 gap-[16px]">
+        <div className="grid grid-cols-4 gap-4">
           {visible.map((skill) => (
             <SkillCard
               key={skill.id}
@@ -302,26 +315,26 @@ export function SkillCenterPage() {
           ))}
           {loading &&
             Array.from({ length: 4 }).map((_, index) => (
-              <div key={`skeleton-${index}`} className="vs-surface-card flex flex-col gap-[10px] p-[16px]">
+              <div key={`skeleton-${index}`} className="surface-card flex flex-col gap-2.5 p-4">
                 <Skeleton className="h-[22px] w-[60%]" />
-                <div className="flex gap-[6px]">
-                  <Skeleton className="h-[20px] w-[48px]" />
-                  <Skeleton className="h-[20px] w-[56px]" />
+                <div className="flex gap-1.5">
+                  <Skeleton className="h-5 w-12" />
+                  <Skeleton className="h-5 w-14" />
                 </div>
-                <Skeleton className="h-[14px] w-full" />
-                <Skeleton className="h-[14px] w-[80%]" />
-                <Skeleton className="h-[16px] w-[40px]" />
+                <Skeleton className="h-3.5 w-full" />
+                <Skeleton className="h-3.5 w-[80%]" />
+                <Skeleton className="h-4 w-10" />
               </div>
             ))}
         </div>
 
         {visible.length === 0 && !loading && (
-          <div className="py-[48px] text-center text-[14px] leading-[22px] text-[#666d77]">
+          <div className="py-12 text-center text-sm leading-[22px] text-muted-foreground">
             没有符合条件的技能
           </div>
         )}
 
-        <div ref={sentinelRef} className="h-[8px]" />
+        <div ref={sentinelRef} className="h-2" />
       </PageContainer>
     </div>
   );

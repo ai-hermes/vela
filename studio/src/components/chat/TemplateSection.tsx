@@ -1,20 +1,22 @@
 import { useEffect, useState } from 'react';
 import { LayoutGrid, List, Plus, Search, Sparkles } from 'lucide-react';
+import { cn } from 'cn';
 import type { TemplateDto } from '@/api/studio';
 import { TEMPLATES } from '@/data/mock';
 import type { PromptTemplate } from '@/data/types';
 import { useStudio } from '@/stores/studio';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
-import { cn } from '@/lib/utils';
 
 const TABS = [
   { value: 'all', label: '全部模板' },
   {
     value: 'featured',
     label: (
-      <span className="flex items-center gap-[4px]">
+      <span className="flex items-center gap-1">
         精选模板
-        <span className="rounded-[4px] bg-[#e8fff0] px-[4px] text-[10px] leading-[16px] text-[#046c3c]">
+        <span className="rounded bg-[var(--chart-2)]/10 px-1 text-[10px] leading-4 text-[var(--chart-2)]">
           NEW
         </span>
       </span>
@@ -37,6 +39,9 @@ function toUiTemplate(template: TemplateDto): PromptTemplate {
     featured: template.featured,
   };
 }
+
+const CARD_CLASS =
+  'group relative flex h-[158px] w-[240px] flex-col justify-between overflow-hidden rounded-2xl border border-[var(--line-2)] bg-card p-4 text-left transition-shadow hover:border-[var(--text-4)] hover:shadow-[0_4px_16px_rgba(28,31,36,0.06)]';
 
 interface TemplateSectionProps {
   onPick: (template: PromptTemplate) => void;
@@ -103,53 +108,50 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
   };
 
   return (
-    <section className="mt-[40px] pb-[20px]">
-      <div className="flex flex-wrap items-center justify-between gap-[10px] pb-[4px]">
+    <section className="mt-10 pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 pb-1">
         <UnderlineTabs items={TABS} value={tab} onValueChange={setTab} />
 
-        <div className="flex items-center gap-[8px]">
-          <button
-            type="button"
-            aria-label="模板推荐"
-            className="group flex h-[32px] w-[32px] items-center justify-center rounded-[10px] border-[0.7px] border-transparent transition-colors hover:bg-[#f6f8fa]"
-          >
-            <Sparkles className="h-[18px] w-[18px] text-[#5f6672] transition-transform duration-300 group-hover:scale-110" />
-          </button>
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" size="icon-sm" aria-label="模板推荐">
+            <Sparkles className="size-[18px] text-muted-foreground" />
+          </Button>
           <div className="relative w-[180px]">
-            <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
-            <input
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索模板名称或描述"
-              className="vs-input w-full pl-[32px]"
+              aria-label="搜索模板"
+              className="h-8 rounded-lg pl-8"
             />
           </div>
-          <button
-            type="button"
+          <Button
+            variant="outline"
+            size="icon-sm"
             aria-label={compact ? '卡片视图' : '紧凑视图'}
             onClick={() => setCompact((value) => !value)}
-            className="vs-icon-btn"
           >
-            {compact ? <LayoutGrid className="h-4 w-4" /> : <List className="h-4 w-4" />}
-          </button>
+            {compact ? <LayoutGrid className="size-4" /> : <List className="size-4" />}
+          </Button>
         </div>
       </div>
 
       <div
         className={cn(
-          'mt-[12px] flex pb-[20px]',
-          compact ? 'flex-col gap-[8px]' : 'flex-wrap gap-x-[12px] gap-y-[20px]',
+          'mt-3 flex pb-5',
+          compact ? 'flex-col gap-2' : 'flex-wrap gap-x-3 gap-y-5',
         )}
       >
         {tab === 'all' && !compact && (
           <button
             type="button"
             onClick={() => void createDraft()}
-            className="flex h-[158px] w-[240px] flex-col justify-between rounded-[16px] border border-dashed border-[#dde2e9] bg-[#fafbfc] p-[16px] text-left transition-colors hover:border-[#5f6672] hover:bg-[#f6f8fa]"
+            className="flex h-[158px] w-[240px] flex-col justify-between rounded-2xl border border-dashed border-[var(--line-2)] bg-[var(--fill-1)] p-4 text-left transition-colors hover:border-[var(--text-4)]"
           >
-            <span className="text-[14px] leading-[22px] text-[#666d77]">沉淀可复用的提问模板</span>
-            <span className="inline-flex h-[28px] w-fit items-center gap-[4px] rounded-[8px] border border-[#dde2e9] bg-white px-[8px] text-[12px] leading-[18px] text-[#42464e]">
-              <Plus className="h-3.5 w-3.5" />
+            <span className="text-sm leading-[22px] text-muted-foreground">沉淀可复用的提问模板</span>
+            <span className="inline-flex h-7 w-fit items-center gap-1 rounded-lg border border-[var(--line-2)] bg-card px-2 text-xs leading-[18px] text-[var(--text-2)]">
+              <Plus className="size-3.5" />
               创建
             </span>
           </button>
@@ -161,17 +163,19 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
               key={template.id}
               type="button"
               onClick={() => pick(template)}
-              className="vs-surface-card flex h-[56px] w-full items-center gap-[12px] px-[16px] text-left"
+              className="flex h-14 w-full items-center gap-3 rounded-2xl border border-[var(--line-2)] bg-card px-4 text-left transition-shadow hover:shadow-[0_4px_16px_rgba(28,31,36,0.06)]"
             >
-              <Sparkles className="h-4 w-4 shrink-0 text-[#5f6672]" />
-              <span className="w-[220px] shrink-0 truncate text-[14px] leading-[22px] font-medium text-[#0c0d0e]">
+              <Sparkles className="size-4 shrink-0 text-muted-foreground" />
+              <span className="w-[220px] shrink-0 truncate text-sm leading-[22px] font-medium text-foreground">
                 {template.title}
               </span>
-              <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-[#666d77]">
+              <span className="min-w-0 flex-1 truncate text-xs leading-5 text-muted-foreground">
                 {template.summary}
               </span>
-              <span className="vs-tag shrink-0">{template.category}</span>
-              <span className="w-[48px] shrink-0 text-right text-[12px] text-[#666d77]">
+              <span className="shrink-0 rounded bg-muted px-1.5 text-xs leading-[18px] text-[var(--text-2)]">
+                {template.category}
+              </span>
+              <span className="w-12 shrink-0 text-right text-xs text-muted-foreground">
                 {template.uses < 100 ? '<100' : template.uses}
               </span>
             </button>
@@ -180,29 +184,31 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
               key={template.id}
               type="button"
               onClick={() => pick(template)}
-              className="vs-surface-card group relative flex h-[158px] w-[240px] flex-col justify-between overflow-hidden p-[16px] text-left"
+              className={CARD_CLASS}
               style={{
                 backgroundImage:
-                  'radial-gradient(120px 80px at 100% 0%, rgba(10,194,204,0.12), transparent 70%)',
+                  'radial-gradient(120px 80px at 100% 0%, color-mix(in oklab, var(--chart-4) 14%, transparent), transparent 70%)',
               }}
             >
-              <span className="flex items-center gap-[6px] text-[12px] leading-[18px] text-[#666d77]">
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span className="flex items-center gap-1.5 text-xs leading-[18px] text-muted-foreground">
+                <Sparkles className="size-3.5 shrink-0" />
                 <span className="truncate">{template.title}</span>
               </span>
 
-              <span className="pointer-events-none absolute top-[12px] right-[12px] rounded-[8px] bg-[#212326] px-[8px] py-[3px] text-[12px] leading-[18px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+              <span className="pointer-events-none absolute top-3 right-3 rounded-lg bg-foreground px-2 py-[3px] text-xs leading-[18px] text-background opacity-0 transition-opacity group-hover:opacity-100">
                 使用模板
               </span>
 
-              <span className="flex flex-col gap-[6px]">
-                <span className="truncate text-[14px] leading-[22px] font-semibold text-[#0c0d0e]">
+              <span className="flex flex-col gap-1.5">
+                <span className="truncate text-sm leading-[22px] font-semibold text-foreground">
                   {template.title}
                 </span>
                 <span className="flex items-center justify-between">
-                  <span className="vs-tag">{template.category}</span>
-                  <span className="flex items-center gap-[4px] text-[12px] leading-[20px] text-[#666d77]">
-                    <span className="h-[16px] w-[16px] rounded-full bg-[#e5ecff]" />
+                  <span className="rounded bg-muted px-1.5 text-xs leading-[18px] text-[var(--text-2)]">
+                    {template.category}
+                  </span>
+                  <span className="flex items-center gap-1 text-xs leading-5 text-muted-foreground">
+                    <span className="size-4 rounded-full bg-[var(--brand-extra-light)]" />
                     {template.uses < 100 ? '<100' : template.uses}
                   </span>
                 </span>
@@ -212,7 +218,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
         )}
 
         {visible.length === 0 && (
-          <div className="w-full py-[32px] text-center text-[14px] leading-[22px] text-[#666d77]">
+          <div className="w-full py-8 text-center text-sm leading-[22px] text-muted-foreground">
             没有符合条件的模板
           </div>
         )}

@@ -1,8 +1,20 @@
 import { useState, type ReactNode } from 'react';
-import { Check, ChevronDown, ChevronRight, Info, Loader2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Info } from 'lucide-react';
+import { cn } from 'cn';
 import type { Block } from '@/data/types';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Spinner } from '@/components/ui/spinner';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { Markdown } from './Markdown';
-import { cn } from '@/lib/utils';
 
 /* ------------------------------ 思考推理 ------------------------------ */
 
@@ -11,42 +23,55 @@ export function ThinkingBlock({ block }: { block: Extract<Block, { type: 'thinki
   const running = block.steps.some((step) => !step.done);
 
   return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#2563eb]"
-      >
-        {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-        <span>{block.title}</span>
-        {running && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />}
-      </button>
+    <Collapsible open={open} onOpenChange={setOpen} data-block="thinking">
+      <CollapsibleTrigger asChild>
+        <Button variant="ghost" size="sm" className="h-auto gap-1.5 px-0 py-0 text-sm font-medium">
+          {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+          {block.title}
+          {running && <Spinner className="size-3.5 text-muted-foreground" />}
+        </Button>
+      </CollapsibleTrigger>
 
-      {open && (
-        <div className="mt-[6px] flex flex-col gap-[10px] pl-[6px]">
-          {block.steps.map((step) => (
-            <div key={step.id} className="flex gap-[8px]">
-              <span className="mt-[5px] flex h-[14px] w-[14px] shrink-0 items-center justify-center">
-                {step.done ? (
-                  <Check className="h-3.5 w-3.5 text-[#046c3c]" />
-                ) : (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />
-                )}
-              </span>
-              <div className="min-w-0">
-                <div className="text-[14px] leading-[24px] font-medium text-[#161718]">
-                  {step.title}
-                </div>
-                {step.detail && (
-                  <div className="text-[14px] leading-[24px] text-[#5f6672]">{step.detail}</div>
-                )}
-              </div>
+      <CollapsibleContent className="mt-1.5 flex flex-col gap-2.5 pl-1.5">
+        {block.steps.map((step) => (
+          <div key={step.id} className="flex gap-2">
+            <span className="mt-[5px] flex size-3.5 shrink-0 items-center justify-center">
+              {step.done ? (
+                <Check className="size-3.5 text-[var(--chart-2)]" />
+              ) : (
+                <Spinner className="size-3.5 text-muted-foreground" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm leading-6 font-medium text-foreground">{step.title}</div>
+              {step.detail && (
+                <div className="text-sm leading-6 text-muted-foreground">{step.detail}</div>
+              )}
             </div>
-          ))}
-        </div>
-      )}
-    </div>
+          </div>
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/** progress.thinking：模型推理文本（可折叠） */
+export function ReasoningBlock({ block }: { block: Extract<Block, { type: 'reasoning' }> }) {
+  const [open, setOpen] = useState(true);
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} data-block="reasoning">
+      <CollapsibleTrigger asChild>
+        <Button variant="ghost" size="sm" className="h-auto gap-1.5 px-0 py-0 text-sm font-medium">
+          {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+          思考推理
+          {!block.done && <Spinner className="size-3.5 text-muted-foreground" />}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-1.5 pl-1.5 text-sm leading-6 whitespace-pre-wrap text-muted-foreground">
+        {block.text}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -55,18 +80,18 @@ export function ThinkingBlock({ block }: { block: Extract<Block, { type: 'thinki
 export function RecallBlock({ block }: { block: Extract<Block, { type: 'recall' }> }) {
   return (
     <div>
-      <div className="text-[12px] leading-[18px] text-[#42464e]">分析过程</div>
-      <div className="mt-[4px] flex flex-wrap items-center gap-[12px] text-[14px] leading-[22px]">
-        <span className="text-[#5f6672]">{block.summary}</span>
+      <div className="text-xs leading-[18px] text-[var(--text-2)]">分析过程</div>
+      <div className="mt-1 flex flex-wrap items-center gap-3 text-sm leading-[22px]">
+        <span className="text-muted-foreground">{block.summary}</span>
         {block.items.map((item) => (
-          <span key={item.label} className="text-[#42464e]">
+          <span key={item.label} className="text-[var(--text-2)]">
             {item.label}({item.count})
           </span>
         ))}
       </div>
-      <div className="mt-[4px] flex flex-col">
+      <div className="mt-1 flex flex-col">
         {block.datasets.map((dataset) => (
-          <div key={dataset} className="text-[12px] leading-[20px] text-[#42464e]">
+          <div key={dataset} className="text-xs leading-5 text-[var(--text-2)]">
             {dataset}
           </div>
         ))}
@@ -89,15 +114,15 @@ function highlightSql(code: string) {
     if (match.index > last) nodes.push(code.slice(last, match.index));
     const [token, comment, str, num, keyword, fn] = match;
     const className = comment
-      ? 'text-[#5f6672]'
+      ? 'text-[var(--syntax-comment)]'
       : str
-        ? 'text-[#2f7d32]'
+        ? 'text-[var(--syntax-string)]'
         : num
-          ? 'text-[#8a5a00]'
+          ? 'text-[var(--syntax-number)]'
           : keyword
-            ? 'text-[#a626a4]'
+            ? 'text-[var(--syntax-keyword)]'
             : fn
-              ? 'text-[#2456d6]'
+              ? 'text-[var(--syntax-function)]'
               : undefined;
     nodes.push(
       <span key={key++} className={className}>
@@ -115,32 +140,31 @@ export function SqlBlock({ block }: { block: Extract<Block, { type: 'sql' }> }) 
   const lines = block.code.split('\n');
 
   return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="inline-flex h-[26px] items-center gap-[6px] rounded-[4px] bg-[#fafafa] px-[8px] text-[12px] leading-[26px] text-[#5f6672] transition-colors hover:bg-[#f1f3f5]"
-      >
-        <span>{block.label}</span>
-        {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-      </button>
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-[26px] gap-1.5 rounded bg-[var(--fill-1)] px-2 text-xs font-normal text-muted-foreground"
+        >
+          {block.label}
+          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        </Button>
+      </CollapsibleTrigger>
 
-      {open && (
-        <div className="mt-[6px] overflow-x-auto rounded-[8px] border border-[#e3e5eb] bg-white py-[8px]">
-          <pre className="vs-sql m-0">
-            {lines.map((line, index) => (
-              <div key={index} className="flex px-[12px]">
-                <span className="w-[26px] shrink-0 pr-[12px] text-right text-[#5f6672] select-none">
-                  {index + 1}
-                </span>
-                <span className="whitespace-pre">{highlightSql(line)}</span>
-              </div>
-            ))}
-          </pre>
-        </div>
-      )}
-    </div>
+      <CollapsibleContent className="mt-1.5 overflow-x-auto rounded-lg border border-border bg-card py-2">
+        <pre className="m-0 font-mono text-xs leading-5 text-[var(--syntax-punctuation)]">
+          {lines.map((line, index) => (
+            <div key={index} className="flex px-3">
+              <span className="w-[26px] shrink-0 pr-3 text-right text-[var(--syntax-comment)] select-none">
+                {index + 1}
+              </span>
+              <span className="whitespace-pre">{highlightSql(line)}</span>
+            </div>
+          ))}
+        </pre>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -149,41 +173,35 @@ export function SqlBlock({ block }: { block: Extract<Block, { type: 'sql' }> }) 
 export function TableBlock({ block }: { block: Extract<Block, { type: 'table' }> }) {
   return (
     <div>
-      <div className="text-[14px] leading-[22px] font-medium text-[#5f6672]">{block.label}</div>
-      <div className="mt-[6px] overflow-x-auto rounded-[8px] border border-[#e3e5eb]">
-        <table className="w-full border-collapse text-[15px] leading-[24px]">
-          <thead>
-            <tr className="border-b border-[#e3e5eb] bg-[#fafbfc]">
+      <div className="text-sm leading-[22px] font-medium text-muted-foreground">{block.label}</div>
+      <div className="mt-1.5 overflow-x-auto rounded-lg border border-border">
+        <Table>
+          <TableHeader>
+            <TableRow className="bg-[var(--fill-1)] hover:bg-[var(--fill-1)]">
               {block.columns.map((column) => (
-                <th key={column} className="px-[12px] py-[8px] text-left font-medium text-black">
+                <TableHead key={column} className="h-auto px-3 py-2 text-[15px] leading-6 font-medium text-foreground">
                   {column}
-                </th>
+                </TableHead>
               ))}
-            </tr>
-          </thead>
-          <tbody>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
             {block.rows.map((row, rowIndex) => (
-              <tr
-                key={rowIndex}
-                className="border-b border-[#e3e5eb] transition-colors last:border-b-0 hover:bg-[#f6f8fa]"
-              >
+              <TableRow key={rowIndex}>
                 {row.map((cell, cellIndex) => (
-                  <td key={cellIndex} className="px-[12px] py-[8px] text-black/85">
+                  <TableCell key={cellIndex} className="px-3 py-2 text-[15px] leading-6 text-foreground/85">
                     {cell}
-                  </td>
+                  </TableCell>
                 ))}
-              </tr>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
       {block.total && (
-        <button
-          type="button"
-          className="mt-[6px] font-mono text-[12px] leading-[20px] text-[#21252c] hover:text-[#2563eb]"
-        >
+        <Button variant="link" size="sm" className="mt-1 h-auto px-0 py-0 font-mono text-xs">
           {block.total}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -218,8 +236,8 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
 
   return (
     <div>
-      <div className="text-[14px] leading-[22px] font-medium text-[#5f6672]">{block.title}</div>
-      <div className="mt-[6px] rounded-[8px] border border-[#e3e5eb] bg-white p-[8px]">
+      <div className="text-sm leading-[22px] font-medium text-muted-foreground">{block.title}</div>
+      <div className="mt-1.5 rounded-lg border border-border bg-card p-2">
         <svg
           viewBox={`0 0 ${width} ${height}`}
           className="h-auto w-full"
@@ -235,14 +253,14 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
                   x2={width - padRight}
                   y1={y}
                   y2={y}
-                  stroke="#e3e5eb"
+                  stroke="var(--border)"
                   strokeDasharray="2 3"
                 />
                 <text
                   x={padLeft - 8}
                   y={y + 4}
                   textAnchor="end"
-                  className="fill-[#666d77] text-[11px]"
+                  className="fill-[var(--text-4)] text-[11px]"
                 >
                   {tick.toFixed(1)}
                   {block.unit}
@@ -250,9 +268,9 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
               </g>
             );
           })}
-          <path d={path} fill="none" stroke="#2563eb" strokeWidth="1.6" strokeLinejoin="round" />
+          <path d={path} fill="none" stroke="var(--chart-1)" strokeWidth="1.6" strokeLinejoin="round" />
           {coords.map((c) => (
-            <circle key={c.label} cx={c.cx} cy={c.cy} r="2.5" fill="#2563eb" />
+            <circle key={c.label} cx={c.cx} cy={c.cy} r="2.5" fill="var(--chart-1)" />
           ))}
           {coords.map((c) => (
             <text
@@ -260,7 +278,7 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
               x={c.cx}
               y={height - 10}
               textAnchor="middle"
-              className="fill-[#666d77] text-[11px]"
+              className="fill-[var(--text-4)] text-[11px]"
             >
               {c.label}
             </text>
@@ -271,59 +289,7 @@ export function ChartBlock({ block }: { block: Extract<Block, { type: 'chart' }>
   );
 }
 
-/* ------------------------------ 免责声明 / 分割线 ------------------------------ */
-
-export function DisclaimerBlock({ block }: { block: Extract<Block, { type: 'disclaimer' }> }) {
-  return (
-    <div className="flex items-center gap-[4px] pl-[4px] text-[14px] leading-[24px] text-[#5f6672]">
-      <Info className="h-4 w-4 shrink-0" />
-      <span>{block.text}</span>
-      {block.actionLabel && (
-        <button type="button" className="ml-[8px] text-[#5f6672] underline-offset-2 hover:underline">
-          {block.actionLabel}
-        </button>
-      )}
-    </div>
-  );
-}
-
-export function DividerWithText({ text }: { text: string }) {
-  return (
-    <div className="rounded-[16px] py-[14px]">
-      <div className="flex items-center">
-        <span className="h-px flex-1 bg-[#e3e5eb]" />
-        <span className="px-[16px] text-[14px] leading-[24px] text-[#5f6672]">{text}</span>
-        <span className="h-px flex-1 bg-[#e3e5eb]" />
-      </div>
-    </div>
-  );
-}
-
-/* ------------------------------ Vela 接入新增块 ------------------------------ */
-
-/** progress.thinking：模型推理文本（可折叠） */
-export function ReasoningBlock({ block }: { block: Extract<Block, { type: 'reasoning' }> }) {
-  const [open, setOpen] = useState(true);
-  return (
-    <div data-block="reasoning">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex items-center gap-[6px] text-[14px] leading-[22px] font-medium text-[#0c0d0e] transition-colors hover:text-[#2563eb]"
-      >
-        {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-        <span>思考推理</span>
-        {!block.done && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />}
-      </button>
-      {open && (
-        <div className="mt-[6px] pl-[6px] text-[14px] leading-[24px] whitespace-pre-wrap text-[#5f6672]">
-          {block.text}
-        </div>
-      )}
-    </div>
-  );
-}
+/* ------------------------------ 工具调用 ------------------------------ */
 
 const TOOL_STATUS_LABEL: Record<string, string> = {
   pending: '等待中',
@@ -336,26 +302,24 @@ const TOOL_STATUS_LABEL: Record<string, string> = {
 /** progress.tools：工具调用列表（无参数，只有名称/状态/输出/耗时） */
 export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }> }) {
   return (
-    <div data-block="tools" role="group" aria-label="工具调用" className="flex flex-col gap-[8px]">
+    <div data-block="tools" role="group" aria-label="工具调用" className="flex flex-col gap-2">
       {block.tools.map((tool) => {
         const done = tool.status === 'done';
         return (
-          <div key={tool.callId} className="flex gap-[8px]">
-            <span className="mt-[5px] flex h-[14px] w-[14px] shrink-0 items-center justify-center">
+          <div key={tool.callId} className="flex gap-2">
+            <span className="mt-[5px] flex size-3.5 shrink-0 items-center justify-center">
               {done ? (
-                <Check className="h-3.5 w-3.5 text-[#046c3c]" />
+                <Check className="size-3.5 text-[var(--chart-2)]" />
               ) : (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#5f6672]" />
+                <Spinner className="size-3.5 text-muted-foreground" />
               )}
             </span>
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-[8px]">
-                <span className="text-[14px] leading-[24px] font-medium text-[#161718]">
-                  {tool.name}
-                </span>
-                <span className="vs-tag">{TOOL_STATUS_LABEL[tool.status] ?? tool.status}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm leading-6 font-medium text-foreground">{tool.name}</span>
+                <Badge variant="secondary">{TOOL_STATUS_LABEL[tool.status] ?? tool.status}</Badge>
                 {tool.elapsedMs !== undefined && (
-                  <span className="text-[12px] leading-[18px] text-[#666d77]">
+                  <span className="text-xs leading-[18px] text-muted-foreground">
                     {tool.elapsedMs >= 1000
                       ? `${(tool.elapsedMs / 1000).toFixed(1)}s`
                       : `${tool.elapsedMs}ms`}
@@ -363,12 +327,12 @@ export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }>
                 )}
               </div>
               {tool.output && (
-                <pre className="mt-[4px] max-h-[160px] overflow-auto rounded-[8px] border border-[#e3e5eb] bg-[#fafafa] px-[12px] py-[8px] font-mono text-[12px] leading-[20px] whitespace-pre-wrap text-[#383a42]">
+                <pre className="mt-1 max-h-[160px] overflow-auto rounded-lg border border-border bg-[var(--fill-1)] px-3 py-2 font-mono text-xs leading-5 whitespace-pre-wrap text-[var(--syntax-punctuation)]">
                   {tool.output}
                 </pre>
               )}
               {(tool.droppedBytes || tool.droppedLines) && (
-                <div className="mt-[2px] text-[12px] leading-[18px] text-[#666d77]">
+                <div className="mt-0.5 text-xs leading-[18px] text-muted-foreground">
                   输出已截断
                   {tool.droppedLines ? ` ${tool.droppedLines} 行` : ''}
                   {tool.droppedBytes ? ` ${tool.droppedBytes} 字节` : ''}
@@ -382,6 +346,22 @@ export function ToolsBlock({ block }: { block: Extract<Block, { type: 'tools' }>
   );
 }
 
+/* ------------------------------ 免责声明 / 提示 / 失败 / 分割线 ------------------------------ */
+
+export function DisclaimerBlock({ block }: { block: Extract<Block, { type: 'disclaimer' }> }) {
+  return (
+    <div className="flex items-center gap-1 pl-1 text-sm leading-6 text-muted-foreground">
+      <Info className="size-4 shrink-0" />
+      <span>{block.text}</span>
+      {block.actionLabel && (
+        <Button variant="link" size="sm" className="h-auto px-1 py-0 text-sm text-muted-foreground">
+          {block.actionLabel}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 const FAILURE_LABEL: Record<string, string> = {
   unanswered: '未得到回答',
   unknown_submission: '提交状态未知',
@@ -391,13 +371,13 @@ const FAILURE_LABEL: Record<string, string> = {
 /** 终态 failed：failure.kind / reason + lastError */
 export function FailureBlock({ block }: { block: Extract<Block, { type: 'failure' }> }) {
   return (
-    <div className="rounded-[10px] border border-[#f9c8c1] bg-[#fff5f3] px-[16px] py-[12px]">
-      <div className="text-[14px] leading-[22px] font-medium text-[#b42318]">
+    <div className="rounded-[10px] border border-destructive/30 bg-destructive/10 px-4 py-3">
+      <div className="text-sm leading-[22px] font-medium text-destructive">
         {FAILURE_LABEL[block.kind] ?? block.kind}
         {block.reason ? ` · ${block.reason}` : ''}
       </div>
       {block.lastError && (
-        <div className="mt-[4px] text-[13px] leading-[20px] text-[#5f6672]">{block.lastError}</div>
+        <div className="mt-1 text-[13px] leading-5 text-muted-foreground">{block.lastError}</div>
       )}
     </div>
   );
@@ -409,12 +389,26 @@ export function NoticeBlock({ block }: { block: Extract<Block, { type: 'notice' 
   return (
     <div
       className={cn(
-        'flex items-center gap-[6px] rounded-[8px] px-[12px] py-[8px] text-[13px] leading-[20px]',
-        warning ? 'bg-[#fff8e6] text-[#8a5a00]' : 'bg-[#f1f3f5] text-[#5f6672]',
+        'flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] leading-5',
+        warning
+          ? 'bg-[var(--brand-warning)]/10 text-[var(--brand-warning)]'
+          : 'bg-muted text-muted-foreground',
       )}
     >
-      <Info className="h-4 w-4 shrink-0" />
+      <Info className="size-4 shrink-0" />
       <span>{block.text}</span>
+    </div>
+  );
+}
+
+export function DividerWithText({ text }: { text: string }) {
+  return (
+    <div className="rounded-2xl py-3.5">
+      <div className="flex items-center">
+        <span className="h-px flex-1 bg-border" />
+        <span className="px-4 text-sm leading-6 text-muted-foreground">{text}</span>
+        <span className="h-px flex-1 bg-border" />
+      </div>
     </div>
   );
 }
@@ -439,7 +433,10 @@ export function BlockRenderer({ block }: { block: Block }) {
           data-block="answer"
           aria-live="polite"
           aria-busy={!block.done}
-          className={cn('vs-answer-card', !block.done && 'animate-pulse')}
+          className={cn(
+            'rounded-[10px] bg-[var(--fill-1)] px-6 py-2 shadow-[0_1px_2px_rgba(28,31,36,0.03)]',
+            !block.done && 'animate-pulse',
+          )}
         >
           <Markdown source={block.markdown} />
         </div>

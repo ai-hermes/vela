@@ -2,6 +2,9 @@ import { useState } from 'react';
 import { Bell, Globe, Settings, Sparkles } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth';
 import { useChatStore } from '@/stores/chat';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -10,6 +13,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
 import { AccountDialog } from './AccountDialog';
 
 interface UserFooterProps {
@@ -26,46 +30,47 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
   const tenantId = useAuthStore((s) => s.tenantSession?.tenantId);
 
   return (
-    <div className="mx-[12px] flex-none pb-[4px]">
-      <div className="flex w-full items-center justify-between gap-[8px] rounded-[12px] py-[7px]">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="flex min-w-0 flex-1 items-center gap-[8px] rounded-[8px] pl-[8px] text-left transition-colors hover:bg-[#f1f1f1]"
-          title="数据源与账号"
-        >
-          <span className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full bg-[#e5ecff] text-[12px] font-medium text-[#2563eb]">
-            我
-          </span>
-          {!collapsed && (
-            <>
-              <span className="truncate text-[12px] leading-[36px] text-[#0c0d0e]">Vela 用户</span>
-              <span className="vs-tag shrink-0">
-                {mode === 'vela' ? (tenantId ?? 'Vela') : '演示数据'}
-              </span>
-            </>
-          )}
-        </button>
+    <>
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            onClick={() => setOpen(true)}
+            tooltip="数据源与账号"
+            aria-label="数据源与账号"
+            className="h-9"
+          >
+            <Avatar className="size-6">
+              <AvatarFallback className="bg-[var(--brand-extra-light)] text-[12px] font-medium text-primary">
+                我
+              </AvatarFallback>
+            </Avatar>
+            <span className="truncate group-data-[collapsible=icon]:hidden">Vela 用户</span>
+            <Badge
+              variant="secondary"
+              className="ml-auto shrink-0 group-data-[collapsible=icon]:hidden"
+            >
+              {mode === 'vela' ? (tenantId ?? 'Vela') : '演示数据'}
+            </Badge>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
 
         {!collapsed && (
-          <div className="flex items-center">
-            <button type="button" className="vs-footer-btn" aria-label="智能体设置">
-              <Sparkles className="h-[18px] w-[18px]" />
-            </button>
-            <button type="button" className="vs-footer-btn" aria-label="通知">
-              <Bell className="h-[18px] w-[18px]" />
-            </button>
-            <button type="button" className="vs-footer-btn" aria-label="设置">
-              <Settings className="h-[18px] w-[18px]" />
-            </button>
+          <SidebarMenuItem className="flex items-center justify-end">
+            <Button variant="ghost" size="icon-sm" aria-label="智能体设置">
+              <Sparkles className="size-[18px]" />
+            </Button>
+            <Button variant="ghost" size="icon-sm" aria-label="通知">
+              <Bell className="size-[18px]" />
+            </Button>
+            <Button variant="ghost" size="icon-sm" aria-label="设置">
+              <Settings className="size-[18px]" />
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button type="button" className="vs-footer-btn" aria-label="语言">
-                  <span className="flex items-center gap-[2px] text-[14px] leading-[22px]">
-                    <Globe className="h-[18px] w-[18px]" />
-                    CN
-                  </span>
-                </button>
+                <Button variant="ghost" size="icon-sm" aria-label="语言">
+                  <Globe className="size-[18px]" />
+                  <span className="text-[12px]">CN</span>
+                </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuLabel>语言</DropdownMenuLabel>
@@ -74,11 +79,11 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
                 <DropdownMenuItem>English</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div>
+          </SidebarMenuItem>
         )}
-      </div>
+      </SidebarMenu>
 
       <AccountDialog open={open} onOpenChange={setOpen} />
-    </div>
+    </>
   );
 }

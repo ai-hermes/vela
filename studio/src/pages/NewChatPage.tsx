@@ -23,7 +23,7 @@ export function NewChatPage() {
   const agent = agents.find((item) => item.id === agentId) ?? agents[0];
 
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('vs:focus-composer'));
+    window.dispatchEvent(new CustomEvent('studio:focus-composer'));
   }, []);
 
   const submit = async () => {
@@ -41,30 +41,30 @@ export function NewChatPage() {
 
   const pickTemplate = (template: PromptTemplate) => {
     setValue(template.summary);
-    window.dispatchEvent(new CustomEvent('vs:focus-composer'));
+    window.dispatchEvent(new CustomEvent('studio:focus-composer'));
   };
 
   if (!agent) {
     return (
-      <div className="flex h-full items-center justify-center text-[14px] leading-[22px] text-[#666d77]">
+      <div className="flex h-full items-center justify-center text-sm leading-[22px] text-muted-foreground">
         {ready ? '当前没有可用的智能体' : '加载中…'}
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col items-center pt-[24px]">
+    <div className="flex flex-col items-center pt-6">
       {error && (
-        <div className="mb-[12px] w-full max-w-[800px] px-[40px]">
-          <div className="rounded-[8px] bg-[#fff8e6] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#8a5a00]">
+        <div className="mb-3 w-full max-w-[800px] px-10">
+          <div className="rounded-lg bg-[var(--status-warning)]/10 px-3 py-2 text-[13px] leading-5 text-[var(--status-warning)]">
             {error}
           </div>
         </div>
       )}
 
-      <div className="w-full max-w-[800px] px-[40px] pb-[12px]">
+      <div className="w-full max-w-[800px] px-10 pb-3">
         <Hero agent={agent} />
-        <div className="mt-[24px]">
+        <div className="mt-6">
           <PromptComposer
             value={value}
             onChange={setValue}
@@ -76,7 +76,7 @@ export function NewChatPage() {
         <SceneChips />
       </div>
 
-      <div className="w-full max-w-[1020px] px-[12px]">
+      <div className="w-full max-w-[1020px] px-3">
         <TemplateSection onPick={pickTemplate} />
       </div>
     </div>

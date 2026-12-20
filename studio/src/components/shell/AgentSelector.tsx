@@ -2,6 +2,8 @@ import { Check, ChevronDown } from 'lucide-react';
 import type { Agent } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Badge } from '@/components/ui/badge';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -10,6 +12,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { SidebarMenuButton } from '@/components/ui/sidebar';
 
 interface AgentSelectorProps {
   agent: Agent;
@@ -23,26 +26,25 @@ export function AgentSelector({ agent, collapsed = false }: AgentSelectorProps) 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          className="vs-agent-pill"
+        <SidebarMenuButton
+          size="lg"
+          tooltip={agent.name}
           aria-label={`当前智能体：${agent.name}`}
-          title={agent.name}
+          className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--line-2)] px-2"
         >
-          <span className="flex min-w-0 items-center gap-[8px]">
-            <span
-              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full text-[12px] font-medium text-white"
+          <Avatar className="size-6">
+            <AvatarFallback
+              className="text-[12px] font-medium text-white"
               style={{ backgroundColor: agent.accent }}
             >
               {agent.avatarText}
-            </span>
-            {!collapsed && (
-              <span className="truncate text-[14px] leading-[21px] text-[#0c0d0e]">{agent.name}</span>
-            )}
-          </span>
-          {!collapsed && <ChevronDown className="h-3 w-3 shrink-0 text-[#5f6672]" />}
-        </button>
+            </AvatarFallback>
+          </Avatar>
+          <span className="truncate group-data-[collapsible=icon]:hidden">{agent.name}</span>
+          <ChevronDown className="ml-auto size-3 shrink-0 opacity-70 group-data-[collapsible=icon]:hidden" />
+        </SidebarMenuButton>
       </DropdownMenuTrigger>
+
       <DropdownMenuContent align="start" className="w-[260px]">
         <DropdownMenuLabel>切换智能体</DropdownMenuLabel>
         <DropdownMenuSeparator />
@@ -52,24 +54,27 @@ export function AgentSelector({ agent, collapsed = false }: AgentSelectorProps) 
             disabled={item.enabled === false}
             onSelect={() => setAgentId(item.id)}
           >
-            <span
-              className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-full text-[12px] font-medium text-white"
-              style={{ backgroundColor: item.accent }}
-            >
-              {item.avatarText}
-            </span>
+            <Avatar className="size-6">
+              <AvatarFallback
+                className="text-[12px] font-medium text-white"
+                style={{ backgroundColor: item.accent }}
+              >
+                {item.avatarText}
+              </AvatarFallback>
+            </Avatar>
             <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-[6px]">
+              <span className="flex items-center gap-1.5">
                 <span className="truncate">{item.name}</span>
-                {item.enabled === false && <span className="vs-tag">已停用</span>}
+                {item.enabled === false && <Badge variant="outline">已停用</Badge>}
               </span>
-              <span className="block truncate text-[12px] leading-[18px] text-[#666d77]">
+              <span className="block truncate text-[12px] leading-[18px] text-muted-foreground">
                 {item.description}
               </span>
             </span>
-            {item.id === agent.id && <Check className="h-4 w-4 shrink-0 text-[#2563eb]" />}
+            {item.id === agent.id && <Check className="size-4 shrink-0 text-primary" />}
           </DropdownMenuItem>
         ))}
+        {collapsed && <span className="sr-only">当前：{agent.name}</span>}
       </DropdownMenuContent>
     </DropdownMenu>
   );

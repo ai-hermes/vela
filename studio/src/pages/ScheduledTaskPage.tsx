@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronUp, LayoutGrid, List, Pause, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { cn } from 'cn';
 import type { RunDto, ScheduledTaskDto } from '@/api/studio';
 import { RUN_RECORDS, SCHEDULED_TASKS, SCHEDULED_TEMPLATES } from '@/data/mock';
 import type { RunRecord, ScheduledTask, ScheduledTemplate } from '@/data/types';
@@ -8,14 +9,6 @@ import { useStudio } from '@/stores/studio';
 import { useUiStore } from '@/stores/ui';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
-import { Button } from '@/components/ui/button';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -26,13 +19,32 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
-  success: { label: '成功', className: 'bg-[#e8fff0] text-[#046c3c]' },
-  failed: { label: '失败', className: 'bg-[#ffece8] text-[#b42318]' },
-  running: { label: '运行中', className: 'bg-[#e8f4ff] text-[#1d4ed8]' },
-  paused: { label: '已暂停', className: 'bg-[#f1f3f5] text-[#5f6672]' },
-  skipped: { label: '已跳过', className: 'bg-[#fff8e6] text-[#8a5a00]' },
+  success: { label: '成功', className: 'bg-[var(--status-success)]/10 text-[var(--status-success)]' },
+  failed: { label: '失败', className: 'bg-[var(--status-failed)]/10 text-[var(--status-failed)]' },
+  running: { label: '运行中', className: 'bg-[var(--status-running)]/10 text-[var(--status-running)]' },
+  paused: { label: '已暂停', className: 'bg-muted text-muted-foreground' },
+  skipped: { label: '已跳过', className: 'bg-[var(--status-warning)]/10 text-[var(--status-warning)]' },
 };
 
 function fmt(iso: string | null): string {
@@ -69,18 +81,18 @@ function toUiRun(run: RunDto): RunRecord {
   };
 }
 
-function TemplateCover({ cover }: { cover: ScheduledTemplate['cover'] }) {
-  const palette: Record<ScheduledTemplate['cover'], [string, string]> = {
-    report: ['#e8f1ff', '#c9dcff'],
-    brief: ['#eaf7f4', '#c6ece4'],
-    sync: ['#eef0ff', '#d3d8ff'],
-    chat: ['#e9f6ff', '#c5e6ff'],
-  };
-  const [from, to] = palette[cover] ?? palette.report;
+const COVER_PALETTE: Record<ScheduledTemplate['cover'], [string, string]> = {
+  report: ['#e8f1ff', '#c9dcff'],
+  brief: ['#eaf7f4', '#c6ece4'],
+  sync: ['#eef0ff', '#d3d8ff'],
+  chat: ['#e9f6ff', '#c5e6ff'],
+};
 
+function TemplateCover({ cover }: { cover: ScheduledTemplate['cover'] }) {
+  const [from, to] = COVER_PALETTE[cover] ?? COVER_PALETTE.report;
   return (
     <div
-      className="h-[120px] w-full overflow-hidden"
+      className="h-[120px] w-full overflow-hidden rounded-t-[15px]"
       style={{ background: `linear-gradient(120deg, ${from} 0%, ${to} 100%)` }}
     >
       <svg viewBox="0 0 388 120" className="h-full w-full" aria-hidden>
@@ -137,7 +149,7 @@ export function ScheduledTaskPage() {
   const createDraft = async () => {
     if (remote) {
       const agent = agents.find((item) => item.id === agentId) ?? agents[0];
-      await studio.createTask({
+      await useStudio.getState().createTask({
         name: '未命名定时任务',
         agentId: agent?.id ?? 'default-agent',
         agentName: agent?.name,
@@ -165,13 +177,17 @@ export function ScheduledTaskPage() {
   const togglePause = async (task: ScheduledTask) => {
     if (remote) {
       const dto = studio.tasks.find((item) => item.id === task.id);
-      await studio.patchTask(task.id, { status: dto?.enabled === false ? 'active' : 'paused' });
+      await useStudio.getState().patchTask(task.id, { status: dto?.enabled === false ? 'active' : 'paused' });
       return;
     }
     setLocalTasks((prev) =>
       prev.map((item) =>
         item.id === task.id
-          ? { ...item, status: item.status === 'paused' ? 'success' : 'paused', nextRun: item.status === 'paused' ? '—' : '明天 09:00' }
+          ? {
+              ...item,
+              status: item.status === 'paused' ? 'success' : 'paused',
+              nextRun: item.status === 'paused' ? '—' : '明天 09:00',
+            }
           : item,
       ),
     );
@@ -179,7 +195,7 @@ export function ScheduledTaskPage() {
 
   const remove = async (task: ScheduledTask) => {
     if (remote) {
-      await studio.deleteTask(task.id);
+      await useStudio.getState().deleteTask(task.id);
       return;
     }
     setLocalTasks((prev) => prev.filter((item) => item.id !== task.id));
@@ -187,7 +203,7 @@ export function ScheduledTaskPage() {
 
   const runNow = async (task: ScheduledTask) => {
     if (!remote) return;
-    await studio.runTask(task.id);
+    await useStudio.getState().runTask(task.id);
     setTab('runs');
   };
 
@@ -200,35 +216,34 @@ export function ScheduledTaskPage() {
             <span>
               按计划自动运行任务，也可随时手动触发。在任意对话中描述你想定期做的事，即可快速创建。
             </span>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="pill"
               onClick={() => setShowTemplates((value) => !value)}
-              className="flex h-[28px] shrink-0 items-center gap-[6px] rounded-[12px] px-[12px] text-[14px] leading-[20px] text-[#3b3d3d] transition-colors hover:bg-[#f1f3f5]"
+              className="h-7 shrink-0 px-3 font-normal"
             >
               {showTemplates ? '收起模板' : '展开模板'}
-              <ChevronUp
-                className={`h-[11px] w-[11px] transition-transform ${showTemplates ? '' : 'rotate-180'}`}
-              />
-            </button>
+              <ChevronUp className={cn('size-3 transition-transform', !showTemplates && 'rotate-180')} />
+            </Button>
           </>
         }
       />
 
       {showTemplates && (
-        <div className="grid grid-cols-4 gap-[16px]">
+        <div className="grid grid-cols-4 gap-4">
           {templates.map((template) => (
             <button
               key={template.id}
               type="button"
               onClick={() => void createDraft()}
-              className="vs-surface-card overflow-hidden text-left"
+              className="surface-card overflow-hidden text-left"
             >
               <TemplateCover cover={template.cover} />
-              <div className="p-[12px] px-[16px]">
-                <div className="text-[14px] leading-[22px] font-semibold text-[#0c0d0d]">
+              <div className="px-4 py-3">
+                <div className="text-sm leading-[22px] font-semibold text-foreground">
                   {template.title}
                 </div>
-                <div className="mt-[6px] line-clamp-2 text-[12px] leading-[20px] text-[#666d77]">
+                <div className="mt-1.5 line-clamp-2 text-xs leading-5 text-muted-foreground">
                   {template.description}
                 </div>
               </div>
@@ -237,8 +252,8 @@ export function ScheduledTaskPage() {
         </div>
       )}
 
-      <div className="flex flex-col gap-[10px]">
-        <div className="flex h-[42px] items-center justify-between gap-[16px] pb-[10px]">
+      <div className="flex flex-col gap-2.5">
+        <div className="flex h-[42px] items-center justify-between gap-4 pb-2.5">
           <UnderlineTabs
             items={[
               { value: 'tasks', label: '任务列表' },
@@ -246,54 +261,48 @@ export function ScheduledTaskPage() {
             ]}
             value={tab}
             onValueChange={setTab}
-            className="gap-[32px]"
+            className="gap-8"
           />
 
-          <div className="flex items-center gap-[12px]">
-            <div className="flex h-[32px] items-center gap-[8px]">
-              <div className="flex h-[32px] w-[56px] items-center rounded-[12px] bg-[#f8fafa] p-[2px]">
-                <button
-                  type="button"
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 items-center gap-2">
+              <div className="flex h-8 w-14 items-center rounded-lg bg-muted p-0.5" role="group" aria-label="视图">
+                <Button
+                  variant={view === 'grid' ? 'default' : 'ghost'}
+                  size="icon-xs"
                   aria-label="卡片视图"
+                  aria-pressed={view === 'grid'}
                   onClick={() => setView('grid')}
-                  className={`flex h-[26px] w-[26px] items-center justify-center rounded-[8px] transition-all ${
-                    view === 'grid'
-                      ? 'bg-white text-[#3b3d3d] shadow-[0_2px_6px_rgba(0,0,0,0.05)]'
-                      : 'text-[#666d77]'
-                  }`}
+                  className="size-[26px] rounded-md"
                 >
-                  <LayoutGrid className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
+                  <LayoutGrid className="size-4" />
+                </Button>
+                <Button
+                  variant={view === 'list' ? 'default' : 'ghost'}
+                  size="icon-xs"
                   aria-label="列表视图"
+                  aria-pressed={view === 'list'}
                   onClick={() => setView('list')}
-                  className={`flex h-[26px] w-[26px] items-center justify-center rounded-[8px] transition-all ${
-                    view === 'list'
-                      ? 'bg-white text-[#3b3d3d] shadow-[0_2px_6px_rgba(0,0,0,0.05)]'
-                      : 'text-[#666d77]'
-                  }`}
+                  className="size-[26px] rounded-md"
                 >
-                  <List className="h-4 w-4" />
-                </button>
+                  <List className="size-4" />
+                </Button>
               </div>
 
               <div className="relative w-[180px]">
-                <Search className="pointer-events-none absolute top-1/2 left-[10px] h-4 w-4 -translate-y-1/2 text-[#5f6672]" />
-                <input
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="搜索任务名称"
-                  className="vs-input w-full pl-[34px]"
+                  aria-label="搜索任务名称"
+                  className="h-8 rounded-lg pl-8"
                 />
               </div>
 
               <Select value={agentFilter} onValueChange={setAgentFilter}>
-                <SelectTrigger className="w-[180px]">
-                  <span className="flex items-center gap-[8px]">
-                    <span className="h-[20px] w-[20px] rounded-[6px] bg-[#e5ecff]" />
-                    <SelectValue />
-                  </span>
+                <SelectTrigger className="h-8 w-[180px] rounded-lg" aria-label="按智能体筛选">
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">全部智能体</SelectItem>
@@ -307,14 +316,14 @@ export function ScheduledTaskPage() {
             </div>
 
             <Button variant="dark" size="pill" onClick={() => void createDraft()} disabled={studio.busy}>
-              <Plus className="h-4 w-4" />
+              <Plus className="size-4" />
               新建定时任务
             </Button>
           </div>
         </div>
 
         {studio.error && (
-          <div className="rounded-[8px] bg-[#fff5f3] px-[12px] py-[8px] text-[13px] leading-[20px] text-[#b42318]">
+          <div className="rounded-lg bg-destructive/10 px-3 py-2 text-[13px] leading-5 text-destructive">
             {studio.error}
           </div>
         )}
@@ -325,106 +334,110 @@ export function ScheduledTaskPage() {
               title={
                 <>
                   没有找到符合条件的定时任务，可以调整筛选条件，或直接
-                  <button
-                    type="button"
-                    onClick={() => void createDraft()}
-                    className="text-[#666d77] underline underline-offset-2 hover:text-[#2563eb]"
-                  >
+                  <Button variant="link" size="sm" className="h-auto px-1 py-0" onClick={() => void createDraft()}>
                     新建定时任务
-                  </button>
+                  </Button>
                 </>
               }
             />
           ) : view === 'list' ? (
             <div className="overflow-x-auto">
-            <table className="vs-table">
-              <thead>
-                <tr>
-                  <th>任务名称</th>
-                  <th>智能体</th>
-                  <th>执行计划</th>
-                  <th>上次运行</th>
-                  <th>下次运行</th>
-                  <th>状态</th>
-                  <th className="w-[150px]">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((task) => (
-                  <tr key={task.id}>
-                    <td className="font-medium text-[#0c0d0e]">{task.name}</td>
-                    <td>{task.agent}</td>
-                    <td>{task.cron}</td>
-                    <td>{task.lastRun}</td>
-                    <td>{task.nextRun}</td>
-                    <td>
-                      <span
-                        className={`inline-flex h-[22px] items-center rounded-[6px] px-[8px] text-[12px] leading-[18px] ${STATUS_META[task.status].className}`}
-                      >
-                        {STATUS_META[task.status].label}
-                      </span>
-                    </td>
-                    <td>
-                      <span className="flex items-center gap-[4px]">
-                        {remote && (
-                          <button
-                            type="button"
-                            aria-label="立即运行"
-                            title="立即运行"
-                            onClick={() => void runNow(task)}
-                            className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                          >
-                            <RefreshCw className="h-4 w-4" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          aria-label={task.status === 'paused' ? '恢复' : '暂停'}
-                          title={task.status === 'paused' ? '恢复' : '暂停'}
-                          onClick={() => void togglePause(task)}
-                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                        >
-                          {task.status === 'paused' ? (
-                            <Play className="h-4 w-4" />
-                          ) : (
-                            <Pause className="h-4 w-4" />
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>任务名称</TableHead>
+                    <TableHead>智能体</TableHead>
+                    <TableHead>执行计划</TableHead>
+                    <TableHead>上次运行</TableHead>
+                    <TableHead>下次运行</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead className="w-[150px]">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visible.map((task) => (
+                    <TableRow key={task.id}>
+                      <TableCell className="font-medium text-foreground">{task.name}</TableCell>
+                      <TableCell>{task.agent}</TableCell>
+                      <TableCell>{task.cron}</TableCell>
+                      <TableCell>{task.lastRun}</TableCell>
+                      <TableCell>{task.nextRun}</TableCell>
+                      <TableCell>
+                        <Badge variant="secondary" className={cn('border-0', STATUS_META[task.status].className)}>
+                          {STATUS_META[task.status].label}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1">
+                          {remote && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label="立即运行"
+                                  onClick={() => void runNow(task)}
+                                >
+                                  <RefreshCw className="size-4" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent>立即运行</TooltipContent>
+                            </Tooltip>
                           )}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="删除"
-                          title="删除"
-                          onClick={() => setPendingDelete(task)}
-                          className="flex h-[26px] w-[26px] items-center justify-center rounded-[6px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={task.status === 'paused' ? '恢复' : '暂停'}
+                                onClick={() => void togglePause(task)}
+                              >
+                                {task.status === 'paused' ? (
+                                  <Play className="size-4" />
+                                ) : (
+                                  <Pause className="size-4" />
+                                )}
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>{task.status === 'paused' ? '恢复' : '暂停'}</TooltipContent>
+                          </Tooltip>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label="删除"
+                                onClick={() => setPendingDelete(task)}
+                              >
+                                <Trash2 className="size-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>删除</TooltipContent>
+                          </Tooltip>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </div>
           ) : (
-            <div className="grid grid-cols-4 gap-[16px]">
+            <div className="grid grid-cols-4 gap-4">
               {visible.map((task) => (
-                <div key={task.id} className="vs-surface-card p-[16px]">
-                  <div className="flex items-start justify-between gap-[8px]">
-                    <div className="text-[14px] leading-[22px] font-semibold text-[#0c0d0d]">
+                <div key={task.id} className="surface-card p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-sm leading-[22px] font-semibold text-foreground">
                       {task.name}
                     </div>
-                    <span
-                      className={`inline-flex h-[22px] shrink-0 items-center rounded-[6px] px-[8px] text-[12px] leading-[18px] ${STATUS_META[task.status].className}`}
-                    >
+                    <Badge variant="secondary" className={cn('shrink-0 border-0', STATUS_META[task.status].className)}>
                       {STATUS_META[task.status].label}
-                    </span>
+                    </Badge>
                   </div>
-                  <div className="mt-[8px] text-[12px] leading-[20px] text-[#666d77]">{task.agent}</div>
-                  <div className="mt-[12px] flex items-center justify-between text-[12px] leading-[20px] text-[#42464e]">
+                  <div className="mt-2 text-xs leading-5 text-muted-foreground">{task.agent}</div>
+                  <div className="mt-3 flex items-center justify-between text-xs leading-5 text-[var(--text-2)]">
                     <span>{task.cron}</span>
-                    <span className="flex items-center gap-[4px] text-[#5f6672]">
-                      <RefreshCw className="h-3.5 w-3.5" />
+                    <span className="flex items-center gap-1 text-muted-foreground">
+                      <RefreshCw className="size-3.5" />
                       {task.nextRun}
                     </span>
                   </div>
@@ -434,34 +447,32 @@ export function ScheduledTaskPage() {
           )
         ) : (
           <div className="overflow-x-auto">
-          <table className="vs-table">
-            <thead>
-              <tr>
-                <th>任务</th>
-                <th>开始时间</th>
-                <th>耗时</th>
-                <th>状态</th>
-                <th>结果摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((record) => (
-                <tr key={record.id}>
-                  <td className="font-medium text-[#0c0d0e]">{record.taskName}</td>
-                  <td>{record.startedAt}</td>
-                  <td>{record.duration}</td>
-                  <td>
-                    <span
-                      className={`inline-flex h-[22px] items-center rounded-[6px] px-[8px] text-[12px] leading-[18px] ${STATUS_META[record.status].className}`}
-                    >
-                      {STATUS_META[record.status].label}
-                    </span>
-                  </td>
-                  <td className="text-[#5f6672]">{record.summary}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>任务</TableHead>
+                  <TableHead>开始时间</TableHead>
+                  <TableHead>耗时</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>结果摘要</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {runs.map((record) => (
+                  <TableRow key={record.id}>
+                    <TableCell className="font-medium text-foreground">{record.taskName}</TableCell>
+                    <TableCell>{record.startedAt}</TableCell>
+                    <TableCell>{record.duration}</TableCell>
+                    <TableCell>
+                      <Badge variant="secondary" className={cn('border-0', STATUS_META[record.status].className)}>
+                        {STATUS_META[record.status].label}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground">{record.summary}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           </div>
         )}
       </div>

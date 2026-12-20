@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { parseMarkdown, type InlineToken, type MarkdownNode } from './markdown-parser';
-import { cn } from '@/lib/utils';
+import { cn } from 'cn';
 
 function renderInlines(tokens: InlineToken[]): ReactNode {
   return tokens.map((token, index) => {
@@ -9,7 +9,7 @@ function renderInlines(tokens: InlineToken[]): ReactNode {
       return (
         <code
           key={index}
-          className="rounded-[4px] bg-[#f1f3f5] px-1 py-0.5 font-mono text-[12px] text-[#42464e]"
+          className="rounded bg-muted px-1 py-0.5 font-mono text-[12px] text-foreground"
         >
           {token.text}
         </code>
@@ -52,12 +52,12 @@ function renderNode(node: MarkdownNode, key: number): ReactNode {
       );
     case 'table':
       return (
-        <div key={key} className="my-[8px] overflow-x-auto rounded-[8px] border border-[#e3e5eb]">
+        <div key={key} className="my-2 overflow-x-auto rounded-lg border border-border">
           <table className="w-full border-collapse text-[15px] leading-[24px]">
             <thead>
-              <tr className="border-b border-[#e3e5eb] bg-[#fafbfc]">
+              <tr className="border-b border-border bg-[var(--fill-1)]">
                 {node.header.map((cell, index) => (
-                  <th key={index} className="px-[12px] py-[8px] text-left font-medium text-black">
+                  <th key={index} className="px-3 py-2 text-left font-medium text-foreground">
                     {renderInlines(cell)}
                   </th>
                 ))}
@@ -65,9 +65,9 @@ function renderNode(node: MarkdownNode, key: number): ReactNode {
             </thead>
             <tbody>
               {node.rows.map((row, rowIndex) => (
-                <tr key={rowIndex} className="border-b border-[#e3e5eb] last:border-b-0">
+                <tr key={rowIndex} className="border-b border-border last:border-b-0">
                   {row.map((cell, cellIndex) => (
-                    <td key={cellIndex} className="px-[12px] py-[8px] text-black/85">
+                    <td key={cellIndex} className="px-3 py-2 text-foreground/85">
                       {renderInlines(cell)}
                     </td>
                   ))}
@@ -85,6 +85,6 @@ function renderNode(node: MarkdownNode, key: number): ReactNode {
 export function Markdown({ source, className }: { source: string; className?: string }) {
   const nodes = parseMarkdown(source);
   return (
-    <div className={cn('vs-markdown', className)}>{nodes.map((node, index) => renderNode(node, index))}</div>
+    <div className={cn('markdown', className)}>{nodes.map((node, index) => renderNode(node, index))}</div>
   );
 }

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Bookmark, ChevronDown } from 'lucide-react';
+import { toast } from 'sonner';
 import { useChatStore } from '@/stores/chat';
 import { MessageList } from '@/components/chat/MessageList';
 import { PromptComposer } from '@/components/chat/PromptComposer';
+import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 
 export function SessionPage() {
@@ -18,7 +20,6 @@ export function SessionPage() {
 
   const [value, setValue] = useState('');
   const [promptMode, setPromptMode] = useState('auto');
-  const [saved, setSaved] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -26,8 +27,16 @@ export function SessionPage() {
 
   // Vela 模式：进入会话时按 aggregateId 拉取完整对话
   useEffect(() => {
-    if (id) void loadSession(id);
+    if (!id) return;
+    // 首次加载/切换会话时按 aggregateId 拉完整对话；hydrated 后 loadSession 内部会直接返回
+    void loadSession(id);
   }, [id, mode, loadSession]);
+
+  // Vela 模式下侧栏历史是后到的：如果进入页面时该会话还没进 store，等它出现后再拉一次
+  useEffect(() => {
+    if (mode !== 'vela' || !id || session?.hydrated) return;
+    void loadSession(id);
+  }, [mode, id, session?.hydrated, loadSession]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -49,17 +58,14 @@ export function SessionPage() {
 
   if (!session) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-[12px]">
-        <div className="text-[14px] leading-[22px] text-[#666d77]">
+      <div className="flex h-full flex-col items-center justify-center gap-3">
+        <div className="text-sm leading-[22px] text-muted-foreground">
           {loading ? '加载会话…' : '会话不存在或已被删除'}
         </div>
         {!loading && (
-          <Link
-            to="/"
-            className="rounded-[12px] bg-[#212326] px-[12px] py-[5px] text-[14px] leading-[22px] text-white"
-          >
-            前往对话
-          </Link>
+          <Button asChild variant="dark" size="pill">
+            <Link to="/">前往对话</Link>
+          </Button>
         )}
       </div>
     );
@@ -78,12 +84,12 @@ export function SessionPage() {
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="vs-scroll relative min-h-0 flex-1 overflow-y-auto"
+        className="scrollbar relative min-h-0 flex-1 overflow-y-auto"
       >
-        <div className="mx-auto w-full max-w-[920px] px-[36px] pt-[8px]">
+        <div className="mx-auto w-full max-w-[920px] px-9 pt-2">
           <div className="mx-auto w-full max-w-[848px]">
             {loading && messageCount === 0 ? (
-              <div className="flex flex-col gap-[12px] py-[24px]">
+              <div className="flex flex-col gap-3 py-6">
                 <Skeleton className="h-[22px] w-[40%]" />
                 <Skeleton className="h-[14px] w-[80%]" />
                 <Skeleton className="h-[14px] w-[65%]" />
@@ -96,31 +102,25 @@ export function SessionPage() {
         </div>
 
         {!atBottom && (
-          <button
-            type="button"
+          <Button
+            variant="outline"
+            size="icon-sm"
             onClick={scrollToBottom}
             aria-label="回到底部"
-            className="absolute bottom-[12px] left-1/2 flex h-[24px] w-[24px] -translate-x-1/2 items-center justify-center rounded-full border border-[#eaedf1] bg-white text-[#5f6672] shadow-[0_4px_8px_rgba(0,0,0,0.04)] transition-transform hover:scale-110"
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full shadow-md"
           >
-            <ChevronDown className="h-3.5 w-3.5" />
-          </button>
+            <ChevronDown className="size-4" />
+          </Button>
         )}
       </div>
 
-      <div className="shrink-0 pt-[8px] pr-[44px] pb-[12px] pl-[28px]">
+      <div className="shrink-0 pt-2 pr-11 pb-3 pl-7">
         <div className="mx-auto w-full max-w-[848px]">
-          <div className="mb-[8px] flex h-[32px] items-center justify-end gap-[8px]">
-            <button
-              type="button"
-              onClick={() => {
-                setSaved(true);
-                setTimeout(() => setSaved(false), 1500);
-              }}
-              className="flex h-[32px] items-center gap-[6px] rounded-[12px] border border-[#dde2e9] bg-[#f6f8fa] px-[12px] text-[14px] leading-[22px] text-[#5f6672] transition-colors hover:bg-[#eef1f4]"
-            >
-              <Bookmark className="h-4 w-4" />
-              {saved ? '已保存' : '保存为模板'}
-            </button>
+          <div className="mb-2 flex h-8 items-center justify-end gap-2">
+            <Button variant="outline" size="pill" onClick={() => toast.success('已保存为模板')}>
+              <Bookmark className="size-4" />
+              保存为模板
+            </Button>
           </div>
 
           <PromptComposer

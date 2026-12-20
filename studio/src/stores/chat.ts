@@ -373,9 +373,13 @@ export const useChatStore = create<ChatState>((set, get) => {
     init: async () => {
       const env = import.meta.env.VITE_DATA_SOURCE ?? 'auto';
       await useAuthStore.getState().refreshSession();
-      const tenant = useAuthStore.getState().tenantSession;
-      const wantVela = env === 'vela' || (env === 'auto' && !!tenant);
+      const auth = useAuthStore.getState();
+      const wantVela = env === 'vela' || (env === 'auto' && !!auth.tenantSession);
       await get().setMode(wantVela ? 'vela' : 'mock');
+      // 控制面不可达导致回落演示数据时，明确告诉用户（避免「怎么还是 mock」的困惑）
+      if (!wantVela && env !== 'mock' && !auth.backendReachable) {
+        set({ error: '未检测到控制面（/api 代理未配置或后端未启动），当前显示演示数据。' });
+      }
     },
 
     setMode: async (mode) => {
@@ -397,15 +401,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       try {
         await loadVela();
       } catch (error) {
-        // 控制面不可用 / 未登录：回落到演示数据，并保留错误信息供 UI 提示。
-        set({
-          mode: 'mock',
-          ready: true,
-          agents: AGENTS,
-          sessions: INITIAL_SESSIONS,
-          error: `无法接入 Vela：${errorText(error)}`,
-        });
-        ensureAgent(AGENTS);
+        // 不静默回落演示数据：保留 Vela 模式并提示错误，用户可在「数据源与账号」里重试或手动切回。
+        set({ mode: 'vela', ready: true, error: `无法接入 Vela：${errorText(error)}` });
       }
     },
 

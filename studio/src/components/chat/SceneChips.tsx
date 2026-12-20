@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { SCENE_CHIPS } from '@/data/mock';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -13,14 +14,15 @@ export function SceneChips() {
   const [selected, setSelected] = useState<Record<string, string>>({});
 
   return (
-    <div className="mt-[24px] flex flex-wrap items-center justify-center gap-[8px]">
+    <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
       {SCENE_CHIPS.map((chip) => (
         <DropdownMenu key={chip.id}>
           <DropdownMenuTrigger asChild>
-            <button type="button" className="vs-mode-pill">
-              <span>{chip.label}</span>
-              <ChevronDown className="h-3 w-3 text-[#5f6672]" />
-            </button>
+            <Button variant="outline" size="pill" className="font-normal">
+              {chip.label}
+              {selected[chip.id] && selected[chip.id] !== '全部' ? ` · ${selected[chip.id]}` : ''}
+              <ChevronDown className="size-3 opacity-70" />
+            </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="center" className="min-w-[120px]">
             {chip.options.map((option) => (
@@ -33,11 +35,6 @@ export function SceneChips() {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-      ))}
-      {Object.entries(selected).map(([id, option]) => (
-        <span key={id} className="sr-only">
-          {id}:{option}
-        </span>
       ))}
     </div>
   );
