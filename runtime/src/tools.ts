@@ -41,8 +41,18 @@ function normalizeToolPathInput(path: string): string {
   return normalized.startsWith("@") ? normalized.slice(1) : normalized;
 }
 
-/** Keep `read`/`write`/`edit` inside the conversation workspace, including through symlinks. */
-function guardPath<T extends ToolRegistration>(tool: T, name: string): T {
+/**
+ * Keep `read`/`write`/`edit` inside the conversation workspace, including through symlinks.
+ *
+ * The tool gets the same absolute path that was checked, not the model's raw input: the guard
+ * normalizes `@`/unicode-space forms and resolves relative paths, and the base pi-durable tools
+ * would otherwise resolve the raw args a second time. Passing the checked path keeps check and
+ * execution identical even if a concurrent process swaps a symlink or a future pi-durable release
+ * changes its resolution.
+ *
+ * Exported for tests.
+ */
+export function guardPath<T extends ToolRegistration>(tool: T, name: string): T {
   return {
     ...tool,
     async execute(args: any, api: any, context: any) {
@@ -53,8 +63,9 @@ function guardPath<T extends ToolRegistration>(tool: T, name: string): T {
       const env = (api as { env?: ExecutionEnv }).env;
       if (!env) throw new Error(`The ${name} tool requires an execution environment`);
       const resolved = getOrThrow(await env.absolutePath(normalizeToolPathInput(path), context));
-      await assertWithinWorkspace(env.cwd, resolved);
-      return tool.execute(args, api, context);
+      const checked = await assertWithinWorkspace(env.cwd, resolved);
+      const next = { ...(args as Record<string, unknown>), path: checked };
+      return tool.execute(next, api, context);
     },
   } as unknown as T;
 }

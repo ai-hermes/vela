@@ -6,16 +6,16 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness, MemoryStorage, type EnvTarget, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { BashExecution } from "@earendil-works/pi-durable/tools";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createExecutionEnvironments } from "../src/runtime.js";
-import { createProductionRegistry, hardenBashExecution } from "../src/tools.js";
+import { createProductionRegistry, guardPath, hardenBashExecution } from "../src/tools.js";
 
 test("hardenBashExecution disables inheritance and installs the safe allow-list", () => {
   const execution: BashExecution = { command: "env", cwd: "/tmp", env: {}, inheritEnv: true };
@@ -29,6 +29,54 @@ test("hardenBashExecution disables inheritance and installs the safe allow-list"
   } finally {
     if (previous === undefined) delete process.env.VELA_API_TOKEN;
     else process.env.VELA_API_TOKEN = previous;
+  }
+});
+
+test("guardPath hands the wrapped tool the canonical absolute path, not the raw input", async () => {
+  const workspace = mkdtempSync(join(tmpdir(), "vela-guardpath-"));
+  const canonicalWorkspace = realpathSync(workspace);
+  try {
+    const calls: Array<Record<string, unknown>> = [];
+    const fakeRead = {
+      name: "read",
+      description: "fake read",
+      parameters: {},
+      async execute(args: Record<string, unknown>) {
+        calls.push(args);
+        return { output: [] };
+      },
+    } as unknown as ToolRegistration;
+
+    const guarded = guardPath(fakeRead, "read");
+    const env = {
+      cwd: workspace,
+      absolutePath: async (path: string) => ({ ok: true as const, value: resolve(workspace, path) }),
+    };
+    const api = { env } as unknown as ToolExecutionApi;
+
+    // A relative path is backfilled as the resolved absolute path; sibling args survive.
+    await guarded.execute({ path: "inside.txt", offset: 3 } as never, api, ctx);
+    assert.deepEqual(calls[calls.length - 1], { path: join(canonicalWorkspace, "inside.txt"), offset: 3 });
+
+    // `@` and unicode-space forms are normalized before the tool runs, exactly as the guard checks them.
+    await guarded.execute({ path: "@inside.txt" } as never, api, ctx);
+    assert.equal(calls[calls.length - 1]?.path, join(canonicalWorkspace, "inside.txt"));
+    await guarded.execute({ path: "inside\u00A0file.txt" } as never, api, ctx);
+    assert.equal(calls[calls.length - 1]?.path, join(canonicalWorkspace, "inside file.txt"));
+
+    // An escaping path is still rejected before the wrapped tool body runs.
+    const before = calls.length;
+    await assert.rejects(
+      () => guarded.execute({ path: "../secret.txt" } as never, api, ctx),
+      /outside the conversation workspace/,
+    );
+    await assert.rejects(
+      () => guarded.execute({ path: "@/etc/passwd" } as never, api, ctx),
+      /outside the conversation workspace/,
+    );
+    assert.equal(calls.length, before, "the wrapped tool must not run for a rejected path");
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
   }
 });
 
