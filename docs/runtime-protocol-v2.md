@@ -1,9 +1,21 @@
-# Runtime Protocol v2（设计草案）
+# Runtime Protocol v2（RC）
 
-状态：**设计草案 / 待拍板**（2026-12-21，分支 `docs/runtime-protocol-v2`）。本文只做设计，
-不改代码、不装依赖、不碰集群。它引用但不修改 `docs/runtime-protocol.md`（v1，已冻结）、
+状态：**v2 RC（Release Candidate）**（2026-12-21）。wire 形状按定型撰写，但在**冻结条件**满足前
+允许破坏性调整；冻结后只允许 additive 变更（规则同 §2）。
+
+- **冻结条件**：(1) `pi-durable` 与 `openai-agents` 通过 v2 协议 TCK（§10.3）中各自声明能力对应的全部
+  用例；(2) 第一个非 TS 的外部 adapter（LangGraph，Python）通过同一 TCK，含挂起态休眠/唤醒用例。
+- **已拍板的架构决策**（本文据此撰写）：
+  - **Runtime 不主动调用控制面**。跨 Actor 子调用、人工审批、外部事件等待统一表达为「挂起 + 意图」
+    （`pendingInputs[]`），由控制面代为执行并经 `POST /submissions/:id/input` 注回恢复（§4）。
+    Runtime 不持有任何调用控制面的凭证，也不需要指向控制面的 egress。
+  - **预留字段**：`usage`、`artifacts`、`config` 只定最小形状（§7），语义随 `AgentConfigRevision` /
+    Artifact 端点落地再扩展。
+
+本文只做设计，不改代码、不装依赖、不碰集群。它引用但不修改 `docs/runtime-protocol.md`（v1，已冻结）、
 `docs/runtime-adapter-openai-agents.md`（spike 实测）、`docs/api-contract.md`（租户契约 v2）、
-`docs/dedicated-actors.md`（Actor 生命周期）。v1 的任何字段/端点语义在 v2 中保持不变。
+`docs/dedicated-actors.md`（Actor 生命周期）。v1 的任何字段/端点语义在 v2 中保持不变；唯一的语义
+放宽是 `prepare-sleep` 对 v2 新增的 `interrupted` 状态返回成功（v1 不存在该状态，§4.7）。
 
 生产者现状：`pi-durable` adapter 是当前默认，另一为 `openai-agents` spike。协议中立层是
 `runtime/src/harness/adapter.ts`（`HarnessAdapter` seam）与 `runtime/src/protocol.ts`（v1 wire 形状），
@@ -14,14 +26,17 @@ capabilities 增可选字段」这一 additive 思路上。
 
 - v1 已冻结：`/capabilities`、`/submissions[/:id[/stream|/tools]]`、`/prepare-sleep`、`/wake`、
   `/health`、`/readyz`，capabilities 与 `ToolCallRecord`。v2 不重命名、不改义这些。
-- v2 覆盖五件事，且都是 additive：
+- v2 覆盖六件事，且都是 additive：
   1. **cancel**：对已 admitted 的 submission 主动取消（cooperative / best-effort）。
-  2. **approval / HITL**：工具/步骤需人工批准时的通用 pending 模型与决策注入。
+  2. **挂起 / 恢复**：run 因等待外部输入而暂停的通用模型——人工审批（HITL）、跨 Actor 子调用、
+     外部事件——统一为 `pendingInputs[]` + `/input` 注回；挂起态可休眠（§4）。
   3. **一等 handoff / 多 agent**：把「谁把控制权交给谁」表示为中立记录，而非塞进 `details`。
-  4. **运行中输入注入**：给正在跑或排队的 run 注入用户消息 / 审批决策的统一入口。
-  5. **能力协商扩展**：扩展 `features` 词表；消费方按能力降级。
+  4. **运行中输入注入**：给正在跑或排队的 run 注入用户消息，与 §4 共用 `/input` 入口（§6）。
+  5. **预留字段**：submission 级 `usage[]`、`artifacts[]`、`config` 引用（§7）。
+  6. **能力协商扩展**：扩展 `features` 词表；消费方按能力降级。
 - 非目标：不统一 pi-durable 与 OpenAI Agents SDK 的全部语义；不承诺跨 harness 历史/会话迁移；
-  不承诺 cancel/审批分支上的 exactly-once 副作用；不改变租户 API 契约。
+  不承诺 cancel/审批分支上的 exactly-once 副作用；不改变租户 API 契约；**Runtime 不发起任何对控制面
+  的调用**（子调用编排、白名单、深度/预算、取消级联全部在控制面完成）。
 
 ## 2. 版本与兼容策略
 
@@ -38,7 +53,7 @@ capabilities 增可选字段」这一 additive 思路上。
 | 生产者 / 消费方 | v1 消费方 | v2 消费方 |
 | --- | --- | --- |
 | v1 生产者 | 现状 | 忽略未知能力，按 `false` 降级 |
-| v2 生产者 | 忽略未知字段，正常 v1 行为 | 按 `features` 启用 cancel/HITL/handoff/input |
+| v2 生产者 | 忽略未知字段，正常 v1 行为 | 按 `features` 启用 cancel/挂起恢复/handoff/input/预留字段 |
 
 ## 3. Cancel
 
@@ -57,7 +72,8 @@ capabilities 增可选字段」这一 additive 思路上。
 
 `state` 取自 pi-durable `Submission.abort()` / `Harness.abortSubmission()` 的返回
 （`aborted | already_placed | settled | not_found`，后者 HTTP 映射 `404`）。终态以
-`GET /submissions/:id` 为准；v2 建议 `unanswered` + `reason:"aborted"`，
+`GET /submissions/:id` 为准；终态**固定为** `status:"unanswered"` + `reason:"aborted"`（不新增
+`cancelled` status，保持 v1 消费方兼容；控制面对租户可自行映射展示），
 `ToolCallRecord.status` 沿用 v1 的 `aborted`/`interrupted`，不新增语义。
 
 ### 3.2 语义
@@ -86,12 +102,23 @@ capabilities 增可选字段」这一 additive 思路上。
   模型可中断、工具/副作用不保证）| `"abort"`（保证中断模型调用）。建议两 adapter 起步
   `"cooperative"`，pi-durable 阶段 2 可升 `"abort"`；当前均声明 `false`。
 
-## 4. Approval / HITL
+## 4. 挂起 / 恢复（HITL、子调用、外部事件）
 
-### 4.1 通用 pending 模型（进度里的中立字段）
+v2 只有**一个**暂停原语：run 需要外部世界提供某个输入才能继续时，adapter 登记一条 pending input，
+run 进入 `interrupted`；外部（人、控制面、事件源）经 `POST /submissions/:id/input` 注回决策或结果，
+run 恢复。人工审批、跨 Actor 子调用、等待外部事件都是这个原语的不同 `kind`，协议面和控制面状态机
+只实现一次。
 
-progress 快照新增可选 `pendingInputs[]`（中立名，语义对齐 SDK 的 `interruptions`/`needsApproval`，
-但不暴露 SDK 类型）：
+```text
+running ──登记 pendingInputs──▶ interrupted ──(可 prepare-sleep / wake)──▶ interrupted
+   ▲                                                                       │
+   └──────────────── /input 解决全部 pending（或部分后继续跑）◀──────────────┘
+```
+
+### 4.1 通用 pending 模型
+
+progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中立名，语义对齐 SDK 的
+`interruptions`/`needsApproval`、LangGraph 的 `interrupt()`，但不暴露框架类型）：
 
 ```jsonc
 {
@@ -99,69 +126,204 @@ progress 快照新增可选 `pendingInputs[]`（中立名，语义对齐 SDK 的
   "text": "", "thinking": "", "tools": [ ... ],
   "pendingInputs": [
     {
-      "id": "req_1",                 // 中立、stable，用于回传决策
-      "kind": "tool_approval",       // tool_approval | clarification | custom
+      "id": "pi_1",                  // 中立、stable、submission 内唯一；/input 的 target
+      "kind": "tool_approval",       // 见下表；词表可扩展，未知 kind 由消费方按 custom 处理
       "callId": "call_1",            // 关联的 ToolCallRecord，可空
       "name": "bash",
-      "arguments": { "command": "rm -rf /tmp/x" },
-      "summary": "approve this tool call",   // 展示用，可空
+      "arguments": { "command": "rm -rf /tmp/x" },  // kind 相关的意图参数，有界（8 KiB）
+      "summary": "approve this tool call",          // 展示用，可空，≤512 chars
       "createdAt": 1700000000000,
-      "expiresAt": null              // 或 epoch ms；超时由 harness 决定
+      "expiresAt": null              // 或 epoch ms；见 §4.2 超时
     }
   ],
   "updatedAt": "..."
 }
 ```
 
-progress 的 `state` v2 增加 `"interrupted"`（run 暂停等待决策）；`"running"`/`"waiting"` 语义不变。
-`pendingInputs` 是**快照的一部分**（与 progress 一样全量替换、不持久化、不重放）；权威的审批状态由
-`GET /submissions/:id` 与决策端点返回。`arguments` 可能含敏感值，见 §10。
+| `kind` | 意图 | 谁来解决 | `/input` 的 `kind` |
+| --- | --- | --- | --- |
+| `tool_approval` | 某个工具调用需人工批准 | 人（经控制面 / Console） | `approve` \| `reject` |
+| `clarification` | 模型向用户提问 | 人 | `message` |
+| `subagent_call` | 请求调用另一个 Agent（§4.5） | 控制面 | `result` \| `error` |
+| `event` | 等待一个外部事件（§4.6） | 控制面（事件源 / webhook / 定时） | `result` \| `error` |
+| `custom` | adapter 自定义 | 消费方自定 | `custom` |
 
-### 4.2 决策注入接口
+- **权威性与持久化**：pending 登记是 **durable** 的——它是 run 状态的一部分，必须跨进程重启与
+  `prepare-sleep`/`wake` 存活；`GET /submissions/:id` 返回当前未解决的 `pendingInputs`（权威视图）。
+  progress 快照里的 `pendingInputs` 仍按快照语义全量替换、不重放，只用于实时展示。
+- **一个 run 可同时挂多个 pending**（例如并行工具各自需审批，或同时发起多个子调用）；adapter 决定是
+  「全部解决才继续」还是「逐个解决逐个继续」，但必须在所有 pending 被解决或过期前保持 `interrupted`。
+- `arguments` / `payload` 可能含敏感值，见 §11。
 
-与 §6 合并为同一入口 `POST /submissions/:id/input`（审批只是 `kind` 的一种）：
+### 4.2 决策与结果注入：`POST /submissions/:id/input`
+
+审批、子调用结果、事件、消息（§6）共用同一入口：
 
 ```jsonc
 {
-  "idempotencyKey": "cli-20261221-1",       // 必填，≤200
-  "target": "req_1",                        // 审批时指向 pendingInputs[].id；message 时可省
-  "kind": "approve",                        // approve | reject | message | custom
-  "payload": { }                            // reject 可带 reason；custom 为中立 JSON
+  "idempotencyKey": "cp-20261221-1",        // 必填，≤200
+  "target": "pi_1",                         // 指向 pendingInputs[].id；kind=message 时可省
+  "kind": "approve",                        // approve | reject | message | result | error | custom
+  "payload": { }                            // kind 相关，见下
 }
 ```
 
+| `kind` | `payload` |
+| --- | --- |
+| `approve` | `{}`，或 `{ "arguments": {...} }`（允许审批人改参，adapter 不支持则 `400`） |
+| `reject` | `{ "reason"?: string }`；工具以 error 结果返回模型，run 继续 |
+| `message` | `{ "text": string, "mode"?: "steer" \| "followUp" \| "reject" }`（§6） |
+| `result` | `{ "output": ProtocolJson, "usage"?: Usage[], "artifacts"?: Artifact[] }`（§7） |
+| `error` | `{ "code": string, "message": string }`；以 error 结果交还模型，run 继续 |
+| `custom` | 中立 JSON |
+
 返回 `202 {"submissionId":139,"inputId":"...","accepted":true}`。语义：
 
-- **幂等**：以 `(submissionId, idempotencyKey)` 或 `(submissionId, target)` 去重；重复返回同一
-  结果；同一 key 不同 payload → `409 {"error":"idempotency key conflict"}`。
-- **超时**：harness 可让 pending 过期；过期后该 pending 从 progress 消失，submission 转入
-  `unanswered` + `reason:"approval_timeout"`（建议值，需拍板）。不给出 `expiresAt` 的实现可无限等待，
-  由 control-plane 明确展示「等待中」而非静默超时。
-- **fail-closed**：未实现 HITL 的 adapter 报 `features.approvals=false`；需要审批的工具在 v2 前
-  应直接拒绝执行（返回 error 结果），不能默认放行。
+- **幂等**：以 `(submissionId, idempotencyKey)` 去重；重复返回同一结果；同一 key 不同 payload →
+  `409 {"error":"idempotency key conflict"}`。对已解决的 `target` 再投递不同 key → `409
+  {"error":"input already resolved"}`。
+- **target 校验**：未知 `target` → `404`；`kind` 与 pending 的 `kind` 不匹配（例如对
+  `subagent_call` 发 `approve`）→ `400`。
+- **超时**：超时策略归控制面。控制面为每条 pending 设定截止时间：平台默认 TTL（建议 7 天），可被
+  Agent 配置按 `kind` 覆盖（例如审批 24h、事件等待 30 天）。到期时控制面以 `/input kind:"error"`
+  （`code:"expired"`）注回，adapter 把它作为 error 结果交还模型、run 继续，而不是直接终止
+  submission。adapter 可在 pending 上给出可选的 `expiresAt` 作为**提示**（例如框架自带超时）；
+  控制面取二者较早者。adapter 自行过期时同样必须按 `error`（`code:"expired"`）解决。
+- **fail-closed**：未实现挂起能力的 adapter 报 `features.approvals=false`；需要审批的工具必须直接
+  拒绝执行（返回 error 结果），不能默认放行。
+- **对休眠 Actor**：`/input` 只能投递给已唤醒的 Actor；控制面负责先 `wake` 再投递（§4.7）。
 
 ### 4.3 control-plane / Console 暴露
 
-- **只读**：请求对象与 SSE 的 `event: progress` 增加可选 `pendingInputs`（additive；`GET
-  /v1/requests/:id` 也可派生子集，或只走 SSE，二选一需拍板）。Console 在 Playground/详情页渲染
-  「待审批」卡片（工具名/参数摘要/批准·拒绝）。
-- **写**：建议新增 `POST /v1/requests/:id/decisions`（additive，代理 runtime `/input`），body
-  透传 `{idempotencyKey,target,kind,payload}`，成功 `202`。是否允许普通 tenant key 直接审批，或
-  要求 admin/operator 角色，取决于租户策略——**需拍板**；建议默认 admin 可批、tenant 只读，
-  避免任何持 key 的应用自动放行。cookie 会话写操作照既有规则要求 `X-CSRF-Token`。
-- **审计**：决策是写操作，control-plane 记录 `request.approval_decision`（tenant/agent/request/
-  actor/submission/kind/target，**不打 payload/参数原文**）。
+- **只读**：请求对象与 SSE 的 `event: progress` 增加可选 `pendingInputs`；`GET /v1/requests/:id`
+  同样返回当前未解决的 `pendingInputs`（来自 runtime 的权威视图，§4.1）。Console 渲染「待审批」
+  卡片；`subagent_call` / `event` 类 pending 只展示「等待子 Agent / 事件」状态与链接，不可手动解决。
+- **写**：`POST /v1/requests/:id/input`（additive，代理 runtime `/input`），body 透传
+  `{idempotencyKey,target,kind,payload}`，成功 `202`。租户只能投递 `approve`/`reject`/`message`；
+  `result`/`error`（子调用与事件的结果）**只能由控制面内部产生**，租户 API 拒绝（`403`）。
+  **审批权限**：默认持有该租户 API Key（或 Console 会话）的调用方即可投递 `approve`/`reject`，以便
+  业务在自己的产品里实现审批；需要更严格控制的租户通过 Policy Hook（`event:"request.input"`，可返回
+  deny）收紧，例如要求特定角色或二次确认。cookie 会话写操作照既有规则要求 `X-CSRF-Token`。
+- **审计**：每次注入记录 `request.input`（tenant/agent/request/actor/submission/kind/target/来源：
+  user|subagent|event|timeout，**不打 payload/参数原文**）。
 
 ### 4.4 现状差距
 
 - **pi-durable**：无一等 approval。可用原语是工具 `park`（`ToolPark`）+ `Harness.signal()` /
-  `readSignal()`（把值投递给某 task 的某 key）与 `Conversation.abort()`。落地需要：把等待审批的 call
-  登记成 pending、用 `adapter.ref` 关联 park 的 task/token、并新增 decisions → `signal` 的桥（含审批
-  登记表、决策去重、超时策略）。
+  `readSignal()`（把值投递给某 task 的某 key）与 `Conversation.abort()`。落地需要：把等待中的 call
+  登记成 durable pending、用 `adapter.ref` 关联 park 的 task/token、并新增 `/input` → `signal` 的桥
+  （含登记表、去重、超时）。`park` 本身是 durable 的，是挂起态休眠的天然基础。
 - **OpenAI Agents SDK（spike 实测）**：`needsApproval` → `RunToolApprovalItem` + `RunResult.interruptions`，
   并有 `state.approve/reject`。spike 目前只在 interruptions 非空时记 `status="interrupted"`，
   **不消费**；且恢复同一 run 依赖 `RunState.fromString`，实测「完成态不可 resume」，中断态恢复
-  理论上可行但**未验证**。因此 HITL 就绪前必须声明 `false`。
+  理论上可行但**未验证**。`subagent_call` 可实现为一个 `needsApproval` 恒真的中立工具，由
+  `/input kind:"result"` 注回其输出。HITL 就绪前必须声明 `false`。
+- **LangGraph（RC 冻结前的验证对象）**：`interrupt()` + checkpointer + `Command(resume=...)` 与本模型
+  一一对应；checkpointer 存储即 durable pending 的来源。
+
+### 4.5 `kind: "subagent_call"`：跨 Actor 子调用
+
+Runtime 不直接调用其它 Agent，而是登记一条子调用意图，由控制面代办：
+
+```jsonc
+{
+  "id": "pi_7",
+  "kind": "subagent_call",
+  "callId": "call_9",                      // 模型侧发起该意图的工具调用
+  "name": "call_agent",
+  "arguments": {
+    "agent": "analyst",                    // 调用方配置中声明的别名，由控制面解析为真实 Agent
+    "prompt": "summarize s3://... by region",
+    "artifacts": [ { "uri": "..." } ]      // 可选，按 §7 Artifact 形状传引用而非内容
+  },
+  "createdAt": 1700000000000,
+  "expiresAt": null
+}
+```
+
+**目标引用**：模型只能写**别名**。别名表由调用方 Agent 的配置声明（落在 `AgentConfigRevision`，
+例如 `subagents: { analyst: <agentId> }`），别名表即白名单：不在表里的别名一律 `forbidden`。换目标
+或回滚只需发布新 revision，不必改 Prompt。`AgentConfigRevision` 落地前的过渡期，`agent` 可直接
+写租户内 Agent 名称，由控制面的静态白名单校验；过渡期写法在别名表启用后废弃。
+
+控制面职责（**均不属于 runtime 协议面**，列出以界定边界）：
+
+- 按别名表解析 `agent`（同租户），不通过 → `/input kind:"error"`（`code:"forbidden"`）。
+- 以 `parentRequestId` 建立调用树；限制深度、扇出，并检测环（调用链中出现重复 Agent 即拒绝，
+  `code:"cycle"`）；把剩余 token / 时长预算向下传递，超额 → `code:"budget_exceeded"`。
+- 子请求终态后，以 `/input kind:"result"`（`output` = 子请求 answer，附 `usage`/`artifacts`）或
+  `kind:"error"` 注回父 submission。
+- **取消级联**：父 submission 被 cancel 时，控制面取消其全部未终态子请求；子请求被 cancel/失败时，
+  以 `kind:"error"`（`code:"cancelled"`）注回父。
+- 父 Actor 在等待期间可被休眠；注回前由控制面唤醒（§4.7）。
+
+Runtime 侧唯一要求：adapter 把「调用其它 Agent」暴露为中立工具 `call_agent`，该工具不执行任何网络
+请求，只登记 pending 并挂起。`features.subagentCalls` 声明是否支持（§8）。
+
+**工具约定**：工具**名称与参数 schema 由协议固定**（控制面要解析它，TCK 要精确测试）；给模型看的
+**说明文字由 adapter / Agent 配置自定**（属于 Prompt 调优范畴）。`call_agent` 参数 schema：
+
+```jsonc
+{
+  "type": "object",
+  "properties": {
+    "agent":  { "type": "string", "maxLength": 64 },   // 别名（§4.5 目标引用）
+    "prompt": { "type": "string", "maxLength": 32768 },
+    "artifacts": { "type": "array", "maxItems": 64,
+                   "items": { "type": "object", "required": ["uri"],
+                              "properties": { "uri": { "type": "string" } } } }
+  },
+  "required": ["agent", "prompt"],
+  "additionalProperties": false
+}
+```
+
+adapter 可以向模型列出当前可用的别名（来自配置），但不得放宽上述 schema。
+
+### 4.6 `kind: "event"`：等待外部事件
+
+用于「等用户回邮件」「等 CI 完成」「明早 9 点再继续」一类长等待：
+
+```jsonc
+{
+  "id": "pi_8",
+  "kind": "event",
+  "name": "wait_for_event",
+  "arguments": { "source": "webhook", "key": "ci:run:123" }   // 或 { "source": "timer", "at": 1700000000000 }
+}
+```
+
+`source`/`key` 的取值与事件路由由控制面定义，runtime 只透传。事件到达或计时到点后，控制面以
+`/input kind:"result"` 注回；runtime 不实现定时器、不监听 webhook。`features.eventWaits` 声明是否支持。
+
+工具约定同 §4.5：名称 `wait_for_event` 与参数 schema 由协议固定，说明文字自定：
+
+```jsonc
+{
+  "type": "object",
+  "oneOf": [
+    { "properties": { "source": { "const": "webhook" },
+                      "key": { "type": "string", "maxLength": 200 } },
+      "required": ["source", "key"], "additionalProperties": false },
+    { "properties": { "source": { "const": "timer" },
+                      "at": { "type": "integer" } },            // epoch ms
+      "required": ["source", "at"], "additionalProperties": false }
+  ]
+}
+```
+
+`source` 取值可在 RC 期间扩展；控制面对未知 `source` 以 `error`（`code:"unsupported"`）注回。
+
+### 4.7 挂起态与休眠
+
+- **`prepare-sleep` 的规则改为**：有 `running` 的 run 时仍返回 `409`；若所有 in-flight run 都处于
+  `interrupted`（仅在等待 pending），`prepare-sleep` 必须成功。这是长时间子调用 / 事件等待不占资源
+  的前提。
+- **`wake` 之后**：`GET /submissions/:id` 必须返回与休眠前一致的 `pendingInputs`（相同 `id`、
+  `kind`、`arguments`）；随后的 `/input` 必须能恢复 run。这是 TCK 的必测用例（§10.3），也是
+  `features.suspend` 在 v2 下的含义扩展：声明 `suspend:true` 且声明任一挂起类能力的 adapter，
+  必须支持挂起态休眠。
+- 控制面对休眠 Actor 的投递顺序：`wake` → 等 `readyz` → `/input`；`/input` 的幂等保证重试安全。
 
 ## 5. 一等 handoff / 多 agent
 
@@ -177,7 +339,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   "parentCallId": "call_main_1",         // 上一层 agent 最近一次 handoff 的 callId；首个为 null
   "name": "transfer_to_research",
   "agent": {
-    "id": "research",                     // 中立、stable；配合 harness 前缀做全局唯一
+    "id": "research",                     // 框架内 agent name；submission 内唯一即可，不加 harness 前缀
     "name": "research",
     "handoffFrom": "main",                 // 可空
     "instructionsSummary": "..."           // ≤512 chars，可空，摘要而非全文
@@ -189,8 +351,9 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 3. **`agent.asTool`（嵌套子 run）**仍用 `kind:"nested"` + `parentCallId`；内层工具再带 `agent`
    标明由哪个子 agent 产生。两种形态都用 `parentCallId` 链表达调用栈。
 
-- **边界**：v2 的 handoff 限定在**同一 submission / 同一 conversation / 同一 Actor**内。跨 session
-  或跨 Actor 的多 agent 编排**不作为 v2 承诺**（与 dedicated-actors 的「历史不迁移」一致）。
+- **边界**：v2 的 handoff 限定在**同一 submission / 同一 conversation / 同一 Actor**内，Vela 只观测、
+  不编排。跨 Actor（跨框架、跨权限、跨沙箱）的多 agent 协作走 §4.5 `subagent_call`，由控制面编排；
+  两者不混用。
 - **不承诺**：跨 harness 的 handoff 历史迁移；handoff 两侧状态一致；子 agent 的独立 submission id。
 - **对 control-plane / Console 的影响**：`GET /v1/requests/:id/tools` 已原样透传 `ToolCallRecord`，
   新增 `kind:"handoff"` 与 `agent` 对租户契约是加法，Console 可用 `parentCallId`+`agent`
@@ -210,17 +373,75 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - **幂等/顺序**：同 `idempotencyKey` 只受理一次（重试返回同一 `inputId`）；注入至少一次、按队列
   顺序消费，副作用仍非 exactly-once。
 - **审批 vs 消息**：同一端点、不同 `kind`，审批需 `target`、消息不需要；control-plane 只需代理一个写端点。
+- **与挂起的关系**：run 处于 `interrupted` 且存在 `kind:"clarification"` pending 时，`message` 应带
+  `target` 解决该 pending；不带 `target` 的 `message` 按本节排队语义处理，不隐式解决任何 pending。
 - **`capabilities.inputInjection`**：`false` | `"steer"` | `"followUp"` | `"steer+followUp"`。
 
-## 7. 能力矩阵 v2（建议取值与降级）
+## 7. 预留字段：`usage` / `artifacts` / `config`
+
+只定最小形状与位置，语义随后续阶段扩展。全部可选、有界，缺失即不支持。
+
+### 7.1 `usage[]`：submission 级 token 用量
+
+`GET /submissions/:id`（及终态 progress）增加可选 `usage`，按 model 分条（一次 run 可能跨多个模型）：
+
+```jsonc
+"usage": [
+  { "model": "gpt-5", "inputTokens": 1200, "outputTokens": 340,
+    "cachedInputTokens": 800, "reasoningTokens": 120, "requests": 3 }
+]
+```
+
+- `model`、`inputTokens`、`outputTokens` 必填；其余可选，未知则省略（不能填 0 冒充）。
+- 是**本 submission 自身**的用量，不含子调用；子调用用量由控制面按调用树汇总。
+- 用途：配额、成本归属、观测。v1 `ToolCallRecord.usage`（opaque）不变。
+- `features.runUsage`：`false` | `"final"`（仅终态）| `"live+final"`（progress 中滚动更新）。
+
+### 7.2 `artifacts[]`：产物引用
+
+`GET /submissions/:id`、`/input kind:"result"` 的 `payload`、`subagent_call` 的 `arguments` 均可携带：
+
+```jsonc
+"artifacts": [
+  { "uri": "s3://bucket/tenant/req/report.pdf", "mediaType": "application/pdf",
+    "name": "report.pdf", "size": 182044, "digest": "sha256:..." }
+]
+```
+
+- 只传**引用**，不传内容；`uri` 必填，其余可选。单条 ≤2 KiB，列表 ≤64 条。
+- 协议不规定 `uri` scheme；Presigned 上传/下载端点由控制面提供（后续阶段），runtime 只透传。
+- 消费方不得假设 `uri` 可被直接访问（可能需要经控制面换取短期 URL）。
+- `features.artifacts`：`false` | `true`。
+
+### 7.3 `config`：配置版本引用
+
+`POST /submissions` 请求体增加可选 `config`，`GET /submissions/:id` 回显：
+
+```jsonc
+"config": { "revisionId": "rev_01H...", "digest": "sha256:..." }
+```
+
+- 只是**引用**：配置内容（Prompt、OCI Skill、MCP、模型参数）由控制面在 Actor 侧物化（例如只读挂载），
+  不经协议传输。
+- runtime 若能获知当前已物化配置的 digest，必须校验一致，不一致 → `409 {"error":"config
+  mismatch"}`，防止旧配置执行新请求；不能获知则仅记录与回显（用于审计与回滚定位）。
+- 生效边界：配置切换只发生在 submission 之间，不改变已 admitted 的 run。
+- `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
+
+## 8. 能力矩阵 v2（建议取值与降级）
 
 | 能力 | pi-durable 建议 | OpenAI Agents 建议 | 缺失时降级 |
 | --- | --- | --- | --- |
 | `cancel` | `"cooperative"`（阶段 1；阶段 2 可 `"abort"`） | `"cooperative"`（`AbortController`，工具可能已执行） | 隐藏取消按钮 |
 | `approvals` | `"live+decisions"`（park+signal，需新增登记表） | `"live+decisions"`（`interruptions`+`state.approve/reject`，待验证） | 工具 fail-closed；不显示待审批 |
+| `subagentCalls` | `true`（`call_agent` 工具 park） | `true`（`call_agent` 恒 `needsApproval`，待验证） | 不注册 `call_agent` 工具 |
+| `eventWaits` | `true`（同上，`wait_for_event`） | `true`（同上，待验证） | 不注册 `wait_for_event` 工具 |
 | `inputInjection` | `"steer+followUp"`（`whenBusy`） | `"steer"` 或 `false`（SDK 无原生命中排队语义） | 只读，隐藏注入入口 |
 | `handoff` | `"history"`（子 conversation 可作来源） | `"live+history"`（`RunHandoffCall/Output`） | 只展示普通工具 |
 | `agentIdentity` | `"history"` | `"live+history"` | 不显示 agent 列/图 |
+| `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | 不计量 / 不做配额 |
+| `artifacts` | `false`（随 Artifact 端点落地） | `false` | 不展示产物 |
+| `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | 不记录配置版本 |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | 不提供下载 |
 
 - **诚实声明原则**：capabilities 的取值等于当前**实测**行为，不等于路线图。未实现/未验证的能力
@@ -228,28 +449,40 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - **降级一律 additive**：消费方先读 `features`，缺什么关什么 UI/路径，不能因为缺能力而报错或回退到
   不安全默认（例如无 approvals 时不能自动放行工具）。
 
-## 8. 协议字段变更清单（v1 → v2 additive diff）
+## 9. 协议字段变更清单（v1 → v2 additive diff）
 
 **端点（新增，全部可选）**
 
 - `POST /submissions/:id/cancel`（§3）。
-- `POST /submissions/:id/input`（§4/§6，审批 + 注入合一）。
+- `POST /submissions/:id/input`（§4/§6，审批、子调用结果、事件、消息合一）。
 - （可选，未在本文细化）`GET /submissions/:id/tools/:callId/output`，v1 已 reserved 给 v2，用于
   `fullOutput` 超 path-only 的受限下载。
+
+**既有端点语义调整**
+
+- `POST /prepare-sleep`：所有 in-flight run 均为 `interrupted` 时必须成功（§4.7）；有 `running` 仍 `409`。
+- `POST /submissions`：请求体增加可选 `config`（§7.3）；digest 不一致 `409`。
+- `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`usage`、`artifacts`、`config`。
 
 **capabilities（新增 key / 扩展取值）**
 
 - `cancel`：v1 key，v2 取值扩展为 `"cooperative"` / `"abort"`（v1 只有 `false`/`true`）。
 - `approvals`：新增，`false` | `"live"` | `"live+decisions"`。
+- `subagentCalls`：新增，`false` | `true`。
+- `eventWaits`：新增，`false` | `true`。
 - `inputInjection`：新增，`false` | `"steer"` | `"followUp"` | `"steer+followUp"`。
 - `handoff`：新增，`false` | `"live"` | `"history"` | `"live+history"`。
 - `agentIdentity`：新增，`false` | `"live"` | `"history"` | `"live+history"`。
-- 既有 key（`toolCall*`、`thinking`、`images`、`usage`、`suspend`、`durableResume`）取值与语义不变。
+- `runUsage`：新增，`false` | `"final"` | `"live+final"`。
+- `artifacts`：新增，`false` | `true`。
+- `configRevision`：新增，`false` | `"echo"` | `"verify"`。
+- `suspend`：key 不变，v2 下含义扩展——同时声明任一挂起类能力时必须支持挂起态休眠（§4.7）。
+- 其余既有 key（`toolCall*`、`thinking`、`images`、`usage`、`durableResume`）取值与语义不变。
 
 **progress 快照（additive）**
 
 - `state` 增加 `"interrupted"`。
-- 新增 `pendingInputs[]`（§4.1）。
+- 新增 `pendingInputs[]`（§4.1）；`runUsage` 为 `"live+final"` 时新增 `usage[]`。
 - `tools[]` 元素增加 `agent`；`kind` 的取值集合增加 `"handoff"`。
 
 **`ToolCallRecord`（additive）**
@@ -262,9 +495,9 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 **v1 不变**：所有 v1 端点、`submissionId`/`status`/`answer` 语义、`ToolCallRecord` 既有字段、
 `/capabilities` 既有结构、错误体 `{"error":...}` 与状态码全部保持。
 
-## 9. 实现与验证计划
+## 10. 实现与验证计划
 
-### 9.1 Adapter seam 落地
+### 10.1 Adapter seam 落地
 
 - `HarnessAdapter`（`runtime/src/harness/adapter.ts`）**增可选方法**（不改现有签名）：
   - `cancel?(submissionId: number, options?: { reason?: string }): Promise<CancelResult>`；
@@ -274,60 +507,103 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - `server.ts`：新增两条路由（cancel/input），复用现有鉴权/体解析/错误映射；能力缺失时返回
   `501 {"error":"not supported"}`（复用 `AdapterUnsupportedError`）。
 - **pi-durable adapter**：`cancel` → `runtime` 的 `Harness.abortSubmission`（需在 `AgentRuntime` 暴露
-  中立转发）；`input` → `Conversation.submit({type:"input", content, whenBusy})`；`approvals` 阶段 2
-  用 park + `Harness.signal` 桥。
-- **openai-agents adapter**：`cancel` → `run.abort.abort()`；`input`/`approvals` → 基于
-  `interruptions` + `state.approve/reject`（需先验证 interrupted-run resume）；`handoff` →
-  `RunHandoffCall/Output` + `agent` 字段；`agent.asTool` 阶段后续。
+  中立转发）；`input` → `Conversation.submit({type:"input", content, whenBusy})`；挂起类能力用
+  park + `Harness.signal` 桥（`tool_approval`、`call_agent`、`wait_for_event` 共用一个登记表）。
+- **openai-agents adapter**：`cancel` → `run.abort.abort()`；挂起类能力 → 基于 `interruptions` +
+  `state.approve/reject` + `RunState` 持久化（需先验证 interrupted-run resume 与跨休眠恢复）；
+  `handoff` → `RunHandoffCall/Output` + `agent` 字段；`agent.asTool` 阶段后续。
+- **`runUsage` / `config`**：两 adapter 起步 `"final"` / `"echo"`；`artifacts` 等 Artifact 端点落地。
 
-### 9.2 control-plane / Console / Studio
+### 10.2 control-plane / Console / Studio
 
-- control-plane：新增代理路由 `POST /v1/requests/:id/cancel`、`POST /v1/requests/:id/decisions`（或
-  `/input`）；SSE `progress` 透传 `pendingInputs`；角色/审计与幂等透传（§4.3）。不加 DB 迁移
-  （如需决策审计表另评估）。
+- control-plane：新增代理路由 `POST /v1/requests/:id/cancel`、`POST /v1/requests/:id/input`；SSE
+  `progress` 与 `GET /v1/requests/:id` 透传 `pendingInputs`；角色/审计与幂等透传（§4.3）。
+- control-plane 挂起编排（**协议外**，单独设计文档）：一个通用的「等待外部事件」状态机，统一承载
+  `subagent_call` 子请求派发（调用树、白名单、深度/扇出/预算、环检测、取消级联）、`event` 路由、
+  pending 超时，以及「wake → `/input`」投递。`AgentConfigRevision` 的 `pending_approval` 与 Policy
+  Hook 将复用同一状态机。需要 DB 迁移（调用树与等待登记表）。
 - Console：取消按钮（按 `features.cancel` 门控）、待审批卡片（按 `features.approvals`）、
-  agent/handoff 列（按 `features.handoff`）。
+  子调用/事件等待状态与调用树链接（按 `features.subagentCalls`/`eventWaits`）、agent/handoff 列
+  （按 `features.handoff`）。
 - Studio：走同一租户契约，无需另造字段。
 
-### 9.3 集群验证用例
+### 10.3 协议 TCK（Technology Compatibility Kit）
 
-1. cancel：长 run（`VELA_TEST_HOLD=model|tool`）→ cancel → 终态 `unanswered`/`aborted`；重复
-   cancel 幂等；`prepare-sleep` 随后成功。
-2. approval：工具需审批 → progress 出现 `pendingInputs` → `approve`/`reject` → run 继续/终止；
-   重复/冲突 `idempotencyKey`；超时分支。
-3. input：busy 时 `steer`/`followUp` 各一条；idle 行为符合 §6。
-4. handoff：SDK 多 agent → `kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
-5. 兼容：v1 客户端对 v2 runtime 只走 v1；v2 客户端对 v1 runtime 见能力缺失即降级；两 adapter 的
-   `/capabilities` 与实际行为一致。
+TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入的唯一验收标准。
 
-### 9.4 分阶段与验收点
+- **黑盒**：独立程序，只经 HTTP 调用被测 runtime，不 import 任何 adapter 代码；Python/Go/TS adapter
+  共用同一套。
+- **按能力选测**：先读 `/capabilities`，只执行声明能力对应的用例；声明了却不通过即失败，未声明则
+  跳过（并校验降级行为，如未声明 `approvals` 时需审批的工具必须 fail-closed）。
+- **确定性模型**：TCK 内置一个 mock 模型端点（OpenAI 兼容），被测 runtime 指向它；每个用例以脚本
+  控制模型逐轮输出（例如「第 1 轮调用 `call_agent`，收到结果后第 2 轮给出答案」），不依赖真实 LLM。
+- **挂起编排桩**：TCK 自身扮演控制面，负责解决 pending、驱动 `prepare-sleep`/`wake`。
+- **运行方式**：本地对单进程 runtime 运行（CI 可跑）；集群用例（Substrate 真实休眠/唤醒）作为扩展集。
+
+用例清单（每条对应一个或多个 capability）：
+
+1. **基础（v1 回归）**：capabilities 结构；submit 幂等；status/answer 终态；SSE 顺序与终态关流；
+   tools 分页稳定性；错误体与状态码。
+2. **cancel**：running 中 cancel → 终态 `unanswered` + `reason:"aborted"`；重复/并发 cancel 幂等；
+   终态后 cancel `200`；cancel 后 `prepare-sleep` 成功。
+3. **approval**：需审批工具 → `interrupted` + `pendingInputs`；`approve`/`reject`（含改参）→ 继续；
+   重复/冲突 `idempotencyKey`；`target` 未知/kind 不匹配；`expiresAt` 过期按 `error` 继续。
+4. **subagent_call / event**：`call_agent` / `wait_for_event` 登记 pending → `result` 注回 → 模型
+   看到结果并完成；`error` 注回后 run 继续；多个并行 pending。
+5. **挂起态休眠**：任一挂起类 pending 存在时 `prepare-sleep` 成功 → `wake` → `GET` 的
+   `pendingInputs` 与休眠前一致 → `/input` 恢复并完成。running 时 `prepare-sleep` 仍 `409`。
+6. **input / message**：busy 时 `steer`/`followUp`；idle 行为符合 §6；`clarification` 带 `target`。
+7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
+8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下 digest 不一致 `409`；
+   `artifacts` 形状与上限。
+9. **兼容**：v1 消费方对 v2 runtime 行为不变；未知字段被忽略；`/capabilities` 声明与实际行为一致。
+
+### 10.4 分阶段与验收点
 
 | 阶段 | 内容 | 验收点 |
 | --- | --- | --- |
-| **1 cancel** | cancel 端点、seam 可选方法、两 adapter cooperative、control-plane 代理 | 用例 1、5 通过；capabilities 与实际一致 |
-| **2 approval + input** | pending 模型、决策端点、pi-durable park+signal 桥、SDK interruptions 消费 | 用例 2、3 通过；fail-closed 无审批能力时成立 |
-| **3 handoff** | `kind:"handoff"` + `agent`、两 adapter 产出、Console 图 | 用例 4 通过；v1 消费方无感 |
+| **1 TCK 骨架 + cancel** | TCK 框架、mock 模型、用例 1/2/9；cancel 端点、seam 可选方法、两 adapter cooperative、control-plane 代理 | 两 adapter 通过用例 1、2、9 |
+| **2 挂起 / 恢复** | durable pending 登记、`/input`、`prepare-sleep` 规则调整、pi-durable park+signal 桥、SDK interruptions 消费 | 用例 3、4、5、6 通过；fail-closed 成立 |
+| **3 预留字段 + handoff** | `runUsage`、`config` 回显、`handoff`/`agent` | 用例 7、8 通过 |
+| **4 RC 冻结** | LangGraph（Python）adapter 通过其声明能力的全部用例，含用例 5 | 满足冻结条件后 `状态` 改为「v2 已冻结」 |
 
-## 10. 风险 / 未决
+## 11. 风险 / 未决
 
 - **SDK 版本变动**：`@openai/agents@0.24.0` 迭代快，`RunState`/`interruptions`/streaming 形状可能变；
   映射集中在 adapter 一层并加契约测试；HITL 就绪前保持 `false`。
-- **审批超时与多租户隔离**：pending/决策必须按 `(tenantId, agentId, requestId)` 隔离，不能跨租户串；
-  超时策略（harness 过期 vs control-plane 呈现「等待中」）需拍板。
+- **多租户隔离**：pending/决策必须按 `(tenantId, agentId, requestId)` 隔离，不能跨租户串；子调用
+  只允许同租户目标。
 - **handoff 语义差异**：SDK handoff 是模型侧工具、pi-durable 是子 conversation，两者不保证等价；
   v2 只承诺中立可渲染，不承诺行为一致或跨 session 迁移。
 - **快照 / 恢复限制**：SDK 完成态 `RunState` 不可 resume；cancel 后的恢复不承诺；`prepare-sleep`
-  仍要求无 in-flight；异常冻结不承诺。
-- **数据隐私**：`pendingInputs[].arguments` / 决策 `payload` 可能含敏感信息；progress 不持久化、
-  不重放，但 control-plane 审计不得落 payload 原文；spill/下载类能力保持 path-only 直到单独设计。
-- **副作用 at-least-once**：cancel/审批分支同样不能 exactly-once；需业务幂等键。
+  对 `running` 的 run 仍返回 `409`，仅放宽到 `interrupted`（§4.7）；异常冻结不承诺。
+- **durable pending 的实现成本**：挂起态跨休眠要求 pending 登记与框架 run 状态（pi-durable park、
+  SDK `RunState`、LangGraph checkpoint）一起持久化到 runtime 状态存储；这是各 adapter 工作量最大的
+  部分，也是 RC 冻结前最可能暴露协议缺陷的地方。
+- **子调用的长尾**：子调用链可能跨小时甚至跨天；预算、超时与取消级联全部依赖控制面状态机的正确性，
+  runtime 侧只保证「挂起可休眠、注回可恢复」。
+- **数据隐私**：`pendingInputs[].arguments` / `/input` `payload` 可能含敏感信息；durable 登记只存于
+  runtime 状态存储，控制面审计不得落 payload 原文；spill/下载类能力保持 path-only 直到单独设计。
+- **副作用 at-least-once**：cancel/审批/子调用分支同样不能 exactly-once；控制面派发子请求必须使用
+  由 `(parentRequestId, pendingInputId)` 派生的幂等键，避免重试导致重复子调用。
 - **能力协商**：`protocolVersion` 仅信息；控制面必须以 `features` 为准，且「可以选择不暴露」v2 能力。
+
+### 已拍板
+
+- **Runtime 不调用控制面**：子调用、事件、审批统一为挂起 + `/input` 注回（§4）。
+- **租户写端点命名**：统一为 `POST /v1/requests/:id/input`，`kind` 区分。
+- **`pendingInputs` 暴露**：SSE 实时 + `GET /v1/requests/:id` 权威视图。
+- **A 审批权限**：默认租户 API Key / Console 会话可审批；严格租户经 Policy Hook 收紧（§4.3）。
+- **D cancel 终态**：`unanswered` + `reason:"aborted"`，不新增 status（§3.1）。
+- **E handoff `agent.id`**：仅框架内 name，不加 harness 前缀；跨 Agent 统计用
+  `(agentId, harness, name)` 组合（§5）。
+- **F pending 超时**：控制面统一默认 TTL（建议 7 天），Agent 配置可按 `kind` 覆盖；到期以
+  `error`（`code:"expired"`）注回、run 继续；adapter 的 `expiresAt` 仅为提示（§4.2）。
+- **G 工具约定**：`call_agent` / `wait_for_event` 的名称与参数 schema 由协议固定，说明文字自定
+  （§4.5、§4.6）。
+- **H 子调用目标**：模型只写别名，别名表由调用方 `AgentConfigRevision` 声明并兼作白名单；过渡期
+  允许租户内名称 + 控制面静态白名单（§4.5）。
 
 ### 需要拍板
 
-- **A**：审批决策的角色模型——tenant key 可批，还是 admin/operator 才能批（建议后者）。
-- **B**：`/v1/requests/:id/decisions` 与 `/input` 命名二选一（建议统一叫 `/input`，`kind` 区分）。
-- **C**：`pendingInputs` 暴露路径——只走 SSE，还是同时进 `GET /v1/requests/:id`。
-- **D**：cancel 终态用 `unanswered + reason:"aborted"`，还是新增 neutral `cancelled` status。
-- **E**：handoff `agent.id` 的全局唯一约定（`<harness>:<agentName>` 前缀 vs 仅 name）。
-- **F**：审批超时默认值（无限等待 vs 固定 TTL + `approval_timeout`）。
+暂无。RC 期间由 TCK 与 LangGraph 接入暴露的新问题在此追加。
