@@ -1,0 +1,69 @@
+/**
+ * OpenAI Agents SDK harness adapter (spike). Public entry point.
+ *
+ * Two factories are exported under distinct names:
+ *
+ * - `createOpenAISpikeHarnessAdapter(options)` — the original spike factory
+ *   (`OpenAIAdapterOptions -> OpenAIHarnessAdapter`). It is what the self-contained
+ *   `server.ts` and the adapter test suite use.
+ * - `createOpenAIHarnessAdapter(options)` — the framework-facing factory
+ *   (`{harnessId?, env?, workspaceRoot?} -> FrameworkCompatibleAdapter`). It is the exact export
+ *   name the framework's dynamic loader resolves for `VELA_HARNESS_ADAPTER=openai-agents`, and it
+ *   returns the structural `HarnessAdapter` seam surface without importing the seam module.
+ *
+ * `createOpenAIHarnessServer` is a self-contained envelope for running/testing the spike without
+ * the shared framework server.
+ */
+
+export {
+  createOpenAISpikeHarnessAdapter,
+  AdapterHttpError,
+  BusyError,
+  UnsupportedError,
+  NotFoundError,
+  BadRequestError,
+  WAKE_UNSUPPORTED_MESSAGE,
+} from "./adapter.js";
+export {
+  createOpenAIHarnessAdapter,
+  frameworkSubmissionView,
+  type CreateFrameworkAdapterOptions,
+  type FrameworkAdapterHealth,
+  type FrameworkCompatibleAdapter,
+  type FrameworkSubmission,
+  type FrameworkSubmissionStatus,
+} from "./framework-adapter.js";
+export {
+  resolveConfig,
+  parseApi,
+  applyTracingPolicy,
+  ConfigError,
+  DEFAULT_INSTRUCTIONS,
+  type ResolvedConfig,
+} from "./config.js";
+export { FileSession, createFileSession } from "./session.js";
+export {
+  ConversationStore,
+  WorkspaceStore,
+  KeyedLock,
+  isValidAggregateId,
+  readJsonFile,
+  readJsonl,
+  writeJsonFile,
+  serializeJsonl,
+  atomicWrite,
+  type StoredToolCall,
+  type SubmissionIndex,
+} from "./store.js";
+export {
+  createLocalTools,
+  LOCAL_TOOL_NAMES,
+  READ_MAX_LINES,
+  READ_MAX_BYTES,
+  BASH_MAX_LINES,
+  BASH_MAX_BYTES,
+  type CreateLocalToolsOptions,
+  type LocalToolName,
+} from "./tools.js";
+export { createOpenAIHarnessServer, type OpenAIHarnessServer, type OpenAIHarnessServerOptions } from "./server.js";
+export * from "./types.js";

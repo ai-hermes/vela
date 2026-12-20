@@ -1,0 +1,390 @@
+/**
+ * Local coding tools for the OpenAI adapter: `read`, `write`, `edit`, `bash`.
+ *
+ * The schemas and descriptions mirror the pi-durable coding tools closely enough that a model
+ * trained/prompted against either behaves the same. Every call is timed and captured through a
+ * {@link ToolCallSink} so it can be retained as a Runtime Protocol v1 `ToolCallRecord`; the sink
+ * is the authoritative source of arguments/details/timing/isError, not the SDK stream events.
+ *
+ * Deliberately absent (and declared unsupported in capabilities): `codemode`, `tool_search`,
+ * image reading, and hosted OpenAI tools. `read` returns text only.
+ */
+
+import { exec } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { tool, type FunctionTool } from "@openai/agents";
+import type { ProtocolJson, ProtocolObject, ToolCallContent } from "../../protocol.js";
+import { z } from "zod";
+import type { CapturedToolCall, ToolCallSink } from "./types.js";
+
+export const READ_MAX_LINES = 2000;
+export const READ_MAX_BYTES = 50 * 1024;
+export const BASH_MAX_LINES = 2000;
+export const BASH_MAX_BYTES = 50 * 1024;
+const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+
+export interface CreateLocalToolsOptions {
+  /** Working directory every relative path resolves against. */
+  cwd: string;
+  sink: ToolCallSink;
+  now?: () => number;
+  /** Overrides for the shell environment. Defaults to the process env. */
+  env?: NodeJS.ProcessEnv;
+  shellPath?: string;
+}
+
+interface ToolOutcome {
+  output: string;
+  details?: ProtocolJson;
+  structuredOutput?: ProtocolJson;
+  isError?: boolean;
+  error?: string | null;
+}
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+/** Keep the first `maxBytes` bytes without splitting a surrogate pair. */
+function headByBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (utf8Bytes(text) <= maxBytes) return { text, truncated: false };
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    if (utf8Bytes(text.slice(0, mid)) <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  if (low > 0 && low < text.length) {
+    const code = text.charCodeAt(low - 1);
+    if (code >= 0xd800 && code <= 0xdbff) low -= 1;
+  }
+  return { text: text.slice(0, low), truncated: true };
+}
+
+/** Keep the last `maxBytes` bytes. */
+function tailByBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (utf8Bytes(text) <= maxBytes) return { text, truncated: false };
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    if (utf8Bytes(text.slice(text.length - mid)) <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  let start = text.length - low;
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1; // do not start on a low surrogate
+  }
+  return { text: text.slice(start), truncated: true };
+}
+
+function truncateHead(text: string): { text: string; truncated: boolean } {
+  const lines = text.split("\n");
+  let truncated = false;
+  let selected = lines;
+  if (lines.length > READ_MAX_LINES) {
+    selected = lines.slice(0, READ_MAX_LINES);
+    truncated = true;
+  }
+  const joined = selected.join("\n");
+  const bounded = headByBytes(joined, READ_MAX_BYTES);
+  return { text: bounded.text, truncated: truncated || bounded.truncated };
+}
+
+function truncateTail(text: string): { text: string; truncated: boolean } {
+  const lines = text.split("\n");
+  let truncated = false;
+  let selected = lines;
+  if (lines.length > BASH_MAX_LINES) {
+    selected = lines.slice(lines.length - BASH_MAX_LINES);
+    truncated = true;
+  }
+  const joined = selected.join("\n");
+  const bounded = tailByBytes(joined, BASH_MAX_BYTES);
+  return { text: bounded.text, truncated: truncated || bounded.truncated };
+}
+
+async function spillFullOutput(callId: string, text: string): Promise<string | undefined> {
+  if (text === "") return undefined;
+  const safe = callId.replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const dir = join(tmpdir(), "vela-openai-agents-output");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, `${safe}.log`);
+  await writeFile(path, text, "utf8");
+  return path;
+}
+
+function resolvePath(cwd: string, path: string): string {
+  return isAbsolute(path) ? path : resolve(cwd, path);
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === "string" ? error : JSON.stringify(error);
+}
+
+interface ExecOutcome {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  timedOut: boolean;
+}
+
+function runShell(command: string, options: { cwd: string; timeoutMs?: number; shell: string; env?: NodeJS.ProcessEnv }): Promise<ExecOutcome> {
+  return new Promise((resolvePromise) => {
+    exec(
+      command,
+      {
+        cwd: options.cwd,
+        shell: options.shell,
+        maxBuffer: EXEC_MAX_BUFFER,
+        ...(options.timeoutMs === undefined ? {} : { timeout: options.timeoutMs }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+      },
+      (error, stdout, stderr) => {
+        const record = error as (Error & { code?: number | string; killed?: boolean; signal?: string }) | null;
+        const timedOut = record?.killed === true && record?.signal === "SIGTERM";
+        const exitCode = typeof record?.code === "number" ? record.code : record === null ? 0 : 1;
+        resolvePromise({ stdout, stderr, exitCode, timedOut });
+      },
+    );
+  });
+}
+
+/**
+ * Build the local tool set. A fresh set is created per run because each tool closes over the run's
+ * sink; the schemas and behavior are stateless.
+ */
+export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool<any, any, any>[] {
+  const now = options.now ?? (() => Date.now());
+  const shell = options.shellPath ?? process.env.SHELL ?? "/bin/bash";
+  const env = options.env ?? process.env;
+
+  /** Run one tool body and report the settled call to the sink exactly once. */
+  const wrap = async (
+    name: string,
+    callId: string,
+    args: ProtocolObject,
+    run: () => Promise<ToolOutcome>,
+  ): Promise<string> => {
+    const startedAt = now();
+    let outcome: ToolOutcome;
+    try {
+      outcome = await run();
+    } catch (error) {
+      outcome = { output: `Error: ${messageOf(error)}`, isError: true, error: messageOf(error) };
+    }
+    const endedAt = now();
+    const isError = outcome.isError === true;
+    const captured: CapturedToolCall = {
+      callId,
+      name,
+      arguments: args,
+      status: isError ? "error" : "done",
+      isError,
+      error: outcome.error ?? (isError ? outcome.output : null),
+      output: outcome.output === "" ? [] : [{ type: "text", text: outcome.output }],
+      ...(outcome.details === undefined ? {} : { details: outcome.details }),
+      ...(outcome.structuredOutput === undefined ? {} : { structuredOutput: outcome.structuredOutput }),
+      startedAt,
+      endedAt,
+      durationMs: Math.max(0, endedAt - startedAt),
+    };
+    await options.sink.settle(captured);
+    return outcome.output;
+  };
+
+  const callIdOf = (details: { toolCall?: { callId?: string } } | undefined, name: string): string => {
+    const callId = details?.toolCall?.callId;
+    return typeof callId === "string" && callId !== "" ? callId : `${name}:local`;
+  };
+
+  const readTool = tool({
+    name: "read",
+    description:
+      `Read the contents of a text file. Output is truncated to ${READ_MAX_LINES} lines or ` +
+      `${READ_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files.`,
+    parameters: z.object({
+      path: z.string().describe("Path to the file to read (relative or absolute)"),
+      offset: z.number().int().optional().describe("Line number to start reading from (1-indexed)"),
+      limit: z.number().int().optional().describe("Maximum number of lines to read"),
+    }),
+    async execute({ path, offset, limit }, _context, details) {
+      const callId = callIdOf(details, "read");
+      const args: ProtocolObject = {
+        path,
+        ...(offset === undefined ? {} : { offset }),
+        ...(limit === undefined ? {} : { limit }),
+      };
+      return wrap("read", callId, args, async () => {
+        const absolute = resolvePath(options.cwd, path);
+        const content = await readFile(absolute, "utf8");
+        const allLines = content.split("\n");
+        const start = offset === undefined ? 0 : Math.max(0, offset - 1);
+        const selected = limit === undefined ? allLines.slice(start) : allLines.slice(start, start + limit);
+        const joined = selected.join("\n");
+        const bounded = headByBytes(joined, READ_MAX_BYTES);
+        const truncated = bounded.truncated || (limit !== undefined && start + limit < allLines.length);
+        const detailsJson: ProtocolJson = {
+          ...(truncated ? { truncation: { truncated: true, totalLines: allLines.length } } : {}),
+        };
+        const note = truncated
+          ? `\n\n[truncated: showing ${selected.length} of ${allLines.length} lines; continue with offset]`
+          : "";
+        return { output: bounded.text + note, details: detailsJson, structuredOutput: bounded.text };
+      });
+    },
+  });
+
+  const writeTool = tool({
+    name: "write",
+    description:
+      "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. " +
+      "Automatically creates parent directories.",
+    parameters: z.object({
+      path: z.string().describe("Path to the file to write (relative or absolute)"),
+      content: z.string().describe("Content to write to the file"),
+    }),
+    async execute({ path, content }, _context, details) {
+      const callId = callIdOf(details, "write");
+      return wrap("write", callId, { path, content }, async () => {
+        const absolute = resolvePath(options.cwd, path);
+        await mkdir(dirname(absolute), { recursive: true });
+        await writeFile(absolute, content, "utf8");
+        return { output: `Successfully wrote to ${path}`, structuredOutput: { path, bytes: utf8Bytes(content) } };
+      });
+    },
+  });
+
+  const editTool = tool({
+    name: "edit",
+    description:
+      "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, " +
+      "non-overlapping region of the original file. If two changes affect the same block or nearby " +
+      "lines, merge them into one edit instead of emitting overlapping edits. Do not include large " +
+      "unchanged regions just to connect distant changes.",
+    parameters: z.object({
+      path: z.string().describe("Path to the file to edit (relative or absolute)"),
+      edits: z
+        .array(
+          z.object({
+            oldText: z.string().describe("Exact text for one targeted replacement"),
+            newText: z.string().describe("Replacement text for this targeted edit"),
+          }),
+        )
+        .describe("One or more targeted replacements, matched against the original file"),
+    }),
+    async execute({ path, edits }, _context, details) {
+      const callId = callIdOf(details, "edit");
+      const args: ProtocolObject = {
+        path,
+        edits: edits.map((edit) => ({ oldText: edit.oldText, newText: edit.newText })),
+      };
+      return wrap("edit", callId, args, async () => {
+        if (edits.length === 0) throw new Error("edits must contain at least one replacement");
+        const absolute = resolvePath(options.cwd, path);
+        const original = await readFile(absolute, "utf8");
+        interface Range {
+          start: number;
+          end: number;
+          replacement: string;
+        }
+        const ranges: Range[] = [];
+        for (const edit of edits) {
+          const first = original.indexOf(edit.oldText);
+          if (first === -1) throw new Error(`oldText not found in ${path}`);
+          if (original.indexOf(edit.oldText, first + 1) !== -1) {
+            throw new Error(`oldText is not unique in ${path}; include more surrounding text`);
+          }
+          ranges.push({ start: first, end: first + edit.oldText.length, replacement: edit.newText });
+        }
+        ranges.sort((a, b) => a.start - b.start);
+        for (let index = 1; index < ranges.length; index += 1) {
+          if (ranges[index]!.start < ranges[index - 1]!.end) {
+            throw new Error(`edits overlap in ${path}; merge them into one edit`);
+          }
+        }
+        let updated = original;
+        for (const range of [...ranges].reverse()) {
+          updated = updated.slice(0, range.start) + range.replacement + updated.slice(range.end);
+        }
+        await writeFile(absolute, updated, "utf8");
+        return {
+          output: `Successfully replaced ${edits.length} block(s) in ${path}.`,
+          details: { edits: edits.length } as ProtocolJson,
+        };
+      });
+    },
+  });
+
+  const bashTool = tool({
+    name: "bash",
+    description:
+      `Execute a bash command in the current working directory. Returns combined stdout and stderr. ` +
+      `Output is truncated to last ${BASH_MAX_LINES} lines or ${BASH_MAX_BYTES / 1024}KB (whichever is ` +
+      `hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout ` +
+      `in seconds.`,
+    parameters: z.object({
+      command: z.string().describe("Bash command to execute"),
+      timeout: z.number().optional().describe("Timeout in seconds (optional, no default timeout)"),
+    }),
+    async execute({ command, timeout }, _context, details) {
+      const callId = callIdOf(details, "bash");
+      const args: ProtocolObject = { command, ...(timeout === undefined ? {} : { timeout }) };
+      return wrap("bash", callId, args, async () => {
+        if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+          throw new Error("Invalid timeout: must be a finite number of seconds");
+        }
+        const outcome = await runShell(command, {
+          cwd: options.cwd,
+          ...(timeout === undefined ? {} : { timeoutMs: timeout * 1000 }),
+          shell,
+          env,
+        });
+        const combined = outcome.stderr === "" ? outcome.stdout : `${outcome.stdout}${outcome.stdout && !outcome.stdout.endsWith("\n") ? "\n" : ""}${outcome.stderr}`;
+        const retained = truncateTail(combined);
+        const fullOutputPath = retained.truncated ? await spillFullOutput(callId, combined) : undefined;
+        const structuredOutput: ProtocolJson = {
+          output: retained.text,
+          truncated: retained.truncated,
+          ...(fullOutputPath === undefined ? {} : { fullOutputPath }),
+          exitCode: outcome.exitCode,
+        };
+        if (outcome.timedOut) {
+          return {
+            output: `Command timed out after ${timeout} seconds`,
+            details: structuredOutput,
+            structuredOutput,
+            isError: true,
+            error: `Command timed out after ${timeout} seconds`,
+          };
+        }
+        if (outcome.exitCode !== 0) {
+          return {
+            output: retained.text,
+            details: structuredOutput,
+            structuredOutput,
+            isError: true,
+            error: `Command exited with code ${outcome.exitCode}`,
+          };
+        }
+        return { output: retained.text, details: structuredOutput, structuredOutput };
+      });
+    },
+  });
+
+  return [readTool, writeTool, editTool, bashTool];
+}
+
+/** Names this adapter implements. Anything else is unsupported (no codemode/tool_search). */
+export const LOCAL_TOOL_NAMES = ["read", "write", "edit", "bash"] as const;
+export type LocalToolName = (typeof LOCAL_TOOL_NAMES)[number];
+
+/** Convert tool output to the protocol's `ToolCallContent[]`; exposed for tests. */
+export function toContent(text: string): ToolCallContent[] {
+  return text === "" ? [] : [{ type: "text", text }];
+}

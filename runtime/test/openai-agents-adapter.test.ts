@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  BusyError,
+  NotFoundError,
+  UnsupportedError,
+  createOpenAIHarnessAdapter,
+} from "../src/adapters/openai-agents/adapter.js";
+import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
+import type { OpenAIHarnessAdapter, ProgressSnapshot } from "../src/adapters/openai-agents/types.js";
+import { createMockModelServer } from "./openai-agents-mock.js";
+
+async function collectUntilEnd(adapter: OpenAIHarnessAdapter, submissionId: number, timeoutMs = 10000): Promise<ProgressSnapshot[]> {
+  const feed = await adapter.progress(submissionId);
+  const frames: ProgressSnapshot[] = [];
+  let done = false;
+  feed.start({ onSnapshot: (snapshot) => void frames.push(snapshot), onEnd: () => (done = true) });
+  const end = Date.now() + timeoutMs;
+  while (!done && Date.now() < end) await delay(25);
+  await feed.stop();
+  assert.ok(done, "progress ended");
+  return frames;
+}
+
+test("capabilities honestly declare the SDK adapter's supported subset", () => {
+  const adapter = createOpenAIHarnessAdapter({ baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m" });
+  const caps = adapter.capabilities();
+  assert.equal(caps.protocolVersion, "1");
+  assert.equal(caps.harness, "openai-agents");
+  assert.deepEqual(caps.features, {
+    toolCallArguments: "live+history",
+    toolCallDetails: "live+history",
+    toolCallOutput: "live+history",
+    nestedToolCalls: false,
+    toolCallHistory: true,
+    toolCallPagination: true,
+    toolCallFullOutput: "path-only",
+    thinking: "live",
+    images: false,
+    usage: true,
+    cancel: false,
+    suspend: true,
+    durableResume: false,
+  });
+});
+
+test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
+  const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: mock.url,
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+  });
+  try {
+    await adapter.open();
+    await adapter.submit("req-busy", "long run");
+    await mock.waitForCalls(1);
+    await assert.rejects(() => adapter.prepareSleep(), (error: unknown) => {
+      assert.ok(error instanceof BusyError);
+      assert.equal(error.status, 409);
+      return true;
+    });
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
+test("wake refuses to resume an unfinished run (501 Unsupported)", async () => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+  });
+  try {
+    // Simulate a process that crashed with an admitted-but-unfinished submission.
+    const workspace = new WorkspaceStore(join(workspaceRoot, ".openai-agents"));
+    const submissionId = await workspace.allocateSubmission("default");
+    const conversations = new ConversationStore(workspaceRoot, "default");
+    await conversations.upsertSubmission({
+      submissionId,
+      requestId: "crashed",
+      conversationId: "default",
+      aggregateId: "default",
+      prompt: "p",
+      type: "input",
+      status: "running",
+      answer: null,
+      error: null,
+      model: "m",
+      api: "chat_completions",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    // open() is only needed so wake() has a resolved config; it must not clear the state.
+    await adapter.open();
+    await assert.rejects(() => adapter.wake(), (error: unknown) => {
+      assert.ok(error instanceof UnsupportedError);
+      assert.equal(error.status, 501);
+      return true;
+    });
+  } finally {
+    await adapter.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
+test("prepareSleep then wake reopens the adapter", async () => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+  });
+  try {
+    await adapter.open();
+    assert.equal((await adapter.prepareSleep()).state, "sleeping");
+    assert.equal(adapter.ready(), false);
+    assert.equal((await adapter.wake()).state, "ready");
+    assert.equal(adapter.ready(), true);
+  } finally {
+    await adapter.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
+test("toolCalls paginates with an opaque cursor", async () => {
+  const mock = await createMockModelServer((call) => {
+    if (call.index === 1) return { toolCalls: [{ id: "c1", name: "bash", arguments: { command: "echo one" } }] };
+    if (call.index === 2) return { toolCalls: [{ id: "c2", name: "bash", arguments: { command: "echo two" } }] };
+    return { text: "done" };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: mock.url,
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+  });
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit("req-page", "two calls");
+    await collectUntilEnd(adapter, submissionId);
+
+    const first = await adapter.toolCalls(submissionId, 1);
+    assert.equal(first.tools.length, 1);
+    assert.equal(first.tools[0]!.callId, "c1");
+    assert.ok(first.nextCursor !== null);
+
+    const second = await adapter.toolCalls(submissionId, 1, first.nextCursor!);
+    assert.equal(second.tools.length, 1);
+    assert.equal(second.tools[0]!.callId, "c2");
+    assert.equal(second.nextCursor, null);
+
+    await assert.rejects(() => adapter.toolCalls(submissionId, 0), /limit must be/);
+    await assert.rejects(() => adapter.toolCalls(submissionId, 50, "not-a-cursor"), /invalid cursor/);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
+test("status and toolCalls 404 for an unknown submission", async () => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions",
+    workspaceRoot,
+  });
+  try {
+    await adapter.open();
+    await assert.rejects(() => adapter.status(12345), NotFoundError);
+    await assert.rejects(() => adapter.toolCalls(12345, 50), NotFoundError);
+  } finally {
+    await adapter.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});

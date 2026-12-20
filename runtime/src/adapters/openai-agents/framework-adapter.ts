@@ -1,0 +1,239 @@
+/**
+ * Framework-compatible shim: adapts the OpenAI Agents spike adapter to the frozen `HarnessAdapter`
+ * seam that the framework owns at `runtime/src/harness/adapter.ts`.
+ *
+ * The seam file is **not** present on this branch, so this module deliberately does **not** import
+ * it. Instead it declares a local structural type, {@link FrameworkCompatibleAdapter}, whose method
+ * surface is identical to `HarnessAdapter`. `index.ts` exports the factory under the exact name the
+ * framework's dynamic loader looks for (`createOpenAIHarnessAdapter`), so the compiled module can
+ * be loaded by `VELA_HARNESS_ADAPTER=openai-agents` without a compile-time dependency on the seam.
+ *
+ * Error compatibility: the framework envelope maps adapter errors by `error.name`. Every error
+ * raised by the spike is therefore translated to a fresh `Error` carrying the seam's exact name and
+ * — for `HttpError` — its `status`, instead of importing the seam's error classes.
+ */
+
+import type { Capabilities, ToolCallPage } from "../../protocol.js";
+import {
+  AdapterHttpError,
+  BusyError,
+  NotFoundError,
+  UnsupportedError,
+  createOpenAIHarnessAdapter as createOpenAISpikeHarnessAdapter,
+} from "./adapter.js";
+import {
+  OPENAI_HARNESS,
+  type AdapterHealth,
+  type OpenAIAdapterOptions,
+  type ProgressFeed,
+  type SubmissionRecord,
+} from "./types.js";
+
+/** Neutral harness health; mirrors the seam's `AdapterHealth` (`epoch` is unused by this adapter). */
+export interface FrameworkAdapterHealth {
+  state: string;
+  harnessId: string;
+  epoch?: number;
+  [key: string]: unknown;
+}
+
+/** Neutral submission status; mirrors the seam's `AdapterSubmissionStatus`. */
+export type FrameworkSubmissionStatus = "queued" | "placed" | "done" | "unanswered";
+
+/** Neutral submission view; mirrors the seam's `AdapterSubmission` (opaque `answer`/extra fields). */
+export interface FrameworkSubmission {
+  submissionId: number;
+  status: FrameworkSubmissionStatus;
+  answer?: unknown;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+/** The structural `HarnessAdapter` surface this shim implements without importing the seam. */
+export interface FrameworkCompatibleAdapter {
+  /** Stable harness identity; never changes across a process restart. */
+  readonly harnessId: string;
+  capabilities(): Capabilities;
+  open(): Promise<AdapterHealth>;
+  close(): Promise<void>;
+  health(): AdapterHealth;
+  ready(): Promise<void>;
+  submit(input: { requestId?: string; aggregateId: string; prompt: string }): Promise<FrameworkSubmission>;
+  status(submissionId: number): Promise<FrameworkSubmission | undefined>;
+  progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
+  toolCalls(submissionId: number, options: { limit: number; cursor?: string }): Promise<ToolCallPage>;
+  prepareSleep(): Promise<void>;
+  wake(): Promise<void>;
+}
+
+/** Factory options the framework's loader passes; `connection` is ignored by this adapter. */
+export interface CreateFrameworkAdapterOptions {
+  harnessId?: string;
+  env?: NodeJS.ProcessEnv;
+  workspaceRoot?: string;
+}
+
+function namedError(name: string, message: string, status?: number): Error {
+  const error = new Error(message);
+  error.name = name;
+  if (status !== undefined) (error as Error & { status?: number }).status = status;
+  return error;
+}
+
+/**
+ * Translate a spike error into the seam error name the framework envelope maps by. `BusyError` /
+ * `UnsupportedError` / `NotFoundError` extend `AdapterHttpError`, so the subclasses are tested first.
+ */
+function translate(error: unknown): never {
+  if (error instanceof BusyError) throw namedError("AdapterBusyError", error.message);
+  if (error instanceof UnsupportedError) throw namedError("AdapterUnsupportedError", error.message);
+  if (error instanceof NotFoundError) throw namedError("AdapterNotFoundError", error.message);
+  if (error instanceof AdapterHttpError) throw namedError("HttpError", error.message, error.status);
+  // Not a spike adapter error (e.g. a ConfigError from open()); keep it so the envelope reports it.
+  throw error;
+}
+
+/**
+ * Map one spike submission record to the neutral view. `running` becomes `placed` (admitted, not
+ * terminal); `done` produces the `answerEntry` the control plane already parses; everything else is
+ * `unanswered` with the error text as `reason`.
+ */
+export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubmission {
+  if (record.status === "done") {
+    return {
+      submissionId: record.submissionId,
+      status: "done",
+      answerEntry: {
+        model: [
+          {
+            provider: OPENAI_HARNESS,
+            model: record.model,
+            content: [{ type: "text", text: record.answer ?? "" }],
+          },
+        ],
+      },
+    };
+  }
+  if (record.status === "running") {
+    return { submissionId: record.submissionId, status: "placed" };
+  }
+  return {
+    submissionId: record.submissionId,
+    status: "unanswered",
+    ...(record.error === null ? {} : { reason: record.error }),
+  };
+}
+
+/**
+ * Create the framework-compatible adapter. The factory is side-effect free: it resolves the harness
+ * id and constructs the spike adapter, but does not read credentials, open a connection or call the
+ * model until `open()`/`ready()`.
+ */
+export function createOpenAIHarnessAdapter(
+  options: CreateFrameworkAdapterOptions = {},
+): FrameworkCompatibleAdapter {
+  const env = options.env ?? process.env;
+  const harnessId = options.harnessId?.trim() || env.VELA_HARNESS_ID?.trim() || OPENAI_HARNESS;
+  const spikeOptions: OpenAIAdapterOptions = {
+    harnessId,
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
+  };
+  const spike = createOpenAISpikeHarnessAdapter(spikeOptions);
+
+  return {
+    harnessId,
+
+    capabilities: () => spike.capabilities(),
+
+    open: () => spike.open(),
+
+    close: () => spike.close(),
+
+    health: () => spike.health(),
+
+    async ready(): Promise<void> {
+      if (spike.ready()) return;
+      throw namedError("HttpError", "Adapter is not ready", 503);
+    },
+
+    async submit(input): Promise<FrameworkSubmission> {
+      try {
+        // The seam's requestId is optional; the spike rejects an empty one with a 400, which the
+        // envelope maps to HttpError(400) through the same translation path.
+        const result = await spike.submit(input.requestId ?? "", input.prompt, input.aggregateId);
+        return { submissionId: result.submissionId, status: "placed" };
+      } catch (error) {
+        translate(error);
+      }
+    },
+
+    async status(submissionId: number): Promise<FrameworkSubmission | undefined> {
+      try {
+        return frameworkSubmissionView(await spike.status(submissionId));
+      } catch (error) {
+        // The seam returns `undefined` for an unknown submission; the envelope answers 404.
+        if (error instanceof NotFoundError) return undefined;
+        translate(error);
+      }
+    },
+
+    async progress(
+      submissionId: number,
+      signal: AbortSignal,
+      emit: (snapshot: unknown) => void,
+    ): Promise<void> {
+      let feed: ProgressFeed;
+      try {
+        // Resolve before emitting so an unknown id throws (AdapterNotFoundError) before any frame.
+        feed = await spike.progress(submissionId);
+      } catch (error) {
+        translate(error);
+      }
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          resolve();
+        };
+        const abort = () => {
+          void feed.stop().then(finish, finish);
+        };
+        if (signal.aborted) {
+          abort();
+          return;
+        }
+        signal.addEventListener("abort", abort, { once: true });
+        feed.start({ onSnapshot: emit, onEnd: finish });
+      });
+    },
+
+    async toolCalls(
+      submissionId: number,
+      toolOptions: { limit: number; cursor?: string },
+    ): Promise<ToolCallPage> {
+      try {
+        return await spike.toolCalls(submissionId, toolOptions.limit, toolOptions.cursor);
+      } catch (error) {
+        translate(error);
+      }
+    },
+
+    async prepareSleep(): Promise<void> {
+      try {
+        await spike.prepareSleep();
+      } catch (error) {
+        translate(error);
+      }
+    },
+
+    async wake(): Promise<void> {
+      try {
+        await spike.wake();
+      } catch (error) {
+        translate(error);
+      }
+    },
+  };
+}
