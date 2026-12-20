@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { Bookmark, ChevronDown } from 'lucide-react';
 import { toast } from 'sonner';
 import { useChatStore } from '@/stores/chat';
+import { useStudio } from '@/stores/studio';
 import { MessageList } from '@/components/chat/MessageList';
 import { PromptComposer } from '@/components/chat/PromptComposer';
 import { Button } from '@/components/ui/button';
@@ -20,6 +21,7 @@ export function SessionPage() {
 
   const [value, setValue] = useState('');
   const [promptMode, setPromptMode] = useState('auto');
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -117,7 +119,31 @@ export function SessionPage() {
       <div className="shrink-0 pt-2 pr-11 pb-3 pl-7">
         <div className="mx-auto w-full max-w-[848px]">
           <div className="mb-2 flex h-8 items-center justify-end gap-2">
-            <Button variant="outline" size="pill" onClick={() => toast.success('已保存为模板')}>
+            <Button
+              variant="outline"
+              size="pill"
+              disabled={savingTemplate}
+              onClick={async () => {
+                if (!session) return;
+                const prompt = session.messages.find((m) => m.role === 'user')?.text ?? '';
+                if (!prompt) {
+                  toast.error('当前会话没有可保存的问题');
+                  return;
+                }
+                setSavingTemplate(true);
+                try {
+                  const ok = await useStudio.getState().createTemplate({
+                    title: session.title.slice(0, 40) || '会话模板',
+                    summary: prompt,
+                    category: '数据分析',
+                  });
+                  if (ok) toast.success('已保存为模板，可在首页「我创建的」查看');
+                  else toast.error(useStudio.getState().error ?? '保存失败');
+                } finally {
+                  setSavingTemplate(false);
+                }
+              }}
+            >
               <Bookmark className="size-4" />
               保存为模板
             </Button>

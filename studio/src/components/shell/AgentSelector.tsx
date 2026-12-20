@@ -66,6 +66,11 @@ export function AgentSelector({ agent, collapsed = false }: AgentSelectorProps) 
               <span className="flex items-center gap-1.5">
                 <span className="truncate">{item.name}</span>
                 {item.enabled === false && <Badge variant="outline">已停用</Badge>}
+                {item.isolationPolicy === 'dedicated' && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    独立 Actor
+                  </Badge>
+                )}
               </span>
               <span className="block truncate text-[12px] leading-[18px] text-muted-foreground">
                 {item.description}

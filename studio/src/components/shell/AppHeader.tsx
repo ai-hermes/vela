@@ -1,9 +1,10 @@
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ChevronDown, Pencil, Share2, SlidersHorizontal, Users } from 'lucide-react';
 import { cn } from 'cn';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { SidebarTrigger } from '@/components/ui/sidebar';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { ThemeToggle } from '@/components/theme-toggle';
@@ -14,6 +15,7 @@ import { ThemeToggle } from '@/components/theme-toggle';
  */
 export function AppHeader() {
   const location = useLocation();
+  const navigate = useNavigate();
   const agentId = useUiStore((s) => s.agentId);
   const agents = useChatStore((s) => s.agents);
   const agent = agents.find((a) => a.id === agentId) ?? agents[0];
@@ -30,11 +32,21 @@ export function AppHeader() {
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Button variant="outline" size="pill" className="max-w-[220px]" title={agent.name}>
               <span className="truncate">{agent.name}</span>
+              {agent.isolationPolicy === 'dedicated' && (
+                <Badge variant="secondary" className="text-[10px]">
+                  独立 Actor
+                </Badge>
+              )}
               <ChevronDown className="size-3.5 opacity-70" />
             </Button>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="icon-sm" aria-label="编辑智能体">
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label="编辑智能体"
+                  onClick={() => navigate('/')}
+                >
                   <Pencil className="size-4" />
                 </Button>
               </TooltipTrigger>
@@ -42,7 +54,12 @@ export function AppHeader() {
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="icon-sm" aria-label="协作成员">
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label="协作成员"
+                  onClick={() => navigate('/skills')}
+                >
                   <Users className="size-4" />
                 </Button>
               </TooltipTrigger>
@@ -50,7 +67,12 @@ export function AppHeader() {
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="icon-sm" aria-label="会话设置">
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label="会话设置"
+                  onClick={() => navigate('/scheduled')}
+                >
                   <SlidersHorizontal className="size-4" />
                 </Button>
               </TooltipTrigger>

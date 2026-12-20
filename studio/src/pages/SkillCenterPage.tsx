@@ -1,18 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  BadgeCheck,
-  BarChart3,
-  Bell,
-  BookOpen,
-  ChevronDown,
-  FileText,
-  FlaskConical,
-  Layout,
-  Search,
-  Sheet,
-  Sparkles,
-  Terminal,
-} from 'lucide-react';
+import { BadgeCheck, BookOpen, ChevronDown, Search } from 'lucide-react';
 import { cn } from 'cn';
 import type { SkillDto } from '@/api/studio';
 import { SKILL_CATEGORIES, SKILLS } from '@/data/mock';
@@ -20,6 +7,7 @@ import type { Skill } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
+import { EmptyState } from '@/components/common/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -31,21 +19,10 @@ import {
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 
-const ICONS = {
-  chart: BarChart3,
-  sheet: Sheet,
-  book: BookOpen,
-  layout: Layout,
-  doc: FileText,
-  terminal: Terminal,
-  flask: FlaskConical,
-  search: Search,
-  sparkles: Sparkles,
-  bell: Bell,
-} as const;
+import { skillIcon } from '@/components/common/skill-icons';
 
 function SkillIcon({ name }: { name: string }) {
-  const Icon = ICONS[name as keyof typeof ICONS] ?? Sparkles;
+  const Icon = skillIcon(name);
   return <Icon className="size-4 text-muted-foreground" />;
 }
 
@@ -329,9 +306,7 @@ export function SkillCenterPage() {
         </div>
 
         {visible.length === 0 && !loading && (
-          <div className="py-12 text-center text-sm leading-[22px] text-muted-foreground">
-            没有符合条件的技能
-          </div>
+          <EmptyState title="没有符合条件的技能" />
         )}
 
         <div ref={sentinelRef} className="h-2" />

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { Bell, Globe, Settings, Sparkles } from 'lucide-react';
 import { useAuthStore } from '@/stores/auth';
 import { useChatStore } from '@/stores/chat';
@@ -28,6 +29,7 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
   const [open, setOpen] = useState(false);
   const mode = useChatStore((s) => s.mode);
   const tenantId = useAuthStore((s) => s.tenantSession?.tenantId);
+  const navigate = useNavigate();
 
   return (
     <>
@@ -56,13 +58,31 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
 
         {!collapsed && (
           <SidebarMenuItem className="flex items-center justify-end">
-            <Button variant="ghost" size="icon-sm" aria-label="智能体设置">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="智能体设置"
+              title="技能市场"
+              onClick={() => navigate('/skills')}
+            >
               <Sparkles className="size-[18px]" />
             </Button>
-            <Button variant="ghost" size="icon-sm" aria-label="通知">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="通知"
+              title="定时任务"
+              onClick={() => navigate('/scheduled')}
+            >
               <Bell className="size-[18px]" />
             </Button>
-            <Button variant="ghost" size="icon-sm" aria-label="设置">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="设置"
+              title="数据源与账号"
+              onClick={() => setOpen(true)}
+            >
               <Settings className="size-[18px]" />
             </Button>
             <DropdownMenu>

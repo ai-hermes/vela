@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { LayoutGrid, List, Plus, Search, Sparkles } from 'lucide-react';
+import { LayoutGrid, List, Plus, Search, Sparkles, Users } from 'lucide-react';
 import { cn } from 'cn';
 import type { TemplateDto } from '@/api/studio';
 import { TEMPLATES } from '@/data/mock';
@@ -8,6 +8,7 @@ import { useStudio } from '@/stores/studio';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
+import { EmptyState } from '@/components/common/EmptyState';
 
 const TABS = [
   { value: 'all', label: '全部模板' },
@@ -208,7 +209,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
                     {template.category}
                   </span>
                   <span className="flex items-center gap-1 text-xs leading-5 text-muted-foreground">
-                    <span className="size-4 rounded-full bg-[var(--brand-extra-light)]" />
+                    <Users className="size-3.5" aria-hidden />
                     {template.uses < 100 ? '<100' : template.uses}
                   </span>
                 </span>
@@ -218,8 +219,8 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
         )}
 
         {visible.length === 0 && (
-          <div className="w-full py-8 text-center text-sm leading-[22px] text-muted-foreground">
-            没有符合条件的模板
+          <div className="w-full">
+            <EmptyState title="没有符合条件的模板" />
           </div>
         )}
       </div>

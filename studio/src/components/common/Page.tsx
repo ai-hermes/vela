@@ -1,13 +1,5 @@
 import type { ReactNode } from 'react';
-import { Inbox } from 'lucide-react';
 import { cn } from 'cn';
-import {
-  Empty,
-  EmptyContent,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from '@/components/ui/empty';
 
 /** 列表页统一容器：24/40/32 padding + 1600px 居中列 */
 export function PageContainer({ children, className }: { children: ReactNode; className?: string }) {
@@ -38,16 +30,4 @@ export function PageHeader({
   );
 }
 
-export function EmptyState({ title, action }: { title: ReactNode; action?: ReactNode }) {
-  return (
-    <Empty className="py-10">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <Inbox className="size-6" />
-        </EmptyMedia>
-        <EmptyTitle className="text-sm font-normal text-muted-foreground">{title}</EmptyTitle>
-      </EmptyHeader>
-      {action && <EmptyContent>{action}</EmptyContent>}
-    </Empty>
-  );
-}
+export { EmptyState } from './EmptyState';

@@ -3,6 +3,12 @@ import { Check, Copy, MoreHorizontal, ThumbsDown } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AssistantMessage, Message, UserMessage } from '@/data/types';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { BlockRenderer, DividerWithText } from './blocks';
 
@@ -14,9 +20,26 @@ function UserMessageItem({ message }: { message: UserMessage }) {
       </div>
       <div className="mt-1 flex items-center gap-2">
         <span className="text-[13px] leading-[22px] text-muted-foreground">{message.createdAt}</span>
-        <Button variant="ghost" size="icon-xs" aria-label="更多操作">
-          <MoreHorizontal className="size-4" />
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon-xs" aria-label="更多操作">
+              <MoreHorizontal className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem
+              onSelect={() => {
+                void navigator.clipboard.writeText(message.text).then(
+                  () => toast.success('已复制问题'),
+                  () => toast.error('复制失败'),
+                );
+              }}
+            >
+              复制问题
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => toast('编辑问题（演示）')}>编辑问题</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
     </div>
   );

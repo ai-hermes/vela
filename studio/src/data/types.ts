@@ -12,6 +12,8 @@ export interface Agent {
   /** Vela 接入后：Agent 是否启用 */
   enabled?: boolean;
   isDefault?: boolean;
+  /** 隔离策略：shared / dedicated（控制面返回） */
+  isolationPolicy?: 'shared' | 'dedicated';
 }
 
 export interface ThinkingStep {

@@ -48,6 +48,7 @@ export function agentFromVela(agent: VelaAgent, index = 0): Agent {
     accent: ACCENTS[index % ACCENTS.length],
     enabled: agent.enabled,
     isDefault: agent.isDefault,
+    isolationPolicy: agent.isolationPolicy,
   };
 }
 

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { Filter, MoreHorizontal, Trash2 } from 'lucide-react';
+import { Filter, Loader2, MoreHorizontal, Trash2 } from 'lucide-react';
 import { HISTORY_FILTERS } from '@/data/mock';
 import type { Session } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
@@ -100,12 +100,10 @@ export function HistoryList({ sessions }: HistoryListProps) {
                   </span>
                 )}
                 {session.status === 'running' && (
-                  <span
-                    role="img"
-                    aria-label="进行中"
-                    title="进行中"
-                    className="ml-auto size-2 shrink-0 rounded-full bg-[var(--chart-4)]"
-                  />
+                  <span className="ml-auto flex items-center gap-1 text-[11px] text-[var(--chart-4)]">
+                    <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                    <span className="sr-only">进行中</span>
+                  </span>
                 )}
               </NavLink>
             </SidebarMenuButton>

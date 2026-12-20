@@ -10,6 +10,7 @@ export interface VelaAgent {
   name: string;
   enabled: boolean;
   isDefault: boolean;
+  isolationPolicy?: 'shared' | 'dedicated';
   createdAt: string;
 }
 

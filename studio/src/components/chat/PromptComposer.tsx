@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { ArrowUp, Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUp, BarChart3, BookOpen, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Zap, type LucideIcon } from 'lucide-react';
 import { cn } from 'cn';
 import { MODES } from '@/data/mock';
 import { Button } from '@/components/ui/button';
@@ -25,11 +25,18 @@ interface PromptComposerProps {
   className?: string;
 }
 
-const TOOL_BUTTONS = [
-  { icon: Plus, label: '添加附件' },
-  { icon: Zap, label: '选择技能' },
-  { icon: SlidersHorizontal, label: '参数设置' },
-] as const;
+const TOOL_BUTTONS: { icon: LucideIcon; label: string; panel: 'attach' | 'skills' | 'params' }[] = [
+  { icon: Plus, label: '添加附件', panel: 'attach' },
+  { icon: Zap, label: '选择技能', panel: 'skills' },
+  { icon: SlidersHorizontal, label: '参数设置', panel: 'params' },
+];
+
+const MODE_ICONS: Record<string, LucideIcon> = {
+  general: Sparkles,
+  auto: Zap,
+  knowledge: BookOpen,
+  analysis: BarChart3,
+};
 
 export function PromptComposer({
   value,
@@ -45,6 +52,10 @@ export function PromptComposer({
 }: PromptComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isSession = variant === 'session';
+  const [panel, setPanel] = useState<'attach' | 'skills' | 'params' | null>(null);
+  const [files, setFiles] = useState<string[]>([]);
+  const [temperature, setTemperature] = useState('0.7');
+  const [maxTokens, setMaxTokens] = useState('4096');
 
   // ⌘J 之后聚焦输入框
   useEffect(() => {
@@ -101,7 +112,10 @@ export function PromptComposer({
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline" size="pill" title={currentMode.hint}>
-                    <span className="size-4 rounded-[4px] bg-foreground" aria-hidden />
+                    {(() => {
+                      const Icon = MODE_ICONS[currentMode.id] ?? Sparkles;
+                      return <Icon className="size-4" aria-hidden />;
+                    })()}
                     {currentMode.label}
                   </Button>
                 </DropdownMenuTrigger>
@@ -119,10 +133,16 @@ export function PromptComposer({
                 </DropdownMenuContent>
               </DropdownMenu>
 
-              {TOOL_BUTTONS.map(({ icon: Icon, label }) => (
+              {TOOL_BUTTONS.map(({ icon: Icon, label, panel: target }) => (
                 <Tooltip key={label}>
                   <TooltipTrigger asChild>
-                    <Button variant="outline" size="icon-sm" aria-label={label}>
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label={label}
+                      aria-pressed={panel === target}
+                      onClick={() => setPanel(panel === target ? null : target)}
+                    >
                       <Icon className="size-4" />
                     </Button>
                   </TooltipTrigger>
@@ -150,6 +170,73 @@ export function PromptComposer({
             </div>
           </TooltipProvider>
         </div>
+
+        {panel === 'attach' && (
+          <div className="mt-3 rounded-lg border border-border bg-muted p-3">
+            <div className="flex items-center justify-between gap-2 text-[13px] text-muted-foreground">
+              <span>附件（演示）</span>
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground hover:bg-accent">
+                <Paperclip className="size-3.5" />
+                选择文件
+                <input
+                  type="file"
+                  multiple
+                  className="sr-only"
+                  onChange={(event) => {
+                    const names = [...(event.target.files ?? [])].map((f) => f.name);
+                    setFiles((prev) => [...prev, ...names]);
+                  }}
+                />
+              </label>
+            </div>
+            {files.length > 0 && (
+              <ul className="mt-2 flex flex-col gap-1 text-[13px] text-foreground">
+                {files.map((name, index) => (
+                  <li key={`${name}-${index}`} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{name}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${name}`}
+                      onClick={() => setFiles((prev) => prev.filter((_, i) => i !== index))}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      移除
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {panel === 'skills' && (
+          <div className="mt-3 rounded-lg border border-border bg-muted p-3 text-[13px] text-muted-foreground">
+            技能选择器（演示）：点击技能市场的卡片即可安装；后续会把已安装技能列在这里。
+          </div>
+        )}
+
+        {panel === 'params' && (
+          <div className="mt-3 grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted p-3">
+            <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
+              Temperature
+              <input
+                value={temperature}
+                onChange={(event) => setTemperature(event.target.value)}
+                className="h-8 rounded-lg border border-border bg-card px-2 text-[13px] text-foreground"
+                inputMode="decimal"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
+              Max tokens
+              <input
+                value={maxTokens}
+                onChange={(event) => setMaxTokens(event.target.value)}
+                className="h-8 rounded-lg border border-border bg-card px-2 text-[13px] text-foreground"
+                inputMode="numeric"
+              />
+            </label>
+          </div>
+        )}
       </div>
     </div>
   );
