@@ -144,6 +144,70 @@ export interface RequestResponse {
   request: Request;
 }
 
+/**
+ * Tool-call history (Runtime Protocol v1), returned by
+ * `GET /v1/requests/:id/tools`. The control plane only owns request lookup,
+ * auth and `limit` validation; records and `nextCursor` are forwarded verbatim.
+ *
+ * These records are a **historical, persisted view**: unlike the live
+ * `ProgressTool` snapshot from the SSE stream, they survive a page refresh and
+ * are served by the Actor's tool-history endpoint. The two are complementary
+ * (live progress vs. durable history) and must not be de-duplicated against
+ * each other.
+ *
+ * Optional fields mark optional runtime capabilities: a harness that does not
+ * expose a given field simply omits it (`isError`, `error`, `truncated`, ...).
+ * Complex payloads (`arguments` / `output` / `details` / ...) are opaque JSON
+ * owned by the runtime and are never parsed by the UI beyond pretty-printing
+ * and best-effort text extraction.
+ */
+export interface ToolCallRecord {
+  callId: string;
+  name: string;
+  /** `model` (direct tool call) or `nested` (sub-call spawned by a tool). */
+  kind?: string;
+  /** Set for `nested` calls; `null`/absent for top-level calls. */
+  parentCallId?: string | null;
+  /**
+   * Runtime-owned lifecycle value. Known values include `pending`, `running`,
+   * `done`, `error`, `blocked`, `interrupted`, `aborted`, `unavailable`; new
+   * values must degrade gracefully (outline badge) rather than break the UI.
+   */
+  status: string;
+  isError?: boolean;
+  error?: string | null;
+  /** Opaque JSON: tool input arguments. */
+  arguments?: unknown;
+  /** Opaque JSON: typically an array of `{type, ...}` output parts. */
+  output?: unknown;
+  /** Opaque JSON: runtime-specific details (e.g. `exitCode`). */
+  details?: unknown;
+  structuredOutput?: unknown;
+  diagnostics?: unknown;
+  usage?: unknown;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  /** Present-and-true only when the runtime truncated the output. */
+  truncated?: boolean;
+  /** Size of the original output before truncation, when known. */
+  originalBytes?: number;
+  /** Adapter identity; diagnostics only, never interpreted by the UI. */
+  adapter?: unknown;
+}
+
+/** One page of tool-call history. `nextCursor` is opaque to the console. */
+export interface ToolCallPage {
+  tools: ToolCallRecord[];
+  nextCursor: string | null;
+}
+
+/** Query for `GET /v1/requests/:id/tools` (limit default 50, range 1..200). */
+export interface ToolCallListQuery {
+  limit?: number;
+  cursor?: string;
+}
+
 export interface RequestListResponse {
   items: Request[];
   nextCursor: string | null;

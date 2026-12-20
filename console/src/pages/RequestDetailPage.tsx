@@ -7,6 +7,7 @@ import { useAuthStore } from '../stores/auth';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
+import { ToolCallsPanel } from '../components/ToolCallsPanel';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 
@@ -293,6 +294,8 @@ export function RequestDetailPage() {
           </CardContent>
         </Card>
       )}
+
+      {request && <ToolCallsPanel requestId={request.id} />}
     </div>
   );
 }

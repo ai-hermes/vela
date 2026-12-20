@@ -18,6 +18,8 @@ import type {
   SubmitRequestResponse,
   TenantsResponse,
   TenantLoginResponse,
+  ToolCallListQuery,
+  ToolCallPage,
 } from './types.ts';
 
 export const API_BASE = '/api';
@@ -219,6 +221,23 @@ export function listRequests(query: RequestListQuery = {}): Promise<RequestListR
       limit: query.limit,
       cursor: query.cursor,
     },
+  });
+}
+
+/**
+ * One page of tool-call history for a request, via the tenant cookie session
+ * (same auth scope as `getRequest`). `limit` defaults to 50 server-side and
+ * must be within 1..200; `cursor` is opaque and forwarded as-is. The request
+ * not existing yields 404, an unavailable runtime/actor yields 503, and an
+ * un-dispatched request yields an empty page with `nextCursor: null`.
+ */
+export function listRequestTools(
+  requestId: string,
+  query: ToolCallListQuery = {},
+): Promise<ToolCallPage> {
+  return apiFetch<ToolCallPage>(`/v1/requests/${encodeURIComponent(requestId)}/tools`, {
+    auth: 'tenant',
+    query: { limit: query.limit, cursor: query.cursor },
   });
 }
 
