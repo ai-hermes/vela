@@ -45,6 +45,12 @@ Provide the BFF with:
 - `STUDIO_OIDC_ALLOWED_EMAILS`: comma-separated, exact verified email addresses.
 - `STUDIO_OIDC_ALLOWED_GROUPS`: comma-separated, exact Dex group names.
 
+In the Kubernetes deployment these settings are injected at runtime rather than
+baked into the image: the non-secret keys (issuer, client id, public URL, auth
+mode, allowed emails/groups) go in the `studio-bundle` ConfigMap (flat JSON env
+map), while `STUDIO_OIDC_CLIENT_SECRET` and `VELA_TENANT_KEY` stay in Secret
+`studio-secrets`. See `../kubernetes/README.md`.
+
 Admission requires an email or group match; empty lists deny everyone. All admitted
 users share the configured tenant's resources and conversations. This does not
 provide per-user resource isolation or dynamically map users to different tenants.

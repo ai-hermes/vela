@@ -1,0 +1,38 @@
+# Optional example overlay: a third-party / environment-specific bundle for
+# Vela Studio. DOCUMENTATION / TEMPLATE ONLY.
+#
+# The bundle is a flat JSON object: each key is an environment variable name,
+# each value a string. Studio reads it from STUDIO_CONFIG_FILE
+# (/etc/studio/studio.config.json, mounted from ConfigMap `studio-bundle`).
+#
+# Priority (BFF bundle loader): explicit process env wins over the bundle, so
+# keys already present in ConfigMap `studio-config` or the Deployment env are
+# NOT overridden by this file. To let the bundle drive a key, remove it from
+# `studio-config` first (for example VELA_CONTROL_URL and VELA_TENANT_ID).
+#
+# This ConfigMap uses the same name as the `{}` placeholder in studio.yaml, so
+# applying it after studio.yaml replaces the empty bundle in place — no image
+# rebuild, no Deployment change:
+#
+#   kubectl --context kind-substrate apply -f studio-bundle.example.yaml
+#   kubectl --context kind-substrate -n vela-studio rollout restart deployment/studio
+#
+# Do NOT put secrets here (ConfigMaps are not encrypted): keep
+# STUDIO_OIDC_CLIENT_SECRET and the tenant key in Secret `studio-secrets`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: studio-bundle
+  namespace: vela-studio
+data:
+  studio.config.json: |
+    {
+      "STUDIO_AUTH_MODE": "oidc",
+      "STUDIO_OIDC_ISSUER": "https://dex.example.com/dex",
+      "STUDIO_OIDC_CLIENT_ID": "vela-studio",
+      "STUDIO_PUBLIC_URL": "https://studio.example.com",
+      "STUDIO_VELA_TENANT_ID": "vela",
+      "STUDIO_OIDC_ALLOWED_EMAILS": "ops@example.com,alice@example.com",
+      "STUDIO_OIDC_ALLOWED_GROUPS": "vela-operators",
+      "VELA_CONTROL_URL": "http://control-plane.vela-control-plane.svc.cluster.local:8080"
+    }
