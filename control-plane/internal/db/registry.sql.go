@@ -55,7 +55,7 @@ func (q *Queries) EnsureTenant(ctx context.Context, id string) error {
 }
 
 const getAgent = `-- name: GetAgent :one
-SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND id = $2
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND id = $2
 `
 
 type GetAgentParams struct {
@@ -74,6 +74,7 @@ func (q *Queries) GetAgent(ctx context.Context, arg GetAgentParams) (VelaAgent, 
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }
@@ -107,7 +108,7 @@ func (q *Queries) GetAgentBinding(ctx context.Context, arg GetAgentBindingParams
 }
 
 const getAgentByName = `-- name: GetAgentByName :one
-SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND name = $2
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND name = $2
 `
 
 type GetAgentByNameParams struct {
@@ -126,12 +127,13 @@ func (q *Queries) GetAgentByName(ctx context.Context, arg GetAgentByNameParams) 
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }
 
 const getAgentForUpdate = `-- name: GetAgentForUpdate :one
-SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetAgentForUpdateParams struct {
@@ -150,6 +152,7 @@ func (q *Queries) GetAgentForUpdate(ctx context.Context, arg GetAgentForUpdatePa
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }
@@ -215,8 +218,8 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) erro
 }
 
 const insertAgent = `-- name: InsertAgent :one
-INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy)
-VALUES ($1, $2, $3, $4, $5) RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy
+INSERT INTO vela.agents(id, tenant_id, name, is_default, isolation_policy, harness_adapter)
+VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter
 `
 
 type InsertAgentParams struct {
@@ -225,6 +228,7 @@ type InsertAgentParams struct {
 	Name            string    `json:"name"`
 	IsDefault       bool      `json:"is_default"`
 	IsolationPolicy string    `json:"isolation_policy"`
+	HarnessAdapter  string    `json:"harness_adapter"`
 }
 
 func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaAgent, error) {
@@ -234,6 +238,7 @@ func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaA
 		arg.Name,
 		arg.IsDefault,
 		arg.IsolationPolicy,
+		arg.HarnessAdapter,
 	)
 	var i VelaAgent
 	err := row.Scan(
@@ -244,6 +249,7 @@ func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaA
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }
@@ -251,7 +257,8 @@ func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) (VelaA
 const insertAgentLegacy = `-- name: InsertAgentLegacy :one
 INSERT INTO vela.agents(id, tenant_id, name, is_default)
 VALUES ($1, $2, $3, $4)
-RETURNING id, tenant_id, name, enabled, is_default, created_at, 'shared'::text AS isolation_policy
+RETURNING id, tenant_id, name, enabled, is_default, created_at,
+          'shared'::text AS isolation_policy, 'pi-durable'::text AS harness_adapter
 `
 
 type InsertAgentLegacyParams struct {
@@ -277,6 +284,7 @@ func (q *Queries) InsertAgentLegacy(ctx context.Context, arg InsertAgentLegacyPa
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }
@@ -398,7 +406,7 @@ func (q *Queries) ListAPIKeys(ctx context.Context, tenantID string) ([]ListAPIKe
 }
 
 const listAgents = `-- name: ListAgents :many
-SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 ORDER BY created_at, id
 `
 
 func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent, error) {
@@ -418,6 +426,7 @@ func (q *Queries) ListAgents(ctx context.Context, tenantID string) ([]VelaAgent,
 			&i.IsDefault,
 			&i.CreatedAt,
 			&i.IsolationPolicy,
+			&i.HarnessAdapter,
 		); err != nil {
 			return nil, err
 		}
@@ -472,7 +481,7 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (int
 }
 
 const setAgentEnabled = `-- name: SetAgentEnabled :one
-UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy
+UPDATE vela.agents SET enabled = $3 WHERE tenant_id = $1 AND id = $2 RETURNING id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter
 `
 
 type SetAgentEnabledParams struct {
@@ -492,6 +501,7 @@ func (q *Queries) SetAgentEnabled(ctx context.Context, arg SetAgentEnabledParams
 		&i.IsDefault,
 		&i.CreatedAt,
 		&i.IsolationPolicy,
+		&i.HarnessAdapter,
 	)
 	return i, err
 }

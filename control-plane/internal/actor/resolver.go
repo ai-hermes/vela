@@ -38,7 +38,27 @@ type Profile struct {
 	CredentialEnv map[string]string `json:"credentialEnv"`
 	AteAPIAddr    string            `json:"ateApiAddr,omitempty"`
 	ActorTemplate string            `json:"actorTemplate,omitempty"`
-	EgressRules   []EgressRule      `json:"egressRules,omitempty"`
+	// AdapterTemplates maps a harness adapter ("pi-durable", "openai-agents")
+	// to the ActorTemplate used for lazily created dedicated Actors. It may be
+	// omitted entirely; pi-durable then falls back to ActorTemplate while
+	// openai-agents has no fallback and fails closed during provisioning.
+	AdapterTemplates map[string]string `json:"adapterTemplates,omitempty"`
+	EgressRules      []EgressRule      `json:"egressRules,omitempty"`
+}
+
+// AdapterTemplate resolves the ActorTemplate for a harness adapter on this
+// profile. pi-durable falls back to the legacy ActorTemplate when the mapping
+// is absent; any other adapter requires an explicit mapping. An empty result
+// means the profile cannot provision that harness and callers must fail closed.
+func (p Profile) AdapterTemplate(harnessAdapter string) string {
+	adapter := domain.NormalizeHarnessAdapter(harnessAdapter)
+	if template := p.AdapterTemplates[adapter]; template != "" {
+		return template
+	}
+	if adapter == domain.HarnessAdapterPiDurable {
+		return p.ActorTemplate
+	}
+	return ""
 }
 
 type EgressRule struct {
@@ -105,6 +125,14 @@ func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.D
 			}
 			r.tokens[id][ref] = token
 		}
+		// adapterTemplates is optional, but when present every key must name a
+		// known adapter with a non-empty ActorTemplate so a typo fails at
+		// startup instead of during the first dedicated request.
+		for adapter, template := range p.AdapterTemplates {
+			if !domain.ValidHarnessAdapter(adapter) || template == "" {
+				return nil, fmt.Errorf("actor profile %q has an invalid adapterTemplates entry %q", id, adapter)
+			}
+		}
 	}
 	return r, nil
 }
@@ -135,6 +163,20 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	}
 	if health.Identity.Atespace != b.Atespace || health.Identity.Name != b.ActorName {
 		return domain.Binding{}, ErrRoute
+	}
+	// Fail closed: the declared harnessAdapter must match the Actor's
+	// /capabilities.harness. A missing/errored capabilities document is a
+	// retryable 503; a mismatch is a permanent 409.
+	requested := domain.NormalizeHarnessAdapter(input.HarnessAdapter)
+	if !domain.ValidHarnessAdapter(requested) {
+		return domain.Binding{}, ErrRoute
+	}
+	capabilities, err := c.Capabilities(ctx)
+	if err != nil {
+		return domain.Binding{}, err
+	}
+	if capabilities.Harness != requested {
+		return domain.Binding{}, fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, requested, capabilities.Harness)
 	}
 	b.ActorUID, b.HarnessID = health.Identity.UID, health.HarnessID
 	return b, nil

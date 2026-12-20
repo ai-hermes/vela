@@ -644,8 +644,8 @@ paths:
       tags: [admin]
       summary: Enable or disable an Agent
       description: |
-        Body `{"enabled": bool}`. `isolationPolicy` is immutable after
-        registration; sending it returns `409`.
+        Body `{"enabled": bool}`. `isolationPolicy` and `harnessAdapter` are
+        immutable after registration; sending either returns `409`.
       security:
         - bearerAuth: []
         - adminCookieAuth: []
@@ -1293,7 +1293,7 @@ components:
           additionalProperties: true
     Agent:
       type: object
-      required: [id, tenantId, name, enabled, isDefault, isolationPolicy, createdAt]
+      required: [id, tenantId, name, enabled, isDefault, isolationPolicy, harnessAdapter, createdAt]
       properties:
         id:
           type: string
@@ -1309,6 +1309,12 @@ components:
         isolationPolicy:
           type: string
           enum: [shared, dedicated]
+        harnessAdapter:
+          type: string
+          description: |
+            Runtime harness this Agent is pinned to. Immutable after
+            registration; switching adapters requires a new Agent/Actor.
+          enum: [pi-durable, openai-agents]
         createdAt:
           type: string
           format: date-time
@@ -1360,6 +1366,13 @@ components:
           type: string
           enum: [shared, dedicated]
           default: shared
+        harnessAdapter:
+          type: string
+          description: |
+            Harness the probed Actor must report on /capabilities. Defaults to
+            pi-durable; a mismatch fails closed with 409.
+          enum: [pi-durable, openai-agents]
+          default: pi-durable
     RegisteredAgent:
       type: object
       required: [agent, binding]

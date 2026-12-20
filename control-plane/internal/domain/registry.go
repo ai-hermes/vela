@@ -17,7 +17,36 @@ type Agent struct {
 	Enabled         bool      `json:"enabled"`
 	IsDefault       bool      `json:"isDefault"`
 	IsolationPolicy string    `json:"isolationPolicy"`
-	CreatedAt       time.Time `json:"createdAt"`
+	// HarnessAdapter selects the runtime harness this Agent is pinned to
+	// ("pi-durable" or "openai-agents"). It is immutable after registration:
+	// switching adapters requires registering a new Agent.
+	HarnessAdapter string    `json:"harnessAdapter"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+// Harness adapter identifiers. The wire values are frozen; they are also the
+// keys of actor.Profile.AdapterTemplates and the values reported by a runtime's
+// /capabilities.harness field.
+const (
+	HarnessAdapterPiDurable    = "pi-durable"
+	HarnessAdapterOpenAIAgents = "openai-agents"
+)
+
+// DefaultHarnessAdapter is used when a registration omits harnessAdapter.
+const DefaultHarnessAdapter = HarnessAdapterPiDurable
+
+// ValidHarnessAdapter reports whether value is a supported harness adapter.
+func ValidHarnessAdapter(value string) bool {
+	return value == HarnessAdapterPiDurable || value == HarnessAdapterOpenAIAgents
+}
+
+// NormalizeHarnessAdapter defaults an empty adapter to pi-durable. Callers must
+// still validate the result with ValidHarnessAdapter.
+func NormalizeHarnessAdapter(value string) string {
+	if value == "" {
+		return DefaultHarnessAdapter
+	}
+	return value
 }
 
 type Binding struct {
@@ -41,6 +70,9 @@ type Registration struct {
 	CredentialRef   string `json:"credentialRef"`
 	IsDefault       bool   `json:"isDefault"`
 	IsolationPolicy string `json:"isolationPolicy"`
+	// HarnessAdapter is the harness the Actor must report on /capabilities.
+	// Empty defaults to pi-durable.
+	HarnessAdapter string `json:"harnessAdapter"`
 }
 
 type RegisteredAgent struct {

@@ -861,8 +861,8 @@ func TestConsoleSessionsMigrationCurrentVersion(t *testing.T) {
 	if err := env.conn.QueryRow(env.ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 11 {
-		t.Fatalf("schema version = %d, want 11", version)
+	if version != 12 {
+		t.Fatalf("schema version = %d, want 12", version)
 	}
 	var table *string
 	if err := env.conn.QueryRow(env.ctx, `SELECT to_regclass('vela.console_sessions')::text`).Scan(&table); err != nil {
@@ -870,5 +870,13 @@ func TestConsoleSessionsMigrationCurrentVersion(t *testing.T) {
 	}
 	if table == nil || *table == "" {
 		t.Fatal("vela.console_sessions table was not created")
+	}
+	var adapter string
+	if err := env.conn.QueryRow(env.ctx,
+		`SELECT harness_adapter FROM vela.agents WHERE tenant_id='integration' ORDER BY created_at LIMIT 1`).Scan(&adapter); err != nil {
+		t.Fatal(err)
+	}
+	if adapter != "pi-durable" {
+		t.Fatalf("existing Agent harness_adapter = %q, want pi-durable", adapter)
 	}
 }

@@ -51,6 +51,7 @@ type VelaAgent struct {
 	IsDefault       bool               `json:"is_default"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	IsolationPolicy string             `json:"isolation_policy"`
+	HarnessAdapter  string             `json:"harness_adapter"`
 }
 
 type VelaAgentRequest struct {

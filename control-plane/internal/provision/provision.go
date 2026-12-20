@@ -49,6 +49,7 @@ type Prober interface {
 }
 
 type Store interface {
+	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 	GetAgentBinding(context.Context, string, uuid.UUID) (domain.Binding, error)
 	ClaimAggregateBinding(context.Context, string, uuid.UUID, string, string, string, time.Duration, int) (domain.AggregateClaim, error)
 	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
@@ -241,6 +242,25 @@ type target struct {
 	profile      actor.Profile
 	ate          AteAPI
 	actorName    string
+	// harnessAdapter is the Agent's declared harness (pi-durable|openai-agents).
+	harnessAdapter string
+	// template is the ActorTemplate selected for the Agent's harnessAdapter.
+	template string
+}
+
+// HarnessAdapter returns the Agent's declared harness adapter (normalized), for
+// callers (reconciler/maintainer) that probe or resume the Actor outside the
+// request path.
+func (p *Provisioner) HarnessAdapter(ctx context.Context, tenantID string, agentID uuid.UUID) (string, error) {
+	agent, err := p.Store.GetAgent(ctx, tenantID, agentID)
+	if err != nil {
+		return "", fmt.Errorf("load agent: %w", err)
+	}
+	adapter := domain.NormalizeHarnessAdapter(agent.HarnessAdapter)
+	if !domain.ValidHarnessAdapter(adapter) {
+		return "", fmt.Errorf("agent %s has an unsupported harnessAdapter %q", agentID, agent.HarnessAdapter)
+	}
+	return adapter, nil
 }
 
 func normalizeGeneration(generation int) int {
@@ -266,6 +286,10 @@ func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentI
 	if p.Store == nil || p.Prober == nil {
 		return target{}, fmt.Errorf("%w: provisioner is not configured", ErrProvisionFailed)
 	}
+	agent, err := p.Store.GetAgent(ctx, tenantID, agentID)
+	if err != nil {
+		return target{}, fmt.Errorf("load agent: %w", err)
+	}
 	agentBinding, err := p.Store.GetAgentBinding(ctx, tenantID, agentID)
 	if err != nil {
 		return target{}, fmt.Errorf("load agent binding: %w", err)
@@ -277,8 +301,14 @@ func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentI
 	if !label.MatchString(agentBinding.Atespace) {
 		return target{}, fmt.Errorf("%w: invalid atespace %q", ErrProvisionFailed, agentBinding.Atespace)
 	}
-	if profile.ActorTemplate == "" {
-		return target{}, fmt.Errorf("%w: cluster profile %q has no actorTemplate", ErrProvisionFailed, agentBinding.ClusterID)
+	harnessAdapter := domain.NormalizeHarnessAdapter(agent.HarnessAdapter)
+	if !domain.ValidHarnessAdapter(harnessAdapter) {
+		return target{}, fmt.Errorf("%w: agent %s has an unsupported harnessAdapter %q", ErrProvisionFailed, agentID, agent.HarnessAdapter)
+	}
+	template := profile.AdapterTemplate(harnessAdapter)
+	if template == "" {
+		return target{}, fmt.Errorf("%w: cluster profile %q has no actorTemplate for harnessAdapter %q",
+			ErrProvisionFailed, agentBinding.ClusterID, harnessAdapter)
 	}
 	if len(profile.EgressRules) == 0 {
 		return target{}, fmt.Errorf("%w: cluster profile %q has no egressRules", ErrProvisionFailed, agentBinding.ClusterID)
@@ -297,7 +327,7 @@ func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentI
 	if !label.MatchString(actorName) {
 		return target{}, fmt.Errorf("%w: derived actor name %q is not a DNS-1123 label", ErrProvisionFailed, actorName)
 	}
-	return target{agentBinding: agentBinding, profile: profile, ate: ateClient, actorName: actorName}, nil
+	return target{agentBinding: agentBinding, profile: profile, ate: ateClient, actorName: actorName, harnessAdapter: harnessAdapter, template: template}, nil
 }
 
 // EnsureAggregateBinding lazily provisions one dedicated actor per
@@ -322,7 +352,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", audit.Error(err))
 		return uuid.Nil, err
 	}
-	agentBinding, profile, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
+	agentBinding, profile, ateClient, actorName, template := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.template
 	if existing != nil && existing.DesiredActorName != "" && existing.DesiredActorName != actorName {
 		err := fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
 			ErrProvisionFailed, existing.DesiredActorName, generation, actorName)
@@ -361,7 +391,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 	case domain.AggregateClaimReuse:
 		return claim.BindingID, nil
 	case domain.AggregateClaimResume:
-		return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, claim.BindingID)
+		return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID)
 	case domain.AggregateClaimWait:
 		resolvedClaim, err := p.waitForClaim(ctx, tenantID, agentID, aggregateID, actorName, owner, lease, poll)
 		if err != nil {
@@ -379,7 +409,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		case domain.AggregateClaimReuse:
 			return resolvedClaim.BindingID, nil
 		case domain.AggregateClaimResume:
-			return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolvedClaim.BindingID)
+			return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, resolvedClaim.BindingID)
 		case domain.AggregateClaimClaimed:
 		default:
 			return uuid.Nil, fmt.Errorf("%w: unknown claim outcome %q", ErrProvisionFailed, resolvedClaim.Outcome)
@@ -393,7 +423,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		"actor_name", actorName,
 	)
 	logger.Info("provisioning dedicated actor")
-	bindingID, actorUID, err := p.provisionAndCommit(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner)
+	bindingID, actorUID, err := p.provisionAndCommit(ctx, ateClient, profile, template, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter)
 	if err != nil {
 		// Phase 1 deliberately does not call DeleteActor as compensation:
 		// actor names are deterministic and CreateActor is idempotent via
@@ -486,10 +516,11 @@ func (p *Provisioner) waitForClaim(ctx context.Context, tenantID string, agentID
 	}
 }
 
-func registrationFor(binding domain.Binding) domain.Registration {
+func registrationFor(binding domain.Binding, harnessAdapter string) domain.Registration {
 	return domain.Registration{
 		ClusterID: binding.ClusterID, Atespace: binding.Atespace,
 		ActorName: binding.ActorName, CredentialRef: binding.CredentialRef,
+		HarnessAdapter: harnessAdapter,
 	}
 }
 
@@ -499,12 +530,12 @@ func bindingMatches(binding domain.Binding, tenantID string, agentID uuid.UUID, 
 		binding.ClusterID == agentBinding.ClusterID && binding.Atespace == agentBinding.Atespace
 }
 
-func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner string) (uuid.UUID, string, error) {
+func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, profile actor.Profile, template string, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner, harnessAdapter string) (uuid.UUID, string, error) {
 	egressHash, err := EgressTemplateHash(profile.EgressRules)
 	if err != nil {
 		return uuid.Nil, "", fmt.Errorf("hash egress template: %w", err)
 	}
-	created, err := ateClient.CreateActor(ctx, agentBinding.Atespace, actorName, profile.ActorTemplate)
+	created, err := ateClient.CreateActor(ctx, agentBinding.Atespace, actorName, template)
 	if err != nil {
 		return uuid.Nil, "", fmt.Errorf("create actor: %w", err)
 	}
@@ -522,10 +553,10 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	if resumed.UID != expectedUID {
 		return uuid.Nil, "", fmt.Errorf("resume actor uid %q does not match create uid %q", resumed.UID, expectedUID)
 	}
-	probed, err := p.Prober.Probe(ctx, domain.Registration{
+	probed, err := p.Prober.Probe(ctx, registrationFor(domain.Binding{
 		ClusterID: agentBinding.ClusterID, Atespace: agentBinding.Atespace,
 		ActorName: actorName, CredentialRef: agentBinding.CredentialRef,
-	})
+	}, harnessAdapter))
 	if err != nil {
 		return uuid.Nil, "", fmt.Errorf("probe actor: %w", err)
 	}
@@ -549,7 +580,7 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	return bindingID, expectedUID, nil
 }
 
-func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner string, bindingID uuid.UUID) (resultID uuid.UUID, resultErr error) {
+func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner, harnessAdapter string, bindingID uuid.UUID) (resultID uuid.UUID, resultErr error) {
 	defer func() {
 		outcome := "success"
 		result := audit.ResultSuccess
@@ -596,7 +627,7 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
-	probed, err := p.Prober.Probe(ctx, registrationFor(binding))
+	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
 		wrapped := fmt.Errorf("probe actor: %w", err)
 		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
@@ -665,7 +696,7 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 			case domain.AggregateClaimReuse:
 				return nil
 			case domain.AggregateClaimResume:
-				_, err := p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, claim.BindingID)
+				_, err := p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID)
 				return err
 			case domain.AggregateClaimWait:
 			default:
@@ -705,7 +736,7 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if err != nil {
 		return err
 	}
-	agentBinding, _, ateClient, actorName := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName
+	agentBinding, _, ateClient, actorName, harnessAdapter := resolved.agentBinding, resolved.profile, resolved.ate, resolved.actorName, resolved.harnessAdapter
 	record := *loaded
 	if record.DesiredActorName != "" && record.DesiredActorName != actorName {
 		return fmt.Errorf("%w: stored desired actor name %q does not match generation %d name %q",
@@ -754,7 +785,7 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if resumed.UID != binding.ActorUID {
 		return fmt.Errorf("%w: resume actor uid %q does not match bound uid %q", ErrProvisionFailed, resumed.UID, binding.ActorUID)
 	}
-	probed, err := p.Prober.Probe(ctx, registrationFor(binding))
+	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
 		return fmt.Errorf("%w: probe actor: %w", ErrProvisionFailed, err)
 	}

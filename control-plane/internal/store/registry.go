@@ -154,6 +154,10 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 	if input.IsolationPolicy != "shared" && input.IsolationPolicy != "dedicated" {
 		return domain.RegisteredAgent{}, ErrInvalid
 	}
+	input.HarnessAdapter = domain.NormalizeHarnessAdapter(input.HarnessAdapter)
+	if !domain.ValidHarnessAdapter(input.HarnessAdapter) {
+		return domain.RegisteredAgent{}, ErrInvalid
+	}
 	if strings.TrimSpace(input.Name) == "" || len(input.Name) > 200 ||
 		binding.ActorUID == "" || binding.HarnessID == "" || binding.ClusterID != input.ClusterID ||
 		binding.Atespace != input.Atespace || binding.ActorName != input.ActorName || binding.CredentialRef != input.CredentialRef {
@@ -175,7 +179,7 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 	if includeIsolationPolicy {
 		row, err = q.InsertAgent(ctx, db.InsertAgentParams{
 			ID: uuid.New(), TenantID: tenantID, Name: input.Name, IsDefault: input.IsDefault,
-			IsolationPolicy: input.IsolationPolicy,
+			IsolationPolicy: input.IsolationPolicy, HarnessAdapter: input.HarnessAdapter,
 		})
 	} else {
 		// Bootstrap runs while applying migration 003, before migration 008
@@ -247,7 +251,8 @@ func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uu
 func agentFromDB(row db.VelaAgent) domain.Agent {
 	return domain.Agent{
 		ID: row.ID, TenantID: row.TenantID, Name: row.Name, Enabled: row.Enabled,
-		IsDefault: row.IsDefault, IsolationPolicy: row.IsolationPolicy, CreatedAt: row.CreatedAt.Time,
+		IsDefault: row.IsDefault, IsolationPolicy: row.IsolationPolicy,
+		HarnessAdapter: row.HarnessAdapter, CreatedAt: row.CreatedAt.Time,
 	}
 }
 
