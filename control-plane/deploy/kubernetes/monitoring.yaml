@@ -333,6 +333,10 @@ metadata:
   name: prometheus
   namespace: vela-monitoring
 spec:
+  # Prometheus mounts a ReadWriteOnce TSDB volume; a rolling update would
+  # start a second pod that cannot lock the directory. Recreate avoids that.
+  strategy:
+    type: Recreate
   replicas: 1
   selector:
     matchLabels:
