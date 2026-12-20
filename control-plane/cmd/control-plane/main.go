@@ -33,7 +33,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL)
+	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
@@ -53,7 +53,7 @@ func main() {
 			logger.Error("load router TLS material", "error", err)
 			os.Exit(1)
 		}
-		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout, routerTLS)
+		resolver, err = actor.NewResolver(db, profiles, cfg.ActorRequestTimeout, routerTLS, actor.WithResponseMaxBytes(cfg.ActorResponseMaxBytes))
 		if err != nil {
 			logger.Error("create resolver", "error", err)
 			os.Exit(1)
@@ -183,8 +183,9 @@ func main() {
 				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
-				MetricsDisabled: !cfg.MetricsEnabled,
+				MetricsDisabled: cfg.APIMetricsDisabled(),
 				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,
+				AuthRateLimitRPS: cfg.AuthRateLimitRPS, AuthRateLimitBurst: cfg.AuthRateLimitBurst,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,

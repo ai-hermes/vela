@@ -98,6 +98,12 @@ type API struct {
 	RateLimitRPS   int
 	RateLimitBurst int
 	RateLimiter    *RateLimiter
+	// AuthRateLimitRPS/AuthRateLimitBurst limit /auth/* per client IP.
+	// AuthRateLimitRPS=0 disables. AuthRateLimiter, when set, overrides both
+	// fields (primarily for tests).
+	AuthRateLimitRPS   int
+	AuthRateLimitBurst int
+	AuthRateLimiter    *RateLimiter
 }
 
 func (a API) Router() http.Handler { return a.engine() }
@@ -117,11 +123,13 @@ func (a API) engine() *gin.Engine {
 	router.GET("/readyz", a.ready)
 	router.GET("/metrics", a.serveMetrics)
 	router.GET("/openapi.yaml", serveOpenAPI)
-	router.POST("/auth/tenant/login", a.tenantLogin)
-	router.POST("/auth/admin/login", a.adminLogin)
-	router.GET("/auth/session", a.sessionStatus)
-	router.POST("/auth/logout", a.logout)
 	limiter := a.buildRateLimiter()
+	authLimiter := a.buildAuthRateLimiter()
+	auth := router.Group("/auth", a.rateLimitAuth(authLimiter))
+	auth.POST("/tenant/login", a.tenantLogin)
+	auth.POST("/admin/login", a.adminLogin)
+	auth.GET("/session", a.sessionStatus)
+	auth.POST("/logout", a.logout)
 	v1 := router.Group("/v1", a.authorize, a.rateLimitTenant(limiter))
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)

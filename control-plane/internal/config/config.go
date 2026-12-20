@@ -54,11 +54,23 @@ type Config struct {
 	MetricsEnabled bool
 	// MetricsListenAddr, when non-empty, exposes /metrics on a dedicated
 	// listener for every control-plane process (including worker-only modes).
+	// The API listener then answers 404 for /metrics so there is a single
+	// metrics surface.
 	MetricsListenAddr string
 	// Per-identity API rate limiting. RateLimitRPS=0 disables limiting;
 	// RateLimitBurst=0 defaults to max(1, RateLimitRPS*2).
 	RateLimitRPS   int
 	RateLimitBurst int
+	// Per-client-IP rate limiting for /auth/* (login/session/logout).
+	// AuthRateLimitRPS=0 disables; a non-positive burst defaults to
+	// max(1, AuthRateLimitRPS*2).
+	AuthRateLimitRPS   int
+	AuthRateLimitBurst int
+	// ActorResponseMaxBytes bounds JSON response bodies read from the Actor
+	// /submissions/:id endpoint; reading past it fails instead of truncating.
+	ActorResponseMaxBytes int64
+	// DatabaseMaxConns is the pgx pool size per control-plane process.
+	DatabaseMaxConns int
 }
 
 func Load() (Config, error) {
@@ -121,6 +133,28 @@ func Load() (Config, error) {
 	cfg.SessionCookieSecure, err = cookieSecureMode("CONTROL_SESSION_COOKIE_SECURE", "auto")
 	if err != nil {
 		return Config{}, err
+	}
+	cfg.ActorResponseMaxBytes, err = positiveInt64("CONTROL_ACTOR_RESPONSE_MAX_BYTES", 8<<20)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.DatabaseMaxConns, err = positiveInt("CONTROL_DB_MAX_CONNS", 16)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AuthRateLimitRPS, err = nonNegativeInt("CONTROL_AUTH_RATE_LIMIT_RPS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AuthRateLimitBurst, err = nonNegativeInt("CONTROL_AUTH_RATE_LIMIT_BURST", 10)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.AuthRateLimitRPS > 0 && cfg.AuthRateLimitBurst == 0 {
+		cfg.AuthRateLimitBurst = cfg.AuthRateLimitRPS * 2
+		if cfg.AuthRateLimitBurst < 1 {
+			cfg.AuthRateLimitBurst = 1
+		}
 	}
 	cfg.RateLimitRPS, err = nonNegativeInt("CONTROL_RATE_LIMIT_RPS", 0)
 	if err != nil {
@@ -245,6 +279,38 @@ func nonNegativeInt(name string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s must be a non-negative integer", name)
 	}
 	return parsed, nil
+}
+
+func positiveInt(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return parsed, nil
+}
+
+func positiveInt64(name string, fallback int64) (int64, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return parsed, nil
+}
+
+// APIMetricsDisabled reports whether the API listener must answer 404 for
+// GET /metrics. Metrics are served on the API listener only when no dedicated
+// metrics listener is configured; CONTROL_METRICS_ENABLED=false always
+// disables metrics.
+func (c Config) APIMetricsDisabled() bool {
+	return !c.MetricsEnabled || c.MetricsListenAddr != ""
 }
 
 func hostname() string {

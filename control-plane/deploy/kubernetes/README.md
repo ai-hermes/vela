@@ -244,7 +244,8 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 `control-plane-config` sets `CONTROL_RATE_LIMIT_RPS=50` and
 `CONTROL_RATE_LIMIT_BURST=100` for the API deployments. Limits apply only to
 authenticated `/v1/*` (per tenant) and `/admin/v1/*` (shared admin bucket);
-`/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, and `/auth/*` are exempt.
+`/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, and `/auth/*` are exempt
+from these tenant/admin buckets.
 Exceeded buckets return `429 {"error":"rate limit exceeded"}` with
 `Retry-After` and `X-RateLimit-*` headers. Defaults in code are `0`/`0`
 (disabled); `CONTROL_RATE_LIMIT_BURST=0` uses `max(1, rps*2)`. Counters are
@@ -252,6 +253,20 @@ in-memory per API replica: with `control-plane-api` at 2 replicas each replica
 enforces the configured rate independently (effectively 2x aggregate capacity)
 and there is no Redis/DB dependency. Lower the values if you need a tighter
 effective cluster rate.
+
+`/auth/*` has its own token bucket keyed by client IP (brute-force protection
+for login): `CONTROL_AUTH_RATE_LIMIT_RPS` (default `5`, `0` disables) and
+`CONTROL_AUTH_RATE_LIMIT_BURST` (default `10`; `0` uses `max(1, rps*2)`). It
+is independent from the tenant/admin buckets, so exhausting logins never
+blocks normal API traffic (and vice versa). The gateway must set/overwrite
+`X-Forwarded-For` (`gateway.yaml` does) or restrict trusted proxies, otherwise
+a client can spoof the bucket key.
+
+`CONTROL_DB_MAX_CONNS` (default `16`, must be >0) sets the pgx pool per process.
+The lab ConfigMap sets `CONTROL_DB_MAX_CONNS=12`: 6 long-lived processes ×
+(12 pool + 1 listener) ≈ 78 connections, leaving headroom under PostgreSQL's
+default `max_connections=100`. Raise PostgreSQL `max_connections` before
+raising this value.
 
 `GET /openapi.yaml` serves the embedded OpenAPI document without auth. Every
 response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
@@ -391,11 +406,12 @@ NetworkPolicies):
 
 - ServiceAccount `prometheus` + ClusterRole/ClusterRoleBinding with minimal
   `get/list/watch` on `pods`, `services`, `endpoints` (pod SD needs pods).
-- ConfigMap `prometheus-config`: `vela-api` scrapes
-  `control-plane.vela-control-plane.svc.cluster.local:8080/metrics`;
-  `vela-workers` uses pod SD in `vela-control-plane` for pods labeled
-  `app=vela-control-plane` with `component in dispatcher|reconciler|relay`
-  on port 9090; plus Prometheus self-scrape.
+- ConfigMap `prometheus-config`: `vela-api` and `vela-workers` both use pod SD
+  in `vela-control-plane` for pods labeled `app=vela-control-plane` on the
+  dedicated metrics port 9090 (`vela-api` keeps `component=api`, `vela-workers`
+  keeps `component in dispatcher|reconciler|relay`); plus Prometheus
+  self-scrape. The API main port 8080 is not scraped because it returns `404`
+  for `/metrics` when a dedicated listener is configured.
 - ConfigMap `vela-alert-rules`: 14 rules (capacity/quota/provisioning failures
   and latency, actor lost, suspend/resume/egress/delete/reset failures,
   dispatch failures/deferred, HTTP 5xx ratio, target down).
@@ -407,7 +423,7 @@ NetworkPolicies):
 - Service `prometheus:9090` (ClusterIP) and NetworkPolicies: `default-deny`,
   `allow-dns`, `allow-prometheus-ingress` (TCP 9090, lab from 0.0.0.0/0 for
   port-forward/UI; restrict in production), `allow-prometheus-egress` (DNS,
-  TCP 8080/9090 to `vela-control-plane` pods labeled `app: vela-control-plane`,
+  TCP 9090 to `vela-control-plane` pods labeled `app: vela-control-plane`,
   and self 9090).
 
 `control-plane.yaml` was tightened accordingly: `allow-api` keeps 8080 open
@@ -593,7 +609,9 @@ retrying forever.
 `control-plane-config` sets `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`;
 every control-plane Deployment exposes container port `metrics` (9090) and its
 NetworkPolicy allows ingress to 9090 **only from the `vela-monitoring`
-namespace** (`kubernetes.io/metadata.name: vela-monitoring`). `/metrics` on the
-API port (8080) remains available. Deploy `monitoring.yaml` (see below) or
-allow your own monitoring namespace in the four `allow-*` NetworkPolicies. See
-`docs/observability.md` and `docs/operations-runbook.md`.
+namespace** (`kubernetes.io/metadata.name: vela-monitoring`). With the
+dedicated listener configured, the API main port (8080) answers `404` for
+`/metrics`, so scrape 9090 on every component (api included). Deploy
+`monitoring.yaml` (see below) or allow your own monitoring namespace in the
+four `allow-*` NetworkPolicies. See `docs/observability.md` and
+`docs/operations-runbook.md`.

@@ -151,6 +151,29 @@ func (a API) buildRateLimiter() *RateLimiter {
 	return NewRateLimiter(a.RateLimitRPS, a.RateLimitBurst)
 }
 
+func (a API) buildAuthRateLimiter() *RateLimiter {
+	if a.AuthRateLimiter != nil {
+		return a.AuthRateLimiter
+	}
+	if a.AuthRateLimitRPS < 1 {
+		return nil
+	}
+	return NewRateLimiter(a.AuthRateLimitRPS, a.AuthRateLimitBurst)
+}
+
+// rateLimitAuth limits /auth/* (login, session, logout) per client IP. It is a
+// separate bucket map from the tenant/admin limits so login attempts never
+// consume the authenticated buckets and vice versa.
+func (a API) rateLimitAuth(limiter *RateLimiter) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if limiter == nil {
+			c.Next()
+			return
+		}
+		a.enforceRateLimit(c, limiter, "auth:"+c.ClientIP())
+	}
+}
+
 // rateLimitTenant limits /v1/* per authenticated tenant. Bearer keys and
 // browser sessions of the same tenant share one bucket because the key is the
 // authenticated tenant ID, not the credential.

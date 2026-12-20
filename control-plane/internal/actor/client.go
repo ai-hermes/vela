@@ -44,12 +44,21 @@ type Client struct {
 	http     *http.Client
 	stream   *http.Client
 	expected *domain.Binding
+	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
+	// A zero value falls back to defaultResponseMaxBytes.
+	maxResponseBytes int64
 }
 
 type Submission struct {
 	SubmissionID int64  `json:"submissionId"`
 	RequestID    string `json:"requestId"`
 }
+
+// defaultResponseMaxBytes bounds Actor JSON bodies when no explicit limit is
+// configured. It is deliberately generous: results carry the full harness
+// payload, so the goal is to fail loudly on runaway responses rather than to
+// silently truncate legitimate ones.
+const defaultResponseMaxBytes int64 = 8 << 20
 
 func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration, routerTLS *RouterTLS) (*Client, error) {
 	if timeout <= 0 {
@@ -97,7 +106,9 @@ func NewClient(routerAddr, target, baseURL, token string, timeout time.Duration,
 		// SSE responses can stay open far longer than a normal request. The
 		// streaming client shares the mTLS CONNECT transport but has no
 		// overall request deadline; callers cancel through the context.
-		stream: &http.Client{Transport: transport, Timeout: 0, CheckRedirect: redirect},
+		stream:           &http.Client{Transport: transport, Timeout: 0, CheckRedirect: redirect},
+		expected:         nil,
+		maxResponseBytes: defaultResponseMaxBytes,
 	}, nil
 }
 
@@ -220,15 +231,15 @@ func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage
 		return nil, "", err
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if err != nil {
-		return nil, "", err
-	}
 	if response.StatusCode == http.StatusNotFound {
 		return nil, "", fmt.Errorf("%w: %d", ErrSubmissionNotFound, response.StatusCode)
 	}
 	if response.StatusCode/100 != 2 {
 		return nil, "", fmt.Errorf("actor query returned %d", response.StatusCode)
+	}
+	raw, err := readResponseBody(response.Body, c.responseMaxBytes())
+	if err != nil {
+		return nil, "", err
 	}
 	var envelope struct {
 		Status string `json:"status"`
@@ -237,6 +248,28 @@ func (c *Client) Query(ctx context.Context, submissionID int64) (json.RawMessage
 		return nil, "", err
 	}
 	return raw, envelope.Status, nil
+}
+
+// responseMaxBytes resolves the configured response body limit.
+func (c *Client) responseMaxBytes() int64 {
+	if c.maxResponseBytes > 0 {
+		return c.maxResponseBytes
+	}
+	return defaultResponseMaxBytes
+}
+
+// readResponseBody reads at most limit bytes and fails explicitly when the
+// body is larger, instead of silently truncating it. It reads one extra byte
+// to detect the overflow.
+func readResponseBody(body io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("actor response exceeds %d bytes", limit)
+	}
+	return raw, nil
 }
 
 func connect(ctx context.Context, conn net.Conn, target, authority string) (net.Conn, error) {

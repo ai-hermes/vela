@@ -157,7 +157,7 @@ is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
   without authentication (`Content-Type: application/yaml; charset=utf-8`,
   `Cache-Control: no-store`). The source lives at
   `internal/api/openapi.yaml` and is updated with the API.
-- **Rate limiting** (default disabled): `CONTROL_RATE_LIMIT_RPS` is the
+- **Rate limiting** (tenant/admin default disabled): `CONTROL_RATE_LIMIT_RPS` is the
   per-identity token refill rate (tokens/second; `0` = disabled; negative or
   non-integer fails startup). `CONTROL_RATE_LIMIT_BURST` is the bucket
   capacity (`0` = default `max(1, rps*2)`; negative or non-integer fails
@@ -165,7 +165,8 @@ is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
   `tenantId`, shared by bearer keys and console cookies of that tenant) and
   `/admin/v1/*` (one shared admin bucket for the admin token and admin
   cookie). `/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, and `/auth/*`
-  are exempt; `401` authentication failures happen before rate limiting.
+  are exempt from these buckets; `401` authentication failures happen before
+  rate limiting.
   Exceeding a bucket returns `429 {"error":"rate limit exceeded"}` with
   `Retry-After: 1` and `X-RateLimit-Limit` / `X-RateLimit-Remaining` /
   `X-RateLimit-Reset` headers. Buckets are in-memory **per API instance**:
@@ -173,6 +174,18 @@ is stored; session and CSRF tokens are never logged. Cookies are `HttpOnly`,
   configured rate independently and no Redis/DB dependency is added. Idle
   buckets are evicted to bound memory. The Kubernetes ConfigMap sets
   `CONTROL_RATE_LIMIT_RPS=50`, `CONTROL_RATE_LIMIT_BURST=100`.
+- **Login rate limiting** (default enabled): `/auth/*` (login, session, logout)
+  has a separate token bucket keyed by **client IP**, configured with
+  `CONTROL_AUTH_RATE_LIMIT_RPS` (default `5`, `0` = disabled; negative or
+  non-integer fails startup) and `CONTROL_AUTH_RATE_LIMIT_BURST` (default
+  `10`; `0` = default `max(1, rps*2)`; negative or non-integer fails
+  startup). It throttles brute-force credential guessing independently from
+  the tenant/admin buckets (a login attempt never consumes those, and vice
+  versa). Exceeding it returns `429` with `Retry-After` and the same
+  `X-RateLimit-*` headers. `ClientIP()` follows `X-Forwarded-For` when the
+  connection peer is trusted, so a reverse proxy must set/overwrite that
+  header rather than appending untrusted values. The Kubernetes ConfigMap
+  sets `CONTROL_AUTH_RATE_LIMIT_RPS=5`, `CONTROL_AUTH_RATE_LIMIT_BURST=10`.
 - **Security headers**: all responses set `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and
   `Content-Security-Policy: frame-ancestors 'none'`.
@@ -277,11 +290,13 @@ plaintext issuance responses in ordinary application logs.
 
 ### Observability (metrics + audit)
 
-- Prometheus metrics: `GET /metrics` on the API listener (`CONTROL_LISTEN_ADDR`)
-  and, when `CONTROL_METRICS_LISTEN_ADDR` is set (e.g. `0.0.0.0:9090`), on a
-  dedicated listener in every control-plane process so dispatcher/reconciler/
-  relay worker metrics are scrapeable. `CONTROL_METRICS_ENABLED=false` disables
-  both (`404`). See [docs/observability.md](../docs/observability.md) for the
+- Prometheus metrics: `GET /metrics` is served on exactly one surface. When
+  `CONTROL_METRICS_LISTEN_ADDR` is set (e.g. `0.0.0.0:9090`), a dedicated
+  listener in every control-plane process owns `/metrics`, and the API listener
+  (`CONTROL_LISTEN_ADDR`, port 8080) answers `404` so a scraper cannot pick up a
+  per-process view by mistake. Without a dedicated listener the API listener
+  serves `/metrics` as before. `CONTROL_METRICS_ENABLED=false` disables both
+  (`404`). See [docs/observability.md](../docs/observability.md) for the
   full metric catalog and PromQL examples.
 - Audit log: structured JSON log lines with `audit: true`, `audit_event`,
   `audit_result` for admin mutations, session events, and dedicated actor
@@ -290,6 +305,18 @@ plaintext issuance responses in ordinary application logs.
 - Kubernetes manifests set `CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`, expose
   container port `metrics` (9090), and allow ingress to 9090; restrict that
   port to your monitoring system in production.
+
+### Database connection pool
+
+`CONTROL_DB_MAX_CONNS` (default `16`, must be >0) sets the pgx pool size for
+**each** control-plane process. The deployment runs 6 long-lived processes
+(2 API, 2 dispatcher, 1 relay, 1 reconciler); each also opens one extra
+connection for the PostgreSQL listener, so peak connections are roughly
+`processes × (CONTROL_DB_MAX_CONNS + 1)`. Size PostgreSQL's `max_connections`
+accordingly or lower the value. `MinConns` stays `1`, idle connections are
+reclaimed after 5 minutes. The Kubernetes ConfigMap sets
+`CONTROL_DB_MAX_CONNS=12` (≈ 6×13 = 78, leaving headroom under the default
+`max_connections=100`).
 
 ## Dedicated actors
 
@@ -489,6 +516,10 @@ router serves no traffic at all.
 Neither URLs nor filesystem paths are accepted by registration. Credentials
 are resolved at startup, never from DB values. For Actor credential rotation,
 update the referenced Secret and restart API/Dispatcher/Reconciler.
+`CONTROL_ACTOR_RESPONSE_MAX_BYTES` (default `8MiB`, must be >0) bounds JSON
+bodies read from the Actor `/submissions/:id` endpoint; a response that
+exceeds it fails with an explicit `actor response exceeds N bytes` error
+instead of being silently truncated.
 The Resolver caches at most 128 clients and closes idle connections on
 eviction/shutdown. A failed readiness check also closes idle connections so
 the next attempt reconnects. Actor UID/Harness mismatch is fail-closed:

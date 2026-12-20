@@ -19,7 +19,9 @@ info:
 
     Rate limiting is optional (disabled by default). When enabled it applies
     only to authenticated `/v1/*` (per tenant) and `/admin/v1/*` (one shared
-    admin bucket). Exceeding it returns `429 {"error":"rate limit exceeded"}`
+    admin bucket). `/auth/*` has a separate, per-client-IP bucket that is
+    enabled by default (`CONTROL_AUTH_RATE_LIMIT_RPS`, default `5`).
+    Exceeding any bucket returns `429 {"error":"rate limit exceeded"}`
     with `Retry-After` and `X-RateLimit-Limit` / `X-RateLimit-Remaining` /
     `X-RateLimit-Reset`.
 servers:
@@ -64,7 +66,9 @@ paths:
       summary: Prometheus metrics
       description: |
         Prometheus text exposition. Returns `404 {"error":"metrics are disabled"}`
-        when `CONTROL_METRICS_ENABLED=false` on the API listener. Not rate limited.
+        when `CONTROL_METRICS_ENABLED=false`, or when a dedicated metrics
+        listener is configured via `CONTROL_METRICS_LISTEN_ADDR` (metrics are
+        then served only on that listener). Not rate limited.
       security: []
       responses:
         '200':
@@ -100,7 +104,8 @@ paths:
       description: |
         Exchanges a tenant API key for a server-side session. Sets
         `Set-Cookie: vela_tenant_session=<opaque>; Path=/; HttpOnly; SameSite=Lax; Max-Age=...`
-        (`Secure` when configured/TLS). Never rate limited.
+        (`Secure` when configured/TLS). Rate limited per client IP when
+        `CONTROL_AUTH_RATE_LIMIT_RPS > 0` (default `5`).
       security: []
       requestBody:
         required: true
@@ -119,6 +124,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /auth/admin/login:
@@ -127,7 +134,8 @@ paths:
       summary: Log in an admin browser session
       description: |
         Exchanges the admin token for a server-side session. Sets
-        `Set-Cookie: vela_admin_session=<opaque>; ...`. Never rate limited.
+        `Set-Cookie: vela_admin_session=<opaque>; ...`. Rate limited per client
+        IP when `CONTROL_AUTH_RATE_LIMIT_RPS > 0` (default `5`).
       security: []
       requestBody:
         required: true
@@ -146,6 +154,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /auth/session:
@@ -154,7 +164,8 @@ paths:
       summary: Inspect current browser sessions
       description: |
         Always `200`. Invalid, expired, or revoked cookies are reported as
-        `null` and cleared. Never rate limited.
+        `null` and cleared. Rate limited per client IP when
+        `CONTROL_AUTH_RATE_LIMIT_RPS > 0` (default `5`).
       security: []
       responses:
         '200':
@@ -163,6 +174,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SessionResponse'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
   /auth/logout:
     post:
       tags: [auth]
@@ -170,7 +183,8 @@ paths:
       description: |
         Optional body `{"scope":"tenant"|"admin"|"all"}` (default `"all"`).
         Requires `X-CSRF-Token` matching any valid session in scope; when no
-        valid session is present logout is idempotent. Never rate limited.
+        valid session is present logout is idempotent. Rate limited per client
+        IP when `CONTROL_AUTH_RATE_LIMIT_RPS > 0` (default `5`).
       security: []
       requestBody:
         required: false
@@ -185,6 +199,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
   /v1/agents:
     get:
       tags: [tenant]

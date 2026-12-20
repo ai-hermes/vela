@@ -71,22 +71,42 @@ data:
       - /etc/prometheus/rules/*.yml
 
     scrape_configs:
-      # API metrics on the control-plane Service (port 8080, /metrics on the
-      # main HTTP listener). This job intentionally uses the ClusterIP
-      # Service; the separate 9090 listener on api pods is not scraped to
-      # avoid double counting API metrics.
+      # API metrics via pod discovery on the dedicated metrics listener (9090).
+      # The API main listener (8080) answers 404 for /metrics when a dedicated
+      # metrics listener is configured, so 8080 is intentionally not scraped.
       - job_name: vela-api
         metrics_path: /metrics
-        static_configs:
-          - targets:
-              - control-plane.vela-control-plane.svc.cluster.local:8080
-            labels:
-              component: api
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - vela-control-plane
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            regex: vela-control-plane
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_component]
+            regex: api
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_number]
+            regex: "9090"
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_container_port_number]
+            separator: ":"
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: instance
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_component]
+            target_label: component
 
       # Worker metrics (dispatcher/reconciler/relay) via pod discovery on the
       # dedicated metrics listener (9090). Only pods labeled
       # app=vela-control-plane with component in dispatcher|reconciler|relay
-      # are kept; api pods are excluded (they are covered by vela-api).
+      # are kept; api pods are covered by vela-api.
       - job_name: vela-workers
         metrics_path: /metrics
         kubernetes_sd_configs:
@@ -470,7 +490,8 @@ spec:
       app: prometheus
   policyTypes: [Egress]
   egress:
-    # Scrape API (8080) and worker metrics (9090) in vela-control-plane.
+    # Scrape control-plane metrics on the dedicated 9090 listener (api included
+    # and worker components alike; the API main port 8080 returns 404 for /metrics).
     - to:
         - namespaceSelector:
             matchLabels:
@@ -479,7 +500,6 @@ spec:
             matchLabels:
               app: vela-control-plane
       ports:
-        - {protocol: TCP, port: 8080}
         - {protocol: TCP, port: 9090}
     # Self-scrape (localhost:9090).
     - to:

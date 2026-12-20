@@ -204,6 +204,10 @@ data:
   CONTROL_METRICS_LISTEN_ADDR: 0.0.0.0:9090
   CONTROL_RATE_LIMIT_RPS: "50"
   CONTROL_RATE_LIMIT_BURST: "100"
+  CONTROL_AUTH_RATE_LIMIT_RPS: "5"
+  CONTROL_AUTH_RATE_LIMIT_BURST: "10"
+  # 6 long-lived processes × (12 pool + 1 listener) ≈ 78 < PostgreSQL max_connections=100.
+  CONTROL_DB_MAX_CONNS: "12"
 ---
 apiVersion: v1
 kind: ConfigMap
