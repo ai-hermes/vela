@@ -26,6 +26,7 @@ export function SessionPage() {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const messageCount = session?.messages.length ?? 0;
+  const contentRef = useRef<HTMLDivElement>(null);
 
   // Vela 模式：进入会话时按 aggregateId 拉取完整对话
   useEffect(() => {
@@ -41,10 +42,15 @@ export function SessionPage() {
   }, [mode, id, session?.hydrated, loadSession]);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !atBottom) return;
-    el.scrollTop = el.scrollHeight;
-  }, [messageCount, streaming, atBottom]);
+    const content = contentRef.current;
+    const viewport = scrollRef.current;
+    if (!content || !viewport) return;
+    const observer = new ResizeObserver(() => {
+      if (atBottom) viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [id, atBottom, messageCount]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -89,7 +95,7 @@ export function SessionPage() {
         className="scrollbar relative min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto w-full max-w-[920px] px-9 pt-2">
-          <div className="mx-auto w-full max-w-[848px]">
+          <div ref={contentRef} className="mx-auto w-full max-w-[848px]">
             {loading && messageCount === 0 ? (
               <div className="flex flex-col gap-3 py-6">
                 <Skeleton className="h-[22px] w-[40%]" />

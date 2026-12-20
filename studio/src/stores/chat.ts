@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { ApiError, listAgents, listRequests, submitRequest } from '@/api/client';
+import { ApiError, getRequest, listAgents, listRequests, submitRequest } from '@/api/client';
 import { streamRequestEvents } from '@/api/sse';
 import {
   isTerminalStatus,
@@ -48,6 +48,8 @@ interface ChatState {
 }
 
 let controller: AbortController | null = null;
+const activeStreams = new Map<string, AbortController>();
+const loadingSessions = new Set<string>();
 
 function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -225,12 +227,12 @@ export const useChatStore = create<ChatState>((set, get) => {
   ) => {
     const { applyBlocks } = streamHandlers(sessionId, messageId);
     if (error instanceof DOMException && error.name === 'AbortError') {
-      applyBlocks(lastBlocks, 'done');
+      applyBlocks([...lastBlocks, { type: 'notice', id: 'disconnected', text: '已停止接收更新，后台任务继续执行；刷新会话可恢复。', tone: 'info' }], 'done');
       return;
     }
     const message = errorText(error);
     applyBlocks(
-      [...lastBlocks, { type: 'failure', id: 'failure', kind: 'actor_failed', lastError: message }],
+      [...lastBlocks, { type: 'notice', id: 'connection-error', text: `无法接收更新：${message}。这不代表后台任务失败，刷新会话可恢复。`, tone: 'warning' }],
       'error',
     );
     set({ error: message });
@@ -285,18 +287,28 @@ export const useChatStore = create<ChatState>((set, get) => {
     requestId: string,
     signal: AbortSignal,
   ) => {
+    if (activeStreams.has(requestId)) return;
+    const subscription = new AbortController();
+    activeStreams.set(requestId, subscription);
+    const streamSignal = AbortSignal.any([signal, subscription.signal]);
     const { applyBlocks, finish, lastBlocks: getLast, setLast } = streamHandlers(sessionId, messageId);
+    let terminal = false;
+    let lastEventId: string | undefined;
     let seenTools: ProgressTool[] = [];
     try {
+      while (!streamSignal.aborted && !terminal) {
       await streamRequestEvents({
         requestId,
-        signal,
+        signal: streamSignal,
+        lastEventId,
         onProgress: (progress: ProgressSnapshot) => {
           seenTools = mergeTools(seenTools, progress.tools);
           applyBlocks(progressBlocks({ ...progress, tools: seenTools }), 'streaming');
         },
-        onEvent: (next: VelaRequest) => {
+        onEvent: (next: VelaRequest, eventId?: string) => {
+          if (eventId) lastEventId = eventId;
           if (isTerminalStatus(next.status)) {
+            terminal = true;
             finish(next);
             return;
           }
@@ -309,10 +321,34 @@ export const useChatStore = create<ChatState>((set, get) => {
             );
           }
         },
+      }).catch((error: unknown) => {
+        if (streamSignal.aborted || (error instanceof ApiError && [401, 403, 404].includes(error.status))) throw error;
+        // Transport failure is not an Actor failure. Reconcile with authoritative request state.
       });
+      if (terminal || streamSignal.aborted) break;
+      const current = await getRequest(requestId).then((response) => response.request).catch((error: unknown) => {
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) throw error;
+        return null;
+      });
+      if (current && isTerminalStatus(current.status)) {
+        terminal = true;
+        finish(current);
+        break;
+      }
+      applyBlocks([
+        ...getLast().filter((block) => block.type !== 'notice'),
+        { type: 'notice', id: 'connection', text: '连接中断，正在重新连接；服务端任务仍在执行。', tone: 'info' },
+      ], 'streaming');
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); };
+        const timer = setTimeout(() => { streamSignal.removeEventListener('abort', onAbort); resolve(); }, 1000);
+        streamSignal.addEventListener('abort', onAbort, { once: true });
+      });
+      }
     } catch (error) {
       handleStreamError(sessionId, messageId, error, getLast());
     } finally {
+      activeStreams.delete(requestId);
       clearStreaming(sessionId);
     }
   };
@@ -357,7 +393,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       listRequests({ limit: 100 }),
     ]);
     const mapped = agents.map(agentFromVela);
-    set({ agents: mapped, sessions: groupSessions(items), ready: true, error: null });
+    set((state) => ({ agents: mapped, sessions: groupSessions(items).map((session) => {
+      const loaded = state.sessions.find((item) => item.id === session.id && item.hydrated);
+      return loaded ?? session;
+    }), ready: true, error: null }));
     ensureAgent(mapped);
   };
 
@@ -384,6 +423,7 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     setMode: async (mode) => {
       controller?.abort();
+      for (const subscription of activeStreams.values()) subscription.abort();
       if (mode === 'mock') {
         set({
           mode: 'mock',
@@ -435,7 +475,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     loadSession: async (sessionId) => {
       if (get().mode !== 'vela') return;
       const existing = get().sessions.find((session) => session.id === sessionId);
-      if (existing?.hydrated) return;
+      if (existing?.hydrated || loadingSessions.has(sessionId)) return;
+      loadingSessions.add(sessionId);
       set({ loadingSessionId: sessionId });
       try {
         const { items } = await listRequests({ aggregateId: sessionId, limit: 100 });
@@ -452,6 +493,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       } catch (error) {
         set({ error: errorText(error) });
       } finally {
+        loadingSessions.delete(sessionId);
         set({ loadingSessionId: null });
       }
     },
@@ -513,6 +555,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     abort: () => {
+      for (const subscription of activeStreams.values()) subscription.abort();
       controller?.abort();
       controller = null;
     },

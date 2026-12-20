@@ -1,9 +1,9 @@
-import { ApiError } from './client';
-import { isTerminalStatus, type ProgressSnapshot, type VelaRequest } from './types';
-import { parseSSE } from './sse-parser';
+import { ApiError } from './client.ts';
+import { isTerminalStatus, type ProgressSnapshot, type VelaRequest } from './types.ts';
+import { parseSSE } from './sse-parser.ts';
 
 export { parseSSE };
-export type { SSEEvent } from './sse-parser';
+export type { SSEEvent } from './sse-parser.ts';
 
 export interface StreamRequestEventsOptions {
   requestId: string;
@@ -54,6 +54,7 @@ export async function streamRequestEvents(options: StreamRequestEventsOptions): 
   }
   if (!response.body) throw new ApiError(response.status, 'SSE 响应没有可读流');
 
+  let lastSeq = -1;
   for await (const event of parseSSE(response.body)) {
     if (event.event === 'progress') {
       if (!options.onProgress) continue;
@@ -63,6 +64,8 @@ export async function streamRequestEvents(options: StreamRequestEventsOptions): 
       } catch {
         continue;
       }
+      if (!Number.isInteger(progress.seq) || progress.seq <= lastSeq) continue;
+      lastSeq = progress.seq;
       options.onProgress(progress);
       continue;
     }
