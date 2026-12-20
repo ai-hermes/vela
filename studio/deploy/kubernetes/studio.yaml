@@ -1,0 +1,407 @@
+# Vela Studio cluster deployment (BFF + dedicated PostgreSQL).
+#
+# Studio is a single Node BFF image (`node server/index.ts`). When
+# STUDIO_STATIC_DIR is set the same process also serves the built SPA, so one
+# Deployment exposes both /api/* and the static files on port 8787. It owns a
+# dedicated PostgreSQL (schema `studio`) and proxies tenant traffic to the
+# control-plane API.
+#
+# Third-party / environment-specific configuration is injected at runtime, not
+# baked into the image:
+#   - ConfigMap `studio-config`     non-secret env for every deployment.
+#   - ConfigMap `studio-bundle`     the runtime JSON bundle
+#                                   (`/etc/studio/studio.config.json`,
+#                                   selected with STUDIO_CONFIG_FILE). It must
+#                                   be valid JSON; `{}` below is the empty
+#                                   placeholder. Operators replace it with a
+#                                   flat JSON map of env-name -> value for
+#                                   OIDC/Dex, control-plane address, etc.
+#   - Secret `studio-secrets`       the only place for secret material
+#                                   (pg-password, vela-tenant-key,
+#                                   STUDIO_OIDC_CLIENT_SECRET, ...). It is
+#                                   created out of band; see
+#                                   `studio-secrets.example.yaml` and
+#                                   `README.md`. Never commit real values.
+#
+# Precedence (as implemented by the BFF bundle loader): explicit process env
+# (this manifest + envFrom ConfigMap) wins over the bundle. Put a key in the
+# bundle only when it is not already set in `studio-config`/env.
+#
+# Lab access:
+#   kubectl --context kind-substrate -n vela-studio port-forward svc/studio 5174:80
+#   open http://localhost:5174
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vela-studio
+  labels:
+    kubernetes.io/metadata.name: vela-studio
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: studio-config
+  namespace: vela-studio
+data:
+  # Dedicated schema: Studio migrations never touch the control-plane `vela.*`.
+  STUDIO_DB_SCHEMA: "studio"
+  # Control-plane Service (`control-plane.vela-control-plane.svc`, port 8080).
+  VELA_CONTROL_URL: "http://control-plane.vela-control-plane.svc.cluster.local:8080"
+  # Lab is a single-tenant bridge; the browser session tenantId must match it.
+  # Production multi-tenant deployments leave this unset (or set per instance).
+  VELA_TENANT_ID: "vela"
+  # Keep reads public; only writes require a tenant session.
+  STUDIO_REQUIRE_AUTH: "false"
+  # `off` disables the in-process scheduler (only one replica should schedule).
+  STUDIO_SCHEDULER: "on"
+  # Body cap for /api/* proxied to the control plane, in bytes (1 MiB).
+  VELA_PROXY_MAX_BYTES: "1048576"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: studio-bundle
+  namespace: vela-studio
+data:
+  # Empty but valid bundle placeholder. Replace with a flat JSON map of
+  # env-name -> string, e.g.:
+  #   {
+  #     "STUDIO_AUTH_MODE": "oidc",
+  #     "STUDIO_OIDC_ISSUER": "https://dex.example.com/dex",
+  #     "STUDIO_OIDC_CLIENT_ID": "vela-studio",
+  #     "STUDIO_PUBLIC_URL": "https://studio.example.com",
+  #     "STUDIO_OIDC_ALLOWED_EMAILS": "ops@example.com",
+  #     "STUDIO_OIDC_ALLOWED_GROUPS": "vela-operators"
+  #   }
+  # Secrets (e.g. STUDIO_OIDC_CLIENT_SECRET) belong in `studio-secrets`, not
+  # here. See studio-bundle.example.yaml for a full example.
+  studio.config.json: "{}"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: studio-postgres-data
+  namespace: vela-studio
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName intentionally empty: use the cluster default (local-path).
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: studio-postgres
+  namespace: vela-studio
+spec:
+  replicas: 1
+  # ReadWriteOnce volume: a rolling update would start a second pod that cannot
+  # lock the data directory. Recreate avoids that (see the Prometheus fix in
+  # control-plane/deploy/kubernetes/monitoring.yaml).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: studio-postgres
+  template:
+    metadata:
+      labels:
+        app: studio-postgres
+    spec:
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          # Same vendor image/digest as the control-plane PostgreSQL. No TLS:
+          # this is a namespace-local lab database, reached only over the
+          # cluster network by the `studio` pod.
+          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          imagePullPolicy: Always
+          env:
+            - name: POSTGRES_USER
+              value: vela
+            - name: POSTGRES_DB
+              value: vela
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: pg-password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, vela, -d, vela]
+            initialDelaySeconds: 3
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: studio-postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: studio-postgres
+  namespace: vela-studio
+spec:
+  selector:
+    app: studio-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: studio
+  namespace: vela-studio
+  labels:
+    app: studio
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: studio
+  template:
+    metadata:
+      labels:
+        app: studio
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # The node image (node:24-*) ships a `node` user at uid/gid 1000.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: studio
+          # Placeholder: the main agent / CI replaces this with the ghcr
+          # digest or the server-local mirror (localhost:5001/vela/vela-studio).
+          image: ghcr.io/ai-hermes/vela-studio:main
+          imagePullPolicy: Always
+          envFrom:
+            # STUDIO_DB_SCHEMA, VELA_CONTROL_URL, VELA_TENANT_ID,
+            # STUDIO_REQUIRE_AUTH, STUDIO_SCHEDULER, VELA_PROXY_MAX_BYTES.
+            - configMapRef:
+                name: studio-config
+          env:
+            - name: PORT
+              value: "8787"
+            - name: HOST
+              value: "0.0.0.0"
+            # Serve the built SPA from the same process (single-image hosting).
+            - name: STUDIO_STATIC_DIR
+              value: "/app/dist"
+            # Runtime bundle mount (empty `{}` until an operator replaces it).
+            - name: STUDIO_CONFIG_FILE
+              value: "/etc/studio/studio.config.json"
+            # Password first: DATABASE_URL below interpolates $(PG_PASSWORD).
+            # Use a URL-safe (alphanumeric) password, since Kubernetes does not
+            # URL-encode the substitution. Alternatively store a full
+            # `database-url` key in `studio-secrets` and drop PG_PASSWORD.
+            - name: PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: pg-password
+            - name: DATABASE_URL
+              value: "postgresql://vela:$(PG_PASSWORD)@studio-postgres.vela-studio.svc.cluster.local:5432/vela"
+            # Server-side tenant key: scheduler auto-trigger / artifacts sync.
+            - name: VELA_TENANT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: vela-tenant-key
+            # Optional: only needed in OIDC mode. The non-secret OIDC settings
+            # arrive via the bundle; the client secret stays in the Secret.
+            - name: STUDIO_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: STUDIO_OIDC_CLIENT_SECRET
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8787
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            runAsUser: 1000
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: bundle
+              mountPath: /etc/studio
+              readOnly: true
+      volumes:
+        - name: bundle
+          configMap:
+            name: studio-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: studio
+  namespace: vela-studio
+  labels:
+    app: studio
+spec:
+  type: ClusterIP
+  selector:
+    app: studio
+  # Port 80 keeps the Service stable for a future gateway/Ingress; the BFF
+  # listens on 8787 and `kubectl port-forward svc/studio 5174:80` also works.
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: vela-studio
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: vela-studio
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-studio-ingress
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio
+  policyTypes: [Ingress]
+  ingress:
+    # Lab: the control-plane nginx gateway (vela-control-plane namespace,
+    # `app: gateway`) may front Studio on the Service port 80 and the container
+    # port 8787. Production: route through an Ingress/LB with TLS and replace
+    # this source with the ingress-controller / monitoring source range.
+    # `kubectl port-forward svc/studio` keeps working (kubelet proxies into the
+    # pod network namespace, which NetworkPolicy does not filter).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-control-plane
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 8787}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-studio-egress
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio
+  policyTypes: [Egress]
+  egress:
+    # DNS is covered by the namespace-wide allow-dns policy.
+    # Dedicated PostgreSQL in this namespace.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: studio-postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    # Control-plane API (tenant requests, session resolution, proxy). OIDC
+    # deployments also need egress to the bundle-configured issuer host.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-control-plane
+          podSelector:
+            matchLabels:
+              app: vela-control-plane
+              component: api
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-studio-postgres
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: studio
+      ports:
+        - {protocol: TCP, port: 5432}

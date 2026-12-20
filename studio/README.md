@@ -17,8 +17,47 @@ npm install
 npm run server       # 后端 http://127.0.0.1:8787（PostgreSQL + 自动迁移）
 npm run dev          # 前端 http://localhost:5174（/api/studio → 后端，/api → Vela 控制面）
 npm run build        # tsc --noEmit && vite build
-npm test             # 59 个用例（前端纯函数 + 后端 API）；后端用例需要 STUDIO_TEST_DATABASE_URL
+npm test             # 78 个用例（前端纯函数 + 后端 API + 静态/配置）；后端用例需要 STUDIO_TEST_DATABASE_URL
 ```
+
+## 单镜像运行（BFF + SPA）
+
+`studio/Dockerfile` 是一个多阶段镜像：build 阶段 `npm ci` + `vite build` 产出 `dist/`，runtime 阶段只带 `node_modules`（prune 掉 devDeps）、`server/`（含 `server/migrations/**`）、`dist/` 与 `package.json`，以非 root 的 `node` 用户启动。
+
+```bash
+docker build -t vela-studio studio
+docker run --rm -p 8787:8787 \
+  -e DATABASE_URL=postgresql://vela:local-vela-only@host:5432/vela \
+  -e VELA_CONTROL_URL=http://control-plane:8080 \
+  vela-studio
+```
+
+镜像默认 `STUDIO_STATIC_DIR=/app/dist`、`PORT=8787`、`HOST=0.0.0.0`、`STUDIO_DB_SCHEMA=studio`，`CMD ["node","server/index.ts"]`。BFF 同时托管 SPA：`/api/*`、`/healthz`、`/studio/*`、`/console/*` 保持原路由，其余路径回落 `index.html`（`/assets/*` 长缓存、HTML `no-cache`）。不设置 `STUDIO_STATIC_DIR` 时行为与之前一致。
+
+## 配置 bundle（第三方配置）
+
+operator 可以把 OIDC/Dex、tenant、控制面地址等写进挂载的配置文件（ConfigMap/Secret），不用散装几十个 env：
+
+```json
+{
+  "STUDIO_OIDC_ISSUER": "https://dex.example.com",
+  "STUDIO_OIDC_CLIENT_ID": "vela-studio",
+  "STUDIO_OIDC_CLIENT_SECRET": "...",
+  "STUDIO_OIDC_ALLOWED_EMAILS": "ops@example.com",
+  "STUDIO_PUBLIC_URL": "https://studio.example.com",
+  "STUDIO_VELA_TENANT_ID": "tenant-a",
+  "VELA_TENANT_KEY": "acp_...",
+  "VELA_CONTROL_URL": "http://control-plane.vela.svc:8080",
+  "STUDIO_DB_SCHEMA": "studio"
+}
+```
+
+- `STUDIO_CONFIG_FILE`：单个 JSON 文件的绝对路径；`STUDIO_CONFIG_FILES`：逗号分隔的多个绝对路径，按顺序合并（后读覆盖先读）。
+- 文件是**扁平 JSON 对象**：key 为 env 名，value 为 string/number/boolean；非法 JSON、嵌套/数组/`null` value、相对路径会在启动时以清晰错误失败。
+- **优先级：进程已有的显式 env > bundle 文件**——bundle 只补缺省，不会覆盖已显式设置的 env。
+- 日志与异常**不打印任何 value**（`VELA_TENANT_KEY`、OIDC secret 不会进日志）。
+
+k8s 挂载建议：非敏感项放 ConfigMap，密钥/tenant key 放 Secret，分别 mount 成文件后用 `STUDIO_CONFIG_FILES` 指过去，例如 `/etc/vela/studio/config.json,/etc/vela/studio/secret.json`（secret 文件放后面以覆盖同名项）。路径必须是绝对路径，文件只读挂载即可。
 
 
 ## 数据源
@@ -45,7 +84,8 @@ npm test             # 59 个用例（前端纯函数 + 后端 API）；后端�
 ## 目录
 
 ```
-server/                     # BFF：app.ts 路由、db.ts 连接池+迁移、vela.ts 透传、
+server/                     # BFF：app.ts 路由、static.ts 静态 SPA、config.ts 配置 bundle、
+                            # db.ts 连接池+迁移、vela.ts 透传、
                             # routes/*、cron.ts、scheduler.ts、migrations/*.sql
 src/
   api/                      # client.ts / sse.ts / sse-parser.ts（Vela）/ studio.ts（BFF）
