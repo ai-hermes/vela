@@ -20,6 +20,7 @@ import type {
   ToolCallPage,
   ToolCallStatus,
 } from "../../protocol.js";
+import type { PersistenceError, StorageBackend } from "./storage.js";
 
 /** The harness label this adapter reports on `/capabilities`. */
 export const OPENAI_HARNESS = "openai-agents";
@@ -53,6 +54,17 @@ export interface OpenAIAdapterOptions {
   env?: NodeJS.ProcessEnv;
   /** Clock injection for deterministic tests. */
   now?: () => number;
+  /**
+   * Called whenever a durable write fails. Defaults to logging on stderr; a failed history/checkpoint
+   * write is never silent. Injected by tests and by a deployment that wants to alert on it.
+   */
+  onPersistenceError?: (failure: PersistenceError) => void;
+  /**
+   * Storage backend override (Phase 2 seam). Defaults to the local file backend rooted at
+   * `VELA_WORKSPACE_ROOT`; a future PG backend implements the same `WorkspaceStore`/`SessionStore`
+   * interfaces without changing the adapter.
+   */
+  storage?: StorageBackend;
 }
 
 /** Health snapshot. `state` mirrors the pi adapter lifecycle states. */
@@ -63,6 +75,8 @@ export interface AdapterHealth {
   model?: string;
   api?: OpenAIAdapterApi;
   baseURL?: string;
+  /** Last persistence failure, if any; present so a failed durable write is observable, not silent. */
+  lastPersistenceError?: { operation: string; message: string };
 }
 
 export interface SubmitResult {

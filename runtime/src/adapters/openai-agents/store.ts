@@ -1,24 +1,32 @@
 /**
- * Local durable directory persistence for the OpenAI adapter (stage 1 of decision E①).
+ * Local durable directory persistence for the OpenAI adapter (Phase 2).
  *
  * Layout (root = `VELA_WORKSPACE_ROOT` or `$HOME/workspace`):
  *
  *   <root>/<conversationId>/                     tool working directory (cwd for the agent)
  *   <root>/<conversationId>/.openai-agents/
- *     session.jsonl                              SDK conversation memory (one item per line)
+ *     session.jsonl                              conversation history (one AgentInputItem per line)
  *     submissions.json                           every admitted submission
  *     tools.jsonl                                one retained tool record per line
- *     runs/<submissionId>.state.json             serialized RunState (best-effort, not resumed)
+ *     runs/<submissionId>.state.json             serialized RunState checkpoint (resumable)
  *   <root>/.openai-agents/conversations.json     aggregateId -> conversationId
+ *   <root>/.openai-agents/submissions-index.json submissionId -> conversationId (+ nextId)
  *
- * Every write is a temp-file + `rename` (atomic on the same filesystem) under a per-path async
- * mutex, so a reader never sees a half-written file and concurrent appends do not interleave.
- * A corrupt file throws with its path instead of being silently dropped.
+ * Every write is a temp-file + `fsync` + `rename` (durable on the same filesystem) under a per-path
+ * async mutex, so a reader never sees a half-written file and concurrent appends do not interleave.
+ *
+ * Fault tolerance: a JSONL file whose final line was truncated by a crash (no trailing newline and
+ * unparseable) is recovered by dropping the partial tail and rewriting the surviving records;
+ * a *complete* corrupt line still throws with its path/line instead of being silently dropped.
+ * These are the {@link FileWorkspaceStore} / {@link FileSessionStore} implementations of the
+ * transport-neutral {@link WorkspaceStore} / {@link SessionStore} interfaces in `storage.js`, which
+ * is the seam a future PostgreSQL backend implements (see the design doc §0.9).
  */
 
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ToolCallRecord } from "../../protocol.js";
+import type { SessionStore as SessionStorePort, WorkspaceStore as WorkspaceStorePort } from "./storage.js";
 import type { SubmissionRecord } from "./types.js";
 
 /** Per-path async mutex. `run` serializes overlapping calls for the same key. */
@@ -45,13 +53,38 @@ async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
 
+/** Best-effort directory fsync so a `rename` survives a power loss. Unsupported on some platforms. */
+async function fsyncDir(path: string): Promise<void> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, "r");
+    await handle.sync();
+  } catch {
+    /* directory fsync is a durability nicety, never a hard failure */
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Atomically replace `path` with `content`: write a sibling temp file, `fsync` it, `rename` over the
+ * target, then best-effort `fsync` the directory. A concurrent reader either sees the old or the new
+ * file, never a partial one.
+ */
 export async function atomicWrite(path: string, content: string): Promise<void> {
   await ensureDir(dirname(path));
   const temp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  let handle: FileHandle | undefined;
   try {
-    await writeFile(temp, content, "utf8");
+    handle = await open(temp, "w");
+    await handle.writeFile(content, "utf8");
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
     await rename(temp, path);
+    await fsyncDir(dirname(path));
   } catch (error) {
+    await handle?.close().catch(() => undefined);
     await unlink(temp).catch(() => undefined);
     throw error;
   }
@@ -103,6 +136,45 @@ export async function readJsonl<T>(path: string): Promise<T[]> {
   return out;
 }
 
+export interface JsonlReadResult<T> {
+  records: T[];
+  /** True when the file ended in a partial (unparseable) line with no trailing newline. */
+  truncatedTail: boolean;
+}
+
+/**
+ * Read a JSONL file, tolerating a crash-truncated final line. A partial tail (missing trailing
+ * newline and unparseable) is dropped, and with `heal: true` the file is atomically rewritten with
+ * only the surviving records. A complete but corrupt line still throws.
+ */
+export async function readJsonlTolerant<T>(
+  path: string,
+  options: { heal?: boolean } = {},
+): Promise<JsonlReadResult<T>> {
+  const text = await readIfExists(path);
+  if (text === undefined || text === "") return { records: [], truncatedTail: false };
+  const endsWithNewline = text.endsWith("\n");
+  const lines = text.split("\n");
+  const records: T[] = [];
+  let truncatedTail = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (line === "") continue;
+    try {
+      records.push(JSON.parse(line) as T);
+    } catch (error) {
+      const isLastSegment = index === lines.length - 1;
+      if (isLastSegment && !endsWithNewline) {
+        truncatedTail = true;
+        break;
+      }
+      throw new Error(`${path}:${index + 1} is corrupt: ${(error as Error).message}`);
+    }
+  }
+  if (truncatedTail && options.heal) await atomicWrite(path, serializeJsonl(records));
+  return { records, truncatedTail };
+}
+
 export function serializeJsonl(values: readonly unknown[]): string {
   return values.map((value) => JSON.stringify(value)).join("\n") + (values.length > 0 ? "\n" : "");
 }
@@ -124,7 +196,7 @@ export interface SubmissionIndex {
   entries: Record<string, string>;
 }
 
-export class WorkspaceStore {
+export class FileWorkspaceStore implements WorkspaceStorePort {
   private readonly lock = new KeyedLock();
 
   constructor(private readonly adapterRoot: string) {}
@@ -171,6 +243,14 @@ export class WorkspaceStore {
     const index = await readJsonFile<SubmissionIndex>(this.submissionsIndexFile);
     return index?.entries?.[String(submissionId)];
   }
+
+  async listSubmissionRefs(): Promise<Array<{ submissionId: number; conversationId: string }>> {
+    const index = await readJsonFile<SubmissionIndex>(this.submissionsIndexFile);
+    return Object.entries(index?.entries ?? {})
+      .map(([id, conversationId]) => ({ submissionId: Number(id), conversationId }))
+      .filter((entry) => Number.isSafeInteger(entry.submissionId))
+      .sort((a, b) => a.submissionId - b.submissionId);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -182,7 +262,7 @@ export interface StoredToolCall {
   record: ToolCallRecord;
 }
 
-export class ConversationStore {
+export class FileSessionStore implements SessionStorePort {
   private readonly lock = new KeyedLock();
   readonly stateDir: string;
   readonly sessionFile: string;
@@ -217,14 +297,23 @@ export class ConversationStore {
   }
 
   async upsertSubmission(record: SubmissionRecord): Promise<void> {
+    await this.updateSubmission(record);
+  }
+
+  async updateSubmission(
+    record: SubmissionRecord,
+    options: { onlyIfActive?: boolean } = {},
+  ): Promise<boolean> {
     await this.ensure();
-    await this.lock.run(this.submissionsFile, async () => {
+    return this.lock.run(this.submissionsFile, async () => {
       const records = (await readJsonFile<SubmissionRecord[]>(this.submissionsFile)) ?? [];
       const at = records.findIndex((entry) => entry.submissionId === record.submissionId);
+      if (options.onlyIfActive && at >= 0 && records[at]!.status !== "running") return false;
       if (at >= 0) records[at] = record;
       else records.push(record);
       records.sort((a, b) => a.submissionId - b.submissionId);
       await writeJsonFile(this.submissionsFile, records);
+      return true;
     });
   }
 
@@ -241,14 +330,14 @@ export class ConversationStore {
   async appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void> {
     await this.ensure();
     await this.lock.run(this.toolsFile, async () => {
-      const records = await readJsonl<StoredToolCall>(this.toolsFile);
+      const { records } = await readJsonlTolerant<StoredToolCall>(this.toolsFile, { heal: true });
       records.push({ submissionId, record });
       await atomicWrite(this.toolsFile, serializeJsonl(records));
     });
   }
 
   async readToolRecords(submissionId: number): Promise<ToolCallRecord[]> {
-    const records = await readJsonl<StoredToolCall>(this.toolsFile);
+    const { records } = await readJsonlTolerant<StoredToolCall>(this.toolsFile, { heal: true });
     return records.filter((entry) => entry.submissionId === submissionId).map((entry) => entry.record);
   }
 
@@ -261,3 +350,6 @@ export class ConversationStore {
     return readIfExists(join(this.runsDir, `${submissionId}.state.json`));
   }
 }
+
+/** Legacy names kept so existing wiring/tests import the concrete file backend unchanged. */
+export { FileWorkspaceStore as WorkspaceStore, FileSessionStore as ConversationStore };

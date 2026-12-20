@@ -127,7 +127,7 @@ test("ready throws a 503 HttpError-named error when the harness is not configure
   }
 });
 
-test("prepareSleep maps an in-flight run to AdapterBusyError and wake maps unsupported to AdapterUnsupportedError", async () => {
+test("prepareSleep and wake both map an in-flight run to AdapterBusyError", async () => {
   const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
   const adapter = createOpenAIHarnessAdapter({
@@ -147,11 +147,11 @@ test("prepareSleep maps an in-flight run to AdapterBusyError and wake maps unsup
         return true;
       },
     );
-    // The admitted run is persisted as `running`, so wake refuses to resume it.
+    // Resuming alongside a live run would let two runs write the same submission.
     await assert.rejects(
       () => adapter.wake(),
       (error: unknown) => {
-        assert.equal((error as { name?: string }).name, "AdapterUnsupportedError");
+        assert.equal((error as { name?: string }).name, "AdapterBusyError");
         return true;
       },
     );

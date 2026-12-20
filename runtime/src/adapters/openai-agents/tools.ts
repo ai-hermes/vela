@@ -15,7 +15,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { tool, type FunctionTool } from "@openai/agents";
-import type { ProtocolJson, ProtocolObject, ToolCallContent } from "../../protocol.js";
+import type { ProtocolJson, ProtocolObject, ToolCallContent, ToolCallRecord } from "../../protocol.js";
 import { z } from "zod";
 import type { CapturedToolCall, ToolCallSink } from "./types.js";
 
@@ -33,6 +33,27 @@ export interface CreateLocalToolsOptions {
   /** Overrides for the shell environment. Defaults to the process env. */
   env?: NodeJS.ProcessEnv;
   shellPath?: string;
+  /**
+   * Retained records from a previous attempt, keyed by `callId`. When a resumed `RunState`
+   * re-dispatches a tool call that already settled, the stored output is returned instead of
+   * re-executing the body, so a crash cannot duplicate a tool side effect. Call IDs that are absent
+   * (or still `running`) execute normally.
+   */
+  replay?: ReadonlyMap<string, ToolCallRecord>;
+}
+
+/** True when a retained record is a settled result we can safely reuse. */
+function isSettled(record: ToolCallRecord | undefined): record is ToolCallRecord {
+  return record !== undefined && (record.status === "done" || record.status === "error");
+}
+
+/** The model-visible text of a retained output (text parts joined). */
+export function outputText(parts: readonly ToolCallContent[]): string {
+  let text = "";
+  for (const part of parts) {
+    if (part.type === "text") text += part.text;
+  }
+  return text;
 }
 
 interface ToolOutcome {
@@ -171,6 +192,9 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
     args: ProtocolObject,
     run: () => Promise<ToolOutcome>,
   ): Promise<string> => {
+    // Replay guard: a resumed run must never repeat a tool call that already produced a record.
+    const prior = options.replay?.get(callId);
+    if (isSettled(prior)) return outputText(prior.output);
     const startedAt = now();
     let outcome: ToolOutcome;
     try {

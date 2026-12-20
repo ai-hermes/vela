@@ -1,23 +1,30 @@
 /**
- * `createOpenAISpikeHarnessAdapter` — the spike implementation of the Runtime Protocol v1 harness
- * surface on top of the OpenAI Agents SDK (`@openai/agents@0.24.0`).
+ * `createOpenAISpikeHarnessAdapter` — the Runtime Protocol v1 harness surface on top of the OpenAI
+ * Agents SDK (`@openai/agents@0.24.0`).
  *
  * What this adapter is faithful about:
  * - one `Runner.run(..., { stream: true })` per submission, mapped to the protocol `progress` SSE
  *   snapshot (full replacement, not deltas) and to retained `ToolCallRecord`s;
- * - a local file `Session` and local durable directory state (no hosted OpenAI session);
- * - tracing is disabled and never exported (decision C①);
- * - `prepareSleep` refuses while a run is in flight; `wake` refuses to resume an unfinished run.
+ * - a durable local directory (Stage 1 of the storage plan) reached only through the
+ *   `WorkspaceStore`/`SessionStore` seams in `storage.ts`, so a future PG backend is a wiring change;
+ * - conversation memory managed by the adapter (not the SDK `Session`), because a session-bound
+ *   `RunState` cannot be restored by the SDK — see `docs/runtime-adapter-openai-agents.md` §0.9;
+ * - `RunState` checkpoints persisted at turn/tool boundaries, so `wake()` can resume an unfinished
+ *   run; when no checkpoint exists or the SDK refuses to restore one, the submission is safely
+ *   marked `interrupted` with a reason instead of being silently re-run;
+ * - a per-submission replay guard that returns a retained tool result instead of repeating a tool
+ *   side effect after a crash (`at-least-once`, never `exactly-once`);
+ * - tracing is disabled and never exported (decision C①).
  *
  * What it honestly does not do (declared in `capabilities()` and the design doc): nested
- * `agent.asTool` calls, hosted tools, handoffs, approvals/HITL, images, cancel, and durable
- * resume of an interrupted run. `wake` throws `UnsupportedError` when a persisted run is still
- * marked running.
+ * `agent.asTool` calls, hosted tools, handoffs, approvals/HITL, images, cancel, and exactly-once
+ * tool side effects.
  */
 
 import {
   Agent,
   OpenAIProvider,
+  RunState,
   Runner,
   extractAllTextOutput,
   type AgentInputItem,
@@ -29,7 +36,7 @@ import {
   type RunStreamEvent,
   type Usage,
 } from "@openai/agents";
-import { PROTOCOL_VERSION, type Capabilities, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage } from "../../protocol.js";
+import { PROTOCOL_VERSION, type Capabilities, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "../../protocol.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -39,8 +46,15 @@ import {
   paginateByStartedAt,
 } from "../../tool-audit.js";
 import { applyTracingPolicy, resolveConfig, type ResolvedConfig } from "./config.js";
-import { createFileSession } from "./session.js";
-import { ConversationStore, WorkspaceStore, isValidAggregateId, readJsonFile, type SubmissionIndex } from "./store.js";
+import { createFileSession, FileSession } from "./session.js";
+import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
+import type {
+  PersistenceError,
+  PersistenceErrorReporter,
+  SessionStore,
+  StorageBackend,
+  WorkspaceStore,
+} from "./storage.js";
 import { createLocalTools } from "./tools.js";
 import {
   OPENAI_HARNESS,
@@ -53,6 +67,7 @@ import {
   type ProgressSnapshot,
   type ProgressTool,
   type SubmissionRecord,
+  type SubmissionState,
   type SubmissionStatus,
   type SubmitResult,
 } from "./types.js";
@@ -76,7 +91,7 @@ export class BusyError extends AdapterHttpError {
   }
 }
 
-/** 501: the operation is not implemented in this spike. */
+/** 501: the operation is not implemented. Kept for the framework error-name mapping. */
 export class UnsupportedError extends AdapterHttpError {
   constructor(message: string) {
     super(501, message);
@@ -112,9 +127,31 @@ interface LiveRun {
   completion: Promise<void>;
 }
 
+/**
+ * The subset of `StreamedRunResult` the adapter uses. Declared structurally so the stream helpers do
+ * not have to thread the SDK's generic context/agent parameters.
+ */
+type StreamedRun = AsyncIterable<RunStreamEvent> & {
+  readonly state: { toString(): string; readonly usage: Usage; readonly history: AgentInputItem[] };
+  readonly newItems: RunItem[];
+  readonly finalOutput: unknown;
+  readonly interruptions?: readonly unknown[];
+  readonly completed: Promise<void>;
+};
+
 const DEFAULT_AGGREGATE_ID = "default";
-// The SDK agent is a single generic coding agent; conversation identity comes from the session.
+// The SDK agent is a single generic coding agent; conversation identity comes from the session file.
 const AGENT_NAME = "vela";
+
+/** Degradation reason when no `RunState` checkpoint was persisted before the process stopped. */
+export const WAKE_NO_STATE_REASON =
+  "no resumable RunState checkpoint was persisted before the process stopped";
+/** Degradation reason prefix when the SDK refuses to restore the persisted checkpoint. */
+export const WAKE_RESTORE_FAILED_PREFIX = "SDK RunState restore failed: ";
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 function plainObject(value: unknown): ProtocolObject | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -178,20 +215,38 @@ function finalAnswer(newItems: RunItem[], finalOutput: unknown): string {
   return extractAllTextOutput(newItems);
 }
 
+/** The user turn the adapter appends to the persisted history for a submission. */
+function userMessageItem(text: string): AgentInputItem {
+  return {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text }],
+  } as unknown as AgentInputItem;
+}
+
+function isCheckpointEvent(event: RunStreamEvent): boolean {
+  if (event.type !== "run_item_stream_event") return false;
+  const item = (event as RunItemStreamEvent).item;
+  return item.type === "tool_call_output_item" || item.type === "message_output_item";
+}
+
 /**
- * Create the spike adapter. The returned object is the live harness; `open()` must be called before
+ * Create the adapter. The returned object is the live harness; `open()` must be called before
  * `submit()`.
  */
 export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = {}): OpenAIHarnessAdapter {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => Date.now());
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
+  const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
+  let storage: StorageBackend | undefined;
   let workspace: WorkspaceStore | undefined;
   let provider: OpenAIProvider | undefined;
   let model: Awaited<ReturnType<OpenAIProvider["getModel"]>> | undefined;
   let runner: Runner | undefined;
+  let lastPersistenceError: PersistenceError | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
   const live = new Map<number, LiveRun>();
@@ -205,9 +260,27 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return next;
   };
 
-  const conversationStore = (conversationId: string): ConversationStore => {
-    if (!config) throw new ConfigError_unopened();
-    return new ConversationStore(config.workspaceRoot, conversationId);
+  /** Surface a persistence failure; a write failure is never silent. */
+  const reportPersistence = (operation: string, error: unknown): void => {
+    const failure: PersistenceError = {
+      operation,
+      error: error instanceof Error ? error : new Error(String(error)),
+    };
+    lastPersistenceError = failure;
+    if (persistenceReporter) {
+      try {
+        persistenceReporter(failure);
+      } catch {
+        /* a reporter must never fail a run */
+      }
+      return;
+    }
+    console.error(`[openai-agents] persistence ${operation} failed: ${failure.error.message}`);
+  };
+
+  const conversationStore = (conversationId: string): SessionStore => {
+    if (!config || !storage) throw new ConfigError_unopened();
+    return storage.sessionStore(conversationId);
   };
 
   const health = (): AdapterHealth => ({
@@ -215,7 +288,23 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     harness: OPENAI_HARNESS,
     harnessId,
     ...(config === undefined ? {} : { model: config.model, api: config.api, baseURL: config.baseURL }),
+    ...(lastPersistenceError === undefined
+      ? {}
+      : {
+          lastPersistenceError: {
+            operation: lastPersistenceError.operation,
+            message: lastPersistenceError.error.message,
+          },
+        }),
   });
+
+  function buildStorage(resolved: ResolvedConfig): StorageBackend {
+    if (options.storage) return options.storage;
+    return {
+      workspaceStore: () => new FileWorkspaceStore(resolved.adapterRoot),
+      sessionStore: (conversationId) => new FileSessionStore(resolved.workspaceRoot, conversationId),
+    };
+  }
 
   async function openInternal(): Promise<AdapterHealth> {
     if (state === "ready") return health();
@@ -224,7 +313,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     try {
       config = resolveConfig(options, env);
       applyTracingPolicy();
-      workspace = new WorkspaceStore(config.adapterRoot);
+      storage = buildStorage(config);
+      workspace = storage.workspaceStore();
       await workspace.resolveConversation(DEFAULT_AGGREGATE_ID, DEFAULT_AGGREGATE_ID).catch(() => undefined);
       provider = new OpenAIProvider({
         apiKey: config.apiKey,
@@ -283,7 +373,128 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return aggregateId;
   }
 
-  /** Persist one settled tool call and fold it into the live snapshot. Errors never fail the tool. */
+  function makeLiveRun(submission: SubmissionRecord): LiveRun {
+    return {
+      submission,
+      text: "",
+      thinking: "",
+      tools: new Map(),
+      listeners: new Set(),
+      ended: false,
+      abort: new AbortController(),
+      sequence: 0,
+      signature: "",
+      completion: Promise.resolve(),
+    };
+  }
+
+  /** Build the generic coding agent for one run, wiring the run's tool sink and replay guard. */
+  function buildAgent(run: LiveRun, store: SessionStore, replay?: ReadonlyMap<string, ToolCallRecord>): Agent {
+    const tools = createLocalTools({
+      cwd: store.cwd,
+      now,
+      sink: { settle: (captured) => settleToolCall(run, captured) },
+      ...(replay === undefined ? {} : { replay }),
+    });
+    return new Agent({
+      name: AGENT_NAME,
+      instructions: config?.instructions ?? "",
+      model: model!,
+      tools,
+    });
+  }
+
+  /** Start one streamed run and normalise the SDK's generic return the adapter uses. */
+  async function startStream(
+    agent: Agent,
+    input: string | AgentInputItem[] | RunState<unknown, Agent>,
+    run: LiveRun,
+  ): Promise<StreamedRun> {
+    return (await runner!.run(agent, input as never, {
+      stream: true,
+      signal: run.abort.signal,
+    })) as unknown as StreamedRun;
+  }
+
+  /** Persist one `RunState` checkpoint; a failed checkpoint never aborts the run. */
+  async function persistRunState(run: LiveRun, result: StreamedRun): Promise<void> {
+    try {
+      await conversationStore(run.submission.conversationId).writeRunState(
+        run.submission.submissionId,
+        result.state.toString(),
+      );
+    } catch (error) {
+      reportPersistence("writeRunState", error);
+    }
+  }
+
+  /** Persist the full conversation history so the next run sees this one. */
+  async function persistHistory(session: FileSession, result: StreamedRun): Promise<void> {
+    try {
+      await session.replaceAll(result.state.history);
+    } catch (error) {
+      reportPersistence("replaceAll(session history)", error);
+    }
+  }
+
+  /** Iterate the run events, folding them into the live snapshot and checkpointing at boundaries. */
+  async function consumeRun(run: LiveRun, result: StreamedRun): Promise<void> {
+    for await (const event of result) {
+      handleEvent(run, event);
+      if (isCheckpointEvent(event)) await persistRunState(run, result);
+    }
+    await result.completed;
+  }
+
+  /** Apply the terminal status with a compare-and-set so a stale run cannot clobber a newer one. */
+  async function finalizeRun(
+    run: LiveRun,
+    fields: { status: SubmissionState; answer: string | null; error: string | null; usage?: ProtocolObject },
+  ): Promise<void> {
+    const submissionId = run.submission.submissionId;
+    const updated: SubmissionRecord = {
+      ...run.submission,
+      status: fields.status,
+      answer: fields.answer,
+      error: fields.error,
+      ...(fields.usage === undefined ? {} : { usage: fields.usage }),
+      updatedAt: now(),
+    };
+    try {
+      const written = await conversationStore(run.submission.conversationId).updateSubmission(updated, {
+        onlyIfActive: true,
+      });
+      run.submission = written
+        ? updated
+        : ((await conversationStore(run.submission.conversationId).findBySubmissionId(submissionId)) ?? updated);
+    } catch (error) {
+      reportPersistence("updateSubmission", error);
+      run.submission = updated; // keep the in-memory record authoritative for this process
+    }
+    live.delete(submissionId);
+    endRun(run);
+  }
+
+  /** Mark an unfinished submission as interrupted with a reason, without re-running it. */
+  async function degradeSubmission(
+    store: SessionStore,
+    record: SubmissionRecord,
+    reason: string,
+  ): Promise<void> {
+    const degraded: SubmissionRecord = {
+      ...record,
+      status: "interrupted",
+      error: reason,
+      updatedAt: now(),
+    };
+    try {
+      await store.updateSubmission(degraded, { onlyIfActive: true });
+    } catch (error) {
+      reportPersistence("updateSubmission", error);
+    }
+  }
+
+  /** Persist one settled tool call and fold it into the live snapshot. Errors are reported, not swallowed. */
   async function settleToolCall(run: LiveRun, captured: CapturedToolCall): Promise<void> {
     const record = boundToolCallRecord({
       callId: captured.callId,
@@ -307,8 +518,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const store = conversationStore(run.submission.conversationId);
     try {
       await store.appendToolRecord(run.submission.submissionId, record);
-    } catch {
-      // The retained history must never fail a run; the live snapshot still carries the call.
+    } catch (error) {
+      // The retained history must never fail a run, but the failure is surfaced (not silent).
+      reportPersistence("appendToolRecord", error);
     }
     run.tools.set(record.callId, {
       callId: record.callId,
@@ -402,72 +614,115 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     emit(run);
   }
 
+  /** Run a fresh submission: history + prompt in, checkpoints and history persisted out. */
   async function executeRun(run: LiveRun): Promise<void> {
     const submission = run.submission;
     const store = conversationStore(submission.conversationId);
     await store.ensure();
     const session = createFileSession(store.sessionFile, submission.conversationId);
-    const tools = createLocalTools({
-      cwd: store.cwd,
-      now,
-      sink: { settle: (captured) => settleToolCall(run, captured) },
-    });
-    const agent = new Agent({
-      name: AGENT_NAME,
-      instructions: config?.instructions ?? "",
-      model: model!,
-      tools,
-    });
-
-    let status: SubmissionRecord["status"] = "done";
-    let answer: string | null = null;
-    let errorText: string | null = null;
-    let usage: ProtocolObject | undefined;
+    const agent = buildAgent(run, store);
+    let result: StreamedRun | undefined;
     try {
-      const result = await runner!.run(agent, submission.prompt, {
-        stream: true,
-        session,
-        signal: run.abort.signal,
-      });
-      for await (const event of result) handleEvent(run, event);
-      await result.completed;
+      const history = await session.getItems();
+      const input = [...history, userMessageItem(submission.prompt)];
+      result = await startStream(agent, input, run);
+      await persistRunState(run, result);
+      await consumeRun(run, result);
       const interruptions = result.interruptions ?? [];
-      if (interruptions.length > 0) status = "interrupted";
-      answer = finalAnswer(result.newItems, result.finalOutput);
-      usage = normalizeUsage(result.state.usage);
-      try {
-        await store.writeRunState(submission.submissionId, result.state.toString());
-      } catch {
-        /* best effort; the spike never resumes this state */
-      }
+      const answer = finalAnswer(result.newItems, result.finalOutput);
+      const usage = normalizeUsage(result.state.usage);
+      await persistHistory(session, result);
+      await persistRunState(run, result);
+      await finalizeRun(run, {
+        status: interruptions.length > 0 ? "interrupted" : "done",
+        answer,
+        error: null,
+        ...(usage === undefined ? {} : { usage }),
+      });
     } catch (error) {
-      if (run.abort.signal.aborted) {
-        status = "unanswered";
-        errorText = "run aborted";
-      } else {
-        status = "error";
-        errorText = error instanceof Error ? error.message : String(error);
+      if (result) await persistHistory(session, result);
+      await finalizeRun(run, {
+        status: run.abort.signal.aborted ? "unanswered" : "error",
+        answer: null,
+        error: run.abort.signal.aborted ? "run aborted" : messageOf(error),
+      });
+    }
+  }
+
+  /**
+   * Resume one persisted `running` submission from its `RunState` checkpoint. A restore failure is a
+   * safe degradation (mark interrupted + reason), never a silent re-run.
+   */
+  async function resumeSubmission(record: SubmissionRecord, serialized: string): Promise<void> {
+    const store = conversationStore(record.conversationId);
+    await store.ensure();
+    const session = createFileSession(store.sessionFile, record.conversationId);
+    const replay = new Map<string, ToolCallRecord>();
+    for (const toolRecord of await store.readToolRecords(record.submissionId)) {
+      replay.set(toolRecord.callId, toolRecord);
+    }
+    const run = makeLiveRun(record);
+    const agent = buildAgent(run, store, replay);
+    let result: StreamedRun;
+    try {
+      const restored = await RunState.fromString(agent, serialized);
+      result = await startStream(agent, restored, run);
+    } catch (error) {
+      await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
+      return;
+    }
+    live.set(record.submissionId, run);
+    run.completion = (async () => {
+      try {
+        await consumeRun(run, result);
+        const interruptions = result.interruptions ?? [];
+        const answer = finalAnswer(result.newItems, result.finalOutput);
+        const usage = normalizeUsage(result.state.usage);
+        await persistHistory(session, result);
+        await persistRunState(run, result);
+        await finalizeRun(run, {
+          status: interruptions.length > 0 ? "interrupted" : "done",
+          answer,
+          error: null,
+          ...(usage === undefined ? {} : { usage }),
+        });
+      } catch (error) {
+        if (run.abort.signal.aborted) {
+          await finalizeRun(run, { status: "unanswered", answer: null, error: "run aborted" });
+        } else {
+          await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
+        }
+      }
+    })();
+  }
+
+  /**
+   * Resume every persisted `running` submission. Checkpoints are attempted with the SDK; a missing
+   * or unrestorable checkpoint degrades that submission rather than throwing.
+   */
+  async function resumeUnfinished(): Promise<void> {
+    const workspaceStore = workspace;
+    if (!workspaceStore) return;
+    const refs = await workspaceStore.listSubmissionRefs();
+    const byConversation = new Map<string, number[]>();
+    for (const ref of refs) {
+      const ids = byConversation.get(ref.conversationId) ?? [];
+      ids.push(ref.submissionId);
+      byConversation.set(ref.conversationId, ids);
+    }
+    for (const [conversationId, submissionIds] of byConversation) {
+      const store = conversationStore(conversationId);
+      for (const submissionId of submissionIds) {
+        const record = await store.findBySubmissionId(submissionId);
+        if (!record || record.status !== "running") continue;
+        const serialized = await store.readRunState(submissionId);
+        if (serialized === undefined || serialized.trim() === "") {
+          await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
+          continue;
+        }
+        await resumeSubmission(record, serialized);
       }
     }
-
-    run.text = answer ?? run.text;
-    emit(run, true);
-    const updated: SubmissionRecord = {
-      ...submission,
-      status,
-      answer,
-      error: errorText,
-      ...(usage === undefined ? {} : { usage }),
-      updatedAt: now(),
-    };
-    try {
-      await conversationStore(submission.conversationId).upsertSubmission(updated);
-    } catch {
-      /* keep the in-memory record authoritative for this process */
-    }
-    run.submission = updated;
-    live.delete(submission.submissionId);
-    endRun(run);
   }
 
   return {
@@ -488,7 +743,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           usage: true,
           cancel: false,
           suspend: true,
-          durableResume: false,
+          // A persisted RunState checkpoint can be restored and the run continued (best effort: only
+          // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
+          // effects remain at-least-once.
+          durableResume: true,
         },
       };
     },
@@ -527,7 +785,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const conversationId = await resolveConversationId(aggregateId);
         const store = conversationStore(conversationId);
         await store.ensure();
-        // Idempotent admission: the same (conversation, requestId) returns the original submission.
+        // Idempotent admission: the same (conversation, requestId) returns the original submission,
+        // including after a process restart (the index lives in submissions.json).
         const existing = await store.findByRequestId(requestId);
         if (existing) return { submissionId: existing.submissionId, requestId };
 
@@ -549,18 +808,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         };
         await store.upsertSubmission(record);
 
-        const run: LiveRun = {
-          submission: record,
-          text: "",
-          thinking: "",
-          tools: new Map(),
-          listeners: new Set(),
-          ended: false,
-          abort: new AbortController(),
-          sequence: 0,
-          signature: "",
-          completion: Promise.resolve(),
-        };
+        const run = makeLiveRun(record);
         live.set(submissionId, run);
         // Start the run without blocking admission; the model call may take a while.
         run.completion = executeRun(run).catch(() => undefined);
@@ -609,6 +857,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     async prepareSleep(): Promise<AdapterHealth> {
       return serial(async () => {
         readyConfig();
+        // Park only when idle; an in-flight run keeps the process alive and returns 409 so the
+        // supervisor retries later. Because every write is awaited before this point, parking cannot
+        // drop the session/submission/tool indexes.
         const active = [...live.values()].filter((run) => !run.ended);
         if (active.length > 0) throw new BusyError();
         state = "sleeping";
@@ -619,21 +870,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
     async wake(): Promise<AdapterHealth> {
       return serial(async () => {
-        if (config === undefined) {
-          // Never opened: waking resolves configuration for the first time.
-          return openInternal();
+        // Waking is for a restarted process. Resuming alongside live runs in this process would let
+        // two runs write the same submission; refuse instead.
+        if ([...live.values()].some((run) => !run.ended)) {
+          throw new BusyError("cannot wake while a run is in flight in this process");
         }
-        const workspaceStore = workspace ?? new WorkspaceStore(config.adapterRoot);
-        const index = await readJsonFile<SubmissionIndex>(workspaceStore.submissionsIndexFile);
-        const conversationIds = new Set(Object.values(index?.entries ?? {}));
-        for (const conversationId of conversationIds) {
-          const records = await conversationStore(conversationId).readSubmissions();
-          const unfinished = records.filter((record) => record.status === "running");
-          if (unfinished.length > 0) {
-            throw new UnsupportedError(WAKE_UNSUPPORTED_MESSAGE);
-          }
-        }
-        return openInternal();
+        // A sleeping adapter has a resolved config but disposed provider/model/runner; re-open either way.
+        await openInternal();
+        await resumeUnfinished();
+        return health();
       });
     },
   };
@@ -647,11 +892,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
  */
 export const createOpenAIHarnessAdapter = createOpenAISpikeHarnessAdapter;
 
-/** The default resumed-run error message, reused by tests. */
-export const WAKE_UNSUPPORTED_MESSAGE =
-  "cannot resume an unfinished run in this spike: RunState restore of an in-flight run is not implemented";
-
-// A tiny helper so `readyConfig` can throw before config is built without importing ConfigError.
+// A tiny helper so `conversationStore` can throw before config is built without importing ConfigError.
 class ConfigError_unopened extends AdapterHttpError {
   constructor() {
     super(503, "Adapter is not ready");
@@ -712,5 +953,5 @@ class TerminalProgressFeed implements ProgressFeed {
   }
 }
 
-/** Re-exported for the server and tests: the agent input item type used by the file session. */
+/** Re-exported for the server and tests: the agent input item type used by the file history store. */
 export type { AgentInputItem };

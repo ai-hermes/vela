@@ -22,7 +22,8 @@ export {
   UnsupportedError,
   NotFoundError,
   BadRequestError,
-  WAKE_UNSUPPORTED_MESSAGE,
+  WAKE_NO_STATE_REASON,
+  WAKE_RESTORE_FAILED_PREFIX,
 } from "./adapter.js";
 export {
   createOpenAIHarnessAdapter,
@@ -44,17 +45,28 @@ export {
 export { FileSession, createFileSession } from "./session.js";
 export {
   ConversationStore,
+  FileSessionStore,
+  FileWorkspaceStore,
   WorkspaceStore,
   KeyedLock,
   isValidAggregateId,
   readJsonFile,
   readJsonl,
+  readJsonlTolerant,
   writeJsonFile,
   serializeJsonl,
   atomicWrite,
+  type JsonlReadResult,
   type StoredToolCall,
   type SubmissionIndex,
 } from "./store.js";
+export type {
+  PersistenceError,
+  PersistenceErrorReporter,
+  SessionStore,
+  StorageBackend,
+  WorkspaceStore as WorkspaceStorePort,
+} from "./storage.js";
 export {
   createLocalTools,
   LOCAL_TOOL_NAMES,

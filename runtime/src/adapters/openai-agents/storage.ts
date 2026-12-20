@@ -1,0 +1,98 @@
+/**
+ * Storage abstraction for the OpenAI Agents adapter (Phase 2).
+ *
+ * Phase 1 shipped a concrete local, file-backed durable directory. Phase 2 keeps that as the only
+ * shipped backend but freezes the two seams a future external PostgreSQL backend slots into, so the
+ * adapter never talks to `fs` directly:
+ *
+ * - {@link WorkspaceStore} — global identity: aggregate -> conversation, and the monotonic
+ *   submission id allocator (`conversations.json`, `submissions-index.json`).
+ * - {@link SessionStore} — one conversation's durable state: submissions, retained tool records,
+ *   the conversation history and the serialized `RunState` checkpoints.
+ *
+ * The concrete file implementation lives in `store.ts` (`FileWorkspaceStore` / `FileSessionStore`,
+ * exported under the legacy `WorkspaceStore` / `ConversationStore` names). A future
+ * `PgWorkspaceStore` / `PgSessionStore` implements the same interfaces; the adapter is constructed
+ * with a {@link StorageBackend} so the swap is a wiring change, not an adapter rewrite.
+ *
+ * Writes that fail must never be swallowed: callers report through
+ * {@link PersistenceErrorReporter}. This is a correctness signal (history/checkpoint loss), not a
+ * best-effort log line.
+ */
+
+import type { ToolCallRecord } from "../../protocol.js";
+import type { SubmissionRecord } from "./types.js";
+
+/** Human-readable description of what was being persisted when a write failed. */
+export interface PersistenceError {
+  /** A stable operation name, e.g. `appendToolRecord` or `writeRunState`. */
+  operation: string;
+  error: Error;
+  /** File path affected, when the backend has one. */
+  path?: string;
+}
+
+/** Callback used to surface a persistence failure. Must not throw. */
+export type PersistenceErrorReporter = (failure: PersistenceError) => void;
+
+/**
+ * One conversation's durable state. The file backend is `FileSessionStore`; an external PG backend
+ * would implement the same methods over a `session_state` / `tool_records` table family.
+ */
+export interface SessionStore {
+  /** The agent working directory for this conversation (the tools' `cwd`). */
+  readonly cwd: string;
+  /**
+   * Opaque reference to this conversation's history. The file backend returns the JSONL path; a PG
+   * backend would return a stable key it maps to its history table.
+   */
+  readonly sessionFile: string;
+  /** Create the directories the store needs. Idempotent. */
+  ensure(): Promise<void>;
+  readSubmissions(): Promise<SubmissionRecord[]>;
+  upsertSubmission(record: SubmissionRecord): Promise<void>;
+  /**
+   * Replace a stored submission. With `onlyIfActive`, the write is a compare-and-set that is skipped
+   * when the stored record is already terminal (`done`/`error`/`interrupted`/`unanswered`); this is
+   * the fencing primitive that keeps a crashed/duplicate run from clobbering a newer finalizer.
+   *
+   * @returns `true` when the record was written, `false` when the compare-and-set skipped it.
+   */
+  updateSubmission(record: SubmissionRecord, options?: { onlyIfActive?: boolean }): Promise<boolean>;
+  findByRequestId(requestId: string): Promise<SubmissionRecord | undefined>;
+  findBySubmissionId(submissionId: number): Promise<SubmissionRecord | undefined>;
+  /** Append one retained tool record (dedup by `callId` is the caller's concern). */
+  appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
+  /** Read the retained tool records for one submission, oldest first. */
+  readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
+  /** Persist the serialized `RunState` checkpoint for one submission (atomic replace). */
+  writeRunState(submissionId: number, serialized: string): Promise<void>;
+  /** Read the latest serialized `RunState` checkpoint, or `undefined` when none exists. */
+  readRunState(submissionId: number): Promise<string | undefined>;
+}
+
+/**
+ * Global (workspace-level) identity and allocation. The file backend is `FileWorkspaceStore`.
+ */
+export interface WorkspaceStore {
+  /** Resolve (and create on first use) the conversation id for an aggregate id. */
+  resolveConversation(aggregateId: string, conversationId: string): Promise<void>;
+  conversationFor(aggregateId: string): Promise<string | undefined>;
+  /** Allocate a globally unique submission id and bind it to its conversation. */
+  allocateSubmission(conversationId: string): Promise<number>;
+  conversationOfSubmission(submissionId: number): Promise<string | undefined>;
+  /**
+   * Every admitted submission's `{ submissionId, conversationId }`, oldest first. Used by `wake` to
+   * find unfinished runs without assuming the file layout.
+   */
+  listSubmissionRefs(): Promise<Array<{ submissionId: number; conversationId: string }>>;
+}
+
+/**
+ * The two factories the adapter needs. A PG backend supplies the same pair; the adapter never
+ * assumes `fs`.
+ */
+export interface StorageBackend {
+  workspaceStore(): WorkspaceStore;
+  sessionStore(conversationId: string): SessionStore;
+}
