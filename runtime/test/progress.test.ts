@@ -9,7 +9,12 @@ function liveState(overrides: Record<string, unknown>): LiveState {
   return overrides as unknown as LiveState;
 }
 
-test("progressSnapshot: running generation and tools are filtered and concatenated", () => {
+const TOOL_FIELDS = [
+  "callId", "name", "status", "output", "droppedBytes", "droppedLines", "elapsedMs",
+  "arguments", "details", "diagnostics",
+];
+
+test("progressSnapshot: additive arguments/details/diagnostics and filtering", () => {
   const elapsed: ElapsedTracker = new Map();
   const live = liveState({
     run: { inputs: [139], taskId: 1, turns: 1 },
@@ -20,7 +25,8 @@ test("progressSnapshot: running generation and tools are filtered and concatenat
         content: [
           { type: "thinking", thinking: "The user asks " },
           { type: "text", text: "gVisor " },
-          { type: "toolCall", id: "hidden-call", name: "hidden-tool", arguments: { secret: "nope" } },
+          { type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } },
+          { type: "toolCall", id: "no-slot", name: "bash", arguments: { command: "hidden" } },
           { type: "thinking", thinking: "..." },
           { type: "text", text: "是" },
         ],
@@ -28,14 +34,15 @@ test("progressSnapshot: running generation and tools are filtered and concatenat
     },
     tools: [
       {
-        callId: "call-1", name: "echo", status: "running",
+        callId: "call-1", name: "bash", status: "running",
         output: "partial output...", droppedBytes: 0, droppedLines: 2,
-        details: { secret: "details" }, diagnostics: [{ secret: "diagnostic" }],
+        details: { fullOutputPath: "/tmp/out" },
+        diagnostics: [{ severity: "warn", message: "output truncated", code: "truncated" }],
         taskId: 7, entry: 8,
       },
       {
-        callId: "call-2", name: "already_done", status: "done",
-        output: "", details: { secret: "done-details" },
+        callId: "call-2", name: "read", status: "done",
+        output: "", details: { truncation: { droppedLines: 1 } },
       },
       {
         callId: "call-3", name: "pending_tool", status: "pending",
@@ -56,25 +63,30 @@ test("progressSnapshot: running generation and tools are filtered and concatenat
       text: "gVisor 是",
       tools: [
         {
-          callId: "call-1", name: "echo", status: "running",
+          callId: "call-1", name: "bash", status: "running",
           output: "partial output...", droppedBytes: 0, droppedLines: 2, elapsedMs: 0,
+          arguments: { command: "ls" },
+          details: { fullOutputPath: "/tmp/out" },
+          diagnostics: [{ severity: "warn", message: "output truncated", code: "truncated" }],
         },
-        { callId: "call-2", name: "already_done", status: "done" },
+        {
+          callId: "call-2", name: "read", status: "done",
+          details: { truncation: { droppedLines: 1 } },
+        },
         { callId: "call-3", name: "pending_tool", status: "pending", elapsedMs: 0 },
       ],
       updatedAt: "2026-12-19T00:00:00.000Z",
     },
   );
+  // The additive fields are the only new ones; nothing about the harness leaks.
   const serialized = JSON.stringify(snap);
-  for (const forbidden of ["details", "diagnostics", "nestedTools", "nested-secret", "taskId", "arguments", "secret"]) {
+  for (const forbidden of ["nestedTools", "nested-secret", "taskId", "entry", "no-slot", "hidden"]) {
     assert.equal(serialized.includes(forbidden), false, `snapshot leaked ${forbidden}`);
   }
   for (const tool of snap.tools) {
     for (const key of Object.keys(tool)) {
-      assert.ok(
-        ["callId", "name", "status", "output", "droppedBytes", "droppedLines", "elapsedMs"].includes(key),
-        `unexpected tool field ${key}`,
-      );
+      if (tool[key as keyof typeof tool] === undefined) continue;
+      assert.ok(TOOL_FIELDS.includes(key), `unexpected tool field ${key}`);
     }
   }
 });

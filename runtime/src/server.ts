@@ -3,6 +3,8 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentRuntime, DEFAULT_AGGREGATE_ID, HttpError, isValidAggregateId } from "./runtime.js";
+import { buildCapabilities } from "./protocol.js";
+import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
 import { databaseConfig, schemaName } from "./config.js";
 import type { Hold } from "./deterministic.js";
 
@@ -129,6 +131,23 @@ const server = createServer(async (req, res) => {
       if (req.method === "GET" && path === "/health") {
         result = health();
         status = health().state === "ready" ? 200 : 503;
+      } else if (req.method === "GET" && path === "/capabilities") {
+        // Static: served without opening an actor, so a control plane can negotiate before waking one.
+        result = buildCapabilities();
+      } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/tools$/.test(path)) {
+        const id = Number(path.split("/").at(-2));
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        const query = new URL(req.url ?? "/", "http://localhost").searchParams;
+        const rawLimit = query.get("limit");
+        const limit = rawLimit === null ? DEFAULT_TOOL_PAGE_LIMIT : Number(rawLimit);
+        if (!Number.isInteger(limit) || limit < MIN_TOOL_PAGE_LIMIT || limit > MAX_TOOL_PAGE_LIMIT) {
+          throw new HttpError(400, `limit must be an integer between ${MIN_TOOL_PAGE_LIMIT} and ${MAX_TOOL_PAGE_LIMIT}`);
+        }
+        const cursor = query.get("cursor") ?? undefined;
+        if (cursor !== undefined && decodeToolCursor(cursor) === undefined) {
+          throw new HttpError(400, "invalid cursor");
+        }
+        result = await readyRuntime().listToolCalls(id, limit, cursor);
       } else if (req.method === "POST" && path === "/submissions") {
         const input = await body(req);
         if (!input || typeof input.requestId !== "string" || !input.requestId.trim() ||

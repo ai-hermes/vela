@@ -4,6 +4,7 @@ import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import { createToolAuditExtension } from "./tool-audit.js";
 
 /**
  * Hard budget for one `codemode` script. QuickJS runs synchronously in a worker thread; without a
@@ -51,6 +52,9 @@ export async function createProductionRegistry(): Promise<Registry> {
     }),
     models: true,
   }));
+
+  // Installed last, so its wraps are the outermost layer over the built-in tools.
+  registry.install(createToolAuditExtension());
 
   return registry;
 }
