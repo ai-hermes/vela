@@ -1,5 +1,5 @@
 import { cronMatches, parseCron } from './cron.ts';
-import { triggerRun, type TaskRow } from './runs.ts';
+import { triggerRun, utcMinuteStart, type TaskRow } from './runs.ts';
 import type { Db } from './db.ts';
 import type { VelaContext } from './vela.ts';
 
@@ -29,19 +29,13 @@ export function startScheduler(db: Db, vela: VelaContext, options: SchedulerOpti
     running = true;
     try {
       const current = now();
-      const minuteKey = [
-        current.getFullYear(),
-        current.getMonth(),
-        current.getDate(),
-        current.getHours(),
-        current.getMinutes(),
-      ].join('-');
+      // 统一按 UTC 计算分钟槽位：容器时区不同也不会漂移。
+      const minuteStart = utcMinuteStart(current);
+      const minuteKey = minuteStart.toISOString();
       if (minuteKey === lastMinute) return;
       lastMinute = minuteKey;
 
       const tasks = await db.query<TaskRow>("SELECT * FROM scheduled_tasks WHERE status = 'active'");
-      const minuteStart = new Date(current);
-      minuteStart.setSeconds(0, 0);
 
       for (const task of tasks) {
         let matches = false;
@@ -52,13 +46,8 @@ export function startScheduler(db: Db, vela: VelaContext, options: SchedulerOpti
         }
         if (!matches) continue;
 
-        const existing = await db.one<{ id: string }>(
-          'SELECT id FROM scheduled_runs WHERE task_id = $1 AND started_at >= $2 LIMIT 1',
-          [task.id, minuteStart.toISOString()],
-        );
-        if (existing) continue;
-
-        await triggerRun(vela, db, task, { now: current });
+        // 靠 (task_id, scheduled_minute) 唯一约束抢占：多副本/并发时只有一个提交。
+        await triggerRun(vela, db, task, { now: current, scheduledMinute: minuteStart });
       }
     } catch (error) {
       console.error('[scheduler]', error);

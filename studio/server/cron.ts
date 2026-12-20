@@ -76,12 +76,13 @@ export function isValidCron(expression: string): boolean {
 }
 
 export function cronMatches(fields: CronFields, date: Date): boolean {
-  if (!fields.minutes.has(date.getMinutes())) return false;
-  if (!fields.hours.has(date.getHours())) return false;
-  if (!fields.months.has(date.getMonth() + 1)) return false;
+  // 全部用 UTC 取值，容器时区不影响调度（避免同一 cron 在不同副本/本地时区下漂移）。
+  if (!fields.minutes.has(date.getUTCMinutes())) return false;
+  if (!fields.hours.has(date.getUTCHours())) return false;
+  if (!fields.months.has(date.getUTCMonth() + 1)) return false;
 
-  const dom = fields.daysOfMonth.has(date.getDate());
-  const dow = fields.daysOfWeek.has(date.getDay());
+  const dom = fields.daysOfMonth.has(date.getUTCDate());
+  const dow = fields.daysOfWeek.has(date.getUTCDay());
 
   if (fields.domRestricted && fields.dowRestricted) return dom || dow;
   if (fields.domRestricted) return dom;
@@ -89,16 +90,16 @@ export function cronMatches(fields: CronFields, date: Date): boolean {
   return true;
 }
 
-/** 下一次触发时间（按分钟扫描，最多找 7 天）；找不到返回 null */
+/** 下一次触发时间（按分钟扫描，最多找 7 天，UTC）；找不到返回 null */
 export function nextRun(expression: string, from: Date): Date | null {
   const fields = parseCron(expression);
   const probe = new Date(from.getTime());
-  probe.setSeconds(0, 0);
-  probe.setMinutes(probe.getMinutes() + 1);
+  probe.setUTCSeconds(0, 0);
+  probe.setUTCMinutes(probe.getUTCMinutes() + 1);
   const limit = 7 * 24 * 60;
   for (let i = 0; i < limit; i += 1) {
     if (cronMatches(fields, probe)) return probe;
-    probe.setMinutes(probe.getMinutes() + 1);
+    probe.setUTCMinutes(probe.getUTCMinutes() + 1);
   }
   return null;
 }

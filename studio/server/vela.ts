@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { HttpError } from './http.ts';
 
 export interface VelaContext {
   /** 控制面 base，例如 http://127.0.0.1:8080 */
@@ -7,7 +8,12 @@ export interface VelaContext {
   /** 服务端 tenant API key（可选）：定时任务在无浏览器会话时用它提交请求 */
   key?: string;
   fetchImpl: typeof fetch;
+  /** proxyToVela 允许的最大请求体字节数（默认 1 MiB，可用 VELA_PROXY_MAX_BYTES 覆盖） */
+  maxProxyBytes?: number;
 }
+
+/** 透传代理的请求体上限：默认 1 MiB */
+export const DEFAULT_PROXY_MAX_BYTES = 1024 * 1024;
 
 export interface Tenant {
   tenantId: string;
@@ -50,8 +56,19 @@ export async function proxyToVela(
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
   let body: Buffer | undefined;
   if (hasBody) {
+    const limit = proxyBodyLimit(ctx);
+    const declared = Number(req.headers['content-length'] ?? '');
+    if (Number.isFinite(declared) && declared > limit) {
+      throw new HttpError(413, 'request body too large');
+    }
     const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
+    let size = 0;
+    for await (const chunk of req) {
+      const buf = chunk as Buffer;
+      size += buf.length;
+      if (size > limit) throw new HttpError(413, 'request body too large');
+      chunks.push(buf);
+    }
     body = Buffer.concat(chunks);
   }
 
@@ -96,6 +113,14 @@ export async function proxyToVela(
   });
 }
 
+function proxyBodyLimit(ctx: VelaContext): number {
+  if (ctx.maxProxyBytes !== undefined && Number.isFinite(ctx.maxProxyBytes) && ctx.maxProxyBytes > 0) {
+    return ctx.maxProxyBytes;
+  }
+  const configured = Number(process.env.VELA_PROXY_MAX_BYTES ?? '');
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_PROXY_MAX_BYTES;
+}
+
 export interface VelaCallOptions {
   method?: string;
   path: string;
@@ -103,6 +128,11 @@ export interface VelaCallOptions {
   body?: unknown;
   cookie?: string;
   csrfToken?: string;
+  /**
+   * 认证方式：`key`（默认，优先服务端 key）或 `cookie`（强制用浏览器 cookie）。
+   * `/auth/session` 只认 Cookie，必须用 `cookie` 模式，否则配了 VELA_TENANT_KEY 时永远解析不到 tenant。
+   */
+  authMode?: 'cookie' | 'key';
 }
 
 export interface VelaCallResult<T> {
@@ -122,11 +152,13 @@ export async function velaJson<T>(ctx: VelaContext, options: VelaCallOptions): P
   const target = `${ctx.base}${options.path}${qs ? `?${qs}` : ''}`;
 
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (ctx.key) {
-    headers.Authorization = `Bearer ${ctx.key}`;
-  } else if (options.cookie) {
+  const useCookie =
+    options.authMode === 'cookie' ? options.cookie !== undefined : !ctx.key && options.cookie !== undefined;
+  if (useCookie && options.cookie !== undefined) {
     headers.Cookie = options.cookie;
     if (options.csrfToken) headers['X-CSRF-Token'] = options.csrfToken;
+  } else if (options.authMode !== 'cookie' && ctx.key) {
+    headers.Authorization = `Bearer ${ctx.key}`;
   }
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
@@ -179,7 +211,7 @@ export async function resolveTenant(ctx: VelaContext, cookie: string | undefined
   try {
     const result = await velaJson<{
       tenant?: { tenantId?: string; csrfToken?: string } | null;
-    }>(ctx, { path: '/auth/session', cookie });
+    }>(ctx, { path: '/auth/session', cookie, authMode: 'cookie' });
     if (result.ok && result.data?.tenant?.tenantId) {
       tenant = {
         tenantId: result.data.tenant.tenantId,

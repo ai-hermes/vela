@@ -72,11 +72,13 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
 
   const request = async (
     path: string,
-    init: RequestInit & { auth?: boolean } = {},
+    init: RequestInit & { auth?: boolean; csrf?: string | null } = {},
   ): Promise<{ status: number; body: any; text: string }> => {
     const headers = new Headers(init.headers);
     if (init.auth !== false) headers.set('cookie', 'vela_tenant_session=test');
     if (init.body) headers.set('content-type', 'application/json');
+    // 非 OIDC 写请求需要 CSRF；默认带上与 tenant 会话匹配的 token，可用 csrf: null 省略。
+    if (init.auth !== false && init.csrf !== null) headers.set('x-csrf-token', init.csrf ?? 'x');
     const response = await fetch(`${base}${path}`, { ...init, headers });
     const text = await response.text();
     let body: any = undefined;
@@ -156,6 +158,52 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     });
     assert.equal(authed.status, 201);
     await request(`/studio/scheduled/tasks/${authed.body.task.id}`, { method: 'DELETE' });
+  });
+
+  test('non-OIDC writes require a matching CSRF token', async () => {
+    const body = JSON.stringify({ name: 'x', agentId: 'a-1', cron: '0 9 * * *', prompt: 'hi' });
+
+    const missing = await request('/studio/scheduled/tasks', { method: 'POST', body, csrf: null });
+    assert.equal(missing.status, 403);
+    assert.match(missing.body.error, /csrf/i);
+
+    const wrong = await request('/studio/scheduled/tasks', { method: 'POST', body, csrf: 'not-the-token' });
+    assert.equal(wrong.status, 403);
+
+    const ok = await request('/studio/scheduled/tasks', { method: 'POST', body, csrf: 'x' });
+    assert.equal(ok.status, 201);
+    await request(`/studio/scheduled/tasks/${ok.body.task.id}`, { method: 'DELETE' });
+
+    // 读请求不需要 CSRF
+    const read = await request('/studio/scheduled/tasks', { csrf: null });
+    assert.equal(read.status, 200);
+  });
+
+  test('non-OIDC single-tenant lock rejects a different session tenant', async () => {
+    const locked = createApp({
+      db,
+      velaBase: 'http://vela.test',
+      tenantId: 'locked-tenant',
+      fetchImpl: makeVelaStub(calls),
+    });
+    const lockedServer = createServer((req, res) => {
+      void locked(req, res);
+    });
+    await new Promise<void>((resolve) => lockedServer.listen(0, '127.0.0.1', resolve));
+    const PORT = (lockedServer.address() as AddressInfo).port;
+    const response = await fetch(`http://127.0.0.1:${PORT}/studio/scheduled/tasks`, {
+      method: 'POST',
+      headers: {
+        cookie: 'vela_tenant_session=test',
+        'content-type': 'application/json',
+        'x-csrf-token': 'x',
+      },
+      body: JSON.stringify({ name: 'x', agentId: 'a-1', cron: '0 9 * * *', prompt: 'hi' }),
+    });
+    assert.equal(response.status, 403);
+    assert.match(((await response.json()) as { error?: string }).error ?? '', /tenant/i);
+    lockedServer.closeAllConnections();
+    await new Promise<void>((resolve) => lockedServer.close(() => resolve()));
   });
 
   test('rejects unknown fields and invalid cron', async () => {
@@ -344,6 +392,13 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.match(sse.text, /event: request/);
   });
 
+  test('proxy enforces an upper bound on request bodies', async () => {
+    const oversized = 'x'.repeat(1024 * 1024 + 1);
+    const response = await request('/api/v1/agents', { method: 'POST', body: oversized });
+    assert.equal(response.status, 413);
+    assert.match(response.body.error, /too large/);
+  });
+
   test('scheduler triggers due tasks once per minute', async () => {
     const created = await request('/studio/scheduled/tasks', {
       method: 'POST',
@@ -382,6 +437,28 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.equal(runs2.body.items.length, 2);
 
     scheduler.stop();
+    await request(`/studio/scheduled/tasks/${taskId}`, { method: 'DELETE' });
+  });
+
+  test('scheduler dedupes concurrent ticks across replicas (unique minute)', async () => {
+    const created = await request('/studio/scheduled/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ name: '并发分钟', agentId: 'a-1', cron: '* * * * *', prompt: '跑一下' }),
+    });
+    const taskId = created.body.task.id;
+
+    const fixed = new Date(Date.UTC(2026, 0, 6, 10, 15, 5));
+    const options = { base: 'http://vela.test', key: 'server-key', fetchImpl: makeVelaStub(calls) };
+    const first = startScheduler(db, options, { now: () => fixed, intervalMs: 60_000 });
+    const second = startScheduler(db, options, { now: () => new Date(fixed.getTime()), intervalMs: 60_000 });
+    await Promise.all([first.tick(), second.tick()]);
+    first.stop();
+    second.stop();
+
+    const runs = await request(`/studio/scheduled/runs?taskId=${taskId}`);
+    assert.equal(runs.body.items.length, 1, 'only one replica may claim the same scheduled minute');
+    assert.equal(runs.body.items[0].status, 'queued');
+
     await request(`/studio/scheduled/tasks/${taskId}`, { method: 'DELETE' });
   });
 });
