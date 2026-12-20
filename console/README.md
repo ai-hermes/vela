@@ -52,6 +52,36 @@ npm run dev
   上一页/下一页；后端接口未部署时优雅展示错误。点击 id 进入请求详情。
 - `/requests/:id`：`GET /v1/requests/:id` 请求详情页（含完整 prompt 与复制按钮、answer、
   failure、lastError，原始 result 仅折叠诊断显示），支持刷新与返回列表；404/错误单独提示。
+  页面下方「工具调用」区块通过 `GET /v1/requests/:id/tools` 展示工具调用历史（详见下节）。
+
+### 请求详情页 · 工具调用面板
+
+请求详情页的 `ToolCallsPanel` 通过 `GET /v1/requests/:id/tools?limit=&cursor=` 读取
+Runtime Protocol v1 的中立 `ToolCallRecord` 历史。与 Playground 的实时 `progress` 面板
+（SSE 快照，会随页面刷新丢失）不同，这里是已持久化的历史，**刷新后仍在**；两者并存、
+互不替换，也不会互相去重。
+
+- **加载/鉴权**：使用 tenant cookie 会话（`auth: 'tenant'`，无 `Authorization` 头），
+  首次加载默认 `limit=50`（服务端范围 1..200）。
+- **状态**：loading、空态（`暂无工具调用记录`）、错误态。401/403 提示会话失效需重新
+  登录；404 表示请求不存在（可能已删除）；503 表示 Actor 未就绪、已重建或工具历史丢失
+  （请求本身仍存在）；其它状态显示 HTTP 码与服务端信息。未 dispatch 的请求返回 200 空
+  数组，走空态而非错误。
+- **折叠卡片**：标题为 `name` + `kind` 徽标（`model`/`nested`）+ `status` 徽标（`done`
+  绿色、`error` 红色、`running` 灰色、`blocked`/`interrupted`/`waiting` 琥珀色、未知
+  状态降级为 outline）+ `durationMs` + `isError`；`nested` 调用额外显示 `parentCallId`。
+  展开后分区展示：
+  - **参数**：`arguments` JSON pretty + 复制；
+  - **输出**：`output` 中 `type:text` 的分片拼接为等宽文本（可复制、最大高度内滚动）；
+    `image`/其它类型仅给出占位提示（不渲染二进制）；`truncated` 时显示截断提示与
+    `originalBytes`；无法解析为文本时回退展示原始 JSON；
+  - **details**：JSON pretty + 复制；含 `fullOutputPath` 时单独展示并提示这是 Actor
+    本地易失文件（Actor 重建后可能失效）；
+  - **diagnostics**：`severity`/`code`/`message` 列表；
+  - **structuredOutput / usage / adapter**：有值时折叠 JSON 展示（`adapter` 仅作诊断）。
+- **分页**：`nextCursor` 非空时显示「加载更多」，追加下一页并按 `callId` 去重合并（重复
+  `callId` 保留首次出现位置、后到的已定义字段覆盖）；「刷新」重新拉取第一页并清空已加载
+  内容。复制使用 `navigator.clipboard`，失败时按钮显示「复制失败」。
 - `/agents`：`GET /v1/agents` 列表，展示 `isolationPolicy` 列（`shared` / `dedicated`；缺失时按
   `shared` 处理）；登录 admin 会话后可通过行内按钮启用/禁用
   （`PATCH /admin/v1/tenants/:tenantId/agents/:agentId`）。
@@ -167,7 +197,7 @@ kubectl apply -f console/deploy/kubernetes/console.yaml
 npm run dev             # 开发服务器（含 /api 代理）
 npm run build           # tsc --noEmit && vite build
 npm run typecheck       # tsc --noEmit
-npm test                # node:test 运行 SSE、aggregate bindings、会话与 CSRF 单测
+npm test                # node:test 运行 SSE、aggregate bindings、tool calls、会话与 CSRF 单测
 npm run test:e2e        # Playwright 端到端测试（需环境变量与浏览器）
 npm run test:e2e:list   # 列出 Playwright 用例
 ```
@@ -178,9 +208,10 @@ npm run test:e2e:list   # 列出 Playwright 用例
 src/
   api/          types.ts（契约类型）、client.ts（fetch 封装）、sse.ts（SSE 解析器）
   stores/       auth（服务端会话状态）、agents、playground（Zustand）
-  components/   Layout、StatusBadge、TokenRequired、ui/（button/input/textarea/card/badge/select/table/label）
+  components/   Layout、StatusBadge、TokenRequired、ToolCallsPanel、ui/（button/input/textarea/card/badge/select/table/label）
+  lib/          utils、aggregateBindings、toolCalls（工具历史纯函数）
   pages/        PlaygroundPage、RequestsPage、RequestDetailPage、AgentsPage、AdminPage
-test/           sse.test.ts、aggregate-bindings.test.ts、auth-session.test.ts
+test/           sse.test.ts、aggregate-bindings.test.ts、tool-calls.test.ts、auth-session.test.ts
 e2e/            Playwright 端到端用例与 helpers
 deploy/kubernetes/console.yaml  Console Deployment/Service/NetworkPolicy
 Dockerfile, nginx.conf          生产镜像与 nginx 反代配置
