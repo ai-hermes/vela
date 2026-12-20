@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useIsMobile } from '@/components/hooks/use-mobile';
 import {
   Archive,
   ArrowUpDown,
@@ -47,6 +48,13 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
 
 const KIND_ICON = {
   table: Table2,
@@ -101,6 +109,7 @@ export function ArtifactCenterPage() {
   const [panelOpen, setPanelOpen] = useState(true);
   const [pendingDelete, setPendingDelete] = useState<Artifact | null>(null);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const isMobile = useIsMobile();
 
   // Vela 模式：筛选交给后端
   useEffect(() => {
@@ -355,8 +364,8 @@ export function ArtifactCenterPage() {
         </PageContainer>
       </div>
 
-      {/* 右侧可拖拽详情侧栏 */}
-      {panelOpen && (
+      {/* 桌面端：可拖拽详情侧栏 */}
+      {panelOpen && !isMobile && (
         <aside
           data-panel="artifact"
           style={{ width }}
@@ -382,71 +391,42 @@ export function ArtifactCenterPage() {
             }}
             className="absolute top-0 -left-[2px] h-full w-[4px] cursor-col-resize transition-colors hover:bg-primary/40"
           />
-          {selected ? (
-            <div className="flex h-full flex-col">
-              <div className="flex h-[50px] shrink-0 items-center justify-between px-4">
-                <span className="truncate text-sm leading-[22px] font-medium text-foreground">
-                  {selected.name}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="关闭"
-                  onClick={() => {
-                    setSelectedId(null);
-                    setPanelOpen(false);
-                  }}
-                >
-                  <X className="size-4" />
-                </Button>
-              </div>
-
-              <div className="flex flex-col gap-3 px-4 pb-4">
-                <div className="flex h-[160px] items-center justify-center rounded-xl border border-border bg-[var(--fill-1)]">
-                  {(() => {
-                    const Icon = KIND_ICON[selected.kind];
-                    return <Icon className="size-10 text-muted-foreground" />;
-                  })()}
-                </div>
-
-                <dl className="grid grid-cols-[72px_1fr] gap-y-2 text-[13px] leading-5">
-                  <dt className="text-muted-foreground">类型</dt>
-                  <dd className="text-foreground">{KIND_LABEL[selected.kind]}</dd>
-                  <dt className="text-muted-foreground">来源会话</dt>
-                  <dd className="text-foreground">{selected.session}</dd>
-                  <dt className="text-muted-foreground">更新时间</dt>
-                  <dd className="text-foreground">{selected.updatedAt}</dd>
-                  <dt className="text-muted-foreground">大小</dt>
-                  <dd className="text-foreground">{selected.size}</dd>
-                </dl>
-
-                <div className="mt-2 flex gap-2">
-                  <Button
-                    variant="outline"
-                    size="pill"
-                    className="flex-1"
-                    onClick={() => void toggle(selected.id, { favorite: !selected.favorite })}
-                  >
-                    {selected.favorite ? '取消收藏' : '收藏'}
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="pill"
-                    className="flex-1"
-                    onClick={() => void toggle(selected.id, { archived: !selected.archived })}
-                  >
-                    {selected.archived ? '取消归档' : '归档'}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="flex h-full items-center justify-center px-6 text-center text-[13px] leading-5 text-muted-foreground">
-              选择左侧产物查看详情
-            </div>
-          )}
+          <ArtifactDetail
+            selected={selected}
+            onClose={() => {
+              setSelectedId(null);
+              setPanelOpen(false);
+            }}
+            onToggle={(id, patch) => void toggle(id, patch)}
+          />
         </aside>
       )}
+
+      {/* 移动端：详情抽屉 */}
+      <Sheet
+        open={isMobile && panelOpen && selected !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setSelectedId(null);
+            setPanelOpen(false);
+          }
+        }}
+      >
+        <SheetContent side="right" className="w-[min(90vw,420px)] p-0 lg:hidden">
+          <SheetHeader className="sr-only">
+            <SheetTitle>{selected?.name ?? '产物详情'}</SheetTitle>
+            <SheetDescription>产物详情</SheetDescription>
+          </SheetHeader>
+          <ArtifactDetail
+            selected={selected}
+            onClose={() => {
+              setSelectedId(null);
+              setPanelOpen(false);
+            }}
+            onToggle={(id, patch) => void toggle(id, patch)}
+          />
+        </SheetContent>
+      </Sheet>
 
       <AlertDialog
         open={pendingDelete !== null}
@@ -474,6 +454,60 @@ export function ArtifactCenterPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+    </div>
+  );
+}
+function ArtifactDetail({
+  selected,
+  onClose,
+  onToggle,
+}: {
+  selected: Artifact | null;
+  onClose: () => void;
+  onToggle: (id: string, patch: Partial<Artifact>) => void;
+}) {
+  if (!selected) {
+    return (
+      <div className="flex h-full items-center justify-center px-6 text-center text-[13px] leading-5 text-muted-foreground">
+        选择左侧产物查看详情
+      </div>
+    );
+  }
+  const Icon = KIND_ICON[selected.kind];
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex h-[50px] shrink-0 items-center justify-between px-4">
+        <span className="truncate text-sm leading-[22px] font-medium text-foreground">{selected.name}</span>
+        <Button variant="ghost" size="icon-xs" aria-label="关闭" onClick={onClose}>
+          <X className="size-4" />
+        </Button>
+      </div>
+
+      <div className="flex flex-col gap-3 px-4 pb-4">
+        <div className="flex h-[160px] items-center justify-center rounded-xl border border-border bg-[var(--fill-1)]">
+          <Icon className="size-10 text-muted-foreground" />
+        </div>
+
+        <dl className="grid grid-cols-[72px_1fr] gap-y-2 text-[13px] leading-5">
+          <dt className="text-muted-foreground">类型</dt>
+          <dd className="text-foreground">{KIND_LABEL[selected.kind]}</dd>
+          <dt className="text-muted-foreground">来源会话</dt>
+          <dd className="text-foreground">{selected.session}</dd>
+          <dt className="text-muted-foreground">更新时间</dt>
+          <dd className="text-foreground">{selected.updatedAt}</dd>
+          <dt className="text-muted-foreground">大小</dt>
+          <dd className="text-foreground">{selected.size}</dd>
+        </dl>
+
+        <div className="mt-2 flex gap-2">
+          <Button variant="outline" size="pill" className="flex-1" onClick={() => onToggle(selected.id, { favorite: !selected.favorite })}>
+            {selected.favorite ? '取消收藏' : '收藏'}
+          </Button>
+          <Button variant="outline" size="pill" className="flex-1" onClick={() => onToggle(selected.id, { archived: !selected.archived })}>
+            {selected.archived ? '取消归档' : '归档'}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
