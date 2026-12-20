@@ -32,6 +32,7 @@ durable submission decides the outcome:
 | `unanswered` | `failed`; the tenant sees only the durable reason code, the Actor's `detail` stays in operator logs |
 | `queued` / `placed` / unknown | still in flight; the request stays `admitted` |
 | HTTP 404 (unknown submission) | retried per request without stalling its binding; `failed` after `NotFoundLimit` (default 3) consecutive misses |
+| response exceeds `CONTROL_ACTOR_RESPONSE_MAX_BYTES` | `failed` (`failure.kind = actor_failed`) immediately, without retrying; the rest of the binding keeps reconciling |
 | transport error / 5xx | the whole binding group is skipped for this pass, so a broken Actor cannot burn one timeout per request |
 
 A lost submission is a property of one request, never of the Actor connection,
@@ -519,7 +520,11 @@ update the referenced Secret and restart API/Dispatcher/Reconciler.
 `CONTROL_ACTOR_RESPONSE_MAX_BYTES` (default `8MiB`, must be >0) bounds JSON
 bodies read from the Actor `/submissions/:id` endpoint; a response that
 exceeds it fails with an explicit `actor response exceeds N bytes` error
-instead of being silently truncated.
+instead of being silently truncated. Because a stored result never shrinks,
+the reconciler treats the oversize error as terminal for that request only:
+it marks the request `failed` (`failure.kind = actor_failed`) without retrying
+and continues with the rest of the binding, so one runaway response cannot
+starve later requests.
 The Resolver caches at most 128 clients and closes idle connections on
 eviction/shutdown. A failed readiness check also closes idle connections so
 the next attempt reconnects. Actor UID/Harness mismatch is fail-closed:

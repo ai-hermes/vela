@@ -38,6 +38,13 @@ var ErrHarnessConflict = errors.New("actor harness does not match the requested 
 // 503 on the registration API.
 var ErrCapabilitiesUnavailable = errors.New("actor capabilities are unavailable")
 
+// ErrResponseTooLarge means the Actor's JSON body for one submission exceeded
+// the configured response limit. Waiting cannot shrink the stored result, so
+// the failure is a property of that submission rather than of the Actor
+// connection: callers may fail the request terminally and keep using the same
+// runtime for the rest of the binding.
+var ErrResponseTooLarge = errors.New("actor response exceeds limit")
+
 type Client struct {
 	baseURL  string
 	token    string
@@ -142,8 +149,10 @@ func (c *Client) Ready(ctx context.Context) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode/100 != 2 {
+		drainBody(response.Body)
 		return fmt.Errorf("actor ready returned %d", response.StatusCode)
 	}
+	drainBody(response.Body)
 	return nil
 }
 
@@ -209,6 +218,9 @@ func (c *Client) PrepareSleep(ctx context.Context) error {
 		return err
 	}
 	defer response.Body.Close()
+	// Consume the body first so the mTLS CONNECT-tunneled HTTP/1.1
+	// connection can be reused for the next call instead of being torn down.
+	drainBody(response.Body)
 	switch response.StatusCode {
 	case http.StatusOK:
 		return nil
@@ -267,7 +279,7 @@ func readResponseBody(body io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("actor response exceeds %d bytes", limit)
+		return nil, fmt.Errorf("%w: %d bytes", ErrResponseTooLarge, limit)
 	}
 	return raw, nil
 }
@@ -293,6 +305,18 @@ func connect(ctx context.Context, conn net.Conn, target, authority string) (net.
 		return nil, fmt.Errorf("actor CONNECT returned %d", response.StatusCode)
 	}
 	return &bufferedConn{Conn: conn, reader: reader}, nil
+}
+
+// maxDrainBytes bounds how much of a response body is discarded so a
+// keep-alive connection can be reused. The endpoints that drain (readiness and
+// prepare-sleep) answer with small JSON, so this is generous while keeping a
+// misbehaving Actor from streaming unbounded data into the discard loop.
+const maxDrainBytes int64 = 1 << 20
+
+// drainBody consumes a small response body so the underlying HTTP/1.1
+// connection is returned to the keep-alive pool rather than closed.
+func drainBody(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
 }
 
 type bufferedConn struct {

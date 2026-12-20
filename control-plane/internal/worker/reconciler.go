@@ -184,6 +184,18 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 					"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
 				continue
 			}
+			if errors.Is(err, actor.ErrResponseTooLarge) {
+				// An oversize body is a property of this submission's stored
+				// result, not of the Actor connection: waiting cannot shrink it.
+				// Fail terminally here so the rest of the binding still advances.
+				logger.Warn("actor response exceeds the configured limit; failing the request",
+					"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
+				r.fail(ctx, logger, request,
+					json.RawMessage(`{"status":"actor_failed","reason":"actor response exceeded limit"}`),
+					"actor response exceeded limit")
+				r.forget(request.ID)
+				continue
+			}
 			logger.Warn("query actor submission", "request_id", request.ID, "error", err)
 			// Transport or unavailable Actor: do not spend one full timeout per
 			// request on a broken Actor. The scan cursor still advances, so
