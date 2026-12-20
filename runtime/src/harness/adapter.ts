@@ -131,6 +131,60 @@ export class AdapterUnsupportedError extends Error {
   }
 }
 
+/**
+ * The envelope's verdict for one thrown value: the status/message to render plus whether the
+ * error was recognised at all (unknown errors stay `503` and are logged).
+ */
+export type AdapterErrorResponse = { status: number; message: string; known: boolean };
+
+const FALLBACK_ERROR_MESSAGE = "Runtime unavailable; retry safely with the same requestId";
+/** Name-marked errors an adapter may throw instead of (or in addition to) a shared subclass. */
+const COMPAT_STATUS_BY_NAME: Record<string, number> = {
+  AdapterBusyError: 409,
+  AdapterNotFoundError: 404,
+  AdapterUnsupportedError: 501,
+  HttpError: 400,
+};
+/** Numeric `status` values the envelope is willing to surface; anything else stays `503`. */
+const COMPAT_ALLOWED_STATUSES = new Set([400, 401, 403, 404, 409, 501]);
+
+/**
+ * Map a thrown value to the envelope's JSON error response. Keeps the `instanceof` branches for
+ * errors raised by this process, then falls back to a tolerant, name/`status`-based mapping for
+ * errors crossing an adapter boundary (the `openai-agents` adapter may attach a compatibility shim
+ * that rethrows name-marked errors such as `AdapterBusyError`/`status: 409`).
+ *
+ * A numeric `status` in {@link COMPAT_ALLOWED_STATUSES} wins; otherwise a recognised `name`
+ * (`AdapterBusyError`/`AdapterNotFoundError`/`AdapterUnsupportedError`/`HttpError`) is used.
+ * Anything else returns the `503` fallback with `known: false` so the caller can keep logging it.
+ */
+export function mapAdapterError(error: unknown): AdapterErrorResponse {
+  if (error instanceof HttpError) return { status: error.status, message: error.message, known: true };
+  if (error instanceof AdapterBusyError) return { status: 409, message: error.message, known: true };
+  if (error instanceof AdapterNotFoundError) return { status: 404, message: error.message, known: true };
+  if (error instanceof AdapterUnsupportedError) return { status: 501, message: error.message, known: true };
+
+  const candidate = (typeof error === "object" && error !== null) || typeof error === "function"
+    ? (error as { name?: unknown; status?: unknown; message?: unknown })
+    : undefined;
+  if (candidate) {
+    const name = typeof candidate.name === "string" ? candidate.name : undefined;
+    const status = typeof candidate.status === "number" && Number.isInteger(candidate.status)
+      ? candidate.status
+      : undefined;
+    const message = typeof candidate.message === "string" && candidate.message
+      ? candidate.message
+      : FALLBACK_ERROR_MESSAGE;
+    if (status !== undefined && COMPAT_ALLOWED_STATUSES.has(status)) {
+      return { status, message, known: true };
+    }
+    if (name !== undefined && COMPAT_STATUS_BY_NAME[name] !== undefined) {
+      return { status: COMPAT_STATUS_BY_NAME[name], message, known: true };
+    }
+  }
+  return { status: 503, message: FALLBACK_ERROR_MESSAGE, known: false };
+}
+
 export type HarnessAdapterKind = "pi-durable" | "openai-agents";
 
 export const DEFAULT_HARNESS_ADAPTER: HarnessAdapterKind = "pi-durable";
@@ -156,6 +210,36 @@ export type ImportModule = (specifier: string) => Promise<Record<string, unknown
 export type OpenAIAdapterFactory = (
   options: AdapterFactoryOptions,
 ) => HarnessAdapter | Promise<HarnessAdapter>;
+
+/** Methods every structurally-compatible adapter must expose as functions. */
+const REQUIRED_ADAPTER_METHODS = [
+  "capabilities", "open", "close", "health", "ready",
+  "submit", "status", "progress", "toolCalls", "prepareSleep", "wake",
+] as const;
+
+/**
+ * Runtime (not compile-time) validation of an adapter returned by a dynamically imported factory.
+ * The `openai-agents` module is not a build dependency, so its return value must be checked
+ * structurally: a non-empty `harnessId` string plus every required method as a function. Missing
+ * pieces fail startup with a clear error instead of a later `TypeError` on first request.
+ */
+export function assertHarnessAdapter(
+  candidate: unknown,
+  specifier: string,
+): asserts candidate is HarnessAdapter {
+  const context = `VELA_HARNESS_ADAPTER=openai-agents: factory from ${JSON.stringify(specifier)}`;
+  if (candidate === null || typeof candidate !== "object") {
+    throw new Error(`${context} returned ${typeof candidate}, expected a HarnessAdapter object`);
+  }
+  const adapter = candidate as Record<string, unknown>;
+  if (typeof adapter.harnessId !== "string" || adapter.harnessId.trim() === "") {
+    throw new Error(`${context} does not expose a non-empty string harnessId`);
+  }
+  const missing = REQUIRED_ADAPTER_METHODS.filter((name) => typeof adapter[name] !== "function");
+  if (missing.length > 0) {
+    throw new Error(`${context} is missing required method(s): ${missing.join(", ")}`);
+  }
+}
 
 export interface CreateAdapterOptions extends Partial<AdapterFactoryOptions> {
   /** Override the dynamic importer; used by tests to simulate missing modules/factories. */
@@ -220,5 +304,7 @@ export async function createAdapterFromEnv(
       + `createOpenAIHarnessAdapter(options)`,
     );
   }
-  return await (factory as OpenAIAdapterFactory)(factoryOptions);
+  const created: unknown = await (factory as (options: AdapterFactoryOptions) => unknown)(factoryOptions);
+  assertHarnessAdapter(created, specifier);
+  return created;
 }

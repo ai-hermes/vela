@@ -1,12 +1,101 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import {
+  AdapterBusyError,
+  AdapterNotFoundError,
   AdapterUnsupportedError,
+  HttpError,
+  assertHarnessAdapter,
   createAdapterFromEnv,
+  mapAdapterError,
   resolveHarnessAdapterKind,
   type HarnessAdapter,
 } from "../src/harness/adapter.js";
 import { CAPABILITIES_FEATURES } from "../src/protocol.js";
+
+/** Poll until `fn` returns a value; used to await a spawned server's `listening` line. */
+async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 20000): Promise<T> {
+  const end = Date.now() + timeout;
+  do {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await delay(50);
+  } while (Date.now() < end);
+  throw new Error(`Condition did not become true within ${timeout}ms`);
+}
+
+/** Build a name-marked error the way a foreign adapter's compatibility shim might. */
+function namedError(name: string, status: number | undefined, message: string): Error {
+  const error = new Error(message);
+  error.name = name;
+  if (status !== undefined) Object.assign(error, { status });
+  return error;
+}
+
+/** A structurally complete fake adapter whose mutating methods throw name-marked errors. */
+function fakeNamedErrorAdapter(harnessId: string): HarnessAdapter {
+  return {
+    harnessId,
+    capabilities: () => ({ protocolVersion: "1", harness: "openai-agents", features: { ...CAPABILITIES_FEATURES } }),
+    open: async () => ({ state: "ready", harnessId }),
+    close: async () => {},
+    health: () => ({ state: "ready", harnessId }),
+    ready: async () => {},
+    submit: async (input) => ({ submissionId: 1, status: "placed", requestId: input.requestId }),
+    status: async (id) => {
+      if (id === 404) throw namedError("AdapterNotFoundError", 404, "unknown submission");
+      if (id === 4090) throw namedError("Error", 409, "busy by status only");
+      return undefined;
+    },
+    progress: async () => {},
+    toolCalls: async () => ({ tools: [], nextCursor: null }),
+    prepareSleep: async () => { throw namedError("AdapterBusyError", 409, "busy"); },
+    wake: async () => { throw namedError("AdapterUnsupportedError", 501, "unsupported"); },
+  };
+}
+
+/** Same fake, but returned by every method of an injected module for the envelope test. */
+const FAKE_ADAPTER_MODULE = `
+function tagged(name, status, message) {
+  const error = new Error(message);
+  error.name = name;
+  if (status !== undefined) error.status = status;
+  return error;
+}
+function statusOnly(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+export function createOpenAIHarnessAdapter(options) {
+  const harnessId = options.harnessId;
+  return {
+    harnessId,
+    capabilities() { return { protocolVersion: "1", harness: "openai-agents", features: {} }; },
+    async open() { return { state: "ready", harnessId }; },
+    async close() {},
+    health() { return { state: "ready", harnessId }; },
+    async ready() {},
+    async submit() { return { submissionId: 1, status: "placed" }; },
+    async status(id) {
+      if (id === 404) throw tagged("AdapterNotFoundError", 404, "unknown submission");
+      if (id === 4090) throw statusOnly(409, "busy by status only");
+      if (id === 5000) throw statusOnly(500, "internal detail must not leak");
+      return undefined;
+    },
+    async progress() {},
+    async toolCalls() { return { tools: [], nextCursor: null }; },
+    async prepareSleep() { throw tagged("AdapterBusyError", 409, "busy"); },
+    async wake() { throw tagged("AdapterUnsupportedError", 501, "unsupported"); },
+  };
+}
+`;
 
 /** A throwaway environment: the ambient VELA_* variables never leak into these unit tests. */
 function env(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -115,4 +204,150 @@ test("createAdapterFromEnv: default harnessId falls back to VELA_HARNESS_ID", as
     workspaceRoot: "/tmp/vela-unit",
   });
   assert.equal(created.harnessId, "unit-from-env");
+});
+
+test("createAdapterFromEnv: openai-agents rejects a structurally incomplete factory result", async () => {
+  await assert.rejects(
+    createAdapterFromEnv({
+      harnessId: "unit-openai-struct-missing",
+      env: env({ VELA_HARNESS_ADAPTER: "openai-agents" }),
+      importModule: async () => ({
+        createOpenAIHarnessAdapter: () => ({ harnessId: "unit-openai-struct-missing" }),
+      }),
+    }),
+    /missing required method\(s\)/,
+  );
+});
+
+test("assertHarnessAdapter: minimal structural checks with clear failures", () => {
+  assertHarnessAdapter(fakeNamedErrorAdapter("unit-struct"), "./fake.js");
+  assert.throws(() => assertHarnessAdapter(null, "./fake.js"), /expected a HarnessAdapter object/);
+  assert.throws(() => assertHarnessAdapter({ harnessId: "   " }, "./fake.js"), /non-empty string harnessId/);
+  assert.throws(
+    () => assertHarnessAdapter({ harnessId: "x", capabilities() {}, open() {}, close() {} }, "./fake.js"),
+    /missing required method\(s\): health/,
+  );
+});
+
+test("mapAdapterError: instanceof errors keep their original status and message", () => {
+  assert.deepEqual(mapAdapterError(new HttpError(418, "teapot")), { status: 418, message: "teapot", known: true });
+  assert.deepEqual(mapAdapterError(new AdapterBusyError("busy")), { status: 409, message: "busy", known: true });
+  assert.deepEqual(mapAdapterError(new AdapterNotFoundError("missing")), { status: 404, message: "missing", known: true });
+  assert.deepEqual(mapAdapterError(new AdapterUnsupportedError("nope")), { status: 501, message: "nope", known: true });
+});
+
+test("mapAdapterError: name/status-marked foreign errors map without instanceof", () => {
+  assert.deepEqual(
+    mapAdapterError(namedError("AdapterBusyError", 409, "busy")),
+    { status: 409, message: "busy", known: true },
+  );
+  assert.equal(mapAdapterError(namedError("AdapterBusyError", undefined, "busy")).status, 409);
+  assert.equal(mapAdapterError(namedError("AdapterNotFoundError", undefined, "missing")).status, 404);
+  assert.equal(mapAdapterError(namedError("AdapterUnsupportedError", undefined, "nope")).status, 501);
+  assert.equal(mapAdapterError(namedError("HttpError", undefined, "bad")).status, 400);
+  for (const status of [400, 401, 403, 404, 409, 501]) {
+    assert.equal(mapAdapterError(namedError("Error", status, "x")).status, status);
+  }
+});
+
+test("mapAdapterError: unknown errors stay 503 and never leak", () => {
+  const fallback = "Runtime unavailable; retry safely with the same requestId";
+  for (const error of [namedError("Error", 500, "boom"), namedError("Error", 418, "teapot"), new Error("boom"), "boom", null]) {
+    const mapped = mapAdapterError(error);
+    assert.deepEqual(mapped, { status: 503, message: fallback, known: false });
+  }
+});
+
+test("importModule-injected name-marked errors map to 409/404/501 through the envelope mapper", async () => {
+  const fake = fakeNamedErrorAdapter("unit-fake-errors");
+  const created = await createAdapterFromEnv({
+    harnessId: "unit-fake-errors",
+    env: env({ VELA_HARNESS_ADAPTER: "openai-agents" }),
+    importModule: async () => ({ createOpenAIHarnessAdapter: () => fake }),
+  });
+  assert.equal(created, fake);
+  await assert.rejects(created.prepareSleep(), (error) => {
+    assert.equal(mapAdapterError(error).status, 409);
+    return true;
+  });
+  await assert.rejects(created.status(404), (error) => {
+    assert.equal(mapAdapterError(error).status, 404);
+    return true;
+  });
+  await assert.rejects(created.wake(), (error) => {
+    assert.equal(mapAdapterError(error).status, 501);
+    return true;
+  });
+  await assert.rejects(created.status(4090), (error) => {
+    assert.equal(mapAdapterError(error).status, 409);
+    return true;
+  });
+});
+
+test("spawned server maps name/status-marked adapter errors to 409/404/501", { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vela-openai-error-"));
+  const modulePath = join(dir, "openai-error-adapter.mjs");
+  writeFileSync(modulePath, FAKE_ADAPTER_MODULE, "utf8");
+  const token = "local-test-token-not-for-production";
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    DATABASE_URL: "",
+    VELA_API_TOKEN: token,
+    VELA_HARNESS_ADAPTER: "openai-agents",
+    VELA_OPENAI_ADAPTER_MODULE: modulePath,
+    VELA_HARNESS_ID: "unit-openai-errors",
+    VELA_HOST: "127.0.0.1",
+    VELA_PORT: "0",
+  };
+  delete childEnv.VELA_ACTOR_METADATA_DIR;
+  delete childEnv.VELA_HARNESS_PREFIX;
+  const child: ChildProcess = spawn(process.execPath, ["dist/server.js"], {
+    cwd: new URL("..", import.meta.url),
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr!.on("data", (chunk) => { stderr += chunk; });
+  const events: any[] = [];
+  let buffer = "";
+  child.stdout!.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop()!;
+    for (const line of lines) { try { events.push(JSON.parse(line)); } catch { /* ignore */ } }
+  });
+  try {
+    const ready = await eventually(async () => {
+      if (child.exitCode !== null) throw new Error(`Child exited: ${stderr}`);
+      return events.find((event) => event.event === "listening");
+    });
+    const base = `http://127.0.0.1:${ready.address.port}`;
+    const call = async (path: string, method: "GET" | "POST", expected: number) => {
+      const res = await fetch(base + path, {
+        method,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: method === "POST" ? JSON.stringify({}) : undefined,
+        signal: AbortSignal.timeout(10000),
+      });
+      const payload: any = await res.json();
+      assert.equal(res.status, expected, JSON.stringify(payload));
+      return payload;
+    };
+    assert.equal((await call("/prepare-sleep", "POST", 409)).error, "busy");
+    assert.equal((await call("/submissions/404", "GET", 404)).error, "unknown submission");
+    assert.equal((await call("/wake", "POST", 501)).error, "unsupported");
+    assert.equal((await call("/submissions/4090", "GET", 409)).error, "busy by status only");
+    // An unknown 500 must never leak: the envelope returns its neutral 503 message.
+    const unknown = await call("/submissions/5000", "GET", 503);
+    assert.equal(unknown.error, "Runtime unavailable; retry safely with the same requestId");
+    assert.doesNotMatch(JSON.stringify(unknown), /internal detail must not leak/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGTERM");
+      const killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      try { await exited; } finally { clearTimeout(killTimer); }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

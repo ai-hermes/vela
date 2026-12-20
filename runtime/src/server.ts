@@ -13,11 +13,9 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  AdapterBusyError,
-  AdapterNotFoundError,
-  AdapterUnsupportedError,
   HttpError,
   createAdapterFromEnv,
+  mapAdapterError,
   type AdapterHealth,
   type HarnessAdapter,
 } from "./harness/adapter.js";
@@ -263,21 +261,11 @@ const server = createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(result));
   } catch (error) {
-    let status = 503;
-    let message = "Runtime unavailable; retry safely with the same requestId";
-    if (error instanceof HttpError) {
-      status = error.status;
-      message = error.message;
-    } else if (error instanceof AdapterBusyError) {
-      status = 409;
-      message = error.message;
-    } else if (error instanceof AdapterNotFoundError) {
-      status = 404;
-      message = error.message;
-    } else if (error instanceof AdapterUnsupportedError) {
-      status = 501;
-      message = error.message;
-    } else {
+    // `mapAdapterError` keeps the `instanceof` branches and adds a name/`status` compatibility
+    // mapping for errors thrown across an adapter boundary; unknown errors stay `503` and are
+    // logged exactly as before.
+    const mapped = mapAdapterError(error);
+    if (!mapped.known) {
       const cause = error as Error & { code?: string };
       console.error(JSON.stringify({
         event: "request-failed",
@@ -290,8 +278,8 @@ const server = createServer(async (req, res) => {
       if (!res.writableEnded) res.end();
       return;
     }
-    res.writeHead(status, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: message }));
+    res.writeHead(mapped.status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: mapped.message }));
   }
 });
 server.requestTimeout = 15000;
