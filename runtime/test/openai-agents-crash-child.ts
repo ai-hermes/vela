@@ -4,7 +4,8 @@
  *
  * It admits one submission, waits until the adapter has persisted a `RunState` checkpoint that
  * already contains the tool output, then hard-exits (no `close()`, no graceful flush) to imitate a
- * process crash mid-run. The parent then re-opens the same `VELA_WORKSPACE_ROOT` and wakes it.
+ * process crash mid-run. The parent then re-opens the same `VELA_WORKSPACE_ROOT` and `VELA_STATE_DIR`
+ * and wakes it.
  */
 
 import { readFile } from "node:fs/promises";
@@ -15,10 +16,12 @@ import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapte
 async function main(): Promise<void> {
   const workspaceRoot = process.env.VELA_WORKSPACE_ROOT;
   if (!workspaceRoot) throw new Error("VELA_WORKSPACE_ROOT is required");
+  const stateRoot = process.env.VELA_STATE_DIR;
+  if (!stateRoot) throw new Error("VELA_STATE_DIR is required");
   const adapter = createOpenAIHarnessAdapter();
   await adapter.open();
   const { submissionId } = await adapter.submit("req-crash", "crash me", "default");
-  const checkpoint = join(workspaceRoot, "default", ".openai-agents", "runs", `${submissionId}.state.json`);
+  const checkpoint = join(stateRoot, "openai-agents", "default", "runs", `${submissionId}.state.json`);
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     try {

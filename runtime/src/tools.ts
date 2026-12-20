@@ -1,10 +1,14 @@
-import { createRegistry, type Registry } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, wrapTool, type Extension, type Registry, type ToolRegistration, type Wrap } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { getOrThrow, type ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { createBashTool, createEditTool, createReadTool, createWriteTool, type BashExecution, type ReadToolOptions } from "@earendil-works/pi-durable/tools";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
+import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
+import { assertWithinWorkspace } from "./workspace-boundary.js";
 
 /**
  * Hard budget for one `codemode` script. QuickJS runs synchronously in a worker thread; without a
@@ -12,6 +16,92 @@ import { createToolAuditExtension } from "./tool-audit.js";
  */
 export const CODEMODE_TIMEOUT_MS = 60_000;
 export const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Force the whitelisted shell environment even though the `bash` tool asks the environment to
+ * inherit it. `NodeExecutionEnv` merges `process.env` into every shell call that leaves
+ * `inheritEnv` on, so a whitelist passed only to the environment constructor would be defeated by
+ * `env`/`printenv`; this hook turns inheritance off and supplies the allow-list directly.
+ *
+ * Exported for tests; the production registry installs it as the `bash` tool's `prepare`.
+ */
+export function hardenBashExecution(execution: BashExecution): void {
+  execution.env = sanitizedShellEnv();
+  execution.inheritEnv = false;
+}
+
+/**
+ * pi-durable's `normalizeToolPath`: unicode spaces collapse to a plain space and a leading `@` is
+ * stripped. The boundary check must see the same path the tool will, or `@/etc/passwd` would be
+ * checked as `<cwd>/@/etc/passwd` and then read as `/etc/passwd` by the base tool.
+ */
+const TOOL_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+function normalizeToolPathInput(path: string): string {
+  const normalized = path.replace(TOOL_UNICODE_SPACES, " ");
+  return normalized.startsWith("@") ? normalized.slice(1) : normalized;
+}
+
+/** Keep `read`/`write`/`edit` inside the conversation workspace, including through symlinks. */
+function guardPath<T extends ToolRegistration>(tool: T, name: string): T {
+  return {
+    ...tool,
+    async execute(args: any, api: any, context: any) {
+      const path = (args as { path?: unknown }).path;
+      if (typeof path !== "string" || path === "") {
+        throw new Error(`The ${name} tool requires a non-empty "path"`);
+      }
+      const env = (api as { env?: ExecutionEnv }).env;
+      if (!env) throw new Error(`The ${name} tool requires an execution environment`);
+      const resolved = getOrThrow(await env.absolutePath(normalizeToolPathInput(path), context));
+      await assertWithinWorkspace(env.cwd, resolved);
+      return tool.execute(args, api, context);
+    },
+  } as unknown as T;
+}
+
+/** Apply the default/maximum bash timeout the model omits or gets wrong. */
+function guardBashTimeout<T extends ToolRegistration>(tool: T): T {
+  return {
+    ...tool,
+    description: `${tool.description} A timeout is always enforced (default ${DEFAULT_BASH_TIMEOUT_SECONDS}s, maximum ${MAX_BASH_TIMEOUT_SECONDS}s).`,
+    async execute(args: any, api: any, context: any) {
+      const raw = (args as { timeout?: unknown }).timeout;
+      const normalized = normalizeBashTimeoutSeconds(raw);
+      return tool.execute({ ...(args as object), timeout: normalized }, api, context);
+    },
+  } as unknown as T;
+}
+
+/**
+ * The `coding-tools` extension, recreated from the pi-durable factories instead of
+ * `createCodingTools()` so the `bash` tool can install {@link hardenBashExecution}. The tool
+ * surface (names, schemas, descriptions) is otherwise identical.
+ */
+function hardenedCodingTools(options: ReadToolOptions): Extension {
+  return defineExtension({
+    name: "coding-tools",
+    tools: [
+      createReadTool(options),
+      createWriteTool(),
+      createEditTool(),
+      createBashTool({ prepare: hardenBashExecution }),
+    ],
+  });
+}
+
+/**
+ * The hardening extension: path boundaries on `read`/`write`/`edit` and a default/ceiling timeout on
+ * `bash`. It is installed after `coding-tools`, so its wraps compose over the real tools.
+ */
+export function codingHardeningExtension(): Extension {
+  const wraps: Wrap[] = [
+    wrapTool(createReadTool(), (tool) => guardPath(tool, "read")),
+    wrapTool(createWriteTool(), (tool) => guardPath(tool, "write")),
+    wrapTool(createEditTool(), (tool) => guardPath(tool, "edit")),
+    wrapTool(createBashTool(), (tool) => guardBashTimeout(tool)),
+  ];
+  return defineExtension({ name: "vela.coding-hardening", wraps });
+}
 
 /**
  * The production registry: the full pi-durable coding tool set plus tool search and code mode.
@@ -22,6 +112,8 @@ export const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
  *   (images pass through untouched) rather than failing to open the Harness.
  * - `tool_search` so deferred / future MCP tools can be discovered lazily.
  * - `codemode` for scripts over the conversation's tools, with the budget above.
+ * - `vela.coding-hardening`: `read`/`write`/`edit` are confined to the conversation workspace and
+ *   `bash` cannot leak host credentials through `env` and always has a timeout.
  *
  * Deliberately absent: `createPowerShellTool()` (Linux Actors have no `pwsh`) and any MCP bridge
  * (pi-durable ships none). The deterministic `echo` tool is NOT part of this registry.
@@ -41,7 +133,7 @@ export async function createProductionRegistry(): Promise<Registry> {
       message: error instanceof Error ? error.message : String(error),
     }));
   }
-  registry.install(createCodingTools(images ? { images } : undefined));
+  registry.install(hardenedCodingTools(images ? { images } : {}));
 
   registry.install(createToolSearchExtension());
 
@@ -52,6 +144,8 @@ export async function createProductionRegistry(): Promise<Registry> {
     }),
     models: true,
   }));
+
+  registry.install(codingHardeningExtension());
 
   // Installed last, so its wraps are the outermost layer over the built-in tools.
   registry.install(createToolAuditExtension());

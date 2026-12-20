@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { ConfigError, DEFAULT_INSTRUCTIONS, parseApi, resolveConfig } from "../src/adapters/openai-agents/config.js";
 
@@ -8,15 +10,24 @@ test("resolveConfig maps explicit options and defaults to Responses", () => {
     apiKey: "k",
     model: "m",
     workspaceRoot: "/tmp/vela-oa",
+    stateRoot: "/tmp/vela-oa-state",
   }, {});
   assert.equal(config.baseURL, "http://127.0.0.1:9000/v1");
   assert.equal(config.apiKey, "k");
   assert.equal(config.model, "m");
   assert.equal(config.api, "responses");
   assert.equal(config.workspaceRoot, "/tmp/vela-oa");
-  assert.equal(config.adapterRoot, "/tmp/vela-oa/.openai-agents");
+  assert.equal(config.stateRoot, "/tmp/vela-oa-state");
+  assert.equal(config.adapterRoot, "/tmp/vela-oa-state/openai-agents");
   assert.equal(config.harnessId, "openai-agents");
   assert.equal(config.instructions, DEFAULT_INSTRUCTIONS);
+});
+
+test("resolveConfig defaults the state root outside the workspace", () => {
+  const config = resolveConfig({ baseURL: "http://x/v1", apiKey: "k", model: "m" }, {});
+  assert.equal(config.stateRoot, join(homedir(), ".vela-state"));
+  assert.equal(config.adapterRoot, join(homedir(), ".vela-state", "openai-agents"));
+  assert.ok(config.adapterRoot !== config.workspaceRoot, "metadata must not live in the workspace root");
 });
 
 test("resolveConfig reads Vela env and explicit options win", () => {
@@ -26,12 +37,15 @@ test("resolveConfig reads Vela env and explicit options win", () => {
     VELA_LLM_MODEL: "env-model",
     VELA_LLM_API: "chat_completions",
     VELA_WORKSPACE_ROOT: "/tmp/env-root",
+    VELA_STATE_DIR: "/tmp/env-state",
     VELA_HARNESS_ID: "custom-harness",
   };
   const fromEnv = resolveConfig({}, env);
   assert.equal(fromEnv.baseURL, "https://lab.example/v1");
   assert.equal(fromEnv.api, "chat_completions");
   assert.equal(fromEnv.workspaceRoot, "/tmp/env-root");
+  assert.equal(fromEnv.stateRoot, "/tmp/env-state");
+  assert.equal(fromEnv.adapterRoot, "/tmp/env-state/openai-agents");
   assert.equal(fromEnv.harnessId, "custom-harness");
 
   const overridden = resolveConfig({ model: "explicit-model", api: "responses" }, env);

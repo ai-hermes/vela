@@ -6,8 +6,8 @@
  * with `Serialized output guardrail session transaction authority cannot be resumed safely` — so a
  * session-bound adapter could never honour `wake`. Instead the adapter reads the accumulated input
  * items, passes them to `Runner.run` as explicit input, and persists `RunState.history` after the
- * run. The storage shape is unchanged (`<conversationDir>/.openai-agents/session.jsonl`, one
- * `AgentInputItem` per line) and it still implements the SDK `Session` interface so it remains a
+ * run. The storage shape is unchanged (`<stateRoot>/openai-agents/<conversationId>/session.jsonl`,
+ * one `AgentInputItem` per line, outside the agent workspace) and it still implements the SDK `Session` interface so it remains a
  * drop-in history store and keeps the Phase 1 tests meaningful.
  *
  * Decision C① still holds: the adapter never uses a hosted OpenAI session.

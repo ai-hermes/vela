@@ -32,12 +32,14 @@ test("submit -> tool call -> final answer maps to progress, status, and retained
       : { text: "final answer" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-e2e-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "test-key",
     model: "mock-model",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     assert.equal(adapter.capabilities().harness, "openai-agents");
@@ -96,12 +98,14 @@ test("a failing bash call is retained with isError and the run still finishes", 
       : { text: "recovered" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-e2e-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "test-key",
     model: "mock-model",
     api: "chat_completions",
     workspaceRoot,
+    stateRoot,
   });
   try {
     await adapter.open();
@@ -131,12 +135,14 @@ test("progress tool history survives a new adapter instance (durable directory)"
       : { text: "bye" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-e2e-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const options = {
     baseURL: mock.url,
     apiKey: "test-key",
     model: "mock-model",
     api: "chat_completions" as const,
     workspaceRoot,
+    stateRoot,
   };
   try {
     const first = createOpenAIHarnessAdapter(options);

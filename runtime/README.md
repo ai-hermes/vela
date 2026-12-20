@@ -45,10 +45,11 @@ The deterministic model calls the test-only `echo` tool; the result should be
 The runtime always installs the full pi-durable tool set for real models — there is no
 `VELA_PI_TOOLS`-style switch:
 
-- `read`, `write`, `edit`, `bash` (`createCodingTools`), with images prepared by
-  `createNodePiImages({ worker: true })` so `read` can downscale and re-encode image files. If
-  the image processor cannot initialize, a warning is logged and coding tools are installed
-  without it (images pass through untouched); the runtime still opens.
+- `read`, `write`, `edit`, `bash`: rebuilt from the pi-durable factories (rather than
+  `createCodingTools`) with images prepared by `createNodePiImages({ worker: true })` so `read`
+  can downscale and re-encode image files. If the image processor cannot initialize, a warning
+  is logged and the tools are installed without it (images pass through untouched); the runtime
+  still opens.
 - `tool_search` (`createToolSearchExtension`), installed for deferred / future MCP-style tools.
 - `codemode` (`createCodemodeExtension`), running model-written JavaScript in a QuickJS sandbox
   with a hard budget of 60 s and 256 MiB per script so a runaway script cannot pin the Actor.
@@ -66,9 +67,30 @@ $VELA_WORKSPACE_ROOT (default $HOME/workspace)
 
 `VELA_WORKSPACE_ROOT` is not a switch: it exists so a Substrate Actor template can point the
 root at a durable volume and keep conversation workspaces across suspend/resume. The shell is
-`$SHELL` (default `/bin/bash`) and child processes inherit the runtime's environment. The
-per-conversation environments are cached by `conversationId`, and their child processes are
-killed on runtime dispose, best-effort.
+`$SHELL` (default `/bin/bash`). The per-conversation environments are cached by
+`conversationId`, and their child processes are killed on runtime dispose, best-effort.
+
+### Tool hardening (env, paths, timeouts)
+
+Both adapters apply the same three protections; the source of truth is
+`runtime/src/safe-env.ts`, `runtime/src/workspace-boundary.ts`, and `runtime/src/bash-limits.ts`:
+
+- **Shell environment allow-list.** A shell never inherits the host `process.env`. Only a small
+  benign set (`PATH`, `HOME`, `LANG`, `TZ`, `TERM`, `USER`, `SHELL`, `TMPDIR`, `NODE_ENV`, ...)
+  is passed, so an agent cannot read `VELA_API_TOKEN`, `VELA_LLM_API_KEY`, `VELA_DATABASE_URL`,
+  `VELA_PG_CA_PEM`, or any other deployment secret with `env` / `printenv`. Non-secret values
+  can be added explicitly (for example `VELA_WORKSPACE_ROOT`) instead of passing the whole
+  environment. For `pi-durable`, the `bash` tool's `prepare` hook also forces
+  `inheritEnv: false`, because `NodeExecutionEnv` merges `process.env` whenever inheritance is
+  left on.
+- **Workspace paths.** `read`/`write`/`edit` resolve the requested path (following symlinks,
+  including dangling ones) and reject anything outside `<VELA_WORKSPACE_ROOT>/<conversationId>`.
+  `bash` is *not* sandboxed: it still runs a shell that can read absolute host paths. The
+  environment allow-list and the workspace boundary remove the trivial leaks; they are not a
+  container. Treat Actor isolation as the real boundary.
+- **Bash timeout.** A `bash` call always has a timeout: `VELA_*`-free default 120 s (600 s
+  maximum when the model asks for more). On timeout the whole process group is killed and an
+  error result is returned, so a hung command cannot pin the run or block `prepare-sleep`.
 
 ### Deterministic (test/demo) tools
 
@@ -390,6 +412,10 @@ real side effects and must be validated against a real model before they are tru
 - `VELA_WORKSPACE_ROOT`: root that holds one `<conversationId>` workspace directory per
   conversation; default `$HOME/workspace`. Not a feature switch — set it to a durable volume
   path so workspaces survive suspend/resume.
+- `VELA_STATE_DIR`: root for the OpenAI Agents adapter's durable metadata (session history,
+  submissions, retained tool records, `RunState` checkpoints), kept **outside** the agent
+  workspace on purpose; default `$HOME/.vela-state`. Point it at a durable volume so state
+  survives suspend/resume.
 - `VELA_HARNESS_ADAPTER`: selects the harness adapter; `pi-durable` (default) or
   `openai-agents`. Unknown values fail at startup. See "Harness adapters".
 - `VELA_OPENAI_ADAPTER_MODULE`: optional override of the dynamic module specifier used when
