@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { Clock, LayoutGrid, Plus, Zap } from 'lucide-react';
+import { ArtifactIcon, ClockIcon, PlusIcon, ZapIcon } from '@/components/common/studio-icons';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
 import { Kbd } from '@/components/ui/kbd';
@@ -22,9 +22,9 @@ import { HistoryList } from './HistoryList';
 import { UserFooter } from './UserFooter';
 
 const NAV_ITEMS = [
-  { to: '/scheduled', label: '定时任务', icon: Clock },
-  { to: '/artifacts', label: '产物中心', icon: LayoutGrid },
-  { to: '/skills', label: '技能市场', icon: Zap },
+  { to: '/scheduled', label: '定时任务', icon: ClockIcon },
+  { to: '/artifacts', label: '产物中心', icon: ArtifactIcon },
+  { to: '/skills', label: '技能市场', icon: ZapIcon },
 ] as const;
 
 export function AppSidebar() {
@@ -79,7 +79,7 @@ export function AppSidebar() {
               >
                 <NavLink to="/" end>
                   <span className="flex items-center gap-2">
-                    <Plus className="size-[18px]" />
+                    <PlusIcon size={18} />
                     <span className="group-data-[collapsible=icon]:hidden">新对话</span>
                   </span>
                   <Kbd className="group-data-[collapsible=icon]:hidden">⌘ J</Kbd>
@@ -98,7 +98,7 @@ export function AppSidebar() {
                     className="h-9"
                   >
                     <NavLink to={item.to}>
-                      <Icon className="size-[18px]" />
+                      <Icon size={18} />
                       <span className="group-data-[collapsible=icon]:hidden">{item.label}</span>
                     </NavLink>
                   </SidebarMenuButton>

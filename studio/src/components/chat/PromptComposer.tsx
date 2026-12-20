@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, BarChart3, BookOpen, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Zap, type LucideIcon } from 'lucide-react';
+import { Paperclip, Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
+import { BookIcon, ChartIcon, SendIcon, SparkleIcon } from '@/components/common/studio-icons';
 import { cn } from 'cn';
 import { MODES } from '@/data/mock';
 import { Button } from '@/components/ui/button';
@@ -25,17 +26,17 @@ interface PromptComposerProps {
   className?: string;
 }
 
-const TOOL_BUTTONS: { icon: LucideIcon; label: string; panel: 'attach' | 'skills' | 'params' }[] = [
+const TOOL_BUTTONS: { icon: React.ComponentType<{ size?: number; className?: string }>; label: string; panel: 'attach' | 'skills' | 'params' }[] = [
   { icon: Plus, label: '添加附件', panel: 'attach' },
   { icon: Zap, label: '选择技能', panel: 'skills' },
   { icon: SlidersHorizontal, label: '参数设置', panel: 'params' },
 ];
 
-const MODE_ICONS: Record<string, LucideIcon> = {
-  general: Sparkles,
+const MODE_ICONS: Record<string, React.ComponentType<{ size?: number; className?: string }>> = {
+  general: SparkleIcon,
   auto: Zap,
-  knowledge: BookOpen,
-  analysis: BarChart3,
+  knowledge: BookIcon,
+  analysis: ChartIcon,
 };
 
 export function PromptComposer({
@@ -113,8 +114,8 @@ export function PromptComposer({
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline" size="pill" title={currentMode.hint}>
                     {(() => {
-                      const Icon = MODE_ICONS[currentMode.id] ?? Sparkles;
-                      return <Icon className="size-4" aria-hidden />;
+                      const Icon = MODE_ICONS[currentMode.id] ?? SparkleIcon;
+                      return <Icon size={16} />;
                     })()}
                     {currentMode.label}
                   </Button>
@@ -164,7 +165,7 @@ export function PromptComposer({
                   disabled={!canSend}
                   aria-label="发送"
                 >
-                  <ArrowUp className="size-4" />
+                  <SendIcon size={16} />
                 </Button>
               )}
             </div>

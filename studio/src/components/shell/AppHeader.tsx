@@ -32,9 +32,9 @@ export function AppHeader() {
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Button variant="outline" size="pill" className="max-w-[220px]" title={agent.name}>
               <span className="truncate">{agent.name}</span>
-              {agent.isolationPolicy === 'dedicated' && (
+              {agent.isolationPolicy && (
                 <Badge variant="secondary" className="text-[10px]">
-                  独立 Actor
+                  {agent.isolationPolicy === 'dedicated' ? '独立 Actor' : '共享 Actor'}
                 </Badge>
               )}
               <ChevronDown className="size-3.5 opacity-70" />

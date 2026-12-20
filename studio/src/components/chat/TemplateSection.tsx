@@ -209,7 +209,7 @@ export function TemplateSection({ onPick }: TemplateSectionProps) {
                     {template.category}
                   </span>
                   <span className="flex items-center gap-1 text-xs leading-5 text-muted-foreground">
-                    <Users className="size-3.5" aria-hidden />
+                    <Users className="size-3.5 text-muted-foreground" aria-hidden />
                     {template.uses < 100 ? '<100' : template.uses}
                   </span>
                 </span>
