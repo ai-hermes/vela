@@ -1,0 +1,205 @@
+import { Readable } from 'node:stream';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+export interface VelaContext {
+  /** 控制面 base，例如 http://127.0.0.1:8080 */
+  base: string;
+  /** 服务端 tenant API key（可选）：定时任务在无浏览器会话时用它提交请求 */
+  key?: string;
+  fetchImpl: typeof fetch;
+}
+
+export interface Tenant {
+  tenantId: string;
+  /** 会话对应的 CSRF token：BFF 代浏览器调用控制面写接口时需要 */
+  csrfToken?: string;
+}
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'content-length',
+]);
+
+/** 把请求原样转发到控制面（JSON 与 SSE 都按流转发，不缓冲） */
+export async function proxyToVela(
+  ctx: VelaContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+): Promise<void> {
+  const path = url.pathname.startsWith('/api') ? url.pathname.slice(4) || '/' : url.pathname;
+  const target = `${ctx.base}${path}${url.search}`;
+
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (HOP_BY_HOP.has(key.toLowerCase()) || value === undefined) continue;
+    if (Array.isArray(value)) for (const item of value) headers.append(key, item);
+    else headers.set(key, value);
+  }
+  // SSE 不要被上游压缩
+  headers.set('accept-encoding', 'identity');
+
+  const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+  let body: Buffer | undefined;
+  if (hasBody) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    body = Buffer.concat(chunks);
+  }
+
+  const controller = new AbortController();
+  res.on('close', () => controller.abort());
+
+  const upstream = await ctx.fetchImpl(target, {
+    method: req.method,
+    headers,
+    body: body ? new Uint8Array(body) : undefined,
+    redirect: 'manual',
+    signal: controller.signal,
+  });
+
+  const outHeaders: Record<string, string | string[]> = {};
+  upstream.headers.forEach((value, key) => {
+    if (HOP_BY_HOP.has(key.toLowerCase())) return;
+    if (key.toLowerCase() === 'set-cookie') return;
+    outHeaders[key] = value;
+  });
+  const setCookie = upstream.headers.getSetCookie?.() ?? [];
+  if (setCookie.length > 0) outHeaders['set-cookie'] = setCookie;
+
+  res.writeHead(upstream.status, outHeaders);
+
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const stream = Readable.fromWeb(upstream.body as never);
+    stream.on('error', () => {
+      res.end();
+      resolve();
+    });
+    res.on('close', () => {
+      stream.destroy();
+      resolve();
+    });
+    stream.on('end', resolve);
+    stream.pipe(res);
+  });
+}
+
+export interface VelaCallOptions {
+  method?: string;
+  path: string;
+  query?: Record<string, string | number | undefined>;
+  body?: unknown;
+  cookie?: string;
+  csrfToken?: string;
+}
+
+export interface VelaCallResult<T> {
+  status: number;
+  ok: boolean;
+  data?: T;
+  error?: string;
+}
+
+/** BFF → 控制面的 JSON 调用（优先服务端 key，其次透传浏览器 cookie + CSRF） */
+export async function velaJson<T>(ctx: VelaContext, options: VelaCallOptions): Promise<VelaCallResult<T>> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(options.query ?? {})) {
+    if (value !== undefined && value !== '') params.set(key, String(value));
+  }
+  const qs = params.toString();
+  const target = `${ctx.base}${options.path}${qs ? `?${qs}` : ''}`;
+
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (ctx.key) {
+    headers.Authorization = `Bearer ${ctx.key}`;
+  } else if (options.cookie) {
+    headers.Cookie = options.cookie;
+    if (options.csrfToken) headers['X-CSRF-Token'] = options.csrfToken;
+  }
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const response = await ctx.fetchImpl(target, {
+    method: options.method ?? 'GET',
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    signal: withTimeout(),
+  });
+
+  const text = await response.text();
+  let data: unknown;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = undefined;
+    }
+  }
+
+  if (!response.ok) {
+    const error =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : text || `HTTP ${response.status}`;
+    return { status: response.status, ok: false, error };
+  }
+
+  return { status: response.status, ok: true, data: data as T };
+}
+
+const tenantCache = new Map<string, { tenant: Tenant | null; expires: number }>();
+const TENANT_TTL_MS = 5_000;
+
+/** 控制面请求统一超时：默认 8s，避免隧道/上游卡住时把 BFF 也拖死 */
+const VELA_TIMEOUT_MS = Number(process.env.STUDIO_VELA_TIMEOUT_MS ?? 8000);
+
+function withTimeout(signal?: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal ?? new AbortController().signal, AbortSignal.timeout(VELA_TIMEOUT_MS)]);
+}
+
+/** 用浏览器 cookie 问控制面「当前是谁」，结果缓存 5s */
+export async function resolveTenant(ctx: VelaContext, cookie: string | undefined): Promise<Tenant | null> {
+  if (!cookie) return null;
+  const now = Date.now();
+  const hit = tenantCache.get(cookie);
+  if (hit && hit.expires > now) return hit.tenant;
+
+  let tenant: Tenant | null = null;
+  try {
+    const result = await velaJson<{
+      tenant?: { tenantId?: string; csrfToken?: string } | null;
+    }>(ctx, { path: '/auth/session', cookie });
+    if (result.ok && result.data?.tenant?.tenantId) {
+      tenant = {
+        tenantId: result.data.tenant.tenantId,
+        csrfToken: result.data.tenant.csrfToken,
+      };
+    }
+  } catch {
+    tenant = null;
+  }
+
+  if (tenantCache.size > 500) tenantCache.clear();
+  tenantCache.set(cookie, { tenant, expires: now + TENANT_TTL_MS });
+  return tenant;
+}
+
+export async function velaReachable(ctx: VelaContext): Promise<boolean> {
+  try {
+    const response = await ctx.fetchImpl(`${ctx.base}/healthz`, { signal: AbortSignal.timeout(1500) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
