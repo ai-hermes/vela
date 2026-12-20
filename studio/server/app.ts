@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError, sendError, sendJson } from './http.ts';
 import { proxyToVela, resolveTenant, velaReachable, type VelaContext } from './vela.ts';
 import type { Db } from './db.ts';
+import type { StudioOidc } from './oidc.ts';
 import type { RouteContext } from './route-context.ts';
 import { scheduledRoutes } from './routes/scheduled.ts';
 import { artifactRoutes } from './routes/artifacts.ts';
@@ -10,6 +11,7 @@ import { templateRoutes } from './routes/templates.ts';
 
 export interface AppOptions {
   db: Db;
+  oidc?: StudioOidc;
   /** Vela 控制面地址 */
   velaBase: string;
   /** 服务端 tenant key（定时任务自动触发时使用） */
@@ -53,6 +55,22 @@ export function createApp(options: AppOptions) {
         return;
       }
 
+      if (options.oidc) {
+        if (await options.oidc.routes(req, res, path, url.searchParams)) return;
+        const user = await options.oidc.identity(req);
+        if (!user) throw new HttpError(401, 'login required');
+        options.oidc.assertWrite(req, user);
+        // Single-tenant bridge: no client-supplied Authorization/cookies reach Vela.
+        if (path.startsWith('/api/v1/')) {
+          if (!options.velaKey) throw new HttpError(503, 'Vela tenant credential is not configured');
+          req.headers.authorization = `Bearer ${options.velaKey}`;
+          delete req.headers.cookie;
+          await proxyToVela(vela, req, res, url);
+          return;
+        }
+        if (!STUDIO_PREFIXES.some((prefix) => path.startsWith(`${prefix}/`))) throw new HttpError(404, 'not found');
+      }
+
       const prefix = STUDIO_PREFIXES.find((item) => path === item || path.startsWith(`${item}/`));
       if (!prefix) {
         await proxyToVela(vela, req, res, url);
@@ -71,7 +89,8 @@ export function createApp(options: AppOptions) {
 
       const needsTenant =
         options.requireAuth === true || (isWrite && options.allowAnonWrites !== true);
-      const tenant = needsTenant ? await resolveTenant(vela, cookie) : null;
+      const oidcUser = options.oidc ? await options.oidc.identity(req) : null;
+      const tenant = oidcUser ?? (needsTenant ? await resolveTenant(vela, cookie) : null);
       if (needsTenant && !tenant) throw new HttpError(401, 'unauthorized');
 
       const ctx: RouteContext = {

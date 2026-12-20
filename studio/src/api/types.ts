@@ -113,6 +113,9 @@ export interface AdminSession {
 }
 
 export interface SessionStatusResponse {
+  authentication?: 'oidc';
+  loginUrl?: string;
+  user?: { displayName: string; email?: string } | null;
   tenant: TenantSession | null;
   admin: AdminSession | null;
 }

@@ -54,6 +54,8 @@ function SkillCard({
     <button
       type="button"
       onClick={onClick}
+      disabled={!onClick}
+      title={!onClick ? '尚未接入 Runtime 技能安装' : undefined}
       className="surface-card flex w-full flex-col p-4 text-left"
     >
       <span className="flex items-center gap-1.5">
@@ -261,7 +263,7 @@ export function SkillCenterPage() {
             <SkillCard
               key={skill.id}
               skill={skill}
-              onClick={remote ? () => void useStudio.getState().installSkill(skill.id) : undefined}
+
             />
           ))}
           {loading &&

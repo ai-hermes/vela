@@ -190,13 +190,7 @@ export async function skillRoutes(
 
   if (action === 'install') {
     if (req.method !== 'POST') throw new HttpError(405, 'method not allowed');
-    const row = await ctx.db.one<SkillRow>(
-      'UPDATE skills SET installs = installs + 1, updated_at = now() WHERE id = $1 RETURNING *',
-      [id],
-    );
-    if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { skill: skillDto(row) });
-    return;
+    throw new HttpError(501, 'Runtime skill installation is not implemented');
   }
 
   if (action) throw new HttpError(404, 'not found');

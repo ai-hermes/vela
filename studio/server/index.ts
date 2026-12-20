@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { openDb } from './db.ts';
 import { createApp } from './app.ts';
+import { createOidc } from './oidc.ts';
 import { startScheduler } from './scheduler.ts';
 
 /**
@@ -34,7 +35,20 @@ const config = {
 
 const db = await openDb({ connectionString: config.databaseUrl, schema: config.schema });
 
+const oidcIssuer = process.env.STUDIO_OIDC_ISSUER;
+const oidc = oidcIssuer ? createOidc(db, {
+  issuer: oidcIssuer,
+  clientId: process.env.STUDIO_OIDC_CLIENT_ID ?? '',
+  clientSecret: process.env.STUDIO_OIDC_CLIENT_SECRET ?? '',
+  publicUrl: process.env.STUDIO_PUBLIC_URL ?? '',
+  tenantId: process.env.STUDIO_VELA_TENANT_ID ?? '',
+  allowedEmails: (process.env.STUDIO_OIDC_ALLOWED_EMAILS ?? '').split(',').map((value) => value.trim()).filter(Boolean),
+  allowedGroups: (process.env.STUDIO_OIDC_ALLOWED_GROUPS ?? '').split(',').map((value) => value.trim()).filter(Boolean),
+  allowHttpLoopback: process.env.STUDIO_OIDC_ALLOW_HTTP_LOOPBACK === 'true',
+}) : undefined;
+if (oidc && !config.velaKey) throw new Error('OIDC requires server-side VELA_TENANT_KEY');
 const app = createApp({
+  oidc,
   db,
   velaBase: config.velaBase,
   velaKey: config.velaKey,

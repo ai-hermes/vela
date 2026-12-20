@@ -288,7 +288,9 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.equal(created.body.skill.mine, true);
 
     const installed = await request(`/studio/skills/${created.body.skill.id}/install`, { method: 'POST' });
-    assert.equal(installed.body.skill.installs, 1);
+    assert.equal(installed.status, 501);
+    const unchanged = await request(`/studio/skills/${created.body.skill.id}`);
+    assert.equal(unchanged.body.skill.installs, 0);
 
     const removed = await request(`/studio/skills/${created.body.skill.id}`, { method: 'DELETE' });
     assert.equal(removed.status, 204);

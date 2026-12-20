@@ -1,5 +1,7 @@
 # Vela Studio
 
+OIDC / Dex login setup and local startup: [deploy/dex/README.md](deploy/dex/README.md). In OIDC mode all `/api/*` traffic must pass through the Studio BFF.
+
 Vela 的通用 Agent 工作台：对话、定时任务、产物、技能与提问模板，一套界面同时接 Vela 控制面与本仓库后端。
 
 - **前端**：Vite 6 + React 19 + TypeScript + Tailwind v4 + **shadcn/ui（Radix 原语）** + zustand + react-router 7

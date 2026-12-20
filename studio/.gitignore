@@ -2,5 +2,7 @@ node_modules/
 dist/
 .env
 .env.local
+.env.*.local
+deploy/dex/*.local.json
 *.log
 .DS_Store

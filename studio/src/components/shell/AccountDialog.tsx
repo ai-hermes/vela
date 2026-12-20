@@ -27,6 +27,7 @@ interface AccountDialogProps {
  * - 未登录时显示登录状态
  */
 export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
+  const oidc = useAuthStore((s) => s.oidc);
   const tenantSession = useAuthStore((s) => s.tenantSession);
   const adminSession = useAuthStore((s) => s.adminSession);
   const backendReachable = useAuthStore((s) => s.backendReachable);
@@ -105,6 +106,8 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                   退出
                 </Button>
               </div>
+            ) : oidc ? (
+              <Button asChild><a href="/api/auth/oidc/login">使用统一账号登录</a></Button>
             ) : (
               <Field className="gap-1.5">
                 <FieldLabel htmlFor="tenant-api-key" className="text-xs text-muted-foreground">
@@ -145,7 +148,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
           </section>
 
           {/* Admin */}
-          <section className="flex flex-col gap-2">
+          {!oidc && <section className="flex flex-col gap-2">
             <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
               <ShieldCheck className="size-4 text-muted-foreground" />
               Admin 会话
@@ -195,7 +198,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                 </div>
               </Field>
             )}
-          </section>
+          </section>}
 
           {(message || chatError) && (
             <div

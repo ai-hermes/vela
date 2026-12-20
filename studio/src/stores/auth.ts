@@ -15,6 +15,9 @@ function syncCSRFTokens(tenant: TenantSession | null, admin: AdminSession | null
 }
 
 interface AuthState {
+  oidc: boolean;
+  displayName: string | null;
+  email: string | null;
   tenantSession: TenantSession | null;
   adminSession: AdminSession | null;
   loading: boolean;
@@ -29,6 +32,9 @@ interface AuthState {
 let refreshInFlight: Promise<void> | null = null;
 
 export const useAuthStore = create<AuthState>((set, get) => ({
+  oidc: false,
+  displayName: null,
+  email: null,
   tenantSession: null,
   adminSession: null,
   loading: true,
@@ -43,7 +49,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const tenant = response.tenant ?? null;
         const admin = response.admin ?? null;
         syncCSRFTokens(tenant, admin);
-        set({ tenantSession: tenant, adminSession: admin, loading: false, backendReachable: true });
+        set({ oidc: response.authentication === 'oidc', displayName: response.user?.displayName ?? null, email: response.user?.email ?? null, tenantSession: tenant, adminSession: admin, loading: false, backendReachable: true });
       } catch {
         // 控制面不可达或代理未配置：显示连接失败，不清空已有内存会话。
         set({ loading: false, backendReachable: false });

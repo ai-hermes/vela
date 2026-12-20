@@ -26,9 +26,9 @@ export default defineConfig({
       },
       // 控制面不发 CORS 头，浏览器必须同源调用：/api → Vela control-plane
       '/api': {
-        target: velaTarget,
+        target: process.env.STUDIO_AUTH_MODE === 'oidc' ? bffTarget : velaTarget,
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api/, ''),
+        rewrite: (path) => process.env.STUDIO_AUTH_MODE === 'oidc' ? path : path.replace(/^\/api/, ''),
         configure: (proxy) => {
           proxy.on('proxyReq', (proxyReq) => {
             // SSE 不要被压缩/缓冲
