@@ -2,8 +2,7 @@ import type { ComponentProps } from 'react';
 import { cn } from 'cn';
 
 /**
- * iDA 风格的实心/圆角 SVG 图标（Arco 语言），用于替换 Lucide 的线性图标，
- * 保持与原版一致的视觉整体性。
+ * 产品图标：统一尺寸、圆角和线宽，颜色继承主题。
  *
  * 所有图标都支持 `size`、`className`，`color` 默认继承 `currentColor`。
  */
@@ -59,15 +58,8 @@ export function ClockIcon({ size, className, ...props }: IconProps) {
   );
 }
 
-export function ArtifactIcon({ size, className, ...props }: IconProps) {
-  return (
-    <Svg size={size} className={className} {...props}>
-      <path
-        fill="currentColor"
-        d="M13.2886 1.84548C14.187 1.71943 15.0176 2.34559 15.144 3.24392L16.6685 14.0926C16.7945 14.991 16.1685 15.8217 15.27 15.948L13.8237 16.1511C12.9251 16.2774 12.0946 15.6513 11.9683 14.7527L10.4438 3.90505C10.3175 3.00639 10.9436 2.1749 11.8423 2.04861L13.2886 1.84548ZM4.99072 1.87966C5.41195 1.87966 5.79563 2.03897 6.08643 2.29958C6.37723 2.03895 6.76088 1.87966 7.18213 1.87966H8.64209C9.54943 1.87966 10.2854 2.61496 10.2856 3.52224V14.4773C10.2855 15.3847 9.54951 16.1199 8.64209 16.1199H7.18213C6.76059 16.1199 6.3773 15.96 6.08643 15.699C5.79555 15.9599 5.41225 16.1199 4.99072 16.1199H3.53076C2.62334 16.1199 1.88732 15.3847 1.88721 14.4773V3.52224C1.88746 2.61496 2.62343 1.87966 3.53076 1.87966H4.99072Z"
-      />
-    </Svg>
-  );
+export function ArtifactIcon(props: IconProps) {
+  return <Svg {...props}><g stroke="currentColor" strokeWidth="1.125" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="2.5" width="3.5" height="13" rx="1" /><rect x="6.5" y="2.5" width="3.5" height="13" rx="1" /><rect x="11" y="2.5" width="3.5" height="13" rx="1" transform="rotate(-8 12.75 9)" /></g></Svg>;
 }
 
 export function ZapIcon({ size, className, ...props }: IconProps) {
@@ -118,15 +110,8 @@ export function AttachIcon({ size, className, ...props }: IconProps) {
   );
 }
 
-export function SettingsIcon({ size, className, ...props }: IconProps) {
-  return (
-    <Svg size={size} className={className} {...props}>
-      <path
-        fill="currentColor"
-        d="M15.203 5.762c-.53-1.047-1.597-2.224-3.015-2.881-1.394-.647-3.142-.8-5.112.198-1.35.684-2.199 1.492-2.63 2.395-.426.896-.479 1.963-.089 3.244.051.17.02.354-.085.496A37.493 37.493 0 0 1 2.8 11.086l-.083.1c.03.004.06.004.09.008.279.03.635.088.942.248.337.176.635.492.681.988.027.29.032.64.04.971.007.344.017.686.053 1.006.036.323.096.591.183.794.086.199.183.3.283.352.126.066.295.097.536.08.243-.017.521-.081.841-.171.289-.082.678-.206.999-.29.34-.09.712-.168 1.077-.168a.563.563 0 0 1 0 1.125c-.219 0-.48.048-.79.13-.33.087-.61.18-.979.285a5.399 5.399 0 0 1-1.069.211c-.366.026-.763-.01-1.134-.204-.397-.206-.643-.549-.796-.903-.151-.35-.227-.743-.268-1.115a12.465 12.465 0 0 1-.061-1.108c-.008-.356-.013-.651-.035-.89-.003-.033-.002-.053-.083-.095-.11-.058-.29-.1-.538-.127a8.365 8"
-      />
-    </Svg>
-  );
+export function SettingsIcon(props: IconProps) {
+  return <Svg {...props}><g stroke="currentColor" strokeWidth="1.125" strokeLinecap="round"><path d="M3 5h12M3 9h12M3 13h12" /><circle cx="6" cy="5" r="1.5" fill="var(--background)" /><circle cx="12" cy="9" r="1.5" fill="var(--background)" /><circle cx="7" cy="13" r="1.5" fill="var(--background)" /></g></Svg>;
 }
 
 /* ------------------------------ 模式选择器 ------------------------------ */

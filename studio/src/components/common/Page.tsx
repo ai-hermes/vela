@@ -20,10 +20,10 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-4">
+    <div className="flex flex-wrap items-start justify-between gap-4">
       <div className="flex flex-col gap-3">
         <h1 className="page-title">{title}</h1>
-        {subtitle && <div className="page-subtitle flex items-center gap-2">{subtitle}</div>}
+        {subtitle && <div className="page-subtitle flex flex-wrap items-center gap-2">{subtitle}</div>}
       </div>
       {actions}
     </div>

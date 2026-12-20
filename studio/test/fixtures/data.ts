@@ -226,8 +226,8 @@ export const SKILL_CATEGORIES = [
   '开发运维',
   '协同办公',
   '应用构建',
-  'Libra',
-  'TEA',
+  'Analytics',
+  'Events',
   '风神',
   '其他',
 ] as const;

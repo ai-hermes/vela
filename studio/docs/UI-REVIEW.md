@@ -7,7 +7,7 @@
 
 ## 0. 结论
 
-1. **视觉层仍然是 iDA 的像素级复刻**：`vs-*` 样式层（40 个类）+ 组件里 **309 处硬编码色值（29 个文件）**。这层是"独立化"要摆脱的核心。
+1. **视觉层仍依赖早期原型的定制样式**：`vs-*` 样式层（40 个类）+ 组件里 **309 处硬编码色值（29 个文件）**。这层是"独立化"要摆脱的核心。
 2. **组件层是手写的 shadcn 风格**（11 个 `components/ui/*`），不是 CLI 生成的，会和上游漂移；shadcn 生态里成熟的 **Sidebar / DataTable / Sheet / Resizable / Sonner / AlertDialog / Field / Empty / Command / Pagination** 都没用上。
 3. **可访问性是当前最大风险**：焦点不可见、键盘不可达、对比度不达标、无 `prefers-reduced-motion`、流式无 `aria-live`、危险操作无确认。
 4. **没有暗色、没有响应式**（断点只有 2 处），而 skill 给内部工具的建议是 light+dark、mobile-first、App Shell 模式。
@@ -23,7 +23,7 @@
 | 组件 | `components/ui/`：button / input / badge / card / avatar / skeleton / tabs / dropdown-menu / tooltip / select / dialog（手写，Radix 原语） |
 | 业务组件 | `shell/`（AppShell、Sidebar、AgentSelector、HistoryList、UserFooter、AppHeader、AccountDialog）、`chat/`（PromptComposer、Hero、SceneChips、TemplateSection、MessageList、blocks、Markdown）、`common/`（Page、UnderlineTabs） |
 | 页面 | `/`、`/session/:id`、`/scheduled`、`/artifacts`、`/skills` |
-| 来自 iDA 的版式 | 侧栏 280/60、灰底 + 白卡 r=20、50px header pill、首页列 800 / 聊天列 848 / 列表列 1600、conic 旋转描边、模板卡 240×158… |
+| 早期原型版式 | 侧栏 280/60、灰底 + 白卡 r=20、50px header pill、首页列 800 / 聊天列 848 / 列表列 1600、conic 旋转描边、模板卡 240×158… |
 | 占位控件（无行为） | 页脚 4 个图标按钮、header 的编辑/协作/会话设置、「保存为模板」（只改文案）、场景胶囊（只存选中值）、技能「更多」 |
 
 ---
@@ -118,6 +118,6 @@
 
 ## 4. 风险 / 说明
 
-- 视觉会明显不再是 iDA 的样子 —— 这正是目标，但信息密度、是否保留 Vela 品牌蓝需要产品侧确认。
+- 视觉会明显区别于早期原型 —— 这正是目标，但信息密度、是否保留 Vela 品牌蓝需要产品侧确认。
 - 不要一次性重写：P0 先把可访问性补齐（不改视觉），再按页面迁移，过程中随时可回滚。
 - 后端接口（`/api/studio/*`、Vela `/v1/*`）不需要动，迁移只在前端。
