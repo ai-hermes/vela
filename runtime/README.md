@@ -85,6 +85,8 @@ Both adapters apply the same three protections; the source of truth is
   left on.
 - **Workspace paths.** `read`/`write`/`edit` resolve the requested path (following symlinks,
   including dangling ones) and reject anything outside `<VELA_WORKSPACE_ROOT>/<conversationId>`.
+  The guard then passes that checked, normalized absolute path (not the model's raw relative/`@`
+  input) to the underlying tool, so the validated path and the executed path are the same.
   `bash` is *not* sandboxed: it still runs a shell that can read absolute host paths. The
   environment allow-list and the workspace boundary remove the trivial leaks; they are not a
   container. Treat Actor isolation as the real boundary.
