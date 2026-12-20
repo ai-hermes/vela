@@ -30,9 +30,54 @@ npm run server
 | `STUDIO_REQUIRE_AUTH` | `false` | `true` 时读接口也要求 tenant 会话 |
 | `STUDIO_ALLOW_ANON_WRITES` | `false` | `true` 时允许未登录写（仅本地调试） |
 | `STUDIO_SCHEDULER` | on | `off` 关闭进程内调度器 |
+| `STUDIO_STATIC_DIR` | — | 静态 SPA 目录（如镜像内 `/app/dist`）；不设置则不做静态托管 |
+| `STUDIO_CONFIG_FILE` | — | 配置 bundle：单个 JSON 文件的**绝对路径** |
+| `STUDIO_CONFIG_FILES` | — | 配置 bundle：逗号分隔的多个 JSON 文件绝对路径，按顺序合并 |
 
 启动时自动执行迁移（`server/migrations/*.sql`，记录在 `<schema>.schema_migrations`，用 `pg_advisory_xact_lock` 串行化），
 不执行业务数据播种；测试夹具仅在测试环境显式加载。
+
+## 静态 SPA 托管
+
+设置 `STUDIO_STATIC_DIR`（例如镜像里的 `/app/dist`）后，BFF 会同时托管 Vite 产物，一个进程即可对外提供页面与 API：
+
+- `/`、`/index.html` 与无扩展名的前端路由 → 回落 `index.html`（SPA fallback）；
+- `/assets/*`、带内容 hash 的文件 → `Cache-Control: public, max-age=31536000, immutable`；
+- 其余静态文件与 `index.html` → `Cache-Control: no-cache`；
+- 只处理 `GET`/`HEAD`，其它方法返回 `405`；
+- **不接管** `/api/*`、`/healthz`、`/studio/*`、`/console/*`（含 `/api` 别名）——这些路由/鉴权语义不变；
+- 路径解码后拒绝 `..`、反斜杠与 NUL，并校验结果仍在静态目录内；带扩展名但不存在的资源返回 `404`，不会误返回 HTML。
+
+未设置 `STUDIO_STATIC_DIR` 时静态托管完全不介入，行为与之前一致。`STUDIO_STATIC_DIR` 缺少 `index.html` 时启动直接失败（避免配错后页面静默 404）。
+
+## 配置 bundle（第三方配置）
+
+集群里可以把 OIDC/Dex、tenant、控制面地址等写进一份挂载的 ConfigMap/Secret JSON，而不是堆一堆 env。
+
+- `STUDIO_CONFIG_FILE`：单个 JSON 文件的绝对路径；
+- `STUDIO_CONFIG_FILES`：逗号分隔的多个 JSON 文件绝对路径，按列表顺序合并；
+- 两者同时设置时，先读 `STUDIO_CONFIG_FILE`，再按顺序读 `STUDIO_CONFIG_FILES`，**后读的覆盖先读的**。
+
+文件内容必须是**扁平 JSON 对象**：key 为 env 名，value 为 string / number / boolean（number/boolean 会转成字符串写入 env）。非法 JSON、非对象、嵌套/数组/`null` value、非法 key、相对路径或文件不可读都会让启动**以清晰错误失败**。
+
+```json
+{
+  "STUDIO_OIDC_ISSUER": "https://dex.example.com",
+  "STUDIO_OIDC_CLIENT_ID": "vela-studio",
+  "STUDIO_OIDC_CLIENT_SECRET": "...",
+  "STUDIO_PUBLIC_URL": "https://studio.example.com",
+  "STUDIO_VELA_TENANT_ID": "tenant-a",
+  "VELA_TENANT_KEY": "acp_...",
+  "VELA_CONTROL_URL": "http://control-plane.vela.svc:8080",
+  "STUDIO_DB_SCHEMA": "studio"
+}
+```
+
+**优先级：进程已有的显式 env > bundle 文件**。bundle 只补缺省（`env[key] === undefined` 时才写入），不会覆盖已显式设置的 env，方便用 `-e` / Pod `env` 临时覆盖个别字段。
+
+- 只设置了 `STUDIO_CONFIG_FILE(S)` 才生效，否则完全不介入；
+- 日志只报告读了几个文件、写入/跳过几个变量，**不打印任何 value**（尤其 `VELA_TENANT_KEY`、OIDC secret），异常信息也不回显内容；
+- k8s 建议把非敏感项放 ConfigMap、敏感项放 Secret，挂载成文件后用 `STUDIO_CONFIG_FILES` 指向对应路径（详见 [Studio README](../README.md#配置-bundle第三方配置)）。
 
 ## 数据模型
 
@@ -105,4 +150,4 @@ Vela 用打桩 `fetchImpl`，不依赖真实控制面。
 - 加表/改表：在 `server/migrations/` 新增 `00N_xxx.sql`（只增不改），重启自动应用。
 - 加资源：`server/routes/` 新增模块，在 `server/app.ts` 的 `switch` 里挂上即可。
 - 多租户隔离：目前资源是全局的；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
-- 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网。
+- 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网；单镜像（BFF + 静态 SPA）用 `STUDIO_STATIC_DIR` 指定 `dist/`，见 `studio/Dockerfile`。

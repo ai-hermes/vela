@@ -9,6 +9,7 @@ import { scheduledRoutes } from './routes/scheduled.ts';
 import { artifactRoutes } from './routes/artifacts.ts';
 import { skillRoutes } from './routes/skills.ts';
 import { templateRoutes } from './routes/templates.ts';
+import { createStaticHandler, type StaticHandler } from './static.ts';
 
 export interface AppOptions {
   db: Db;
@@ -23,6 +24,8 @@ export interface AppOptions {
   allowAnonWrites?: boolean;
   /** 非 OIDC 单租户：会话 tenantId 必须等于此值，否则 403 */
   tenantId?: string;
+  /** 静态 SPA 目录（`dist/`）；未设置时不启用静态托管，行为不变 */
+  staticDir?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
 }
@@ -30,6 +33,16 @@ export interface AppOptions {
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const STUDIO_PREFIXES = ['/api/studio', '/studio', '/api/console', '/console'];
+
+/**
+ * 静态 SPA 只接管「非 API」路径：`/api/*`、`/healthz` 以及 Studio BFF 自己的
+ * `/studio`、`/console`（含 `/api` 别名）都保持原有路由/鉴权语义。
+ */
+function isStaticCandidate(path: string): boolean {
+  if (path === '/healthz') return false;
+  if (path === '/api' || path.startsWith('/api/')) return false;
+  return !STUDIO_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
 
 /** 非 OIDC 写请求的 CSRF 校验：缺失、长度不符或值不同都 403。 */
 function assertTenantCsrf(req: IncomingMessage, tenant: Tenant): void {
@@ -55,6 +68,9 @@ export function createApp(options: AppOptions) {
     maxProxyBytes: Number.isFinite(configuredMax) && configuredMax > 0 ? configuredMax : undefined,
   };
   const now = options.now ?? (() => new Date());
+  const staticHandler: StaticHandler | null = options.staticDir
+    ? createStaticHandler(options.staticDir)
+    : null;
 
   return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
@@ -69,6 +85,9 @@ export function createApp(options: AppOptions) {
         });
         return;
       }
+
+      // 静态 SPA 在 OIDC 鉴权之前：SPA 外壳与 assets 必须能匿名加载。
+      if (staticHandler && isStaticCandidate(path) && (await staticHandler(req, res, path))) return;
 
       let oidcUser: StudioIdentity | null = null;
       if (options.oidc) {
