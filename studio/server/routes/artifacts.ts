@@ -74,6 +74,8 @@ export async function artifactRoutes(
       const agentId = url.searchParams.get('agentId');
       const q = url.searchParams.get('q')?.trim();
       const sort = url.searchParams.get('sort') === 'asc' ? 'ASC' : 'DESC';
+      const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 100) || 100, 1), 200);
+      const offset = Math.max(Number(url.searchParams.get('offset') ?? 0) || 0, 0);
 
       const where: string[] = [];
       const params: unknown[] = [];
@@ -94,11 +96,15 @@ export async function artifactRoutes(
         where.push(`name ILIKE $${params.length}`);
       }
 
-      const rows = await ctx.db.query<ArtifactRow>(
-        `SELECT * FROM artifacts WHERE ${where.join(' AND ')} ORDER BY updated_at ${sort}`,
-        params,
+      const total = Number(
+        (await ctx.db.one<{ n: number }>(`SELECT count(*)::int AS n FROM artifacts WHERE ${where.join(' AND ')}`, params))?.n ?? 0,
       );
-      sendJson(res, 200, { items: rows.map(artifactDto) });
+      const rows = await ctx.db.query<ArtifactRow>(
+        `SELECT * FROM artifacts WHERE ${where.join(' AND ')} ORDER BY updated_at ${sort}
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, limit, offset],
+      );
+      sendJson(res, 200, { items: rows.map(artifactDto), total, limit, offset });
       return;
     }
 

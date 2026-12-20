@@ -20,6 +20,7 @@ interface StudioState {
   tasks: ScheduledTaskDto[];
   runs: RunDto[];
   artifacts: ArtifactDto[];
+  artifactsTotal: number;
   skills: SkillDto[];
   skillsTotal: number;
   skillsCursor: string | null;
@@ -95,6 +96,7 @@ export const useStudio = create<StudioState>((set, get) => {
     tasks: [],
     runs: [],
     artifacts: [],
+    artifactsTotal: 0,
     skills: [],
     skillsTotal: 0,
     skillsCursor: null,
@@ -129,8 +131,8 @@ export const useStudio = create<StudioState>((set, get) => {
 
     loadArtifacts: (params = {}) =>
       run(async () => {
-        const { items } = await studioApi.artifacts(params);
-        set({ artifacts: items });
+        const { items, total } = await studioApi.artifacts(params);
+        set({ artifacts: items, artifactsTotal: total });
       }).then(() => undefined),
 
     loadSkills: (params = {}, options = {}) =>

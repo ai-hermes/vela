@@ -185,8 +185,8 @@ export const studioApi = {
     call<{ items: RunDto[] }>(`/scheduled/runs${query({ taskId })}`),
 
   /* 产物 */
-  artifacts: (params: { tab?: string; kind?: string; agentId?: string; q?: string; sort?: string } = {}) =>
-    call<{ items: ArtifactDto[] }>(`/artifacts${query(params)}`),
+  artifacts: (params: { tab?: string; kind?: string; agentId?: string; q?: string; sort?: string; limit?: number; offset?: number } = {}) =>
+    call<{ items: ArtifactDto[]; total: number; limit: number; offset: number }>(`/artifacts${query(params)}`),
   createArtifact: (body: { name: string; kind: ArtifactDto['kind']; session?: string; size?: string }) =>
     call<{ artifact: ArtifactDto }>('/artifacts', json(body)),
   patchArtifact: (id: string, body: Record<string, unknown>) =>

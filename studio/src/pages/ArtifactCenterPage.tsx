@@ -20,6 +20,7 @@ import type { Artifact } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
+import { DataTable } from '@/components/common/DataTable';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,14 +46,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 const KIND_ICON = {
@@ -301,84 +294,63 @@ export function ArtifactCenterPage() {
               }
             />
           ) : (
-            <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-[30%]">名称</TableHead>
-                    <TableHead className="w-[30%]">来源会话</TableHead>
-                    <TableHead className="w-[30%]">更新时间</TableHead>
-                    <TableHead className="w-[150px]">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {visible.map((item) => {
-                    const Icon = KIND_ICON[item.kind];
+            <DataTable<Artifact>
+              rowId={(row) => row.id}
+              pageSize={10}
+              onRowClick={(row) => select(row.id)}
+              selectedRowId={selectedId}
+              columns={[
+                {
+                  accessorKey: 'name',
+                  header: '名称',
+                  cell: (c) => {
+                    const Icon = KIND_ICON[c.row.original.kind];
                     return (
-                      <TableRow
-                        key={item.id}
-                        tabIndex={0}
-                        aria-selected={item.id === selectedId}
-                        data-selected={item.id === selectedId}
-                        onClick={() => select(item.id)}
-                        onKeyDown={(event) => {
-                          if (event.key !== 'Enter' && event.key !== ' ') return;
-                          event.preventDefault();
-                          select(item.id);
-                        }}
-                        className="cursor-pointer data-[selected=true]:bg-muted"
-                      >
-                        <TableCell>
-                          <span className="flex items-center gap-2">
-                            <Icon className="size-4 shrink-0 text-muted-foreground" />
-                            <span className="truncate">{item.name}</span>
-                          </span>
-                        </TableCell>
-                        <TableCell className="max-w-0 truncate text-muted-foreground">
-                          {item.session}
-                        </TableCell>
-                        <TableCell className="text-muted-foreground">{item.updatedAt}</TableCell>
-                        <TableCell onClick={(event) => event.stopPropagation()}>
-                          <div className="flex items-center gap-1">
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label={item.favorite ? '取消收藏' : '收藏'}
-                              aria-pressed={item.favorite}
-                              onClick={() => void toggle(item.id, { favorite: !item.favorite })}
-                            >
-                              <Star
-                                className={cn(
-                                  'size-4',
-                                  item.favorite && 'fill-[var(--status-warning)] text-[var(--status-warning)]',
-                                )}
-                              />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label={item.archived ? '取消归档' : '归档'}
-                              aria-pressed={item.archived}
-                              onClick={() => void toggle(item.id, { archived: !item.archived })}
-                            >
-                              <Archive className="size-4" />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon-xs"
-                              aria-label="删除"
-                              onClick={() => setPendingDelete(item)}
-                            >
-                              <X className="size-4" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
+                      <span className="flex items-center gap-2">
+                        <Icon className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{c.getValue() as string}</span>
+                      </span>
                     );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
+                  },
+                },
+                { accessorKey: 'session', header: '来源会话', cell: (c) => <span className="text-muted-foreground">{c.getValue() as string}</span> },
+                { accessorKey: 'updatedAt', header: '更新时间', cell: (c) => <span className="text-muted-foreground">{c.getValue() as string}</span> },
+                {
+                  id: 'actions',
+                  header: '操作',
+                  enableSorting: false,
+                  cell: (c) => {
+                    const item = c.row.original;
+                    return (
+                      <div className="flex items-center gap-1" onClick={(event) => event.stopPropagation()}>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={item.favorite ? '取消收藏' : '收藏'}
+                          aria-pressed={item.favorite}
+                          onClick={() => void toggle(item.id, { favorite: !item.favorite })}
+                        >
+                          <Star className={cn('size-4', item.favorite && 'fill-[var(--status-warning)] text-[var(--status-warning)]')} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={item.archived ? '取消归档' : '归档'}
+                          aria-pressed={item.archived}
+                          onClick={() => void toggle(item.id, { archived: !item.archived })}
+                        >
+                          <Archive className="size-4" />
+                        </Button>
+                        <Button variant="ghost" size="icon-xs" aria-label="删除" onClick={() => setPendingDelete(item)}>
+                          <X className="size-4" />
+                        </Button>
+                      </div>
+                    );
+                  },
+                },
+              ]}
+              data={visible}
+            />
           )}
         </PageContainer>
       </div>

@@ -9,6 +9,7 @@ import { useStudio } from '@/stores/studio';
 import { useUiStore } from '@/stores/ui';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
+import { DataTable } from '@/components/common/DataTable';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,14 +30,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
@@ -341,86 +334,64 @@ export function ScheduledTaskPage() {
               }
             />
           ) : view === 'list' ? (
-            <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>任务名称</TableHead>
-                    <TableHead>智能体</TableHead>
-                    <TableHead>执行计划</TableHead>
-                    <TableHead>上次运行</TableHead>
-                    <TableHead>下次运行</TableHead>
-                    <TableHead>状态</TableHead>
-                    <TableHead className="w-[150px]">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {visible.map((task) => (
-                    <TableRow key={task.id}>
-                      <TableCell className="font-medium text-foreground">{task.name}</TableCell>
-                      <TableCell>{task.agent}</TableCell>
-                      <TableCell>{task.cron}</TableCell>
-                      <TableCell>{task.lastRun}</TableCell>
-                      <TableCell>{task.nextRun}</TableCell>
-                      <TableCell>
-                        <Badge variant="secondary" className={cn('border-0', STATUS_META[task.status].className)}>
-                          {STATUS_META[task.status].label}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-1">
-                          {remote && (
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label="立即运行"
-                                  onClick={() => void runNow(task)}
-                                >
-                                  <RefreshCw className="size-4" />
-                                </Button>
-                              </TooltipTrigger>
-                              <TooltipContent>立即运行</TooltipContent>
-                            </Tooltip>
-                          )}
+            <DataTable<ScheduledTask>
+              rowId={(row) => row.id}
+              pageSize={10}
+              columns={[
+                { accessorKey: 'name', header: '任务名称', cell: (c) => <span className="font-medium text-foreground">{c.getValue() as string}</span> },
+                { accessorKey: 'agent', header: '智能体' },
+                { accessorKey: 'cron', header: '执行计划' },
+                { accessorKey: 'lastRun', header: '上次运行' },
+                { accessorKey: 'nextRun', header: '下次运行' },
+                {
+                  accessorKey: 'status',
+                  header: '状态',
+                  cell: (c) => {
+                    const status = c.getValue() as ScheduledTask['status'];
+                    return <Badge variant="secondary" className={cn('border-0', STATUS_META[status].className)}>{STATUS_META[status].label}</Badge>;
+                  },
+                },
+                {
+                  id: 'actions',
+                  header: '操作',
+                  enableSorting: false,
+                  cell: (c) => {
+                    const task = c.row.original;
+                    return (
+                      <div className="flex items-center gap-1">
+                        {remote && (
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label={task.status === 'paused' ? '恢复' : '暂停'}
-                                onClick={() => void togglePause(task)}
-                              >
-                                {task.status === 'paused' ? (
-                                  <Play className="size-4" />
-                                ) : (
-                                  <Pause className="size-4" />
-                                )}
+                              <Button variant="ghost" size="icon-xs" aria-label="立即运行" onClick={() => void runNow(task)}>
+                                <RefreshCw className="size-4" />
                               </Button>
                             </TooltipTrigger>
-                            <TooltipContent>{task.status === 'paused' ? '恢复' : '暂停'}</TooltipContent>
+                            <TooltipContent>立即运行</TooltipContent>
                           </Tooltip>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="icon-xs"
-                                aria-label="删除"
-                                onClick={() => setPendingDelete(task)}
-                              >
-                                <Trash2 className="size-4" />
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent>删除</TooltipContent>
-                          </Tooltip>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
+                        )}
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button variant="ghost" size="icon-xs" aria-label={task.status === 'paused' ? '恢复' : '暂停'} onClick={() => void togglePause(task)}>
+                              {task.status === 'paused' ? <Play className="size-4" /> : <Pause className="size-4" />}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>{task.status === 'paused' ? '恢复' : '暂停'}</TooltipContent>
+                        </Tooltip>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button variant="ghost" size="icon-xs" aria-label="删除" onClick={() => setPendingDelete(task)}>
+                              <Trash2 className="size-4" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>删除</TooltipContent>
+                        </Tooltip>
+                      </div>
+                    );
+                  },
+                },
+              ]}
+              data={visible}
+            />
           ) : (
             <div className="grid grid-cols-4 gap-4">
               {visible.map((task) => (
@@ -446,34 +417,25 @@ export function ScheduledTaskPage() {
             </div>
           )
         ) : (
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>任务</TableHead>
-                  <TableHead>开始时间</TableHead>
-                  <TableHead>耗时</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>结果摘要</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {runs.map((record) => (
-                  <TableRow key={record.id}>
-                    <TableCell className="font-medium text-foreground">{record.taskName}</TableCell>
-                    <TableCell>{record.startedAt}</TableCell>
-                    <TableCell>{record.duration}</TableCell>
-                    <TableCell>
-                      <Badge variant="secondary" className={cn('border-0', STATUS_META[record.status].className)}>
-                        {STATUS_META[record.status].label}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">{record.summary}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <DataTable<RunRecord>
+            rowId={(row) => row.id}
+            pageSize={10}
+            columns={[
+              { accessorKey: 'taskName', header: '任务', cell: (c) => <span className="font-medium text-foreground">{c.getValue() as string}</span> },
+              { accessorKey: 'startedAt', header: '开始时间' },
+              { accessorKey: 'duration', header: '耗时' },
+              {
+                accessorKey: 'status',
+                header: '状态',
+                cell: (c) => {
+                  const status = c.getValue() as RunRecord['status'];
+                  return <Badge variant="secondary" className={cn('border-0', STATUS_META[status].className)}>{STATUS_META[status].label}</Badge>;
+                },
+              },
+              { accessorKey: 'summary', header: '结果摘要', cell: (c) => <span className="text-muted-foreground">{c.getValue() as string}</span> },
+            ]}
+            data={runs}
+          />
         )}
       </div>
 
