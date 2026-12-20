@@ -354,4 +354,3 @@ export const SKILLS: Skill[] = [
     icon: 'bell',
   },
 ];
-

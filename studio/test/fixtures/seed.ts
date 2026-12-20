@@ -152,5 +152,3 @@ function parseInstalls(value: string): number {
   if (match[2] === 'k') return Math.round(base * 1_000);
   return Math.round(base);
 }
-
-
