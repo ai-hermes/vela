@@ -190,7 +190,7 @@ export async function velaJson<T>(ctx: VelaContext, options: VelaCallOptions): P
   return { status: response.status, ok: true, data: data as T };
 }
 
-const tenantCache = new Map<string, { tenant: Tenant | null; expires: number }>();
+const tenantCache = new Map<string, { tenant: Tenant; expires: number }>();
 const TENANT_TTL_MS = 5_000;
 
 /** 控制面请求统一超时：默认 8s，避免隧道/上游卡住时把 BFF 也拖死 */
@@ -200,31 +200,41 @@ function withTimeout(signal?: AbortSignal): AbortSignal {
   return AbortSignal.any([signal ?? new AbortController().signal, AbortSignal.timeout(VELA_TIMEOUT_MS)]);
 }
 
-/** 用浏览器 cookie 问控制面「当前是谁」，结果缓存 5s */
+function cacheTenant(cookie: string, tenant: Tenant): void {
+  if (tenantCache.size > 500) tenantCache.clear();
+  tenantCache.set(cookie, { tenant, expires: Date.now() + TENANT_TTL_MS });
+}
+
+/**
+ * 用浏览器 cookie 问控制面「当前是谁」。
+ *
+ * 只缓存**成功解析到 tenant** 的结果（5s）：
+ * - 429（控制面限流）/ 5xx / 网络异常 / 返回无 tenant 时**不写缓存**，直接返回 null；
+ * - 下次请求会立即重试，避免把一次限流或抖动放大成整段 401（BFF 侧负缓存放大的问题）。
+ */
 export async function resolveTenant(ctx: VelaContext, cookie: string | undefined): Promise<Tenant | null> {
   if (!cookie) return null;
-  const now = Date.now();
   const hit = tenantCache.get(cookie);
-  if (hit && hit.expires > now) return hit.tenant;
+  if (hit && hit.expires > Date.now()) return hit.tenant;
 
-  let tenant: Tenant | null = null;
   try {
     const result = await velaJson<{
       tenant?: { tenantId?: string; csrfToken?: string } | null;
     }>(ctx, { path: '/auth/session', cookie, authMode: 'cookie' });
+    // 仅当 result.ok 且确实拿到 tenantId 时才写正缓存；其它情况（429/5xx/无 tenant）
+    // 都落到下面的 return null，且不落负缓存。
     if (result.ok && result.data?.tenant?.tenantId) {
-      tenant = {
+      const tenant: Tenant = {
         tenantId: result.data.tenant.tenantId,
         csrfToken: result.data.tenant.csrfToken,
       };
+      cacheTenant(cookie, tenant);
+      return tenant;
     }
   } catch {
-    tenant = null;
+    // 网络异常同样不缓存，下次请求立即重试。
   }
-
-  if (tenantCache.size > 500) tenantCache.clear();
-  tenantCache.set(cookie, { tenant, expires: now + TENANT_TTL_MS });
-  return tenant;
+  return null;
 }
 
 export async function velaReachable(ctx: VelaContext): Promise<boolean> {

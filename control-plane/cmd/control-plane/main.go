@@ -186,6 +186,8 @@ func main() {
 				MetricsDisabled: cfg.APIMetricsDisabled(),
 				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,
 				AuthRateLimitRPS: cfg.AuthRateLimitRPS, AuthRateLimitBurst: cfg.AuthRateLimitBurst,
+				AuthSessionRateLimitRPS: cfg.AuthSessionRateLimitRPS, AuthSessionRateLimitBurst: cfg.AuthSessionRateLimitBurst,
+				TrustedProxies: cfg.TrustedProxies,
 			}.Router(),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,

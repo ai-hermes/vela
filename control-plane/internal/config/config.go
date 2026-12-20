@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -61,11 +62,22 @@ type Config struct {
 	// RateLimitBurst=0 defaults to max(1, RateLimitRPS*2).
 	RateLimitRPS   int
 	RateLimitBurst int
-	// Per-client-IP rate limiting for /auth/* (login/session/logout).
-	// AuthRateLimitRPS=0 disables; a non-positive burst defaults to
-	// max(1, AuthRateLimitRPS*2).
+	// Per-client-IP rate limiting for /auth/tenant/login, /auth/admin/login,
+	// and /auth/logout (credential guessing protection). AuthRateLimitRPS=0
+	// disables; a non-positive burst defaults to max(1, AuthRateLimitRPS*2).
 	AuthRateLimitRPS   int
 	AuthRateLimitBurst int
+	// GET /auth/session is resolved server-side by the Studio BFF for every
+	// browser, so it shares the Studio egress IP and must not consume the
+	// login bucket. AuthSessionRateLimitRPS=0 disables; a non-positive burst
+	// defaults to max(1, AuthSessionRateLimitRPS*2).
+	AuthSessionRateLimitRPS   int
+	AuthSessionRateLimitBurst int
+	// TrustedProxies lists reverse-proxy IPs/CIDRs whose Forwarded-For
+	// headers are honored when deriving the client IP. Empty (nil) trusts no
+	// proxy, so the direct peer (RemoteAddr) is always used and spoofed
+	// X-Forwarded-For values are ignored.
+	TrustedProxies []string
 	// ActorResponseMaxBytes bounds JSON response bodies read from the Actor
 	// /submissions/:id endpoint; reading past it fails instead of truncating.
 	ActorResponseMaxBytes int64
@@ -155,6 +167,24 @@ func Load() (Config, error) {
 		if cfg.AuthRateLimitBurst < 1 {
 			cfg.AuthRateLimitBurst = 1
 		}
+	}
+	cfg.AuthSessionRateLimitRPS, err = nonNegativeInt("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AuthSessionRateLimitBurst, err = nonNegativeInt("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", 100)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.AuthSessionRateLimitRPS > 0 && cfg.AuthSessionRateLimitBurst == 0 {
+		cfg.AuthSessionRateLimitBurst = cfg.AuthSessionRateLimitRPS * 2
+		if cfg.AuthSessionRateLimitBurst < 1 {
+			cfg.AuthSessionRateLimitBurst = 1
+		}
+	}
+	cfg.TrustedProxies, err = trustedProxyList("CONTROL_TRUSTED_PROXIES")
+	if err != nil {
+		return Config{}, err
 	}
 	cfg.RateLimitRPS, err = nonNegativeInt("CONTROL_RATE_LIMIT_RPS", 0)
 	if err != nil {
@@ -267,6 +297,39 @@ func boolEnv(name string, fallback bool) (bool, error) {
 		return false, fmt.Errorf("%s must be a boolean", name)
 	}
 	return parsed, nil
+}
+
+// trustedProxyList parses a comma-separated list of IP addresses or CIDRs.
+// An empty value (including whitespace/empty entries) yields nil, which
+// means no proxy is trusted.
+func trustedProxyList(name string) ([]string, error) {
+	value := os.Getenv(name)
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	entries := strings.Split(value, ",")
+	proxies := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		var valid bool
+		if strings.Contains(entry, "/") {
+			_, _, err := net.ParseCIDR(entry)
+			valid = err == nil
+		} else {
+			valid = net.ParseIP(entry) != nil
+		}
+		if !valid {
+			return nil, fmt.Errorf("%s must be a list of IP addresses or CIDRs (invalid entry %q)", name, entry)
+		}
+		proxies = append(proxies, entry)
+	}
+	if len(proxies) == 0 {
+		return nil, nil
+	}
+	return proxies, nil
 }
 
 func nonNegativeInt(name string, fallback int) (int, error) {

@@ -252,43 +252,186 @@ func TestRateLimitDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestAuthRateLimitPerClientIP(t *testing.T) {
-	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
-	server := httptest.NewServer(API{Store: store, AuthRateLimiter: NewRateLimiter(1, 1)}.Router())
-	defer server.Close()
+// serveEngine drives the handler directly so tests control RemoteAddr (the
+// direct peer) independently from any X-Forwarded-For header.
+func serveEngine(t *testing.T, handler http.Handler, method, path, remoteAddr string, headers map[string]string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.RemoteAddr = remoteAddr
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	res := rec.Result()
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	return res.StatusCode, res.Header, body
+}
 
-	// First request from one client IP is admitted and reports the bucket.
-	status, headers, _ := rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
-		map[string]string{"X-Forwarded-For": "203.0.113.10"})
-	if status != http.StatusOK {
-		t.Fatalf("first auth request status = %d", status)
+func TestAuthRateLimitLoginPerClientIP(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	handler := API{Store: store, AuthRateLimiter: NewRateLimiter(1, 1)}.Router()
+
+	// First login attempt from one direct peer is admitted (the body is
+	// malformed, so 400) and reports the login bucket.
+	status, headers, _ := serveEngine(t, handler, http.MethodPost, "/auth/tenant/login", "203.0.113.10:4000", nil)
+	if status == http.StatusTooManyRequests {
+		t.Fatalf("first login attempt was rate limited: %d", status)
 	}
 	if headers.Get("X-RateLimit-Limit") != "1" || headers.Get("X-RateLimit-Remaining") != "0" {
 		t.Fatalf("missing rate limit headers: %v", headers)
 	}
 
-	// Second request from the same client IP is throttled.
-	status, headers, body := rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
-		map[string]string{"X-Forwarded-For": "203.0.113.10"})
+	// Second attempt from the same peer is throttled.
+	status, headers, body := serveEngine(t, handler, http.MethodPost, "/auth/tenant/login", "203.0.113.10:4001", nil)
 	if status != http.StatusTooManyRequests {
-		t.Fatalf("second auth request status = %d, want 429 (body=%s)", status, body)
+		t.Fatalf("second login attempt status = %d, want 429 (body=%s)", status, body)
 	}
 	if headers.Get("Retry-After") == "" || headers.Get("X-RateLimit-Limit") != "1" {
 		t.Fatalf("missing 429 headers: %v", headers)
 	}
 
-	// A different client IP has its own bucket.
-	status, _, _ = rateLimitRequest(t, http.MethodGet, server.URL+"/auth/session", "",
-		map[string]string{"X-Forwarded-For": "203.0.113.11"})
-	if status != http.StatusOK {
-		t.Fatalf("different client IP status = %d, want 200", status)
+	// A different direct peer has its own bucket.
+	status, _, _ = serveEngine(t, handler, http.MethodPost, "/auth/tenant/login", "203.0.113.11:4000", nil)
+	if status == http.StatusTooManyRequests {
+		t.Fatalf("different peer status = %d, want not 429", status)
 	}
 
-	// Exhausting the auth bucket must not consume the tenant bucket.
-	status, _, _ = rateLimitRequest(t, http.MethodGet, server.URL+"/v1/agents", "tenant-a-token", nil)
-	if status != http.StatusOK {
+	// Exhausting the login bucket must not consume the tenant bucket.
+	if status, _, _ := serveEngine(t, handler, http.MethodGet, "/v1/agents", "203.0.113.10:4002",
+		map[string]string{"Authorization": "Bearer tenant-a-token"}); status != http.StatusOK {
 		t.Fatalf("tenant call status = %d, want 200", status)
 	}
+}
+
+func TestAuthSessionRateLimitSeparateFromLoginBucket(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	// Only the login bucket is configured: opening a session many times must
+	// never exhaust it, while credential attempts stay throttled.
+	handler := API{Store: store, AuthRateLimiter: NewRateLimiter(1, 1)}.Router()
+	peer := "198.51.100.7:1234"
+
+	for i := 0; i < 20; i++ {
+		status, headers, body := serveEngine(t, handler, http.MethodGet, "/auth/session", peer, nil)
+		if status != http.StatusOK {
+			t.Fatalf("session call %d status = %d body=%s", i, status, body)
+		}
+		if headers.Get("X-RateLimit-Limit") != "" {
+			t.Fatalf("session must not be limited by the login bucket: %v", headers)
+		}
+	}
+
+	// The login bucket was untouched by the session traffic.
+	if status, _, _ := serveEngine(t, handler, http.MethodPost, "/auth/tenant/login", peer, nil); status == http.StatusTooManyRequests {
+		t.Fatal("first login attempt consumed by session traffic")
+	}
+	if status, _, _ := serveEngine(t, handler, http.MethodPost, "/auth/tenant/login", peer, nil); status != http.StatusTooManyRequests {
+		t.Fatalf("second login attempt status = %d, want 429", status)
+	}
+}
+
+func TestAuthSessionRateLimitPerClientIP(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	handler := API{Store: store, AuthSessionRateLimiter: NewRateLimiter(1, 1)}.Router()
+
+	status, headers, body := serveEngine(t, handler, http.MethodGet, "/auth/session", "203.0.113.20:5000", nil)
+	if status != http.StatusOK {
+		t.Fatalf("first session status = %d body=%s", status, body)
+	}
+	if headers.Get("X-RateLimit-Limit") != "1" || headers.Get("X-RateLimit-Remaining") != "0" {
+		t.Fatalf("missing session rate limit headers: %v", headers)
+	}
+
+	status, headers, body = serveEngine(t, handler, http.MethodGet, "/auth/session", "203.0.113.20:5001", nil)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("second session status = %d, want 429 (body=%s)", status, body)
+	}
+	if headers.Get("Retry-After") == "" {
+		t.Fatalf("missing Retry-After: %v", headers)
+	}
+
+	// A different peer keeps its own session bucket.
+	if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", "203.0.113.21:5000", nil); status != http.StatusOK {
+		t.Fatalf("different peer session status = %d, want 200", status)
+	}
+}
+
+func TestAuthSessionRateLimitDisabledDoesNotBlock(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	handler := API{Store: store}.Router()
+	for i := 0; i < 5; i++ {
+		status, headers, body := serveEngine(t, handler, http.MethodGet, "/auth/session", "203.0.113.30:6000", nil)
+		if status != http.StatusOK {
+			t.Fatalf("session %d status = %d body=%s", i, status, body)
+		}
+		if headers.Get("X-RateLimit-Limit") != "" {
+			t.Fatalf("rate limit headers present when session limiting disabled: %v", headers)
+		}
+	}
+}
+
+func TestTrustedProxiesIgnoreForwardedForWhenUnset(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	handler := API{Store: store, AuthSessionRateLimiter: NewRateLimiter(1, 1)}.Router()
+	peer := "203.0.113.50:4000"
+
+	// Two different spoofed XFF values from the same peer share one bucket
+	// because no proxy is trusted: XFF must not be honored.
+	if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+		map[string]string{"X-Forwarded-For": "10.0.0.1"}); status != http.StatusOK {
+		t.Fatalf("first spoofed request status = %d", status)
+	}
+	if status, _, body := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+		map[string]string{"X-Forwarded-For": "10.0.0.2"}); status != http.StatusTooManyRequests {
+		t.Fatalf("second spoofed request status = %d, want 429 (body=%s)", status, body)
+	}
+}
+
+func TestTrustedProxiesHonorForwardedForWhenConfigured(t *testing.T) {
+	store := &rateLimitStore{agents: map[string][]domain.Agent{}}
+	newHandler := func(trusted []string) http.Handler {
+		return API{Store: store, AuthSessionRateLimiter: NewRateLimiter(1, 1), TrustedProxies: trusted}.Router()
+	}
+
+	t.Run("ip", func(t *testing.T) {
+		handler := newHandler([]string{"203.0.113.9"})
+		peer := "203.0.113.9:4000"
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "10.0.0.1"}); status != http.StatusOK {
+			t.Fatalf("xff 10.0.0.1 status = %d", status)
+		}
+		// A different forwarded client from the same trusted proxy has its own bucket.
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "10.0.0.2"}); status != http.StatusOK {
+			t.Fatalf("xff 10.0.0.2 status = %d, want 200", status)
+		}
+		// Repeating one forwarded client is throttled.
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "10.0.0.1"}); status != http.StatusTooManyRequests {
+			t.Fatalf("repeated xff status = %d, want 429", status)
+		}
+	})
+
+	t.Run("cidr", func(t *testing.T) {
+		handler := newHandler([]string{"10.0.0.0/8"})
+		peer := "10.9.8.7:4000"
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "1.1.1.1"}); status != http.StatusOK {
+			t.Fatalf("cidr xff 1.1.1.1 status = %d", status)
+		}
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "2.2.2.2"}); status != http.StatusOK {
+			t.Fatalf("cidr xff 2.2.2.2 status = %d, want 200", status)
+		}
+		if status, _, _ := serveEngine(t, handler, http.MethodGet, "/auth/session", peer,
+			map[string]string{"X-Forwarded-For": "1.1.1.1"}); status != http.StatusTooManyRequests {
+			t.Fatalf("cidr repeated xff status = %d, want 429", status)
+		}
+	})
 }
 
 func TestAuthRateLimitDisabledDoesNotBlock(t *testing.T) {

@@ -33,7 +33,6 @@ export function startScheduler(db: Db, vela: VelaContext, options: SchedulerOpti
       const minuteStart = utcMinuteStart(current);
       const minuteKey = minuteStart.toISOString();
       if (minuteKey === lastMinute) return;
-      lastMinute = minuteKey;
 
       const tasks = await db.query<TaskRow>("SELECT * FROM scheduled_tasks WHERE status = 'active'");
 
@@ -49,6 +48,10 @@ export function startScheduler(db: Db, vela: VelaContext, options: SchedulerOpti
         // 靠 (task_id, scheduled_minute) 唯一约束抢占：多副本/并发时只有一个提交。
         await triggerRun(vela, db, task, { now: current, scheduledMinute: minuteStart });
       }
+
+      // 查询与触发都成功结束才标记本分钟已处理；查询/触发抛错时保持 lastMinute 不变，
+      // 同一分钟的下一次 tick 会补跑（已抢到的任务靠唯一约束不会重复提交）。
+      lastMinute = minuteKey;
     } catch (error) {
       console.error('[scheduler]', error);
     } finally {

@@ -203,6 +203,76 @@ func TestAuthRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 }
 
+func TestAuthSessionRateLimitConfigDefaultsOverridesAndValidation(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.AuthSessionRateLimitRPS != 50 || cfg.AuthSessionRateLimitBurst != 100 {
+		t.Fatalf("auth session rate limit defaults = %d/%d, want 50/100", cfg.AuthSessionRateLimitRPS, cfg.AuthSessionRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", "20")
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", "30")
+	cfg = loadDefaults(t)
+	if cfg.AuthSessionRateLimitRPS != 20 || cfg.AuthSessionRateLimitBurst != 30 {
+		t.Fatalf("auth session rate limit overrides = %d/%d", cfg.AuthSessionRateLimitRPS, cfg.AuthSessionRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", "4")
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", "0")
+	cfg = loadDefaults(t)
+	if cfg.AuthSessionRateLimitBurst != 8 {
+		t.Fatalf("auth session default burst = %d, want max(1, rps*2)=8", cfg.AuthSessionRateLimitBurst)
+	}
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", "0")
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", "10")
+	cfg = loadDefaults(t)
+	if cfg.AuthSessionRateLimitRPS != 0 {
+		t.Fatal("auth session rps 0 should disable limiting")
+	}
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", "5")
+	for _, invalid := range []string{"-1", "abc", "1.5"} {
+		t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", invalid)
+		t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", "10")
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid auth session RPS %q accepted", invalid)
+		}
+	}
+	t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_RPS", "5")
+	for _, invalid := range []string{"-1", "abc"} {
+		t.Setenv("CONTROL_AUTH_SESSION_RATE_LIMIT_BURST", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid auth session BURST %q accepted", invalid)
+		}
+	}
+}
+
+func TestTrustedProxiesConfig(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.TrustedProxies != nil {
+		t.Fatalf("TrustedProxies default = %#v, want nil", cfg.TrustedProxies)
+	}
+	t.Setenv("CONTROL_TRUSTED_PROXIES", "10.0.0.0/8, 203.0.113.10 ,2001:db8::/32")
+	cfg = loadDefaults(t)
+	if len(cfg.TrustedProxies) != 3 || cfg.TrustedProxies[0] != "10.0.0.0/8" ||
+		cfg.TrustedProxies[1] != "203.0.113.10" || cfg.TrustedProxies[2] != "2001:db8::/32" {
+		t.Fatalf("TrustedProxies = %#v", cfg.TrustedProxies)
+	}
+	t.Setenv("CONTROL_TRUSTED_PROXIES", "10.0.0.1")
+	cfg = loadDefaults(t)
+	if len(cfg.TrustedProxies) != 1 || cfg.TrustedProxies[0] != "10.0.0.1" {
+		t.Fatalf("single trusted proxy = %#v", cfg.TrustedProxies)
+	}
+	// Whitespace or all-empty entries mean no proxy is trusted.
+	t.Setenv("CONTROL_TRUSTED_PROXIES", "  ,  ")
+	cfg = loadDefaults(t)
+	if cfg.TrustedProxies != nil {
+		t.Fatalf("empty TrustedProxies = %#v, want nil", cfg.TrustedProxies)
+	}
+	for _, invalid := range []string{"not-an-ip", "10.0.0.0/33", "10.0.0.0/nope", "1.2.3.4, bad"} {
+		t.Setenv("CONTROL_TRUSTED_PROXIES", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid CONTROL_TRUSTED_PROXIES %q accepted", invalid)
+		}
+	}
+}
+
 func TestActorResponseMaxBytesConfig(t *testing.T) {
 	cfg := loadDefaults(t)
 	if cfg.ActorResponseMaxBytes != 8<<20 {
