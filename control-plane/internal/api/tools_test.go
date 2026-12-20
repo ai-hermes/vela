@@ -1,0 +1,369 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type fakeToolStore struct {
+	RequestStore
+	request domain.Request
+	getErr  error
+}
+
+func (s fakeToolStore) Authenticate(context.Context, string) (string, error) {
+	return s.request.TenantID, nil
+}
+
+func (s fakeToolStore) GetRequest(_ context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {
+	if s.getErr != nil {
+		return domain.Request{}, s.getErr
+	}
+	if id != s.request.ID || tenantID != s.request.TenantID {
+		return domain.Request{}, pgx.ErrNoRows
+	}
+	return s.request, nil
+}
+
+type fakeToolRuntime struct {
+	page     actor.ToolCallPage
+	err      error
+	readyErr error
+
+	called       bool
+	submissionID int64
+	limit        int
+	cursor       string
+}
+
+func (r *fakeToolRuntime) Ready(context.Context) error { return r.readyErr }
+
+func (r *fakeToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+	return actor.Submission{}, errors.New("unused")
+}
+
+func (r *fakeToolRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
+	return nil, "", errors.New("unused")
+}
+
+func (r *fakeToolRuntime) ToolCalls(_ context.Context, id int64, limit int, cursor string) (actor.ToolCallPage, error) {
+	r.called = true
+	r.submissionID, r.limit, r.cursor = id, limit, cursor
+	return r.page, r.err
+}
+
+// plainToolRuntime is a valid actor.Runtime without the optional tool-history
+// capability, used to assert the API's type-assertion fallback.
+type plainToolRuntime struct{}
+
+func (plainToolRuntime) Ready(context.Context) error { return nil }
+func (plainToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+	return actor.Submission{}, errors.New("unused")
+}
+func (plainToolRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
+	return nil, "", errors.New("unused")
+}
+
+type fakeToolResolver struct {
+	runtime actor.Runtime
+	err     error
+}
+
+func (r fakeToolResolver) Resolve(context.Context, domain.Request) (actor.Runtime, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.runtime, nil
+}
+
+type fakeToolSessions struct {
+	tenantToken string
+	tenant      domain.ConsoleSession
+}
+
+func (fakeToolSessions) AuthenticateCredential(context.Context, string) (domain.TenantCredential, error) {
+	return domain.TenantCredential{}, errors.New("unused")
+}
+
+func (fakeToolSessions) CreateConsoleSession(context.Context, domain.ConsoleSessionInput) (domain.NewConsoleSession, error) {
+	return domain.NewConsoleSession{}, errors.New("unused")
+}
+
+func (s fakeToolSessions) GetTenantSession(_ context.Context, token string) (domain.ConsoleSession, error) {
+	if token == s.tenantToken {
+		return s.tenant, nil
+	}
+	return domain.ConsoleSession{}, pgx.ErrNoRows
+}
+
+func (fakeToolSessions) GetAdminSession(context.Context, string, string) (domain.ConsoleSession, error) {
+	return domain.ConsoleSession{}, pgx.ErrNoRows
+}
+
+func (fakeToolSessions) RevokeConsoleSession(context.Context, uuid.UUID) error { return nil }
+func (fakeToolSessions) CleanupConsoleSessions(context.Context) error          { return nil }
+
+func dispatchedToolRequest() domain.Request {
+	submissionID := int64(41)
+	now := time.Now().UTC()
+	return domain.Request{
+		ID:                uuid.New(),
+		TenantID:          "tenant-1",
+		AgentID:           uuid.New(),
+		RequestID:         "request-1",
+		AggregateID:       "default",
+		Status:            "admitted",
+		ActorSubmissionID: &submissionID,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+}
+
+func newToolServer(t *testing.T, store RequestStore, resolver actor.RequestResolver, sessions SessionStore, adminToken string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(API{
+		Store: store, Resolver: resolver, Sessions: sessions, AdminToken: adminToken,
+	}.Router())
+	t.Cleanup(server.Close)
+	return server
+}
+
+func doToolRequest(t *testing.T, server *httptest.Server, request domain.Request, query string, mutate func(*http.Request)) *http.Response {
+	t.Helper()
+	httpRequest, err := http.NewRequest(http.MethodGet,
+		server.URL+"/v1/requests/"+request.ID.String()+"/tools"+query, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutate != nil {
+		mutate(httpRequest)
+	}
+	res, err := http.DefaultClient.Do(httpRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	return res
+}
+
+func bearerTenant(request *http.Request) {
+	request.Header.Set("Authorization", "Bearer tenant-key")
+}
+
+func readAll(t *testing.T, res *http.Response) (string, error) {
+	t.Helper()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body), nil
+}
+
+func TestRequestToolsSuccessPassthrough(t *testing.T) {
+	request := dispatchedToolRequest()
+	next := "next-page"
+	runtime := &fakeToolRuntime{page: actor.ToolCallPage{
+		Tools: []actor.ToolCallRecord{
+			{
+				CallID:           "call-1",
+				Name:             "read_file",
+				Kind:             "model",
+				Status:           "done",
+				Arguments:        json.RawMessage(`{"path":"/tmp/a"}`),
+				Output:           json.RawMessage(`[{"type":"text","text":"contents"}]`),
+				Diagnostics:      json.RawMessage(`[{"severity":"warn","message":"slow","code":"W1"}]`),
+				StructuredOutput: json.RawMessage(`{"lines":3}`),
+			},
+			{CallID: "call-2", Name: "nested", Kind: "nested", Status: "error"},
+		},
+		NextCursor: &next,
+	}}
+	server := newToolServer(t, fakeToolStore{request: request}, fakeToolResolver{runtime: runtime}, nil, "")
+
+	res := doToolRequest(t, server, request, "?limit=1&cursor=in-cursor", bearerTenant)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	var body struct {
+		Tools      []actor.ToolCallRecord `json:"tools"`
+		NextCursor *string                `json:"nextCursor"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Tools) != 2 || body.Tools[0].CallID != "call-1" || body.Tools[1].Name != "nested" {
+		t.Fatalf("unexpected tools: %#v", body.Tools)
+	}
+	if string(body.Tools[0].Arguments) != `{"path":"/tmp/a"}` {
+		t.Fatalf("arguments not forwarded verbatim: %s", body.Tools[0].Arguments)
+	}
+	if string(body.Tools[0].Output) != `[{"type":"text","text":"contents"}]` {
+		t.Fatalf("output not forwarded verbatim: %s", body.Tools[0].Output)
+	}
+	if body.NextCursor == nil || *body.NextCursor != next {
+		t.Fatalf("nextCursor = %v, want %q", body.NextCursor, next)
+	}
+	if !runtime.called || runtime.submissionID != 41 || runtime.limit != 1 || runtime.cursor != "in-cursor" {
+		t.Fatalf("runtime call = called:%v id:%d limit:%d cursor:%q", runtime.called, runtime.submissionID, runtime.limit, runtime.cursor)
+	}
+}
+
+func TestRequestToolsLimitValidation(t *testing.T) {
+	cases := []struct {
+		query      string
+		want       int
+		status     int
+		runtimeHit bool
+	}{
+		{"", 50, http.StatusOK, true},
+		{"?limit=1", 1, http.StatusOK, true},
+		{"?limit=200", 200, http.StatusOK, true},
+		{"?limit=0", 0, http.StatusBadRequest, false},
+		{"?limit=201", 0, http.StatusBadRequest, false},
+		{"?limit=-3", 0, http.StatusBadRequest, false},
+		{"?limit=abc", 0, http.StatusBadRequest, false},
+	}
+	for _, test := range cases {
+		t.Run(test.query, func(t *testing.T) {
+			request := dispatchedToolRequest()
+			runtime := &fakeToolRuntime{}
+			server := newToolServer(t, fakeToolStore{request: request}, fakeToolResolver{runtime: runtime}, nil, "")
+			res := doToolRequest(t, server, request, test.query, bearerTenant)
+			if res.StatusCode != test.status {
+				t.Fatalf("status = %d, want %d", res.StatusCode, test.status)
+			}
+			if test.status == http.StatusBadRequest {
+				var body map[string]string
+				_ = json.NewDecoder(res.Body).Decode(&body)
+				if body["error"] != "invalid limit" {
+					t.Fatalf("error = %q", body["error"])
+				}
+			}
+			if runtime.called != test.runtimeHit {
+				t.Fatalf("runtime called = %v, want %v", runtime.called, test.runtimeHit)
+			}
+			if test.runtimeHit && runtime.limit != test.want {
+				t.Fatalf("runtime limit = %d, want %d", runtime.limit, test.want)
+			}
+		})
+	}
+}
+
+func TestRequestToolsRequestNotFound(t *testing.T) {
+	request := dispatchedToolRequest()
+	server := newToolServer(t, fakeToolStore{request: request, getErr: pgx.ErrNoRows}, nil, nil, "")
+	res := doToolRequest(t, server, request, "", bearerTenant)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", res.StatusCode)
+	}
+	var body map[string]string
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	if body["error"] != "request not found" {
+		t.Fatalf("error = %q", body["error"])
+	}
+}
+
+func TestRequestToolsNotDispatched(t *testing.T) {
+	request := dispatchedToolRequest()
+	request.ActorSubmissionID = nil
+	// Resolver is nil: an undispatched request must not touch it.
+	server := newToolServer(t, fakeToolStore{request: request}, nil, nil, "")
+	res := doToolRequest(t, server, request, "", bearerTenant)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	raw, _ := readAll(t, res)
+	if raw != `{"nextCursor":null,"tools":[]}` {
+		t.Fatalf("body = %s", raw)
+	}
+}
+
+func TestRequestToolsUnavailable(t *testing.T) {
+	cases := []struct {
+		name     string
+		resolver actor.RequestResolver
+	}{
+		{"resolver_nil", nil},
+		{"resolve_error", fakeToolResolver{err: errors.New("route failed")}},
+		{"ready_error", fakeToolResolver{runtime: &fakeToolRuntime{readyErr: errors.New("not ready")}}},
+		{"runtime_without_tools", fakeToolResolver{runtime: plainToolRuntime{}}},
+		{"runtime_not_found", fakeToolResolver{runtime: &fakeToolRuntime{err: actor.ErrToolHistoryNotFound}}},
+		{"runtime_transport_error", fakeToolResolver{runtime: &fakeToolRuntime{err: errors.New("connection refused")}}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := dispatchedToolRequest()
+			server := newToolServer(t, fakeToolStore{request: request}, test.resolver, nil, "")
+			res := doToolRequest(t, server, request, "", bearerTenant)
+			if res.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503", res.StatusCode)
+			}
+			var body map[string]string
+			_ = json.NewDecoder(res.Body).Decode(&body)
+			if body["error"] != "tool history is unavailable" {
+				t.Fatalf("error = %q", body["error"])
+			}
+		})
+	}
+}
+
+func TestRequestToolsEmptyRuntimePageIsArray(t *testing.T) {
+	request := dispatchedToolRequest()
+	server := newToolServer(t, fakeToolStore{request: request},
+		fakeToolResolver{runtime: &fakeToolRuntime{page: actor.ToolCallPage{}}}, nil, "")
+	res := doToolRequest(t, server, request, "", bearerTenant)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	raw, _ := readAll(t, res)
+	if raw != `{"nextCursor":null,"tools":[]}` {
+		t.Fatalf("body = %s", raw)
+	}
+}
+
+func TestRequestToolsAuth(t *testing.T) {
+	request := dispatchedToolRequest()
+	runtime := &fakeToolRuntime{}
+	sessions := fakeToolSessions{
+		tenantToken: "tenant-session-token",
+		tenant:      domain.ConsoleSession{TenantID: "tenant-1"},
+	}
+	server := newToolServer(t, fakeToolStore{request: request}, fakeToolResolver{runtime: runtime},
+		sessions, "admin-token-that-is-at-least-32-chars")
+
+	t.Run("tenant_session_cookie", func(t *testing.T) {
+		res := doToolRequest(t, server, request, "", func(r *http.Request) {
+			r.AddCookie(&http.Cookie{Name: tenantSessionCookie, Value: "tenant-session-token"})
+		})
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", res.StatusCode)
+		}
+	})
+	t.Run("admin_session_cookie_rejected", func(t *testing.T) {
+		res := doToolRequest(t, server, request, "", func(r *http.Request) {
+			r.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session-token"})
+		})
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", res.StatusCode)
+		}
+	})
+	t.Run("admin_bearer_rejected", func(t *testing.T) {
+		res := doToolRequest(t, server, request, "", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer admin-token-that-is-at-least-32-chars")
+		})
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", res.StatusCode)
+		}
+	})
+}

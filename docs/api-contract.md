@@ -239,6 +239,42 @@ GET /v1/agents/:agentId/requests?status=<status>&aggregateId=<id>&limit=<n>&curs
   `400 {"error":"invalid query"}`.
 - Items never carry the full `prompt`.
 
+### New: request tool history
+
+```
+GET /v1/requests/:id/tools?limit=<n>&cursor=<opaque>
+```
+
+```json
+{ "tools": [ /* ToolCallRecord, in runtime order */ ], "nextCursor": "<opaque>" }
+```
+
+Additive, tenant-authenticated (`Authorization: Bearer <tenant key>` or the
+`vela_tenant_session` cookie; the admin token and admin session are rejected
+with `401`). The control plane proxies Runtime Protocol v1
+`GET /submissions/:id/tools` for the request's pinned Actor.
+
+- `limit` is `1..200`, default `50`. Invalid `limit` returns
+  `400 {"error":"invalid limit"}`.
+- `cursor` is opaque and forwarded to the runtime unchanged; clients must not
+  parse or construct it. `nextCursor` is returned unchanged and is `null` on
+  the last page.
+- Unknown or cross-tenant request returns `404 {"error":"request not found"}`.
+- A request that has not been dispatched yet (no `actorSubmissionId`) returns
+  `200 {"tools":[],"nextCursor":null}`: there is nothing to ask the Actor.
+- If the Actor is unavailable, not ready, does not implement tool history, or
+  the runtime reports it no longer knows the submission (lost/rebuilt/retired),
+  the response is `503 {"error":"tool history is unavailable"}` — never `500`.
+  The runtime's `404` is one such case: from the tenant's point of view the
+  request exists, only its history is unreachable.
+- Each `ToolCallRecord` is the runtime's record: `callId`, `name`, `kind`,
+  `parentCallId`, `status`, `isError`, `error`, `arguments`, `output`,
+  `details`, `structuredOutput`, `diagnostics`, `usage`, `startedAt`,
+  `endedAt`, `durationMs`, `truncated`, `originalBytes`, `adapter`. Which
+  optional fields are present is decided by the runtime capabilities; the
+  control plane does not interpret them.
+- This endpoint reads no control-plane table and adds no migration.
+
 ### New: admin lists
 
 ```

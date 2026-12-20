@@ -366,6 +366,43 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/tools:
+    get:
+      tags: [tenant]
+      summary: Tool-call history for a request (transparent runtime proxy)
+      description: |
+        Tenant-authenticated proxy of Runtime Protocol v1
+        `GET /submissions/{id}/tools`. The control plane validates `limit`,
+        resolves the request's pinned Actor, and forwards `cursor`/records
+        unchanged; it does not interpret the cursor or the records. Fields
+        present on each record are decided by the runtime capabilities. When
+        the request has not been dispatched yet the page is empty. If the
+        Actor is unavailable, not ready, does not implement tool history, or
+        no longer knows the submission, the response is `503`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/ToolsLimit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of tool-call records, in runtime order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolHistoryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/requests/{id}/events:
     get:
       tags: [tenant]
@@ -926,6 +963,18 @@ components:
       schema:
         type: string
       description: Opaque keyset cursor from `nextCursor`.
+    ToolsLimit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+      description: |
+        Maximum number of tool-call records to return. Defaults to `50`;
+        values outside `1..200` return `400 {"error":"invalid limit"}`.
   responses:
     BadRequest:
       description: Invalid input, JSON or query
@@ -1161,6 +1210,87 @@ components:
         nextCursor:
           type: string
           nullable: true
+    ToolHistoryResponse:
+      type: object
+      required: [tools, nextCursor]
+      properties:
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCallRecord'
+        nextCursor:
+          type: string
+          nullable: true
+          description: |
+            Opaque cursor for the next page, forwarded unchanged from the
+            runtime; `null` on the last page.
+    ToolCallRecord:
+      type: object
+      description: |
+        One tool call as produced by Runtime Protocol v1. The control plane
+        forwards it unchanged; which optional fields are present is decided by
+        the runtime capabilities. `arguments`, `output`, `details`,
+        `structuredOutput`, `usage`, `diagnostics`, and `adapter` are opaque
+        runtime-owned structures.
+      required: [callId, name, status]
+      properties:
+        callId:
+          type: string
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [model, nested]
+        parentCallId:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [pending, running, sleeping, waiting, done, error, blocked, interrupted, aborted, unavailable]
+        isError:
+          type: boolean
+        error:
+          type: string
+          nullable: true
+        arguments:
+          type: object
+          additionalProperties: true
+        output:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        details:
+          type: object
+          additionalProperties: true
+        structuredOutput:
+          type: object
+          additionalProperties: true
+        diagnostics:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        usage:
+          type: object
+          additionalProperties: true
+        startedAt:
+          type: integer
+          format: int64
+        endedAt:
+          type: integer
+          format: int64
+        durationMs:
+          type: integer
+          format: int64
+        truncated:
+          type: boolean
+        originalBytes:
+          type: integer
+          format: int64
+        adapter:
+          type: object
+          additionalProperties: true
     Agent:
       type: object
       required: [id, tenantId, name, enabled, isDefault, isolationPolicy, createdAt]
