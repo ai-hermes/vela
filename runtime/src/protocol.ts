@@ -58,6 +58,21 @@ export interface Capabilities {
 }
 
 /**
+ * Name the harness seam (`harness/adapter.ts`) uses for a produced capability document.
+ * Identical to {@link Capabilities}; the alias keeps the adapter import self-describing.
+ */
+export type ProtocolCapabilities = Capabilities;
+
+/** Default aggregate for a request that does not name one. */
+export const DEFAULT_AGGREGATE_ID = "default";
+const AGGREGATE_ID_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+/** A DNS-1123 label (1–63 chars); the neutral aggregate identity the envelope validates. */
+export function isValidAggregateId(value: unknown): value is string {
+  return typeof value === "string" && AGGREGATE_ID_PATTERN.test(value);
+}
+
+/**
  * The frozen v1 feature set. Do not add or remove fields without a protocol version bump: a
  * control plane keys its behaviour off these values, and unknown fields are ignored rather than
  * rejected so an additive change stays compatible.

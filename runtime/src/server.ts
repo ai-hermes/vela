@@ -1,12 +1,27 @@
+/**
+ * Generic HTTP envelope over a `HarnessAdapter`.
+ *
+ * This module owns authentication (`VELA_API_TOKEN`), routing, request validation, JSON/SSE
+ * encoding, Substrate Actor activation, and error mapping. It never imports a harness-specific
+ * type: all harness work goes through the adapter selected by `VELA_HARNESS_ADAPTER` (see
+ * `harness/adapter.ts`). Existing protocol behaviour (status codes, error bodies, response
+ * shapes) is unchanged for the default `pi-durable` adapter.
+ */
+
 import { createServer, type IncomingMessage } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { AgentRuntime, DEFAULT_AGGREGATE_ID, HttpError, isValidAggregateId } from "./runtime.js";
-import { buildCapabilities } from "./protocol.js";
+import {
+  HttpError,
+  createAdapterFromEnv,
+  mapAdapterError,
+  type AdapterHealth,
+  type HarnessAdapter,
+} from "./harness/adapter.js";
+import { DEFAULT_AGGREGATE_ID, isValidAggregateId } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
-import { databaseConfig, schemaName } from "./config.js";
-import type { Hold } from "./deterministic.js";
+import { workspaceRoot } from "./config.js";
 
 const token = process.env.VELA_API_TOKEN;
 if (!token || token.length < 16) throw new Error("VELA_API_TOKEN must contain at least 16 characters");
@@ -20,13 +35,7 @@ if (!actorMode && !staticHarnessId) {
 if (actorMode && (!harnessPrefix || !harnessPrefix.trim())) {
   throw new Error("VELA_HARNESS_PREFIX is required in Substrate actor mode");
 }
-const hold = process.env.VELA_TEST_HOLD;
-if (hold && !["model", "tool"].includes(hold)) throw new Error("Invalid VELA_TEST_HOLD");
-const leaseMs = Number(process.env.VELA_LEASE_MS ?? 30000);
 const port = Number(process.env.VELA_PORT ?? 8787);
-if (!Number.isSafeInteger(leaseMs) || leaseMs < 100 || leaseMs > 3600000) {
-  throw new Error("VELA_LEASE_MS must be an integer between 100 and 3600000");
-}
 if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error("Invalid VELA_PORT");
 
 type ActorIdentity = { atespace: string; name: string; uid: string };
@@ -42,19 +51,33 @@ function actorIdentity(): ActorIdentity {
   return identity;
 }
 
-function newRuntime(harnessId: string) {
-  return new AgentRuntime({
-    connection: databaseConfig(), schema: schemaName(), harnessId,
-    hold: hold as Hold,
-    leaseDurationMs: leaseMs,
-    event: (event) => console.log(JSON.stringify({ event })),
-  });
+function harnessIdForActor(identity: ActorIdentity): string {
+  return `${harnessPrefix}:${identity.atespace}/${identity.name}`;
 }
 
-let runtime = staticHarnessId ? newRuntime(staticHarnessId) : undefined;
+function newAdapter(harnessId: string): Promise<HarnessAdapter> {
+  return createAdapterFromEnv({ harnessId, env: process.env, workspaceRoot: workspaceRoot() });
+}
+
+/**
+ * Build the adapter once at startup. In Substrate actor mode the harness id derives from the
+ * Actor metadata (mounted before the process starts); the adapter is constructed but not opened,
+ * so `/capabilities` and `/readyz` stay side-effect free. A `ate-golden` Actor is served by
+ * `/readyz` without ever opening a harness.
+ */
+const runtime: HarnessAdapter = await (async () => {
+  if (staticHarnessId) return newAdapter(staticHarnessId);
+  return newAdapter(harnessIdForActor(actorIdentity()));
+})();
+
 const activeStreams = new Set<() => void>();
-let activation: Promise<ReturnType<AgentRuntime["health"]>> | undefined;
-let lastHealth: ReturnType<AgentRuntime["health"]> | undefined;
+let activation: Promise<AdapterHealth> | undefined;
+let lastHealth: AdapterHealth | undefined;
+/**
+ * Whether a harness has been opened at least once. Static mode opens at startup; a Substrate
+ * actor stays `dormant` until the first `/readyz`, exactly as before the adapter seam existed.
+ */
+let activated = !actorMode;
 let activationRetryAt = 0;
 
 async function activateActor() {
@@ -62,17 +85,16 @@ async function activateActor() {
   if (identity.atespace === "ate-golden") {
     return { state: "golden", identity };
   }
-  const harnessId = `${harnessPrefix}:${identity.atespace}/${identity.name}`;
-  if (runtime && runtime.health().harnessId !== harnessId) {
+  const harnessId = harnessIdForActor(identity);
+  if (runtime.health().harnessId !== harnessId) {
     throw new Error("Actor identity changed while a runtime was active");
   }
-  runtime ??= newRuntime(harnessId);
-  if (runtime.health().state === "ready") return { ...runtime.health(), identity };
+  if (runtime.health().state === "ready") { activated = true; return { ...runtime.health(), identity }; }
   if (Date.now() < activationRetryAt) throw new HttpError(503, "Activation retry backoff");
   if (!activation) {
-    const opening = runtime;
-    activation = opening.open()
+    activation = runtime.open()
       .then((health) => {
+        activated = true;
         lastHealth = health;
         activationRetryAt = 0;
         return health;
@@ -88,15 +110,20 @@ async function activateActor() {
   return { ...(await activation), identity };
 }
 
-function health() {
-  return runtime?.health() ?? lastHealth ?? {
+function health(): AdapterHealth {
+  // A Substrate actor that has not been woken yet answers `dormant` (and omits the harness id),
+  // exactly as before the adapter seam existed.
+  if (actorMode && !activated) {
+    return { state: "dormant", harnessId: staticHarnessId as string, epoch: undefined };
+  }
+  return runtime.health() ?? lastHealth ?? {
     state: actorMode ? "dormant" : "closed",
-    harnessId: staticHarnessId,
+    harnessId: staticHarnessId as string,
     epoch: undefined,
   };
 }
 
-function readyRuntime() {
+function readyAdapter(): HarnessAdapter {
   if (!runtime) throw new HttpError(503, "Runtime is not ready");
   return runtime;
 }
@@ -106,6 +133,7 @@ function authorized(req: IncomingMessage) {
   const expected = Buffer.from(`Bearer ${token}`);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+
 async function body(req: IncomingMessage) {
   const chunks: Buffer[] = [];
   let length = 0;
@@ -118,8 +146,13 @@ async function body(req: IncomingMessage) {
   catch { throw new HttpError(400, "Invalid JSON"); }
 }
 
+const SSE_HEADERS = {
+  "content-type": "text/event-stream",
+  "cache-control": "no-cache",
+  "connection": "keep-alive",
+} as const;
+
 const server = createServer(async (req, res) => {
-  let streaming = false;
   try {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     let result: unknown;
@@ -129,11 +162,18 @@ const server = createServer(async (req, res) => {
     } else {
       if (!authorized(req)) throw new HttpError(401, "Unauthorized");
       if (req.method === "GET" && path === "/health") {
-        result = health();
-        status = health().state === "ready" ? 200 : 503;
+        const current = health();
+        result = current;
+        status = current.state === "ready" ? 200 : 503;
       } else if (req.method === "GET" && path === "/capabilities") {
-        // Static: served without opening an actor, so a control plane can negotiate before waking one.
-        result = buildCapabilities();
+        // Static: served without opening a harness, so a control plane can negotiate before waking one.
+        result = readyAdapter().capabilities();
+      } else if (req.method === "GET" && path === "/readyz") {
+        const adapter = readyAdapter();
+        await adapter.ready();
+        const current = adapter.health();
+        result = current;
+        status = current.state === "ready" ? 200 : 503;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/tools$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
@@ -147,7 +187,7 @@ const server = createServer(async (req, res) => {
         if (cursor !== undefined && decodeToolCursor(cursor) === undefined) {
           throw new HttpError(400, "invalid cursor");
         }
-        result = await readyRuntime().listToolCalls(id, limit, cursor);
+        result = await readyAdapter().toolCalls(id, cursor === undefined ? { limit } : { limit, cursor });
       } else if (req.method === "POST" && path === "/submissions") {
         const input = await body(req);
         if (!input || typeof input.requestId !== "string" || !input.requestId.trim() ||
@@ -156,64 +196,76 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
-        result = await readyRuntime().submit(input.requestId, input.prompt, aggregateId);
+        const submission = await readyAdapter().submit({
+          requestId: input.requestId,
+          prompt: input.prompt,
+          aggregateId,
+        });
+        result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
-        result = await readyRuntime().query(id);
+        const record = await readyAdapter().status(id);
+        if (!record) throw new HttpError(404, "Unknown submission");
+        result = record;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/stream$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
-        const feed = await readyRuntime().openProgress(id);
-        res.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          "connection": "keep-alive",
-        });
-        streaming = true;
-        let cleaned = false;
-        const cleanup = () => {
-          if (cleaned) return;
-          cleaned = true;
-          activeStreams.delete(cleanup);
-          void feed.stop();
-        };
+        // The adapter resolves the submission before emitting its first frame; an unknown id
+        // throws before any byte is written, so the JSON envelope below still applies.
+        const controller = new AbortController();
+        const cleanup = () => controller.abort();
         activeStreams.add(cleanup);
         res.on("close", cleanup);
-        feed.start({
-          onSnapshot(snapshot) {
-            if (!res.writableEnded) {
-              res.write(`event: progress\ndata: ${JSON.stringify(snapshot)}\n\n`);
-            }
-          },
-          onEnd() {
-            if (cleaned) return;
-            cleaned = true;
-            activeStreams.delete(cleanup);
-            if (!res.writableEnded) res.end();
-          },
-        });
+        let started = false;
+        const emit = (snapshot: unknown) => {
+          if (res.writableEnded) return;
+          if (!started) {
+            started = true;
+            res.writeHead(200, SSE_HEADERS);
+          }
+          res.write(`event: progress\ndata: ${JSON.stringify(snapshot)}\n\n`);
+        };
+        try {
+          await readyAdapter().progress(id, controller.signal, emit);
+        } catch (error) {
+          activeStreams.delete(cleanup);
+          if (!started) throw error;
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        activeStreams.delete(cleanup);
+        if (!res.writableEnded) {
+          if (!started) res.writeHead(200, SSE_HEADERS);
+          res.end();
+        }
         return;
       } else if (req.method === "POST" && path === "/prepare-sleep") {
-        const sleeping = runtime;
-        if (!sleeping) throw new HttpError(503, "Runtime is not ready");
-        const slept = await sleeping.prepareSleep();
-        result = slept;
+        const adapter = readyAdapter();
+        await adapter.prepareSleep();
+        const slept = adapter.health();
         lastHealth = slept;
-        if (actorMode) runtime = undefined;
+        result = slept;
       } else if (req.method === "POST" && path === "/wake") {
-        result = actorMode ? await activateActor() : await readyRuntime().open();
+        if (actorMode) {
+          result = await activateActor();
+        } else {
+          await readyAdapter().wake();
+          result = readyAdapter().health();
+        }
       } else {
         throw new HttpError(404, "Not found");
       }
     }
-    if (streaming) return;
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(result));
   } catch (error) {
-    const status = error instanceof HttpError ? error.status : 503;
-    if (!(error instanceof HttpError)) {
+    // `mapAdapterError` keeps the `instanceof` branches and adds a name/`status` compatibility
+    // mapping for errors thrown across an adapter boundary; unknown errors stay `503` and are
+    // logged exactly as before.
+    const mapped = mapAdapterError(error);
+    if (!mapped.known) {
       const cause = error as Error & { code?: string };
       console.error(JSON.stringify({
         event: "request-failed",
@@ -222,18 +274,19 @@ const server = createServer(async (req, res) => {
         message: cause.message,
       }));
     }
-    if (streaming || res.headersSent) {
+    if (res.headersSent) {
       if (!res.writableEnded) res.end();
       return;
     }
-    res.writeHead(status, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: error instanceof HttpError ? error.message : "Runtime unavailable; retry safely with the same requestId" }));
+    res.writeHead(mapped.status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: mapped.message }));
   }
 });
 server.requestTimeout = 15000;
 server.headersTimeout = 10000;
 if (!actorMode) {
-  lastHealth = await readyRuntime().open();
+  lastHealth = await readyAdapter().open();
+  activated = true;
 }
 server.listen(port, process.env.VELA_HOST ?? "127.0.0.1", () => {
   console.log(JSON.stringify({ event: "listening", address: server.address(), ...health() }));
@@ -246,7 +299,7 @@ async function stop() {
   server.close();
   const timeout = setTimeout(() => process.exit(1), 15000);
   timeout.unref();
-  try { await runtime?.close(); }
+  try { await runtime.close(); }
   catch { process.exitCode = 1; }
 }
 process.on("SIGTERM", () => { void stop(); });
