@@ -21,6 +21,7 @@
  */
 
 import type { ToolCallRecord } from "../../protocol.js";
+import type { RunCheckpoint } from "./pending.js";
 import type { SubmissionRecord } from "./types.js";
 
 /** Human-readable description of what was being persisted when a write failed. */
@@ -53,8 +54,9 @@ export interface SessionStore {
   upsertSubmission(record: SubmissionRecord): Promise<void>;
   /**
    * Replace a stored submission. With `onlyIfActive`, the write is a compare-and-set that is skipped
-   * when the stored record is already terminal (`done`/`error`/`interrupted`/`unanswered`); this is
-   * the fencing primitive that keeps a crashed/duplicate run from clobbering a newer finalizer.
+   * when the stored record is already terminal (`done`/`error`/`unanswered`); `interrupted` is
+   * resumable and remains active. This is the fencing primitive that keeps a crashed/duplicate run
+   * from clobbering a newer finalizer.
    *
    * @returns `true` when the record was written, `false` when the compare-and-set skipped it.
    */
@@ -65,9 +67,21 @@ export interface SessionStore {
   appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
-  /** Persist the serialized `RunState` checkpoint for one submission (atomic replace). */
+  /** Persist the single durable checkpoint (RunState + pending + receipts) atomically. */
+  writeCheckpoint(submissionId: number, checkpoint: RunCheckpoint): Promise<void>;
+  /** Read the checkpoint for one submission, or `undefined` when none exists. */
+  readCheckpoint(submissionId: number): Promise<RunCheckpoint | undefined>;
+  /**
+   * Atomic compare-and-swap on the checkpoint version. `expectedVersion` is `0` when no checkpoint
+   * file exists yet. Returns `false` (without writing) when the stored version differs.
+   */
+  compareAndSwapCheckpoint(
+    submissionId: number,
+    expectedVersion: number,
+    checkpoint: RunCheckpoint,
+  ): Promise<boolean>;
+  /** Legacy single-file RunState helpers kept for pre-checkpoint state migration/tests. */
   writeRunState(submissionId: number, serialized: string): Promise<void>;
-  /** Read the latest serialized `RunState` checkpoint, or `undefined` when none exists. */
   readRunState(submissionId: number): Promise<string | undefined>;
 }
 

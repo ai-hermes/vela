@@ -17,6 +17,8 @@ import type {
   CancelState,
   Capabilities,
   ConfigRef,
+  InputRequest,
+  PendingInput,
   ProtocolObject,
   RunUsage,
   ToolCallRecord,
@@ -62,6 +64,14 @@ export interface OpenAIAdapterOptions {
    * passes its `env` here so a process can inject configuration without mutating global state.
    */
   env?: NodeJS.ProcessEnv;
+  /** `VELA_APPROVAL_TOOLS`: local tools that require approval (defaults to env). */
+  approvalTools?: readonly string[];
+  /** Internal switch enabling durable pending tools/`/input` before capabilities flip (env `VELA_DURABLE_PENDING`). */
+  durablePending?: boolean;
+  /** §6 Q4 durability self-check override (env `VELA_STATE_DIR_DURABLE`). */
+  durableStateDir?: boolean;
+  /** Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint. */
+  beforeResume?: (submissionId: number) => Promise<void> | void;
   /** Clock injection for deterministic tests. */
   now?: () => number;
   /**
@@ -116,7 +126,7 @@ export interface SubmissionRecord {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = SubmissionRecord;
+export type SubmissionStatus = SubmissionRecord & { pendingInputs?: PendingInput[] };
 
 /** One live tool slot in a progress snapshot. Mirrors the pi adapter's `ProgressTool`. */
 export interface ProgressTool {
@@ -134,10 +144,11 @@ export interface ProgressTool {
 export interface ProgressSnapshot {
   seq: number;
   submissionId: number;
-  state: "running" | "waiting";
+  state: "running" | "waiting" | "interrupted";
   thinking: string;
   text: string;
   tools: ProgressTool[];
+  pendingInputs?: PendingInput[];
   updatedAt: string;
 }
 
@@ -169,6 +180,7 @@ export interface OpenAIHarnessAdapter {
     config?: ConfigRef,
   ): Promise<SubmitResult>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
+  input(submissionId: number, request: InputRequest): Promise<{ inputId: string }>;
   status(submissionId: number): Promise<SubmissionStatus>;
   progress(submissionId: number): Promise<ProgressFeed>;
   toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage>;

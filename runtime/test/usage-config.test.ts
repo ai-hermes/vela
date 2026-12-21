@@ -135,6 +135,7 @@ function openaiOverrides(mockUrl: string, stateRoot: string): Record<string, str
     VELA_LLM_MODEL: "mock-model",
     VELA_LLM_API: "chat_completions",
     VELA_STATE_DIR: stateRoot,
+    VELA_STATE_DIR_DURABLE: "1",
   };
 }
 

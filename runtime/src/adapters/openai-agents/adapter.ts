@@ -22,6 +22,7 @@
  * submission `unanswered` with `reason:"aborted"`.
  */
 
+import { createHash } from "node:crypto";
 import {
   Agent,
   OpenAIProvider,
@@ -38,13 +39,20 @@ import {
   type Usage,
 } from "@openai/agents";
 import {
+  CALL_AGENT_TOOL_NAME,
   PROTOCOL_VERSION,
+  WAIT_FOR_EVENT_TOOL_NAME,
   validateConfigRef,
   type CancelRequest,
   type CancelState,
   type Capabilities,
   type ConfigRef,
+  type InputKind,
+  type InputRequest,
+  type PendingInput,
+  type ProtocolJson,
   type ProtocolObject,
+  type ToolCallContent,
   type RunUsage,
   type ToolCallDiagnostic,
   type ToolCallPage,
@@ -58,7 +66,13 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
-import { applyTracingPolicy, resolveConfig, type ResolvedConfig } from "./config.js";
+import {
+  applyTracingPolicy,
+  isDurableStateRoot,
+  resolveConfig,
+  resolveStateRoot,
+  type ResolvedConfig,
+} from "./config.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
 import type {
@@ -68,7 +82,25 @@ import type {
   StorageBackend,
   WorkspaceStore,
 } from "./storage.js";
-import { createLocalTools } from "./tools.js";
+import {
+  inputDigest,
+  isPlainObject,
+  mergePending,
+  pendingArgumentsLimit,
+  pendingIdForCall,
+  pendingKindForTool,
+  sameStringList,
+  serializedArgumentBytes,
+  stableStringify,
+  toWirePending,
+  unresolvedPending,
+  type CheckpointPhase,
+  type PendingDecision,
+  type PendingEntry,
+  type RunCheckpoint,
+} from "./pending.js";
+import { createNeutralTools } from "./pending-tools.js";
+import { createLocalTools, LOCAL_TOOL_NAMES } from "./tools.js";
 import {
   OPENAI_HARNESS,
   type AdapterHealth,
@@ -141,6 +173,14 @@ interface LiveRun {
   sequence: number;
   signature: string;
   completion: Promise<void>;
+  /** Set for runs launched by startup/wake/input recovery (not fresh submit). */
+  recovered: boolean;
+  /** Live provisional pending entries while the SDK is still in the current run. */
+  livePending: Map<string, PendingEntry>;
+  /** Final pending snapshot used for the interrupted progress frame. */
+  finalPendingInputs?: PendingInput[];
+  /** Call ids that already have a persisted decision (so resume does not re-register them). */
+  decidedCallIds: ReadonlySet<string>;
 }
 
 function abortError(run: LiveRun): string {
@@ -154,7 +194,14 @@ function abortError(run: LiveRun): string {
  * not have to thread the SDK's generic context/agent parameters.
  */
 type StreamedRun = AsyncIterable<RunStreamEvent> & {
-  readonly state: { toString(): string; readonly usage: Usage; readonly history: AgentInputItem[] };
+  readonly state: {
+    toString(): string;
+    readonly usage: Usage;
+    readonly history: AgentInputItem[];
+    getInterruptions(): unknown[];
+    approve(item: unknown): void;
+    reject(item: unknown, options?: { message?: string }): void;
+  };
   readonly newItems: RunItem[];
   readonly finalOutput: unknown;
   readonly interruptions?: readonly unknown[];
@@ -164,6 +211,162 @@ type StreamedRun = AsyncIterable<RunStreamEvent> & {
 const DEFAULT_AGGREGATE_ID = "default";
 // The SDK agent is a single generic coding agent; conversation identity comes from the session file.
 const AGENT_NAME = "vela";
+
+interface ToolRuntime {
+  replay?: ReadonlyMap<string, ToolCallRecord>;
+  overrides?: ReadonlyMap<string, ProtocolObject>;
+  injections?: ReadonlyMap<string, PendingDecision>;
+  decidedCallIds?: ReadonlySet<string>;
+}
+
+function toolNamesForConfig(config: ResolvedConfig): string[] {
+  return [
+    ...LOCAL_TOOL_NAMES,
+    ...(config.durablePending ? [CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME] : []),
+  ];
+}
+
+/** Stable digest of the adapter's run configuration (used unless a §7.3 config digest is echoed). */
+export function computeConfigDigest(config: ResolvedConfig): string {
+  const payload = {
+    agentName: AGENT_NAME,
+    toolNames: toolNamesForConfig(config),
+    model: config.model,
+    api: config.api,
+    baseURL: config.baseURL,
+    instructions: config.instructions,
+    approvalTools: [...config.approvalTools].sort(),
+  };
+  return `sha256:${createHash("sha256").update(stableStringify(payload)).digest("hex")}`;
+}
+
+function checkpointDigestFor(record: SubmissionRecord, config: ResolvedConfig): string {
+  return record.config?.digest ?? computeConfigDigest(config);
+}
+
+function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
+  return status === "done" || status === "error" || status === "unanswered";
+}
+
+function outputTextOf(parts: readonly ToolCallContent[]): string {
+  let text = "";
+  for (const part of parts) if (part.type === "text") text += part.text;
+  return text;
+}
+
+interface InterruptionInfo {
+  callId: string;
+  name: string;
+  kind: PendingEntry["kind"];
+  arguments: ProtocolObject;
+}
+
+function interruptionInfo(item: unknown): InterruptionInfo {
+  const value = item as {
+    rawItem?: Record<string, unknown>;
+    name?: string;
+    arguments?: string;
+    toolName?: string;
+  };
+  const raw = value.rawItem ?? {};
+  const name =
+    typeof value.name === "string" && value.name !== ""
+      ? value.name
+      : typeof raw.name === "string" && raw.name !== ""
+        ? raw.name
+        : typeof value.toolName === "string" && value.toolName !== ""
+          ? value.toolName
+          : "unknown";
+  const callId =
+    typeof raw.callId === "string" && raw.callId !== "" ? raw.callId : `${name}:local`;
+  const rawArgs = raw.arguments ?? value.arguments;
+  return {
+    callId,
+    name,
+    kind: pendingKindForTool(name),
+    arguments: parseArguments(rawArgs),
+  };
+}
+
+function pendingEntryFromInfo(info: InterruptionInfo, at: number): PendingEntry {
+  return {
+    id: pendingIdForCall(info.callId),
+    kind: info.kind,
+    callId: info.callId,
+    name: info.name,
+    arguments: info.arguments,
+    createdAt: at,
+    expiresAt: null,
+    decision: null,
+  };
+}
+
+function decisionPayloadObject(decision: PendingDecision): Record<string, unknown> {
+  return isPlainObject(decision.payload) ? decision.payload : {};
+}
+
+function applyDecisionToState(
+  state: { approve(item: unknown): void; reject(item: unknown, options?: { message?: string }): void },
+  item: unknown,
+  pending: PendingEntry,
+): void {
+  const decision = pending.decision;
+  if (!decision) return;
+  const payload = decisionPayloadObject(decision);
+  if (pending.kind === "tool_approval") {
+    if (decision.kind === "approve") {
+      state.approve(item);
+      return;
+    }
+    if (decision.kind === "error") {
+      const code = typeof payload.code === "string" ? payload.code : "error";
+      const message = typeof payload.message === "string" ? payload.message : "";
+      state.reject(item, { message: JSON.stringify({ error: { code, message } }) });
+      return;
+    }
+    const reason =
+      decision.kind === "reject" && typeof payload.reason === "string"
+        ? payload.reason
+        : "Tool execution was not approved.";
+    state.reject(item, { message: reason });
+    return;
+  }
+  if (decision.kind === "result" || decision.kind === "error") {
+    state.approve(item);
+    return;
+  }
+  state.reject(item, { message: `unsupported decision ${decision.kind}` });
+}
+
+function collectDecisionTables(checkpoint: RunCheckpoint): {
+  overrides: Map<string, ProtocolObject>;
+  injections: Map<string, PendingDecision>;
+  decidedCallIds: Set<string>;
+} {
+  const overrides = new Map<string, ProtocolObject>();
+  const injections = new Map<string, PendingDecision>();
+  const decidedCallIds = new Set<string>();
+  for (const pending of checkpoint.pending) {
+    if (!pending.decision) continue;
+    if (pending.callId !== null) decidedCallIds.add(pending.callId);
+    if (pending.callId === null) continue;
+    const payload = decisionPayloadObject(pending.decision);
+    if (
+      pending.kind === "tool_approval" &&
+      pending.decision.kind === "approve" &&
+      isPlainObject(payload.arguments)
+    ) {
+      overrides.set(pending.callId, payload.arguments as ProtocolObject);
+    }
+    if (
+      (pending.kind === "subagent_call" || pending.kind === "event") &&
+      (pending.decision.kind === "result" || pending.decision.kind === "error")
+    ) {
+      injections.set(pending.callId, pending.decision);
+    }
+  }
+  return { overrides, injections, decidedCallIds };
+}
 
 /** Degradation reason when no `RunState` checkpoint was persisted before the process stopped. */
 export const WAKE_NO_STATE_REASON =
@@ -313,6 +516,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
   const live = new Map<number, LiveRun>();
   const inFlightCancels = new Map<number, Promise<CancelState>>();
+  const resumeTasks = new Map<number, Promise<void>>();
 
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = tail.then(fn);
@@ -395,7 +599,17 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
   }
 
-  const open = (): Promise<AdapterHealth> => serial(openInternal);
+  const open = (): Promise<AdapterHealth> =>
+    serial(async () => {
+      if (state === "ready") return health();
+      await openInternal();
+      try {
+        await recoverFromDisk();
+      } catch (error) {
+        reportPersistence("recover", error);
+      }
+      return health();
+    });
 
   async function dispose(): Promise<void> {
     const current = provider;
@@ -450,20 +664,99 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       sequence: 0,
       signature: "",
       completion: Promise.resolve(),
+      recovered: false,
+      livePending: new Map(),
+      decidedCallIds: new Set(),
     };
   }
 
+  function approvalRequiredTools(): ReadonlySet<string> {
+    const cfg = config;
+    const names = new Set<string>(cfg?.approvalTools ?? []);
+    if (cfg?.durablePending) {
+      names.add(CALL_AGENT_TOOL_NAME);
+      names.add(WAIT_FOR_EVENT_TOOL_NAME);
+    }
+    return names;
+  }
+
   /** Build the generic coding agent for one run, wiring the run's tool sink and replay guard. */
-  function buildAgent(run: LiveRun, store: SessionStore, replay?: ReadonlyMap<string, ToolCallRecord>): Agent {
-    const tools = createLocalTools({
+  function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
+    const cfg = config!;
+    const approvalSet = new Set(cfg.approvalTools);
+    const sink = { settle: (captured: CapturedToolCall) => settleToolCall(run, captured) };
+    const local = createLocalTools({
       cwd: store.cwd,
       now,
-      sink: { settle: (captured) => settleToolCall(run, captured) },
-      ...(replay === undefined ? {} : { replay }),
+      sink,
+      ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
+      ...(cfg.durablePending ? { approvalTools: approvalSet } : {}),
     });
+    const tools = local.map((base) => {
+      const isApproval = approvalSet.has(base.name);
+      if (isApproval && !cfg.durablePending) {
+        // §2.7 fail-closed: capabilities are not declared yet, so an approval-required tool
+        // returns an error result instead of executing.
+        return {
+          ...base,
+          async invoke(_context: unknown, input: string, details: unknown) {
+            const callId =
+              (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId ??
+              `${base.name}:local`;
+            const prior = runtime.replay?.get(callId);
+            if (prior && (prior.status === "done" || prior.status === "error")) {
+              return outputTextOf(prior.output);
+            }
+            const args = parseArguments(input);
+            const message = `approval required for ${base.name}, but durable pending is not enabled`;
+            const text = JSON.stringify({ error: { code: "approval_required", message } });
+            const at = now();
+            await sink.settle({
+              callId,
+              name: base.name,
+              arguments: args,
+              status: "error",
+              isError: true,
+              error: message,
+              output: [{ type: "text", text }],
+              startedAt: at,
+              endedAt: at,
+              durationMs: 0,
+            });
+            return text;
+          },
+        } as typeof base;
+      }
+      if (isApproval && cfg.durablePending) {
+        const baseInvoke = base.invoke.bind(base);
+        return {
+          ...base,
+          async invoke(context: unknown, input: string, details: unknown) {
+            const callId = (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId;
+            const override = callId === undefined ? undefined : runtime.overrides?.get(callId);
+            return baseInvoke(
+              context as never,
+              override === undefined ? input : JSON.stringify(override),
+              details as never,
+            );
+          },
+        } as typeof base;
+      }
+      return base;
+    });
+    if (cfg.durablePending) {
+      tools.push(
+        ...createNeutralTools({
+          now,
+          sink,
+          injections: runtime.injections ?? new Map(),
+          ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
+        }),
+      );
+    }
     return new Agent({
       name: AGENT_NAME,
-      instructions: config?.instructions ?? "",
+      instructions: cfg.instructions,
       model: model!,
       tools,
     });
@@ -481,15 +774,105 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     })) as unknown as StreamedRun;
   }
 
-  /** Persist one `RunState` checkpoint; a failed checkpoint never aborts the run. */
-  async function persistRunState(run: LiveRun, result: StreamedRun): Promise<void> {
+  function newCheckpoint(
+    record: SubmissionRecord,
+    runState: string,
+    phase: CheckpointPhase,
+    pending: PendingEntry[] = [],
+    receipts: RunCheckpoint["receipts"] = {},
+  ): RunCheckpoint {
+    const cfg = config!;
+    return {
+      version: 0,
+      phase,
+      submissionId: record.submissionId,
+      agentName: AGENT_NAME,
+      toolNames: toolNamesForConfig(cfg),
+      configDigest: checkpointDigestFor(record, cfg),
+      runState,
+      pending,
+      receipts,
+    };
+  }
+
+  async function readCheckpointCompat(
+    store: SessionStore,
+    record: SubmissionRecord,
+  ): Promise<RunCheckpoint | undefined> {
+    const checkpoint = await store.readCheckpoint(record.submissionId);
+    if (checkpoint) return checkpoint;
+    const legacy = await store.readRunState(record.submissionId);
+    if (legacy === undefined || legacy.trim() === "") return undefined;
+    return newCheckpoint(record, legacy, "resuming");
+  }
+
+  async function updateCheckpoint(
+    store: SessionStore,
+    record: SubmissionRecord,
+    mutator: (current: RunCheckpoint | undefined) => RunCheckpoint | undefined,
+  ): Promise<{ written: boolean; checkpoint?: RunCheckpoint }> {
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const current = await readCheckpointCompat(store, record);
+      const next = mutator(current);
+      if (next === undefined) return { written: false, checkpoint: current };
+      const expected = current?.version ?? 0;
+      const candidate: RunCheckpoint = { ...next, version: expected + 1, submissionId: record.submissionId };
+      if (await store.compareAndSwapCheckpoint(record.submissionId, expected, candidate)) {
+        return { written: true, checkpoint: candidate };
+      }
+    }
+    throw new Error("checkpoint compare-and-swap did not converge");
+  }
+
+  async function closeCheckpoint(store: SessionStore, record: SubmissionRecord): Promise<void> {
     try {
-      await conversationStore(run.submission.conversationId).writeRunState(
-        run.submission.submissionId,
-        result.state.toString(),
+      await updateCheckpoint(store, record, (current) =>
+        current === undefined ? undefined : { ...current, phase: "closed" },
       );
     } catch (error) {
-      reportPersistence("writeRunState", error);
+      reportPersistence("writeCheckpoint", error);
+    }
+  }
+
+  /** Persist one active-run `RunState` checkpoint; a failed checkpoint never aborts the run. */
+  async function persistActiveCheckpoint(run: LiveRun, result: StreamedRun): Promise<void> {
+    try {
+      const store = conversationStore(run.submission.conversationId);
+      await updateCheckpoint(store, run.submission, (current) => {
+        const serialized = result.state.toString();
+        if (current === undefined) return newCheckpoint(run.submission, serialized, "resuming");
+        if (current.phase === "closed") return undefined;
+        return { ...current, phase: "resuming", runState: serialized };
+      });
+    } catch (error) {
+      reportPersistence("writeCheckpoint", error);
+    }
+  }
+
+  async function writeWaitingCheckpoint(
+    run: LiveRun,
+    result: StreamedRun,
+    entries: PendingEntry[],
+  ): Promise<RunCheckpoint | undefined> {
+    const store = conversationStore(run.submission.conversationId);
+    try {
+      const written = await updateCheckpoint(store, run.submission, (current) => {
+        const serialized = result.state.toString();
+        if (current === undefined) {
+          return newCheckpoint(run.submission, serialized, "waiting", entries);
+        }
+        if (current.phase === "closed") return undefined;
+        return {
+          ...current,
+          phase: "waiting",
+          runState: serialized,
+          pending: mergePending(current.pending, entries),
+        };
+      });
+      return written.checkpoint;
+    } catch (error) {
+      reportPersistence("writeCheckpoint", error);
+      return undefined;
     }
   }
 
@@ -506,7 +889,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   async function consumeRun(run: LiveRun, result: StreamedRun): Promise<void> {
     for await (const event of result) {
       handleEvent(run, event);
-      if (isCheckpointEvent(event)) await persistRunState(run, result);
+      if (isCheckpointEvent(event)) await persistActiveCheckpoint(run, result);
     }
     await result.completed;
   }
@@ -515,8 +898,25 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   async function finalizeRun(
     run: LiveRun,
     fields: { status: SubmissionState; answer: string | null; error: string | null; usage?: RunUsage[] },
+    result?: StreamedRun,
   ): Promise<void> {
     const submissionId = run.submission.submissionId;
+    try {
+      const store = conversationStore(run.submission.conversationId);
+      await updateCheckpoint(store, run.submission, (current) => {
+        if (current === undefined && result === undefined) return undefined;
+        if (current === undefined) {
+          return newCheckpoint(run.submission, result!.state.toString(), "closed");
+        }
+        return {
+          ...current,
+          phase: "closed",
+          ...(result === undefined ? {} : { runState: result.state.toString() }),
+        };
+      });
+    } catch (error) {
+      reportPersistence("writeCheckpoint", error);
+    }
     const updated: SubmissionRecord = {
       ...run.submission,
       status: fields.status,
@@ -536,19 +936,46 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       reportPersistence("updateSubmission", error);
       run.submission = updated; // keep the in-memory record authoritative for this process
     }
-    live.delete(submissionId);
+    run.finalPendingInputs = [];
+    if (live.get(submissionId) === run) live.delete(submissionId);
     endRun(run);
   }
 
-  /** Mark an unfinished submission as interrupted with a reason, without re-running it. */
+  async function finalizeInterrupted(run: LiveRun, result: StreamedRun): Promise<void> {
+    const submissionId = run.submission.submissionId;
+    // Remove the live run before awaiting the record write so an `/input` arriving as soon as the
+    // waiting checkpoint lands does not see a stale live run and skip scheduling the resume.
+    if (live.get(submissionId) === run) live.delete(submissionId);
+    endRun(run);
+    const updated: SubmissionRecord = {
+      ...run.submission,
+      status: "interrupted",
+      answer: null,
+      error: null,
+      updatedAt: now(),
+    };
+    try {
+      const store = conversationStore(run.submission.conversationId);
+      const written = await store.updateSubmission(updated, { onlyIfActive: true });
+      run.submission = written ? updated : ((await store.findBySubmissionId(submissionId)) ?? updated);
+    } catch (error) {
+      reportPersistence("updateSubmission", error);
+      run.submission = updated;
+    }
+    void result;
+  }
+
+  /** Mark an unfinished submission as a non-resumable degradation (`unanswered` + reason). */
   async function degradeSubmission(
     store: SessionStore,
     record: SubmissionRecord,
     reason: string,
   ): Promise<void> {
+    await closeCheckpoint(store, record);
     const degraded: SubmissionRecord = {
       ...record,
-      status: "interrupted",
+      status: "unanswered",
+      answer: null,
       error: reason,
       updatedAt: now(),
     };
@@ -559,8 +986,29 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
   }
 
+  async function markInterruptedRecord(
+    store: SessionStore,
+    record: SubmissionRecord,
+  ): Promise<void> {
+    const latest = (await store.findBySubmissionId(record.submissionId)) ?? record;
+    if (isTerminalStatus(latest.status)) return;
+    const updated: SubmissionRecord = {
+      ...latest,
+      status: "interrupted",
+      answer: null,
+      error: null,
+      updatedAt: now(),
+    };
+    try {
+      await store.updateSubmission(updated, { onlyIfActive: true });
+    } catch (error) {
+      reportPersistence("updateSubmission", error);
+    }
+  }
+
   /** Persist one settled tool call and fold it into the live snapshot. Errors are reported, not swallowed. */
   async function settleToolCall(run: LiveRun, captured: CapturedToolCall): Promise<void> {
+    run.livePending.delete(captured.callId);
     const record = boundToolCallRecord({
       callId: captured.callId,
       name: captured.name,
@@ -599,22 +1047,76 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     emit(run, true);
   }
 
+  async function settleSyntheticError(
+    run: LiveRun,
+    callId: string,
+    name: string,
+    args: ProtocolObject,
+    code: string,
+    message: string,
+  ): Promise<void> {
+    const at = now();
+    const text = JSON.stringify({ error: { code, message } });
+    await settleToolCall(run, {
+      callId,
+      name,
+      arguments: args,
+      status: "error",
+      isError: true,
+      error: message,
+      output: [{ type: "text", text }],
+      startedAt: at,
+      endedAt: at,
+      durationMs: 0,
+    });
+  }
+
   function emit(run: LiveRun, force = false): void {
     if (run.listeners.size === 0) return;
-    const signature = JSON.stringify({ text: run.text, thinking: run.thinking, tools: [...run.tools.values()] });
+    const pendingInputs = run.finalPendingInputs ?? [...run.livePending.values()].map(toWirePending);
+    const tools = [...run.tools.values()];
+    const hasRunningTool = tools.some((tool) => tool.status === "running" || tool.status === "pending");
+    const snapshotState: ProgressSnapshot["state"] =
+      pendingInputs.length > 0 ? (hasRunningTool ? "running" : "interrupted") : "running";
+    const signature = JSON.stringify({
+      text: run.text,
+      thinking: run.thinking,
+      tools,
+      state: snapshotState,
+      pendingInputs,
+    });
     if (!force && signature === run.signature) return;
     run.signature = signature;
     run.sequence += 1;
     const snapshot: ProgressSnapshot = {
       seq: run.sequence,
       submissionId: run.submission.submissionId,
-      state: "running",
+      state: snapshotState,
       thinking: run.thinking,
       text: run.text,
-      tools: [...run.tools.values()],
+      tools,
+      ...(pendingInputs.length === 0 ? {} : { pendingInputs }),
       updatedAt: new Date(now()).toISOString(),
     };
     for (const listener of run.listeners) listener.onSnapshot(snapshot);
+  }
+
+  function emitInterrupted(run: LiveRun, pendingInputs: PendingInput[], entries: PendingEntry[]): void {
+    run.finalPendingInputs = pendingInputs;
+    for (const entry of entries) {
+      if (entry.callId === null) continue;
+      const existing = run.tools.get(entry.callId);
+      run.tools.set(entry.callId, {
+        callId: entry.callId,
+        name: entry.name,
+        status: "interrupted",
+        arguments: existing?.arguments ?? entry.arguments,
+        ...(existing?.output === undefined ? {} : { output: existing.output }),
+        ...(existing?.elapsedMs === undefined ? {} : { elapsedMs: existing.elapsedMs }),
+        ...(existing?.details === undefined ? {} : { details: existing.details }),
+      });
+    }
+    emit(run, true);
   }
 
   function endRun(run: LiveRun): void {
@@ -636,25 +1138,65 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
     if (event.type !== "run_item_stream_event") return;
     const streamEvent = event as RunItemStreamEvent;
-    const item = streamEvent.item;
+    const item = streamEvent.item as unknown as {
+      type: string;
+      rawItem?: Record<string, unknown>;
+      content?: Array<{ type?: string; text?: string }>;
+      output?: unknown;
+      name?: string;
+      arguments?: string;
+    };
     if (item.type === "tool_call_item") {
-      const raw = item.rawItem as FunctionCallItem;
+      const raw = item.rawItem as unknown as FunctionCallItem;
       const existing = run.tools.get(raw.callId);
+      const needsApproval =
+        config?.durablePending === true &&
+        approvalRequiredTools().has(raw.name) &&
+        !run.decidedCallIds.has(raw.callId);
+      if (needsApproval && !run.livePending.has(raw.callId)) {
+        const info: InterruptionInfo = {
+          callId: raw.callId,
+          name: raw.name,
+          kind: pendingKindForTool(raw.name),
+          arguments: parseArguments(raw.arguments),
+        };
+        run.livePending.set(raw.callId, pendingEntryFromInfo(info, now()));
+      }
       run.tools.set(raw.callId, {
         callId: raw.callId,
         name: raw.name,
-        status: "running",
+        status: needsApproval ? "interrupted" : "running",
         arguments: parseArguments(raw.arguments),
         ...(existing?.details === undefined ? {} : { details: existing.details }),
       });
+    } else if (item.type === "tool_approval_item") {
+      const info = interruptionInfo(item);
+      if (
+        config?.durablePending === true &&
+        !run.decidedCallIds.has(info.callId) &&
+        !run.livePending.has(info.callId)
+      ) {
+        run.livePending.set(info.callId, pendingEntryFromInfo(info, now()));
+      }
+      const existing = run.tools.get(info.callId);
+      run.tools.set(info.callId, {
+        callId: info.callId,
+        name: info.name,
+        status: "interrupted",
+        ...(existing?.arguments === undefined ? { arguments: info.arguments } : { arguments: existing.arguments }),
+        ...(existing?.output === undefined ? {} : { output: existing.output }),
+        ...(existing?.elapsedMs === undefined ? {} : { elapsedMs: existing.elapsedMs }),
+        ...(existing?.details === undefined ? {} : { details: existing.details }),
+      });
     } else if (item.type === "tool_call_output_item") {
-      const raw = item.rawItem as FunctionCallResultItem;
+      const raw = item.rawItem as unknown as FunctionCallResultItem;
+      run.livePending.delete(raw.callId);
       const existing = run.tools.get(raw.callId);
       // The sink settles our local tools before this event; only fill in if it did not.
       if (existing === undefined || (existing.status !== "done" && existing.status !== "error")) {
         const output =
-          typeof (item as { output?: unknown }).output === "string"
-            ? ((item as { output: string }).output)
+          typeof item.output === "string"
+            ? item.output
             : typeof raw.output === "string"
               ? raw.output
               : "";
@@ -669,14 +1211,69 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         });
       }
     } else if (item.type === "message_output_item") {
-      run.text = messageText(item);
+      run.text = messageText(item as never);
     } else if (item.type === "reasoning_item") {
-      const raw = item.rawItem as { content?: Array<{ type?: string; text?: string }> };
-      for (const part of raw.content ?? []) {
+      for (const part of item.content ?? []) {
         if (part?.type === "input_text" && typeof part.text === "string") run.thinking += part.text;
       }
     }
     emit(run);
+  }
+
+  async function driveRun(
+    run: LiveRun,
+    agent: Agent,
+    session: FileSession,
+    initial: StreamedRun,
+  ): Promise<void> {
+    let result = initial;
+    for (let cycle = 0; cycle < 100; cycle += 1) {
+      await consumeRun(run, result);
+      let interruptions: unknown[];
+      try {
+        interruptions = result.state.getInterruptions();
+      } catch {
+        interruptions = [...(result.interruptions ?? [])];
+      }
+      if (interruptions.length === 0) {
+        const answer = finalAnswer(result.newItems, result.finalOutput);
+        const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
+        await persistHistory(session, result);
+        await finalizeRun(
+          run,
+          { status: "done", answer, error: null, ...(usage === undefined ? {} : { usage }) },
+          result,
+        );
+        return;
+      }
+      const withInfo = interruptions.map((item) => ({ item, info: interruptionInfo(item) }));
+      const oversized = withInfo.filter(
+        ({ info }) => serializedArgumentBytes(info.arguments) > pendingArgumentsLimit(info.kind),
+      );
+      if (oversized.length > 0) {
+        for (const { item, info } of oversized) {
+          const message = `${info.name} arguments exceed ${pendingArgumentsLimit(info.kind)} bytes`;
+          await settleSyntheticError(run, info.callId, info.name, info.arguments, "arguments_too_large", message);
+          result.state.reject(item, { message: JSON.stringify({ error: { code: "arguments_too_large", message } }) });
+        }
+        result = await startStream(agent, result.state as unknown as RunState<unknown, Agent>, run);
+        continue;
+      }
+      const at = now();
+      const entries = withInfo.map(({ info }) => pendingEntryFromInfo(info, at));
+      await persistHistory(session, result);
+      const checkpoint = await writeWaitingCheckpoint(run, result, entries);
+      const pendingInputs = entries
+        .filter((entry) => {
+          const stored = checkpoint?.pending.find((candidate) => candidate.id === entry.id);
+          return stored === undefined || stored.decision === null;
+        })
+        .map(toWirePending);
+      emitInterrupted(run, pendingInputs, entries);
+      await finalizeInterrupted(run, result);
+      return;
+    }
+    await finalizeRun(run, { status: "error", answer: null, error: "too many interruption cycles" }, result);
   }
 
   /** Run a fresh submission: history + prompt in, checkpoints and history persisted out. */
@@ -691,103 +1288,384 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const history = await session.getItems();
       const input = [...history, userMessageItem(submission.prompt)];
       result = await startStream(agent, input, run);
-      await persistRunState(run, result);
-      await consumeRun(run, result);
-      const interruptions = result.interruptions ?? [];
-      const answer = finalAnswer(result.newItems, result.finalOutput);
-      const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
-      await persistHistory(session, result);
-      await persistRunState(run, result);
-      await finalizeRun(run, {
-        status: interruptions.length > 0 ? "interrupted" : "done",
-        answer,
-        error: null,
-        ...(usage === undefined ? {} : { usage }),
-      });
+      await persistActiveCheckpoint(run, result);
+      await driveRun(run, agent, session, result);
     } catch (error) {
       if (result) await persistHistory(session, result);
+      if (run.abort.signal.aborted) {
+        await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) }, result);
+      } else {
+        await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) }, result);
+      }
+    }
+  }
+
+  async function claimResumeCheckpoint(
+    store: SessionStore,
+    record: SubmissionRecord,
+    allowed: readonly CheckpointPhase[],
+  ): Promise<RunCheckpoint | undefined> {
+    const result = await updateCheckpoint(store, record, (current) => {
+      if (current === undefined) return undefined;
+      if (!allowed.includes(current.phase)) return undefined;
+      return { ...current, phase: "resuming" };
+    });
+    return result.written ? result.checkpoint : undefined;
+  }
+
+  function startResumeTask(
+    submissionId: number,
+    taskFn: () => Promise<void>,
+    useGate: boolean,
+  ): Promise<void> {
+    const existing = resumeTasks.get(submissionId);
+    if (existing) return existing;
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        if (useGate && options.beforeResume) await options.beforeResume(submissionId);
+        await taskFn();
+      } catch (error) {
+        reportPersistence("resume", error);
+      } finally {
+        if (resumeTasks.get(submissionId) === task) resumeTasks.delete(submissionId);
+      }
+    })();
+    resumeTasks.set(submissionId, task);
+    return task;
+  }
+
+  /** Restore a checkpoint, apply decisions, and continue the run in the background. */
+  async function launchResume(
+    record: SubmissionRecord,
+    checkpoint: RunCheckpoint,
+    conversationId: string,
+  ): Promise<void> {
+    const store = conversationStore(conversationId);
+    await store.ensure();
+    const cfg = config!;
+    if (
+      checkpoint.agentName !== AGENT_NAME ||
+      !sameStringList(checkpoint.toolNames, toolNamesForConfig(cfg)) ||
+      checkpoint.configDigest !== checkpointDigestFor(record, cfg)
+    ) {
+      await degradeSubmission(store, record, "config_drift");
+      return;
+    }
+    const session = createFileSession(store.sessionFile, conversationId);
+    const replay = new Map<string, ToolCallRecord>();
+    for (const toolRecord of await store.readToolRecords(record.submissionId)) {
+      replay.set(toolRecord.callId, toolRecord);
+    }
+    const tables = collectDecisionTables(checkpoint);
+    const run = makeLiveRun(record);
+    run.recovered = true;
+    run.decidedCallIds = tables.decidedCallIds;
+    const agent = buildAgent(run, store, {
+      replay,
+      overrides: tables.overrides,
+      injections: tables.injections,
+      decidedCallIds: tables.decidedCallIds,
+    });
+    let restored: RunState<unknown, Agent>;
+    try {
+      restored = await RunState.fromString(agent, checkpoint.runState);
+    } catch (error) {
+      await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
+      return;
+    }
+    const interruptions = restored.getInterruptions() as unknown[];
+    const added: PendingEntry[] = [];
+    let unresolved = 0;
+    for (const item of interruptions) {
+      const info = interruptionInfo(item);
+      let pending =
+        checkpoint.pending.find((entry) => entry.callId === info.callId) ??
+        checkpoint.pending.find((entry) => entry.id === pendingIdForCall(info.callId));
+      if (pending === undefined) {
+        pending = pendingEntryFromInfo(info, now());
+        added.push(pending);
+      }
+      if (pending.decision === null) {
+        unresolved += 1;
+        continue;
+      }
+      applyDecisionToState(restored, item, pending);
+    }
+    if (added.length > 0 || unresolved > 0) {
+      const written = await updateCheckpoint(store, record, (current) => {
+        if (current === undefined || current.phase === "closed") return undefined;
+        return {
+          ...current,
+          phase: "waiting",
+          runState: restored.toString(),
+          pending: mergePending(current.pending, added),
+        };
+      });
+      if (!written.written) return;
+      await markInterruptedRecord(store, record);
+      return;
+    }
+    const latest = (await store.findBySubmissionId(record.submissionId)) ?? record;
+    if (isTerminalStatus(latest.status)) return;
+    let recordForRun = latest;
+    if (latest.status !== "running") {
+      const running: SubmissionRecord = {
+        ...latest,
+        status: "running",
+        answer: null,
+        error: null,
+        updatedAt: now(),
+      };
+      try {
+        const written = await store.updateSubmission(running, { onlyIfActive: true });
+        if (!written) return;
+        recordForRun = running;
+      } catch (error) {
+        reportPersistence("updateSubmission", error);
+        return;
+      }
+    }
+    run.submission = recordForRun;
+    let result: StreamedRun;
+    try {
+      result = await startStream(agent, restored, run);
+    } catch (error) {
       if (run.abort.signal.aborted) {
         await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) });
       } else {
         await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
       }
-    }
-  }
-
-  /**
-   * Resume one persisted `running` submission from its `RunState` checkpoint. A restore failure is a
-   * safe degradation (mark interrupted + reason), never a silent re-run.
-   */
-  async function resumeSubmission(record: SubmissionRecord, serialized: string): Promise<void> {
-    const store = conversationStore(record.conversationId);
-    await store.ensure();
-    const session = createFileSession(store.sessionFile, record.conversationId);
-    const replay = new Map<string, ToolCallRecord>();
-    for (const toolRecord of await store.readToolRecords(record.submissionId)) {
-      replay.set(toolRecord.callId, toolRecord);
-    }
-    const run = makeLiveRun(record);
-    const agent = buildAgent(run, store, replay);
-    let result: StreamedRun;
-    try {
-      const restored = await RunState.fromString(agent, serialized);
-      result = await startStream(agent, restored, run);
-    } catch (error) {
-      await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
       return;
     }
     live.set(record.submissionId, run);
     run.completion = (async () => {
       try {
-        await consumeRun(run, result);
-        const interruptions = result.interruptions ?? [];
-        const answer = finalAnswer(result.newItems, result.finalOutput);
-        const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, record.model));
-        await persistHistory(session, result);
-        await persistRunState(run, result);
-        await finalizeRun(run, {
-          status: interruptions.length > 0 ? "interrupted" : "done",
-          answer,
-          error: null,
-          ...(usage === undefined ? {} : { usage }),
-        });
+        await persistActiveCheckpoint(run, result);
+        await driveRun(run, agent, session, result);
       } catch (error) {
+        if (result) await persistHistory(session, result);
         if (run.abort.signal.aborted) {
-          await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) });
+          await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) }, result);
         } else {
-          await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
+          await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) }, result);
         }
       }
     })();
   }
 
   /**
-   * Resume every persisted `running` submission. Checkpoints are attempted with the SDK; a missing
-   * or unrestorable checkpoint degrades that submission rather than throwing.
+   * Startup / wake / open recovery: resume `running` submissions, `ready_to_resume` and crashed
+   * `resuming` checkpoints; pure `waiting` runs stay parked until `/input`.
    */
-  async function resumeUnfinished(): Promise<void> {
+  async function recoverFromDisk(): Promise<void> {
     const workspaceStore = workspace;
     if (!workspaceStore) return;
     const refs = await workspaceStore.listSubmissionRefs();
-    const byConversation = new Map<string, number[]>();
+    const tasks: Promise<void>[] = [];
     for (const ref of refs) {
-      const ids = byConversation.get(ref.conversationId) ?? [];
-      ids.push(ref.submissionId);
-      byConversation.set(ref.conversationId, ids);
-    }
-    for (const [conversationId, submissionIds] of byConversation) {
-      const store = conversationStore(conversationId);
-      for (const submissionId of submissionIds) {
-        const record = await store.findBySubmissionId(submissionId);
-        if (!record || record.status !== "running") continue;
-        const serialized = await store.readRunState(submissionId);
-        if (serialized === undefined || serialized.trim() === "") {
+      const store = conversationStore(ref.conversationId);
+      const record = await store.findBySubmissionId(ref.submissionId);
+      if (!record || isTerminalStatus(record.status)) continue;
+      const existingLive = live.get(ref.submissionId);
+      if ((existingLive && !existingLive.ended) || resumeTasks.has(ref.submissionId)) continue;
+      let checkpoint: RunCheckpoint | undefined;
+      try {
+        checkpoint = await readCheckpointCompat(store, record);
+      } catch (error) {
+        await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
+        continue;
+      }
+      if (record.status === "running") {
+        if (!checkpoint || checkpoint.runState.trim() === "") {
           await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
           continue;
         }
-        await resumeSubmission(record, serialized);
+        if (checkpoint.phase === "waiting" && checkpoint.pending.some((entry) => entry.decision === null)) {
+          await markInterruptedRecord(store, record);
+          continue;
+        }
+        if (checkpoint.phase === "closed") {
+          await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
+          continue;
+        }
+        tasks.push(
+          startResumeTask(
+            ref.submissionId,
+            async () => {
+              const claimed = await claimResumeCheckpoint(store, record, [
+                "resuming",
+                "ready_to_resume",
+                "waiting",
+              ]);
+              if (!claimed) return;
+              await launchResume(record, claimed, ref.conversationId);
+            },
+            false,
+          ),
+        );
+      } else if (record.status === "interrupted") {
+        if (!checkpoint) {
+          await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
+          continue;
+        }
+        if (checkpoint.phase === "closed") {
+          await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
+          continue;
+        }
+        if (checkpoint.phase === "ready_to_resume" || checkpoint.phase === "resuming") {
+          tasks.push(
+            startResumeTask(
+              ref.submissionId,
+              async () => {
+                const claimed = await claimResumeCheckpoint(store, record, ["ready_to_resume", "resuming"]);
+                if (!claimed) return;
+                await launchResume(record, claimed, ref.conversationId);
+              },
+              false,
+            ),
+          );
+        }
       }
     }
+    await Promise.allSettled(tasks);
+  }
+
+  function scheduleResumeAfterDecision(submissionId: number, conversationId: string): void {
+    if (resumeTasks.has(submissionId)) return;
+    void startResumeTask(
+      submissionId,
+      async () => {
+        const active = live.get(submissionId);
+        if (active && !active.ended) {
+          await active.completion.catch(() => undefined);
+        }
+        const store = conversationStore(conversationId);
+        const record = await store.findBySubmissionId(submissionId);
+        if (!record || isTerminalStatus(record.status)) return;
+        const current = await readCheckpointCompat(store, record);
+        if (!current || current.phase !== "ready_to_resume") return;
+        const claimed = await claimResumeCheckpoint(store, record, ["ready_to_resume"]);
+        if (!claimed) return;
+        await launchResume(record, claimed, conversationId);
+      },
+      true,
+    );
+  }
+
+  function validateDecisionKind(pending: PendingEntry, request: InputRequest): void {
+    const kind: InputKind = request.kind;
+    if (kind === "message") throw new BadRequestError("message input is not supported");
+    if (kind === "custom") throw new BadRequestError("custom input is not supported");
+    if (kind === "approve" || kind === "reject") {
+      if (pending.kind !== "tool_approval") {
+        throw new BadRequestError("input kind does not match pending kind");
+      }
+      return;
+    }
+    if (kind === "result") {
+      if (pending.kind !== "subagent_call" && pending.kind !== "event") {
+        throw new BadRequestError("input kind does not match pending kind");
+      }
+      return;
+    }
+    if (kind === "error") {
+      if (
+        pending.kind !== "tool_approval" &&
+        pending.kind !== "subagent_call" &&
+        pending.kind !== "event"
+      ) {
+        throw new BadRequestError("input kind does not match pending kind");
+      }
+      return;
+    }
+    throw new BadRequestError("unsupported input kind");
+  }
+
+  async function handleInput(
+    submissionId: number,
+    request: InputRequest,
+  ): Promise<{ inputId: string }> {
+    readyConfig();
+    const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+    if (conversationId === undefined) throw new NotFoundError();
+    const store = conversationStore(conversationId);
+    const record = await store.findBySubmissionId(submissionId);
+    if (!record) throw new NotFoundError();
+    const rawTarget = (request as { target?: unknown }).target;
+    const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
+    const digest = inputDigest(target, request.kind, request.payload);
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const current = await readCheckpointCompat(store, record);
+      if (current !== undefined) {
+        const receipt = current.receipts[request.idempotencyKey];
+        if (receipt !== undefined) {
+          if (receipt.digest === digest) return { inputId: receipt.inputId };
+          throw new AdapterHttpError(409, "idempotency key conflict");
+        }
+      }
+      if (request.kind === "message") throw new BadRequestError("message input is not supported");
+      if (request.kind === "custom") throw new BadRequestError("custom input is not supported");
+      if (target === undefined) throw new BadRequestError("target is required");
+      if (current === undefined) throw new NotFoundError("pending input not found");
+      const pending = current.pending.find((entry) => entry.id === target);
+      if (pending === undefined) throw new NotFoundError("pending input not found");
+      validateDecisionKind(pending, request);
+      if (current.phase === "closed") {
+        throw new AdapterHttpError(
+          409,
+          pending.decision === null ? "submission is closed" : "input already resolved",
+        );
+      }
+      if (pending.decision !== null) {
+        throw new AdapterHttpError(409, "input already resolved");
+      }
+      const at = now();
+      const decision: PendingDecision = {
+        kind: request.kind,
+        payload: request.payload as ProtocolJson,
+        idempotencyKey: request.idempotencyKey,
+        digest,
+        at,
+      };
+      const inputId = `in_${pending.id}`;
+      const nextPending = current.pending.map((entry) =>
+        entry.id === pending.id ? { ...entry, decision } : entry,
+      );
+      const allDecided = nextPending.every((entry) => entry.decision !== null);
+      const nextPhase: CheckpointPhase =
+        current.phase === "waiting" ? (allDecided ? "ready_to_resume" : "waiting") : current.phase;
+      const next: RunCheckpoint = {
+        ...current,
+        phase: nextPhase,
+        pending: nextPending,
+        receipts: {
+          ...current.receipts,
+          [request.idempotencyKey]: {
+            pendingId: pending.id,
+            kind: request.kind,
+            idempotencyKey: request.idempotencyKey,
+            digest,
+            inputId,
+            outcome: "accepted",
+            at,
+          },
+        },
+      };
+      const expected = current.version;
+      const candidate: RunCheckpoint = {
+        ...next,
+        version: expected + 1,
+        submissionId,
+      };
+      if (await store.compareAndSwapCheckpoint(submissionId, expected, candidate)) {
+        if (candidate.phase === "ready_to_resume") {
+          scheduleResumeAfterDecision(submissionId, conversationId);
+        }
+        return { inputId };
+      }
+    }
+    throw new AdapterHttpError(503, "input decision compare-and-swap did not converge");
   }
 
   return {
@@ -807,7 +1685,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           images: false,
           usage: true,
           cancel: "cooperative",
-          suspend: true,
+          suspend: isDurableStateRoot(resolveStateRoot(options.stateRoot, env), env, options.durableStateDir),
           // A persisted RunState checkpoint can be restored and the run continued (best effort: only
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
           // effects remain at-least-once.
@@ -840,6 +1718,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     health,
 
     ready: () => state === "ready",
+
+    input: handleInput,
 
     async submit(
       requestId: string,
@@ -905,7 +1785,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const store = conversationStore(conversationId);
         const record = await store.findBySubmissionId(submissionId);
         if (!record) throw new NotFoundError();
-        if (record.status !== "running") return "settled";
+        if (isTerminalStatus(record.status)) return "settled";
         const run = live.get(submissionId);
         if (run && !run.ended) {
           run.cancelRequested = true;
@@ -916,6 +1796,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           if (latest?.status === "unanswered" && latest.error === "aborted") return "aborted";
           return "settled";
         }
+        await closeCheckpoint(store, record);
         const updated: SubmissionRecord = {
           ...record,
           status: "unanswered",
@@ -936,9 +1817,20 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     async status(submissionId: number): Promise<SubmissionStatus> {
       const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
       if (conversationId === undefined) throw new NotFoundError();
-      const record = await conversationStore(conversationId).findBySubmissionId(submissionId);
+      const store = conversationStore(conversationId);
+      const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      return record;
+      const statusRecord: SubmissionStatus = { ...record };
+      if (!isTerminalStatus(record.status)) {
+        try {
+          const checkpoint = await readCheckpointCompat(store, record);
+          const unresolved = unresolvedPending(checkpoint);
+          if (unresolved.length > 0) statusRecord.pendingInputs = unresolved.map(toWirePending);
+        } catch (error) {
+          reportPersistence("readCheckpoint", error);
+        }
+      }
+      return statusRecord;
     },
 
     async progress(submissionId: number): Promise<ProgressFeed> {
@@ -946,9 +1838,21 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       if (run && !run.ended) return new LiveProgressFeed(run);
       const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
       if (conversationId === undefined) throw new NotFoundError();
-      const record = await conversationStore(conversationId).findBySubmissionId(submissionId);
+      const store = conversationStore(conversationId);
+      const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      return new TerminalProgressFeed(record);
+      if (isTerminalStatus(record.status)) return new TerminalProgressFeed(record);
+      let checkpoint: RunCheckpoint | undefined;
+      try {
+        checkpoint = await readCheckpointCompat(store, record);
+      } catch (error) {
+        reportPersistence("readCheckpoint", error);
+      }
+      const unresolved = unresolvedPending(checkpoint);
+      if (unresolved.length > 0) {
+        return new DurableProgressFeed(record, unresolved.map(toWirePending), unresolved);
+      }
+      return new DurableProgressFeed(record, [], [], "running");
     },
 
     async toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage> {
@@ -974,11 +1878,28 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     async prepareSleep(): Promise<AdapterHealth> {
       return serial(async () => {
         readyConfig();
-        // Park only when idle; an in-flight run keeps the process alive and returns 409 so the
-        // supervisor retries later. Because every write is awaited before this point, parking cannot
-        // drop the session/submission/tool indexes.
+        // Park only when idle or purely waiting on pending inputs. Active runs, resume work and
+        // ready_to_resume/resuming checkpoints keep the process alive and return 409.
         const active = [...live.values()].filter((run) => !run.ended);
         if (active.length > 0) throw new BusyError();
+        if (resumeTasks.size > 0) throw new BusyError();
+        const workspaceStore = workspace;
+        if (workspaceStore) {
+          const refs = await workspaceStore.listSubmissionRefs();
+          for (const ref of refs) {
+            const store = conversationStore(ref.conversationId);
+            const record = await store.findBySubmissionId(ref.submissionId);
+            if (!record || isTerminalStatus(record.status)) continue;
+            if (record.status === "running") throw new BusyError();
+            let checkpoint: RunCheckpoint | undefined;
+            try {
+              checkpoint = await readCheckpointCompat(store, record);
+            } catch {
+              throw new BusyError();
+            }
+            if (!checkpoint || checkpoint.phase !== "waiting") throw new BusyError();
+          }
+        }
         state = "sleeping";
         await dispose();
         return health();
@@ -987,14 +1908,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
     async wake(): Promise<AdapterHealth> {
       return serial(async () => {
-        // Waking is for a restarted process. Resuming alongside live runs in this process would let
-        // two runs write the same submission; refuse instead.
-        if ([...live.values()].some((run) => !run.ended)) {
+        // Waking is for a restarted process. Fresh in-flight runs refuse; recovery runs already
+        // launched by open() are fine and are not restarted.
+        const active = [...live.values()].filter((run) => !run.ended);
+        if (active.some((run) => !run.recovered)) {
           throw new BusyError("cannot wake while a run is in flight in this process");
         }
         // A sleeping adapter has a resolved config but disposed provider/model/runner; re-open either way.
         await openInternal();
-        await resumeUnfinished();
+        await recoverFromDisk();
         return health();
       });
     },
@@ -1031,13 +1953,17 @@ class LiveProgressFeed implements ProgressFeed {
     this.started = true;
     this.listeners = listeners;
     this.run.listeners.add(listeners);
+    const pendingInputs = this.run.finalPendingInputs ?? [...this.run.livePending.values()].map(toWirePending);
+    const tools = [...this.run.tools.values()];
+    const hasRunningTool = tools.some((tool) => tool.status === "running" || tool.status === "pending");
     const snapshot: ProgressSnapshot = {
       seq: this.run.sequence,
       submissionId: this.run.submission.submissionId,
-      state: "running",
+      state: pendingInputs.length > 0 ? (hasRunningTool ? "running" : "interrupted") : "running",
       thinking: this.run.thinking,
       text: this.run.text,
-      tools: [...this.run.tools.values()],
+      tools,
+      ...(pendingInputs.length === 0 ? {} : { pendingInputs }),
       updatedAt: new Date().toISOString(),
     };
     listeners.onSnapshot(snapshot);
@@ -1060,6 +1986,39 @@ class TerminalProgressFeed implements ProgressFeed {
       thinking: "",
       text: this.record.answer ?? "",
       tools: [],
+      updatedAt: new Date(this.record.updatedAt).toISOString(),
+    });
+    listeners.onEnd();
+  }
+
+  async stop(): Promise<void> {
+    /* nothing to detach */
+  }
+}
+
+class DurableProgressFeed implements ProgressFeed {
+  constructor(
+    private readonly record: SubmissionRecord,
+    private readonly pendingInputs: PendingInput[],
+    private readonly pendingEntries: PendingEntry[],
+    private readonly state: ProgressSnapshot["state"] = "interrupted",
+  ) {}
+
+  start(listeners: ProgressListeners): void {
+    const tools: ProgressTool[] = this.pendingEntries.map((entry) => ({
+      callId: entry.callId ?? entry.id,
+      name: entry.name,
+      status: "interrupted",
+      arguments: entry.arguments,
+    }));
+    listeners.onSnapshot({
+      seq: 1,
+      submissionId: this.record.submissionId,
+      state: this.state,
+      thinking: "",
+      text: "",
+      tools,
+      ...(this.pendingInputs.length === 0 ? {} : { pendingInputs: this.pendingInputs }),
       updatedAt: new Date(this.record.updatedAt).toISOString(),
     });
     listeners.onEnd();

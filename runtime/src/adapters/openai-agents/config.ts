@@ -10,8 +10,9 @@
  * public API.
  */
 
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTraceProcessors, setTracingDisabled } from "@openai/agents";
 import type { OpenAIAdapterApi, OpenAIAdapterOptions } from "./types.js";
 import { OPENAI_HARNESS } from "./types.js";
@@ -36,6 +37,10 @@ export interface ResolvedConfig {
   adapterRoot: string;
   harnessId: string;
   instructions: string;
+  /** `VELA_APPROVAL_TOOLS`: comma-separated local tools that require approval. */
+  approvalTools: string[];
+  /** Internal durable-pending switch; capabilities stay false until 4.2b flips them. */
+  durablePending: boolean;
 }
 
 /** Legacy aliases accepted for `VELA_LLM_API`, matching `runtime/src/llm.ts`. */
@@ -82,8 +87,74 @@ function resolveWorkspaceRoot(explicit: string | undefined, env: NodeJS.ProcessE
  * be a relative hop away. Point `VELA_STATE_DIR` at a durable volume (and the Substrate Actor
  * template does) so a suspend/resume keeps the state.
  */
-function resolveStateRoot(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
+export function resolveStateRoot(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
   return trimmed(explicit) ?? trimmed(env.VELA_STATE_DIR) ?? join(homedir(), ".vela-state");
+}
+
+/** Parse a comma-separated approval-tool list (`VELA_APPROVAL_TOOLS=bash,write`). */
+export function parseApprovalTools(explicit: readonly string[] | undefined, env: NodeJS.ProcessEnv): string[] {
+  const raw = explicit === undefined ? env.VELA_APPROVAL_TOOLS : explicit.join(",");
+  if (raw === undefined) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const name = part.trim();
+    if (name === "" || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+function parseBoolean(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(value)) return true;
+  if (["0", "false", "no", "off"].includes(value)) return false;
+  return undefined;
+}
+
+/** Test/4.2b switch for durable pending behaviour before capabilities are flipped. */
+export function resolveDurablePending(
+  explicit: boolean | undefined,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (explicit !== undefined) return explicit;
+  return parseBoolean(env.VELA_DURABLE_PENDING) ?? false;
+}
+
+/**
+ * §6 Q4 state-directory self-check. A config flag (`durableStateDir` option or
+ * `VELA_STATE_DIR_DURABLE`) overrides detection; otherwise the path is considered durable only
+ * when it resolves to a different filesystem device than `/` (a mounted volume). The default
+ * `$HOME/.vela-state` is not assumed durable.
+ */
+export function isDurableStateRoot(
+  stateRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  explicitOverride?: boolean,
+): boolean {
+  const override = explicitOverride ?? parseBoolean(env.VELA_STATE_DIR_DURABLE);
+  if (override !== undefined) return override;
+  const rootDevice = safeDevice("/");
+  if (rootDevice === undefined) return false;
+  let current = resolve(stateRoot);
+  for (let depth = 0; depth < 64; depth += 1) {
+    const device = safeDevice(current);
+    if (device !== undefined) return device !== rootDevice;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+  return false;
+}
+
+function safeDevice(path: string): number | undefined {
+  try {
+    return statSync(path).dev;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -126,6 +197,8 @@ export function resolveConfig(
   const stateRoot = resolveStateRoot(options.stateRoot, env);
   const harnessId = trimmed(options.harnessId) ?? trimmed(env.VELA_HARNESS_ID) ?? OPENAI_HARNESS;
   const instructions = trimmed(options.instructions) ?? DEFAULT_INSTRUCTIONS;
+  const approvalTools = parseApprovalTools(options.approvalTools, env);
+  const durablePending = resolveDurablePending(options.durablePending, env);
 
   return {
     baseURL,
@@ -137,6 +210,8 @@ export function resolveConfig(
     adapterRoot: join(stateRoot, "openai-agents"),
     harnessId,
     instructions,
+    approvalTools,
+    durablePending,
   };
 }
 

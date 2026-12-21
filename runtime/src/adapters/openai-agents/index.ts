@@ -24,6 +24,7 @@ export {
   BadRequestError,
   WAKE_NO_STATE_REASON,
   WAKE_RESTORE_FAILED_PREFIX,
+  computeConfigDigest,
 } from "./adapter.js";
 export {
   createOpenAIHarnessAdapter,
@@ -40,6 +41,10 @@ export {
   applyTracingPolicy,
   ConfigError,
   DEFAULT_INSTRUCTIONS,
+  isDurableStateRoot,
+  parseApprovalTools,
+  resolveDurablePending,
+  resolveStateRoot,
   type ResolvedConfig,
 } from "./config.js";
 export { FileSession, createFileSession } from "./session.js";
@@ -78,4 +83,17 @@ export {
   type LocalToolName,
 } from "./tools.js";
 export { createOpenAIHarnessServer, type OpenAIHarnessServer, type OpenAIHarnessServerOptions } from "./server.js";
+export {
+  inputDigest,
+  pendingArgumentsLimit,
+  pendingKindForTool,
+  toWirePending,
+  unresolvedPending,
+  PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES,
+  type CheckpointPhase,
+  type PendingDecision,
+  type PendingEntry,
+  type ReceiptEntry,
+  type RunCheckpoint,
+} from "./pending.js";
 export * from "./types.js";

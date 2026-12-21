@@ -42,7 +42,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     images: false,
     usage: true,
     cancel: "cooperative",
-    suspend: true,
+    suspend: false,
     durableResume: true,
     runUsage: "final",
     configRevision: "echo",
@@ -77,7 +77,7 @@ test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
   }
 });
 
-test("wake degrades an unfinished run with no RunState checkpoint to interrupted", async () => {
+test("wake degrades an unfinished run with no RunState checkpoint to unanswered", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-adapter-"));
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
@@ -113,7 +113,7 @@ test("wake degrades an unfinished run with no RunState checkpoint to interrupted
     const health = await adapter.wake();
     assert.equal(health.state, "ready");
     const status = await adapter.status(submissionId);
-    assert.equal(status.status, "interrupted");
+    assert.equal(status.status, "unanswered");
     assert.match(status.error ?? "", /RunState checkpoint/);
     // Idempotent admission still returns the degraded submission, not a new run.
     const again = await adapter.submit("crashed", "p");
