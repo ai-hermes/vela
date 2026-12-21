@@ -157,20 +157,37 @@ func TestSSEActiveGaugeReturnsToBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	families, err := m.Registry.Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, family := range families {
-		if family.GetName() != "vela_sse_connections_active" {
-			continue
+	// Closing the client response only cancels the request context; the
+	// handler goroutine decrements the gauge via defer when it returns. Poll
+	// briefly instead of racing that cleanup on the very next line.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		families, err := m.Registry.Gather()
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := family.GetMetric()[0].GetGauge().GetValue(); got != 0 {
+		found := false
+		got := 0.0
+		for _, family := range families {
+			if family.GetName() != "vela_sse_connections_active" {
+				continue
+			}
+			found = true
+			if len(family.GetMetric()) > 0 {
+				got = family.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		if !found {
+			t.Fatal("vela_sse_connections_active not registered")
+		}
+		if got == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
 			t.Fatalf("SSE active gauge after stream ended = %v, want 0", got)
 		}
-		return
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("vela_sse_connections_active not registered")
 }
 
 func TestAdminMutationsEmitAuditWithoutSecrets(t *testing.T) {

@@ -8,6 +8,13 @@
 
 export const PROTOCOL_VERSION = "1";
 
+/**
+ * The version a producer reports once it serves any v2 endpoint (`docs/runtime-protocol-v2.md`).
+ * The value is informational; consumers gate on `features`. Producers keep reporting
+ * {@link PROTOCOL_VERSION} until a v2 endpoint actually ships.
+ */
+export const PROTOCOL_VERSION_V2 = "2";
+
 /** Default harness label. A future adapter reports its own harness id instead. */
 export const PROTOCOL_HARNESS = "pi-durable";
 
@@ -46,10 +53,25 @@ export interface CapabilitiesFeatures {
   thinking: CapabilityValue;
   images: CapabilityValue;
   usage: CapabilityValue;
-  cancel: CapabilityValue;
+  /** v1: `false`/`true`. v2 (§3.3) adds `"cooperative"` and `"abort"`. */
+  cancel: CapabilityValue | CancelCapability;
+  /** v2 (§4.7): with any suspension capability declared, suspended runs must survive sleep. */
   suspend: CapabilityValue;
   durableResume: CapabilityValue;
+  // v2 RC (§8/§9) additions. All optional: absent means unsupported, consumers degrade.
+  approvals?: false | "live" | "live+decisions";
+  subagentCalls?: boolean;
+  eventWaits?: boolean;
+  inputInjection?: false | "steer" | "followUp" | "steer+followUp";
+  handoff?: false | "live" | "history" | "live+history";
+  agentIdentity?: false | "live" | "history" | "live+history";
+  runUsage?: false | "final" | "live+final";
+  artifacts?: boolean;
+  configRevision?: false | "echo" | "verify";
 }
+
+/** v2 §3.3: `cooperative` = accepted and best-effort; `abort` = model call is guaranteed interrupted. */
+export type CancelCapability = "cooperative" | "abort";
 
 export interface Capabilities {
   protocolVersion: string;
@@ -101,7 +123,8 @@ export function buildCapabilities(harness: string = PROTOCOL_HARNESS): Capabilit
   };
 }
 
-export type ToolCallKind = "model" | "nested";
+/** v2 §5 adds `"handoff"`; v1 producers only emit `"model"` / `"nested"`. */
+export type ToolCallKind = "model" | "nested" | "handoff";
 
 export type ToolCallStatus =
   | "pending"
@@ -164,6 +187,8 @@ export interface ToolCallRecord {
   truncated: boolean;
   originalBytes?: number;
   adapter?: { harness: string; ref?: ProtocolObject };
+  /** v2 §5: which in-submission agent produced this call (present when `features.agentIdentity`). */
+  agent?: AgentIdentity;
 }
 
 export interface ToolCallPage {
@@ -171,3 +196,201 @@ export interface ToolCallPage {
   /** Opaque continuation; `null` means the scan finished. */
   nextCursor: string | null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Runtime Protocol v2 (RC) wire types — `docs/runtime-protocol-v2.md`.
+//
+// Type-only contract plus fixed bounds/tool schemas. No endpoint serves these yet; producers opt in
+// per capability (§8). Everything here is additive to v1.
+// ---------------------------------------------------------------------------------------------
+
+/** §3.1 `POST /submissions/:id/cancel` request body (empty body is equivalent to `{}`). */
+export interface CancelRequest {
+  /** ≤ {@link CANCEL_REASON_MAX_CHARS} chars. */
+  reason?: string;
+}
+
+/**
+ * §3.1 neutral cancel outcome. `settled`: the submission was already terminal (HTTP `200`);
+ * `aborted` / `already_placed`: accepted (HTTP `202`). Unknown submissions are `404`, not a state.
+ * The terminal view is always `status:"unanswered"` + `reason:"aborted"` (decision D1).
+ */
+export type CancelState = "aborted" | "settled" | "already_placed";
+
+export interface CancelResponse {
+  submissionId: number;
+  cancel: { state: CancelState };
+}
+
+/** §4.1 vocabulary; unknown kinds from a newer producer must be handled as `custom`. */
+export type PendingInputKind = "tool_approval" | "clarification" | "subagent_call" | "event" | "custom";
+
+/** §4.1 one durable, unresolved request for external input. */
+export interface PendingInput {
+  /** Stable and unique within the submission; the `/input` `target`. */
+  id: string;
+  kind: PendingInputKind;
+  /** Related `ToolCallRecord.callId`, or `null`. */
+  callId: string | null;
+  name: string;
+  /** Kind-specific intent, bounded to {@link PENDING_ARGUMENTS_MAX_BYTES}. */
+  arguments: ProtocolObject;
+  /** Display text, ≤ {@link PENDING_SUMMARY_MAX_CHARS} chars. */
+  summary?: string | null;
+  createdAt: number;
+  /** Epoch ms hint; the control plane uses the earlier of this and its own TTL (§4.2). */
+  expiresAt: number | null;
+}
+
+/** §4.2 `/input` kinds. */
+export type InputKind = "approve" | "reject" | "message" | "result" | "error" | "custom";
+
+/** §6 queueing mode for `kind:"message"`. */
+export type InputMessageMode = "steer" | "followUp" | "reject";
+
+export interface ApproveInputPayload {
+  /** Edited arguments; adapters that cannot apply edits answer `400`. */
+  arguments?: ProtocolObject;
+}
+
+export interface RejectInputPayload {
+  reason?: string;
+}
+
+export interface MessageInputPayload {
+  text: string;
+  mode?: InputMessageMode;
+}
+
+export interface ResultInputPayload {
+  output: ProtocolJson;
+  usage?: RunUsage[];
+  artifacts?: ArtifactRef[];
+}
+
+/** Well-known `error` codes (§4.2, §4.5, §4.6); the set is open. */
+export type InputErrorCode =
+  | "expired"
+  | "forbidden"
+  | "cycle"
+  | "budget_exceeded"
+  | "cancelled"
+  | "unsupported"
+  | (string & {});
+
+export interface ErrorInputPayload {
+  code: InputErrorCode;
+  message: string;
+}
+
+interface InputRequestBase {
+  /** Required, ≤ {@link IDEMPOTENCY_KEY_MAX_CHARS} chars; dedupes per submission. */
+  idempotencyKey: string;
+}
+
+/** §4.2 `POST /submissions/:id/input` request body. */
+export type InputRequest =
+  | (InputRequestBase & { kind: "approve"; target: string; payload: ApproveInputPayload })
+  | (InputRequestBase & { kind: "reject"; target: string; payload: RejectInputPayload })
+  | (InputRequestBase & { kind: "message"; target?: string; payload: MessageInputPayload })
+  | (InputRequestBase & { kind: "result"; target: string; payload: ResultInputPayload })
+  | (InputRequestBase & { kind: "error"; target: string; payload: ErrorInputPayload })
+  | (InputRequestBase & { kind: "custom"; target?: string; payload: ProtocolJson });
+
+/** §4.2 `202` response. */
+export interface InputResponse {
+  submissionId: number;
+  inputId: string;
+  accepted: true;
+}
+
+/** §7.1 per-model token usage of this submission only (sub-calls excluded). */
+export interface RunUsage {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  /** Omit when unknown; never report `0` as a stand-in. */
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+  requests?: number;
+}
+
+/** §7.2 reference to an artifact; content never travels in the protocol. */
+export interface ArtifactRef {
+  uri: string;
+  mediaType?: string;
+  name?: string;
+  size?: number;
+  digest?: string;
+}
+
+/** §7.3 configuration revision reference (`POST /submissions` body, echoed on status). */
+export interface ConfigRef {
+  revisionId: string;
+  digest: string;
+}
+
+/** §5 in-submission agent identity; `id` is the framework agent name (decision E1). */
+export interface AgentIdentity {
+  id: string;
+  name: string;
+  handoffFrom?: string | null;
+  /** ≤ {@link PENDING_SUMMARY_MAX_CHARS} chars; a summary, never the full instructions. */
+  instructionsSummary?: string | null;
+}
+
+/** v2 additions to the `GET /submissions/:id` view (§9). */
+export interface SubmissionV2Fields {
+  /** Authoritative unresolved pending inputs (§4.1). */
+  pendingInputs?: PendingInput[];
+  usage?: RunUsage[];
+  artifacts?: ArtifactRef[];
+  config?: ConfigRef;
+}
+
+export const CANCEL_REASON_MAX_CHARS = 200;
+export const IDEMPOTENCY_KEY_MAX_CHARS = 200;
+export const PENDING_ARGUMENTS_MAX_BYTES = 8 * 1024;
+export const PENDING_SUMMARY_MAX_CHARS = 512;
+export const ARTIFACT_REF_MAX_BYTES = 2 * 1024;
+export const ARTIFACTS_MAX_ITEMS = 64;
+/** §4.2 default pending TTL owned by the control plane (decision F2). */
+export const DEFAULT_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * §4.5 fixed tool name and parameter schema (decision G3). Adapters choose the model-facing
+ * description but must not relax this schema.
+ */
+export const CALL_AGENT_TOOL_NAME = "call_agent";
+export const CALL_AGENT_PARAMETERS = {
+  type: "object",
+  properties: {
+    agent: { type: "string", maxLength: 64 },
+    prompt: { type: "string", maxLength: 32768 },
+    artifacts: {
+      type: "array",
+      maxItems: ARTIFACTS_MAX_ITEMS,
+      items: { type: "object", required: ["uri"], properties: { uri: { type: "string" } } },
+    },
+  },
+  required: ["agent", "prompt"],
+  additionalProperties: false,
+} as const;
+
+/** §4.6 fixed tool name and parameter schema. */
+export const WAIT_FOR_EVENT_TOOL_NAME = "wait_for_event";
+export const WAIT_FOR_EVENT_PARAMETERS = {
+  type: "object",
+  oneOf: [
+    {
+      properties: { source: { const: "webhook" }, key: { type: "string", maxLength: 200 } },
+      required: ["source", "key"],
+      additionalProperties: false,
+    },
+    {
+      properties: { source: { const: "timer" }, at: { type: "integer" } },
+      required: ["source", "at"],
+      additionalProperties: false,
+    },
+  ],
+} as const;
