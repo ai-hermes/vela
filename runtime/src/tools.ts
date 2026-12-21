@@ -8,6 +8,7 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
+import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { assertWithinWorkspace } from "./workspace-boundary.js";
 
 /**
@@ -144,11 +145,13 @@ export async function createProductionRegistry(): Promise<Registry> {
       message: error instanceof Error ? error.message : String(error),
     }));
   }
-  registry.install(hardenedCodingTools(images ? { images } : {}));
+  const install = (extension: Extension) => registry.install(canonicalizeExtensionToolSchemas(extension));
 
-  registry.install(createToolSearchExtension());
+  install(hardenedCodingTools(images ? { images } : {}));
 
-  registry.install(createCodemodeExtension({
+  install(createToolSearchExtension());
+
+  install(createCodemodeExtension({
     sandbox: new CodemodeSandbox({
       timeoutMs: CODEMODE_TIMEOUT_MS,
       memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
@@ -156,10 +159,10 @@ export async function createProductionRegistry(): Promise<Registry> {
     models: true,
   }));
 
-  registry.install(codingHardeningExtension());
+  install(codingHardeningExtension());
 
   // Installed last, so its wraps are the outermost layer over the built-in tools.
-  registry.install(createToolAuditExtension());
+  install(createToolAuditExtension());
 
   return registry;
 }
