@@ -269,6 +269,17 @@ test("cancel openai-agents: in-flight delayed run aborts and settles via the sha
   }
 });
 
+test("oversized request bodies still return 413 after cancel body parsing refactor", { timeout: 30000 }, async () => {
+  const actor = await launch("cancel-body-limit", { VELA_TEST_HOLD: "model" });
+  try {
+    const payload = JSON.stringify({ requestId: "too-big", prompt: "x".repeat(70 * 1024) });
+    const result = await actor.raw("/submissions", payload, 413);
+    assert.equal(result.error, "Body exceeds 64 KiB");
+  } finally {
+    await actor.stop();
+  }
+});
+
 test("cancel route returns 501 not supported when the adapter has no cancel method", { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "vela-cancel-fake-"));
   const modulePath = join(dir, "no-cancel-adapter.mjs");

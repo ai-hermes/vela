@@ -152,7 +152,8 @@ async function rawBody(req: IncomingMessage): Promise<string> {
 }
 
 async function body(req: IncomingMessage) {
-  try { return JSON.parse(await rawBody(req)); }
+  const raw = await rawBody(req);
+  try { return JSON.parse(raw); }
   catch { throw new HttpError(400, "Invalid JSON"); }
 }
 
