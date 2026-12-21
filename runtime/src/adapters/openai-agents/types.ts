@@ -72,6 +72,10 @@ export interface OpenAIAdapterOptions {
   beforeResume?: (submissionId: number) => Promise<void> | void;
   /** Test/fault-injection seam awaited after resume restore/decision apply and before Runner.run. */
   beforeResumeRun?: (submissionId: number) => Promise<void> | void;
+  /** Test/fault-injection seam awaited while `/input` holds the submission lock before committing. */
+  beforeInputCommit?: (submissionId: number) => Promise<void> | void;
+  /** Test/fault-injection seam awaited right before a waiting checkpoint is written. */
+  beforeWaitingWrite?: (submissionId: number) => Promise<void> | void;
   /** Clock injection for deterministic tests. */
   now?: () => number;
   /**
