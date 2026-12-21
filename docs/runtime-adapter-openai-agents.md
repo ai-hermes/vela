@@ -499,7 +499,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 | **已完成**（mock Chat Completions） |
 | **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 | **已完成（模型工具）**；未用 TraceProcessor，改用工具 sink；nested/handoff 未实现 |
 | **2 session/恢复** | adapter 自管历史 + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、`wake` resume + 安全降级、幂等去重表、存储抽象。 | 中断后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（replay guard）；`409` 守卫。 | **已完成（file 后端）**：历史自管、checkpoint 恢复、降级、幂等、replay guard、存储抽象（§0.9）；**外部 PG 未做** |
-| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 未开始（依赖协议 v2） |
+| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 部分：cancel 已接入（v2 §3 / #57）；handoff、guardrails、approval/`/input` 未开始（依赖协议 v2 后续批次） |
 | **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 | 部分：tracing 已禁用；外部 PG/control-plane 未做 |
 
 **下一阶段建议**：
