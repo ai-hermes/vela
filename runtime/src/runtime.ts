@@ -23,6 +23,9 @@ import {
   type CancelRequest,
   type CancelState,
   type ConfigRef,
+  type InputRequest,
+  type PendingInput,
+  type PendingInputKind,
   type ProtocolJson,
   type ProtocolObject,
   type RunUsage,
@@ -30,6 +33,20 @@ import {
   type ToolCallPage,
   type ToolCallRecord,
 } from "./protocol.js";
+import {
+  acceptsInputKind,
+  createPendingExtension,
+  derivePendingInputs,
+  invalidatePendingInputs,
+  isVelaPendingRecord,
+  pendingTombstoneKind,
+  recordPendingTombstones,
+  PendingInputReceiptDoc,
+  PendingInputSignal,
+  pendingInputDigest,
+  type PendingSignalValue,
+} from "./pending.js";
+import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -119,10 +136,11 @@ export interface ProgressTool {
 export interface ProgressSnapshot {
   seq: number;
   submissionId: number;
-  state: "running" | "waiting";
+  state: "running" | "waiting" | "interrupted";
   thinking: string;
   text: string;
   tools: ProgressTool[];
+  pendingInputs?: PendingInput[];
   updatedAt: string;
 }
 
@@ -144,6 +162,7 @@ export function progressSnapshot(
   seq: number,
   elapsed: ElapsedTracker,
   now: number,
+  pendingInputs: readonly PendingInput[] = [],
 ): ProgressSnapshot {
   const running = Array.isArray(live?.run?.inputs)
     && live.run.inputs.some((input) => Number(input) === submissionId);
@@ -206,8 +225,12 @@ export function progressSnapshot(
     tools.push(entry);
   }
 
+  const executing = slots.some((slot) => slot.status === "running")
+    || (Array.isArray(live?.nestedTools) && live.nestedTools.some((slot) => slot.status === "running"));
+  const state: ProgressSnapshot["state"] = pendingInputs.length > 0 && !executing ? "interrupted" : "running";
   return {
-    seq, submissionId, state: "running", thinking, text, tools,
+    seq, submissionId, state, thinking, text, tools,
+    ...(pendingInputs.length > 0 ? { pendingInputs: [...pendingInputs] } : {}),
     updatedAt: new Date(now).toISOString(),
   };
 }
@@ -235,6 +258,9 @@ export class ProgressFeed {
   private listeners?: ProgressListeners;
   private lastLiveSignature?: string;
   private sawRunning = false;
+  private queuedLive?: Readonly<LiveState>;
+  private flushing = false;
+  private pendingEmission: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly h: Harness,
@@ -242,6 +268,7 @@ export class ProgressFeed {
     private readonly conversationId: ConversationId,
     private readonly submissionId: number,
     private terminal: boolean,
+    private readonly derivePending: boolean = true,
   ) {}
 
   start(listeners: ProgressListeners): void {
@@ -266,6 +293,8 @@ export class ProgressFeed {
       if (this.state !== "active") return;
       this.emit(live ?? ({} as Readonly<LiveState>));
       if (this.terminal) {
+        await this.pendingEmission;
+        invalidatePendingInputs(this.h, this.submissionId);
         await this.finish(false);
         return;
       }
@@ -285,7 +314,43 @@ export class ProgressFeed {
     const signature = JSON.stringify(live);
     if (!force && signature === this.lastLiveSignature) return;
     this.lastLiveSignature = signature;
-    const snapshot = progressSnapshot(live, this.submissionId, this.sequence + 1, this.elapsed, Date.now());
+    // Coalesce rapid live updates to the latest snapshot instead of queuing one derivation per tick.
+    this.queuedLive = live;
+    if (this.flushing) return;
+    this.flushing = true;
+    this.pendingEmission = (async () => {
+      try {
+        while (this.queuedLive !== undefined && !this.isStopped()) {
+          const queued = this.queuedLive;
+          this.queuedLive = undefined;
+          let pending: PendingInput[] = [];
+          if (this.derivePending) {
+            try {
+              const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
+              pending = derived.map((entry) => entry.pending);
+            } catch {
+              pending = [];
+            }
+          }
+          if (this.isStopped() || !this.listeners) break;
+          this.emitNow(queued, pending);
+        }
+      } finally {
+        this.flushing = false;
+      }
+    })();
+  }
+
+  private emitNow(live: Readonly<LiveState>, pendingInputs: PendingInput[]): void {
+    if (this.state === "stopped" || !this.listeners) return;
+    const snapshot = progressSnapshot(
+      live,
+      this.submissionId,
+      this.sequence + 1,
+      this.elapsed,
+      Date.now(),
+      pendingInputs,
+    );
     if (snapshot.state === "waiting" && this.sawRunning) {
       // The run this connection was following has ended. Do not flash "waiting"
       // after the answer: keep the last running snapshot until the status poll
@@ -293,7 +358,7 @@ export class ProgressFeed {
       return;
     }
     this.sequence += 1;
-    if (snapshot.state === "running") this.sawRunning = true;
+    if (snapshot.state === "running" || snapshot.state === "interrupted") this.sawRunning = true;
     this.listeners.onSnapshot(snapshot);
   }
 
@@ -381,6 +446,7 @@ export class ProgressFeed {
         else if (this.lastLiveSignature === undefined) this.emit({} as Readonly<LiveState>, true);
       } catch { /* best effort final snapshot */ }
     }
+    try { await this.pendingEmission; } catch { /* best effort */ }
     if (this.isStopped()) return;
     this.state = "stopped";
     const watch = this.watch;
@@ -585,6 +651,8 @@ export class AgentRuntime {
     leaseDurationMs?: number;
     hold?: Hold;
     event?: EventSink;
+    approvalTools?: readonly string[];
+    durablePending?: boolean;
   }) {}
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
@@ -602,13 +670,21 @@ export class AgentRuntime {
    */
   private dependencyBundle(selection: ModelSelection): Promise<{ models: MutableModels; registry: Registry }> {
     if (this.dependencies) return this.dependencies;
+    const approvalTools = this.options.approvalTools ?? [];
+    const durablePending = this.options.durablePending === true;
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
-        return deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+        const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+        if (approvalTools.length > 0 || durablePending) {
+          dependencies.registry.install(canonicalizeExtensionToolSchemas(
+            createPendingExtension({ approvalTools, durablePending }),
+          ));
+        }
+        return dependencies;
       }
       const models = createModels();
       installConfiguredProviders(models);
-      return { models, registry: await createProductionRegistry() };
+      return { models, registry: await createProductionRegistry({ approvalTools, durablePending }) };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
     this.dependencies = pending;
@@ -672,6 +748,11 @@ export class AgentRuntime {
   private ready(): Harness {
     if (this.state !== "ready" || !this.harness) throw new HttpError(503, "Runtime is not ready");
     return this.harness;
+  }
+
+  /** Whether pending derivation can ever yield entries (OFF with no approval policy must be zero-cost). */
+  private pendingDerivationEnabled(): boolean {
+    return this.options.durablePending === true || (this.options.approvalTools?.length ?? 0) > 0;
   }
 
   submit(
@@ -773,6 +854,13 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
+      if (record.status === "done" || record.status === "unanswered") {
+        // Terminal submissions never expose pending again; release the derived-pending cache entry.
+        invalidatePendingInputs(h, id);
+      } else if (this.pendingDerivationEnabled()) {
+        const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+        if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
+      }
       if (record.status === "done" && record.type === "input") {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);
         out.answerEntry = answer;
@@ -823,18 +911,25 @@ export class AgentRuntime {
       // abort can take as long as the in-flight tool allows, so it must happen outside the
       // runtime lifecycle/admission queue (see `serial` above).
       const plan = await this.serial(async (): Promise<
-        { state: CancelState } | { harness: Harness; taskId: TaskId; sub: Submission }
+        { state: CancelState; harness: Harness } | { harness: Harness; taskId: TaskId; sub: Submission }
       > => {
         const h = this.ready();
         const sub = await h.submission(id as SubmissionId, ctx);
         if (!sub) throw new HttpError(404, "submission not found");
         const record = await sub.status(ctx);
         if (record.status === "done" || record.status === "unanswered") {
-          return { state: "settled" as CancelState };
+          return { state: "settled" as CancelState, harness: h };
+        }
+        if (this.pendingDerivationEnabled()) {
+          const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+          if (pending.length > 0) await recordPendingTombstones(h, id, pending, ctx);
         }
         const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
         if (result === "not_found") throw new HttpError(404, "submission not found");
-        if (result !== "already_placed") return { state: result };
+        if (result !== "already_placed") {
+          if (result === "aborted") invalidatePendingInputs(h, id);
+          return { state: result, harness: h };
+        }
         // A placed submission belongs to a live run; abort that run's task so its inputs
         // settle `unanswered` + `reason:"aborted"` (queued withdrawal cannot touch a placed
         // input).
@@ -845,24 +940,29 @@ export class AgentRuntime {
         }
         const latest = await sub.status(ctx);
         if (latest.status === "done" || latest.status === "unanswered") {
-          return { state: "settled" as CancelState };
+          return { state: "settled" as CancelState, harness: h };
         }
         // No live run owns this input (it may have just settled). Never fall back to
         // `conversation.abort()`: that would withdraw unrelated queued submissions.
-        return { state: "already_placed" as CancelState };
+        return { state: "already_placed" as CancelState, harness: h };
       });
-      if ("state" in plan) return plan.state;
+      if ("state" in plan) {
+        if (plan.state === "settled") invalidatePendingInputs(plan.harness, id);
+        return plan.state;
+      }
       try {
         await plan.harness.abortTask(plan.taskId, ctx);
         await plan.harness.waitForTask(plan.taskId, ctx);
       } catch (error) {
         const latest = await plan.sub.status(ctx).catch(() => undefined);
         if (latest && (latest.status === "done" || latest.status === "unanswered")) {
+          invalidatePendingInputs(plan.harness, id);
           return latest.status === "unanswered" && latest.reason === "aborted" ? "already_placed" : "settled";
         }
         throw error;
       }
       const latest = await plan.sub.status(ctx);
+      invalidatePendingInputs(plan.harness, id);
       // A run that completed normally before the abort mark landed is settled, not aborted.
       if (latest.status === "unanswered" && latest.reason === "aborted") return "already_placed";
       if (latest.status === "done" || latest.status === "unanswered") return "settled";
@@ -874,6 +974,117 @@ export class AgentRuntime {
     return task;
   }
 
+  /**
+   * Resolve whether a target id names a Vela pending of this submission that is already resolved
+   * (by another `/input` receipt or by cancellation of a pending task). Returns undefined when the
+   * target is not a Vela pending of this submission, which maps to 404.
+   */
+  private async resolvedPendingKind(
+    h: Harness,
+    submissionId: number,
+    target: string,
+    receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
+    context: Context,
+  ): Promise<PendingInputKind | undefined> {
+    const receipt = Object.values(receipts).find((entry) => entry.pendingId === target);
+    if (receipt?.pendingKind !== undefined) return receipt.pendingKind;
+    // Only a pending that really parked and was resolved for this submission (cancel tombstone)
+    // counts as already-resolved; ordinary/oversized tool tasks and other submissions' pendings are 404.
+    return pendingTombstoneKind(h, submissionId, target, context);
+  }
+
+  /** v2 §4.2 durable `/input`: deliver a decision signal and store its receipt atomically. */
+  input(id: number, request: InputRequest): Promise<{ inputId: string }> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) throw new HttpError(404, "submission not found");
+      const record = await sub.status(ctx);
+      const digest = pendingInputDigest(request.target, request.kind, request.payload);
+      const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
+      const receipts = receiptDoc?.receipts ?? {};
+      const existing = Object.prototype.hasOwnProperty.call(receipts, request.idempotencyKey)
+        ? receipts[request.idempotencyKey]
+        : undefined;
+      if (existing) {
+        if (existing.digest === digest) return { inputId: existing.inputId };
+        throw new HttpError(409, "idempotency key conflict");
+      }
+      const rawTarget = (request as { target?: unknown }).target;
+      const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
+      if (request.kind === "message" && target === undefined) {
+        throw new HttpError(400, "message input is not supported");
+      }
+      if (target === undefined) throw new HttpError(400, "target is required");
+      const derived = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+      const match = derived.find((entry) => entry.pending.id === target);
+      if (!match) {
+        // Target lookup happened first; only a valid Vela pending of this submission that was
+        // already resolved can answer 409, everything else (ordinary task, other submission's
+        // pending, unknown id) is 404.
+        const resolvedKind = await this.resolvedPendingKind(h, id, target, receipts, ctx);
+        if (resolvedKind === undefined) throw new HttpError(404, "pending input not found");
+        if (request.kind === "message" || request.kind === "custom") {
+          throw new HttpError(400, `${request.kind} input is not supported`);
+        }
+        if (!acceptsInputKind(resolvedKind, request.kind)) {
+          throw new HttpError(
+            400,
+            `input kind ${request.kind} does not match pending kind ${resolvedKind}`,
+          );
+        }
+        throw new HttpError(409, "input already resolved");
+      }
+      if (request.kind === "message" || request.kind === "custom") {
+        throw new HttpError(400, `${request.kind} input is not supported`);
+      }
+      if (!acceptsInputKind(match.pendingKind, request.kind)) {
+        throw new HttpError(
+          400,
+          `input kind ${request.kind} does not match pending kind ${match.pendingKind}`,
+        );
+      }
+      if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
+        throw new HttpError(409, "input already resolved");
+      }
+      const signalValue: PendingSignalValue = {
+        kind: request.kind,
+        idempotencyKey: request.idempotencyKey,
+        payload: request.payload as unknown as ProtocolJson,
+      };
+      const inputId = `in_${match.pending.id}`;
+      const outcome = await h.commit(async (tx) => {
+        const result = await tx.signal(match.taskId as never, PendingInputSignal, match.signalKey, signalValue);
+        if (result !== "delivered") return { refused: result as string };
+        const doc = await tx.doc(PendingInputReceiptDoc, String(id), null);
+        // Use a computed own property + whole reassignment so keys like "__proto__" become ordinary
+        // own receipt entries instead of mutating the object prototype (or being rejected).
+        const nextReceipts = {
+          ...doc.receipts,
+          [request.idempotencyKey]: {
+            pendingId: match.pending.id,
+            kind: request.kind,
+            pendingKind: match.pendingKind,
+            idempotencyKey: request.idempotencyKey,
+            digest,
+            inputId,
+            outcome: "accepted" as const,
+            at: Date.now(),
+          },
+        };
+        doc.receipts = nextReceipts;
+        return { inputId };
+      }, ctx);
+      if ("refused" in outcome) {
+        if (outcome.refused === "not_found") throw new HttpError(404, "pending input not found");
+        if (outcome.refused === "invalid") throw new HttpError(400, "invalid input");
+        throw new HttpError(409, "input already resolved");
+      }
+      invalidatePendingInputs(h, id);
+      return { inputId: outcome.inputId };
+    });
+  }
+
   openProgress(id: number): Promise<ProgressFeed> {
     return this.serial(async () => {
       const h = this.ready();
@@ -881,7 +1092,10 @@ export class AgentRuntime {
       if (!sub) throw new HttpError(404, "Unknown submission");
       const record = await sub.status(ctx);
       const terminal = record.status === "done" || record.status === "unanswered";
-      return new ProgressFeed(h, sub, record.conversationId, id, terminal);
+      if (terminal) invalidatePendingInputs(h, id);
+      return new ProgressFeed(
+        h, sub, record.conversationId, id, terminal, !terminal && this.pendingDerivationEnabled(),
+      );
     });
   }
 
@@ -980,10 +1194,45 @@ export class AgentRuntime {
   prepareSleep() {
     return this.serial(async () => {
       const h = this.ready();
-      const wake = h.wake();
-      // No external alarm service in stage 1: refuse sleeping with any outstanding work.
-      if (wake.active || wake.at !== undefined) {
-        throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+      h.resume();
+      const deadline = Date.now() + 5000;
+      // Opening/waking re-runs gates once; wait for that recovery to settle before deciding, while
+      // treating any real running/pending work as busy immediately.
+      for (;;) {
+        const inspection = await h.inspect(ctx);
+        let activeWork = false;
+        for (const task of inspection.tasks) {
+          const status = task.record.state.status;
+          if (status !== "running" && status !== "pending") continue;
+          const state = task.record.state as { checkpoint?: unknown };
+          const checkpoint = isPlainJsonObject(state.checkpoint) ? state.checkpoint : undefined;
+          const recheckingGate = task.record.kind === "pi.tool"
+            && checkpoint?.phase === "call"
+            && isVelaPendingRecord(task.record);
+          if (!recheckingGate) {
+            activeWork = true;
+            break;
+          }
+        }
+        if (activeWork) {
+          throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+        }
+        const wake = h.wake();
+        if (!wake.active) {
+          if (wake.at !== undefined) {
+            const sleeping = inspection.tasks.filter((task) => task.record.state.status === "sleeping");
+            const allVelaPending = sleeping.length > 0
+              && sleeping.every((task) => isVelaPendingRecord(task.record));
+            if (!allVelaPending) {
+              throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+            }
+          }
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
       this.state = "quiescing";
       await this.dispose();

@@ -10,8 +10,9 @@ import { databaseConfig, schemaName } from "../../config.js";
 import type { Hold } from "../../deterministic.js";
 import {
   buildCapabilities, PROTOCOL_HARNESS,
-  type CancelRequest, type ConfigRef, type ProtocolCapabilities, type ToolCallPage,
+  type CancelRequest, type ConfigRef, type InputRequest, type ProtocolCapabilities, type ToolCallPage,
 } from "../../protocol.js";
+import { parseApprovalTools, parseDurablePending } from "../../pending.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import {
   AdapterBusyError,
@@ -61,6 +62,8 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       harnessId: options.harnessId,
       hold: readHold(env),
       leaseDurationMs: readLeaseMs(env),
+      approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
+      durablePending: parseDurablePending(env.VELA_DURABLE_PENDING),
       event: (event) => console.log(JSON.stringify({ event })),
     });
   }
@@ -159,6 +162,12 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   async cancel(submissionId: number, options?: CancelRequest): Promise<AdapterCancelResult> {
     try {
       return { state: await this.runtime.cancel(submissionId, options) };
+    } catch (error) { translate(error); }
+  }
+
+  async input(submissionId: number, request: InputRequest): Promise<{ inputId: string }> {
+    try {
+      return await this.runtime.input(submissionId, request);
     } catch (error) { translate(error); }
   }
 
