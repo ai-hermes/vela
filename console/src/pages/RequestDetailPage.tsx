@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Check, Copy, RefreshCw } from 'lucide-react';
-import { ApiError, getRequest } from '../api/client';
-import { isTerminalStatus, type Request as VelaRequest } from '../api/types';
+import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
+import { ApiError, cancelRequest, getRequest } from '../api/client';
+import {
+  isTerminalStatus,
+  type CancelState,
+  type Request as VelaRequest,
+} from '../api/types';
 import { useAuthStore } from '../stores/auth';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import { TokenRequired } from '../components/TokenRequired';
@@ -38,6 +42,19 @@ function formatResult(result: unknown): string {
   }
 }
 
+function cancelStateLabel(state: CancelState | string): string {
+  switch (state) {
+    case 'settled':
+      return '请求已处于终态（settled）';
+    case 'aborted':
+      return '已受理取消（aborted），Actor 正在协作停止';
+    case 'already_placed':
+      return '取消已登记（already_placed），Actor 正在协作停止';
+    default:
+      return `取消状态：${state}`;
+  }
+}
+
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="grid gap-1 sm:grid-cols-[160px_1fr] sm:items-start">
@@ -56,6 +73,9 @@ export function RequestDetailPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notFound, setNotFound] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+  const [cancelState, setCancelState] = useState<CancelState | null>(null);
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -84,10 +104,29 @@ export function RequestDetailPage() {
   );
 
   useEffect(() => {
+    setCancelError('');
+    setCancelState(null);
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  const onCancel = async () => {
+    if (!request || cancelling) return;
+    setCancelling(true);
+    setCancelError('');
+    setCancelState(null);
+    try {
+      const response = await cancelRequest(request.id);
+      setCancelState(response.cancel.state);
+      await load();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setCancelError(errorMessage(err));
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   if (authLoading) {
     return (
@@ -159,17 +198,40 @@ export function RequestDetailPage() {
                 通过 <code>GET /v1/requests/{request.id}</code> 获取，仅详情接口返回完整 prompt。
               </CardDescription>
             </div>
-            <Button
-              size="sm"
-              variant={isTerminalStatus(request.status) ? 'outline' : 'default'}
-              onClick={() => void load()}
-              disabled={loading}
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-              刷新
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {request.status === 'admitted' && (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => void onCancel()}
+                  disabled={cancelling || loading}
+                >
+                  <Ban className="h-4 w-4" />
+                  {cancelling ? '正在取消…' : '取消请求'}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant={isTerminalStatus(request.status) ? 'outline' : 'default'}
+                onClick={() => void load()}
+                disabled={loading || cancelling}
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+                刷新
+              </Button>
+            </div>
           </CardHeader>
           <CardContent className="space-y-5">
+            {cancelError && (
+              <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+                取消请求失败：{cancelError}
+              </div>
+            )}
+            {cancelState && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                {cancelStateLabel(cancelState)}。终态会异步更新，可稍后点击“刷新”查看。
+              </div>
+            )}
             <div className="space-y-2 rounded-md border p-4">
               <Field label="id">
                 <code className="rounded bg-muted px-1 text-xs">{request.id}</code>

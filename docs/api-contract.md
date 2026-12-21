@@ -275,6 +275,64 @@ with `401`). The control plane proxies Runtime Protocol v1
   control plane does not interpret them.
 - This endpoint reads no control-plane table and adds no migration.
 
+### New: request cancel (Runtime Protocol v2 §3)
+
+```
+POST /v1/requests/:id/cancel
+```
+
+Additive, tenant-authenticated (`Authorization: Bearer <tenant key>` or the
+`vela_tenant_session` cookie; the admin token and admin session are rejected
+with `401`). Cookie-authenticated writes require `X-CSRF-Token` (missing or
+wrong returns `403 {"error":"invalid csrf token"}`). The control plane proxies
+Runtime Protocol v2 `POST /submissions/:id/cancel` for the request's pinned
+Actor.
+
+Request body is optional and strict JSON: an empty body or `{}`, or
+`{"reason":"<≤200 characters>"}`. Malformed JSON, non-object JSON, unknown
+fields, a non-string `reason`, or a `reason` longer than 200 characters returns
+`400 {"error":"..."}`.
+
+Success returns the current Request object **without** the full `prompt` (the
+same presentation as list/submit responses) plus the runtime's neutral cancel
+state:
+
+```json
+{
+  "request": { "id": "...", "status": "admitted", "...": "..." },
+  "cancel": { "state": "aborted" }
+}
+```
+
+`cancel.state` is one of `aborted`, `already_placed`, or `settled`.
+
+| Status | Condition |
+| --- | --- |
+| `200` | Runtime returned `settled` (the submission was already terminal; idempotent). |
+| `202` | Runtime accepted cancel (`aborted` or `already_placed`). |
+| `400` | Invalid request ID or invalid cancel body. |
+| `401` | Missing/invalid tenant credentials. |
+| `403` | Invalid CSRF token on a cookie-authenticated write. |
+| `404` | Unknown or cross-tenant request: `{"error":"request not found"}`. |
+| `409` | Request has not been submitted to an Actor yet (`actorSubmissionId` absent): `{"error":"request has not been submitted to an actor"}`. |
+| `501` | The resolved runtime does not expose cancel: `{"error":"cancel is not supported"}`. |
+| `503` | Resolver is unavailable, the Actor cannot be woken/verified, or the runtime call fails: `{"error":"cancel is unavailable"}`. A runtime `404` (the Actor no longer knows the submission) is also mapped to this `503` because the tenant request still exists; this matches the tool-history endpoint. |
+| `429` | Tenant rate limit exceeded (when enabled). |
+
+Cancel is cooperative / best-effort (v2 §3.2): `202` means the request was
+accepted, not that all side effects have already stopped. The control plane
+does **not** mutate the request row on cancel. The runtime's terminal state is
+`status:"unanswered"` + `reason:"aborted"`, which the existing reconciler
+observes and stores as the existing `status:"failed"` request with
+`failure.kind:"unanswered"` and `failure.reason:"aborted"`. Clients observe
+that terminal status asynchronously through `GET /v1/requests/:id` or the
+existing SSE stream; no new request status is introduced.
+
+Every cancel attempt is audited as `request.cancel` with result
+`success`/`failure` and safe identifiers (`tenant_id`, `agent_id`,
+`request_id`, `submission_id`, `state`). The optional `reason` body, prompts,
+and credentials are never logged.
+
 ### New: admin lists
 
 ```

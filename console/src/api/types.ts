@@ -144,6 +144,17 @@ export interface RequestResponse {
   request: Request;
 }
 
+/** Runtime Protocol v2 neutral cancel outcome. */
+export type CancelState = 'aborted' | 'already_placed' | 'settled';
+
+/** `POST /v1/requests/:id/cancel` response: current request plus cancel state. */
+export interface CancelRequestResponse {
+  request: Request;
+  cancel: {
+    state: CancelState;
+  };
+}
+
 /**
  * Tool-call history (Runtime Protocol v1), returned by
  * `GET /v1/requests/:id/tools`. The control plane only owns request lookup,

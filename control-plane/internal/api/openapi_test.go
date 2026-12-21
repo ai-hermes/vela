@@ -51,7 +51,7 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 	for _, schema := range []string{
 		"Error", "Request", "Agent", "Binding", "AggregateBinding", "Tenant", "APIKey",
 		"Answer", "Failure", "Registration", "TenantLoginResponse", "SessionResponse", "Progress",
-		"ToolCallRecord", "ToolHistoryResponse",
+		"ToolCallRecord", "ToolHistoryResponse", "CancelRequest", "CancelResponse",
 	} {
 		if _, ok := schemas[schema]; !ok {
 			t.Errorf("missing schema %q", schema)
