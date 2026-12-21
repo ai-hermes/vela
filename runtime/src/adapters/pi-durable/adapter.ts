@@ -10,7 +10,7 @@ import { databaseConfig, schemaName } from "../../config.js";
 import type { Hold } from "../../deterministic.js";
 import {
   buildCapabilities, PROTOCOL_HARNESS,
-  type CancelRequest, type ProtocolCapabilities, type ToolCallPage,
+  type CancelRequest, type ConfigRef, type ProtocolCapabilities, type ToolCallPage,
 } from "../../protocol.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import {
@@ -88,12 +88,18 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     catch (error) { translate(error); }
   }
 
-  async submit(input: { requestId?: string; aggregateId: string; prompt: string }): Promise<AdapterSubmission> {
+  async submit(input: {
+    requestId?: string;
+    aggregateId: string;
+    prompt: string;
+    config?: ConfigRef;
+  }): Promise<AdapterSubmission> {
     try {
       const result = await this.runtime.submit(
         input.requestId ?? randomUUID(),
         input.prompt,
         input.aggregateId,
+        input.config,
       );
       // Durable admission only; the envelope answers `202` with the submission id.
       return { submissionId: result.submissionId, status: "placed" };

@@ -419,6 +419,119 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/cancel:
+    post:
+      tags: [tenant]
+      summary: Cancel an admitted request (v2 cooperative cancel proxy)
+      description: |
+        Additive tenant-authenticated proxy of Runtime Protocol v2
+        `POST /submissions/{id}/cancel`. Body is optional and strict JSON:
+        empty or `{}`, or `{"reason":"<≤200 chars>"}`; malformed JSON, unknown
+        fields, wrong types, or an over-long reason return `400`. Cookie writes
+        require `X-CSRF-Token`.
+
+        Unknown or cross-tenant requests return `404`. A queued request that has
+        not been submitted to an Actor (`actorSubmissionId` absent) returns
+        `409 {"error":"request has not been submitted to an actor"}`. The
+        control plane resolves and wakes/verifies the pinned Actor first;
+        resolver/readiness failures, a runtime that no longer knows the
+        submission, or runtime/transport failures return
+        `503 {"error":"cancel is unavailable"}`. A runtime without the cancel
+        capability returns `501 {"error":"cancel is not supported"}`.
+
+        Success returns the current request (without `prompt`) and the
+        runtime's neutral cancel state: `200` for `settled` (already terminal)
+        and `202` for `aborted`/`already_placed`. The request row is not mutated;
+        the terminal `failed`/`unanswered` state is observed asynchronously via
+        the existing request detail and SSE endpoints. Audited as
+        `request.cancel`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelRequest'
+      responses:
+        '200':
+          description: Submission was already terminal (settled)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelResponse'
+        '202':
+          description: Cancel accepted (aborted or already_placed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '501':
+          description: Runtime does not support cancel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/capabilities:
+    get:
+      tags: [tenant]
+      summary: Read the pinned Actor's static runtime capabilities
+      description: |
+        Additive tenant-authenticated read used by capability-gated Console
+        controls (for example the cancel button checks `features.cancel`).
+        Returns the runtime's static `/capabilities` JSON document without
+        waking/opening the harness. Unknown or cross-tenant requests return
+        `404`; an unavailable Actor/capabilities returns `503`; a runtime that
+        does not expose capabilities returns `501`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Static runtime capabilities document
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capabilities]
+                properties:
+                  capabilities:
+                    type: object
+                    additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '501':
+          description: Runtime does not expose capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/requests/{id}/events:
     get:
       tags: [tenant]
@@ -1215,6 +1328,28 @@ components:
       properties:
         request:
           $ref: '#/components/schemas/Request'
+    CancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 200
+    CancelState:
+      type: string
+      enum: [aborted, already_placed, settled]
+    CancelResponse:
+      type: object
+      required: [request, cancel]
+      properties:
+        request:
+          $ref: '#/components/schemas/Request'
+        cancel:
+          type: object
+          required: [state]
+          properties:
+            state:
+              $ref: '#/components/schemas/CancelState'
     RequestListResponse:
       type: object
       required: [items, nextCursor]

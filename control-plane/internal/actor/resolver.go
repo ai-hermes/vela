@@ -28,6 +28,7 @@ type RequestResolver interface {
 
 type BindingStore interface {
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
+	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 }
 
 // Profiles are operator-controlled; credential values are never read from PG.
@@ -75,8 +76,9 @@ type EgressPorts struct {
 }
 
 type cachedClient struct {
-	binding domain.Binding
-	client  *Client
+	binding        domain.Binding
+	client         *Client
+	harnessAdapter string
 }
 type Resolver struct {
 	store     BindingStore
@@ -223,21 +225,38 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	return b, nil
 }
 
-func (r *Resolver) cachedClientLocked(b domain.Binding) (*Client, error) {
+func (r *Resolver) cachedClientLocked(b domain.Binding, expectedHarness string) (*Client, error) {
 	if entry := r.cache[b.ID]; entry != nil {
 		cached := entry.Value.(cachedClient)
 		if cached.binding != b {
 			return nil, errors.New("binding changed unexpectedly")
 		}
+		if expectedHarness == "" || cached.client.expectedHarness == expectedHarness {
+			r.lru.MoveToFront(entry)
+			return cached.client, nil
+		}
+		// A client cached without a harness expectation (for example through
+		// ClientForBinding) must be replaced rather than mutated while other
+		// callers may be using it.
+		c, err := r.clientFor(b)
+		if err != nil {
+			return nil, err
+		}
+		c.expected = &b
+		c.expectedHarness = expectedHarness
+		old := cached.client
+		entry.Value = cachedClient{binding: b, client: c, harnessAdapter: expectedHarness}
 		r.lru.MoveToFront(entry)
-		return cached.client, nil
+		old.Close()
+		return c, nil
 	}
 	c, err := r.clientFor(b)
 	if err != nil {
 		return nil, err
 	}
 	c.expected = &b
-	r.cache[b.ID] = r.lru.PushFront(cachedClient{binding: b, client: c})
+	c.expectedHarness = expectedHarness
+	r.cache[b.ID] = r.lru.PushFront(cachedClient{binding: b, client: c, harnessAdapter: expectedHarness})
 	if r.lru.Len() > 128 {
 		last := r.lru.Back()
 		old := last.Value.(cachedClient)
@@ -266,7 +285,7 @@ func (r *Resolver) ClientForBinding(ctx context.Context, b domain.Binding) (*Cli
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.cachedClientLocked(b)
+	return r.cachedClientLocked(b, "")
 }
 
 func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, error) {
@@ -277,9 +296,32 @@ func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, er
 	if b.ID != req.BindingID || b.AgentID != req.AgentID || b.TenantID != req.TenantID || b.HarnessID != req.HarnessID {
 		return nil, errors.New("request does not match pinned binding")
 	}
+	// The Agent's harnessAdapter is immutable after registration, so a cached
+	// client that already carries a harness expectation can skip the extra PG
+	// lookup on the hot path. A client cached without one (ClientForBinding)
+	// still resolves the Agent below and gets replaced under the lock.
+	r.mu.Lock()
+	if entry := r.cache[b.ID]; entry != nil {
+		cached := entry.Value.(cachedClient)
+		if cached.binding != b {
+			r.mu.Unlock()
+			return nil, errors.New("binding changed unexpectedly")
+		}
+		if cached.client.expectedHarness != "" {
+			r.lru.MoveToFront(entry)
+			r.mu.Unlock()
+			return cached.client, nil
+		}
+	}
+	r.mu.Unlock()
+	agent, err := r.store.GetAgent(ctx, req.TenantID, req.AgentID)
+	if err != nil {
+		return nil, fmt.Errorf("load agent for binding: %w", err)
+	}
+	expectedHarness := domain.NormalizeHarnessAdapter(agent.HarnessAdapter)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.cachedClientLocked(b)
+	return r.cachedClientLocked(b, expectedHarness)
 }
 
 func (r *Resolver) Close() {

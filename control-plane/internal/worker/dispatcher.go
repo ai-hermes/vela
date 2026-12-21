@@ -163,6 +163,12 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		return
 	}
 	if readyErr := runtime.Ready(ctx); readyErr != nil {
+		if errors.Is(readyErr, actor.ErrHarnessConflict) {
+			// A harness mismatch is permanent for this Agent/Actor pair: do not
+			// recreate the Actor or burn retry attempts on it.
+			d.recordError(ctx, message, request, "harness", readyErr)
+			return
+		}
 		if dedicated {
 			if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
 				readyErr = runtime.Ready(ctx)
@@ -199,6 +205,16 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 
 func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, request domain.Request, reason string, err error) {
 	metrics.IncDispatchFailure(reason)
+	if errors.Is(err, actor.ErrHarnessConflict) {
+		d.Logger.Warn("dispatch failed permanently: actor harness mismatch", "request_id", request.ID,
+			"tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
+		if failErr := d.Store.MarkQueuedFailed(ctx, request.ID, actor.ErrHarnessConflict.Error()); failErr != nil {
+			d.Logger.Error("mark harness-mismatch request failed", "request_id", request.ID, "error", failErr)
+			return
+		}
+		d.ack(ctx, message.ID, d.Logger, "ack failed request")
+		return
+	}
 	d.Logger.Warn("dispatch deferred", "request_id", request.ID, "tenant_id", request.TenantID,
 		"agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
 	maxAttempts := d.maxAttempts()

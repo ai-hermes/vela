@@ -160,6 +160,20 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		return
 	}
 	if err := runtime.Ready(ctx); err != nil {
+		if errors.Is(err, actor.ErrHarnessConflict) {
+			// Permanent for this Agent/Actor pair: fail every admitted request in
+			// the group instead of leaving them stuck behind a broken Actor.
+			logger.Warn("actor harness mismatch; failing admitted requests", "error", err)
+			result := json.RawMessage(`{"status":"actor_failed","reason":"actor harness does not match the registered harnessAdapter"}`)
+			for _, request := range requests {
+				if request.ActorSubmissionID == nil {
+					continue
+				}
+				r.fail(ctx, logger, request, result, "actor harness does not match the registered harnessAdapter")
+				r.forget(request.ID)
+			}
+			return
+		}
 		logger.Warn("wake actor before reconciliation", "error", err)
 		return
 	}

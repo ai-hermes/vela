@@ -62,7 +62,11 @@ test("submit -> tool call -> final answer maps to progress, status, and retained
     const status = await adapter.status(submitted.submissionId);
     assert.equal(status.status, "done");
     assert.equal(status.answer, "final answer");
-    assert.equal(status.usage?.requests, 2);
+    assert.equal(status.usage?.length, 1);
+    assert.equal(status.usage?.[0]?.model, "mock-model");
+    assert.equal(status.usage?.[0]?.requests, 2);
+    assert.equal(status.usage?.[0]?.inputTokens, 20);
+    assert.equal(status.usage?.[0]?.outputTokens, 10);
 
     const tools = await adapter.toolCalls(submitted.submissionId, 50);
     assert.equal(tools.tools.length, 1);

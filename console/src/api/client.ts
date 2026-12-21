@@ -5,11 +5,13 @@ import type {
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
+  CancelRequestResponse,
   CreateTenantResponse,
   IssueKeyResponse,
   LogoutScope,
   RegisterAgentInput,
   RegisterAgentResponse,
+  RequestCapabilitiesResponse,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
@@ -209,6 +211,36 @@ export function submitRequest(
 
 export function getRequest(id: string): Promise<RequestResponse> {
   return apiFetch<RequestResponse>(`/v1/requests/${encodeURIComponent(id)}`, { auth: 'tenant' });
+}
+
+/**
+ * Cooperatively cancel an admitted request (Runtime Protocol v2 §3). The
+ * server returns the current request plus the runtime's neutral cancel state;
+ * the terminal failed/unanswered state is observed asynchronously by refreshing
+ * the request. An unsubmitted request returns 409, an unsupported runtime 501,
+ * and an unavailable Actor 503.
+ */
+export function cancelRequest(
+  id: string,
+  reason?: string,
+): Promise<CancelRequestResponse> {
+  const body = reason !== undefined ? { reason } : {};
+  return apiFetch<CancelRequestResponse>(`/v1/requests/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    auth: 'tenant',
+    body,
+  });
+}
+
+/** Fetch the pinned Actor's static capabilities so actions can gate on `features.cancel`. */
+export function getRequestCapabilities(
+  id: string,
+  signal?: AbortSignal,
+): Promise<RequestCapabilitiesResponse> {
+  return apiFetch<RequestCapabilitiesResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/capabilities`,
+    { auth: 'tenant', signal },
+  );
 }
 
 export function listRequests(query: RequestListQuery = {}): Promise<RequestListResponse> {

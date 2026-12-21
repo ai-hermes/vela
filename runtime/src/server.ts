@@ -24,6 +24,7 @@ import {
   CANCEL_REASON_MAX_CHARS,
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
+  validateConfigRef,
   type CancelRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
@@ -173,7 +174,9 @@ async function cancelBody(req: IncomingMessage): Promise<CancelRequest> {
   }
   if (record.reason === undefined) return {};
   if (typeof record.reason !== "string") throw new HttpError(400, "reason must be a string");
-  if (record.reason.length > CANCEL_REASON_MAX_CHARS) {
+  // Count Unicode code points (not UTF-16 code units) so emoji/surrogate pairs
+  // use the same "characters" definition as the control plane's rune count.
+  if ([...record.reason].length > CANCEL_REASON_MAX_CHARS) {
     throw new HttpError(400, `reason must be at most ${CANCEL_REASON_MAX_CHARS} characters`);
   }
   return { reason: record.reason };
@@ -229,10 +232,13 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
+        const parsedConfig = validateConfigRef((input as Record<string, unknown>).config);
+        if (parsedConfig.error !== undefined) throw new HttpError(400, parsedConfig.error);
         const submission = await readyAdapter().submit({
           requestId: input.requestId,
           prompt: input.prompt,
           aggregateId,
+          ...(parsedConfig.config === undefined ? {} : { config: parsedConfig.config }),
         });
         result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;
