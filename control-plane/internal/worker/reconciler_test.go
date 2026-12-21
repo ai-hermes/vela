@@ -22,6 +22,7 @@ type reconcileStoreStub struct {
 	mu        sync.Mutex
 	completed []uuid.UUID
 	failed    []failedRecord
+	observed  []domain.RequestObservation
 }
 
 type failedRecord struct {
@@ -39,21 +40,25 @@ func (s *reconcileStoreStub) ListAdmitted(_ context.Context, after uuid.UUID, li
 	}
 	return result, nil
 }
-func (s *reconcileStoreStub) MarkCompleted(_ context.Context, id uuid.UUID, _ json.RawMessage) error {
+func (s *reconcileStoreStub) ObserveRequest(_ context.Context, observation domain.RequestObservation) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.completed = append(s.completed, id)
-	return nil
+	s.observed = append(s.observed, observation)
+	return true, nil
 }
-func (s *reconcileStoreStub) MarkFailed(_ context.Context, id uuid.UUID, result json.RawMessage, message string) error {
+func (s *reconcileStoreStub) SettleRequest(_ context.Context, input domain.SettleRequestInput) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failed = append(s.failed, failedRecord{id: id, result: result, message: message})
+	if input.Status == "completed" {
+		s.completed = append(s.completed, input.ID)
+		return nil
+	}
+	s.failed = append(s.failed, failedRecord{id: input.ID, result: input.Result, message: input.LastError})
 	// Mirror a durable store: a failed request is no longer admitted and must
 	// not be listed for reconciliation again.
 	kept := s.requests[:0]
 	for _, r := range s.requests {
-		if r.ID != id {
+		if r.ID != input.ID {
 			kept = append(kept, r)
 		}
 	}
@@ -310,5 +315,66 @@ func TestOversizeResponseFailsRequestAndContinuesBinding(t *testing.T) {
 	r.reconcileGroup(context.Background(), store.requests)
 	if len(runtime.queried) != 1 || runtime.queried[0] != 2 {
 		t.Fatalf("terminal request was queried again: %v", runtime.queried)
+	}
+}
+
+func TestReconcilerObservesPendingInputsBeforeWaiting(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 41)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		41: {
+			raw:    `{"status":"placed","state":"interrupted","seq":7,"pendingInputs":[{"id":"pi_1","kind":"tool_approval","callId":"call_1","name":"bash","arguments":{"command":"ls"},"summary":"approve","expiresAt":1700000000000}]}`,
+			status: "placed",
+		},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.observed) != 1 {
+		t.Fatalf("observed %d observations, want 1", len(store.observed))
+	}
+	observation := store.observed[0]
+	if observation.RequestID != requests[0].ID || observation.SubmissionID != 41 ||
+		observation.RuntimeState != "interrupted" || observation.Seq == nil || *observation.Seq != 7 {
+		t.Fatalf("unexpected observation: %+v", observation)
+	}
+	if len(observation.PendingInputs) != 1 {
+		t.Fatalf("pending inputs = %d, want 1", len(observation.PendingInputs))
+	}
+	pending := observation.PendingInputs[0]
+	if pending.ID != "pi_1" || pending.Kind != "tool_approval" || pending.CallID != "call_1" ||
+		pending.Name != "bash" || pending.Summary != "approve" ||
+		!strings.Contains(string(pending.Arguments), `"command":"ls"`) {
+		t.Fatalf("unexpected pending input: %+v", pending)
+	}
+	if len(store.completed) != 0 || len(store.failed) != 0 {
+		t.Fatal("pending submission was settled")
+	}
+}
+
+func TestReconcilerObservesAbsentPendingInputsAndSkipsTerminal(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 51, 52)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		51: {raw: `{"status":"placed"}`, status: "placed"},
+		52: {raw: `{"status":"done"}`, status: "done"},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.observed) != 1 {
+		t.Fatalf("observed %d observations, want 1", len(store.observed))
+	}
+	observation := store.observed[0]
+	if observation.RequestID != requests[0].ID || observation.RuntimeState != "placed" ||
+		len(observation.PendingInputs) != 0 || observation.Seq != nil {
+		t.Fatalf("unexpected observation: %+v", observation)
+	}
+	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {
+		t.Fatalf("terminal request not completed: %+v", store.completed)
 	}
 }

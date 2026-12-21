@@ -206,7 +206,12 @@ WHERE ab.state = 'active'
   AND COALESCE(ab.last_activity_at, ab.created_at) < $1
   AND NOT EXISTS (
       SELECT 1 FROM vela.agent_requests r
-      WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+      WHERE r.binding_id = ab.active_binding_id
+        AND (r.status = 'queued'
+             OR (r.status = 'admitted' AND COALESCE(r.runtime_state, '') <> 'interrupted')
+             OR r.cancel_requested_at IS NOT NULL
+             OR EXISTS (SELECT 1 FROM vela.request_waits w
+                        WHERE w.request_uuid = r.id AND w.state IN ('resolved', 'delivering')))
   )
 ORDER BY COALESCE(ab.last_activity_at, ab.created_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
 LIMIT $2;

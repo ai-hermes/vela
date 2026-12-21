@@ -16,8 +16,8 @@ import (
 
 type ReconcileStore interface {
 	ListAdmitted(context.Context, uuid.UUID, int) ([]domain.Request, error)
-	MarkCompleted(context.Context, uuid.UUID, json.RawMessage) error
-	MarkFailed(context.Context, uuid.UUID, json.RawMessage, string) error
+	ObserveRequest(context.Context, domain.RequestObservation) (bool, error)
+	SettleRequest(context.Context, domain.SettleRequestInput) error
 }
 
 // Lifecycle runs the dedicated-actor phase 2 maintenance tasks. Each method
@@ -219,7 +219,9 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		r.forget(request.ID)
 		switch status {
 		case "done":
-			if err := r.Store.MarkCompleted(ctx, request.ID, result); err != nil {
+			if err := r.Store.SettleRequest(ctx, domain.SettleRequestInput{
+				ID: request.ID, Status: "completed", Result: result,
+			}); err != nil {
 				logger.Error("mark request completed", "request_id", request.ID, "error", err)
 			} else {
 				metrics.IncRequestTerminal("completed")
@@ -232,16 +234,53 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		case "failed":
 			r.fail(ctx, logger, request, result, "actor submission failed")
 		default:
-			// queued, placed, or a status this binary does not know: keep waiting.
+			// Non-terminal (queued/placed/interrupted/etc.): mirror pendingInputs
+			// and runtime state before deciding to keep waiting.
+			r.observe(ctx, logger, request, result, status)
 		}
 	}
 }
 
 func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request domain.Request, result json.RawMessage, message string) {
-	if err := r.Store.MarkFailed(ctx, request.ID, result, message); err != nil {
+	if err := r.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", Result: result, LastError: message,
+	}); err != nil {
 		logger.Error("mark request failed", "request_id", request.ID, "error", err)
 	} else {
 		metrics.IncRequestTerminal("failed")
+	}
+}
+
+func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request domain.Request, raw json.RawMessage, status string) {
+	if request.ActorSubmissionID == nil {
+		return
+	}
+	var view struct {
+		Status        string                `json:"status"`
+		State         string                `json:"state"`
+		Seq           *int64                `json:"seq"`
+		PendingInputs []domain.PendingInput `json:"pendingInputs"`
+	}
+	if err := json.Unmarshal(raw, &view); err != nil {
+		logger.Warn("decode runtime observation", "request_id", request.ID, "error", err)
+		return
+	}
+	// GET /submissions/:id today exposes the v1 status plus pendingInputs; the
+	// progress state/seq are only present if a runtime includes them. Never
+	// infer "interrupted" from pendingInputs itself (v2 §4.1/Q9).
+	runtimeState := view.State
+	if runtimeState == "" {
+		if view.Status != "" {
+			runtimeState = view.Status
+		} else {
+			runtimeState = status
+		}
+	}
+	if _, err := r.Store.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: request.ID, SubmissionID: *request.ActorSubmissionID,
+		Seq: view.Seq, RuntimeState: runtimeState, PendingInputs: view.PendingInputs,
+	}); err != nil {
+		logger.Error("record runtime observation", "request_id", request.ID, "error", err)
 	}
 }
 
