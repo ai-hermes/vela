@@ -528,6 +528,30 @@ func TestEnsureAggregateBindingUsesAdapterTemplate(t *testing.T) {
 	}
 }
 
+func TestEnsureAggregateBindingUsesCustomAdapterTemplate(t *testing.T) {
+	tenantID := "acme"
+	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	expectedName := domain.DedicatedActorName("substrate", "space", tenantID, agentID, "default")
+	store := &fakeStore{
+		agent:        domain.Agent{HarnessAdapter: "custom-adapter"},
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+	}
+	ate := &fakeAte{createUID: "uid-1", resumed: true}
+	provisioner := testProvisioner(store, ate, &fakeProber{binding: domain.Binding{ActorUID: "uid-1", HarnessID: "test:space/" + expectedName}})
+	provisioner.Profiles["substrate"] = actor.Profile{
+		ActorTemplate:    "runtime-v13",
+		AdapterTemplates: map[string]string{"custom-adapter": "runtime-custom-v1"},
+		EgressRules:      testProfile().EgressRules,
+	}
+	if _, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ate.calls) == 0 || ate.calls[0] != "create:space/"+expectedName+":runtime-custom-v1" {
+		t.Fatalf("CreateActor calls = %v, want custom adapter template", ate.calls)
+	}
+}
+
 func TestEnsureAggregateBindingPiDurablePrefersAdapterTemplate(t *testing.T) {
 	tenantID := "acme"
 	agentID := uuid.MustParse("00000000-0000-4000-8000-000000000001")

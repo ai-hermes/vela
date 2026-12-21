@@ -112,7 +112,7 @@ func (a API) registerAgent(c *gin.Context) {
 		return
 	}
 	input.HarnessAdapter = domain.NormalizeHarnessAdapter(input.HarnessAdapter)
-	if !domain.ValidHarnessAdapter(input.HarnessAdapter) {
+	if !domain.ValidHarnessAdapterName(input.HarnessAdapter) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid harnessAdapter"})
 		return
 	}
