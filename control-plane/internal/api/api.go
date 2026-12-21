@@ -605,6 +605,8 @@ func writeRegistryError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
 	case errors.Is(err, actor.ErrHarnessConflict):
 		c.JSON(http.StatusConflict, gin.H{"error": actor.ErrHarnessConflict.Error()})
+	case errors.Is(err, actor.ErrInvalidHarnessAdapter):
+		c.JSON(http.StatusBadRequest, gin.H{"error": actor.ErrInvalidHarnessAdapter.Error()})
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrAgentDisabled):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrInvalid), errors.Is(err, actor.ErrRoute):

@@ -303,11 +303,24 @@ does not appear in tenant `/v1` responses.
 
 ### New: Agent harness adapter (admin only)
 
-Agent registration accepts an optional `harnessAdapter`:
+Agent registration accepts an optional `harnessAdapter`, an operator-defined
+harness adapter name (for example `"pi-durable"`, `"openai-agents"`, or a
+custom adapter declared in the cluster profile):
 
-- `"pi-durable"` (default): the Actor runs the durable pi harness.
+- `"pi-durable"` (default when omitted): the Actor runs the durable pi harness.
 - `"openai-agents"`: the Actor runs the OpenAI Agents SDK adapter.
-- Any other value returns `400 {"error":"invalid harnessAdapter"}`.
+- Any other well-formed name is accepted as a custom adapter when the Actor's
+  runtime reports that same `harness` label and, for `dedicated` Agents, the
+  cluster profile configures a template for it.
+- Names must be DNS-1123-label-like: lowercase letters, digits, and `-`, 1–63
+  characters, starting and ending with a letter or digit. Malformed names
+  return `400 {"error":"invalid harnessAdapter"}`.
+
+For `isolationPolicy: "dedicated"`, registration also requires the cluster
+profile to resolve a template for the adapter via `adapterTemplates` (see
+below); an adapter without a configured template returns
+`400 {"error":"invalid harnessAdapter"}`. Shared Agents reuse an existing
+Actor and do not require an `actorTemplate` or `adapterTemplates` entry.
 
 Registration probes the Actor and fails closed: the `harness` label returned by
 the runtime's `GET /capabilities` must equal the requested `harnessAdapter`.
@@ -320,13 +333,13 @@ A `dedicated` Agent uses `harnessAdapter` to pick the ActorTemplate when it
 lazily creates a per-aggregate Actor: the cluster profile's
 `adapterTemplates[harnessAdapter]` (for example
 `{"pi-durable":"runtime-v13","openai-agents":"runtime-openai-v1"}`). When the
-mapping is absent, `pi-durable` falls back to the legacy `actorTemplate`;
-`openai-agents` has no fallback. A missing template for the Agent's adapter
+mapping is absent, `pi-durable` falls back to the legacy `actorTemplate`; any
+other adapter has no fallback. A missing template for the Agent's adapter
 makes provisioning fail closed with `503` — it never falls back to another
 adapter's template.
 
-The Agent object in admin responses includes `harnessAdapter` (`"pi-durable"`
-or `"openai-agents"`). It is immutable after registration:
+The Agent object in admin responses includes `harnessAdapter` (the adapter
+name string, e.g. `"pi-durable"` or `"openai-agents"`). It is immutable after registration:
 `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` carrying `harnessAdapter`
 returns `409 {"error":"harnessAdapter is immutable after registration"}`.
 Switching adapter requires registering a new Agent against an Actor of the

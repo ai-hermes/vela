@@ -49,7 +49,7 @@ func TestRegisterAgentAdapterValidationAndMapping(t *testing.T) {
 				ActorUID: "uid-1", HarnessID: "harness-1", CredentialRef: input.CredentialRef,
 			}, nil
 		}
-		return domain.Binding{}, actor.ErrRoute
+		return domain.Binding{}, actor.ErrInvalidHarnessAdapter
 	})
 	server := httptest.NewServer(API{Store: store, AdminToken: adminToken, Prober: prober}.Router())
 	defer server.Close()
@@ -91,10 +91,10 @@ func TestRegisterAgentAdapterValidationAndMapping(t *testing.T) {
 		t.Fatalf("custom adapter not registered: probeCalls=%d registrations=%d adapter=%q",
 			probeCalls, store.registrations, store.last.HarnessAdapter)
 	}
-	// A resolver Probe failure for an unconfigured adapter maps to a 4xx and
-	// never reaches RegisterAgent.
-	if status, _ := post("unconfigured-adapter"); status < 400 || status >= 500 {
-		t.Fatalf("unconfigured adapter status=%d, want 4xx", status)
+	// A resolver Probe failure for an unconfigured adapter maps to the same
+	// 400 invalid harnessAdapter error and never reaches RegisterAgent.
+	if status, body := post("unconfigured-adapter"); status != http.StatusBadRequest || body != `{"error":"invalid harnessAdapter"}` {
+		t.Fatalf("unconfigured adapter status=%d body=%s", status, body)
 	}
 	if store.registrations != 1 {
 		t.Fatal("unconfigured adapter created an agent")

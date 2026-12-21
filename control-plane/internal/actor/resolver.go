@@ -94,6 +94,10 @@ type Resolver struct {
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 var ErrRoute = errors.New("invalid or unavailable actor route")
 
+// ErrInvalidHarnessAdapter means the registration named a malformed adapter or
+// a dedicated Agent's adapter has no ActorTemplate configured for its cluster.
+var ErrInvalidHarnessAdapter = errors.New("invalid harnessAdapter")
+
 func LoadProfiles(path string) (map[string]Profile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -175,23 +179,29 @@ func (r *Resolver) clientFor(b domain.Binding) (*Client, error) {
 }
 
 func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain.Binding, error) {
+	// Fail closed: the requested adapter name must be well-formed. A dedicated
+	// Agent also needs a configured ActorTemplate for its adapter; shared
+	// Agents reuse an existing Actor and do not depend on actorTemplates (a
+	// shared-only profile may legitimately omit actorTemplate entirely).
+	requested := domain.NormalizeHarnessAdapter(input.HarnessAdapter)
+	if !domain.ValidHarnessAdapterName(requested) {
+		return domain.Binding{}, ErrInvalidHarnessAdapter
+	}
+	if input.IsolationPolicy == "dedicated" {
+		profile, ok := r.profiles[input.ClusterID]
+		if !ok {
+			return domain.Binding{}, ErrRoute
+		}
+		if profile.AdapterTemplate(requested) == "" {
+			return domain.Binding{}, fmt.Errorf("%w: harnessAdapter %q is not configured for cluster %q", ErrInvalidHarnessAdapter, requested, input.ClusterID)
+		}
+	}
 	b := domain.Binding{ClusterID: input.ClusterID, Atespace: input.Atespace, ActorName: input.ActorName, CredentialRef: input.CredentialRef}
 	c, err := r.clientFor(b)
 	if err != nil {
 		return domain.Binding{}, err
 	}
 	defer c.Close()
-	// Fail closed: the requested adapter must be valid and configured for the
-	// cluster profile before probing the Actor. Unconfigured adapters are
-	// rejected at registration instead of creating an unusable Agent.
-	requested := domain.NormalizeHarnessAdapter(input.HarnessAdapter)
-	if !domain.ValidHarnessAdapterName(requested) {
-		return domain.Binding{}, ErrRoute
-	}
-	profile, ok := r.profiles[input.ClusterID]
-	if !ok || profile.AdapterTemplate(requested) == "" {
-		return domain.Binding{}, fmt.Errorf("%w: harnessAdapter %q is not configured for cluster %q", ErrRoute, requested, input.ClusterID)
-	}
 	health, err := c.Inspect(ctx)
 	if err != nil {
 		return domain.Binding{}, err
