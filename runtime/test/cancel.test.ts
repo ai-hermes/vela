@@ -10,6 +10,7 @@ import { test, before, after } from "node:test";
 import { Pool } from "pg";
 import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
@@ -266,6 +267,36 @@ test("cancel openai-agents: in-flight delayed run aborts and settles via the sha
     await actor.stop();
     await mock.close();
     rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("openai-agents close during a run records shutdown rather than user cancel", { timeout: 30000 }, async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), "vela-cancel-close-state-"));
+  const workspaceRoot = mkdtempSync(join(tmpdir(), "vela-cancel-close-ws-"));
+  const mock = await createMockModelServer(() => ({ text: "late", delayMs: 5000 }));
+  try {
+    const adapter = createOpenAIHarnessAdapter({
+      baseURL: mock.url, apiKey: "k", model: "m", api: "chat_completions", workspaceRoot, stateRoot,
+    });
+    await adapter.open();
+    const { submissionId } = await adapter.submit("close-1", "slow");
+    await mock.waitForCalls(1);
+    await adapter.close();
+    const reader = createOpenAIHarnessAdapter({
+      baseURL: mock.url, apiKey: "k", model: "m", api: "chat_completions", workspaceRoot, stateRoot,
+    });
+    await reader.open();
+    try {
+      const record = await reader.status(submissionId);
+      assert.equal(record.status, "unanswered");
+      assert.equal(record.error, "shutdown");
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    await mock.close();
+    rmSync(stateRoot, { recursive: true, force: true });
+    rmSync(workspaceRoot, { recursive: true, force: true });
   }
 });
 

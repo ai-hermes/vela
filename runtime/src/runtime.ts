@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/c
 import {
   AssistantEntry, Harness, LiveDoc, defineDocFamily,
   type Conversation, type ConversationId, type DocumentWatch, type EnvTarget,
-  type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type ToolSlot,
+  type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type TaskId, type ToolSlot,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -476,6 +476,7 @@ export class AgentRuntime {
   private selection?: ModelSelection;
   private environments?: ExecutionEnvironmentFactory;
   private dependencies?: Promise<{ models: MutableModels; registry: Registry }>;
+  private readonly cancels = new Map<number, Promise<CancelState>>();
 
   constructor(private options: {
     connection: PoolConfig;
@@ -645,30 +646,62 @@ export class AgentRuntime {
 
   /** v2 §3 cancel: withdraw queued input or abort the run holding a placed submission. */
   cancel(id: number, _options?: CancelRequest): Promise<CancelState> {
-    return this.serial(async () => {
-      const h = this.ready();
-      const sub = await h.submission(id as SubmissionId, ctx);
-      if (!sub) throw new HttpError(404, "submission not found");
-      const record = await sub.status(ctx);
-      if (record.status === "done" || record.status === "unanswered") return "settled";
-      const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
-      if (result === "not_found") throw new HttpError(404, "submission not found");
-      if (result !== "already_placed") return result;
-      // A placed submission belongs to a live run; abort that run's task so its inputs settle
-      // `unanswered` + `reason:"aborted"` (queued withdrawal cannot touch a placed input).
-      const live = await h.snapshot(LiveDoc, record.conversationId, ctx);
-      const run = live?.run;
-      if (run && Array.isArray(run.inputs) && run.inputs.some((input) => Number(input) === id)) {
-        await h.abortTask(run.taskId, ctx);
-        await h.waitForTask(run.taskId, ctx);
-        return "already_placed";
+    const existing = this.cancels.get(id);
+    if (existing) return existing;
+    const task = (async (): Promise<CancelState> => {
+      // The serialized phase only performs quick reads/commits. Waiting for a cooperative
+      // abort can take as long as the in-flight tool allows, so it must happen outside the
+      // runtime lifecycle/admission queue (see `serial` above).
+      const plan = await this.serial(async (): Promise<
+        { state: CancelState } | { harness: Harness; taskId: TaskId; sub: Submission }
+      > => {
+        const h = this.ready();
+        const sub = await h.submission(id as SubmissionId, ctx);
+        if (!sub) throw new HttpError(404, "submission not found");
+        const record = await sub.status(ctx);
+        if (record.status === "done" || record.status === "unanswered") {
+          return { state: "settled" as CancelState };
+        }
+        const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
+        if (result === "not_found") throw new HttpError(404, "submission not found");
+        if (result !== "already_placed") return { state: result };
+        // A placed submission belongs to a live run; abort that run's task so its inputs
+        // settle `unanswered` + `reason:"aborted"` (queued withdrawal cannot touch a placed
+        // input).
+        const live = await h.snapshot(LiveDoc, record.conversationId, ctx);
+        const run = live?.run;
+        if (run && Array.isArray(run.inputs) && run.inputs.some((input) => Number(input) === id)) {
+          return { harness: h, taskId: run.taskId, sub };
+        }
+        const latest = await sub.status(ctx);
+        if (latest.status === "done" || latest.status === "unanswered") {
+          return { state: "settled" as CancelState };
+        }
+        // No live run owns this input (it may have just settled). Never fall back to
+        // `conversation.abort()`: that would withdraw unrelated queued submissions.
+        return { state: "already_placed" as CancelState };
+      });
+      if ("state" in plan) return plan.state;
+      try {
+        await plan.harness.abortTask(plan.taskId, ctx);
+        await plan.harness.waitForTask(plan.taskId, ctx);
+      } catch (error) {
+        const latest = await plan.sub.status(ctx).catch(() => undefined);
+        if (latest && (latest.status === "done" || latest.status === "unanswered")) {
+          return latest.status === "unanswered" && latest.reason === "aborted" ? "already_placed" : "settled";
+        }
+        throw error;
       }
-      const latest = await sub.status(ctx);
+      const latest = await plan.sub.status(ctx);
+      // A run that completed normally before the abort mark landed is settled, not aborted.
+      if (latest.status === "unanswered" && latest.reason === "aborted") return "already_placed";
       if (latest.status === "done" || latest.status === "unanswered") return "settled";
-      const conversation = await h.conversation(record.conversationId, ctx);
-      if (conversation) await conversation.abort(ctx);
       return "already_placed";
-    });
+    })();
+    this.cancels.set(id, task);
+    const cleanup = () => { if (this.cancels.get(id) === task) this.cancels.delete(id); };
+    void task.then(cleanup, cleanup);
+    return task;
   }
 
   openProgress(id: number): Promise<ProgressFeed> {

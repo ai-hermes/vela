@@ -99,8 +99,8 @@ capabilities 增可选字段」这一 additive 思路上。
   `Submission.abort()`（`aborted|already_placed|settled`）、`Harness.abortSubmission()`；
   queued input 的 `onAbort: "withdraw"|"keep"` 决定撤回还是保留。
 - **`capabilities.cancel`**（v1 key，v2 扩展取值）：`false` | `"cooperative"`（受理并尽力 abort，
-  模型可中断、工具/副作用不保证）| `"abort"`（保证中断模型调用）。建议两 adapter 起步
-  `"cooperative"`，pi-durable 阶段 2 可升 `"abort"`；当前均声明 `false`。
+  模型可中断、工具/副作用不保证）| `"abort"`（保证中断模型调用）。两个内置 adapter
+  （`pi-durable` 与 `openai-agents`）当前均声明 `"cooperative"`；pi-durable 阶段 2 可升 `"abort"`。
 
 ## 4. 挂起 / 恢复（HITL、子调用、外部事件）
 

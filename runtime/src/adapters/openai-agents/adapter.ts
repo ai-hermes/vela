@@ -122,10 +122,19 @@ interface LiveRun {
   tools: Map<string, ProgressTool>;
   listeners: Set<ProgressListeners>;
   ended: boolean;
+  /** True only for a user-requested v2 cancel; close/shutdown must not look like cancel. */
+  cancelRequested: boolean;
+  shutdownRequested: boolean;
   abort: AbortController;
   sequence: number;
   signature: string;
   completion: Promise<void>;
+}
+
+function abortError(run: LiveRun): string {
+  if (run.cancelRequested) return "aborted";
+  if (run.shutdownRequested) return "shutdown";
+  return "run aborted";
 }
 
 /**
@@ -383,6 +392,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       tools: new Map(),
       listeners: new Set(),
       ended: false,
+      cancelRequested: false,
+      shutdownRequested: false,
       abort: new AbortController(),
       sequence: 0,
       signature: "",
@@ -643,11 +654,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       });
     } catch (error) {
       if (result) await persistHistory(session, result);
-      await finalizeRun(run, {
-        status: run.abort.signal.aborted ? "unanswered" : "error",
-        answer: null,
-        error: run.abort.signal.aborted ? "aborted" : messageOf(error),
-      });
+      if (run.abort.signal.aborted) {
+        await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) });
+      } else {
+        await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
+      }
     }
   }
 
@@ -690,7 +701,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         });
       } catch (error) {
         if (run.abort.signal.aborted) {
-          await finalizeRun(run, { status: "unanswered", answer: null, error: "aborted" });
+          await finalizeRun(run, { status: "unanswered", answer: null, error: abortError(run) });
         } else {
           await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
         }
@@ -758,7 +769,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     async close(): Promise<void> {
       return serial(async () => {
         const runs = [...live.values()];
-        for (const run of runs) run.abort.abort();
+        for (const run of runs) {
+          if (!run.cancelRequested) run.shutdownRequested = true;
+          run.abort.abort();
+        }
         // Wait for runs to settle so their final persistence cannot race a caller cleaning up.
         await Promise.allSettled(runs.map((run) => run.completion));
         for (const run of runs) endRun(run);
@@ -830,9 +844,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         if (record.status !== "running") return "settled";
         const run = live.get(submissionId);
         if (run && !run.ended) {
+          run.cancelRequested = true;
           run.abort.abort();
           await run.completion;
-          return "aborted";
+          // A run that finished normally just before the abort landed is settled, not aborted.
+          const latest = await store.findBySubmissionId(submissionId);
+          if (latest?.status === "unanswered" && latest.error === "aborted") return "aborted";
+          return "settled";
         }
         const updated: SubmissionRecord = {
           ...record,
