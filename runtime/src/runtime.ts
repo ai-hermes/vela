@@ -982,7 +982,6 @@ export class AgentRuntime {
   private async resolvedPendingKind(
     h: Harness,
     submissionId: number,
-    _record: { conversationId: ConversationId },
     target: string,
     receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
     context: Context,
@@ -1004,10 +1003,6 @@ export class AgentRuntime {
       const digest = pendingInputDigest(request.target, request.kind, request.payload);
       const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
       const receipts = receiptDoc?.receipts ?? {};
-      if (request.idempotencyKey === "__proto__" || request.idempotencyKey === "constructor"
-        || request.idempotencyKey === "prototype") {
-        throw new HttpError(400, "invalid idempotencyKey");
-      }
       const existing = Object.prototype.hasOwnProperty.call(receipts, request.idempotencyKey)
         ? receipts[request.idempotencyKey]
         : undefined;
@@ -1027,7 +1022,7 @@ export class AgentRuntime {
         // Target lookup happened first; only a valid Vela pending of this submission that was
         // already resolved can answer 409, everything else (ordinary task, other submission's
         // pending, unknown id) is 404.
-        const resolvedKind = await this.resolvedPendingKind(h, id, record, target, receipts, ctx);
+        const resolvedKind = await this.resolvedPendingKind(h, id, target, receipts, ctx);
         if (resolvedKind === undefined) throw new HttpError(404, "pending input not found");
         if (request.kind === "message" || request.kind === "custom") {
           throw new HttpError(400, `${request.kind} input is not supported`);
@@ -1062,16 +1057,22 @@ export class AgentRuntime {
         const result = await tx.signal(match.taskId as never, PendingInputSignal, match.signalKey, signalValue);
         if (result !== "delivered") return { refused: result as string };
         const doc = await tx.doc(PendingInputReceiptDoc, String(id), null);
-        doc.receipts[request.idempotencyKey] = {
-          pendingId: match.pending.id,
-          kind: request.kind,
-          pendingKind: match.pendingKind,
-          idempotencyKey: request.idempotencyKey,
-          digest,
-          inputId,
-          outcome: "accepted",
-          at: Date.now(),
+        // Use a computed own property + whole reassignment so keys like "__proto__" become ordinary
+        // own receipt entries instead of mutating the object prototype (or being rejected).
+        const nextReceipts = {
+          ...doc.receipts,
+          [request.idempotencyKey]: {
+            pendingId: match.pending.id,
+            kind: request.kind,
+            pendingKind: match.pendingKind,
+            idempotencyKey: request.idempotencyKey,
+            digest,
+            inputId,
+            outcome: "accepted" as const,
+            at: Date.now(),
+          },
         };
+        doc.receipts = nextReceipts;
         return { inputId };
       }, ctx);
       if ("refused" in outcome) {

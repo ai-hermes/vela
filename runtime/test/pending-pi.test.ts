@@ -682,16 +682,21 @@ test("input target semantics: ordinary task and other-submission pending are 404
     await actor.api(`/submissions/${followUp.submissionId}/input`, {
       idempotencyKey: "other-message", kind: "message", target: pending.id, payload: { text: "x" },
     }, 404);
-    await actor.api(`/submissions/${owner.submissionId}/input`, {
+    const proto = await actor.api(`/submissions/${owner.submissionId}/input`, {
       idempotencyKey: "__proto__", kind: "result", target: pending.id, payload: { output: "ok" },
-    }, 400);
-    await actor.api(`/submissions/${owner.submissionId}/input`, {
-      idempotencyKey: "owner-result", kind: "result", target: pending.id, payload: { output: "ok" },
     }, 202);
+    assert.equal(proto.inputId, `in_${pending.id}`);
+    const protoReplay = await actor.api(`/submissions/${owner.submissionId}/input`, {
+      idempotencyKey: "__proto__", kind: "result", target: pending.id, payload: { output: "ok" },
+    }, 202);
+    assert.deepEqual(protoReplay, proto);
+    await actor.api(`/submissions/${owner.submissionId}/input`, {
+      idempotencyKey: "__proto__", kind: "result", target: pending.id, payload: { output: "different" },
+    }, 409);
     await actor.waitDone(owner.submissionId);
     await actor.waitDone(followUp.submissionId);
     // Once call_agent is terminal, its task has no checkpoint/memos; another submission must
-    // still get 404 for that finished pending (ownership checked through tool index/transcript).
+    // still get 404 for that finished pending (tombstone/receipt is per owning submission).
     await actor.api(`/submissions/${followUp.submissionId}/input`, {
       idempotencyKey: "other-submission-finished", kind: "result", target: pending.id, payload: { output: "x" },
     }, 404);
