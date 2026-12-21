@@ -5,23 +5,24 @@ FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;
 
--- name: OpenSubmissionWait :execrows
+-- name: OpenSubmissionWait :one
 INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
 VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
-ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING;
+ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
+RETURNING id;
 
 -- name: VoidMissingSubmissionWaits :execrows
 UPDATE vela.request_waits
 SET state = 'void',
-    resolution_source = CASE WHEN state = 'open' THEN 'runtime' ELSE resolution_source END,
+    resolution_source = 'runtime',
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE request_uuid = $1 AND subject_type = 'submission_input'
-  AND state IN ('open', 'resolved', 'delivering')
+  AND state = 'open'
   AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])));
 
 -- name: ClearMissingSubmissionWaits :execrows
@@ -101,8 +102,16 @@ UPDATE vela.agent_requests
 SET status = $2,
     result = $3,
     last_error = $4,
+    dispatch_next_attempt_at = NULL,
     updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'admitted';
+WHERE id = $1 AND status IN ('queued', 'admitted');
+
+-- name: ListBindingInFlightRequestIDs :many
+SELECT id
+FROM vela.agent_requests
+WHERE binding_id = $1 AND status IN ('queued', 'admitted')
+ORDER BY id
+FOR UPDATE;
 
 -- name: VoidRequestWaits :execrows
 UPDATE vela.request_waits

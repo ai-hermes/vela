@@ -46,30 +46,12 @@ SET dispatch_attempts = dispatch_attempts + 1,
 WHERE id = $1 AND status = 'queued'
 RETURNING dispatch_attempts;
 
--- name: MarkQueuedFailed :execrows
-UPDATE vela.agent_requests
-SET status = 'failed', result = NULL, last_error = $2,
-    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'queued';
-
 -- name: ListAdmitted :many
 SELECT *
 FROM vela.agent_requests
 WHERE status = 'admitted' AND id > sqlc.arg(after_id)::uuid
 ORDER BY id
 LIMIT sqlc.arg(batch_limit);
-
--- name: MarkCompleted :exec
-UPDATE vela.agent_requests
-SET status = 'completed', result = $2, last_error = NULL,
-    updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'admitted';
-
--- name: MarkFailed :exec
-UPDATE vela.agent_requests
-SET status = 'failed', result = $2, last_error = $3,
-    updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'admitted';
 
 -- name: ListRequests :many
 SELECT *
@@ -84,12 +66,6 @@ WHERE tenant_id = sqlc.arg(tenant_id)
   )
 ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(limit_count)::int;
-
--- name: FailBindingRequests :execrows
-UPDATE vela.agent_requests
-SET status = 'failed', result = $2, last_error = $3,
-    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
-WHERE binding_id = $1 AND status IN ('queued', 'admitted');
 
 -- name: AggregateHasInFlight :one
 SELECT EXISTS (

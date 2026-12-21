@@ -115,3 +115,19 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+-- Observation cache writes (runtime_state / runtime_observed_at / observed_seq)
+-- are internal: do not wake SSE consumers unless another request column
+-- (including updated_at for tenant-visible wait changes) changed.
+CREATE OR REPLACE FUNCTION vela.notify_agent_request() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE'
+       AND (to_jsonb(NEW) - 'runtime_state' - 'runtime_observed_at' - 'observed_seq')
+           IS NOT DISTINCT FROM (to_jsonb(OLD) - 'runtime_state' - 'runtime_observed_at' - 'observed_seq') THEN
+        RETURN NEW;
+    END IF;
+    PERFORM pg_notify('vela_requests', NEW.id::text);
+    RETURN NEW;
+END;
+$$;

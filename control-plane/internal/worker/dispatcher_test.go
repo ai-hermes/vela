@@ -357,10 +357,13 @@ func (s *dispatchStoreStub) RecordDispatchFailure(_ context.Context, _ uuid.UUID
 	return s.request.DispatchAttempts, nil
 }
 
-func (s *dispatchStoreStub) MarkQueuedFailed(_ context.Context, _ uuid.UUID, message string) error {
+func (s *dispatchStoreStub) SettleRequest(_ context.Context, input domain.SettleRequestInput) error {
+	if input.Status != "failed" {
+		return errors.New("unexpected non-failed settle in dispatch stub")
+	}
 	s.failed = true
-	s.failureMessage = message
-	s.lastError = message
+	s.failureMessage = input.LastError
+	s.lastError = input.LastError
 	s.request.Status = "failed"
 	s.request.DispatchNextAttemptAt = nil
 	return nil

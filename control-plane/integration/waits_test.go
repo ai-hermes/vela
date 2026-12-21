@@ -96,19 +96,36 @@ func insertSubmissionWait(t *testing.T, ctx context.Context, conn *pgx.Conn, req
 	return id
 }
 
-func insertSubagentChild(t *testing.T, ctx context.Context, conn *pgx.Conn, parent domain.Request, requestID string, parentWaitID uuid.UUID, submissionID int64, cancelRequested bool) uuid.UUID {
+func insertSubagentChild(t *testing.T, ctx context.Context, conn *pgx.Conn, parent domain.Request, requestID string, parentWaitID uuid.UUID, status string, submissionID int64, cancelRequested bool) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
+	var submission any
+	if submissionID > 0 {
+		submission = submissionID
+	}
 	if _, err := conn.Exec(ctx, `INSERT INTO vela.agent_requests
 		(id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id,
 		 agent_id, binding_id, aggregate_id, origin, parent_request_id, root_request_id,
 		 parent_wait_id, call_depth, call_path, cancel_requested_at, cancel_reason)
-		VALUES ($1, $2, $3, $4, 'child prompt', 'child-hash', 'admitted', $5,
-		 $6, $7, $8, 'subagent', $9, $9, $10, 1, ARRAY[$6::uuid],
-		 CASE WHEN $11::boolean THEN clock_timestamp() ELSE NULL END,
-		 CASE WHEN $11::boolean THEN 'published' ELSE NULL END)`,
-		id, parent.TenantID, parent.HarnessID, requestID, submissionID,
+		VALUES ($1, $2, $3, $4, 'child prompt', 'child-hash', $5, $6,
+		 $7, $8, $9, 'subagent', $10, $10, $11, 1, ARRAY[$7::uuid],
+		 CASE WHEN $12::boolean THEN clock_timestamp() ELSE NULL END,
+		 CASE WHEN $12::boolean THEN 'published' ELSE NULL END)`,
+		id, parent.TenantID, parent.HarnessID, requestID, status, submission,
 		parent.AgentID, parent.BindingID, parent.AggregateID, parent.ID, parentWaitID, cancelRequested); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func insertQueuedWait(t *testing.T, ctx context.Context, conn *pgx.Conn, request domain.Request, pendingID, kind, display string) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	if err := conn.QueryRow(ctx, `INSERT INTO vela.request_waits
+		(tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id, kind, name, display, state, deadline_at)
+		VALUES ($1, $2, 'submission_input', $3, 999, $4, $5, $5, $6::jsonb, 'open', clock_timestamp() + interval '1 hour')
+		RETURNING id`,
+		request.TenantID, request.AgentID, request.ID, pendingID, kind, display).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -154,7 +171,7 @@ func TestRequestWaitsMigrationAndConstraints(t *testing.T) {
 	}
 
 	// Call-tree columns are immutable and cancel_requested_at is one-way.
-	child := insertSubagentChild(t, ctx, conn, request, "waits-child", parentWait, 72, false)
+	child := insertSubagentChild(t, ctx, conn, request, "waits-child", parentWait, "admitted", 72, false)
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET call_depth=2 WHERE id=$1`, child); err == nil ||
 		!strings.Contains(err.Error(), "call tree is immutable") {
 		t.Fatalf("call tree update error = %v, want immutable", err)
@@ -193,7 +210,9 @@ func TestRequestWaitsMigrationAndConstraints(t *testing.T) {
 	_ = parentWait
 }
 
-func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
+// Synthetic GET fields (state/seq) are used here to exercise forward-safe
+// ordering/cleanup; the current runtime GET does not return them yet.
+func TestObserveRequestWithSyntheticSeqOrdering(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	t.Setenv("CONTROL_WAIT_TTL_TOOL_APPROVAL", "24h")
 	t.Setenv("CONTROL_WAIT_TTL_CLARIFICATION", "2h")
@@ -214,9 +233,9 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 			{ID: "pi_2", Kind: "clarification", Name: "question"},
 		},
 	}
-	applied, err := db.ObserveRequest(ctx, observation)
-	if err != nil || !applied {
-		t.Fatalf("observe first: applied=%v err=%v", applied, err)
+	obsResult, err := db.ObserveRequest(ctx, observation)
+	if err != nil || !obsResult.Applied || len(obsResult.Opened) != 2 {
+		t.Fatalf("observe first: result=%+v err=%v", obsResult, err)
 	}
 	pi1, err := getWaitByPending(t, ctx, conn, request.ID, "pi_1")
 	if err != nil {
@@ -251,17 +270,29 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 	}
 	firstUpdatedAt := updatedAt
 
-	// Repeating the same observation is idempotent and does not churn SSE.
-	applied, err = db.ObserveRequest(ctx, observation)
-	if err != nil || !applied {
-		t.Fatalf("repeat observe: applied=%v err=%v", applied, err)
+	// Repeating the same observation is idempotent and performs no request
+	// update at all (xmin/runtime_observed_at/updated_at stay unchanged).
+	var xminBefore, runtimeObservedBefore string
+	if err := conn.QueryRow(ctx, `SELECT xmin::text, runtime_observed_at::text FROM vela.agent_requests WHERE id=$1`, request.ID).
+		Scan(&xminBefore, &runtimeObservedBefore); err != nil {
+		t.Fatal(err)
+	}
+	obsResult, err = db.ObserveRequest(ctx, observation)
+	if err != nil || !obsResult.Applied || len(obsResult.Opened) != 0 {
+		t.Fatalf("repeat observe: result=%+v err=%v", obsResult, err)
 	}
 	var waitCount int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1`, request.ID).Scan(&waitCount); err != nil || waitCount != 2 {
 		t.Fatalf("wait count after repeat = %d err=%v, want 2", waitCount, err)
 	}
-	if err := conn.QueryRow(ctx, `SELECT updated_at FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&updatedAt); err != nil {
+	var xminAfter, runtimeObservedAfter string
+	if err := conn.QueryRow(ctx, `SELECT xmin::text, runtime_observed_at::text, updated_at FROM vela.agent_requests WHERE id=$1`, request.ID).
+		Scan(&xminAfter, &runtimeObservedAfter, &updatedAt); err != nil {
 		t.Fatal(err)
+	}
+	if xminAfter != xminBefore || runtimeObservedAfter != runtimeObservedBefore {
+		t.Fatalf("identical observation performed a request update: xmin %s->%s observed %s->%s",
+			xminBefore, xminAfter, runtimeObservedBefore, runtimeObservedAfter)
 	}
 	if !updatedAt.Equal(firstUpdatedAt) {
 		t.Fatalf("idempotent observation bumped updated_at: %v -> %v", firstUpdatedAt, updatedAt)
@@ -272,9 +303,9 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 	stale.Seq = int64Ptr(4)
 	stale.RuntimeState = "running"
 	stale.PendingInputs = []domain.PendingInput{{ID: "pi_stale", Kind: "custom"}}
-	applied, err = db.ObserveRequest(ctx, stale)
-	if err != nil || applied {
-		t.Fatalf("stale observe: applied=%v err=%v, want discarded", applied, err)
+	obsResult, err = db.ObserveRequest(ctx, stale)
+	if err != nil || obsResult.Applied {
+		t.Fatalf("stale observe: result=%+v err=%v, want discarded", obsResult, err)
 	}
 	if _, err := getWaitByPending(t, ctx, conn, request.ID, "pi_stale"); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("stale observation inserted a wait: err=%v", err)
@@ -289,9 +320,9 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 	// A pending disappearing from the runtime is voided/cleared.
 	observation.Seq = int64Ptr(6)
 	observation.PendingInputs = observation.PendingInputs[1:]
-	applied, err = db.ObserveRequest(ctx, observation)
-	if err != nil || !applied {
-		t.Fatalf("observe disappearance: applied=%v err=%v", applied, err)
+	obsResult, err = db.ObserveRequest(ctx, observation)
+	if err != nil || !obsResult.Applied {
+		t.Fatalf("observe disappearance: result=%+v err=%v", obsResult, err)
 	}
 	pi1, err = getWaitByPending(t, ctx, conn, request.ID, "pi_1")
 	if err != nil {
@@ -309,9 +340,9 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 	// Empty/absent pendingInputs clears the last open wait cleanly.
 	observation.Seq = int64Ptr(7)
 	observation.PendingInputs = nil
-	applied, err = db.ObserveRequest(ctx, observation)
-	if err != nil || !applied {
-		t.Fatalf("observe empty: applied=%v err=%v", applied, err)
+	obsResult, err = db.ObserveRequest(ctx, observation)
+	if err != nil || !obsResult.Applied {
+		t.Fatalf("observe empty: result=%+v err=%v", obsResult, err)
 	}
 	pi2, err = getWaitByPending(t, ctx, conn, request.ID, "pi_2")
 	if err != nil || pi2.State != "void" || !pi2.ClearedAt.Valid {
@@ -323,18 +354,18 @@ func TestObserveRequestOrderedPendingReconciliation(t *testing.T) {
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET cancel_requested_at=clock_timestamp() WHERE id=$1`, cancelled.ID); err != nil {
 		t.Fatal(err)
 	}
-	if applied, err := db.ObserveRequest(ctx, domain.RequestObservation{
+	if result, err := db.ObserveRequest(ctx, domain.RequestObservation{
 		RequestID: cancelled.ID, SubmissionID: 78, RuntimeState: "interrupted",
 		PendingInputs: []domain.PendingInput{{ID: "pi_x", Kind: "tool_approval"}},
-	}); err != nil || applied {
-		t.Fatalf("cancel-intent observe = applied:%v err:%v", applied, err)
+	}); err != nil || result.Applied {
+		t.Fatalf("cancel-intent observe = result:%+v err:%v", result, err)
 	}
 	wrongSubmission := createAdmittedRequest(t, ctx, db, conn, "observe-submission", 79)
-	if applied, err := db.ObserveRequest(ctx, domain.RequestObservation{
+	if result, err := db.ObserveRequest(ctx, domain.RequestObservation{
 		RequestID: wrongSubmission.ID, SubmissionID: 999, RuntimeState: "interrupted",
 		PendingInputs: []domain.PendingInput{{ID: "pi_y", Kind: "tool_approval"}},
-	}); err != nil || applied {
-		t.Fatalf("wrong-submission observe = applied:%v err:%v", applied, err)
+	}); err != nil || result.Applied {
+		t.Fatalf("wrong-submission observe = result:%+v err:%v", result, err)
 	}
 	var discarded int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_waits WHERE request_uuid IN ($1, $2)`,
@@ -353,8 +384,8 @@ func TestSettleRequestCleansWaitsAndPropagates(t *testing.T) {
 		`{"id":"sub-2","kind":"subagent_call","name":"call_agent"}`, deadline)
 	approvalWait := insertSubmissionWait(t, ctx, conn, parent, "approval-1", "tool_approval",
 		`{"id":"approval-1","kind":"tool_approval","arguments":{"command":"rm -rf /tmp/x"}}`, deadline)
-	child := insertSubagentChild(t, ctx, conn, parent, "settle-child", subWait, 82, false)
-	otherChild := insertSubagentChild(t, ctx, conn, parent, "settle-child-2", extraWait, 83, false)
+	child := insertSubagentChild(t, ctx, conn, parent, "settle-child", subWait, "admitted", 82, false)
+	otherChild := insertSubagentChild(t, ctx, conn, parent, "settle-child-2", extraWait, "admitted", 83, false)
 	if _, err := conn.Exec(ctx, `UPDATE vela.request_waits SET child_request_id=$2 WHERE id=$1`, subWait, child); err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +425,7 @@ func TestSettleRequestCleansWaitsAndPropagates(t *testing.T) {
 	}
 	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
 		ID: child, Status: "completed",
-		Result: json.RawMessage(`{"status":"done","answer":"42","usage":[{"model":"m","inputTokens":1,"outputTokens":2}]}`),
+		Result: json.RawMessage(`{"status":"done","answer":17,"answerEntry":{"model":[{"provider":"p","model":"m","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"4"},{"type":"text","text":"2"}]}]},"usage":[{"model":"m","inputTokens":1,"outputTokens":2}]}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +505,7 @@ func TestSettleRequestCleansWaitsAndPropagates(t *testing.T) {
 	parent2 := createAdmittedRequest(t, ctx, db, conn, "settle-parent-2", 84)
 	wait2 := insertSubmissionWait(t, ctx, conn, parent2, "sub-fail", "subagent_call",
 		`{"id":"sub-fail","kind":"subagent_call","name":"call_agent"}`, deadline)
-	failedChild := insertSubagentChild(t, ctx, conn, parent2, "settle-child-failed", wait2, 85, true)
+	failedChild := insertSubagentChild(t, ctx, conn, parent2, "settle-child-failed", wait2, "admitted", 85, true)
 	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
 		ID: failedChild, Status: "failed", Result: json.RawMessage(`{"status":"unanswered","reason":"aborted"}`),
 		LastError: "actor submission failed",
@@ -508,6 +539,77 @@ func TestSettleRequestCleansWaitsAndPropagates(t *testing.T) {
 	wait2After, err := getWaitByPending(t, ctx, conn, parent2.ID, "sub-fail")
 	if err != nil || wait2After.State != "resolved" || wait2After.ResolutionKind.String != "error" {
 		t.Fatalf("failed wait was overwritten: %+v err=%v", wait2After, err)
+	}
+
+	// OpenAI-agents string answer fallback for parent wait result payload.
+	parent3 := createAdmittedRequest(t, ctx, db, conn, "settle-parent-3", 86)
+	wait3 := insertSubmissionWait(t, ctx, conn, parent3, "sub-fallback", "subagent_call",
+		`{"id":"sub-fallback","kind":"subagent_call","name":"call_agent"}`, deadline)
+	child3 := insertSubagentChild(t, ctx, conn, parent3, "settle-child-fallback", wait3, "admitted", 87, false)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: child3, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"fallback answer"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parentWait3, err := getWaitByPending(t, ctx, conn, parent3.ID, "sub-fallback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload3 struct {
+		Output json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal(parentWait3.Resolution, &payload3); err != nil || string(payload3.Output) != `"fallback answer"` {
+		t.Fatalf("fallback answer payload = %s err=%v", parentWait3.Resolution, err)
+	}
+
+	// Queued child failure: settles queued->failed, cleans its own waits and
+	// display arguments, and resolves the parent wait as cancelled.
+	parent4 := createAdmittedRequest(t, ctx, db, conn, "settle-parent-4", 88)
+	wait4 := insertSubmissionWait(t, ctx, conn, parent4, "sub-queued", "subagent_call",
+		`{"id":"sub-queued","kind":"subagent_call","name":"call_agent"}`, deadline)
+	queuedChild := insertSubagentChild(t, ctx, conn, parent4, "settle-child-queued", wait4, "queued", 0, true)
+	queuedChildRequest, err := db.GetRequestByID(ctx, queuedChild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childWaitID := insertQueuedWait(t, ctx, conn, queuedChildRequest, "child-approval", "tool_approval",
+		`{"id":"child-approval","kind":"tool_approval","arguments":{"command":"secret"}}`)
+	queuedGrandchild := insertSubagentChild(t, ctx, conn, queuedChildRequest, "settle-grandchild-queued",
+		childWaitID, "queued", 0, false)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: queuedChild, Status: "failed", Result: json.RawMessage(`{"status":"actor_failed"}`),
+		LastError: "actor unavailable",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var queuedStatus string
+	var queuedResult []byte
+	var queuedNext pgtype.Timestamptz
+	if err := conn.QueryRow(ctx, `SELECT status, result, dispatch_next_attempt_at FROM vela.agent_requests WHERE id=$1`, queuedChild).
+		Scan(&queuedStatus, &queuedResult, &queuedNext); err != nil || queuedStatus != "failed" || queuedNext.Valid {
+		t.Fatalf("queued child settle = status:%q next:%+v err:%v", queuedStatus, queuedNext, err)
+	}
+	childWait, err := getWaitByPending(t, ctx, conn, queuedChild, "child-approval")
+	if err != nil || childWait.State != "void" || !childWait.ClearedAt.Valid || displayHasArguments(childWait.Display) {
+		t.Fatalf("queued child wait after settle = %+v err=%v", childWait, err)
+	}
+	parentWait4, err := getWaitByPending(t, ctx, conn, parent4.ID, "sub-queued")
+	if err != nil || parentWait4.State != "resolved" || parentWait4.ResolutionKind.String != "error" {
+		t.Fatalf("queued child parent wait = %+v err=%v", parentWait4, err)
+	}
+	var queuedError struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(parentWait4.Resolution, &queuedError); err != nil ||
+		queuedError.Code != "cancelled" || queuedError.Message != "actor unavailable" {
+		t.Fatalf("queued child parent error payload = %s err=%v", parentWait4.Resolution, err)
+	}
+	var grandchildCancel pgtype.Timestamptz
+	if err := conn.QueryRow(ctx, `SELECT cancel_requested_at FROM vela.agent_requests WHERE id=$1`, queuedGrandchild).
+		Scan(&grandchildCancel); err != nil || !grandchildCancel.Valid {
+		t.Fatalf("queued child settlement did not record grandchild cancel intent: %+v err=%v", grandchildCancel, err)
 	}
 }
 
@@ -550,7 +652,8 @@ func TestReconcilerMirrorsPendingInputsAndSettles(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	request := createAdmittedRequest(t, ctx, db, conn, "reconciler-waits", 91)
 	runtime := &reconcilerTestRuntime{}
-	runtime.set(91, `{"status":"placed","state":"interrupted","seq":1,"pendingInputs":[{"id":"pi_1","kind":"tool_approval","name":"bash","arguments":{"command":"ls"}}]}`, "placed")
+	// Realistic current GET response: pendingInputs but no progress state/seq.
+	runtime.set(91, `{"status":"placed","pendingInputs":[{"id":"pi_1","kind":"tool_approval","name":"bash","arguments":{"command":"ls"}}]}`, "placed")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -563,40 +666,45 @@ func TestReconcilerMirrorsPendingInputsAndSettles(t *testing.T) {
 	})
 	var runtimeState pgtype.Text
 	var observedSeq pgtype.Int8
-	eventually(t, 5*time.Second, func() bool {
-		if err := conn.QueryRow(ctx, `SELECT runtime_state, observed_seq FROM vela.agent_requests WHERE id=$1`,
-			request.ID).Scan(&runtimeState, &observedSeq); err != nil {
-			return false
-		}
-		return runtimeState.Valid && runtimeState.String == "interrupted" && observedSeq.Valid && observedSeq.Int64 == 1
-	})
-	time.Sleep(30 * time.Millisecond)
+	if err := conn.QueryRow(ctx, `SELECT runtime_state, observed_seq FROM vela.agent_requests WHERE id=$1`,
+		request.ID).Scan(&runtimeState, &observedSeq); err != nil {
+		t.Fatal(err)
+	}
+	if runtimeState.Valid || observedSeq.Valid {
+		t.Fatalf("current GET without state/seq must leave cache NULL: %+v / %+v", runtimeState, observedSeq)
+	}
+	var beforeXmin string
+	if err := conn.QueryRow(ctx, `SELECT xmin::text FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&beforeXmin); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
 	var count int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1`, request.ID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("repeated reconciliation created %d waits err=%v, want 1", count, err)
 	}
+	var afterXmin string
+	if err := conn.QueryRow(ctx, `SELECT xmin::text FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&afterXmin); err != nil {
+		t.Fatal(err)
+	}
+	if afterXmin != beforeXmin {
+		t.Fatalf("repeated identical poll updated request row: xmin %s->%s", beforeXmin, afterXmin)
+	}
 
-	runtime.set(91, `{"status":"placed","state":"running","seq":2}`, "placed")
-	eventually(t, 5*time.Second, func() bool {
-		wait, err := getWaitByPending(t, ctx, conn, request.ID, "pi_1")
-		return err == nil && wait.State == "void" && wait.ClearedAt.Valid && !displayHasArguments(wait.Display)
-	})
-	eventually(t, 5*time.Second, func() bool {
-		var state pgtype.Text
-		var seq pgtype.Int8
-		err := conn.QueryRow(ctx, `SELECT runtime_state, observed_seq FROM vela.agent_requests WHERE id=$1`,
-			request.ID).Scan(&state, &seq)
-		return err == nil && state.String == "running" && seq.Int64 == 2
-	})
+	// Without seq, an empty pending observation must not auto-void an open wait.
+	runtime.set(91, `{"status":"placed"}`, "placed")
+	time.Sleep(50 * time.Millisecond)
+	wait, err := getWaitByPending(t, ctx, conn, request.ID, "pi_1")
+	if err != nil || wait.State != "open" || !displayHasArguments(wait.Display) {
+		t.Fatalf("empty no-seq observation auto-voided wait: %+v err=%v", wait, err)
+	}
 
 	runtime.set(91, `{"status":"done","answer":"ok"}`, "done")
 	eventually(t, 5*time.Second, func() bool {
 		current, err := db.GetRequestByID(ctx, request.ID)
 		return err == nil && current.Status == "completed"
 	})
-	// Terminal request must never create waits even if a stale pending is still present.
-	wait, err := getWaitByPending(t, ctx, conn, request.ID, "pi_1")
-	if err != nil || wait.State != "void" || !wait.ClearedAt.Valid {
+	wait, err = getWaitByPending(t, ctx, conn, request.ID, "pi_1")
+	if err != nil || wait.State != "void" || !wait.ClearedAt.Valid || displayHasArguments(wait.Display) {
 		t.Fatalf("wait after terminal = %+v err=%v", wait, err)
 	}
 }
@@ -688,3 +796,221 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 		t.Fatalf("request_waits constraints not usable after upgrade: %v", err)
 	}
 }
+
+func TestObserveRequestWithoutSeqDoesNotAutoVoid(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	request := createAdmittedRequest(t, ctx, db, conn, "observe-no-seq", 95)
+	observation := domain.RequestObservation{
+		RequestID: request.ID, SubmissionID: 95,
+		PendingInputs: []domain.PendingInput{
+			{ID: "pi_new", Kind: "tool_approval", Arguments: json.RawMessage(`{"command":"ls"}`)},
+		},
+	}
+	result, err := db.ObserveRequest(ctx, observation)
+	if err != nil || !result.Applied || len(result.Opened) != 1 {
+		t.Fatalf("observe pending: result=%+v err=%v", result, err)
+	}
+	// An older/concurrent empty observation without seq must not void the newer pending.
+	empty := domain.RequestObservation{RequestID: request.ID, SubmissionID: 95}
+	result, err = db.ObserveRequest(ctx, empty)
+	if err != nil || !result.Applied {
+		t.Fatalf("observe empty no-seq: result=%+v err=%v", result, err)
+	}
+	wait, err := getWaitByPending(t, ctx, conn, request.ID, "pi_new")
+	if err != nil || wait.State != "open" || !displayHasArguments(wait.Display) {
+		t.Fatalf("no-seq empty observation voided pending wait: %+v err=%v", wait, err)
+	}
+	// Re-observing the same pending is idempotent; no duplicate/reopen.
+	result, err = db.ObserveRequest(ctx, observation)
+	if err != nil || !result.Applied || len(result.Opened) != 0 {
+		t.Fatalf("repeat no-seq pending: result=%+v err=%v", result, err)
+	}
+	var count int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1`, request.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("wait count = %d err=%v, want 1", count, err)
+	}
+	// Explicit terminal settlement still cleans the wait.
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", Result: json.RawMessage(`{"status":"unknown_submission"}`),
+		LastError: "actor no longer has this submission",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wait, err = getWaitByPending(t, ctx, conn, request.ID, "pi_new")
+	if err != nil || wait.State != "void" || !wait.ClearedAt.Valid || displayHasArguments(wait.Display) {
+		t.Fatalf("terminal settle did not clean wait: %+v err=%v", wait, err)
+	}
+}
+
+func TestObserveRequestSeqVoidsOnlyOpenWaits(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	request := createAdmittedRequest(t, ctx, db, conn, "observe-void-range", 96)
+	deadline := time.Now().Add(time.Hour)
+	openWait := insertSubmissionWait(t, ctx, conn, request, "p-open", "tool_approval",
+		`{"id":"p-open","kind":"tool_approval","arguments":{"command":"ls"}}`, deadline)
+	var resolvedWait, deliveringWait uuid.UUID
+	if err := conn.QueryRow(ctx, `INSERT INTO vela.request_waits
+		(tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id, kind, state,
+		 deadline_at, resolution_kind, resolution)
+		VALUES ($1, $2, 'submission_input', $3, 96, 'p-resolved', 'tool_approval', 'resolved',
+		 $4, 'approve', '{"kind":"approve"}') RETURNING id`,
+		request.TenantID, request.AgentID, request.ID, deadline).Scan(&resolvedWait); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `INSERT INTO vela.request_waits
+		(tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id, kind, state,
+		 deadline_at, resolution_kind, resolution, claim_gen)
+		VALUES ($1, $2, 'submission_input', $3, 96, 'p-delivering', 'tool_approval', 'delivering',
+		 $4, 'approve', '{"kind":"approve"}', 1) RETURNING id`,
+		request.TenantID, request.AgentID, request.ID, deadline).Scan(&deliveringWait); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: request.ID, SubmissionID: 96, Seq: int64Ptr(1),
+	})
+	if err != nil || !result.Applied {
+		t.Fatalf("observe empty seq: result=%+v err=%v", result, err)
+	}
+	openRow, err := getWaitByPending(t, ctx, conn, request.ID, "p-open")
+	if err != nil || openRow.ID != openWait || openRow.State != "void" || !openRow.ClearedAt.Valid {
+		t.Fatalf("open wait after seq disappearance = %+v err=%v", openRow, err)
+	}
+	resolvedRow, err := getWaitByPending(t, ctx, conn, request.ID, "p-resolved")
+	if err != nil || resolvedRow.ID != resolvedWait || resolvedRow.State != "resolved" || resolvedRow.ClearedAt.Valid {
+		t.Fatalf("resolved wait must not be voided = %+v err=%v", resolvedRow, err)
+	}
+	deliveringRow, err := getWaitByPending(t, ctx, conn, request.ID, "p-delivering")
+	if err != nil || deliveringRow.ID != deliveringWait || deliveringRow.State != "delivering" || deliveringRow.ClearedAt.Valid {
+		t.Fatalf("delivering wait must not be voided = %+v err=%v", deliveringRow, err)
+	}
+}
+
+func TestObserveRequestIdenticalPollDoesNotUpdateOrNotify(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	request := createAdmittedRequest(t, ctx, db, conn, "observe-no-churn", 97)
+	observation := domain.RequestObservation{
+		RequestID: request.ID, SubmissionID: 97,
+		PendingInputs: []domain.PendingInput{{ID: "pi_1", Kind: "tool_approval", Arguments: json.RawMessage(`{"command":"ls"}`)}},
+	}
+	result, err := db.ObserveRequest(ctx, observation)
+	if err != nil || !result.Applied || len(result.Opened) != 1 {
+		t.Fatalf("first observe: result=%+v err=%v", result, err)
+	}
+	listener, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close(context.Background())
+	if _, err := listener.Exec(ctx, "LISTEN "+requestNotifyChannelForTest); err != nil {
+		t.Fatal(err)
+	}
+	var xminBefore, observedBefore string
+	var updatedBefore time.Time
+	if err := conn.QueryRow(ctx, `SELECT xmin::text, runtime_observed_at::text, updated_at
+		FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&xminBefore, &observedBefore, &updatedBefore); err != nil {
+		t.Fatal(err)
+	}
+	result, err = db.ObserveRequest(ctx, observation)
+	if err != nil || !result.Applied || len(result.Opened) != 0 {
+		t.Fatalf("repeat observe: result=%+v err=%v", result, err)
+	}
+	var xminAfter, observedAfter string
+	var updatedAfter time.Time
+	if err := conn.QueryRow(ctx, `SELECT xmin::text, runtime_observed_at::text, updated_at
+		FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&xminAfter, &observedAfter, &updatedAfter); err != nil {
+		t.Fatal(err)
+	}
+	if xminAfter != xminBefore || observedAfter != observedBefore || !updatedAfter.Equal(updatedBefore) {
+		t.Fatalf("identical poll changed request: xmin %s->%s observed %s->%s updated %v->%v",
+			xminBefore, xminAfter, observedBefore, observedAfter, updatedBefore, updatedAfter)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	_, waitErr := listener.WaitForNotification(waitCtx)
+	cancel()
+	if waitErr == nil {
+		t.Fatal("identical observation emitted a NOTIFY")
+	}
+
+	// A seq-only advance persists ordering metadata without bumping updated_at or notifying.
+	seqObservation := observation
+	seqObservation.Seq = int64Ptr(1)
+	if result, err := db.ObserveRequest(ctx, seqObservation); err != nil || !result.Applied {
+		t.Fatalf("seq-only observe: result=%+v err=%v", result, err)
+	}
+	var seq pgtype.Int8
+	if err := conn.QueryRow(ctx, `SELECT observed_seq, updated_at FROM vela.agent_requests WHERE id=$1`, request.ID).
+		Scan(&seq, &updatedAfter); err != nil {
+		t.Fatal(err)
+	}
+	if !seq.Valid || seq.Int64 != 1 || !updatedAfter.Equal(updatedBefore) {
+		t.Fatalf("seq-only observe state: seq=%+v updated=%v want %v", seq, updatedAfter, updatedBefore)
+	}
+	waitCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+	_, waitErr = listener.WaitForNotification(waitCtx)
+	cancel()
+	if waitErr == nil {
+		t.Fatal("internal observation-only update emitted a NOTIFY")
+	}
+}
+
+func TestTerminalWritersRouteThroughSettleRequest(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted := createAdmittedRequest(t, ctx, db, conn, "terminal-admitted", 98)
+	insertSubmissionWait(t, ctx, conn, admitted, "admitted-wait", "tool_approval",
+		`{"id":"admitted-wait","kind":"tool_approval","arguments":{"command":"secret"}}`, time.Now().Add(time.Hour))
+	queued, created, err := db.CreateRequest(ctx, "integration", agentID, "terminal-queued", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create queued: created=%v err=%v", created, err)
+	}
+	insertQueuedWait(t, ctx, conn, queued, "queued-wait", "tool_approval",
+		`{"id":"queued-wait","kind":"tool_approval","arguments":{"command":"secret"}}`)
+	settled, err := db.FailBindingRequests(ctx, admitted.BindingID,
+		json.RawMessage(`{"status":"actor_failed","reason":"actor_lost"}`), "actor lost")
+	if err != nil || settled != 2 {
+		t.Fatalf("FailBindingRequests settled=%d err=%v, want 2", settled, err)
+	}
+	for _, item := range []struct {
+		request domain.Request
+		pending string
+	}{
+		{admitted, "admitted-wait"},
+		{queued, "queued-wait"},
+	} {
+		current, err := db.GetRequestByID(ctx, item.request.ID)
+		if err != nil || current.Status != "failed" || current.DispatchNextAttemptAt != nil {
+			t.Fatalf("binding failure request %s = %+v err=%v", item.pending, current, err)
+		}
+		wait, err := getWaitByPending(t, ctx, conn, item.request.ID, item.pending)
+		if err != nil || wait.State != "void" || !wait.ClearedAt.Valid || displayHasArguments(wait.Display) {
+			t.Fatalf("binding failure wait %s = %+v err=%v", item.pending, wait, err)
+		}
+	}
+
+	queued2, created, err := db.CreateRequest(ctx, "integration", agentID, "terminal-queued-2", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create queued2: created=%v err=%v", created, err)
+	}
+	insertQueuedWait(t, ctx, conn, queued2, "queued-wait-2", "tool_approval",
+		`{"id":"queued-wait-2","kind":"tool_approval","arguments":{"command":"secret"}}`)
+	if err := db.MarkQueuedFailed(ctx, queued2.ID, "dispatch failed"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.GetRequestByID(ctx, queued2.ID)
+	if err != nil || current.Status != "failed" || len(current.Result) != 0 ||
+		current.LastError == nil || *current.LastError != "dispatch failed" || current.DispatchNextAttemptAt != nil {
+		t.Fatalf("MarkQueuedFailed request = %+v err=%v", current, err)
+	}
+	wait, err := getWaitByPending(t, ctx, conn, queued2.ID, "queued-wait-2")
+	if err != nil || wait.State != "void" || !wait.ClearedAt.Valid || displayHasArguments(wait.Display) {
+		t.Fatalf("MarkQueuedFailed wait = %+v err=%v", wait, err)
+	}
+	if err := db.MarkQueuedFailed(ctx, queued2.ID, "again"); err == nil {
+		t.Fatal("second queued->failed transition succeeded")
+	}
+}
+
+const requestNotifyChannelForTest = "vela_requests"

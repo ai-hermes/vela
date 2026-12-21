@@ -306,11 +306,8 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
 	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
-		if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
-			BindingID: row.ActiveBindingID.UUID,
-			Result:    failureResult("actor_replaced"),
-			LastError: pgtype.Text{String: "aggregate actor replaced", Valid: true},
-		}); err != nil {
+		if _, err := settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+			failureResult("actor_replaced"), "aggregate actor replaced"); err != nil {
 			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", err)
 		}
 	}
@@ -451,17 +448,27 @@ func (s *Store) UpdateAggregateEgressHash(ctx context.Context, tenantID string, 
 	})
 }
 
-// FailBindingRequests marks queued/admitted requests pinned to a binding as
-// failed with a sanitized actor_failed result. The UPDATE trigger notifies SSE
-// subscribers.
+// FailBindingRequests settles queued/admitted requests pinned to a binding as
+// failed through the single SettleRequest transition so waits are cleaned and
+// parent/cancel propagation stays consistent.
 func (s *Store) FailBindingRequests(ctx context.Context, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
 	if len(result) == 0 {
 		result = failureResult("actor_failed")
 	}
-	return s.queries.FailBindingRequests(ctx, db.FailBindingRequestsParams{
-		BindingID: bindingID, Result: result,
-		LastError: pgtype.Text{String: lastError, Valid: true},
-	})
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("begin fail binding requests transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	settled, err := settleBindingRequestsTx(ctx, q, bindingID, result, lastError)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit fail binding requests: %w", err)
+	}
+	return settled, nil
 }
 
 func (s *Store) AggregateHasInFlight(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (bool, error) {
@@ -579,11 +586,8 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	newName := domain.DedicatedActorNameForGeneration(
 		agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, newGeneration)
 	if row.ActiveBindingID.Valid {
-		if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
-			BindingID: row.ActiveBindingID.UUID,
-			Result:    failureResult("aggregate_reset"),
-			LastError: pgtype.Text{String: "aggregate reset", Valid: true},
-		}); err != nil {
+		if _, err := settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+			failureResult("aggregate_reset"), "aggregate reset"); err != nil {
 			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", err)
 		}
 	}
@@ -624,11 +628,8 @@ func (s *Store) MarkAggregateBindingLost(ctx context.Context, tenantID string, a
 	if rows == 0 {
 		return 0, nil
 	}
-	if _, err := q.FailBindingRequests(ctx, db.FailBindingRequestsParams{
-		BindingID: bindingID,
-		Result:    failureResult(resultReason),
-		LastError: pgtype.Text{String: message, Valid: true},
-	}); err != nil {
+	if _, err := settleBindingRequestsTx(ctx, q, bindingID,
+		failureResult(resultReason), message); err != nil {
 		return 0, fmt.Errorf("fail lost binding requests: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

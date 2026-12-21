@@ -388,16 +388,9 @@ func (s *Store) RecordDispatchFailure(ctx context.Context, id uuid.UUID, message
 }
 
 func (s *Store) MarkQueuedFailed(ctx context.Context, id uuid.UUID, message string) error {
-	rows, err := s.queries.MarkQueuedFailed(ctx, db.MarkQueuedFailedParams{
-		ID: id, LastError: pgtype.Text{String: message, Valid: true},
+	return s.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: id, Status: "failed", LastError: message,
 	})
-	if err != nil {
-		return err
-	}
-	if rows != 1 {
-		return fmt.Errorf("request %s cannot be failed from queued", id)
-	}
-	return nil
 }
 
 func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {

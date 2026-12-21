@@ -23,33 +23,37 @@ const (
 	maxWaitDisplayBytes = 16 << 10
 )
 
-// ObserveRequest applies one ordered GET /submissions/:id observation. It is
-// idempotent by (request_uuid, pending_id) and discards stale observations
-// when the runtime exposes a progress seq.
-func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestObservation) (bool, error) {
+// ObserveRequest applies one GET /submissions/:id observation. It is
+// idempotent by (request_uuid, pending_id). When the runtime exposes a
+// progress seq, older observations are discarded and waits missing from the
+// authoritative pending set are voided; without seq (current runtime GET),
+// missing pending ids never auto-void existing waits because a concurrent
+// older empty observation could otherwise remove a newer pending.
+func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return false, err
+		return domain.ObservationResult{}, fmt.Errorf("begin observation transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 	request, err := q.GetRequestForWaitUpdate(ctx, observation.RequestID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return domain.ObservationResult{}, nil
 	}
 	if err != nil {
-		return false, err
+		return domain.ObservationResult{}, fmt.Errorf("lock request for observation: %w", err)
 	}
 	if request.Status != "admitted" || !request.ActorSubmissionID.Valid ||
 		request.ActorSubmissionID.Int64 != observation.SubmissionID || request.CancelRequestedAt.Valid {
-		return false, nil
+		return domain.ObservationResult{}, nil
 	}
 	if observation.Seq != nil && request.ObservedSeq.Valid && *observation.Seq < request.ObservedSeq.Int64 {
-		return false, nil
+		return domain.ObservationResult{}, nil
 	}
 	now := time.Now().UTC()
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
 	seen := make(map[string]struct{}, len(observation.PendingInputs))
+	opened := make([]domain.OpenedWait, 0)
 	var inserted int64
 	for _, pending := range observation.PendingInputs {
 		if pending.ID == "" {
@@ -66,9 +70,9 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		}
 		display, marshalErr := marshalWaitDisplay(pending)
 		if marshalErr != nil {
-			return false, marshalErr
+			return domain.ObservationResult{}, marshalErr
 		}
-		rows, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
+		waitID, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
 			SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
 			Name:       nullableText(pending.Name),
@@ -76,64 +80,95 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			Display:    display,
 			DeadlineAt: pgtype.Timestamptz{Time: waitDeadline(pending, now), Valid: true},
 		})
-		if insertErr != nil {
-			return false, fmt.Errorf("open submission wait: %w", insertErr)
+		if errors.Is(insertErr, pgx.ErrNoRows) {
+			continue
 		}
-		inserted += rows
+		if insertErr != nil {
+			return domain.ObservationResult{}, fmt.Errorf("open submission wait: %w", insertErr)
+		}
+		inserted++
+		opened = append(opened, domain.OpenedWait{
+			ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
+		})
 	}
-	voided, err := q.VoidMissingSubmissionWaits(ctx, db.VoidMissingSubmissionWaitsParams{
-		RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
-	})
-	if err != nil {
-		return false, fmt.Errorf("void missing submission waits: %w", err)
+	var voided, cleared int64
+	if observation.Seq != nil {
+		voided, err = q.VoidMissingSubmissionWaits(ctx, db.VoidMissingSubmissionWaitsParams{
+			RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
+		})
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("void missing submission waits: %w", err)
+		}
+		cleared, err = q.ClearMissingSubmissionWaits(ctx, db.ClearMissingSubmissionWaitsParams{
+			RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
+		})
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
+		}
 	}
-	cleared, err := q.ClearMissingSubmissionWaits(ctx, db.ClearMissingSubmissionWaitsParams{
-		RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
-	})
-	if err != nil {
-		return false, fmt.Errorf("clear missing submission waits: %w", err)
+	runtimeState := normalizeRuntimeState(observation.RuntimeState)
+	stateChanged := runtimeState != "" &&
+		(!request.RuntimeState.Valid || request.RuntimeState.String != runtimeState)
+	seqChanged := observation.Seq != nil &&
+		(!request.ObservedSeq.Valid || request.ObservedSeq.Int64 != *observation.Seq)
+	waitChanged := inserted > 0 || voided > 0 || cleared > 0
+	result := domain.ObservationResult{Applied: true, Opened: opened}
+	if !waitChanged && !stateChanged && !seqChanged {
+		// Nothing changed: leave the request row untouched so SSE is not woken.
+		return result, nil
 	}
-	stateChanged := observation.RuntimeState != "" &&
-		(!request.RuntimeState.Valid || request.RuntimeState.String != observation.RuntimeState)
-	touch := inserted > 0 || voided > 0 || cleared > 0 || stateChanged
 	var seq pgtype.Int8
 	if observation.Seq != nil {
 		seq = pgtype.Int8{Int64: *observation.Seq, Valid: true}
 	}
 	if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
-		ID: observation.RequestID, RuntimeState: observation.RuntimeState,
-		ObservedSeq: seq, Touch: touch,
+		ID: observation.RequestID, RuntimeState: runtimeState,
+		ObservedSeq: seq, Touch: waitChanged,
 	}); err != nil {
-		return false, fmt.Errorf("record request observation: %w", err)
+		return domain.ObservationResult{}, fmt.Errorf("record request observation: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return domain.ObservationResult{}, fmt.Errorf("commit observation: %w", err)
 	}
-	return true, nil
+	return result, nil
 }
 
-// SettleRequest is the single terminal transition for admitted requests (I6):
-// it settles the request, voids and cleans its waits, resolves the parent wait
-// (if any), and records cancel intent on non-terminal child requests.
+// SettleRequest is the single terminal transition for queued and admitted
+// requests (I6): it settles the request, voids and cleans its waits, resolves
+// the parent wait (if any), and records cancel intent on non-terminal child
+// requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
-	if input.Status != "completed" && input.Status != "failed" {
-		return fmt.Errorf("invalid settle status %q", input.Status)
-	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return err
+		return fmt.Errorf("begin settle transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	if err := settleRequestTx(ctx, q, input); err != nil {
 		return err
 	}
-	if request.Status != "admitted" {
-		return nil
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit settle request %s: %w", input.ID, err)
+	}
+	return nil
+}
+
+func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+	if input.Status != "completed" && input.Status != "failed" {
+		return fmt.Errorf("invalid settle status %q", input.Status)
+	}
+	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("settle request %s: request not found", input.ID)
+	}
+	if err != nil {
+		return fmt.Errorf("lock request %s for settle: %w", input.ID, err)
+	}
+	if request.Status != "queued" && request.Status != "admitted" {
+		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	if input.Status == "completed" && request.Status != "admitted" {
+		return fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
 	}
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
@@ -143,29 +178,29 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		ID: input.ID, Status: input.Status, Result: input.Result, LastError: lastError,
 	})
 	if err != nil {
-		return fmt.Errorf("settle request: %w", err)
+		return fmt.Errorf("settle request %s: %w", input.ID, err)
 	}
 	if rows != 1 {
 		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
-		return fmt.Errorf("void request waits: %w", err)
+		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
 		kind, payload, err := parentWaitResolution(input, request)
 		if err != nil {
-			return err
+			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
 		}
 		resolved, err := q.ResolveParentWait(ctx, db.ResolveParentWaitParams{
 			ID: request.ParentWaitID.UUID, ResolutionKind: kind, Resolution: payload,
 			ResolvedBy: pgtype.Text{String: input.ID.String(), Valid: true},
 		})
 		if err != nil {
-			return fmt.Errorf("resolve parent wait: %w", err)
+			return fmt.Errorf("resolve parent wait for request %s: %w", input.ID, err)
 		}
 		if resolved > 0 && request.ParentRequestID.Valid {
 			if _, err := q.TouchRequestUpdatedAt(ctx, request.ParentRequestID.UUID); err != nil {
-				return fmt.Errorf("touch parent request: %w", err)
+				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
 			}
 		}
 	}
@@ -173,19 +208,42 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		ParentRequestID: input.ID,
 		CancelReason:    pgtype.Text{String: "parent_settled", Valid: true},
 	}); err != nil {
-		return fmt.Errorf("cancel child requests: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
+		return fmt.Errorf("cancel child requests of %s: %w", input.ID, err)
 	}
 	return nil
+}
+
+func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
+	if err != nil {
+		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
+	}
+	var settled int64
+	for _, id := range ids {
+		if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
+			ID: id, Status: "failed", Result: result, LastError: lastError,
+		}); err != nil {
+			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
+		}
+		settled++
+	}
+	return settled, nil
+}
+
+func normalizeRuntimeState(value string) string {
+	switch value {
+	case "running", "waiting", "interrupted":
+		return value
+	default:
+		return ""
+	}
 }
 
 // ResolveWait performs the first-writer-wins open -> resolved transition.
 func (s *Store) ResolveWait(ctx context.Context, params domain.ResolveWaitParams) (bool, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("begin wait resolution transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
@@ -210,7 +268,7 @@ func (s *Store) ResolveWait(ctx context.Context, params domain.ResolveWaitParams
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return false, fmt.Errorf("commit wait resolution: %w", err)
 	}
 	return true, nil
 }
@@ -222,7 +280,7 @@ func (s *Store) LookupWaitReceipt(ctx context.Context, requestUUID uuid.UUID, ke
 		RequestUUID: requestUUID, ResolutionKey: pgtype.Text{String: key, Valid: true},
 	})
 	if err != nil {
-		return domain.RequestWait{}, err
+		return domain.RequestWait{}, fmt.Errorf("lookup wait receipt: %w", err)
 	}
 	return waitFromDB(row), nil
 }
@@ -232,7 +290,7 @@ func (s *Store) LookupWaitReceipt(ctx context.Context, requestUUID uuid.UUID, ke
 func (s *Store) VoidWait(ctx context.Context, id uuid.UUID, source string) (bool, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("begin void wait transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
@@ -244,13 +302,13 @@ func (s *Store) VoidWait(ctx context.Context, id uuid.UUID, source string) (bool
 		return false, nil
 	}
 	if err := touchRequestForWait(ctx, q, id); err != nil {
-		return false, err
+		return false, fmt.Errorf("touch request for voided wait: %w", err)
 	}
 	if err := cancelWaitChild(ctx, q, id, "parent_wait_void"); err != nil {
-		return false, err
+		return false, fmt.Errorf("cancel child of voided wait: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return false, fmt.Errorf("commit void wait: %w", err)
 	}
 	return true, nil
 }
@@ -273,13 +331,13 @@ func (s *Store) CleanupWait(ctx context.Context, id uuid.UUID) (bool, error) {
 		return false, nil
 	}
 	if err := touchRequestForWait(ctx, q, id); err != nil {
-		return false, err
+		return false, fmt.Errorf("touch request for cleaned wait: %w", err)
 	}
 	if err := cancelWaitChild(ctx, q, id, "parent_wait_void"); err != nil {
-		return false, err
+		return false, fmt.Errorf("cancel child of cleaned wait: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return false, fmt.Errorf("commit cleanup wait: %w", err)
 	}
 	return true, nil
 }
@@ -287,7 +345,7 @@ func (s *Store) CleanupWait(ctx context.Context, id uuid.UUID) (bool, error) {
 func (s *Store) GetWait(ctx context.Context, id uuid.UUID) (domain.RequestWait, error) {
 	row, err := s.queries.GetWait(ctx, id)
 	if err != nil {
-		return domain.RequestWait{}, err
+		return domain.RequestWait{}, fmt.Errorf("get wait %s: %w", id, err)
 	}
 	return waitFromDB(row), nil
 }
@@ -324,15 +382,42 @@ func touchRequestForWait(ctx context.Context, q *db.Queries, id uuid.UUID) error
 func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow) (string, []byte, error) {
 	if input.Status == "completed" {
 		payload := map[string]json.RawMessage{"output": json.RawMessage("null")}
-		var document map[string]json.RawMessage
+		var document struct {
+			AnswerEntry *struct {
+				Model []struct {
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"model"`
+			} `json:"answerEntry"`
+			Answer json.RawMessage `json:"answer"`
+			Usage  json.RawMessage `json:"usage"`
+		}
 		if err := json.Unmarshal(input.Result, &document); err == nil {
-			if answer, ok := document["answer"]; ok && !isJSONNull(answer) {
-				payload["output"] = answer
-			} else if entry, ok := document["answerEntry"]; ok && !isJSONNull(entry) {
-				payload["output"] = entry
+			if document.AnswerEntry != nil {
+				var text strings.Builder
+				for _, message := range document.AnswerEntry.Model {
+					for _, content := range message.Content {
+						if content.Type == "text" {
+							text.WriteString(content.Text)
+						}
+					}
+				}
+				raw, marshalErr := json.Marshal(text.String())
+				if marshalErr != nil {
+					return "", nil, marshalErr
+				}
+				payload["output"] = raw
+			} else if answer, ok := decodeJSONString(document.Answer); ok {
+				raw, marshalErr := json.Marshal(answer)
+				if marshalErr != nil {
+					return "", nil, marshalErr
+				}
+				payload["output"] = raw
 			}
-			if usage, ok := document["usage"]; ok && !isJSONNull(usage) {
-				payload["usage"] = usage
+			if !isJSONNull(document.Usage) {
+				payload["usage"] = document.Usage
 			}
 		}
 		raw, err := json.Marshal(payload)
@@ -354,6 +439,17 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 		return "", nil, err
 	}
 	return "error", raw, nil
+}
+
+func decodeJSONString(raw json.RawMessage) (string, bool) {
+	if isJSONNull(raw) {
+		return "", false
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", false
+	}
+	return text, true
 }
 
 func waitDeadline(pending domain.PendingInput, now time.Time) time.Time {

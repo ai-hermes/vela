@@ -23,6 +23,7 @@ type reconcileStoreStub struct {
 	completed []uuid.UUID
 	failed    []failedRecord
 	observed  []domain.RequestObservation
+	opened    []domain.OpenedWait
 }
 
 type failedRecord struct {
@@ -40,11 +41,11 @@ func (s *reconcileStoreStub) ListAdmitted(_ context.Context, after uuid.UUID, li
 	}
 	return result, nil
 }
-func (s *reconcileStoreStub) ObserveRequest(_ context.Context, observation domain.RequestObservation) (bool, error) {
+func (s *reconcileStoreStub) ObserveRequest(_ context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.observed = append(s.observed, observation)
-	return true, nil
+	return domain.ObservationResult{Applied: true, Opened: append([]domain.OpenedWait(nil), s.opened...)}, nil
 }
 func (s *reconcileStoreStub) SettleRequest(_ context.Context, input domain.SettleRequestInput) error {
 	s.mu.Lock()
@@ -318,13 +319,13 @@ func TestOversizeResponseFailsRequestAndContinuesBinding(t *testing.T) {
 	}
 }
 
-func TestReconcilerObservesPendingInputsBeforeWaiting(t *testing.T) {
+func TestReconcilerObservesPendingInputsFromCurrentGET(t *testing.T) {
 	binding := uuid.New()
 	requests := admitted(binding, 41)
 	store := &reconcileStoreStub{}
 	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
 		41: {
-			raw:    `{"status":"placed","state":"interrupted","seq":7,"pendingInputs":[{"id":"pi_1","kind":"tool_approval","callId":"call_1","name":"bash","arguments":{"command":"ls"},"summary":"approve","expiresAt":1700000000000}]}`,
+			raw:    `{"status":"placed","pendingInputs":[{"id":"pi_1","kind":"tool_approval","callId":"call_1","name":"bash","arguments":{"command":"ls"},"summary":"approve","expiresAt":1700000000000}]}`,
 			status: "placed",
 		},
 	}}
@@ -337,7 +338,7 @@ func TestReconcilerObservesPendingInputsBeforeWaiting(t *testing.T) {
 	}
 	observation := store.observed[0]
 	if observation.RequestID != requests[0].ID || observation.SubmissionID != 41 ||
-		observation.RuntimeState != "interrupted" || observation.Seq == nil || *observation.Seq != 7 {
+		observation.RuntimeState != "" || observation.Seq != nil {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
 	if len(observation.PendingInputs) != 1 {
@@ -351,6 +352,32 @@ func TestReconcilerObservesPendingInputsBeforeWaiting(t *testing.T) {
 	}
 	if len(store.completed) != 0 || len(store.failed) != 0 {
 		t.Fatal("pending submission was settled")
+	}
+}
+
+// Synthetic GET response with progress state/seq, which the current runtime
+// does not return from GET /submissions/:id yet. Kept to verify forward-safe
+// parsing when a runtime includes them.
+func TestReconcilerUsesExplicitProgressStateAndSeqWhenProvided(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 42)
+	store := &reconcileStoreStub{}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		42: {
+			raw:    `{"status":"placed","state":"interrupted","seq":7,"pendingInputs":[{"id":"pi_1","kind":"tool_approval"}]}`,
+			status: "placed",
+		},
+	}}
+	r := newTestReconciler(store, runtime)
+
+	r.reconcileGroup(context.Background(), requests)
+
+	if len(store.observed) != 1 {
+		t.Fatalf("observed %d observations, want 1", len(store.observed))
+	}
+	observation := store.observed[0]
+	if observation.RuntimeState != "interrupted" || observation.Seq == nil || *observation.Seq != 7 {
+		t.Fatalf("unexpected observation: %+v", observation)
 	}
 }
 
@@ -370,11 +397,50 @@ func TestReconcilerObservesAbsentPendingInputsAndSkipsTerminal(t *testing.T) {
 		t.Fatalf("observed %d observations, want 1", len(store.observed))
 	}
 	observation := store.observed[0]
-	if observation.RequestID != requests[0].ID || observation.RuntimeState != "placed" ||
+	if observation.RequestID != requests[0].ID || observation.RuntimeState != "" ||
 		len(observation.PendingInputs) != 0 || observation.Seq != nil {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
 	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {
 		t.Fatalf("terminal request not completed: %+v", store.completed)
+	}
+}
+
+func TestReconcilerAuditsOpenedWaitsWithoutArguments(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 61)
+	requests[0].TenantID = "tenant-a"
+	requests[0].AgentID = uuid.New()
+	waitID := uuid.New()
+	store := &reconcileStoreStub{opened: []domain.OpenedWait{{
+		ID: waitID, PendingID: "pi_secret", Kind: "tool_approval", Name: "bash",
+	}}}
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		61: {
+			raw:    `{"status":"placed","pendingInputs":[{"id":"pi_secret","kind":"tool_approval","name":"bash","arguments":{"command":"secret-argument-value"}}]}`,
+			status: "placed",
+		},
+	}}
+	var logs strings.Builder
+	r := &Reconciler{
+		Store: store, Resolver: fixedRuntimeResolver{runtime},
+		Interval: time.Millisecond, Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	}
+
+	r.reconcileGroup(context.Background(), requests)
+
+	output := logs.String()
+	for _, want := range []string{
+		`"audit":true`, `"audit_event":"request.wait.open"`, `"audit_result":"success"`,
+		`"tenant_id":"tenant-a"`, `"agent_id":"` + requests[0].AgentID.String() + `"`,
+		`"request_id":"` + requests[0].ID.String() + `"`, `"wait_id":"` + waitID.String() + `"`,
+		`"pending_id":"pi_secret"`, `"kind":"tool_approval"`, `"name":"bash"`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("audit log missing %s: %s", want, output)
+		}
+	}
+	if strings.Contains(output, "secret-argument-value") || strings.Contains(output, "arguments") {
+		t.Fatalf("audit log leaked wait arguments: %s", output)
 	}
 }

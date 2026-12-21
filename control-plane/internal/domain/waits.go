@@ -32,8 +32,25 @@ type RequestObservation struct {
 	PendingInputs []PendingInput
 }
 
+// OpenedWait describes one wait newly created by a runtime observation so the
+// reconciler can audit it without logging display arguments.
+type OpenedWait struct {
+	ID        uuid.UUID
+	PendingID string
+	Kind      string
+	Name      string
+}
+
+// ObservationResult reports whether an observation was applied and which
+// waits it opened.
+type ObservationResult struct {
+	Applied bool
+	Opened  []OpenedWait
+}
+
 // SettleRequestInput is the single terminal transition input (I6). Status is
-// completed or failed; LastError is ignored for completed.
+// completed or failed; LastError is ignored for completed. Completed requires
+// an admitted request; failed settles both queued and admitted requests.
 type SettleRequestInput struct {
 	ID        uuid.UUID
 	Status    string

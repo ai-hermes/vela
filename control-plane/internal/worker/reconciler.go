@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
@@ -16,7 +17,7 @@ import (
 
 type ReconcileStore interface {
 	ListAdmitted(context.Context, uuid.UUID, int) ([]domain.Request, error)
-	ObserveRequest(context.Context, domain.RequestObservation) (bool, error)
+	ObserveRequest(context.Context, domain.RequestObservation) (domain.ObservationResult, error)
 	SettleRequest(context.Context, domain.SettleRequestInput) error
 }
 
@@ -236,7 +237,7 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		default:
 			// Non-terminal (queued/placed/interrupted/etc.): mirror pendingInputs
 			// and runtime state before deciding to keep waiting.
-			r.observe(ctx, logger, request, result, status)
+			r.observe(ctx, logger, request, result)
 		}
 	}
 }
@@ -251,7 +252,7 @@ func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request doma
 	}
 }
 
-func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request domain.Request, raw json.RawMessage, status string) {
+func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request domain.Request, raw json.RawMessage) {
 	if request.ActorSubmissionID == nil {
 		return
 	}
@@ -266,21 +267,35 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		return
 	}
 	// GET /submissions/:id today exposes the v1 status plus pendingInputs; the
-	// progress state/seq are only present if a runtime includes them. Never
-	// infer "interrupted" from pendingInputs itself (v2 §4.1/Q9).
-	runtimeState := view.State
-	if runtimeState == "" {
-		if view.Status != "" {
-			runtimeState = view.Status
-		} else {
-			runtimeState = status
-		}
+	// progress state/seq are only present if a runtime includes them. Only an
+	// explicit progress state is cached; never infer "interrupted" from
+	// pendingInputs or copy v1 status values such as "placed" (v2 §4.1/Q9).
+	runtimeState := ""
+	switch view.State {
+	case "running", "waiting", "interrupted":
+		runtimeState = view.State
 	}
-	if _, err := r.Store.ObserveRequest(ctx, domain.RequestObservation{
+	result, err := r.Store.ObserveRequest(ctx, domain.RequestObservation{
 		RequestID: request.ID, SubmissionID: *request.ActorSubmissionID,
 		Seq: view.Seq, RuntimeState: runtimeState, PendingInputs: view.PendingInputs,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Error("record runtime observation", "request_id", request.ID, "error", err)
+		return
+	}
+	for _, opened := range result.Opened {
+		attrs := []any{
+			"tenant_id", request.TenantID,
+			"agent_id", request.AgentID.String(),
+			"request_id", request.ID.String(),
+			"wait_id", opened.ID.String(),
+			"pending_id", opened.PendingID,
+			"kind", opened.Kind,
+		}
+		if opened.Name != "" {
+			attrs = append(attrs, "name", opened.Name)
+		}
+		audit.Log(logger, "request.wait.open", audit.ResultSuccess, attrs...)
 	}
 }
 
