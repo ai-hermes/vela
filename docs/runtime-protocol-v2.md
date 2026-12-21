@@ -456,7 +456,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - runtime 若能获知当前已物化配置的 digest，必须校验一致，不一致 → `409 {"error":"config
   mismatch"}`，防止旧配置执行新请求；不能获知则仅记录与回显（用于审计与回滚定位）。
 - 生效边界：配置切换只发生在 submission 之间，不改变已 admitted 的 run。
-- 重复 `requestId`：返回既有 submission，`config` 以首次 admission 为准（`echo` 模式不比较/不覆盖；`verify` 模式落地时再定义冲突语义）。
+- 重复 `requestId`：先按 `requestId` 去重，命中即返回既有 submission，`config` 以首次 admission 为准；`echo` 与 `verify` 都不比较、不覆盖，也不返回 `409`。`verify` 的 digest 校验只作用于新 admission（避免已在旧配置下运行的请求因配置切换后的重试被误判失败）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
@@ -587,7 +587,7 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
    `pendingInputs` 与休眠前一致 → `/input` 恢复并完成。running 时 `prepare-sleep` 仍 `409`。
 6. **input / message**：busy 时 `steer`/`followUp`；idle 行为符合 §6；`clarification` 带 `target`。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
-8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下 digest 不一致 `409`；
+8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
    `artifacts` 形状与上限。
 9. **兼容**：v1 消费方对 v2 runtime 行为不变；未知字段被忽略；`/capabilities` 声明与实际行为一致。
 
@@ -645,6 +645,9 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
   `subagent_call` 64 KiB、其它 8 KiB（§4.1）；`/input` `payload` ≤256 KiB，超出 `413`（§4.2）；
   控制面 `/input` 可异步 `202 delivery:"queued"`（§4.3）；控制面可在 pending 生命周期内镜像原文，
   终结即清空（§11）。
+- **J `verify` 下重复 `requestId`（2026-12-21）**：幂等优先，返回既有 submission，不做 digest 校验；
+  校验只作用于新 admission（§7.3）。重试携带不同 `config` 是否视为错误，留待 `AgentConfigRevision`
+  设计时以收紧方式追加。
 
 ### 需要拍板
 
