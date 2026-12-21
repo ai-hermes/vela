@@ -272,8 +272,12 @@ approval 工具 fail-closed；capabilities 不新增 `approvals`/`subagentCalls`
   并发写同一状态目录；多进程需要未来的 PG `SessionStore` 事务（`storage.ts` 已预留接口）。
 - **环境变量**：`VELA_DURABLE_PENDING`（默认 false，开启上述行为与 framework `/input` 方法）、
   `VELA_APPROVAL_TOOLS`（需审批本地工具列表）；`VELA_STATE_DIR` 下的状态目录需位于持久卷
-  （集群 ActorTemplate `runtime-openai-v9` 已挂载 `durableDir` 到 `/var/lib/vela-state`）。
-  `capabilities().suspend` 保持既有 `true`，不因挂载点/设备启发式变化。
+  （运维上依赖 ActorTemplate `runtime-openai-v9` 将 `durableDir` 挂载到 `/var/lib/vela-state`
+  并设置 `VELA_STATE_DIR`）。
+- **Q4 声明冲突说明**：实现保持 `capabilities().suspend === true`（v1 声明不变），**不做**运行时
+  挂载点/设备自检，也不根据状态目录是否位于持久卷动态修改能力声明。`docs/runtime-durable-pending.md`
+  的 Q4 仍标记为「待确认」（本 PR 不改该设计稿）；Q4 的设计稿更新留给 doc owner，这里仅记录运维上
+  已由 `runtime-openai-v9` 的 durableDir / `VELA_STATE_DIR` 确认。
 
 ---
 
@@ -503,7 +507,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `images` | `false` | `read` 只返回文本 |
 | `usage` | `true` | `state.usage` 持久化 |
 | `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"`；close 走 `shutdown` |
-| `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。Q4 由 ActorTemplate durable volume 保证，不用设备启发式改声明 |
+| `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。**不做运行时设备自检**；持久性依赖 ActorTemplate `runtime-openai-v9` durableDir + `VELA_STATE_DIR`。设计稿 Q4 仍为「待确认」，更新留给 doc owner（与实现声明的已知文档冲突） |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级（开关关闭 `interrupted`+reason；开启 `unanswered`+reason），工具 at-least-once |
 | `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
 | `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |

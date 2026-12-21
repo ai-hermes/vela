@@ -1889,9 +1889,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     // the decision + schedule registration are atomic with cancel/resume claim.
     return serial(async () => {
       readyConfig();
-      if (state !== "ready") readyConfig();
       return withSubmissionLock(submissionId, async () => {
-        if (state !== "ready") readyConfig();
         const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
         if (conversationId === undefined) throw new NotFoundError();
         const store = conversationStore(conversationId);
@@ -1901,15 +1899,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
         const digest = inputDigest(target, request.kind, request.payload);
         if (options.beforeInputCommit) await options.beforeInputCommit(submissionId);
-        if (state !== "ready") readyConfig();
         for (let attempt = 0; attempt < 64; attempt += 1) {
           const current = await readCheckpointCompat(store, record);
-          if (current !== undefined) {
-            const receipt = current.receipts[request.idempotencyKey];
-            if (receipt !== undefined) {
-              if (receipt.digest === digest) return { inputId: receipt.inputId };
-              throw new AdapterHttpError(409, "idempotency key conflict");
-            }
+          if (
+            current !== undefined &&
+            Object.prototype.hasOwnProperty.call(current.receipts, request.idempotencyKey)
+          ) {
+            const receipt = current.receipts[request.idempotencyKey]!;
+            if (receipt.digest === digest) return { inputId: receipt.inputId };
+            throw new AdapterHttpError(409, "idempotency key conflict");
           }
           if (request.kind === "message" && target === undefined) {
             throw new BadRequestError("message input is not supported");
@@ -1943,22 +1941,24 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const allDecided = nextPending.every((entry) => entry.decision !== null);
           const nextPhase: CheckpointPhase =
             current.phase === "waiting" ? (allDecided ? "ready_to_resume" : "waiting") : current.phase;
+          const receiptEntry = {
+            pendingId: pending.id,
+            kind: request.kind,
+            idempotencyKey: request.idempotencyKey,
+            digest,
+            inputId,
+            outcome: "accepted",
+            at,
+          };
+          const nextReceipts = Object.fromEntries([
+            ...Object.entries(current.receipts),
+            [request.idempotencyKey, receiptEntry] as [string, typeof receiptEntry],
+          ]) as RunCheckpoint["receipts"];
           const next: RunCheckpoint = {
             ...current,
             phase: nextPhase,
             pending: nextPending,
-            receipts: {
-              ...current.receipts,
-              [request.idempotencyKey]: {
-                pendingId: pending.id,
-                kind: request.kind,
-                idempotencyKey: request.idempotencyKey,
-                digest,
-                inputId,
-                outcome: "accepted",
-                at,
-              },
-            },
+            receipts: nextReceipts,
           };
           const expected = current.version;
           const candidate: RunCheckpoint = {
@@ -2092,53 +2092,38 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const existing = inFlightCancels.get(submissionId);
       if (existing) return { state: await existing };
       const pending = (async (): Promise<CancelState> => {
-        return serial(async () => {
+        type CancelPhase1 = { result?: CancelState; store?: SessionStore; waits: Promise<unknown>[] };
+        // Phase 1: quick state transition/abort inside the serial + per-submission locks.
+        const phase1 = await serial(async (): Promise<CancelPhase1> => {
           const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
           if (conversationId === undefined) throw new NotFoundError();
           const store = conversationStore(conversationId);
-          type CancelOutcome = { result: CancelState; waitFor?: Promise<void> };
-          const first = await withSubmissionLock(submissionId, async (): Promise<CancelOutcome> => {
+          return withSubmissionLock(submissionId, async (): Promise<CancelPhase1> => {
             // Re-read under the per-submission lock so a resume task scheduled before we acquired
             // the lock is observed and aborted, and a racing decision cannot slip in behind us.
             const record = await store.findBySubmissionId(submissionId);
             if (!record) throw new NotFoundError();
-            if (isTerminalStatus(record.status)) return { result: "settled" };
-            if (!durablePendingActive() && record.status !== "running") return { result: "settled" };
+            if (isTerminalStatus(record.status)) return { result: "settled", waits: [] };
+            if (!durablePendingActive() && record.status !== "running") {
+              return { result: "settled", waits: [] };
+            }
             const run = live.get(submissionId);
             const resumeEntry = resumeTasks.get(submissionId);
+            const waits: Promise<unknown>[] = [];
             if (run && !run.ended) {
               run.cancelRequested = true;
               run.abort.abort();
               if (resumeEntry) resumeEntry.abort.abort();
-              await run.completion;
-              if (resumeEntry) await resumeEntry.promise.catch(() => undefined);
-              let latest = await store.findBySubmissionId(submissionId);
-              if (latest && !isTerminalStatus(latest.status)) {
-                // A cancel that raced writeWaitingCheckpoint/finalizeInterrupted must still settle
-                // the submission unanswered/aborted and close the checkpoint.
-                await closeCheckpoint(store, latest);
-                const updated: SubmissionRecord = {
-                  ...latest,
-                  status: "unanswered",
-                  answer: null,
-                  error: "aborted",
-                  updatedAt: now(),
-                };
-                await store.updateSubmission(updated, {
-                  onlyIfActive: true,
-                  allowInterrupted: durablePendingActive(),
-                });
-                latest = await store.findBySubmissionId(submissionId);
-              }
-              activeSubmissions.delete(submissionId);
-              // A run that finished normally just before the abort landed is settled, not aborted.
-              if (latest?.status === "unanswered" && latest.error === "aborted") return { result: "aborted" };
-              return { result: "settled" };
+              // Stop any future resume from winning the checkpoint race, then wait outside locks.
+              await closeCheckpoint(store, record);
+              waits.push(run.completion);
+              if (resumeEntry) waits.push(resumeEntry.promise);
+              return { store, waits };
             }
             if (resumeEntry) {
               // Background resume claimed/restored but has not registered a live run yet: stop it
               // before it can execute an approved tool, close the checkpoint, mark terminal, then
-              // wait for the task outside this lock so launchResume can observe the abort.
+              // wait for the task outside the locks so launchResume can observe the abort.
               resumeEntry.abort.abort();
               await closeCheckpoint(store, record);
               const updated: SubmissionRecord = {
@@ -2148,16 +2133,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
                 error: "aborted",
                 updatedAt: now(),
               };
-              const written = await store.updateSubmission(updated, {
+              await store.updateSubmission(updated, {
                 onlyIfActive: true,
                 allowInterrupted: durablePendingActive(),
               });
               activeSubmissions.delete(submissionId);
-              const latest = await store.findBySubmissionId(submissionId);
-              if (latest?.status === "unanswered" && latest.error === "aborted") {
-                return { result: "aborted", waitFor: resumeEntry.promise };
-              }
-              return { result: written ? "aborted" : "settled", waitFor: resumeEntry.promise };
+              waits.push(resumeEntry.promise);
+              return { store, waits };
             }
             await closeCheckpoint(store, record);
             activeSubmissions.delete(submissionId);
@@ -2168,30 +2150,55 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
               error: "aborted",
               updatedAt: now(),
             };
-            return {
-              result: (await store.updateSubmission(updated, {
-                onlyIfActive: true,
-                allowInterrupted: durablePendingActive(),
-              }))
-                ? "aborted"
-                : "settled",
-            };
-          });
-          if (first.waitFor) {
-            await first.waitFor.catch(() => undefined);
-            return withSubmissionLock(submissionId, async () => {
-              const raced = live.get(submissionId);
-              if (raced && !raced.ended) {
-                raced.cancelRequested = true;
-                raced.abort.abort();
-                await raced.completion;
-              }
-              const latest = await store.findBySubmissionId(submissionId);
-              if (latest?.status === "unanswered" && latest.error === "aborted") return "aborted";
-              return first.result;
+            const written = await store.updateSubmission(updated, {
+              onlyIfActive: true,
+              allowInterrupted: durablePendingActive(),
             });
-          }
-          return first.result;
+            return { result: written ? "aborted" : "settled", waits: [] };
+          });
+        });
+        if (phase1.result !== undefined) return phase1.result;
+        // Phase 2: wait for the aborted run/resume task without holding the adapter locks.
+        await Promise.allSettled(phase1.waits);
+        // Phase 3: quick finalization under the locks; handles a cancel that raced a waiting
+        // checkpoint/finalizeInterrupted write and leaves terminal state durable before returning.
+        return serial(async () => {
+          return withSubmissionLock(submissionId, async () => {
+            const store = phase1.store!;
+            let latest = await store.findBySubmissionId(submissionId);
+            if (!latest) throw new NotFoundError();
+            if (latest.status === "unanswered" && latest.error === "aborted") {
+              activeSubmissions.delete(submissionId);
+              return "aborted";
+            }
+            if (isTerminalStatus(latest.status)) {
+              activeSubmissions.delete(submissionId);
+              return "settled";
+            }
+            const raced = live.get(submissionId);
+            if (raced && !raced.ended) {
+              // Should not happen after Phase 2, but never leave an aborted run live.
+              raced.cancelRequested = true;
+              raced.abort.abort();
+            }
+            await closeCheckpoint(store, latest);
+            const updated: SubmissionRecord = {
+              ...latest,
+              status: "unanswered",
+              answer: null,
+              error: "aborted",
+              updatedAt: now(),
+            };
+            const written = await store.updateSubmission(updated, {
+              onlyIfActive: true,
+              allowInterrupted: durablePendingActive(),
+            });
+            activeSubmissions.delete(submissionId);
+            if (written) return "aborted";
+            latest = await store.findBySubmissionId(submissionId);
+            if (latest?.status === "unanswered" && latest.error === "aborted") return "aborted";
+            return "settled";
+          });
         });
       })();
       inFlightCancels.set(submissionId, pending);
@@ -2295,9 +2302,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             }
           }
         };
-        await assertSleepable();
-        // Re-confirm immediately before transitioning: /input + cancel share the serial queue and
-        // scheduleResumeAfterDecision registers resumeTasks before releasing it.
         await assertSleepable();
         state = "sleeping";
         await dispose();

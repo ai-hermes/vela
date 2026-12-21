@@ -239,6 +239,101 @@ test("reject and expired error fail closed without executing the tool", async ()
   }
 });
 
+test("idempotency keys __proto__ and constructor are stored as own receipts, not prototype lookups", async () => {
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? {
+          toolCalls: [
+            { id: "call_b", name: "bash", arguments: { command: "echo b" } },
+            { id: "call_w", name: "write", arguments: { path: "w.txt", content: "w" } },
+          ],
+        }
+      : { text: "proto done" },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-proto-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: ["bash", "write"] }),
+  );
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit("proto-1", "run");
+    const pending = await waitPending(adapter, submissionId, 2);
+    const bash = pending.pendingInputs!.find((item) => item.name === "bash")!;
+    const write = pending.pendingInputs!.find((item) => item.name === "write")!;
+    await assert.doesNotReject(async () => {
+      assert.deepEqual(
+        await adapter.input(submissionId, {
+          idempotencyKey: "__proto__",
+          kind: "approve",
+          target: bash.id,
+          payload: {},
+        }),
+        { inputId: "in_pi_call_b" },
+      );
+    });
+    assert.deepEqual(
+      await adapter.input(submissionId, {
+        idempotencyKey: "__proto__",
+        kind: "approve",
+        target: bash.id,
+        payload: {},
+      }),
+      { inputId: "in_pi_call_b" },
+    );
+    await assert.rejects(
+      () =>
+        adapter.input(submissionId, {
+          idempotencyKey: "__proto__",
+          kind: "approve",
+          target: bash.id,
+          payload: { arguments: { command: "different" } },
+        }),
+      (error: unknown) => (error as { status?: number }).status === 409,
+    );
+    assert.deepEqual(
+      await adapter.input(submissionId, {
+        idempotencyKey: "constructor",
+        kind: "approve",
+        target: write.id,
+        payload: {},
+      }),
+      { inputId: "in_pi_call_w" },
+    );
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.deepEqual(
+      await adapter.input(submissionId, {
+        idempotencyKey: "constructor",
+        kind: "approve",
+        target: write.id,
+        payload: {},
+      }),
+      { inputId: "in_pi_call_w" },
+    );
+    await assert.rejects(
+      () =>
+        adapter.input(submissionId, {
+          idempotencyKey: "constructor",
+          kind: "approve",
+          target: write.id,
+          payload: { arguments: { command: "different" } },
+        }),
+      (error: unknown) => (error as { status?: number }).status === 409,
+    );
+    const cp = await readCheckpoint(stateRoot, submissionId);
+    assert.equal(Object.prototype.hasOwnProperty.call(cp.receipts, "__proto__"), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(cp.receipts, "constructor"), true);
+    assert.equal(cp.receipts.__proto__.inputId, "in_pi_call_b");
+    assert.equal(cp.receipts.constructor.inputId, "in_pi_call_w");
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
 test("parallel neutral tools: result/error injection, partial decisions, idempotency and conflicts", async () => {
   const mock = await createMockModelServer((call) =>
     call.index === 1
@@ -1075,6 +1170,58 @@ test("concurrent last decisions are serialized by checkpoint version CAS", async
     assert.equal(cp.pending.every((entry: { decision: unknown }) => entry.decision !== null), true);
     assert.equal(await readFile(join(workspaceRoot, "default", "b.txt"), "utf8"), "b\n");
     assert.equal(await readFile(join(workspaceRoot, "default", "w.txt"), "utf8"), "w");
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("cancel waiting for a slow run does not block submit for another submission (switch off)", async () => {
+  const mock = await createMockModelServer((call) => {
+    if (call.index === 1) {
+      return {
+        toolCalls: [
+          { id: "call_slow", name: "bash", arguments: { command: "touch started.txt; sleep 1.2; echo slow" } },
+        ],
+      };
+    }
+    return { text: "other done" };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-cancel-block-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, {
+      durablePending: false,
+      approvalTools: [],
+      env: {},
+    }),
+  );
+  try {
+    await adapter.open();
+    const first = await adapter.submit("slow-1", "run slow");
+    await mock.waitForCalls(1);
+    await eventually(async () =>
+      existsSync(join(workspaceRoot, "default", "started.txt")) ? true : undefined,
+    );
+    let cancelSettled = false;
+    const cancelPromise = adapter.cancel(first.submissionId, { reason: "slow" }).then((result) => {
+      cancelSettled = true;
+      return result;
+    });
+    const startedAt = Date.now();
+    const second = await adapter.submit("fast-2", "other");
+    const submitElapsed = Date.now() - startedAt;
+    assert.ok(submitElapsed < 800, `submit waited ${submitElapsed}ms behind cancel`);
+    assert.equal(cancelSettled, false, "cancel is still waiting for the slow run");
+    const cancelled = await cancelPromise;
+    assert.equal(cancelled.state, "aborted");
+    const firstTerminal = await waitTerminal(adapter, first.submissionId);
+    assert.equal(firstTerminal.status, "unanswered");
+    assert.equal(firstTerminal.error, "aborted");
+    const secondDone = await waitTerminal(adapter, second.submissionId);
+    assert.equal(secondDone.status, "done");
   } finally {
     await adapter.close();
     await mock.close();

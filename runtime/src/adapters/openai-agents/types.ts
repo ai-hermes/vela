@@ -68,15 +68,30 @@ export interface OpenAIAdapterOptions {
   approvalTools?: readonly string[];
   /** Internal switch enabling durable pending tools/`/input` before capabilities flip (env `VELA_DURABLE_PENDING`). */
   durablePending?: boolean;
-  /** Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint. */
+  /**
+   * Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint.
+   * @internal
+   */
   beforeResume?: (submissionId: number) => Promise<void> | void;
-  /** Test/fault-injection seam awaited after resume restore/decision apply and before Runner.run. */
+  /**
+   * Test/fault-injection seam awaited after resume restore/decision apply and before Runner.run.
+   * @internal
+   */
   beforeResumeRun?: (submissionId: number) => Promise<void> | void;
-  /** Test/fault-injection seam awaited while `/input` holds the submission lock before committing. */
+  /**
+   * Test/fault-injection seam awaited while `/input` holds the submission lock before committing.
+   * @internal
+   */
   beforeInputCommit?: (submissionId: number) => Promise<void> | void;
-  /** Test/fault-injection seam awaited right before a waiting checkpoint is written. */
+  /**
+   * Test/fault-injection seam awaited right before a waiting checkpoint is written.
+   * @internal
+   */
   beforeWaitingWrite?: (submissionId: number) => Promise<void> | void;
-  /** Clock injection for deterministic tests. */
+  /**
+   * Clock injection for deterministic tests.
+   * @internal
+   */
   now?: () => number;
   /**
    * Called whenever a durable write fails. Defaults to logging on stderr; a failed history/checkpoint
