@@ -51,6 +51,9 @@ type Client struct {
 	http     *http.Client
 	stream   *http.Client
 	expected *domain.Binding
+	// expectedHarness is the Agent's normalized harnessAdapter. When set,
+	// Ready verifies /capabilities.harness before the Actor may be used.
+	expectedHarness string
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -136,6 +139,16 @@ func (c *Client) Ready(ctx context.Context) error {
 			return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
 				b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
 				health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+		}
+		if c.expectedHarness != "" {
+			capabilities, err := c.Capabilities(ctx)
+			if err != nil {
+				return err
+			}
+			if capabilities.Harness != c.expectedHarness {
+				c.Close()
+				return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
+			}
 		}
 		return nil
 	}
