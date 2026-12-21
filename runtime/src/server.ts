@@ -23,9 +23,13 @@ import {
 import {
   CANCEL_REASON_MAX_CHARS,
   DEFAULT_AGGREGATE_ID,
+  IDEMPOTENCY_KEY_MAX_CHARS,
+  INPUT_PAYLOAD_MAX_BYTES,
   isValidAggregateId,
   validateConfigRef,
   type CancelRequest,
+  type InputKind,
+  type InputRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
 import { workspaceRoot } from "./config.js";
@@ -141,12 +145,16 @@ function authorized(req: IncomingMessage) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function rawBody(req: IncomingMessage): Promise<string> {
+async function rawBody(
+  req: IncomingMessage,
+  maxBytes = 65536,
+  limitLabel = "64 KiB",
+): Promise<string> {
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of req) {
     length += chunk.length;
-    if (length > 65536) throw new HttpError(413, "Body exceeds 64 KiB");
+    if (length > maxBytes) throw new HttpError(413, `Body exceeds ${limitLabel}`);
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -180,6 +188,175 @@ async function cancelBody(req: IncomingMessage): Promise<CancelRequest> {
     throw new HttpError(400, `reason must be at most ${CANCEL_REASON_MAX_CHARS} characters`);
   }
   return { reason: record.reason };
+}
+
+const INPUT_BODY_MAX_BYTES = 320 * 1024;
+const INPUT_BODY_LIMIT_LABEL = "320 KiB";
+const INPUT_KINDS = ["approve", "reject", "message", "result", "error", "custom"] as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function rejectUnknownFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  context: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) throw new HttpError(400, `Unknown ${context} field: ${key}`);
+  }
+}
+
+function isInputKind(value: unknown): value is InputKind {
+  return typeof value === "string" && (INPUT_KINDS as readonly string[]).includes(value);
+}
+
+function validateResultUsage(usage: unknown): void {
+  if (!Array.isArray(usage)) throw new HttpError(400, "payload.usage must be an array");
+  usage.forEach((item, index) => {
+    const context = `payload.usage[${index}]`;
+    if (!isPlainObject(item)) throw new HttpError(400, `${context} must be an object`);
+    rejectUnknownFields(
+      item,
+      ["model", "inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens", "requests"],
+      context,
+    );
+    if (typeof item.model !== "string") throw new HttpError(400, `${context}.model must be a string`);
+    for (const field of ["inputTokens", "outputTokens"] as const) {
+      if (!isNonNegativeNumber(item[field])) {
+        throw new HttpError(400, `${context}.${field} must be a non-negative number`);
+      }
+    }
+    for (const field of ["cachedInputTokens", "reasoningTokens", "requests"] as const) {
+      if (item[field] !== undefined && !isNonNegativeNumber(item[field])) {
+        throw new HttpError(400, `${context}.${field} must be a non-negative number`);
+      }
+    }
+  });
+}
+
+function validateArtifacts(artifacts: unknown): void {
+  if (!Array.isArray(artifacts)) throw new HttpError(400, "payload.artifacts must be an array");
+  artifacts.forEach((item, index) => {
+    const context = `payload.artifacts[${index}]`;
+    if (!isPlainObject(item)) throw new HttpError(400, `${context} must be an object`);
+    rejectUnknownFields(item, ["uri", "mediaType", "name", "size", "digest"], context);
+    if (!isNonEmptyString(item.uri)) {
+      throw new HttpError(400, `${context}.uri must be a non-empty string`);
+    }
+    for (const field of ["mediaType", "name", "digest"] as const) {
+      if (item[field] !== undefined && typeof item[field] !== "string") {
+        throw new HttpError(400, `${context}.${field} must be a string`);
+      }
+    }
+    if (item.size !== undefined && !isNonNegativeNumber(item.size)) {
+      throw new HttpError(400, `${context}.size must be a non-negative number`);
+    }
+  });
+}
+
+function validateInputPayload(kind: InputKind, payload: unknown): unknown {
+  if (kind === "custom") return payload;
+  if (!isPlainObject(payload)) {
+    throw new HttpError(400, `payload for ${kind} must be an object`);
+  }
+  switch (kind) {
+    case "approve":
+      rejectUnknownFields(payload, ["arguments"], "payload");
+      if (payload.arguments !== undefined && !isPlainObject(payload.arguments)) {
+        throw new HttpError(400, "payload.arguments must be an object");
+      }
+      return payload;
+    case "reject":
+      rejectUnknownFields(payload, ["reason"], "payload");
+      if (payload.reason !== undefined && typeof payload.reason !== "string") {
+        throw new HttpError(400, "payload.reason must be a string");
+      }
+      return payload;
+    case "message":
+      rejectUnknownFields(payload, ["text", "mode"], "payload");
+      if (!isNonEmptyString(payload.text)) {
+        throw new HttpError(400, "payload.text must be a non-empty string");
+      }
+      if (payload.mode !== undefined
+        && payload.mode !== "steer" && payload.mode !== "followUp" && payload.mode !== "reject") {
+        throw new HttpError(400, "payload.mode must be one of steer, followUp, reject");
+      }
+      return payload;
+    case "result":
+      rejectUnknownFields(payload, ["output", "usage", "artifacts"], "payload");
+      if (!hasOwn(payload, "output")) throw new HttpError(400, "payload.output is required");
+      if (payload.usage !== undefined) validateResultUsage(payload.usage);
+      if (payload.artifacts !== undefined) validateArtifacts(payload.artifacts);
+      return payload;
+    case "error":
+      rejectUnknownFields(payload, ["code", "message"], "payload");
+      if (!isNonEmptyString(payload.code)) {
+        throw new HttpError(400, "payload.code must be a non-empty string");
+      }
+      if (typeof payload.message !== "string") {
+        throw new HttpError(400, "payload.message must be a string");
+      }
+      return payload;
+  }
+}
+
+/** v2 §4.2/§6: strict input body, normalized request, 256 KiB serialized payload cap. */
+async function inputBody(req: IncomingMessage): Promise<InputRequest> {
+  const text = await rawBody(req, INPUT_BODY_MAX_BYTES, INPUT_BODY_LIMIT_LABEL);
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { throw new HttpError(400, "Invalid JSON"); }
+  if (!isPlainObject(parsed)) throw new HttpError(400, "Invalid input request");
+  rejectUnknownFields(parsed, ["idempotencyKey", "kind", "target", "payload"], "input request");
+
+  if (!isNonEmptyString(parsed.idempotencyKey)) {
+    throw new HttpError(400, "idempotencyKey must be a non-empty string");
+  }
+  if ([...parsed.idempotencyKey].length > IDEMPOTENCY_KEY_MAX_CHARS) {
+    throw new HttpError(400, `idempotencyKey must be at most ${IDEMPOTENCY_KEY_MAX_CHARS} characters`);
+  }
+  if (!isInputKind(parsed.kind)) throw new HttpError(400, "Invalid input kind");
+  const kind = parsed.kind;
+
+  const targetRequired = kind !== "message" && kind !== "custom";
+  let target: string | undefined;
+  if (parsed.target !== undefined) {
+    if (!isNonEmptyString(parsed.target)) {
+      throw new HttpError(400, "target must be a non-empty string");
+    }
+    target = parsed.target;
+  } else if (targetRequired) {
+    throw new HttpError(400, `target is required for kind ${kind}`);
+  }
+
+  if (!hasOwn(parsed, "payload")) throw new HttpError(400, "payload is required");
+  const payload = validateInputPayload(kind, parsed.payload);
+  const serialized = JSON.stringify(payload);
+  if (serialized === undefined) throw new HttpError(400, "payload is required");
+  if (Buffer.byteLength(serialized, "utf8") > INPUT_PAYLOAD_MAX_BYTES) {
+    throw new HttpError(413, "payload exceeds 256 KiB");
+  }
+
+  return {
+    idempotencyKey: parsed.idempotencyKey,
+    kind,
+    ...(target === undefined ? {} : { target }),
+    payload,
+  } as InputRequest;
 }
 
 const SSE_HEADERS = {
@@ -253,6 +430,21 @@ const server = createServer(async (req, res) => {
         const cancelled = await adapter.cancel(id, input);
         status = cancelled.state === "settled" ? 200 : 202;
         result = { submissionId: id, cancel: { state: cancelled.state } };
+      } else if (req.method === "POST" && /^\/submissions\/[1-9]\d*\/input$/.test(path)) {
+        const id = Number(path.split("/").at(-2));
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        const adapter = readyAdapter();
+        // Capability flags are not gated here yet: an adapter that implements `input` serves the
+        // route before 4.2b flips capabilities; without the method the envelope answers 501.
+        if (typeof adapter.input !== "function") {
+          throw new AdapterUnsupportedError("not supported");
+        }
+        const input = await inputBody(req);
+        const accepted = await adapter.input(id, input);
+        const inputId = (accepted as { inputId?: unknown } | null)?.inputId;
+        if (!isNonEmptyString(inputId)) throw new HttpError(503, "Invalid inputId from adapter");
+        result = { submissionId: id, inputId, accepted: true };
+        status = 202;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
