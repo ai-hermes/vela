@@ -9,6 +9,7 @@ import { createRegistry, defineExtension, defineTool, type Registry } from "@ear
 import { obj, str } from "@earendil-works/pi-schema";
 import { installConfiguredProviders } from "./llm.js";
 import { createToolAuditExtension } from "./tool-audit.js";
+import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 
 export type Hold = "model" | "tool" | undefined;
 export type EventSink = (event: string) => void;
@@ -112,7 +113,7 @@ export function createDeterministicModels(hold: Hold, event: EventSink): Mutable
  */
 export function createDeterministicRegistry(hold: Hold, event: EventSink): Registry {
   const registry = createRegistry();
-  registry.install(defineExtension({
+  registry.install(canonicalizeExtensionToolSchemas(defineExtension({
     name: "vela",
     tools: [defineTool({
       name: "echo",
@@ -125,7 +126,7 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink): Regis
         return { output: [{ type: "text", text: `length=${Array.from(text).length}` }] };
       },
     })],
-  }));
+  })));
   // The audit extension adds wraps, not tools: the deterministic registry still exposes `echo` only.
   registry.install(createToolAuditExtension());
   return registry;
