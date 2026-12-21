@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
@@ -91,7 +92,7 @@ func TestRegistrationHarnessAdapterDefaultAndExplicit(t *testing.T) {
 
 func TestRegistrationHarnessAdapterValidation(t *testing.T) {
 	_, _, server := newRegistry(t)
-	for _, adapter := range []string{"other", "pi", "OpenAI-Agents"} {
+	for _, adapter := range []string{"Bad_Adapter", "OpenAI-Agents", "-leading", "trailing-", strings.Repeat("a", 64)} {
 		var conflict struct {
 			Error string `json:"error"`
 		}
@@ -102,6 +103,18 @@ func TestRegistrationHarnessAdapterValidation(t *testing.T) {
 		if conflict.Error != "invalid harnessAdapter" {
 			t.Fatalf("invalid %q error = %q", adapter, conflict.Error)
 		}
+	}
+
+	// Format-valid operator-defined adapter names pass the API/store checks and
+	// the relaxed database constraint (profile template checks are covered by
+	// the resolver unit tests).
+	var custom domain.RegisteredAgent
+	call(t, server.URL, "POST", "/admin/v1/tenants/integration/agents", adminToken, map[string]any{
+		"name": "custom-agent", "actorName": "custom-agent", "clusterId": "substrate",
+		"atespace": "test", "credentialRef": "vela", "harnessAdapter": "custom-adapter",
+	}, 201, &custom)
+	if custom.Agent.HarnessAdapter != "custom-adapter" {
+		t.Fatalf("custom harnessAdapter = %q", custom.Agent.HarnessAdapter)
 	}
 }
 

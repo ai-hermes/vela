@@ -38,10 +38,10 @@ type Profile struct {
 	CredentialEnv map[string]string `json:"credentialEnv"`
 	AteAPIAddr    string            `json:"ateApiAddr,omitempty"`
 	ActorTemplate string            `json:"actorTemplate,omitempty"`
-	// AdapterTemplates maps a harness adapter ("pi-durable", "openai-agents")
-	// to the ActorTemplate used for lazily created dedicated Actors. It may be
-	// omitted entirely; pi-durable then falls back to ActorTemplate while
-	// openai-agents has no fallback and fails closed during provisioning.
+	// AdapterTemplates maps an operator-defined harness adapter name to the
+	// ActorTemplate used for lazily created dedicated Actors. It may be omitted
+	// entirely; pi-durable then falls back to ActorTemplate while any other
+	// adapter has no fallback and fails closed during registration/provisioning.
 	AdapterTemplates map[string]string `json:"adapterTemplates,omitempty"`
 	EgressRules      []EgressRule      `json:"egressRules,omitempty"`
 }
@@ -94,6 +94,10 @@ type Resolver struct {
 var label = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 var ErrRoute = errors.New("invalid or unavailable actor route")
 
+// ErrInvalidHarnessAdapter means the registration named a malformed adapter or
+// a dedicated Agent's adapter has no ActorTemplate configured for its cluster.
+var ErrInvalidHarnessAdapter = errors.New("invalid harnessAdapter")
+
 func LoadProfiles(path string) (map[string]Profile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -144,11 +148,11 @@ func NewResolver(store BindingStore, profiles map[string]Profile, timeout time.D
 			}
 			r.tokens[id][ref] = token
 		}
-		// adapterTemplates is optional, but when present every key must name a
-		// known adapter with a non-empty ActorTemplate so a typo fails at
+		// adapterTemplates is optional, but when present every key must be a
+		// valid adapter name with a non-empty ActorTemplate so a typo fails at
 		// startup instead of during the first dedicated request.
 		for adapter, template := range p.AdapterTemplates {
-			if !domain.ValidHarnessAdapter(adapter) || template == "" {
+			if !domain.ValidHarnessAdapterName(adapter) || template == "" {
 				return nil, fmt.Errorf("actor profile %q has an invalid adapterTemplates entry %q", id, adapter)
 			}
 		}
@@ -175,6 +179,23 @@ func (r *Resolver) clientFor(b domain.Binding) (*Client, error) {
 }
 
 func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain.Binding, error) {
+	// Fail closed: the requested adapter name must be well-formed. A dedicated
+	// Agent also needs a configured ActorTemplate for its adapter; shared
+	// Agents reuse an existing Actor and do not depend on actorTemplates (a
+	// shared-only profile may legitimately omit actorTemplate entirely).
+	requested := domain.NormalizeHarnessAdapter(input.HarnessAdapter)
+	if !domain.ValidHarnessAdapterName(requested) {
+		return domain.Binding{}, ErrInvalidHarnessAdapter
+	}
+	if input.IsolationPolicy == "dedicated" {
+		profile, ok := r.profiles[input.ClusterID]
+		if !ok {
+			return domain.Binding{}, ErrRoute
+		}
+		if profile.AdapterTemplate(requested) == "" {
+			return domain.Binding{}, fmt.Errorf("%w: harnessAdapter %q is not configured for cluster %q", ErrInvalidHarnessAdapter, requested, input.ClusterID)
+		}
+	}
 	b := domain.Binding{ClusterID: input.ClusterID, Atespace: input.Atespace, ActorName: input.ActorName, CredentialRef: input.CredentialRef}
 	c, err := r.clientFor(b)
 	if err != nil {
@@ -191,10 +212,6 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 	// Fail closed: the declared harnessAdapter must match the Actor's
 	// /capabilities.harness. A missing/errored capabilities document is a
 	// retryable 503; a mismatch is a permanent 409.
-	requested := domain.NormalizeHarnessAdapter(input.HarnessAdapter)
-	if !domain.ValidHarnessAdapter(requested) {
-		return domain.Binding{}, ErrRoute
-	}
 	capabilities, err := c.Capabilities(ctx)
 	if err != nil {
 		return domain.Binding{}, err

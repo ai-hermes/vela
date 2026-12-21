@@ -155,7 +155,7 @@ func registerAgentWith(ctx context.Context, q *db.Queries, tenantID string, inpu
 		return domain.RegisteredAgent{}, ErrInvalid
 	}
 	input.HarnessAdapter = domain.NormalizeHarnessAdapter(input.HarnessAdapter)
-	if !domain.ValidHarnessAdapter(input.HarnessAdapter) {
+	if !domain.ValidHarnessAdapterName(input.HarnessAdapter) {
 		return domain.RegisteredAgent{}, ErrInvalid
 	}
 	if strings.TrimSpace(input.Name) == "" || len(input.Name) > 200 ||

@@ -284,6 +284,13 @@ func TestProfileAdapterTemplateSelection(t *testing.T) {
 	if got := missing.AdapterTemplate("openai-agents"); got != "" {
 		t.Fatalf("missing openai template = %q, want empty", got)
 	}
+	custom := Profile{AdapterTemplates: map[string]string{"custom-adapter": "runtime-custom-v1"}}
+	if got := custom.AdapterTemplate("custom-adapter"); got != "runtime-custom-v1" {
+		t.Fatalf("custom adapter template = %q", got)
+	}
+	if got := custom.AdapterTemplate("other-adapter"); got != "" {
+		t.Fatalf("unconfigured adapter template = %q, want empty", got)
+	}
 }
 
 func TestNewResolverRejectsInvalidAdapterTemplates(t *testing.T) {
@@ -291,8 +298,10 @@ func TestNewResolverRejectsInvalidAdapterTemplates(t *testing.T) {
 	base := Profile{RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"},
 		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}
 	for _, templates := range []map[string]string{
-		{"unknown": "template"},
+		{"Bad_Adapter": "template"},
+		{"": "template"},
 		{"pi-durable": ""},
+		{"custom-adapter": ""},
 	} {
 		profile := base
 		profile.AdapterTemplates = templates
@@ -304,6 +313,13 @@ func TestNewResolverRejectsInvalidAdapterTemplates(t *testing.T) {
 	if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
 		map[string]Profile{"test": base}, time.Second, newTestPKI(t).routerTLS); err != nil {
 		t.Fatalf("NewResolver rejected a profile without adapterTemplates: %v", err)
+	}
+	// Custom adapter keys are operator-defined and accepted when well-formed.
+	custom := base
+	custom.AdapterTemplates = map[string]string{"custom-adapter": "runtime-custom-v1"}
+	if _, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}},
+		map[string]Profile{"test": custom}, time.Second, newTestPKI(t).routerTLS); err != nil {
+		t.Fatalf("NewResolver rejected custom adapterTemplates: %v", err)
 	}
 }
 
@@ -398,5 +414,56 @@ func TestResolverProbeCapabilitiesUnavailable(t *testing.T) {
 				t.Fatalf("error = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+func TestResolverProbeCustomAdapterTemplateAccepted(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	server := newHarnessProbeServer(t, "custom-adapter")
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv:    map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+		AdapterTemplates: map[string]string{"custom-adapter": "runtime-custom-v1"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	input := domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		CredentialRef: "vela", IsolationPolicy: "dedicated", HarnessAdapter: "custom-adapter"}
+	if _, err := resolver.Probe(context.Background(), input); err != nil {
+		t.Fatalf("configured custom adapter rejected: %v", err)
+	}
+}
+
+func TestResolverProbeUnconfiguredAdapterRejected(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	server := newHarnessProbeServer(t, "custom-adapter")
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	resolver, err := NewResolver(bindingStore{bindings: map[uuid.UUID]domain.Binding{}}, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv:    map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+		AdapterTemplates: map[string]string{"openai-agents": "runtime-openai-v1"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	input := domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		CredentialRef: "vela", IsolationPolicy: "dedicated", HarnessAdapter: "custom-adapter"}
+	if _, err := resolver.Probe(context.Background(), input); !errors.Is(err, ErrInvalidHarnessAdapter) {
+		t.Fatalf("unconfigured adapter error = %v, want ErrInvalidHarnessAdapter", err)
+	}
+	input.HarnessAdapter = "Bad_Adapter"
+	if _, err := resolver.Probe(context.Background(), input); !errors.Is(err, ErrInvalidHarnessAdapter) {
+		t.Fatalf("invalid adapter format error = %v, want ErrInvalidHarnessAdapter", err)
+	}
+	// Shared Agents do not use actorTemplates, so a shared-only profile may omit
+	// them entirely (regression: Probe is also used by maintainer/provision).
+	input = domain.Registration{Name: "agent", ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		CredentialRef: "vela", HarnessAdapter: "custom-adapter"}
+	if _, err := resolver.Probe(context.Background(), input); err != nil {
+		t.Fatalf("shared adapter without templates rejected: %v", err)
 	}
 }

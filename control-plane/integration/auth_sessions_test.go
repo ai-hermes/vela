@@ -861,8 +861,8 @@ func TestConsoleSessionsMigrationCurrentVersion(t *testing.T) {
 	if err := env.conn.QueryRow(env.ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 12 {
-		t.Fatalf("schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13", version)
 	}
 	var table *string
 	if err := env.conn.QueryRow(env.ctx, `SELECT to_regclass('vela.console_sessions')::text`).Scan(&table); err != nil {

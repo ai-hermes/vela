@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -17,15 +18,19 @@ type Agent struct {
 	Enabled         bool      `json:"enabled"`
 	IsDefault       bool      `json:"isDefault"`
 	IsolationPolicy string    `json:"isolationPolicy"`
-	// HarnessAdapter selects the runtime harness this Agent is pinned to
-	// ("pi-durable" or "openai-agents"). It is immutable after registration:
+	// HarnessAdapter selects the runtime harness this Agent is pinned to.
+	// Values are operator-defined DNS-1123-label-like adapter names (for
+	// example "pi-durable", "openai-agents", or a custom adapter declared in
+	// actor profile adapterTemplates). It is immutable after registration:
 	// switching adapters requires registering a new Agent.
 	HarnessAdapter string    `json:"harnessAdapter"`
 	CreatedAt      time.Time `json:"createdAt"`
 }
 
-// Harness adapter identifiers. The wire values are frozen; they are also the
-// keys of actor.Profile.AdapterTemplates and the values reported by a runtime's
+// Well-known harness adapter identifiers. Adapter names are operator-defined:
+// these constants are only the default/fallback name and a conventional
+// identifier, not an allow-list. The wire values are also the keys of
+// actor.Profile.AdapterTemplates and the values reported by a runtime's
 // /capabilities.harness field.
 const (
 	HarnessAdapterPiDurable    = "pi-durable"
@@ -35,13 +40,20 @@ const (
 // DefaultHarnessAdapter is used when a registration omits harnessAdapter.
 const DefaultHarnessAdapter = HarnessAdapterPiDurable
 
-// ValidHarnessAdapter reports whether value is a supported harness adapter.
-func ValidHarnessAdapter(value string) bool {
-	return value == HarnessAdapterPiDurable || value == HarnessAdapterOpenAIAgents
+// harnessAdapterNamePattern matches a DNS-1123-label-like adapter name:
+// lowercase alphanumeric and hyphens, 1-63 characters, starting and ending
+// with an alphanumeric character.
+var harnessAdapterNamePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ValidHarnessAdapterName reports whether value is a valid operator-defined
+// harness adapter name. It validates format only; configured availability is
+// checked against the cluster profile's adapterTemplates.
+func ValidHarnessAdapterName(value string) bool {
+	return harnessAdapterNamePattern.MatchString(value)
 }
 
 // NormalizeHarnessAdapter defaults an empty adapter to pi-durable. Callers must
-// still validate the result with ValidHarnessAdapter.
+// still validate the result with ValidHarnessAdapterName.
 func NormalizeHarnessAdapter(value string) string {
 	if value == "" {
 		return DefaultHarnessAdapter

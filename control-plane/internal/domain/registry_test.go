@@ -2,6 +2,7 @@ package domain
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -103,14 +104,25 @@ func TestHarnessAdapterValidationAndDefault(t *testing.T) {
 	if got := NormalizeHarnessAdapter("openai-agents"); got != HarnessAdapterOpenAIAgents {
 		t.Fatalf("NormalizeHarnessAdapter(openai-agents) = %q", got)
 	}
-	for _, valid := range []string{HarnessAdapterPiDurable, HarnessAdapterOpenAIAgents} {
-		if !ValidHarnessAdapter(valid) {
-			t.Fatalf("ValidHarnessAdapter(%q) = false", valid)
+	if got := NormalizeHarnessAdapter("custom-adapter"); got != "custom-adapter" {
+		t.Fatalf("NormalizeHarnessAdapter(custom-adapter) = %q", got)
+	}
+	maxLabel := strings.Repeat("a", 63)
+	for _, valid := range []string{
+		HarnessAdapterPiDurable, HarnessAdapterOpenAIAgents, "custom-adapter",
+		"a", "a1", "1a", "x-y-z", maxLabel,
+	} {
+		if !ValidHarnessAdapterName(valid) {
+			t.Fatalf("ValidHarnessAdapterName(%q) = false", valid)
 		}
 	}
-	for _, invalid := range []string{"", "pi", "Pi-durable", "openai", "other"} {
-		if ValidHarnessAdapter(invalid) {
-			t.Fatalf("ValidHarnessAdapter(%q) = true", invalid)
+	for _, invalid := range []string{
+		"", "Pi-durable", "OPENAI", "openai_agents", "has space", "a.b", "a:b",
+		"-lead", "trail-", "custom adapter", "custom/adapter", "中文",
+		"a_b", maxLabel + "z",
+	} {
+		if ValidHarnessAdapterName(invalid) {
+			t.Fatalf("ValidHarnessAdapterName(%q) = true", invalid)
 		}
 	}
 }

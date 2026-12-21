@@ -242,7 +242,7 @@ type target struct {
 	profile      actor.Profile
 	ate          AteAPI
 	actorName    string
-	// harnessAdapter is the Agent's declared harness (pi-durable|openai-agents).
+	// harnessAdapter is the Agent's declared harness adapter name.
 	harnessAdapter string
 	// template is the ActorTemplate selected for the Agent's harnessAdapter.
 	template string
@@ -257,8 +257,8 @@ func (p *Provisioner) HarnessAdapter(ctx context.Context, tenantID string, agent
 		return "", fmt.Errorf("load agent: %w", err)
 	}
 	adapter := domain.NormalizeHarnessAdapter(agent.HarnessAdapter)
-	if !domain.ValidHarnessAdapter(adapter) {
-		return "", fmt.Errorf("agent %s has an unsupported harnessAdapter %q", agentID, agent.HarnessAdapter)
+	if !domain.ValidHarnessAdapterName(adapter) {
+		return "", fmt.Errorf("agent %s has an invalid harnessAdapter %q", agentID, agent.HarnessAdapter)
 	}
 	return adapter, nil
 }
@@ -302,8 +302,8 @@ func (p *Provisioner) resolveTarget(ctx context.Context, tenantID string, agentI
 		return target{}, fmt.Errorf("%w: invalid atespace %q", ErrProvisionFailed, agentBinding.Atespace)
 	}
 	harnessAdapter := domain.NormalizeHarnessAdapter(agent.HarnessAdapter)
-	if !domain.ValidHarnessAdapter(harnessAdapter) {
-		return target{}, fmt.Errorf("%w: agent %s has an unsupported harnessAdapter %q", ErrProvisionFailed, agentID, agent.HarnessAdapter)
+	if !domain.ValidHarnessAdapterName(harnessAdapter) {
+		return target{}, fmt.Errorf("%w: agent %s has an invalid harnessAdapter %q", ErrProvisionFailed, agentID, agent.HarnessAdapter)
 	}
 	template := profile.AdapterTemplate(harnessAdapter)
 	if template == "" {
