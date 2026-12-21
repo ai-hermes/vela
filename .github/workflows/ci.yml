@@ -58,6 +58,12 @@ jobs:
       - name: Test (real PostgreSQL + fault injection)
         run: npm test
 
+      - name: Runtime protocol TCK
+        working-directory: .
+        run: node --test --test-concurrency=1 tck/test/*.test.mjs
+        env:
+          TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
+
   console:
     name: Console (build, typecheck, test)
     runs-on: ubuntu-latest

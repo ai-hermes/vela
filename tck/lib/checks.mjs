@@ -1,0 +1,208 @@
+/**
+ * Protocol shape assertions shared by the TCK case groups.
+ *
+ * Validators accept both v1 producers (`protocolVersion: "1"`) and the additive v2
+ * producer (`protocolVersion: "2"`): unknown capability keys are ignored, optional
+ * v2 keys are validated only when present, and `cancel` may be a boolean or one of
+ * the v2 enum values. This keeps the TCK green while v2 features land incrementally.
+ */
+import assert from "node:assert/strict";
+
+const V1_ENUM_VALUES = new Set(["live", "history", "live+history", "path-only", "none"]);
+const V1_CHANNEL_FEATURES = [
+  "toolCallArguments",
+  "toolCallDetails",
+  "toolCallOutput",
+  "toolCallFullOutput",
+];
+const V1_BOOLEAN_FEATURES = [
+  "nestedToolCalls",
+  "toolCallHistory",
+  "toolCallPagination",
+  "images",
+  "usage",
+  "suspend",
+  "durableResume",
+];
+const V1_FEATURE_KEYS = [
+  ...V1_CHANNEL_FEATURES,
+  "nestedToolCalls",
+  "toolCallHistory",
+  "toolCallPagination",
+  "thinking",
+  "images",
+  "usage",
+  "cancel",
+  "suspend",
+  "durableResume",
+];
+const TOOL_KINDS = new Set(["model", "nested", "handoff"]);
+const TOOL_STATUSES = new Set([
+  "pending",
+  "running",
+  "sleeping",
+  "waiting",
+  "done",
+  "error",
+  "blocked",
+  "interrupted",
+  "aborted",
+  "unavailable",
+]);
+
+const OPTIONAL_V2_FEATURES = {
+  approvals: (value) => value === false || value === "live" || value === "live+decisions",
+  subagentCalls: (value) => typeof value === "boolean",
+  eventWaits: (value) => typeof value === "boolean",
+  inputInjection: (value) =>
+    value === false || value === "steer" || value === "followUp" || value === "steer+followUp",
+  handoff: (value) =>
+    value === false || value === "live" || value === "history" || value === "live+history",
+  agentIdentity: (value) =>
+    value === false || value === "live" || value === "history" || value === "live+history",
+  runUsage: (value) => value === false || value === "final" || value === "live+final",
+  artifacts: (value) => typeof value === "boolean",
+  configRevision: (value) => value === false || value === "echo" || value === "verify",
+};
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function assertCapabilities(caps, expectedHarness) {
+  assert.ok(isPlainObject(caps), `capabilities must be a JSON object, got ${JSON.stringify(caps)}`);
+  assert.ok(
+    ["1", "2"].includes(caps.protocolVersion),
+    `protocolVersion must be "1" or "2", got ${JSON.stringify(caps.protocolVersion)}`,
+  );
+  assert.equal(typeof caps.harness, "string", "capabilities.harness must be a string");
+  assert.equal(caps.harness, expectedHarness, "capabilities.harness must match the adapter label");
+  assert.ok(isPlainObject(caps.features), "capabilities.features must be an object");
+  const features = caps.features;
+
+  for (const key of V1_FEATURE_KEYS) {
+    assert.ok(Object.hasOwn(features, key), `capabilities.features.${key} is required by v1`);
+  }
+  for (const key of V1_CHANNEL_FEATURES) {
+    assert.ok(
+      typeof features[key] === "string" && V1_ENUM_VALUES.has(features[key]),
+      `capabilities.features.${key} must be a v1 enum string, got ${JSON.stringify(features[key])}`,
+    );
+  }
+  for (const key of V1_BOOLEAN_FEATURES) {
+    assert.equal(typeof features[key], "boolean", `capabilities.features.${key} must be a boolean`);
+  }
+  assert.ok(
+    typeof features.thinking === "boolean" ||
+      (typeof features.thinking === "string" && V1_ENUM_VALUES.has(features.thinking)),
+    `capabilities.features.thinking must be boolean or a v1 enum string, got ${JSON.stringify(features.thinking)}`,
+  );
+  assert.ok(
+    typeof features.cancel === "boolean" ||
+      features.cancel === "cooperative" ||
+      features.cancel === "abort",
+    `capabilities.features.cancel must be boolean or "cooperative"/"abort", got ${JSON.stringify(features.cancel)}`,
+  );
+  for (const [key, isValid] of Object.entries(OPTIONAL_V2_FEATURES)) {
+    if (Object.hasOwn(features, key)) {
+      assert.ok(
+        isValid(features[key]),
+        `capabilities.features.${key} has invalid value ${JSON.stringify(features[key])}`,
+      );
+    }
+  }
+  return caps;
+}
+
+export function assertErrorResponse(response, allowedStatuses, label) {
+  const allowed = Array.isArray(allowedStatuses) ? allowedStatuses : [allowedStatuses];
+  assert.ok(
+    allowed.includes(response.status),
+    `${label}: expected status ${allowed.join("/")}, got ${response.status}: ${response.text.slice(0, 500)}`,
+  );
+  assert.ok(
+    isPlainObject(response.body),
+    `${label}: error body must be a JSON object, got ${response.text.slice(0, 500)}`,
+  );
+  assert.equal(typeof response.body.error, "string", `${label}: error body must have a string "error"`);
+  assert.ok(response.body.error.length > 0, `${label}: "error" must be non-empty`);
+}
+
+export function assertToolRecord(record, label = "tool record") {
+  assert.ok(isPlainObject(record), `${label}: must be an object`);
+  assert.ok(typeof record.callId === "string" && record.callId.length > 0, `${label}: callId`);
+  assert.ok(typeof record.name === "string" && record.name.length > 0, `${label}: name`);
+  assert.ok(TOOL_KINDS.has(record.kind), `${label}: kind ${JSON.stringify(record.kind)}`);
+  assert.ok(
+    record.parentCallId === null || typeof record.parentCallId === "string",
+    `${label}: parentCallId must be string or null`,
+  );
+  assert.ok(TOOL_STATUSES.has(record.status), `${label}: status ${JSON.stringify(record.status)}`);
+  assert.equal(typeof record.isError, "boolean", `${label}: isError`);
+  assert.ok(record.error === null || typeof record.error === "string", `${label}: error`);
+  if (typeof record.error === "string") assert.ok(record.error.length <= 512, `${label}: error is bounded`);
+  assert.ok(isPlainObject(record.arguments), `${label}: arguments must be an object`);
+  assert.ok(Array.isArray(record.output), `${label}: output must be an array`);
+  assert.ok(Array.isArray(record.diagnostics), `${label}: diagnostics must be an array`);
+  assert.equal(typeof record.startedAt, "number", `${label}: startedAt`);
+  assert.ok(
+    record.endedAt === null || typeof record.endedAt === "number",
+    `${label}: endedAt must be number or null`,
+  );
+  assert.ok(
+    record.durationMs === null || typeof record.durationMs === "number",
+    `${label}: durationMs must be number or null`,
+  );
+  assert.equal(typeof record.truncated, "boolean", `${label}: truncated`);
+  if (record.adapter !== undefined) {
+    assert.ok(isPlainObject(record.adapter), `${label}: adapter must be an object`);
+    assert.equal(typeof record.adapter.harness, "string", `${label}: adapter.harness`);
+  }
+}
+
+export function assertToolPage(page, label = "tools page") {
+  assert.ok(isPlainObject(page), `${label}: must be a JSON object`);
+  assert.ok(Array.isArray(page.tools), `${label}: tools must be an array`);
+  assert.ok(
+    page.nextCursor === null || (typeof page.nextCursor === "string" && page.nextCursor.length > 0),
+    `${label}: nextCursor must be a non-empty string or null`,
+  );
+  for (const [index, record] of page.tools.entries()) {
+    assertToolRecord(record, `${label} tools[${index}]`);
+  }
+}
+
+function collectText(value, parts) {
+  if (typeof value === "string") {
+    parts.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectText(item, parts);
+  } else if (isPlainObject(value)) {
+    if (typeof value.text === "string") parts.push(value.text);
+    for (const [key, nested] of Object.entries(value)) {
+      if (key !== "text") collectText(nested, parts);
+    }
+  }
+}
+
+/**
+ * Extract answer text from the neutral `answer` field when present, or from the
+ * control-plane `answerEntry` shape both current adapters expose. Never inspects
+ * harness-specific fields other than these answer carriers.
+ */
+export function extractAnswerText(record) {
+  const parts = [];
+  if (isPlainObject(record)) {
+    if (record.answer !== undefined) collectText(record.answer, parts);
+    if (record.answerEntry !== undefined) collectText(record.answerEntry, parts);
+  }
+  return parts.join("");
+}
+
+export function assertAnswerContains(record, expected, label = "submission") {
+  const text = extractAnswerText(record);
+  assert.ok(
+    text.includes(expected),
+    `${label}: expected answer to contain ${JSON.stringify(expected)}, got ${JSON.stringify(text).slice(0, 500)}`,
+  );
+}
