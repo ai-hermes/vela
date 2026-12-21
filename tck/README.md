@@ -11,7 +11,9 @@ never imports runtime or adapter source code, so any adapter can be checked with
 - **Black-box process launch** — `lib/runtime-process.mjs` spawns one runtime per adapter with
   `VELA_PORT=0`, discovers the ephemeral port from the `{"event":"listening",...}` stdout line,
   waits for `/health` 200, captures stderr for diagnostics, and always stops the child and removes
-  temp directories.
+  temp directories. For a third-party runtime already running elsewhere, set `TCK_TARGET_URL`
+  (plus `TCK_TARGET_TOKEN`; optional `TCK_TARGET_HARNESS`) to drive it over HTTP without spawning
+  or requiring Vela env/stdout conventions.
 - **Scripted mock model** — `lib/mock-model.mjs` is a zero-dependency OpenAI-compatible Chat
   Completions server. Each request consumes the next turn from a script (text, tool calls,
   usage, delay) with call tracking and `waitForCalls`. Both adapters point at it via
@@ -25,14 +27,15 @@ never imports runtime or adapter source code, so any adapter can be checked with
 
 ## Case groups
 
-Currently implemented (v2 §10.3 items 1 and 9):
+Currently implemented (v2 §10.3 items 1, 2 and 9):
 
 | File | Group | Coverage |
 | --- | --- | --- |
 | `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; submit idempotency; status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
+| `test/cancel.test.mjs` | 2 — Cancel | auth/validation/unknown; terminal idempotency; in-flight cancel → `unanswered` + `reason:"aborted"`; concurrent duplicate cancel; `prepare-sleep` after cancel; skipped when `features.cancel` is false/absent |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
 
-Future groups (2 cancel, 3 approval, 4 subagent/event, 5 suspend/sleep, 6 input/message,
+Future groups (3 approval, 4 subagent/event, 5 suspend/sleep, 6 input/message,
 7 handoff, 8 reserved fields) will be added as `test/*.test.mjs` modules using the same
 `lib/` helpers, gated on the capabilities declared by `/capabilities`.
 
@@ -42,8 +45,27 @@ Both adapters are started by the same `runtime/dist/server.js` with `VELA_HARNES
 
 | Adapter | Selected by | Extra environment |
 | --- | --- | --- |
-| `pi-durable` | `VELA_HARNESS_ADAPTER=pi-durable` | `VELA_DATABASE_URL` from `TCK_DATABASE_URL` (default `postgresql://vela:local-vela-only@127.0.0.1:55439/vela`), `VELA_SCHEMA` from `TCK_SCHEMA`/`VELA_SCHEMA` (default `vela`), `VELA_LLM_API=openai-completions` |
+| `pi-durable` | `VELA_HARNESS_ADAPTER=pi-durable` | `VELA_DATABASE_URL` from `TCK_DATABASE_URL` (default `postgresql://vela:local-vela-only@127.0.0.1:55439/vela`), unique per-run `VELA_SCHEMA` (default `tck_<random>`, auto-migrated; override with `TCK_SCHEMA`), `VELA_LLM_API=openai-completions` |
 | `openai-agents` | `VELA_HARNESS_ADAPTER=openai-agents` | temp `VELA_STATE_DIR`, `VELA_LLM_API=chat_completions` (adapter module is loaded from built `dist/`) |
+
+### External target (third-party runtime)
+
+Instead of spawning the built runtime, point the TCK at an already-running runtime over HTTP:
+
+```sh
+TCK_TARGET_URL=http://127.0.0.1:8787 \
+TCK_TARGET_TOKEN=your-runtime-bearer-token \
+node --test --test-concurrency=1 tck/test/*.test.mjs
+```
+
+- `TCK_TARGET_URL`: base URL of the runtime (no trailing slash required).
+- `TCK_TARGET_TOKEN` (or `VELA_API_TOKEN`): bearer token for auth.
+- `TCK_TARGET_HARNESS` (optional): assert `/capabilities.harness` matches this label.
+
+In external mode the target owns its model, so scripted-LLM assertions (exact mock answers,
+tool-call probing, held in-flight runs) are relaxed or skipped; protocol shape, capabilities,
+v1 consumer flow, error mapping, terminal cancel and validation checks still run. Use the
+spawned mode for full acceptance including the mock-model cases.
 
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
 temp `VELA_WORKSPACE_ROOT`, mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL`/`VELA_LLM_API_KEY`.
@@ -52,7 +74,7 @@ Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child p
 ## Running locally
 
 Requirements: Node.js ≥ 24, a built runtime (`cd runtime && npm ci --ignore-scripts && npm run build`),
-and for `pi-durable` a PostgreSQL database migrated with `npm run migrate`.
+and for `pi-durable` a reachable PostgreSQL database (the TCK migrates a unique schema per run).
 
 ```sh
 # from the repository root
@@ -60,9 +82,9 @@ cd runtime && (npm run pg:up || true) && npm run migrate && npm run build && cd 
 node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-Override the database/schema with `TCK_DATABASE_URL` and `TCK_SCHEMA` if needed. `pi-durable`
-uses PostgreSQL while `openai-agents` uses its temp state directory; both adapters are exercised
-sequentially inside each test file.
+Override the database with `TCK_DATABASE_URL` (and optionally a fixed `TCK_SCHEMA`; by default each
+run uses an isolated `tck_<random>` schema). `pi-durable` uses PostgreSQL while `openai-agents`
+uses its temp state directory; both adapters are exercised sequentially inside each test file.
 
 ## CI
 

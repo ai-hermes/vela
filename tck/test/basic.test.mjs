@@ -8,12 +8,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { ADAPTERS, startRuntime } from "../lib/runtime-process.mjs";
+import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 import {
   assertAnswerContains,
   assertCapabilities,
   assertErrorResponse,
   assertToolPage,
+  extractAnswerText,
 } from "../lib/checks.mjs";
 
 const SUBTEST_OPTIONS = { timeout: 25000 };
@@ -26,12 +27,15 @@ function unique(prefix) {
 async function runGroup1(t, adapter) {
   const runtime = await startRuntime(adapter);
   const { client, mock } = runtime;
-  const failures = [];
-  const sub = async (name, fn) => {
-    try {
-      await t.test(name, SUBTEST_OPTIONS, fn);
-    } catch (error) {
-      failures.push(error);
+  const expectedHarness = runtime.harness ?? adapter;
+  const sub = (name, fn) => t.test(name, SUBTEST_OPTIONS, fn);
+  // External targets (`TCK_TARGET_URL`) use their own model, so only assert a
+  // present answer; scripted adapters assert the exact mock answer.
+  const assertAnswer = (record, expected, label) => {
+    if (runtime.external) {
+      assert.ok(extractAnswerText(record).length > 0, `${label}: answer must be present`);
+    } else {
+      assertAnswerContains(record, expected, label);
     }
   };
 
@@ -40,7 +44,7 @@ async function runGroup1(t, adapter) {
       const response = await client.raw("GET", "/capabilities");
       assert.equal(response.status, 200, response.text);
       assert.match(response.headers.get("content-type") ?? "", /application\/json/);
-      assertCapabilities(response.body, adapter);
+      assertCapabilities(response.body, expectedHarness);
     });
 
     await sub("submit idempotency", async () => {
@@ -65,12 +69,14 @@ async function runGroup1(t, adapter) {
       const [submissionId] = ids;
       const record = await client.waitForTerminal(submissionId);
       assert.equal(record.status, "done");
-      assertAnswerContains(record, expected, "idempotent submit");
-      assert.equal(
-        mock.calls.length - callsBefore,
-        1,
-        "duplicate admission must not start another model call",
-      );
+      assertAnswer(record, expected, "idempotent submit");
+      if (!runtime.external) {
+        assert.equal(
+          mock.calls.length - callsBefore,
+          1,
+          "duplicate admission must not start another model call",
+        );
+      }
     });
 
     await sub("status and answer reach terminal done", async () => {
@@ -95,12 +101,12 @@ async function runGroup1(t, adapter) {
       const record = await client.waitForTerminal(id);
       assert.equal(record.status, "done");
       assert.equal(record.submissionId, id);
-      assertAnswerContains(record, expected, "status answer");
+      assertAnswer(record, expected, "status answer");
 
       const reread = await client.status(id);
       assert.equal(reread.status, 200, reread.text);
       assert.equal(reread.body.status, "done");
-      assertAnswerContains(reread.body, expected, "status answer reread");
+      assertAnswer(reread.body, expected, "status answer reread");
     });
 
     await sub("SSE ordering and terminal close", async () => {
@@ -142,7 +148,7 @@ async function runGroup1(t, adapter) {
 
       const record = await client.waitForTerminal(id);
       assert.equal(record.status, "done");
-      assertAnswerContains(record, expected, "SSE terminal answer");
+      assertAnswer(record, expected, "SSE terminal answer");
 
       // Reconnect to a settled submission: v1 replays a progress frame and closes.
       const replay = await client.stream(id, { timeoutMs: 10000 });
@@ -158,8 +164,30 @@ async function runGroup1(t, adapter) {
 
     await sub("tools pagination stability", async () => {
       const capabilities = (await client.raw("GET", "/capabilities")).body;
-      assertCapabilities(capabilities, adapter);
+      assertCapabilities(capabilities, expectedHarness);
       const features = capabilities.features;
+
+      if (runtime.external) {
+        const extSubmitted = await client.submit({
+          requestId: unique("tools-ext"),
+          prompt: "Reply with exactly: ok",
+        });
+        assert.equal(extSubmitted.status, 202, extSubmitted.text);
+        const extId = extSubmitted.body?.submissionId;
+        assert.ok(Number.isSafeInteger(extId) && extId > 0, extSubmitted.text);
+        const extRecord = await client.waitForTerminal(extId);
+        assert.equal(extRecord.status, "done");
+        const extPage = await client.tools(extId, { limit: 50 });
+        assert.equal(extPage.status, 200, extPage.text);
+        assertToolPage(extPage.body, "external tools page");
+        for (const query of ["limit=0", "limit=201", "limit=abc", "limit=1.5"]) {
+          const response = await client.raw("GET", `/submissions/${extId}/tools?${query}`);
+          assertErrorResponse(response, 400, `tools ${query}`);
+        }
+        const badCursor = await client.raw("GET", `/submissions/${extId}/tools?cursor=not-a-valid-cursor`);
+        assertErrorResponse(badCursor, 400, "tools invalid cursor");
+        return;
+      }
 
       // A submission with no tool calls returns the explicit empty page.
       mock.setScript([{ text: unique("no-tools-answer") }]);
@@ -187,7 +215,7 @@ async function runGroup1(t, adapter) {
       assert.ok(Number.isSafeInteger(id) && id > 0, submitted.text);
       const record = await client.waitForTerminal(id, { timeoutMs: 25000 });
       assert.equal(record.status, "done", JSON.stringify(record).slice(0, 500));
-      assertAnswerContains(record, `tools-answer-${marker}`, "tools run answer");
+      assertAnswer(record, `tools-answer-${marker}`, "tools run answer");
 
       const page = await client.tools(id, { limit: 50 });
       assert.equal(page.status, 200, page.text);
@@ -318,10 +346,9 @@ async function runGroup1(t, adapter) {
   } finally {
     await runtime.stop();
   }
-  if (failures.length > 0) throw failures[0];
 }
 
-for (const adapter of ADAPTERS) {
+for (const adapter of configuredTargets()) {
   test(`TCK group 1 basic — ${adapter}`, { timeout: 180000 }, async (t) => {
     await runGroup1(t, adapter);
   });

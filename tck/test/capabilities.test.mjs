@@ -10,12 +10,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { ADAPTERS, startRuntime } from "../lib/runtime-process.mjs";
+import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 import {
   assertAnswerContains,
   assertCapabilities,
   assertErrorResponse,
   assertToolPage,
+  extractAnswerText,
 } from "../lib/checks.mjs";
 
 const SUBTEST_OPTIONS = { timeout: 25000 };
@@ -25,24 +26,34 @@ function unique(prefix) {
   return `${prefix}-${randomUUID()}`;
 }
 
+async function assertUnsupportedEndpoints(client, features) {
+  // Unsupported v2 endpoints must fail cleanly (JSON 404/501), never 500/crash.
+  const cancelAdvertised = features.cancel !== false && features.cancel !== undefined;
+  if (!cancelAdvertised) {
+    const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/cancel`, { body: {} });
+    assertErrorResponse(response, [404, 501], "cancel endpoint when capability is false");
+  }
+  const inputAdvertised = ["approvals", "inputInjection", "subagentCalls", "eventWaits"].some(
+    (key) => features[key] !== undefined && features[key] !== false,
+  );
+  if (!inputAdvertised) {
+    const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/input`, { body: {} });
+    assertErrorResponse(response, [404, 501], "input endpoint without any input capability");
+  }
+}
+
 async function runGroup9(t, adapter) {
   const runtime = await startRuntime(adapter);
   const { client, mock } = runtime;
-  const failures = [];
-  const sub = async (name, fn) => {
-    try {
-      await t.test(name, SUBTEST_OPTIONS, fn);
-    } catch (error) {
-      failures.push(error);
-    }
-  };
+  const expectedHarness = runtime.harness ?? adapter;
+  const sub = (name, fn) => t.test(name, SUBTEST_OPTIONS, fn);
 
   try {
     await sub("capabilities vocabulary and harness identity", async () => {
       const response = await client.raw("GET", "/capabilities");
       assert.equal(response.status, 200, response.text);
       assert.match(response.headers.get("content-type") ?? "", /application\/json/);
-      const capabilities = assertCapabilities(response.body, adapter);
+      const capabilities = assertCapabilities(response.body, expectedHarness);
       assert.ok(
         ["1", "2"].includes(capabilities.protocolVersion),
         `protocolVersion must be "1" or "2": ${capabilities.protocolVersion}`,
@@ -64,7 +75,7 @@ async function runGroup9(t, adapter) {
     await sub("v1 consumer flow with additive tolerance", async () => {
       const capsResponse = await client.raw("GET", "/capabilities");
       assert.equal(capsResponse.status, 200, capsResponse.text);
-      assertCapabilities(capsResponse.body, adapter);
+      assertCapabilities(capsResponse.body, expectedHarness);
 
       const requestId = unique("v1-consumer");
       const expected = unique("v1-answer");
@@ -72,7 +83,7 @@ async function runGroup9(t, adapter) {
       // v1 ignores unknown fields; send one to model a newer additive v2 request field.
       const submitted = await client.submit({
         requestId,
-        prompt: "tck v1 consumer",
+        prompt: runtime.external ? "Reply with exactly: ok" : "tck v1 consumer",
         futureV2Field: { optional: true },
       });
       assert.equal(submitted.status, 202, submitted.text);
@@ -83,7 +94,11 @@ async function runGroup9(t, adapter) {
       const record = await client.waitForTerminal(id);
       assert.equal(record.status, "done");
       assert.equal(record.submissionId, id);
-      assertAnswerContains(record, expected, "v1 consumer answer");
+      if (runtime.external) {
+        assert.ok(extractAnswerText(record).length > 0, "external v1 consumer answer must be present");
+      } else {
+        assertAnswerContains(record, expected, "v1 consumer answer");
+      }
 
       const stream = await client.stream(id, { timeoutMs: 15000 });
       assert.equal(stream.status, 200, stream.raw.slice(0, 500));
@@ -99,14 +114,22 @@ async function runGroup9(t, adapter) {
       const tools = await client.tools(id, { limit: 50 });
       assert.equal(tools.status, 200, tools.text);
       assertToolPage(tools.body, "v1 consumer tools");
-      assert.deepEqual(tools.body, { tools: [], nextCursor: null });
+      if (!runtime.external) {
+        assert.deepEqual(tools.body, { tools: [], nextCursor: null });
+      }
     });
 
     await sub("declared capabilities match measured behaviour", async () => {
       const capsResponse = await client.raw("GET", "/capabilities");
       assert.equal(capsResponse.status, 200, capsResponse.text);
-      const capabilities = assertCapabilities(capsResponse.body, adapter);
+      const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
       const features = capabilities.features;
+
+      if (runtime.external) {
+        // The external target owns its model; scripted tool probes require TCK's mock LLM.
+        await assertUnsupportedEndpoints(client, features);
+        return;
+      }
 
       const marker = randomUUID().slice(0, 8);
       const command = `echo tck-cap-${marker}`;
@@ -174,27 +197,14 @@ async function runGroup9(t, adapter) {
         );
       }
 
-      // Unsupported v2 endpoints must fail cleanly (JSON 404/501), never 500/crash.
-      const cancelAdvertised = features.cancel !== false && features.cancel !== undefined;
-      if (!cancelAdvertised) {
-        const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/cancel`, { body: {} });
-        assertErrorResponse(response, [404, 501], "cancel endpoint when capability is false");
-      }
-      const inputAdvertised = ["approvals", "inputInjection", "subagentCalls", "eventWaits"].some(
-        (key) => features[key] !== undefined && features[key] !== false,
-      );
-      if (!inputAdvertised) {
-        const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/input`, { body: {} });
-        assertErrorResponse(response, [404, 501], "input endpoint without any input capability");
-      }
+      await assertUnsupportedEndpoints(client, features);
     });
   } finally {
     await runtime.stop();
   }
-  if (failures.length > 0) throw failures[0];
 }
 
-for (const adapter of ADAPTERS) {
+for (const adapter of configuredTargets()) {
   test(`TCK group 9 compatibility/capabilities — ${adapter}`, { timeout: 180000 }, async (t) => {
     await runGroup9(t, adapter);
   });
