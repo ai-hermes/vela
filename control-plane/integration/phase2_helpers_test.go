@@ -267,6 +267,12 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"state": "ready", "harnessId": "test:" + s.atespace + "/" + actorName,
 		})
+	case r.Method == http.MethodGet && path == "/capabilities":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"protocolVersion": "2",
+			"harness":         domain.HarnessAdapterPiDurable,
+			"features":        map[string]any{"cancel": "cooperative"},
+		})
 	case r.Method == http.MethodPost && path == "/prepare-sleep":
 		s.mu.Lock()
 		s.prepareCalls++
