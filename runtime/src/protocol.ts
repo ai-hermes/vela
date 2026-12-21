@@ -296,7 +296,7 @@ export type InputRequest =
   | (InputRequestBase & { kind: "message"; target?: string; payload: MessageInputPayload })
   | (InputRequestBase & { kind: "result"; target: string; payload: ResultInputPayload })
   | (InputRequestBase & { kind: "error"; target: string; payload: ErrorInputPayload })
-  | (InputRequestBase & { kind: "custom"; target?: string; payload: ProtocolJson });
+  | (InputRequestBase & { kind: "custom"; target: string; payload: ProtocolJson });
 
 /** §4.2 `202` response. */
 export interface InputResponse {
@@ -381,6 +381,8 @@ export interface SubmissionV2Fields {
 
 export const CANCEL_REASON_MAX_CHARS = 200;
 export const IDEMPOTENCY_KEY_MAX_CHARS = 200;
+/** §4.2 `/input` serialized `payload` UTF-8 byte cap; exceeding answers HTTP `413`. */
+export const INPUT_PAYLOAD_MAX_BYTES = 256 * 1024;
 export const PENDING_ARGUMENTS_MAX_BYTES = 8 * 1024;
 export const PENDING_SUMMARY_MAX_CHARS = 512;
 export const ARTIFACT_REF_MAX_BYTES = 2 * 1024;
