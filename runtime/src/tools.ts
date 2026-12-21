@@ -137,8 +137,8 @@ export function codingHardeningExtension(): Extension {
 export interface ProductionRegistryOptions {
   /** Tool names configured in `VELA_APPROVAL_TOOLS` (approval gate policy). */
   approvalTools?: readonly string[];
-  /** Register the neutral `call_agent` / `wait_for_event` park tools (default true). */
-  parkTools?: boolean;
+  /** Unified `VELA_DURABLE_PENDING` switch (default false): park tools + approval gate. */
+  durablePending?: boolean;
 }
 
 export async function createProductionRegistry(options: ProductionRegistryOptions = {}): Promise<Registry> {
@@ -172,7 +172,7 @@ export async function createProductionRegistry(options: ProductionRegistryOption
   // Installed after the audit extension: its hooks see tool calls without wrapping the audit.
   install(createPendingExtension({
     approvalTools: options.approvalTools ?? [],
-    includeParkTools: options.parkTools !== false,
+    durablePending: options.durablePending === true,
   }));
 
   // Installed last, so its wraps are the outermost layer over the built-in tools.

@@ -12,7 +12,7 @@ import {
   buildCapabilities, PROTOCOL_HARNESS,
   type CancelRequest, type ConfigRef, type InputRequest, type ProtocolCapabilities, type ToolCallPage,
 } from "../../protocol.js";
-import { parseApprovalTools, parseParkTools } from "../../pending.js";
+import { parseApprovalTools, parseDurablePending } from "../../pending.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import {
   AdapterBusyError,
@@ -63,7 +63,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       hold: readHold(env),
       leaseDurationMs: readLeaseMs(env),
       approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
-      parkTools: parseParkTools(env.VELA_PARK_TOOLS),
+      durablePending: parseDurablePending(env.VELA_DURABLE_PENDING),
       event: (event) => console.log(JSON.stringify({ event })),
     });
   }

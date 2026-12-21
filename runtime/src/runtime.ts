@@ -25,6 +25,7 @@ import {
   type ConfigRef,
   type InputRequest,
   type PendingInput,
+  type PendingInputKind,
   type ProtocolJson,
   type ProtocolObject,
   type RunUsage,
@@ -36,10 +37,12 @@ import {
   acceptsInputKind,
   createPendingExtension,
   derivePendingInputs,
+  invalidatePendingInputs,
   isVelaPendingRecord,
   PendingInputReceiptDoc,
   PendingInputSignal,
   pendingInputDigest,
+  taskToolCallName,
   type PendingSignalValue,
 } from "./pending.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
@@ -254,6 +257,8 @@ export class ProgressFeed {
   private listeners?: ProgressListeners;
   private lastLiveSignature?: string;
   private sawRunning = false;
+  private queuedLive?: Readonly<LiveState>;
+  private flushing = false;
   private pendingEmission: Promise<void> = Promise.resolve();
 
   constructor(
@@ -306,19 +311,29 @@ export class ProgressFeed {
     const signature = JSON.stringify(live);
     if (!force && signature === this.lastLiveSignature) return;
     this.lastLiveSignature = signature;
-    const run = async () => {
-      if (this.isStopped() || !this.listeners) return;
-      let pending: PendingInput[] = [];
+    // Coalesce rapid live updates to the latest snapshot instead of queuing one derivation per tick.
+    this.queuedLive = live;
+    if (this.flushing) return;
+    this.flushing = true;
+    this.pendingEmission = (async () => {
       try {
-        const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
-        pending = derived.map((entry) => entry.pending);
-      } catch {
-        pending = [];
+        while (this.queuedLive !== undefined && !this.isStopped()) {
+          const queued = this.queuedLive;
+          this.queuedLive = undefined;
+          let pending: PendingInput[] = [];
+          try {
+            const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
+            pending = derived.map((entry) => entry.pending);
+          } catch {
+            pending = [];
+          }
+          if (this.isStopped() || !this.listeners) break;
+          this.emitNow(queued, pending);
+        }
+      } finally {
+        this.flushing = false;
       }
-      if (this.isStopped() || !this.listeners) return;
-      this.emitNow(live, pending);
-    };
-    this.pendingEmission = this.pendingEmission.then(run, run);
+    })();
   }
 
   private emitNow(live: Readonly<LiveState>, pendingInputs: PendingInput[]): void {
@@ -632,7 +647,7 @@ export class AgentRuntime {
     hold?: Hold;
     event?: EventSink;
     approvalTools?: readonly string[];
-    parkTools?: boolean;
+    durablePending?: boolean;
   }) {}
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
@@ -651,20 +666,20 @@ export class AgentRuntime {
   private dependencyBundle(selection: ModelSelection): Promise<{ models: MutableModels; registry: Registry }> {
     if (this.dependencies) return this.dependencies;
     const approvalTools = this.options.approvalTools ?? [];
-    const parkTools = this.options.parkTools !== false;
+    const durablePending = this.options.durablePending === true;
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
         const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
-        if (approvalTools.length > 0 || parkTools) {
+        if (approvalTools.length > 0 || durablePending) {
           dependencies.registry.install(canonicalizeExtensionToolSchemas(
-            createPendingExtension({ approvalTools, includeParkTools: parkTools }),
+            createPendingExtension({ approvalTools, durablePending }),
           ));
         }
         return dependencies;
       }
       const models = createModels();
       installConfiguredProviders(models);
-      return { models, registry: await createProductionRegistry({ approvalTools, parkTools }) };
+      return { models, registry: await createProductionRegistry({ approvalTools, durablePending }) };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
     this.dependencies = pending;
@@ -934,6 +949,34 @@ export class AgentRuntime {
     return task;
   }
 
+  /**
+   * Resolve whether a target id names a Vela pending of this submission that is already resolved
+   * (by another `/input` receipt or by cancellation of a pending task). Returns undefined when the
+   * target is not a Vela pending of this submission, which maps to 404.
+   */
+  private async resolvedPendingKind(
+    h: Harness,
+    record: { conversationId: ConversationId },
+    target: string,
+    receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
+    context: Context,
+  ): Promise<PendingInputKind | undefined> {
+    const receipt = Object.values(receipts).find((entry) => entry.pendingId === target);
+    if (receipt?.pendingKind !== undefined) return receipt.pendingKind;
+    if (this.options.durablePending !== true) return undefined;
+    const taskIdMatch = /^pi_(\d+)$/.exec(target);
+    if (!taskIdMatch) return undefined;
+    const task = await h.getTask(Number(taskIdMatch[1]) as never, context);
+    if (!task || task.kind !== "pi.tool" || task.conversationId !== record.conversationId) return undefined;
+    const status = task.state.status;
+    if (status !== "terminal" && status !== "completing") return undefined;
+    const name = await taskToolCallName(h, task, context);
+    if (name === "call_agent") return "subagent_call";
+    if (name === "wait_for_event") return "event";
+    if (name !== undefined && (this.options.approvalTools ?? []).includes(name)) return "tool_approval";
+    return undefined;
+  }
+
   /** v2 §4.2 durable `/input`: deliver a decision signal and store its receipt atomically. */
   input(id: number, request: InputRequest): Promise<{ inputId: string }> {
     return this.serial(async () => {
@@ -951,32 +994,42 @@ export class AgentRuntime {
         if (existing.digest === digest) return { inputId: existing.inputId };
         throw new HttpError(409, "idempotency key conflict");
       }
-      if (request.kind === "message") throw new HttpError(400, "message input is not supported");
-      const target = request.target;
-      if (!target) throw new HttpError(400, "target is required");
+      const rawTarget = (request as { target?: unknown }).target;
+      const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
+      if (request.kind === "message" && target === undefined) {
+        throw new HttpError(400, "message input is not supported");
+      }
+      if (target === undefined) throw new HttpError(400, "target is required");
       const derived = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
       const match = derived.find((entry) => entry.pending.id === target);
       if (!match) {
-        if (Object.values(receipts).some((receipt) => receipt.pendingId === target)) {
-          throw new HttpError(409, "input already resolved");
+        // Target lookup happened first; only a valid Vela pending of this submission that was
+        // already resolved can answer 409, everything else (ordinary task, other submission's
+        // pending, unknown id) is 404.
+        const resolvedKind = await this.resolvedPendingKind(h, record, target, receipts, ctx);
+        if (resolvedKind === undefined) throw new HttpError(404, "pending input not found");
+        if (request.kind === "message" || request.kind === "custom") {
+          throw new HttpError(400, `${request.kind} input is not supported`);
         }
-        const taskIdMatch = /^pi_(\d+)$/.exec(target);
-        if (taskIdMatch) {
-          const task = await h.getTask(Number(taskIdMatch[1]) as never, ctx);
-          if (task && task.kind === "pi.tool" && task.conversationId === record.conversationId) {
-            throw new HttpError(409, "input already resolved");
-          }
+        if (!acceptsInputKind(resolvedKind, request.kind)) {
+          throw new HttpError(
+            400,
+            `input kind ${request.kind} does not match pending kind ${resolvedKind}`,
+          );
         }
-        throw new HttpError(404, "pending input not found");
-      }
-      if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
         throw new HttpError(409, "input already resolved");
+      }
+      if (request.kind === "message" || request.kind === "custom") {
+        throw new HttpError(400, `${request.kind} input is not supported`);
       }
       if (!acceptsInputKind(match.pendingKind, request.kind)) {
         throw new HttpError(
           400,
           `input kind ${request.kind} does not match pending kind ${match.pendingKind}`,
         );
+      }
+      if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
+        throw new HttpError(409, "input already resolved");
       }
       const signalValue: PendingSignalValue = {
         kind: request.kind,
@@ -991,6 +1044,7 @@ export class AgentRuntime {
         doc.receipts[request.idempotencyKey] = {
           pendingId: match.pending.id,
           kind: request.kind,
+          pendingKind: match.pendingKind,
           idempotencyKey: request.idempotencyKey,
           digest,
           inputId,
@@ -1004,6 +1058,7 @@ export class AgentRuntime {
         if (outcome.refused === "invalid") throw new HttpError(400, "invalid input");
         throw new HttpError(409, "input already resolved");
       }
+      invalidatePendingInputs(h, id);
       return { inputId: outcome.inputId };
     });
   }

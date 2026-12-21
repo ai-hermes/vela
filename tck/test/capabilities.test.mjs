@@ -37,7 +37,11 @@ async function assertUnsupportedEndpoints(client, features) {
     (key) => features[key] !== undefined && features[key] !== false,
   );
   if (!inputAdvertised) {
-    const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/input`, { body: {} });
+    // Structurally valid probe body: adapters that implement `input` answer 404 for the unknown
+    // submission, while adapters without the method answer 501. Malformed bodies stay 400.
+    const response = await client.raw("POST", `/submissions/${UNKNOWN_ID}/input`, {
+      body: { idempotencyKey: "tck-probe", kind: "custom", target: "pi_probe", payload: null },
+    });
     assertErrorResponse(response, [404, 501], "input endpoint without any input capability");
   }
 }

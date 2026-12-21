@@ -10,7 +10,7 @@ import { test, before, after } from "node:test";
 import { Pool } from "pg";
 import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
-import { parseApprovalTools, parseParkTools } from "../src/pending.js";
+import { parseApprovalTools, parseDurablePending } from "../src/pending.js";
 import { pendingArgumentsMaxBytes } from "../src/protocol.js";
 import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
 
@@ -96,13 +96,14 @@ async function launch(
   for (const name of [
     ...MODEL_ENV, "VELA_TEST_HOLD", "VELA_HARNESS_ADAPTER", "VELA_OPENAI_ADAPTER_MODULE",
     "VELA_STATE_DIR", "VELA_ACTOR_METADATA_DIR", "VELA_HARNESS_PREFIX",
-    "VELA_APPROVAL_TOOLS", "VELA_PARK_TOOLS",
+    "VELA_APPROVAL_TOOLS", "VELA_DURABLE_PENDING",
   ]) delete env[name];
   Object.assign(env, {
     VELA_LLM_BASE_URL: mockUrl,
     VELA_LLM_API_KEY: "test-key",
     VELA_LLM_MODEL: "mock-model",
     VELA_LLM_API: "openai-completions",
+    VELA_DURABLE_PENDING: "1",
   }, overrides);
   const child = spawn(process.execPath, ["dist/server.js"], {
     cwd: new URL("..", import.meta.url),
@@ -233,10 +234,12 @@ test("Q6 helper and approval/park env parsing", () => {
   assert.deepEqual(parseApprovalTools(undefined), []);
   assert.deepEqual(parseApprovalTools("  "), []);
   assert.deepEqual(parseApprovalTools(" bash, call_agent ,, "), ["bash", "call_agent"]);
-  assert.equal(parseParkTools(undefined), true);
-  assert.equal(parseParkTools("0"), false);
-  assert.equal(parseParkTools("false"), false);
-  assert.equal(parseParkTools("1"), true);
+  assert.equal(parseDurablePending(undefined), false);
+  assert.equal(parseDurablePending(""), false);
+  assert.equal(parseDurablePending("0"), false);
+  assert.equal(parseDurablePending("false"), false);
+  assert.equal(parseDurablePending("1"), true);
+  assert.equal(parseDurablePending("true"), true);
 });
 
 test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {
@@ -289,6 +292,18 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "message-no", kind: "message", payload: { text: "hi" },
     }, 400);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "message-pending", kind: "message", target: pending.id, payload: { text: "hi" },
+    }, 400);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "custom-pending", kind: "custom", target: pending.id, payload: null,
+    }, 400);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "message-unknown", kind: "message", target: "pi_999999", payload: { text: "hi" },
+    }, 404);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "custom-unknown", kind: "custom", target: "pi_999999", payload: null,
+    }, 404);
 
     const approved = await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
@@ -298,6 +313,7 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
       inputId: `in_${pending.id}`,
       accepted: true,
     });
+    assert.equal("pendingInputs" in await actor.api(`/submissions/${first.submissionId}`), false);
     // Same key + same digest replay returns the original 202/inputId; same key + different digest conflicts.
     assert.deepEqual(await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
@@ -588,6 +604,89 @@ test("cancel during pending: terminal unanswered, pending cleared, old replay 20
       idempotencyKey: "new-after-cancel", kind: "result", target: pending.id,
       payload: { output: "late" },
     }, 409);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("VELA_DURABLE_PENDING off: park tools are absent and approval tools fail closed", { timeout: 40000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "denied-bash", name: "bash", arguments: { command: "printf denied > denied.txt" } }] },
+    { text: "denied continued" },
+    { toolCalls: [{ id: "denied-call", name: "call_agent", arguments: { agent: "analyst", prompt: "no" } }] },
+    { text: "call continued" },
+  ]);
+  const actor = await launch(`disabled-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_DURABLE_PENDING: "0",
+    VELA_APPROVAL_TOOLS: "bash",
+  });
+  try {
+    const first = await actor.api("/submissions", { requestId: "disabled-1", prompt: "run bash" }, 202);
+    const done = await actor.waitDone(first.submissionId);
+    assert.equal(done.status, "done");
+    assert.equal("pendingInputs" in done, false);
+    assert.equal(existsSync(conversationFile(done, actor.workspace, "denied.txt")), false);
+    // The tool list offered to the model never includes the parked tools while the switch is off.
+    const toolNames = ((mock.calls[0]?.body.tools ?? []) as Array<{ function?: { name?: string }; name?: string }>)
+      .map((tool) => tool.function?.name ?? tool.name);
+    assert.equal(toolNames.includes("call_agent"), false);
+    assert.equal(toolNames.includes("wait_for_event"), false);
+    const tools = await actor.api(`/submissions/${first.submissionId}/tools`);
+    assert.equal(tools.tools.length, 1);
+    assert.equal(tools.tools[0].isError, true);
+    assert.equal(tools.tools[0].status, "error");
+    assert.match(tools.tools[0].error ?? "", /approval required for bash, but durable pending is not enabled/);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /approval_required/);
+
+    const second = await actor.api("/submissions", { requestId: "disabled-2", prompt: "call agent" }, 202);
+    const secondDone = await actor.waitDone(second.submissionId);
+    assert.equal(secondDone.status, "done");
+    assert.equal("pendingInputs" in secondDone, false);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /not available|call_agent/);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("input target semantics: ordinary task and other-submission pending are 404", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "normal-bash", name: "bash", arguments: { command: "printf normal" } }] },
+    { text: "normal done" },
+    { toolCalls: [{ id: "owner-call", name: "call_agent", arguments: { agent: "analyst", prompt: "owner" } }] },
+    { text: "owner done" },
+    { text: "followup done" },
+  ]);
+  const harnessId = `targets-${randomUUID().slice(0, 8)}`;
+  const actor = await launch(harnessId, mock.url);
+  try {
+    const normal = await actor.api("/submissions", { requestId: "normal-1", prompt: "normal" }, 202);
+    await actor.waitDone(normal.submissionId);
+    const taskRow = await db.query(
+      `SELECT id FROM "${schema}".tasks WHERE harness_id = $1 AND kind = 'pi.tool' ORDER BY id DESC LIMIT 1`,
+      [harnessId],
+    );
+    const normalTaskId = Number(taskRow.rows[0]?.id);
+    assert.ok(Number.isSafeInteger(normalTaskId) && normalTaskId > 0);
+    await actor.api(`/submissions/${normal.submissionId}/input`, {
+      idempotencyKey: "ordinary-task", kind: "approve",
+      target: `pi_${normalTaskId}`, payload: {},
+    }, 404);
+
+    const owner = await actor.api("/submissions", { requestId: "owner-1", prompt: "owner" }, 202);
+    const pending = (await actor.waitPending(owner.submissionId)).pendingInputs[0];
+    const followUp = await actor.api("/submissions", { requestId: "followup-1", prompt: "follow up" }, 202);
+    // The queued follow-up submission does not own the pending and cannot /input it.
+    await actor.api(`/submissions/${followUp.submissionId}/input`, {
+      idempotencyKey: "other-submission", kind: "result", target: pending.id, payload: { output: "x" },
+    }, 404);
+    await actor.api(`/submissions/${followUp.submissionId}/input`, {
+      idempotencyKey: "other-message", kind: "message", target: pending.id, payload: { text: "x" },
+    }, 404);
+    await actor.api(`/submissions/${owner.submissionId}/input`, {
+      idempotencyKey: "owner-result", kind: "result", target: pending.id, payload: { output: "ok" },
+    }, 202);
+    await actor.waitDone(owner.submissionId);
+    await actor.waitDone(followUp.submissionId);
   } finally {
     await actor.stop();
   }

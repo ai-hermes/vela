@@ -84,6 +84,8 @@ export type PendingMeta = {
 export type PendingInputReceipt = {
   pendingId: string;
   kind: InputKind;
+  /** Pending kind at decision time (lets a replay/conflict check validate kind before 409). */
+  pendingKind?: PendingInputKind;
   idempotencyKey: string;
   digest: string;
   inputId: string;
@@ -115,15 +117,15 @@ export function parseApprovalTools(value: string | undefined): string[] {
 }
 
 /**
- * Park tools (`call_agent` / `wait_for_event`) are registered by default so the durable behavior
- * can be exercised before 4.2b flips capabilities; `VELA_PARK_TOOLS=0|false` turns them off.
+ * Unified durable-pending switch shared with the OpenAI Agents adapter (4.2/4.2b):
+ * `VELA_DURABLE_PENDING` defaults to OFF. With it off, park tools are not registered and
+ * approval-required tools fail closed; with it on (tests / 4.2b), the gate and park tools are live
+ * while capabilities remain undeclared until 4.2b flips them.
  */
-export function parseParkTools(value: string | undefined): boolean {
-  if (value === undefined) return true;
+export function parseDurablePending(value: string | undefined): boolean {
+  if (value === undefined) return false;
   const normalized = value.trim().toLowerCase();
-  if (normalized === "") return true;
-  if (["0", "false", "no", "off"].includes(normalized)) return false;
-  return true;
+  return ["1", "true", "yes", "on"].includes(normalized);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -196,6 +198,43 @@ async function readApprovalArgsFromTranscript(
     }
   } catch {
     // Best effort fallback only; the gate stores the metadata durably before parking.
+  }
+  return undefined;
+}
+
+/** Resolve the original tool name of a model/nested tool task (for resolved-pending tombstones). */
+export async function taskToolCallName(
+  harness: Harness,
+  record: Pick<TaskRecord<JsonValue, JsonValue, unknown>, "input" | "conversationId">,
+  context: Context,
+): Promise<string | undefined> {
+  const input = record.input;
+  if (isPlainObject(input) && input.kind === "nested" && isPlainObject(input.call)
+    && typeof input.call.name === "string") {
+    return input.call.name;
+  }
+  const assistantEntry = assistantEntryFromTaskInput(input);
+  const callId = callIdFromTaskInput(input);
+  if (typeof assistantEntry !== "number" || callId === null) return undefined;
+  try {
+    const conversation = await harness.conversation(record.conversationId as never, context);
+    if (!conversation) return undefined;
+    const page = await conversation.entries(
+      { minEntryId: assistantEntry as never, maxEntryId: assistantEntry as never, order: "ascending" },
+      1,
+      undefined,
+      context,
+    );
+    const message = page.items[0]?.model?.[0] as { content?: unknown } | undefined;
+    if (!Array.isArray(message?.content)) return undefined;
+    for (const item of message.content) {
+      const call = item as { type?: unknown; id?: unknown; name?: unknown };
+      if (call.type === "toolCall" && call.id === callId && typeof call.name === "string") {
+        return call.name;
+      }
+    }
+  } catch {
+    // Best effort tombstone lookup.
   }
   return undefined;
 }
@@ -331,47 +370,93 @@ async function pendingFromRecord(
   };
 }
 
+type PendingCacheEntry = {
+  key: string;
+  value?: DerivedPendingInput[];
+  promise?: Promise<DerivedPendingInput[]>;
+};
+
+const pendingCache = new WeakMap<Harness, Map<number, PendingCacheEntry>>();
+
+function cacheFor(harness: Harness): Map<number, PendingCacheEntry> {
+  let entries = pendingCache.get(harness);
+  if (!entries) {
+    entries = new Map();
+    pendingCache.set(harness, entries);
+  }
+  return entries;
+}
+
+/** Drop the short-lived derived-pending cache for one submission (called after `/input` commits). */
+export function invalidatePendingInputs(harness: Harness, submissionId: number): void {
+  pendingCache.get(harness)?.delete(submissionId);
+}
+
 /**
  * Derive the authoritative unresolved `pendingInputs` of one submission from durable task state.
  * Only the submission recorded as owner sees a pending (follow-up submissions merged into the same
  * run do not expose it). Pending ids with a stored `/input` receipt are already resolved.
+ *
+ * Concurrent callers share one in-flight derivation, and repeated calls with unchanged live doc +
+ * receipt docs reuse the cached result instead of rescanning tasks (`h.inspect()`).
  */
-export async function derivePendingInputs(
+export function derivePendingInputs(
   harness: Harness,
   submissionId: number,
   conversationId: number,
   context: Context,
 ): Promise<DerivedPendingInput[]> {
-  const receipts = await harness.snapshot(PendingInputReceiptDoc, String(submissionId), context);
-  const resolved = new Set<string>();
-  for (const receipt of Object.values(receipts?.receipts ?? {})) {
-    if (typeof receipt?.pendingId === "string") resolved.add(receipt.pendingId);
-  }
-  const inspection = await harness.inspect(context);
-  const live = await harness.snapshot(LiveDoc, conversationId as never, context);
-  const fallbackOwner = async () => ownerFromLive(live);
-  const out: DerivedPendingInput[] = [];
-  for (const item of inspection.tasks) {
-    const record = item.record;
-    if (record.kind !== ToolTask.definition.name) continue;
-    if (record.conversationId !== conversationId) continue;
-    const derived = await pendingFromRecord(harness, record, context);
-    if (!derived) continue;
-    if (resolved.has(derived.pending.id)) continue;
-    const owner = derived.owner ?? await fallbackOwner();
-    if (owner !== submissionId) continue;
-    const signalKey = derived.pendingKind === "tool_approval"
-      ? PENDING_SIGNAL_KEY_APPROVAL
-      : PENDING_SIGNAL_KEY_RESOLUTION;
-    out.push({
-      pending: derived.pending,
-      taskId: derived.taskId,
-      signalKey,
-      pendingKind: derived.pendingKind,
-    });
-  }
-  out.sort((a, b) => a.taskId - b.taskId);
-  return out;
+  const entries = cacheFor(harness);
+  return (async () => {
+    const receiptsDoc = await harness.snapshot(PendingInputReceiptDoc, String(submissionId), context);
+    const live = await harness.snapshot(LiveDoc, conversationId as never, context);
+    const key = `${JSON.stringify(live ?? null)}|${JSON.stringify(receiptsDoc ?? null)}`;
+    const cached = entries.get(submissionId);
+    if (cached && cached.key === key) {
+      if (cached.promise) return cached.promise;
+      return cached.value ?? [];
+    }
+    const promise = (async (): Promise<DerivedPendingInput[]> => {
+      const resolved = new Set<string>();
+      for (const receipt of Object.values(receiptsDoc?.receipts ?? {})) {
+        if (typeof receipt?.pendingId === "string") resolved.add(receipt.pendingId);
+      }
+      const inspection = await harness.inspect(context);
+      const out: DerivedPendingInput[] = [];
+      for (const item of inspection.tasks) {
+        const record = item.record;
+        if (record.kind !== ToolTask.definition.name) continue;
+        if (record.conversationId !== conversationId) continue;
+        const derived = await pendingFromRecord(harness, record, context);
+        if (!derived) continue;
+        if (resolved.has(derived.pending.id)) continue;
+        const owner = derived.owner ?? ownerFromLive(live);
+        if (owner !== submissionId) continue;
+        const signalKey = derived.pendingKind === "tool_approval"
+          ? PENDING_SIGNAL_KEY_APPROVAL
+          : PENDING_SIGNAL_KEY_RESOLUTION;
+        out.push({
+          pending: derived.pending,
+          taskId: derived.taskId,
+          signalKey,
+          pendingKind: derived.pendingKind,
+        });
+      }
+      out.sort((a, b) => a.taskId - b.taskId);
+      return out;
+    })();
+    const entry: PendingCacheEntry = { key, promise };
+    entries.set(submissionId, entry);
+    try {
+      const value = await promise;
+      const current = entries.get(submissionId);
+      if (current === entry) entries.set(submissionId, { key, value });
+      return value;
+    } catch (error) {
+      if (entries.get(submissionId) === entry) entries.delete(submissionId);
+      throw error;
+    }
+  })();
 }
 
 /** Whether a pending kind accepts an `/input` kind (§2.4 / §4.1 mapping). */
@@ -404,10 +489,11 @@ export function pendingInputDigest(target: string | undefined, kind: string, pay
 
 export interface PendingExtensionOptions {
   approvalTools?: readonly string[];
-  includeParkTools?: boolean;
+  durablePending?: boolean;
 }
 
 const TOO_LARGE_MARKER = "arguments_too_large:";
+const APPROVAL_REQUIRED_MARKER = "approval_required:";
 
 async function parkForResolution(
   args: unknown,
@@ -491,86 +577,111 @@ function createWaitForEventTool(): ToolRegistration {
  */
 export function createPendingExtension(options: PendingExtensionOptions = {}): Extension {
   const approvalTools = new Set(options.approvalTools ?? []);
-  const includeParkTools = options.includeParkTools !== false;
-  const tools: ToolRegistration[] = [];
-  if (includeParkTools) {
-    tools.push(createCallAgentTool(), createWaitForEventTool());
+  const durablePending = options.durablePending === true;
+  const tools: ToolRegistration[] = durablePending
+    ? [createCallAgentTool(), createWaitForEventTool()]
+    : [];
+  if (approvalTools.size === 0) {
+    return defineExtension({ name: "vela.pending", tools, hooks: [] });
   }
-  return defineExtension({
-    name: "vela.pending",
-    tools,
-    hooks: approvalTools.size === 0 ? [] : [
-      hook(ToolTask, {
-        beforeTool: async (call: ToolHookCall, api: HookApi, context: Context) => {
-          if (!approvalTools.has(call.name)) return undefined;
-          const args = toProtocolObject(call.arguments);
-          const limit = pendingArgumentsMaxBytes("tool_approval");
-          if (utf8Bytes(args) > limit) {
-            return { block: `${TOO_LARGE_MARKER} arguments for ${call.name} exceed ${limit} bytes` };
-          }
-          const signalState = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_APPROVAL, context);
-          if (signalState !== undefined) {
-            if (signalState.kind === "expired") return { block: "approval expired" };
-            const value = signalState.value as PendingSignalValue;
-            if (value.kind === "approve") {
-              const payload = isPlainObject(value.payload) ? value.payload : {};
-              const modified = payload.arguments;
-              if (isPlainObject(modified)) return { arguments: toProtocolObject(modified) as JsonObject };
-              return undefined;
-            }
-            if (value.kind === "reject") {
-              const payload = isPlainObject(value.payload) ? value.payload : {};
-              const reason = typeof payload.reason === "string" && payload.reason.length > 0
-                ? payload.reason
-                : "rejected";
-              return { block: `approval rejected: ${reason}` };
-            }
-            if (value.kind === "error") {
-              const payload = isPlainObject(value.payload) ? value.payload : {};
-              const code = typeof payload.code === "string" ? payload.code : "error";
-              const message = typeof payload.message === "string" ? payload.message : "";
-              return { block: `approval error (${code})${message === "" ? "" : `: ${message}`}` };
-            }
-            return { block: `unsupported approval input: ${String(value.kind)}` };
-          }
-          const live = await api.snapshot(LiveDoc, api.conversationId, context);
-          const existing = await api.memo(PENDING_META_MEMO, context);
-          if (existing === undefined) {
-            const meta: PendingMeta = {
-              owner: ownerFromLive(live),
-              callId: call.id,
-              name: call.name,
-              arguments: args,
-              createdAt: api.now(),
-            };
-            await api.memo(
-              PENDING_META_MEMO,
-              copyJson(meta, { omitUndefinedProperties: true }) as unknown as JsonObject,
-              context,
-            );
-          }
-          return { sleep: { signals: [PendingInputSignal.key(PENDING_SIGNAL_KEY_APPROVAL)] } };
-        },
-        afterTool: (call: ToolHookCall, result: ToolExecutionResult, _api: HookApi) => {
-          if (!approvalTools.has(call.name)) return undefined;
-          const diagnostics = result.diagnostics ?? [];
-          const index = diagnostics.findIndex((diagnostic) =>
-            diagnostic.code === "blocked"
-            && typeof diagnostic.message === "string"
-            && diagnostic.message.includes(TOO_LARGE_MARKER));
-          if (index < 0) return undefined;
-          const message = diagnostics[index]!.message;
-          const detail = message.slice(message.indexOf(TOO_LARGE_MARKER) + TOO_LARGE_MARKER.length).trim();
-          return {
-            ...result,
-            isError: true,
-            output: [{ type: "text", text: `${TOO_LARGE_MARKER} ${detail}`.trim() }],
-            diagnostics: diagnostics.map((diagnostic, at) => at === index
-              ? { severity: "error", code: "arguments_too_large", message: detail }
-              : diagnostic),
-          };
-        },
-      }),
-    ],
-  });
+  const approvalRequiredMessage = (name: string) =>
+    `approval required for ${name}, but durable pending is not enabled`;
+  const hooks = durablePending ? [hook(ToolTask, {
+    beforeTool: async (call: ToolHookCall, api: HookApi, context: Context) => {
+      if (!approvalTools.has(call.name)) return undefined;
+      const args = toProtocolObject(call.arguments);
+      const limit = pendingArgumentsMaxBytes("tool_approval");
+      if (utf8Bytes(args) > limit) {
+        return { block: `${TOO_LARGE_MARKER} arguments for ${call.name} exceed ${limit} bytes` };
+      }
+      const signalState = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_APPROVAL, context);
+      if (signalState !== undefined) {
+        if (signalState.kind === "expired") return { block: "approval expired" };
+        const value = signalState.value as PendingSignalValue;
+        if (value.kind === "approve") {
+          const payload = isPlainObject(value.payload) ? value.payload : {};
+          const modified = payload.arguments;
+          if (isPlainObject(modified)) return { arguments: toProtocolObject(modified) as JsonObject };
+          return undefined;
+        }
+        if (value.kind === "reject") {
+          const payload = isPlainObject(value.payload) ? value.payload : {};
+          const reason = typeof payload.reason === "string" && payload.reason.length > 0
+            ? payload.reason
+            : "rejected";
+          return { block: `approval rejected: ${reason}` };
+        }
+        if (value.kind === "error") {
+          const payload = isPlainObject(value.payload) ? value.payload : {};
+          const code = typeof payload.code === "string" ? payload.code : "error";
+          const message = typeof payload.message === "string" ? payload.message : "";
+          return { block: `approval error (${code})${message === "" ? "" : `: ${message}`}` };
+        }
+        return { block: `unsupported approval input: ${String(value.kind)}` };
+      }
+      const live = await api.snapshot(LiveDoc, api.conversationId, context);
+      const existing = await api.memo(PENDING_META_MEMO, context);
+      if (existing === undefined) {
+        const meta: PendingMeta = {
+          owner: ownerFromLive(live),
+          callId: call.id,
+          name: call.name,
+          arguments: args,
+          createdAt: api.now(),
+        };
+        await api.memo(
+          PENDING_META_MEMO,
+          copyJson(meta, { omitUndefinedProperties: true }) as unknown as JsonObject,
+          context,
+        );
+      }
+      return { sleep: { signals: [PendingInputSignal.key(PENDING_SIGNAL_KEY_APPROVAL)] } };
+    },
+    afterTool: (call: ToolHookCall, result: ToolExecutionResult, _api: HookApi) => {
+      if (!approvalTools.has(call.name)) return undefined;
+      const diagnostics = result.diagnostics ?? [];
+      const index = diagnostics.findIndex((diagnostic) =>
+        diagnostic.code === "blocked"
+        && typeof diagnostic.message === "string"
+        && diagnostic.message.includes(TOO_LARGE_MARKER));
+      if (index < 0) return undefined;
+      const message = diagnostics[index]!.message;
+      const detail = message.slice(message.indexOf(TOO_LARGE_MARKER) + TOO_LARGE_MARKER.length).trim();
+      return {
+        ...result,
+        isError: true,
+        output: [{ type: "text", text: `${TOO_LARGE_MARKER} ${detail}`.trim() }],
+        diagnostics: diagnostics.map((diagnostic, at) => at === index
+          ? { severity: "error", code: "arguments_too_large", message: detail }
+          : diagnostic),
+      };
+    },
+  })] : [hook(ToolTask, {
+    // §2.7 fail-closed while durable pending is off and approvals are undeclared: the tool never
+    // executes and the model gets the same error result as the OpenAI Agents adapter (#67).
+    beforeTool: (call: ToolHookCall) => {
+      if (!approvalTools.has(call.name)) return undefined;
+      return { block: `${APPROVAL_REQUIRED_MARKER}${approvalRequiredMessage(call.name)}` };
+    },
+    afterTool: (call: ToolHookCall, result: ToolExecutionResult, _api: HookApi) => {
+      if (!approvalTools.has(call.name)) return undefined;
+      const diagnostics = result.diagnostics ?? [];
+      const index = diagnostics.findIndex((diagnostic) =>
+        diagnostic.code === "blocked"
+        && typeof diagnostic.message === "string"
+        && diagnostic.message.includes(APPROVAL_REQUIRED_MARKER));
+      if (index < 0) return undefined;
+      const message = approvalRequiredMessage(call.name);
+      const text = JSON.stringify({ error: { code: "approval_required", message } });
+      return {
+        ...result,
+        isError: true,
+        output: [{ type: "text", text }],
+        diagnostics: diagnostics.map((diagnostic, at) => at === index
+          ? { severity: "error", code: "approval_required", message }
+          : diagnostic),
+      };
+    },
+  })];
+  return defineExtension({ name: "vela.pending", tools, hooks });
 }
