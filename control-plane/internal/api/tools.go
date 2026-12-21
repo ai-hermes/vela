@@ -59,6 +59,12 @@ func (a API) getRequestTools(c *gin.Context) {
 	// router semantics used elsewhere; a failed wakeup is unavailable, not an
 	// internal error.
 	if err := runtime.Ready(c.Request.Context()); err != nil {
+		if errors.Is(err, actor.ErrHarnessConflict) {
+			a.logger().Warn("actor harness mismatch for tool history",
+				"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
+			c.JSON(http.StatusConflict, gin.H{"error": actor.ErrHarnessConflict.Error()})
+			return
+		}
 		a.logger().Warn("actor not ready for tool history",
 			"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})

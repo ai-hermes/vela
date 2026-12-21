@@ -1,0 +1,208 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+)
+
+func newCapabilitiesTestResolver(t *testing.T, agentAdapter string, capabilitiesStatus int, capabilitiesBody string) (*Resolver, bindingStore, domain.Binding, domain.Request) {
+	t.Helper()
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer safe-test-actor-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "ready", "harnessId": "test:space/runtime",
+				"identity": map[string]string{"atespace": "space", "name": "runtime", "uid": "uid-1"}})
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"state": "ready", "harnessId": "test:space/runtime"})
+		case "/capabilities":
+			w.WriteHeader(capabilitiesStatus)
+			_, _ = w.Write([]byte(capabilitiesBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	agentID := uuid.New()
+	binding := domain.Binding{
+		ID: uuid.New(), TenantID: "tenant", AgentID: agentID, AggregateID: "agg-a",
+		ClusterID: "test", Atespace: "space", ActorName: "runtime",
+		ActorUID: "uid-1", HarnessID: "test:space/runtime", CredentialRef: "vela",
+	}
+	store := bindingStore{
+		bindings: map[uuid.UUID]domain.Binding{binding.ID: binding},
+		agents: map[uuid.UUID]domain.Agent{
+			agentID: {ID: agentID, TenantID: "tenant", HarnessAdapter: agentAdapter},
+		},
+	}
+	resolver, err := NewResolver(store, map[string]Profile{"test": {
+		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"},
+		CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
+	}}, time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resolver.Close)
+	req := domain.Request{BindingID: binding.ID, AgentID: agentID, TenantID: "tenant", HarnessID: binding.HarnessID}
+	return resolver, store, binding, req
+}
+
+func TestResolverReadyAcceptsMatchingHarnessAdapter(t *testing.T) {
+	cases := []struct {
+		name         string
+		agentAdapter string
+		harness      string
+	}{
+		{"default empty adapter", "", "pi-durable"},
+		{"explicit pi-durable", "pi-durable", "pi-durable"},
+		{"custom adapter", "custom-adapter", "custom-adapter"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			resolver, _, _, req := newCapabilitiesTestResolver(t, test.agentAdapter, http.StatusOK,
+				`{"protocolVersion":"2","harness":"`+test.harness+`"}`)
+			runtime, err := resolver.Resolve(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Ready(context.Background()); err != nil {
+				t.Fatalf("matching harness rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolverReadyRejectsMismatchedHarnessAdapter(t *testing.T) {
+	cases := []struct {
+		name         string
+		agentAdapter string
+		harness      string
+		want         string
+	}{
+		{"explicit mismatch", "openai-agents", "pi-durable", `requested "openai-agents" observed "pi-durable"`},
+		{"defaulted mismatch", "", "openai-agents", `requested "pi-durable" observed "openai-agents"`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			resolver, _, _, req := newCapabilitiesTestResolver(t, test.agentAdapter, http.StatusOK,
+				`{"protocolVersion":"2","harness":"`+test.harness+`"}`)
+			runtime, err := resolver.Resolve(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = runtime.Ready(context.Background())
+			if !errors.Is(err, ErrHarnessConflict) {
+				t.Fatalf("Ready error = %v, want ErrHarnessConflict", err)
+			}
+			if !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Ready error lacks requested/observed details: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolverReadySurfacesCapabilitiesUnavailable(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"non-200", http.StatusServiceUnavailable, `{"error":"unavailable"}`},
+		{"missing harness", http.StatusOK, `{"protocolVersion":"2"}`},
+		{"invalid body", http.StatusOK, `not-json`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			resolver, _, _, req := newCapabilitiesTestResolver(t, "pi-durable", test.status, test.body)
+			runtime, err := resolver.Resolve(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = runtime.Ready(context.Background())
+			if !errors.Is(err, ErrCapabilitiesUnavailable) {
+				t.Fatalf("Ready error = %v, want ErrCapabilitiesUnavailable", err)
+			}
+			if errors.Is(err, ErrHarnessConflict) {
+				t.Fatalf("unavailable capabilities reported as harness conflict: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolverResolveFailsClosedWhenAgentLookupFails(t *testing.T) {
+	resolver, store, _, req := newCapabilitiesTestResolver(t, "", http.StatusOK, `{"harness":"pi-durable"}`)
+	delete(store.agents, req.AgentID)
+	if _, err := resolver.Resolve(context.Background(), req); err == nil {
+		t.Fatal("Resolve accepted a binding whose Agent could not be loaded")
+	}
+}
+
+func TestResolverResolveUpgradesClientCachedWithoutHarness(t *testing.T) {
+	resolver, _, binding, req := newCapabilitiesTestResolver(t, "custom-adapter", http.StatusOK,
+		`{"protocolVersion":"2","harness":"custom-adapter"}`)
+	direct, err := resolver.ClientForBinding(context.Background(), binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolver.Resolve(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved == direct {
+		t.Fatal("Resolve reused a client cached without a harness expectation")
+	}
+	if err := resolved.Ready(context.Background()); err != nil {
+		t.Fatalf("upgraded client failed readiness: %v", err)
+	}
+	again, err := resolver.Resolve(context.Background(), req)
+	if err != nil || again != resolved {
+		t.Fatalf("upgraded client not reused from cache: err=%v", err)
+	}
+}
+
+func TestClientReadyWithoutExpectedHarnessSkipsCapabilities(t *testing.T) {
+	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
+	capabilitiesCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "ready", "harnessId": "test:space/runtime",
+				"identity": map[string]string{"atespace": "space", "name": "runtime", "uid": "uid-1"}})
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]string{"state": "ready", "harnessId": "test:space/runtime"})
+		case "/capabilities":
+			capabilitiesCalls++
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
+	client, err := NewClient(router.Addr().String(), "space/runtime", "http://runtime:8787",
+		"safe-test-actor-token", time.Second, routerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if capabilitiesCalls != 0 {
+		t.Fatalf("direct NewClient Ready called /capabilities %d times", capabilitiesCalls)
+	}
+}

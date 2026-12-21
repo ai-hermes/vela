@@ -20,7 +20,10 @@ import (
 	"github.com/google/uuid"
 )
 
-type bindingStore struct{ bindings map[uuid.UUID]domain.Binding }
+type bindingStore struct {
+	bindings map[uuid.UUID]domain.Binding
+	agents   map[uuid.UUID]domain.Agent
+}
 
 func (s bindingStore) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
 	b, ok := s.bindings[id]
@@ -28,6 +31,14 @@ func (s bindingStore) GetBinding(_ context.Context, id uuid.UUID) (domain.Bindin
 		return domain.Binding{}, errors.New("not found")
 	}
 	return b, nil
+}
+
+func (s bindingStore) GetAgent(_ context.Context, tenantID string, id uuid.UUID) (domain.Agent, error) {
+	a, ok := s.agents[id]
+	if !ok || a.TenantID != tenantID {
+		return domain.Agent{}, errors.New("not found")
+	}
+	return a, nil
 }
 
 func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
@@ -58,7 +69,7 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 	}))
 	defer server.Close()
 	router, routerTLS := forwardingRouter(t, strings.TrimPrefix(server.URL, "http://"))
-	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding)}
+	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding), agents: make(map[uuid.UUID]domain.Agent)}
 	resolver, err := NewResolver(store, map[string]Profile{"test": {
 		RouterAddr: router.Addr().String(), Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"},
 	}}, time.Second, routerTLS)
@@ -76,6 +87,7 @@ func TestResolverProbeIdentityAndPinnedRoute(t *testing.T) {
 	// so the resolver cache detects real changes instead of pointer identity.
 	b.AggregateID = "aggregate-a"
 	store.bindings[b.ID] = b
+	store.agents[b.AgentID] = domain.Agent{ID: b.AgentID, TenantID: b.TenantID, HarnessAdapter: domain.HarnessAdapterPiDurable}
 	req := domain.Request{BindingID: b.ID, AgentID: b.AgentID, TenantID: b.TenantID, HarnessID: b.HarnessID}
 	client, err := resolver.Resolve(context.Background(), req)
 	if err != nil {
@@ -186,7 +198,7 @@ func forwardingRouter(t *testing.T, backend string) (net.Listener, *RouterTLS) {
 
 func TestResolverCacheBound(t *testing.T) {
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")
-	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding)}
+	store := bindingStore{bindings: make(map[uuid.UUID]domain.Binding), agents: make(map[uuid.UUID]domain.Agent)}
 	r, err := NewResolver(store, map[string]Profile{"test": {RouterAddr: "127.0.0.1:1", Port: 8787, Atespaces: []string{"space"}, CredentialEnv: map[string]string{"vela": "TEST_ACTOR_TOKEN"}}}, time.Second, newTestPKI(t).routerTLS)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +211,7 @@ func TestResolverCacheBound(t *testing.T) {
 			first = b.ID
 		}
 		store.bindings[b.ID] = b
+		store.agents[b.AgentID] = domain.Agent{ID: b.AgentID, TenantID: b.TenantID}
 		if _, err := r.Resolve(context.Background(), domain.Request{BindingID: b.ID, AgentID: b.AgentID, TenantID: b.TenantID, HarnessID: b.HarnessID}); err != nil {
 			t.Fatal(err)
 		}

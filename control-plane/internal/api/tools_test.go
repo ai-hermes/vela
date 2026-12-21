@@ -318,6 +318,21 @@ func TestRequestToolsUnavailable(t *testing.T) {
 	}
 }
 
+func TestRequestToolsHarnessConflictReturnsConflict(t *testing.T) {
+	request := dispatchedToolRequest()
+	server := newToolServer(t, fakeToolStore{request: request},
+		fakeToolResolver{runtime: &fakeToolRuntime{readyErr: actor.ErrHarnessConflict}}, nil, "")
+	res := doToolRequest(t, server, request, "", bearerTenant)
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", res.StatusCode)
+	}
+	var body map[string]string
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	if body["error"] != actor.ErrHarnessConflict.Error() {
+		t.Fatalf("error = %q", body["error"])
+	}
+}
+
 func TestRequestToolsEmptyRuntimePageIsArray(t *testing.T) {
 	request := dispatchedToolRequest()
 	server := newToolServer(t, fakeToolStore{request: request},

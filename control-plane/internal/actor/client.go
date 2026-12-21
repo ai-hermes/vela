@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -51,6 +52,11 @@ type Client struct {
 	http     *http.Client
 	stream   *http.Client
 	expected *domain.Binding
+	// expectedHarness is the Agent's normalized harnessAdapter. When set,
+	// Ready verifies /capabilities.harness before the Actor may be used.
+	expectedHarness string
+	harnessMu       sync.Mutex
+	harnessVerified bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -136,6 +142,24 @@ func (c *Client) Ready(ctx context.Context) error {
 			return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
 				b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
 				health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+		}
+		if c.expectedHarness != "" {
+			c.harnessMu.Lock()
+			verified := c.harnessVerified
+			c.harnessMu.Unlock()
+			if !verified {
+				capabilities, err := c.Capabilities(ctx)
+				if err != nil {
+					return err
+				}
+				if capabilities.Harness != c.expectedHarness {
+					c.Close()
+					return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
+				}
+				c.harnessMu.Lock()
+				c.harnessVerified = true
+				c.harnessMu.Unlock()
+			}
 		}
 		return nil
 	}
@@ -441,4 +465,9 @@ func (c *Client) readHealth(ctx context.Context, path string, output *Health) er
 	return nil
 }
 
-func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.harnessMu.Lock()
+	c.harnessVerified = false
+	c.harnessMu.Unlock()
+	c.http.CloseIdleConnections()
+}

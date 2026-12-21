@@ -267,6 +267,10 @@ with `401`). The control plane proxies Runtime Protocol v1
   the response is `503 {"error":"tool history is unavailable"}` — never `500`.
   The runtime's `404` is one such case: from the tenant's point of view the
   request exists, only its history is unreachable.
+- If the Actor reports a `/capabilities.harness` different from the Agent's
+  registered `harnessAdapter`, the response is
+  `409 {"error":"actor harness does not match the requested harnessAdapter"}`
+  (permanent for this Agent/Actor pair, not retryable).
 - Each `ToolCallRecord` is the runtime's record: `callId`, `name`, `kind`,
   `parentCallId`, `status`, `isError`, `error`, `arguments`, `output`,
   `details`, `structuredOutput`, `diagnostics`, `usage`, `startedAt`,
