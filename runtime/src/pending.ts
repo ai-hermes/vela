@@ -118,16 +118,20 @@ export function parseApprovalTools(value: string | undefined): string[] {
 
 /**
  * Unified durable-pending switch shared with the OpenAI Agents adapter (4.2/4.2b):
- * `VELA_DURABLE_PENDING` defaults to ON now that TCK groups 3–5 pass. Explicit opt-outs
- * (`0`, `false`, `no`, `off`) keep the honest switch-off behaviour: park tools are not registered,
- * approval-required tools fail closed and the pending capabilities are omitted.
+ * `VELA_DURABLE_PENDING` defaults to OFF until the control-plane wait state machine lands (4.3/4.4b–d).
+ * Enabled (`1`/`true`/`yes`/`on`) registers park tools, the approval gate and `/input` and declares
+ * the pending capabilities; disabled/unset keeps v1 behaviour and omits them. Unrecognized values
+ * fail startup instead of silently changing the rollout state.
  */
 export function parseDurablePending(value: string | undefined): boolean {
-  if (value === undefined) return true;
+  if (value === undefined) return false;
   const normalized = value.trim().toLowerCase();
+  if (normalized === "") return false;
   if (["0", "false", "no", "off"].includes(normalized)) return false;
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
-  return true;
+  throw new Error(
+    `VELA_DURABLE_PENDING must be 1/true/yes/on or 0/false/no/off (got ${JSON.stringify(value)})`,
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -66,7 +66,7 @@ export interface OpenAIAdapterOptions {
   env?: NodeJS.ProcessEnv;
   /** `VELA_APPROVAL_TOOLS`: local tools that require approval (defaults to env). */
   approvalTools?: readonly string[];
-  /** Durable pending switch (env `VELA_DURABLE_PENDING`; defaults to on, explicit opt-out supported). */
+  /** Durable pending switch (env `VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending?: boolean;
   /**
    * Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint.

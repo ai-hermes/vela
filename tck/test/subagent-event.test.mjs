@@ -44,7 +44,7 @@ async function offeredToolNames(client, mock) {
 }
 
 async function runGroup4(t, adapter) {
-  const runtime = await startRuntime(adapter);
+  const runtime = await startRuntime(adapter, { env: { VELA_DURABLE_PENDING: "1" } });
   const { client, mock } = runtime;
   const expectedHarness = runtime.harness ?? adapter;
   const sub = (name, fn) => t.test(name, SUBTEST_OPTIONS, fn);
@@ -54,6 +54,11 @@ async function runGroup4(t, adapter) {
     assert.equal(capsResponse.status, 200, capsResponse.text);
     const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
     const features = capabilities.features;
+    if (!runtime.external) {
+      assert.equal(features.approvals, "live+decisions", "enabled runtime must declare approvals");
+      assert.equal(features.subagentCalls, true, "enabled runtime must declare subagentCalls");
+      assert.equal(features.eventWaits, true, "enabled runtime must declare eventWaits");
+    }
     const subagentEnabled = features.subagentCalls === true;
     const eventEnabled = features.eventWaits === true;
 

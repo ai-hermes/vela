@@ -234,15 +234,18 @@ test("Q6 helper and approval/park env parsing", () => {
   assert.deepEqual(parseApprovalTools(undefined), []);
   assert.deepEqual(parseApprovalTools("  "), []);
   assert.deepEqual(parseApprovalTools(" bash, call_agent ,, "), ["bash", "call_agent"]);
-  assert.equal(parseDurablePending(undefined), true);
-  assert.equal(parseDurablePending(""), true);
-  assert.equal(parseDurablePending("0"), false);
-  assert.equal(parseDurablePending("false"), false);
-  assert.equal(parseDurablePending("off"), false);
-  assert.equal(parseDurablePending("no"), false);
-  assert.equal(parseDurablePending("1"), true);
-  assert.equal(parseDurablePending("true"), true);
-  assert.equal(parseDurablePending("on"), true);
+  assert.equal(parseDurablePending(undefined), false);
+  assert.equal(parseDurablePending(""), false);
+  assert.equal(parseDurablePending("   "), false);
+  for (const value of ["0", "false", "off", "no"]) {
+    assert.equal(parseDurablePending(value), false, value);
+  }
+  for (const value of ["1", "true", "on", "yes"]) {
+    assert.equal(parseDurablePending(value), true, value);
+  }
+  for (const value of ["flase", "disable", "2"]) {
+    assert.throws(() => parseDurablePending(value), /VELA_DURABLE_PENDING/, value);
+  }
 });
 
 test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {

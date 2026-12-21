@@ -20,10 +20,12 @@ never imports runtime or adapter source code, so any adapter can be checked with
   dynamically) with call tracking and `waitForCalls`. Both adapters point at it via
   `VELA_LLM_BASE_URL`.
 - **Process restart / env overrides** — `startRuntime(adapter, { env, script })` accepts
-  per-target environment overrides (for example `VELA_APPROVAL_TOOLS=bash` only for approval /
-  suspend groups, leaving groups 1/2/9 unaffected). Its `restart()` cleanly stops the child and
-  starts a new process against the same database schema, state directory, workspace and mock
-  model (`waitForPending` / `waitForProgress` helpers cover pending and SSE assertions).
+  per-target environment overrides: groups 3/4/5 enable `VELA_DURABLE_PENDING=1` (and
+  `VELA_APPROVAL_TOOLS=bash` for groups 3/5), while groups 1/2/9 run the default-off runtime.
+  Its `restart()` cleanly stops the child with graceful `SIGTERM` and starts a new process against
+  the same database schema, state directory, workspace and mock model (simulating suspend/wake;
+  real crash windows are covered by the runtime unit tests). `waitForPending` / `waitForProgress`
+  helpers cover pending and SSE assertions.
 - **Capability gating** — `lib/checks.mjs` validates `/capabilities` first. Optional checks run
   only when declared; unknown capability keys are ignored, `protocolVersion` `"1"` and `"2"` are
   both accepted, and `cancel` may be a boolean or the v2 `"cooperative"`/`"abort"` values.
@@ -78,9 +80,10 @@ spawned mode for full acceptance including the mock-model cases.
 
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
 temp `VELA_WORKSPACE_ROOT`, mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL`/`VELA_LLM_API_KEY`.
-Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process. Groups 3
-and 5 pass `VELA_APPROVAL_TOOLS=bash` through the per-target `env` option; groups 1/2/9 do not, so
-their scripted `bash` calls run without approval.
+Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process. Groups
+3/4/5 pass `VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the
+per-target `env` option; groups 1/2/9 do not, so they cover default-off capabilities and their
+scripted `bash` calls run without approval.
 
 ## Running locally
 

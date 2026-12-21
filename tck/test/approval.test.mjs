@@ -29,7 +29,9 @@ import {
 const SUBTEST_OPTIONS = { timeout: 30000 };
 
 async function runGroup3(t, adapter) {
-  const runtime = await startRuntime(adapter, { env: { VELA_APPROVAL_TOOLS: "bash" } });
+  const runtime = await startRuntime(adapter, {
+    env: { VELA_DURABLE_PENDING: "1", VELA_APPROVAL_TOOLS: "bash" },
+  });
   const { client, mock } = runtime;
   const expectedHarness = runtime.harness ?? adapter;
   const sub = (name, fn) => t.test(name, SUBTEST_OPTIONS, fn);
@@ -39,6 +41,11 @@ async function runGroup3(t, adapter) {
     assert.equal(capsResponse.status, 200, capsResponse.text);
     const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
     const features = capabilities.features;
+    if (!runtime.external) {
+      assert.equal(features.approvals, "live+decisions", "enabled runtime must declare approvals");
+      assert.equal(features.subagentCalls, true, "enabled runtime must declare subagentCalls");
+      assert.equal(features.eventWaits, true, "enabled runtime must declare eventWaits");
+    }
     if (features.approvals === false || features.approvals === undefined) {
       if (!runtime.external) {
         await sub("approval tool fails closed when approvals are not advertised", async () => {

@@ -93,9 +93,10 @@ test("parseApi accepts the documented aliases", () => {
   assert.throws(() => parseApi("bogus"), ConfigError);
 });
 
-test("resolveDurablePending defaults on and accepts explicit opt-out", () => {
-  assert.equal(resolveDurablePending(undefined, {}), true);
-  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "" }), true);
+test("resolveDurablePending defaults off, accepts explicit enable and rejects unknown values", () => {
+  assert.equal(resolveDurablePending(undefined, {}), false);
+  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "" }), false);
+  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "   " }), false);
   assert.equal(resolveDurablePending(true, { VELA_DURABLE_PENDING: "0" }), true);
   assert.equal(resolveDurablePending(false, { VELA_DURABLE_PENDING: "1" }), false);
   for (const value of ["0", "false", "off", "no"]) {
@@ -104,15 +105,29 @@ test("resolveDurablePending defaults on and accepts explicit opt-out", () => {
   for (const value of ["1", "true", "on", "yes"]) {
     assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }), true, value);
   }
+  for (const value of ["flase", "disable", "2"]) {
+    assert.throws(
+      () => resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }),
+      (error: unknown) => error instanceof ConfigError && /VELA_DURABLE_PENDING/.test(error.message),
+      value,
+    );
+  }
   assert.equal(
     resolveConfig({ baseURL: "http://x/v1", apiKey: "k", model: "m" }, {}).durablePending,
-    true,
+    false,
   );
   assert.equal(
     resolveConfig(
       { baseURL: "http://x/v1", apiKey: "k", model: "m" },
-      { VELA_DURABLE_PENDING: "off" },
+      { VELA_DURABLE_PENDING: "on" },
     ).durablePending,
-    false,
+    true,
+  );
+  assert.throws(
+    () => resolveConfig(
+      { baseURL: "http://x/v1", apiKey: "k", model: "m" },
+      { VELA_DURABLE_PENDING: "flase" },
+    ),
+    /VELA_DURABLE_PENDING/,
   );
 });

@@ -1373,7 +1373,7 @@ test("pending survives a real process restart; crash before/during resume recove
   }
 });
 
-test("durable pending defaults on; explicit opt-out omits pending capabilities and fails closed", async () => {
+test("durable pending defaults off; explicit enable flips capabilities and opt-out omits them", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vela-pending-durable-"));
 
   const defaultAdapter = createOpenAIHarnessAdapter({
@@ -1384,9 +1384,20 @@ test("durable pending defaults on; explicit opt-out omits pending capabilities a
     env: {},
   });
   assert.equal(defaultAdapter.capabilities().features.suspend, true);
-  assert.equal(defaultAdapter.capabilities().features.approvals, "live+decisions");
-  assert.equal(defaultAdapter.capabilities().features.subagentCalls, true);
-  assert.equal(defaultAdapter.capabilities().features.eventWaits, true);
+  assert.equal("approvals" in defaultAdapter.capabilities().features, false);
+  assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
+  assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
+
+  const enabledAdapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    stateRoot: dir,
+    env: { VELA_DURABLE_PENDING: "1" },
+  });
+  assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
+  assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
+  assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
 
   const disabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1399,6 +1410,16 @@ test("durable pending defaults on; explicit opt-out omits pending capabilities a
   assert.equal("approvals" in disabledAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
   assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
+  assert.throws(
+    () => createOpenAIHarnessAdapter({
+      baseURL: "http://127.0.0.1:1/v1",
+      apiKey: "k",
+      model: "m",
+      stateRoot: dir,
+      env: { VELA_DURABLE_PENDING: "flase" },
+    }),
+    /VELA_DURABLE_PENDING/,
+  );
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo no > denied.txt" } }] }

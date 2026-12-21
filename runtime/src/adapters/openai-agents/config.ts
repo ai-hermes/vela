@@ -38,7 +38,7 @@ export interface ResolvedConfig {
   instructions: string;
   /** `VELA_APPROVAL_TOOLS`: comma-separated local tools that require approval. */
   approvalTools: string[];
-  /** Durable-pending switch (`VELA_DURABLE_PENDING`; defaults to on, explicit opt-out supported). */
+  /** Durable-pending switch (`VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending: boolean;
 }
 
@@ -108,18 +108,21 @@ export function parseApprovalTools(explicit: readonly string[] | undefined, env:
 function parseBoolean(raw: string | undefined): boolean | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
+  if (value === "") return undefined;
   if (["1", "true", "yes", "on"].includes(value)) return true;
   if (["0", "false", "no", "off"].includes(value)) return false;
-  return undefined;
+  throw new ConfigError(
+    `VELA_DURABLE_PENDING must be 1/true/yes/on or 0/false/no/off (got ${JSON.stringify(raw)})`,
+  );
 }
 
-/** Durable-pending switch; defaults to on now that TCK groups 3–5 pass. */
+/** Durable-pending switch; defaults to off until the control-plane wait orchestration lands. */
 export function resolveDurablePending(
   explicit: boolean | undefined,
   env: NodeJS.ProcessEnv,
 ): boolean {
   if (explicit !== undefined) return explicit;
-  return parseBoolean(env.VELA_DURABLE_PENDING) ?? true;
+  return parseBoolean(env.VELA_DURABLE_PENDING) ?? false;
 }
 
 /**

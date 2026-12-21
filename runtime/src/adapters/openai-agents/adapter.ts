@@ -749,8 +749,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const tools = local.map((base) => {
       const isApproval = approvalSet.has(base.name);
       if (isApproval && !cfg.durablePending) {
-        // §2.7 fail-closed: capabilities are not declared yet, so an approval-required tool
-        // returns an error result instead of executing.
+        // §2.7 fail-closed: durable pending is disabled, so pending capabilities are not declared
+        // and an approval-required tool returns an error result instead of executing.
         return {
           ...base,
           async invoke(_context: unknown, input: string, details: unknown) {

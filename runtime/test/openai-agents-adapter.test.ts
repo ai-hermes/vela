@@ -26,7 +26,7 @@ async function collectUntilEnd(adapter: OpenAIHarnessAdapter, submissionId: numb
 }
 
 test("capabilities honestly declare the SDK adapter's supported subset", () => {
-  const adapter = createOpenAIHarnessAdapter({ baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m" });
+  const adapter = createOpenAIHarnessAdapter({ baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", env: {} });
   const caps = adapter.capabilities();
   assert.equal(caps.protocolVersion, "2");
   assert.equal(caps.harness, "openai-agents");
@@ -46,25 +46,43 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     durableResume: true,
     runUsage: "final",
     configRevision: "echo",
-    approvals: "live+decisions",
-    subagentCalls: true,
-    eventWaits: true,
   });
 });
 
-test("capabilities omit pending features when durable pending is explicitly disabled", () => {
-  const adapter = createOpenAIHarnessAdapter({
+test("capabilities declare pending features only when durable pending is enabled", () => {
+  const enabled = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    env: { VELA_DURABLE_PENDING: "1" },
+  });
+  assert.equal(enabled.capabilities().features.approvals, "live+decisions");
+  assert.equal(enabled.capabilities().features.subagentCalls, true);
+  assert.equal(enabled.capabilities().features.eventWaits, true);
+  assert.equal(enabled.capabilities().features.suspend, true);
+
+  const disabled = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
     apiKey: "k",
     model: "m",
     env: { VELA_DURABLE_PENDING: "0" },
   });
-  const features = adapter.capabilities().features;
+  const features = disabled.capabilities().features;
   assert.equal(features.suspend, true);
   assert.equal(features.cancel, "cooperative");
   assert.equal("approvals" in features, false);
   assert.equal("subagentCalls" in features, false);
   assert.equal("eventWaits" in features, false);
+
+  assert.throws(
+    () => createOpenAIHarnessAdapter({
+      baseURL: "http://127.0.0.1:1/v1",
+      apiKey: "k",
+      model: "m",
+      env: { VELA_DURABLE_PENDING: "flase" },
+    }),
+    /VELA_DURABLE_PENDING/,
+  );
 });
 
 test("prepareSleep while a run is in flight is a 409 BusyError", async () => {

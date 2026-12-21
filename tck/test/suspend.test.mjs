@@ -75,7 +75,9 @@ function pendingScript(mode, mock, marker) {
 }
 
 async function runGroup5(t, adapter) {
-  const runtime = await startRuntime(adapter, { env: { VELA_APPROVAL_TOOLS: "bash" } });
+  const runtime = await startRuntime(adapter, {
+    env: { VELA_DURABLE_PENDING: "1", VELA_APPROVAL_TOOLS: "bash" },
+  });
   const mock = runtime.mock;
   let client = runtime.client;
   const expectedHarness = runtime.harness ?? adapter;
@@ -86,6 +88,11 @@ async function runGroup5(t, adapter) {
     assert.equal(capsResponse.status, 200, capsResponse.text);
     const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
     const features = capabilities.features;
+    if (!runtime.external) {
+      assert.equal(features.approvals, "live+decisions", "enabled runtime must declare approvals");
+      assert.equal(features.subagentCalls, true, "enabled runtime must declare subagentCalls");
+      assert.equal(features.eventWaits, true, "enabled runtime must declare eventWaits");
+    }
     const approvalsEnabled = features.approvals === "live+decisions" || features.approvals === "live" || features.approvals === true;
     const eventEnabled = features.eventWaits === true;
     const pendingMode = approvalsEnabled ? "tool_approval" : eventEnabled ? "event" : null;

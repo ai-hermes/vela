@@ -125,6 +125,51 @@ test("createAdapterFromEnv: default is pi-durable with the v2 capabilities", asy
   });
 });
 
+test("createAdapterFromEnv: pi-durable pending capabilities follow VELA_DURABLE_PENDING", async () => {
+  const defaultOff = await createAdapterFromEnv({
+    harnessId: "unit-pi-default-off",
+    env: env(),
+    workspaceRoot: "/tmp/vela-unit",
+  });
+  assert.equal(defaultOff.input, undefined);
+  assert.deepEqual(defaultOff.capabilities(), {
+    protocolVersion: "2",
+    harness: "pi-durable",
+    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative" },
+  });
+
+  const explicitOff = await createAdapterFromEnv({
+    harnessId: "unit-pi-explicit-off",
+    env: env({ VELA_DURABLE_PENDING: "0" }),
+    workspaceRoot: "/tmp/vela-unit",
+  });
+  assert.equal(explicitOff.input, undefined);
+  assert.equal("approvals" in explicitOff.capabilities().features, false);
+  assert.equal("subagentCalls" in explicitOff.capabilities().features, false);
+  assert.equal("eventWaits" in explicitOff.capabilities().features, false);
+
+  const enabled = await createAdapterFromEnv({
+    harnessId: "unit-pi-enabled",
+    env: env({ VELA_DURABLE_PENDING: "1" }),
+    workspaceRoot: "/tmp/vela-unit",
+  });
+  assert.equal(typeof enabled.input, "function");
+  assert.equal(enabled.capabilities().features.approvals, "live+decisions");
+  assert.equal(enabled.capabilities().features.subagentCalls, true);
+  assert.equal(enabled.capabilities().features.eventWaits, true);
+  assert.equal(enabled.capabilities().features.suspend, true);
+  assert.equal(enabled.capabilities().features.cancel, "cooperative");
+
+  await assert.rejects(
+    createAdapterFromEnv({
+      harnessId: "unit-pi-invalid-switch",
+      env: env({ VELA_DURABLE_PENDING: "flase" }),
+      workspaceRoot: "/tmp/vela-unit",
+    }),
+    /VELA_DURABLE_PENDING/,
+  );
+});
+
 test("createAdapterFromEnv: an empty harness id fails loudly", async () => {
   await assert.rejects(
     createAdapterFromEnv({ env: env({ VELA_HARNESS_ADAPTER: "pi-durable" }) }),
