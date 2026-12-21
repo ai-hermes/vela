@@ -1,0 +1,690 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test, before, after } from "node:test";
+import { Pool } from "pg";
+import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
+import { LOCAL_DATABASE } from "../src/config.js";
+import { parseApprovalTools, parseParkTools } from "../src/pending.js";
+import { pendingArgumentsMaxBytes } from "../src/protocol.js";
+import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
+
+const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
+const schema = `vela_pending_pi_${randomUUID().replaceAll("-", "")}`;
+const token = "local-test-token-not-for-production";
+const workspaceRoots: string[] = [];
+const children = new Set<ChildProcess>();
+const mocks: MockModelServer[] = [];
+
+before(async () => {
+  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+});
+after(async () => {
+  for (const child of children) await terminate(child, "SIGKILL");
+  await Promise.all(mocks.map((mock) => mock.close().catch(() => {})));
+  try { await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); }
+  finally { await db.end(); }
+  for (const root of workspaceRoots) rmSync(root, { recursive: true, force: true });
+});
+
+async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000): Promise<T> {
+  const end = Date.now() + timeout;
+  do {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await delay(50);
+  } while (Date.now() < end);
+  throw new Error(`Condition did not become true within ${timeout}ms`);
+}
+
+async function terminate(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill(signal);
+  const killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+  try { await exited; } finally { clearTimeout(killTimer); children.delete(child); }
+}
+
+const MODEL_ENV = [
+  "AGENTGATEWAY_API_KEY", "VELA_MODEL_PROVIDER", "VELA_MODEL_ID",
+  "VELA_LLM_BASE_URL", "VELA_LLM_PROVIDER", "VELA_LLM_MODEL", "VELA_LLM_API_KEY",
+  "VELA_LLM_API", "VELA_LLM_CONTEXT_WINDOW", "VELA_LLM_MAX_TOKENS",
+];
+
+function tempWorkspace(): string {
+  const root = mkdtempSync(join(tmpdir(), "vela-pending-ws-"));
+  workspaceRoots.push(root);
+  return root;
+}
+
+function scriptedMock(turns: ModelTurn[]): Promise<MockModelServer> {
+  const queue = [...turns];
+  return createMockModelServer(() => {
+    const next = queue.shift();
+    return next ?? { text: "fallback-final" };
+  }).then((mock) => { mocks.push(mock); return mock; });
+}
+
+async function launch(
+  harnessId: string,
+  mockUrl: string,
+  overrides: Record<string, string> = {},
+  workspace = tempWorkspace(),
+) {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    DATABASE_URL: "",
+    VELA_DATABASE_URL: LOCAL_DATABASE,
+    VELA_PG_DIRECT_TLS: "0",
+    VELA_SCHEMA: schema,
+    VELA_API_TOKEN: token,
+    VELA_HARNESS_ID: harnessId,
+    VELA_HOST: "127.0.0.1",
+    VELA_PORT: "0",
+    VELA_LEASE_MS: "2000",
+    VELA_WORKSPACE_ROOT: workspace,
+    VELA_LLM_BASE_URL: mockUrl,
+    VELA_LLM_API_KEY: "test-key",
+    VELA_LLM_MODEL: "mock-model",
+    VELA_LLM_API: "openai-completions",
+  };
+  for (const name of [
+    ...MODEL_ENV, "VELA_TEST_HOLD", "VELA_HARNESS_ADAPTER", "VELA_OPENAI_ADAPTER_MODULE",
+    "VELA_STATE_DIR", "VELA_ACTOR_METADATA_DIR", "VELA_HARNESS_PREFIX",
+    "VELA_APPROVAL_TOOLS", "VELA_PARK_TOOLS",
+  ]) delete env[name];
+  Object.assign(env, {
+    VELA_LLM_BASE_URL: mockUrl,
+    VELA_LLM_API_KEY: "test-key",
+    VELA_LLM_MODEL: "mock-model",
+    VELA_LLM_API: "openai-completions",
+  }, overrides);
+  const child = spawn(process.execPath, ["dist/server.js"], {
+    cwd: new URL("..", import.meta.url),
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.add(child);
+  const events: any[] = [];
+  let buffer = "";
+  let stderr = "";
+  child.stderr!.on("data", (chunk) => { stderr += chunk; });
+  child.stdout!.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop()!;
+    for (const line of lines) {
+      try { events.push(JSON.parse(line)); } catch { /* unrelated library logging */ }
+    }
+  });
+  const ready = await eventually(async () => {
+    if (child.exitCode !== null) throw new Error(`Child exited: ${stderr}`);
+    return events.find((event) => event.event === "listening");
+  });
+  const base = `http://127.0.0.1:${ready.address.port}`;
+  async function api(path: string, data?: unknown, expected = 200): Promise<any> {
+    const res = await fetch(base + path, {
+      method: data === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: data === undefined ? undefined : JSON.stringify(data),
+      signal: AbortSignal.timeout(15000),
+    });
+    const result: any = await res.json();
+    assert.equal(res.status, expected, JSON.stringify(result));
+    return result;
+  }
+  async function raw(path: string, body: string | undefined, expected: number, auth = true) {
+    const headers: Record<string, string> = { ...(auth ? { authorization: `Bearer ${token}` } : {}) };
+    const res = await fetch(base + path, {
+      method: "POST",
+      headers,
+      ...(body === undefined ? {} : { body }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const result: any = await res.json();
+    assert.equal(res.status, expected, JSON.stringify(result));
+    return result;
+  }
+  async function waitPending(id: number, count = 1) {
+    return eventually(async () => {
+      const record = await api(`/submissions/${id}`);
+      const pending = record.pendingInputs;
+      return Array.isArray(pending) && pending.length >= count ? record : undefined;
+    });
+  }
+  async function waitDone(id: number) {
+    return eventually(async () => {
+      const record = await api(`/submissions/${id}`);
+      assert.notEqual(record.status, "unanswered", JSON.stringify(record));
+      return record.status === "done" ? record : undefined;
+    });
+  }
+  async function firstStreamSnapshot(id: number, predicate: (snapshot: any) => boolean, timeoutMs = 10000) {
+    const controller = new AbortController();
+    const res = await fetch(`${base}/submissions/${id}/stream`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
+    });
+    assert.equal(res.status, 200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary: number;
+        while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const data = block.split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trim())
+            .join("");
+          if (!data) continue;
+          const snapshot = JSON.parse(data);
+          if (predicate(snapshot)) {
+            controller.abort();
+            return snapshot;
+          }
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    throw new Error("stream ended before matching snapshot");
+  }
+  return {
+    child,
+    base,
+    events,
+    workspace,
+    api,
+    raw,
+    waitPending,
+    waitDone,
+    firstStreamSnapshot,
+    stop: () => terminate(child),
+  };
+}
+
+function allText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(allText).join("\n");
+  if (value && typeof value === "object") return Object.values(value as Record<string, unknown>).map(allText).join("\n");
+  return "";
+}
+
+function conversationFile(record: any, workspace: string, name: string): string {
+  return join(workspace, String(record.conversationId), name);
+}
+
+test("Q6 helper and approval/park env parsing", () => {
+  assert.equal(pendingArgumentsMaxBytes("subagent_call"), 64 * 1024);
+  for (const kind of ["tool_approval", "event", "clarification", "custom"] as const) {
+    assert.equal(pendingArgumentsMaxBytes(kind), 8 * 1024);
+  }
+  assert.deepEqual(parseApprovalTools(undefined), []);
+  assert.deepEqual(parseApprovalTools("  "), []);
+  assert.deepEqual(parseApprovalTools(" bash, call_agent ,, "), ["bash", "call_agent"]);
+  assert.equal(parseParkTools(undefined), true);
+  assert.equal(parseParkTools("0"), false);
+  assert.equal(parseParkTools("false"), false);
+  assert.equal(parseParkTools("1"), true);
+});
+
+test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    // submission 1: approve unchanged
+    { toolCalls: [{ id: "b1", name: "bash", arguments: { command: "printf approved > approved.txt" } }] },
+    { text: "approved-final" },
+    // submission 2: approve with modified arguments
+    { toolCalls: [{ id: "b2", name: "bash", arguments: { command: "printf original > modified.txt" } }] },
+    { text: "modified-final" },
+    // submission 3: reject
+    { toolCalls: [{ id: "b3", name: "bash", arguments: { command: "printf rejected > rejected.txt" } }] },
+    { text: "rejected-final" },
+    // submission 4: expired error -> tool not executed
+    { toolCalls: [{ id: "b4", name: "bash", arguments: { command: "printf expired > expired.txt" } }] },
+    { text: "expired-final" },
+  ]);
+  const actor = await launch(`approval-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_APPROVAL_TOOLS: " bash ",
+  });
+  try {
+    // 1. approve
+    const first = await actor.api("/submissions", { requestId: "approve-1", prompt: "approve" }, 202);
+    const pendingRecord = await actor.waitPending(first.submissionId);
+    assert.equal(pendingRecord.pendingInputs.length, 1);
+    const pending = pendingRecord.pendingInputs[0];
+    assert.equal(pending.kind, "tool_approval");
+    assert.equal(pending.name, "bash");
+    assert.equal(pending.callId, "b1");
+    assert.deepEqual(pending.arguments, { command: "printf approved > approved.txt" });
+    assert.equal(pending.expiresAt, null);
+    assert.ok(typeof pending.createdAt === "number");
+    assert.match(pending.id, /^pi_\d+$/);
+    assert.equal(pendingRecord.status, "placed");
+
+    const interrupted = await actor.firstStreamSnapshot(
+      first.submissionId,
+      (snapshot) => snapshot.state === "interrupted" && snapshot.pendingInputs?.length === 1,
+    );
+    assert.equal(interrupted.state, "interrupted");
+    assert.equal(interrupted.pendingInputs[0].id, pending.id);
+
+    // Validation order: unknown target 404, kind mismatch 400.
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "unknown-target", kind: "approve", target: "pi_999999", payload: {},
+    }, 404);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "wrong-kind", kind: "result", target: pending.id, payload: { output: null },
+    }, 400);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "message-no", kind: "message", payload: { text: "hi" },
+    }, 400);
+
+    const approved = await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
+    }, 202);
+    assert.deepEqual(approved, {
+      submissionId: first.submissionId,
+      inputId: `in_${pending.id}`,
+      accepted: true,
+    });
+    // Same key + same digest replay returns the original 202/inputId; same key + different digest conflicts.
+    assert.deepEqual(await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
+    }, 202), approved);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "approve-key-1", kind: "reject", target: pending.id, payload: { reason: "changed" },
+    }, 409);
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "approve-key-2", kind: "approve", target: pending.id, payload: {},
+    }, 409);
+
+    const firstDone = await actor.waitDone(first.submissionId);
+    assert.equal(existsSync(conversationFile(firstDone, actor.workspace, "approved.txt")), true);
+    assert.equal(readFileSync(conversationFile(firstDone, actor.workspace, "approved.txt"), "utf8"), "approved");
+    assert.equal("pendingInputs" in firstDone, false);
+    // Replay after pending and run are gone still returns the original 202.
+    assert.deepEqual(await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
+    }, 202), approved);
+    // New key after terminal still sees the resolved target as 409.
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "late-key", kind: "approve", target: pending.id, payload: {},
+    }, 409);
+
+    // 2. modified arguments
+    const second = await actor.api("/submissions", { requestId: "modify-1", prompt: "modify" }, 202);
+    const secondPending = (await actor.waitPending(second.submissionId)).pendingInputs[0];
+    const modified = await actor.api(`/submissions/${second.submissionId}/input`, {
+      idempotencyKey: "modify-key", kind: "approve", target: secondPending.id,
+      payload: { arguments: { command: "printf modified > modified.txt" } },
+    }, 202);
+    assert.equal(modified.inputId, `in_${secondPending.id}`);
+    const secondDone = await actor.waitDone(second.submissionId);
+    assert.equal(readFileSync(conversationFile(secondDone, actor.workspace, "modified.txt"), "utf8"), "modified");
+
+    // 3. reject: tool never executes, error result returned and run continues.
+    const third = await actor.api("/submissions", { requestId: "reject-1", prompt: "reject" }, 202);
+    const thirdPending = (await actor.waitPending(third.submissionId)).pendingInputs[0];
+    await actor.api(`/submissions/${third.submissionId}/input`, {
+      idempotencyKey: "reject-key", kind: "reject", target: thirdPending.id,
+      payload: { reason: "not allowed" },
+    }, 202);
+    const thirdDone = await actor.waitDone(third.submissionId);
+    assert.equal(existsSync(conversationFile(thirdDone, actor.workspace, "rejected.txt")), false);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /approval rejected: not allowed/);
+
+    // 4. error(expired): fail-closed, tool never executes, run continues.
+    const fourth = await actor.api("/submissions", { requestId: "expire-1", prompt: "expire" }, 202);
+    const fourthPending = (await actor.waitPending(fourth.submissionId)).pendingInputs[0];
+    await actor.api(`/submissions/${fourth.submissionId}/input`, {
+      idempotencyKey: "expire-key", kind: "error", target: fourthPending.id,
+      payload: { code: "expired", message: "deadline passed" },
+    }, 202);
+    const fourthDone = await actor.waitDone(fourth.submissionId);
+    assert.equal(existsSync(conversationFile(fourthDone, actor.workspace, "expired.txt")), false);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /approval error \(expired\): deadline passed/);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("approval and park arguments over kind limits return arguments_too_large without parking", { timeout: 40000 }, async () => {
+  const longApproval = "x".repeat(9 * 1024);
+  const hugePrompt = "😀".repeat(32768);
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "big-approval", name: "bash", arguments: { command: longApproval } }] },
+    { text: "approval-too-large" },
+    { toolCalls: [{ id: "big-call", name: "call_agent", arguments: { agent: "analyst", prompt: hugePrompt } }] },
+    { text: "call-too-large" },
+  ]);
+  const actor = await launch(`limits-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_APPROVAL_TOOLS: "bash",
+  });
+  try {
+    const first = await actor.api("/submissions", { requestId: "big-approval", prompt: "big" }, 202);
+    const firstDone = await actor.waitDone(first.submissionId);
+    assert.equal("pendingInputs" in firstDone, false);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /arguments_too_large/);
+
+    const second = await actor.api("/submissions", { requestId: "big-call", prompt: "big-call" }, 202);
+    const secondDone = await actor.waitDone(second.submissionId);
+    assert.equal("pendingInputs" in secondDone, false);
+    assert.match(allText(mock.calls.at(-1)?.body.messages), /arguments_too_large/);
+    // The call_agent tool chose not to park.
+    const completed = mock.calls.at(-1)!;
+    assert.ok(completed);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("call_agent / wait_for_event: parallel pending result/error, 404/400 validation, running+pending state", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    {
+      toolCalls: [
+        { id: "call_sub", name: "call_agent", arguments: { agent: "analyst", prompt: "summarize" } },
+        { id: "call_evt", name: "wait_for_event", arguments: { source: "webhook", key: "ci:run:1" } },
+      ],
+    },
+    { text: "parallel-finished" },
+    // running bash + waiting call_agent
+    {
+      toolCalls: [
+        { id: "call_bash", name: "bash", arguments: { command: "sleep 1; printf ok" } },
+        { id: "call_park", name: "call_agent", arguments: { agent: "analyst", prompt: "while-bash-runs" } },
+      ],
+    },
+    { text: "mixed-finished" },
+  ]);
+  const actor = await launch(`park-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const first = await actor.api("/submissions", { requestId: "parallel-1", prompt: "parallel" }, 202);
+    const pendingRecord = await actor.waitPending(first.submissionId, 2);
+    assert.equal(pendingRecord.pendingInputs.length, 2);
+    const subagent = pendingRecord.pendingInputs.find((entry: any) => entry.kind === "subagent_call");
+    const event = pendingRecord.pendingInputs.find((entry: any) => entry.kind === "event");
+    assert.ok(subagent && event);
+    assert.equal(subagent.name, "call_agent");
+    assert.equal(subagent.callId, "call_sub");
+    assert.deepEqual(subagent.arguments, { agent: "analyst", prompt: "summarize" });
+    assert.equal(event.name, "wait_for_event");
+    assert.equal(event.callId, "call_evt");
+    assert.deepEqual(event.arguments, { source: "webhook", key: "ci:run:1" });
+    assert.equal(subagent.expiresAt, null);
+    assert.equal(event.expiresAt, null);
+    // Stable fields across repeated GETs.
+    const again = await actor.api(`/submissions/${first.submissionId}`);
+    assert.deepEqual(again.pendingInputs, pendingRecord.pendingInputs);
+
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "kind-mismatch", kind: "approve", target: subagent.id, payload: {},
+    }, 400);
+    const resultInput = await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "result-1", kind: "result", target: subagent.id,
+      payload: { output: { answer: "ok" } },
+    }, 202);
+    assert.equal(resultInput.inputId, `in_${subagent.id}`);
+    const oneLeft = await eventually(async () => {
+      const record = await actor.api(`/submissions/${first.submissionId}`);
+      return record.pendingInputs?.length === 1 ? record : undefined;
+    });
+    assert.equal(oneLeft.pendingInputs[0].id, event.id);
+
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "error-1", kind: "error", target: event.id,
+      payload: { code: "cancelled", message: "event canceled" },
+    }, 202);
+    const firstDone = await actor.waitDone(first.submissionId);
+    assert.equal("pendingInputs" in firstDone, false);
+    const firstMessages = allText(mock.calls.at(-1)?.body.messages);
+    assert.match(firstMessages, /answer/);
+    assert.match(firstMessages, /cancelled: event canceled/);
+
+    // Mixed running + pending: progress state is running with non-empty pendingInputs until the bash call ends.
+    const second = await actor.api("/submissions", { requestId: "parallel-2", prompt: "mixed" }, 202);
+    const mixed = await actor.waitPending(second.submissionId, 1);
+    assert.equal(mixed.pendingInputs[0].kind, "subagent_call");
+    const runningSnapshot = await actor.firstStreamSnapshot(
+      second.submissionId,
+      (snapshot) => snapshot.state === "running"
+        && Array.isArray(snapshot.pendingInputs)
+        && snapshot.pendingInputs.length === 1
+        && snapshot.tools?.some((tool: any) => tool.name === "bash"),
+      );
+    assert.equal(runningSnapshot.state, "running");
+    assert.ok(runningSnapshot.pendingInputs.length === 1);
+    // Resolve before/while bash completes; run still completes.
+    await actor.api(`/submissions/${second.submissionId}/input`, {
+      idempotencyKey: "result-mixed", kind: "result", target: mixed.pendingInputs[0].id,
+      payload: { output: "mixed-output" },
+    }, 202);
+    await actor.waitDone(second.submissionId);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("pending ownership with followUp and prepare-sleep/wake stability", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "call_owner", name: "call_agent", arguments: { agent: "analyst", prompt: "owner" } }] },
+    { text: "owner-final" },
+    { text: "followup-final" },
+  ]);
+  const harnessId = `owner-${randomUUID().slice(0, 8)}`;
+  let actor = await launch(harnessId, mock.url);
+  try {
+    const first = await actor.api("/submissions", { requestId: "owner-1", prompt: "owner prompt" }, 202);
+    const pendingRecord = await actor.waitPending(first.submissionId, 1);
+    const before = pendingRecord.pendingInputs;
+    const followUp = await actor.api("/submissions", { requestId: "followup-1", prompt: "follow up" }, 202);
+    const followRecord = await actor.api(`/submissions/${followUp.submissionId}`);
+    assert.equal(followRecord.status, "queued");
+    assert.equal("pendingInputs" in followRecord, false);
+
+    // prepare-sleep succeeds while all in-flight work is interrupted waiting on Vela pending.
+    const slept = await actor.api("/prepare-sleep", {}, 200);
+    assert.equal(slept.state, "sleeping");
+    // wake reopens the harness; pending inputs are byte-for-byte stable.
+    const woken = await actor.api("/wake", {});
+    assert.ok(woken.epoch > slept.epoch);
+    const afterWake = await actor.waitPending(first.submissionId, 1);
+    assert.deepEqual(afterWake.pendingInputs, before);
+    assert.equal("pendingInputs" in await actor.api(`/submissions/${followUp.submissionId}`), false);
+
+    await actor.api(`/submissions/${first.submissionId}/input`, {
+      idempotencyKey: "owner-result", kind: "result", target: before[0].id,
+      payload: { output: "owner-output" },
+    }, 202);
+    const firstDone = await actor.waitDone(first.submissionId);
+    assert.equal(firstDone.status, "done");
+    // The queued follow-up runs afterwards and completes on its own.
+    const followDone = await actor.waitDone(followUp.submissionId);
+    assert.equal(followDone.status, "done");
+  } finally {
+    await actor.stop();
+  }
+});
+
+
+test("approval pending survives prepare-sleep/wake (gate re-run is idempotent)", { timeout: 40000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "gate_bash", name: "bash", arguments: { command: "printf gate > gate.txt" } }] },
+    { text: "gate-final" },
+  ]);
+  const actor = await launch(`approval-wake-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_APPROVAL_TOOLS: "bash",
+  });
+  try {
+    const submitted = await actor.api("/submissions", { requestId: "gate-1", prompt: "gate" }, 202);
+    const before = (await actor.waitPending(submitted.submissionId)).pendingInputs;
+    const slept = await actor.api("/prepare-sleep", {}, 200);
+    assert.equal(slept.state, "sleeping");
+    await actor.api("/wake", {});
+    const after = await actor.waitPending(submitted.submissionId);
+    assert.deepEqual(after.pendingInputs, before);
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "gate-approve", kind: "approve", target: before[0].id, payload: {},
+    }, 202);
+    const done = await actor.waitDone(submitted.submissionId);
+    assert.equal(readFileSync(conversationFile(done, actor.workspace, "gate.txt"), "utf8"), "gate");
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("prepare-sleep is still 409 while work is running", { timeout: 30000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "slow", name: "bash", arguments: { command: "sleep 2" } }] },
+    { text: "late" },
+  ]);
+  const actor = await launch(`busy-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const submitted = await actor.api("/submissions", { requestId: "busy-1", prompt: "busy" }, 202);
+    await actor.firstStreamSnapshot(
+      submitted.submissionId,
+      (snapshot) => snapshot.state === "running"
+        && snapshot.tools?.some((tool: any) => tool.name === "bash"),
+    );
+    await actor.api("/prepare-sleep", {}, 409);
+    await actor.waitDone(submitted.submissionId);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("cancel during pending: terminal unanswered, pending cleared, old replay 202, new key 409", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "call_cancel", name: "call_agent", arguments: { agent: "analyst", prompt: "cancel me" } }] },
+    { text: "should-not-arrive" },
+  ]);
+  const actor = await launch(`cancel-pending-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const submitted = await actor.api("/submissions", { requestId: "cancel-pending-1", prompt: "cancel" }, 202);
+    const pending = (await actor.waitPending(submitted.submissionId)).pendingInputs[0];
+    const cancelled = await actor.api(`/submissions/${submitted.submissionId}/cancel`, { reason: "stop" }, 202);
+    assert.deepEqual(cancelled, {
+      submissionId: submitted.submissionId,
+      cancel: { state: "already_placed" },
+    });
+    const terminal = await eventually(async () => {
+      const record = await actor.api(`/submissions/${submitted.submissionId}`);
+      return record.status === "unanswered" ? record : undefined;
+    });
+    assert.equal(terminal.reason, "aborted");
+    assert.equal("pendingInputs" in terminal, false);
+    // No prior receipt exists, but the target was a known resolved pending of this submission.
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "new-after-cancel", kind: "result", target: pending.id,
+      payload: { output: "late" },
+    }, 409);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("real PostgreSQL: pending survives process restart and /input completes; receipts survive cancel", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "call_restart", name: "call_agent", arguments: { agent: "analyst", prompt: "restart" } }] },
+    { text: "restart-final" },
+    { toolCalls: [{ id: "call_second", name: "call_agent", arguments: { agent: "analyst", prompt: "receipt" } }] },
+    { text: "delayed", delayMs: 5000 },
+  ]);
+  const harnessId = `restart-${randomUUID().slice(0, 8)}`;
+  const workspace = tempWorkspace();
+  let actor = await launch(harnessId, mock.url, {}, workspace);
+  let pendingSnapshot: any;
+  let submissionId: number;
+  try {
+    const submitted = await actor.api("/submissions", { requestId: "restart-1", prompt: "restart" }, 202);
+    submissionId = submitted.submissionId;
+    pendingSnapshot = (await actor.waitPending(submissionId)).pendingInputs;
+    await terminate(actor.child, "SIGKILL");
+    await eventually(async () => {
+      const result = await db.query(
+        `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = $1`,
+        [harnessId],
+      );
+      return result.rows[0]?.expired ? true : undefined;
+    });
+    actor = await launch(harnessId, mock.url, {}, workspace);
+    const reopened = await actor.api(`/submissions/${submissionId}`);
+    assert.deepEqual(reopened.pendingInputs, pendingSnapshot);
+    await actor.api(`/submissions/${submissionId}/input`, {
+      idempotencyKey: "restart-result", kind: "result", target: pendingSnapshot[0].id,
+      payload: { output: "resumed" },
+    }, 202);
+    const done = await actor.waitDone(submissionId);
+    assert.equal(done.status, "done");
+    assert.equal("pendingInputs" in done, false);
+
+    // A second submission resolves its pending and is then cancelled while the follow-up model call runs.
+    const second = await actor.api("/submissions", { requestId: "restart-2", prompt: "receipt" }, 202);
+    const secondPending = (await actor.waitPending(second.submissionId)).pendingInputs[0];
+    const accepted = await actor.api(`/submissions/${second.submissionId}/input`, {
+      idempotencyKey: "old-key", kind: "result", target: secondPending.id,
+      payload: { output: "accepted" },
+    }, 202);
+    await actor.api(`/submissions/${second.submissionId}/cancel`, { reason: "stop" }, 202);
+    await eventually(async () => {
+      const record = await actor.api(`/submissions/${second.submissionId}`);
+      return record.status === "unanswered" ? record : undefined;
+    });
+    assert.deepEqual(await actor.api(`/submissions/${second.submissionId}/input`, {
+      idempotencyKey: "old-key", kind: "result", target: secondPending.id,
+      payload: { output: "accepted" },
+    }, 202), accepted);
+    await actor.api(`/submissions/${second.submissionId}/input`, {
+      idempotencyKey: "fresh-key", kind: "result", target: secondPending.id,
+      payload: { output: "different" },
+    }, 409);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("real PostgreSQL: reopening with the production registry causes no tool-schema drift", { timeout: 60000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "probe-1", name: "bash", arguments: { command: "printf one" } }] },
+    { text: "first-done" },
+    { toolCalls: [{ id: "probe-2", name: "bash", arguments: { command: "printf two" } }] },
+    { text: "second-done" },
+  ]);
+  const harnessId = `schema-${randomUUID().slice(0, 8)}`;
+  let actor = await launch(harnessId, mock.url);
+  try {
+    const first = await actor.api("/submissions", { requestId: "schema-1", prompt: "one" }, 202);
+    await actor.waitDone(first.submissionId);
+    const before = await db.query(
+      `SELECT COALESCE(MAX(id), 0) AS max_id FROM "${schema}".entries WHERE harness_id = $1`,
+      [harnessId],
+    );
+    const maxBefore = Number(before.rows[0].max_id);
+    await actor.stop();
+    actor = await launch(harnessId, mock.url);
+    const second = await actor.api("/submissions", { requestId: "schema-2", prompt: "two" }, 202);
+    await actor.waitDone(second.submissionId);
+    const after = await db.query(
+      `SELECT id, record FROM "${schema}".entries WHERE harness_id = $1 AND id > $2 AND record->>'kind' = 'pi.system' ORDER BY id`,
+      [harnessId, maxBefore],
+    );
+    const drift = after.rows.filter((row) => {
+      const message = row.record?.model?.[0];
+      return (Array.isArray(message?.toolsRemoved) && message.toolsRemoved.length > 0)
+        || (Array.isArray(message?.toolsAdded) && message.toolsAdded.length > 0);
+    });
+    assert.deepEqual(drift, [], `unexpected tool schema drift entries: ${JSON.stringify(drift).slice(0, 1000)}`);
+  } finally {
+    await actor.stop();
+  }
+});

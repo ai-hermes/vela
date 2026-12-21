@@ -8,6 +8,7 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
+import { createPendingExtension } from "./pending.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { assertWithinWorkspace } from "./workspace-boundary.js";
 
@@ -133,7 +134,14 @@ export function codingHardeningExtension(): Extension {
  * Building is async (image processor and sandbox initialization) and should happen once per
  * runtime, not once per conversation.
  */
-export async function createProductionRegistry(): Promise<Registry> {
+export interface ProductionRegistryOptions {
+  /** Tool names configured in `VELA_APPROVAL_TOOLS` (approval gate policy). */
+  approvalTools?: readonly string[];
+  /** Register the neutral `call_agent` / `wait_for_event` park tools (default true). */
+  parkTools?: boolean;
+}
+
+export async function createProductionRegistry(options: ProductionRegistryOptions = {}): Promise<Registry> {
   const registry = createRegistry();
 
   let images;
@@ -160,6 +168,12 @@ export async function createProductionRegistry(): Promise<Registry> {
   }));
 
   install(codingHardeningExtension());
+
+  // Installed after the audit extension: its hooks see tool calls without wrapping the audit.
+  install(createPendingExtension({
+    approvalTools: options.approvalTools ?? [],
+    includeParkTools: options.parkTools !== false,
+  }));
 
   // Installed last, so its wraps are the outermost layer over the built-in tools.
   install(createToolAuditExtension());

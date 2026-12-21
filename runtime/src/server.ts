@@ -439,7 +439,18 @@ const server = createServer(async (req, res) => {
         if (typeof adapter.input !== "function") {
           throw new AdapterUnsupportedError("not supported");
         }
-        const input = await inputBody(req);
+        let input: InputRequest;
+        try {
+          input = await inputBody(req);
+        } catch (error) {
+          // Keep unknown submissions a 404 even when the body is malformed, so a client probing an
+          // unsupported/unknown submission does not get a misleading body-validation error.
+          if (error instanceof HttpError && error.status === 400) {
+            const existing = await adapter.status(id);
+            if (!existing) throw new HttpError(404, "submission not found");
+          }
+          throw error;
+        }
         const accepted = await adapter.input(id, input);
         const inputId = (accepted as { inputId?: unknown } | null)?.inputId;
         if (!isNonEmptyString(inputId)) throw new HttpError(503, "Invalid inputId from adapter");

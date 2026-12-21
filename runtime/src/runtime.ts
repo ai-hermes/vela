@@ -23,6 +23,8 @@ import {
   type CancelRequest,
   type CancelState,
   type ConfigRef,
+  type InputRequest,
+  type PendingInput,
   type ProtocolJson,
   type ProtocolObject,
   type RunUsage,
@@ -30,6 +32,17 @@ import {
   type ToolCallPage,
   type ToolCallRecord,
 } from "./protocol.js";
+import {
+  acceptsInputKind,
+  createPendingExtension,
+  derivePendingInputs,
+  isVelaPendingRecord,
+  PendingInputReceiptDoc,
+  PendingInputSignal,
+  pendingInputDigest,
+  type PendingSignalValue,
+} from "./pending.js";
+import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -119,10 +132,11 @@ export interface ProgressTool {
 export interface ProgressSnapshot {
   seq: number;
   submissionId: number;
-  state: "running" | "waiting";
+  state: "running" | "waiting" | "interrupted";
   thinking: string;
   text: string;
   tools: ProgressTool[];
+  pendingInputs?: PendingInput[];
   updatedAt: string;
 }
 
@@ -144,6 +158,7 @@ export function progressSnapshot(
   seq: number,
   elapsed: ElapsedTracker,
   now: number,
+  pendingInputs: readonly PendingInput[] = [],
 ): ProgressSnapshot {
   const running = Array.isArray(live?.run?.inputs)
     && live.run.inputs.some((input) => Number(input) === submissionId);
@@ -206,8 +221,12 @@ export function progressSnapshot(
     tools.push(entry);
   }
 
+  const executing = slots.some((slot) => slot.status === "running")
+    || (Array.isArray(live?.nestedTools) && live.nestedTools.some((slot) => slot.status === "running"));
+  const state: ProgressSnapshot["state"] = pendingInputs.length > 0 && !executing ? "interrupted" : "running";
   return {
-    seq, submissionId, state: "running", thinking, text, tools,
+    seq, submissionId, state, thinking, text, tools,
+    ...(pendingInputs.length > 0 ? { pendingInputs: [...pendingInputs] } : {}),
     updatedAt: new Date(now).toISOString(),
   };
 }
@@ -235,6 +254,7 @@ export class ProgressFeed {
   private listeners?: ProgressListeners;
   private lastLiveSignature?: string;
   private sawRunning = false;
+  private pendingEmission: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly h: Harness,
@@ -266,6 +286,7 @@ export class ProgressFeed {
       if (this.state !== "active") return;
       this.emit(live ?? ({} as Readonly<LiveState>));
       if (this.terminal) {
+        await this.pendingEmission;
         await this.finish(false);
         return;
       }
@@ -285,7 +306,31 @@ export class ProgressFeed {
     const signature = JSON.stringify(live);
     if (!force && signature === this.lastLiveSignature) return;
     this.lastLiveSignature = signature;
-    const snapshot = progressSnapshot(live, this.submissionId, this.sequence + 1, this.elapsed, Date.now());
+    const run = async () => {
+      if (this.isStopped() || !this.listeners) return;
+      let pending: PendingInput[] = [];
+      try {
+        const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
+        pending = derived.map((entry) => entry.pending);
+      } catch {
+        pending = [];
+      }
+      if (this.isStopped() || !this.listeners) return;
+      this.emitNow(live, pending);
+    };
+    this.pendingEmission = this.pendingEmission.then(run, run);
+  }
+
+  private emitNow(live: Readonly<LiveState>, pendingInputs: PendingInput[]): void {
+    if (this.state === "stopped" || !this.listeners) return;
+    const snapshot = progressSnapshot(
+      live,
+      this.submissionId,
+      this.sequence + 1,
+      this.elapsed,
+      Date.now(),
+      pendingInputs,
+    );
     if (snapshot.state === "waiting" && this.sawRunning) {
       // The run this connection was following has ended. Do not flash "waiting"
       // after the answer: keep the last running snapshot until the status poll
@@ -381,6 +426,7 @@ export class ProgressFeed {
         else if (this.lastLiveSignature === undefined) this.emit({} as Readonly<LiveState>, true);
       } catch { /* best effort final snapshot */ }
     }
+    try { await this.pendingEmission; } catch { /* best effort */ }
     if (this.isStopped()) return;
     this.state = "stopped";
     const watch = this.watch;
@@ -585,6 +631,8 @@ export class AgentRuntime {
     leaseDurationMs?: number;
     hold?: Hold;
     event?: EventSink;
+    approvalTools?: readonly string[];
+    parkTools?: boolean;
   }) {}
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
@@ -602,13 +650,21 @@ export class AgentRuntime {
    */
   private dependencyBundle(selection: ModelSelection): Promise<{ models: MutableModels; registry: Registry }> {
     if (this.dependencies) return this.dependencies;
+    const approvalTools = this.options.approvalTools ?? [];
+    const parkTools = this.options.parkTools !== false;
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
-        return deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+        const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+        if (approvalTools.length > 0 || parkTools) {
+          dependencies.registry.install(canonicalizeExtensionToolSchemas(
+            createPendingExtension({ approvalTools, includeParkTools: parkTools }),
+          ));
+        }
+        return dependencies;
       }
       const models = createModels();
       installConfiguredProviders(models);
-      return { models, registry: await createProductionRegistry() };
+      return { models, registry: await createProductionRegistry({ approvalTools, parkTools }) };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
     this.dependencies = pending;
@@ -773,6 +829,10 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
+      if (record.status !== "done" && record.status !== "unanswered") {
+        const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+        if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
+      }
       if (record.status === "done" && record.type === "input") {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);
         out.answerEntry = answer;
@@ -872,6 +932,80 @@ export class AgentRuntime {
     const cleanup = () => { if (this.cancels.get(id) === task) this.cancels.delete(id); };
     void task.then(cleanup, cleanup);
     return task;
+  }
+
+  /** v2 §4.2 durable `/input`: deliver a decision signal and store its receipt atomically. */
+  input(id: number, request: InputRequest): Promise<{ inputId: string }> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) throw new HttpError(404, "submission not found");
+      const record = await sub.status(ctx);
+      const digest = pendingInputDigest(request.target, request.kind, request.payload);
+      const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
+      const receipts = receiptDoc?.receipts ?? {};
+      const existing = Object.prototype.hasOwnProperty.call(receipts, request.idempotencyKey)
+        ? receipts[request.idempotencyKey]
+        : undefined;
+      if (existing) {
+        if (existing.digest === digest) return { inputId: existing.inputId };
+        throw new HttpError(409, "idempotency key conflict");
+      }
+      if (request.kind === "message") throw new HttpError(400, "message input is not supported");
+      const target = request.target;
+      if (!target) throw new HttpError(400, "target is required");
+      const derived = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+      const match = derived.find((entry) => entry.pending.id === target);
+      if (!match) {
+        if (Object.values(receipts).some((receipt) => receipt.pendingId === target)) {
+          throw new HttpError(409, "input already resolved");
+        }
+        const taskIdMatch = /^pi_(\d+)$/.exec(target);
+        if (taskIdMatch) {
+          const task = await h.getTask(Number(taskIdMatch[1]) as never, ctx);
+          if (task && task.kind === "pi.tool" && task.conversationId === record.conversationId) {
+            throw new HttpError(409, "input already resolved");
+          }
+        }
+        throw new HttpError(404, "pending input not found");
+      }
+      if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
+        throw new HttpError(409, "input already resolved");
+      }
+      if (!acceptsInputKind(match.pendingKind, request.kind)) {
+        throw new HttpError(
+          400,
+          `input kind ${request.kind} does not match pending kind ${match.pendingKind}`,
+        );
+      }
+      const signalValue: PendingSignalValue = {
+        kind: request.kind,
+        idempotencyKey: request.idempotencyKey,
+        payload: request.payload as unknown as ProtocolJson,
+      };
+      const inputId = `in_${match.pending.id}`;
+      const outcome = await h.commit(async (tx) => {
+        const result = await tx.signal(match.taskId as never, PendingInputSignal, match.signalKey, signalValue);
+        if (result !== "delivered") return { refused: result as string };
+        const doc = await tx.doc(PendingInputReceiptDoc, String(id), null);
+        doc.receipts[request.idempotencyKey] = {
+          pendingId: match.pending.id,
+          kind: request.kind,
+          idempotencyKey: request.idempotencyKey,
+          digest,
+          inputId,
+          outcome: "accepted",
+          at: Date.now(),
+        };
+        return { inputId };
+      }, ctx);
+      if ("refused" in outcome) {
+        if (outcome.refused === "not_found") throw new HttpError(404, "pending input not found");
+        if (outcome.refused === "invalid") throw new HttpError(400, "invalid input");
+        throw new HttpError(409, "input already resolved");
+      }
+      return { inputId: outcome.inputId };
+    });
   }
 
   openProgress(id: number): Promise<ProgressFeed> {
@@ -980,10 +1114,45 @@ export class AgentRuntime {
   prepareSleep() {
     return this.serial(async () => {
       const h = this.ready();
-      const wake = h.wake();
-      // No external alarm service in stage 1: refuse sleeping with any outstanding work.
-      if (wake.active || wake.at !== undefined) {
-        throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+      h.resume();
+      const deadline = Date.now() + 5000;
+      // Opening/waking re-runs gates once; wait for that recovery to settle before deciding, while
+      // treating any real running/pending work as busy immediately.
+      for (;;) {
+        const inspection = await h.inspect(ctx);
+        let activeWork = false;
+        for (const task of inspection.tasks) {
+          const status = task.record.state.status;
+          if (status !== "running" && status !== "pending") continue;
+          const state = task.record.state as { checkpoint?: unknown };
+          const checkpoint = isPlainJsonObject(state.checkpoint) ? state.checkpoint : undefined;
+          const recheckingGate = task.record.kind === "pi.tool"
+            && checkpoint?.phase === "call"
+            && isVelaPendingRecord(task.record);
+          if (!recheckingGate) {
+            activeWork = true;
+            break;
+          }
+        }
+        if (activeWork) {
+          throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+        }
+        const wake = h.wake();
+        if (!wake.active) {
+          if (wake.at !== undefined) {
+            const sleeping = inspection.tasks.filter((task) => task.record.state.status === "sleeping");
+            const allVelaPending = sleeping.length > 0
+              && sleeping.every((task) => isVelaPendingRecord(task.record));
+            if (!allVelaPending) {
+              throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+            }
+          }
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new HttpError(409, "Work remains; no external wake scheduler is configured");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
       this.state = "quiescing";
       await this.dispose();

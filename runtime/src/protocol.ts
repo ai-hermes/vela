@@ -383,7 +383,14 @@ export const CANCEL_REASON_MAX_CHARS = 200;
 export const IDEMPOTENCY_KEY_MAX_CHARS = 200;
 /** §4.2 `/input` serialized `payload` UTF-8 byte cap; exceeding answers HTTP `413`. */
 export const INPUT_PAYLOAD_MAX_BYTES = 256 * 1024;
+/** Default §4.1 pending `arguments` UTF-8 byte cap (all kinds except `subagent_call`). */
 export const PENDING_ARGUMENTS_MAX_BYTES = 8 * 1024;
+/** §4.1/§6 Q6: `subagent_call` carries the 32768-char prompt, so its `arguments` cap is 64 KiB. */
+export const PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES = 64 * 1024;
+/** §4.1 bounded `arguments` byte cap for one pending kind (Q6). */
+export function pendingArgumentsMaxBytes(kind: PendingInputKind): number {
+  return kind === "subagent_call" ? PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES : PENDING_ARGUMENTS_MAX_BYTES;
+}
 export const PENDING_SUMMARY_MAX_CHARS = 512;
 export const ARTIFACT_REF_MAX_BYTES = 2 * 1024;
 export const ARTIFACTS_MAX_ITEMS = 64;
