@@ -363,6 +363,22 @@ Additive tenant-authenticated read returning the pinned Actor's static runtime
   the cancel button; missing/failed capabilities hide the optional action
   (fail-closed / degrade, never guess).
 
+### Planned (not implemented): waits, input and events (Runtime Protocol v2 §4)
+
+Design: `docs/control-plane-waits.md`. Batches 4.3/4.4. **Do not build against this yet**; it
+moves into the sections above as each part ships. All additions are additive.
+
+- Request object gains `waiting` (boolean, list and detail) and `pendingInputs[]` (detail and
+  SSE `request` frames; each item adds `deadlineAt`, `lastRejection`, and `childRequestId` for
+  sub-agent calls). Child requests created by `call_agent` carry `parentRequestId`. `status` keeps
+  its four values: a request waiting for input stays `admitted`.
+- Request-level `waiting` is unrelated to the progress snapshot's `state:"waiting"` (section 6).
+- `POST /v1/requests/:id/input`: tenants send `approve` / `reject` / `message`; `result` / `error`
+  return `403`. `payload` ≤256 KiB, otherwise `413`. Returns `202`, with `delivery:"queued"` when
+  the Actor is waking; a later runtime rejection appears as `pendingInputs[].lastRejection`.
+- `POST /v1/events` `{key, payload}` resolves matching webhook waits and returns `{"matched": n}`.
+  Events that arrive before their wait is registered are not buffered (`matched: 0`).
+
 ### New: admin lists
 
 ```
