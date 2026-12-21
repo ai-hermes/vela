@@ -1,10 +1,24 @@
 # Runtime Protocol v2（RC）
 
-状态：**v2 RC（Release Candidate）**（2026-12-21）。wire 形状按定型撰写，但在**冻结条件**满足前
+状态：**v2 RC（Release Candidate）— 批次 1 + 2 已实现**（2026-12-21）。wire 形状按定型撰写，但在**冻结条件**满足前
 允许破坏性调整；冻结后只允许 additive 变更（规则同 §2）。
 
+- **当前实现进度（2026-12-21，批次 1 + 2）**：
+  - **已落地**：
+    - 批次 1：§3 cancel（`POST /submissions/:id/cancel`，`pi-durable` 与 `openai-agents` 均声明
+      `cancel:"cooperative"`，D1 终态 `unanswered` + `reason:"aborted"`）；§10.3 TCK 骨架与用例组
+      1/2/9（`tck/`，支持 `TCK_TARGET_URL` 外部 target）；operator-defined harness adapter 校验、
+      profile `adapterTemplates` 检查与数据库迁移 013（`docs/api-contract.md` 已同步）。
+    - 批次 2：control-plane cancel 代理 `POST /v1/requests/:id/cancel` + 审计 + `GET /v1/requests/:id/capabilities`
+      + Console 按 `features.cancel` 门控的取消按钮（#60）；Actor 唤醒时 `/capabilities.harness` 与注册
+      adapter 一致性校验及 harness mismatch 永久失败处理（#61）；§7.1 `usage[]`（final）与 §7.3 `config`
+      回显，两个内置 adapter 声明 `runUsage:"final"`、`configRevision:"echo"`（#62）。
+  - **待实现**：§4 挂起/恢复与 `POST /submissions/:id/input`、§5 handoff、§7.2 artifacts（及 `"verify"`、
+    live usage）、§10.3 用例组 3–8、LangGraph（Python）adapter。
 - **冻结条件**：(1) `pi-durable` 与 `openai-agents` 通过 v2 协议 TCK（§10.3）中各自声明能力对应的全部
   用例；(2) 第一个非 TS 的外部 adapter（LangGraph，Python）通过同一 TCK，含挂起态休眠/唤醒用例。
+  当前两个内置 adapter 已声明能力（v1 + `cancel:"cooperative"` + `runUsage:"final"` + `configRevision:"echo"`）
+  对应的 TCK 用例组 1/2/9 已通过；其余能力尚未声明，冻结条件未满足。
 - **已拍板的架构决策**（本文据此撰写）：
   - **Runtime 不主动调用控制面**。跨 Actor 子调用、人工审批、外部事件等待统一表达为「挂起 + 意图」
     （`pendingInputs[]`），由控制面代为执行并经 `POST /submissions/:id/input` 注回恢复（§4）。
@@ -12,15 +26,17 @@
   - **预留字段**：`usage`、`artifacts`、`config` 只定最小形状（§7），语义随 `AgentConfigRevision` /
     Artifact 端点落地再扩展。
 
-本文只做设计，不改代码、不装依赖、不碰集群。它引用但不修改 `docs/runtime-protocol.md`（v1，已冻结）、
-`docs/runtime-adapter-openai-agents.md`（spike 实测）、`docs/api-contract.md`（租户契约 v2）、
+本文是协议规范与实现计划（实现进度见上）。它引用但不修改 `docs/runtime-protocol.md`（v1，已冻结）、
+`docs/runtime-adapter-openai-agents.md`（adapter 实测与映射）、`docs/api-contract.md`（租户契约 v2）、
 `docs/dedicated-actors.md`（Actor 生命周期）。v1 的任何字段/端点语义在 v2 中保持不变；唯一的语义
 放宽是 `prepare-sleep` 对 v2 新增的 `interrupted` 状态返回成功（v1 不存在该状态，§4.7）。
 
-生产者现状：`pi-durable` adapter 是当前默认，另一为 `openai-agents` spike。协议中立层是
-`runtime/src/harness/adapter.ts`（`HarnessAdapter` seam）与 `runtime/src/protocol.ts`（v1 wire 形状），
-HTTP 信封是 `runtime/src/server.ts`。v2 设计都落在「seam 增可选方法 + envelope 增路由 +
-capabilities 增可选字段」这一 additive 思路上。
+生产者现状：`pi-durable`（默认）与 `openai-agents` 两个内置 adapter 已实现 v2 cancel 与 §7.1/§7.3
+（`runUsage:"final"`、`configRevision:"echo"`）；挂起/恢复、handoff、artifacts 等其余 v2 能力尚未声明
+（`false`/缺省）。协议中立层是 `runtime/src/harness/adapter.ts`
+（`HarnessAdapter` seam）与 `runtime/src/protocol.ts`（wire 形状），HTTP 信封是
+`runtime/src/server.ts`。v2 实现都落在「seam 增可选方法 + envelope 增路由 + capabilities 增可选字段」
+这一 additive 思路上。
 
 ## 1. 状态与目标
 
@@ -57,7 +73,7 @@ capabilities 增可选字段」这一 additive 思路上。
 
 ## 3. Cancel
 
-### 3.1 端点（建议 `POST /submissions/:id/cancel`）
+### 3.1 端点（`POST /submissions/:id/cancel`）
 
 沿用 `/submissions/:id` 家族（与 `tools`/`stream` 一致），而不是另起 `/runs`。请求体严格 JSON；
 允许空体或 `{}`，可选 `{"reason":"<≤200 chars>"}`，未知字段 `400`。
@@ -94,7 +110,8 @@ capabilities 增可选字段」这一 additive 思路上。
 ### 3.3 映射
 
 - **OpenAI SDK**：`Runner.run(...,{signal})` 接受 `AbortSignal`，abort 后 `cancelled===true`；
-  adapter 触发 `run.abort.abort()`（spike `close()` 已用同路径）。
+  adapter 触发 `run.abort.abort()`。用户 cancel 落 `reason:"aborted"`；`close()`/关停同样通过
+  `AbortController` abort，但落 `reason:"shutdown"`，二者不混淆。
 - **pi-durable**：`Conversation.abort()`（撤回 queued input、等 ownership 域 idle）、
   `Submission.abort()`（`aborted|already_placed|settled`）、`Harness.abortSubmission()`；
   queued input 的 `onAbort: "withdraw"|"keep"` 决定撤回还是保留。
@@ -532,6 +549,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入的唯一验收标准。
 
+- **当前实现**：`tck/`（零依赖 Node ESM）已实现用例组 1、2、9，支持 `TCK_TARGET_URL` 指向外部
+  第三方 runtime；两个内置 adapter 在 CI 中均通过。其余用例组按阶段追加。
 - **黑盒**：独立程序，只经 HTTP 调用被测 runtime，不 import 任何 adapter 代码；Python/Go/TS adapter
   共用同一套。
 - **按能力选测**：先读 `/capabilities`，只执行声明能力对应的用例；声明了却不通过即失败，未声明则
@@ -561,12 +580,14 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
 
 ### 10.4 分阶段与验收点
 
-| 阶段 | 内容 | 验收点 |
-| --- | --- | --- |
-| **1 TCK 骨架 + cancel** | TCK 框架、mock 模型、用例 1/2/9；cancel 端点、seam 可选方法、两 adapter cooperative、control-plane 代理 | 两 adapter 通过用例 1、2、9 |
-| **2 挂起 / 恢复** | durable pending 登记、`/input`、`prepare-sleep` 规则调整、pi-durable park+signal 桥、SDK interruptions 消费 | 用例 3、4、5、6 通过；fail-closed 成立 |
-| **3 预留字段 + handoff** | `runUsage`、`config` 回显、`handoff`/`agent` | 用例 7、8 通过 |
-| **4 RC 冻结** | LangGraph（Python）adapter 通过其声明能力的全部用例，含用例 5 | 满足冻结条件后 `状态` 改为「v2 已冻结」 |
+| 阶段 | 内容 | 验收点 | 当前状态（2026-12-21） |
+| --- | --- | --- | --- |
+| **1 TCK 骨架 + cancel** | TCK 框架、mock 模型、用例 1/2/9；cancel 端点、seam 可选方法、两 adapter cooperative、control-plane 代理 | 两 adapter 通过用例 1、2、9 | **完成（2026-12-21）**：TCK 骨架 + 用例 1/2/9、runtime cancel、control-plane cancel 代理 + Console（`features.cancel` 门控）均已合入 |
+| **2 挂起 / 恢复** | durable pending 登记、`/input`、`prepare-sleep` 规则调整、pi-durable park+signal 桥、SDK interruptions 消费 | 用例 3、4、5、6 通过；fail-closed 成立 | 未开始 |
+| **3 预留字段 + handoff** | `runUsage`、`config` 回显、`handoff`/`agent` | 用例 7、8 通过 | **部分完成（2026-12-21）**：§7.1 `usage[]`（final）与 §7.3 `config` 回显已合入（两 adapter 声明 `runUsage:"final"`、`configRevision:"echo"`）；§7.2 artifacts、`"verify"`、handoff/agent 与 TCK 用例 7/8 待做 |
+| **4 RC 冻结** | LangGraph（Python）adapter 通过其声明能力的全部用例，含用例 5 | 满足冻结条件后 `状态` 改为「v2 已冻结」 | 未开始 |
+
+批次 2 额外完成（不属于上表阶段）：Actor 唤醒时 `/capabilities.harness` 与注册 adapter 一致性校验，harness mismatch 作为永久错误（dispatcher/reconciler/tools fail-closed）。
 
 ## 11. 风险 / 未决
 
