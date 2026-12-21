@@ -484,6 +484,20 @@ const SubmissionConfigDoc = defineDocFamily<{ revisionId: string; digest: string
 });
 
 /**
+ * Cached final usage for one terminal submission (v2 §7.1). Computing it scans
+ * the submission's transcript range; store it once so repeated status reads do
+ * not rescan long conversations.
+ */
+const SubmissionUsageDoc = defineDocFamily<{ usage: ProtocolJson }, null>({
+  kind: "vela.submission-usage",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ usage: [] }),
+  checkpointWhen: () => true,
+});
+
+/**
  * Aggregate per-model usage from a submission's own `pi.assistant` entries (v2 §7.1). Only
  * counters the provider actually reported are included; unknown optional values stay absent.
  */
@@ -533,7 +547,7 @@ export function aggregatePiUsage(entries: readonly Pick<EntryRecord, "kind" | "m
         bucket.cachedInputTokens += u.cacheRead;
         bucket.hasCached = true;
       }
-      if (typeof u.reasoning === "number" && Number.isFinite(u.reasoning)) {
+      if (typeof u.reasoning === "number" && Number.isFinite(u.reasoning) && u.reasoning > 0) {
         bucket.reasoningTokens += u.reasoning;
         bucket.hasReasoning = true;
       }
@@ -676,22 +690,31 @@ export class AgentRuntime {
       const conversation = aggregateId === DEFAULT_AGGREGATE_ID
         ? await h.root(ctx)
         : await this.aggregateConversation(h, aggregateId);
-      const sub = await conversation.submit({
+      const draft = {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
-      }, ctx);
-      if (config !== undefined) {
-        const key = String(sub.id);
-        const existing = await h.snapshot(SubmissionConfigDoc, key, ctx);
-        if (existing === undefined) {
-          await h.commit(async (tx) => {
-            const doc = await tx.doc(SubmissionConfigDoc, key, null);
+      } as const;
+      let submissionId: number;
+      if (config === undefined) {
+        const sub = await conversation.submit(draft, ctx);
+        submissionId = sub.id;
+      } else {
+        // Admit the submission and persist the §7.3 config reference in the
+        // same commit so a crash cannot leave an admitted submission without
+        // its audit/echo config (or vice versa).
+        submissionId = await h.commit(async (tx) => {
+          const id = await conversation.admit(tx, draft);
+          const doc = await tx.doc(SubmissionConfigDoc, String(id), null);
+          // A duplicate requestId returns the existing submission; keep its
+          // first-admission config reference (echo mode does not compare).
+          if (!doc.revisionId && !doc.digest) {
             doc.revisionId = config.revisionId;
             doc.digest = config.digest;
-          }, ctx);
-        }
+          }
+          return id;
+        }, ctx);
       }
       // submit resolves after durable admission; no wait for the model here.
-      return { submissionId: sub.id, requestId };
+      return { submissionId, requestId };
     });
   }
 
@@ -754,30 +777,37 @@ export class AgentRuntime {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);
         out.answerEntry = answer;
       }
-      if ((record.status === "done" || record.status === "unanswered")
-        && record.type === "input" && record.entry !== undefined) {
-        const conversation = await h.conversation(record.conversationId, ctx);
-        if (conversation) {
-          const query = record.status === "done" && record.answer !== undefined
-            ? { minEntryId: record.entry, maxEntryId: record.answer, order: "ascending" as const }
-            : { minEntryId: record.entry, order: "ascending" as const };
-          const entries: EntryRecord[] = [];
-          let cursor: Cursor | undefined;
-          let stopped = false;
-          do {
-            const page = await conversation.entries(query, 1000, cursor, ctx);
-            for (const entry of page.items) {
-              // An unanswered submission has no answer id; its run stops at the next user turn.
-              if (record.status === "unanswered" && entry.id !== record.entry && entry.kind === "pi.user") {
-                stopped = true;
-                break;
-              }
-              entries.push(entry);
+      if (record.status === "done" && record.type === "input"
+        && record.entry !== undefined && record.answer !== undefined) {
+        // Final usage is only attributed for answered submissions: an
+        // unanswered run may share its transcript span with merged follow-up
+        // inputs, so guessing a boundary could bill another submission's use.
+        const cached = await h.snapshot(SubmissionUsageDoc, String(id), ctx);
+        if (cached !== undefined && Array.isArray(cached.usage) && cached.usage.length > 0) {
+          out.usage = cached.usage as unknown as RunUsage[];
+        } else {
+          const conversation = await h.conversation(record.conversationId, ctx);
+          if (conversation) {
+            const entries: EntryRecord[] = [];
+            let cursor: Cursor | undefined;
+            do {
+              const page = await conversation.entries({
+                minEntryId: record.entry,
+                maxEntryId: record.answer,
+                order: "ascending" as const,
+              }, 1000, cursor, ctx);
+              entries.push(...page.items);
+              cursor = page.next;
+            } while (cursor !== undefined);
+            const usage = aggregatePiUsage(entries);
+            if (usage !== undefined) {
+              await h.commit(async (tx) => {
+                const doc = await tx.doc(SubmissionUsageDoc, String(id), null);
+                doc.usage = usage as unknown as ProtocolJson;
+              }, ctx);
+              out.usage = usage;
             }
-            cursor = page.next;
-          } while (cursor !== undefined && !stopped);
-          const usage = aggregatePiUsage(entries);
-          if (usage !== undefined) out.usage = usage;
+          }
         }
       }
       return out;

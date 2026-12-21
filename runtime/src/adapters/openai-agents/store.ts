@@ -26,7 +26,7 @@
 
 import { mkdir, open, readFile, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { ToolCallRecord } from "../../protocol.js";
+import type { RunUsage, ToolCallRecord } from "../../protocol.js";
 import type { SessionStore as SessionStorePort, WorkspaceStore as WorkspaceStorePort } from "./storage.js";
 import type { SubmissionRecord } from "./types.js";
 
@@ -295,7 +295,8 @@ export class FileSessionStore implements SessionStorePort {
 
   async readSubmissions(): Promise<SubmissionRecord[]> {
     await this.ensure();
-    return (await readJsonFile<SubmissionRecord[]>(this.submissionsFile)) ?? [];
+    const records = (await readJsonFile<SubmissionRecord[]>(this.submissionsFile)) ?? [];
+    return records.map(normalizeStoredSubmission);
   }
 
   async upsertSubmission(record: SubmissionRecord): Promise<void> {
@@ -355,3 +356,45 @@ export class FileSessionStore implements SessionStorePort {
 
 /** Legacy names kept so existing wiring/tests import the concrete file backend unchanged. */
 export { FileWorkspaceStore as WorkspaceStore, FileSessionStore as ConversationStore };
+
+/**
+ * Read-time compatibility for pre-v2 `usage` records persisted by earlier builds:
+ * they stored a single opaque object `{requests,inputTokens,outputTokens,totalTokens}`.
+ * Convert those to the v2 `RunUsage[]` shape (or drop an unrecognised object)
+ * so old state never leaks a non-array `usage` on the wire.
+ */
+export function normalizeStoredSubmission(record: SubmissionRecord): SubmissionRecord {
+  const raw = record.usage as unknown;
+  if (raw === undefined || raw === null || Array.isArray(raw)) return record;
+  if (typeof raw !== "object") {
+    const { usage: _drop, ...rest } = record;
+    return rest;
+  }
+  const legacy = raw as Record<string, unknown>;
+  const input = legacy.inputTokens;
+  const output = legacy.outputTokens;
+  if (typeof input !== "number" || !Number.isFinite(input)
+    || typeof output !== "number" || !Number.isFinite(output)) {
+    const { usage: _drop, ...rest } = record;
+    return rest;
+  }
+  const usage: RunUsage = {
+    model: typeof legacy.model === "string" && legacy.model.trim() !== ""
+      ? legacy.model
+      : record.model,
+    inputTokens: input,
+    outputTokens: output,
+  };
+  if (typeof legacy.cachedInputTokens === "number" && Number.isFinite(legacy.cachedInputTokens)
+    && legacy.cachedInputTokens > 0) {
+    usage.cachedInputTokens = legacy.cachedInputTokens;
+  }
+  if (typeof legacy.reasoningTokens === "number" && Number.isFinite(legacy.reasoningTokens)
+    && legacy.reasoningTokens > 0) {
+    usage.reasoningTokens = legacy.reasoningTokens;
+  }
+  if (typeof legacy.requests === "number" && Number.isFinite(legacy.requests)) {
+    usage.requests = legacy.requests;
+  }
+  return { ...record, usage: [usage] };
+}

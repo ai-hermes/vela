@@ -236,6 +236,19 @@ function sumTokenDetails(details: unknown, keys: readonly string[]): number | un
   return found ? total : undefined;
 }
 
+/** Best-effort actual SDK model identifier; fall back to the configured model string. */
+function effectiveModelName(model: unknown, fallback: string): string {
+  if (typeof model === "string" && model.trim() !== "") return model;
+  if (model !== null && typeof model === "object") {
+    const record = model as Record<string, unknown>;
+    for (const key of ["_model", "model", "modelId"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") return value;
+    }
+  }
+  return fallback;
+}
+
 /** §7.1: aggregate the SDK's final run usage into the per-model protocol shape. */
 export function runUsageFromSdk(usage: Usage | undefined, model: string): RunUsage[] | undefined {
   if (!usage) return undefined;
@@ -682,7 +695,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       await consumeRun(run, result);
       const interruptions = result.interruptions ?? [];
       const answer = finalAnswer(result.newItems, result.finalOutput);
-      const usage = runUsageFromSdk(result.state.usage, run.submission.model);
+      const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
       await persistHistory(session, result);
       await persistRunState(run, result);
       await finalizeRun(run, {
@@ -729,7 +742,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         await consumeRun(run, result);
         const interruptions = result.interruptions ?? [];
         const answer = finalAnswer(result.newItems, result.finalOutput);
-        const usage = runUsageFromSdk(result.state.usage, record.model);
+        const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, record.model));
         await persistHistory(session, result);
         await persistRunState(run, result);
         await finalizeRun(run, {

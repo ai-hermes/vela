@@ -13,6 +13,7 @@ import { LOCAL_DATABASE } from "../src/config.js";
 import { CAPABILITIES_FEATURES } from "../src/protocol.js";
 import { aggregatePiUsage } from "../src/runtime.js";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { normalizeStoredSubmission } from "../src/adapters/openai-agents/store.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
@@ -246,6 +247,14 @@ test("pi-durable: config validation, durable echo, final usage and submission is
     assert.equal(record.usage[0].inputTokens, 0);
     assert.equal(record.usage[0].outputTokens, 0);
 
+    // Duplicate requestId returns the existing submission and keeps the first config.
+    const duplicate = await actor.api("/submissions", {
+      requestId: "with-config", prompt: "ignored",
+      config: { revisionId: "rev_other", digest: "sha256:other" },
+    }, 202);
+    assert.equal(duplicate.submissionId, submitted.submissionId);
+    assert.deepEqual((await actor.api(`/submissions/${submitted.submissionId}`)).config, config);
+
     await actor.stop();
     actor = await launch(harnessId);
     const reopened = await actor.api(`/submissions/${submitted.submissionId}`);
@@ -257,6 +266,33 @@ test("pi-durable: config validation, durable echo, final usage and submission is
   }
 });
 
+test("openai-agents legacy usage objects are normalized to RunUsage[] on read", () => {
+  const legacy = {
+    submissionId: 1,
+    requestId: "legacy",
+    conversationId: "default",
+    aggregateId: "default",
+    prompt: "p",
+    type: "input" as const,
+    status: "done" as const,
+    answer: "ok",
+    error: null,
+    model: "mock-model",
+    api: "chat_completions" as const,
+    usage: { requests: 2, inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  const normalized = normalizeStoredSubmission(legacy as never);
+  assert.deepEqual(normalized.usage, [
+    { model: "mock-model", inputTokens: 10, outputTokens: 5, requests: 2 },
+  ]);
+  assert.equal("totalTokens" in (normalized.usage as any)[0], false);
+
+  const unknown = normalizeStoredSubmission({ ...legacy, usage: { nope: true } } as never);
+  assert.equal("usage" in unknown, false);
+});
+
 test("aggregatePiUsage groups by model and omits unknown optional counters", () => {
   const entries = [
     {
@@ -264,8 +300,9 @@ test("aggregatePiUsage groups by model and omits unknown optional counters", () 
       model: [{ role: "assistant", model: "gpt-a", usage: { input: 100, output: 20, cacheRead: 40, reasoning: 5 } }],
     },
     {
+      // Zero optional counters (cache/reasoning) are omitted consistently.
       kind: "pi.assistant",
-      model: [{ role: "assistant", model: "gpt-b", usage: { input: 50, output: 10, cacheRead: 0 } }],
+      model: [{ role: "assistant", model: "gpt-b", usage: { input: 50, output: 10, cacheRead: 0, reasoning: 0 } }],
     },
     {
       kind: "pi.assistant",
