@@ -296,7 +296,7 @@ export type InputRequest =
   | (InputRequestBase & { kind: "message"; target?: string; payload: MessageInputPayload })
   | (InputRequestBase & { kind: "result"; target: string; payload: ResultInputPayload })
   | (InputRequestBase & { kind: "error"; target: string; payload: ErrorInputPayload })
-  | (InputRequestBase & { kind: "custom"; target?: string; payload: ProtocolJson });
+  | (InputRequestBase & { kind: "custom"; target: string; payload: ProtocolJson });
 
 /** §4.2 `202` response. */
 export interface InputResponse {

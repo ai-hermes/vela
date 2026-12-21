@@ -323,7 +323,7 @@ async function inputBody(req: IncomingMessage): Promise<InputRequest> {
   if (!isPlainObject(parsed)) throw new HttpError(400, "Invalid input request");
   rejectUnknownFields(parsed, ["idempotencyKey", "kind", "target", "payload"], "input request");
 
-  if (!isNonEmptyString(parsed.idempotencyKey)) {
+  if (!isNonEmptyString(parsed.idempotencyKey) || parsed.idempotencyKey.trim() === "") {
     throw new HttpError(400, "idempotencyKey must be a non-empty string");
   }
   if ([...parsed.idempotencyKey].length > IDEMPOTENCY_KEY_MAX_CHARS) {
@@ -332,7 +332,7 @@ async function inputBody(req: IncomingMessage): Promise<InputRequest> {
   if (!isInputKind(parsed.kind)) throw new HttpError(400, "Invalid input kind");
   const kind = parsed.kind;
 
-  const targetRequired = kind !== "message" && kind !== "custom";
+  const targetRequired = kind !== "message";
   let target: string | undefined;
   if (parsed.target !== undefined) {
     if (!isNonEmptyString(parsed.target)) {

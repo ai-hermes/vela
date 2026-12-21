@@ -194,7 +194,7 @@ async function launch(overrides: Record<string, string> = {}) {
 test("input route: auth, missing adapter method returns 501, invalid id formats", async () => {
   const unsupported = await launch({ VELA_FAKE_NO_INPUT: "1" });
   try {
-    const valid = { idempotencyKey: "k1", kind: "custom", payload: { ok: true } };
+    const valid = { idempotencyKey: "k1", kind: "custom", target: "pi_1", payload: { ok: true } };
     assert.deepEqual(
       await unsupported.raw("/submissions/1/input", JSON.stringify(valid), 401, { auth: null }),
       { error: "Unauthorized" },
@@ -356,16 +356,16 @@ test("input route: valid bodies for every kind are normalized and forwarded", as
         },
       },
       {
-        body: { idempotencyKey: "custom-1", kind: "custom", payload: 42 },
-        expected: { idempotencyKey: "custom-1", kind: "custom", payload: 42 },
+        body: { idempotencyKey: "custom-1", kind: "custom", target: "pi_10", payload: 42 },
+        expected: { idempotencyKey: "custom-1", kind: "custom", target: "pi_10", payload: 42 },
       },
       {
         body: { idempotencyKey: "custom-2", kind: "custom", target: "pi_10", payload: { nested: [true, null, "x"] } },
         expected: { idempotencyKey: "custom-2", kind: "custom", target: "pi_10", payload: { nested: [true, null, "x"] } },
       },
       {
-        body: { idempotencyKey: "custom-3", kind: "custom", payload: null },
-        expected: { idempotencyKey: "custom-3", kind: "custom", payload: null },
+        body: { idempotencyKey: "custom-3", kind: "custom", target: "pi_10", payload: null },
+        expected: { idempotencyKey: "custom-3", kind: "custom", target: "pi_10", payload: null },
       },
     ];
 
@@ -394,12 +394,13 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
       ["number body", "42"],
       ["string body", "\"str\""],
       ["boolean body", "true"],
-      ["unknown top-level field", { idempotencyKey: "k", kind: "custom", payload: null, extra: 1 }],
-      ["missing idempotencyKey", { kind: "custom", payload: null }],
-      ["empty idempotencyKey", { idempotencyKey: "", kind: "custom", payload: null }],
-      ["numeric idempotencyKey", { idempotencyKey: 5, kind: "custom", payload: null }],
-      ["overlong idempotencyKey", { idempotencyKey: "x".repeat(201), kind: "custom", payload: null }],
-      ["overlong emoji idempotencyKey", { idempotencyKey: "😀".repeat(201), kind: "custom", payload: null }],
+      ["unknown top-level field", { idempotencyKey: "k", kind: "custom", target: "pi_1", payload: null, extra: 1 }],
+      ["missing idempotencyKey", { kind: "custom", target: "pi_1", payload: null }],
+      ["empty idempotencyKey", { idempotencyKey: "", kind: "custom", target: "pi_1", payload: null }],
+      ["whitespace idempotencyKey", { idempotencyKey: "   \t\n", kind: "custom", target: "pi_1", payload: null }],
+      ["numeric idempotencyKey", { idempotencyKey: 5, kind: "custom", target: "pi_1", payload: null }],
+      ["overlong idempotencyKey", { idempotencyKey: "x".repeat(201), kind: "custom", target: "pi_1", payload: null }],
+      ["overlong emoji idempotencyKey", { idempotencyKey: "😀".repeat(201), kind: "custom", target: "pi_1", payload: null }],
       ["missing kind", { idempotencyKey: "k", payload: null }],
       ["unknown kind", { idempotencyKey: "k", kind: "bogus", payload: null }],
       ["numeric kind", { idempotencyKey: "k", kind: 5, payload: null }],
@@ -419,12 +420,13 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
     invalid.push(
       ["empty target message", { idempotencyKey: "k", kind: "message", target: "", payload: { text: "x" } }],
       ["non-string target message", { idempotencyKey: "k", kind: "message", target: 7, payload: { text: "x" } }],
+      ["missing target custom", { idempotencyKey: "k", kind: "custom", payload: null }],
       ["empty target custom", { idempotencyKey: "k", kind: "custom", target: "", payload: null }],
       ["non-string target custom", { idempotencyKey: "k", kind: "custom", target: 7, payload: null }],
     );
 
     for (const kind of ["approve", "reject", "message", "result", "error", "custom"] as const) {
-      const target = kind === "message" || kind === "custom" ? {} : { target: "pi_1" };
+      const target = kind === "message" ? {} : { target: "pi_1" };
       invalid.push([`missing payload ${kind}`, { idempotencyKey: "k", kind, ...target }]);
     }
 
@@ -490,6 +492,7 @@ test("input route: rejects malformed bodies with 400 before calling the adapter"
     const boundary = {
       idempotencyKey: "😀".repeat(200),
       kind: "custom",
+      target: "pi_1",
       payload: "ok",
     };
     const response = await actor.api("/submissions/1/input", boundary, 202);
@@ -525,6 +528,7 @@ test("input route: enforces 256 KiB payload cap and keeps other routes at 64 KiB
     const hugeBody = JSON.stringify({
       idempotencyKey: "too-large-body",
       kind: "custom",
+      target: "pi_1",
       payload: { text: "x".repeat(330 * 1024) },
     });
     assert.ok(hugeBody.length > 320 * 1024);
