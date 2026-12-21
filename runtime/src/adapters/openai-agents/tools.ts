@@ -49,6 +49,8 @@ export interface CreateLocalToolsOptions {
    * (or still `running`) execute normally.
    */
   replay?: ReadonlyMap<string, ToolCallRecord>;
+  /** Tool names configured with the boolean constant `needsApproval: true`. */
+  approvalTools?: ReadonlySet<string>;
 }
 
 /** True when a retained record is a settled result we can safely reuse. */
@@ -272,8 +274,12 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
     return typeof callId === "string" && callId !== "" ? callId : `${name}:local`;
   };
 
+  const approvalFor = (name: string): { needsApproval?: true } =>
+    options.approvalTools?.has(name) ? { needsApproval: true } : {};
+
   const readTool = tool({
     name: "read",
+    ...approvalFor("read"),
     description:
       `Read the contents of a text file. Output is truncated to ${READ_MAX_LINES} lines or ` +
       `${READ_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files.`,
@@ -311,6 +317,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
 
   const writeTool = tool({
     name: "write",
+    ...approvalFor("write"),
     description:
       "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. " +
       "Automatically creates parent directories.",
@@ -331,6 +338,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
 
   const editTool = tool({
     name: "edit",
+    ...approvalFor("edit"),
     description:
       "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, " +
       "non-overlapping region of the original file. If two changes affect the same block or nearby " +
@@ -392,6 +400,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
 
   const bashTool = tool({
     name: "bash",
+    ...approvalFor("bash"),
     description:
       `Execute a bash command in the current working directory. Returns combined stdout and stderr. ` +
       `Output is truncated to last ${BASH_MAX_LINES} lines or ${BASH_MAX_BYTES / 1024}KB (whichever is ` +

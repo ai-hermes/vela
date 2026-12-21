@@ -11,7 +11,7 @@
  *   <state>/openai-agents/<conversationId>/session.jsonl        conversation history
  *   <state>/openai-agents/<conversationId>/submissions.json     every admitted submission
  *   <state>/openai-agents/<conversationId>/tools.jsonl          one retained tool record per line
- *   <state>/openai-agents/<conversationId>/runs/<id>.state.json RunState checkpoint (resumable)
+ *   <state>/openai-agents/<conversationId>/runs/<id>.checkpoint.json  RunState + pending + receipts
  *
  * Every write is a temp-file + `fsync` + `rename` (durable on the same filesystem) under a per-path
  * async mutex, so a reader never sees a half-written file and concurrent appends do not interleave.
@@ -27,6 +27,7 @@
 import { mkdir, open, readFile, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { RunUsage, ToolCallRecord } from "../../protocol.js";
+import type { RunCheckpoint } from "./pending.js";
 import type { SessionStore as SessionStorePort, WorkspaceStore as WorkspaceStorePort } from "./storage.js";
 import type { SubmissionRecord } from "./types.js";
 
@@ -49,6 +50,10 @@ export class KeyedLock {
     return next;
   }
 }
+
+// Shared across store instances so concurrent read-modify-write / CAS operations in one process
+// serialize on the same file path even though the adapter constructs a store per call.
+const sharedFileLock = new KeyedLock();
 
 async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
@@ -198,7 +203,7 @@ export interface SubmissionIndex {
 }
 
 export class FileWorkspaceStore implements WorkspaceStorePort {
-  private readonly lock = new KeyedLock();
+  private readonly lock = sharedFileLock;
 
   constructor(private readonly adapterRoot: string) {}
 
@@ -263,8 +268,9 @@ export interface StoredToolCall {
   record: ToolCallRecord;
 }
 
+
 export class FileSessionStore implements SessionStorePort {
-  private readonly lock = new KeyedLock();
+  private readonly lock = sharedFileLock;
   readonly stateDir: string;
   readonly sessionFile: string;
   readonly submissionsFile: string;
@@ -305,13 +311,18 @@ export class FileSessionStore implements SessionStorePort {
 
   async updateSubmission(
     record: SubmissionRecord,
-    options: { onlyIfActive?: boolean } = {},
+    options: { onlyIfActive?: boolean; allowInterrupted?: boolean } = {},
   ): Promise<boolean> {
     await this.ensure();
     return this.lock.run(this.submissionsFile, async () => {
       const records = (await readJsonFile<SubmissionRecord[]>(this.submissionsFile)) ?? [];
       const at = records.findIndex((entry) => entry.submissionId === record.submissionId);
-      if (options.onlyIfActive && at >= 0 && records[at]!.status !== "running") return false;
+      if (options.onlyIfActive && at >= 0) {
+        const status = records[at]!.status;
+        const active =
+          status === "running" || (options.allowInterrupted === true && status === "interrupted");
+        if (!active) return false;
+      }
       if (at >= 0) records[at] = record;
       else records.push(record);
       records.sort((a, b) => a.submissionId - b.submissionId);
@@ -342,6 +353,40 @@ export class FileSessionStore implements SessionStorePort {
   async readToolRecords(submissionId: number): Promise<ToolCallRecord[]> {
     const { records } = await readJsonlTolerant<StoredToolCall>(this.toolsFile, { heal: true });
     return records.filter((entry) => entry.submissionId === submissionId).map((entry) => entry.record);
+  }
+
+  private checkpointFile(submissionId: number): string {
+    return join(this.runsDir, `${submissionId}.checkpoint.json`);
+  }
+
+  async writeCheckpoint(submissionId: number, checkpoint: RunCheckpoint): Promise<void> {
+    await this.lock.run(this.checkpointFile(submissionId), async () => {
+      await writeJsonFile(this.checkpointFile(submissionId), checkpoint);
+    });
+  }
+
+  async readCheckpoint(submissionId: number): Promise<RunCheckpoint | undefined> {
+    return readJsonFile<RunCheckpoint>(this.checkpointFile(submissionId));
+  }
+
+  /**
+   * Compare-and-swap is serialized by an in-process lock only. It is sufficient for the single
+   * runtime process per Actor model; multi-process writers require a real database transaction
+   * (a future PG `SessionStore`) or an OS-level lock.
+   */
+  async compareAndSwapCheckpoint(
+    submissionId: number,
+    expectedVersion: number,
+    checkpoint: RunCheckpoint,
+  ): Promise<boolean> {
+    const path = this.checkpointFile(submissionId);
+    return this.lock.run(path, async () => {
+      const existing = await readJsonFile<RunCheckpoint>(path);
+      const currentVersion = existing?.version ?? 0;
+      if (currentVersion !== expectedVersion) return false;
+      await writeJsonFile(path, checkpoint);
+      return true;
+    });
   }
 
   async writeRunState(submissionId: number, serialized: string): Promise<void> {

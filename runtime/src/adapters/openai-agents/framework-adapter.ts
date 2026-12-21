@@ -13,7 +13,15 @@
  * — for `HttpError` — its `status`, instead of importing the seam's error classes.
  */
 
-import type { CancelRequest, CancelState, Capabilities, ConfigRef, ToolCallPage } from "../../protocol.js";
+import type {
+  CancelRequest,
+  CancelState,
+  Capabilities,
+  ConfigRef,
+  InputRequest,
+  PendingInput,
+  ToolCallPage,
+} from "../../protocol.js";
 import {
   AdapterHttpError,
   BusyError,
@@ -21,6 +29,7 @@ import {
   UnsupportedError,
   createOpenAIHarnessAdapter as createOpenAISpikeHarnessAdapter,
 } from "./adapter.js";
+import { resolveDurablePending } from "./config.js";
 import {
   OPENAI_HARNESS,
   type AdapterHealth,
@@ -70,6 +79,7 @@ export interface FrameworkCompatibleAdapter {
   toolCalls(submissionId: number, options: { limit: number; cursor?: string }): Promise<ToolCallPage>;
   prepareSleep(): Promise<void>;
   wake(): Promise<void>;
+  input?(submissionId: number, request: InputRequest): Promise<{ inputId: string }>;
 }
 
 /** Factory options the framework's loader passes; `connection` is ignored by this adapter. */
@@ -104,9 +114,14 @@ function translate(error: unknown): never {
  * terminal); `done` produces the `answerEntry` the control plane already parses; everything else is
  * `unanswered` with the error text as `reason`.
  */
-export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubmission {
+export function frameworkSubmissionView(
+  record: SubmissionRecord,
+  durablePending = false,
+): FrameworkSubmission {
   const config = record.config === undefined ? {} : { config: record.config };
   const usage = record.usage === undefined ? {} : { usage: record.usage };
+  const pendingInputs = (record as SubmissionRecord & { pendingInputs?: PendingInput[] }).pendingInputs;
+  const pending = pendingInputs === undefined || pendingInputs.length === 0 ? {} : { pendingInputs };
   if (record.status === "done") {
     return {
       submissionId: record.submissionId,
@@ -124,8 +139,13 @@ export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubm
       ...usage,
     };
   }
-  if (record.status === "running") {
-    return { submissionId: record.submissionId, status: "placed", ...config };
+  if (record.status === "running" || (record.status === "interrupted" && durablePending)) {
+    return {
+      submissionId: record.submissionId,
+      status: "placed",
+      ...config,
+      ...pending,
+    };
   }
   return {
     submissionId: record.submissionId,
@@ -152,8 +172,9 @@ export function createOpenAIHarnessAdapter(
     ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
   };
   const spike = createOpenAISpikeHarnessAdapter(spikeOptions);
+  const pendingEnabled = resolveDurablePending(undefined, env);
 
-  return {
+  const adapter: FrameworkCompatibleAdapter = {
     harnessId,
 
     capabilities: () => spike.capabilities(),
@@ -198,7 +219,7 @@ export function createOpenAIHarnessAdapter(
 
     async status(submissionId: number): Promise<FrameworkSubmission | undefined> {
       try {
-        return frameworkSubmissionView(await spike.status(submissionId));
+        return frameworkSubmissionView(await spike.status(submissionId), pendingEnabled);
       } catch (error) {
         // The seam returns `undefined` for an unknown submission; the envelope answers 404.
         if (error instanceof NotFoundError) return undefined;
@@ -264,4 +285,14 @@ export function createOpenAIHarnessAdapter(
       }
     },
   };
+  if (pendingEnabled) {
+    adapter.input = async (submissionId: number, request: InputRequest) => {
+      try {
+        return await spike.input(submissionId, request);
+      } catch (error) {
+        translate(error);
+      }
+    };
+  }
+  return adapter;
 }
