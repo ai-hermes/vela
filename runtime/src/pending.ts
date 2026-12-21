@@ -387,6 +387,40 @@ function cacheFor(harness: Harness): Map<number, PendingCacheEntry> {
   return entries;
 }
 
+/** Durable per-submission tombstones for pending inputs that were resolved by cancel (no receipt). */
+export const PendingTombstoneDoc = defineDocFamily<{ entries: Record<string, PendingInputKind> }, null>({
+  kind: "vela.pending-tombstone",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ entries: {} }),
+  checkpointWhen: () => true,
+});
+
+export async function recordPendingTombstones(
+  harness: Harness,
+  submissionId: number,
+  entries: readonly DerivedPendingInput[],
+  context: Context,
+): Promise<void> {
+  if (entries.length === 0) return;
+  await harness.commit(async (tx) => {
+    const doc = await tx.doc(PendingTombstoneDoc, String(submissionId), null);
+    for (const entry of entries) doc.entries[entry.pending.id] = entry.pendingKind;
+  }, context);
+}
+
+export async function pendingTombstoneKind(
+  harness: Harness,
+  submissionId: number,
+  target: string,
+  context: Context,
+): Promise<PendingInputKind | undefined> {
+  const doc = await harness.snapshot(PendingTombstoneDoc, String(submissionId), context);
+  const kind = doc?.entries?.[target];
+  return typeof kind === "string" ? kind : undefined;
+}
+
 /** Drop the short-lived derived-pending cache for one submission (called after `/input` commits). */
 export function invalidatePendingInputs(harness: Harness, submissionId: number): void {
   pendingCache.get(harness)?.delete(submissionId);
@@ -411,7 +445,13 @@ export function derivePendingInputs(
   return (async () => {
     const receiptsDoc = await harness.snapshot(PendingInputReceiptDoc, String(submissionId), context);
     const live = await harness.snapshot(LiveDoc, conversationId as never, context);
-    const key = `${JSON.stringify(live ?? null)}|${JSON.stringify(receiptsDoc ?? null)}`;
+    // Hash the two documents instead of retaining full live snapshots as cache keys (streaming
+    // agents can produce large LiveDoc JSON on every frame).
+    const key = createHash("sha256")
+      .update(JSON.stringify(live ?? null))
+      .update("|")
+      .update(JSON.stringify(receiptsDoc ?? null))
+      .digest("hex");
     const cached = entries.get(submissionId);
     if (cached && cached.key === key) {
       if (cached.promise) return cached.promise;

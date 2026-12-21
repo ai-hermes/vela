@@ -35,15 +35,15 @@ import {
 } from "./protocol.js";
 import {
   acceptsInputKind,
-  callIdFromTaskInput,
   createPendingExtension,
   derivePendingInputs,
   invalidatePendingInputs,
   isVelaPendingRecord,
+  pendingTombstoneKind,
+  recordPendingTombstones,
   PendingInputReceiptDoc,
   PendingInputSignal,
   pendingInputDigest,
-  taskToolCallName,
   type PendingSignalValue,
 } from "./pending.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
@@ -268,6 +268,7 @@ export class ProgressFeed {
     private readonly conversationId: ConversationId,
     private readonly submissionId: number,
     private terminal: boolean,
+    private readonly derivePending: boolean = true,
   ) {}
 
   start(listeners: ProgressListeners): void {
@@ -323,11 +324,13 @@ export class ProgressFeed {
           const queued = this.queuedLive;
           this.queuedLive = undefined;
           let pending: PendingInput[] = [];
-          try {
-            const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
-            pending = derived.map((entry) => entry.pending);
-          } catch {
-            pending = [];
+          if (this.derivePending) {
+            try {
+              const derived = await derivePendingInputs(this.h, this.submissionId, Number(this.conversationId), ctx);
+              pending = derived.map((entry) => entry.pending);
+            } catch {
+              pending = [];
+            }
           }
           if (this.isStopped() || !this.listeners) break;
           this.emitNow(queued, pending);
@@ -355,7 +358,7 @@ export class ProgressFeed {
       return;
     }
     this.sequence += 1;
-    if (snapshot.state === "running") this.sawRunning = true;
+    if (snapshot.state === "running" || snapshot.state === "interrupted") this.sawRunning = true;
     this.listeners.onSnapshot(snapshot);
   }
 
@@ -747,6 +750,11 @@ export class AgentRuntime {
     return this.harness;
   }
 
+  /** Whether pending derivation can ever yield entries (OFF with no approval policy must be zero-cost). */
+  private pendingDerivationEnabled(): boolean {
+    return this.options.durablePending === true || (this.options.approvalTools?.length ?? 0) > 0;
+  }
+
   submit(
     requestId: string,
     prompt: string,
@@ -849,7 +857,7 @@ export class AgentRuntime {
       if (record.status === "done" || record.status === "unanswered") {
         // Terminal submissions never expose pending again; release the derived-pending cache entry.
         invalidatePendingInputs(h, id);
-      } else {
+      } else if (this.pendingDerivationEnabled()) {
         const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
         if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
       }
@@ -912,6 +920,10 @@ export class AgentRuntime {
         if (record.status === "done" || record.status === "unanswered") {
           return { state: "settled" as CancelState, harness: h };
         }
+        if (this.pendingDerivationEnabled()) {
+          const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+          if (pending.length > 0) await recordPendingTombstones(h, id, pending, ctx);
+        }
         const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
         if (result === "not_found") throw new HttpError(404, "submission not found");
         if (result !== "already_placed") {
@@ -963,58 +975,6 @@ export class AgentRuntime {
   }
 
   /**
-   * Whether a finished tool task belongs to this submission. Terminal task records carry no
-   * checkpoint/memos, so use the retained ToolCallIndex (submissionIds) first, then the
-   * submission's transcript range as a fallback. Conservative: unknown ownership → false (404).
-   */
-  private async terminalTaskOwnedBySubmission(
-    h: Harness,
-    submissionId: number,
-    record: { conversationId: ConversationId; entry?: unknown; answer?: unknown },
-    taskId: number,
-    callId: string | null,
-    context: Context,
-  ): Promise<boolean> {
-    const index = await h.snapshot(ToolCallIndexDoc, record.conversationId, context);
-    if (Array.isArray(index?.calls)) {
-      const matches = index.calls.filter((entry) =>
-        entry.taskId === String(taskId) || (callId !== null && entry.callId === callId));
-      if (matches.length > 0) return matches.some((entry) => entry.submissionIds.includes(submissionId));
-    }
-    if (callId === null || typeof record.entry !== "number") return false;
-    const conversation = await h.conversation(record.conversationId, context);
-    if (!conversation) return false;
-    const hasAnswer = typeof record.answer === "number";
-    let cursor: Cursor | undefined;
-    let pages = 0;
-    while (pages < 10) {
-      pages += 1;
-      const page = await conversation.entries({
-        minEntryId: record.entry as never,
-        ...(hasAnswer ? { maxEntryId: record.answer as never } : {}),
-        order: "ascending",
-      }, 1000, cursor, context);
-      for (const entry of page.items) {
-        if (!hasAnswer && entry.id !== record.entry && entry.kind === "pi.user") {
-          return false;
-        }
-        if (!AssistantEntry.is(entry)) continue;
-        for (const message of entry.model ?? []) {
-          const content = (message as { content?: unknown }).content;
-          if (!Array.isArray(content)) continue;
-          for (const item of content) {
-            const call = item as { type?: unknown; id?: unknown };
-            if (call.type === "toolCall" && call.id === callId) return true;
-          }
-        }
-      }
-      cursor = page.next;
-      if (cursor === undefined) break;
-    }
-    return false;
-  }
-
-  /**
    * Resolve whether a target id names a Vela pending of this submission that is already resolved
    * (by another `/input` receipt or by cancellation of a pending task). Returns undefined when the
    * target is not a Vela pending of this submission, which maps to 404.
@@ -1022,29 +982,16 @@ export class AgentRuntime {
   private async resolvedPendingKind(
     h: Harness,
     submissionId: number,
-    record: { conversationId: ConversationId; entry?: unknown; answer?: unknown },
+    _record: { conversationId: ConversationId },
     target: string,
     receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
     context: Context,
   ): Promise<PendingInputKind | undefined> {
     const receipt = Object.values(receipts).find((entry) => entry.pendingId === target);
     if (receipt?.pendingKind !== undefined) return receipt.pendingKind;
-    if (this.options.durablePending !== true) return undefined;
-    const taskIdMatch = /^pi_(\d+)$/.exec(target);
-    if (!taskIdMatch) return undefined;
-    const task = await h.getTask(Number(taskIdMatch[1]) as never, context);
-    if (!task || task.kind !== "pi.tool" || task.conversationId !== record.conversationId) return undefined;
-    const status = task.state.status;
-    if (status !== "terminal" && status !== "completing") return undefined;
-    const callId = callIdFromTaskInput(task.input);
-    if (!(await this.terminalTaskOwnedBySubmission(h, submissionId, record, task.id, callId, context))) {
-      return undefined;
-    }
-    const name = await taskToolCallName(h, task, context);
-    if (name === "call_agent") return "subagent_call";
-    if (name === "wait_for_event") return "event";
-    if (name !== undefined && (this.options.approvalTools ?? []).includes(name)) return "tool_approval";
-    return undefined;
+    // Only a pending that really parked and was resolved for this submission (cancel tombstone)
+    // counts as already-resolved; ordinary/oversized tool tasks and other submissions' pendings are 404.
+    return pendingTombstoneKind(h, submissionId, target, context);
   }
 
   /** v2 §4.2 durable `/input`: deliver a decision signal and store its receipt atomically. */
@@ -1057,6 +1004,10 @@ export class AgentRuntime {
       const digest = pendingInputDigest(request.target, request.kind, request.payload);
       const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
       const receipts = receiptDoc?.receipts ?? {};
+      if (request.idempotencyKey === "__proto__" || request.idempotencyKey === "constructor"
+        || request.idempotencyKey === "prototype") {
+        throw new HttpError(400, "invalid idempotencyKey");
+      }
       const existing = Object.prototype.hasOwnProperty.call(receipts, request.idempotencyKey)
         ? receipts[request.idempotencyKey]
         : undefined;
@@ -1141,7 +1092,9 @@ export class AgentRuntime {
       const record = await sub.status(ctx);
       const terminal = record.status === "done" || record.status === "unanswered";
       if (terminal) invalidatePendingInputs(h, id);
-      return new ProgressFeed(h, sub, record.conversationId, id, terminal);
+      return new ProgressFeed(
+        h, sub, record.conversationId, id, terminal, !terminal && this.pendingDerivationEnabled(),
+      );
     });
   }
 

@@ -683,6 +683,9 @@ test("input target semantics: ordinary task and other-submission pending are 404
       idempotencyKey: "other-message", kind: "message", target: pending.id, payload: { text: "x" },
     }, 404);
     await actor.api(`/submissions/${owner.submissionId}/input`, {
+      idempotencyKey: "__proto__", kind: "result", target: pending.id, payload: { output: "ok" },
+    }, 400);
+    await actor.api(`/submissions/${owner.submissionId}/input`, {
       idempotencyKey: "owner-result", kind: "result", target: pending.id, payload: { output: "ok" },
     }, 202);
     await actor.waitDone(owner.submissionId);
