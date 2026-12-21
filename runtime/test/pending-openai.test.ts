@@ -10,7 +10,6 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOpenAISpikeHarnessAdapter as createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import {
-  isDurableStateRoot,
   inputDigest,
   type OpenAIAdapterOptions,
 } from "../src/adapters/openai-agents/index.js";
@@ -971,17 +970,8 @@ test("pending survives a real process restart; crash before/during resume recove
   }
 });
 
-test("durable state-dir check is advisory; suspend stays true; disabled pending fails closed", async () => {
+test("suspend stays true when durable pending is disabled; disabled pending fails closed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vela-pending-durable-"));
-  try {
-    assert.equal(isDurableStateRoot(dir, {}, false), false);
-    assert.equal(isDurableStateRoot(dir, {}, true), true);
-    assert.equal(isDurableStateRoot(dir, { VELA_STATE_DIR_DURABLE: "1" }), true);
-    assert.equal(isDurableStateRoot(dir, { VELA_STATE_DIR_DURABLE: "0" }), false);
-    assert.equal(isDurableStateRoot(dir, { VELA_STATE_DIR_DURABLE: "1" }, false), false);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 
   const defaultAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -994,16 +984,6 @@ test("durable state-dir check is advisory; suspend stays true; disabled pending 
   assert.equal("approvals" in defaultAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
-  const durableAdapter = createOpenAIHarnessAdapter({
-    baseURL: "http://127.0.0.1:1/v1",
-    apiKey: "k",
-    model: "m",
-    stateRoot: dir,
-    env: {},
-    durableStateDir: true,
-  });
-  assert.equal(durableAdapter.capabilities().features.suspend, true);
-
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo no > denied.txt" } }] }

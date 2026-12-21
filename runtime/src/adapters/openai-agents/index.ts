@@ -41,7 +41,6 @@ export {
   applyTracingPolicy,
   ConfigError,
   DEFAULT_INSTRUCTIONS,
-  isDurableStateRoot,
   parseApprovalTools,
   resolveDurablePending,
   resolveStateRoot,

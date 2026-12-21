@@ -43,7 +43,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 模块布局（`runtime/src/adapters/openai-agents/`）：
 
 - `types.ts`：适配器对外接口/选项（`OpenAIHarnessAdapter`、`OpenAIAdapterOptions`、错误类型对齐的方法面）；
-- `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT`、`VELA_STATE_DIR`、`VELA_DURABLE_PENDING`、`VELA_APPROVAL_TOOLS`、`VELA_STATE_DIR_DURABLE` → Provider 映射与校验、`applyTracingPolicy`；
+- `config.ts`：`VELA_LLM_BASE_URL/MODEL/API_KEY/API`、`VELA_WORKSPACE_ROOT`、`VELA_STATE_DIR`、`VELA_DURABLE_PENDING`、`VELA_APPROVAL_TOOLS` → Provider 映射与校验、`applyTracingPolicy`；
 - `session.ts`：本地文件 `FileSession`（对话历史；Phase 2 由 adapter 自管，不再作为 SDK `Session` 传入）；
 - `store.ts`：durable dir 持久层（fsync + 原子写 + per-path 锁 + 截断 JSONL 自愈），实现 `storage.ts` 接口；
 - `storage.ts`：传输无关的 `WorkspaceStore`/`SessionStore`/`StorageBackend` 接口（PG 迁移点，§0.9）；
@@ -271,10 +271,9 @@ approval 工具 fail-closed；capabilities 不新增 `approvals`/`subagentCalls`
 - **CAS 假设**：file checkpoint 的 compare-and-swap 仅在同一进程内用共享路径锁串行化，不支持多进程
   并发写同一状态目录；多进程需要未来的 PG `SessionStore` 事务（`storage.ts` 已预留接口）。
 - **环境变量**：`VELA_DURABLE_PENDING`（默认 false，开启上述行为与 framework `/input` 方法）、
-  `VELA_APPROVAL_TOOLS`（需审批本地工具列表）、`VELA_STATE_DIR_DURABLE`（advisory/opt-in，
-  `isDurableStateRoot` 只读该开关或显式 `durableStateDir` 选项，**不**影响 `capabilities().suspend`；
-  Q4 已由 ActorTemplate `runtime-openai-v9` 的 `durableDir` `/var/lib/vela-state` + `VELA_STATE_DIR`
-  在集群确认）。
+  `VELA_APPROVAL_TOOLS`（需审批本地工具列表）；`VELA_STATE_DIR` 下的状态目录需位于持久卷
+  （集群 ActorTemplate `runtime-openai-v9` 已挂载 `durableDir` 到 `/var/lib/vela-state`）。
+  `capabilities().suspend` 保持既有 `true`，不因挂载点/设备启发式变化。
 
 ---
 

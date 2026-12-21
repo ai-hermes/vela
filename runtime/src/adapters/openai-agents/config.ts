@@ -123,20 +123,6 @@ export function resolveDurablePending(
 }
 
 /**
- * §6 Q4 advisory state-directory check. This is opt-in only (`durableStateDir` option or
- * `VELA_STATE_DIR_DURABLE`); it does not guess from mount devices and never alters `capabilities()`
- * in this PR. Operational durability is confirmed by the Actor template (`runtime-openai-v9` mounts
- * a durableDir at `/var/lib/vela-state` and sets `VELA_STATE_DIR`).
- */
-export function isDurableStateRoot(
-  _stateRoot: string,
-  env: NodeJS.ProcessEnv = process.env,
-  explicitOverride?: boolean,
-): boolean {
-  return explicitOverride ?? parseBoolean(env.VELA_STATE_DIR_DURABLE) ?? false;
-}
-
-/**
  * Map options + Vela env to a concrete configuration. Explicit options win over env.
  * Throws {@link ConfigError} on anything missing so a misconfigured Actor fails at `open()`,
  * not at the first model call.

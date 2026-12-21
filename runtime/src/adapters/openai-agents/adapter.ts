@@ -1043,7 +1043,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const degraded: SubmissionRecord = {
       ...record,
       status: durable ? "unanswered" : "interrupted",
-      answer: null,
+      ...(durable ? { answer: null } : {}),
       error: reason,
       updatedAt: now(),
     };
@@ -1597,16 +1597,24 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const workspaceStore = workspace;
     if (!workspaceStore) return;
     const refs = await workspaceStore.listSubmissionRefs();
+    const byConversation = new Map<string, number[]>();
     for (const ref of refs) {
-      const store = conversationStore(ref.conversationId);
-      const record = await store.findBySubmissionId(ref.submissionId);
-      if (!record || record.status !== "running") continue;
-      const serialized = await store.readRunState(ref.submissionId);
-      if (serialized === undefined || serialized.trim() === "") {
-        await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
-        continue;
+      const ids = byConversation.get(ref.conversationId) ?? [];
+      ids.push(ref.submissionId);
+      byConversation.set(ref.conversationId, ids);
+    }
+    for (const [conversationId, submissionIds] of byConversation) {
+      const store = conversationStore(conversationId);
+      for (const submissionId of submissionIds) {
+        const record = await store.findBySubmissionId(submissionId);
+        if (!record || record.status !== "running") continue;
+        const serialized = await store.readRunState(submissionId);
+        if (serialized === undefined || serialized.trim() === "") {
+          await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
+          continue;
+        }
+        await resumeSubmissionLegacy(record, serialized);
       }
-      await resumeSubmissionLegacy(record, serialized);
     }
   }
 

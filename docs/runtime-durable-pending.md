@@ -1,6 +1,6 @@
 # Runtime durable pending 与挂起态休眠（设计稿，批次 3.2）
 
-状态：**已拍板**（2026-12-21，决策见 §6；Q4 已在集群确认）。实现见批次 4.1（pi-durable）/ 4.2（openai-agents）。
+状态：**已拍板，待实现**（2026-12-21，决策见 §6；Q4 待在集群上确认）。实现见批次 4.1（pi-durable）/ 4.2（openai-agents）。
 
 依据：`docs/runtime-protocol-v2.md` §4.1、§4.2、§4.4、§4.7、§8、§10.1、§10.3（用例组 3–6）。
 wire 类型已在 0.3 落地（`runtime/src/protocol.ts:227-389` 的 `PendingInput`、`InputRequest`；
@@ -127,9 +127,8 @@ SDK 在 approve 时绑定原参数。adapter 在工具包装层读决策中的�
 
 - interrupted run 无活跃对象，`prepareSleep` 现状即 `200`；`ready_to_resume`/`resuming` 视为 running →
   `409`。`wake` 恢复 `running` 与 `ready_to_resume`/`resuming`（§3.1），纯 `waiting` 等 `/input`。
-- **前提**：`<state>` 目录必须在 Actor 休眠后保留（Substrate 卷 / 快照）。这是 file 后端的硬前提；
-  Q4 已在集群确认：ActorTemplate `runtime-openai-v9` 将 `durableDir` 挂载到 `/var/lib/vela-state`
-  并设置 `VELA_STATE_DIR`（见 §6 Q4）。
+- **前提**：`<state>` 目录必须在 Actor 休眠后保留（Substrate 卷 / 快照）。这是 file 后端的硬前提，
+  见 §6 Q4。
 - cancel：checkpoint `phase:"closed"`、submission 置终态 `unanswered`/`aborted`；`receipts` 保留，
   之后新 key 的 `/input` → `409`，旧 key 重放仍返回原 `202`。
 
@@ -222,7 +221,7 @@ followUp 合并进同一 run 的其它 submission **不**在自己的 `pendingIn
 | Q1 | `/input` 载荷上限 | 256 KiB，超出 `413`，大结果走 `artifacts[]`；修订 v2 §4.2（3.1 §10.2） |
 | Q2 | openai-agents 审批改参 | 模拟支持（§3.4）：按覆盖参数执行，`ToolCallRecord.arguments` 记实际执行参数；模型历史保留原参数，在 adapter 文档中注明 |
 | Q3 | 恢复时配置漂移 | 显式以 `unanswered` + `reason:"config_drift"` 结束，不保留旧配置副本 |
-| Q4 | 休眠时状态目录保留 | **已在集群确认**。ActorTemplate `runtime-openai-v9` 已配置 `durableDir` 挂载到 `/var/lib/vela-state` 并设置 `VELA_STATE_DIR`；Substrate `DurableDirVolumeSource` 跨 resume 保留，快照 fidelity ≥ `VOLUMES`。运行时不在 `capabilities()` 里用挂载点/设备启发式静默改 `suspend`（v1 声明保持 `suspend:true`，`VELA_STATE_DIR_DURABLE` 仅作 advisory/opt-in）；若后续无法满足 durable 卷，再启用 PG `SessionStore` 后端 |
+| Q4 | 休眠时状态目录保留 | **待确认**。Substrate 支持（`DurableDirVolumeSource` 跨 resume 保留，快照 fidelity ≥ `VOLUMES`），但 Vela 的 ActorTemplate 在仓库外配置。前提：`<state>` 必须位于 durable 卷上；4.2 增加启动自检（state 目录不在持久卷上时不声明 `suspend`），并在集群模板上确认。若无法满足，openai-agents 先做 PG `SessionStore` 后端 |
 | Q5 | pi-durable schema 漂移噪声 | adapter 侧规范化工具 schema 键序，作为 4.1 的前置小 PR；同时向上游报 issue |
 | Q6 | `call_agent` prompt 与 pending 上限 | `subagent_call` 的 `arguments` 上限放宽到 64 KiB（其它 kind 仍 8 KiB）；`protocol.ts` 按 kind 区分上限；修订 v2 §4.1/§4.5 |
 | Q7 | `interrupted` 定义 | 同 3.1 §10 Q9：有未决 pending 且没有工具在执行 |
