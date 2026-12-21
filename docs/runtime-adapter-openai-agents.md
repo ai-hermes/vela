@@ -1,7 +1,8 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 + v2 cancel 已合并**（`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，
-Phase 1 spike 见 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57）。
+状态：**Phase 2 + v2 cancel/usage/config 已合并**（`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，
+Phase 1 spike 见 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57，
+usage/config 见 §7 / PR #62）。
 实现位于 `runtime/src/adapters/openai-agents/`，适配器专属测试位于
 `runtime/test/openai-agents-*.test.ts`（本地 mock Chat Completions，无外网即可跑），并导出
 `createOpenAISpikeHarnessAdapter(options)`（原 spike 工厂）与
@@ -83,7 +84,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 ```json
 {
-  "protocolVersion": "1",
+  "protocolVersion": "2",
   "harness": "openai-agents",
   "features": {
     "toolCallArguments": "live+history",
@@ -98,7 +99,9 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
     "usage": true,
     "cancel": "cooperative",
     "suspend": true,
-    "durableResume": true
+    "durableResume": true,
+    "runUsage": "final",
+    "configRevision": "echo"
   }
 }
 ```
@@ -107,7 +110,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 ### 0.6 完成 / 未完成 / 待验证
 
-**已完成（Phase 1 + Phase 2，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）。共 **37 个本地测试**（Phase 2 基线；v2 cancel 另有 `runtime/test/cancel.test.ts`，mock Chat Completions，无外网即可跑）。
+**已完成（Phase 1 + Phase 2 + v2 cancel/usage/config，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）与 config 持久化回显。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
 **未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。
 
@@ -455,9 +458,11 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `thinking` | `"live"` | 透传 reasoning（仅 reasoning 模型有内容） |
 | `images` | `false` | `read` 只返回文本 |
 | `usage` | `true` | `state.usage` 持久化 |
-| `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"` |
+| `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"`；close 走 `shutdown` |
 | `suspend` | `true` | 仅无 in-flight run 时可 park；否则 409 |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级为 `interrupted`+reason，工具 at-least-once |
+| `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
+| `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |
 
 **总是缺失**：approval 交互、一等 handoff、hosted tool 内部细节、
 嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。
@@ -477,7 +482,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | 一等 handoff 记录 | `RunHandoffCall/Output` 有 source/target agent；现协议只能塞 `details` | `ToolCallRecord.kind` 增加 `"handoff"` 枚举值，或新增 `agent` 字段；additive |
 | `agent` 身份字段 | 多 agent 图中的 produced-by 信息 | `ToolCallRecord` 增 `details.agent`；additive |
 | 多模态输入 | `input_image`/`input_file`；v1 输入只有 `prompt` | `submit` body 增 `content: ContentItem[]`（向后兼容字符串 prompt） |
-| `usage` 规范化 | SDK usage 字段命名与 cost 缺失 | 明确定义 `usage` 子字段与「未知即省略」；additive |
+| `usage` 规范化 | SDK usage 字段命名与 cost 缺失 | 明确定义 `usage` 子字段与「未知即省略」；additive；**已实现**（v2 §7.1，`usage[]` final） |
 | payload digest 幂等 | SDK 无 requestId 幂等；pi adapter 也缺 | `submit` 增 `requestId` 冲突语义（同 id 不同 payload → `409`）；additive |
 | `structuredOutput` 语义收紧 | SDK `outputType` 已有一等结构化输出 | 已是 v1 字段，补类型/校验说明；additive |
 | `diagnostics` 脱敏约定 | SDK 会脱敏 rejected terminal output / guardrail metadata | 明确 `diagnostics` 可裁剪、可含 `redacted:true`；additive |
