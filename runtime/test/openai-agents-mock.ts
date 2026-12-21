@@ -22,7 +22,13 @@ export interface MockToolCall {
 export interface ModelTurn {
   text?: string;
   toolCalls?: MockToolCall[];
-  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  usage?: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+    completion_tokens_details?: { reasoning_tokens?: number };
+  };
   /** Delay before responding; used to keep a run in flight for busy/sleep tests. */
   delayMs?: number;
 }

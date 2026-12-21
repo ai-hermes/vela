@@ -37,7 +37,19 @@ import {
   type RunStreamEvent,
   type Usage,
 } from "@openai/agents";
-import { PROTOCOL_VERSION, type CancelRequest, type CancelState, type Capabilities, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "../../protocol.js";
+import {
+  PROTOCOL_VERSION,
+  validateConfigRef,
+  type CancelRequest,
+  type CancelState,
+  type Capabilities,
+  type ConfigRef,
+  type ProtocolObject,
+  type RunUsage,
+  type ToolCallDiagnostic,
+  type ToolCallPage,
+  type ToolCallRecord,
+} from "../../protocol.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -202,15 +214,55 @@ function contentText(captured: CapturedToolCall): string {
   return text;
 }
 
-function normalizeUsage(usage: Usage | undefined): ProtocolObject | undefined {
+function sumTokenDetails(details: unknown, keys: readonly string[]): number | undefined {
+  const entries = Array.isArray(details)
+    ? details
+    : details !== null && typeof details === "object"
+      ? [details]
+      : [];
+  let total = 0;
+  let found = false;
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        total += value;
+        found = true;
+      }
+    }
+  }
+  return found ? total : undefined;
+}
+
+/** Best-effort actual SDK model identifier; fall back to the configured model string. */
+function effectiveModelName(model: unknown, fallback: string): string {
+  if (typeof model === "string" && model.trim() !== "") return model;
+  if (model !== null && typeof model === "object") {
+    const record = model as Record<string, unknown>;
+    for (const key of ["_model", "model", "modelId"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") return value;
+    }
+  }
+  return fallback;
+}
+
+/** §7.1: aggregate the SDK's final run usage into the per-model protocol shape. */
+export function runUsageFromSdk(usage: Usage | undefined, model: string): RunUsage[] | undefined {
   if (!usage) return undefined;
-  const out: ProtocolObject = {
-    requests: usage.requests,
+  const out: RunUsage = {
+    model,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
-    totalTokens: usage.totalTokens,
   };
-  return out;
+  const cached = sumTokenDetails(usage.inputTokensDetails, ["cached_tokens", "cached_input_tokens"]);
+  if (cached !== undefined && cached > 0) out.cachedInputTokens = cached;
+  const reasoning = sumTokenDetails(usage.outputTokensDetails, ["reasoning_tokens"]);
+  if (reasoning !== undefined && reasoning > 0) out.reasoningTokens = reasoning;
+  if (typeof usage.requests === "number" && Number.isFinite(usage.requests)) out.requests = usage.requests;
+  return [out];
 }
 
 function finalAnswer(newItems: RunItem[], finalOutput: unknown): string {
@@ -462,7 +514,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Apply the terminal status with a compare-and-set so a stale run cannot clobber a newer one. */
   async function finalizeRun(
     run: LiveRun,
-    fields: { status: SubmissionState; answer: string | null; error: string | null; usage?: ProtocolObject },
+    fields: { status: SubmissionState; answer: string | null; error: string | null; usage?: RunUsage[] },
   ): Promise<void> {
     const submissionId = run.submission.submissionId;
     const updated: SubmissionRecord = {
@@ -643,7 +695,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       await consumeRun(run, result);
       const interruptions = result.interruptions ?? [];
       const answer = finalAnswer(result.newItems, result.finalOutput);
-      const usage = normalizeUsage(result.state.usage);
+      const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
       await persistHistory(session, result);
       await persistRunState(run, result);
       await finalizeRun(run, {
@@ -690,7 +742,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         await consumeRun(run, result);
         const interruptions = result.interruptions ?? [];
         const answer = finalAnswer(result.newItems, result.finalOutput);
-        const usage = normalizeUsage(result.state.usage);
+        const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, record.model));
         await persistHistory(session, result);
         await persistRunState(run, result);
         await finalizeRun(run, {
@@ -760,6 +812,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
           // effects remain at-least-once.
           durableResume: true,
+          runUsage: "final",
+          configRevision: "echo",
         },
       };
     },
@@ -787,7 +841,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
     ready: () => state === "ready",
 
-    async submit(requestId: string, prompt: string, aggregateId = DEFAULT_AGGREGATE_ID): Promise<SubmitResult> {
+    async submit(
+      requestId: string,
+      prompt: string,
+      aggregateId = DEFAULT_AGGREGATE_ID,
+      configRef?: ConfigRef,
+    ): Promise<SubmitResult> {
       return serial(async () => {
         readyConfig();
         if (typeof requestId !== "string" || requestId.trim() === "" || requestId.length > 200) {
@@ -797,6 +856,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           throw new BadRequestError("prompt is required");
         }
         if (!isValidAggregateId(aggregateId)) throw new BadRequestError("invalid aggregateId");
+        if (configRef !== undefined) {
+          const checked = validateConfigRef(configRef);
+          if (checked.error !== undefined) throw new BadRequestError(checked.error);
+        }
 
         const conversationId = await resolveConversationId(aggregateId);
         const store = conversationStore(conversationId);
@@ -817,6 +880,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           status: "running",
           answer: null,
           error: null,
+          ...(configRef === undefined ? {} : { config: configRef }),
           model: config!.model,
           api: config!.api,
           createdAt: now(),

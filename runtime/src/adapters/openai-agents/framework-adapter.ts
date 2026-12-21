@@ -13,7 +13,7 @@
  * — for `HttpError` — its `status`, instead of importing the seam's error classes.
  */
 
-import type { CancelRequest, CancelState, Capabilities, ToolCallPage } from "../../protocol.js";
+import type { CancelRequest, CancelState, Capabilities, ConfigRef, ToolCallPage } from "../../protocol.js";
 import {
   AdapterHttpError,
   BusyError,
@@ -58,7 +58,12 @@ export interface FrameworkCompatibleAdapter {
   close(): Promise<void>;
   health(): AdapterHealth;
   ready(): Promise<void>;
-  submit(input: { requestId?: string; aggregateId: string; prompt: string }): Promise<FrameworkSubmission>;
+  submit(input: {
+    requestId?: string;
+    aggregateId: string;
+    prompt: string;
+    config?: ConfigRef;
+  }): Promise<FrameworkSubmission>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<FrameworkSubmission | undefined>;
   progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
@@ -100,6 +105,8 @@ function translate(error: unknown): never {
  * `unanswered` with the error text as `reason`.
  */
 export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubmission {
+  const config = record.config === undefined ? {} : { config: record.config };
+  const usage = record.usage === undefined ? {} : { usage: record.usage };
   if (record.status === "done") {
     return {
       submissionId: record.submissionId,
@@ -113,15 +120,19 @@ export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubm
           },
         ],
       },
+      ...config,
+      ...usage,
     };
   }
   if (record.status === "running") {
-    return { submissionId: record.submissionId, status: "placed" };
+    return { submissionId: record.submissionId, status: "placed", ...config };
   }
   return {
     submissionId: record.submissionId,
     status: "unanswered",
     ...(record.error === null ? {} : { reason: record.error }),
+    ...config,
+    ...usage,
   };
 }
 
@@ -162,7 +173,12 @@ export function createOpenAIHarnessAdapter(
       try {
         // The seam's requestId is optional; the spike rejects an empty one with a 400, which the
         // envelope maps to HttpError(400) through the same translation path.
-        const result = await spike.submit(input.requestId ?? "", input.prompt, input.aggregateId);
+        const result = await spike.submit(
+          input.requestId ?? "",
+          input.prompt,
+          input.aggregateId,
+          input.config,
+        );
         return { submissionId: result.submissionId, status: "placed" };
       } catch (error) {
         translate(error);

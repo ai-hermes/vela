@@ -24,6 +24,7 @@ import {
   CANCEL_REASON_MAX_CHARS,
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
+  validateConfigRef,
   type CancelRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
@@ -231,10 +232,13 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
+        const parsedConfig = validateConfigRef((input as Record<string, unknown>).config);
+        if (parsedConfig.error !== undefined) throw new HttpError(400, parsedConfig.error);
         const submission = await readyAdapter().submit({
           requestId: input.requestId,
           prompt: input.prompt,
           aggregateId,
+          ...(parsedConfig.config === undefined ? {} : { config: parsedConfig.config }),
         });
         result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;

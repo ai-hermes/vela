@@ -426,6 +426,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - runtime 若能获知当前已物化配置的 digest，必须校验一致，不一致 → `409 {"error":"config
   mismatch"}`，防止旧配置执行新请求；不能获知则仅记录与回显（用于审计与回滚定位）。
 - 生效边界：配置切换只发生在 submission 之间，不改变已 admitted 的 run。
+- 重复 `requestId`：返回既有 submission，`config` 以首次 admission 为准（`echo` 模式不比较/不覆盖；`verify` 模式落地时再定义冲突语义）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
