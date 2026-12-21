@@ -268,9 +268,6 @@ export interface StoredToolCall {
   record: ToolCallRecord;
 }
 
-function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
-  return status === "done" || status === "error" || status === "unanswered";
-}
 
 export class FileSessionStore implements SessionStorePort {
   private readonly lock = sharedFileLock;
@@ -314,13 +311,18 @@ export class FileSessionStore implements SessionStorePort {
 
   async updateSubmission(
     record: SubmissionRecord,
-    options: { onlyIfActive?: boolean } = {},
+    options: { onlyIfActive?: boolean; allowInterrupted?: boolean } = {},
   ): Promise<boolean> {
     await this.ensure();
     return this.lock.run(this.submissionsFile, async () => {
       const records = (await readJsonFile<SubmissionRecord[]>(this.submissionsFile)) ?? [];
       const at = records.findIndex((entry) => entry.submissionId === record.submissionId);
-      if (options.onlyIfActive && at >= 0 && isTerminalStatus(records[at]!.status)) return false;
+      if (options.onlyIfActive && at >= 0) {
+        const status = records[at]!.status;
+        const active =
+          status === "running" || (options.allowInterrupted === true && status === "interrupted");
+        if (!active) return false;
+      }
       if (at >= 0) records[at] = record;
       else records.push(record);
       records.sort((a, b) => a.submissionId - b.submissionId);
@@ -367,6 +369,11 @@ export class FileSessionStore implements SessionStorePort {
     return readJsonFile<RunCheckpoint>(this.checkpointFile(submissionId));
   }
 
+  /**
+   * Compare-and-swap is serialized by an in-process lock only. It is sufficient for the single
+   * runtime process per Actor model; multi-process writers require a real database transaction
+   * (a future PG `SessionStore`) or an OS-level lock.
+   */
   async compareAndSwapCheckpoint(
     submissionId: number,
     expectedVersion: number,

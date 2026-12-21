@@ -279,6 +279,22 @@ test("parallel neutral tools: result/error injection, partial decisions, idempot
       (error: unknown) => (error as { status?: number }).status === 400,
     );
     await assert.rejects(
+      () => adapter.input(submissionId, { idempotencyKey: "msg-missing", kind: "message", target: "pi_nope", payload: { text: "hi" } }),
+      (error: unknown) => (error as { status?: number }).status === 404,
+    );
+    await assert.rejects(
+      () => adapter.input(submissionId, { idempotencyKey: "msg-none", kind: "message", payload: { text: "hi" } } as never),
+      (error: unknown) => (error as { status?: number }).status === 400,
+    );
+    await assert.rejects(
+      () => adapter.input(submissionId, { idempotencyKey: "custom-missing", kind: "custom", target: "pi_nope", payload: null }),
+      (error: unknown) => (error as { status?: number }).status === 404,
+    );
+    await assert.rejects(
+      () => adapter.input(submissionId, { idempotencyKey: "custom-task", kind: "custom", target: "task_42", payload: null }),
+      (error: unknown) => (error as { status?: number }).status === 404,
+    );
+    await assert.rejects(
       () => adapter.input(submissionId, { idempotencyKey: "missing", kind: "approve", target: "pi_nope", payload: {} }),
       (error: unknown) => (error as { status?: number }).status === 404,
     );
@@ -379,7 +395,10 @@ test("neutral tool arguments beyond 64 KiB fail with arguments_too_large without
   const huge = "x".repeat(70 * 1024);
   const mock = await createMockModelServer((call) =>
     call.index === 1
-      ? { toolCalls: [{ id: "call_huge", name: "call_agent", arguments: { agent: "analyst", prompt: huge } }] }
+      ? {
+          toolCalls: [{ id: "call_huge", name: "call_agent", arguments: { agent: "analyst", prompt: huge } }],
+          delayMs: 120,
+        }
       : { text: "handled too large" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-large-"));
@@ -390,11 +409,31 @@ test("neutral tool arguments beyond 64 KiB fail with arguments_too_large without
   try {
     await adapter.open();
     const { submissionId } = await adapter.submit("large-1", "huge call");
+    const feed = await adapter.progress(submissionId);
+    const frames: ProgressSnapshot[] = [];
+    let ended = false;
+    feed.start({
+      onSnapshot: (snapshot) => void frames.push(snapshot),
+      onEnd: () => {
+        ended = true;
+      },
+    });
     const done = await waitTerminal(adapter, submissionId);
+    await eventually(async () => (ended ? true : undefined), 10000);
+    await feed.stop();
     assert.equal(done.status, "done");
     assert.equal(done.answer, "handled too large");
     assert.equal(mock.calls.length, 2);
     assert.match(JSON.stringify(mock.calls[1]!.body.messages ?? []), /arguments_too_large/);
+    for (const frame of frames) {
+      assert.equal(
+        (frame.pendingInputs ?? []).some(
+          (pending) => pending.id === "pi_call_huge" || pending.callId === "call_huge",
+        ),
+        false,
+        `oversized call leaked into progress: ${JSON.stringify(frame).slice(0, 300)}`,
+      );
+    }
     const status = await adapter.status(submissionId);
     assert.equal("pendingInputs" in status, false);
     const cp = await readCheckpoint(stateRoot, submissionId);
@@ -540,41 +579,60 @@ test("prepareSleep accepts pure waiting, wake keeps pendingInputs, resume phases
 });
 
 test("config drift ends unanswered/config_drift without a resume attempt", async () => {
-  const mock = await createMockModelServer((call) =>
-    call.index === 1
-      ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo drift" } }] }
-      : { text: "should not run" },
-  );
-  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-drift-"));
-  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
-  const first = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot));
-  const second = createOpenAIHarnessAdapter(
-    adapterOptions(mock, workspaceRoot, stateRoot, { model: "different-model" }),
-  );
-  try {
-    await first.open();
-    const { submissionId } = await first.submit("drift-1", "run");
-    const pending = await waitPending(first, submissionId);
-    await first.close();
-    await second.open();
-    await second.input(submissionId, {
-      idempotencyKey: "kd",
-      kind: "approve",
-      target: pending.pendingInputs![0]!.id,
-      payload: {},
-    });
-    const terminal = await waitTerminal(second, submissionId);
-    assert.equal(terminal.status, "unanswered");
-    assert.equal(terminal.error, "config_drift");
-    assert.equal(mock.calls.length, 1);
-    const cp = await readCheckpoint(stateRoot, submissionId);
-    assert.equal(cp.phase, "closed");
-  } finally {
-    await first.close().catch(() => undefined);
-    await second.close().catch(() => undefined);
-    await mock.close();
-    await rm(workspaceRoot, { recursive: true, force: true });
-    await rm(stateRoot, { recursive: true, force: true });
+  const configRef = { revisionId: "rev-1", digest: "sha256:submitted-config-digest" };
+  for (const [label, changed, expected] of [
+    ["changed-instructions-with-config-ref", { instructions: "changed instructions" }, "config_drift"],
+    ["unchanged-config-with-config-ref", {}, "done"],
+  ] as const) {
+    const mock = await createMockModelServer((call) =>
+      call.index === 1
+        ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo drift" } }] }
+        : { text: `${label} finished` },
+    );
+    const workspaceRoot = await mkdtemp(join(tmpdir(), `vela-pending-drift-${label}-`));
+    const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+    const first = createOpenAIHarnessAdapter(
+      adapterOptions(mock, workspaceRoot, stateRoot, { instructions: "stable instructions" }),
+    );
+    const second = createOpenAIHarnessAdapter(
+      adapterOptions(mock, workspaceRoot, stateRoot, {
+        instructions: "stable instructions",
+        ...changed,
+      }),
+    );
+    try {
+      await first.open();
+      const { submissionId } = await first.submit("drift-1", "run", "default", configRef);
+      const pending = await waitPending(first, submissionId);
+      const cpBefore = await readCheckpoint(stateRoot, submissionId);
+      assert.notEqual(cpBefore.configDigest, configRef.digest, "digest is from adapter config, not echo");
+      await first.close();
+      await second.open();
+      await second.input(submissionId, {
+        idempotencyKey: "kd",
+        kind: "approve",
+        target: pending.pendingInputs![0]!.id,
+        payload: {},
+      });
+      const terminal = await waitTerminal(second, submissionId);
+      if (expected === "config_drift") {
+        assert.equal(terminal.status, "unanswered");
+        assert.equal(terminal.error, "config_drift");
+        assert.equal(mock.calls.length, 1);
+        const cp = await readCheckpoint(stateRoot, submissionId);
+        assert.equal(cp.phase, "closed");
+      } else {
+        assert.equal(terminal.status, "done");
+        assert.equal(terminal.answer, "unchanged-config-with-config-ref finished");
+        assert.equal(mock.calls.length, 2);
+      }
+    } finally {
+      await first.close().catch(() => undefined);
+      await second.close().catch(() => undefined);
+      await mock.close();
+      await rm(workspaceRoot, { recursive: true, force: true });
+      await rm(stateRoot, { recursive: true, force: true });
+    }
   }
 });
 
@@ -646,6 +704,81 @@ test("cancel during pending closes the checkpoint, retains receipts and rejects 
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
     await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("cancel during ready_to_resume/resuming stops the resume before approved tools run", async () => {
+  for (const phase of ["ready_to_resume", "resuming"] as const) {
+    let releaseGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const mock = await createMockModelServer((call) =>
+      call.index === 1
+        ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo raced > raced.txt" } }] }
+        : { text: "should never run" },
+    );
+    const workspaceRoot = await mkdtemp(join(tmpdir(), `vela-pending-cancel-race-${phase}-`));
+    const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+    const adapter = createOpenAIHarnessAdapter(
+      adapterOptions(mock, workspaceRoot, stateRoot, {
+        ...(phase === "ready_to_resume"
+          ? { beforeResume: () => gate }
+          : { beforeResumeRun: () => gate }),
+      }),
+    );
+    try {
+      await adapter.open();
+      const { submissionId } = await adapter.submit(`race-${phase}`, "run");
+      const pending = await waitPending(adapter, submissionId);
+      const target = pending.pendingInputs![0]!.id;
+      await adapter.input(submissionId, {
+        idempotencyKey: `race-${phase}`,
+        kind: "approve",
+        target,
+        payload: {},
+      });
+      await eventually(async () => {
+        const cp = await readCheckpoint(stateRoot, submissionId);
+        return cp.phase === phase ? cp : undefined;
+      }, 10000);
+      const cancelled = await adapter.cancel(submissionId, { reason: "race stop" });
+      assert.equal(cancelled.state, "aborted");
+      releaseGate!();
+      await delay(100);
+      assert.equal(mock.calls.length, 1, `no resumed model call after cancel (${phase})`);
+      assert.equal(existsSync(join(workspaceRoot, "default", "raced.txt")), false);
+      const terminal = await adapter.status(submissionId);
+      assert.equal(terminal.status, "unanswered");
+      assert.equal(terminal.error, "aborted");
+      const cp = await readCheckpoint(stateRoot, submissionId);
+      assert.equal(cp.phase, "closed");
+      assert.deepEqual(
+        await adapter.input(submissionId, {
+          idempotencyKey: `race-${phase}`,
+          kind: "approve",
+          target,
+          payload: {},
+        }),
+        { inputId: "in_pi_call_b" },
+      );
+      await assert.rejects(
+        () =>
+          adapter.input(submissionId, {
+            idempotencyKey: `race-new-${phase}`,
+            kind: "approve",
+            target,
+            payload: {},
+          }),
+        (error: unknown) => (error as { status?: number }).status === 409,
+      );
+    } finally {
+      releaseGate!();
+      await adapter.close();
+      await mock.close();
+      await rm(workspaceRoot, { recursive: true, force: true });
+      await rm(stateRoot, { recursive: true, force: true });
+    }
   }
 });
 
@@ -838,7 +971,7 @@ test("pending survives a real process restart; crash before/during resume recove
   }
 });
 
-test("durable state-dir self-check gates suspend; disabled pending fails closed", async () => {
+test("durable state-dir check is advisory; suspend stays true; disabled pending fails closed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vela-pending-durable-"));
   try {
     assert.equal(isDurableStateRoot(dir, {}, false), false);
@@ -857,7 +990,7 @@ test("durable state-dir self-check gates suspend; disabled pending fails closed"
     stateRoot: dir,
     env: {},
   });
-  assert.equal(defaultAdapter.capabilities().features.suspend, false);
+  assert.equal(defaultAdapter.capabilities().features.suspend, true);
   assert.equal("approvals" in defaultAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
@@ -897,6 +1030,104 @@ test("durable state-dir self-check gates suspend; disabled pending fails closed"
     assert.equal(tools.tools[0]!.isError, true);
     assert.equal(tools.tools[0]!.status, "error");
     assert.match(tools.tools[0]!.error ?? "", /approval required/);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("switch-off default keeps legacy state file and does not auto-recover checkpoints on open", async () => {
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo legacy > legacy.txt" } }] }
+      : { text: "legacy done" },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-switch-off-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  // Explicitly false (the env default is also false): approval tools fail closed, neutral tools absent.
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, {
+      durablePending: false,
+      approvalTools: [],
+      env: {},
+    }),
+  );
+  try {
+    assert.equal(adapter.capabilities().features.suspend, true);
+    await adapter.open();
+    const { submissionId } = await adapter.submit("legacy-1", "run");
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.equal(done.answer, "legacy done");
+    assert.equal(existsSync(join(stateRoot, "openai-agents", "default", "runs", `${submissionId}.state.json`)), true);
+    assert.equal(existsSync(join(stateRoot, "openai-agents", "default", "runs", `${submissionId}.checkpoint.json`)), false);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+
+  // A checkpoint created by the switch-on path is not recovered by a switch-off open().
+  const pendingMock = await createMockModelServer((call) =>
+    call.index === 1
+      ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo should-not > no.txt" } }] }
+      : { text: "never" },
+  );
+  const ws2 = await mkdtemp(join(tmpdir(), "vela-pending-switch-off-pending-"));
+  const st2 = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const writer = createOpenAIHarnessAdapter(adapterOptions(pendingMock, ws2, st2));
+  try {
+    await writer.open();
+    await writer.submit("pending-1", "run");
+    await waitPending(writer, 1);
+    await writer.close();
+  } finally {
+    await writer.close().catch(() => undefined);
+  }
+  const baseline = createOpenAIHarnessAdapter(
+    adapterOptions(pendingMock, ws2, st2, { durablePending: false, approvalTools: [], env: {} }),
+  );
+  try {
+    await baseline.open();
+    await delay(100);
+    assert.equal(pendingMock.calls.length, 1);
+    const status = await baseline.status(1);
+    assert.equal(status.status, "interrupted");
+    assert.equal("pendingInputs" in status, false);
+    assert.equal(existsSync(join(ws2, "default", "no.txt")), false);
+  } finally {
+    await baseline.close();
+    await pendingMock.close();
+    await rm(ws2, { recursive: true, force: true });
+    await rm(st2, { recursive: true, force: true });
+  }
+});
+
+test("prepareSleep ignores historical done submissions and accepts pure waiting", async () => {
+  const mock = await createMockModelServer((call) => {
+    if (call.index <= 3) return { text: `done-${call.index}` };
+    if (call.index === 4) {
+      return { toolCalls: [{ id: "call_wait", name: "bash", arguments: { command: "echo wait" } }] };
+    }
+    return { text: "pending final" };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-history-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot));
+  try {
+    await adapter.open();
+    for (let index = 0; index < 3; index += 1) {
+      const submitted = await adapter.submit(`history-${index}`, "done");
+      const done = await waitTerminal(adapter, submitted.submissionId);
+      assert.equal(done.status, "done");
+    }
+    const pendingSubmission = await adapter.submit("history-pending", "pending");
+    await waitPending(adapter, pendingSubmission.submissionId);
+    const slept = await adapter.prepareSleep();
+    assert.equal(slept.state, "sleeping");
   } finally {
     await adapter.close();
     await mock.close();
@@ -992,7 +1223,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     });
     assert.equal(pendingRecord.status, "placed");
     assert.equal(pendingRecord.pendingInputs[0].id, "pi_call_b");
-    assert.equal((await api("/capabilities")).features.suspend, false);
+    assert.equal((await api("/capabilities")).features.suspend, true);
     const accepted = await api(
       `/submissions/${id}/input`,
       { idempotencyKey: "http-k", kind: "approve", target: "pi_call_b", payload: {} },

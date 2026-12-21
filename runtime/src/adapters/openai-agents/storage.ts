@@ -53,14 +53,17 @@ export interface SessionStore {
   readSubmissions(): Promise<SubmissionRecord[]>;
   upsertSubmission(record: SubmissionRecord): Promise<void>;
   /**
-   * Replace a stored submission. With `onlyIfActive`, the write is a compare-and-set that is skipped
-   * when the stored record is already terminal (`done`/`error`/`unanswered`); `interrupted` is
-   * resumable and remains active. This is the fencing primitive that keeps a crashed/duplicate run
-   * from clobbering a newer finalizer.
+   * Replace a stored submission. With `onlyIfActive`, the write is skipped when the stored record is
+   * terminal (`done`/`error`/`unanswered`); legacy `interrupted` degradations are terminal unless
+   * `allowInterrupted` is set (durable-pending resumable runs). This is the fencing primitive that
+   * keeps a crashed/duplicate run from clobbering a newer finalizer.
    *
    * @returns `true` when the record was written, `false` when the compare-and-set skipped it.
    */
-  updateSubmission(record: SubmissionRecord, options?: { onlyIfActive?: boolean }): Promise<boolean>;
+  updateSubmission(
+    record: SubmissionRecord,
+    options?: { onlyIfActive?: boolean; allowInterrupted?: boolean },
+  ): Promise<boolean>;
   findByRequestId(requestId: string): Promise<SubmissionRecord | undefined>;
   findBySubmissionId(submissionId: number): Promise<SubmissionRecord | undefined>;
   /** Append one retained tool record (dedup by `callId` is the caller's concern). */

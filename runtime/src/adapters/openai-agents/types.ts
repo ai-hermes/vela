@@ -68,10 +68,12 @@ export interface OpenAIAdapterOptions {
   approvalTools?: readonly string[];
   /** Internal switch enabling durable pending tools/`/input` before capabilities flip (env `VELA_DURABLE_PENDING`). */
   durablePending?: boolean;
-  /** §6 Q4 durability self-check override (env `VELA_STATE_DIR_DURABLE`). */
+  /** §6 Q4 advisory opt-in durability hint (env `VELA_STATE_DIR_DURABLE`); never changes capabilities. */
   durableStateDir?: boolean;
   /** Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint. */
   beforeResume?: (submissionId: number) => Promise<void> | void;
+  /** Test/fault-injection seam awaited after resume restore/decision apply and before Runner.run. */
+  beforeResumeRun?: (submissionId: number) => Promise<void> | void;
   /** Clock injection for deterministic tests. */
   now?: () => number;
   /**

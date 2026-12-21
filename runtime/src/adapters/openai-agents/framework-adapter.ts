@@ -114,7 +114,10 @@ function translate(error: unknown): never {
  * terminal); `done` produces the `answerEntry` the control plane already parses; everything else is
  * `unanswered` with the error text as `reason`.
  */
-export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubmission {
+export function frameworkSubmissionView(
+  record: SubmissionRecord,
+  durablePending = false,
+): FrameworkSubmission {
   const config = record.config === undefined ? {} : { config: record.config };
   const usage = record.usage === undefined ? {} : { usage: record.usage };
   const pendingInputs = (record as SubmissionRecord & { pendingInputs?: PendingInput[] }).pendingInputs;
@@ -136,7 +139,7 @@ export function frameworkSubmissionView(record: SubmissionRecord): FrameworkSubm
       ...usage,
     };
   }
-  if (record.status === "running" || record.status === "interrupted") {
+  if (record.status === "running" || (record.status === "interrupted" && durablePending)) {
     return {
       submissionId: record.submissionId,
       status: "placed",
@@ -216,7 +219,7 @@ export function createOpenAIHarnessAdapter(
 
     async status(submissionId: number): Promise<FrameworkSubmission | undefined> {
       try {
-        return frameworkSubmissionView(await spike.status(submissionId));
+        return frameworkSubmissionView(await spike.status(submissionId), pendingEnabled);
       } catch (error) {
         // The seam returns `undefined` for an unknown submission; the envelope answers 404.
         if (error instanceof NotFoundError) return undefined;

@@ -81,7 +81,7 @@ async function main(): Promise<void> {
   const adapter = createOpenAIHarnessAdapter();
   await adapter.open();
   const { submissionId } = await adapter.submit("req-crash", "crash me", "default");
-  const checkpoint = join(stateRoot, "openai-agents", "default", "runs", `${submissionId}.checkpoint.json`);
+  const checkpoint = join(stateRoot, "openai-agents", "default", "runs", `${submissionId}.state.json`);
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     try {

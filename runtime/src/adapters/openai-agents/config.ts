@@ -10,9 +10,8 @@
  * public API.
  */
 
-import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTraceProcessors, setTracingDisabled } from "@openai/agents";
 import type { OpenAIAdapterApi, OpenAIAdapterOptions } from "./types.js";
 import { OPENAI_HARNESS } from "./types.js";
@@ -124,37 +123,17 @@ export function resolveDurablePending(
 }
 
 /**
- * §6 Q4 state-directory self-check. A config flag (`durableStateDir` option or
- * `VELA_STATE_DIR_DURABLE`) overrides detection; otherwise the path is considered durable only
- * when it resolves to a different filesystem device than `/` (a mounted volume). The default
- * `$HOME/.vela-state` is not assumed durable.
+ * §6 Q4 advisory state-directory check. This is opt-in only (`durableStateDir` option or
+ * `VELA_STATE_DIR_DURABLE`); it does not guess from mount devices and never alters `capabilities()`
+ * in this PR. Operational durability is confirmed by the Actor template (`runtime-openai-v9` mounts
+ * a durableDir at `/var/lib/vela-state` and sets `VELA_STATE_DIR`).
  */
 export function isDurableStateRoot(
-  stateRoot: string,
+  _stateRoot: string,
   env: NodeJS.ProcessEnv = process.env,
   explicitOverride?: boolean,
 ): boolean {
-  const override = explicitOverride ?? parseBoolean(env.VELA_STATE_DIR_DURABLE);
-  if (override !== undefined) return override;
-  const rootDevice = safeDevice("/");
-  if (rootDevice === undefined) return false;
-  let current = resolve(stateRoot);
-  for (let depth = 0; depth < 64; depth += 1) {
-    const device = safeDevice(current);
-    if (device !== undefined) return device !== rootDevice;
-    const parent = dirname(current);
-    if (parent === current) return false;
-    current = parent;
-  }
-  return false;
-}
-
-function safeDevice(path: string): number | undefined {
-  try {
-    return statSync(path).dev;
-  } catch {
-    return undefined;
-  }
+  return explicitOverride ?? parseBoolean(env.VELA_STATE_DIR_DURABLE) ?? false;
 }
 
 /**

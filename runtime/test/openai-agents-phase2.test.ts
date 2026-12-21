@@ -288,7 +288,7 @@ test("a failed tool-record write is reported and recorded in health without fail
 // wake: degradation on unrestorable state
 // ---------------------------------------------------------------------------------------------
 
-test("wake marks an unfinished run with a corrupt RunState as unanswered with a reason", async () => {
+test("wake marks an unfinished run with a corrupt RunState as interrupted with a reason", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wake-"));
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
@@ -323,7 +323,7 @@ test("wake marks an unfinished run with a corrupt RunState as unanswered with a 
     await adapter.open();
     await adapter.wake();
     const status = await adapter.status(submissionId);
-    assert.equal(status.status, "unanswered");
+    assert.equal(status.status, "interrupted");
     assert.match(status.error ?? "", /RunState restore failed/);
   } finally {
     await adapter.close();
@@ -396,7 +396,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
     const record = (await store.readSubmissions()).find((entry) => entry.requestId === "req-crash");
     assert.ok(record, "the crashed submission is persisted");
     assert.equal(record!.status, "running");
-    assert.ok((await store.readCheckpoint(record!.submissionId))?.runState.includes("call_crash"));
+    assert.ok((await store.readRunState(record!.submissionId))?.includes("call_crash"));
 
     const adapter = createOpenAIHarnessAdapter({
       baseURL: mock.url,
