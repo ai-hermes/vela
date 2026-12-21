@@ -130,6 +130,38 @@ func (s *scriptedRuntime) Query(_ context.Context, id int64) (json.RawMessage, s
 	return json.RawMessage(answer.raw), answer.status, nil
 }
 
+type harnessConflictRuntime struct{}
+
+func (harnessConflictRuntime) Ready(context.Context) error {
+	return fmt.Errorf("%w: requested pi-durable observed openai-agents", actor.ErrHarnessConflict)
+}
+func (harnessConflictRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+	return actor.Submission{}, nil
+}
+func (harnessConflictRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
+	return nil, "", errors.New("Query must not run after harness conflict")
+}
+
+func TestReconcilerFailsAdmittedRequestsOnHarnessConflict(t *testing.T) {
+	store := &reconcileStoreStub{}
+	binding := uuid.New()
+	store.requests = admitted(binding, 11, 12)
+	r := newTestReconciler(store, harnessConflictRuntime{})
+	r.once(context.Background())
+	if len(store.completed) != 0 {
+		t.Fatalf("harness conflict completed requests: %v", store.completed)
+	}
+	if len(store.failed) != 2 {
+		t.Fatalf("harness conflict failed %d requests, want 2", len(store.failed))
+	}
+	for _, failed := range store.failed {
+		if !strings.Contains(string(failed.result), `"status":"actor_failed"`) ||
+			!strings.Contains(failed.message, "harness") {
+			t.Fatalf("unexpected failure record: result=%s message=%q", failed.result, failed.message)
+		}
+	}
+}
+
 type fixedRuntimeResolver struct{ runtime actor.Runtime }
 
 func (r fixedRuntimeResolver) Resolve(context.Context, domain.Request) (actor.Runtime, error) {

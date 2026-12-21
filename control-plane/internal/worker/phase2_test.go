@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -80,6 +81,39 @@ func TestDispatcherResumeFailureUsesDispatchRetry(t *testing.T) {
 	}
 	if store.dispatchCalls != 1 || store.request.DispatchAttempts != 1 {
 		t.Fatalf("resume failure not retried via dispatch backoff: calls=%d attempts=%d", store.dispatchCalls, store.request.DispatchAttempts)
+	}
+}
+
+func TestDispatcherHarnessConflictFailsPermanentlyWithoutRecover(t *testing.T) {
+	requestID := uuid.New()
+	bindingID := uuid.New()
+	store := &dispatchStoreStub{
+		request: domain.Request{
+			ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+			RequestID: "req-1", AggregateID: "agg-a", Prompt: "hello", Status: "queued",
+		},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a"},
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{readyError: fmt.Errorf("%w: requested pi-durable observed openai-agents", actor.ErrHarnessConflict)}
+	resumer := &resumeStub{}
+	dispatcher := testDispatcher(store, queue, runtime)
+	dispatcher.Resumer = resumer
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": requestID.String()},
+	})
+	if resumer.recoverCalls != 0 {
+		t.Fatalf("harness conflict triggered recover: %d", resumer.recoverCalls)
+	}
+	if runtime.submitCalls != 0 || store.admitted || store.dispatchCalls != 0 {
+		t.Fatalf("harness conflict was retried/dispatched: submit=%d admitted=%v failures=%d",
+			runtime.submitCalls, store.admitted, store.dispatchCalls)
+	}
+	if !store.failed || store.failureMessage != actor.ErrHarnessConflict.Error() {
+		t.Fatalf("harness conflict was not terminal: failed=%v message=%q", store.failed, store.failureMessage)
+	}
+	if len(queue.acks) != 1 {
+		t.Fatalf("terminal harness-conflict request was not ACKed: %#v", queue.acks)
 	}
 }
 
