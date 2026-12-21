@@ -147,7 +147,7 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
       "kind": "tool_approval",       // 见下表；词表可扩展，未知 kind 由消费方按 custom 处理
       "callId": "call_1",            // 关联的 ToolCallRecord，可空
       "name": "bash",
-      "arguments": { "command": "rm -rf /tmp/x" },  // kind 相关的意图参数，有界（8 KiB）
+      "arguments": { "command": "rm -rf /tmp/x" },  // kind 相关的意图参数，有界（见下「大小上限」）
       "summary": "approve this tool call",          // 展示用，可空，≤512 chars
       "createdAt": 1700000000000,
       "expiresAt": null              // 或 epoch ms；见 §4.2 超时
@@ -169,7 +169,14 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
   `prepare-sleep`/`wake` 存活；`GET /submissions/:id` 返回当前未解决的 `pendingInputs`（权威视图）。
   progress 快照里的 `pendingInputs` 仍按快照语义全量替换、不重放，只用于实时展示。
 - **一个 run 可同时挂多个 pending**（例如并行工具各自需审批，或同时发起多个子调用）；adapter 决定是
-  「全部解决才继续」还是「逐个解决逐个继续」，但必须在所有 pending 被解决或过期前保持 `interrupted`。
+  「全部解决才继续」还是「逐个解决逐个继续」，但所有 pending 被解决或过期前，run 不得终结。
+- **`state:"interrupted"` 的定义**：run 存在至少一条未解决的 pending，**且**没有正在执行的工具。
+  若仍有工具在执行（例如并行工具中只有一个在等审批），`state` 保持 `"running"`，同时
+  `pendingInputs` 非空。消费方以 `pendingInputs` 是否非空判断「有待处理输入」，以 `interrupted`
+  判断「run 已静止、可休眠」（§4.7）。
+- **大小上限**：`arguments` 按 UTF-8 序列化字节计，`subagent_call` ≤64 KiB（容纳 §4.5 的 32768
+  字符 prompt），其它 `kind` ≤8 KiB。adapter 在登记前检查，超限不登记、不截断，直接以工具错误
+  （`code:"arguments_too_large"`）交还模型。
 - `arguments` / `payload` 可能含敏感值，见 §11。
 
 ### 4.2 决策与结果注入：`POST /submissions/:id/input`
@@ -196,6 +203,9 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
 
 返回 `202 {"submissionId":139,"inputId":"...","accepted":true}`。语义：
 
+- **大小上限**：`payload` 按 UTF-8 序列化字节计 ≤256 KiB，超出 → `413`。更大的结果用
+  `artifacts[]`（§7.2）传引用。
+
 - **幂等**：以 `(submissionId, idempotencyKey)` 去重；重复返回同一结果；同一 key 不同 payload →
   `409 {"error":"idempotency key conflict"}`。对已解决的 `target` 再投递不同 key → `409
   {"error":"input already resolved"}`。
@@ -216,7 +226,10 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
   同样返回当前未解决的 `pendingInputs`（来自 runtime 的权威视图，§4.1）。Console 渲染「待审批」
   卡片；`subagent_call` / `event` 类 pending 只展示「等待子 Agent / 事件」状态与链接，不可手动解决。
 - **写**：`POST /v1/requests/:id/input`（additive，代理 runtime `/input`），body 透传
-  `{idempotencyKey,target,kind,payload}`，成功 `202`。租户只能投递 `approve`/`reject`/`message`；
+  `{idempotencyKey,target,kind,payload}`，成功 `202`。Actor 可达时控制面同步代理，runtime 的 `4xx`
+  原样返回；Actor 正在唤醒或暂时不可达时，控制面持久化该决策并返回
+  `202 {…,"delivery":"queued"}`，之后由控制面投递。若 runtime 随后拒绝，该 pending 保持未解决，
+  并在请求对象的 `pendingInputs[].lastRejection` 暴露原因（SSE 推送）。租户只能投递 `approve`/`reject`/`message`；
   `result`/`error`（子调用与事件的结果）**只能由控制面内部产生**，租户 API 拒绝（`403`）。
   **审批权限**：默认持有该租户 API Key（或 Console 会话）的调用方即可投递 `approve`/`reject`，以便
   业务在自己的产品里实现审批；需要更严格控制的租户通过 Policy Hook（`event:"request.input"`，可返回
@@ -443,7 +456,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - runtime 若能获知当前已物化配置的 digest，必须校验一致，不一致 → `409 {"error":"config
   mismatch"}`，防止旧配置执行新请求；不能获知则仅记录与回显（用于审计与回滚定位）。
 - 生效边界：配置切换只发生在 submission 之间，不改变已 admitted 的 run。
-- 重复 `requestId`：返回既有 submission，`config` 以首次 admission 为准（`echo` 模式不比较/不覆盖；`verify` 模式落地时再定义冲突语义）。
+- 重复 `requestId`：先按 `requestId` 去重，命中即返回既有 submission，`config` 以首次 admission 为准；`echo` 与 `verify` 都不比较、不覆盖，也不返回 `409`。`verify` 的 digest 校验只作用于新 admission（避免已在旧配置下运行的请求因配置切换后的重试被误判失败）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
@@ -472,7 +485,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 **端点（新增，全部可选）**
 
 - `POST /submissions/:id/cancel`（§3）。
-- `POST /submissions/:id/input`（§4/§6，审批、子调用结果、事件、消息合一）。
+- `POST /submissions/:id/input`（§4/§6，审批、子调用结果、事件、消息合一；`payload` ≤256 KiB，超出 `413`）。
 - （可选，未在本文细化）`GET /submissions/:id/tools/:callId/output`，v1 已 reserved 给 v2，用于
   `fullOutput` 超 path-only 的受限下载。
 
@@ -499,7 +512,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 **progress 快照（additive）**
 
-- `state` 增加 `"interrupted"`。
+- `state` 增加 `"interrupted"`（有未解决 pending 且无工具执行，§4.1）。
 - 新增 `pendingInputs[]`（§4.1）；`runUsage` 为 `"live+final"` 时新增 `usage[]`。
 - `tools[]` 元素增加 `agent`；`kind` 的取值集合增加 `"handoff"`。
 
@@ -574,7 +587,7 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
    `pendingInputs` 与休眠前一致 → `/input` 恢复并完成。running 时 `prepare-sleep` 仍 `409`。
 6. **input / message**：busy 时 `steer`/`followUp`；idle 行为符合 §6；`clarification` 带 `target`。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
-8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下 digest 不一致 `409`；
+8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
    `artifacts` 形状与上限。
 9. **兼容**：v1 消费方对 v2 runtime 行为不变；未知字段被忽略；`/capabilities` 声明与实际行为一致。
 
@@ -604,8 +617,10 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
   部分，也是 RC 冻结前最可能暴露协议缺陷的地方。
 - **子调用的长尾**：子调用链可能跨小时甚至跨天；预算、超时与取消级联全部依赖控制面状态机的正确性，
   runtime 侧只保证「挂起可休眠、注回可恢复」。
-- **数据隐私**：`pendingInputs[].arguments` / `/input` `payload` 可能含敏感信息；durable 登记只存于
-  runtime 状态存储，控制面审计不得落 payload 原文；spill/下载类能力保持 path-only 直到单独设计。
+- **数据隐私**：`pendingInputs[].arguments` / `/input` `payload` 可能含敏感信息。durable 登记以
+  runtime 状态存储为权威；控制面可在 pending 的生命周期内镜像 `arguments` 与已提交的决策 / 结果，
+  用于展示与重投，pending 终结（解决、过期、取消）后必须清空。控制面审计不得落 payload 原文；
+  spill/下载类能力保持 path-only 直到单独设计。
 - **副作用 at-least-once**：cancel/审批/子调用分支同样不能 exactly-once；控制面派发子请求必须使用
   由 `(parentRequestId, pendingInputId)` 派生的幂等键，避免重试导致重复子调用。
 - **能力协商**：`protocolVersion` 仅信息；控制面必须以 `features` 为准，且「可以选择不暴露」v2 能力。
@@ -625,6 +640,14 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
   （§4.5、§4.6）。
 - **H 子调用目标**：模型只写别名，别名表由调用方 `AgentConfigRevision` 声明并兼作白名单；过渡期
   允许租户内名称 + 控制面静态白名单（§4.5）。
+- **I 挂起态细节（2026-12-21，`docs/control-plane-waits.md` §10、`docs/runtime-durable-pending.md` §6）**：
+  `interrupted` 仅在「有 pending 且无工具执行」时出现（§4.1）；`arguments` 上限
+  `subagent_call` 64 KiB、其它 8 KiB（§4.1）；`/input` `payload` ≤256 KiB，超出 `413`（§4.2）；
+  控制面 `/input` 可异步 `202 delivery:"queued"`（§4.3）；控制面可在 pending 生命周期内镜像原文，
+  终结即清空（§11）。
+- **J `verify` 下重复 `requestId`（2026-12-21）**：幂等优先，返回既有 submission，不做 digest 校验；
+  校验只作用于新 admission（§7.3）。重试携带不同 `config` 是否视为错误，留待 `AgentConfigRevision`
+  设计时以收紧方式追加。
 
 ### 需要拍板
 

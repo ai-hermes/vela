@@ -1,0 +1,416 @@
+# 控制面「等待外部事件」状态机（设计稿，批次 3.1）
+
+状态：**已拍板，待实现**（2026-12-21，决策见 §10）。实现见批次 4.3 / 4.4；子调用编排细节（预算、扇出）在批次 5.1 落地。
+
+依据：`docs/runtime-protocol-v2.md` §4.1–4.7、§10.2、§11（已拍板 A/F/G/H）；租户契约
+`docs/api-contract.md` §2、§7；Actor 生命周期 `docs/dedicated-actors.md`。本文**不修改**任何 wire 协议，
+只定义控制面内部状态机、表结构与租户 API 的 additive 扩展。与规范冲突处已在 §10 拍板，所需规范修订列在 §10.2。
+
+## 1. 目标与范围
+
+一个通用的**等待（wait）**原语，统一承载：
+
+| 来源 | 例子 | 谁产生 wait | 谁解决 | 解决后做什么 |
+| --- | --- | --- | --- | --- |
+| runtime pending `tool_approval` / `clarification` / `custom` | 审批 `bash` | reconciler 观测到 runtime `pendingInputs` | 租户（API / Console） | 投递 runtime `/input` |
+| runtime pending `subagent_call` | `call_agent` | 同上 | 子请求终态 | 投递 `/input kind:result\|error` |
+| runtime pending `event` | `wait_for_event` webhook / timer | 同上 | 事件入口 / 定时器 | 投递 `/input kind:result\|error` |
+| 任意 wait 超时（F） | 审批 24h 未处理 | — | 定时扫描 | 投递 `/input kind:error code:expired` |
+| `AgentConfigRevision` `pending_approval`（4.7） | 发布新配置需审批 | 控制面 | 租户 / Policy Hook | 激活 revision |
+| Policy Hook `pending`（4.8） | `request.input` 需二次确认 | 控制面 | Policy 回调 | 继续被拦截的动作 |
+
+状态机、持久化、超时、幂等、审计、多副本并发**只实现一次**；各来源只是不同的 `subject` + 解决处理器。
+
+**不在本文**：runtime 侧 durable pending 与休眠（3.2）；子调用的预算下传与扇出配额细节（5.1）；
+callbackUrl（5.2）；Policy Hook 的 webhook 协议本身（4.8）。本文只为它们预留挂点。
+
+## 2. 现状约束（实测，决定设计）
+
+1. 请求状态只有 `queued|admitted|completed|failed`，租户契约写明「there are no other states」
+   （`api-contract.md` §2；`migrations/005_drop_legacy.sql`）。
+2. 结果观测靠 reconciler 每 `CONTROL_RECONCILE_INTERVAL`（默认 1s）轮询 runtime `GET /submissions/:id`；
+   连续 3 次 unknown submission → `failed(unknown_submission)`（`internal/worker/reconciler.go:117-204`）。
+3. 空闲休眠只针对 dedicated aggregate；`ListIdleActive` 排除任何 `queued|admitted` 请求
+   （`queries/aggregate_bindings.sql:202-212`），runtime `prepare-sleep` 是第二道闸（409 → `ErrActorBusy`）。
+   shared Agent 不休眠。
+4. 多副本：outbox 用 `FOR UPDATE SKIP LOCKED`，没有 leader 选举；LISTEN/NOTIFY（`vela_requests`）
+   驱动 SSE，带轮询兜底（`internal/store/notify.go`）。
+5. 审计是结构化 `slog`（`internal/audit/audit.go`），无审计表。
+6. `agent_requests` 有 `protect_request_route` 触发器保护路由/载荷列不可变（`003_pinned_routes.sql:19-29`）。
+7. Policy Hook / ConfigRevision 尚无任何实现。
+
+直接后果（必须在 4.4 一并修）：
+
+- **R1**：若允许挂起态休眠而 reconciler 照旧轮询，会唤醒 Actor 或把休眠误判成 unknown submission
+  失败。reconciler 必须跳过「已休眠且全部在等待」的请求（§6）。
+- **R2**：`ListIdleActive` 必须放宽为「无 queued，且所有 admitted 请求都处于等待」（§6）。
+- **R3**：请求状态不能新增 `interrupted`（见 §10 Q1），等待态只能以 additive 字段暴露。
+
+## 3. 数据模型
+
+### 3.1 `vela.request_waits`（新表）
+
+一行 = 一个需要外部世界解决的等待。runtime pending 是最主要的来源，以 `(request_uuid, pending_id)`
+唯一，保证 reconciler 重复观测幂等。
+
+```sql
+-- 014_request_waits.sql（草案，不要放进 migrations/，实现时由 4.4 新增）
+CREATE TABLE vela.request_waits (
+    id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id         text NOT NULL,
+    agent_id          uuid NOT NULL,
+    subject_type      text NOT NULL CHECK (subject_type IN ('submission_input','config_revision','policy_decision')),
+    request_uuid      uuid NULL,              -- submission_input 必填；FK 见表尾（租户限定）
+    subject_ref       text NULL,              -- config_revision: revision id；policy_decision: 被拦截动作 id
+    submission_id     bigint NULL,            -- 观测时的 actorSubmissionId
+    pending_id        text NULL,              -- runtime pendingInputs[].id
+    kind              text NOT NULL,          -- tool_approval|clarification|subagent_call|event|custom|config_approval|policy
+    name              text NULL,              -- 工具名 / call_agent / wait_for_event
+    call_id           text NULL,
+    display           jsonb NULL,             -- 展示快照（§3.3），有界 16 KiB
+    route             jsonb NULL,             -- 路由键：{agent} / {source,key} / {source:"timer",at}
+    state             text NOT NULL CHECK (state IN ('open','resolved','delivering','accepted','void')),
+    deadline_at       timestamptz NOT NULL,   -- min(创建+TTL(kind), runtime expiresAt, timer at)
+    resolution_kind   text NULL,              -- approve|reject|message|result|error|custom|activate|deny
+    resolution_source text NULL CHECK (resolution_source IN ('user','subagent','event','timer','timeout','policy','cancel','runtime')),
+    resolution        jsonb NULL,             -- 待投递载荷；wait 离开 runtime 列表或请求终态后才清空（I4）
+    resolution_key    text NULL,              -- 解决方的幂等键（租户 idempotencyKey 等）
+    resolution_hash   text NULL,              -- 摘要(kind,target,payload)，判定同 key 不同载荷 → 409；永久保留
+    resolved_by       text NULL,              -- api key id / console session / child request id
+    child_request_id  uuid NULL,              -- subagent_call 派生的子请求
+    delivery_attempts integer NOT NULL DEFAULT 0,
+    next_attempt_at   timestamptz NULL,
+    claim_gen         bigint NOT NULL DEFAULT 0,  -- 每次领取 +1；所有投递结果写回以它为栅栏（§8）
+    lease_owner       text NULL,
+    lease_expires_at  timestamptz NULL,
+    last_error        text NULL,
+    created_at        timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at        timestamptz NOT NULL DEFAULT clock_timestamp(),
+    resolved_at       timestamptz NULL,
+    accepted_at       timestamptz NULL,       -- runtime 202 受理（不等于已被 run 消费）
+    cleared_at        timestamptz NULL,       -- runtime 不再列出 → 清空 resolution/display.arguments
+    CHECK (subject_type <> 'submission_input'
+           OR (request_uuid IS NOT NULL AND pending_id IS NOT NULL AND submission_id IS NOT NULL)),
+    CHECK (subject_type <> 'policy_decision' OR request_uuid IS NOT NULL OR subject_ref IS NOT NULL),
+    CHECK (state = 'open' OR state = 'void' OR resolution_kind IS NOT NULL),
+    FOREIGN KEY (tenant_id, agent_id) REFERENCES vela.agents (tenant_id, id),
+    -- 租户/Agent 一致性：wait 只能指向同租户同 Agent 的请求（需下方 agent_requests 新唯一键）
+    FOREIGN KEY (tenant_id, agent_id, request_uuid)
+        REFERENCES vela.agent_requests (tenant_id, agent_id, id) ON DELETE CASCADE,
+    -- 子请求可在别的 Agent，但必须同租户
+    FOREIGN KEY (tenant_id, child_request_id) REFERENCES vela.agent_requests (tenant_id, id)
+);
+CREATE UNIQUE INDEX request_waits_pending_uq ON vela.request_waits (request_uuid, pending_id)
+    WHERE subject_type = 'submission_input';
+CREATE INDEX request_waits_open_deadline ON vela.request_waits (deadline_at) WHERE state = 'open';
+CREATE INDEX request_waits_delivery ON vela.request_waits (next_attempt_at)
+    WHERE state IN ('resolved','delivering');
+CREATE UNIQUE INDEX request_waits_receipt_uq ON vela.request_waits (request_uuid, resolution_key)
+    WHERE resolution_key IS NOT NULL;     -- 租户重试先查收据（§5.1），与 wait 当前 state 无关
+CREATE INDEX request_waits_event_key ON vela.request_waits (tenant_id, (route->>'key'))
+    WHERE state = 'open' AND kind = 'event';
+CREATE INDEX request_waits_request ON vela.request_waits (request_uuid, state);
+CREATE UNIQUE INDEX request_waits_child_uq ON vela.request_waits (child_request_id)
+    WHERE child_request_id IS NOT NULL;
+```
+
+### 3.2 `vela.agent_requests` 增列（调用树 + 观测态）
+
+```sql
+-- 供 request_waits / 调用树做租户限定 FK（id 已是 PK，以下唯一键只为复合 FK 服务）
+ALTER TABLE vela.agent_requests
+    ADD CONSTRAINT requests_tenant_id_key UNIQUE (tenant_id, id),
+    ADD CONSTRAINT requests_tenant_agent_id_key UNIQUE (tenant_id, agent_id, id);
+ALTER TABLE vela.agent_requests
+    ADD COLUMN origin            text NOT NULL DEFAULT 'tenant' CHECK (origin IN ('tenant','subagent')),
+    ADD COLUMN parent_request_id uuid NULL,
+    ADD COLUMN root_request_id   uuid NULL,          -- 根请求 = 自己时为 NULL
+    ADD COLUMN parent_wait_id    uuid NULL REFERENCES vela.request_waits(id),
+    ADD COLUMN call_depth        integer NOT NULL DEFAULT 0 CHECK (call_depth >= 0),
+    ADD COLUMN call_path         uuid[] NOT NULL DEFAULT '{}',  -- 祖先 agent_id 链，环检测
+    ADD COLUMN runtime_state     text NULL,          -- 最近一次 GET 的 progress state（终态不写）
+    ADD COLUMN runtime_observed_at timestamptz NULL,
+    ADD COLUMN observed_seq      bigint NULL,        -- 最近应用的 progress seq，乱序观测丢弃（I4）
+    ADD COLUMN cancel_requested_at timestamptz NULL, -- 持久化的取消意图（§5.2、§5.4）
+    ADD COLUMN cancel_reason     text NULL,
+    ADD CONSTRAINT requests_parent_fk FOREIGN KEY (tenant_id, parent_request_id)
+        REFERENCES vela.agent_requests (tenant_id, id),
+    ADD CONSTRAINT requests_root_fk FOREIGN KEY (tenant_id, root_request_id)
+        REFERENCES vela.agent_requests (tenant_id, id),
+    ADD CONSTRAINT requests_subagent_shape CHECK (
+        (origin = 'tenant'   AND parent_request_id IS NULL AND parent_wait_id IS NULL AND call_depth = 0) OR
+        (origin = 'subagent' AND parent_request_id IS NOT NULL AND parent_wait_id IS NOT NULL
+                             AND root_request_id IS NOT NULL AND call_depth > 0));
+CREATE UNIQUE INDEX agent_requests_parent_wait_uq ON vela.agent_requests (parent_wait_id)
+    WHERE parent_wait_id IS NOT NULL;               -- 子请求的真实身份 = 父 wait
+CREATE INDEX agent_requests_parent ON vela.agent_requests (parent_request_id) WHERE parent_request_id IS NOT NULL;
+CREATE INDEX agent_requests_cancel ON vela.agent_requests (cancel_requested_at)
+    WHERE cancel_requested_at IS NOT NULL AND status IN ('queued','admitted');
+-- protect_request_route：CREATE OR REPLACE 时保留 003 的全部既有检查，再追加
+-- origin / parent_request_id / root_request_id / parent_wait_id / call_depth / call_path 不可变；
+-- cancel_requested_at 只允许 NULL → 非 NULL。
+```
+
+`request_waits` 与 `agent_requests` 互相引用：迁移中先建 `request_waits`（不含
+`agent_requests` 新唯一键上的 FK），再 `ALTER` 请求表，最后 `ALTER TABLE request_waits ADD CONSTRAINT …`
+补两条复合 FK。上面分开写只为可读。
+
+`runtime_state` 只是缓存，权威在 runtime；它服务于 R1/R2 的 SQL 判定，避免为判定而唤醒 Actor。
+它**只**取自 runtime `GET` 的 progress `state`，控制面不因「看到 pending」自行推断为 `interrupted`
+（`interrupted` 是否意味着「没有任何工具在执行」见 Q9）。
+
+### 3.3 展示快照 `display`
+
+`GET /v1/requests/:id` 需要在 Actor 休眠时也能显示待审批内容（审批人要看到 `bash` 的命令）。
+`display` 存 runtime `pendingInputs[]` 元素的中立字段（`id/kind/callId/name/arguments/summary/createdAt/expiresAt`），
+`arguments` 已由协议限制 8 KiB。它是**数据库字段，不进审计日志**。
+注意 v2 §11 写的是「durable 登记只存于 runtime 状态存储」，控制面镜像 `arguments` 与 `resolution`
+原文**与该句字面冲突**；已拍板修订 §11 允许在 wait 生命周期内存储（§10 Q2）。`cleared_at` 时清空 `display.arguments` 与 `resolution`，所有终态路径（accepted
+后消失、void、请求终态、cancel）都必须走同一个清理函数。
+
+## 4. 状态机
+
+```text
+            reconciler 观测 / 控制面创建
+                       │
+                       ▼
+   ┌──────────────── open ───────────────┐
+   │  解决（user/subagent/event/timer/    │ 请求终态 / runtime 侧已消失且未解决 / cancel
+   │  timeout/policy），首写胜出          │
+   ▼                                      ▼
+resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──▶ accepted ──runtime 不再列出──▶ (cleared)
+   ▲                     │                                                       void
+   └──可重试失败、退避──┘   不可重试 → void + 请求取消意图（§5.4）
+```
+
+| 迁移 | 条件 | 原子动作（同一事务） |
+| --- | --- | --- |
+| ∅ → `open` | reconciler 应用一次**新于** `observed_seq` 的观测，看到新 pending id | 先 `SELECT … FOR UPDATE` 锁请求行并复核 `status='admitted'`、`actor_submission_id` 一致、`cancel_requested_at IS NULL`，否则丢弃观测；`INSERT … ON CONFLICT DO NOTHING`；计算 `deadline_at`；`subagent_call` 同时派生子请求（§5.2）；审计 `request.wait.open` |
+| `open` → `resolved` | 任一解决源 | `UPDATE … WHERE state='open'`（首写胜出）；写 `resolution*`、`next_attempt_at=now()`；审计 `request.input`（来源） |
+| 同 key 重放 | `(request_uuid, resolution_key)` 已存在 | **不看 wait 当前 state**：同 hash → 返回原结果；不同 hash → `409 idempotency key conflict` |
+| 不同 key 解决非 `open` | 已被其他源解决 | `409 input already resolved` |
+| `resolved` → `delivering` | 投递器或内联投递，同一领取函数 `FOR UPDATE SKIP LOCKED` | `claim_gen++`，写租约 |
+| `delivering` → `accepted` | runtime `202`（或同 key 重放返回的同一 `inputId`） | `UPDATE … WHERE claim_gen=$gen AND state='delivering'`；写 `accepted_at`，**保留** `resolution` |
+| `delivering` → `resolved` | 可重试失败（网络、503、唤醒中、409 但无法证明已受理） | 同样以 `claim_gen` 为栅栏；`delivery_attempts++`，指数退避 |
+| `open/resolved/delivering` → `void` | 请求终态；runtime 已不再列出该 pending 且我方仍 `open`（adapter 自行过期，记 `resolution_source='runtime'`）；cancel | 子请求置取消意图（§5.2）；清理（§3.3） |
+| `accepted`/`void` → cleared | runtime 不再列出该 pending，或请求终态 | 清空 `resolution`、`display.arguments`，写 `cleared_at`；行保留以作收据 |
+
+不变量：
+
+- **I1 首写胜出**：一条 wait 只有一个 resolution，所有来源竞争同一个 `WHERE state='open'` 条件更新。
+  超时与人工审批同时到达时，谁先提交谁生效，另一方得到 `409 input already resolved`。
+- **I2 投递幂等**：投递给 runtime 的 `idempotencyKey` 固定为 `cpw:<wait.id>`，与重试次数、副本无关；
+  runtime 按 `(submissionId, idempotencyKey)` 去重（v2 §4.2），因此「至少一次投递」安全。
+  租户的 `idempotencyKey` 只用于控制面侧去重（`resolution_key`），不透传。只有 `202`（含重放 `202`）
+  算受理；`409` 一律不算，按可重试处理直到 runtime 返回确定结果或 pending 消失。
+- **I3 先落库后投递**：解决先持久化再异步投递，控制面重启、Actor 休眠都不丢决策。
+- **I4 runtime 是权威，观测有序**：wait 表是镜像 + 待投递队列。观测按 progress `seq` 单调应用
+  （`observed_seq`），旧于已应用 seq 的轮询结果整体丢弃。对账：新增 → `open`；runtime 已消失且我方
+  `open` → `void`；我方 `accepted` 而 runtime 仍列出 → **不重投**（受理 ≠ 消费，run 可能等「全部齐」才
+  继续），仅在超过 `CONTROL_WAIT_ACCEPT_STALL`（默认 10m）后告警并以原 `resolution`（未清空）同 key
+  重投一次核对。`resolution` 在 cleared 前永不清空，所以任何重投都有原文。
+- **I5 租户隔离**：FK 保证 wait / 子请求 / 父请求同租户；所有查询带 `(tenant_id, agent_id)`；
+  事件路由按 `tenant_id` 限定。
+- **I6 单一终态出口**：所有把请求置 `completed|failed` 的写入方（reconciler、dispatcher 失败、binding
+  丢失、取消器）都调用同一个 `SettleRequest(tx, …)`，它在同一事务内：void/清理本请求的 wait、把
+  结果写回父 wait（若有）、给所有未终态子请求置取消意图。
+
+## 5. 各来源的解决方式
+
+### 5.1 租户输入（`tool_approval` / `clarification` / `custom`）
+
+`POST /v1/requests/:id/input`（v2 §4.3，additive）：
+
+1. **先查收据**：`(request_uuid, idempotencyKey)` 已有记录 → 同 hash 原样返回之前的响应，不同 hash →
+   `409 idempotency key conflict`。这一步在任何 wait 状态检查之前，保证成功后的重试不会得到 `404`。
+2. 校验：`kind ∈ {approve,reject,message}`，`result|error` → `403`；`target` 必须是本请求的
+   `submission_input` wait（不存在 → `404`，非 `open` → `409 input already resolved`）；`kind` 与 wait
+   `kind` 不匹配 → `400`。`approve` 带改参：v2 §8 目前**没有**区分「支持改参」的能力位，控制面无法前置
+   判断，改参是否被接受只能由 runtime 投递结果决定（见 §10 Q3）。
+3. Policy Hook（4.8 落地后）：`event:"request.input"`；`deny` → `403`；`pending` → 建一条
+   `policy_decision` wait 挡住本次输入，输入本身暂存为该 wait 的 `resolution`，Policy 放行后才对原
+   wait 执行 `open→resolved`。
+4. 条件更新 `open→resolved`（`resolution_source='user'`）。
+5. **投递**：调用与投递器相同的领取函数（§4，`claim_gen` 栅栏）；Actor 已唤醒则当场投递一次（短超时）。
+   - runtime `202` → 返回 `202 {"requestId","inputId":<wait.id>,"accepted":true}`（与 v2 §4.3 一致）；
+   - runtime `4xx`（形状 / 改参不支持）→ wait 回到 `open`（撤销本次 resolution、保留收据为失败），
+     原样返回该 `4xx`；
+   - 唤醒中 / 网络失败 → `202 {…,"delivery":"queued"}`，交给投递器；之后若 runtime 拒绝，wait 回到
+     `open` 并在请求对象 `pendingInputs[].lastRejection` 暴露原因（SSE 推送，§10 Q3）。
+6. 不带 `target` 的 `message`（v2 §6 排队注入）不是 wait 解决，按 cancel 的方式同步代理（需唤醒）。
+
+### 5.2 子调用（`subagent_call`）
+
+wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
+
+1. 解析别名（H）：过渡期查静态白名单（§10 Q5），`AgentConfigRevision` 落地后改查 revision 别名表。
+   不通过 → 直接 `open→resolved(error, code:"forbidden")`。
+2. 环/深度：目标 `agent_id ∈ parent.call_path ∪ {parent.agent_id}` → `error cycle`；
+   `call_depth+1 > MaxCallDepth`（默认 5）→ `error depth_exceeded`。扇出与预算由 5.1 补充，
+   本文只预留 `error code:"budget_exceeded"`。
+3. 插入子请求：`origin='subagent'`，`request_id = "sub:" + parent_wait.id`；**子请求身份是
+   `parent_wait_id`**（唯一索引），`request_id` 只是展示用。`INSERT … ON CONFLICT (parent_wait_id) DO NOTHING`
+   后读回校验 lineage；若 `request_id` 撞上租户自建的同名请求（`requests_agent_key`），**不复用**，
+   改用 `"sub:" + parent_wait.id + ":" + 随机后缀` 重试（`/v1` 不保留该前缀，§10 Q10）。
+   `parent_request_id / root_request_id / parent_wait_id / call_depth / call_path` 写死；`aggregate_id`
+   取值见 §10 Q4。走既有 outbox → dispatcher 路径。
+4. wait 写 `child_request_id`，保持 `open`。
+5. **子请求终态**：经 I6 `SettleRequest`，在子请求置 `completed|failed` 的同一事务内对父 wait
+   `open→resolved`：`completed` → `result {output: answer, usage}`；`failed` →
+   `error {code: "cancelled"|"failed", message}`。所有终态写入方都走它，不只 reconciler。
+6. **取消级联（持久化意图，不做同步调用链）**：
+   - 父请求被 cancel / 终态 / 父 wait void：给子请求写 `cancel_requested_at`；
+   - 父 wait 超时：父 wait `resolved(error expired)`（**不是** void），子请求写取消意图；
+   - **取消器**（新扫描，`agent_requests_cancel` 索引）推进取消意图：
+     - `queued`：在 dispatcher 领取所用的同一行锁下直接置 `failed(cancelled)`；dispatcher 领取时
+       也检查 `cancel_requested_at`，已置则不派发。这样「dispatcher 已读到 queued、随后父被取消」也会
+       在派发前或派发后被收敛（派发后即落入下一条）；
+     - `admitted`：唤醒（若休眠）→ runtime `cancel` → 等 reconciler 观测终态；失败退避重试，超过
+       `CONTROL_CANCEL_MAX_ATTEMPTS` 后 `SettleRequest(failed, cancel_unconfirmed)`。
+   - 子请求进入终态又经 `SettleRequest` 给孙请求写意图，递归。
+   - 租户对 `queued` 子请求调 `POST /v1/requests/:id/cancel` 目前返回 `409`（`api-contract.md` §7）；
+     内部取消不走这个端点，因此不受影响。
+
+### 5.3 事件（`event`）
+
+- `source:"timer"`：`deadline_at = min(at, 创建+TTL, expiresAt)`。超时扫描在**同一条件更新**里按
+  「哪个截止先到」选结果：`at` 最早（或并列）→ `resolved(result {output:{source:"timer",firedAt}},
+  source:'timer')`；否则 → `error expired`。因此不会出现「计时器本该成功却被判过期」。
+- `source:"webhook"`：新增租户端点 `POST /v1/events`（additive）`{key, payload}`：按 `(tenant_id, key)`
+  把所有 `open` 的 event wait 条件更新为 `resolved(result {output: payload})`，返回
+  `{"matched": n}`。`payload` 上限 64 KiB。事件早于 wait 登记到达时不缓存（§10 Q6）。
+- 未知 `source` → 观测时直接 `resolved(error, code:"unsupported")`。
+
+### 5.4 超时（F）
+
+- TTL：平台默认 `CONTROL_WAIT_DEFAULT_TTL=168h`；按 kind 覆盖 `CONTROL_WAIT_TTL_<KIND>`
+  （审批建议 24h、event 30d）。Agent 级覆盖随 `AgentConfigRevision`（4.7），本文不加列。
+- `deadline_at = min(created_at + TTL(kind), runtime expiresAt)`；控制面取较早者（v2 §4.2）。
+- 扫描器：`SELECT … WHERE state='open' AND deadline_at <= now() FOR UPDATE SKIP LOCKED LIMIT n`，
+  条件更新为 `resolved(error {code:"expired"}, source:'timeout')`（timer 例外见 §5.3）。对**每种** kind
+  都投递 `error expired`；`tool_approval` 收到 `error` 的语义由 runtime 定为「不执行工具、以工具错误
+  结果继续」（3.2 §2.5，fail-closed）。`subagent_call` 超时同时给子请求写取消意图。
+- 投递永久失败（runtime `404 submission not found`、`400` 形状错误、超过
+  `CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS`）：同一事务内 wait → `void`、记 `last_error`，**并给请求写
+  取消意图**（`cancel_reason='wait_delivery_failed'`）。之后由取消器（§5.2 第 6 条）负责唤醒、取消与
+  有界失败收敛，请求不会因 wait 被 void 而永远停在 `admitted`。审计 `failure`。
+
+### 5.5 ConfigRevision 与 Policy Hook 挂点
+
+- `config_revision`：`subject_ref = revision id`，解决 `activate|reject`，处理器调用 4.7 的激活逻辑；
+  投递目标不是 runtime，因此 `delivering` 阶段由处理器决定（同样租约 + 幂等）。
+- `policy_decision`：`subject_ref = 被拦截动作 id`，解决 `activate|deny`（允许 / 拒绝），处理器把
+  暂存的原动作继续执行或以 `403` 语义丢弃。webhook 回调协议由 4.8 定义。
+- 两者复用超时扫描、首写胜出、审计、租约；差别只在处理器注册表
+  `map[subject_type]ResolutionHandler{ Deliver(ctx, wait) error }`。
+
+## 6. 与 Actor 休眠 / reconciler 的配合（R1、R2）
+
+- **观测**：reconciler 对 admitted 请求调用 `GET /submissions/:id`，在既有终态判定前处理
+  `state:"interrupted"` 与 `pendingInputs`（I4 对账），并写 `runtime_state`。
+- **空闲判定**（替换 `ListIdleActive` 的 NOT EXISTS）：
+
+  ```sql
+  AND NOT EXISTS (SELECT 1 FROM vela.agent_requests r
+                  WHERE r.binding_id = ab.active_binding_id
+                    AND (r.status = 'queued'
+                         OR (r.status = 'admitted' AND COALESCE(r.runtime_state,'') <> 'interrupted')
+                         OR r.cancel_requested_at IS NOT NULL
+                         OR EXISTS (SELECT 1 FROM vela.request_waits w
+                                    WHERE w.request_uuid = r.id AND w.state IN ('resolved','delivering'))))
+  ```
+
+  即：全部 admitted 都在等待，且没有待投递的决策、没有取消意图。runtime `prepare-sleep` 仍是最终闸门
+  （v2 §4.7：有 running 即 409）。
+- **休眠栅栏**（`ListIdleActive` 只是候选，不是栅栏）：aggregate 新增中间态 `suspending`
+  （`aggregate_bindings.state` CHECK 需扩展）。
+  1. 休眠方：`UPDATE … SET state='suspending' WHERE state='active' AND active_binding_id=$b AND
+     last_activity_at IS NOT DISTINCT FROM $seen AND <上面的空闲谓词>`，0 行即放弃；
+  2. 成功后才调 `prepare-sleep` → 外部 suspend → `suspending→suspended`；任一步失败 → `suspending→active`；
+  3. 投递方 / dispatcher / 取消器在调用 runtime **之前**执行 `UPDATE … SET last_activity_at=now()
+     WHERE state='active' AND active_binding_id=$b`：1 行 → 继续；0 行（`suspending|suspended`）→ 退避，
+     `suspended` 时调 `ResumeAggregate`，`suspending` 时等其落定。
+  两边竞争同一 aggregate 行锁，因此「刚选中休眠、另一副本开始投递」只会有一方胜出。
+  `suspending` 复用 `aggregate_bindings.lease_owner/lease_expires_at`；租约超时（崩溃）由新增的回收
+  扫描（仿 `ReclaimExpiredProvisioning`）恢复为 `active` 并重新判定。
+- **休眠后的轮询**：aggregate `state IN ('suspending','suspended')` 且请求 `runtime_state='interrupted'`
+  时 reconciler **不轮询**、不分组调用 `Ready`、不计 unknown submission——这一过滤放在分组 `Ready`
+  **之前**。唤醒只由投递器 / 取消器触发。
+- **投递顺序**（v2 §4.7）：栅栏 touch → `ResumeAggregate` → `Ready`（等 readyz + harness 校验）→
+  `POST /submissions/:id/input`。shared Agent 不休眠，直接 `Ready` → 投递。
+- **`last_activity_at`**：观测轮询不刷新；栅栏 touch 与投递成功都刷新（避免刚唤醒就被判空闲）。
+- **删除**：`ClaimAggregateDeleting` 已拒绝存在 `admitted` 请求的 aggregate，挂起请求因此会阻塞
+  删除；删除流程需先对这些请求写取消意图（4.4c 一并处理）。
+
+## 7. 租户 API 与 Console（additive）
+
+- 请求对象新增可选字段（`status` 保持 `admitted`）：
+  - `waiting`：boolean，存在 `open` wait 时为 `true`；
+  - `pendingInputs`：`open` 的 `submission_input` wait 的 `display`（展示快照）+ 控制面补充的
+    `deadlineAt`、`childRequestId`（子调用时）。列表接口只给 `waiting`，详情给 `pendingInputs`。
+  - 子请求额外带 `parentRequestId`。
+- SSE：既有 SSE 以 `requestVersion = updated_at + status` 判定是否推送（`internal/api/api.go:643`），
+  只发 NOTIFY 不会产生新快照。因此**每次租户可见的 wait 变化**（open / resolved / accepted / void /
+  lastRejection）都在同一事务内 `UPDATE agent_requests SET updated_at = clock_timestamp()`（既有
+  `agent_requests_notify` 触发器随之发通知），`Last-Event-ID` 重连也能拿到新快照。4.3 需加
+  「仅 wait 变化时重连」的测试。`event: progress` 原样透传 runtime 的 `pendingInputs`。
+- 新端点：`POST /v1/requests/:id/input`（§5.1）、`POST /v1/events`（§5.3）。cookie 会话写操作要求
+  `X-CSRF-Token`（沿用）。
+- Console：按 `features.approvals` 渲染待审批卡片（approve / reject / 改参）；`subagent_call` / `event`
+  只读展示，`subagent_call` 链接到子请求。
+- 审计：`request.wait.open`、`request.input`（tenant/agent/request/actor/submission/kind/target/source，
+  不含 payload）、`request.wait.expired`、`request.wait.delivery`（结果 + 尝试次数）。
+
+## 8. 多副本与故障
+
+- 所有扫描（超时、投递、取消）用 `FOR UPDATE SKIP LOCKED` + `lease_expires_at`；租约过期的
+  `delivering` 视同 `resolved` 重新领取，并 `claim_gen++`。无需 leader 选举。
+- **栅栏**：投递结果（`accepted` / 退避 / `void`）写回都带 `WHERE claim_gen=$gen AND state='delivering'`；
+  旧 worker 在被接管或 wait 被 cancel 后才返回，其写回影响 0 行并被丢弃。runtime 侧同 key 去重保证
+  两个 worker 都投递了也只生效一次。
+- 控制面崩溃于「runtime 已受理、未标记 accepted」之间：重启后重投同一 `cpw:<id>`，runtime 返回
+  同一 `inputId`（I2）。
+- runtime 崩溃 / Actor 被回收：pending 是 durable 的（3.2 保证），wake 后 `GET` 一致，I4 对账恢复。
+  若 runtime 丢失了 submission，reconciler 既有 unknown-submission 规则让请求失败，wait 随之 `void`。
+- 子请求派发与 wait `open` 同事务，避免「父等子但子不存在」。
+
+## 9. 实现拆分建议（批次 4）
+
+| 任务 | 内容 | 依赖 |
+| --- | --- | --- |
+| 4.4a | 迁移 014（§3）+ store/sqlc + reconciler 有序对账（I4）+ `runtime_state` + `SettleRequest`（I6） | 4.1/4.2 的 runtime 能返回 `pendingInputs` |
+| 4.4b | 投递器（claim_gen 栅栏）+ 超时扫描 + 取消器 + 处理器注册表 | 4.4a |
+| 4.3 | `POST /v1/requests/:id/input` + 请求对象 `waiting/pendingInputs` + 审计 + SSE 版本 + Console 卡片 | 4.4a/b |
+| 4.4c | 休眠栅栏 `suspending`（§6 R1/R2）+ 删除前取消 + 集成测试：挂起 → 休眠 → 审批 → 唤醒 → 完成；休眠与投递竞争 | 4.4b，3.2 |
+| 4.4d | `POST /v1/events` + timer | 4.4b |
+| 5.1 | 子调用派发、别名、环/深度/扇出/预算、取消级联 | 4.4b |
+
+每项单独 PR，≤500 行；4.4a 的迁移需强评审。
+
+## 10. 决策记录（2026-12-21 已拍板）
+
+### 10.1 决策
+
+| # | 问题 | 决定 |
+| --- | --- | --- |
+| Q1 | 请求状态 | 保持 `status=admitted`，additive 字段 `waiting` / `pendingInputs`；不新增状态值 |
+| Q2 | 控制面存原文 | 允许在 wait 生命周期内存 `display.arguments` / `resolution`，`cleared_at` 清空；审计不落原文。需修订 v2 §11 |
+| Q3 | `/input` 异步 `202` | Actor 可达时同步代理（runtime `4xx` 原样返回）；唤醒中 / 网络失败返回 `202 delivery:"queued"`，被拒后以 `pendingInputs[].lastRejection` + SSE 告知。需在 v2 §4.3 注明 |
+| Q4 | 子请求 `aggregateId` | 继承父请求 |
+| Q5 | 过渡期白名单 | 新表 `vela.agent_subagent_routes(tenant_id, agent_id, alias, target_agent_id)` + admin API，4.7 后由 revision 别名表替代 |
+| Q6 | 事件先于 wait | 不缓存，返回 `matched:0`，调用方重试 |
+| Q7 | 投递永久失败 | wait `void` + 请求取消意图，最终 `failed(wait_delivery_failed)` |
+| Q8 | `resolution` 载荷上限 | 256 KiB（与 3.2 Q1 一致），超出 `413`，大结果走 `artifacts[]` |
+| Q9 | `interrupted` 定义 | 存在未决 pending **且**没有正在执行的工具；否则 `running` + 非空 `pendingInputs` |
+| Q10 | `sub:` id 冲突 | 冲突时加随机后缀；子请求身份 = `parent_wait_id`；`/v1` 不保留前缀 |
+
+### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
+
+- `runtime-protocol-v2.md` §11：数据隐私条款改为「durable 登记以 runtime 为权威；控制面可在 wait
+  生命周期内镜像用于展示与重投，终结即清空；审计不落原文」（Q2）。
+- §4.1 / §4.7：写明 Q9 的 `interrupted` 定义。
+- §4.2：`/input` `payload` ≤256 KiB，超出 `413`（Q8 / 3.2 Q1）。
+- §4.3：控制面 `/input` 允许 `202 delivery:"queued"` 及 `lastRejection`（Q3）。
+- §4.5 / §4.1：`subagent_call` 的 `arguments` 上限放宽到 64 KiB（3.2 Q6）。
+- `api-contract.md`：请求对象 additive 字段 `waiting` / `pendingInputs` / `parentRequestId`；
+  新端点 `POST /v1/requests/:id/input`、`POST /v1/events`（Q1）。
