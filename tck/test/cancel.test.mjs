@@ -84,9 +84,9 @@ async function runGroup2(t, adapter) {
       assert.deepEqual(second.body, { submissionId: id, cancel: { state: "settled" } });
     });
 
-    await sub("in-flight cancel settles unanswered/aborted", async () => {
+    await sub("in-flight cancel settles unanswered/aborted", async (subT) => {
       if (runtime.external) {
-        t.skip("in-flight cancel requires the TCK mock LLM to hold a run open");
+        subT.skip("in-flight cancel requires the TCK mock LLM to hold a run open");
         return;
       }
       const before = mock.calls.length;
@@ -117,9 +117,9 @@ async function runGroup2(t, adapter) {
       assert.deepEqual(repeated.body, { submissionId: id, cancel: { state: "settled" } });
     });
 
-    await sub("concurrent duplicate cancel is idempotent and prepare-sleep succeeds", async () => {
+    await sub("concurrent duplicate cancel is idempotent and prepare-sleep succeeds", async (subT) => {
       if (runtime.external) {
-        t.skip("concurrent cancel and prepare-sleep require a TCK-spawned runtime");
+        subT.skip("concurrent cancel and prepare-sleep require a TCK-spawned runtime");
         return;
       }
       const before = mock.calls.length;
