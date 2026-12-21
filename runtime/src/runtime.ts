@@ -35,6 +35,7 @@ import {
 } from "./protocol.js";
 import {
   acceptsInputKind,
+  callIdFromTaskInput,
   createPendingExtension,
   derivePendingInputs,
   invalidatePendingInputs,
@@ -292,6 +293,7 @@ export class ProgressFeed {
       this.emit(live ?? ({} as Readonly<LiveState>));
       if (this.terminal) {
         await this.pendingEmission;
+        invalidatePendingInputs(this.h, this.submissionId);
         await this.finish(false);
         return;
       }
@@ -844,7 +846,10 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
-      if (record.status !== "done" && record.status !== "unanswered") {
+      if (record.status === "done" || record.status === "unanswered") {
+        // Terminal submissions never expose pending again; release the derived-pending cache entry.
+        invalidatePendingInputs(h, id);
+      } else {
         const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
         if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
       }
@@ -898,18 +903,21 @@ export class AgentRuntime {
       // abort can take as long as the in-flight tool allows, so it must happen outside the
       // runtime lifecycle/admission queue (see `serial` above).
       const plan = await this.serial(async (): Promise<
-        { state: CancelState } | { harness: Harness; taskId: TaskId; sub: Submission }
+        { state: CancelState; harness: Harness } | { harness: Harness; taskId: TaskId; sub: Submission }
       > => {
         const h = this.ready();
         const sub = await h.submission(id as SubmissionId, ctx);
         if (!sub) throw new HttpError(404, "submission not found");
         const record = await sub.status(ctx);
         if (record.status === "done" || record.status === "unanswered") {
-          return { state: "settled" as CancelState };
+          return { state: "settled" as CancelState, harness: h };
         }
         const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
         if (result === "not_found") throw new HttpError(404, "submission not found");
-        if (result !== "already_placed") return { state: result };
+        if (result !== "already_placed") {
+          if (result === "aborted") invalidatePendingInputs(h, id);
+          return { state: result, harness: h };
+        }
         // A placed submission belongs to a live run; abort that run's task so its inputs
         // settle `unanswered` + `reason:"aborted"` (queued withdrawal cannot touch a placed
         // input).
@@ -920,24 +928,29 @@ export class AgentRuntime {
         }
         const latest = await sub.status(ctx);
         if (latest.status === "done" || latest.status === "unanswered") {
-          return { state: "settled" as CancelState };
+          return { state: "settled" as CancelState, harness: h };
         }
         // No live run owns this input (it may have just settled). Never fall back to
         // `conversation.abort()`: that would withdraw unrelated queued submissions.
-        return { state: "already_placed" as CancelState };
+        return { state: "already_placed" as CancelState, harness: h };
       });
-      if ("state" in plan) return plan.state;
+      if ("state" in plan) {
+        if (plan.state === "settled") invalidatePendingInputs(plan.harness, id);
+        return plan.state;
+      }
       try {
         await plan.harness.abortTask(plan.taskId, ctx);
         await plan.harness.waitForTask(plan.taskId, ctx);
       } catch (error) {
         const latest = await plan.sub.status(ctx).catch(() => undefined);
         if (latest && (latest.status === "done" || latest.status === "unanswered")) {
+          invalidatePendingInputs(plan.harness, id);
           return latest.status === "unanswered" && latest.reason === "aborted" ? "already_placed" : "settled";
         }
         throw error;
       }
       const latest = await plan.sub.status(ctx);
+      invalidatePendingInputs(plan.harness, id);
       // A run that completed normally before the abort mark landed is settled, not aborted.
       if (latest.status === "unanswered" && latest.reason === "aborted") return "already_placed";
       if (latest.status === "done" || latest.status === "unanswered") return "settled";
@@ -950,13 +963,66 @@ export class AgentRuntime {
   }
 
   /**
+   * Whether a finished tool task belongs to this submission. Terminal task records carry no
+   * checkpoint/memos, so use the retained ToolCallIndex (submissionIds) first, then the
+   * submission's transcript range as a fallback. Conservative: unknown ownership → false (404).
+   */
+  private async terminalTaskOwnedBySubmission(
+    h: Harness,
+    submissionId: number,
+    record: { conversationId: ConversationId; entry?: unknown; answer?: unknown },
+    taskId: number,
+    callId: string | null,
+    context: Context,
+  ): Promise<boolean> {
+    const index = await h.snapshot(ToolCallIndexDoc, record.conversationId, context);
+    if (Array.isArray(index?.calls)) {
+      const matches = index.calls.filter((entry) =>
+        entry.taskId === String(taskId) || (callId !== null && entry.callId === callId));
+      if (matches.length > 0) return matches.some((entry) => entry.submissionIds.includes(submissionId));
+    }
+    if (callId === null || typeof record.entry !== "number") return false;
+    const conversation = await h.conversation(record.conversationId, context);
+    if (!conversation) return false;
+    const hasAnswer = typeof record.answer === "number";
+    let cursor: Cursor | undefined;
+    let pages = 0;
+    while (pages < 10) {
+      pages += 1;
+      const page = await conversation.entries({
+        minEntryId: record.entry as never,
+        ...(hasAnswer ? { maxEntryId: record.answer as never } : {}),
+        order: "ascending",
+      }, 1000, cursor, context);
+      for (const entry of page.items) {
+        if (!hasAnswer && entry.id !== record.entry && entry.kind === "pi.user") {
+          return false;
+        }
+        if (!AssistantEntry.is(entry)) continue;
+        for (const message of entry.model ?? []) {
+          const content = (message as { content?: unknown }).content;
+          if (!Array.isArray(content)) continue;
+          for (const item of content) {
+            const call = item as { type?: unknown; id?: unknown };
+            if (call.type === "toolCall" && call.id === callId) return true;
+          }
+        }
+      }
+      cursor = page.next;
+      if (cursor === undefined) break;
+    }
+    return false;
+  }
+
+  /**
    * Resolve whether a target id names a Vela pending of this submission that is already resolved
    * (by another `/input` receipt or by cancellation of a pending task). Returns undefined when the
    * target is not a Vela pending of this submission, which maps to 404.
    */
   private async resolvedPendingKind(
     h: Harness,
-    record: { conversationId: ConversationId },
+    submissionId: number,
+    record: { conversationId: ConversationId; entry?: unknown; answer?: unknown },
     target: string,
     receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
     context: Context,
@@ -970,6 +1036,10 @@ export class AgentRuntime {
     if (!task || task.kind !== "pi.tool" || task.conversationId !== record.conversationId) return undefined;
     const status = task.state.status;
     if (status !== "terminal" && status !== "completing") return undefined;
+    const callId = callIdFromTaskInput(task.input);
+    if (!(await this.terminalTaskOwnedBySubmission(h, submissionId, record, task.id, callId, context))) {
+      return undefined;
+    }
     const name = await taskToolCallName(h, task, context);
     if (name === "call_agent") return "subagent_call";
     if (name === "wait_for_event") return "event";
@@ -1006,7 +1076,7 @@ export class AgentRuntime {
         // Target lookup happened first; only a valid Vela pending of this submission that was
         // already resolved can answer 409, everything else (ordinary task, other submission's
         // pending, unknown id) is 404.
-        const resolvedKind = await this.resolvedPendingKind(h, record, target, receipts, ctx);
+        const resolvedKind = await this.resolvedPendingKind(h, id, record, target, receipts, ctx);
         if (resolvedKind === undefined) throw new HttpError(404, "pending input not found");
         if (request.kind === "message" || request.kind === "custom") {
           throw new HttpError(400, `${request.kind} input is not supported`);
@@ -1070,6 +1140,7 @@ export class AgentRuntime {
       if (!sub) throw new HttpError(404, "Unknown submission");
       const record = await sub.status(ctx);
       const terminal = record.status === "done" || record.status === "unanswered";
+      if (terminal) invalidatePendingInputs(h, id);
       return new ProgressFeed(h, sub, record.conversationId, id, terminal);
     });
   }

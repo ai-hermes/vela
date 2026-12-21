@@ -248,7 +248,7 @@ export interface DerivedPendingInput {
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 
-function callIdFromTaskInput(input: unknown): string | null {
+export function callIdFromTaskInput(input: unknown): string | null {
   if (!isPlainObject(input)) return null;
   if (typeof input.callId === "string") return input.callId;
   if (input.kind === "nested" && isPlainObject(input.call) && typeof input.call.id === "string") {
@@ -392,6 +392,7 @@ export function invalidatePendingInputs(harness: Harness, submissionId: number):
   pendingCache.get(harness)?.delete(submissionId);
 }
 
+
 /**
  * Derive the authoritative unresolved `pendingInputs` of one submission from durable task state.
  * Only the submission recorded as owner sees a pending (follow-up submissions merged into the same
@@ -446,6 +447,10 @@ export function derivePendingInputs(
       return out;
     })();
     const entry: PendingCacheEntry = { key, promise };
+    if (!entries.has(submissionId) && entries.size >= 512) {
+      const oldest = entries.keys().next().value;
+      if (oldest !== undefined) entries.delete(oldest);
+    }
     entries.set(submissionId, entry);
     try {
       const value = await promise;

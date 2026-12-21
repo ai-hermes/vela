@@ -687,6 +687,11 @@ test("input target semantics: ordinary task and other-submission pending are 404
     }, 202);
     await actor.waitDone(owner.submissionId);
     await actor.waitDone(followUp.submissionId);
+    // Once call_agent is terminal, its task has no checkpoint/memos; another submission must
+    // still get 404 for that finished pending (ownership checked through tool index/transcript).
+    await actor.api(`/submissions/${followUp.submissionId}/input`, {
+      idempotencyKey: "other-submission-finished", kind: "result", target: pending.id, payload: { output: "x" },
+    }, 404);
   } finally {
     await actor.stop();
   }
