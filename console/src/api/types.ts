@@ -144,6 +144,32 @@ export interface RequestResponse {
   request: Request;
 }
 
+/** Runtime Protocol v2 neutral cancel outcome. */
+export type CancelState = 'aborted' | 'already_placed' | 'settled';
+
+/** `POST /v1/requests/:id/cancel` response: current request plus cancel state. */
+export interface CancelRequestResponse {
+  request: Request;
+  cancel: {
+    state: CancelState;
+  };
+}
+
+/** Static runtime `/capabilities` subset used by capability-gated Console actions. */
+export interface RuntimeCapabilities {
+  protocolVersion?: string;
+  harness?: string;
+  features?: {
+    cancel?: boolean | 'cooperative' | 'abort' | string;
+    [key: string]: unknown;
+  };
+}
+
+/** `GET /v1/requests/:id/capabilities` response. */
+export interface RequestCapabilitiesResponse {
+  capabilities: RuntimeCapabilities;
+}
+
 /**
  * Tool-call history (Runtime Protocol v1), returned by
  * `GET /v1/requests/:id/tools`. The control plane only owns request lookup,

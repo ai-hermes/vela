@@ -153,6 +153,9 @@ test("cancel route: auth, validation, empty body, unknown and terminal idempoten
       JSON.stringify({ reason: "x".repeat(201) }),
       400,
     );
+    // Unicode code-point counting matches the control plane (200 emoji allowed, 201 rejected).
+    await actor.raw("/submissions/999999/cancel", JSON.stringify({ reason: "😀".repeat(200) }), 404);
+    await actor.raw("/submissions/999999/cancel", JSON.stringify({ reason: "😀".repeat(201) }), 400);
 
     // Empty body is accepted and a placed run is aborted cooperatively.
     const first: any = await actor.raw(`/submissions/${submitted.submissionId}/cancel`, undefined, 202);
