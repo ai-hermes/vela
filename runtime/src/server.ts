@@ -13,13 +13,19 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  AdapterUnsupportedError,
   HttpError,
   createAdapterFromEnv,
   mapAdapterError,
   type AdapterHealth,
   type HarnessAdapter,
 } from "./harness/adapter.js";
-import { DEFAULT_AGGREGATE_ID, isValidAggregateId } from "./protocol.js";
+import {
+  CANCEL_REASON_MAX_CHARS,
+  DEFAULT_AGGREGATE_ID,
+  isValidAggregateId,
+  type CancelRequest,
+} from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
 import { workspaceRoot } from "./config.js";
 
@@ -134,7 +140,7 @@ function authorized(req: IncomingMessage) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function body(req: IncomingMessage) {
+async function rawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let length = 0;
   for await (const chunk of req) {
@@ -142,8 +148,35 @@ async function body(req: IncomingMessage) {
     if (length > 65536) throw new HttpError(413, "Body exceeds 64 KiB");
     chunks.push(chunk);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function body(req: IncomingMessage) {
+  const raw = await rawBody(req);
+  try { return JSON.parse(raw); }
   catch { throw new HttpError(400, "Invalid JSON"); }
+}
+
+/** v2 §3.1: strict JSON; empty body or `{}`, optional `reason` ≤200 chars, no unknown fields. */
+async function cancelBody(req: IncomingMessage): Promise<CancelRequest> {
+  const text = await rawBody(req);
+  if (text.length === 0) return {};
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { throw new HttpError(400, "Invalid JSON"); }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "Invalid cancel request");
+  }
+  const record = parsed as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "reason") throw new HttpError(400, `Unknown field: ${key}`);
+  }
+  if (record.reason === undefined) return {};
+  if (typeof record.reason !== "string") throw new HttpError(400, "reason must be a string");
+  if (record.reason.length > CANCEL_REASON_MAX_CHARS) {
+    throw new HttpError(400, `reason must be at most ${CANCEL_REASON_MAX_CHARS} characters`);
+  }
+  return { reason: record.reason };
 }
 
 const SSE_HEADERS = {
@@ -203,6 +236,17 @@ const server = createServer(async (req, res) => {
         });
         result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;
+      } else if (req.method === "POST" && /^\/submissions\/[1-9]\d*\/cancel$/.test(path)) {
+        const id = Number(path.split("/").at(-2));
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        const input = await cancelBody(req);
+        const adapter = readyAdapter();
+        if (typeof adapter.cancel !== "function" || !adapter.capabilities().features.cancel) {
+          throw new AdapterUnsupportedError("not supported");
+        }
+        const cancelled = await adapter.cancel(id, input);
+        status = cancelled.state === "settled" ? 200 : 202;
+        result = { submissionId: id, cancel: { state: cancelled.state } };
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");

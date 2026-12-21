@@ -13,7 +13,7 @@
  * — for `HttpError` — its `status`, instead of importing the seam's error classes.
  */
 
-import type { Capabilities, ToolCallPage } from "../../protocol.js";
+import type { CancelRequest, CancelState, Capabilities, ToolCallPage } from "../../protocol.js";
 import {
   AdapterHttpError,
   BusyError,
@@ -59,6 +59,7 @@ export interface FrameworkCompatibleAdapter {
   health(): AdapterHealth;
   ready(): Promise<void>;
   submit(input: { requestId?: string; aggregateId: string; prompt: string }): Promise<FrameworkSubmission>;
+  cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<FrameworkSubmission | undefined>;
   progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
   toolCalls(submissionId: number, options: { limit: number; cursor?: string }): Promise<ToolCallPage>;
@@ -163,6 +164,17 @@ export function createOpenAIHarnessAdapter(
         // envelope maps to HttpError(400) through the same translation path.
         const result = await spike.submit(input.requestId ?? "", input.prompt, input.aggregateId);
         return { submissionId: result.submissionId, status: "placed" };
+      } catch (error) {
+        translate(error);
+      }
+    },
+
+    async cancel(
+      submissionId: number,
+      cancelOptions?: CancelRequest,
+    ): Promise<{ state: CancelState }> {
+      try {
+        return await spike.cancel(submissionId, cancelOptions);
       } catch (error) {
         translate(error);
       }

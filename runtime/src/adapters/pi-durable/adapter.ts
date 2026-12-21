@@ -8,12 +8,16 @@
 import { randomUUID } from "node:crypto";
 import { databaseConfig, schemaName } from "../../config.js";
 import type { Hold } from "../../deterministic.js";
-import { buildCapabilities, PROTOCOL_HARNESS, type ProtocolCapabilities, type ToolCallPage } from "../../protocol.js";
+import {
+  buildCapabilities, PROTOCOL_HARNESS,
+  type CancelRequest, type ProtocolCapabilities, type ToolCallPage,
+} from "../../protocol.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import {
   AdapterBusyError,
   AdapterNotFoundError,
   HttpError,
+  type AdapterCancelResult,
   type AdapterFactoryOptions,
   type AdapterHealth,
   type AdapterSubmission,
@@ -143,6 +147,12 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   ): Promise<ToolCallPage> {
     try {
       return await this.runtime.listToolCalls(submissionId, options.limit, options.cursor);
+    } catch (error) { translate(error); }
+  }
+
+  async cancel(submissionId: number, options?: CancelRequest): Promise<AdapterCancelResult> {
+    try {
+      return { state: await this.runtime.cancel(submissionId, options) };
     } catch (error) { translate(error); }
   }
 

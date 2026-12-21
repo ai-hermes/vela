@@ -95,7 +95,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
     "thinking": "live",
     "images": false,
     "usage": true,
-    "cancel": false,
+    "cancel": "cooperative",
     "suspend": true,
     "durableResume": true
   }
@@ -108,7 +108,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 **已完成（Phase 1 + Phase 2，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等。共 **37 个本地测试**（mock Chat Completions，无外网即可跑）。
 
-**未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；协议 v2 的 cancel 端点；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。
+**未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。
 
 **待验证（需连真机/Responses 端点）**：Responses 流事件、usage、reasoning 字段细节；`thinking` 在不同模型上的实际可得性；hosted 工具的可观测性；Responses 下 `previousResponseId` / compaction 的隔离影响（本 adapter 不使用）。
 
@@ -342,7 +342,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 - **thinking**：SDK 无独立 `RunReasoningItem` 文本入口的统一保证；归一化流事件 `response.reasoning_summary_text.delta` 与 `reasoning_item` 可提取，**仅 reasoning 模型有**，否则为空（不伪造）。
 - **nested（agent.asTool）**：本 spike **未实现**，capabilities `nestedToolCalls:false`；`parentCallId` 恒 `null`。
 - **handoff**：**未实现**；不产生 `transfer_to_*` 记录。
-- **cancel**：`AbortController` 实测可 abort（`cancelled===true`），但 v1 无 cancel 端点 → capabilities `cancel:false`（v2 候选）。
+- **cancel**：`AbortController` 实测可 abort（`cancelled===true`）；v2 `POST /submissions/:id/cancel` 已接入，capabilities `cancel:"cooperative"`，终态 `unanswered` + `reason:"aborted"`（关停/close 使用不同的 `shutdown` reason，不冒充用户取消）。
 - **suspend / durableResume**：`prepareSleep` 仅在**无 in-flight run**时成功（否则 409）；`RunState` **无法 resume 已完成的 run**，`wake` 遇到持久化 `running` submission 抛 501 → `durableResume:false`。
 - **tracing**：全局 `setTraceProcessors([])` + `setTracingDisabled(true)`，RunConfig 双保险；**不外发**。
 - **approval/HITL、guardrails**：**未实现**；无 approval 交互（工具不需要审批）。
@@ -454,11 +454,11 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `thinking` | `"live"` | 透传 reasoning（仅 reasoning 模型有内容） |
 | `images` | `false` | `read` 只返回文本 |
 | `usage` | `true` | `state.usage` 持久化 |
-| `cancel` | `false` | v1 无端点；SDK `AbortController` 留作 v2 |
+| `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"` |
 | `suspend` | `true` | 仅无 in-flight run 时可 park；否则 409 |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级为 `interrupted`+reason，工具 at-least-once |
 
-**总是缺失**：cancel 端点、approval 交互、一等 handoff、hosted tool 内部细节、
+**总是缺失**：approval 交互、一等 handoff、hosted tool 内部细节、
 嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 
 **控制面/Console 降级**：凭 `features` 隐藏/禁用 cancel 与 approval UI；本 adapter
@@ -500,7 +500,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 1. 框架 agent 接线 `VELA_HARNESS_ADAPTER=openai-agents`，复用共享 server（本 spike 的 `server.ts` 只在 spike 期自包含）。
 2. 接一个真实 Responses/AgentGateway 端点，验证 §0.6「待验证」项，并用它替换 mock 做 e2e。
 3. 阶段 2 持久层迁到外部 PG：实现 `storage.ts` 的 `WorkspaceStore`/`SessionStore`（`openai_*` 表族，与 pi adapter 同 schema 不同表），注入 `OpenAIAdapterOptions.storage`；把「崩溃后同 `requestId` 重放」做成真契约。
-4. 待协议 v2 定义后再做 cancel 端点与 approval 载负（SDK `AbortController` / `interruptions` 已就绪）。
+4. 待协议 v2 定义后再做 approval 载荷与 `/input`（cancel 已接入；SDK `interruptions` 已就绪）。
 
 ---
 

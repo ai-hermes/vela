@@ -42,7 +42,7 @@ function namedError(name: string, status: number | undefined, message: string): 
 function fakeNamedErrorAdapter(harnessId: string): HarnessAdapter {
   return {
     harnessId,
-    capabilities: () => ({ protocolVersion: "1", harness: "openai-agents", features: { ...CAPABILITIES_FEATURES } }),
+    capabilities: () => ({ protocolVersion: "2", harness: "openai-agents", features: { ...CAPABILITIES_FEATURES } }),
     open: async () => ({ state: "ready", harnessId }),
     close: async () => {},
     health: () => ({ state: "ready", harnessId }),
@@ -77,7 +77,7 @@ export function createOpenAIHarnessAdapter(options) {
   const harnessId = options.harnessId;
   return {
     harnessId,
-    capabilities() { return { protocolVersion: "1", harness: "openai-agents", features: {} }; },
+    capabilities() { return { protocolVersion: "2", harness: "openai-agents", features: {} }; },
     async open() { return { state: "ready", harnessId }; },
     async close() {},
     health() { return { state: "ready", harnessId }; },
@@ -113,15 +113,15 @@ test("resolveHarnessAdapterKind: default, trimming, and rejection of unknown val
   );
 });
 
-test("createAdapterFromEnv: default is pi-durable with the frozen v1 capabilities", async () => {
+test("createAdapterFromEnv: default is pi-durable with the v2 capabilities", async () => {
   const created = await createAdapterFromEnv({ harnessId: "unit-pi", env: env(), workspaceRoot: "/tmp/vela-unit" });
   assert.equal(created.harnessId, "unit-pi");
   assert.equal(created.health().harnessId, "unit-pi");
   assert.equal(created.health().state, "closed");
   assert.deepEqual(created.capabilities(), {
-    protocolVersion: "1",
+    protocolVersion: "2",
     harness: "pi-durable",
-    features: { ...CAPABILITIES_FEATURES },
+    features: { ...CAPABILITIES_FEATURES, cancel: "cooperative" },
   });
 });
 
@@ -167,7 +167,7 @@ test("createAdapterFromEnv: openai-agents factory receives the agreed options", 
   let received: Record<string, unknown> | undefined;
   const fake: HarnessAdapter = {
     harnessId: "unit-openai",
-    capabilities: () => ({ protocolVersion: "1", harness: "openai-agents", features: { ...CAPABILITIES_FEATURES } }),
+    capabilities: () => ({ protocolVersion: "2", harness: "openai-agents", features: { ...CAPABILITIES_FEATURES } }),
     open: async () => ({ state: "ready", harnessId: "unit-openai" }),
     close: async () => {},
     health: () => ({ state: "ready", harnessId: "unit-openai" }),

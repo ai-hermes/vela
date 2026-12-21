@@ -13,6 +13,8 @@
  */
 
 import type {
+  CancelRequest,
+  CancelState,
   Capabilities,
   ProtocolObject,
   ToolCallRecord,
@@ -158,6 +160,7 @@ export interface OpenAIHarnessAdapter {
   health(): AdapterHealth;
   ready(): boolean;
   submit(requestId: string, prompt: string, aggregateId?: string): Promise<SubmitResult>;
+  cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<SubmissionStatus>;
   progress(submissionId: number): Promise<ProgressFeed>;
   toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage>;
