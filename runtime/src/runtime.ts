@@ -19,6 +19,8 @@ import { createProductionRegistry } from "./tools.js";
 import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
+  type CancelRequest,
+  type CancelState,
   type ProtocolJson,
   type ProtocolObject,
   type ToolCallDiagnostic,
@@ -638,6 +640,34 @@ export class AgentRuntime {
         return { ...record, answerEntry: answer };
       }
       return record;
+    });
+  }
+
+  /** v2 §3 cancel: withdraw queued input or abort the run holding a placed submission. */
+  cancel(id: number, _options?: CancelRequest): Promise<CancelState> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) throw new HttpError(404, "submission not found");
+      const record = await sub.status(ctx);
+      if (record.status === "done" || record.status === "unanswered") return "settled";
+      const result = await h.abortSubmission(id as SubmissionId, ctx, record.conversationId);
+      if (result === "not_found") throw new HttpError(404, "submission not found");
+      if (result !== "already_placed") return result;
+      // A placed submission belongs to a live run; abort that run's task so its inputs settle
+      // `unanswered` + `reason:"aborted"` (queued withdrawal cannot touch a placed input).
+      const live = await h.snapshot(LiveDoc, record.conversationId, ctx);
+      const run = live?.run;
+      if (run && Array.isArray(run.inputs) && run.inputs.some((input) => Number(input) === id)) {
+        await h.abortTask(run.taskId, ctx);
+        await h.waitForTask(run.taskId, ctx);
+        return "already_placed";
+      }
+      const latest = await sub.status(ctx);
+      if (latest.status === "done" || latest.status === "unanswered") return "settled";
+      const conversation = await h.conversation(record.conversationId, ctx);
+      if (conversation) await conversation.abort(ctx);
+      return "already_placed";
     });
   }
 

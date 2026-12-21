@@ -112,9 +112,9 @@ test("GET /capabilities: auth, exact frozen v1 shape", { timeout: 30000 }, async
     assert.equal(unauthorized.status, 401);
     const capabilities = await actor.api("/capabilities");
     assert.deepEqual(capabilities, {
-      protocolVersion: "1",
+      protocolVersion: "2",
       harness: "pi-durable",
-      features: { ...CAPABILITIES_FEATURES },
+      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative" },
     });
   } finally { await actor.stop(); }
 });

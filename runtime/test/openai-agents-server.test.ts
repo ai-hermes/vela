@@ -97,7 +97,7 @@ test("server maps BusyError to 409 and UnsupportedError to 501", async () => {
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   void workspaceRoot;
   const fake = {
-    capabilities: () => ({ protocolVersion: "1", harness: "openai-agents", features: {} }),
+    capabilities: () => ({ protocolVersion: "2", harness: "openai-agents", features: {} }),
     health: () => ({ state: "ready", harness: "openai-agents", harnessId: "openai-agents" }),
     ready: () => true,
     open: async () => ({ state: "ready", harness: "openai-agents", harnessId: "openai-agents" }),

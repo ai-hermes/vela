@@ -28,7 +28,7 @@ async function collectUntilEnd(adapter: OpenAIHarnessAdapter, submissionId: numb
 test("capabilities honestly declare the SDK adapter's supported subset", () => {
   const adapter = createOpenAIHarnessAdapter({ baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m" });
   const caps = adapter.capabilities();
-  assert.equal(caps.protocolVersion, "1");
+  assert.equal(caps.protocolVersion, "2");
   assert.equal(caps.harness, "openai-agents");
   assert.deepEqual(caps.features, {
     toolCallArguments: "live+history",
@@ -41,7 +41,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     thinking: "live",
     images: false,
     usage: true,
-    cancel: false,
+    cancel: "cooperative",
     suspend: true,
     durableResume: true,
   });

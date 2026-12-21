@@ -6,12 +6,11 @@
  * `docs/runtime-protocol.md`.
  */
 
-export const PROTOCOL_VERSION = "1";
+export const PROTOCOL_VERSION = "2";
 
 /**
  * The version a producer reports once it serves any v2 endpoint (`docs/runtime-protocol-v2.md`).
- * The value is informational; consumers gate on `features`. Producers keep reporting
- * {@link PROTOCOL_VERSION} until a v2 endpoint actually ships.
+ * The value is informational; consumers gate on `features`.
  */
 export const PROTOCOL_VERSION_V2 = "2";
 
@@ -110,7 +109,7 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   thinking: true,
   images: true,
   usage: true,
-  cancel: false,
+  cancel: "cooperative",
   suspend: true,
   durableResume: true,
 };

@@ -17,8 +17,9 @@
  * - tracing is disabled and never exported (decision C①).
  *
  * What it honestly does not do (declared in `capabilities()` and the design doc): nested
- * `agent.asTool` calls, hosted tools, handoffs, approvals/HITL, images, cancel, and exactly-once
- * tool side effects.
+ * `agent.asTool` calls, hosted tools, handoffs, approvals/HITL, images, and exactly-once tool side
+ * effects. Cancel is cooperative: the run `AbortController` is aborted and finalization settles the
+ * submission `unanswered` with `reason:"aborted"`.
  */
 
 import {
@@ -36,7 +37,7 @@ import {
   type RunStreamEvent,
   type Usage,
 } from "@openai/agents";
-import { PROTOCOL_VERSION, type Capabilities, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "../../protocol.js";
+import { PROTOCOL_VERSION, type CancelRequest, type CancelState, type Capabilities, type ProtocolObject, type ToolCallDiagnostic, type ToolCallPage, type ToolCallRecord } from "../../protocol.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -250,6 +251,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   let tail: Promise<unknown> = Promise.resolve();
 
   const live = new Map<number, LiveRun>();
+  const inFlightCancels = new Map<number, Promise<CancelState>>();
 
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = tail.then(fn);
@@ -644,7 +646,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       await finalizeRun(run, {
         status: run.abort.signal.aborted ? "unanswered" : "error",
         answer: null,
-        error: run.abort.signal.aborted ? "run aborted" : messageOf(error),
+        error: run.abort.signal.aborted ? "aborted" : messageOf(error),
       });
     }
   }
@@ -688,7 +690,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         });
       } catch (error) {
         if (run.abort.signal.aborted) {
-          await finalizeRun(run, { status: "unanswered", answer: null, error: "run aborted" });
+          await finalizeRun(run, { status: "unanswered", answer: null, error: "aborted" });
         } else {
           await finalizeRun(run, { status: "error", answer: null, error: messageOf(error) });
         }
@@ -741,7 +743,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           thinking: "live",
           images: false,
           usage: true,
-          cancel: false,
+          cancel: "cooperative",
           suspend: true,
           // A persisted RunState checkpoint can be restored and the run continued (best effort: only
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
@@ -814,6 +816,39 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         run.completion = executeRun(run).catch(() => undefined);
         return { submissionId, requestId };
       });
+    },
+
+    async cancel(submissionId: number, _options?: CancelRequest): Promise<{ state: CancelState }> {
+      const existing = inFlightCancels.get(submissionId);
+      if (existing) return { state: await existing };
+      const pending = (async (): Promise<CancelState> => {
+        const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+        if (conversationId === undefined) throw new NotFoundError();
+        const store = conversationStore(conversationId);
+        const record = await store.findBySubmissionId(submissionId);
+        if (!record) throw new NotFoundError();
+        if (record.status !== "running") return "settled";
+        const run = live.get(submissionId);
+        if (run && !run.ended) {
+          run.abort.abort();
+          await run.completion;
+          return "aborted";
+        }
+        const updated: SubmissionRecord = {
+          ...record,
+          status: "unanswered",
+          answer: null,
+          error: "aborted",
+          updatedAt: now(),
+        };
+        return (await store.updateSubmission(updated, { onlyIfActive: true })) ? "aborted" : "settled";
+      })();
+      inFlightCancels.set(submissionId, pending);
+      try {
+        return { state: await pending };
+      } finally {
+        inFlightCancels.delete(submissionId);
+      }
     },
 
     async status(submissionId: number): Promise<SubmissionStatus> {
