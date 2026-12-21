@@ -490,6 +490,48 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/capabilities:
+    get:
+      tags: [tenant]
+      summary: Read the pinned Actor's static runtime capabilities
+      description: |
+        Additive tenant-authenticated read used by capability-gated Console
+        controls (for example the cancel button checks `features.cancel`).
+        Returns the runtime's static `/capabilities` JSON document without
+        waking/opening the harness. Unknown or cross-tenant requests return
+        `404`; an unavailable Actor/capabilities returns `503`; a runtime that
+        does not expose capabilities returns `501`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Static runtime capabilities document
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capabilities]
+                properties:
+                  capabilities:
+                    type: object
+                    additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '501':
+          description: Runtime does not expose capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/requests/{id}/events:
     get:
       tags: [tenant]

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -390,5 +391,136 @@ func TestCancelAuditsSuccessAndFailureWithoutPrompt(t *testing.T) {
 	if !strings.Contains(logBuffer.String(), `"audit_result":"failure"`) ||
 		!strings.Contains(logBuffer.String(), `"audit_event":"request.cancel"`) {
 		t.Fatalf("missing failure audit event: %s", logBuffer.String())
+	}
+}
+
+type fakeCapabilitiesRuntime struct {
+	*fakeCancelRuntime
+	document json.RawMessage
+	err      error
+}
+
+func (r *fakeCapabilitiesRuntime) CapabilitiesDocument(context.Context) (json.RawMessage, error) {
+	return r.document, r.err
+}
+
+func TestCancelTerminalRequestShortCircuitsWithoutActor(t *testing.T) {
+	request := admittedCancelRequest()
+	request.Status = "completed"
+	runtime := &fakeCancelRuntime{err: errors.New("actor must not be touched")}
+	server := newCancelServer(t, fakeCancelStore{request: request}, fakeCancelResolver{runtime: runtime}, nil)
+	res := doCancelRequest(t, server, request, `{}`, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	body := decodeCancelBody(t, res)
+	cancel, _ := body["cancel"].(map[string]any)
+	if cancel["state"] != "settled" {
+		t.Fatalf("cancel = %#v", body["cancel"])
+	}
+	if runtime.called {
+		t.Fatal("terminal request cancel woke/contacted the Actor")
+	}
+
+	// Even a nil resolver (Actor already gone) still returns idempotent 200 settled.
+	server = newCancelServer(t, fakeCancelStore{request: request}, nil, nil)
+	res = doCancelRequest(t, server, request, `{}`, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("nil resolver status = %d, want 200", res.StatusCode)
+	}
+	body = decodeCancelBody(t, res)
+	cancel, _ = body["cancel"].(map[string]any)
+	if cancel["state"] != "settled" {
+		t.Fatalf("nil resolver cancel = %#v", body["cancel"])
+	}
+}
+
+func TestCancelRuntimeBadRequestMapsTo400(t *testing.T) {
+	request := admittedCancelRequest()
+	runtime := &fakeCancelRuntime{err: fmt.Errorf("%w: reason must be at most 200 characters", actor.ErrCancelInvalid)}
+	server := newCancelServer(t, fakeCancelStore{request: request}, fakeCancelResolver{runtime: runtime}, nil)
+	res := doCancelRequest(t, server, request, `{}`, nil)
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", res.StatusCode)
+	}
+	body := decodeCancelBody(t, res)
+	if body["error"] != "reason must be at most 200 characters" {
+		t.Fatalf("error = %#v", body["error"])
+	}
+}
+
+func TestCancelHarnessConflictMapsTo409(t *testing.T) {
+	request := admittedCancelRequest()
+	runtime := &fakeCancelRuntime{readyErr: fmt.Errorf("%w: requested pi-durable observed openai-agents", actor.ErrHarnessConflict)}
+	server := newCancelServer(t, fakeCancelStore{request: request}, fakeCancelResolver{runtime: runtime}, nil)
+	res := doCancelRequest(t, server, request, `{}`, nil)
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", res.StatusCode)
+	}
+	body := decodeCancelBody(t, res)
+	if body["error"] != actor.ErrHarnessConflict.Error() {
+		t.Fatalf("error = %#v", body["error"])
+	}
+}
+
+func TestRequestCapabilities(t *testing.T) {
+	request := admittedCancelRequest()
+	document := json.RawMessage(`{"protocolVersion":"2","harness":"pi-durable","features":{"cancel":"cooperative"}}`)
+	server := newCancelServer(t, fakeCancelStore{request: request},
+		fakeCancelResolver{runtime: &fakeCapabilitiesRuntime{document: document}}, nil)
+	httpRequest, err := http.NewRequest(http.MethodGet,
+		server.URL+"/v1/requests/"+request.ID.String()+"/capabilities", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpRequest.Header.Set("Authorization", "Bearer tenant-key")
+	res, err := http.DefaultClient.Do(httpRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var body struct {
+		Capabilities struct {
+			Harness  string `json:"harness"`
+			Features struct {
+				Cancel string `json:"cancel"`
+			} `json:"features"`
+		} `json:"capabilities"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Capabilities.Harness != "pi-durable" || body.Capabilities.Features.Cancel != "cooperative" {
+		t.Fatalf("capabilities body = %#v", body)
+	}
+
+	// Runtime without capabilities support → 501; unavailable document → 503.
+	server = newCancelServer(t, fakeCancelStore{request: request},
+		fakeCancelResolver{runtime: &fakeCancelRuntime{}}, nil)
+	httpRequest, _ = http.NewRequest(http.MethodGet, server.URL+"/v1/requests/"+request.ID.String()+"/capabilities", nil)
+	httpRequest.Header.Set("Authorization", "Bearer tenant-key")
+	res, err = http.DefaultClient.Do(httpRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("unsupported capabilities status = %d, want 501", res.StatusCode)
+	}
+
+	server = newCancelServer(t, fakeCancelStore{request: request},
+		fakeCancelResolver{runtime: &fakeCapabilitiesRuntime{err: actor.ErrCapabilitiesUnavailable}}, nil)
+	httpRequest, _ = http.NewRequest(http.MethodGet, server.URL+"/v1/requests/"+request.ID.String()+"/capabilities", nil)
+	httpRequest.Header.Set("Authorization", "Bearer tenant-key")
+	res, err = http.DefaultClient.Do(httpRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable capabilities status = %d, want 503", res.StatusCode)
 	}
 }

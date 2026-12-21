@@ -173,7 +173,9 @@ async function cancelBody(req: IncomingMessage): Promise<CancelRequest> {
   }
   if (record.reason === undefined) return {};
   if (typeof record.reason !== "string") throw new HttpError(400, "reason must be a string");
-  if (record.reason.length > CANCEL_REASON_MAX_CHARS) {
+  // Count Unicode code points (not UTF-16 code units) so emoji/surrogate pairs
+  // use the same "characters" definition as the control plane's rune count.
+  if ([...record.reason].length > CANCEL_REASON_MAX_CHARS) {
     throw new HttpError(400, `reason must be at most ${CANCEL_REASON_MAX_CHARS} characters`);
   }
   return { reason: record.reason };

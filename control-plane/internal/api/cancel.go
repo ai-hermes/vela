@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
@@ -42,6 +43,17 @@ func (a API) cancelRequest(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// Terminal requests are idempotently settled per v2 §3.1. Short-circuit
+	// before touching the Actor: it may already have been suspended/retired,
+	// and a cancel of an completed/failed request must still return 200.
+	if request.Status == "completed" || request.Status == "failed" {
+		a.auditCancelRequest(c, audit.ResultSuccess, request, "settled")
+		c.JSON(http.StatusOK, gin.H{
+			"request": presentRequest(request, false),
+			"cancel":  gin.H{"state": "settled"},
+		})
+		return
+	}
 	if request.ActorSubmissionID == nil {
 		const message = "request has not been submitted to an actor"
 		a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", message)
@@ -66,6 +78,13 @@ func (a API) cancelRequest(c *gin.Context) {
 	// router semantics used elsewhere; a failed wakeup is unavailable, not an
 	// internal error.
 	if err := runtime.Ready(c.Request.Context()); err != nil {
+		if errors.Is(err, actor.ErrHarnessConflict) {
+			a.logger().Warn("actor harness mismatch for cancel",
+				"request_id", request.ID, "submission_id", submissionID, "error", err)
+			a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
+			c.JSON(http.StatusConflict, gin.H{"error": actor.ErrHarnessConflict.Error()})
+			return
+		}
 		a.logger().Warn("actor not ready for cancel",
 			"request_id", request.ID, "submission_id", submissionID, "error", err)
 		a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
@@ -88,6 +107,15 @@ func (a API) cancelRequest(c *gin.Context) {
 				"request_id", request.ID, "submission_id", submissionID, "error", err)
 			a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
 			c.JSON(http.StatusNotImplemented, gin.H{"error": "cancel is not supported"})
+		case errors.Is(err, actor.ErrCancelInvalid):
+			message := strings.TrimPrefix(err.Error(), actor.ErrCancelInvalid.Error()+": ")
+			if message == "" || message == err.Error() {
+				message = "invalid cancel request"
+			}
+			a.logger().Warn("actor runtime rejected cancel request",
+				"request_id", request.ID, "submission_id", submissionID, "error", err)
+			a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
+			c.JSON(http.StatusBadRequest, gin.H{"error": message})
 		case errors.Is(err, actor.ErrSubmissionNotFound):
 			// The tenant request exists; only the Actor no longer knows the
 			// submission (lost/rebuilt/retired). Match tool history: 503.
@@ -112,6 +140,43 @@ func (a API) cancelRequest(c *gin.Context) {
 		"request": presentRequest(request, false),
 		"cancel":  gin.H{"state": result.State},
 	})
+}
+
+// getRequestCapabilities returns the pinned Actor's static /capabilities JSON
+// document for capability-gated Console controls (v2 §10.2). It does not wake
+// the harness; when the Actor/capabilities are unavailable the Console hides
+// optional actions instead of guessing.
+func (a API) getRequestCapabilities(c *gin.Context) {
+	id, ok := requestUUID(c)
+	if !ok {
+		return
+	}
+	request, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
+	if !writeRequestError(c, err) {
+		return
+	}
+	if a.Resolver == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "capabilities are unavailable"})
+		return
+	}
+	runtime, err := a.Resolver.Resolve(c.Request.Context(), request)
+	if err != nil {
+		a.logger().Warn("resolve actor for capabilities", "request_id", request.ID, "error", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "capabilities are unavailable"})
+		return
+	}
+	provider, ok := runtime.(actor.CapabilitiesDocumentRuntime)
+	if !ok {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": "capabilities are not supported"})
+		return
+	}
+	document, err := provider.CapabilitiesDocument(c.Request.Context())
+	if err != nil {
+		a.logger().Warn("read actor capabilities", "request_id", request.ID, "error", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "capabilities are unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"capabilities": document})
 }
 
 // parseCancelBody implements the v2 §3.1 strict body rules while permitting

@@ -85,6 +85,7 @@ func TestClientCancelErrorMapping(t *testing.T) {
 	}{
 		{"not_found", http.StatusNotFound, `{"error":"submission not found"}`, ErrSubmissionNotFound, ErrCancelUnsupported},
 		{"unsupported", http.StatusNotImplemented, `{"error":"not supported"}`, ErrCancelUnsupported, ErrSubmissionNotFound},
+		{"bad_request", http.StatusBadRequest, `{"error":"reason must be at most 200 characters"}`, ErrCancelInvalid, ErrSubmissionNotFound},
 		{"server_error", http.StatusInternalServerError, `{"error":"boom"}`, nil, ErrSubmissionNotFound},
 		{"bad_gateway", http.StatusBadGateway, `{}`, nil, ErrCancelUnsupported},
 	}
@@ -108,6 +109,66 @@ func TestClientCancelErrorMapping(t *testing.T) {
 				t.Fatalf("unexpected sentinel error: %v", err)
 			}
 		})
+	}
+}
+
+func TestClientCancelBadRequestCarriesRuntimeMessage(t *testing.T) {
+	client, _ := newCancelClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"reason must be at most 200 characters"}`))
+	})
+	_, err := client.Cancel(context.Background(), 7, "too long")
+	if !errors.Is(err, ErrCancelInvalid) || !strings.Contains(err.Error(), "reason must be at most 200 characters") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestClientCapabilitiesDocument(t *testing.T) {
+	var gotPath, gotMethod, gotAuth string
+	client, _ := newCancelClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod, gotAuth = r.URL.Path, r.Method, r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"protocolVersion": "2",
+			"harness":         "pi-durable",
+			"features":        map[string]any{"cancel": "cooperative"},
+		})
+	})
+	document, err := client.CapabilitiesDocument(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Harness  string `json:"harness"`
+		Features struct {
+			Cancel string `json:"cancel"`
+		} `json:"features"`
+	}
+	if err := json.Unmarshal(document, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/capabilities" || gotMethod != http.MethodGet || gotAuth != "Bearer actor-secret-token" {
+		t.Fatalf("request = %s %s auth=%q", gotMethod, gotPath, gotAuth)
+	}
+	if parsed.Harness != "pi-durable" || parsed.Features.Cancel != "cooperative" {
+		t.Fatalf("document = %s", document)
+	}
+}
+
+func TestClientCapabilitiesDocumentErrors(t *testing.T) {
+	for _, body := range []struct {
+		status int
+		data   string
+	}{
+		{http.StatusNotFound, `{}`},
+		{http.StatusOK, `not-json`},
+	} {
+		client, _ := newCancelClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(body.status)
+			_, _ = w.Write([]byte(body.data))
+		})
+		if _, err := client.CapabilitiesDocument(context.Background()); !errors.Is(err, ErrCapabilitiesUnavailable) {
+			t.Fatalf("status=%d data=%q error = %v, want ErrCapabilitiesUnavailable", body.status, body.data, err)
+		}
 	}
 }
 

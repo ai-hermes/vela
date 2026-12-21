@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ApiError, cancelRequest, setCSRFTokens } from '../src/api/client.ts';
+import { ApiError, cancelRequest, getRequestCapabilities, setCSRFTokens } from '../src/api/client.ts';
 import type { CancelRequestResponse } from '../src/api/types.ts';
 
 async function withFetchStub<T>(stub: typeof fetch, fn: () => Promise<T>): Promise<T> {
@@ -67,6 +67,32 @@ test('cancelRequest posts to the tenant cancel endpoint with CSRF and optional r
   } finally {
     setCSRFTokens({ tenant: null });
   }
+});
+
+test('getRequestCapabilities fetches the pinned Actor capabilities for capability-gated actions', async () => {
+  const payload = {
+    capabilities: {
+      protocolVersion: '2',
+      harness: 'pi-durable',
+      features: { cancel: 'cooperative' },
+    },
+  };
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  const result = await withFetchStub(fakeFetch, () => getRequestCapabilities('req/1'));
+  assert.deepEqual(result, payload);
+  assert.equal(calls[0].url, '/api/v1/requests/req%2F1/capabilities');
+  assert.equal(calls[0].init?.method, 'GET');
+  assert.equal(calls[0].init?.credentials, 'include');
+  const headers = (calls[0].init?.headers ?? {}) as Record<string, string>;
+  assert.equal(headers.Authorization, undefined);
+  assert.equal(headers['X-CSRF-Token'], undefined);
 });
 
 test('cancelRequest surfaces 409, 501 and 503 as ApiError with the server message', async () => {

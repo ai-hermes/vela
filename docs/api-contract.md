@@ -289,9 +289,11 @@ Runtime Protocol v2 `POST /submissions/:id/cancel` for the request's pinned
 Actor.
 
 Request body is optional and strict JSON: an empty body or `{}`, or
-`{"reason":"<≤200 characters>"}`. Malformed JSON, non-object JSON, unknown
-fields, a non-string `reason`, or a `reason` longer than 200 characters returns
-`400 {"error":"..."}`.
+`{"reason":"<≤200 characters>"}`. Length is counted in Unicode code points
+(matching the runtime). Malformed JSON, non-object JSON, unknown fields, a
+non-string `reason`, or a `reason` longer than 200 characters returns
+`400 {"error":"..."}`. If the runtime itself rejects the body with `400`, the
+control plane propagates that `400` (not `503`).
 
 Success returns the current Request object **without** the full `prompt` (the
 same presentation as list/submit responses) plus the runtime's neutral cancel
@@ -308,16 +310,20 @@ state:
 
 | Status | Condition |
 | --- | --- |
-| `200` | Runtime returned `settled` (the submission was already terminal; idempotent). |
+| `200` | Runtime returned `settled`, or the request is already terminal (`completed`/`failed`): the control plane short-circuits to `{"cancel":{"state":"settled"}}` without waking the Actor. |
 | `202` | Runtime accepted cancel (`aborted` or `already_placed`). |
 | `400` | Invalid request ID or invalid cancel body. |
 | `401` | Missing/invalid tenant credentials. |
 | `403` | Invalid CSRF token on a cookie-authenticated write. |
 | `404` | Unknown or cross-tenant request: `{"error":"request not found"}`. |
-| `409` | Request has not been submitted to an Actor yet (`actorSubmissionId` absent): `{"error":"request has not been submitted to an actor"}`. |
+| `409` | Request has not been submitted to an Actor yet (`actorSubmissionId` absent): `{"error":"request has not been submitted to an actor"}`; or the Actor reports a different `/capabilities.harness` than the Agent's registered adapter: `{"error":"actor harness does not match the requested harnessAdapter"}`. |
 | `501` | The resolved runtime does not expose cancel: `{"error":"cancel is not supported"}`. |
 | `503` | Resolver is unavailable, the Actor cannot be woken/verified, or the runtime call fails: `{"error":"cancel is unavailable"}`. A runtime `404` (the Actor no longer knows the submission) is also mapped to this `503` because the tenant request still exists; this matches the tool-history endpoint. |
 | `429` | Tenant rate limit exceeded (when enabled). |
+
+Cancelling a request that is still `queued` (not yet admitted to an Actor) is
+not supported by this endpoint yet; it returns `409` and is deferred to a
+future task (the runtime cancel protocol only addresses admitted submissions).
 
 Cancel is cooperative / best-effort (v2 §3.2): `202` means the request was
 accepted, not that all side effects have already stopped. The control plane
@@ -332,6 +338,26 @@ Every cancel attempt is audited as `request.cancel` with result
 `success`/`failure` and safe identifiers (`tenant_id`, `agent_id`,
 `request_id`, `submission_id`, `state`). The optional `reason` body, prompts,
 and credentials are never logged.
+
+### New: request capabilities (capability-gated Console controls)
+
+```
+GET /v1/requests/:id/capabilities
+```
+
+Additive tenant-authenticated read returning the pinned Actor's static runtime
+`/capabilities` document, without waking/opening the harness:
+
+```json
+{ "capabilities": { "protocolVersion": "2", "harness": "pi-durable", "features": { "cancel": "cooperative" } } }
+```
+
+- Unknown/cross-tenant request → `404 {"error":"request not found"}`.
+- Resolver/Actor/capabilities unavailable → `503 {"error":"capabilities are unavailable"}`.
+- Runtime does not expose capabilities → `501 {"error":"capabilities are not supported"}`.
+- The Console uses `capabilities.features.cancel` to decide whether to render
+  the cancel button; missing/failed capabilities hide the optional action
+  (fail-closed / degrade, never guess).
 
 ### New: admin lists
 

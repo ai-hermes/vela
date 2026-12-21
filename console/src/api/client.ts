@@ -11,6 +11,7 @@ import type {
   LogoutScope,
   RegisterAgentInput,
   RegisterAgentResponse,
+  RequestCapabilitiesResponse,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
@@ -229,6 +230,17 @@ export function cancelRequest(
     auth: 'tenant',
     body,
   });
+}
+
+/** Fetch the pinned Actor's static capabilities so actions can gate on `features.cancel`. */
+export function getRequestCapabilities(
+  id: string,
+  signal?: AbortSignal,
+): Promise<RequestCapabilitiesResponse> {
+  return apiFetch<RequestCapabilitiesResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/capabilities`,
+    { auth: 'tenant', signal },
+  );
 }
 
 export function listRequests(query: RequestListQuery = {}): Promise<RequestListResponse> {

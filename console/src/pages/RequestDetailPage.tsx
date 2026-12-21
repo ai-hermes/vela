@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
-import { ApiError, cancelRequest, getRequest } from '../api/client';
+import { ApiError, cancelRequest, getRequest, getRequestCapabilities } from '../api/client';
 import {
   isTerminalStatus,
   type CancelState,
@@ -76,6 +76,7 @@ export function RequestDetailPage() {
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState('');
   const [cancelState, setCancelState] = useState<CancelState | null>(null);
+  const [cancelSupported, setCancelSupported] = useState(false);
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -110,6 +111,26 @@ export function RequestDetailPage() {
     void load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  const requestId = request?.id;
+  const requestStatus = request?.status;
+  useEffect(() => {
+    setCancelSupported(false);
+    if (!requestId || requestStatus !== 'admitted') return;
+    const controller = new AbortController();
+    void getRequestCapabilities(requestId, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        const cancel = response.capabilities?.features?.cancel;
+        setCancelSupported(cancel === true || cancel === 'cooperative' || cancel === 'abort');
+      })
+      .catch(() => {
+        // Capability discovery is best-effort: missing/failed capabilities hide
+        // optional actions (fail closed / degrade), never break the page.
+        if (!controller.signal.aborted) setCancelSupported(false);
+      });
+    return () => controller.abort();
+  }, [requestId, requestStatus]);
 
   const onCancel = async () => {
     if (!request || cancelling) return;
@@ -199,7 +220,7 @@ export function RequestDetailPage() {
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {request.status === 'admitted' && (
+              {request.status === 'admitted' && cancelSupported && (
                 <Button
                   size="sm"
                   variant="destructive"

@@ -91,6 +91,8 @@ func TestOpenAPICoversRouterRoutes(t *testing.T) {
 		"/v1/requests":                          {"get"},
 		"/v1/requests/{id}":                     {"get"},
 		"/v1/requests/{id}/tools":               {"get"},
+		"/v1/requests/{id}/capabilities":        {"get"},
+		"/v1/requests/{id}/cancel":              {"post"},
 		"/v1/requests/{id}/events":              {"get"},
 		"/admin/v1/tenants":                     {"get", "post"},
 		"/admin/v1/tenants/{tenantId}/api-keys": {"get", "post"},
