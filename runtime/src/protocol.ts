@@ -112,6 +112,8 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   cancel: "cooperative",
   suspend: true,
   durableResume: true,
+  runUsage: "final",
+  configRevision: "echo",
 };
 
 export function buildCapabilities(harness: string = PROTOCOL_HARNESS): Capabilities {
@@ -327,6 +329,36 @@ export interface ArtifactRef {
 export interface ConfigRef {
   revisionId: string;
   digest: string;
+}
+
+/** §7.3 bounds for the two reference fields; generous for digests while rejecting abuse. */
+export const CONFIG_REF_FIELD_MAX_CHARS = 256;
+
+/**
+ * Validate an optional §7.3 `config` value from a request body. Returns `{}` when absent, the
+ * normalized reference when valid, or a 400-ready error message.
+ */
+export function validateConfigRef(value: unknown): { config?: ConfigRef; error?: string } {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "config must be an object" };
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "revisionId" && key !== "digest") {
+      return { error: `Unknown config field: ${key}` };
+    }
+  }
+  for (const name of ["revisionId", "digest"] as const) {
+    const field = record[name];
+    if (typeof field !== "string" || field.trim() === "") {
+      return { error: `config.${name} must be a non-empty string` };
+    }
+    if (field.length > CONFIG_REF_FIELD_MAX_CHARS) {
+      return { error: `config.${name} must be at most ${CONFIG_REF_FIELD_MAX_CHARS} characters` };
+    }
+  }
+  return { config: { revisionId: record.revisionId as string, digest: record.digest as string } };
 }
 
 /** §5 in-submission agent identity; `id` is the framework agent name (decision E1). */

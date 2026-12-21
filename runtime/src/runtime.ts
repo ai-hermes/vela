@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import {
   AssistantEntry, Harness, LiveDoc, defineDocFamily,
-  type Conversation, type ConversationId, type DocumentWatch, type EnvTarget,
+  type Conversation, type ConversationId, type Cursor, type DocumentWatch, type EntryRecord, type EnvTarget,
   type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type TaskId, type ToolSlot,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
@@ -19,10 +19,13 @@ import { createProductionRegistry } from "./tools.js";
 import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
+  validateConfigRef,
   type CancelRequest,
   type CancelState,
+  type ConfigRef,
   type ProtocolJson,
   type ProtocolObject,
+  type RunUsage,
   type ToolCallDiagnostic,
   type ToolCallPage,
   type ToolCallRecord,
@@ -467,6 +470,89 @@ const AggregateConversationDoc = defineDocFamily({
   checkpointWhen: () => true,
 });
 
+/**
+ * Session-scoped config reference for one submission (v2 §7.3 echo). Keyed by the numeric
+ * submission id as a string; the session document scope partitions by harness id.
+ */
+const SubmissionConfigDoc = defineDocFamily<{ revisionId: string; digest: string }, null>({
+  kind: "vela.submission-config",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ revisionId: "", digest: "" }),
+  checkpointWhen: () => true,
+});
+
+/**
+ * Aggregate per-model usage from a submission's own `pi.assistant` entries (v2 §7.1). Only
+ * counters the provider actually reported are included; unknown optional values stay absent.
+ */
+export function aggregatePiUsage(entries: readonly Pick<EntryRecord, "kind" | "model">[]): RunUsage[] | undefined {
+  type Bucket = {
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    hasCached: boolean;
+    reasoningTokens: number;
+    hasReasoning: boolean;
+    requests: number;
+  };
+  const buckets = new Map<string, Bucket>();
+  for (const entry of entries) {
+    if (!AssistantEntry.is(entry as EntryRecord)) continue;
+    for (const raw of entry.model ?? []) {
+      const message = raw as unknown as Record<string, unknown>;
+      if (message.role !== "assistant") continue;
+      const model = typeof message.model === "string" && message.model.length > 0
+        ? message.model
+        : undefined;
+      const usage = message.usage;
+      if (model === undefined || usage === null || typeof usage !== "object" || Array.isArray(usage)) continue;
+      const u = usage as Record<string, unknown>;
+      if (typeof u.input !== "number" || !Number.isFinite(u.input)
+        || typeof u.output !== "number" || !Number.isFinite(u.output)) continue;
+      let bucket = buckets.get(model);
+      if (!bucket) {
+        bucket = {
+          model,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedInputTokens: 0,
+          hasCached: false,
+          reasoningTokens: 0,
+          hasReasoning: false,
+          requests: 0,
+        };
+        buckets.set(model, bucket);
+      }
+      bucket.requests += 1;
+      bucket.inputTokens += u.input;
+      bucket.outputTokens += u.output;
+      if (typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead) && u.cacheRead > 0) {
+        bucket.cachedInputTokens += u.cacheRead;
+        bucket.hasCached = true;
+      }
+      if (typeof u.reasoning === "number" && Number.isFinite(u.reasoning)) {
+        bucket.reasoningTokens += u.reasoning;
+        bucket.hasReasoning = true;
+      }
+    }
+  }
+  if (buckets.size === 0) return undefined;
+  return [...buckets.values()].map((bucket) => {
+    const usage: RunUsage = {
+      model: bucket.model,
+      inputTokens: bucket.inputTokens,
+      outputTokens: bucket.outputTokens,
+    };
+    if (bucket.hasCached) usage.cachedInputTokens = bucket.cachedInputTokens;
+    if (bucket.hasReasoning) usage.reasoningTokens = bucket.reasoningTokens;
+    usage.requests = bucket.requests;
+    return usage;
+  });
+}
+
 export class AgentRuntime {
   private pool?: PostgresStoragePool;
   private harness?: Harness;
@@ -574,9 +660,18 @@ export class AgentRuntime {
     return this.harness;
   }
 
-  submit(requestId: string, prompt: string, aggregateId: string = DEFAULT_AGGREGATE_ID) {
+  submit(
+    requestId: string,
+    prompt: string,
+    aggregateId: string = DEFAULT_AGGREGATE_ID,
+    config?: ConfigRef,
+  ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
+      if (config !== undefined) {
+        const checked = validateConfigRef(config);
+        if (checked.error !== undefined) throw new HttpError(400, checked.error);
+      }
       const h = this.ready();
       const conversation = aggregateId === DEFAULT_AGGREGATE_ID
         ? await h.root(ctx)
@@ -584,6 +679,17 @@ export class AgentRuntime {
       const sub = await conversation.submit({
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       }, ctx);
+      if (config !== undefined) {
+        const key = String(sub.id);
+        const existing = await h.snapshot(SubmissionConfigDoc, key, ctx);
+        if (existing === undefined) {
+          await h.commit(async (tx) => {
+            const doc = await tx.doc(SubmissionConfigDoc, key, null);
+            doc.revisionId = config.revisionId;
+            doc.digest = config.digest;
+          }, ctx);
+        }
+      }
       // submit resolves after durable admission; no wait for the model here.
       return { submissionId: sub.id, requestId };
     });
@@ -636,11 +742,45 @@ export class AgentRuntime {
       const sub = await h.submission(id as SubmissionId, ctx);
       if (!sub) throw new HttpError(404, "Unknown submission");
       const record = await sub.status(ctx);
+      const storedConfig = await h.snapshot(SubmissionConfigDoc, String(id), ctx);
+      const config = storedConfig && storedConfig.revisionId && storedConfig.digest
+        ? { revisionId: storedConfig.revisionId, digest: storedConfig.digest }
+        : undefined;
+      const out: Record<string, unknown> = {
+        ...record,
+        ...(config === undefined ? {} : { config }),
+      };
       if (record.status === "done" && record.type === "input") {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);
-        return { ...record, answerEntry: answer };
+        out.answerEntry = answer;
       }
-      return record;
+      if ((record.status === "done" || record.status === "unanswered")
+        && record.type === "input" && record.entry !== undefined) {
+        const conversation = await h.conversation(record.conversationId, ctx);
+        if (conversation) {
+          const query = record.status === "done" && record.answer !== undefined
+            ? { minEntryId: record.entry, maxEntryId: record.answer, order: "ascending" as const }
+            : { minEntryId: record.entry, order: "ascending" as const };
+          const entries: EntryRecord[] = [];
+          let cursor: Cursor | undefined;
+          let stopped = false;
+          do {
+            const page = await conversation.entries(query, 1000, cursor, ctx);
+            for (const entry of page.items) {
+              // An unanswered submission has no answer id; its run stops at the next user turn.
+              if (record.status === "unanswered" && entry.id !== record.entry && entry.kind === "pi.user") {
+                stopped = true;
+                break;
+              }
+              entries.push(entry);
+            }
+            cursor = page.next;
+          } while (cursor !== undefined && !stopped);
+          const usage = aggregatePiUsage(entries);
+          if (usage !== undefined) out.usage = usage;
+        }
+      }
+      return out;
     });
   }
 

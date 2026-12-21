@@ -16,7 +16,9 @@ import type {
   CancelRequest,
   CancelState,
   Capabilities,
+  ConfigRef,
   ProtocolObject,
+  RunUsage,
   ToolCallRecord,
   ToolCallContent,
   ToolCallPage,
@@ -105,7 +107,8 @@ export interface SubmissionRecord {
   status: SubmissionState;
   answer: string | null;
   error: string | null;
-  usage?: ProtocolObject;
+  usage?: RunUsage[];
+  config?: ConfigRef;
   model: string;
   api: OpenAIAdapterApi;
   createdAt: number;
@@ -159,7 +162,12 @@ export interface OpenAIHarnessAdapter {
   close(): Promise<void>;
   health(): AdapterHealth;
   ready(): boolean;
-  submit(requestId: string, prompt: string, aggregateId?: string): Promise<SubmitResult>;
+  submit(
+    requestId: string,
+    prompt: string,
+    aggregateId?: string,
+    config?: ConfigRef,
+  ): Promise<SubmitResult>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<SubmissionStatus>;
   progress(submissionId: number): Promise<ProgressFeed>;
