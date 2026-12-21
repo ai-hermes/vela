@@ -1,6 +1,7 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 已实测**（`@openai/agents@0.24.0`，分支 `feat/openai-adapter-phase2`；Phase 1 spike 见 `spike/openai-agents-adapter`）。
+状态：**Phase 2 + v2 cancel 已合并**（`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，
+Phase 1 spike 见 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57）。
 实现位于 `runtime/src/adapters/openai-agents/`，适配器专属测试位于
 `runtime/test/openai-agents-*.test.ts`（本地 mock Chat Completions，无外网即可跑），并导出
 `createOpenAISpikeHarnessAdapter(options)`（原 spike 工厂）与
@@ -106,7 +107,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 ### 0.6 完成 / 未完成 / 待验证
 
-**已完成（Phase 1 + Phase 2，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等。共 **37 个本地测试**（mock Chat Completions，无外网即可跑）。
+**已完成（Phase 1 + Phase 2，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）。共 **37 个本地测试**（Phase 2 基线；v2 cancel 另有 `runtime/test/cancel.test.ts`，mock Chat Completions，无外网即可跑）。
 
 **未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；approval/HITL；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。
 
@@ -471,7 +472,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 
 | 候选 | 动机 | 兼容策略 |
 | --- | --- | --- |
-| `POST /submissions/:id/cancel`（或 `PUT state=cancel`） | SDK `AbortSignal` 原生可取消；v1 只有 suspend/resume | additive 端点；`features.cancel` 门控 |
+| `POST /submissions/:id/cancel`（或 `PUT state=cancel`） | SDK `AbortSignal` 原生可取消；v1 只有 suspend/resume | additive 端点；`features.cancel` 门控；**已实现**（v2 §3，`cancel:"cooperative"`） |
 | approval/human-in-the-loop 载荷 | `interruptions` + `state.approve/reject({message})`；v1 suspend/resume 无载荷 | 扩展 `resume`/新增 `POST /submissions/:id/input`（统一注入用户输入/审批决策）；additive |
 | 一等 handoff 记录 | `RunHandoffCall/Output` 有 source/target agent；现协议只能塞 `details` | `ToolCallRecord.kind` 增加 `"handoff"` 枚举值，或新增 `agent` 字段；additive |
 | `agent` 身份字段 | 多 agent 图中的 produced-by 信息 | `ToolCallRecord` 增 `details.agent`；additive |
