@@ -137,7 +137,7 @@ export function codingHardeningExtension(): Extension {
 export interface ProductionRegistryOptions {
   /** Tool names configured in `VELA_APPROVAL_TOOLS` (approval gate policy). */
   approvalTools?: readonly string[];
-  /** Unified `VELA_DURABLE_PENDING` switch (default false): park tools + approval gate. */
+  /** Unified `VELA_DURABLE_PENDING` switch (default true): park tools + approval gate. */
   durablePending?: boolean;
 }
 

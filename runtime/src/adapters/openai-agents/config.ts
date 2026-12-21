@@ -38,7 +38,7 @@ export interface ResolvedConfig {
   instructions: string;
   /** `VELA_APPROVAL_TOOLS`: comma-separated local tools that require approval. */
   approvalTools: string[];
-  /** Internal durable-pending switch; capabilities stay false until 4.2b flips them. */
+  /** Durable-pending switch (`VELA_DURABLE_PENDING`; defaults to on, explicit opt-out supported). */
   durablePending: boolean;
 }
 
@@ -113,13 +113,13 @@ function parseBoolean(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
-/** Test/4.2b switch for durable pending behaviour before capabilities are flipped. */
+/** Durable-pending switch; defaults to on now that TCK groups 3–5 pass. */
 export function resolveDurablePending(
   explicit: boolean | undefined,
   env: NodeJS.ProcessEnv,
 ): boolean {
   if (explicit !== undefined) return explicit;
-  return parseBoolean(env.VELA_DURABLE_PENDING) ?? false;
+  return parseBoolean(env.VELA_DURABLE_PENDING) ?? true;
 }
 
 /**

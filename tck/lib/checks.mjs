@@ -160,6 +160,49 @@ export function assertToolRecord(record, label = "tool record") {
   }
 }
 
+
+const PENDING_KINDS = new Set(["tool_approval", "clarification", "subagent_call", "event", "custom"]);
+
+/** Validate one §4.1 pendingInputs entry (additive v2 shape). */
+export function assertPendingInput(pending, label = "pending input") {
+  assert.ok(isPlainObject(pending), `${label}: must be an object`);
+  assert.ok(typeof pending.id === "string" && pending.id.length > 0, `${label}: id`);
+  assert.ok(
+    PENDING_KINDS.has(pending.kind),
+    `${label}: kind ${JSON.stringify(pending.kind)}`,
+  );
+  assert.ok(
+    pending.callId === null || typeof pending.callId === "string",
+    `${label}: callId must be string or null`,
+  );
+  assert.ok(typeof pending.name === "string" && pending.name.length > 0, `${label}: name`);
+  assert.ok(isPlainObject(pending.arguments), `${label}: arguments must be an object`);
+  if (pending.summary !== undefined && pending.summary !== null) {
+    assert.equal(typeof pending.summary, "string", `${label}: summary must be string or null`);
+    assert.ok([...pending.summary].length <= 512, `${label}: summary is bounded`);
+  }
+  assert.equal(typeof pending.createdAt, "number", `${label}: createdAt`);
+  assert.ok(
+    pending.expiresAt === null || typeof pending.expiresAt === "number",
+    `${label}: expiresAt must be number or null`,
+  );
+}
+
+export function assertPendingInputs(list, label = "pendingInputs") {
+  assert.ok(Array.isArray(list), `${label} must be an array`);
+  for (const [index, pending] of list.entries()) {
+    assertPendingInput(pending, `${label}[${index}]`);
+  }
+}
+
+/** Join the text parts of a retained ToolCallRecord's neutral output. */
+export function toolOutputText(record) {
+  if (!isPlainObject(record) || !Array.isArray(record.output)) return "";
+  return record.output
+    .map((part) => (isPlainObject(part) && part.type === "text" && typeof part.text === "string" ? part.text : ""))
+    .join("");
+}
+
 export function assertToolPage(page, label = "tools page") {
   assert.ok(isPlainObject(page), `${label}: must be a JSON object`);
   assert.ok(Array.isArray(page.tools), `${label}: tools must be an array`);

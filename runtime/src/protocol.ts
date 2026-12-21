@@ -114,13 +114,32 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   durableResume: true,
   runUsage: "final",
   configRevision: "echo",
+  // v2 §4 durable pending capabilities, measured by the TCK groups 3–5. Adapters that
+  // explicitly disable durable pending omit these instead of advertising behaviour they lack.
+  approvals: "live+decisions",
+  subagentCalls: true,
+  eventWaits: true,
 };
 
-export function buildCapabilities(harness: string = PROTOCOL_HARNESS): Capabilities {
+export interface BuildCapabilitiesOptions {
+  /** Set false for an adapter explicitly running with durable pending disabled. */
+  durablePending?: boolean;
+}
+
+export function buildCapabilities(
+  harness: string = PROTOCOL_HARNESS,
+  options: BuildCapabilitiesOptions = {},
+): Capabilities {
+  const features: CapabilitiesFeatures = { ...CAPABILITIES_FEATURES };
+  if (options.durablePending === false) {
+    delete features.approvals;
+    delete features.subagentCalls;
+    delete features.eventWaits;
+  }
   return {
     protocolVersion: PROTOCOL_VERSION,
     harness,
-    features: { ...CAPABILITIES_FEATURES },
+    features,
   };
 }
 

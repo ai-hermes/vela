@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ConfigError, DEFAULT_INSTRUCTIONS, parseApi, resolveConfig } from "../src/adapters/openai-agents/config.js";
+import {
+  ConfigError,
+  DEFAULT_INSTRUCTIONS,
+  parseApi,
+  resolveConfig,
+  resolveDurablePending,
+} from "../src/adapters/openai-agents/config.js";
 
 test("resolveConfig maps explicit options and defaults to Responses", () => {
   const config = resolveConfig({
@@ -85,4 +91,28 @@ test("parseApi accepts the documented aliases", () => {
   assert.equal(parseApi("chat-completions"), "chat_completions");
   assert.equal(parseApi("openai-completions"), "chat_completions");
   assert.throws(() => parseApi("bogus"), ConfigError);
+});
+
+test("resolveDurablePending defaults on and accepts explicit opt-out", () => {
+  assert.equal(resolveDurablePending(undefined, {}), true);
+  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "" }), true);
+  assert.equal(resolveDurablePending(true, { VELA_DURABLE_PENDING: "0" }), true);
+  assert.equal(resolveDurablePending(false, { VELA_DURABLE_PENDING: "1" }), false);
+  for (const value of ["0", "false", "off", "no"]) {
+    assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }), false, value);
+  }
+  for (const value of ["1", "true", "on", "yes"]) {
+    assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }), true, value);
+  }
+  assert.equal(
+    resolveConfig({ baseURL: "http://x/v1", apiKey: "k", model: "m" }, {}).durablePending,
+    true,
+  );
+  assert.equal(
+    resolveConfig(
+      { baseURL: "http://x/v1", apiKey: "k", model: "m" },
+      { VELA_DURABLE_PENDING: "off" },
+    ).durablePending,
+    false,
+  );
 });

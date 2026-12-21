@@ -298,6 +298,7 @@ test("wake marks an unfinished run with a corrupt RunState as interrupted with a
     api: "chat_completions",
     workspaceRoot,
     stateRoot,
+    durablePending: false,
   });
   try {
     const workspace = new WorkspaceStore(join(stateRoot, "openai-agents"));
@@ -385,6 +386,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
         VELA_LLM_API: "chat_completions",
         VELA_WORKSPACE_ROOT: workspaceRoot,
         VELA_STATE_DIR: stateRoot,
+        VELA_DURABLE_PENDING: "0",
       },
       stdio: ["ignore", "ignore", "inherit"],
     });
@@ -405,6 +407,7 @@ test("wake resumes a crashed run from its RunState checkpoint without repeating 
       api: "chat_completions",
       workspaceRoot,
       stateRoot,
+      durablePending: false,
     });
     await adapter.open();
     await adapter.wake();

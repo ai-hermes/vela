@@ -234,12 +234,15 @@ test("Q6 helper and approval/park env parsing", () => {
   assert.deepEqual(parseApprovalTools(undefined), []);
   assert.deepEqual(parseApprovalTools("  "), []);
   assert.deepEqual(parseApprovalTools(" bash, call_agent ,, "), ["bash", "call_agent"]);
-  assert.equal(parseDurablePending(undefined), false);
-  assert.equal(parseDurablePending(""), false);
+  assert.equal(parseDurablePending(undefined), true);
+  assert.equal(parseDurablePending(""), true);
   assert.equal(parseDurablePending("0"), false);
   assert.equal(parseDurablePending("false"), false);
+  assert.equal(parseDurablePending("off"), false);
+  assert.equal(parseDurablePending("no"), false);
   assert.equal(parseDurablePending("1"), true);
   assert.equal(parseDurablePending("true"), true);
+  assert.equal(parseDurablePending("on"), true);
 });
 
 test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {
@@ -621,6 +624,10 @@ test("VELA_DURABLE_PENDING off: park tools are absent and approval tools fail cl
     VELA_APPROVAL_TOOLS: "bash",
   });
   try {
+    const caps = await actor.api("/capabilities");
+    assert.equal("approvals" in caps.features, false);
+    assert.equal("subagentCalls" in caps.features, false);
+    assert.equal("eventWaits" in caps.features, false);
     const first = await actor.api("/submissions", { requestId: "disabled-1", prompt: "run bash" }, 202);
     const done = await actor.waitDone(first.submissionId);
     assert.equal(done.status, "done");

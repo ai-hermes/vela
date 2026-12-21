@@ -46,7 +46,25 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     durableResume: true,
     runUsage: "final",
     configRevision: "echo",
+    approvals: "live+decisions",
+    subagentCalls: true,
+    eventWaits: true,
   });
+});
+
+test("capabilities omit pending features when durable pending is explicitly disabled", () => {
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    env: { VELA_DURABLE_PENDING: "0" },
+  });
+  const features = adapter.capabilities().features;
+  assert.equal(features.suspend, true);
+  assert.equal(features.cancel, "cooperative");
+  assert.equal("approvals" in features, false);
+  assert.equal("subagentCalls" in features, false);
+  assert.equal("eventWaits" in features, false);
 });
 
 test("prepareSleep while a run is in flight is a 409 BusyError", async () => {
@@ -87,6 +105,7 @@ test("wake degrades an unfinished run with no RunState checkpoint to interrupted
     api: "chat_completions",
     workspaceRoot,
     stateRoot,
+    durablePending: false,
   });
   try {
     // Simulate a process that crashed with an admitted-but-unfinished submission and no checkpoint.

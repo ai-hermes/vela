@@ -192,3 +192,25 @@ test("progress resolves immediately when the signal is already aborted", async (
     await rm(stateRoot, { recursive: true, force: true });
   }
 });
+
+test("framework shim exposes input by default and hides it when durable pending is disabled", () => {
+  const enabled = createOpenAIHarnessAdapter({
+    harnessId: "input-default",
+    env: { VELA_WORKSPACE_ROOT: "/tmp/vela-oa-wiring", VELA_STATE_DIR: "/tmp/vela-oa-state" },
+  });
+  assert.equal(typeof enabled.input, "function");
+  assert.equal(enabled.capabilities().features.approvals, "live+decisions");
+
+  const disabled = createOpenAIHarnessAdapter({
+    harnessId: "input-disabled",
+    env: {
+      VELA_WORKSPACE_ROOT: "/tmp/vela-oa-wiring",
+      VELA_STATE_DIR: "/tmp/vela-oa-state",
+      VELA_DURABLE_PENDING: "0",
+    },
+  });
+  assert.equal(disabled.input, undefined);
+  assert.equal("approvals" in disabled.capabilities().features, false);
+  assert.equal("subagentCalls" in disabled.capabilities().features, false);
+  assert.equal("eventWaits" in disabled.capabilities().features, false);
+});

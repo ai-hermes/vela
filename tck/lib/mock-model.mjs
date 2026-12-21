@@ -53,6 +53,7 @@ export function createMockModelServer(initialScript = null) {
     else if (Array.isArray(script)) turn = script.length > 0 ? script.shift() : {};
     else if (script && typeof script === "object") turn = script;
     else turn = {};
+    if (typeof turn === "function") turn = await turn(call);
     turn = turn ?? {};
 
     if (turn.delayMs) {

@@ -191,6 +191,9 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       durableResume: true,
       runUsage: "final",
       configRevision: "echo",
+      approvals: "live+decisions",
+      subagentCalls: true,
+      eventWaits: true,
     });
   } finally {
     await pi.stop();
