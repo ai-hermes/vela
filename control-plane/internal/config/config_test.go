@@ -357,3 +357,18 @@ func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
 		t.Fatal("zero cancel max attempts accepted")
 	}
 }
+
+func TestSkillRegistryAllowlistAndCredentialsConfig(t *testing.T) {
+	t.Setenv("CONTROL_SKILL_REGISTRY_ALLOWLIST", "registry.example.com, http://127.0.0.1:5000 ,")
+	t.Setenv("CONTROL_SKILL_CREDENTIALS_FILE", "/tmp/credentials.json")
+	t.Setenv("CONTROL_SKILL_CREDENTIALS", `{"reg":{"token":"secret"}}`)
+	cfg := loadDefaults(t)
+	if len(cfg.SkillRegistryAllowlist) != 2 ||
+		cfg.SkillRegistryAllowlist[0] != "registry.example.com" ||
+		cfg.SkillRegistryAllowlist[1] != "http://127.0.0.1:5000" {
+		t.Fatalf("allowlist = %#v", cfg.SkillRegistryAllowlist)
+	}
+	if cfg.SkillCredentialsFile != "/tmp/credentials.json" || cfg.SkillCredentials == "" {
+		t.Fatalf("credentials config = %q / %q", cfg.SkillCredentialsFile, cfg.SkillCredentials)
+	}
+}

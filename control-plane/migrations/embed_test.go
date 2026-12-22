@@ -1,0 +1,42 @@
+package migrations
+
+import (
+	"sort"
+	"strings"
+	"testing"
+)
+
+func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
+	entries, err := Files.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedded := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		embedded = append(embedded, entry.Name())
+	}
+	sort.Strings(embedded)
+	if len(FileNames) != Version {
+		t.Fatalf("len(FileNames) = %d, migrations.Version = %d", len(FileNames), Version)
+	}
+	if len(embedded) != Version {
+		t.Fatalf("embedded *.sql count = %d, migrations.Version = %d", len(embedded), Version)
+	}
+	if len(FileNames) != len(embedded) {
+		t.Fatalf("FileNames count = %d, embedded count = %d", len(FileNames), len(embedded))
+	}
+	for i, name := range FileNames {
+		if embedded[i] != name {
+			t.Fatalf("FileNames[%d] = %q, embedded[%d] = %q", i, name, i, embedded[i])
+		}
+		if _, err := Files.ReadFile(name); err != nil {
+			t.Fatalf("FileNames[%d] %q is not embedded: %v", i, name, err)
+		}
+	}
+	if Version != 18 || FileNames[len(FileNames)-1] != "018_agent_config_revisions.sql" {
+		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[len(FileNames)-1])
+	}
+}

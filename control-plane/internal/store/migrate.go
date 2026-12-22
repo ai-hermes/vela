@@ -42,8 +42,10 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 	if version > migrations.Version {
 		return fmt.Errorf("database schema is newer than this binary")
 	}
-	files := []string{"001_initial.sql", "002_registry.sql", "003_pinned_routes.sql", "004_aggregate_id.sql", "005_drop_legacy.sql", "006_dispatch_retry.sql", "007_request_notify.sql", "008_dedicated_actors.sql", "009_dedicated_phase2.sql", "010_console_sessions.sql", "011_dedicated_phase3.sql", "012_agent_harness_adapter.sql", "013_harness_adapter_names.sql", "014_request_waits.sql", "015_cancel_retry.sql", "016_input_receipts.sql", "017_suspend_fence.sql"}
-	for i, file := range files {
+	for i, file := range migrations.FileNames {
+		if i+1 > migrations.Version {
+			return fmt.Errorf("migration list has %d files, schema version is %d", len(migrations.FileNames), migrations.Version)
+		}
 		if i+1 <= version {
 			continue
 		}

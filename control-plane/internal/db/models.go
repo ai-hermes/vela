@@ -54,6 +54,34 @@ type VelaAgent struct {
 	HarnessAdapter  string             `json:"harness_adapter"`
 }
 
+type VelaAgentConfigRevision struct {
+	ID                 uuid.UUID          `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentID            uuid.UUID          `json:"agent_id"`
+	RevisionID         string             `json:"revision_id"`
+	Digest             string             `json:"digest"`
+	Status             string             `json:"status"`
+	Config             []byte             `json:"config"`
+	CreatedBy          string             `json:"created_by"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	ActivatedAt        pgtype.Timestamptz `json:"activated_at"`
+	RejectedReason     pgtype.Text        `json:"rejected_reason"`
+	RejectedAt         pgtype.Timestamptz `json:"rejected_at"`
+	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
+	MaterializedAt     pgtype.Timestamptz `json:"materialized_at"`
+	MaterializedSkills []byte             `json:"materialized_skills"`
+}
+
+type VelaAgentConfigAlias struct {
+	TenantID      string             `json:"tenant_id"`
+	AgentID       uuid.UUID          `json:"agent_id"`
+	RevisionID    string             `json:"revision_id"`
+	Alias         string             `json:"alias"`
+	TargetAgentID uuid.UUID          `json:"target_agent_id"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
 type VelaAgentRequest struct {
 	ID                    uuid.UUID               `json:"id"`
 	TenantID              string                  `json:"tenant_id"`

@@ -10,4 +10,27 @@ var Initial string
 //go:embed *.sql
 var Files embed.FS
 
-const Version = 17
+// FileNames is the ordered migration list applied by the migrator. It must
+// match the embedded *.sql files one-to-one and its length must equal Version.
+var FileNames = []string{
+	"001_initial.sql",
+	"002_registry.sql",
+	"003_pinned_routes.sql",
+	"004_aggregate_id.sql",
+	"005_drop_legacy.sql",
+	"006_dispatch_retry.sql",
+	"007_request_notify.sql",
+	"008_dedicated_actors.sql",
+	"009_dedicated_phase2.sql",
+	"010_console_sessions.sql",
+	"011_dedicated_phase3.sql",
+	"012_agent_harness_adapter.sql",
+	"013_harness_adapter_names.sql",
+	"014_request_waits.sql",
+	"015_cancel_retry.sql",
+	"016_input_receipts.sql",
+	"017_suspend_fence.sql",
+	"018_agent_config_revisions.sql",
+}
+
+const Version = 18
