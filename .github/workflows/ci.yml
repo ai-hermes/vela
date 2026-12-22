@@ -26,6 +26,7 @@ jobs:
       studio: ${{ steps.scope.outputs.studio }}
       control_plane: ${{ steps.scope.outputs.control_plane }}
       python_sdk: ${{ steps.scope.outputs.python_sdk }}
+      langgraph: ${{ steps.scope.outputs.langgraph }}
       images: ${{ steps.scope.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +68,7 @@ jobs:
           STUDIO: ${{ steps.filter.outputs.studio }}
           CONTROL_PLANE: ${{ steps.filter.outputs.control_plane }}
           PYTHON_SDK: ${{ steps.filter.outputs.python_sdk }}
+          TCK: ${{ steps.filter.outputs.tck }}
         run: |
           set -euo pipefail
           modules=()
@@ -84,6 +86,11 @@ jobs:
             echo "python_sdk=true" >> "$GITHUB_OUTPUT"
           else
             echo "python_sdk=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$FORCE" = true ] || [ "$PYTHON_SDK" = true ] || [ "$TCK" = true ]; then
+            echo "langgraph=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "langgraph=false" >> "$GITHUB_OUTPUT"
           fi
           pick console console "$CONSOLE"
           pick studio studio "$STUDIO"
@@ -167,6 +174,37 @@ jobs:
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
+
+  python-langgraph:
+    name: Python LangGraph adapter (unittest + v2 TCK)
+    needs: changes
+    if: needs.changes.outputs.langgraph == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.10"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned LangGraph dependencies
+        working-directory: sdk/python
+        run: python3 -m pip install -r requirements-langgraph.txt
+
+      - name: Compile packages
+        working-directory: sdk/python
+        run: python3 -m compileall -q vela_runtime_sdk vela_langgraph_adapter
+
+      - name: Unit tests
+        working-directory: sdk/python
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Runtime protocol TCK (LangGraph)
+        run: TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
 
   console:
     name: Console (build, typecheck, test)

@@ -1,0 +1,1066 @@
+"""LangGraph-backed Vela Runtime Protocol v1/v2 adapter.
+
+The adapter owns admission, status, progress, retained tool history, cooperative
+cancel, durable pending/input and sleep/wake. LangGraph supplies the agent loop
+and ``interrupt()``/``Command(resume=...)``; its checkpointer is backed by the
+SDK :class:`StateStore`, so pending/interrupted runs survive process restarts.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping
+
+from langchain_core.messages import HumanMessage
+from langgraph.errors import GraphInterrupt
+from langgraph.types import Command
+
+from vela_runtime_sdk.adapter import AdapterHealth, HarnessAdapter, SubmissionAdmission
+from vela_runtime_sdk.errors import (
+    AdapterBusyError,
+    AdapterNotFoundError,
+    AdapterUnsupportedError,
+    HttpError,
+)
+from vela_runtime_sdk.protocol import (
+    TERMINAL_STATUSES,
+    CancelRequest,
+    CancelResult,
+    Capabilities,
+    InputRequest,
+    InputResult,
+    PendingInput,
+    ProgressSnapshot,
+    SubmitRequest,
+    SubmissionRecord,
+    ToolCallPage,
+    ToolCallRecord,
+    bound_pending_summary,
+    bound_tool_record,
+    build_capabilities,
+    paginate_tool_records,
+    run_state_for,
+    stable_stringify,
+)
+from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
+
+from .checkpoint import StateStoreCheckpointSaver
+from .config import HARNESS_LABEL, LangGraphConfig
+from .graph import RunCancelled, RunShutdown, build_agent_graph
+
+logger = logging.getLogger("vela_langgraph_adapter")
+
+_SUBMISSIONS_NS = "submissions"
+_REQUESTS_NS = "requests"
+_TOOLS_NS = "tools"
+_META_NS = "meta"
+_NEXT_ID_KEY = "nextSubmissionId"
+
+
+def _now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+class _Run:
+    def __init__(self, submission_id: int, prompt: str) -> None:
+        self.submission_id = submission_id
+        self.prompt = prompt
+        self.seq = 0
+        self.text = ""
+        self.thinking = ""
+        self.tools: dict[str, dict[str, Any]] = {}
+        self.executing = False
+        self.ended = False
+        self.cancel_requested = False
+        self.shutdown_requested = False
+        self.cancel_event = threading.Event()
+        self.thread: threading.Thread | None = None
+
+
+class LangGraphAdapter(HarnessAdapter):
+    """Real LangGraph agent adapter implementing the SDK ``HarnessAdapter`` seam."""
+
+    def __init__(
+        self,
+        *,
+        config: LangGraphConfig | None = None,
+        store: StateStore | None = None,
+        env: Mapping[str, str] | None = None,
+        harness_id: str | None = None,
+        harness_label: str | None = None,
+    ) -> None:
+        self._config = config or LangGraphConfig.from_env(env, harness_id=harness_id)
+        if store is None:
+            if self._config.state_dir is not None:
+                store = FileStateStore(self._config.state_dir)
+            else:
+                store = MemoryStateStore()
+        self._store = store
+        self._durable_resume = not isinstance(store, MemoryStateStore)
+        self._harness_label = harness_label or self._config.harness_label or HARNESS_LABEL
+        self._harness_id = self._config.harness_id
+        self._pending_enabled = self._config.durable_pending
+        self._state = "closed"
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._runs: dict[int, _Run] = {}
+        self._saver: StateStoreCheckpointSaver | None = None
+        self._last_ts = 0
+
+    # ------------------------------------------------------------------
+    # Lifecycle / capabilities
+    # ------------------------------------------------------------------
+
+    @property
+    def harness_id(self) -> str:
+        return self._harness_id
+
+    def capabilities(self) -> Capabilities:
+        features: dict[str, Any] = {
+            "toolCallArguments": "live+history",
+            "toolCallDetails": "live+history",
+            "toolCallOutput": "live+history",
+            "nestedToolCalls": False,
+            "toolCallHistory": True,
+            "toolCallPagination": True,
+            "toolCallFullOutput": "none",
+            "thinking": False,
+            "images": False,
+            "usage": True,
+            "cancel": "cooperative",
+            "suspend": True,
+            "durableResume": self._durable_resume,
+            "runUsage": "final",
+            "configRevision": "echo",
+        }
+        if self._pending_enabled:
+            features["approvals"] = "live+decisions"
+            features["subagentCalls"] = True
+            features["eventWaits"] = True
+        return build_capabilities(self._harness_label, features)
+
+    def open(self) -> AdapterHealth:
+        with self._lock:
+            if self._state == "closed":
+                self._config.workspace_root.mkdir(parents=True, exist_ok=True)
+                self._saver = StateStoreCheckpointSaver(self._store)
+                self._state = "ready"
+                self._restore_nonterminal_locked()
+            return self._health_locked()
+
+    def close(self) -> None:
+        threads: list[threading.Thread] = []
+        with self._lock:
+            self._state = "closed"
+            for run in list(self._runs.values()):
+                if run.ended:
+                    continue
+                if not run.cancel_requested:
+                    run.shutdown_requested = True
+                run.cancel_event.set()
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                unresolved = self._unresolved_entries(checkpoint)
+                if run.executing and not unresolved and not run.cancel_requested:
+                    record = self._load_submission_locked(run.submission_id)
+                    if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                        record["status"] = "unanswered"
+                        record["answer"] = None
+                        record["reason"] = "shutdown"
+                        self._save_submission_locked(run.submission_id, record)
+                    if checkpoint is not None:
+                        checkpoint["phase"] = "closed"
+                        self._save_checkpoint_locked(run.submission_id, checkpoint)
+                    run.ended = True
+                    run.executing = False
+                if run.thread is not None:
+                    threads.append(run.thread)
+                self._condition.notify_all()
+        for thread in threads:
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=0.2)
+
+    def health(self) -> AdapterHealth:
+        with self._lock:
+            return self._health_locked()
+
+    def _health_locked(self) -> AdapterHealth:
+        return AdapterHealth(state=self._state, harnessId=self._harness_id)
+
+    def ready(self) -> None:
+        with self._lock:
+            if self._state in ("closed", "sleeping"):
+                self._state = "ready"
+            self._condition.notify_all()
+
+    def prepare_sleep(self) -> None:
+        with self._lock:
+            for run in self._runs.values():
+                if run.ended or run.cancel_requested or run.shutdown_requested:
+                    continue
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                unresolved = self._unresolved_entries(checkpoint)
+                if run.executing and unresolved:
+                    # The graph node registers pending entries just before calling
+                    # interrupt(); wait briefly for the interrupt checkpoint to land so
+                    # prepare-sleep never races the transition into interrupted.
+                    deadline = time.monotonic() + 2.0
+                    while (
+                        run.executing
+                        and not run.cancel_requested
+                        and not run.shutdown_requested
+                        and time.monotonic() < deadline
+                    ):
+                        self._condition.wait(timeout=0.02)
+                if run.executing:
+                    raise AdapterBusyError("Work remains")
+                if unresolved:
+                    # Pure waiting/interrupted run: no tool executing, safe to sleep.
+                    continue
+                if run.thread is not None and run.thread.is_alive():
+                    raise AdapterBusyError("Work remains")
+                phase = checkpoint.get("phase") if isinstance(checkpoint, dict) else None
+                if phase in ("running", "ready_to_resume", "resuming"):
+                    raise AdapterBusyError("Work remains")
+                if phase == "waiting":
+                    continue
+                raise AdapterBusyError("Work remains")
+            self._state = "sleeping"
+
+    def wake(self) -> None:
+        with self._lock:
+            if self._state == "closed":
+                raise AdapterUnsupportedError("cannot wake a closed adapter")
+            self._state = "ready"
+            self._condition.notify_all()
+
+    # ------------------------------------------------------------------
+    # Store helpers (callers hold self._lock)
+    # ------------------------------------------------------------------
+
+    def _next_timestamp_locked(self) -> int:
+        now = int(time.time() * 1000)
+        if now <= self._last_ts:
+            now = self._last_ts + 1
+        self._last_ts = now
+        return now
+
+    def _now_ms(self) -> int:
+        with self._lock:
+            return self._next_timestamp_locked()
+
+    def _load_submission_locked(self, submission_id: int) -> dict[str, Any] | None:
+        value = self._store.get(_SUBMISSIONS_NS, str(submission_id))
+        return value if isinstance(value, dict) else None
+
+    def _save_submission_locked(self, submission_id: int, record: dict[str, Any]) -> None:
+        record["updatedAt"] = self._next_timestamp_locked()
+        self._store.put(_SUBMISSIONS_NS, str(submission_id), record)
+
+    def _load_checkpoint_locked(self, submission_id: int) -> dict[str, Any] | None:
+        value = self._store.load_checkpoint(submission_id)
+        return value if isinstance(value, dict) else None
+
+    def _new_checkpoint(self, submission_id: int, prompt: str) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "phase": "running",
+            "submissionId": submission_id,
+            "prompt": prompt,
+            "pending": [],
+            "receipts": {},
+        }
+
+    def _save_checkpoint_locked(self, submission_id: int, checkpoint: dict[str, Any]) -> None:
+        self._store.save_checkpoint(submission_id, checkpoint)
+
+    @staticmethod
+    def _unresolved_entries(checkpoint: dict[str, Any] | None) -> list[dict[str, Any]]:
+        if not checkpoint:
+            return []
+        pending = checkpoint.get("pending")
+        if not isinstance(pending, list):
+            return []
+        return [
+            entry
+            for entry in pending
+            if isinstance(entry, dict) and entry.get("decision") is None
+        ]
+
+    def _wire_pending(self, checkpoint: dict[str, Any] | None) -> list[dict[str, Any]]:
+        return [
+            PendingInput(
+                id=entry["id"],
+                kind=entry["kind"],
+                callId=entry.get("callId"),
+                name=entry["name"],
+                arguments=entry.get("arguments") or {},
+                summary=entry.get("summary"),
+                createdAt=entry["createdAt"],
+                expiresAt=entry.get("expiresAt"),
+            ).to_dict()
+            for entry in self._unresolved_entries(checkpoint)
+        ]
+
+    @staticmethod
+    def _find_pending(
+        checkpoint: dict[str, Any] | None,
+        target: str,
+    ) -> dict[str, Any] | None:
+        if not checkpoint:
+            return None
+        pending = checkpoint.get("pending")
+        if not isinstance(pending, list):
+            return None
+        for entry in pending:
+            if isinstance(entry, dict) and entry.get("id") == target:
+                return entry
+        return None
+
+    # ------------------------------------------------------------------
+    # Admission / status
+    # ------------------------------------------------------------------
+
+    def submit(self, request: SubmitRequest) -> SubmissionAdmission:
+        with self._lock:
+            if self._state == "sleeping":
+                raise HttpError(409, "adapter is sleeping; wake before submit")
+            existing = self._store.get(_REQUESTS_NS, request.requestId)
+            if isinstance(existing, dict):
+                submission_id = existing.get("submissionId")
+                if isinstance(submission_id, int) and self._load_submission_locked(submission_id):
+                    return SubmissionAdmission(
+                        submissionId=submission_id,
+                        requestId=request.requestId,
+                        created=False,
+                    )
+                self._store.delete(_REQUESTS_NS, request.requestId)
+
+            def allocate(previous: Any) -> int:
+                return (int(previous) if isinstance(previous, int) else 0) + 1
+
+            submission_id = self._store.update(_META_NS, _NEXT_ID_KEY, allocate)
+            now = self._next_timestamp_locked()
+            config = request.config.to_dict() if request.config is not None else None
+            record: dict[str, Any] = {
+                "submissionId": submission_id,
+                "requestId": request.requestId,
+                "aggregateId": request.aggregateId,
+                "prompt": request.prompt,
+                "status": "queued",
+                "answer": None,
+                "reason": None,
+                "config": config,
+                "usage": None,
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            self._save_submission_locked(submission_id, record)
+            self._store.put(
+                _REQUESTS_NS,
+                request.requestId,
+                {
+                    "submissionId": submission_id,
+                    "requestId": request.requestId,
+                    "digest": stable_stringify(
+                        {"prompt": request.prompt, "aggregateId": request.aggregateId}
+                    ),
+                },
+            )
+            checkpoint = self._new_checkpoint(submission_id, request.prompt)
+            self._save_checkpoint_locked(submission_id, checkpoint)
+            run = _Run(submission_id, request.prompt)
+            self._runs[submission_id] = run
+            self._start_worker_locked(run, resume=False)
+            return SubmissionAdmission(
+                submissionId=submission_id,
+                requestId=request.requestId,
+                created=True,
+            )
+
+    def status(self, submission_id: int) -> SubmissionRecord | None:
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            if record is None:
+                return None
+            status = str(record.get("status", "queued"))
+            terminal = status in TERMINAL_STATUSES
+            state: str | None = None
+            pending_wire: list[dict[str, Any]] | None = None
+            if not terminal:
+                checkpoint = self._load_checkpoint_locked(submission_id)
+                pending_wire = self._wire_pending(checkpoint)
+                run = self._runs.get(submission_id)
+                tools = list(run.tools.values()) if run is not None else []
+                if pending_wire:
+                    state = run_state_for(len(pending_wire), tools)
+                elif run is not None and (run.executing or (run.thread is not None and run.thread.is_alive())):
+                    state = "running"
+                else:
+                    state = "waiting"
+            return SubmissionRecord(
+                submissionId=submission_id,
+                status=status,
+                answer=record.get("answer"),
+                reason=record.get("reason"),
+                state=state,
+                pendingInputs=pending_wire or None,
+                usage=record.get("usage"),
+                config=record.get("config"),
+                requestId=record.get("requestId"),
+                aggregateId=record.get("aggregateId"),
+            )
+
+    # ------------------------------------------------------------------
+    # Progress
+    # ------------------------------------------------------------------
+
+    def _build_snapshot_locked(
+        self,
+        submission_id: int,
+        record: dict[str, Any],
+        run: _Run | None,
+    ) -> ProgressSnapshot:
+        checkpoint = self._load_checkpoint_locked(submission_id)
+        pending_wire = self._wire_pending(checkpoint)
+        tools = list(run.tools.values()) if run is not None else []
+        if pending_wire:
+            state = run_state_for(len(pending_wire), tools)
+        elif run is not None and (run.executing or (run.thread is not None and run.thread.is_alive())):
+            state = "running"
+        else:
+            state = "waiting"
+        text = run.text if run is not None else ""
+        if not text and record.get("status") in TERMINAL_STATUSES:
+            answer = record.get("answer")
+            text = answer if isinstance(answer, str) else ""
+        return ProgressSnapshot(
+            seq=run.seq if run is not None else 0,
+            submissionId=submission_id,
+            state=state,
+            thinking=run.thinking if run is not None else "",
+            text=text,
+            tools=tools,
+            updatedAt=_now_iso(),
+            pendingInputs=pending_wire or None,
+        )
+
+    def progress(
+        self,
+        submission_id: int,
+        emit: Callable[[ProgressSnapshot], None],
+        stop: threading.Event,
+    ) -> None:
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            if record is None:
+                raise AdapterNotFoundError("submission not found")
+            if record.get("status") in TERMINAL_STATUSES:
+                answer = record.get("answer")
+                emit(
+                    ProgressSnapshot(
+                        seq=1,
+                        submissionId=submission_id,
+                        state="running",
+                        thinking="",
+                        text=answer if isinstance(answer, str) else "",
+                        tools=[],
+                        updatedAt=_now_iso(),
+                    )
+                )
+                return
+
+        last_seq = -1
+        while True:
+            with self._lock:
+                record = self._load_submission_locked(submission_id)
+                if record is None:
+                    return
+                run = self._runs.get(submission_id)
+                snapshot = self._build_snapshot_locked(submission_id, record, run)
+                terminal = record.get("status") in TERMINAL_STATUSES
+                ended = terminal or (run is not None and run.ended)
+            if snapshot.seq != last_seq:
+                emit(snapshot)
+                last_seq = snapshot.seq
+            if ended or stop.is_set():
+                return
+            with self._lock:
+                current_run = self._runs.get(submission_id)
+                if (
+                    current_run is not None
+                    and current_run.seq == last_seq
+                    and not current_run.ended
+                    and not stop.is_set()
+                ):
+                    self._condition.wait(timeout=0.05)
+
+    # ------------------------------------------------------------------
+    # Tool history
+    # ------------------------------------------------------------------
+
+    def tool_calls(
+        self,
+        submission_id: int,
+        limit: int,
+        cursor: str | None = None,
+    ) -> ToolCallPage:
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            if record is None:
+                raise AdapterNotFoundError("submission not found")
+            records = self._store.get(_TOOLS_NS, str(submission_id))
+            if not isinstance(records, list):
+                records = []
+            return paginate_tool_records(records, limit, cursor)
+
+    # ------------------------------------------------------------------
+    # Cancel
+    # ------------------------------------------------------------------
+
+    def cancel(
+        self,
+        submission_id: int,
+        options: CancelRequest | None = None,
+    ) -> CancelResult:
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            if record is None:
+                raise AdapterNotFoundError("submission not found")
+            if record.get("status") in TERMINAL_STATUSES:
+                return CancelResult(state="settled")
+            record["status"] = "unanswered"
+            record["answer"] = None
+            record["reason"] = "aborted"
+            self._save_submission_locked(submission_id, record)
+            checkpoint = self._load_checkpoint_locked(submission_id)
+            if checkpoint is not None:
+                checkpoint["phase"] = "closed"
+                self._save_checkpoint_locked(submission_id, checkpoint)
+            run = self._runs.get(submission_id)
+            if run is not None:
+                run.cancel_requested = True
+                run.cancel_event.set()
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+            self._condition.notify_all()
+            return CancelResult(state="aborted")
+
+    # ------------------------------------------------------------------
+    # Input / pending
+    # ------------------------------------------------------------------
+
+    def supports_input(self) -> bool:
+        return self._pending_enabled
+
+    def input(self, submission_id: int, request: InputRequest) -> InputResult:
+        if not self._pending_enabled:
+            raise AdapterUnsupportedError("not supported")
+        with self._lock:
+            if self._state == "sleeping":
+                raise HttpError(409, "adapter is sleeping; wake before input")
+            record = self._load_submission_locked(submission_id)
+            if record is None:
+                raise AdapterNotFoundError("submission not found")
+            checkpoint = self._load_checkpoint_locked(submission_id) or self._new_checkpoint(
+                submission_id,
+                str(record.get("prompt", "")),
+            )
+            receipts = checkpoint.setdefault("receipts", {})
+            if not isinstance(receipts, dict):
+                receipts = {}
+                checkpoint["receipts"] = receipts
+            digest = request.digest()
+            receipt = receipts.get(request.idempotencyKey)
+            if isinstance(receipt, dict):
+                if receipt.get("digest") != digest:
+                    raise HttpError(409, "idempotency key conflict")
+                created = receipt.get("createdSubmissionId")
+                return InputResult(
+                    inputId=receipt["inputId"],
+                    createdSubmissionId=created if isinstance(created, int) else None,
+                )
+
+            if request.kind == "message":
+                if request.target is not None:
+                    entry = self._find_pending(checkpoint, request.target)
+                    if entry is None:
+                        raise AdapterNotFoundError("pending input not found")
+                    if entry.get("kind") != "clarification":
+                        raise HttpError(400, "input kind does not match pending kind")
+                raise HttpError(400, "message input is not supported")
+
+            if request.target is None:
+                raise HttpError(400, "target is required")
+            entry = self._find_pending(checkpoint, request.target)
+            if entry is None:
+                raise AdapterNotFoundError("pending input not found")
+            self._validate_decision_kind(str(entry.get("kind", "")), request.kind)
+            if entry.get("decision") is not None:
+                raise HttpError(409, "input already resolved")
+            if record.get("status") in TERMINAL_STATUSES:
+                raise HttpError(409, "submission is closed")
+
+            decision = {
+                "kind": request.kind,
+                "payload": request.payload,
+                "idempotencyKey": request.idempotencyKey,
+                "digest": digest,
+                "at": self._next_timestamp_locked(),
+            }
+            entry["decision"] = decision
+            unresolved = self._unresolved_entries(checkpoint)
+            checkpoint["phase"] = "waiting" if unresolved else "ready_to_resume"
+            input_id = f"in_{entry['id']}"
+            receipts[request.idempotencyKey] = {
+                "pendingId": entry["id"],
+                "kind": request.kind,
+                "idempotencyKey": request.idempotencyKey,
+                "digest": digest,
+                "inputId": input_id,
+                "outcome": "accepted",
+                "at": decision["at"],
+            }
+            self._save_checkpoint_locked(submission_id, checkpoint)
+            run = self._runs.get(submission_id)
+            if run is None:
+                run = _Run(submission_id, str(record.get("prompt", "")))
+                self._runs[submission_id] = run
+            if unresolved or run.executing:
+                # Partial resolution stays interrupted; if all decisions landed while the
+                # initial worker was still finishing its interrupt transition, that worker
+                # observes ready_to_resume and schedules the resume.
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+            else:
+                self._schedule_resume_locked(run)
+            return InputResult(inputId=input_id)
+
+    @staticmethod
+    def _validate_decision_kind(pending_kind: str, input_kind: str) -> None:
+        if input_kind in ("approve", "reject"):
+            allowed = pending_kind == "tool_approval"
+        elif input_kind == "result":
+            allowed = pending_kind in ("subagent_call", "event")
+        elif input_kind == "error":
+            allowed = pending_kind in ("tool_approval", "subagent_call", "event")
+        elif input_kind == "message":
+            allowed = pending_kind == "clarification"
+        elif input_kind == "custom":
+            allowed = pending_kind == "custom"
+        else:
+            allowed = False
+        if not allowed:
+            raise HttpError(400, "input kind does not match pending kind")
+
+    # ------------------------------------------------------------------
+    # Graph callbacks (called from graph nodes / workers)
+    # ------------------------------------------------------------------
+
+    def _ensure_running(self, run: _Run) -> None:
+        with self._lock:
+            if run.shutdown_requested:
+                raise RunShutdown()
+            if run.cancel_requested:
+                raise RunCancelled()
+            record = self._load_submission_locked(run.submission_id)
+            if record is None or record.get("status") in TERMINAL_STATUSES:
+                raise RunCancelled()
+            checkpoint = self._load_checkpoint_locked(run.submission_id)
+            if checkpoint is not None and checkpoint.get("phase") == "closed":
+                raise RunCancelled()
+
+    def _set_run_text(self, run: _Run, text: str) -> None:
+        with self._lock:
+            run.text = text
+            self._bump_run_locked(run)
+
+    def _start_tool(
+        self,
+        run: _Run,
+        call_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        started_at: int,
+    ) -> None:
+        with self._lock:
+            run.tools[call_id] = {
+                "callId": call_id,
+                "name": name,
+                "kind": "model",
+                "parentCallId": None,
+                "status": "running",
+                "arguments": arguments,
+                "startedAt": started_at,
+            }
+            self._bump_run_locked(run)
+
+    def _register_pending_calls(
+        self,
+        run: _Run,
+        descriptors: list[dict[str, Any]],
+    ) -> None:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
+                run.submission_id,
+                run.prompt,
+            )
+            pending = checkpoint.setdefault("pending", [])
+            if not isinstance(pending, list):
+                pending = []
+                checkpoint["pending"] = pending
+            changed = False
+            for descriptor in descriptors:
+                call_id = descriptor["callId"]
+                kind = descriptor["kind"]
+                existing = None
+                for candidate in pending:
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate.get("callId") == call_id
+                        and candidate.get("kind") == kind
+                    ):
+                        existing = candidate
+                        break
+                if existing is None:
+                    pending_id = f"pi_{call_id}"
+                    existing_ids = {
+                        entry.get("id") for entry in pending if isinstance(entry, dict)
+                    }
+                    if pending_id in existing_ids:
+                        suffix = 2
+                        while f"{pending_id}_{suffix}" in existing_ids:
+                            suffix += 1
+                        pending_id = f"{pending_id}_{suffix}"
+                    existing = {
+                        "id": pending_id,
+                        "kind": kind,
+                        "callId": call_id,
+                        "name": descriptor["name"],
+                        "arguments": descriptor["arguments"],
+                        "summary": bound_pending_summary(descriptor.get("summary")),
+                        "createdAt": self._next_timestamp_locked(),
+                        "expiresAt": None,
+                        "decision": None,
+                    }
+                    pending.append(existing)
+                    changed = True
+                if existing.get("decision") is None:
+                    run.tools[call_id] = {
+                        "callId": call_id,
+                        "name": descriptor["name"],
+                        "kind": "model",
+                        "parentCallId": None,
+                        "status": "interrupted",
+                        "arguments": existing.get("arguments") or descriptor["arguments"],
+                    }
+            if changed:
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+            self._bump_run_locked(run)
+
+    def _decision_for_call(self, submission_id: int, call_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(submission_id)
+            if not checkpoint:
+                return None
+            pending = checkpoint.get("pending")
+            if not isinstance(pending, list):
+                return None
+            for entry in pending:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("callId") == call_id
+                    and isinstance(entry.get("decision"), dict)
+                ):
+                    return dict(entry["decision"])
+            return None
+
+    def _record_tool_result(
+        self,
+        run: _Run,
+        *,
+        call_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        status: str,
+        is_error: bool,
+        error: str | None,
+        output_text: str,
+        started_at: int,
+        kind: str = "model",
+        parent_call_id: str | None = None,
+    ) -> None:
+        ended_at = self._now_ms()
+        duration = max(0, ended_at - started_at)
+        record = ToolCallRecord(
+            callId=call_id,
+            name=name,
+            kind=kind,
+            parentCallId=parent_call_id,
+            status=status,
+            isError=is_error,
+            error=error[:512] if isinstance(error, str) else None,
+            arguments=arguments,
+            output=[{"type": "text", "text": output_text}],
+            diagnostics=[],
+            startedAt=started_at,
+            endedAt=ended_at,
+            durationMs=duration,
+            truncated=False,
+            adapter={
+                "harness": self._harness_label,
+                "ref": f"submission:{run.submission_id}/call:{call_id}",
+            },
+        )
+        bounded = bound_tool_record(record)
+        with self._lock:
+            records = self._store.get(_TOOLS_NS, str(run.submission_id))
+            if not isinstance(records, list):
+                records = []
+            records.append(bounded.to_dict())
+            self._store.put(_TOOLS_NS, str(run.submission_id), records)
+            run.tools[call_id] = {
+                "callId": call_id,
+                "name": name,
+                "kind": kind,
+                "parentCallId": parent_call_id,
+                "status": status,
+                "arguments": arguments,
+                "output": output_text,
+                "elapsedMs": duration,
+            }
+            self._bump_run_locked(run)
+
+    # ------------------------------------------------------------------
+    # Worker lifecycle
+    # ------------------------------------------------------------------
+
+    def _bump_run_locked(self, run: _Run) -> None:
+        run.seq += 1
+        self._condition.notify_all()
+
+    def _start_worker_locked(self, run: _Run, *, resume: bool) -> None:
+        thread = threading.Thread(
+            target=self._run_graph_worker,
+            args=(run,),
+            kwargs={"resume": resume},
+            name=f"vela-langgraph-{run.submission_id}",
+            daemon=True,
+        )
+        run.thread = thread
+        thread.start()
+
+    def _schedule_resume_locked(self, run: _Run) -> None:
+        checkpoint = self._load_checkpoint_locked(run.submission_id)
+        if checkpoint is not None:
+            checkpoint["phase"] = "ready_to_resume"
+            self._save_checkpoint_locked(run.submission_id, checkpoint)
+            checkpoint["phase"] = "resuming"
+            self._save_checkpoint_locked(run.submission_id, checkpoint)
+        run.executing = True
+        run.ended = False
+        self._bump_run_locked(run)
+        self._start_worker_locked(run, resume=True)
+
+    def _resume_decisions_locked(self, submission_id: int) -> dict[str, Any]:
+        checkpoint = self._load_checkpoint_locked(submission_id)
+        decisions: dict[str, Any] = {}
+        if not checkpoint:
+            return decisions
+        pending = checkpoint.get("pending")
+        if not isinstance(pending, list):
+            return decisions
+        for entry in pending:
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("callId"), str)
+                and isinstance(entry.get("decision"), dict)
+            ):
+                decisions[entry["callId"]] = entry["decision"]
+        return decisions
+
+    def _run_graph_worker(self, run: _Run, *, resume: bool) -> None:
+        try:
+            with self._lock:
+                if run.cancel_requested:
+                    raise RunCancelled()
+                if run.shutdown_requested:
+                    raise RunShutdown()
+                record = self._load_submission_locked(run.submission_id)
+                if record is None or record.get("status") in TERMINAL_STATUSES:
+                    run.executing = False
+                    run.ended = True
+                    return
+                if record.get("status") != "placed":
+                    record["status"] = "placed"
+                    self._save_submission_locked(run.submission_id, record)
+                run.executing = True
+                self._bump_run_locked(run)
+                saver = self._saver
+                if saver is None:
+                    raise RuntimeError("adapter is not open")
+            graph = build_agent_graph(self._config, saver, self, run)
+            config = {"configurable": {"thread_id": str(run.submission_id)}}
+            if resume:
+                with self._lock:
+                    decisions = self._resume_decisions_locked(run.submission_id)
+                result = graph.invoke(Command(resume=decisions), config)
+            else:
+                result = graph.invoke(
+                    {
+                        "messages": [HumanMessage(content=run.prompt)],
+                        "answer": "",
+                        "usage": [],
+                    },
+                    config,
+                )
+            with self._lock:
+                record = self._load_submission_locked(run.submission_id)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if run.cancel_requested or (
+                    record is not None and record.get("status") in TERMINAL_STATUSES
+                ):
+                    run.executing = False
+                    run.ended = True
+                    self._bump_run_locked(run)
+                    return
+                if run.shutdown_requested:
+                    run.executing = False
+                    self._bump_run_locked(run)
+                    return
+                if isinstance(result, dict) and "__interrupt__" in result:
+                    unresolved = self._unresolved_entries(checkpoint)
+                    if unresolved:
+                        if checkpoint is not None:
+                            checkpoint["phase"] = "waiting"
+                            self._save_checkpoint_locked(run.submission_id, checkpoint)
+                        run.executing = False
+                        self._bump_run_locked(run)
+                        self._condition.notify_all()
+                    else:
+                        # Decisions arrived while the interrupt checkpoint was landing.
+                        if checkpoint is not None:
+                            checkpoint["phase"] = "ready_to_resume"
+                            self._save_checkpoint_locked(run.submission_id, checkpoint)
+                        run.executing = False
+                        self._bump_run_locked(run)
+                        self._schedule_resume_locked(run)
+                    return
+                answer = result.get("answer") if isinstance(result, dict) else ""
+                if not isinstance(answer, str):
+                    answer = "" if answer is None else str(answer)
+                usage = result.get("usage") if isinstance(result, dict) else None
+                if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                    record["status"] = "done"
+                    record["answer"] = answer
+                    record["reason"] = None
+                    if isinstance(usage, list) and usage:
+                        record["usage"] = usage
+                    self._save_submission_locked(run.submission_id, record)
+                if checkpoint is not None:
+                    checkpoint["phase"] = "done"
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.text = answer
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except GraphInterrupt:
+            with self._lock:
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if checkpoint is not None:
+                    checkpoint["phase"] = "waiting"
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.executing = False
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except RunCancelled:
+            with self._lock:
+                run.executing = False
+                if run.cancel_requested:
+                    run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except RunShutdown:
+            with self._lock:
+                run.executing = False
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+        except BaseException as error:  # noqa: BLE001 - keep worker failures isolated
+            logger.error("langgraph run failed: %s", type(error).__name__)
+            with self._lock:
+                record = self._load_submission_locked(run.submission_id)
+                if record is not None and record.get("status") not in TERMINAL_STATUSES:
+                    record["status"] = "unanswered"
+                    record["answer"] = None
+                    record["reason"] = "error"
+                    self._save_submission_locked(run.submission_id, record)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                if checkpoint is not None:
+                    checkpoint["phase"] = "closed"
+                    self._save_checkpoint_locked(run.submission_id, checkpoint)
+                run.executing = False
+                run.ended = True
+                self._bump_run_locked(run)
+                self._condition.notify_all()
+
+    def _restore_nonterminal_locked(self) -> None:
+        submissions = self._store.list(_SUBMISSIONS_NS)
+        for key, record in submissions.items():
+            if not isinstance(record, dict):
+                continue
+            if record.get("status") in TERMINAL_STATUSES:
+                continue
+            raw_id = record.get("submissionId", key)
+            try:
+                submission_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if submission_id in self._runs:
+                continue
+            run = _Run(submission_id, str(record.get("prompt", "")))
+            checkpoint = self._load_checkpoint_locked(submission_id)
+            if checkpoint is None:
+                record["status"] = "unanswered"
+                record["answer"] = None
+                record["reason"] = "shutdown"
+                self._save_submission_locked(submission_id, record)
+                run.ended = True
+                self._runs[submission_id] = run
+                continue
+            unresolved = self._unresolved_entries(checkpoint)
+            for entry in unresolved:
+                call_id = entry.get("callId") or entry.get("id")
+                run.tools[call_id] = {
+                    "callId": call_id,
+                    "name": entry.get("name", ""),
+                    "kind": "model",
+                    "parentCallId": None,
+                    "status": "interrupted",
+                    "arguments": entry.get("arguments") or {},
+                }
+            self._runs[submission_id] = run
+            if unresolved:
+                if checkpoint.get("phase") != "waiting":
+                    checkpoint["phase"] = "waiting"
+                    self._save_checkpoint_locked(submission_id, checkpoint)
+                continue
+            phase = checkpoint.get("phase")
+            if phase in ("ready_to_resume", "resuming") and checkpoint.get("pending"):
+                self._schedule_resume_locked(run)
+                continue
+            # A non-pending in-flight run cannot be resumed mid-model; settle honestly.
+            record["status"] = "unanswered"
+            record["answer"] = None
+            record["reason"] = "shutdown"
+            self._save_submission_locked(submission_id, record)
+            checkpoint["phase"] = "closed"
+            self._save_checkpoint_locked(submission_id, checkpoint)
+            run.ended = True

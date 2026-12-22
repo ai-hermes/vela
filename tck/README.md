@@ -17,8 +17,8 @@ never imports runtime or adapter source code, so any adapter can be checked with
 - **Scripted mock model** — `lib/mock-model.mjs` is a zero-dependency OpenAI-compatible Chat
   Completions server. Each request consumes the next turn from a script (text, tool calls,
   usage, delay; a script function or a turn function can inspect the request messages and answer
-  dynamically) with call tracking and `waitForCalls`. Both adapters point at it via
-  `VELA_LLM_BASE_URL`.
+  dynamically) with call tracking and `waitForCalls`. All spawned adapters (including the Python
+  LangGraph server) point at it via `VELA_LLM_BASE_URL`.
 - **Process restart / env overrides** — `startRuntime(adapter, { env, script })` accepts
   per-target environment overrides: groups 3/4/5/6/8 enable `VELA_DURABLE_PENDING=1` (and
   `VELA_APPROVAL_TOOLS=bash` for groups 3/5), while groups 1/2/9 run the default-off runtime.
@@ -72,6 +72,15 @@ Both adapters are started by the same `runtime/dist/server.js` with `VELA_HARNES
 | --- | --- | --- |
 | `pi-durable` | `VELA_HARNESS_ADAPTER=pi-durable` | `VELA_DATABASE_URL` from `TCK_DATABASE_URL` (default `postgresql://vela:local-vela-only@127.0.0.1:55439/vela`), unique per-run `VELA_SCHEMA` (default `tck_<random>`, auto-migrated; override with `TCK_SCHEMA`), `VELA_LLM_API=openai-completions` |
 | `openai-agents` | `VELA_HARNESS_ADAPTER=openai-agents` | temp `VELA_STATE_DIR`, `VELA_LLM_API=chat_completions` (adapter module is loaded from built `dist/`) |
+| `langgraph` | `TCK_ADAPTERS=langgraph` (or `TCK_INCLUDE_LANGGRAPH=1`) | Spawns `python3 sdk/python/examples/langgraph_server.py` (`TCK_PYTHON` overrides interpreter) with the same temp workspace/state dir and mock model; no runtime build/PostgreSQL required |
+
+Target selection (`lib/runtime-process.mjs:configuredTargets`): default is the two built-in TS
+adapters (`pi-durable`, `openai-agents`), preserving existing CI behavior; `TCK_ADAPTERS` selects an
+explicit comma-separated subset (e.g. `langgraph` or `langgraph,openai-agents`);
+`TCK_INCLUDE_LANGGRAPH=1|true|yes|on` appends LangGraph to the defaults; `TCK_TARGET_URL` remains
+the external-target mode. LangGraph needs the pinned optional deps
+(`sdk/python/requirements-langgraph.txt`: `langgraph==1.3.5`, `langgraph-checkpoint==4.4.1`,
+`langchain-core==1.9.6`, `langchain-openai==1.8.11`).
 
 ### External target (third-party runtime)
 
@@ -116,6 +125,24 @@ Override the database with `TCK_DATABASE_URL` (and optionally a fixed `TCK_SCHEM
 run uses an isolated `tck_<random>` schema). `pi-durable` uses PostgreSQL while `openai-agents`
 uses its temp state directory; both adapters are exercised sequentially inside each test file.
 
+For the Python LangGraph adapter (no PostgreSQL / runtime build needed):
+
+```sh
+cd sdk/python && python3 -m pip install -r requirements-langgraph.txt && cd ../..
+TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
+```
+
+Observed result (2026-12-22, Python 3.14.5 / Node 24.10.0, pinned deps above):
+`tests 42`, `pass 39`, `fail 0`, `skipped 3` — skips are capability-gated and honest: group 8
+`config verify mismatch` (`configRevision:"echo"`), group 7 handoff/agentIdentity (adapter declares
+neither), group 6 message input top-level (adapter declares no `inputInjection`; its rejection
+subtest passes). Groups 1/2/3/4/5/8/9 and group 6's rejection subtest all execute and pass,
+including group 5 cross-process `prepare-sleep` → restart → `/wake` → identical `pendingInputs` →
+`/input` resume. Measured LangGraph capabilities: default v1 + `cancel:"cooperative"` +
+`suspend:true` + `durableResume:true` (file store) + `runUsage:"final"` + `configRevision:"echo"`;
+with `VELA_DURABLE_PENDING=1` adds `approvals:"live+decisions"`, `subagentCalls:true`,
+`eventWaits:true`; never declares `inputInjection`/`artifacts`/`handoff`/`agentIdentity`.
+
 ## CI
 
 `.github/workflows/ci.yml` runs the TCK in the existing `runtime` job after the runtime test suite
@@ -128,3 +155,8 @@ uses its temp state directory; both adapters are exercised sequentially inside e
   env:
     TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
 ```
+
+A separate scoped `python-langgraph` job (triggered by `sdk/python/**` or `tck/**` changes, plus
+manual runs) installs `sdk/python/requirements-langgraph.txt`, runs `compileall` + the Python
+unittest suite, and runs the full TCK with `TCK_ADAPTERS=langgraph TCK_PYTHON=python3` (no
+PostgreSQL service or runtime build required).

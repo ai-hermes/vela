@@ -2,19 +2,26 @@
 
 Standard-library-only Python SDK for building **Vela Runtime Protocol v1/v2** harness adapters.
 It provides the neutral HTTP/SSE envelope, a pluggable `HarnessAdapter` seam, durable state-store
-primitives, a deterministic reference adapter, and the foundation for the Python LangGraph adapter
-(batch 4.6).
+primitives, a deterministic reference adapter, and the real Python **LangGraph** adapter
+(`vela_langgraph_adapter`, batch 4.6).
 
-- Runtime requirements: Python **3.10+**, no third-party dependencies.
-- Wire contracts: `docs/runtime-protocol.md` (v1, frozen) and `docs/runtime-protocol-v2.md` (v2 RC).
-- Package: `vela-runtime-sdk` (import package `vela_runtime_sdk`).
+- SDK runtime requirements: Python **3.10+**, no third-party dependencies.
+- LangGraph adapter optional dependencies are pinned in `requirements-langgraph.txt` /
+  `[project.optional-dependencies].langgraph` (`langgraph==1.3.5`, `langgraph-checkpoint==4.4.1`,
+  `langchain-core==1.9.6`, `langchain-openai==1.8.11`).
+- Wire contracts: `docs/runtime-protocol.md` (v1, frozen) and `docs/runtime-protocol-v2.md`
+  (v2, **frozen 2026-12-22**).
+- Packages: `vela-runtime-sdk` (`vela_runtime_sdk`) and `vela_langgraph_adapter`.
 
 ## Quick start
 
 ```sh
 cd sdk/python
-python3 -m compileall -q vela_runtime_sdk
+python3 -m compileall -q vela_runtime_sdk vela_langgraph_adapter
 python3 -m unittest discover -s tests -v
+
+# Optional LangGraph adapter deps (tests skip those 8 cases when absent):
+python3 -m pip install -r requirements-langgraph.txt
 
 # Local smoke server (reference adapter):
 VELA_API_TOKEN=local-demo-token-change-me \
@@ -53,7 +60,10 @@ print(server.base_url)
 | `vela_runtime_sdk/reference.py` | Deterministic `ReferenceAdapter` for tests/smoke/examples |
 | `vela_runtime_sdk/errors.py` | Status-carrying errors and `map_adapter_error` |
 | `examples/reference_server.py` | Standalone reference server with env configuration |
-| `tests/` | `unittest` suite (protocol, store, reference adapter, envelope/SSE) |
+| `vela_langgraph_adapter/` | Real LangGraph adapter: `StateGraph` agent/tools loop, `StateStore`-backed checkpointer, local tools, `interrupt()` pending/approval, `/input` resume, cooperative cancel, durable restart |
+| `examples/langgraph_server.py` | Standalone LangGraph server (`VELA_*` env, JSON listening line for TCK spawning) |
+| `requirements-langgraph.txt` | Pinned optional LangGraph/LangChain dependencies |
+| `tests/` | `unittest` suite (protocol, store, reference adapter, envelope/SSE, LangGraph adapter with local mock model) |
 
 ## Adapter seam contract
 
@@ -72,7 +82,7 @@ the adapter owns harness state and all harness work.
 | `prepare_sleep()` | Raise `AdapterBusyError` (409) while a run is executing; return successfully when idle or all in-flight runs are `interrupted` waiting on pending inputs (v2 §4.7); set health to `sleeping` |
 | `wake()` | Set health to `ready`; idempotent. Raise `AdapterUnsupportedError` if unsupported |
 | `supports_cancel()` / `cancel(id, CancelRequest)` | Optional v2 §3. `cancel` is cooperative/idempotent: terminal submission returns `CancelResult("settled")` (HTTP 200); in-flight returns `aborted`/`already_placed` (HTTP 202); unknown raises `AdapterNotFoundError`. Terminal state is `status:"unanswered"`, `reason:"aborted"` |
-| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; `kind:"message"` is rejected (501) unless capabilities advertise `inputInjection`. Unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
+| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; untargeted `kind:"message"` is rejected (501) unless capabilities advertise `inputInjection`; a targeted `message` reaches the adapter so target lookup/kind validation can answer 404/400 (matching the TS runtime), while adapters without `inputInjection` reject it as unsupported. Unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
 
 Error mapping (`map_adapter_error`):
 
@@ -113,13 +123,16 @@ store.save_checkpoint(submission_id, {...})           # namespace "checkpoints"
 | --- | --- | --- |
 | `VELA_API_TOKEN` | `RuntimeServer`, example server | Bearer token, required and ≥16 chars (constructor `token=` overrides) |
 | `VELA_HOST`, `VELA_PORT` | example server | Bind address/port (default `127.0.0.1:8787`; `0` = ephemeral) |
-| `VELA_HARNESS_ID` | example server | `/capabilities.harness` and health `harnessId` (default `reference`) |
-| `VELA_STATE_DIR` | example server | Enables `FileStateStore` at this directory; otherwise in-memory |
+| `VELA_HARNESS_ID` | example server | health `harnessId` / `/capabilities.harness` (default `reference`; LangGraph capabilities label is `langgraph`, health `harnessId` uses `VELA_HARNESS_ID`) |
+| `VELA_STATE_DIR` | example / LangGraph servers | Enables `FileStateStore` at this directory; otherwise in-memory (`durableResume:false`) |
+| `VELA_WORKSPACE_ROOT`, `VELA_LLM_BASE_URL`, `VELA_LLM_API_KEY`, `VELA_LLM_MODEL` | LangGraph server | Tool workspace and OpenAI-compatible Chat Completions endpoint/model |
+| `VELA_APPROVAL_TOOLS`, `VELA_DURABLE_PENDING` | LangGraph server | Approval-gated local tools and opt-in durable pending/approval capability switch (default off; invalid boolean fails loudly) |
 
-Pending/approval support is intentionally **not** exposed as an env switch on the example server:
-it is only constructible in-process with `ReferenceAdapter(enable_pending=True, script=...)` for
-SDK unit tests. External TCK pending groups (3/4) require a real model adapter (4.6); the reference
-server omits all pending capabilities so those groups skip honestly.
+Pending/approval support is intentionally **not** exposed as an env switch on the reference example
+server: it is only constructible in-process with `ReferenceAdapter(enable_pending=True, script=...)`
+for SDK unit tests. External TCK pending groups (3/4) require a real model adapter; the reference
+server omits all pending capabilities so those groups skip honestly. The LangGraph adapter exposes
+pending/approval via `VELA_DURABLE_PENDING=1`.
 
 ## Protocol coverage matrix
 
@@ -188,32 +201,35 @@ Reference adapter behavior notes:
   Pending entries store bounded `summary` (≤512 code points) and `arguments`; receipts stay
   replayable after terminal completion/restart.
 
-## LangGraph adapter (4.6) integration points
+## LangGraph adapter (4.6)
 
-The seam is intentionally framework-neutral. A LangGraph adapter should implement `HarnessAdapter`
-with these hooks:
+The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitations in
+`docs/runtime-adapter-langgraph.md`):
 
-1. **Admission / run state**: `submit()` allocates a submission id through `StateStore`, persists
-   the initial graph input/checkpoint (`save_checkpoint` or LangGraph checkpointer serialized into
-   `StateStore`), starts the graph in a worker, and returns immediately.
-2. **Interrupt → pending**: when the graph hits `interrupt()` (or an approval/event/subagent tool),
-   persist the pending entry in the checkpoint (`{id, kind, callId, name, arguments, summary,
-   createdAt, expiresAt, decision:null}`) and expose it via `status()` (`state:"interrupted"`,
-   `pendingInputs[]`) and `progress()`. `kind` maps to the §4.1 vocabulary
-   (`tool_approval`/`clarification`/`subagent_call`/`event`/`custom`).
-3. **Input → resume**: `input()` validates receipts by `(submissionId, idempotencyKey)` + digest,
-   stores the decision/receipt atomically in the checkpoint, and resumes the graph with
-   `Command(resume=payload)` (or `state.approve/reject` semantics) on a worker. All pending entries
-   must be resolved before the run continues; partial resolution keeps `state:"interrupted"`.
-4. **Sleep / wake**: `prepare_sleep()` succeeds when every in-flight run is `interrupted` with no
-   executing tool; `wake()` reloads checkpoints from the store so `status()` returns the same
-   pending ids/kinds/arguments and subsequent `/input` resumes the graph. LangGraph's checkpointer
-   must be persisted through `StateStore` so this survives a process restart.
-5. **Progress / tools / cancel**: emit full `ProgressSnapshot`s on graph/tool transitions; retain
-   `ToolCallRecord`s with `paginate_tool_records`; cooperative cancel sets `unanswered` +
-   `reason:"aborted"` and closes checkpoints. Declare capabilities only after the TCK measures them
-   (e.g. `approvals`, `subagentCalls`, `eventWaits`, `suspend`, `durableResume`, `runUsage`,
-   `configRevision`).
+- `StateGraph` two-node loop (`agent` via `ChatOpenAI` OpenAI-compatible `/chat/completions`, `tools`),
+  thread per submission (`thread_id == str(submissionId)`).
+- Local tools `bash`/`read`/`write`/`edit` confined to `VELA_WORKSPACE_ROOT`, sanitized bash env and
+  bounded timeout. Neutral `call_agent`/`wait_for_event` schemas are fixed per v2 §4.5/§4.6.
+- Approval-gated tools (`VELA_APPROVAL_TOOLS`) and park tools register pending entries and pause via
+  LangGraph `interrupt()`; all pending decisions must resolve before `Command(resume=...)` resumes.
+  Partial resolution keeps `state:"interrupted"` with the remaining `pendingInputs`.
+- `StateStoreCheckpointSaver` persists LangGraph checkpoints (typed bytes base64) in the SDK
+  `StateStore` (`langgraph_checkpoints` namespace); adapter pending entries/receipts live in the
+  `checkpoints` namespace and tool history in `tools`. `prepare-sleep`/restart/`wake` preserves the
+  exact `pendingInputs` and `/input` resumes across process restart.
+- `VELA_DURABLE_PENDING=1` declares `approvals:"live+decisions"`, `subagentCalls:true`,
+  `eventWaits:true`; default-off omits them. `inputInjection`, `artifacts`, `handoff`,
+  `agentIdentity`, nested tools, live usage and `configRevision:"verify"` are honestly not declared.
+- Spawned LangGraph TCK (2026-12-22, pins above): `tests 42`, `pass 39`, `fail 0`, `skipped 3`
+  (group 8 verify branch, group 7 handoff/agentIdentity honest absence, group 6 inputInjection
+  honest absence; all other groups 1/2/3/4/5/8/9 and group 6 rejection subtest pass, including
+  group 5 cross-process suspend/wake).
+
+```sh
+# from repo root
+TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
+  node --test --test-concurrency=1 tck/test/*.test.mjs
+```
 
 ## TCK smoke (external target mode)
 
@@ -246,9 +262,22 @@ Observed results (Node 24.10.0, Python 3.14.5, reference server default, pending
   external mode cannot restart the TCK process.
 - **Groups 3/4/6/7**: capability-gated skips because the default reference server honestly does
   not advertise `approvals`/`subagentCalls`/`eventWaits`/`inputInjection`/`handoff`/`agentIdentity`.
-  External TCK groups 3/4 need a real model/adapter (4.6); pending flows are covered by in-process
-  SDK tests (`ReferenceAdapter(enable_pending=True, script=...)`).
+  External TCK groups 3/4 need a real model/adapter (LangGraph or spawned adapters); pending flows
+  are covered by in-process SDK tests (`ReferenceAdapter(enable_pending=True, script=...)`) and the
+  LangGraph TCK run.
 - **Summary**: `tests 33`, `pass 19`, `fail 0`, `skipped 14` (exit 0).
+
+### LangGraph spawned mode
+
+```sh
+cd sdk/python && python3 -m pip install -r requirements-langgraph.txt
+cd ../..
+TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
+  node --test --test-concurrency=1 tck/test/*.test.mjs
+```
+
+Observed result: `tests 42`, `pass 39`, `fail 0`, `skipped 3` (capability-gated: group 8
+`config verify`, group 7 handoff/agentIdentity, group 6 message input top-level).
 
 ## Protocol notes / ambiguities (no wire changes)
 
@@ -264,3 +293,8 @@ Observed results (Node 24.10.0, Python 3.14.5, reference server default, pending
   range; larger ids answer 400 `Invalid submission ID`.
 - **Duplicate `requestId`** follows v2 §7.3 / decision J: idempotency wins over prompt/aggregate/
   config differences; there is no conflict mode and no 409.
+- **Targeted `kind:"message"` without `inputInjection`**: the envelope only pre-rejects untargeted
+  messages with 501; a targeted message is passed to the adapter so unknown target → 404 and
+  non-clarification target/unsupported message → 400, matching the TS runtime and TCK group 3
+  approval expectations. No adapter advertises `inputInjection` without implementing the §6 queue
+  semantics.

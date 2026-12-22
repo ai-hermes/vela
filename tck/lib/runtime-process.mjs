@@ -20,19 +20,37 @@ import { createClient } from "./client.mjs";
 import { createMockModelServer } from "./mock-model.mjs";
 
 export const ADAPTERS = ["pi-durable", "openai-agents"];
+export const SPAWNABLE_ADAPTERS = ["pi-durable", "openai-agents", "langgraph"];
 export const DEFAULT_DATABASE_URL = "postgresql://vela:local-vela-only@127.0.0.1:55439/vela";
 
-const RUNTIME_DIR = fileURLToPath(new URL("../../runtime/", import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const RUNTIME_DIR = join(REPO_ROOT, "runtime");
+const LANGGRAPH_SERVER = join(REPO_ROOT, "sdk/python/examples/langgraph_server.py");
 const START_TIMEOUT_MS = 30000;
 
 /**
- * Targets to run: the two bundled adapters by default, or one external target when
- * `TCK_TARGET_URL` points at an already-running runtime. The external target's harness
- * label is discovered from `/capabilities` (or `TCK_TARGET_HARNESS` if supplied).
+ * Targets to run: the two bundled adapters by default, an explicit subset via
+ * `TCK_ADAPTERS=langgraph` (or a comma-separated list), all three when
+ * `TCK_INCLUDE_LANGGRAPH=1`, or one external target when `TCK_TARGET_URL` points at an
+ * already-running runtime. The external target's harness label is discovered from
+ * `/capabilities` (or `TCK_TARGET_HARNESS` if supplied).
  */
 export function configuredTargets() {
   const external = process.env.TCK_TARGET_URL?.trim();
   if (external) return [process.env.TCK_TARGET_HARNESS?.trim() || "external"];
+  const explicit = process.env.TCK_ADAPTERS?.trim();
+  if (explicit) {
+    const selected = explicit.split(",").map((item) => item.trim()).filter(Boolean);
+    const unknown = selected.filter((item) => !SPAWNABLE_ADAPTERS.includes(item));
+    if (unknown.length > 0) {
+      throw new Error(`unknown TCK_ADAPTERS entries ${unknown.join(", ")}; expected ${SPAWNABLE_ADAPTERS.join(", ")}`);
+    }
+    return selected;
+  }
+  const includeLanggraph = ["1", "true", "yes", "on"].includes(
+    (process.env.TCK_INCLUDE_LANGGRAPH ?? "").trim().toLowerCase(),
+  );
+  if (includeLanggraph) return [...ADAPTERS, "langgraph"];
   return ADAPTERS;
 }
 
@@ -102,6 +120,9 @@ function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl,
     env.VELA_SCHEMA = schema;
     env.VELA_PG_DIRECT_TLS = "0";
     env.VELA_LLM_API = "openai-completions";
+  } else if (adapter === "langgraph") {
+    env.VELA_STATE_DIR = stateDir;
+    env.PYTHONDONTWRITEBYTECODE = "1";
   } else {
     env.VELA_STATE_DIR = stateDir;
     env.VELA_LLM_API = "chat_completions";
@@ -194,8 +215,8 @@ export async function startRuntime(adapter, options = {}) {
   if (process.env.TCK_TARGET_URL?.trim()) {
     return startExternalRuntime(adapter, options);
   }
-  if (!ADAPTERS.includes(adapter)) {
-    throw new Error(`unknown adapter ${JSON.stringify(adapter)}; expected ${ADAPTERS.join(" or ")}`);
+  if (!SPAWNABLE_ADAPTERS.includes(adapter)) {
+    throw new Error(`unknown adapter ${JSON.stringify(adapter)}; expected ${SPAWNABLE_ADAPTERS.join(" or ")}`);
   }
   const id = randomUUID().slice(0, 8);
   const tempRoot = await mkdtemp(join(tmpdir(), `vela-tck-${adapter}-`));
@@ -243,11 +264,20 @@ export async function startRuntime(adapter, options = {}) {
     let listeningTimer;
     let child;
     try {
-      child = spawn(process.execPath, ["dist/server.js"], {
-        cwd: RUNTIME_DIR,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      if (adapter === "langgraph") {
+        const python = process.env.TCK_PYTHON?.trim() || process.env.PYTHON?.trim() || "python3";
+        child = spawn(python, [LANGGRAPH_SERVER], {
+          cwd: REPO_ROOT,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } else {
+        child = spawn(process.execPath, ["dist/server.js"], {
+          cwd: RUNTIME_DIR,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      }
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => {
         latestStdout += chunk;
