@@ -146,22 +146,126 @@ func (m *Materializer) allowPrivateForHostPort(host, port string, rules []allowl
 	return false
 }
 
+var (
+	nat64Prefix = [4]byte{0x00, 0x64, 0xff, 0x9b}
+)
+
+// embeddedIPv4 unwraps IPv4-mapped and well-known IPv4-embedded IPv6 forms
+// (NAT64 64:ff9b::/96 and 6to4 2002::/16) so their IPv4 address is checked
+// against the same forbidden ranges.
+func embeddedIPv4(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if ipv4 := ip.To4(); ipv4 != nil {
+		return ipv4
+	}
+	ipv6 := ip.To16()
+	if ipv6 == nil {
+		return nil
+	}
+	if ipv6[0] == nat64Prefix[0] && ipv6[1] == nat64Prefix[1] &&
+		ipv6[2] == nat64Prefix[2] && ipv6[3] == nat64Prefix[3] {
+		zero := true
+		for _, b := range ipv6[4:12] {
+			if b != 0 {
+				zero = false
+				break
+			}
+		}
+		if zero {
+			return net.IPv4(ipv6[12], ipv6[13], ipv6[14], ipv6[15]).To4()
+		}
+	}
+	if ipv6[0] == 0x20 && ipv6[1] == 0x02 {
+		return net.IPv4(ipv6[2], ipv6[3], ipv6[4], ipv6[5]).To4()
+	}
+	return nil
+}
+
+func isForbiddenIPv4(ipv4 net.IP) bool {
+	ipv4 = ipv4.To4()
+	if ipv4 == nil {
+		return true
+	}
+	switch {
+	case ipv4[0] == 0:
+		return true
+	case ipv4[0] == 127:
+		return true
+	case ipv4[0] == 10:
+		return true
+	case ipv4[0] == 172 && ipv4[1]&0xf0 == 16:
+		return true
+	case ipv4[0] == 192 && ipv4[1] == 168:
+		return true
+	case ipv4[0] == 100 && ipv4[1]&0xc0 == 64: // 100.64.0.0/10 CGNAT
+		return true
+	case ipv4[0] == 169 && ipv4[1] == 254: // link-local / metadata
+		return true
+	case ipv4[0] == 198 && ipv4[1]&0xfe == 18: // 198.18.0.0/15 benchmarking
+		return true
+	case ipv4[0]&0xf0 == 224: // 224.0.0.0/4 multicast
+		return true
+	case ipv4[0]&0xf0 == 240: // 240.0.0.0/4 reserved + broadcast
+		return true
+	default:
+		return false
+	}
+}
+
 func isForbiddenIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ipv4 := ip.To4(); ipv4 != nil {
-		if ipv4[0] == 0 || ipv4.Equal(net.IPv4bcast) {
-			return true
-		}
-		ip = ipv4
+	if ipv4 := embeddedIPv4(ip); ipv4 != nil {
+		return isForbiddenIPv4(ipv4)
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	ipv6 := ip.To16()
+	if ipv6 == nil {
+		return true
+	}
+	return ipv6.IsLoopback() || ipv6.IsPrivate() || ipv6.IsLinkLocalUnicast() ||
+		ipv6.IsLinkLocalMulticast() || ipv6.IsUnspecified() || ipv6.IsMulticast()
 }
 
+// isAlwaysBlockedIP reports addresses that are never valid registry targets,
+// even when the registry allowlist explicitly matches the host: unspecified,
+// link-local (including cloud metadata), multicast and broadcast addresses.
+func isAlwaysBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ipv4 := embeddedIPv4(ip); ipv4 != nil {
+		ipv4 = ipv4.To4()
+		return ipv4[0] == 0 || (ipv4[0] == 169 && ipv4[1] == 254) ||
+			ipv4[0]&0xf0 == 224 || ipv4[0]&0xf0 == 240
+	}
+	ipv6 := ip.To16()
+	if ipv6 == nil {
+		return true
+	}
+	return ipv6.IsLinkLocalUnicast() || ipv6.IsLinkLocalMulticast() ||
+		ipv6.IsUnspecified() || ipv6.IsMulticast()
+}
+
+func blockedRegistryAddress(ip net.IP, allowPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	if isAlwaysBlockedIP(ip) {
+		return true
+	}
+	return isForbiddenIP(ip) && !allowPrivate
+}
+
+const defaultRegistryRequestTimeout = 5 * time.Minute
+
 func (m *Materializer) newHTTPClient(rules []allowlistRule) *http.Client {
-	timeout := 30 * time.Second
+	// Dial, TLS and response-header phases keep their short transport
+	// timeouts; the overall deadline is a separate, larger bound so slow but
+	// bounded blob reads (up to MaxTotalDownloadBytes) do not stall forever.
+	timeout := defaultRegistryRequestTimeout
 	if m.HTTPClient != nil && m.HTTPClient.Timeout > 0 {
 		timeout = m.HTTPClient.Timeout
 	}
@@ -191,7 +295,7 @@ func (m *Materializer) newHTTPClient(rules []allowlistRule) *http.Client {
 			if ip == nil {
 				return errBlockedRegistryAddress
 			}
-			if isForbiddenIP(ip) && !allowPrivate {
+			if blockedRegistryAddress(ip, allowPrivate) {
 				return errBlockedRegistryAddress
 			}
 			return nil
@@ -226,14 +330,26 @@ func sanitizeNetworkError(err error) error {
 	return err
 }
 
-func registryHost(registry string) string {
-	host := strings.ToLower(registry)
-	switch host {
+func canonicalRegistryHostname(host string) string {
+	normalized := strings.ToLower(host)
+	switch normalized {
 	case "docker.io", "index.docker.io":
 		return "registry-1.docker.io"
 	default:
+		return normalized
+	}
+}
+
+func registryHost(registry string) string {
+	host := strings.ToLower(registry)
+	if name, port, err := net.SplitHostPort(host); err == nil {
+		canonical := canonicalRegistryHostname(name)
+		if canonical != name {
+			return net.JoinHostPort(canonical, port)
+		}
 		return host
 	}
+	return canonicalRegistryHostname(host)
 }
 
 func isContextCanceled(ctx context.Context) error {

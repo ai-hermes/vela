@@ -725,8 +725,10 @@ Create request:
   tenant and cannot equal the owning Agent. Validation failures return `400`; duplicate
   `revisionId` returns `409`.
 - Initial status is `draft`, or `pending_approval` when `requireApproval:true`.
-  `createdBy` is the admin principal (`admin-token:<hash-prefix>` or
-  `admin-session:<session-uuid>`), never the raw token.
+  `createdBy` is the admin principal (`admin-token:<hash-prefix>`, derived from
+  the underlying admin credential fingerprint for both bearer and cookie
+  sessions), never the raw token or session UUID. Sessions from the same admin
+  token share one principal and cannot approve each other's `pending_approval`.
 - `GET .../config-revisions` supports `limit` (1..100, default 20) and opaque `cursor`
   keyset pagination per §5, ordered `createdAt DESC, id DESC`; returns
   `{"revisions":[ConfigRevision], "nextCursor": null|string}`. Invalid pagination query
@@ -767,13 +769,21 @@ Create request:
   handler remains an explicit unsupported placeholder for a later batch.
 - OCI registry pulls use `CONTROL_SKILL_REGISTRY_ALLOWLIST`, force HTTPS unless an explicit
   `http://` allowlist entry permits that origin (test/internal), reject private/loopback/
-  link-local/unspecified/multicast IPs at connect time (DNS rebinding safe, allowlist
-  exception), never inherit proxy env vars, validate every redirect hop, drop credentials
-  across origins, support registry v2 Bearer token challenges and private Basic auth, and
-  enforce download/entry/entry-size/extracted-size limits. `docker.io`/`index.docker.io`
-  map to `registry-1.docker.io`. Registry credential refs are configured via
-  `CONTROL_SKILL_CREDENTIALS_FILE` or `CONTROL_SKILL_CREDENTIALS` and are never
-  logged/returned; empty credentials are not sent.
+  link-local/unspecified/multicast IPs at connect time (DNS rebinding safe; an explicit
+  allowlist exception permits private/loopback but never link-local/unspecified/multicast/
+  broadcast, CGNAT, benchmark, reserved, or IPv4-mapped/NAT64/6to4 addresses embedding
+  forbidden IPv4), never inherit proxy env vars, validate every redirect hop, drop
+  credentials across origins, support registry v2 Bearer token challenges and private
+  Basic auth, and enforce download/entry/entry-size/extracted-size limits. Token realms
+  must be the same registry origin, a known realm (`auth.docker.io` for Docker Hub), or
+  explicitly allowlisted; foreign realms are rejected without sending Basic credentials.
+  `docker.io`/`index.docker.io` map to `registry-1.docker.io`, and Docker Hub single-segment
+  repositories normalize to `library/<repo>`. Registry credential refs are configured via
+  `CONTROL_SKILL_CREDENTIALS_FILE` or `CONTROL_SKILL_CREDENTIALS` with a required `host`
+  (host[:port] or origin) scoping each credential to its registry host; a credentialRef
+  whose host is missing or does not match the image registry is rejected. Credentials are
+  never logged/returned; empty credentials are not sent, and cached materializations still
+  require a valid matching credentialRef.
 
 Tenant read-only active lookup (additive, does not change `/v1/requests`):
 

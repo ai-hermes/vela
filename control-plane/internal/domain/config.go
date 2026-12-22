@@ -189,6 +189,16 @@ func ParseSkillImage(image string) (SkillImage, error) {
 			return SkillImage{}, fmt.Errorf("%w: invalid repository segment", ErrInvalidSkillReference)
 		}
 	}
+	if strings.EqualFold(registry, "docker.io") || strings.EqualFold(registry, "index.docker.io") {
+		// Docker Hub official images live under library/; accept the short
+		// form and normalize it to the canonical repository path.
+		if !strings.Contains(repository, "/") {
+			repository = "library/" + repository
+		}
+		if len(repository) > 255 {
+			return SkillImage{}, fmt.Errorf("%w: invalid repository", ErrInvalidSkillReference)
+		}
+	}
 	return SkillImage{Registry: registry, Repository: repository, Digest: digest}, nil
 }
 

@@ -51,16 +51,20 @@ func (s *fetchSession) get(ctx context.Context, endpoint, accept string, budget 
 	if err := s.m.validateRequestURL(parsed, s.rules); err != nil {
 		return nil, err
 	}
+	credential := s.credential
+	if credential != nil && !s.credentialAllowed(parsed) {
+		return nil, domain.ErrSkillCredentialUnavailable
+	}
 	basicChallengeRetried := false
 	fetchedToken := false
 	var authHeader string
 	if token := s.tokens[s.tokenKey(parsed.Hostname(), s.scopeHint)]; token != "" {
 		authHeader = "Bearer " + token
 	} else {
-		authHeader = basicOrStaticAuth(s.credential)
+		authHeader = basicOrStaticAuth(credential)
 	}
 	for attempt := 0; attempt < maxTokenAttempts; attempt++ {
-		response, finalURL, err := s.doRequest(ctx, http.MethodGet, parsed, accept, authHeader, limit, budget, kind)
+		response, _, err := s.doRequest(ctx, http.MethodGet, parsed, accept, authHeader, limit, budget, kind)
 		if err != nil {
 			return nil, err
 		}
@@ -74,7 +78,7 @@ func (s *fetchSession) get(ctx context.Context, endpoint, accept string, budget 
 				if fetchedToken {
 					return nil, fmt.Errorf("skill registry %s unauthorized", kind)
 				}
-				token, tokenErr := s.fetchToken(ctx, challenge, finalURL)
+				token, tokenErr := s.fetchToken(ctx, challenge, parsed)
 				if tokenErr != nil {
 					return nil, tokenErr
 				}
@@ -90,11 +94,11 @@ func (s *fetchSession) get(ctx context.Context, endpoint, accept string, budget 
 				authHeader = "Bearer " + token
 				continue
 			case "basic":
-				if basicChallengeRetried || s.credential == nil ||
-					(s.credential.Username == "" && s.credential.Password == "") {
+				if basicChallengeRetried || credential == nil ||
+					(credential.Username == "" && credential.Password == "") {
 					return nil, fmt.Errorf("skill registry %s unauthorized", kind)
 				}
-				authHeader = basicAuthHeader(s.credential)
+				authHeader = basicAuthHeader(credential)
 				basicChallengeRetried = true
 				continue
 			default:
@@ -106,7 +110,18 @@ func (s *fetchSession) get(ctx context.Context, endpoint, accept string, budget 
 			_ = response.Body.Close()
 			return nil, fmt.Errorf("skill registry %s returned status %d", kind, response.StatusCode)
 		}
-		data, readErr := readLimitedResponse(response, limit)
+		readLimit := limit
+		if budget != nil {
+			remaining := budget.maxDownload - budget.downloaded
+			if remaining <= 0 {
+				_ = response.Body.Close()
+				return nil, fmt.Errorf("%w: total skill download exceeds limit", domain.ErrSkillSizeLimit)
+			}
+			if readLimit <= 0 || remaining < readLimit {
+				readLimit = remaining
+			}
+		}
+		data, readErr := readLimitedResponse(response, readLimit)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -122,6 +137,54 @@ func (s *fetchSession) get(ctx context.Context, endpoint, accept string, budget 
 
 func (s *fetchSession) tokenKey(host, scope string) string {
 	return strings.ToLower(host) + "|" + scope
+}
+
+func (s *fetchSession) credentialAllowed(target *url.URL) bool {
+	if s.credential == nil {
+		return false
+	}
+	scope, err := parseCredentialHost(s.credential.Host)
+	if err != nil {
+		return false
+	}
+	return scope.matchesURL(target)
+}
+
+// allowedTokenRealm restricts where a registry challenge may direct Basic
+// credentials: the same registry origin, a known realm for the registry (for
+// example Docker Hub auth.docker.io), or a host explicitly present in the
+// registry allowlist. The realm must already have passed validateRequestURL.
+func (s *fetchSession) allowedTokenRealm(realm, registryURL *url.URL) bool {
+	if realm == nil || registryURL == nil {
+		return false
+	}
+	if sameOrigin(realm, registryURL) {
+		return true
+	}
+	if knownTokenRealm(registryURL, realm) {
+		return true
+	}
+	host := strings.ToLower(realm.Hostname())
+	port := effectivePort(realm)
+	scheme := strings.ToLower(realm.Scheme)
+	for _, rule := range s.rules {
+		if rule.matches(host, port, scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+func knownTokenRealm(registryURL, realm *url.URL) bool {
+	if registryURL == nil || realm == nil || !strings.EqualFold(realm.Scheme, "https") || effectivePort(realm) != "443" {
+		return false
+	}
+	switch canonicalRegistryHostname(registryURL.Hostname()) {
+	case "registry-1.docker.io":
+		return strings.EqualFold(realm.Hostname(), "auth.docker.io")
+	default:
+		return false
+	}
 }
 
 func basicOrStaticAuth(credential *Credential) string {
@@ -336,6 +399,9 @@ func (s *fetchSession) fetchToken(ctx context.Context, challenge authChallenge, 
 	if err := s.m.validateRequestURL(realm, s.rules); err != nil {
 		return "", err
 	}
+	if !s.allowedTokenRealm(realm, registryURL) {
+		return "", domain.ErrSkillRegistryForbidden
+	}
 	query := realm.Query()
 	if challenge.service != "" {
 		query.Set("service", challenge.service)
@@ -345,7 +411,8 @@ func (s *fetchSession) fetchToken(ctx context.Context, challenge authChallenge, 
 	}
 	realm.RawQuery = query.Encode()
 	authHeader := ""
-	if s.credential != nil && (s.credential.Username != "" || s.credential.Password != "") {
+	if s.credential != nil && s.credentialAllowed(registryURL) &&
+		(s.credential.Username != "" || s.credential.Password != "") {
 		authHeader = basicAuthHeader(s.credential)
 	}
 	response, _, err := s.doRequest(ctx, http.MethodGet, realm, acceptJSON, authHeader, maxTokenBytes, nil, "token")

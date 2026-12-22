@@ -659,16 +659,24 @@ func (a API) authorizeAdmin(c *gin.Context) {
 	c.Set(ctxAuthMode, authModeCookie)
 	if session.ID != uuid.Nil {
 		c.Set(ctxResolvedBy, session.ID.String())
-		c.Set(ctxPrincipal, adminSessionPrincipal(session.ID))
+	}
+	// Derive cookie principals from the underlying admin credential hash so
+	// bearer and cookie requests authenticated by the same admin token (or by a
+	// different credential supported in the future) share one principal.
+	if session.CredentialHash != "" {
+		c.Set(ctxPrincipal, adminCredentialPrincipal(session.CredentialHash))
 	}
 	c.Header("Cache-Control", "no-store")
 	c.Next()
 }
-func adminTokenPrincipal(token string) string {
-	return "admin-token:" + hashCredential(token)[:16]
+func adminCredentialPrincipal(credentialHash string) string {
+	if len(credentialHash) < 16 {
+		return ""
+	}
+	return "admin-token:" + credentialHash[:16]
 }
-func adminSessionPrincipal(id uuid.UUID) string {
-	return "admin-session:" + id.String()
+func adminTokenPrincipal(token string) string {
+	return adminCredentialPrincipal(hashCredential(token))
 }
 func adminPrincipal(c *gin.Context) string {
 	return c.GetString(ctxPrincipal)

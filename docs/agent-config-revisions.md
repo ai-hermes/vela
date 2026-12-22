@@ -115,14 +115,14 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 - 只允许 admin `activate` / `reject` / `archive`（admin token 或 admin cookie + `X-CSRF-Token`）。
 - Activate/Reject/Archive 都在事务内先锁 `agents` 行（按 `(tenant_id, agent_id)` 串行化），再锁
   revision 行；配合部分唯一索引保证并发激活不会产生两个 active。非法迁移返回 `409`。
-- **审批主体（Q18 / 决策 O）**：`created_by` 记录创建者 admin 主体；cookie 主体来自服务端会话 UUID，
-  bearer 主体来自 admin token 指纹，不放原始 token。
+- **审批主体（Q18 / 决策 O）**：`created_by` 记录创建者 admin 主体；bearer 与 cookie 主体都由
+  底层 admin 凭据的 SHA-256 指纹派生（`admin-token:<hash-prefix>`），不放原始 token 或会话 UUID。
   - 激活必须能确定 admin 主体（主体为空/未知 → `403 {"error":"admin principal is unavailable"}`）；
   - `pending_approval` 的批准者必须与 `created_by` **不同**；本人激活返回
     `403 {"error":"pending approval requires a different admin principal"}`；
     API 与 store 双重 fail-closed 检查。
-  - 同一 admin 共享 token 视为同一主体，不能批准自己创建的 `pending_approval`；另一个 admin cookie
-    会话可批准。
+  - 同一 admin token 派生出的 bearer 请求与任意数量 cookie 会话（或重新登录的会话）都视为同一主体，
+    不能批准自己创建的 `pending_approval`；只有真正不同的 admin 凭据（不同指纹）才是不同主体。
   - `draft`（创建时未要求审批）允许任意 admin（含创建者）直接激活；`requireApproval:true` 已直接进入
     `pending_approval`，不能绕过为 draft。
   - `reject` / `archive` 仅要求 admin 身份；创建者可撤回自己的 `pending_approval`。
@@ -154,7 +154,7 @@ subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本�
     （缺失/不可用凭据为 `400 {"error":"skill credential is unavailable"}`）；
   - registry 网络/非 200/IO/超时失败 → `503 {"error":"skill materialization failed"}`；
   - revision 保持原状态（通常 `draft`），现有 active revision 不变；已成功物化的不可变目录可被后续
-    重试复用（幂等，不联网）。
+    重试复用（幂等，不联网），但复用前仍会解析并校验 `credentialRef` 及其绑定的 registry host。
 - 未配置 `Skills` materializer 时激活含 skills 的 revision → `503 {"error":"skill materialization is unavailable"}`。
 
 ### 4.2 registry v2 拉取流程与出站安全
@@ -189,24 +189,33 @@ subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本�
   - 选择 `http://` allowlist 条目时，引用中的同一 host 也使用 HTTP；否则默认 `https://<registry>`。
   - 未配置 allowlist 时允许任意 **公网 HTTPS** host，但私网/回环仍被连接层拒绝。
 - **连接层 SSRF 防护**：自定义 `net.Dialer.Control` 在真正连接前检查解析后的 IP，拒绝 loopback、
-  RFC1918/ULA 私网、link-local、unspecified、multicast、broadcast、0.0.0.0/8 及 IPv4-mapped 私网地址；
-  检查与连接使用同一解析结果（DNS rebinding safe）。显式 allowlist 匹配的 host:port 才可访问私有地址。
+  RFC1918/ULA 私网、link-local、unspecified、multicast、broadcast、0.0.0.0/8、CGNAT `100.64.0.0/10`、
+  `198.18.0.0/15`、`240.0.0.0/4`，以及 IPv4-mapped / NAT64 `64:ff9b::/96` / 6to4 `2002::/16` 中嵌入
+  上述禁用 IPv4 的地址；检查与连接使用同一解析结果（DNS rebinding safe）。显式 allowlist 匹配的
+  host:port 才可访问私有/回环地址，但 **始终拒绝** link-local（含 `169.254.169.254` 元数据）、
+  unspecified、multicast 与 broadcast 地址。
 - **不继承代理环境变量**：HTTP Transport 固定 `Proxy: nil`，且禁用透明压缩解包。
 - **重定向**：手动跟随最多 10 跳（301/302/303/307/308）；每一跳重新校验 scheme、allowlist 与 SSRF
   （redirect 目标不在 allowlist/非 http(s) → `ErrSkillRegistryForbidden`）；跨 origin 重定向**丢弃**
   `Authorization`，避免 GHCR/Docker Hub/ECR 307→CDN 时泄露凭据。
-- **注册表规范化**：`docker.io` / `index.docker.io` 映射为 `registry-1.docker.io`。
+- **注册表规范化**：`docker.io` / `index.docker.io` 映射为 `registry-1.docker.io`；Docker Hub 单段
+  repository（如 `docker.io/alpine`）等价规范化（以及拉取路径）为 `library/alpine`。
 - **认证（registry v2）**：
   - 支持 `WWW-Authenticate: Bearer realm/service/scope` token 流程：匿名或私有凭据（token 端点用
-    HTTP Basic）；解析 JSON `token`/`access_token`，按 scope 缓存在本次拉取内存中；首次 401 后重试，
-    凭据不会发送到 token/registry 以外的 origin（token 端点由 challenge realm 决定，同样经过 SSRF/
-    allowlist 校验）。
-  - 支持私有 Basic auth（主动发送或 401 Basic challenge 后重试一次）；空凭据被清理为匿名，**绝不发送**
-    `Basic Og==`。
+    HTTP Basic）；解析 JSON `token`/`access_token`，按 scope 缓存在本次拉取内存中；首次 401 后重试。
+    token realm 除通过 SSRF/allowlist 校验外，还必须与 registry 同 origin、是已知 realm（如 Docker Hub
+    的 `auth.docker.io`），或显式在 registry allowlist 中；其他跨 host realm 直接拒绝且不发送 Basic 凭据。
+  - 支持私有 Basic auth（仅发送到凭据绑定的 registry origin；或 401 Basic challenge 后重试一次）；
+    空凭据被清理为匿名，**绝不发送** `Basic Og==`。
   - `credentialRef` 经 `Materializer.Credentials` 或 `ResolveCredential` 解析；也可通过
     `CONTROL_SKILL_CREDENTIALS_FILE`（JSON 文件）或 `CONTROL_SKILL_CREDENTIALS`（内联 JSON）配置
-    `{"ref":{"username","password","token"}}`，由 `main.go` 接入；两者不能同时设置。凭据/解析后的
-    secret 不写入 DB、不进入响应/错误/审计日志；`credentialRef` 只是非密钥引用名。
+    `{"ref":{"host":"registry.example.com","username","password","token"}}`，由 `main.go` 接入；两者
+    不能同时设置。`host` 必填，为 registry host[:port] 或显式 origin（`http(s)://host[:port]`）；
+    凭据只发送到与该 host/origin 匹配的 registry（`docker.io`/`index.docker.io` 与
+    `registry-1.docker.io` 视为同一 host），host 缺失或不匹配时 `credentialRef` 被拒绝
+    （`ErrSkillCredentialUnavailable`，含已缓存 artifact 的复用路径）。跨 origin 重定向丢弃凭据，
+    绝不把凭据发往其他 host/redirect。凭据/解析后的 secret 不写入 DB、不进入响应/错误/审计日志；
+    `credentialRef` 只是非密钥引用名。
 
 ### 4.4 资源上限（防解压/下载炸弹）
 
@@ -222,7 +231,10 @@ subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本�
 | `MaxTotalDownloadBytes` | 128 MiB | 一次 `Materialize` 跨全部 skill 的 manifest+blob 下载总量 |
 
 - 超限统一返回 `ErrSkillSizeLimit`（API 映射 `400 invalid skill artifact`）；gzip 解压流另由有界
-  reader 限制（防解压炸弹），且 `tar` 流读取与文件复制循环检查 `ctx` 取消。
+  reader 限制（防解压炸弹，恰好等于上限不误判，超出一字节即拒绝），且 `tar` 流读取与文件复制循环
+  检查 `ctx` 取消。总下载预算同时约束单次响应读取上限（不只是请求前估算）。
+- HTTP 客户端将建连/TLS/响应头超时（10s/10s/20s）与整体请求上限分开：默认整体上限 5 分钟（测试可注入
+  `HTTPClient.Timeout`），并由 request context 取消约束，避免慢速但受限的 blob 读取被 30s 误杀。
 
 ## 5. API 与审计
 

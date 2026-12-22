@@ -86,6 +86,11 @@ func tempDir(t *testing.T) string {
 	return root
 }
 
+func urlHostPort(rawURL string) string {
+	host := strings.TrimPrefix(rawURL, "http://")
+	return strings.TrimPrefix(host, "https://")
+}
+
 type fakeRegistry struct {
 	mu          sync.Mutex
 	server      *httptest.Server
@@ -175,7 +180,7 @@ func TestMaterializeVerifiesDigestsExtractsReadOnlyAndIsIdempotent(t *testing.T)
 	root := tempDir(t)
 	materializer := &Materializer{
 		Root: root, RegistryURL: registry.server.URL,
-		Credentials: map[string]Credential{"test-cred": {Token: "super-secret-token"}},
+		Credentials: map[string]Credential{"test-cred": {Host: urlHostPort(registry.server.URL), Token: "super-secret-token"}},
 	}
 	agentID := uuid.New()
 	ref := domain.SkillRef{Image: registry.imageRef(), Name: "demo", CredentialRef: "test-cred"}
@@ -343,7 +348,9 @@ func TestMaterializeCredentialUnavailableDoesNotLeakSecret(t *testing.T) {
 	registry.status = http.StatusUnauthorized
 	materializer := &Materializer{
 		Root: tempDir(t), RegistryURL: registry.server.URL,
-		Credentials: map[string]Credential{"cred": {Username: "user", Password: "never-return-this-secret"}},
+		Credentials: map[string]Credential{"cred": {
+			Host: urlHostPort(registry.server.URL), Username: "user", Password: "never-return-this-secret",
+		}},
 	}
 	if _, err := materializer.Materialize(context.Background(), "t", uuid.New(), []domain.SkillRef{{Image: registry.imageRef(), CredentialRef: "missing"}}); !errors.Is(err, domain.ErrSkillCredentialUnavailable) {
 		t.Fatalf("missing credential err = %v", err)
@@ -376,5 +383,116 @@ func TestMaterializeRejectsInvalidManifest(t *testing.T) {
 	ref := domain.SkillRef{Image: fmt.Sprintf("registry.test/skills/bad@%s", digest)}
 	if _, err := materializer.Materialize(context.Background(), "t", uuid.New(), []domain.SkillRef{ref}); !errors.Is(err, domain.ErrSkillInvalidArtifact) {
 		t.Fatalf("invalid manifest err = %v", err)
+	}
+}
+
+func TestMaterializeCredentialHostScoping(t *testing.T) {
+	layer := buildLayer(t, true, []tarEntry{{name: "SKILL.md", body: "ok"}})
+	registry := newFakeRegistry(t, "skills/host", layer, digestOf(layer))
+	wantBasic := "Basic " + "dXNlcjpwYXNz"
+	registry.mu.Lock()
+	registry.status = 0
+	registry.mu.Unlock()
+	// Credential scoped to a different host must fail before any request.
+	mismatch := &Materializer{
+		Root: tempDir(t), RegistryURL: registry.server.URL,
+		Credentials: map[string]Credential{"cred": {Host: "other.example", Username: "user", Password: "pass"}},
+	}
+	if _, err := mismatch.Materialize(context.Background(), "tenant", uuid.New(), []domain.SkillRef{{
+		Image: registry.imageRef(), CredentialRef: "cred",
+	}}); !errors.Is(err, domain.ErrSkillCredentialUnavailable) {
+		t.Fatalf("mismatched host credential err = %v, want unavailable", err)
+	}
+	if len(registry.headers()) != 0 {
+		t.Fatalf("mismatched credential reached registry: %#v", registry.headers())
+	}
+
+	// A credential scoped to the exact registry host is sent.
+	registry.mu.Lock()
+	registry.status = 0
+	registry.mu.Unlock()
+	original := registry.server.Config.Handler
+	var first sync.Once
+	registry.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first.Do(func() {
+			w.Header().Set("WWW-Authenticate", `Basic realm="fake"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+		if r.Header.Get("Authorization") != wantBasic {
+			// A forced 401 above is handled by the client retry; subsequent
+			// requests must carry the scoped Basic credential.
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		original.ServeHTTP(w, r)
+	})
+	matched := &Materializer{
+		Root: tempDir(t), RegistryURL: registry.server.URL,
+		Credentials: map[string]Credential{"cred": {Host: urlHostPort(registry.server.URL), Username: "user", Password: "pass"}},
+	}
+	if _, err := matched.Materialize(context.Background(), "tenant", uuid.New(), []domain.SkillRef{{
+		Image: registry.imageRef(), CredentialRef: "cred",
+	}}); err != nil {
+		t.Fatalf("matched credential materialization failed: %v", err)
+	}
+	headers := registry.headers()
+	if len(headers) == 0 {
+		t.Fatal("matched credential was not sent")
+	}
+	foundBasic := false
+	for _, header := range headers {
+		if header == wantBasic {
+			foundBasic = true
+		}
+	}
+	if !foundBasic {
+		t.Fatalf("matched credential headers = %#v", headers)
+	}
+}
+
+func TestMaterializeCachedArtifactStillRequiresValidCredential(t *testing.T) {
+	layer := buildLayer(t, true, []tarEntry{{name: "SKILL.md", body: "cache"}})
+	registry := newFakeRegistry(t, "skills/cache", layer, digestOf(layer))
+	agentID := uuid.New()
+	root := tempDir(t)
+	base := &Materializer{
+		Root: root, RegistryURL: registry.server.URL,
+		Credentials: map[string]Credential{"cred": {Host: urlHostPort(registry.server.URL), Token: "secret"}},
+	}
+	ref := domain.SkillRef{Image: registry.imageRef(), CredentialRef: "cred"}
+	if _, err := base.Materialize(context.Background(), "tenant", agentID, []domain.SkillRef{ref}); err != nil {
+		t.Fatal(err)
+	}
+	// A cached digest must not bypass credential resolution/host checking.
+	missing := &Materializer{Root: root, RegistryURL: registry.server.URL}
+	if _, err := missing.Materialize(context.Background(), "tenant", agentID, []domain.SkillRef{ref}); !errors.Is(err, domain.ErrSkillCredentialUnavailable) {
+		t.Fatalf("cached missing credential err = %v, want unavailable", err)
+	}
+	mismatch := &Materializer{
+		Root: root, RegistryURL: registry.server.URL,
+		Credentials: map[string]Credential{"cred": {Host: "other.example", Token: "secret"}},
+	}
+	if _, err := mismatch.Materialize(context.Background(), "tenant", agentID, []domain.SkillRef{ref}); !errors.Is(err, domain.ErrSkillCredentialUnavailable) {
+		t.Fatalf("cached mismatched host credential err = %v, want unavailable", err)
+	}
+	// Valid credential still reuses the cache without network.
+	before := registry.manifestHit + registry.blobHit
+	if _, err := base.Materialize(context.Background(), "tenant", agentID, []domain.SkillRef{ref}); err != nil {
+		t.Fatal(err)
+	}
+	if registry.manifestHit+registry.blobHit != before {
+		t.Fatal("valid cached credential triggered network")
+	}
+}
+
+func TestBoundedReaderExactLimitAndOverflow(t *testing.T) {
+	reader := &boundedReader{reader: strings.NewReader("12345"), remaining: 5}
+	data, err := io.ReadAll(reader)
+	if err != nil || string(data) != "12345" {
+		t.Fatalf("exact-limit read data=%q err=%v", data, err)
+	}
+	overflow := &boundedReader{reader: strings.NewReader("123456"), remaining: 5}
+	if _, err := io.ReadAll(overflow); !errors.Is(err, domain.ErrSkillSizeLimit) {
+		t.Fatalf("overflow err = %v, want size limit", err)
 	}
 }

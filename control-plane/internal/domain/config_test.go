@@ -78,6 +78,29 @@ func TestParseSkillImage(t *testing.T) {
 			t.Errorf("ParseSkillImage(%q) = %v", image, err)
 		}
 	}
+	normalized := map[string]struct {
+		registry   string
+		repository string
+	}{
+		"docker.io/alpine@" + digest:           {"docker.io", "library/alpine"},
+		"docker.io/library/alpine@" + digest:   {"docker.io", "library/alpine"},
+		"index.docker.io/alpine@" + digest:     {"index.docker.io", "library/alpine"},
+		"DOCKER.IO/busybox@" + digest:          {"DOCKER.IO", "library/busybox"},
+		"docker.io/org/repo@" + digest:         {"docker.io", "org/repo"},
+		"ghcr.io/org/repo@" + digest:           {"ghcr.io", "org/repo"},
+		"registry.example/alpine@" + digest:    {"registry.example", "alpine"},
+		"registry.example/library/x@" + digest: {"registry.example", "library/x"},
+	}
+	for image, want := range normalized {
+		got, err := ParseSkillImage(image)
+		if err != nil {
+			t.Errorf("ParseSkillImage(%q) = %v", image, err)
+			continue
+		}
+		if got.Registry != want.registry || got.Repository != want.repository {
+			t.Errorf("ParseSkillImage(%q) = {%q,%q}, want {%q,%q}", image, got.Registry, got.Repository, want.registry, want.repository)
+		}
+	}
 	invalid := []string{
 		"", "registry/repo", "registry/repo:tag", "https://registry/repo@" + digest,
 		"registry/repo@sha256:abc", "registry/../repo@" + digest, "registry/Repo@" + digest,

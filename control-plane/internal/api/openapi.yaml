@@ -2452,7 +2452,7 @@ components:
           $ref: '#/components/schemas/AgentConfig'
         createdBy:
           type: string
-          description: Admin principal (`admin-token:<hash-prefix>` or `admin-session:<session-uuid>`).
+          description: Admin principal (`admin-token:<hash-prefix>` derived from the admin credential fingerprint for both bearer and cookie sessions; never the raw token or session UUID).
         createdAt:
           type: string
           format: date-time

@@ -242,17 +242,23 @@ func (m *Materializer) materializeOne(ctx context.Context, base string, ref doma
 		return domain.MaterializedSkill{}, fmt.Errorf("%w: materialization target escapes root", domain.ErrSkillUnsafeArchive)
 	}
 	name := domain.EffectiveSkillName(ref)
+	baseURL := m.registryBaseFor(image, rules)
+	registryURL, err := url.Parse(baseURL)
+	if err != nil {
+		return domain.MaterializedSkill{}, fmt.Errorf("%w: invalid registry URL", domain.ErrSkillRegistryForbidden)
+	}
+	// Resolve and validate the credential before the cache lookup so a cached
+	// artifact cannot bypass missing or mismatched credential references.
+	credential, err := m.resolveCredential(ctx, ref.CredentialRef, registryURL)
+	if err != nil {
+		return domain.MaterializedSkill{}, err
+	}
 	if existing, ok, err := existingTarget(target, image.Digest); err != nil {
 		return domain.MaterializedSkill{}, err
 	} else if ok {
 		return domain.MaterializedSkill{Name: name, Image: ref.Image, Digest: image.Digest, Path: existing}, nil
 	}
-	credential, err := m.resolveCredential(ctx, ref.CredentialRef)
-	if err != nil {
-		return domain.MaterializedSkill{}, err
-	}
 	session := newFetchSession(m, client, rules, credential, image.Repository)
-	baseURL := m.registryBaseFor(image, rules)
 	escapedRepo := escapeRepository(image.Repository)
 	manifestURL := baseURL + "/v2/" + escapedRepo + "/manifests/" + image.Digest
 	manifestBytes, err := session.get(ctx, manifestURL, acceptManifest, budget, m.maxManifest(), "manifest")
@@ -441,7 +447,7 @@ func mustParseURL(raw string) *url.URL {
 	return parsed
 }
 
-func (m *Materializer) resolveCredential(ctx context.Context, ref string) (*Credential, error) {
+func (m *Materializer) resolveCredential(ctx context.Context, ref string, registryURL *url.URL) (*Credential, error) {
 	if ref == "" {
 		return nil, nil
 	}
@@ -459,7 +465,15 @@ func (m *Materializer) resolveCredential(ctx context.Context, ref string) (*Cred
 		}
 		credential = resolved
 	}
-	return normalizeCredential(&credential), nil
+	normalized := normalizeCredential(&credential)
+	if normalized == nil {
+		return nil, nil
+	}
+	scope, err := parseCredentialHost(normalized.Host)
+	if err != nil || !scope.matchesURL(registryURL) {
+		return nil, domain.ErrSkillCredentialUnavailable
+	}
+	return normalized, nil
 }
 
 func escapeRepository(repository string) string {
@@ -487,9 +501,14 @@ type boundedReader struct {
 }
 
 func (b *boundedReader) Read(p []byte) (int, error) {
-	if b.remaining <= 0 {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.remaining < 0 {
 		return 0, errBoundedStream
 	}
+	// Allow probing one byte past the remaining budget so a stream that ends
+	// exactly at the limit is accepted while an extra byte is rejected.
 	if int64(len(p)) > b.remaining+1 {
 		p = p[:b.remaining+1]
 	}

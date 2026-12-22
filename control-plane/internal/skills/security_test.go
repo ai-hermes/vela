@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -191,7 +192,9 @@ func TestMaterializeBearerChallengeTokenFlowAndPrivateTokenAuth(t *testing.T) {
 	})
 	privateMaterializer := &Materializer{
 		Root: tempDir(t), RegistryURL: registry2.server.URL,
-		Credentials: map[string]Credential{"private": {Username: "user", Password: "secret-pass"}},
+		Credentials: map[string]Credential{"private": {
+			Host: urlHostPort(registry2.server.URL), Username: "user", Password: "secret-pass",
+		}},
 	}
 	if _, err := privateMaterializer.Materialize(context.Background(), "tenant", uuid.New(), []domain.SkillRef{{
 		Image: registry2.imageRef(), CredentialRef: "private",
@@ -228,7 +231,9 @@ func TestMaterializePrivateBasicAuth401RetryAndEmptyCredential(t *testing.T) {
 	})
 	materializer := &Materializer{
 		Root: tempDir(t), RegistryURL: registry.server.URL,
-		Credentials: map[string]Credential{"cred": {Username: "user", Password: "pass"}},
+		Credentials: map[string]Credential{"cred": {
+			Host: urlHostPort(registry.server.URL), Username: "user", Password: "pass",
+		}},
 	}
 	if _, err := materializer.Materialize(context.Background(), "tenant", uuid.New(), []domain.SkillRef{{
 		Image: registry.imageRef(), CredentialRef: "cred",
@@ -306,7 +311,7 @@ func TestMaterializeRedirectToCDNValidatedAndDropsCredentials(t *testing.T) {
 	materializer := &Materializer{
 		Root: tempDir(t), RegistryURL: registry.URL,
 		RegistryAllowlist: []string{cdn.URL},
-		Credentials:       map[string]Credential{"cdn": {Token: "cdn-secret-token"}},
+		Credentials:       map[string]Credential{"cdn": {Host: urlHostPort(registry.URL), Token: "cdn-secret-token"}},
 	}
 	ref := domain.SkillRef{Image: "registry.test/skills/cdn@" + manifestDigest, CredentialRef: "cdn"}
 	if _, err := materializer.Materialize(context.Background(), "tenant", uuid.New(), []domain.SkillRef{ref}); err != nil {
@@ -622,14 +627,14 @@ func TestMaterializeManifestIndexSelection(t *testing.T) {
 func TestLoadCredentialsFileAndInline(t *testing.T) {
 	dir := tempDir(t)
 	path := filepath.Join(dir, "credentials.json")
-	if err := os.WriteFile(path, []byte(`{"reg":{"username":"u","password":"p","token":"t"}}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"reg":{"host":"registry.example.com","username":"u","password":"p","token":"t"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	credentials, err := LoadCredentials(path, "")
-	if err != nil || credentials["reg"].Password != "p" {
+	if err != nil || credentials["reg"].Password != "p" || credentials["reg"].Host != "registry.example.com" {
 		t.Fatalf("file credentials = %#v err=%v", credentials, err)
 	}
-	inline, err := LoadCredentials("", `{"reg":{"token":"secret-value"}}`)
+	inline, err := LoadCredentials("", `{"reg":{"host":"https://registry.example.com","token":"secret-value"}}`)
 	if err != nil || inline["reg"].Token != "secret-value" {
 		t.Fatalf("inline credentials = %#v err=%v", inline, err)
 	}
@@ -639,5 +644,177 @@ func TestLoadCredentialsFileAndInline(t *testing.T) {
 	_, err = LoadCredentials("", `{"reg":{"password":"never-leak"`)
 	if err == nil || strings.Contains(err.Error(), "never-leak") {
 		t.Fatalf("invalid credentials error leaked secret: %v", err)
+	}
+	for _, invalid := range []string{
+		`{"reg":{"username":"u","password":"never-leak"}}`,
+		`{"reg":{"host":"","username":"u","password":"never-leak"}}`,
+		`{"reg":{"host":"https://registry.example.com/path","username":"u","password":"never-leak"}}`,
+		`{"reg":{"host":"ftp://registry.example.com","username":"u","password":"never-leak"}}`,
+		`{"reg":{"host":"registry.example.com","extra":"never-leak","username":"u"}}`,
+	} {
+		_, err := LoadCredentials("", invalid)
+		if err == nil {
+			t.Fatalf("invalid credentials accepted: %s", invalid)
+		}
+		if strings.Contains(err.Error(), "never-leak") {
+			t.Fatalf("invalid credentials error leaked secret: %v", err)
+		}
+	}
+}
+
+func TestCredentialHostScopeMatching(t *testing.T) {
+	cases := []struct {
+		host   string
+		target string
+		want   bool
+	}{
+		{"registry.example.com", "https://registry.example.com/v2/", true},
+		{"registry.example.com", "https://registry.example.com:443/v2/", true},
+		{"registry.example.com:5000", "https://registry.example.com:5000/v2/", true},
+		{"registry.example.com:5000", "https://registry.example.com:5001/v2/", false},
+		{"https://registry.example.com", "https://registry.example.com/v2/", true},
+		{"https://registry.example.com", "http://registry.example.com/v2/", false},
+		{"http://127.0.0.1:5000", "http://127.0.0.1:5000/v2/", true},
+		{"http://127.0.0.1:5000", "https://127.0.0.1:5000/v2/", false},
+		{"docker.io", "https://registry-1.docker.io/v2/", true},
+		{"registry.example.com", "https://other.example.com/v2/", false},
+	}
+	for _, tc := range cases {
+		scope, err := parseCredentialHost(tc.host)
+		if err != nil {
+			t.Errorf("parseCredentialHost(%q) = %v", tc.host, err)
+			continue
+		}
+		if got := scope.matchesURL(mustURL(tc.target)); got != tc.want {
+			t.Errorf("scope %q vs %q = %v, want %v", tc.host, tc.target, got, tc.want)
+		}
+	}
+	for _, invalid := range []string{"", " https://registry.example.com", "https://registry.example.com/path", "https://user@registry.example.com", "registry.example.com?x=1"} {
+		if _, err := parseCredentialHost(invalid); err == nil {
+			t.Errorf("parseCredentialHost(%q) accepted invalid host", invalid)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestTokenRealmPolicyRejectsForeignAndAllowsKnownOrAllowlisted(t *testing.T) {
+	var requested []string
+	var authHeaders []string
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requested = append(requested, request.URL.String())
+		authHeaders = append(authHeaders, request.Header.Get("Authorization"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"token":"realm-token"}`)),
+			Request:    request,
+		}, nil
+	})}
+	credential := &Credential{Host: "registry-1.docker.io", Username: "user", Password: "secret-pass"}
+	registryURL := mustURL("https://registry-1.docker.io/v2/ns/skill/manifests/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	session := &fetchSession{m: &Materializer{}, client: client, credential: credential}
+
+	// Foreign public HTTPS realm is rejected with empty allowlist and no
+	// request (and therefore no Basic credential) is sent.
+	if _, err := session.fetchToken(context.Background(), authChallenge{realm: "https://evil.example/token"}, registryURL); !errors.Is(err, domain.ErrSkillRegistryForbidden) {
+		t.Fatalf("foreign realm err = %v, want forbidden", err)
+	}
+	if len(requested) != 0 {
+		t.Fatalf("foreign realm received requests: %v", requested)
+	}
+
+	// Same registry host realm is allowed.
+	if token, err := session.fetchToken(context.Background(), authChallenge{realm: "https://registry-1.docker.io/token"}, registryURL); err != nil || token != "realm-token" {
+		t.Fatalf("same-host realm token=%q err=%v", token, err)
+	}
+	if len(requested) != 1 || !strings.HasPrefix(authHeaders[0], "Basic ") {
+		t.Fatalf("same-host realm requests=%v auth=%v", requested, authHeaders)
+	}
+
+	// Known Docker Hub auth realm is allowed with Basic credentials.
+	if token, err := session.fetchToken(context.Background(), authChallenge{realm: "https://auth.docker.io/token"}, registryURL); err != nil || token != "realm-token" {
+		t.Fatalf("known realm token=%q err=%v", token, err)
+	}
+	if len(requested) != 2 || !strings.HasPrefix(authHeaders[1], "Basic ") {
+		t.Fatalf("known realm requests=%v auth=%v", requested, authHeaders)
+	}
+
+	// Explicitly allowlisted foreign realm is allowed.
+	rule, err := parseAllowlistRule("https://token.example", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowlisted := &fetchSession{m: &Materializer{}, client: client, credential: credential, rules: []allowlistRule{rule}}
+	if token, err := allowlisted.fetchToken(context.Background(), authChallenge{realm: "https://token.example/token"}, registryURL); err != nil || token != "realm-token" {
+		t.Fatalf("allowlisted realm token=%q err=%v", token, err)
+	}
+	if len(requested) != 3 || !strings.HasPrefix(authHeaders[2], "Basic ") {
+		t.Fatalf("allowlisted realm requests=%v auth=%v", requested, authHeaders)
+	}
+}
+
+func TestForbiddenIPRangesTable(t *testing.T) {
+	forbidden := []string{
+		"0.0.0.0", "0.1.2.3", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255",
+		"192.168.1.1", "169.254.169.254", "100.64.0.1", "100.127.255.255",
+		"198.18.0.1", "198.19.255.255", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1", "::ffff:100.64.0.1",
+		"64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::a00:1",
+		"2002:7f00:1::", "2002:a9fe:a9fe::", "2002:a00:1::",
+	}
+	for _, raw := range forbidden {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("invalid test IP %q", raw)
+		}
+		if !isForbiddenIP(ip) {
+			t.Errorf("isForbiddenIP(%s) = false, want forbidden", raw)
+		}
+	}
+	allowed := []string{
+		"8.8.8.8", "1.1.1.1", "93.184.216.34", "100.63.255.255", "100.128.0.0",
+		"198.17.255.255", "198.20.0.0",
+		"2606:2800:220:1:248:1893:25c8:1946", "2001:4860:4860::8888",
+		"64:ff9b::808:808", "2002:808:808::", "::ffff:8.8.8.8",
+	}
+	for _, raw := range allowed {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			t.Fatalf("invalid test IP %q", raw)
+		}
+		if isForbiddenIP(ip) {
+			t.Errorf("isForbiddenIP(%s) = true, want allowed", raw)
+		}
+	}
+
+	allowlistCases := []struct {
+		ip           string
+		allowPrivate bool
+		wantBlocked  bool
+	}{
+		{"127.0.0.1", true, false},
+		{"10.0.0.1", true, false},
+		{"100.64.0.1", true, false},
+		{"169.254.169.254", true, true},
+		{"169.254.169.254", false, true},
+		{"64:ff9b::a9fe:a9fe", true, true},
+		{"2002:a9fe:a9fe::", true, true},
+		{"0.0.0.0", true, true},
+		{"::", true, true},
+		{"fe80::1", true, true},
+		{"224.0.0.1", true, true},
+		{"127.0.0.1", false, true},
+		{"8.8.8.8", false, false},
+	}
+	for _, tc := range allowlistCases {
+		if got := blockedRegistryAddress(net.ParseIP(tc.ip), tc.allowPrivate); got != tc.wantBlocked {
+			t.Errorf("blockedRegistryAddress(%s, allowPrivate=%v) = %v, want %v", tc.ip, tc.allowPrivate, got, tc.wantBlocked)
+		}
 	}
 }

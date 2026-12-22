@@ -50,8 +50,13 @@ func configTempDir(t *testing.T) string {
 
 func newConfigRevisionServer(t *testing.T, ctx context.Context, db *store.Store, materializer *skills.Materializer, logger *slog.Logger) *httptest.Server {
 	t.Helper()
+	return newConfigRevisionServerWithToken(t, ctx, db, materializer, logger, adminToken)
+}
+
+func newConfigRevisionServerWithToken(t *testing.T, ctx context.Context, db *store.Store, materializer *skills.Materializer, logger *slog.Logger, token string) *httptest.Server {
+	t.Helper()
 	server := httptest.NewServer(api.API{
-		Store: db, Health: db, AdminToken: adminToken, Prober: fakeProber{},
+		Store: db, Health: db, AdminToken: token, Prober: fakeProber{},
 		Skills: materializer, Logger: logger,
 		EventPollInterval: 10 * time.Millisecond,
 	}.Router())
@@ -220,8 +225,8 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 
 	// Activate rev1, then activate pending: previous active is archived in the
 	// same transaction and exactly one active remains. pending_approval rejects
-	// self-approval by the creator principal (admin token) and is approved by a
-	// distinct admin session principal.
+	// self-approval by the creator principal, including cookie sessions derived
+	// from the same admin token, and is approved by a distinct admin credential.
 	activated1 := struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}{}
@@ -232,13 +237,16 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	call(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminToken, nil, 403, nil)
 	adminCookie, adminLogin := loginAdmin(t, server.URL, adminToken)
 	adminHeaders := map[string]string{"Cookie": authCookieHeader(adminCookie), "X-CSRF-Token": adminLogin.CSRFToken}
-	pendingApproved := multitenantDo(t, "POST", server.URL+revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminHeaders, nil)
-	if pendingApproved.status != 200 {
-		t.Fatalf("distinct admin session activation status=%d body=%s", pendingApproved.status, pendingApproved.body)
+	// A cookie session derived from the same admin token is the same principal
+	// and must not bypass the self-approval check.
+	samePrincipal := multitenantDo(t, "POST", server.URL+revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminHeaders, nil)
+	if samePrincipal.status != 403 {
+		t.Fatalf("same admin credential cookie activation status=%d body=%s", samePrincipal.status, samePrincipal.body)
 	}
-	if err := json.Unmarshal(pendingApproved.body, &activated1); err != nil {
-		t.Fatal(err)
-	}
+	// A genuinely different admin credential is a distinct principal and can approve.
+	otherAdminToken := "integration-other-admin-token-32-chars"
+	otherServer := newConfigRevisionServerWithToken(t, ctx, db, nil, nil, otherAdminToken)
+	call(t, otherServer.URL, "POST", revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", otherAdminToken, nil, 200, &activated1)
 	if activated1.Revision.Status != "active" || activated1.Revision.RevisionID != "rev-pending" {
 		t.Fatalf("second activation result = %#v", activated1.Revision)
 	}
@@ -510,7 +518,9 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuffer, nil))
 	materializer := &skills.Materializer{
 		Root: root, RegistryURL: registry.server.URL,
-		Credentials: map[string]skills.Credential{"reg-cred": {Token: "registry-secret-token"}},
+		Credentials: map[string]skills.Credential{"reg-cred": {
+			Host: strings.TrimPrefix(registry.server.URL, "http://"), Token: "registry-secret-token",
+		}},
 	}
 	server := newConfigRevisionServer(t, ctx, db, materializer, logger)
 	agent := register(t, server.URL, "integration", "skill-agent")
@@ -668,7 +678,8 @@ func TestAgentConfigRevisionApprovalPrincipalAndDraftDirectActivation(t *testing
 		t.Fatalf("draft self-activate status=%d body=%s", draftActivated.status, draftActivated.body)
 	}
 
-	// pending_approval cannot be approved by the creating session.
+	// pending_approval cannot be approved by the creating session, nor by
+	// another session derived from the same admin token.
 	pending := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID), headersA,
 		map[string]any{"revisionId": "rev-pending-session", "requireApproval": true, "config": map[string]any{"prompt": "needs other"}})
 	if pending.status != 201 {
@@ -678,10 +689,47 @@ func TestAgentConfigRevisionApprovalPrincipalAndDraftDirectActivation(t *testing
 	if selfApproval.status != 403 || !strings.Contains(string(selfApproval.body), "different admin principal") {
 		t.Fatalf("self approval status=%d body=%s", selfApproval.status, selfApproval.body)
 	}
-	// A different admin session can approve it.
-	otherApproval := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-session/activate", headersB, nil)
+	secondSessionApproval := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-session/activate", headersB, nil)
+	if secondSessionApproval.status != 403 || !strings.Contains(string(secondSessionApproval.body), "different admin principal") {
+		t.Fatalf("same-credential second session approval status=%d body=%s", secondSessionApproval.status, secondSessionApproval.body)
+	}
+
+	// Regression: bearer creates pending_approval, then cookie login from the
+	// same admin token cannot approve it.
+	bearerPending := createRevision(t, server.URL, agent.Agent.ID, map[string]any{
+		"revisionId": "rev-pending-bearer", "requireApproval": true, "config": map[string]any{"prompt": "bearer pending"},
+	}, 201)
+	if !strings.HasPrefix(bearerPending.CreatedBy, "admin-token:") {
+		t.Fatalf("bearer createdBy = %q", bearerPending.CreatedBy)
+	}
+	cookieApprove := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-bearer/activate", headersA, nil)
+	if cookieApprove.status != 403 || !strings.Contains(string(cookieApprove.body), "different admin principal") {
+		t.Fatalf("bearer->cookie self approval status=%d body=%s", cookieApprove.status, cookieApprove.body)
+	}
+
+	// A truly different admin credential principal can still approve.
+	otherAdminToken := "integration-other-admin-token-32-chars"
+	otherServer := newConfigRevisionServerWithToken(t, ctx, db, nil, nil, otherAdminToken)
+	otherApproval := multitenantDo(t, "POST", otherServer.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-bearer/activate",
+		map[string]string{"Authorization": "Bearer " + otherAdminToken}, nil)
 	if otherApproval.status != 200 {
-		t.Fatalf("different session approval status=%d body=%s", otherApproval.status, otherApproval.body)
+		t.Fatalf("different principal approval status=%d body=%s", otherApproval.status, otherApproval.body)
+	}
+	// And a revision created by the distinct credential cannot be self-approved
+	// by that same credential, but can be approved by the original admin token.
+	var otherPending struct {
+		Revision domain.ConfigRevision `json:"revision"`
+	}
+	call(t, otherServer.URL, "POST", revisionPath("integration", agent.Agent.ID), otherAdminToken, map[string]any{
+		"revisionId": "rev-pending-other", "requireApproval": true, "config": map[string]any{"prompt": "other pending"},
+	}, 201, &otherPending)
+	if !strings.HasPrefix(otherPending.Revision.CreatedBy, "admin-token:") || otherPending.Revision.CreatedBy == bearerPending.CreatedBy {
+		t.Fatalf("other createdBy = %q (want distinct from %q)", otherPending.Revision.CreatedBy, bearerPending.CreatedBy)
+	}
+	call(t, otherServer.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/rev-pending-other/activate", otherAdminToken, nil, 403, nil)
+	approveFromOriginal := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-other/activate", headersA, nil)
+	if approveFromOriginal.status != 200 {
+		t.Fatalf("original admin approval of other pending status=%d body=%s", approveFromOriginal.status, approveFromOriginal.body)
 	}
 	// Store-level fail-closed check when approver principal is unavailable or same.
 	pending2 := createRevision(t, server.URL, agent.Agent.ID, map[string]any{
@@ -695,7 +743,6 @@ func TestAgentConfigRevisionApprovalPrincipalAndDraftDirectActivation(t *testing
 	}
 	// Rejecting a pending revision with the creating admin is allowed.
 	rejected := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-store/reject", headersA, map[string]string{"reason": "withdraw"})
-	// The revision was created by the admin token, so the session principal is different anyway.
 	if rejected.status != 200 {
 		t.Fatalf("reject status=%d body=%s", rejected.status, rejected.body)
 	}
