@@ -16,13 +16,13 @@
 | runtime pending `subagent_call` | `call_agent` | 同上 | 子请求终态 | 投递 `/input kind:result\|error` |
 | runtime pending `event` | `wait_for_event` webhook / timer | 同上 | 事件入口 / 定时器 | 投递 `/input kind:result\|error` |
 | 任意 wait 超时（F） | 审批 24h 未处理 | — | 定时扫描 | 投递 `/input kind:error code:expired` |
-| `AgentConfigRevision` `pending_approval`（4.7） | 发布新配置需审批 | 控制面 | 租户 / Policy Hook | 激活 revision |
+| `AgentConfigRevision` `pending_approval`（4.7） | 发布新配置需审批 | 控制面 | admin（非创建者；本批不建 wait，Q18） | 激活 revision |
 | Policy Hook `pending`（4.8） | `request.input` 需二次确认 | 控制面 | Policy 回调 | 继续被拦截的动作 |
 
 状态机、持久化、超时、幂等、审计、多副本并发**只实现一次**；各来源只是不同的 `subject` + 解决处理器。
 
 **不在本文**：runtime 侧 durable pending 与休眠（3.2）；子调用的预算下传与扇出配额细节（5.1）；
-callbackUrl（5.2）；Policy Hook 的 webhook 协议本身（4.8）。本文只为它们预留挂点。
+callbackUrl（5.2）；Policy Hook 的 webhook 报文细节（4.8，须满足 Q17）。本文只为它们预留挂点。
 
 ## 2. 现状约束（实测，决定设计）
 
@@ -71,7 +71,7 @@ CREATE TABLE vela.request_waits (
     route             jsonb NULL,             -- 路由键：{agent} / {source,key} / {source:"timer",at}
     state             text NOT NULL CHECK (state IN ('open','resolved','delivering','accepted','void')),
     deadline_at       timestamptz NOT NULL,   -- min(创建+TTL(kind), runtime expiresAt, timer at)
-    resolution_kind   text NULL,              -- approve|reject|message|result|error|custom|activate|deny
+    resolution_kind   text NULL,              -- approve|reject|message|result|error|custom|activate|allow|deny
     resolution_source text NULL CHECK (resolution_source IN ('user','subagent','event','timer','timeout','policy','cancel','runtime')),
     resolution        jsonb NULL,             -- 待投递载荷；wait 离开 runtime 列表或请求终态后才清空（I4）
     resolution_key    text NULL,              -- 解决方的幂等键（租户 idempotencyKey 等）
@@ -242,9 +242,9 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
    `submission_input` wait（不存在 → `404`，非 `open` → `409 input already resolved`）；`kind` 与 wait
    `kind` 不匹配 → `400`。`approve` 带改参：v2 §8 目前**没有**区分「支持改参」的能力位，控制面无法前置
    判断，改参是否被接受只能由 runtime 投递结果决定（见 §10 Q3）。
-3. Policy Hook（4.8 落地后）：`event:"request.input"`；`deny` → `403`；`pending` → 建一条
-   `policy_decision` wait 挡住本次输入，输入本身暂存为该 wait 的 `resolution`，Policy 放行后才对原
-   wait 执行 `open→resolved`。
+3. Policy Hook（4.8，Q17）：`event:"request.input"`；请求体带控制面计算的 `permissionDelta`；
+   `deny` → `403`；调用失败 → fail-closed；`pending` → 建一条 `policy_decision` wait 挡住本次输入，
+   输入本身暂存为该 wait 的 `resolution`，Policy 放行后才对原 wait 执行 `open→resolved`。
 4. 条件更新 `open→resolved`（`resolution_source='user'`）。
 5. **投递**：调用与投递器相同的领取函数（§4，`claim_gen` 栅栏）；Actor 已唤醒则当场投递一次（短超时）。
    - runtime `202` → 返回 `202 {"requestId","inputId":<wait.id>,"accepted":true}`（与 v2 §4.3 一致）；
@@ -271,8 +271,8 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
 
 wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 
-1. 解析别名（H）：过渡期查静态白名单（§10 Q5），`AgentConfigRevision` 落地后改查 revision 别名表。
-   不通过 → 直接 `open→resolved(error, code:"forbidden")`。
+1. 解析别名（H）：只查调用方 Agent 当前 active revision 的别名表（Q18，无过渡白名单）。
+   无 active revision 或别名不在表内 → 直接 `open→resolved(error, code:"forbidden")`。
 2. 环/深度：目标 `agent_id ∈ parent.call_path ∪ {parent.agent_id}` → `error cycle`；
    `call_depth+1 > MaxCallDepth`（默认 5）→ `error depth_exceeded`。扇出与预算由 5.1 补充，
    本文只预留 `error code:"budget_exceeded"`。
@@ -343,10 +343,14 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 
 ### 5.5 ConfigRevision 与 Policy Hook 挂点
 
-- `config_revision`：`subject_ref = revision id`，解决 `activate|reject`，处理器调用 4.7 的激活逻辑；
-  投递目标不是 runtime，因此 `delivering` 阶段由处理器决定（同样租约 + 幂等）。
-- `policy_decision`：`subject_ref = 被拦截动作 id`，解决 `activate|deny`（允许 / 拒绝），处理器把
-  暂存的原动作继续执行或以 `403` 语义丢弃。webhook 回调协议由 4.8 定义。
+- `config_revision`（**推迟**，Q18）：`subject_ref = revision id`，解决 `activate|reject`，处理器调用 4.7
+  的激活逻辑；投递目标不是 runtime，因此 `delivering` 阶段由处理器决定（同样租约 + 幂等）。4.7 本批
+  不建此 wait，审批由 admin 直接调用激活/拒绝端点完成。
+- `policy_decision`：`subject_ref = 被拦截动作 id`，解决 `allow|deny`，处理器把暂存的原动作继续执行
+  或以 `403` 语义丢弃；超时一律按 `deny` 结算。处理器失败（永久错误或重试耗尽）只结算被拦截的这次
+  输入（写 rejected 收据、void 该 wait），**不写请求取消意图**——不同于 §5.4 的投递永久失败。
+  `policy_decision` wait 不计入请求的 `waiting` / `pendingInputs`（二者只反映 `submission_input`）。
+  webhook 报文细节由 4.8 定义，须满足 Q17。
 - 两者复用超时扫描、首写胜出、审计、租约；差别只在处理器注册表
   `map[subject_type]ResolutionHandler{ Deliver(ctx, wait) error }`。
 
@@ -455,7 +459,7 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q2 | 控制面存原文 | 允许在 wait 生命周期内存 `display.arguments` / `resolution`，`cleared_at` 清空；审计不落原文。需修订 v2 §11 |
 | Q3 | `/input` 异步 `202` | Actor 可达时同步代理（runtime `4xx` 原样返回）；唤醒中 / 网络失败返回 `202 delivery:"queued"`，被拒后以 `pendingInputs[].lastRejection` + SSE 告知。需在 v2 §4.3 注明 |
 | Q4 | 子请求 `aggregateId` | 继承父请求 |
-| Q5 | 过渡期白名单 | 新表 `vela.agent_subagent_routes(tenant_id, agent_id, alias, target_agent_id)` + admin API，4.7 后由 revision 别名表替代 |
+| Q5 | 过渡期白名单 | ~~新表 `vela.agent_subagent_routes` + admin API~~ **已由 Q18 取消**：不建过渡表，直接使用 revision 别名表 |
 | Q6 | 事件先于 wait | 不缓存，返回 `matched:0`，调用方重试 |
 | Q7 | 投递永久失败 | wait `void` + 请求取消意图，最终 `failed(wait_delivery_failed)` |
 | Q8 | `resolution` 载荷上限 | 256 KiB（与 3.2 Q1 一致），超出 `413`，大结果走 `artifacts[]` |
@@ -467,6 +471,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q14 | Console 决策能力位（2026-12-22） | `approvals:"live"` 只读；`"live+decisions"` 才可操作；缺失/失败 fail-closed |
 | Q15 | 休眠栅栏细节（2026-12-22） | 空闲谓词的取消意图只看 `queued`/`admitted` 请求；等待 `suspending` 落定只退避、不计入尝试次数 |
 | Q16 | 手动 retire/reset 遇在途请求（2026-12-22） | 仍 `409`，无副作用；删除前写取消意图仅限自动删除流程 |
+| Q17 | Policy Hook（4.8，2026-12-22，v2 决策 N） | ① **permissionDelta 由控制面计算并放入 Hook 请求体**，描述这次输入将放开什么（动作 `kind`、`target`、目标 pending 的 `kind`/工具名/安全摘要、是否改参；不含 arguments/payload 原文）；Hook 响应只有 `decision ∈ allow\|deny\|pending` + 可选 `reason`，不得携带任何放宽或改写权限的字段。② **失败策略只有 fail-closed**：超时/非 2xx/非法响应 → 拒绝本次输入、不写收据、可重试；不提供 `allow` 回退。`pending` 到期一律按 `deny` 结算。③ **`pending` 回调鉴权**：以该 Hook 的 secret 做 HMAC 签名（含时间戳，控制面强制校验重放窗口），决策 id 必须属于该 Hook 所在租户；不使用平台 admin 凭据。配置 Hook 必须同时配置 secret；secret 加密密钥独立配置，不得由 admin token 派生，密文带密钥版本以支持轮换。④ **出站基线**：强制 `https`；在建连时按解析出的 IP 拒绝私网/回环/链路本地/未指定地址（防 DNS rebinding），不跟随重定向、不继承代理环境变量；内网 Hook 只能经显式 host allowlist 放行。⑤ 策略续作失败不取消请求（§5.5）。 |
+| Q18 | AgentConfigRevision（4.7，2026-12-22，v2 决策 O） | ① 子调用别名只查 active revision 别名表，无过渡白名单（取代 Q5）。② 本批审批仅 admin `activate`/`reject`；`pending_approval` 的批准者必须与 `created_by` 不同（无法区分主体时拒绝）；`config_revision` wait 推迟（§5.5）。③ OCI Skill 本批只拉取并校验 digest，不向 Actor 分发、不暴露本地物化路径；分发方式另行设计；runtime `configRevision` 保持 `"echo"`。④ `digest` 按 RFC 8785（JCS）规范化，控制面保存并返回规范化字节，返回的配置可原样复算 digest（v2 §7.3）。Agent 级 wait TTL 覆盖仍随后续 revision schema 扩展，本批不加。 |
 
 ### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
 
