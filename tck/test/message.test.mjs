@@ -3,7 +3,8 @@
  *
  * Capability-gated on `features.inputInjection`:
  * - When advertised (`"steer"`, `"followUp"`, `"steer+followUp"`): busy steer/followUp/reject,
- *   idle behavior per §6, idempotency replay/conflict, target validation (unknown/non-clarification),
+ *   idle non-terminal new-run visibility via `createdSubmissionId`, terminal rejection (`409`),
+ *   idempotency replay/conflict/mode normalization, target validation (unknown/non-clarification),
  *   no implicit pending resolution, and unchanged approval payloads.
  * - When absent/false: asserts the capability is honest and message injection fails cleanly
  *   (400/501) instead of silently succeeding.
@@ -140,6 +141,17 @@ async function runGroup6(t, adapter) {
       assert.equal(accepted.body?.submissionId, id);
       assert.equal(accepted.body?.accepted, true);
       assert.ok(typeof accepted.body?.inputId === "string" && accepted.body.inputId.length > 0);
+      // Busy steer merges into the active run, so a separate submission may be omitted.
+      if (accepted.body?.createdSubmissionId !== undefined) {
+        assert.ok(
+          Number.isSafeInteger(accepted.body.createdSubmissionId)
+            && accepted.body.createdSubmissionId > 0
+            && accepted.body.createdSubmissionId !== id,
+          `createdSubmissionId must be a distinct submission id: ${accepted.text}`,
+        );
+        const created = await client.waitForTerminal(accepted.body.createdSubmissionId, { timeoutMs: 25000 });
+        assert.equal(created.status, "done", JSON.stringify(created).slice(0, 500));
+      }
       const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, `steer-seen-${marker}`, "steer answer");
@@ -147,7 +159,7 @@ async function runGroup6(t, adapter) {
       assert.match(messagesText(mock.calls[before + 1]), new RegExp(marker));
     });
 
-    await sub("busy followUp queues after the current run", async (subT) => {
+    await sub("busy followUp queues after the current run and exposes createdSubmissionId", async (subT) => {
       if (!followUp) {
         subT.skip("adapter does not advertise followUp");
         return;
@@ -175,15 +187,36 @@ async function runGroup6(t, adapter) {
       assert.equal(submitted.status, 202, submitted.text);
       const id = submitted.body?.submissionId;
       await mock.waitForCalls(before + 1);
+      // Omitted mode defaults to followUp; explicit followUp with the same key is the same request.
+      const key = unique("follow-key");
       const accepted = await client.raw("POST", `/submissions/${id}/input`, {
         body: {
-          idempotencyKey: unique("follow-key"),
+          idempotencyKey: key,
           kind: "message",
-          payload: { text: marker, mode: "followUp" },
+          payload: { text: marker },
         },
       });
       assert.equal(accepted.status, 202, accepted.text);
+      assert.equal(accepted.body?.submissionId, id);
       assert.equal(accepted.body?.accepted, true);
+      const createdId = accepted.body?.createdSubmissionId;
+      assert.ok(
+        Number.isSafeInteger(createdId) && createdId > 0 && createdId !== id,
+        `followUp must return createdSubmissionId: ${accepted.text}`,
+      );
+      const explicitBody = {
+        idempotencyKey: key,
+        kind: "message",
+        payload: { text: marker, mode: "followUp" },
+      };
+      const replay = await client.raw("POST", `/submissions/${id}/input`, { body: explicitBody });
+      assert.equal(replay.status, 202, replay.text);
+      assert.deepEqual(replay.body, accepted.body);
+      const conflict = await client.raw("POST", `/submissions/${id}/input`, {
+        body: { ...explicitBody, payload: { text: `${marker}-changed`, mode: "followUp" } },
+      });
+      assertErrorResponse(conflict, 409, "followUp idempotency conflict");
+
       const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, firstAnswer, "first run answer");
@@ -194,6 +227,9 @@ async function runGroup6(t, adapter) {
         "followUp must not change the already-started first model call",
       );
       assert.match(messagesText(mock.calls[before + 1]), new RegExp(marker));
+      const created = await client.waitForTerminal(createdId, { timeoutMs: 25000 });
+      assert.equal(created.status, "done", JSON.stringify(created).slice(0, 500));
+      assertAnswerContains(created, `follow-seen-${marker}`, "created followUp answer");
     });
 
     await sub("busy reject returns 409 and does not queue", async (subT) => {
@@ -228,7 +264,7 @@ async function runGroup6(t, adapter) {
       assert.equal(mock.calls.length, before + 1, "reject must not queue a follow-up run");
     });
 
-    await sub("idle followUp/default starts a new run and is idempotent", async (subT) => {
+    await sub("idle non-terminal submission starts a new tracked run (createdSubmissionId)", async (subT) => {
       if (!followUp) {
         subT.skip("adapter does not advertise followUp");
         return;
@@ -237,98 +273,155 @@ async function runGroup6(t, adapter) {
         subT.skip("requires TCK scripted mock model");
         return;
       }
+      if (features.cancel === false) {
+        subT.skip("requires cancel to leave a non-terminal queued submission in an idle conversation");
+        return;
+      }
       const marker = unique("idle-default");
-      const baseAnswer = unique("idle-base");
+      const queuedAnswer = unique("queued-base");
       const before = mock.calls.length;
       mock.setScript([
-        { text: baseAnswer },
+        { text: "aborted-slow", delayMs: 2500 },
+        { text: queuedAnswer },
         (call) => ({
           text: messagesText(call).includes(marker)
             ? `idle-seen-${marker}`
             : `idle-missing-${marker}`,
         }),
       ]);
-      const submitted = await client.submit({
-        requestId: unique("msg-idle"),
-        aggregateId: newAggregate("idle-default"),
-        prompt: "idle base run",
+      const aggregateId = newAggregate("idle-default");
+      const first = await client.submit({
+        requestId: unique("msg-idle-first"),
+        aggregateId,
+        prompt: "first slow run",
       });
-      assert.equal(submitted.status, 202, submitted.text);
-      const id = submitted.body?.submissionId;
-      const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
-      assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
-      assertAnswerContains(done, baseAnswer, "idle base answer");
+      assert.equal(first.status, 202, first.text);
+      await mock.waitForCalls(before + 1);
+      const queued = await client.submit({
+        requestId: unique("msg-idle-queued"),
+        aggregateId,
+        prompt: "queued base run",
+      });
+      assert.equal(queued.status, 202, queued.text);
+      const queuedId = queued.body?.submissionId;
+      const queuedRecord = await client.waitForRecord(
+        queuedId,
+        (record) => record.status === "queued",
+        { timeoutMs: 5000, label: "queued submission" },
+      );
+      assert.equal(queuedRecord.status, "queued");
+      const cancelled = await client.raw("POST", `/submissions/${first.body.submissionId}/cancel`, {
+        body: { reason: "leave queued for idle new-run test" },
+      });
+      assert.ok([200, 202].includes(cancelled.status), cancelled.text);
+      const firstTerminal = await client.waitForTerminal(first.body.submissionId, { timeoutMs: 25000 });
+      assert.equal(firstTerminal.status, "unanswered", JSON.stringify(firstTerminal).slice(0, 500));
+      await delay(150);
+      const idleRecord = await client.status(queuedId);
+      assert.equal(idleRecord.status, 200, idleRecord.text);
+      assert.equal(idleRecord.body.status, "queued", "queued submission stays non-terminal in idle conversation");
+
       const key = unique("idle-key");
       const body = { idempotencyKey: key, kind: "message", payload: { text: marker } };
-      const accepted = await client.raw("POST", `/submissions/${id}/input`, { body });
+      const accepted = await client.raw("POST", `/submissions/${queuedId}/input`, { body });
       assert.equal(accepted.status, 202, accepted.text);
-      assert.equal(accepted.body?.submissionId, id);
+      assert.equal(accepted.body?.submissionId, queuedId);
       assert.equal(accepted.body?.accepted, true);
-      await mock.waitForCalls(before + 2);
-      assert.match(messagesText(mock.calls[before + 1]), new RegExp(marker));
-      const replay = await client.raw("POST", `/submissions/${id}/input`, { body });
+      const createdId = accepted.body?.createdSubmissionId;
+      assert.ok(
+        Number.isSafeInteger(createdId) && createdId > 0 && createdId !== queuedId,
+        `idle new run must return createdSubmissionId: ${accepted.text}`,
+      );
+      const replay = await client.raw("POST", `/submissions/${queuedId}/input`, {
+        body: { ...body, payload: { text: marker, mode: "followUp" } },
+      });
       assert.equal(replay.status, 202, replay.text);
       assert.deepEqual(replay.body, accepted.body);
-      await delay(250);
-      assert.equal(mock.calls.length, before + 2, "idempotent replay must not start another run");
-      const conflict = await client.raw("POST", `/submissions/${id}/input`, {
+      const conflict = await client.raw("POST", `/submissions/${queuedId}/input`, {
         body: { ...body, payload: { text: `${marker}-changed` } },
       });
-      assertErrorResponse(conflict, 409, "idempotency key conflict");
+      assertErrorResponse(conflict, 409, "idle message idempotency conflict");
+
+      const queuedDone = await client.waitForTerminal(queuedId, { timeoutMs: 25000 });
+      assert.equal(queuedDone.status, "done", JSON.stringify(queuedDone).slice(0, 500));
+      assertAnswerContains(queuedDone, queuedAnswer, "queued base answer");
+      const created = await client.waitForTerminal(createdId, { timeoutMs: 25000 });
+      assert.equal(created.status, "done", JSON.stringify(created).slice(0, 500));
+      assertAnswerContains(created, `idle-seen-${marker}`, "created idle answer");
+      await mock.waitForCalls(before + 3);
+      assert.match(messagesText(mock.calls[before + 2]), new RegExp(marker));
     });
 
-    await sub("idle steer/reject follow §6 allowed behavior", async (subT) => {
+    await sub("terminal done/unanswered submissions reject message injection with 409", async (subT) => {
       if (runtime.external) {
         subT.skip("requires TCK scripted mock model");
         return;
       }
-      for (const mode of ["steer", "reject"]) {
-        if (mode === "steer" && !steer) continue;
-        if (mode === "reject" && !steer && !followUp) continue;
-        const marker = unique(`idle-${mode}`);
-        const baseAnswer = unique(`idle-${mode}-base`);
-        const before = mock.calls.length;
-        mock.setScript([
-          { text: baseAnswer },
-          (call) => ({
-            text: messagesText(call).includes(marker)
-              ? `idle-${mode}-seen-${marker}`
-              : `idle-${mode}-missing-${marker}`,
-          }),
-        ]);
-        const submitted = await client.submit({
-          requestId: unique(`msg-idle-${mode}`),
-          aggregateId: newAggregate(`idle-${mode}`),
-          prompt: "base for idle mode",
-        });
-        assert.equal(submitted.status, 202, submitted.text);
-        const id = submitted.body?.submissionId;
-        const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
-        assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
-        const response = await client.raw("POST", `/submissions/${id}/input`, {
-          body: {
-            idempotencyKey: unique(`idle-${mode}-key`),
-            kind: "message",
-            payload: { text: marker, mode },
-          },
-        });
-        if (mode === "steer") {
-          // §6: idle steer may reject (409) or start a new run (202).
-          assert.ok([202, 409].includes(response.status), `idle steer status ${response.status}: ${response.text.slice(0, 300)}`);
-        } else {
-          // §6: reject is "not satisfied => 409"; idle may either reject or start a run.
-          assert.ok([202, 409].includes(response.status), `idle reject status ${response.status}: ${response.text.slice(0, 300)}`);
-        }
-        if (response.status === 202) {
-          assert.equal(response.body?.accepted, true, response.text);
-          await mock.waitForCalls(before + 2);
-          assert.match(messagesText(mock.calls[before + 1]), new RegExp(marker));
-        } else {
-          assert.equal(typeof response.body?.error, "string");
-          await delay(150);
-          assert.equal(mock.calls.length, before + 1);
-        }
+      const doneMarker = unique("terminal-done");
+      const before = mock.calls.length;
+      mock.setScript([{ text: `done-${doneMarker}` }]);
+      const doneSubmission = await client.submit({
+        requestId: unique("msg-terminal-done"),
+        aggregateId: newAggregate("terminal-done"),
+        prompt: "finish then reject message",
+      });
+      assert.equal(doneSubmission.status, 202, doneSubmission.text);
+      const doneId = doneSubmission.body?.submissionId;
+      const done = await client.waitForTerminal(doneId, { timeoutMs: 25000 });
+      assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
+      for (const [label, body] of [
+        ["done no target", {
+          idempotencyKey: unique("terminal-done-key"),
+          kind: "message",
+          payload: { text: "nope" },
+        }],
+        ["done with target", {
+          idempotencyKey: unique("terminal-done-target-key"),
+          kind: "message",
+          target: "pi_1",
+          payload: { text: "nope" },
+        }],
+      ]) {
+        const rejected = await client.raw("POST", `/submissions/${doneId}/input`, { body });
+        assertErrorResponse(rejected, 409, `message at ${label}`);
+        assert.match(rejected.body.error, /terminal/);
       }
+
+      const cancelMarker = unique("terminal-unanswered");
+      mock.setScript([{ text: `slow-${cancelMarker}`, delayMs: 1000 }]);
+      const cancellable = await client.submit({
+        requestId: unique("msg-terminal-cancel"),
+        aggregateId: newAggregate("terminal-unanswered"),
+        prompt: "cancel then reject message",
+      });
+      assert.equal(cancellable.status, 202, cancellable.text);
+      const cancelId = cancellable.body?.submissionId;
+      await mock.waitForCalls(before + 2);
+      const cancelled = await client.raw("POST", `/submissions/${cancelId}/cancel`, {
+        body: { reason: "terminal-unanswered-test" },
+      });
+      assert.ok([200, 202].includes(cancelled.status), cancelled.text);
+      const terminal = await client.waitForTerminal(cancelId, { timeoutMs: 25000 });
+      assert.equal(terminal.status, "unanswered", JSON.stringify(terminal).slice(0, 500));
+      for (const [label, body] of [
+        ["unanswered no target", {
+          idempotencyKey: unique("terminal-unanswered-key"),
+          kind: "message",
+          payload: { text: "nope" },
+        }],
+        ["unanswered with target", {
+          idempotencyKey: unique("terminal-unanswered-target-key"),
+          kind: "message",
+          target: "pi_1",
+          payload: { text: "nope" },
+        }],
+      ]) {
+        const rejected = await client.raw("POST", `/submissions/${cancelId}/input`, { body });
+        assertErrorResponse(rejected, 409, `message at ${label}`);
+        assert.match(rejected.body.error, /terminal/);
+      }
+      await delay(200);
+      assert.equal(mock.calls.length, before + 2, "terminal message rejection must not start a run");
     });
 
     await sub("target validation and no implicit pending resolution", async (subT) => {
@@ -392,6 +485,11 @@ async function runGroup6(t, adapter) {
       const accepted = await client.raw("POST", `/submissions/${id}/input`, { body: followBody });
       assert.equal(accepted.status, 202, accepted.text);
       assert.equal(accepted.body?.accepted, true);
+      const createdId = accepted.body?.createdSubmissionId;
+      assert.ok(
+        Number.isSafeInteger(createdId) && createdId > 0 && createdId !== id,
+        `followUp pending message must return createdSubmissionId: ${accepted.text}`,
+      );
       const stillPending = await client.status(id);
       assert.equal(stillPending.status, 200, stillPending.text);
       assert.deepEqual(
@@ -421,6 +519,9 @@ async function runGroup6(t, adapter) {
       assertAnswerContains(done, `pending-done-${marker}`, "pending answer");
       await mock.waitForCalls(before + 3);
       assert.match(messagesText(mock.calls[before + 2]), new RegExp(followMarker));
+      const created = await client.waitForTerminal(createdId, { timeoutMs: 25000 });
+      assert.equal(created.status, "done", JSON.stringify(created).slice(0, 500));
+      assertAnswerContains(created, `pending-follow-seen-${marker}`, "created pending followUp answer");
       const lateMessage = await client.raw("POST", `/submissions/${id}/input`, {
         body: {
           idempotencyKey: unique("msg-late-key"),
@@ -429,7 +530,7 @@ async function runGroup6(t, adapter) {
           payload: { text: "late" },
         },
       });
-      assertErrorResponse(lateMessage, 400, "resolved non-clarification pending");
+      assertErrorResponse(lateMessage, 409, "message at terminal submission");
     });
 
     await sub("approval payloads still work alongside message injection", async (subT) => {

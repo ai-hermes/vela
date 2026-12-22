@@ -276,8 +276,8 @@ framework shim 不暴露 `input`）。未识别的值直接抛配置错误，不
   pending/progress，直接以 `arguments_too_large` 工具错误交还模型。
 - **/input 决策**：`approve`（可带改参）、`reject`、`result`、`error`；`message` / `custom` 在
   pending 查询后返回 400（`message` 无 `target` 也直接返回 400，因为 `inputInjection` 未声明；
-  不伪造 pi-durable 的 busy 排队语义）；校验顺序为收据 → pending 查询（不存在/不属于本 submission
-  → 404）→ kind/override 校验（400）→ 已解决（409）。收据以 `(submissionId, idempotencyKey)` 存于
+  不伪造 pi-durable 的 busy 排队语义；也不返回 `createdSubmissionId`）；校验顺序为收据 → pending
+  查询（不存在/不属于本 submission → 404）→ kind/override 校验（400）→ 已解决（409）。收据以 `(submissionId, idempotencyKey)` 存于
   checkpoint，`inputId = in_<pendingId>`；最后一条决策与 `phase:"ready_to_resume"` 同一次 CAS 写入
   后返回 202，后台再 CAS 认领 `resuming` 并 `RunState.fromString` + `state.approve/reject` +
   `Runner.run`。恢复/取消竞争时由 resuming task 的 AbortController 阻止未注册 live run 的工具执行。

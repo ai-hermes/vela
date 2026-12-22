@@ -99,6 +99,8 @@ export type PendingInputReceipt = {
     /** The pi-durable submission admitted for the injected message. */
     submissionId: number;
   };
+  /** Public additive 202 field when the injected message got its own trackable submission. */
+  createdSubmissionId?: number;
 };
 
 /** v2 §6 default when `payload.mode` is omitted. */

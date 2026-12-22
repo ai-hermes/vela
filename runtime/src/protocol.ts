@@ -318,9 +318,16 @@ export type InputRequest =
 
 /** §4.2 `202` response. */
 export interface InputResponse {
+  /** The addressed submission id (always echoed for compatibility). */
   submissionId: number;
   inputId: string;
   accepted: true;
+  /**
+   * Additive §6 field: pi-durable submission admitted for a `kind:"message"` injection when it
+   * gets its own trackable run/submission (busy `followUp`, idle new run). Omitted when the
+   * message merges into the addressed active run (busy `steer`) or for non-message inputs.
+   */
+  createdSubmissionId?: number;
 }
 
 /** §7.1 per-model token usage of this submission only (sub-calls excluded). */

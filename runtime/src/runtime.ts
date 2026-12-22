@@ -653,6 +653,19 @@ export function aggregatePiUsage(entries: readonly Pick<EntryRecord, "kind" | "m
   });
 }
 
+/**
+ * v2 §6 message mode normalization: omitted `mode` means the default `followUp`, and the
+ * normalized payload feeds the receipt digest so omitted and explicit `"followUp"` are the same
+ * request for idempotency.
+ */
+function normalizeInputRequest(request: InputRequest): InputRequest {
+  if (request.kind !== "message") return request;
+  const payload = request.payload as MessageInputPayload | null | undefined;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return request;
+  if (payload.mode !== undefined) return request;
+  return { ...request, payload: { ...payload, mode: DEFAULT_MESSAGE_MODE } } as InputRequest;
+}
+
 export class AgentRuntime {
   private pool?: PostgresStoragePool;
   private harness?: Harness;
@@ -1033,7 +1046,7 @@ export class AgentRuntime {
     request: InputRequest,
     digest: string,
     context: Context,
-  ): Promise<{ inputId: string }> {
+  ): Promise<{ inputId: string; createdSubmissionId?: number }> {
     const payload = request.payload as MessageInputPayload;
     if (typeof payload?.text !== "string" || payload.text === "") {
       throw new HttpError(400, "payload.text must be a non-empty string");
@@ -1045,13 +1058,19 @@ export class AgentRuntime {
     const conversation = await h.conversation(conversationId as ConversationId, context);
     if (!conversation) throw new HttpError(404, "submission not found");
     const inputId = messageInputId(submissionId, request.idempotencyKey);
+    let createdSubmissionId: number | undefined;
     try {
       await h.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, conversationId as ConversationId);
+        const busy = live.run !== undefined;
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
           whenBusy: mode,
         });
+        // A busy steer merges into the active run, so it has no separate trackable submission;
+        // busy followUp and every idle new run get their own submission visible to the caller.
+        createdSubmissionId = busy && mode === "steer" ? undefined : admitted;
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.
         doc.receipts = {
@@ -1065,6 +1084,7 @@ export class AgentRuntime {
             outcome: "accepted" as const,
             at: Date.now(),
             message: { mode, submissionId: admitted },
+            ...(createdSubmissionId === undefined ? {} : { createdSubmissionId }),
           },
         };
         return admitted;
@@ -1076,12 +1096,16 @@ export class AgentRuntime {
       throw error;
     }
     invalidatePendingInputs(h, submissionId);
-    return { inputId };
+    return {
+      inputId,
+      ...(createdSubmissionId === undefined ? {} : { createdSubmissionId }),
+    };
   }
 
   /** v2 §4.2 durable `/input`: deliver a decision signal or inject a message, storing receipts atomically. */
-  input(id: number, request: InputRequest): Promise<{ inputId: string }> {
+  input(id: number, request: InputRequest): Promise<{ inputId: string; createdSubmissionId?: number }> {
     return this.serial(async () => {
+      request = normalizeInputRequest(request);
       const h = this.ready();
       const sub = await h.submission(id as SubmissionId, ctx);
       if (!sub) throw new HttpError(404, "submission not found");
@@ -1093,8 +1117,18 @@ export class AgentRuntime {
         ? receipts[request.idempotencyKey]
         : undefined;
       if (existing) {
-        if (existing.digest === digest) return { inputId: existing.inputId };
+        if (existing.digest === digest) {
+          return {
+            inputId: existing.inputId,
+            ...(typeof existing.createdSubmissionId === "number"
+              ? { createdSubmissionId: existing.createdSubmissionId }
+              : {}),
+          };
+        }
         throw new HttpError(409, "idempotency key conflict");
+      }
+      if (request.kind === "message" && (record.status === "done" || record.status === "unanswered")) {
+        throw new HttpError(409, "message input cannot target a terminal submission");
       }
       const rawTarget = (request as { target?: unknown }).target;
       const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;

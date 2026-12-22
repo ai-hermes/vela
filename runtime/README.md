@@ -293,7 +293,7 @@ cannot select another Harness through the request.
 | Endpoint | Semantics |
 | --- | --- |
 | `POST /submissions` | `{requestId,prompt,aggregateId?}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
-| `POST /submissions/:id/input` | v2 pending/message input (requires `VELA_DURABLE_PENDING` enabled): resolves `pendingInputs[]` or injects a message; returns `202 {submissionId,inputId,accepted:true}` |
+| `POST /submissions/:id/input` | v2 pending/message input (requires `VELA_DURABLE_PENDING` enabled): resolves `pendingInputs[]` or injects a message; returns `202 {submissionId,inputId,accepted:true}` plus optional `createdSubmissionId` when a message gets its own trackable submission |
 | `GET /submissions/:id` | Returns durable submission state; includes `answerEntry` once done |
 | `GET /submissions/:id/stream` | Internal SSE endpoint for control-plane forwarding; emits full live progress snapshots (see below) |
 | `GET /health` | `200` when ready, `503` otherwise; includes the current epoch |
@@ -439,16 +439,24 @@ real side effects and must be validated against a real model before they are tru
 - `POST /submissions/:id/input` (`kind:"message"`, `pi-durable` with `VELA_DURABLE_PENDING`
   enabled): without `target`, the message is admitted into the submission's conversation with
   pi-durable `whenBusy` semantics — `mode:"steer"` maps to `whenBusy:"steer"`, `mode:"followUp"`
-  (the default when `mode` is omitted) maps to `whenBusy:"followUp"`, and `mode:"reject"` maps to
-  `whenBusy:"reject"` (returns `409` while busy, never queues). When the conversation is idle all
-  three modes start a new run per `Conversation.submit` rules. With `target`, the input must name a
-  `clarification` pending of that submission: unknown targets `404`, non-clarification pending
-  `400`, already-resolved clarification `409`. A message without `target` never implicitly resolves
-  a pending input. Receipts are keyed by `(submissionId, idempotencyKey)` and keep the same
-  `inputId` across replay/restart; message receipts use `pendingId:null` and do not collide with
-  pending-resolution receipts. Built-in tools currently generate only `tool_approval`,
-  `subagent_call` and `event` pendings, so the clarification-resolution path is implemented and
-  validated by kind/target checks but cannot be produced black-box with built-in tools.
+  (the default when `mode` is omitted, and normalized before receipt digest computation so omitted
+  and explicit `"followUp"` are the same request) maps to `whenBusy:"followUp"`, and
+  `mode:"reject"` maps to `whenBusy:"reject"` (returns `409` while busy, never queues). When the
+  conversation is idle (a non-terminal submission with no live run, e.g. a queued follow-up left
+  after cancelling the active run) all three modes start a new run per `Conversation.submit` rules.
+  Messages targeting a terminal (`done`/`unanswered`) submission return `409` and create no
+  run/submission (existing receipt replays still return the original `202`). When the message
+  produces its own trackable pi-durable submission (busy `followUp`, idle new run), the 202 body
+  includes additive `createdSubmissionId`; busy `steer` merges into the active run and omits it.
+  Callers can use `GET /submissions/:createdSubmissionId` for progress/answer/usage and cancel it.
+  With `target`, the input must name a `clarification` pending of that submission: unknown targets
+  `404`, non-clarification pending `400`, already-resolved clarification `409`. A message without
+  `target` never implicitly resolves a pending input. Receipts are keyed by
+  `(submissionId, idempotencyKey)` and keep the same `inputId` and `createdSubmissionId` across
+  replay/restart; message receipts use `pendingId:null` and do not collide with pending-resolution
+  receipts. Built-in tools currently generate only `tool_approval`, `subagent_call` and `event`
+  pendings, so the clarification-resolution path is implemented and validated by kind/target
+  checks but cannot be produced black-box with built-in tools.
 - `VELA_HARNESS_ADAPTER`: selects the harness adapter; `pi-durable` (default) or
   `openai-agents`. Unknown values fail at startup. See "Harness adapters".
 - `VELA_OPENAI_ADAPTER_MODULE`: optional override of the dynamic module specifier used when
