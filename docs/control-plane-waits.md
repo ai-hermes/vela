@@ -361,13 +361,14 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
                   WHERE r.binding_id = ab.active_binding_id
                     AND (r.status = 'queued'
                          OR (r.status = 'admitted' AND COALESCE(r.runtime_state,'') <> 'interrupted')
-                         OR r.cancel_requested_at IS NOT NULL
+                         OR (r.status IN ('queued','admitted') AND r.cancel_requested_at IS NOT NULL)
                          OR EXISTS (SELECT 1 FROM vela.request_waits w
                                     WHERE w.request_uuid = r.id AND w.state IN ('resolved','delivering'))))
   ```
 
-  即：全部 admitted 都在等待，且没有待投递的决策、没有取消意图。runtime `prepare-sleep` 仍是最终闸门
-  （v2 §4.7：有 running 即 409）。
+  即：全部 admitted 都在等待，且没有待投递的决策、没有取消意图。取消意图只对仍处于 `queued`/`admitted`
+  的请求生效：终态请求会保留 `cancel_requested_at`，不能因此永久阻止休眠（Q15）。runtime `prepare-sleep`
+  仍是最终闸门（v2 §4.7：有 running 即 409）。
 - **休眠栅栏**（`ListIdleActive` 只是候选，不是栅栏）：aggregate 新增中间态 `suspending`
   （`aggregate_bindings.state` CHECK 需扩展）。
   1. 休眠方：`UPDATE … SET state='suspending' WHERE state='active' AND active_binding_id=$b AND
@@ -375,7 +376,9 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   2. 成功后才调 `prepare-sleep` → 外部 suspend → `suspending→suspended`；任一步失败 → `suspending→active`；
   3. 投递方 / dispatcher / 取消器在调用 runtime **之前**执行 `UPDATE … SET last_activity_at=now()
      WHERE state='active' AND active_binding_id=$b`：1 行 → 继续；0 行（`suspending|suspended`）→ 退避，
-     `suspended` 时调 `ResumeAggregate`，`suspending` 时等其落定。
+     `suspended` 时调 `ResumeAggregate`，`suspending` 时等其落定。等待栅栏落定（以及 touch 未命中但
+     aggregate 已回到 `active` 的竞争）只重排退避，**不计入** dispatch / 投递尝试次数，也不触发
+     「超过最大尝试次数」的失败（Q15）。
   两边竞争同一 aggregate 行锁，因此「刚选中休眠、另一副本开始投递」只会有一方胜出。
   `suspending` 复用 `aggregate_bindings.lease_owner/lease_expires_at`；租约超时（崩溃）由新增的回收
   扫描（仿 `ReclaimExpiredProvisioning`）恢复为 `active` 并重新判定。
@@ -386,7 +389,9 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   `POST /submissions/:id/input`。shared Agent 不休眠，直接 `Ready` → 投递。
 - **`last_activity_at`**：观测轮询不刷新；栅栏 touch 与投递成功都刷新（避免刚唤醒就被判空闲）。
 - **删除**：`ClaimAggregateDeleting` 已拒绝存在 `admitted` 请求的 aggregate，挂起请求因此会阻塞
-  删除；删除流程需先对这些请求写取消意图（4.4c 一并处理）。
+  删除；删除流程需先对这些请求写取消意图（4.4c 一并处理）。这只适用于**自动删除**（空闲回收）流程；
+  手动 retire / reset 遇到在途请求时仍按 `api-contract.md` 返回 `409 aggregate has in-flight requests`，
+  且**无副作用**（不写取消意图，Q16）。
 
 ## 7. 租户 API 与 Console（additive）
 
@@ -460,6 +465,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q12 | 租户决策被 runtime `400`/`413` 拒绝（2026-12-22） | 按来源区分：`user` 来源回到 `open` + `lastRejection`，收据永久重放该失败，换新 key 重试；非 `user` 来源（timeout / subagent / event）按永久失败 void + `wait_delivery_failed`。harness 不一致一律永久失败 |
 | Q13 | 无 `target` 的 `message`（2026-12-22） | 不同步代理；以租户输入收据作持久队列（§5.1 第 6 条），每请求串行、按到达顺序投递 |
 | Q14 | Console 决策能力位（2026-12-22） | `approvals:"live"` 只读；`"live+decisions"` 才可操作；缺失/失败 fail-closed |
+| Q15 | 休眠栅栏细节（2026-12-22） | 空闲谓词的取消意图只看 `queued`/`admitted` 请求；等待 `suspending` 落定只退避、不计入尝试次数 |
+| Q16 | 手动 retire/reset 遇在途请求（2026-12-22） | 仍 `409`，无副作用；删除前写取消意图仅限自动删除流程 |
 
 ### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
 
