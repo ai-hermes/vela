@@ -459,7 +459,16 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - 只传**引用**，不传内容；`uri` 必填，其余可选。单条 ≤2 KiB，列表 ≤64 条。
 - 协议不规定 `uri` scheme；Presigned 上传/下载端点由控制面提供（后续阶段），runtime 只透传。
 - 消费方不得假设 `uri` 可被直接访问（可能需要经控制面换取短期 URL）。
-- `features.artifacts`：`false` | `true`。
+- `features.artifacts`：`false` | `true`。声明 `true` 表示 `GET /submissions/:id` 会暴露本 submission
+  的 `artifacts`。
+- **`GET` 暴露暂缓（已拍板 L）**：`GET` 上 `artifacts` 的来源语义（仅自身产出，还是汇总经
+  `/input kind:"result"` 注回的子结果引用）与 §7.1 `usage` 的调用树汇总方式相关，随 Artifact 上传 /
+  下载端点一并定义。在此之前 runtime **不得**在 `GET` 返回 `artifacts`，也不声明 `features.artifacts`；
+  模型自由文本（如 final output 文本里的 JSON）在任何阶段都不得被当作 Artifact 引用。
+- **当前阶段只做校验与透传**：`/input kind:"result"` 的 `payload.artifacts` 与 `call_agent` 的
+  `arguments.artifacts` 按本节形状与上限校验（随 `subagentCalls` / `eventWaits` 能力生效，不单独声明
+  能力位），通过后交给模型，不做持久化聚合。`call_agent` 的校验不得比 §4.5 固定 schema 更严：schema
+  未禁止的条目字段不得导致工具调用失败（可丢弃）；`/input` 请求体维持既有严格校验（未知字段 `400`）。
 
 ### 7.3 `config`：配置版本引用
 
@@ -611,7 +620,8 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
    同 key 重放/冲突（含省略 `mode` 与显式 `"followUp"` 等价）；`clarification` 带 `target`。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
 8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
-   `artifacts` 形状与上限。
+   `artifacts` 形状与上限（经 `/input kind:"result"` / `call_agent` 校验，随 `subagentCalls`/`eventWaits`
+   执行；`GET` 暴露按已拍板 L 暂缓，未声明 `features.artifacts` 时 `GET` 不得出现该字段）。
 9. **兼容**：v1 消费方对 v2 runtime 行为不变；未知字段被忽略；`/capabilities` 声明与实际行为一致。
 
 ### 10.4 分阶段与验收点
@@ -674,6 +684,10 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
 - **K `GET` 的 `state` 与观测顺序（2026-12-22）**：`GET /submissions/:id` 对非终态 submission 增加
   可选 `state`（声明挂起类能力时必须返回，§4.1），供控制面判定休眠；不暴露 `seq`（只在单条流内
   单调），控制面以自身时钟为观测排序（`docs/control-plane-waits.md` I4）。
+
+- **L §7.2 `GET artifacts` 暂缓（2026-12-22）**：`GET` 上 `artifacts` 的来源语义随 Artifact 端点
+  定义；此前不返回、不声明 `features.artifacts`，只对 `/input` result 与 `call_agent` 做校验与透传；
+  模型自由文本不得被当作 Artifact 引用。
 
 ### 需要拍板
 
