@@ -44,7 +44,16 @@ async function runGroup1(t, adapter) {
       const response = await client.raw("GET", "/capabilities");
       assert.equal(response.status, 200, response.text);
       assert.match(response.headers.get("content-type") ?? "", /application\/json/);
-      assertCapabilities(response.body, expectedHarness);
+      const capabilities = assertCapabilities(response.body, expectedHarness);
+      if (!runtime.external) {
+        // Groups 1/2/9 run a default-off runtime; pending features must not be advertised.
+        for (const key of ["approvals", "subagentCalls", "eventWaits"]) {
+          assert.ok(
+            capabilities.features[key] === undefined || capabilities.features[key] === false,
+            `default-off runtime must not declare ${key}`,
+          );
+        }
+      }
     });
 
     await sub("submit idempotency", async () => {

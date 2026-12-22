@@ -4,6 +4,10 @@
  * The process is configured entirely through environment variables, bound to an
  * ephemeral loopback port (`VELA_PORT=0`), and cleaned up together with its mock
  * model server and temp directories even when startup or a test fails.
+ *
+ * `startRuntime(adapter, { env, script })` accepts per-target env overrides and returns a
+ * runtime whose `restart()` stops the current process and starts a fresh one against the same
+ * database schema / state directory / workspace / mock model (used to simulate suspend/wake).
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -73,7 +77,7 @@ async function runMigrate(databaseUrl, schema) {
   });
 }
 
-function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl, databaseUrl, schema }) {
+function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl, databaseUrl, schema }, overrides = {}) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
@@ -101,6 +105,10 @@ function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl,
   } else {
     env.VELA_STATE_DIR = stateDir;
     env.VELA_LLM_API = "chat_completions";
+  }
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (value === undefined) delete env[key];
+    else env[key] = String(value);
   }
   return env;
 }
@@ -175,6 +183,9 @@ async function startExternalRuntime(adapter, options = {}) {
     capabilities: capabilities.body,
     stderr: () => "",
     stdout: () => "",
+    async restart() {
+      throw new Error("external TCK target cannot be restarted");
+    },
     async stop() {},
   };
 }
@@ -211,20 +222,153 @@ export async function startRuntime(adapter, options = {}) {
     mockUrl: mock.url,
     databaseUrl,
     schema,
-  });
+  }, options.env);
 
-  let stderr = "";
-  let stdout = "";
-  let stdoutBuffer = "";
   const events = [];
-  let resolveListening;
-  let rejectListening;
-  const listening = new Promise((resolve, reject) => {
-    resolveListening = resolve;
-    rejectListening = reject;
-  });
-  let listeningTimer;
-  let child;
+  let currentChild = null;
+  let latestStderr = "";
+  let latestStdout = "";
+  let stopped = false;
+
+  async function spawnProcess() {
+    latestStderr = "";
+    latestStdout = "";
+    let stdoutBuffer = "";
+    let resolveListening;
+    let rejectListening;
+    const listening = new Promise((resolve, reject) => {
+      resolveListening = resolve;
+      rejectListening = reject;
+    });
+    let listeningTimer;
+    let child;
+    try {
+      child = spawn(process.execPath, ["dist/server.js"], {
+        cwd: RUNTIME_DIR,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        latestStdout += chunk;
+        stdoutBuffer += chunk;
+        let newline;
+        while ((newline = stdoutBuffer.indexOf("\n")) >= 0) {
+          const line = stdoutBuffer.slice(0, newline);
+          stdoutBuffer = stdoutBuffer.slice(newline + 1);
+          let parsed;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          events.push(parsed);
+          if (parsed?.event === "listening") resolveListening(parsed);
+        }
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        latestStderr += chunk;
+        if (latestStderr.length > 16384) latestStderr = latestStderr.slice(-16384);
+      });
+      child.once("exit", (code, signal) => {
+        rejectListening(
+          new Error(
+            `runtime ${adapter} exited before listening (code=${code}, signal=${signal})\nstderr:\n${latestStderr}\nstdout:\n${latestStdout.slice(-2000)}`,
+          ),
+        );
+      });
+
+      listeningTimer = setTimeout(() => {
+        rejectListening(
+          new Error(
+            `runtime ${adapter} did not report listening within ${START_TIMEOUT_MS}ms\nstderr:\n${latestStderr}\nstdout:\n${latestStdout.slice(-2000)}`,
+          ),
+        );
+      }, START_TIMEOUT_MS);
+      let ready;
+      try {
+        ready = await listening;
+      } finally {
+        clearTimeout(listeningTimer);
+      }
+      const port = ready?.address?.port;
+      if (!Number.isInteger(port) || port <= 0) {
+        throw new Error(`runtime ${adapter} listening event had no usable port: ${JSON.stringify(ready)}`);
+      }
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const client = createClient({ baseUrl, token });
+
+      const healthDeadline = Date.now() + 5000;
+      let lastHealth;
+      let healthBody;
+      while (Date.now() < healthDeadline) {
+        if (child.exitCode !== null) {
+          throw new Error(`runtime ${adapter} exited before /health was ready\nstderr:\n${latestStderr}`);
+        }
+        try {
+          lastHealth = await client.raw("GET", "/health", { timeoutMs: 2000 });
+          if (lastHealth.status === 200) {
+            healthBody = lastHealth.body;
+            break;
+          }
+        } catch (error) {
+          lastHealth = error;
+        }
+        await delay(50);
+      }
+      if (!healthBody) {
+        throw new Error(
+          `runtime ${adapter} /health did not return 200 within 5000ms; last=${JSON.stringify(lastHealth)}\nstderr:\n${latestStderr}`,
+        );
+      }
+      return { child, baseUrl, client, health: healthBody };
+    } catch (error) {
+      clearTimeout(listeningTimer);
+      await stopChild(child);
+      throw error;
+    }
+  }
+
+  const runtime = {
+    adapter,
+    harness: adapter,
+    external: false,
+    baseUrl: "",
+    token,
+    harnessId,
+    schema,
+    mock,
+    client: null,
+    child: null,
+    events,
+    tempRoot,
+    workspaceRoot,
+    stateDir,
+    health: undefined,
+    stderr: () => latestStderr,
+    stdout: () => latestStdout,
+    async restart() {
+      if (stopped) throw new Error("runtime already stopped");
+      await stopChild(currentChild);
+      currentChild = null;
+      const launched = await spawnProcess();
+      currentChild = launched.child;
+      runtime.baseUrl = launched.baseUrl;
+      runtime.client = launched.client;
+      runtime.child = launched.child;
+      runtime.health = launched.health;
+      return runtime;
+    },
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      await stopChild(currentChild);
+      currentChild = null;
+      await mock.close().catch(() => {});
+      await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    },
+  };
 
   try {
     await mkdir(workspaceRoot, { recursive: true });
@@ -232,119 +376,16 @@ export async function startRuntime(adapter, options = {}) {
     if (adapter === "pi-durable") {
       await runMigrate(databaseUrl, schema);
     }
-
-    child = spawn(process.execPath, ["dist/server.js"], {
-      cwd: RUNTIME_DIR,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-      stdoutBuffer += chunk;
-      let newline;
-      while ((newline = stdoutBuffer.indexOf("\n")) >= 0) {
-        const line = stdoutBuffer.slice(0, newline);
-        stdoutBuffer = stdoutBuffer.slice(newline + 1);
-        let parsed;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        events.push(parsed);
-        if (parsed?.event === "listening") resolveListening(parsed);
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-      if (stderr.length > 16384) stderr = stderr.slice(-16384);
-    });
-    child.once("exit", (code, signal) => {
-      rejectListening(
-        new Error(
-          `runtime ${adapter} exited before listening (code=${code}, signal=${signal})\nstderr:\n${stderr}\nstdout:\n${stdout.slice(-2000)}`,
-        ),
-      );
-    });
-
-    listeningTimer = setTimeout(() => {
-      rejectListening(
-        new Error(
-          `runtime ${adapter} did not report listening within ${START_TIMEOUT_MS}ms\nstderr:\n${stderr}\nstdout:\n${stdout.slice(-2000)}`,
-        ),
-      );
-    }, START_TIMEOUT_MS);
-    let ready;
-    try {
-      ready = await listening;
-    } finally {
-      clearTimeout(listeningTimer);
-    }
-    const port = ready?.address?.port;
-    if (!Number.isInteger(port) || port <= 0) {
-      throw new Error(`runtime ${adapter} listening event had no usable port: ${JSON.stringify(ready)}`);
-    }
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const client = createClient({ baseUrl, token });
-
-    const healthDeadline = Date.now() + 5000;
-    let lastHealth;
-    let healthBody;
-    while (Date.now() < healthDeadline) {
-      if (child.exitCode !== null) {
-        throw new Error(`runtime ${adapter} exited before /health was ready\nstderr:\n${stderr}`);
-      }
-      try {
-        lastHealth = await client.raw("GET", "/health", { timeoutMs: 2000 });
-        if (lastHealth.status === 200) {
-          healthBody = lastHealth.body;
-          break;
-        }
-      } catch (error) {
-        lastHealth = error;
-      }
-      await delay(50);
-    }
-    if (!healthBody) {
-      throw new Error(
-        `runtime ${adapter} /health did not return 200 within 5000ms; last=${JSON.stringify(lastHealth)}\nstderr:\n${stderr}`,
-      );
-    }
-
-    let stopped = false;
-    const runtime = {
-      adapter,
-      harness: adapter,
-      external: false,
-      baseUrl,
-      token,
-      harnessId,
-      schema,
-      mock,
-      client,
-      child,
-      events,
-      tempRoot,
-      workspaceRoot,
-      stateDir,
-      health: healthBody,
-      stderr: () => stderr,
-      stdout: () => stdout,
-      async stop() {
-        if (stopped) return;
-        stopped = true;
-        await stopChild(child);
-        await mock.close().catch(() => {});
-        await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
-      },
-    };
+    const launched = await spawnProcess();
+    currentChild = launched.child;
+    runtime.baseUrl = launched.baseUrl;
+    runtime.client = launched.client;
+    runtime.child = launched.child;
+    runtime.health = launched.health;
     return runtime;
   } catch (error) {
-    clearTimeout(listeningTimer);
-    await stopChild(child);
+    stopped = true;
+    await stopChild(currentChild);
     await mock.close().catch(() => {});
     await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
     throw error;

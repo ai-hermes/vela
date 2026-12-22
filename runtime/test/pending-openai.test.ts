@@ -1373,7 +1373,7 @@ test("pending survives a real process restart; crash before/during resume recove
   }
 });
 
-test("suspend stays true when durable pending is disabled; disabled pending fails closed", async () => {
+test("durable pending defaults off; explicit enable flips capabilities and opt-out omits them", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vela-pending-durable-"));
 
   const defaultAdapter = createOpenAIHarnessAdapter({
@@ -1387,6 +1387,39 @@ test("suspend stays true when durable pending is disabled; disabled pending fail
   assert.equal("approvals" in defaultAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
+
+  const enabledAdapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    stateRoot: dir,
+    env: { VELA_DURABLE_PENDING: "1" },
+  });
+  assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
+  assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
+  assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
+
+  const disabledAdapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1",
+    apiKey: "k",
+    model: "m",
+    stateRoot: dir,
+    env: { VELA_DURABLE_PENDING: "off" },
+  });
+  assert.equal(disabledAdapter.capabilities().features.suspend, true);
+  assert.equal("approvals" in disabledAdapter.capabilities().features, false);
+  assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
+  assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
+  assert.throws(
+    () => createOpenAIHarnessAdapter({
+      baseURL: "http://127.0.0.1:1/v1",
+      apiKey: "k",
+      model: "m",
+      stateRoot: dir,
+      env: { VELA_DURABLE_PENDING: "flase" },
+    }),
+    /VELA_DURABLE_PENDING/,
+  );
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo no > denied.txt" } }] }
@@ -1429,7 +1462,7 @@ test("switch-off default keeps legacy state file and does not auto-recover check
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-switch-off-"));
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
-  // Explicitly false (the env default is also false): approval tools fail closed, neutral tools absent.
+  // Explicitly false: approval tools fail closed, neutral tools absent.
   const adapter = createOpenAIHarnessAdapter(
     adapterOptions(mock, workspaceRoot, stateRoot, {
       durablePending: false,
@@ -1593,9 +1626,9 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
       return text === "" ? undefined : JSON.parse(text);
     };
     const caps = await api("/capabilities");
-    assert.equal(caps.features.approvals, undefined);
-    assert.equal(caps.features.subagentCalls, undefined);
-    assert.equal(caps.features.eventWaits, undefined);
+    assert.equal(caps.features.approvals, "live+decisions");
+    assert.equal(caps.features.subagentCalls, true);
+    assert.equal(caps.features.eventWaits, true);
     const submitted = await api("/submissions", { requestId: "http-pending-1", prompt: "run" }, 202);
     const id = submitted.submissionId as number;
     const pendingRecord = await eventually(async () => {

@@ -418,14 +418,20 @@ real side effects and must be validated against a real model before they are tru
   submissions, retained tool records, `RunState` checkpoints), kept **outside** the agent
   workspace on purpose; default `$HOME/.vela-state`. Point it at a durable volume so state
   survives suspend/resume.
-- `VELA_DURABLE_PENDING`: unified durable-pending switch shared with the OpenAI Agents adapter;
-  default **off** (`0`/`false`/unset). Off: `call_agent` / `wait_for_event` are not registered and
-  tools listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error result. On
-  (`1`/`true`): park tools and the approval gate are active and `/input` resolves their pending
-  inputs. Capabilities stay undeclared until 4.2b flips them.
+- `VELA_DURABLE_PENDING`: unified durable-pending switch shared by `pi-durable` and
+  `openai-agents`; default **off** until the control-plane wait orchestration (4.3/4.4b–d) is
+  ready. Explicitly enable with `1`/`true`/`yes`/`on`: park tools (`call_agent`,
+  `wait_for_event`) and the approval gate are active, `/input` resolves pending inputs, and
+  `/capabilities` declares `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`.
+  Off/default (`0`/`false`/`no`/`off`, empty/unset): `call_agent` / `wait_for_event` are not
+  registered, tools listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error
+  result, `/input` is not exposed, and `/capabilities` omits those three pending fields (keeping
+  `cancel:"cooperative"`, `suspend:true`, `durableResume:true`, `runUsage:"final"`,
+  `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
+  silently enabling or disabling pending behaviour.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
-  approval. With `VELA_DURABLE_PENDING` on they park at the approval gate until `/input`
-  approve/reject/error; with it off they fail closed and never execute.
+  approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`
+  approve/reject/error; with it off/default they fail closed and never execute.
 - `VELA_HARNESS_ADAPTER`: selects the harness adapter; `pi-durable` (default) or
   `openai-agents`. Unknown values fail at startup. See "Harness adapters".
 - `VELA_OPENAI_ADAPTER_MODULE`: optional override of the dynamic module specifier used when

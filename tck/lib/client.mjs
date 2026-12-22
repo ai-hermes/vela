@@ -98,6 +98,102 @@ export function createClient({ baseUrl, token }) {
     throw new Error(`submission ${id} did not settle within ${timeoutMs}ms; last=${JSON.stringify(last)?.slice(0, 500)}`);
   }
 
+  async function waitForRecord(id, predicate, { timeoutMs = 15000, intervalMs = 40, label = "condition" } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let last;
+    while (Date.now() < deadline) {
+      const response = await status(id, { timeoutMs: Math.min(5000, timeoutMs) });
+      if (response.status !== 200) {
+        throw new Error(`GET /submissions/${id} returned ${response.status}: ${response.text.slice(0, 500)}`);
+      }
+      last = response.body;
+      if (predicate(last)) return last;
+      await delay(intervalMs);
+    }
+    throw new Error(
+      `submission ${id} did not reach ${label} within ${timeoutMs}ms; last=${JSON.stringify(last)?.slice(0, 500)}`,
+    );
+  }
+
+  function waitForPending(id, { count = 1, timeoutMs = 15000, intervalMs = 40 } = {}) {
+    return waitForRecord(
+      id,
+      (record) => Array.isArray(record?.pendingInputs) && record.pendingInputs.length >= count,
+      { timeoutMs, intervalMs, label: `>=${count} pending input(s)` },
+    );
+  }
+
+  async function waitForProgress(id, predicate, { timeoutMs = 15000 } = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("progress timeout")), timeoutMs);
+    let response;
+    try {
+      response = await fetch(`${baseUrl}/submissions/${id}/stream`, {
+        headers: { authorization: authHeader, accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      if (!response.ok || !response.body) {
+        const text = await response.text().catch(() => "");
+        throw new Error(`GET /submissions/${id}/stream returned ${response.status}: ${text.slice(0, 500)}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const parseBlock = (block) => {
+        if (!block.trim()) return undefined;
+        let event = "message";
+        const dataLines = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith(":")) continue;
+          const colon = line.indexOf(":");
+          const field = colon === -1 ? line : line.slice(0, colon);
+          let value = colon === -1 ? "" : line.slice(colon + 1);
+          if (value.startsWith(" ")) value = value.slice(1);
+          if (field === "event") event = value;
+          else if (field === "data") dataLines.push(value);
+        }
+        if (event !== "progress") return undefined;
+        try {
+          return JSON.parse(dataLines.join("\n"));
+        } catch {
+          return undefined;
+        }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let match;
+          while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
+            const snapshot = parseBlock(buffer.slice(0, match.index));
+            buffer = buffer.slice(match.index + match[0].length);
+            if (snapshot && predicate(snapshot)) {
+              controller.abort();
+              await reader.cancel().catch(() => {});
+              return snapshot;
+            }
+          }
+        }
+        const tail = buffer + decoder.decode();
+        if (tail.trim()) {
+          const snapshot = parseBlock(tail);
+          if (snapshot && predicate(snapshot)) return snapshot;
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      throw new Error(`progress stream for submission ${id} ended before a matching snapshot`);
+    } catch (error) {
+      if (controller.signal.aborted && !(error?.message ?? "").includes("ended before")) {
+        throw new Error(`no matching progress snapshot for submission ${id} within ${timeoutMs}ms`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function stream(id, { timeoutMs = 15000, headers = {} } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("sse timeout")), timeoutMs);
@@ -189,6 +285,9 @@ export function createClient({ baseUrl, token }) {
     submit,
     status,
     waitForTerminal,
+    waitForRecord,
+    waitForPending,
+    waitForProgress,
     stream,
     tools,
   };

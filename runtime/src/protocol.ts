@@ -116,11 +116,27 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   configRevision: "echo",
 };
 
-export function buildCapabilities(harness: string = PROTOCOL_HARNESS): Capabilities {
+export interface BuildCapabilitiesOptions {
+  /** Set true only for an adapter running with durable pending enabled (TCK groups 3–5). */
+  durablePending?: boolean;
+}
+
+export function buildCapabilities(
+  harness: string = PROTOCOL_HARNESS,
+  options: BuildCapabilitiesOptions = {},
+): Capabilities {
+  const features: CapabilitiesFeatures = { ...CAPABILITIES_FEATURES };
+  if (options.durablePending === true) {
+    // v2 §4 durable pending capabilities, measured by TCK groups 3–5. Default-off producers omit
+    // them so consumers degrade instead of assuming HITL/subagent/event waits are available.
+    features.approvals = "live+decisions";
+    features.subagentCalls = true;
+    features.eventWaits = true;
+  }
   return {
     protocolVersion: PROTOCOL_VERSION,
     harness,
-    features: { ...CAPABILITIES_FEATURES },
+    features,
   };
 }
 

@@ -434,8 +434,8 @@ const server = createServer(async (req, res) => {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
         const adapter = readyAdapter();
-        // Capability flags are not gated here yet: an adapter that implements `input` serves the
-        // route before 4.2b flips capabilities; without the method the envelope answers 501.
+        // Adapters expose `input` only when their durable-pending behaviour is enabled; without the
+        // method the envelope answers 501 and capabilities omit the pending features.
         if (typeof adapter.input !== "function") {
           throw new AdapterUnsupportedError("not supported");
         }

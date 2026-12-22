@@ -1,6 +1,6 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 + v2 cancel/usage/config + durable pending（开关默认关闭，能力声明未翻转）已实现**
+状态：**Phase 2 + v2 cancel/usage/config + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5）已实现**
 （`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，Phase 1 spike 见
 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57，
 usage/config 见 §7 / PR #62，durable pending 见 `docs/runtime-durable-pending.md` §3 / §0.11）。
@@ -57,7 +57,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 - 一次 `submit` = 一次 `Runner.run(..., { stream: true, session })` = 一个 submission。
 - `progress` 快照（完整替换，非 delta）：
-  - `state` 默认 `running`（终态以 `GET /submissions/:id` 为准）；开启 `VELA_DURABLE_PENDING` 后，存在未决 pending 且无工具执行时为 `interrupted`，有工具仍在执行时为 `running` + 非空 `pendingInputs`；
+  - `state` 默认 `running`（终态以 `GET /submissions/:id` 为准）；durable pending 开启时，存在未决 pending 且无工具执行时为 `interrupted`，有工具仍在执行时为 `running` + 非空 `pendingInputs`；
   - `text` 来自归一化 `raw_model_stream_event.data.type === "output_text_delta"` 的 `delta` 累加，`message_output_item` 到达时用其完整文本覆盖当前轮；
   - `thinking` 来自 `response.reasoning_summary_text.delta` 与 `reasoning_item`（仅 reasoning 模型有，缺失即空，不伪造）；
   - `tools[]`：`tool_call_item` 提供 `running` + `arguments`；自定义工具 sink 在 settle 时提供 `done`/`error`、`output`、`details`、`elapsedMs`；
@@ -82,7 +82,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 - `wake`：若本进程已有 in-flight run → `BusyError`(409)，避免两个 run 写同一 submission；否则 re-open 后扫描并恢复未完成的 run（后台继续，`wake` 返回 `ready`）。
 - 结论：`durableResume = true`（best-effort：仅当存在可恢复 checkpoint；否则安全降级）。
 
-### 0.5 capabilities 实测值
+### 0.5 capabilities 实测值（durable pending 默认关闭）
 
 ```json
 {
@@ -108,13 +108,21 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 }
 ```
 
+上表是**默认关闭/未设置** `VELA_DURABLE_PENDING` 时的形状（等待控制面 4.3/4.4b–d 就绪前的安全
+默认）。显式开启（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `durablePending: true`）时，
+`/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，
+`input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5 在这种模式下
+通过。关闭/默认（`0|false|no|off`、空串/未设置或 `durablePending: false`）时省略上述三个 pending
+能力，`input` 方法不暴露（`/submissions/:id/input` 返回 `501`），approval 工具 fail-closed、中立
+park 工具不注册。未识别的值（如 `flase`、`disable`）在启动/解析配置时直接报错，不会静默切换。
+
 `thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。`durableResume` 为 `true`：可以从 `RunState` checkpoint 恢复未完成的 run，但仅限有 checkpoint 的 turn/tool 边界，恢复失败则安全降级（见 §0.4），且工具副作用为 at-least-once。
 
 ### 0.6 完成 / 未完成 / 待验证
 
 **已完成（Phase 1 + Phase 2 + v2 cancel/usage/config，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）与 config 持久化回显。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
-**未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。approval/subagent/event 的运行时行为已在 `VELA_DURABLE_PENDING` 开关后实现，但能力声明与 TCK 组 3–5 留给 4.2b。
+**未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。approval/subagent/event 已实现并在显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭，能力仅在开启时声明）。
 
 **待验证（需连真机/Responses 端点）**：Responses 流事件、usage、reasoning 字段细节；`thinking` 在不同模型上的实际可得性；hosted 工具的可观测性；Responses 下 `previousResponseId` / compaction 的隔离影响（本 adapter 不使用）。
 
@@ -236,12 +244,15 @@ stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-dur
 
 ### 0.11 Durable pending（v2 §4 / `docs/runtime-durable-pending.md` §3，4.2）
 
-**默认关闭，能力声明不变**：`VELA_DURABLE_PENDING=1`（或 `OpenAIAdapterOptions.durablePending: true`）
-才启用 single-checkpoint pending 行为；默认 false 时保持本 PR 之前的行为（只写 legacy
+**默认关闭（等待控制面 4.3/4.4b–d）**：`VELA_DURABLE_PENDING` 默认 off；显式开启
+（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `OpenAIAdapterOptions.durablePending: true`）才启用
+single-checkpoint pending 行为、暴露 `input`，并声明 `approvals:"live+decisions"` /
+`subagentCalls:true` / `eventWaits:true`（TCK 组 3–5 在此模式下通过）；`suspend:true` /
+`cancel:"cooperative"` / `runUsage:"final"` / `configRevision:"echo"` 始终不变。关闭/默认
+（`0|false|no|off`、空串/未设置或 `durablePending: false`）保持之前的 v1 行为（只写 legacy
 `runs/<id>.state.json`，`open()` 不做 checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，
-approval 工具 fail-closed；capabilities 不新增 `approvals`/`subagentCalls`/`eventWaits`，
-`suspend:true` / `cancel:"cooperative"` / `runUsage:"final"` / `configRevision:"echo"` 保持原值）。
-4.2b 在 TCK 通过后再翻转能力声明。
+approval 工具 fail-closed、中立 park 工具不注册；capabilities 省略上述三个 pending 能力，
+framework shim 不暴露 `input`）。未识别的值直接抛配置错误，不静默启用/关闭。
 
 开启后：
 
@@ -270,7 +281,7 @@ approval 工具 fail-closed；capabilities 不新增 `approvals`/`subagentCalls`
   `/input`；cancel 在 pending/恢复中关闭 checkpoint、保留收据并阻止新 key。
 - **CAS 假设**：file checkpoint 的 compare-and-swap 仅在同一进程内用共享路径锁串行化，不支持多进程
   并发写同一状态目录；多进程需要未来的 PG `SessionStore` 事务（`storage.ts` 已预留接口）。
-- **环境变量**：`VELA_DURABLE_PENDING`（默认 false，开启上述行为与 framework `/input` 方法）、
+- **环境变量**：`VELA_DURABLE_PENDING`（默认 false/关闭；显式 `1|true|yes|on` 开启上述行为与 framework `/input` 方法，`0|false|no|off` 保持关闭，未识别值报错）、
   `VELA_APPROVAL_TOOLS`（需审批本地工具列表）；`VELA_STATE_DIR` 下的状态目录需位于持久卷
   （运维上依赖 ActorTemplate `runtime-openai-v9` 将 `durableDir` 挂载到 `/var/lib/vela-state`
   并设置 `VELA_STATE_DIR`）。
@@ -397,7 +408,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 - **cancel**：`AbortController` 实测可 abort（`cancelled===true`）；v2 `POST /submissions/:id/cancel` 已接入，capabilities `cancel:"cooperative"`，终态 `unanswered` + `reason:"aborted"`（关停/close 使用不同的 `shutdown` reason，不冒充用户取消）。
 - **suspend / durableResume**：`prepareSleep` 在无 in-flight run（或 durable pending 开启时全部为纯 `waiting` pending）时成功；`running` / `ready_to_resume` / `resuming` / 恢复中返回 409。`wake`/启动恢复持久化 `running`、`ready_to_resume` 与崩溃遗留的 `resuming`；`RunState` **无法 resume 已完成的 run**，恢复失败在开关关闭时降级为 `interrupted`+reason、开启时降级为 `unanswered`+reason。`durableResume:true`（best-effort）。
 - **tracing**：全局 `setTraceProcessors([])` + `setTracingDisabled(true)`，RunConfig 双保险；**不外发**。
-- **approval/HITL、guardrails**：approval / `call_agent` / `wait_for_event` 行为已实现但由 `VELA_DURABLE_PENDING` 开关控制（默认关闭，此时 approval 工具 fail-closed、中立工具不注册）；capabilities 中的 `approvals` / `subagentCalls` / `eventWaits` 保持缺失直到 4.2b 在 TCK 通过后翻转。guardrails 未实现。
+- **approval/HITL、guardrails**：approval / `call_agent` / `wait_for_event` 已实现，但默认关闭；显式开启 `VELA_DURABLE_PENDING=1`（或 `durablePending: true`）时注册并声明 `approvals` / `subagentCalls` / `eventWaits`，TCK 组 3–5 在该模式下通过；关闭/默认时 approval 工具 fail-closed、中立工具不注册且 capabilities 省略这三项。guardrails 未实现。
 - **hosted tools / MCP / computer**：**未实现**；capabilities 无对应声明。
 - **多模态输出（图片）**：`read` 只返回文本；`images:false`。
 
@@ -511,9 +522,13 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级（开关关闭 `interrupted`+reason；开启 `unanswered`+reason），工具 at-least-once |
 | `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
 | `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |
+| `approvals` | 开启时 `"live+decisions"`；关闭时缺失 | 仅当显式开启 `VELA_DURABLE_PENDING=1|true|yes|on`（或 `durablePending: true`）；默认关闭时省略 |
+| `subagentCalls` | 开启时 `true`；关闭时缺失 | 同上；`call_agent` 工具仅开启时注册 |
+| `eventWaits` | 开启时 `true`；关闭时缺失 | 同上；`wait_for_event` 工具仅开启时注册 |
 
-**本 PR 仍缺失（4.2b 翻转）**：`approvals` / `subagentCalls` / `eventWaits` 的能力声明（行为已在
-`VELA_DURABLE_PENDING` 后实现）；**总是缺失**：一等 handoff、hosted tool 内部细节、嵌套调用、
+**仅显式开启时声明（TCK 组 3–5 通过）**：`approvals:"live+decisions"` / `subagentCalls:true` /
+`eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**总是缺失**（不声明）：
+`inputInjection`、一等 handoff、`agentIdentity`、`artifacts`、hosted tool 内部细节、嵌套调用、
 mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 
 **控制面/Console 降级**：凭 `features` 隐藏/禁用 cancel 与 approval UI；本 adapter
@@ -548,7 +563,7 @@ mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 | **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 | **已完成**（mock Chat Completions） |
 | **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 | **已完成（模型工具）**；未用 TraceProcessor，改用工具 sink；nested/handoff 未实现 |
 | **2 session/恢复** | adapter 自管历史 + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、`wake` resume + 安全降级、幂等去重表、存储抽象。 | 中断后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（replay guard）；`409` 守卫。 | **已完成（file 后端）**：历史自管、checkpoint 恢复、降级、幂等、replay guard、存储抽象（§0.9）；**外部 PG 未做** |
-| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 部分：cancel 已接入（v2 §3 / #57）；approval/`/input` 行为已在 `VELA_DURABLE_PENDING` 后实现（4.2，能力声明留待 4.2b）；handoff、guardrails 未开始 |
+| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 部分：cancel 已接入（v2 §3 / #57）；approval/subagent/event 已实现，显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭）；handoff、guardrails 未开始 |
 | **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 | 部分：tracing 已禁用；外部 PG/control-plane 未做 |
 
 **下一阶段建议**：

@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ConfigError, DEFAULT_INSTRUCTIONS, parseApi, resolveConfig } from "../src/adapters/openai-agents/config.js";
+import {
+  ConfigError,
+  DEFAULT_INSTRUCTIONS,
+  parseApi,
+  resolveConfig,
+  resolveDurablePending,
+} from "../src/adapters/openai-agents/config.js";
 
 test("resolveConfig maps explicit options and defaults to Responses", () => {
   const config = resolveConfig({
@@ -85,4 +91,43 @@ test("parseApi accepts the documented aliases", () => {
   assert.equal(parseApi("chat-completions"), "chat_completions");
   assert.equal(parseApi("openai-completions"), "chat_completions");
   assert.throws(() => parseApi("bogus"), ConfigError);
+});
+
+test("resolveDurablePending defaults off, accepts explicit enable and rejects unknown values", () => {
+  assert.equal(resolveDurablePending(undefined, {}), false);
+  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "" }), false);
+  assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: "   " }), false);
+  assert.equal(resolveDurablePending(true, { VELA_DURABLE_PENDING: "0" }), true);
+  assert.equal(resolveDurablePending(false, { VELA_DURABLE_PENDING: "1" }), false);
+  for (const value of ["0", "false", "off", "no"]) {
+    assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }), false, value);
+  }
+  for (const value of ["1", "true", "on", "yes"]) {
+    assert.equal(resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }), true, value);
+  }
+  for (const value of ["flase", "disable", "2"]) {
+    assert.throws(
+      () => resolveDurablePending(undefined, { VELA_DURABLE_PENDING: value }),
+      (error: unknown) => error instanceof ConfigError && /VELA_DURABLE_PENDING/.test(error.message),
+      value,
+    );
+  }
+  assert.equal(
+    resolveConfig({ baseURL: "http://x/v1", apiKey: "k", model: "m" }, {}).durablePending,
+    false,
+  );
+  assert.equal(
+    resolveConfig(
+      { baseURL: "http://x/v1", apiKey: "k", model: "m" },
+      { VELA_DURABLE_PENDING: "on" },
+    ).durablePending,
+    true,
+  );
+  assert.throws(
+    () => resolveConfig(
+      { baseURL: "http://x/v1", apiKey: "k", model: "m" },
+      { VELA_DURABLE_PENDING: "flase" },
+    ),
+    /VELA_DURABLE_PENDING/,
+  );
 });

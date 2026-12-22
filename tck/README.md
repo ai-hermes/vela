@@ -16,8 +16,16 @@ never imports runtime or adapter source code, so any adapter can be checked with
   or requiring Vela env/stdout conventions.
 - **Scripted mock model** — `lib/mock-model.mjs` is a zero-dependency OpenAI-compatible Chat
   Completions server. Each request consumes the next turn from a script (text, tool calls,
-  usage, delay) with call tracking and `waitForCalls`. Both adapters point at it via
+  usage, delay; a script function or a turn function can inspect the request messages and answer
+  dynamically) with call tracking and `waitForCalls`. Both adapters point at it via
   `VELA_LLM_BASE_URL`.
+- **Process restart / env overrides** — `startRuntime(adapter, { env, script })` accepts
+  per-target environment overrides: groups 3/4/5 enable `VELA_DURABLE_PENDING=1` (and
+  `VELA_APPROVAL_TOOLS=bash` for groups 3/5), while groups 1/2/9 run the default-off runtime.
+  Its `restart()` cleanly stops the child with graceful `SIGTERM` and starts a new process against
+  the same database schema, state directory, workspace and mock model (simulating suspend/wake;
+  real crash windows are covered by the runtime unit tests). `waitForPending` / `waitForProgress`
+  helpers cover pending and SSE assertions.
 - **Capability gating** — `lib/checks.mjs` validates `/capabilities` first. Optional checks run
   only when declared; unknown capability keys are ignored, `protocolVersion` `"1"` and `"2"` are
   both accepted, and `cancel` may be a boolean or the v2 `"cooperative"`/`"abort"` values.
@@ -27,17 +35,20 @@ never imports runtime or adapter source code, so any adapter can be checked with
 
 ## Case groups
 
-Currently implemented (v2 §10.3 items 1, 2 and 9):
+Currently implemented (v2 §10.3 items 1–5 and 9):
 
 | File | Group | Coverage |
 | --- | --- | --- |
 | `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; submit idempotency; status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
 | `test/cancel.test.mjs` | 2 — Cancel | auth/validation/unknown; terminal idempotency; in-flight cancel → `unanswered` + `reason:"aborted"`; concurrent duplicate cancel; `prepare-sleep` after cancel; skipped when `features.cancel` is false/absent |
+| `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies; fail-closed check when `features.approvals` is absent |
+| `test/subagent-event.test.mjs` | 4 — subagent_call / event | `call_agent` and `wait_for_event` pending shapes; `result`/`error` injection reaches the model and continues; parallel pending decided independently and remains `interrupted` until all resolved; oversized arguments fail as a tool error without exposing pending; gated on `subagentCalls` / `eventWaits` (verifies tools are not registered when absent) |
+| `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
 
-Future groups (3 approval, 4 subagent/event, 5 suspend/sleep, 6 input/message,
-7 handoff, 8 reserved fields) will be added as `test/*.test.mjs` modules using the same
-`lib/` helpers, gated on the capabilities declared by `/capabilities`.
+Future groups (6 input/message, 7 handoff, 8 reserved fields) will be added as
+`test/*.test.mjs` modules using the same `lib/` helpers, gated on the capabilities declared by
+`/capabilities`.
 
 ## Adapter configuration
 
@@ -69,7 +80,10 @@ spawned mode for full acceptance including the mock-model cases.
 
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
 temp `VELA_WORKSPACE_ROOT`, mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL`/`VELA_LLM_API_KEY`.
-Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process.
+Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process. Groups
+3/4/5 pass `VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the
+per-target `env` option; groups 1/2/9 do not, so they cover default-off capabilities and their
+scripted `bash` calls run without approval.
 
 ## Running locally
 

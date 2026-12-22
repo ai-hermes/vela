@@ -69,6 +69,7 @@ import {
 import {
   applyTracingPolicy,
   resolveConfig,
+  resolveDurablePending,
   type ResolvedConfig,
 } from "./config.js";
 import { createFileSession, FileSession } from "./session.js";
@@ -527,6 +528,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   const env = options.env ?? process.env;
   const now = options.now ?? (() => Date.now());
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
+  const pendingEnabled = resolveDurablePending(options.durablePending, env);
   const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
@@ -747,8 +749,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const tools = local.map((base) => {
       const isApproval = approvalSet.has(base.name);
       if (isApproval && !cfg.durablePending) {
-        // §2.7 fail-closed: capabilities are not declared yet, so an approval-required tool
-        // returns an error result instead of executing.
+        // §2.7 fail-closed: durable pending is disabled, so pending capabilities are not declared
+        // and an approval-required tool returns an error result instead of executing.
         return {
           ...base,
           async invoke(_context: unknown, input: string, details: unknown) {
@@ -2003,6 +2005,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           durableResume: true,
           runUsage: "final",
           configRevision: "echo",
+          ...(pendingEnabled
+            ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }
+            : {}),
         },
       };
     },

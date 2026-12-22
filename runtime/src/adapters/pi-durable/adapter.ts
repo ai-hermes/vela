@@ -51,11 +51,13 @@ function translate(error: unknown): never {
 
 export class PiDurableHarnessAdapter implements HarnessAdapter {
   readonly harnessId: string;
+  readonly input?: (submissionId: number, request: InputRequest) => Promise<{ inputId: string }>;
   private readonly runtime: AgentRuntime;
 
   constructor(options: AdapterFactoryOptions) {
     const env = options.env ?? process.env;
     this.harnessId = options.harnessId;
+    const durablePending = parseDurablePending(env.VELA_DURABLE_PENDING);
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
       schema: schemaName(),
@@ -63,13 +65,19 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       hold: readHold(env),
       leaseDurationMs: readLeaseMs(env),
       approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
-      durablePending: parseDurablePending(env.VELA_DURABLE_PENDING),
+      durablePending,
       event: (event) => console.log(JSON.stringify({ event })),
     });
+    if (durablePending) {
+      this.input = async (submissionId, request) => {
+        try { return await this.runtime.input(submissionId, request); }
+        catch (error) { translate(error); }
+      };
+    }
   }
 
   capabilities(): ProtocolCapabilities {
-    return buildCapabilities(PROTOCOL_HARNESS);
+    return buildCapabilities(PROTOCOL_HARNESS, { durablePending: this.input !== undefined });
   }
 
   async open(): Promise<AdapterHealth> {
@@ -162,12 +170,6 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   async cancel(submissionId: number, options?: CancelRequest): Promise<AdapterCancelResult> {
     try {
       return { state: await this.runtime.cancel(submissionId, options) };
-    } catch (error) { translate(error); }
-  }
-
-  async input(submissionId: number, request: InputRequest): Promise<{ inputId: string }> {
-    try {
-      return await this.runtime.input(submissionId, request);
     } catch (error) { translate(error); }
   }
 

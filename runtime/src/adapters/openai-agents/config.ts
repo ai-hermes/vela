@@ -38,7 +38,7 @@ export interface ResolvedConfig {
   instructions: string;
   /** `VELA_APPROVAL_TOOLS`: comma-separated local tools that require approval. */
   approvalTools: string[];
-  /** Internal durable-pending switch; capabilities stay false until 4.2b flips them. */
+  /** Durable-pending switch (`VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending: boolean;
 }
 
@@ -108,12 +108,15 @@ export function parseApprovalTools(explicit: readonly string[] | undefined, env:
 function parseBoolean(raw: string | undefined): boolean | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
+  if (value === "") return undefined;
   if (["1", "true", "yes", "on"].includes(value)) return true;
   if (["0", "false", "no", "off"].includes(value)) return false;
-  return undefined;
+  throw new ConfigError(
+    `VELA_DURABLE_PENDING must be 1/true/yes/on or 0/false/no/off (got ${JSON.stringify(raw)})`,
+  );
 }
 
-/** Test/4.2b switch for durable pending behaviour before capabilities are flipped. */
+/** Durable-pending switch; defaults to off until the control-plane wait orchestration lands. */
 export function resolveDurablePending(
   explicit: boolean | undefined,
   env: NodeJS.ProcessEnv,
