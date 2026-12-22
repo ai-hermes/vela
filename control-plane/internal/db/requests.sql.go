@@ -377,6 +377,26 @@ func (q *Queries) RecordDispatchFailure(ctx context.Context, arg RecordDispatchF
 	return dispatch_attempts, err
 }
 
+const deferDispatch = `-- name: DeferDispatch :execrows
+UPDATE vela.agent_requests
+SET dispatch_next_attempt_at = $2,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued'
+`
+
+type DeferDispatchParams struct {
+	ID                    uuid.UUID          `json:"id"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+}
+
+func (q *Queries) DeferDispatch(ctx context.Context, arg DeferDispatchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferDispatch, arg.ID, arg.DispatchNextAttemptAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const aggregateHasInFlight = `-- name: AggregateHasInFlight :one
 SELECT EXISTS (
     SELECT 1 FROM vela.agent_requests

@@ -43,6 +43,7 @@ type inputStore interface {
 	AcceptMessageInput(context.Context, uuid.UUID, int64, domain.MessageInputAccept) (bool, error)
 	RejectMessageInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
 	RetryMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
+	DeferMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 }
 
 type inputResponse struct {
@@ -225,7 +226,7 @@ func (a API) inputRequest(c *gin.Context) {
 	}
 	if request.ActorSubmissionID == nil {
 		writeCtx, cancelWrite := inputWriteContext(c.Request.Context())
-		_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claim.ClaimGen, time.Now().UTC(), "request has not been submitted to an actor")
+		_, _ = store.DeferMessageInput(writeCtx, receipt.ID, claim.ClaimGen, time.Now().UTC(), "request has not been submitted to an actor")
 		cancelWrite()
 		a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "queued")
 		writeInputResponse(c, inputResponse{
@@ -517,7 +518,11 @@ func (a API) handleWaitDeliveryError(c *gin.Context, store inputStore, request d
 		c.JSON(failure.Status, gin.H{"error": failure.Message})
 	default:
 		writeCtx, cancel := inputWriteContext(c.Request.Context())
-		_, _ = store.RetryWaitDelivery(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
+		if errors.Is(err, worker.ErrAggregateSuspending) {
+			_, _ = store.RetryWaitConflict(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
+		} else {
+			_, _ = store.RetryWaitDelivery(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
+		}
 		cancel()
 		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultSuccess, "queued")
 		waitID := wait.ID
@@ -543,7 +548,11 @@ func (a API) handleMessageDeliveryError(c *gin.Context, store inputStore, reques
 		return
 	}
 	writeCtx, cancel := inputWriteContext(c.Request.Context())
-	_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())
+	if errors.Is(err, worker.ErrAggregateSuspending) {
+		_, _ = store.DeferMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())
+	} else {
+		_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())
+	}
 	cancel()
 	a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "queued")
 	writeInputResponse(c, inputResponse{

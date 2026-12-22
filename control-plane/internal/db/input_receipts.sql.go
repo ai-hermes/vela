@@ -291,6 +291,32 @@ func (q *Queries) RetryMessageInput(ctx context.Context, arg RetryMessageInputPa
 	return result.RowsAffected(), nil
 }
 
+const deferMessageInput = `-- name: DeferMessageInput :execrows
+UPDATE vela.request_input_receipts
+SET state = 'queued',
+    next_attempt_at = $3,
+    last_error = $4,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND wait_id IS NULL AND claim_gen = $2 AND state = 'delivering'
+`
+
+type DeferMessageInputParams struct {
+	ID            uuid.UUID          `json:"id"`
+	ClaimGen      int64              `json:"claim_gen"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+	LastError     pgtype.Text        `json:"last_error"`
+}
+
+func (q *Queries) DeferMessageInput(ctx context.Context, arg DeferMessageInputParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferMessageInput, arg.ID, arg.ClaimGen, arg.NextAttemptAt, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const rejectRequestMessageInputs = `-- name: RejectRequestMessageInputs :execrows
 UPDATE vela.request_input_receipts
 SET state = 'rejected',

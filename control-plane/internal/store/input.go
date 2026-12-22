@@ -440,6 +440,42 @@ func (s *Store) RetryMessageInput(ctx context.Context, id uuid.UUID, claimGen in
 	return rows == 1, nil
 }
 
+// DeferMessageInput reschedules a claimed message input without incrementing
+// delivery_attempts (used while the dedicated aggregate suspend fence settles).
+func (s *Store) DeferMessageInput(ctx context.Context, id uuid.UUID, claimGen int64, nextAttemptAt time.Time, lastError string) (bool, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin defer message input transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	receipt, err := q.GetInputReceiptByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("load message input receipt %s: %w", id, err)
+	}
+	if _, err := q.GetRequestForWaitUpdate(ctx, receipt.RequestUUID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock request for message input %s: %w", id, err)
+	}
+	rows, err := q.DeferMessageInput(ctx, db.DeferMessageInputParams{
+		ID: id, ClaimGen: claimGen,
+		NextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+		LastError:     nullableText(truncateProtectedText(lastError, 1000)),
+	})
+	if err != nil {
+		return false, fmt.Errorf("defer message input: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit defer message input %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
 // GetRequestWaitView returns the tenant-visible waiting flag and the open
 // submission_input waits' display snapshots for request detail/SSE.
 func (s *Store) GetRequestWaitView(ctx context.Context, tenantID string, id uuid.UUID) (domain.RequestWaitView, error) {

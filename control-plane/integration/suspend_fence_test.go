@@ -627,20 +627,28 @@ func TestPreDeleteCancelConvergesAndDeletes(t *testing.T) {
 		}
 	})
 
-	t.Run("admin retire records cancel intent and preserves 409", func(t *testing.T) {
+	t.Run("admin retire preserves 409 without side effects", func(t *testing.T) {
 		env := newPhase2Env(t, 0)
 		agent := env.registerDedicated(t, "dedicated-predeletes-admin")
 		req := env.createRequest(t, agent, "predelete-admin", "agg-predelete-admin")
 		if _, err := env.provisioner.RetireAggregate(env.ctx, "integration", agent.Agent.ID, "agg-predelete-admin"); !errors.Is(err, domain.ErrAggregateInFlight) {
 			t.Fatalf("retire in-flight error = %v, want ErrAggregateInFlight", err)
 		}
-		var cancelReason pgtype.Text
-		if err := env.execQueryRow(t, `SELECT cancel_reason FROM vela.agent_requests WHERE id=$1`, req.ID).Scan(&cancelReason); err != nil ||
-			!cancelReason.Valid || cancelReason.String != "aggregate_deleted" {
-			t.Fatalf("admin retire cancel reason = %+v err=%v", cancelReason, err)
+		var cancelAt pgtype.Timestamptz
+		if err := env.execQueryRow(t, `SELECT cancel_requested_at FROM vela.agent_requests WHERE id=$1`, req.ID).Scan(&cancelAt); err != nil || cancelAt.Valid {
+			t.Fatalf("admin retire must not write cancel intent: %+v err=%v", cancelAt, err)
+		}
+		if current, err := env.db.GetRequestByID(env.ctx, req.ID); err != nil || current.Status != "queued" {
+			t.Fatalf("admin retire changed request: %+v err=%v", current, err)
 		}
 		if record := env.aggregateRecord(t, agent.Agent.ID, "agg-predelete-admin"); record.State != "active" {
 			t.Fatalf("admin retire changed state despite in-flight: %+v", record)
+		}
+		if _, err := env.provisioner.ResetAggregate(env.ctx, "integration", agent.Agent.ID, "agg-predelete-admin"); !errors.Is(err, domain.ErrAggregateInFlight) {
+			t.Fatalf("reset in-flight error = %v, want ErrAggregateInFlight", err)
+		}
+		if err := env.execQueryRow(t, `SELECT cancel_requested_at FROM vela.agent_requests WHERE id=$1`, req.ID).Scan(&cancelAt); err != nil || cancelAt.Valid {
+			t.Fatalf("admin reset must not write cancel intent: %+v err=%v", cancelAt, err)
 		}
 	})
 }

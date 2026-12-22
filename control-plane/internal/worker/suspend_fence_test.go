@@ -343,9 +343,12 @@ func TestDispatcherFenceSuspendingBacksOffWithoutRuntime(t *testing.T) {
 	if resumer.calls != 0 {
 		t.Fatalf("suspending dispatch resumed aggregate %d times", resumer.calls)
 	}
-	if store.dispatchCalls != 1 || store.request.DispatchAttempts != 1 {
-		t.Fatalf("suspending dispatch did not back off: calls=%d attempts=%d",
-			store.dispatchCalls, store.request.DispatchAttempts)
+	if store.deferCalls != 1 || store.dispatchCalls != 0 || store.request.DispatchAttempts != 0 {
+		t.Fatalf("suspending dispatch must defer without counting an attempt: defer=%d failureCalls=%d attempts=%d",
+			store.deferCalls, store.dispatchCalls, store.request.DispatchAttempts)
+	}
+	if store.request.DispatchNextAttemptAt == nil {
+		t.Fatal("suspending dispatch did not schedule a retry")
 	}
 	if len(*events) != 2 || (*events)[0] != "touch" || (*events)[1] != "inspect" {
 		t.Fatalf("events = %v, want touch+inspect only", *events)

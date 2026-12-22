@@ -319,6 +319,7 @@ type dispatchStoreStub struct {
 	failed         bool
 	failureMessage string
 	dispatchCalls  int
+	deferCalls     int
 	nextAttemptAt  time.Time
 }
 
@@ -349,6 +350,14 @@ func (s *dispatchStoreStub) MarkAdmitted(context.Context, uuid.UUID, int64) erro
 	s.admitted = true
 	s.request.Status = "admitted"
 	return nil
+}
+
+func (s *dispatchStoreStub) DeferDispatch(_ context.Context, _ uuid.UUID, next time.Time) (bool, error) {
+	s.deferCalls++
+	value := next
+	s.nextAttemptAt = next
+	s.request.DispatchNextAttemptAt = &value
+	return true, nil
 }
 
 func (s *dispatchStoreStub) RecordDispatchFailure(_ context.Context, _ uuid.UUID, message string, next time.Time) (int, error) {

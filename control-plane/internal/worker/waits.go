@@ -272,6 +272,7 @@ type MessageInputStore interface {
 	AcceptMessageInput(context.Context, uuid.UUID, int64, domain.MessageInputAccept) (bool, error)
 	RejectMessageInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
 	RetryMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
+	DeferMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 }
 
 type WaitDeliverer struct {
@@ -662,7 +663,7 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 	}
 	if errors.Is(err, ErrAggregateSuspending) {
 		next := d.now().Add(deliveryBackoff(receipt.DeliveryAttempts+1, d.RetryBase, d.RetryMax))
-		written, retryErr := store.RetryMessageInput(ctx, receipt.ID, claim.ClaimGen, next, err.Error())
+		written, retryErr := store.DeferMessageInput(ctx, receipt.ID, claim.ClaimGen, next, err.Error())
 		if retryErr != nil {
 			logger.Error("defer message input during aggregate suspend", "claim_gen", claim.ClaimGen, "error", retryErr)
 			return

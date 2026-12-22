@@ -54,10 +54,10 @@ func fenceDedicatedAggregate(ctx context.Context, store BindingGetter, resumer D
 	}
 	switch record.State {
 	case "active":
-		return fmt.Errorf("%w: aggregate activity changed concurrently", actor.ErrInputUnavailable)
+		return fmt.Errorf("%w: aggregate activity changed concurrently", ErrAggregateSuspending)
 	case "suspended":
 		if !allowResume {
-			return fmt.Errorf("%w: actor aggregate is suspended", actor.ErrInputUnavailable)
+			return fmt.Errorf("%w: %w: actor aggregate is suspended", actor.ErrInputUnavailable, ErrAggregateSuspending)
 		}
 		if resumer == nil {
 			return errors.New("dedicated aggregate resume is unavailable")
@@ -68,7 +68,7 @@ func fenceDedicatedAggregate(ctx context.Context, store BindingGetter, resumer D
 		return nil
 	case "suspending":
 		if !allowResume {
-			return fmt.Errorf("%w: actor aggregate is suspending", actor.ErrInputUnavailable)
+			return fmt.Errorf("%w: %w: actor aggregate is suspending", actor.ErrInputUnavailable, ErrAggregateSuspending)
 		}
 		return fmt.Errorf("%w: %s", ErrAggregateSuspending, binding.AggregateID)
 	default:

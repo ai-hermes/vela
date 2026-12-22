@@ -67,7 +67,6 @@ type Store interface {
 	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
 	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
 	ReclaimExpiredSuspending(context.Context) (int, error)
-	CancelAggregateRequests(context.Context, string, uuid.UUID, string, string) (int64, error)
 }
 
 type Provisioner struct {
@@ -869,10 +868,6 @@ func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agen
 		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
 	}
 	if inFlight {
-		if _, cancelErr := p.Store.CancelAggregateRequests(ctx, tenantID, agentID, aggregateID, "aggregate_deleted"); cancelErr != nil {
-			p.logger().Warn("record cancel intent before retire",
-				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", cancelErr)
-		}
 		audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"actor_name", actorName, "error", audit.Error(domain.ErrAggregateInFlight))
@@ -927,10 +922,6 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
 	}
 	if inFlight {
-		if _, cancelErr := p.Store.CancelAggregateRequests(ctx, tenantID, agentID, aggregateID, "aggregate_deleted"); cancelErr != nil {
-			p.logger().Warn("record cancel intent before reset",
-				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", cancelErr)
-		}
 		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"actor_name", previousName, "error", audit.Error(domain.ErrAggregateInFlight))

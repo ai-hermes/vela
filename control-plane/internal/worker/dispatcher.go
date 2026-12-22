@@ -29,6 +29,7 @@ type DispatchStore interface {
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, uuid.UUID, string, time.Time) (int, error)
+	DeferDispatch(context.Context, uuid.UUID, time.Time) (bool, error)
 	SettleRequest(context.Context, domain.SettleRequestInput) error
 }
 
@@ -158,6 +159,17 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		logger = logger.With("aggregate_id", binding.AggregateID)
 		if _, ok := d.Store.(AggregateFenceStore); ok {
 			if err := fenceDedicatedAggregate(ctx, d.Store, d.Resumer, request, binding, true); err != nil {
+				if errors.Is(err, ErrAggregateSuspending) {
+					next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
+					if _, deferErr := d.Store.DeferDispatch(ctx, request.ID, next); deferErr != nil {
+						logger.Error("defer dispatch while aggregate fence settles", "error", deferErr)
+						return
+					}
+					logger.Info("dispatch deferred while dedicated aggregate fence settles",
+						"next_attempt_at", next)
+					metrics.IncDispatchDeferred("suspending")
+					return
+				}
 				logger.Warn("aggregate fence before dispatch", "error", err)
 				d.recordError(ctx, message, request, "resume", fmt.Errorf("aggregate fence: %w", err))
 				return
