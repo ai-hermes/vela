@@ -18,6 +18,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
+	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -78,11 +79,13 @@ type API struct {
 	SessionCookieSecure string
 	// Notifier is optional; when nil the Store is used if it implements
 	// RequestNotifier. Otherwise SSE falls back to EventPollInterval polling.
-	Notifier              RequestNotifier
-	AdminToken            string
-	Prober                Prober
-	Provisioner           Provisioner
-	ProvisionTimeout      time.Duration
+	Notifier         RequestNotifier
+	AdminToken       string
+	Prober           Prober
+	Provisioner      Provisioner
+	ProvisionTimeout time.Duration
+	// Skills materializes digest-pinned OCI skills during revision activation.
+	Skills                *skills.Materializer
 	Resolver              actor.RequestResolver
 	Logger                *slog.Logger
 	EventPollInterval     time.Duration
@@ -160,6 +163,7 @@ func (a API) engine() *gin.Engine {
 	v1.POST("/agents/:agentId/requests", a.create)
 	v1.GET("/agents", a.listAgents)
 	v1.GET("/agents/:agentId", a.getAgent)
+	v1.GET("/agents/:agentId/config-revisions/active", a.getActiveTenantConfigRevision)
 	v1.GET("/agents/:agentId/requests", a.listAgentRequests)
 	v1.GET("/requests", a.listRequests)
 	v1.GET("/requests/:id", a.get)
@@ -178,6 +182,14 @@ func (a API) engine() *gin.Engine {
 	admin.POST("/tenants/:tenantId/agents", a.registerAgent)
 	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
 	admin.PATCH("/tenants/:tenantId/agents/:agentId", a.setAgentEnabled)
+	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions", a.createConfigRevision)
+	admin.GET("/tenants/:tenantId/agents/:agentId/config-revisions", a.listConfigRevisions)
+	admin.GET("/tenants/:tenantId/agents/:agentId/config-revisions/active", a.getActiveAdminConfigRevision)
+	admin.GET("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId", a.getConfigRevision)
+	admin.GET("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/aliases", a.listConfigRevisionAliases)
+	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/activate", a.activateConfigRevision)
+	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/reject", a.rejectConfigRevision)
+	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/archive", a.archiveConfigRevision)
 	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire", a.retireAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)

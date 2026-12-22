@@ -19,6 +19,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
+	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
@@ -199,6 +200,7 @@ func main() {
 			Handler: api.API{
 				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
+				Skills:     skills.NewMaterializer(cfg.SkillCacheDir),
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
 				MetricsDisabled: cfg.APIMetricsDisabled(),
 				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,

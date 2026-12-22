@@ -1166,6 +1166,308 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/agents/{agentId}/config-revisions/active:
+    get:
+      tags: [tenant]
+      summary: Get the active config revision of an Agent
+      description: |
+        Returns the tenant-visible active revision (config, digest, status and
+        aliases). Internal materialized filesystem metadata is omitted. Returns
+        `404` when the Agent is unknown/cross-tenant or has no active revision.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Active config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions:
+    post:
+      tags: [admin]
+      summary: Create an immutable Agent config revision
+      description: |
+        Validates and canonicalizes `config`, computes `digest`
+        (`sha256:<hex>` over canonical JSON), validates skill references and
+        subagent aliases, and stores the revision as `draft` or
+        `pending_approval` when `requireApproval` is true. Admin token or admin
+        cookie (with CSRF) required. Never returns or logs registry credentials.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigRevisionCreateRequest'
+      responses:
+        '201':
+          description: Created config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List config revisions of an Agent
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Config revisions ordered newest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/active:
+    get:
+      tags: [admin]
+      summary: Get the active config revision of an Agent (admin view)
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Active config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}:
+    get:
+      tags: [admin]
+      summary: Get one config revision
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+      responses:
+        '200':
+          description: Config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/aliases:
+    get:
+      tags: [admin]
+      summary: List the revision's normalized subagent aliases
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+      responses:
+        '200':
+          description: Alias rows for this revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionAliasesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/activate:
+    post:
+      tags: [admin]
+      summary: Activate a draft or pending_approval config revision
+      description: |
+        Materializes declared OCI skills read-only before activation, then
+        atomically archives the previous active revision (if any) and marks
+        this revision active. Materialization failures leave the revision
+        status unchanged: invalid/unsafe artifacts or credentials return `400`,
+        registry/network failures return `503`. Cookie sessions must send
+        `X-CSRF-Token`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+      responses:
+        '200':
+          description: Activated config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/reject:
+    post:
+      tags: [admin]
+      summary: Reject a draft or pending_approval config revision
+      description: |
+        Optional body `{"reason":"..."}` (max 1024 bytes). Cookie sessions must
+        send `X-CSRF-Token`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigRevisionRejectRequest'
+      responses:
+        '200':
+          description: Rejected config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/archive:
+    post:
+      tags: [admin]
+      summary: Archive a config revision
+      description: |
+        Archives a non-archived revision. Archiving the active revision leaves
+        the Agent with no active revision. Cookie sessions must send
+        `X-CSRF-Token`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+      responses:
+        '200':
+          description: Archived config revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     bearerAuth:
@@ -1205,6 +1507,13 @@ components:
       schema:
         type: string
         format: uuid
+    RevisionId:
+      name: revisionId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
     RequestId:
       name: id
       in: path
@@ -2038,3 +2347,173 @@ components:
           type: string
           enum: [tenant, admin, all]
           default: all
+    ConfigRevisionCreateRequest:
+      type: object
+      required: [config]
+      additionalProperties: false
+      properties:
+        revisionId:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: Optional operator/API supplied id; generated when omitted.
+        requireApproval:
+          type: boolean
+          default: false
+          description: Start in `pending_approval` instead of `draft`.
+        config:
+          $ref: '#/components/schemas/AgentConfig'
+    AgentConfig:
+      type: object
+      description: |
+        Canonicalized revision config. Object keys are sorted recursively and
+        the revision digest is `sha256:<hex>` over those canonical bytes.
+      additionalProperties: false
+      properties:
+        prompt:
+          type: string
+          maxLength: 65536
+        instructions:
+          type: string
+          maxLength: 65536
+        modelParams:
+          type: object
+          additionalProperties: true
+        toolConfig:
+          type: object
+          additionalProperties: true
+        approvalConfig:
+          type: object
+          additionalProperties: true
+        metadata:
+          type: object
+          additionalProperties: true
+        skills:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ConfigSkillRef'
+        subagents:
+          type: object
+          maxProperties: 64
+          description: Alias (DNS-1123 label) -> target Agent UUID in the same tenant; self-targets are rejected.
+          additionalProperties:
+            type: string
+            format: uuid
+    ConfigSkillRef:
+      type: object
+      required: [image]
+      additionalProperties: false
+      properties:
+        image:
+          type: string
+          description: Digest-pinned OCI reference `registry/repository@sha256:<64hex>`.
+        name:
+          type: string
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+          description: Optional unique skill name; defaults to a sanitized repository basename.
+        credentialRef:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: Non-secret credential reference resolved by the materializer; secrets are never logged or returned.
+    ConfigRevision:
+      type: object
+      required: [tenantId, agentId, revisionId, digest, status, config, createdBy, createdAt, updatedAt]
+      properties:
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        revisionId:
+          type: string
+        digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        status:
+          type: string
+          enum: [draft, pending_approval, active, rejected, archived]
+        config:
+          $ref: '#/components/schemas/AgentConfig'
+        createdBy:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        activatedAt:
+          type: string
+          format: date-time
+        rejectedReason:
+          type: string
+        rejectedAt:
+          type: string
+          format: date-time
+        archivedAt:
+          type: string
+          format: date-time
+        materializedPath:
+          type: string
+          description: Admin-only server-side materialization root; omitted on tenant responses.
+        materializedAt:
+          type: string
+          format: date-time
+        materializedSkills:
+          type: array
+          items:
+            $ref: '#/components/schemas/MaterializedSkill'
+        aliases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigRevisionAlias'
+    MaterializedSkill:
+      type: object
+      required: [image, digest, path]
+      properties:
+        name:
+          type: string
+        image:
+          type: string
+        digest:
+          type: string
+        path:
+          type: string
+    ConfigRevisionAlias:
+      type: object
+      required: [alias, targetAgentId]
+      properties:
+        alias:
+          type: string
+        targetAgentId:
+          type: string
+          format: uuid
+    ConfigRevisionResponse:
+      type: object
+      required: [revision]
+      properties:
+        revision:
+          $ref: '#/components/schemas/ConfigRevision'
+    ConfigRevisionsResponse:
+      type: object
+      required: [revisions]
+      properties:
+        revisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigRevision'
+    ConfigRevisionAliasesResponse:
+      type: object
+      required: [aliases]
+      properties:
+        aliases:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigRevisionAlias'
+    ConfigRevisionRejectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 1024

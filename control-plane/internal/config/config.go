@@ -98,6 +98,8 @@ type Config struct {
 	ActorResponseMaxBytes int64
 	// DatabaseMaxConns is the pgx pool size per control-plane process.
 	DatabaseMaxConns int
+	// SkillCacheDir is the root directory for read-only materialized OCI skills.
+	SkillCacheDir string
 }
 
 func Load() (Config, error) {
@@ -140,6 +142,7 @@ func Load() (Config, error) {
 		CancelRetryBase:       duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
 		CancelRetryMax:        duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
 		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
+		SkillCacheDir:         env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
 	}
 	var err error
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)

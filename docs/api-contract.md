@@ -667,6 +667,92 @@ unknown/cross-tenant Agent or aggregate returns `404`.
   name, clears live state and sets `retired` so the next request provisions a
   fresh Actor/harness; `409` when in-flight.
 
+### New: admin config revisions (additive)
+
+Immutable Agent configuration versions with optional digest-pinned OCI skills and
+subagent aliases. Full design and exact config schema: `docs/agent-config-revisions.md`.
+All endpoints below require the admin token (`Authorization: Bearer`) or the admin
+console cookie (`vela_admin_session`); cookie writes require `X-CSRF-Token`. Tenant
+keys and tenant sessions cannot call them (`401`). Unknown/cross-tenant Agent or
+revision returns `404`. Audit events are `config_revision.create`,
+`config_revision.activate`, `config_revision.reject`, `config_revision.archive`
+with safe identifiers only (never config payloads or credentials).
+
+```
+POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions
+GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions
+GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/active
+GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId
+GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/aliases
+POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/activate
+POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/reject
+POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/archive
+```
+
+Create request:
+
+```json
+{
+  "revisionId": "rev_optional_or_generated",
+  "requireApproval": false,
+  "config": {
+    "prompt": "...",
+    "instructions": "...",
+    "modelParams": {},
+    "toolConfig": {},
+    "approvalConfig": {},
+    "metadata": {},
+    "skills": [
+      { "image": "registry.example/ns/skill@sha256:<64hex>", "name": "skill-name", "credentialRef": "non-secret-ref" }
+    ],
+    "subagents": { "analyst": "<same-tenant-agent-uuid>" }
+  }
+}
+```
+
+- `config` is strictly validated (unknown fields and duplicate JSON object keys rejected),
+  canonicalized (recursively sorted keys, compact, no HTML escaping), and digested as
+  `sha256:<hex>` over the canonical bytes. Total config ≤128 KiB. `revisionId` matches
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` and is unique per `(tenantId, agentId)`; omitted ids
+  are generated. Skill images must be digest-pinned `registry/repository@sha256:<64hex>`;
+  `name` defaults to a sanitized repository basename and must be unique within the revision.
+  Alias names are DNS-1123 labels, targets must exist in the same tenant and cannot equal
+  the owning Agent. Validation failures return `400`; duplicate `revisionId` returns `409`.
+- Initial status is `draft`, or `pending_approval` when `requireApproval:true`.
+- `GET .../config-revisions` returns `{"revisions":[ConfigRevision]}` newest first;
+  `GET .../config-revisions/:revisionId` returns `{"revision":ConfigRevision}`;
+  `GET .../aliases` returns `{"aliases":[{"alias","targetAgentId"}]}`.
+- `ConfigRevision` includes `tenantId`, `agentId`, `revisionId`, `digest`, `status`
+  (`draft` | `pending_approval` | `active` | `rejected` | `archived`), canonical `config`,
+  `createdBy`, `createdAt`, `updatedAt`, optional `activatedAt`, `rejectedReason`,
+  `rejectedAt`, `archivedAt`, `materializedPath`, `materializedAt`, `materializedSkills`,
+  and `aliases`.
+- `POST .../activate`: only `draft`/`pending_approval` are activatable; archives the
+  previous `active` revision and activates this one in one transaction (at most one
+  active revision per Agent). If the revision declares `skills`, they are pulled and
+  materialized read-only **before** the activation transaction; invalid/unsafe/digest/
+  credential failures return `400`, registry/network failures return `503`, and the
+  revision status and previous active revision are unchanged. Illegal transitions return
+  `409`.
+- `POST .../reject`: optional body `{"reason":"..."}` (≤1024 bytes); only
+  `draft`/`pending_approval`; sets status `rejected` and `rejectedReason`/`rejectedAt`.
+- `POST .../archive`: archives any non-archived revision; archiving an `active` revision
+  leaves the Agent without an active revision. Illegal transitions return `409`.
+- `GET .../config-revisions/active` returns the active revision or `404` when none exists.
+- `pending_approval` is resolved by the admin `activate`/`reject` endpoints in this batch;
+  no `request_waits` row is created and the `config_revision` wait resolution handler
+  remains an explicit unsupported placeholder for a later batch.
+
+Tenant read-only active lookup (additive, does not change `/v1/requests`):
+
+```
+GET /v1/agents/:agentId/config-revisions/active → {"revision": ConfigRevision}
+```
+
+Requires the tenant API key or tenant session. Cross-tenant/unknown Agent or no active
+revision returns `404`. The tenant view omits `materializedPath`, `materializedAt` and
+`materializedSkills`; it includes `config`, `digest`, `status` and `aliases`.
+
 ## 5. Pagination
 
 - Order: `createdAt DESC, id DESC`. `id` breaks ties so the order is total.
