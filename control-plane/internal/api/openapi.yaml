@@ -490,6 +490,98 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/requests/{id}/input:
+    post:
+      tags: [tenant]
+      summary: Deliver tenant input to a waiting request (v2 §4.2/§4.3)
+      description: |
+        Tenant-authenticated proxy of Runtime Protocol v2
+        `POST /submissions/{id}/input` for `approve`, `reject`, and `message`
+        inputs. Tenants may not send `result` or `error` (`403`). Cookie writes
+        require `X-CSRF-Token`. Unknown or cross-tenant requests return `404`.
+
+        Body is strict JSON `{idempotencyKey, target?, kind, payload}`:
+        - `idempotencyKey`: non-empty string, at most 200 characters.
+        - `target`: required for `approve`/`reject`; optional for `message`.
+          When present it must be an open `submission_input` wait of this
+          request (unknown target `404`, non-open `409 input already resolved`,
+          kind mismatch `400`). A `message` without `target` uses v2 §6 queue
+          injection and has no wait row.
+        - `kind`: `approve` | `reject` | `message`; `result`/`error` return
+          `403`; other values return `400`.
+        - `payload`: strict per-kind shape: `approve` `{}` or
+          `{arguments: object}`; `reject` `{reason?: string}`; `message`
+          `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
+          normalizes to `"followUp"` before digesting). Serialized payload
+          must be at most 256 KiB, otherwise `413`.
+
+        Idempotency is receipt-first per `(request, idempotencyKey)`: one
+        durable receipt row per key (linked to `waitId` for targeted waits)
+        replays the same `inputId`/`waitId` or the original rejection
+        status/error forever, even after the wait is voided/cleared, another
+        key succeeds, or the request settles. A different digest returns
+        `409 idempotency key conflict`; a new key is required to retry after a
+        rejection.
+
+        The immediate path only attempts already-ready Actors with a short
+        bounded timeout and never wakes a sleeping/suspended Actor inside the
+        HTTP request: suspended/waking/unreachable or timeout returns
+        `202 {..., "delivery":"queued"}` and the background deliverer retries.
+        Runtime `202` returns `202` with `accepted: true`. Runtime `400`/`413`
+        shape/override rejections reopen a targeted wait with
+        `pendingInputs[].lastRejection` (or reject a message receipt) and
+        return the original 4xx. Permanent
+        failures (submission `404`/unsupported `501`/harness mismatch) void the
+        wait and record request cancel intent `wait_delivery_failed`, returning
+        the original status/error; a disappeared target clears the wait
+        without cancel intent and returns `409 input already resolved`.
+        No-target `message` inputs use the same durable receipt table as a
+        queue even when the Actor is waking/unreachable.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InputRequest'
+      responses:
+        '202':
+          description: Input accepted or queued for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InputResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          description: Serialized payload exceeds 256 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '501':
+          description: Runtime does not support input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/requests/{id}/capabilities:
     get:
       tags: [tenant]
@@ -1203,7 +1295,7 @@ components:
           maxLength: 65536
     Request:
       type: object
-      required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, status, createdAt, updatedAt]
+      required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, status, waiting, createdAt, updatedAt]
       properties:
         id:
           type: string
@@ -1245,12 +1337,65 @@ components:
           description: Raw Actor JSON (diagnostics only; top-level `detail` is stripped).
         lastError:
           type: string
+        waiting:
+          type: boolean
+          description: |
+            True when the request has any `open` wait (approval, clarification,
+            sub-agent call, event, ...). Unrelated to progress `state:"waiting"`;
+            a waiting request keeps `status: "admitted"`.
+        pendingInputs:
+          type: array
+          description: |
+            Present on `GET /v1/requests/{id}` and SSE `event: request` frames
+            (not list items): open `submission_input` waits with their display
+            snapshot plus control-plane deadline/child/rejection metadata.
+          items:
+            $ref: '#/components/schemas/PendingInput'
+        parentRequestId:
+          type: string
+          format: uuid
+          description: Parent request id for child requests (`origin = "subagent"`).
         createdAt:
           type: string
           format: date-time
         updatedAt:
           type: string
           format: date-time
+    PendingInput:
+      type: object
+      required: [id, kind, deadlineAt]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          description: Runtime pending kind (`tool_approval`, `clarification`, `subagent_call`, `event`, `custom`, ...).
+        callId:
+          type: string
+        name:
+          type: string
+        arguments:
+          type: object
+          additionalProperties: true
+        summary:
+          type: string
+        createdAt:
+          description: Runtime timestamp (epoch milliseconds or RFC 3339 string).
+        expiresAt:
+          description: Runtime expiry hint (epoch milliseconds or RFC 3339 string), if any.
+        deadlineAt:
+          type: string
+          format: date-time
+          description: Control-plane deadline (min of TTL and runtime expiresAt).
+        childRequestId:
+          type: string
+          format: uuid
+          description: Present for sub-agent call waits once a child request exists.
+        lastRejection:
+          type: string
+          description: |
+            Last runtime rejection message after a user input was rejected and
+            the wait reopened; cleared when the wait is accepted/cleared.
     Answer:
       type: object
       required: [text]
@@ -1350,6 +1495,55 @@ components:
           properties:
             state:
               $ref: '#/components/schemas/CancelState'
+    InputRequest:
+      type: object
+      required: [idempotencyKey, kind, payload]
+      additionalProperties: false
+      properties:
+        idempotencyKey:
+          type: string
+          maxLength: 200
+        target:
+          type: string
+          description: Required for approve/reject; optional for message.
+        kind:
+          type: string
+          enum: [approve, reject, message]
+        payload:
+          type: object
+          additionalProperties: true
+          description: |
+            Strict per-kind shape: approve `{}`/`{arguments}`; reject
+            `{reason?}`; message `{text, mode?}`. Serialized ≤256 KiB.
+    InputResponse:
+      type: object
+      required: [requestId, inputId, accepted]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+          description: Control-plane request row id (path id).
+        inputId:
+          type: string
+          format: uuid
+          description: |
+            Stable control-plane input id: the wait id for targeted waits, or
+            the message receipt id for a no-target message.
+        waitId:
+          type: string
+          format: uuid
+          description: Present for targeted waits (same value as `inputId`).
+        accepted:
+          type: boolean
+          description: True when the runtime accepted synchronously.
+        delivery:
+          type: string
+          enum: [queued]
+          description: Present when the decision is persisted and queued for delivery.
+        createdSubmissionId:
+          type: integer
+          format: int64
+          description: Optional v2 §6 submission created by a no-target message.
     RequestListResponse:
       type: object
       required: [items, nextCursor]

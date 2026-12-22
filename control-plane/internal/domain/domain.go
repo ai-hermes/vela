@@ -38,6 +38,14 @@ type Request struct {
 	CancelNextAttemptAt *time.Time `json:"-"`
 	CancelClaimGen      int64      `json:"-"`
 	CancelAcceptedAt    *time.Time `json:"-"`
+	// Call-tree fields stay internal; tenants see parentRequestId on child
+	// requests.
+	Origin          string     `json:"-"`
+	ParentRequestID *uuid.UUID `json:"-"`
+	// Waiting/PendingInputs are populated by the API from request_waits for
+	// tenant-visible wait state; they are not stored on agent_requests.
+	Waiting       bool               `json:"-"`
+	PendingInputs []PendingInputView `json:"-"`
 	// IssuedAt is the DB clock time captured with this request's reconciler
 	// candidate batch; it orders runtime observations (I4). Not persisted.
 	IssuedAt time.Time `json:"-"`

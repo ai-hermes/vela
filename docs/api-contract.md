@@ -57,7 +57,9 @@ existing path, field, or status changes meaning.
   unauthorized, `403` invalid CSRF token, `404` not found (also used for
   cross-tenant resources), `409` conflict, `503` unavailable.
 - Request bodies are strict JSON: unknown fields are rejected. Body limit is
-  70 KiB; `prompt` is at most 64 KiB; `requestId` at most 200 characters.
+  70 KiB, except `POST /v1/requests/:id/input` whose serialized `payload` may
+  be up to 256 KiB (`413` beyond); `prompt` is at most 64 KiB; `requestId` at
+  most 200 characters.
 - Timestamps are RFC 3339 with nanoseconds.
 - The server sends **no CORS headers**. Browsers must call it same-origin; in
   development that is the Vite dev proxy (section 8).
@@ -123,9 +125,14 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `failure` | object | **New.** Present when `status = failed` (section 3). |
 | `result` | object | Raw Actor JSON, diagnostics only. Do not parse it in the UI. |
 | `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
+| `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
+| `pendingInputs` | array | **New.** Open `submission_input` waits. Present only in `GET /v1/requests/:id` and SSE `event: request` frames (not list items). Each item carries the runtime display snapshot (`id`, `kind`, `callId`, `name`, `arguments`, `summary`, `createdAt`, `expiresAt`) plus `deadlineAt` (control-plane deadline), optional `childRequestId` (sub-agent calls), and optional `lastRejection` (last runtime rejection message after a user input was rejected and the wait reopened; cleared on accept/clear). |
+| `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
 | `createdAt` / `updatedAt` | timestamp | |
 
-`status` is one of the four values above; there are no other states.
+`status` is one of the four values above; there are no other states. Wait
+changes (open/resolved/accepted/void/`lastRejection`) bump `updatedAt` in the
+same transaction so SSE versioning and `Last-Event-ID` see them.
 
 ## 3. Derived fields
 
@@ -343,6 +350,103 @@ Every cancel attempt is audited as `request.cancel` with result
 `request_id`, `submission_id`, `state`). The optional `reason` body, prompts,
 and credentials are never logged.
 
+### New: request input (`POST /v1/requests/:id/input`)
+
+Runtime Protocol v2 §4.2/§4.3 additive endpoint. Tenant key or
+`vela_tenant_session` cookie (admin token rejected with `401`; cookie writes
+require `X-CSRF-Token`). Unknown or cross-tenant requests return `404`.
+
+Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
+
+- `idempotencyKey`: non-empty string, at most 200 characters.
+- `kind`: `approve` | `reject` | `message`. `result` / `error` return
+  `403 {"error":"input kind is not allowed"}`; other kinds return `400`.
+- `target`: required for `approve`/`reject`; optional for `message`. When
+  present it must name an `open` `submission_input` wait of this request:
+  unknown target `404 {"error":"pending input not found"}`; non-open
+  `409 {"error":"input already resolved"}`; kind mismatch vs the wait kind
+  `400` (mapping: `tool_approval` ↔ `approve`/`reject`; `clarification` ↔
+  `message`).
+- `payload`: required strict per-kind shape — `approve`: `{}` or
+  `{arguments: object}`; `reject`: `{reason?: string}`; `message`:
+  `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
+  normalizes to `"followUp"` before digesting). Serialized `payload` must be
+  ≤256 KiB, otherwise `413 {"error":"payload exceeds 256 KiB"}`. Unknown
+  fields/wrong types return `400`.
+- `message` without `target` is not a wait resolution: it proxies runtime
+  `/input kind:"message"` queue injection (v2 §6). `message` with `target`
+  resolves a `clarification` wait.
+
+Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
+state check. Every tenant input — targeted wait decisions and no-target
+messages — writes one durable row in `vela.request_input_receipts`, keyed by
+`(request_uuid, idempotency_key)` and linked to the wait when targeted. The
+same normalized `(target, kind, payload)` digest replays the original outcome
+forever (`202` with the same `inputId`/`waitId`/`createdSubmissionId`, or the
+original rejection HTTP status and error message), even after the wait is
+voided, cleared, reopened by another key, or the request is terminal; a
+different digest returns `409 {"error":"idempotency key conflict"}`. Receipts
+for multiple keys on the same request/wait coexist and are never overwritten:
+a rejected key remains rejected forever and a later successful key has its own
+receipt; **a new key is required to retry after a rejection**.
+
+Success/queued response (`202`):
+
+```json
+{
+  "requestId": "<control-plane request uuid>",
+  "inputId": "<wait id for targeted waits, receipt id for no-target message>",
+  "waitId": "<wait id; present only for targeted waits>",
+  "accepted": true
+}
+```
+
+When the Actor is suspended, waking, or unreachable, or the short bounded
+immediate-delivery attempt times out, the decision is persisted and the
+response is `202` with `"accepted":false,"delivery":"queued"` promptly; the
+background deliverer wakes/retries using the same claim/`claim_gen` fence. The
+tenant HTTP request **never synchronously wakes a sleeping/suspended Actor**.
+For a no-target message that created a separate submission, the accepted
+response may include `createdSubmissionId` (v2 §6).
+
+When the pinned Actor is already ready, the control plane makes one bounded
+delivery attempt (using a detached write-back context so a client disconnect
+cannot leave the wait in `delivering` until lease expiry):
+
+- runtime `202` returns `202` with `accepted:true`.
+- runtime `400`/`413` (shape / override unsupported) reopens a targeted wait
+  (`open`, `pendingInputs[].lastRejection` updated, SSE `request` frame
+  emitted) and is returned with its status/error (a no-target message receipt
+  is rejected with that status/error instead). The rejected receipt is
+  permanent for that key; a new key may retry on the reopened wait.
+- runtime `404` with submission-not-found, `501` input-unsupported, or a
+  permanent harness mismatch voids the wait and records request cancel intent
+  (`cancel_reason="wait_delivery_failed"`, converging to
+  `failed(wait_delivery_failed)`), returning that original `404`/`501`/`409`
+  status and error. Replays of the same key always return that original
+  failure, including after the wait is void/cleared or the request settled; a
+  new key sees the void wait (`409 input already resolved`).
+- a disappeared target (runtime `404` pending-input-not-found, or a `409`
+  whose `GET /submissions/:id` no longer lists the pending id) clears/voids the
+  wait **without** request cancel intent and returns
+  `409 {"error":"input already resolved"}`; its receipt also replays that
+  failure forever.
+- runtime `409` whose target presence cannot be proven returns
+  `202 delivery:"queued"` and is retried/verified by the background deliverer
+  without exhausting the retry cap; transient/network failures also queue.
+
+If the background deliverer later gets a runtime shape rejection, the wait
+reopens with `lastRejection` and the failed receipt replays the stored
+`400`/`413` for the same key/digest. A no-target message is not a wait
+resolution: it uses the same durable receipt table as its queue, so it is
+persisted and delivered/retried even when the Actor is waking or unreachable
+(a deliberate deviation from the waits-design §5.1 synchronous proxy note,
+because there is no wait row to carry the durable decision/retry state).
+
+Audited as `request.input` with safe fields (`tenant_id`, `agent_id`,
+`request_id`, `actor`, `submission_id`, `kind`, `target`, `source`); payload
+and arguments are never logged.
+
 ### New: request capabilities (capability-gated Console controls)
 
 ```
@@ -363,19 +467,12 @@ Additive tenant-authenticated read returning the pinned Actor's static runtime
   the cancel button; missing/failed capabilities hide the optional action
   (fail-closed / degrade, never guess).
 
-### Planned (not implemented): waits, input and events (Runtime Protocol v2 §4)
+### Planned (not implemented): events (Runtime Protocol v2 §4)
 
-Design: `docs/control-plane-waits.md`. Batches 4.3/4.4. **Do not build against this yet**; it
-moves into the sections above as each part ships. All additions are additive.
+Design: `docs/control-plane-waits.md`. Waits, request fields, and tenant input
+have shipped (see sections 2 and 4). Only the webhook event endpoint remains
+planned; do not build against it yet. All additions are additive.
 
-- Request object gains `waiting` (boolean, list and detail) and `pendingInputs[]` (detail and
-  SSE `request` frames; each item adds `deadlineAt`, `lastRejection`, and `childRequestId` for
-  sub-agent calls). Child requests created by `call_agent` carry `parentRequestId`. `status` keeps
-  its four values: a request waiting for input stays `admitted`.
-- Request-level `waiting` is unrelated to the progress snapshot's `state:"waiting"` (section 6).
-- `POST /v1/requests/:id/input`: tenants send `approve` / `reject` / `message`; `result` / `error`
-  return `403`. `payload` ≤256 KiB, otherwise `413`. Returns `202`, with `delivery:"queued"` when
-  the Actor is waking; a later runtime rejection appears as `pendingInputs[].lastRejection`.
 - `POST /v1/events` `{key, payload}` resolves matching webhook waits and returns `{"matched": n}`.
   Events that arrive before their wait is registered are not buffered (`matched: 0`).
 
@@ -556,8 +653,10 @@ Migration 004 adds the `aggregate_id` column and these indexes.
   `EventSource` cannot send `Last-Event-ID` explicitly or custom headers.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
-    (same object as the detail response, without `prompt`). Status snapshots;
-    the terminal `completed` / `failed` frame is authoritative for `answer` and
+    (same object as the detail response, without `prompt`; includes `waiting`
+    and `pendingInputs`). Status/wait snapshots; wait open/resolved/accepted/
+    void/`lastRejection` changes bump `updatedAt` and emit a new frame. The
+    terminal `completed` / `failed` frame is authoritative for `answer` and
     `failure`.
   - `event: progress`, `data: <Progress snapshot>` (below). Live progress of the
     in-flight generation.
@@ -629,7 +728,7 @@ replacements. It is not persisted and never replayed: after the terminal
 | `status` | Meaning | UI |
 | --- | --- | --- |
 | `queued` | Persisted, not yet admitted to an Actor. `lastError` may hold "dispatch deferred; retrying the pinned Actor" — a retry notice, **not** a failure. | Pending with a retry hint. |
-| `admitted` | Durably admitted to the Actor; waiting for the answer. | Running. |
+| `admitted` | Durably admitted to the Actor; waiting for the answer. May have `waiting: true` with `pendingInputs` while waiting for input; `status` stays `admitted`. | Running (show pending inputs when `waiting`). |
 | `completed` | Answer stored. Show `answer.text`. | Success. |
 | `failed` | Terminal. Show `failure.kind` / `failure.reason` and `lastError`. | Error. |
 

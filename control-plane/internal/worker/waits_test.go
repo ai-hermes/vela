@@ -344,6 +344,9 @@ func (s *loopDeliveryStore) RetryWaitConflict(context.Context, uuid.UUID, int64,
 func (s *loopDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
 	return false, nil
 }
+func (s *loopDeliveryStore) VoidWaitDeliveryStatus(context.Context, uuid.UUID, int64, int, string, string) (bool, error) {
+	return false, nil
+}
 func (s *loopDeliveryStore) ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error) {
 	return false, nil
 }
@@ -402,6 +405,9 @@ func (s *metricDeliveryStore) RetryWaitConflict(context.Context, uuid.UUID, int6
 	return false, nil
 }
 func (s *metricDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
+	return false, nil
+}
+func (s *metricDeliveryStore) VoidWaitDeliveryStatus(context.Context, uuid.UUID, int64, int, string, string) (bool, error) {
 	return false, nil
 }
 func (s *metricDeliveryStore) ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error) {

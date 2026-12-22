@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -112,37 +113,179 @@ type CancelClaim struct {
 
 // RequestWait is the control-plane view of vela.request_waits.
 type RequestWait struct {
-	ID               uuid.UUID
-	TenantID         string
-	AgentID          uuid.UUID
-	SubjectType      string
-	RequestUUID      *uuid.UUID
-	SubjectRef       *string
-	SubmissionID     *int64
-	PendingID        *string
-	Kind             string
-	Name             *string
-	CallID           *string
-	Display          json.RawMessage
-	Route            json.RawMessage
-	State            string
-	DeadlineAt       time.Time
-	ResolutionKind   *string
-	ResolutionSource *string
-	Resolution       json.RawMessage
-	ResolutionKey    *string
-	ResolutionHash   *string
-	ResolvedBy       *string
-	ChildRequestID   *uuid.UUID
-	DeliveryAttempts int
-	NextAttemptAt    *time.Time
-	ClaimGen         int64
-	LeaseOwner       *string
-	LeaseExpiresAt   *time.Time
-	LastError        *string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	ResolvedAt       *time.Time
-	AcceptedAt       *time.Time
-	ClearedAt        *time.Time
+	ID                  uuid.UUID
+	TenantID            string
+	AgentID             uuid.UUID
+	SubjectType         string
+	RequestUUID         *uuid.UUID
+	SubjectRef          *string
+	SubmissionID        *int64
+	PendingID           *string
+	Kind                string
+	Name                *string
+	CallID              *string
+	Display             json.RawMessage
+	Route               json.RawMessage
+	State               string
+	DeadlineAt          time.Time
+	ResolutionKind      *string
+	ResolutionSource    *string
+	Resolution          json.RawMessage
+	ResolutionKey       *string
+	ResolutionHash      *string
+	ResolvedBy          *string
+	ChildRequestID      *uuid.UUID
+	DeliveryAttempts    int
+	NextAttemptAt       *time.Time
+	ClaimGen            int64
+	LeaseOwner          *string
+	LeaseExpiresAt      *time.Time
+	LastError           *string
+	LastRejection       *string
+	LastRejectionStatus *int
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	ResolvedAt          *time.Time
+	AcceptedAt          *time.Time
+	ClearedAt           *time.Time
+}
+
+// PendingInputView is the tenant-facing pendingInputs[] element: the runtime
+// display snapshot mirrored into a wait plus control-plane deadline/child/
+// lastRejection metadata.
+type PendingInputView struct {
+	ID             string          `json:"id"`
+	Kind           string          `json:"kind"`
+	CallID         string          `json:"callId,omitempty"`
+	Name           string          `json:"name,omitempty"`
+	Arguments      json.RawMessage `json:"arguments,omitempty"`
+	Summary        string          `json:"summary,omitempty"`
+	CreatedAt      json.RawMessage `json:"createdAt,omitempty"`
+	ExpiresAt      json.RawMessage `json:"expiresAt,omitempty"`
+	DeadlineAt     time.Time       `json:"deadlineAt"`
+	ChildRequestID *uuid.UUID      `json:"childRequestId,omitempty"`
+	LastRejection  *string         `json:"lastRejection,omitempty"`
+}
+
+// RequestWaitView is the tenant-visible wait summary for one request.
+type RequestWaitView struct {
+	Waiting       bool
+	PendingInputs []PendingInputView
+}
+
+var (
+	// ErrIdempotencyConflict means an idempotency key was reused with a
+	// different normalized request digest.
+	ErrIdempotencyConflict = errors.New("idempotency key conflict")
+	// ErrInputAlreadyResolved means the target wait is no longer open.
+	ErrInputAlreadyResolved = errors.New("input already resolved")
+	// ErrWaitTargetNotFound means the request has no submission_input wait
+	// with the supplied target pending id.
+	ErrWaitTargetNotFound = errors.New("pending input not found")
+	// ErrInputKindMismatch means the input kind cannot resolve the wait kind.
+	ErrInputKindMismatch = errors.New("input kind does not match pending kind")
+	// ErrInputRequestNotAdmitted means a no-target message cannot be sent to a
+	// request that has not been admitted to an Actor yet.
+	ErrInputRequestNotAdmitted = errors.New("request has not been submitted to an actor")
+	// ErrInputRequestTerminal means a no-target message cannot target a
+	// terminal submission (v2 §4.2 / §6).
+	ErrInputRequestTerminal = errors.New("message input cannot target a terminal submission")
+)
+
+// InputKindMatchesWait applies the runtime v2 §4.1 pending-kind to /input-kind
+// mapping for tenant-supplied input kinds.
+func InputKindMatchesWait(waitKind, inputKind string) bool {
+	switch waitKind {
+	case "tool_approval":
+		return inputKind == "approve" || inputKind == "reject"
+	case "clarification":
+		return inputKind == "message"
+	default:
+		return false
+	}
+}
+
+// TenantInputParams resolves one open submission_input wait from a tenant
+// input. Resolution+claim happen atomically under the request row lock.
+type TenantInputParams struct {
+	TenantID       string
+	RequestUUID    uuid.UUID
+	Target         string
+	Kind           string
+	Payload        json.RawMessage
+	IdempotencyKey string
+	RequestHash    string
+	ResolvedBy     string
+	Owner          string
+	Lease          time.Duration
+}
+
+// TenantInputResult is either a receipt replay (Receipt populated) or a
+// freshly claimed wait for immediate delivery (Claim populated).
+type TenantInputResult struct {
+	Replay  bool
+	Receipt InputReceipt
+	Wait    RequestWait
+	Claim   *WaitClaim
+}
+
+// InputReceipt is a durable receipt/queue row for a tenant input. Targeted
+// wait decisions carry WaitID; no-target messages leave WaitID nil and use the
+// row as their delivery queue.
+type InputReceipt struct {
+	ID                  uuid.UUID
+	TenantID            string
+	AgentID             uuid.UUID
+	RequestUUID         uuid.UUID
+	WaitID              *uuid.UUID
+	IdempotencyKey      string
+	RequestHash         string
+	Kind                string
+	Payload             json.RawMessage
+	State               string
+	InputID             *string
+	CreatedSubmissionID *int64
+	RejectionStatus     *int
+	LastError           *string
+	DeliveryAttempts    int
+	NextAttemptAt       *time.Time
+	ClaimGen            int64
+	LeaseOwner          *string
+	LeaseExpiresAt      *time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	AcceptedAt          *time.Time
+	RejectedAt          *time.Time
+}
+
+// MessageInputClaim is one claimed no-target message receipt with its fence.
+type MessageInputClaim struct {
+	Receipt  InputReceipt
+	ClaimGen int64
+}
+
+// MessageInputPrepareParams checks receipts and enqueues+claims one no-target
+// message atomically under the request row lock.
+type MessageInputPrepareParams struct {
+	TenantID       string
+	RequestUUID    uuid.UUID
+	Payload        json.RawMessage
+	IdempotencyKey string
+	RequestHash    string
+	Owner          string
+	Lease          time.Duration
+}
+
+// MessageInputPrepareResult is either a receipt replay or a freshly claimed
+// queued message for immediate delivery.
+type MessageInputPrepareResult struct {
+	Replay  bool
+	Receipt InputReceipt
+	Claim   *MessageInputClaim
+}
+
+// MessageInputAccept records a runtime 202 for a no-target message.
+type MessageInputAccept struct {
+	RuntimeInputID      string
+	CreatedSubmissionID *int64
 }

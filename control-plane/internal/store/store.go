@@ -426,6 +426,11 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 		RequestID: row.RequestID, AggregateID: row.AggregateID,
 		Prompt: row.Prompt, PromptHash: row.PromptHash,
 		Status: row.Status, Result: row.Result,
+		Origin: row.Origin,
+	}
+	if row.ParentRequestID.Valid {
+		value := row.ParentRequestID.UUID
+		request.ParentRequestID = &value
 	}
 	if row.ActorSubmissionID.Valid {
 		value := row.ActorSubmissionID.Int64

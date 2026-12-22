@@ -145,13 +145,21 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 		return false, nil
 	}
 	requestUUID, err := q.AcceptWait(ctx, db.AcceptWaitParams{ID: id, ClaimGen: claimGen})
+	accepted := true
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		accepted = false
+		err = nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("accept wait: %w", err)
 	}
-	if requestUUID.Valid {
+	// The runtime accepted this input. Even when the wait fence is stale
+	// (another path already advanced the wait), the associated receipt must
+	// converge to accepted instead of remaining delivering.
+	if _, err := q.AcceptWaitReceipt(ctx, id); err != nil {
+		return false, fmt.Errorf("accept tenant input receipt for wait %s: %w", id, err)
+	}
+	if accepted && requestUUID.Valid {
 		if _, err := q.MarkRequestAccepted(ctx, requestUUID.UUID); err != nil {
 			return false, fmt.Errorf("mark request accepted for wait %s: %w", id, err)
 		}
@@ -159,7 +167,7 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("commit accept wait: %w", err)
 	}
-	return true, nil
+	return accepted, nil
 }
 
 // lockWaitRequestColumn locks a wait's owning request row (if any) before the
@@ -246,6 +254,12 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
 		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
+	}
+	if _, err := q.RejectRequestWaitReceipts(ctx, input.ID); err != nil {
+		return fmt.Errorf("reject targeted wait receipts for request %s: %w", input.ID, err)
+	}
+	if _, err := q.RejectRequestMessageInputs(ctx, input.ID); err != nil {
+		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
 		kind, payload, err := parentWaitResolution(input, request)
@@ -383,6 +397,11 @@ func (s *Store) VoidWait(ctx context.Context, id uuid.UUID, source string) (bool
 	if rows == 0 {
 		return false, nil
 	}
+	if _, err := q.RejectWaitReceipt(ctx, db.RejectWaitReceiptParams{
+		WaitID: id, RejectionStatus: 409, LastError: nullableText("input already resolved"),
+	}); err != nil {
+		return false, fmt.Errorf("reject tenant input receipt for voided wait %s: %w", id, err)
+	}
 	if wait.RequestUUID.Valid {
 		if _, err := q.TouchRequestUpdatedAt(ctx, wait.RequestUUID.UUID); err != nil {
 			return false, fmt.Errorf("touch request for voided wait: %w", err)
@@ -428,6 +447,11 @@ func (s *Store) CleanupWait(ctx context.Context, id uuid.UUID) (bool, error) {
 	}
 	if rows == 0 {
 		return false, nil
+	}
+	if _, err := q.RejectWaitReceipt(ctx, db.RejectWaitReceiptParams{
+		WaitID: id, RejectionStatus: 409, LastError: nullableText("input already resolved"),
+	}); err != nil {
+		return false, fmt.Errorf("reject tenant input receipt for cleaned wait %s: %w", id, err)
 	}
 	if wait.RequestUUID.Valid {
 		if _, err := q.TouchRequestUpdatedAt(ctx, wait.RequestUUID.UUID); err != nil {
@@ -731,6 +755,14 @@ func waitFromDB(row db.VelaRequestWait) domain.RequestWait {
 	if row.LastError.Valid {
 		value := row.LastError.String
 		wait.LastError = &value
+	}
+	if row.LastRejection.Valid {
+		value := row.LastRejection.String
+		wait.LastRejection = &value
+	}
+	if row.LastRejectionStatus.Valid {
+		value := int(row.LastRejectionStatus.Int32)
+		wait.LastRejectionStatus = &value
 	}
 	if row.CreatedAt.Valid {
 		wait.CreatedAt = row.CreatedAt.Time

@@ -78,15 +78,16 @@ type API struct {
 	SessionCookieSecure string
 	// Notifier is optional; when nil the Store is used if it implements
 	// RequestNotifier. Otherwise SSE falls back to EventPollInterval polling.
-	Notifier          RequestNotifier
-	AdminToken        string
-	Prober            Prober
-	Provisioner       Provisioner
-	ProvisionTimeout  time.Duration
-	Resolver          actor.RequestResolver
-	Logger            *slog.Logger
-	EventPollInterval time.Duration
-	HeartbeatInterval time.Duration
+	Notifier              RequestNotifier
+	AdminToken            string
+	Prober                Prober
+	Provisioner           Provisioner
+	ProvisionTimeout      time.Duration
+	Resolver              actor.RequestResolver
+	Logger                *slog.Logger
+	EventPollInterval     time.Duration
+	HeartbeatInterval     time.Duration
+	InputImmediateTimeout time.Duration
 	// Metrics overrides the process-wide Prometheus registry in tests. When
 	// nil the default registry is used.
 	Metrics *metrics.Metrics
@@ -132,7 +133,11 @@ func (a API) engine() *gin.Engine {
 	router.Use(a.hardening())
 	router.Use(a.metrics().GinMiddleware())
 	router.Use(func(c *gin.Context) {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 70<<10)
+		limit := int64(70 << 10)
+		if c.FullPath() == "/v1/requests/:id/input" {
+			limit = 320 << 10
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		c.Next()
 	})
 	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
@@ -161,6 +166,7 @@ func (a API) engine() *gin.Engine {
 	v1.GET("/requests/:id/tools", a.getRequestTools)
 	v1.GET("/requests/:id/capabilities", a.getRequestCapabilities)
 	v1.POST("/requests/:id/cancel", a.cancelRequest)
+	v1.POST("/requests/:id/input", a.inputRequest)
 	v1.GET("/requests/:id/events", a.events)
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
 	admin.POST("/tenants", a.createTenant)
@@ -201,6 +207,27 @@ func (a API) authorize(c *gin.Context) {
 		if a.AdminToken != "" && constantEqual(token, a.AdminToken) {
 			a.auditDenied(c, http.StatusUnauthorized)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
+			return
+		}
+		if credentials, ok := a.Store.(interface {
+			AuthenticateCredential(context.Context, string) (domain.TenantCredential, error)
+		}); ok {
+			credential, err := credentials.AuthenticateCredential(c.Request.Context(), token)
+			if errors.Is(err, pgx.ErrNoRows) {
+				a.auditDenied(c, http.StatusUnauthorized)
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+				return
+			}
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+				return
+			}
+			if credential.APIKeyID != uuid.Nil {
+				c.Set(ctxResolvedBy, credential.APIKeyID.String())
+			}
+			c.Set(ctxAuthMode, authModeBearer)
+			c.Set("tenant", credential.TenantID)
+			c.Next()
 			return
 		}
 		tenant, err := a.Store.Authenticate(c.Request.Context(), token)
@@ -252,6 +279,7 @@ func (a API) authorize(c *gin.Context) {
 	}
 	c.Set(ctxAuthMode, authModeCookie)
 	c.Set(ctxSessionToken, token)
+	c.Set(ctxResolvedBy, session.ID.String())
 	c.Set("tenant", session.TenantID)
 	c.Next()
 }
@@ -396,7 +424,11 @@ func (a API) get(c *gin.Context) {
 	if !writeRequestError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"request": presentRequest(request, true)})
+	if err := a.attachWaitView(c.Request.Context(), &request); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"request": presentRequestOptions(request, true, true)})
 }
 
 func (a API) events(c *gin.Context) {
@@ -423,6 +455,10 @@ func (a API) events(c *gin.Context) {
 	if !writeRequestError(c, err) {
 		return
 	}
+	if err := a.attachWaitView(c.Request.Context(), &request); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+		return
+	}
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "streaming is unavailable"})
@@ -432,6 +468,9 @@ func (a API) events(c *gin.Context) {
 	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
+	// Flush headers immediately so a Last-Event-ID reconnect whose version
+	// already matches still receives a live stream (no initial request frame).
+	flusher.Flush()
 
 	poll := a.EventPollInterval
 	if poll <= 0 {
@@ -481,6 +520,14 @@ func (a API) events(c *gin.Context) {
 		}
 		nextVersion := requestVersion(next)
 		if nextVersion == version {
+			return false
+		}
+		if err := a.attachWaitView(c.Request.Context(), &next); err != nil {
+			// A temporary wait-view query failure must not close the stream;
+			// retry on the next tick with the previous version preserved.
+			if a.Logger != nil {
+				a.Logger.Warn("refresh SSE wait view", "request_id", id, "error", err)
+			}
 			return false
 		}
 		if terminal(next.Status) {

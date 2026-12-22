@@ -12,24 +12,27 @@ import (
 const promptPreviewRunes = 200
 
 type requestResponse struct {
-	ID                uuid.UUID        `json:"id"`
-	TenantID          string           `json:"tenantId"`
-	AgentID           uuid.UUID        `json:"agentId"`
-	HarnessID         string           `json:"harnessId"`
-	RequestID         string           `json:"requestId"`
-	AggregateID       string           `json:"aggregateId"`
-	PromptHash        string           `json:"promptHash"`
-	PromptPreview     string           `json:"promptPreview"`
-	PromptTruncated   bool             `json:"promptTruncated"`
-	Prompt            *string          `json:"prompt,omitempty"`
-	Status            string           `json:"status"`
-	ActorSubmissionID *int64           `json:"actorSubmissionId,omitempty"`
-	Answer            *answerResponse  `json:"answer,omitempty"`
-	Failure           *failureResponse `json:"failure,omitempty"`
-	Result            json.RawMessage  `json:"result,omitempty"`
-	LastError         *string          `json:"lastError,omitempty"`
-	CreatedAt         time.Time        `json:"createdAt"`
-	UpdatedAt         time.Time        `json:"updatedAt"`
+	ID                uuid.UUID              `json:"id"`
+	TenantID          string                 `json:"tenantId"`
+	AgentID           uuid.UUID              `json:"agentId"`
+	HarnessID         string                 `json:"harnessId"`
+	RequestID         string                 `json:"requestId"`
+	AggregateID       string                 `json:"aggregateId"`
+	PromptHash        string                 `json:"promptHash"`
+	PromptPreview     string                 `json:"promptPreview"`
+	PromptTruncated   bool                   `json:"promptTruncated"`
+	Prompt            *string                `json:"prompt,omitempty"`
+	Status            string                 `json:"status"`
+	ActorSubmissionID *int64                 `json:"actorSubmissionId,omitempty"`
+	Answer            *answerResponse        `json:"answer,omitempty"`
+	Failure           *failureResponse       `json:"failure,omitempty"`
+	Result            json.RawMessage        `json:"result,omitempty"`
+	LastError         *string                `json:"lastError,omitempty"`
+	Waiting           bool                   `json:"waiting"`
+	PendingInputs     []pendingInputResponse `json:"pendingInputs,omitempty"`
+	ParentRequestID   *uuid.UUID             `json:"parentRequestId,omitempty"`
+	CreatedAt         time.Time              `json:"createdAt"`
+	UpdatedAt         time.Time              `json:"updatedAt"`
 }
 
 type answerResponse struct {
@@ -41,6 +44,20 @@ type answerResponse struct {
 type failureResponse struct {
 	Kind   string `json:"kind"`
 	Reason string `json:"reason,omitempty"`
+}
+
+type pendingInputResponse struct {
+	ID             string          `json:"id"`
+	Kind           string          `json:"kind"`
+	CallID         string          `json:"callId,omitempty"`
+	Name           string          `json:"name,omitempty"`
+	Arguments      json.RawMessage `json:"arguments,omitempty"`
+	Summary        string          `json:"summary,omitempty"`
+	CreatedAt      json.RawMessage `json:"createdAt,omitempty"`
+	ExpiresAt      json.RawMessage `json:"expiresAt,omitempty"`
+	DeadlineAt     time.Time       `json:"deadlineAt"`
+	ChildRequestID *uuid.UUID      `json:"childRequestId,omitempty"`
+	LastRejection  *string         `json:"lastRejection,omitempty"`
 }
 
 type actorResult struct {
@@ -63,6 +80,10 @@ type actorAnswerMessage struct {
 }
 
 func presentRequest(request domain.Request, includePrompt bool) requestResponse {
+	return presentRequestOptions(request, includePrompt, false)
+}
+
+func presentRequestOptions(request domain.Request, includePrompt, includePendingInputs bool) requestResponse {
 	runes := []rune(request.Prompt)
 	truncated := len(runes) > promptPreviewRunes
 	preview := request.Prompt
@@ -76,7 +97,20 @@ func presentRequest(request domain.Request, includePrompt bool) requestResponse 
 		PromptPreview: preview, PromptTruncated: truncated,
 		Status: request.Status, ActorSubmissionID: request.ActorSubmissionID,
 		Result: sanitizeResult(request.Result), LastError: request.LastError,
+		Waiting: request.Waiting, ParentRequestID: request.ParentRequestID,
 		CreatedAt: request.CreatedAt, UpdatedAt: request.UpdatedAt,
+	}
+	if includePendingInputs && len(request.PendingInputs) > 0 {
+		response.PendingInputs = make([]pendingInputResponse, 0, len(request.PendingInputs))
+		for _, item := range request.PendingInputs {
+			response.PendingInputs = append(response.PendingInputs, pendingInputResponse{
+				ID: item.ID, Kind: item.Kind, CallID: item.CallID, Name: item.Name,
+				Arguments: item.Arguments, Summary: item.Summary,
+				CreatedAt: item.CreatedAt, ExpiresAt: item.ExpiresAt,
+				DeadlineAt: item.DeadlineAt, ChildRequestID: item.ChildRequestID,
+				LastRejection: item.LastRejection,
+			})
+		}
 	}
 	if includePrompt {
 		prompt := request.Prompt

@@ -175,6 +175,10 @@ func (a API) respondRequestList(c *gin.Context, filter domain.RequestFilter, lim
 		}
 		nextCursor = &cursor
 	}
+	if err := a.attachListWaiting(c.Request.Context(), tenant(c), requests); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "requests could not be loaded"})
+		return
+	}
 	items := make([]requestResponse, 0, len(requests))
 	for _, request := range requests {
 		items = append(items, presentRequest(request, false))
