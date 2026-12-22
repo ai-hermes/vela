@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -196,10 +197,14 @@ func main() {
 		run("canceler", canceler.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		policyKeyRing, keyErr := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion)
-		if keyErr != nil {
-			logger.Error("invalid policy secret key configuration")
-			os.Exit(2)
+		var policyKeyRing *policy.KeyRing
+		if strings.TrimSpace(cfg.PolicySecretKey) != "" || strings.TrimSpace(cfg.PolicySecretKeyPrevious) != "" {
+			ring, keyErr := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion)
+			if keyErr != nil {
+				logger.Error("invalid policy secret key configuration")
+				os.Exit(2)
+			}
+			policyKeyRing = ring
 		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist

@@ -71,7 +71,8 @@ Admin API（仅 admin token / admin cookie，tenant key 返回 `401`；cookie �
 
 独立配置加密密钥，**不从 admin token 派生**：
 
-- `CONTROL_POLICY_SECRET_KEY`（API/`all` 模式必填）：32 字节原始密钥，编码为 base64（standard/raw/URL）
+- `CONTROL_POLICY_SECRET_KEY`（API/`all` 模式可选；未配置时启动正常，创建 Hook 返回 503
+  `secret encryption unavailable`，已有 Hook 运行时 fail-closed 返回 503）：32 字节原始密钥，编码为 base64（standard/raw/URL）
   或 64 位 hex；缺失/格式错误/长度错误在启动配置校验时报错。
 - `CONTROL_POLICY_SECRET_KEY_VERSION`（可选正整数）：当前密钥版本，默认 `1`；配置了
   `CONTROL_POLICY_SECRET_KEY_PREVIOUS` 且未显式指定时默认 `2`。

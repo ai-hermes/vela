@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/netguard"
 )
 
 const (
@@ -345,25 +346,18 @@ func newPolicyTransport(allowlist []string, tlsConfig *tls.Config) *http.Transpo
 			if err != nil {
 				return nil, ErrBlockedAddress
 			}
+			allowPrivate := allowed.allows(host, addr)
 			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-			if !allowed.allows(host, addr) {
-				dialer.Control = func(_, address string, _ syscall.RawConn) error {
-					ipHost, _, splitErr := net.SplitHostPort(address)
-					if splitErr != nil {
-						return ErrBlockedAddress
-					}
-					ip := net.ParseIP(ipHost)
-					if ip == nil {
-						return ErrBlockedAddress
-					}
-					if v4 := ip.To4(); v4 != nil {
-						ip = v4
-					}
-					if isBlockedIP(ip) {
-						return ErrBlockedAddress
-					}
-					return nil
+			dialer.Control = func(_, address string, _ syscall.RawConn) error {
+				ipHost, _, splitErr := net.SplitHostPort(address)
+				if splitErr != nil {
+					return ErrBlockedAddress
 				}
+				ip := net.ParseIP(ipHost)
+				if ip == nil || netguard.BlockedIP(ip, allowPrivate) {
+					return ErrBlockedAddress
+				}
+				return nil
 			}
 			return dialer.DialContext(ctx, network, addr)
 		},
@@ -415,21 +409,6 @@ func (a hostAllowlist) allows(host, addr string) bool {
 		if _, ok := a[normalizedHost+":"+port]; ok {
 			return true
 		}
-	}
-	return false
-}
-
-func isBlockedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64 {
-		// 100.64.0.0/10 shared address space.
-		return true
 	}
 	return false
 }

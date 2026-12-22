@@ -468,6 +468,13 @@ func TestPolicyHookAdminCRUDValidationSecretRedactionRotationAndEgress(t *testin
 	if status != http.StatusOK || !strings.Contains(string(raw), `"ok":false`) || !strings.Contains(string(raw), `"error":"secret_unavailable"`) {
 		t.Fatalf("missing key test hook status=%d raw=%s", status, raw)
 	}
+	// Creating a hook without an encryption key fails cleanly (503), never 500.
+	status, raw = policyJSONRequest(t, http.MethodPost,
+		noKeyServer.URL+"/admin/v1/tenants/integration/policy-hooks", adminToken,
+		map[string]any{"url": stub.server.URL, "secret": "new-secret"}, nil)
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), "secret encryption unavailable") {
+		t.Fatalf("missing key create hook status=%d raw=%s", status, raw)
+	}
 	// Delete agent hook then check 404 and tenant isolation.
 	status, _ = policyJSONRequest(t, http.MethodDelete,
 		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+agentHook.Hook.ID.String(), adminToken, nil, nil)

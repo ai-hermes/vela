@@ -642,8 +642,9 @@ link-local/unspecified/multicast/shared IPs at dial time after DNS resolution
 unless the host is explicitly listed in `CONTROL_POLICY_ALLOWLIST`, never
 follows redirects, never inherits proxy env vars, and caps responses at 64 KiB.
 Secret encryption requires an independent 32-byte key in
-`CONTROL_POLICY_SECRET_KEY` (base64/hex; startup config error if
-missing/invalid); `CONTROL_POLICY_SECRET_KEY_PREVIOUS` and
+`CONTROL_POLICY_SECRET_KEY` (optional base64/hex; when absent API starts normally,
+hook creation returns 503 and existing hooks fail closed; malformed values are a
+startup config error); `CONTROL_POLICY_SECRET_KEY_PREVIOUS` and
 `CONTROL_POLICY_SECRET_KEY_VERSION` support rotation with stored
 `secret_key_version`. Duplicate hook for the same `(tenant, agent-or-default)`
 scope → `409`; unknown/cross-tenant tenant or agent → `404`. Resolution order

@@ -295,21 +295,33 @@ func Load() (Config, error) {
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
 		versionRaw := strings.TrimSpace(os.Getenv("CONTROL_POLICY_SECRET_KEY_VERSION"))
-		cfg.PolicySecretKeyVersion = 1
-		if versionRaw != "" {
-			parsed, err := strconv.Atoi(versionRaw)
-			if err != nil || parsed <= 0 {
-				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_VERSION must be a positive integer")
+		currentKey := strings.TrimSpace(cfg.PolicySecretKey)
+		previousKey := strings.TrimSpace(cfg.PolicySecretKeyPrevious)
+		if currentKey == "" {
+			// Policy Hook secret encryption is optional so existing deployments
+			// upgrade without a new mandatory env var. Hook creation fails with
+			// 503 and existing hooks fail closed at runtime when unconfigured.
+			if previousKey != "" {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_PREVIOUS requires CONTROL_POLICY_SECRET_KEY")
 			}
-			cfg.PolicySecretKeyVersion = parsed
-		} else if strings.TrimSpace(cfg.PolicySecretKeyPrevious) != "" {
-			cfg.PolicySecretKeyVersion = 2
-		}
-		if strings.TrimSpace(cfg.PolicySecretKey) == "" {
-			return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY is required")
-		}
-		if _, err := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion); err != nil {
-			return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY: %w", err)
+			if versionRaw != "" {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_VERSION requires CONTROL_POLICY_SECRET_KEY")
+			}
+			cfg.PolicySecretKeyVersion = 0
+		} else {
+			cfg.PolicySecretKeyVersion = 1
+			if versionRaw != "" {
+				parsed, err := strconv.Atoi(versionRaw)
+				if err != nil || parsed <= 0 {
+					return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_VERSION must be a positive integer")
+				}
+				cfg.PolicySecretKeyVersion = parsed
+			} else if previousKey != "" {
+				cfg.PolicySecretKeyVersion = 2
+			}
+			if _, err := policy.ParseKeyRing(currentKey, previousKey, cfg.PolicySecretKeyVersion); err != nil {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY: %w", err)
+			}
 		}
 	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {

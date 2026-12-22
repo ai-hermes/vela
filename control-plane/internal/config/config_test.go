@@ -388,9 +388,24 @@ func TestPolicySecretKeyAndAllowlistConfig(t *testing.T) {
 	t.Setenv("CONTROL_ADMIN_TOKEN", strings.Repeat("a", 32))
 	t.Setenv("CONTROL_ACTOR_PROFILES_FILE", "/tmp/profiles.json")
 	t.Setenv("CONTROL_POLICY_SECRET_KEY", "")
-	if _, err := Load(); err == nil {
-		t.Fatal("missing CONTROL_POLICY_SECRET_KEY accepted")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unconfigured policy key must not block startup: %v", err)
 	}
+	if cfg.PolicySecretKeyVersion != 0 {
+		t.Fatalf("unconfigured policy key version = %d, want 0", cfg.PolicySecretKeyVersion)
+	}
+	// Previous/version without the current key is invalid configuration.
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS", testPolicySecretKey(1))
+	if _, err := Load(); err == nil {
+		t.Fatal("previous key without current key accepted")
+	}
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS", "")
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "2")
+	if _, err := Load(); err == nil {
+		t.Fatal("key version without current key accepted")
+	}
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "")
 	for _, invalid := range []string{"short", strings.Repeat("z", 64), base64.StdEncoding.EncodeToString(make([]byte, 31))} {
 		t.Setenv("CONTROL_POLICY_SECRET_KEY", invalid)
 		if _, err := Load(); err == nil {
@@ -401,7 +416,7 @@ func TestPolicySecretKeyAndAllowlistConfig(t *testing.T) {
 	t.Setenv("CONTROL_POLICY_SECRET_KEY", strings.Repeat("ab", 32))
 	t.Setenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS", testPolicySecretKey(1))
 	t.Setenv("CONTROL_POLICY_ALLOWLIST", "internal.example.com, 10.0.0.5:8443")
-	cfg, err := Load()
+	cfg, err = Load()
 	if err != nil {
 		t.Fatal(err)
 	}

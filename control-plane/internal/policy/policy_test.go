@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -260,6 +261,25 @@ func TestEgressGuardsHTTPSBlockedAllowlistRedirectAndProxy(t *testing.T) {
 	}
 	if allowedHits.Load() != 1 || proxyHits.Load() != 0 {
 		t.Fatalf("allowlisted hits=%d proxy hits=%d", allowedHits.Load(), proxyHits.Load())
+	}
+
+	// Even an allowlisted host cannot dial always-blocked metadata/embedded
+	// addresses (0.0.0.0/8, 169.254.0.0/16, 240/4, NAT64/6to4).
+	blockedAllowlisted := []string{
+		"169.254.169.254:80", "0.0.0.1:80", "240.0.0.1:80",
+		"[64:ff9b::a9fe:a9fe]:80", "[2002:a9fe:a9fe::]:80",
+	}
+	transport := newPolicyTransport([]string{
+		"169.254.169.254", "0.0.0.1", "240.0.0.1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::",
+	}, nil)
+	for _, addr := range blockedAllowlisted {
+		conn, err := transport.DialContext(context.Background(), "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("allowlisted metadata dial %s error = %v, want ErrBlockedAddress", addr, err)
+		}
 	}
 
 	// Redirects are not followed; the 3xx is treated as a failed response.
