@@ -15,6 +15,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   createOpenAIHarnessAdapter,
   type FrameworkSubmission,
@@ -99,6 +100,78 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
     assert.equal(tools.tools.length, 1);
     assert.equal(tools.tools[0]!.callId, "wire_call");
     assert.equal(tools.nextCursor, null);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("framework shim status exposes v2 state for non-terminal submissions and omits it at terminal", async () => {
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? {
+          toolCalls: [{ id: "wire_state_call", name: "bash", arguments: { command: "echo state" } }],
+          delayMs: 400,
+        }
+      : { text: "state answer" },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-wiring-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
+  const adapter = createOpenAIHarnessAdapter({
+    harnessId: "state-harness",
+    env: {
+      ...mockEnv(mock.url, workspaceRoot, stateRoot),
+      VELA_DURABLE_PENDING: "1",
+      VELA_APPROVAL_TOOLS: "bash",
+    },
+    workspaceRoot,
+  });
+  try {
+    await adapter.open();
+    const submitted = await adapter.submit({ requestId: "state-1", aggregateId: "default", prompt: "state" });
+    assert.equal(submitted.status, "placed");
+    await mock.waitForCalls(1);
+    const running = (await adapter.status(submitted.submissionId)) as FrameworkSubmission;
+    assert.equal(running.status, "placed");
+    assert.equal(running.state, "running");
+
+    let pending: FrameworkSubmission | undefined;
+    const pendingDeadline = Date.now() + 10000;
+    while (Date.now() < pendingDeadline) {
+      const current = await adapter.status(submitted.submissionId);
+      if (
+        current?.status === "placed"
+        && current.state === "interrupted"
+        && (current.pendingInputs as unknown[] | undefined)?.length === 1
+      ) {
+        pending = current;
+        break;
+      }
+      await delay(20);
+    }
+    assert.ok(pending, "non-terminal interrupted status exposes state and pendingInputs");
+    const pendingInputs = pending.pendingInputs as Array<{ id: string }>;
+    await adapter.input!(submitted.submissionId, {
+      idempotencyKey: "shim-state-approve",
+      kind: "approve",
+      target: pendingInputs[0]!.id,
+      payload: {},
+    });
+
+    let done: FrameworkSubmission | undefined;
+    const doneDeadline = Date.now() + 10000;
+    while (Date.now() < doneDeadline) {
+      const current = await adapter.status(submitted.submissionId);
+      if (current?.status === "done") {
+        done = current;
+        break;
+      }
+      await delay(20);
+    }
+    assert.ok(done, "submission reaches done");
+    assert.equal("state" in done, false);
   } finally {
     await adapter.close();
     await mock.close();

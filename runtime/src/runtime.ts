@@ -152,6 +152,25 @@ export interface ElapsedEntry {
 export type ElapsedTracker = Map<string, ElapsedEntry>;
 
 /**
+ * Live state of one submission, shared by progress snapshots and `GET /submissions/:id` (§4.1):
+ * `waiting` when no live run owns this submission, otherwise `interrupted` when at least one
+ * unresolved pending exists and no tool is executing, else `running`.
+ */
+export function liveSubmissionState(
+  live: Readonly<LiveState> | undefined,
+  submissionId: number,
+  pendingCount: number,
+): ProgressSnapshot["state"] {
+  const running = Array.isArray(live?.run?.inputs)
+    && live.run.inputs.some((input) => Number(input) === submissionId);
+  if (!running) return "waiting";
+  const slots = Array.isArray(live?.tools) ? live.tools : [];
+  const executing = slots.some((slot) => slot.status === "running")
+    || (Array.isArray(live?.nestedTools) && live.nestedTools.some((slot) => slot.status === "running"));
+  return pendingCount > 0 && !executing ? "interrupted" : "running";
+}
+
+/**
  * Build one complete progress snapshot for `/submissions/:id/stream`. `elapsed` is the per-connection tracker:
  * first seen non-done records `startedAt`, first transition to done records `finishedAt`, and a call first seen done
  * has no elapsedMs. Waiting submissions never expose the active run's generation or tools.
@@ -225,9 +244,7 @@ export function progressSnapshot(
     tools.push(entry);
   }
 
-  const executing = slots.some((slot) => slot.status === "running")
-    || (Array.isArray(live?.nestedTools) && live.nestedTools.some((slot) => slot.status === "running"));
-  const state: ProgressSnapshot["state"] = pendingInputs.length > 0 && !executing ? "interrupted" : "running";
+  const state = liveSubmissionState(live, submissionId, pendingInputs.length);
   return {
     seq, submissionId, state, thinking, text, tools,
     ...(pendingInputs.length > 0 ? { pendingInputs: [...pendingInputs] } : {}),
@@ -855,11 +872,17 @@ export class AgentRuntime {
         ...(config === undefined ? {} : { config }),
       };
       if (record.status === "done" || record.status === "unanswered") {
-        // Terminal submissions never expose pending again; release the derived-pending cache entry.
+        // Terminal submissions never expose pending or state; release the derived-pending cache entry.
         invalidatePendingInputs(h, id);
-      } else if (this.pendingDerivationEnabled()) {
-        const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
-        if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
+      } else {
+        let pendingCount = 0;
+        if (this.pendingDerivationEnabled()) {
+          const pending = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
+          pendingCount = pending.length;
+          if (pending.length > 0) out.pendingInputs = pending.map((entry) => entry.pending);
+        }
+        const live = await h.snapshot(LiveDoc, record.conversationId, ctx);
+        out.state = liveSubmissionState(live, id, pendingCount);
       }
       if (record.status === "done" && record.type === "input") {
         const answer = await h.commit((tx) => tx.entry(AssistantEntry, record.answer), ctx);

@@ -386,10 +386,15 @@ export interface AgentIdentity {
   instructionsSummary?: string | null;
 }
 
+/** v2 §4.1 live state carried by progress snapshots and non-terminal `GET` views. */
+export type SubmissionRunState = "running" | "waiting" | "interrupted";
+
 /** v2 additions to the `GET /submissions/:id` view (§9). */
 export interface SubmissionV2Fields {
   /** Authoritative unresolved pending inputs (§4.1). */
   pendingInputs?: PendingInput[];
+  /** §4.1/§9: present only for non-terminal submissions; omitted once terminal. */
+  state?: SubmissionRunState;
   usage?: RunUsage[];
   artifacts?: ArtifactRef[];
   config?: ConfigRef;

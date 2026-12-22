@@ -21,6 +21,7 @@ import type {
   PendingInput,
   ProtocolObject,
   RunUsage,
+  SubmissionRunState,
   ToolCallRecord,
   ToolCallContent,
   ToolCallPage,
@@ -145,7 +146,11 @@ export interface SubmissionRecord {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = SubmissionRecord & { pendingInputs?: PendingInput[] };
+export type SubmissionStatus = SubmissionRecord & {
+  pendingInputs?: PendingInput[];
+  /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
+  state?: SubmissionRunState;
+};
 
 /** One live tool slot in a progress snapshot. Mirrors the pi adapter's `ProgressTool`. */
 export interface ProgressTool {

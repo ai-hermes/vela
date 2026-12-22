@@ -55,6 +55,8 @@ export interface FrameworkSubmission {
   status: FrameworkSubmissionStatus;
   answer?: unknown;
   reason?: string;
+  /** v2 §4.1: present only for non-terminal submissions; omitted once terminal. */
+  state?: "running" | "waiting" | "interrupted";
   [key: string]: unknown;
 }
 
@@ -122,6 +124,8 @@ export function frameworkSubmissionView(
   const usage = record.usage === undefined ? {} : { usage: record.usage };
   const pendingInputs = (record as SubmissionRecord & { pendingInputs?: PendingInput[] }).pendingInputs;
   const pending = pendingInputs === undefined || pendingInputs.length === 0 ? {} : { pendingInputs };
+  const recordState = (record as SubmissionRecord & { state?: "running" | "waiting" | "interrupted" }).state;
+  const state = recordState === undefined ? {} : { state: recordState };
   if (record.status === "done") {
     return {
       submissionId: record.submissionId,
@@ -144,6 +148,7 @@ export function frameworkSubmissionView(
       submissionId: record.submissionId,
       status: "placed",
       ...config,
+      ...state,
       ...pending,
     };
   }

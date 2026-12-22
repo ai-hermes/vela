@@ -270,6 +270,7 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     // 1. approve
     const first = await actor.api("/submissions", { requestId: "approve-1", prompt: "approve" }, 202);
     const pendingRecord = await actor.waitPending(first.submissionId);
+    assert.equal(pendingRecord.state, "interrupted");
     assert.equal(pendingRecord.pendingInputs.length, 1);
     const pending = pendingRecord.pendingInputs[0];
     assert.equal(pending.kind, "tool_approval");
@@ -286,6 +287,7 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
       (snapshot) => snapshot.state === "interrupted" && snapshot.pendingInputs?.length === 1,
     );
     assert.equal(interrupted.state, "interrupted");
+    assert.equal(interrupted.state, pendingRecord.state);
     assert.equal(interrupted.pendingInputs[0].id, pending.id);
 
     // Validation order: unknown target 404, kind mismatch 400.
@@ -335,6 +337,7 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     assert.equal(existsSync(conversationFile(firstDone, actor.workspace, "approved.txt")), true);
     assert.equal(readFileSync(conversationFile(firstDone, actor.workspace, "approved.txt"), "utf8"), "approved");
     assert.equal("pendingInputs" in firstDone, false);
+    assert.equal("state" in firstDone, false);
     // Replay after pending and run are gone still returns the original 202.
     assert.deepEqual(await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "approve-key-1", kind: "approve", target: pending.id, payload: {},
@@ -433,6 +436,7 @@ test("call_agent / wait_for_event: parallel pending result/error, 404/400 valida
   try {
     const first = await actor.api("/submissions", { requestId: "parallel-1", prompt: "parallel" }, 202);
     const pendingRecord = await actor.waitPending(first.submissionId, 2);
+    assert.equal(pendingRecord.state, "interrupted");
     assert.equal(pendingRecord.pendingInputs.length, 2);
     const subagent = pendingRecord.pendingInputs.find((entry: any) => entry.kind === "subagent_call");
     const event = pendingRecord.pendingInputs.find((entry: any) => entry.kind === "event");
@@ -469,6 +473,7 @@ test("call_agent / wait_for_event: parallel pending result/error, 404/400 valida
     }, 202);
     const firstDone = await actor.waitDone(first.submissionId);
     assert.equal("pendingInputs" in firstDone, false);
+    assert.equal("state" in firstDone, false);
     const firstMessages = allText(mock.calls.at(-1)?.body.messages);
     assert.match(firstMessages, /answer/);
     assert.match(firstMessages, /cancelled: event canceled/);
@@ -477,6 +482,16 @@ test("call_agent / wait_for_event: parallel pending result/error, 404/400 valida
     const second = await actor.api("/submissions", { requestId: "parallel-2", prompt: "mixed" }, 202);
     const mixed = await actor.waitPending(second.submissionId, 1);
     assert.equal(mixed.pendingInputs[0].kind, "subagent_call");
+    const mixedRunning = await eventually(async () => {
+      const record = await actor.api(`/submissions/${second.submissionId}`);
+      return record.state === "running"
+        && Array.isArray(record.pendingInputs)
+        && record.pendingInputs.length === 1
+        && record.pendingInputs[0].id === mixed.pendingInputs[0].id
+        ? record
+        : undefined;
+    });
+    assert.equal(mixedRunning.state, "running");
     const runningSnapshot = await actor.firstStreamSnapshot(
       second.submissionId,
       (snapshot) => snapshot.state === "running"
@@ -508,10 +523,12 @@ test("pending ownership with followUp and prepare-sleep/wake stability", { timeo
   try {
     const first = await actor.api("/submissions", { requestId: "owner-1", prompt: "owner prompt" }, 202);
     const pendingRecord = await actor.waitPending(first.submissionId, 1);
+    assert.equal(pendingRecord.state, "interrupted");
     const before = pendingRecord.pendingInputs;
     const followUp = await actor.api("/submissions", { requestId: "followup-1", prompt: "follow up" }, 202);
     const followRecord = await actor.api(`/submissions/${followUp.submissionId}`);
     assert.equal(followRecord.status, "queued");
+    assert.equal(followRecord.state, "waiting");
     assert.equal("pendingInputs" in followRecord, false);
 
     // prepare-sleep succeeds while all in-flight work is interrupted waiting on Vela pending.
@@ -521,6 +538,7 @@ test("pending ownership with followUp and prepare-sleep/wake stability", { timeo
     const woken = await actor.api("/wake", {});
     assert.ok(woken.epoch > slept.epoch);
     const afterWake = await actor.waitPending(first.submissionId, 1);
+    assert.equal(afterWake.state, "interrupted");
     assert.deepEqual(afterWake.pendingInputs, before);
     assert.equal("pendingInputs" in await actor.api(`/submissions/${followUp.submissionId}`), false);
 
@@ -530,9 +548,11 @@ test("pending ownership with followUp and prepare-sleep/wake stability", { timeo
     }, 202);
     const firstDone = await actor.waitDone(first.submissionId);
     assert.equal(firstDone.status, "done");
+    assert.equal("state" in firstDone, false);
     // The queued follow-up runs afterwards and completes on its own.
     const followDone = await actor.waitDone(followUp.submissionId);
     assert.equal(followDone.status, "done");
+    assert.equal("state" in followDone, false);
   } finally {
     await actor.stop();
   }
@@ -605,11 +625,43 @@ test("cancel during pending: terminal unanswered, pending cleared, old replay 20
     });
     assert.equal(terminal.reason, "aborted");
     assert.equal("pendingInputs" in terminal, false);
+    assert.equal("state" in terminal, false);
     // No prior receipt exists, but the target was a known resolved pending of this submission.
     await actor.api(`/submissions/${submitted.submissionId}/input`, {
       idempotencyKey: "new-after-cancel", kind: "result", target: pending.id,
       payload: { output: "late" },
     }, 409);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("GET state with durable pending off: running, queued waiting, terminal omitted", { timeout: 40000 }, async () => {
+  const mock = await scriptedMock([
+    { text: "slow-off-final", delayMs: 800 },
+    { text: "queued-off-final" },
+  ]);
+  const actor = await launch(`off-state-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_DURABLE_PENDING: "0",
+  });
+  try {
+    const first = await actor.api("/submissions", { requestId: "off-state-1", prompt: "slow" }, 202);
+    await mock.waitForCalls(1);
+    const running = await actor.api(`/submissions/${first.submissionId}`);
+    assert.equal(running.status, "placed");
+    assert.equal(running.state, "running");
+    assert.equal("pendingInputs" in running, false);
+
+    const second = await actor.api("/submissions", { requestId: "off-state-2", prompt: "queued" }, 202);
+    const queued = await actor.api(`/submissions/${second.submissionId}`);
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.state, "waiting");
+    assert.equal("pendingInputs" in queued, false);
+
+    const firstDone = await actor.waitDone(first.submissionId);
+    assert.equal("state" in firstDone, false);
+    const secondDone = await actor.waitDone(second.submissionId);
+    assert.equal("state" in secondDone, false);
   } finally {
     await actor.stop();
   }
@@ -741,6 +793,7 @@ test("real PostgreSQL: pending survives process restart and /input completes; re
     });
     actor = await launch(harnessId, mock.url, {}, workspace);
     const reopened = await actor.api(`/submissions/${submissionId}`);
+    assert.equal(reopened.state, "interrupted");
     assert.deepEqual(reopened.pendingInputs, pendingSnapshot);
     await actor.api(`/submissions/${submissionId}/input`, {
       idempotencyKey: "restart-result", kind: "result", target: pendingSnapshot[0].id,
@@ -749,6 +802,7 @@ test("real PostgreSQL: pending survives process restart and /input completes; re
     const done = await actor.waitDone(submissionId);
     assert.equal(done.status, "done");
     assert.equal("pendingInputs" in done, false);
+    assert.equal("state" in done, false);
 
     // A second submission resolves its pending and is then cancelled while the follow-up model call runs.
     const second = await actor.api("/submissions", { requestId: "restart-2", prompt: "receipt" }, 202);
