@@ -398,15 +398,10 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   「仅 wait 变化时重连」的测试。`event: progress` 原样透传 runtime 的 `pendingInputs`。
 - 新端点：`POST /v1/requests/:id/input`（§5.1）、`POST /v1/events`（§5.3）。cookie 会话写操作要求
   `X-CSRF-Token`（沿用）。
-- Console：只要详情返回 `pendingInputs` 就渲染卡片（与 `features.approvals` 无关）；
-  `subagent_call` / `event` / `custom` / 未知类型始终只读，`subagent_call` 链接到子请求。仅当
-  `features.approvals === "live+decisions"` 时启用 approve / reject / 改参与 clarification 回复；
-  `"live"`（仅实时可见）、其他值、能力缺失或读取失败一律只读（Q14）。决策以 `delivery:"queued"`
-  返回后，Console 继续轮询直到 wait 受理或重新打开。
-  实现细节：`tool_approval` / `clarification` 在能力未开启或接口失败时按只读卡片渲染并显示只读
-  提示，不提供任何按钮或消息发送（fail-closed）；只要请求非终态且 `waiting` 或 `pendingInputs`
-  非空即轮询（2s），卸载/终态/不再等待时清理定时器；改参卡片在 JSON 合法且与原始参数不同时显示
-  修改提示并切换批准按钮文案。
+- Console：只要详情返回 `pendingInputs` 就渲染卡片；`subagent_call` / `event` / `custom` / 未知类型
+  始终只读，`subagent_call` 链接到子请求。仅当 `features.approvals === "live+decisions"` 时启用
+  approve / reject / 改参与 clarification 回复；`"live"`（仅实时可见）、其他值、能力缺失或读取失败
+  一律只读（Q14）。决策以 `delivery:"queued"` 返回后，Console 继续轮询直到 wait 受理或重新打开。
 - 审计：`request.wait.open`、`request.input`（tenant/agent/request/actor/submission/kind/target/source，
   不含 payload）、`request.wait.expired`、`request.wait.delivery`（结果 + 尝试次数）。
 

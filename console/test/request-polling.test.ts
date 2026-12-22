@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   REQUEST_POLL_INTERVAL_MS,
   createPollController,
+  createRequestLoadGuard,
   shouldPollRequest,
 } from '../src/lib/requestPolling.ts';
 
@@ -59,6 +60,40 @@ test('shouldPollRequest polls only non-terminal waiting/pending requests', () =>
   );
   assert.equal(shouldPollRequest({ status: 'failed', waiting: true }), false);
   assert.equal(shouldPollRequest({ status: 'queued', waiting: false }), false);
+});
+
+test('shouldPollRequest keeps polling after a decision is queued until terminal', () => {
+  const admitted = { status: 'admitted' as const, waiting: false, pendingInputs: [] };
+  assert.equal(shouldPollRequest(admitted), false);
+  assert.equal(shouldPollRequest(admitted, { awaitingQueuedDelivery: true }), true);
+  assert.equal(
+    shouldPollRequest({ status: 'completed', waiting: false }, { awaitingQueuedDelivery: true }),
+    false,
+  );
+  assert.equal(
+    shouldPollRequest({ status: 'failed', waiting: false }, { awaitingQueuedDelivery: true }),
+    false,
+  );
+});
+
+test('createRequestLoadGuard rejects stale sequences and stale request ids', () => {
+  const guard = createRequestLoadGuard();
+  guard.setActiveId('req-a');
+  const firstPoll = guard.next('req-a');
+  assert.equal(guard.isCurrent(firstPoll), true);
+
+  const actionRefresh = guard.next('req-a');
+  assert.equal(guard.isCurrent(actionRefresh), true);
+  assert.equal(guard.isCurrent(firstPoll), false, 'late poll must not overwrite newer action refresh');
+
+  guard.setActiveId('req-b');
+  assert.equal(guard.isCurrent(actionRefresh), false, 'old request refresh must not apply after navigation');
+  assert.equal(guard.isActive('req-a'), false);
+  assert.equal(guard.isActive('req-b'), true);
+
+  const newRequestLoad = guard.next('req-b');
+  assert.equal(guard.isCurrent(newRequestLoad), true);
+  assert.equal(guard.isCurrent(actionRefresh), false);
 });
 
 test('createPollController avoids overlapping polls and clears its timer when stopped/inactive', async () => {

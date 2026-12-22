@@ -26,6 +26,7 @@ import {
 import {
   REQUEST_POLL_INTERVAL_MS,
   createPollController,
+  createRequestLoadGuard,
   shouldPollRequest,
 } from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
@@ -102,12 +103,18 @@ export function RequestDetailPage() {
   const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
   const [pendingActionError, setPendingActionError] = useState('');
   const [pendingActionNotice, setPendingActionNotice] = useState('');
+  const [awaitingQueuedDelivery, setAwaitingQueuedDelivery] = useState(false);
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
+  const loadGuardRef = useRef(createRequestLoadGuard());
+  // Mark the active route id during render so an in-flight load for the
+  // previous request cannot apply after navigation, before effects run.
+  loadGuardRef.current.setActiveId(id);
 
   const load = useCallback(
     async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
       if (!tenantId || !id) return;
       const silent = options.silent === true;
+      const token = loadGuardRef.current.next(id);
       if (!silent) {
         setLoading(true);
         setError('');
@@ -115,10 +122,10 @@ export function RequestDetailPage() {
       }
       try {
         const response = await getRequest(id);
-        if (signal?.aborted) return;
+        if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
         setRequest(response.request);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         // Background polling keeps the last good snapshot on transient errors.
         if (silent) return;
@@ -129,18 +136,22 @@ export function RequestDetailPage() {
           setError(errorMessage(err));
         }
       } finally {
-        if (!silent && !signal?.aborted) setLoading(false);
+        if (!silent && !signal?.aborted && loadGuardRef.current.isCurrent(token)) {
+          setLoading(false);
+        }
       }
     },
     [tenantId, id],
   );
 
   useEffect(() => {
+    setRequest(null);
     setCancelError('');
     setCancelState(null);
     setPendingActionError('');
     setPendingActionNotice('');
     setSubmittingInputId(null);
+    setAwaitingQueuedDelivery(false);
     pendingKeyRef.current = null;
     const controller = new AbortController();
     void load(controller.signal);
@@ -172,7 +183,10 @@ export function RequestDetailPage() {
     return () => controller.abort();
   }, [requestId, requestStatus]);
 
-  const shouldPoll = shouldPollRequest(request);
+  useEffect(() => {
+    if (request && isTerminalStatus(request.status)) setAwaitingQueuedDelivery(false);
+  }, [request?.status]);
+  const shouldPoll = shouldPollRequest(request, { awaitingQueuedDelivery });
   useEffect(() => {
     if (!shouldPoll) return;
     const controller = new AbortController();
@@ -190,6 +204,7 @@ export function RequestDetailPage() {
 
   const onPendingInputAction = async (action: PendingInputAction) => {
     if (!request || submittingInputId) return;
+    const actionRequestId = request.id;
     setSubmittingInputId(action.input.id);
     setPendingActionError('');
     setPendingActionNotice('');
@@ -197,17 +212,19 @@ export function RequestDetailPage() {
       const outcome = await submitPendingInputAction({
         action,
         keyState: pendingKeyRef.current,
-        submit: (body) => submitRequestInput(request.id, body),
+        submit: (body) => submitRequestInput(actionRequestId, body),
         refresh: () => load(),
       });
+      if (!loadGuardRef.current.isActive(actionRequestId)) return;
       pendingKeyRef.current = outcome.keyState;
+      if (outcome.queued) setAwaitingQueuedDelivery(true);
       if (!outcome.refreshed && outcome.response?.request) {
         setRequest(outcome.response.request);
       }
       if (outcome.error) setPendingActionError(outcome.error);
       if (outcome.notice) setPendingActionNotice(outcome.notice);
     } finally {
-      setSubmittingInputId(null);
+      if (loadGuardRef.current.isActive(actionRequestId)) setSubmittingInputId(null);
     }
   };
 
