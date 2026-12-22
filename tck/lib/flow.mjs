@@ -47,6 +47,26 @@ export function toolMessagesText(call) {
   return parts.join("\n");
 }
 
+/** Names of the tools offered to the model in one mock Chat Completions request. */
+export function offeredToolNames(call) {
+  const tools = Array.isArray(call?.body?.tools) ? call.body.tools : [];
+  return tools
+    .map((tool) => tool?.function?.name ?? tool?.name)
+    .filter((name) => typeof name === "string");
+}
+
+/** Concatenated system prompt text from one mock model request (for summary/leak checks). */
+export function systemPromptText(call) {
+  const messages = Array.isArray(call?.body?.messages) ? call.body.messages : [];
+  const parts = [];
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
+    const role = message.role ?? message.type;
+    if (role === "system" || role === "developer") parts.push(contentText(message.content));
+  }
+  return parts.join("\n");
+}
+
 export async function fetchTools(client, submissionId) {
   const response = await client.tools(submissionId, { limit: 50 });
   assert.equal(response.status, 200, response.text);

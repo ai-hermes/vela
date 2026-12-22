@@ -13,6 +13,7 @@
  */
 
 import type {
+  AgentIdentity,
   CancelRequest,
   CancelState,
   Capabilities,
@@ -22,6 +23,7 @@ import type {
   ProtocolObject,
   RunUsage,
   SubmissionRunState,
+  ToolCallKind,
   ToolCallRecord,
   ToolCallContent,
   ToolCallPage,
@@ -156,6 +158,9 @@ export type SubmissionStatus = SubmissionRecord & {
 export interface ProgressTool {
   callId: string;
   name: string;
+  kind?: ToolCallKind;
+  parentCallId?: string | null;
+  agent?: AgentIdentity;
   status: ToolCallStatus;
   output?: string;
   elapsedMs?: number;
@@ -216,6 +221,8 @@ export interface OpenAIHarnessAdapter {
 export interface CapturedToolCall {
   callId: string;
   name: string;
+  /** Optional producing agent override; normally supplied by the per-agent tool sink. */
+  agent?: AgentIdentity;
   arguments: ProtocolObject;
   status: ToolCallStatus;
   isError: boolean;

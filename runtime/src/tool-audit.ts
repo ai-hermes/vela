@@ -39,6 +39,8 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
+  AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS,
+  type AgentIdentity,
   type ToolCallContent,
   type ToolCallContentOther,
   type ToolCallDiagnostic,
@@ -254,6 +256,47 @@ function normalizeError(error: string | null): { error: string | null; truncated
   return { error: bounded === "" ? null : bounded, truncated: bounded !== single };
 }
 
+/** Validate and bound an optional §5 agent identity (summary ≤512 code points). */
+function boundAgentIdentity(
+  agent: AgentIdentity | undefined,
+): { agent: AgentIdentity | undefined; truncated: boolean } {
+  if (agent === undefined) return { agent: undefined, truncated: false };
+  if (
+    typeof agent.id !== "string" || agent.id.trim() === "" ||
+    typeof agent.name !== "string" || agent.name.trim() === ""
+  ) {
+    return { agent: undefined, truncated: true };
+  }
+  let truncated = false;
+  let handoffFrom = agent.handoffFrom;
+  if (handoffFrom !== undefined && handoffFrom !== null && typeof handoffFrom !== "string") {
+    handoffFrom = null;
+    truncated = true;
+  }
+  let summary = agent.instructionsSummary;
+  if (summary !== undefined && summary !== null) {
+    if (typeof summary !== "string") {
+      summary = null;
+      truncated = true;
+    } else {
+      const chars = [...summary];
+      if (chars.length > AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS) {
+        summary = `${chars.slice(0, AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS - 1).join("")}…`;
+        truncated = true;
+      }
+    }
+  }
+  return {
+    agent: {
+      id: agent.id,
+      name: agent.name,
+      ...(handoffFrom === undefined ? {} : { handoffFrom }),
+      ...(summary === undefined ? {} : { instructionsSummary: summary }),
+    },
+    truncated,
+  };
+}
+
 /**
  * Bound one record to the per-field budgets and the overall {@link MAX_RECORD_BYTES}. Sets
  * `truncated` when anything was cut and `originalBytes` to the pre-bound serialized size.
@@ -261,6 +304,8 @@ function normalizeError(error: string | null): { error: string | null; truncated
 export function boundToolCallRecord(record: ToolCallRecord): ToolCallRecord {
   const original = utf8Bytes(JSON.stringify(record));
   let truncated = false;
+  const boundedAgent = boundAgentIdentity(record.agent);
+  if (boundedAgent.truncated) truncated = true;
 
   const bound = (value: unknown, maxBytes: number): ProtocolJson | undefined => {
     if (value === undefined) return undefined;
@@ -271,12 +316,15 @@ export function boundToolCallRecord(record: ToolCallRecord): ToolCallRecord {
 
   const bounded: ToolCallRecord = {
     ...record,
+    agent: boundedAgent.agent,
     arguments: (bound(record.arguments, MAX_ARGUMENTS_BYTES) ?? {}) as ProtocolObject,
     output: (bound(record.output, MAX_OUTPUT_BYTES) ?? []) as ToolCallContent[],
     details: bound(record.details, MAX_DETAILS_BYTES),
     structuredOutput: bound(record.structuredOutput, MAX_STRUCTURED_BYTES),
     usage: (bound(record.usage, MAX_USAGE_BYTES) as ProtocolObject | undefined) ?? undefined,
   };
+
+  if (bounded.agent === undefined) delete bounded.agent;
 
   const diagnostics = boundDiagnostics(record.diagnostics);
   bounded.diagnostics = diagnostics.diagnostics;

@@ -29,9 +29,11 @@ import {
   RunState,
   Runner,
   extractAllTextOutput,
+  handoff,
   type AgentInputItem,
   type FunctionCallItem,
   type FunctionCallResultItem,
+  type FunctionTool,
   type RunItem,
   type RunItemStreamEvent,
   type RunRawModelStreamEvent,
@@ -45,6 +47,7 @@ import {
   validateConfigRef,
   type CancelRequest,
   type CancelState,
+  type AgentIdentity,
   type Capabilities,
   type ConfigRef,
   type InputKind,
@@ -76,6 +79,7 @@ import {
   resolveDurablePending,
   type ResolvedConfig,
 } from "./config.js";
+import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
 import type {
@@ -184,6 +188,20 @@ interface LiveRun {
   finalPendingInputs?: PendingInput[];
   /** Call ids that already have a persisted decision (so resume does not re-register them). */
   decidedCallIds: ReadonlySet<string>;
+  /** Current framework agent name (root initially; updated from handoff/agent-updated events). */
+  currentAgent: string;
+  /** Neutral agent identities for this run's topology, keyed by framework agent name. */
+  agentIdentities: Map<string, AgentIdentity>;
+  /** Latest handoff callId in this submission (handoff records chain to it). */
+  lastHandoffCallId: string | null;
+  /** Handoff callId that brought control to each agent (tools use it as `parentCallId`). */
+  agentParentCallId: Map<string, string | null>;
+  /** In-flight handoff call metadata by callId until the output item settles it. */
+  handoffCalls: Map<string, { startedAt: number; name: string; arguments: ProtocolObject; source: string; target: string }>;
+  /** SDK handoff tool name -> target agent name. */
+  handoffToolTargets: Map<string, string>;
+  /** Agent name per tool callId observed from stream items (sink fallback). */
+  toolAgents: Map<string, string>;
 }
 
 function abortError(run: LiveRun): string {
@@ -212,7 +230,7 @@ type StreamedRun = AsyncIterable<RunStreamEvent> & {
 };
 
 const DEFAULT_AGGREGATE_ID = "default";
-// The SDK agent is a single generic coding agent; conversation identity comes from the session file.
+// Root agent name of the fixed in-submission handoff topology (`handoff.ts`).
 const AGENT_NAME = "vela";
 
 interface ToolRuntime {
@@ -223,16 +241,24 @@ interface ToolRuntime {
 }
 
 function toolNamesForConfig(config: ResolvedConfig): string[] {
+  const topology = agentTopologyFor(config.instructions);
   return [
     ...LOCAL_TOOL_NAMES,
+    ...topology.agents.flatMap((spec) => spec.handoffs.map((target) => `transfer_to_${target}`)),
     ...(config.durablePending ? [CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME] : []),
   ];
 }
 
 /** Stable digest of the adapter's run configuration (used unless a §7.3 config digest is echoed). */
 export function computeConfigDigest(config: ResolvedConfig): string {
+  const topology = agentTopologyFor(config.instructions);
   const payload = {
-    agentName: AGENT_NAME,
+    agentName: topology.rootName,
+    agents: topology.agents.map((spec) => ({
+      name: spec.name,
+      instructions: spec.instructions,
+      handoffs: spec.handoffs,
+    })),
     toolNames: toolNamesForConfig(config),
     model: config.model,
     api: config.api,
@@ -523,7 +549,7 @@ function userMessageItem(text: string): AgentInputItem {
 function isCheckpointEvent(event: RunStreamEvent): boolean {
   if (event.type !== "run_item_stream_event") return false;
   const item = (event as RunItemStreamEvent).item;
-  return item.type === "tool_call_output_item" || item.type === "message_output_item";
+  return item.type === "tool_call_output_item" || item.type === "message_output_item" || item.type === "handoff_output_item";
 }
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
@@ -730,6 +756,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   }
 
   function makeLiveRun(submission: SubmissionRecord): LiveRun {
+    const topology = agentTopologyFor(config?.instructions ?? "");
+    const agentIdentities = agentIdentitiesFor(topology);
+    const agentParentCallId = new Map<string, string | null>();
+    for (const spec of topology.agents) agentParentCallId.set(spec.name, null);
     return {
       submission,
       text: "",
@@ -746,7 +776,57 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       recovered: false,
       livePending: new Map(),
       decidedCallIds: new Set(),
+      currentAgent: topology.rootName,
+      agentIdentities,
+      lastHandoffCallId: null,
+      agentParentCallId,
+      handoffCalls: new Map(),
+      handoffToolTargets: new Map(),
+      toolAgents: new Map(),
     };
+  }
+
+  function identityForAgent(run: LiveRun, agentName: string, handoffFrom?: string): AgentIdentity {
+    const name = agentName.trim() === "" ? AGENT_NAME : agentName;
+    const existing = run.agentIdentities.get(name);
+    if (existing) {
+      if (handoffFrom !== undefined && existing.handoffFrom !== handoffFrom) {
+        const updated: AgentIdentity = { ...existing, handoffFrom };
+        run.agentIdentities.set(name, updated);
+        return updated;
+      }
+      return existing;
+    }
+    const identity: AgentIdentity = {
+      id: name,
+      name,
+      handoffFrom: handoffFrom ?? null,
+      instructionsSummary: null,
+    };
+    run.agentIdentities.set(name, identity);
+    return identity;
+  }
+
+  function restoreRunAgentState(
+    run: LiveRun,
+    currentAgentName: string | undefined,
+    records: readonly ToolCallRecord[],
+  ): void {
+    let lastHandoff: ToolCallRecord | undefined;
+    for (const record of records) {
+      if (record.kind === "handoff") lastHandoff = record;
+    }
+    if (lastHandoff !== undefined) {
+      run.lastHandoffCallId = lastHandoff.callId;
+      const target = lastHandoff.agent?.id ?? lastHandoff.agent?.name;
+      if (typeof target === "string" && target !== "") {
+        run.agentParentCallId.set(target, lastHandoff.callId);
+      }
+    }
+    if (typeof currentAgentName === "string" && currentAgentName !== "") {
+      run.currentAgent = currentAgentName;
+      identityForAgent(run, currentAgentName);
+    }
   }
 
   function approvalRequiredTools(): ReadonlySet<string> {
@@ -759,11 +839,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return names;
   }
 
-  /** Build the generic coding agent for one run, wiring the run's tool sink and replay guard. */
-  function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
+  /** Build one agent's tools, wiring the per-agent sink (identity/parent chain) and replay guard. */
+  function buildToolsForAgent(
+    run: LiveRun,
+    store: SessionStore,
+    agentName: string,
+    runtime: ToolRuntime,
+  ): FunctionTool<any, any, any>[] {
     const cfg = config!;
     const approvalSet = new Set(cfg.approvalTools);
-    const sink = { settle: (captured: CapturedToolCall) => settleToolCall(run, captured) };
+    const sink = {
+      settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
+    };
     const local = createLocalTools({
       cwd: store.cwd,
       now,
@@ -833,12 +920,48 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         }),
       );
     }
-    return new Agent({
-      name: AGENT_NAME,
-      instructions: cfg.instructions,
-      model: model!,
-      tools,
-    });
+    return tools;
+  }
+
+  /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
+  function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
+    const cfg = config!;
+    const topology = agentTopologyFor(cfg.instructions);
+    const agents = new Map<string, Agent>();
+    for (const spec of topology.agents) {
+      const tools = buildToolsForAgent(run, store, spec.name, runtime);
+      agents.set(
+        spec.name,
+        new Agent({
+          name: spec.name,
+          instructions: spec.instructions,
+          model: model!,
+          tools,
+        }),
+      );
+    }
+    for (const spec of topology.agents) {
+      const agent = agents.get(spec.name)!;
+      agent.handoffs = spec.handoffs.map((targetName) => {
+        const target = agents.get(targetName);
+        if (!target) throw new Error(`unknown handoff target ${targetName}`);
+        return handoff(target);
+      });
+    }
+    run.handoffToolTargets.clear();
+    for (const spec of topology.agents) {
+      const agent = agents.get(spec.name)!;
+      for (const item of agent.handoffs) {
+        const candidate = item as unknown as {
+          toolName?: unknown;
+          agent?: { name?: unknown };
+        };
+        if (typeof candidate.toolName === "string" && typeof candidate.agent?.name === "string") {
+          run.handoffToolTargets.set(candidate.toolName, candidate.agent.name);
+        }
+      }
+    }
+    return agents.get(topology.rootName)!;
   }
 
   /** Start one streamed run and normalise the SDK's generic return the adapter uses. */
@@ -988,7 +1111,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Iterate the run events, folding them into the live snapshot and checkpointing at boundaries. */
   async function consumeRun(run: LiveRun, result: StreamedRun): Promise<void> {
     for await (const event of result) {
-      handleEvent(run, event);
+      await handleEvent(run, event);
       if (isCheckpointEvent(event)) await persistActiveCheckpoint(run, result);
     }
     await result.completed;
@@ -1133,14 +1256,34 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
   }
 
-  /** Persist one settled tool call and fold it into the live snapshot. Errors are reported, not swallowed. */
-  async function settleToolCall(run: LiveRun, captured: CapturedToolCall): Promise<void> {
+  /** Persist one settled record and fold it into the live snapshot. Errors are reported, not swallowed. */
+  async function persistToolRecord(run: LiveRun, record: ToolCallRecord, progress: ProgressTool): Promise<void> {
+    const store = conversationStore(run.submission.conversationId);
+    try {
+      await store.appendToolRecord(run.submission.submissionId, record);
+    } catch (error) {
+      // The retained history must never fail a run, but the failure is surfaced (not silent).
+      reportPersistence("appendToolRecord", error);
+    }
+    run.tools.set(record.callId, progress);
+    emit(run, true);
+  }
+
+  /** Persist one settled tool call with the producing agent identity and handoff parent chain. */
+  async function settleToolCall(
+    run: LiveRun,
+    captured: CapturedToolCall,
+    agentName?: string,
+  ): Promise<void> {
     run.livePending.delete(captured.callId);
+    const resolvedName = agentName ?? run.toolAgents.get(captured.callId) ?? run.currentAgent;
+    const identity = captured.agent ?? identityForAgent(run, resolvedName);
+    const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
     const record = boundToolCallRecord({
       callId: captured.callId,
       name: captured.name,
       kind: "model",
-      parentCallId: null,
+      parentCallId,
       status: captured.status,
       isError: captured.isError,
       error: captured.error,
@@ -1154,24 +1297,74 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       durationMs: captured.durationMs,
       truncated: false,
       adapter: { harness: OPENAI_HARNESS },
+      agent: identity,
     });
-    const store = conversationStore(run.submission.conversationId);
-    try {
-      await store.appendToolRecord(run.submission.submissionId, record);
-    } catch (error) {
-      // The retained history must never fail a run, but the failure is surfaced (not silent).
-      reportPersistence("appendToolRecord", error);
-    }
-    run.tools.set(record.callId, {
+    await persistToolRecord(run, record, {
       callId: record.callId,
       name: record.name,
+      kind: record.kind,
+      parentCallId: record.parentCallId,
+      ...(record.agent === undefined ? {} : { agent: record.agent }),
       status: record.status,
       output: contentText(captured),
       elapsedMs: record.durationMs ?? undefined,
       arguments: record.arguments,
       ...(record.details === undefined ? {} : { details: record.details }),
     });
-    emit(run, true);
+  }
+
+  /** Persist one SDK handoff (`RunHandoffCallItem` + `RunHandoffOutputItem`) as `kind:"handoff"`. */
+  async function settleHandoff(
+    run: LiveRun,
+    handoffCall: {
+      callId: string;
+      name: string;
+      arguments: ProtocolObject;
+      outputText: string;
+      source: string;
+      target: string;
+      startedAt: number;
+      endedAt: number;
+    },
+  ): Promise<void> {
+    const targetIdentity = identityForAgent(run, handoffCall.target, handoffCall.source);
+    const parentCallId = run.lastHandoffCallId;
+    const record = boundToolCallRecord({
+      callId: handoffCall.callId,
+      name: handoffCall.name,
+      kind: "handoff",
+      parentCallId,
+      status: "done",
+      isError: false,
+      error: null,
+      arguments: handoffCall.arguments,
+      output:
+        handoffCall.outputText === ""
+          ? []
+          : [{ type: "text", text: handoffCall.outputText }],
+      diagnostics: [] as ToolCallDiagnostic[],
+      startedAt: handoffCall.startedAt,
+      endedAt: handoffCall.endedAt,
+      durationMs: Math.max(0, handoffCall.endedAt - handoffCall.startedAt),
+      truncated: false,
+      adapter: { harness: OPENAI_HARNESS },
+      agent: targetIdentity,
+    });
+    run.lastHandoffCallId = record.callId;
+    run.agentParentCallId.set(targetIdentity.id, record.callId);
+    run.currentAgent = targetIdentity.id;
+    run.toolAgents.set(record.callId, targetIdentity.id);
+    await persistToolRecord(run, record, {
+      callId: record.callId,
+      name: record.name,
+      kind: "handoff",
+      parentCallId: record.parentCallId,
+      ...(record.agent === undefined ? {} : { agent: record.agent }),
+      status: record.status,
+      output: handoffCall.outputText,
+      elapsedMs: record.durationMs ?? undefined,
+      arguments: record.arguments,
+    });
   }
 
   async function settleSyntheticError(
@@ -1234,6 +1427,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       run.tools.set(entry.callId, {
         callId: entry.callId,
         name: entry.name,
+        ...(existing?.kind === undefined ? {} : { kind: existing.kind }),
+        ...(existing?.parentCallId === undefined ? {} : { parentCallId: existing.parentCallId }),
+        ...(existing?.agent === undefined ? {} : { agent: existing.agent }),
         status: "interrupted",
         arguments: existing?.arguments ?? entry.arguments,
         ...(existing?.output === undefined ? {} : { output: existing.output }),
@@ -1251,7 +1447,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     run.listeners.clear();
   }
 
-  function handleEvent(run: LiveRun, event: RunStreamEvent): void {
+  function handoffOutputText(item: { output?: unknown }, raw: { output?: unknown }): string {
+    const value = item.output !== undefined ? item.output : raw.output;
+    if (typeof value === "string") return value;
+    if (value === undefined || value === null) return "";
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  async function handleEvent(run: LiveRun, event: RunStreamEvent): Promise<void> {
     if (event.type === "raw_model_stream_event") {
       const data = (event as RunRawModelStreamEvent).data as unknown as Record<string, unknown>;
       if (typeof data?.delta === "string") {
@@ -1259,6 +1466,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         else if (data.type === "response.reasoning_summary_text.delta") run.thinking += data.delta;
       }
       emit(run);
+      return;
+    }
+    if (event.type === "agent_updated_stream_event") {
+      const agentName = (event as unknown as { agent?: { name?: unknown } }).agent?.name;
+      if (typeof agentName === "string" && agentName !== "") {
+        run.currentAgent = agentName;
+        identityForAgent(run, agentName);
+        emit(run);
+      }
       return;
     }
     if (event.type !== "run_item_stream_event") return;
@@ -1270,9 +1486,64 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       output?: unknown;
       name?: string;
       arguments?: string;
+      agent?: { name?: string };
+      sourceAgent?: { name?: string };
+      targetAgent?: { name?: string };
     };
-    if (item.type === "tool_call_item") {
+    if (item.type === "handoff_call_item") {
       const raw = item.rawItem as unknown as FunctionCallItem;
+      const sourceName = item.agent?.name ?? run.currentAgent;
+      const targetName =
+        run.handoffToolTargets.get(raw.name) ?? raw.name.replace(/^transfer_to_/, "");
+      const args = parseArguments(raw.arguments);
+      const startedAt = now();
+      run.handoffCalls.set(raw.callId, {
+        startedAt,
+        name: raw.name,
+        arguments: args,
+        source: sourceName,
+        target: targetName,
+      });
+      const targetIdentity = identityForAgent(run, targetName, sourceName);
+      run.tools.set(raw.callId, {
+        callId: raw.callId,
+        name: raw.name,
+        kind: "handoff",
+        parentCallId: run.lastHandoffCallId,
+        agent: targetIdentity,
+        status: "running",
+        arguments: args,
+      });
+    } else if (item.type === "handoff_output_item") {
+      const raw = item.rawItem as unknown as FunctionCallResultItem;
+      const callId = raw.callId;
+      const pending = run.handoffCalls.get(callId);
+      const sourceName = item.sourceAgent?.name ?? pending?.source ?? run.currentAgent;
+      const targetName = item.targetAgent?.name ?? pending?.target ?? sourceName;
+      const startedAt = pending?.startedAt ?? now();
+      const endedAt = now();
+      const name = raw.name ?? pending?.name ?? `transfer_to_${targetName}`;
+      const args = pending?.arguments ?? {};
+      const outputText = handoffOutputText(item, raw);
+      await settleHandoff(run, {
+        callId,
+        name,
+        arguments: args,
+        outputText,
+        source: sourceName,
+        target: targetName,
+        startedAt,
+        endedAt,
+      });
+      run.handoffCalls.delete(callId);
+      emit(run);
+      return;
+    } else if (item.type === "tool_call_item") {
+      const raw = item.rawItem as unknown as FunctionCallItem;
+      const agentName = item.agent?.name ?? run.currentAgent;
+      run.toolAgents.set(raw.callId, agentName);
+      const identity = identityForAgent(run, agentName);
+      const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
       const existing = run.tools.get(raw.callId);
       const args = normalizeCallAgentToolArguments(raw.name, parseArguments(raw.arguments));
       const info: InterruptionInfo = {
@@ -1293,6 +1564,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       run.tools.set(raw.callId, {
         callId: raw.callId,
         name: raw.name,
+        kind: "model",
+        parentCallId,
+        agent: identity,
         // Oversized arguments are rejected at the interruption before pending is published.
         status: provisional ? "interrupted" : "running",
         arguments: args,
@@ -1300,6 +1574,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       });
     } else if (item.type === "tool_approval_item") {
       const info = interruptionInfo(item);
+      const agentName = item.agent?.name ?? run.currentAgent;
+      run.toolAgents.set(info.callId, agentName);
+      const identity = identityForAgent(run, agentName);
+      const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
       if (
         config?.durablePending === true &&
         !run.decidedCallIds.has(info.callId) &&
@@ -1312,6 +1590,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       run.tools.set(info.callId, {
         callId: info.callId,
         name: info.name,
+        kind: existing?.kind ?? "model",
+        parentCallId: existing?.parentCallId ?? parentCallId,
+        agent: existing?.agent ?? identity,
         status: run.livePending.has(info.callId) ? "interrupted" : "running",
         ...(existing?.arguments === undefined ? { arguments: info.arguments } : { arguments: existing.arguments }),
         ...(existing?.output === undefined ? {} : { output: existing.output }),
@@ -1322,6 +1603,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const raw = item.rawItem as unknown as FunctionCallResultItem;
       run.livePending.delete(raw.callId);
       const existing = run.tools.get(raw.callId);
+      const agentName = item.agent?.name ?? run.toolAgents.get(raw.callId) ?? run.currentAgent;
+      const identity = identityForAgent(run, agentName);
+      const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
       // The sink settles our local tools before this event; only fill in if it did not.
       if (existing === undefined || (existing.status !== "done" && existing.status !== "error")) {
         const output =
@@ -1333,6 +1617,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         run.tools.set(raw.callId, {
           callId: raw.callId,
           name: raw.name,
+          kind: existing?.kind ?? "model",
+          parentCallId: existing?.parentCallId ?? parentCallId,
+          agent: existing?.agent ?? identity,
           status: existing?.status === "error" ? "error" : "done",
           ...(existing?.arguments === undefined ? {} : { arguments: existing.arguments }),
           ...(existing?.details === undefined ? {} : { details: existing.details }),
@@ -1560,7 +1847,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (drift !== "ok") return;
     const session = createFileSession(store.sessionFile, conversationId);
     const replay = new Map<string, ToolCallRecord>();
-    for (const toolRecord of await store.readToolRecords(record.submissionId)) {
+    const existingRecords = await store.readToolRecords(record.submissionId);
+    for (const toolRecord of existingRecords) {
       replay.set(toolRecord.callId, toolRecord);
     }
     if (signal.aborted || state !== "ready") return;
@@ -1596,6 +1884,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       return;
     }
     if (signal.aborted || state !== "ready") return;
+    restoreRunAgentState(run, restored.currentAgent?.name, existingRecords);
     const interruptions = restored.getInterruptions() as unknown[];
     const added: PendingEntry[] = [];
     let unresolved = 0;
@@ -1723,7 +2012,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     await store.ensure();
     const session = createFileSession(store.sessionFile, record.conversationId);
     const replay = new Map<string, ToolCallRecord>();
-    for (const toolRecord of await store.readToolRecords(record.submissionId)) {
+    const existingRecords = await store.readToolRecords(record.submissionId);
+    for (const toolRecord of existingRecords) {
       replay.set(toolRecord.callId, toolRecord);
     }
     const run = makeLiveRun(record);
@@ -1731,6 +2021,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     let result: StreamedRun;
     try {
       const restored = await RunState.fromString(agent, serialized);
+      restoreRunAgentState(run, restored.currentAgent?.name, existingRecords);
       result = await startStream(agent, restored, run);
     } catch (error) {
       await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
@@ -2042,6 +2333,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
           // effects remain at-least-once.
           durableResume: true,
+          handoff: "live+history",
+          agentIdentity: "live+history",
           runUsage: "final",
           configRevision: "echo",
           ...(pendingEnabled
