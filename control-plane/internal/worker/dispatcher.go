@@ -137,6 +137,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.Logger.Warn("request is not dispatchable", "request_id", id, "status", request.Status)
 		return
 	}
+	if request.CancelRequestedAt != nil {
+		d.Logger.Info("skipping queued request with cancel intent", "request_id", id)
+		d.ack(ctx, message.ID, d.Logger, "ack cancelled request")
+		return
+	}
 	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
 		return
 	}
@@ -182,10 +187,28 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			return
 		}
 	}
-	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+	// Re-read under the dispatcher's current state right before Submit so a
+	// cancel intent recorded while the Actor was waking prevents dispatch.
+	current, err := d.Store.GetRequestByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.Logger.Error("request disappeared before dispatch", "request_id", id)
+			d.ack(ctx, message.ID, d.Logger, "ack missing request message")
+			return
+		}
+		d.Logger.Error("reload request before dispatch", "request_id", id, "error", err)
+		return
+	}
+	if current.Status != "queued" || current.CancelRequestedAt != nil {
+		d.Logger.Info("request is no longer dispatchable", "request_id", id,
+			"status", current.Status, "cancel_requested", current.CancelRequestedAt != nil)
+		d.ack(ctx, message.ID, d.Logger, "ack cancelled request")
+		return
+	}
+	submission, err := runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 	if err != nil && dedicated {
 		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
-			submission, err = runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+			submission, err = runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 		} else {
 			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
 		}
@@ -195,11 +218,88 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		return
 	}
 	if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
+		if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
+			return
+		}
 		d.recordError(ctx, message, request, "other", fmt.Errorf("record admission: %w", err))
 		return
 	}
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
+	}
+}
+
+// handleAdmissionRace handles a failed MarkAdmitted after the Actor already
+// accepted a submission. If the request became terminal or received cancel
+// intent while Submit was in flight, the new runtime run is cancelled
+// best-effort and the stream message is ACKed so no orphan run remains.
+func (d *Dispatcher) handleAdmissionRace(ctx context.Context, runtime actor.Runtime,
+	id uuid.UUID, message stream.Message, submission actor.Submission, logger *slog.Logger) bool {
+	current, err := d.Store.GetRequestByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.cancelOrphanRuntime(ctx, runtime, submission.SubmissionID, "dispatch_cancelled", logger)
+			logger.Warn("request disappeared during dispatch; cancelled orphan runtime run",
+				"submission_id", submission.SubmissionID)
+			d.ack(ctx, message.ID, d.Logger, "ack cancelled raced request")
+			return true
+		}
+		return false
+	}
+	if current.Status == "admitted" && current.ActorSubmissionID != nil &&
+		*current.ActorSubmissionID == submission.SubmissionID {
+		d.ack(ctx, message.ID, d.Logger, "ack admitted raced request")
+		return true
+	}
+	if current.Status != "completed" && current.Status != "failed" && current.CancelRequestedAt == nil {
+		return false
+	}
+	reason := "dispatch_cancelled"
+	if current.CancelReason != nil && *current.CancelReason != "" {
+		reason = *current.CancelReason
+	}
+	d.cancelOrphanRuntime(ctx, runtime, submission.SubmissionID, reason, logger)
+	logger.Warn("admission race with terminal/cancel intent; cancelled orphan runtime run",
+		"status", current.Status, "cancel_requested", current.CancelRequestedAt != nil,
+		"submission_id", submission.SubmissionID)
+	d.ack(ctx, message.ID, d.Logger, "ack cancelled raced request")
+	return true
+}
+
+func (d *Dispatcher) cancelOrphanRuntime(ctx context.Context, runtime actor.Runtime,
+	submissionID int64, reason string, logger *slog.Logger) {
+	cancelRuntime, ok := runtime.(actor.CancelRuntime)
+	if !ok {
+		logger.Warn("resolved runtime does not expose cancel for orphan run", "submission_id", submissionID)
+		return
+	}
+	runes := []rune(reason)
+	if len(runes) > 200 {
+		reason = string(runes[:200])
+	}
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if _, err := cancelRuntime.Cancel(ctx, submissionID, reason); err == nil {
+			return
+		} else {
+			lastErr = err
+		}
+		if attempt == maxAttempts || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logger.Warn("cancel of orphan runtime run interrupted", "submission_id", submissionID, "attempt", attempt, "error", lastErr)
+			return
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() == nil {
+		logger.Warn("cancel of orphan runtime run failed after retries", "submission_id", submissionID,
+			"attempts", maxAttempts, "error", lastErr)
 	}
 }
 

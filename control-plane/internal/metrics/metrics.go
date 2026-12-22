@@ -33,6 +33,10 @@ type Metrics struct {
 	DispatchFailures *prometheus.CounterVec
 	DispatchDeferred *prometheus.CounterVec
 
+	WaitDeliveries *prometheus.CounterVec
+	WaitTimeouts   prometheus.Counter
+	WaitCancels    *prometheus.CounterVec
+
 	ProvisionTotal             *prometheus.CounterVec
 	ProvisionDuration          prometheus.Histogram
 	AggregateResumeTotal       *prometheus.CounterVec
@@ -82,6 +86,18 @@ func New() *Metrics {
 			Name: "vela_dispatch_deferred_total",
 			Help: "Total dispatcher attempts deferred for retry by reason.",
 		}, []string{"reason"}),
+		WaitDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_wait_delivery_total",
+			Help: "Total wait delivery attempts by low-cardinality result.",
+		}, []string{"result"}),
+		WaitTimeouts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_wait_timeouts_total",
+			Help: "Total open waits expired by the timeout scanner.",
+		}),
+		WaitCancels: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_wait_cancel_total",
+			Help: "Total cancel-intent processing outcomes by low-cardinality result.",
+		}, []string{"result"}),
 		ProvisionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_provision_total",
 			Help: "Total dedicated actor provisioning outcomes.",
@@ -138,6 +154,9 @@ func New() *Metrics {
 		m.DispatchAttempts,
 		m.DispatchFailures,
 		m.DispatchDeferred,
+		m.WaitDeliveries,
+		m.WaitTimeouts,
+		m.WaitCancels,
 		m.ProvisionTotal,
 		m.ProvisionDuration,
 		m.AggregateResumeTotal,
@@ -170,6 +189,12 @@ func (m *Metrics) initSeries() {
 	for _, reason := range []string{"resolve", "ready", "admission", "resume", "other"} {
 		m.DispatchFailures.WithLabelValues(reason)
 		m.DispatchDeferred.WithLabelValues(reason)
+	}
+	for _, result := range []string{"accepted", "retry", "void", "cleared"} {
+		m.WaitDeliveries.WithLabelValues(result)
+	}
+	for _, result := range []string{"cancelled", "accepted", "retry", "unconfirmed"} {
+		m.WaitCancels.WithLabelValues(result)
 	}
 	for _, outcome := range []string{"success", "failed", "quota", "capacity", "timeout"} {
 		m.ProvisionTotal.WithLabelValues(outcome)
@@ -284,6 +309,16 @@ func IncDispatchFailure(reason string) {
 
 func IncDispatchDeferred(reason string) {
 	Default().DispatchDeferred.WithLabelValues(normalizeOneOf(reason, "resolve", "ready", "admission", "resume", "other")).Inc()
+}
+
+func IncWaitDelivery(result string) {
+	Default().WaitDeliveries.WithLabelValues(normalizeOneOf(result, "accepted", "retry", "void", "cleared")).Inc()
+}
+
+func IncWaitTimeout() { Default().WaitTimeouts.Inc() }
+
+func IncWaitCancel(result string) {
+	Default().WaitCancels.WithLabelValues(normalizeOneOf(result, "cancelled", "accepted", "retry", "unconfirmed")).Inc()
 }
 
 func ObserveProvision(outcome string, duration time.Duration) {

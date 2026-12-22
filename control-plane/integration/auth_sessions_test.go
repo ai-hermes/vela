@@ -19,6 +19,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/api"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/ai-hermes/vela/control-plane/migrations"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -861,8 +862,8 @@ func TestConsoleSessionsMigrationCurrentVersion(t *testing.T) {
 	if err := env.conn.QueryRow(env.ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("schema version = %d, want 14", version)
+	if version != migrations.Version {
+		t.Fatalf("schema version = %d, want %d", version, migrations.Version)
 	}
 	var table *string
 	if err := env.conn.QueryRow(env.ctx, `SELECT to_regclass('vela.console_sessions')::text`).Scan(&table); err != nil {

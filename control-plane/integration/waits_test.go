@@ -814,8 +814,8 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 		t.Fatal(err)
 	}
 	var version int
-	if err := conn.QueryRow(ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil || version != 14 {
-		t.Fatalf("schema version = %d err=%v, want 14", version, err)
+	if err := conn.QueryRow(ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil || version != migrations.Version {
+		t.Fatalf("schema version = %d err=%v, want %d", version, err, migrations.Version)
 	}
 	var origin string
 	var callDepth int

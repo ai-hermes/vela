@@ -137,6 +137,13 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	locked, err := lockWaitRequestColumn(ctx, q, id)
+	if err != nil {
+		return false, fmt.Errorf("lock request for accept wait %s: %w", id, err)
+	}
+	if !locked {
+		return false, nil
+	}
 	requestUUID, err := q.AcceptWait(ctx, db.AcceptWaitParams{ID: id, ClaimGen: claimGen})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -151,6 +158,28 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("commit accept wait: %w", err)
+	}
+	return true, nil
+}
+
+// lockWaitRequestColumn locks a wait's owning request row (if any) before the
+// wait row is written, matching ObserveRequest/SettleRequest lock ordering.
+func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID) (bool, error) {
+	wait, err := q.GetWait(ctx, waitID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !wait.RequestUUID.Valid {
+		return true, nil
+	}
+	if _, err := q.GetRequestForWaitUpdate(ctx, wait.RequestUUID.UUID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
 	}
 	return true, nil
 }
@@ -191,6 +220,16 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	}
 	if input.Status == "completed" && request.Status != "admitted" {
 		return fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
+	}
+	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
+		input.Status = "failed"
+		input.Result = json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`)
+		input.LastError = "wait_delivery_failed"
+	}
+	if request.ParentWaitID.Valid && request.ParentRequestID.Valid {
+		if _, err := q.GetRequestForWaitUpdate(ctx, request.ParentRequestID.UUID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
+		}
 	}
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
@@ -269,6 +308,12 @@ func (s *Store) ResolveWait(ctx context.Context, params domain.ResolveWaitParams
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	if _, err := q.GetRequestForWaitUpdate(ctx, params.RequestUUID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock request for wait resolution: %w", err)
+	}
 	rows, err := q.ResolveWait(ctx, db.ResolveWaitParams{
 		ID: params.ID, RequestUUID: params.RequestUUID,
 		ResolutionKind: params.ResolutionKind, ResolutionSource: params.ResolutionSource,
@@ -316,6 +361,21 @@ func (s *Store) VoidWait(ctx context.Context, id uuid.UUID, source string) (bool
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	wait, err := q.GetWait(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load wait for void: %w", err)
+	}
+	if wait.RequestUUID.Valid {
+		if _, err := q.GetRequestForWaitUpdate(ctx, wait.RequestUUID.UUID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, nil
+			}
+			return false, fmt.Errorf("lock request for voided wait: %w", err)
+		}
+	}
 	rows, err := q.VoidWait(ctx, db.VoidWaitParams{ID: id, ResolutionSource: source})
 	if err != nil {
 		return false, fmt.Errorf("void wait: %w", err)
@@ -323,8 +383,10 @@ func (s *Store) VoidWait(ctx context.Context, id uuid.UUID, source string) (bool
 	if rows == 0 {
 		return false, nil
 	}
-	if err := touchRequestForWait(ctx, q, id); err != nil {
-		return false, fmt.Errorf("touch request for voided wait: %w", err)
+	if wait.RequestUUID.Valid {
+		if _, err := q.TouchRequestUpdatedAt(ctx, wait.RequestUUID.UUID); err != nil {
+			return false, fmt.Errorf("touch request for voided wait: %w", err)
+		}
 	}
 	if err := cancelWaitChild(ctx, q, id, "parent_wait_void"); err != nil {
 		return false, fmt.Errorf("cancel child of voided wait: %w", err)
@@ -345,6 +407,21 @@ func (s *Store) CleanupWait(ctx context.Context, id uuid.UUID) (bool, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	wait, err := q.GetWait(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load wait for cleanup: %w", err)
+	}
+	if wait.RequestUUID.Valid {
+		if _, err := q.GetRequestForWaitUpdate(ctx, wait.RequestUUID.UUID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, nil
+			}
+			return false, fmt.Errorf("lock request for cleaned wait: %w", err)
+		}
+	}
 	rows, err := q.CleanupWait(ctx, id)
 	if err != nil {
 		return false, fmt.Errorf("cleanup wait: %w", err)
@@ -352,8 +429,10 @@ func (s *Store) CleanupWait(ctx context.Context, id uuid.UUID) (bool, error) {
 	if rows == 0 {
 		return false, nil
 	}
-	if err := touchRequestForWait(ctx, q, id); err != nil {
-		return false, fmt.Errorf("touch request for cleaned wait: %w", err)
+	if wait.RequestUUID.Valid {
+		if _, err := q.TouchRequestUpdatedAt(ctx, wait.RequestUUID.UUID); err != nil {
+			return false, fmt.Errorf("touch request for cleaned wait: %w", err)
+		}
 	}
 	if err := cancelWaitChild(ctx, q, id, "parent_wait_void"); err != nil {
 		return false, fmt.Errorf("cancel child of cleaned wait: %w", err)

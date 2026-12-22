@@ -12,7 +12,8 @@ import (
 
 const getRequestForWaitUpdate = `-- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
-       cancel_requested_at, parent_request_id, parent_wait_id, last_error
+       cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
+       parent_request_id, parent_wait_id, last_error
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE
@@ -27,6 +28,10 @@ type GetRequestForWaitUpdateRow struct {
 	RuntimeState      pgtype.Text        `json:"runtime_state"`
 	RuntimeObservedAt pgtype.Timestamptz `json:"runtime_observed_at"`
 	CancelRequestedAt pgtype.Timestamptz `json:"cancel_requested_at"`
+	CancelReason      pgtype.Text        `json:"cancel_reason"`
+	CancelAttempts    int32              `json:"cancel_attempts"`
+	CancelClaimGen    int64              `json:"cancel_claim_gen"`
+	CancelAcceptedAt  pgtype.Timestamptz `json:"cancel_accepted_at"`
 	ParentRequestID   uuid.NullUUID      `json:"parent_request_id"`
 	ParentWaitID      uuid.NullUUID      `json:"parent_wait_id"`
 	LastError         pgtype.Text        `json:"last_error"`
@@ -44,6 +49,10 @@ func (q *Queries) GetRequestForWaitUpdate(ctx context.Context, id uuid.UUID) (Ge
 		&i.RuntimeState,
 		&i.RuntimeObservedAt,
 		&i.CancelRequestedAt,
+		&i.CancelReason,
+		&i.CancelAttempts,
+		&i.CancelClaimGen,
+		&i.CancelAcceptedAt,
 		&i.ParentRequestID,
 		&i.ParentWaitID,
 		&i.LastError,
@@ -178,6 +187,9 @@ const acceptWait = `-- name: AcceptWait :one
 UPDATE vela.request_waits
 SET state = 'accepted',
     accepted_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_error = NULL,
     updated_at = clock_timestamp()
 WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
 RETURNING request_uuid
@@ -411,6 +423,7 @@ SET status = $2,
     result = $3,
     last_error = $4,
     dispatch_next_attempt_at = NULL,
+    cancel_next_attempt_at = NULL,
     updated_at = clock_timestamp()
 WHERE id = $1 AND status IN ('queued', 'admitted')
 `

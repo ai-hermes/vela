@@ -48,6 +48,21 @@ type Config struct {
 	FailedRetryBase        time.Duration
 	FailedRetryMax         time.Duration
 	SuspendPrepareTimeout  time.Duration
+	// Wait delivery, timeout scanner, and canceler loops.
+	WaitDeliveryInterval    time.Duration
+	WaitDeliveryBatch       int
+	WaitDeliveryLease       time.Duration
+	WaitDeliveryMaxAttempts int
+	WaitDeliveryRetryBase   time.Duration
+	WaitDeliveryRetryMax    time.Duration
+	WaitTimeoutInterval     time.Duration
+	WaitTimeoutBatch        int
+	CancelInterval          time.Duration
+	CancelBatch             int
+	CancelLease             time.Duration
+	CancelMaxAttempts       int
+	CancelRetryBase         time.Duration
+	CancelRetryMax          time.Duration
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
@@ -115,6 +130,15 @@ func Load() (Config, error) {
 		FailedRetryBase:       duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
 		FailedRetryMax:        duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
 		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
+		WaitDeliveryInterval:  duration("CONTROL_WAIT_DELIVERY_INTERVAL", time.Second),
+		WaitDeliveryLease:     duration("CONTROL_WAIT_DELIVERY_LEASE", 30*time.Second),
+		WaitDeliveryRetryBase: duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
+		WaitDeliveryRetryMax:  duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
+		WaitTimeoutInterval:   duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
+		CancelInterval:        duration("CONTROL_CANCEL_INTERVAL", time.Second),
+		CancelLease:           duration("CONTROL_CANCEL_LEASE", 30*time.Second),
+		CancelRetryBase:       duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
+		CancelRetryMax:        duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
 		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
 	}
 	var err error
@@ -151,6 +175,26 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.DatabaseMaxConns, err = positiveInt("CONTROL_DB_MAX_CONNS", 16)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WaitDeliveryBatch, err = positiveInt("CONTROL_WAIT_DELIVERY_BATCH", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WaitDeliveryMaxAttempts, err = positiveInt("CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.WaitTimeoutBatch, err = positiveInt("CONTROL_WAIT_TIMEOUT_BATCH", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CancelBatch, err = positiveInt("CONTROL_CANCEL_BATCH", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CancelMaxAttempts, err = positiveInt("CONTROL_CANCEL_MAX_ATTEMPTS", 5)
 	if err != nil {
 		return Config{}, err
 	}
@@ -213,6 +257,12 @@ func Load() (Config, error) {
 	}
 	if cfg.FailedRetryMax < cfg.FailedRetryBase {
 		cfg.FailedRetryMax = cfg.FailedRetryBase
+	}
+	if cfg.WaitDeliveryRetryMax < cfg.WaitDeliveryRetryBase {
+		cfg.WaitDeliveryRetryMax = cfg.WaitDeliveryRetryBase
+	}
+	if cfg.CancelRetryMax < cfg.CancelRetryBase {
+		cfg.CancelRetryMax = cfg.CancelRetryBase
 	}
 	switch cfg.Mode {
 	case "all", "api", "relay", "dispatcher", "reconciler", "migrate":

@@ -96,6 +96,42 @@ SQL uses generated `sqlc` queries over `pgx/v5`; transactions use `WithTx`.
 docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.27.0 generate
 ```
 
+### Wait delivery, timeouts, and cancellation (v2 §4)
+
+The `reconciler`/`all` modes run the wait delivery, timeout scanner, and
+cancellation worker loops. They share PostgreSQL row locks with request
+observation/settlement (request row first, then wait row) and claim work per
+item so a slow item cannot expire later items' leases.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `CONTROL_WAIT_DEFAULT_TTL` | `168h` | Default wait deadline TTL |
+| `CONTROL_WAIT_TTL_<KIND>` | — | Per-kind wait TTL override (e.g. `CONTROL_WAIT_TTL_TOOL_APPROVAL`) |
+| `CONTROL_WAIT_DELIVERY_INTERVAL` | `1s` | Deliverer poll interval |
+| `CONTROL_WAIT_DELIVERY_BATCH` | `20` | Max waits delivered per pass (claimed/leased per item) |
+| `CONTROL_WAIT_DELIVERY_LEASE` | `30s` | Per-item delivery claim lease |
+| `CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS` | `5` | Retry cap before permanent delivery failure voids the wait and records `wait_delivery_failed` cancel intent; 409 conflicts are re-checked via runtime GET and never voided solely by this cap |
+| `CONTROL_WAIT_DELIVERY_RETRY_BASE` | `2s` | Delivery exponential backoff base |
+| `CONTROL_WAIT_DELIVERY_RETRY_MAX` | `1m` | Delivery backoff cap |
+| `CONTROL_WAIT_TIMEOUT_INTERVAL` | `1s` | Timeout scanner poll interval |
+| `CONTROL_WAIT_TIMEOUT_BATCH` | `50` | Max open waits expired per pass (per-item transactions) |
+| `CONTROL_CANCEL_INTERVAL` | `1s` | Canceler poll interval |
+| `CONTROL_CANCEL_BATCH` | `20` | Max cancel-intent requests processed per pass (claimed/leased per item) |
+| `CONTROL_CANCEL_LEASE` | `30s` | Per-item admitted-cancel claim lease |
+| `CONTROL_CANCEL_MAX_ATTEMPTS` | `5` | Failure attempt cap before `failed(cancel_unconfirmed)`; accepted/settled runtime cancels are recorded with `cancel_accepted_at` and never retried or counted as failures |
+| `CONTROL_CANCEL_RETRY_BASE` | `5s` | Cancel failure backoff base |
+| `CONTROL_CANCEL_RETRY_MAX` | `1m` | Cancel failure backoff cap |
+
+Decision notes: `/input` target-missing 404 (`pending input not found`) clears
+the wait without canceling the request; submission-missing 404 is permanent
+and records `wait_delivery_failed`. 409 conflicts check runtime `GET
+/submissions/:id`: target still pending → capped retry without max-attempt
+void; target gone → clear wait without cancel intent; GET failure → retry.
+When the request cancel reason is `wait_delivery_failed`, its final
+`SettleRequest` result is `failed` with reason `wait_delivery_failed` (Q7).
+Metrics: `vela_wait_delivery_total{result}`, `vela_wait_timeouts_total`,
+`vela_wait_cancel_total{result}`.
+
 ## Authentication and APIs
 
 Machine clients use `Authorization: Bearer <token>` on every `/v1` and

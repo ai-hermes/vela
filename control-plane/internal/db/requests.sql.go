@@ -13,7 +13,7 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -39,6 +39,12 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.AggregateID,
 		&i.DispatchAttempts,
 		&i.DispatchNextAttemptAt,
+		&i.CancelRequestedAt,
+		&i.CancelReason,
+		&i.CancelAttempts,
+		&i.CancelNextAttemptAt,
+		&i.CancelClaimGen,
+		&i.CancelAcceptedAt,
 	)
 	return i, err
 }

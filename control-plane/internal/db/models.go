@@ -82,6 +82,10 @@ type VelaAgentRequest struct {
 	RuntimeObservedAt     pgtype.Timestamptz      `json:"runtime_observed_at"`
 	CancelRequestedAt     pgtype.Timestamptz      `json:"cancel_requested_at"`
 	CancelReason          pgtype.Text             `json:"cancel_reason"`
+	CancelAttempts        int32                   `json:"cancel_attempts"`
+	CancelNextAttemptAt   pgtype.Timestamptz      `json:"cancel_next_attempt_at"`
+	CancelClaimGen        int64                   `json:"cancel_claim_gen"`
+	CancelAcceptedAt      pgtype.Timestamptz      `json:"cancel_accepted_at"`
 }
 
 type VelaRequestWait struct {

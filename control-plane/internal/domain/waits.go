@@ -72,6 +72,44 @@ type ResolveWaitParams struct {
 	ResolvedBy       *string
 }
 
+// WaitClaim is one due wait claimed by a deliverer with its claim generation.
+type WaitClaim struct {
+	Wait     RequestWait
+	ClaimGen int64
+}
+
+// ExpiredWait identifies one open wait resolved by the timeout scanner so the
+// worker can audit it without exposing its resolution payload.
+type ExpiredWait struct {
+	ID             uuid.UUID
+	TenantID       string
+	AgentID        uuid.UUID
+	RequestUUID    *uuid.UUID
+	ChildRequestID *uuid.UUID
+	Kind           string
+	Name           *string
+	PendingID      *string
+}
+
+// SettledCancellation identifies a queued request settled directly by the
+// canceler.
+type SettledCancellation struct {
+	ID                uuid.UUID
+	TenantID          string
+	AgentID           uuid.UUID
+	ActorSubmissionID *int64
+	CancelReason      *string
+}
+
+// CancelClaim is one admitted request claimed by the canceler with its attempt
+// generation (cancel_attempts after increment).
+type CancelClaim struct {
+	Request  Request
+	ClaimGen int64
+	// Attempt is the number of failure attempts recorded before this claim.
+	Attempt int
+}
+
 // RequestWait is the control-plane view of vela.request_waits.
 type RequestWait struct {
 	ID               uuid.UUID

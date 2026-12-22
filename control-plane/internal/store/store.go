@@ -446,5 +446,23 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 		value := row.DispatchNextAttemptAt.Time
 		request.DispatchNextAttemptAt = &value
 	}
+	if row.CancelRequestedAt.Valid {
+		value := row.CancelRequestedAt.Time
+		request.CancelRequestedAt = &value
+	}
+	if row.CancelReason.Valid {
+		value := row.CancelReason.String
+		request.CancelReason = &value
+	}
+	request.CancelAttempts = int(row.CancelAttempts)
+	if row.CancelNextAttemptAt.Valid {
+		value := row.CancelNextAttemptAt.Time
+		request.CancelNextAttemptAt = &value
+	}
+	request.CancelClaimGen = row.CancelClaimGen
+	if row.CancelAcceptedAt.Valid {
+		value := row.CancelAcceptedAt.Time
+		request.CancelAcceptedAt = &value
+	}
 	return request
 }

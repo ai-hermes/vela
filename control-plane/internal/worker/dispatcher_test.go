@@ -312,6 +312,7 @@ type dispatchStoreStub struct {
 	binding        domain.Binding
 	admitted       bool
 	admissionError error
+	onMarkAdmitted func()
 	getError       error
 	failureError   error
 	lastError      string
@@ -336,8 +337,14 @@ func (s *dispatchStoreStub) GetBinding(_ context.Context, id uuid.UUID) (domain.
 }
 
 func (s *dispatchStoreStub) MarkAdmitted(context.Context, uuid.UUID, int64) error {
+	if s.onMarkAdmitted != nil {
+		s.onMarkAdmitted()
+	}
 	if s.admissionError != nil {
 		return s.admissionError
+	}
+	if s.request.Status != "queued" && s.request.Status != "admitted" {
+		return errors.New("request cannot accept submission")
 	}
 	s.admitted = true
 	s.request.Status = "admitted"
@@ -390,6 +397,9 @@ type actorStub struct {
 	submitError     error
 	submitCalls     int
 	lastAggregateID string
+	cancelCalls     []int64
+	cancelReasons   []string
+	cancelFailures  int
 }
 
 func (a *actorStub) Ready(context.Context) error { return a.readyError }
@@ -401,4 +411,125 @@ func (a *actorStub) Submit(_ context.Context, _ string, _ string, aggregateID st
 	a.submitCalls++
 	a.lastAggregateID = aggregateID
 	return a.submission, a.submitError
+}
+func (a *actorStub) Cancel(_ context.Context, submissionID int64, reason string) (actor.CancelResult, error) {
+	a.cancelCalls = append(a.cancelCalls, submissionID)
+	a.cancelReasons = append(a.cancelReasons, reason)
+	if a.cancelFailures > 0 {
+		a.cancelFailures--
+		return actor.CancelResult{}, errors.New("temporary cancel failure")
+	}
+	return actor.CancelResult{State: "aborted"}, nil
+}
+
+func TestDispatcherSkipsQueuedRequestWithCancelIntent(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", CancelRequestedAt: &now,
+	}}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 1, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 0 || store.admitted || store.dispatchCalls != 0 {
+		t.Fatal("cancelled queued request was dispatched")
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("cancelled queued message was not ACKed: %#v", queue.acks)
+	}
+}
+
+type cancelRaceDispatchStore struct {
+	*dispatchStoreStub
+	calls  int
+	second domain.Request
+}
+
+func (s *cancelRaceDispatchStore) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Request, error) {
+	s.calls++
+	if s.calls >= 2 {
+		return s.second, nil
+	}
+	return s.dispatchStoreStub.GetRequestByID(ctx, id)
+}
+
+func TestDispatcherRechecksCancelIntentBeforeSubmit(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	base := &dispatchStoreStub{request: domain.Request{ID: id, RequestID: "same", Status: "queued"}}
+	store := &cancelRaceDispatchStore{
+		dispatchStoreStub: base,
+		second:            domain.Request{ID: id, RequestID: "same", Status: "queued", CancelRequestedAt: &now},
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 1, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 0 || base.admitted || base.dispatchCalls != 0 {
+		t.Fatal("request cancelled while waking was still submitted")
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("cancelled raced message was not ACKed: %#v", queue.acks)
+	}
+}
+
+func TestDispatcherCancelsOrphanRuntimeRunWhenAdmissionRacesCancel(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	reason := "wait_delivery_failed"
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", Prompt: "hello",
+	}}
+	store.onMarkAdmitted = func() {
+		store.request.Status = "failed"
+		store.request.CancelRequestedAt = &now
+		store.request.CancelReason = &reason
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 77, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 1 {
+		t.Fatalf("submit calls = %d, want 1", runtime.submitCalls)
+	}
+	if len(runtime.cancelCalls) != 1 || runtime.cancelCalls[0] != 77 ||
+		runtime.cancelReasons[0] != "wait_delivery_failed" {
+		t.Fatalf("orphan runtime cancel = %v reasons=%v, want submission 77 wait_delivery_failed",
+			runtime.cancelCalls, runtime.cancelReasons)
+	}
+	if store.dispatchCalls != 0 || store.failed {
+		t.Fatalf("raced request recorded dispatch failure/settlement: calls=%d failed=%v", store.dispatchCalls, store.failed)
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("raced message was not ACKed: %#v", queue.acks)
+	}
+}
+
+func TestDispatcherRetriesOrphanRuntimeCancel(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", Prompt: "hello",
+	}}
+	store.onMarkAdmitted = func() {
+		store.request.Status = "failed"
+		store.request.CancelRequestedAt = &now
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{
+		submission: actor.Submission{SubmissionID: 88, RequestID: "same"}, cancelFailures: 1,
+	}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if len(runtime.cancelCalls) != 2 || runtime.cancelCalls[0] != 88 || runtime.cancelCalls[1] != 88 {
+		t.Fatalf("orphan runtime cancel retries = %v, want two attempts", runtime.cancelCalls)
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("raced message was not ACKed: %#v", queue.acks)
+	}
 }
