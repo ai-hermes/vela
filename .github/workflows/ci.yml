@@ -25,6 +25,7 @@ jobs:
       console: ${{ steps.scope.outputs.console }}
       studio: ${{ steps.scope.outputs.studio }}
       control_plane: ${{ steps.scope.outputs.control_plane }}
+      python_sdk: ${{ steps.scope.outputs.python_sdk }}
       images: ${{ steps.scope.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +53,9 @@ jobs:
             control_plane:
               - 'control-plane/**'
               - '!**/*.md'
+            python_sdk:
+              - 'sdk/python/**'
+              - '!**/*.md'
 
       # Manual runs and edits to this workflow run every job.
       - name: Resolve job scope
@@ -62,6 +66,7 @@ jobs:
           CONSOLE: ${{ steps.filter.outputs.console }}
           STUDIO: ${{ steps.filter.outputs.studio }}
           CONTROL_PLANE: ${{ steps.filter.outputs.control_plane }}
+          PYTHON_SDK: ${{ steps.filter.outputs.python_sdk }}
         run: |
           set -euo pipefail
           modules=()
@@ -75,6 +80,7 @@ jobs:
           }
           pick runtime runtime "$RUNTIME"
           pick control_plane control-plane "$CONTROL_PLANE"
+          pick python_sdk python-sdk "$PYTHON_SDK"
           pick console console "$CONSOLE"
           pick studio studio "$STUDIO"
           images=$(jq -cn '$ARGS.positional' --args ${modules[@]+"${modules[@]}"})
@@ -132,6 +138,27 @@ jobs:
         run: node --test --test-concurrency=1 tck/test/*.test.mjs
         env:
           TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
+
+  python-sdk:
+    name: Python SDK (compile, unittest)
+    needs: changes
+    if: needs.changes.outputs.python_sdk == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile package
+        run: python3 -m compileall -q vela_runtime_sdk
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
 
   console:
     name: Console (build, typecheck, test)
