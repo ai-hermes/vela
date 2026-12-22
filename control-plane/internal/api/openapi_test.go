@@ -55,6 +55,8 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 		"PendingInput", "InputRequest", "InputResponse", "EventRequest", "EventResponse",
 		"PermissionDelta", "PolicyHook", "PolicyHookCreate", "PolicyHookUpdate", "PolicyHookResponse",
 		"PolicyHooksResponse", "PolicyHookTestResponse", "PolicyDecisionRequest", "PolicyDecisionResponse",
+		"Artifact", "ArtifactCreate", "ArtifactUploadIntent", "ArtifactDownloadIntent",
+		"ArtifactResponse", "ArtifactUploadResponse", "ArtifactDownloadResponse", "ArtifactListResponse",
 	} {
 		if _, ok := schemas[schema]; !ok {
 			t.Errorf("missing schema %q", schema)
@@ -112,6 +114,11 @@ func TestOpenAPICoversRouterRoutes(t *testing.T) {
 		"/admin/v1/tenants/{tenantId}/policy-hooks/{hookId}":                                     {"get", "patch", "delete"},
 		"/admin/v1/tenants/{tenantId}/policy-hooks/{hookId}/test":                                {"post"},
 		"/v1/policy-decisions/{id}":                                                              {"post"},
+		"/v1/artifacts":                                                                          {"get", "post"},
+		"/v1/artifacts/{id}":                                                                     {"get", "delete"},
+		"/v1/artifacts/{id}/download-url":                                                        {"get"},
+		"/v1/artifacts/upload/{token}":                                                           {"put"},
+		"/v1/artifacts/download/{token}":                                                         {"get", "head"},
 	}
 	for path, methods := range required {
 		item, ok := spec.Paths[path]

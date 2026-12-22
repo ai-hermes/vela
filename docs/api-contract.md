@@ -605,6 +605,66 @@ observed from runtime is resolved immediately as `error
 {code:"unsupported"}` with `resolution_source:"runtime"` rather than staying
 open forever.
 
+### New: artifacts (presigned upload/download)
+
+Additive tenant-scoped artifact API (full protocol, token scheme, storage,
+security and configuration: `docs/artifacts.md`). Tenant bearer key or
+`vela_tenant_session` cookie (admin token/admin session rejected with `401`);
+cookie writes (`POST`/`DELETE`) require `X-CSRF-Token`. Artifacts are scoped to
+the tenant only (no `agentId` binding) and are not automatically attached to
+requests. Runtime Protocol v2 §7.2 decision L is unchanged: runtime `GET`
+does not expose `artifacts` and `features.artifacts` remains undeclared.
+
+| Method / path | Auth | Behavior |
+| --- | --- | --- |
+| `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create pending artifact + presigned upload URL (`201`) |
+| `GET /v1/artifacts?limit=&cursor=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[...],"nextCursor":...}`) |
+| `GET /v1/artifacts/:id` | tenant bearer/cookie | Metadata (`404` unknown/cross-tenant/deleted) |
+| `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | Soft-delete + remove object (`204`, idempotent) |
+| `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue presigned download URL (`200`) |
+| `PUT /v1/artifacts/upload/:token` | HMAC token | Presigned upload (one-shot, bounded, digest/size verified) |
+| `GET`/`HEAD /v1/artifacts/download/:token` | HMAC token | Presigned download (`Content-Disposition: attachment`, no Range) |
+
+Create body is strict JSON (unknown fields `400`); all fields optional:
+
+```json
+{ "name": "report.pdf", "mediaType": "application/pdf", "size": 182044, "digest": "sha256:..." }
+```
+
+- `name` ≤255 runes/no control chars; `mediaType` printable ASCII
+  `type/subtype` ≤255 bytes (not an allow-list); `size` `1..CONTROL_ARTIFACT_MAX_BYTES`
+  (default 64 MiB); `digest` `sha256:<64 lowercase hex>`. Reference
+  serialization ≤2 KiB.
+- Response `201`:
+  `{"artifact": Artifact, "upload": {"url": "/v1/artifacts/upload/<token>", "method": "PUT", "expiresAt": ...}}`.
+  `Artifact` fields: `id`, `tenantId`, optional `name`/`mediaType`/`size`/`digest`,
+  `uri` (`vela-artifact://artifacts/<escaped-tenant>/<id>`, stable, no token or
+  storage path), `state` (`pending|uploaded|expired|deleted`), `createdAt`,
+  `updatedAt`, `uploadExpiresAt`, optional `uploadedAt`/`deletedAt`. The
+  metadata is a valid Runtime Protocol v2 §7.2 `ArtifactRef`.
+- Download intent returns
+  `{"artifact": Artifact, "download": {"url": "/v1/artifacts/download/<token>", "method": "GET", "expiresAt": ...}}`.
+  Pending → `409`, expired → `410`, unknown/cross-tenant/deleted → `404`.
+- Presigned URLs are control-plane-origin-relative and authenticated by an
+  HMAC-SHA256 token (`op` `put`/`get`, tenant, artifact UUID, expiry, key
+  version) rather than tenant bearer/cookie/CSRF. Tokens are shared-key
+  verifiable across API replicas; invalid/tampered/expired tokens → `401`.
+- Upload: bounded by `CONTROL_ARTIFACT_MAX_BYTES` (`413` oversize), empty → `400`,
+  declared size/digest mismatch → `400`, already uploaded/replay → `409`,
+  expired → `410`; atomic temp-file staging + finalize; one-shot.
+- Download: `Content-Type` (or `application/octet-stream`), `Content-Length`,
+  safe `Content-Disposition: attachment`, `Cache-Control: private, no-store`;
+  range not supported; `HEAD` same headers without body.
+- Signing key `CONTROL_ARTIFACT_SIGNING_KEY` is optional: absent → API starts
+  but all `/v1/artifacts*` endpoints return `503`; malformed configured key
+  fails startup. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
+  `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS`; URL TTL via
+  `CONTROL_ARTIFACT_URL_TTL` (default `15m`); storage root via
+  `CONTROL_ARTIFACT_DIR` (default `/var/lib/vela/artifacts`).
+- Audit events `artifact.create|upload|download_url|download|delete` contain
+  safe identifiers only (never tokens/URLs/storage keys/object bytes/names).
+  Metrics: `vela_artifact_operations_total{operation,result}`.
+
 ### New: admin lists
 
 ```

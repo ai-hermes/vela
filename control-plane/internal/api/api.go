@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
@@ -131,6 +132,9 @@ type API struct {
 	// headers are honored for client IP extraction. Empty (nil) trusts no
 	// proxy, so X-Forwarded-For cannot spoof the rate-limit bucket key.
 	TrustedProxies []string
+	// Artifacts backs presigned artifact upload/download and metadata APIs.
+	// When nil all /v1/artifacts endpoints fail closed with 503.
+	Artifacts *artifacts.Service
 }
 
 func (a API) Router() http.Handler { return a.engine() }
@@ -147,6 +151,12 @@ func (a API) engine() *gin.Engine {
 	router.Use(a.hardening())
 	router.Use(a.metrics().GinMiddleware())
 	router.Use(func(c *gin.Context) {
+		// Presigned artifact uploads are bounded by the artifact service's
+		// configured max object size instead of the small JSON body limit.
+		if c.FullPath() == "/v1/artifacts/upload/:token" {
+			c.Next()
+			return
+		}
 		limit := int64(70 << 10)
 		if c.FullPath() == "/v1/requests/:id/input" {
 			limit = 320 << 10
@@ -184,6 +194,16 @@ func (a API) engine() *gin.Engine {
 	v1.POST("/requests/:id/input", a.inputRequest)
 	v1.POST("/events", a.postEvent)
 	v1.GET("/requests/:id/events", a.events)
+	v1.POST("/artifacts", a.createArtifact)
+	v1.GET("/artifacts", a.listArtifacts)
+	v1.GET("/artifacts/:id", a.getArtifact)
+	v1.DELETE("/artifacts/:id", a.deleteArtifact)
+	v1.GET("/artifacts/:id/download-url", a.downloadArtifactURL)
+	// Presigned URLs are authenticated by their HMAC token, not by tenant
+	// bearer/cookie credentials or CSRF; keep them outside the /v1 auth group.
+	router.PUT("/v1/artifacts/upload/:token", a.uploadArtifact)
+	router.GET("/v1/artifacts/download/:token", a.downloadArtifact)
+	router.HEAD("/v1/artifacts/download/:token", a.downloadArtifact)
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
 	admin.POST("/tenants", a.createTenant)
 	admin.GET("/tenants", a.listTenants)
