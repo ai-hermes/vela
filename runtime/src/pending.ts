@@ -45,6 +45,11 @@ import {
   type ProtocolJson,
   type ProtocolObject,
 } from "./protocol.js";
+import {
+  normalizeCallAgentArguments,
+  renderResultOutputText,
+  validateResultInputArtifacts,
+} from "./artifacts.js";
 
 /** Signal kind/value for a pending decision, delivered under key `approval` or `resolution`. */
 export const PENDING_INPUT_SIGNAL_NAME = "vela.pending-input";
@@ -180,16 +185,6 @@ function errorResult(code: string, message: string): ToolExecutionResult {
     output: [{ type: "text", text: `${code}: ${message}` }],
     diagnostics: [{ severity: "error", code, message }],
   };
-}
-
-function renderOutput(output: unknown): string {
-  if (typeof output === "string") return output;
-  try {
-    const serialized = JSON.stringify(output);
-    return serialized === undefined ? "null" : serialized;
-  } catch {
-    return String(output);
-  }
 }
 
 function ownerFromLive(live: Readonly<{ run?: { inputs?: readonly number[] } }> | undefined): number | null {
@@ -372,7 +367,11 @@ async function pendingFromRecord(
     };
   }
   const inner = isPlainObject(checkpoint.checkpoint) ? checkpoint.checkpoint as Record<string, unknown> : {};
-  const args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
+  let args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
+  if (pendingKind === "subagent_call") {
+    const checked = normalizeCallAgentArguments(args);
+    if (checked.normalizedArguments !== undefined) args = checked.normalizedArguments;
+  }
   const input = record.input;
   const callId = callIdFromTaskInput(input);
   const name = pendingKind === "subagent_call"
@@ -584,8 +583,18 @@ async function parkForResolution(
   context: Context,
   pendingKind: "subagent_call" | "event",
 ): Promise<ToolExecutionResult | ToolPark> {
+  let effectiveArgs = args;
+  if (pendingKind === "subagent_call") {
+    const checked = normalizeCallAgentArguments(args);
+    if (checked.error !== undefined) {
+      return errorResult("invalid_artifacts", checked.error);
+    }
+    if (checked.normalizedArguments !== undefined) {
+      effectiveArgs = checked.normalizedArguments;
+    }
+  }
   const limit = pendingArgumentsMaxBytes(pendingKind);
-  if (utf8Bytes(args) > limit) {
+  if (utf8Bytes(effectiveArgs) > limit) {
     return errorResult(
       "arguments_too_large",
       `${pendingKind === "subagent_call" ? CALL_AGENT_TOOL_NAME : WAIT_FOR_EVENT_TOOL_NAME} arguments exceed ${limit} bytes`,
@@ -600,7 +609,13 @@ async function parkForResolution(
       if (!Object.hasOwn(payload, "output")) {
         return errorResult("invalid_result", "result payload is missing output");
       }
-      return { output: [{ type: "text", text: renderOutput(payload.output) }] };
+      const checked = validateResultInputArtifacts(payload);
+      if (checked.error !== undefined) {
+        return errorResult("invalid_artifacts", checked.error);
+      }
+      return {
+        output: [{ type: "text", text: renderResultOutputText(payload.output, checked.artifacts) }],
+      };
     }
     if (value.kind === "error") {
       const payload = isPlainObject(value.payload) ? value.payload : {};

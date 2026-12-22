@@ -20,7 +20,7 @@ never imports runtime or adapter source code, so any adapter can be checked with
   dynamically) with call tracking and `waitForCalls`. Both adapters point at it via
   `VELA_LLM_BASE_URL`.
 - **Process restart / env overrides** — `startRuntime(adapter, { env, script })` accepts
-  per-target environment overrides: groups 3/4/5/6 enable `VELA_DURABLE_PENDING=1` (and
+  per-target environment overrides: groups 3/4/5/6/8 enable `VELA_DURABLE_PENDING=1` (and
   `VELA_APPROVAL_TOOLS=bash` for groups 3/5), while groups 1/2/9 run the default-off runtime.
   Its `restart()` cleanly stops the child with graceful `SIGTERM` and starts a new process against
   the same database schema, state directory, workspace and mock model (simulating suspend/wake;
@@ -35,7 +35,7 @@ never imports runtime or adapter source code, so any adapter can be checked with
 
 ## Case groups
 
-Currently implemented (v2 §10.3 items 1–6 and 9):
+Currently implemented (v2 §10.3 items 1–6, 8 and 9):
 
 | File | Group | Coverage |
 | --- | --- | --- |
@@ -45,11 +45,13 @@ Currently implemented (v2 §10.3 items 1–6 and 9):
 | `test/subagent-event.test.mjs` | 4 — subagent_call / event | `call_agent` and `wait_for_event` pending shapes; `result`/`error` injection reaches the model and continues; parallel pending decided independently and remains `interrupted` until all resolved; oversized arguments fail as a tool error without exposing pending; gated on `subagentCalls` / `eventWaits` (verifies tools are not registered when absent) |
 | `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/message.test.mjs` | 6 — Input / message (`kind:"message"`) | capability-gated on `features.inputInjection`; when enabled: busy `steer`/`followUp`, busy `reject` 409 without queueing, `createdSubmissionId` returned for busy `followUp` and idle non-terminal new runs (with GET answer/progress visibility), terminal `done`/`unanswered` rejected with 409 (with and without target), omitted-mode/default `followUp` normalization and idempotency replay/conflict, unknown target 404, non-clarification target 400, message without target does not implicitly resolve pending, and approval payloads still work; when absent/false: asserts honest capability and clear `400`/`501` rejection |
-| `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
+| `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; default-off runtime asserts no pending capabilities (including `artifacts`) are declared; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
+| `test/fields.test.mjs` | 8 — Reserved fields (`usage`/`config`/`artifacts`) | capability-gated `runUsage` shape on terminal GET (per-model required fields, optional unknown counters omitted, reported counters may be 0); `config` echo and duplicate-`requestId` idempotency (no override/409), with an explicit skip for the `verify` branch when only `"echo"` is advertised; per decision L, asserts `features.artifacts` is absent/false and GET never exposes `artifacts`; `artifacts` validation (`/input kind:"result"` >64 items / >2 KiB item / unknown artifact or payload field / missing uri → 400), valid result refs accepted and reach the model (model free text is not parsed as refs), `call_agent` fixed schema + permissive argument validation (extra item fields dropped without failure, invalid bounds fail without parking); runs with `VELA_DURABLE_PENDING=1` in spawned mode so `/input` and `call_agent` are available and the artifacts subtests actually run (not skipped) |
 
-Future groups (7 handoff, 8 reserved fields) will be added as
-`test/*.test.mjs` modules using the same `lib/` helpers, gated on the capabilities declared by
-`/capabilities`.
+Future group 7 (handoff) will be added as a `test/*.test.mjs` module using the same `lib/`
+helpers, gated on the capabilities declared by `/capabilities`. Group 8 runs its spawned targets
+with `VELA_DURABLE_PENDING=1` (default-off pending capability honesty, including the always-absent
+`features.artifacts`, remains covered by groups 1/2/9).
 
 Built-in adapters do not expose a spec-defined tool that produces a `clarification` pending, so
 group 6 covers unknown-target `404` and non-clarification-target `400` validation black-box; the
@@ -87,9 +89,9 @@ spawned mode for full acceptance including the mock-model cases.
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
 temp `VELA_WORKSPACE_ROOT`, mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL`/`VELA_LLM_API_KEY`.
 Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process. Groups
-3/4/5/6 pass `VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the
-per-target `env` option; groups 1/2/9 do not, so they cover default-off capabilities and their
-scripted `bash` calls run without approval. In group 6, `pi-durable` declares
+3/4/5/6/8 pass `VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the
+per-target `env` option; groups 1/2/9 do not, so they cover default-off capabilities (including
+honest absence of `features.artifacts`) and their scripted `bash` calls run without approval. In group 6, `pi-durable` declares
 `inputInjection:"steer+followUp"` and runs the message cases; `openai-agents` omits
 `inputInjection` and the group verifies its honest `400` rejection.
 

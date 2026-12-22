@@ -59,6 +59,10 @@ import {
   type ToolCallRecord,
 } from "../../protocol.js";
 import {
+  normalizeCallAgentArguments,
+  validateResultInputArtifacts,
+} from "../../artifacts.js";
+import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
   MIN_TOOL_PAGE_LIMIT,
@@ -302,8 +306,13 @@ function interruptionInfo(item: unknown): InterruptionInfo {
     callId,
     name,
     kind: pendingKindForTool(name),
-    arguments: parseArguments(rawArgs),
+    arguments: normalizeCallAgentToolArguments(name, parseArguments(rawArgs)),
   };
+}
+
+function normalizeCallAgentToolArguments(name: string, args: ProtocolObject): ProtocolObject {
+  if (name !== CALL_AGENT_TOOL_NAME) return args;
+  return normalizeCallAgentArguments(args).normalizedArguments ?? args;
 }
 
 function withinPendingArgumentsLimit(info: InterruptionInfo): boolean {
@@ -1265,7 +1274,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (item.type === "tool_call_item") {
       const raw = item.rawItem as unknown as FunctionCallItem;
       const existing = run.tools.get(raw.callId);
-      const args = parseArguments(raw.arguments);
+      const args = normalizeCallAgentToolArguments(raw.name, parseArguments(raw.arguments));
       const info: InterruptionInfo = {
         callId: raw.callId,
         name: raw.name,
@@ -1372,6 +1381,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         return;
       }
       const withInfo = interruptions.map((item) => ({ item, info: interruptionInfo(item) }));
+      const badArtifacts = withInfo.filter(({ info }) =>
+        info.name === CALL_AGENT_TOOL_NAME && normalizeCallAgentArguments(info.arguments).error !== undefined,
+      );
+      if (badArtifacts.length > 0) {
+        for (const { item, info } of badArtifacts) {
+          const message = normalizeCallAgentArguments(info.arguments).error ?? "invalid call_agent artifacts";
+          await settleSyntheticError(run, info.callId, info.name, info.arguments, "invalid_artifacts", message);
+          result.state.reject(item, { message: JSON.stringify({ error: { code: "invalid_artifacts", message } }) });
+        }
+        result = await startStream(agent, result.state as unknown as RunState<unknown, Agent>, run);
+        continue;
+      }
       const oversized = withInfo.filter(
         ({ info }) => serializedArgumentBytes(info.arguments) > pendingArgumentsLimit(info.kind),
       );
@@ -1911,6 +1932,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const store = conversationStore(conversationId);
         const record = await store.findBySubmissionId(submissionId);
         if (!record) throw new NotFoundError();
+        if (request.kind === "result") {
+          const checked = validateResultInputArtifacts(request.payload);
+          if (checked.error !== undefined) throw new BadRequestError(checked.error);
+        }
         const rawTarget = (request as { target?: unknown }).target;
         const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
         const digest = inputDigest(target, request.kind, request.payload);
@@ -2235,6 +2260,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
       const statusRecord: SubmissionStatus = { ...record };
+      // Decision L: GET never exposes top-level artifacts (also strips any legacy stored field).
+      delete (statusRecord as unknown as Record<string, unknown>).artifacts;
       if (isTerminalStatus(record.status)) return statusRecord;
       let unresolved: ReturnType<typeof unresolvedPending> = [];
       if (durablePendingActive()) {

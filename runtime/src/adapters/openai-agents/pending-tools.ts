@@ -15,6 +15,11 @@ import {
   type ToolCallContent,
   type ToolCallRecord,
 } from "../../protocol.js";
+import {
+  normalizeCallAgentArguments,
+  renderResultOutputText,
+  validateResultInputArtifacts,
+} from "../../artifacts.js";
 import type { PendingDecision } from "./pending.js";
 import type { CapturedToolCall } from "./types.js";
 
@@ -42,15 +47,6 @@ function outputText(parts: readonly ToolCallContent[]): string {
   let text = "";
   for (const part of parts) if (part.type === "text") text += part.text;
   return text;
-}
-
-function serializeOutput(output: ProtocolJson): string {
-  if (typeof output === "string") return output;
-  try {
-    return JSON.stringify(output) ?? "null";
-  } catch {
-    return "null";
-  }
 }
 
 function decisionPayload(decision: PendingDecision): Record<string, unknown> {
@@ -83,7 +79,10 @@ export function createNeutralTools(options: CreateNeutralToolsOptions): Function
           `${name}:local`;
         const prior = options.replay?.get(callId);
         if (isSettled(prior)) return outputText(prior.output);
-        const args = plainArguments(input);
+        let args = plainArguments(input);
+        if (name === CALL_AGENT_TOOL_NAME) {
+          args = normalizeCallAgentArguments(args).normalizedArguments ?? args;
+        }
         const startedAt = now();
         const decision = options.injections.get(callId);
         let text: string;
@@ -96,8 +95,15 @@ export function createNeutralTools(options: CreateNeutralToolsOptions): Function
           error = message;
         } else if (decision.kind === "result") {
           const payload = decisionPayload(decision);
-          const output = payload.output as ProtocolJson;
-          text = serializeOutput(output);
+          const checked = validateResultInputArtifacts(payload);
+          if (checked.error !== undefined) {
+            text = errorText("invalid_artifacts", checked.error);
+            isError = true;
+            error = checked.error;
+          } else {
+            const output = payload.output as ProtocolJson;
+            text = renderResultOutputText(output, checked.artifacts);
+          }
         } else if (decision.kind === "error") {
           const payload = decisionPayload(decision);
           const code = typeof payload.code === "string" && payload.code !== "" ? payload.code : "error";

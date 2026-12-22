@@ -1457,6 +1457,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
   assert.equal("inputInjection" in defaultAdapter.capabilities().features, false);
+  assert.equal("artifacts" in defaultAdapter.capabilities().features, false);
 
   const enabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1468,6 +1469,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
   assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
   assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
+  assert.equal("artifacts" in enabledAdapter.capabilities().features, false);
   assert.equal("inputInjection" in enabledAdapter.capabilities().features, false);
 
   const disabledAdapter = createOpenAIHarnessAdapter({
@@ -1482,6 +1484,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
   assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
   assert.equal("inputInjection" in disabledAdapter.capabilities().features, false);
+  assert.equal("artifacts" in disabledAdapter.capabilities().features, false);
   assert.throws(
     () => createOpenAIHarnessAdapter({
       baseURL: "http://127.0.0.1:1/v1",
@@ -1745,6 +1748,158 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     await terminate(child, "SIGTERM").catch(async () => {
       if (child.exitCode === null) await terminate(child, "SIGKILL");
     });
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("artifacts: result passthrough, call_agent normalization and GET omission", async () => {
+  const marker = `oa-art-${Date.now()}`;
+  const inputArtifacts = [{
+    uri: `s3://bucket/${marker}/input.txt`,
+    mediaType: "text/plain",
+    extra: "dropped",
+  }];
+  const normalizedInputArtifacts = [{ uri: inputArtifacts[0]!.uri, mediaType: "text/plain" }];
+  const resultArtifacts = [{
+    uri: `s3://bucket/${marker}/report.pdf`,
+    mediaType: "application/pdf",
+    name: "report.pdf",
+    size: 1234,
+    digest: "sha256:abc",
+  }];
+  const outputMarker = `result-${marker}`;
+  const freeTextArtifact = `s3://bucket/${marker}/free-text.pdf`;
+  const mock = await createMockModelServer((call) => {
+    if (call.index === 1) {
+      return {
+        toolCalls: [{
+          id: `call_art_${marker}`,
+          name: "call_agent",
+          arguments: { agent: "analyst", prompt: `make ${marker}`, artifacts: inputArtifacts },
+        }],
+      };
+    }
+    if (call.index === 2) {
+      const text = JSON.stringify(call.body.messages ?? []);
+      return {
+        text: text.includes(outputMarker) && text.includes(resultArtifacts[0]!.uri)
+          ? `artifacts-seen-${marker}`
+          : `artifacts-missing-${marker}`,
+      };
+    }
+    if (call.index === 3) {
+      return {
+        toolCalls: [{
+          id: `call_bad_${marker}`,
+          name: "call_agent",
+          arguments: {
+            agent: "analyst",
+            prompt: "bad artifacts",
+            artifacts: [{ uri: `s3://bucket/${"a".repeat(2200)}` }],
+          },
+        }],
+      };
+    }
+    if (call.index === 4) {
+      const text = JSON.stringify(call.body.messages ?? []);
+      return {
+        text: text.includes("invalid_artifacts")
+          ? `bad-artifacts-seen-${marker}`
+          : `bad-artifacts-missing-${marker}`,
+      };
+    }
+    return { text: JSON.stringify({ answer: "free text", artifacts: [{ uri: freeTextArtifact }] }) };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-artifacts-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    assert.equal("artifacts" in adapter.capabilities().features, false);
+    await adapter.open();
+    const { submissionId } = await adapter.submit(`artifacts-${marker}`, "produce artifacts");
+    const pending = await waitPending(adapter, submissionId);
+    const target = pending.pendingInputs![0]!;
+    assert.equal(target.kind, "subagent_call");
+    assert.deepEqual(target.arguments, {
+      agent: "analyst",
+      prompt: `make ${marker}`,
+      artifacts: normalizedInputArtifacts,
+    });
+    assert.equal("artifacts" in pending, false);
+
+    const invalidPayloads: Array<[string, unknown]> = [
+      ["too-many", Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` }))],
+      ["oversize", [{ uri: `s3://bucket/${"a".repeat(2200)}` }]],
+      ["unknown-field", [{ uri: "s3://bucket/x", extra: true }]],
+      ["missing-uri", [{}]],
+    ];
+    for (const [label, artifacts] of invalidPayloads) {
+      await assert.rejects(
+        () =>
+          adapter.input(submissionId, {
+            idempotencyKey: `invalid-${label}-${marker}`,
+            kind: "result",
+            target: target.id,
+            payload: { output: "x", artifacts: artifacts as never },
+          }),
+        (error: unknown) => {
+          assert.equal((error as { status?: number }).status, 400, label);
+          assert.match((error as Error).message, /artifacts/, label);
+          return true;
+        },
+      );
+    }
+    const stillPending = await adapter.status(submissionId);
+    assert.equal("artifacts" in stillPending, false);
+    assert.deepEqual(stillPending.pendingInputs?.map((item) => item.id), [target.id]);
+
+    const body = {
+      idempotencyKey: `result-${marker}`,
+      kind: "result" as const,
+      target: target.id,
+      payload: { output: { answer: outputMarker }, artifacts: resultArtifacts },
+    };
+    const accepted = await adapter.input(submissionId, body);
+    assert.deepEqual(accepted, { inputId: `in_${target.id}` });
+    assert.deepEqual(await adapter.input(submissionId, body), accepted);
+
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.equal(done.answer, `artifacts-seen-${marker}`);
+    assert.equal("artifacts" in done, false, "GET must never expose artifacts");
+    const resumedMessages = JSON.stringify(mock.calls[1]?.body?.messages ?? []);
+    assert.match(resumedMessages, new RegExp(outputMarker));
+    assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
+    const tools = await adapter.toolCalls(submissionId, 50);
+    const toolRecord = tools.tools.find((record) => record.callId === `call_art_${marker}`);
+    assert.ok(toolRecord);
+    assert.match(JSON.stringify(toolRecord.output), new RegExp(resultArtifacts[0]!.uri));
+
+    // Invalid call_agent artifacts return a tool error without parking.
+    const bad = await adapter.submit(`bad-artifacts-${marker}`, "invalid call_agent artifacts");
+    const badDone = await waitTerminal(adapter, bad.submissionId);
+    assert.equal(badDone.status, "done");
+    assert.equal(badDone.answer, `bad-artifacts-seen-${marker}`);
+    assert.equal("pendingInputs" in badDone, false);
+    assert.equal("artifacts" in badDone, false);
+    const badTools = await adapter.toolCalls(bad.submissionId, 50);
+    const badRecord = badTools.tools.find((entry) => entry.callId === `call_bad_${marker}`);
+    assert.ok(badRecord);
+    assert.equal(badRecord.isError, true);
+    assert.match(JSON.stringify(badRecord.output), /invalid_artifacts/);
+
+    // Model free text JSON that looks like artifact refs is never parsed into artifacts.
+    const free = await adapter.submit(`free-text-${marker}`, "emit free text");
+    const freeDone = await waitTerminal(adapter, free.submissionId);
+    assert.equal(freeDone.status, "done");
+    assert.equal("artifacts" in freeDone, false);
+    assert.ok((freeDone.answer ?? "").includes(freeTextArtifact));
+  } finally {
+    await adapter.close();
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
     await rm(stateRoot, { recursive: true, force: true });

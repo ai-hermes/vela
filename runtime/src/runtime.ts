@@ -49,6 +49,7 @@ import {
   DEFAULT_MESSAGE_MODE,
   messageInputId,
 } from "./pending.js";
+import { validateResultInputArtifacts } from "./artifacts.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
@@ -1110,6 +1111,10 @@ export class AgentRuntime {
       const sub = await h.submission(id as SubmissionId, ctx);
       if (!sub) throw new HttpError(404, "submission not found");
       const record = await sub.status(ctx);
+      if (request.kind === "result") {
+        const checked = validateResultInputArtifacts(request.payload);
+        if (checked.error !== undefined) throw new HttpError(400, checked.error);
+      }
       const digest = pendingInputDigest(request.target, request.kind, request.payload);
       const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
       const receipts = receiptDoc?.receipts ?? {};
