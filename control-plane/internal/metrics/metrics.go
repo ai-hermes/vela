@@ -37,6 +37,9 @@ type Metrics struct {
 	WaitTimeouts   prometheus.Counter
 	WaitCancels    *prometheus.CounterVec
 
+	PolicyEvaluations *prometheus.CounterVec
+	PolicyDecisions   *prometheus.CounterVec
+
 	ProvisionTotal             *prometheus.CounterVec
 	ProvisionDuration          prometheus.Histogram
 	AggregateResumeTotal       *prometheus.CounterVec
@@ -98,6 +101,14 @@ func New() *Metrics {
 			Name: "vela_wait_cancel_total",
 			Help: "Total cancel-intent processing outcomes by low-cardinality result.",
 		}, []string{"result"}),
+		PolicyEvaluations: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_policy_evaluations_total",
+			Help: "Total policy hook evaluations by low-cardinality outcome.",
+		}, []string{"result"}),
+		PolicyDecisions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_policy_decisions_total",
+			Help: "Total policy decision outcomes by low-cardinality decision.",
+		}, []string{"decision"}),
 		ProvisionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_provision_total",
 			Help: "Total dedicated actor provisioning outcomes.",
@@ -157,6 +168,8 @@ func New() *Metrics {
 		m.WaitDeliveries,
 		m.WaitTimeouts,
 		m.WaitCancels,
+		m.PolicyEvaluations,
+		m.PolicyDecisions,
 		m.ProvisionTotal,
 		m.ProvisionDuration,
 		m.AggregateResumeTotal,
@@ -195,6 +208,12 @@ func (m *Metrics) initSeries() {
 	}
 	for _, result := range []string{"cancelled", "accepted", "retry", "unconfirmed"} {
 		m.WaitCancels.WithLabelValues(result)
+	}
+	for _, result := range []string{"allow", "deny", "pending", "error", "timeout"} {
+		m.PolicyEvaluations.WithLabelValues(result)
+	}
+	for _, decision := range []string{"allow", "deny", "timeout", "rejected"} {
+		m.PolicyDecisions.WithLabelValues(decision)
 	}
 	for _, outcome := range []string{"success", "failed", "quota", "capacity", "timeout"} {
 		m.ProvisionTotal.WithLabelValues(outcome)
@@ -319,6 +338,14 @@ func IncWaitTimeout() { Default().WaitTimeouts.Inc() }
 
 func IncWaitCancel(result string) {
 	Default().WaitCancels.WithLabelValues(normalizeOneOf(result, "cancelled", "accepted", "retry", "unconfirmed")).Inc()
+}
+
+func IncPolicyEvaluation(result string) {
+	Default().PolicyEvaluations.WithLabelValues(normalizeOneOf(result, "allow", "deny", "pending", "error", "timeout")).Inc()
+}
+
+func IncPolicyDecision(decision string) {
+	Default().PolicyDecisions.WithLabelValues(normalizeOneOf(decision, "allow", "deny", "timeout", "rejected")).Inc()
 }
 
 func ObserveProvision(outcome string, duration time.Duration) {

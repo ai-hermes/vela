@@ -210,9 +210,17 @@ WITH target AS (
 )
 UPDATE vela.request_waits w
 SET state = 'resolved',
-    resolution_kind = CASE WHEN t.timer_fires THEN 'result' ELSE 'error' END,
-    resolution_source = CASE WHEN t.timer_fires THEN 'timer' ELSE 'timeout' END,
-    resolution = CASE WHEN t.timer_fires THEN jsonb_build_object(
+    resolution_kind = CASE
+        WHEN w.subject_type = 'policy_decision' THEN 'deny'
+        WHEN t.timer_fires THEN 'result' ELSE 'error' END,
+    resolution_source = CASE
+        WHEN w.subject_type = 'policy_decision' THEN 'timeout'
+        WHEN t.timer_fires THEN 'timer' ELSE 'timeout' END,
+    resolution = CASE
+        WHEN w.subject_type = 'policy_decision' THEN
+            COALESCE(w.resolution, '{}'::jsonb) || jsonb_build_object('decision', jsonb_build_object(
+                'decision', 'deny', 'reason', 'policy_timeout', 'source', 'timeout'))
+        WHEN t.timer_fires THEN jsonb_build_object(
         'output', jsonb_build_object('source', 'timer', 'firedAt',
             to_char(t.deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
         ELSE $2::jsonb END,

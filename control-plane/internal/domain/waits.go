@@ -206,6 +206,12 @@ type TenantInputParams struct {
 	ResolvedBy     string
 	Owner          string
 	Lease          time.Duration
+	// QueueOnly resolves the wait and inserts the receipt in the queued state
+	// without claiming it for immediate delivery (policy-allow continuation).
+	QueueOnly bool
+	// ReceiptID, when non-zero, is used for the inserted receipt id (stable
+	// policy action id for policy continuations).
+	ReceiptID uuid.UUID
 }
 
 // TenantInputResult is either a receipt replay (Receipt populated) or a
@@ -262,6 +268,12 @@ type MessageInputPrepareParams struct {
 	RequestHash    string
 	Owner          string
 	Lease          time.Duration
+	// QueueOnly inserts the queued receipt without claiming it for immediate
+	// delivery (policy-allow continuation).
+	QueueOnly bool
+	// ReceiptID, when non-zero, is used for the inserted receipt id (stable
+	// policy action id for policy continuations).
+	ReceiptID uuid.UUID
 }
 
 // MessageInputPrepareResult is either a receipt replay or a freshly claimed

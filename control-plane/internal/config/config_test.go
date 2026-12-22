@@ -1,15 +1,25 @@
 package config
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
 )
 
+func testPolicySecretKey(fill byte) string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = fill
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
 func loadDefaults(t *testing.T) Config {
 	t.Helper()
 	t.Setenv("CONTROL_MODE", "api")
 	t.Setenv("CONTROL_ADMIN_TOKEN", strings.Repeat("a", 32))
+	t.Setenv("CONTROL_POLICY_SECRET_KEY", testPolicySecretKey(1))
 	t.Setenv("CONTROL_ACTOR_PROFILES_FILE", "/tmp/profiles.json")
 	cfg, err := Load()
 	if err != nil {
@@ -370,5 +380,58 @@ func TestSkillRegistryAllowlistAndCredentialsConfig(t *testing.T) {
 	}
 	if cfg.SkillCredentialsFile != "/tmp/credentials.json" || cfg.SkillCredentials == "" {
 		t.Fatalf("credentials config = %q / %q", cfg.SkillCredentialsFile, cfg.SkillCredentials)
+	}
+}
+
+func TestPolicySecretKeyAndAllowlistConfig(t *testing.T) {
+	t.Setenv("CONTROL_MODE", "api")
+	t.Setenv("CONTROL_ADMIN_TOKEN", strings.Repeat("a", 32))
+	t.Setenv("CONTROL_ACTOR_PROFILES_FILE", "/tmp/profiles.json")
+	t.Setenv("CONTROL_POLICY_SECRET_KEY", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("missing CONTROL_POLICY_SECRET_KEY accepted")
+	}
+	for _, invalid := range []string{"short", strings.Repeat("z", 64), base64.StdEncoding.EncodeToString(make([]byte, 31))} {
+		t.Setenv("CONTROL_POLICY_SECRET_KEY", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid CONTROL_POLICY_SECRET_KEY %q accepted", invalid)
+		}
+	}
+	// Hex 32-byte key and previous rotation key.
+	t.Setenv("CONTROL_POLICY_SECRET_KEY", strings.Repeat("ab", 32))
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS", testPolicySecretKey(1))
+	t.Setenv("CONTROL_POLICY_ALLOWLIST", "internal.example.com, 10.0.0.5:8443")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PolicySecretKeyVersion != 2 {
+		t.Fatalf("default rotation version = %d, want 2", cfg.PolicySecretKeyVersion)
+	}
+	if len(cfg.PolicyAllowlist) != 2 || cfg.PolicyAllowlist[0] != "internal.example.com" || cfg.PolicyAllowlist[1] != "10.0.0.5:8443" {
+		t.Fatalf("allowlist = %#v", cfg.PolicyAllowlist)
+	}
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "3")
+	cfg, err = Load()
+	if err != nil || cfg.PolicySecretKeyVersion != 3 {
+		t.Fatalf("explicit version cfg=%+v err=%v", cfg, err)
+	}
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "1")
+	if _, err := Load(); err == nil {
+		t.Fatal("previous key with version 1 accepted")
+	}
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "nope")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid version accepted")
+	}
+	// migrate mode does not require the API encryption key.
+	t.Setenv("CONTROL_MODE", "migrate")
+	t.Setenv("CONTROL_POLICY_SECRET_KEY", "")
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS", "")
+	t.Setenv("CONTROL_POLICY_SECRET_KEY_VERSION", "")
+	t.Setenv("CONTROL_DATABASE_URL", "postgresql://u:p@localhost/vela?sslmode=disable")
+	t.Setenv("CONTROL_ALLOW_INSECURE_PG", "1")
+	if _, err := Load(); err != nil {
+		t.Fatalf("migrate mode should not require policy key: %v", err)
 	}
 }

@@ -207,7 +207,7 @@ func TestResolutionHandlerRegistryPlaceholdersUnsupported(t *testing.T) {
 	if _, ok := handlers["submission_input"]; !ok {
 		t.Fatal("submission_input handler not registered")
 	}
-	for _, subject := range []string{"config_revision", "policy_decision", "unknown"} {
+	for _, subject := range []string{"config_revision", "unknown"} {
 		handler, ok := handlers[subject]
 		if !ok {
 			if subject != "unknown" {
@@ -483,4 +483,85 @@ type okResolutionHandler struct{}
 
 func (okResolutionHandler) Deliver(context.Context, domain.RequestWait, domain.Request) error {
 	return nil
+}
+
+type policyFailureStore struct {
+	claim            domain.WaitClaim
+	policyVoidCalls  int
+	policyVoidStatus int
+	genericVoidCalls int
+	lastError        string
+}
+
+func (s *policyFailureStore) ClaimDueWaits(context.Context, string, time.Duration, int) ([]domain.WaitClaim, error) {
+	if s.claim.Wait.ID == uuid.Nil {
+		return nil, nil
+	}
+	claim := s.claim
+	s.claim.Wait.ID = uuid.Nil
+	return []domain.WaitClaim{claim}, nil
+}
+func (s *policyFailureStore) AcceptWait(context.Context, uuid.UUID, int64) (bool, error) {
+	return false, nil
+}
+func (s *policyFailureStore) RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
+	return true, nil
+}
+func (s *policyFailureStore) RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
+	return true, nil
+}
+func (s *policyFailureStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
+	s.genericVoidCalls++
+	return true, nil
+}
+func (s *policyFailureStore) VoidWaitDeliveryStatus(context.Context, uuid.UUID, int64, int, string, string) (bool, error) {
+	s.genericVoidCalls++
+	return true, nil
+}
+func (s *policyFailureStore) ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error) {
+	return false, nil
+}
+func (s *policyFailureStore) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
+	return domain.Request{Status: "admitted"}, nil
+}
+func (s *policyFailureStore) VoidPolicyDecisionDelivery(_ context.Context, _ uuid.UUID, _ int64, status int, lastError string) (bool, error) {
+	s.policyVoidCalls++
+	s.policyVoidStatus = status
+	s.lastError = lastError
+	return true, nil
+}
+
+type failingResolutionHandler struct{ err error }
+
+func (h failingResolutionHandler) Deliver(context.Context, domain.RequestWait, domain.Request) error {
+	return h.err
+}
+
+func TestPolicyContinuationRetryExhaustionUsesPolicyFailurePath(t *testing.T) {
+	now := time.Now()
+	requestID := uuid.New()
+	store := &policyFailureStore{claim: domain.WaitClaim{
+		Wait: domain.RequestWait{
+			ID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+			SubjectType: "policy_decision", Kind: "policy", State: "delivering",
+			RequestUUID: &requestID,
+		},
+		ClaimGen: 2,
+	}}
+	deliverer := &WaitDeliverer{
+		Store: store,
+		Handlers: ResolutionHandlers{
+			"policy_decision": failingResolutionHandler{err: errors.New("temporary continuation failure")},
+		},
+		MaxAttempts: 1, Batch: 1, RetryBase: time.Second, RetryMax: time.Minute, Now: func() time.Time { return now },
+	}
+	if err := deliverer.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.policyVoidCalls != 1 || store.genericVoidCalls != 0 {
+		t.Fatalf("policy void calls=%d generic void calls=%d", store.policyVoidCalls, store.genericVoidCalls)
+	}
+	if store.policyVoidStatus != 503 || store.lastError == "" {
+		t.Fatalf("policy void status=%d lastError=%q", store.policyVoidStatus, store.lastError)
+	}
 }

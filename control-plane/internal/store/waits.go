@@ -177,6 +177,13 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	waitRow, err := q.GetWait(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("load wait for accept %s: %w", id, err)
+	}
 	locked, err := lockWaitRequestColumn(ctx, q, id)
 	if err != nil {
 		return false, fmt.Errorf("lock request for accept wait %s: %w", id, err)
@@ -199,7 +206,15 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	if _, err := q.AcceptWaitReceipt(ctx, id); err != nil {
 		return false, fmt.Errorf("accept tenant input receipt for wait %s: %w", id, err)
 	}
-	if accepted && requestUUID.Valid {
+	if accepted && waitRow.SubjectType == "policy_decision" {
+		// Policy decision waits are internal control-plane waits, not runtime
+		// input: do not clear the request's runtime observation state, and
+		// clear the stored action/decision immediately (I4).
+		if _, err := q.CleanupWait(ctx, id); err != nil {
+			return false, fmt.Errorf("cleanup policy wait %s: %w", id, err)
+		}
+	}
+	if accepted && requestUUID.Valid && waitRow.SubjectType != "policy_decision" {
 		if _, err := q.MarkRequestAccepted(ctx, requestUUID.UUID); err != nil {
 			return false, fmt.Errorf("mark request accepted for wait %s: %w", id, err)
 		}

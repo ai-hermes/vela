@@ -670,6 +670,23 @@ func (q *Queries) GetSubmissionWaitByPending(ctx context.Context, arg GetSubmiss
 	return i, err
 }
 
+const lookupSubmissionWaitByPending = `-- name: LookupSubmissionWaitByPending :one
+SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submission_id,
+       pending_id, kind, name, call_id, display, route, state, deadline_at,
+       resolution_kind, resolution_source, resolution, resolution_key, resolution_hash,
+       resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen,
+       lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status,
+       created_at, updated_at, resolved_at, accepted_at, cleared_at
+FROM vela.request_waits
+WHERE tenant_id = $1 AND request_uuid = $2 AND pending_id = $3
+  AND subject_type = 'submission_input'
+`
+
+func (q *Queries) LookupSubmissionWaitByPending(ctx context.Context, arg GetSubmissionWaitByPendingParams) (VelaRequestWait, error) {
+	row := q.db.QueryRow(ctx, lookupSubmissionWaitByPending, arg.TenantID, arg.RequestUUID, arg.PendingID)
+	return scanWait(row)
+}
+
 const claimWaitByID = `-- name: ClaimWaitByID :one
 UPDATE vela.request_waits
 SET state = 'delivering',
@@ -721,7 +738,8 @@ func (q *Queries) ReopenWaitUserInput(ctx context.Context, arg ReopenWaitUserInp
 const requestHasOpenWait = `-- name: RequestHasOpenWait :one
 SELECT EXISTS (
     SELECT 1 FROM vela.request_waits
-    WHERE tenant_id = $1 AND request_uuid = $2 AND state = 'open'
+    WHERE tenant_id = $1 AND request_uuid = $2
+      AND subject_type = 'submission_input' AND state = 'open'
 )::boolean
 `
 
@@ -778,7 +796,8 @@ func (q *Queries) ListOpenSubmissionWaits(ctx context.Context, arg ListOpenSubmi
 const listRequestWaiting = `-- name: ListRequestWaiting :many
 SELECT DISTINCT request_uuid
 FROM vela.request_waits
-WHERE tenant_id = $1 AND request_uuid = ANY($2::uuid[]) AND state = 'open'
+WHERE tenant_id = $1 AND request_uuid = ANY($2::uuid[])
+  AND subject_type = 'submission_input' AND state = 'open'
 `
 
 type ListRequestWaitingParams struct {
