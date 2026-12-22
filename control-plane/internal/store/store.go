@@ -400,7 +400,11 @@ func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([
 	}
 	requests := make([]domain.Request, 0, len(rows))
 	for _, row := range rows {
-		requests = append(requests, requestFromDB(row))
+		request := requestFromDB(row.VelaAgentRequest)
+		if row.IssuedAt.Valid {
+			request.IssuedAt = row.IssuedAt.Time
+		}
+		requests = append(requests, request)
 	}
 	return requests, nil
 }

@@ -80,7 +80,6 @@ type VelaAgentRequest struct {
 	CallPath              pgtype.Array[uuid.UUID] `json:"call_path"`
 	RuntimeState          pgtype.Text             `json:"runtime_state"`
 	RuntimeObservedAt     pgtype.Timestamptz      `json:"runtime_observed_at"`
-	ObservedSeq           pgtype.Int8             `json:"observed_seq"`
 	CancelRequestedAt     pgtype.Timestamptz      `json:"cancel_requested_at"`
 	CancelReason          pgtype.Text             `json:"cancel_reason"`
 }

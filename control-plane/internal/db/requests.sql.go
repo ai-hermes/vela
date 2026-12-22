@@ -172,10 +172,11 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 }
 
 const listAdmitted = `-- name: ListAdmitted :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
-FROM vela.agent_requests
-WHERE status = 'admitted' AND id > $1::uuid
-ORDER BY id
+WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, batch.issued_at
+FROM vela.agent_requests r CROSS JOIN batch
+WHERE r.status = 'admitted' AND r.id > $1::uuid
+ORDER BY r.id
 LIMIT $2
 `
 
@@ -184,15 +185,20 @@ type ListAdmittedParams struct {
 	BatchLimit int32     `json:"batch_limit"`
 }
 
-func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]VelaAgentRequest, error) {
+type ListAdmittedRow struct {
+	VelaAgentRequest
+	IssuedAt pgtype.Timestamptz `json:"issued_at"`
+}
+
+func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]ListAdmittedRow, error) {
 	rows, err := q.db.Query(ctx, listAdmitted, arg.AfterID, arg.BatchLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []VelaAgentRequest{}
+	items := []ListAdmittedRow{}
 	for rows.Next() {
-		var i VelaAgentRequest
+		var i ListAdmittedRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -211,6 +217,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]V
 			&i.AggregateID,
 			&i.DispatchAttempts,
 			&i.DispatchNextAttemptAt,
+			&i.IssuedAt,
 		); err != nil {
 			return nil, err
 		}
