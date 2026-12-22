@@ -16,7 +16,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const maxEventWaitKeyRunes = 200
+const (
+	maxEventWaitKeyRunes = 200
+	// Timer timestamps are model-supplied; keep them representable by
+	// PostgreSQL timestamptz and the timeout scanner's millisecond route check.
+	minEventTimerUnixMilli int64 = -62135596800000 // 0001-01-01T00:00:00Z
+	maxEventTimerUnixMilli int64 = 253402300799999 // 9999-12-31T23:59:59.999Z
+)
 
 type eventWaitPlan struct {
 	route      []byte
@@ -75,7 +81,7 @@ func prepareEventWait(pending domain.PendingInput, now time.Time) (eventWaitPlan
 		plan.supported = true
 		return plan, nil
 	case "timer":
-		if args.At == nil {
+		if args.At == nil || *args.At < minEventTimerUnixMilli || *args.At > maxEventTimerUnixMilli {
 			return unsupported("invalid event wait timer")
 		}
 		rawRoute, err := json.Marshal(struct {

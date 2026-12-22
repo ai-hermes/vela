@@ -81,6 +81,12 @@ func TestPrepareEventWaitRouteDeadlineAndUnsupported(t *testing.T) {
 		`{"source":"cron","key":"x"}`,
 		`{"source":"webhook"}`,
 		`{"source":"timer"}`,
+		`{"source":"timer","at":9223372036854775807}`,
+		`{"source":"timer","at":-9223372036854775808}`,
+		`{"source":"timer","at":253402300800000}`,
+		`{"source":"timer","at":-62135596800001}`,
+		`{"source":"timer","at":1.5}`,
+		`{"source":"timer","at":"1700000000000"}`,
 		`{"source":"webhook","key":"` + strings.Repeat("a", 201) + `"}`,
 		`not-json`,
 	} {
