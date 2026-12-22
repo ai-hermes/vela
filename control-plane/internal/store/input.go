@@ -20,12 +20,16 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-func messageInputReceiptFromDB(row db.MessageInputReceipt) domain.MessageInputReceipt {
-	receipt := domain.MessageInputReceipt{
+func inputReceiptFromDB(row db.InputReceipt) domain.InputReceipt {
+	receipt := domain.InputReceipt{
 		ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, RequestUUID: row.RequestUUID,
 		IdempotencyKey: row.IdempotencyKey, RequestHash: row.RequestHash, Kind: row.Kind,
 		Payload: append(json.RawMessage(nil), row.Payload...), State: row.State,
 		DeliveryAttempts: int(row.DeliveryAttempts), ClaimGen: row.ClaimGen,
+	}
+	if row.WaitID.Valid {
+		value := row.WaitID.UUID
+		receipt.WaitID = &value
 	}
 	if row.InputID.Valid {
 		value := row.InputID.String
@@ -72,19 +76,11 @@ func messageInputReceiptFromDB(row db.MessageInputReceipt) domain.MessageInputRe
 	return receipt
 }
 
-func replayWaitReceipt(row db.VelaRequestWait, requestHash string) (domain.TenantInputResult, error) {
-	if !row.ResolutionHash.Valid || row.ResolutionHash.String != requestHash {
+func replayInputReceipt(row db.InputReceipt, requestHash string) (domain.TenantInputResult, error) {
+	if row.RequestHash != requestHash {
 		return domain.TenantInputResult{}, domain.ErrIdempotencyConflict
 	}
-	wait := waitFromDB(row)
-	result := domain.TenantInputResult{Replay: true, Wait: wait}
-	if wait.State == "open" && wait.LastRejectionStatus != nil {
-		result.RejectionStatus = *wait.LastRejectionStatus
-		if wait.LastRejection != nil {
-			result.RejectionError = *wait.LastRejection
-		}
-	}
-	return result, nil
+	return domain.TenantInputResult{Replay: true, Receipt: inputReceiptFromDB(row)}, nil
 }
 
 // ResolveTenantInput performs receipt-first tenant input resolution for a
@@ -119,25 +115,12 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 		return domain.TenantInputResult{}, pgx.ErrNoRows
 	}
 
-	key := pgtype.Text{String: params.IdempotencyKey, Valid: true}
-	waitReceipt, err := q.GetWaitReceipt(ctx, db.GetWaitReceiptParams{
-		RequestUUID: params.RequestUUID, ResolutionKey: key,
-	})
-	if err == nil {
-		return replayWaitReceipt(waitReceipt, params.RequestHash)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return domain.TenantInputResult{}, fmt.Errorf("lookup wait receipt: %w", err)
-	}
-	if _, err := q.GetMessageInputReceiptByKey(ctx, db.GetMessageInputReceiptByKeyParams{
+	if existing, err := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
 		RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
 	}); err == nil {
-		// Receipts share the (request_uuid, idempotencyKey) namespace across
-		// target waits and no-target messages; a cross-table collision with a
-		// different request shape is an idempotency conflict.
-		return domain.TenantInputResult{}, domain.ErrIdempotencyConflict
+		return replayInputReceipt(existing, params.RequestHash)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return domain.TenantInputResult{}, fmt.Errorf("lookup message input receipt: %w", err)
+		return domain.TenantInputResult{}, fmt.Errorf("lookup tenant input receipt: %w", err)
 	}
 
 	waitRow, err := q.GetSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
@@ -160,6 +143,25 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 		return domain.TenantInputResult{}, fmt.Errorf("%w: input kind %s does not match pending kind %s",
 			domain.ErrInputKindMismatch, params.Kind, waitRow.Kind)
 	}
+	receiptID := uuid.New()
+	if _, err := q.InsertInputReceipt(ctx, db.InsertInputReceiptParams{
+		ID: receiptID, TenantID: params.TenantID, AgentID: request.AgentID,
+		RequestUUID: params.RequestUUID, WaitID: uuid.NullUUID{UUID: waitRow.ID, Valid: true},
+		IdempotencyKey: params.IdempotencyKey, RequestHash: params.RequestHash,
+		Kind: params.Kind, Payload: params.Payload, State: "delivering",
+	}); err != nil {
+		if isUniqueViolation(err) {
+			existing, lookupErr := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
+				RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
+			})
+			if lookupErr == nil {
+				return replayInputReceipt(existing, params.RequestHash)
+			}
+			return domain.TenantInputResult{}, domain.ErrIdempotencyConflict
+		}
+		return domain.TenantInputResult{}, fmt.Errorf("insert tenant input receipt: %w", err)
+	}
+	key := pgtype.Text{String: params.IdempotencyKey, Valid: true}
 	rows, err := q.ResolveWait(ctx, db.ResolveWaitParams{
 		ID: waitRow.ID, RequestUUID: params.RequestUUID,
 		ResolutionKind: params.Kind, ResolutionSource: "user", Resolution: params.Payload,
@@ -168,11 +170,11 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
-			receipt, lookupErr := q.GetWaitReceipt(ctx, db.GetWaitReceiptParams{
-				RequestUUID: params.RequestUUID, ResolutionKey: key,
+			existing, lookupErr := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
+				RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
 			})
 			if lookupErr == nil {
-				return replayWaitReceipt(receipt, params.RequestHash)
+				return replayInputReceipt(existing, params.RequestHash)
 			}
 			return domain.TenantInputResult{}, domain.ErrIdempotencyConflict
 		}
@@ -230,6 +232,11 @@ func (s *Store) ReopenWaitUserInput(ctx context.Context, id uuid.UUID, claimGen 
 	if err != nil {
 		return false, fmt.Errorf("reopen wait %s: %w", id, err)
 	}
+	if _, err := q.RejectWaitReceipt(ctx, db.RejectWaitReceiptParams{
+		WaitID: id, RejectionStatus: int32(status), LastError: nullableText(message),
+	}); err != nil {
+		return false, fmt.Errorf("reject tenant input receipt for wait %s: %w", id, err)
+	}
 	if requestUUID.Valid {
 		if _, err := q.TouchRequestUpdatedAt(ctx, requestUUID.UUID); err != nil {
 			return false, fmt.Errorf("touch request after reopen wait %s: %w", id, err)
@@ -271,25 +278,17 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 	if request.TenantID != params.TenantID {
 		return domain.MessageInputPrepareResult{}, pgx.ErrNoRows
 	}
-	if _, err := q.GetWaitReceipt(ctx, db.GetWaitReceiptParams{
-		RequestUUID:   params.RequestUUID,
-		ResolutionKey: pgtype.Text{String: params.IdempotencyKey, Valid: true},
-	}); err == nil {
-		return domain.MessageInputPrepareResult{}, domain.ErrIdempotencyConflict
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return domain.MessageInputPrepareResult{}, fmt.Errorf("lookup wait receipt for message: %w", err)
-	}
-	row, err := q.GetMessageInputReceiptByKey(ctx, db.GetMessageInputReceiptByKeyParams{
+	row, err := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
 		RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
 	})
 	if err == nil {
 		if row.RequestHash != params.RequestHash {
 			return domain.MessageInputPrepareResult{}, domain.ErrIdempotencyConflict
 		}
-		return domain.MessageInputPrepareResult{Replay: true, Receipt: messageInputReceiptFromDB(row)}, nil
+		return domain.MessageInputPrepareResult{Replay: true, Receipt: inputReceiptFromDB(row)}, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return domain.MessageInputPrepareResult{}, fmt.Errorf("lookup message input receipt: %w", err)
+		return domain.MessageInputPrepareResult{}, fmt.Errorf("lookup tenant input receipt: %w", err)
 	}
 	switch request.Status {
 	case "admitted":
@@ -299,24 +298,24 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 		return domain.MessageInputPrepareResult{}, domain.ErrInputRequestNotAdmitted
 	}
 	id := uuid.New()
-	if _, err := q.InsertMessageInputReceipt(ctx, db.InsertMessageInputReceiptParams{
+	if _, err := q.InsertInputReceipt(ctx, db.InsertInputReceiptParams{
 		ID: id, TenantID: params.TenantID, AgentID: request.AgentID,
 		RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
-		RequestHash: params.RequestHash, Kind: "message", Payload: params.Payload,
+		RequestHash: params.RequestHash, Kind: "message", Payload: params.Payload, State: "queued",
 	}); err != nil {
 		if isUniqueViolation(err) {
-			existing, lookupErr := q.GetMessageInputReceiptByKey(ctx, db.GetMessageInputReceiptByKeyParams{
+			existing, lookupErr := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
 				RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
 			})
 			if lookupErr == nil {
 				if existing.RequestHash != params.RequestHash {
 					return domain.MessageInputPrepareResult{}, domain.ErrIdempotencyConflict
 				}
-				return domain.MessageInputPrepareResult{Replay: true, Receipt: messageInputReceiptFromDB(existing)}, nil
+				return domain.MessageInputPrepareResult{Replay: true, Receipt: inputReceiptFromDB(existing)}, nil
 			}
 			return domain.MessageInputPrepareResult{}, domain.ErrIdempotencyConflict
 		}
-		return domain.MessageInputPrepareResult{}, fmt.Errorf("insert message input receipt: %w", err)
+		return domain.MessageInputPrepareResult{}, fmt.Errorf("insert tenant input receipt: %w", err)
 	}
 	claimRow, err := q.ClaimMessageInputByID(ctx, id, params.Owner, micros)
 	if err != nil {
@@ -325,7 +324,7 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 	if err := tx.Commit(ctx); err != nil {
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("commit message input receipt: %w", err)
 	}
-	receipt := messageInputReceiptFromDB(claimRow)
+	receipt := inputReceiptFromDB(claimRow)
 	return domain.MessageInputPrepareResult{
 		Receipt: receipt,
 		Claim:   &domain.MessageInputClaim{Receipt: receipt, ClaimGen: claimRow.ClaimGen},
@@ -349,7 +348,7 @@ func (s *Store) ClaimDueMessageInputs(ctx context.Context, owner string, lease t
 	}
 	claims := make([]domain.MessageInputClaim, 0, len(rows))
 	for _, row := range rows {
-		receipt := messageInputReceiptFromDB(row)
+		receipt := inputReceiptFromDB(row)
 		claims = append(claims, domain.MessageInputClaim{Receipt: receipt, ClaimGen: row.ClaimGen})
 	}
 	return claims, nil

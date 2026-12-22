@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -103,6 +104,11 @@ func (s *Store) retryWaitDelivery(ctx context.Context, id uuid.UUID, claimGen in
 	if err != nil {
 		return false, fmt.Errorf("retry wait delivery %s: %w", id, err)
 	}
+	if rows == 1 {
+		if _, err := q.RetryWaitReceipt(ctx, id); err != nil {
+			return false, fmt.Errorf("queue tenant input receipt for wait %s: %w", id, err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("commit retry wait delivery %s: %w", id, err)
 	}
@@ -113,19 +119,30 @@ func (s *Store) retryWaitDelivery(ctx context.Context, id uuid.UUID, claimGen in
 // runtime submission rejection or retry cap): the wait becomes void, the
 // shared cleanup clears resolution/display arguments, and the owning request
 // gets a persistent cancel intent (waits design §5.4/Q7). The wait's original
-// resolution_source is preserved.
+// resolution_source is preserved. The tenant-input receipt keeps the HTTP
+// status/error for durable replay.
 func (s *Store) VoidWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64, lastError, cancelReason string) (bool, error) {
-	return s.voidWaitDelivery(ctx, id, claimGen, lastError, &cancelReason)
+	return s.voidWaitDelivery(ctx, id, claimGen, http.StatusBadRequest, lastError, lastError, &cancelReason)
+}
+
+// VoidWaitDeliveryStatus is VoidWaitDelivery with the original rejection HTTP
+// status/message persisted on the tenant-input receipt.
+func (s *Store) VoidWaitDeliveryStatus(ctx context.Context, id uuid.UUID, claimGen int64, status int, lastError, cancelReason string) (bool, error) {
+	if status <= 0 {
+		status = http.StatusBadRequest
+	}
+	return s.voidWaitDelivery(ctx, id, claimGen, status, lastError, lastError, &cancelReason)
 }
 
 // ClearWaitDelivery moves a claimed delivering wait to void and clears its
 // resolution/display arguments without recording request cancel intent (for
 // a pending target or submission input the runtime no longer knows about).
+// Replay of the tenant key returns 409 input already resolved.
 func (s *Store) ClearWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64, lastError string) (bool, error) {
-	return s.voidWaitDelivery(ctx, id, claimGen, lastError, nil)
+	return s.voidWaitDelivery(ctx, id, claimGen, http.StatusConflict, lastError, "input already resolved", nil)
 }
 
-func (s *Store) voidWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64, lastError string, cancelReason *string) (bool, error) {
+func (s *Store) voidWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64, receiptStatus int, lastError, receiptMessage string, cancelReason *string) (bool, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, fmt.Errorf("begin void wait delivery transaction: %w", err)
@@ -148,6 +165,12 @@ func (s *Store) voidWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int
 	}
 	if err != nil {
 		return false, fmt.Errorf("void wait delivery %s: %w", id, err)
+	}
+	if _, err := q.RejectWaitReceipt(ctx, db.RejectWaitReceiptParams{
+		WaitID: id, RejectionStatus: int32(receiptStatus),
+		LastError: nullableText(truncateProtectedText(receiptMessage, 1000)),
+	}); err != nil {
+		return false, fmt.Errorf("reject tenant input receipt for wait %s: %w", id, err)
 	}
 	if requestUUID.Valid {
 		if cancelReason != nil {

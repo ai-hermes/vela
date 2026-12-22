@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -39,16 +40,8 @@ func permanentDelivery(err error) error {
 }
 
 func isPermanentDeliveryError(err error) bool {
-	var permanent *permanentDeliveryError
-	if errors.As(err, &permanent) {
-		return true
-	}
-	return errors.Is(err, ErrResolutionUnsupported) ||
-		errors.Is(err, actor.ErrSubmissionNotFound) ||
-		errors.Is(err, actor.ErrInputInvalid) ||
-		errors.Is(err, actor.ErrInputTooLarge) ||
-		errors.Is(err, actor.ErrInputUnsupported) ||
-		errors.Is(err, actor.ErrHarnessConflict)
+	class := ClassifyInputError(err).Class
+	return class == InputFailureShape || class == InputFailurePermanent
 }
 
 // ResolutionHandler delivers one resolved wait to its subject-specific target.
@@ -89,6 +82,24 @@ type RuntimeInputHandler interface {
 // waits for readiness, and sends one runtime /input request. It returns the
 // resolved runtime so targeted waits can verify unproven 409 conflicts.
 func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error) {
+	return h.deliverInput(ctx, request, submissionID, input, false)
+}
+
+// DeliverInputImmediate is the tenant-HTTP path variant: it never wakes or
+// resumes a suspended/waking Actor (suspended aggregates return a retryable
+// error immediately so the wait worker can wake them later) and never runs the
+// recovery fallback. The caller bounds the whole attempt with a short timeout.
+func (h SubmissionInputHandler) DeliverInputImmediate(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error) {
+	return h.deliverInput(ctx, request, submissionID, input, true)
+}
+
+// AggregateBindingStateGetter reports the lifecycle state of a dedicated
+// aggregate binding without mutating or waking it.
+type AggregateBindingStateGetter interface {
+	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
+}
+
+func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest, immediate bool) (actor.Runtime, actor.InputResult, error) {
 	if request.Status != "admitted" {
 		return nil, actor.InputResult{}, permanentDelivery(fmt.Errorf("request %s is %s", request.ID, request.Status))
 	}
@@ -115,7 +126,19 @@ func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
 		if dedicated {
-			if err := h.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
+			if immediate {
+				stateGetter, ok := h.Store.(AggregateBindingStateGetter)
+				if !ok {
+					return runtime, actor.InputResult{}, fmt.Errorf("%w: aggregate state is unavailable", actor.ErrInputUnavailable)
+				}
+				record, stateErr := stateGetter.GetAggregateBinding(ctx, request.TenantID, request.AgentID, binding.AggregateID)
+				if stateErr != nil {
+					return runtime, actor.InputResult{}, fmt.Errorf("%w: load aggregate state: %v", actor.ErrInputUnavailable, stateErr)
+				}
+				if record.State != "active" {
+					return runtime, actor.InputResult{}, fmt.Errorf("%w: actor aggregate is %s", actor.ErrInputUnavailable, record.State)
+				}
+			} else if err := h.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
 				return runtime, actor.InputResult{}, fmt.Errorf("resume dedicated actor for wait delivery: %w", err)
 			}
 		}
@@ -124,7 +147,7 @@ func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain
 		if errors.Is(readyErr, actor.ErrHarnessConflict) {
 			return runtime, actor.InputResult{}, permanentDelivery(readyErr)
 		}
-		if dedicated {
+		if dedicated && !immediate {
 			if recoverErr := h.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, aggregateID); recoverErr == nil {
 				readyErr = runtime.Ready(ctx)
 			} else {
@@ -150,6 +173,16 @@ func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain
 }
 
 func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.RequestWait, request domain.Request) error {
+	return h.deliver(ctx, wait, request, false)
+}
+
+// DeliverImmediate is the immediate tenant-input variant of Deliver: it never
+// wakes a suspended Actor and keeps 409 conflict verification bounded by ctx.
+func (h SubmissionInputHandler) DeliverImmediate(ctx context.Context, wait domain.RequestWait, request domain.Request) error {
+	return h.deliver(ctx, wait, request, true)
+}
+
+func (h SubmissionInputHandler) deliver(ctx context.Context, wait domain.RequestWait, request domain.Request, immediate bool) error {
 	if wait.ResolutionKind == nil || strings.TrimSpace(*wait.ResolutionKind) == "" {
 		return permanentDelivery(fmt.Errorf("wait %s has no resolution kind", wait.ID))
 	}
@@ -166,12 +199,12 @@ func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.Request
 	if len(bytes.TrimSpace(payload)) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
-	runtime, _, err := h.DeliverInput(ctx, request, submissionID, actor.InputRequest{
+	runtime, _, err := h.deliverInput(ctx, request, submissionID, actor.InputRequest{
 		IdempotencyKey: "cpw:" + wait.ID.String(),
 		Target:         *wait.PendingID,
 		Kind:           *wait.ResolutionKind,
 		Payload:        payload,
-	})
+	}, immediate)
 	if err == nil {
 		return nil
 	}
@@ -212,6 +245,7 @@ type WaitDeliveryStore interface {
 	RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error)
+	VoidWaitDeliveryStatus(context.Context, uuid.UUID, int64, int, string, string) (bool, error)
 	ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error)
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 }
@@ -405,7 +439,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	if ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, actor.ErrInputTargetNotFound) || errors.Is(err, ErrWaitTargetDisappeared) {
+	failure := ClassifyInputError(err)
+	switch failure.Class {
+	case InputFailureTargetGone:
 		attempts := wait.DeliveryAttempts + 1
 		cleared, clearErr := d.Store.ClearWaitDelivery(ctx, wait.ID, claim.ClaimGen, err.Error())
 		if clearErr != nil {
@@ -421,8 +457,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		d.auditDelivery(wait, "cleared", attempts, audit.ResultSuccess)
 		metrics.IncWaitDelivery("cleared")
 		return
-	}
-	if errors.Is(err, actor.ErrInputConflict) {
+	case InputFailureConflict:
 		// 409 is unproven: keep retrying with capped backoff until the target
 		// disappears or the request/wait is cancelled or terminal. Conflicts do
 		// not increment delivery_attempts, so the pre-delivery lease-reclaim cap
@@ -443,12 +478,11 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		d.auditDelivery(wait, "retry", wait.DeliveryAttempts, audit.ResultFailure)
 		metrics.IncWaitDelivery("retry")
 		return
-	}
-	if wait.ResolutionSource != nil && *wait.ResolutionSource == "user" &&
-		wait.ResolutionKey != nil && wait.ResolutionHash != nil {
-		if status, ok := userRejectionStatus(err); ok {
+	case InputFailureShape:
+		if wait.ResolutionSource != nil && *wait.ResolutionSource == "user" &&
+			wait.ResolutionKey != nil && wait.ResolutionHash != nil {
 			if rejectStore, ok := d.Store.(waitRejectionStore); ok {
-				reopened, reopenErr := rejectStore.ReopenWaitUserInput(ctx, wait.ID, claim.ClaimGen, status, runtimeInputErrorMessage(err))
+				reopened, reopenErr := rejectStore.ReopenWaitUserInput(ctx, wait.ID, claim.ClaimGen, failure.Status, failure.Message)
 				if reopenErr != nil {
 					logger.Error("reopen wait after user input rejection", "claim_gen", claim.ClaimGen, "error", reopenErr)
 					return
@@ -458,17 +492,17 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 					return
 				}
 				logger.Warn("user wait input rejected by runtime; wait reopened with lastRejection",
-					"claim_gen", claim.ClaimGen, "status", status, "error", err)
+					"claim_gen", claim.ClaimGen, "status", failure.Status, "error", err)
 				d.auditDelivery(wait, "rejected", wait.DeliveryAttempts, audit.ResultFailure)
 				metrics.IncWaitDelivery("rejected")
 				return
 			}
 		}
-	}
-	if isPermanentDeliveryError(err) {
+		fallthrough
+	case InputFailurePermanent:
 		attempts := wait.DeliveryAttempts + 1
-		voided, voidErr := d.Store.VoidWaitDelivery(ctx, wait.ID, claim.ClaimGen,
-			err.Error(), "wait_delivery_failed")
+		voided, voidErr := d.Store.VoidWaitDeliveryStatus(ctx, wait.ID, claim.ClaimGen,
+			failure.Status, failure.Message, "wait_delivery_failed")
 		if voidErr != nil {
 			logger.Error("void wait after permanent delivery failure", "claim_gen", claim.ClaimGen, "error", voidErr)
 			return
@@ -482,39 +516,41 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		d.auditDelivery(wait, "void", attempts, audit.ResultFailure)
 		metrics.IncWaitDelivery("void")
 		return
-	}
-	attempts := wait.DeliveryAttempts + 1
-	if attempts >= d.maxAttempts() {
-		voided, voidErr := d.Store.VoidWaitDelivery(ctx, wait.ID, claim.ClaimGen,
-			err.Error(), "wait_delivery_failed")
-		if voidErr != nil {
-			logger.Error("void wait after delivery retry cap", "claim_gen", claim.ClaimGen, "error", voidErr)
+	default:
+		attempts := wait.DeliveryAttempts + 1
+		if attempts >= d.maxAttempts() {
+			voided, voidErr := d.Store.VoidWaitDeliveryStatus(ctx, wait.ID, claim.ClaimGen,
+				http.StatusServiceUnavailable, err.Error(), "wait_delivery_failed")
+			if voidErr != nil {
+				logger.Error("void wait after delivery retry cap", "claim_gen", claim.ClaimGen, "error", voidErr)
+				return
+			}
+			if !voided {
+				logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "void")
+				return
+			}
+			logger.Warn("wait delivery exhausted retries; request cancel intent recorded",
+				"claim_gen", claim.ClaimGen, "attempts", attempts, "error", err)
+			d.auditDelivery(wait, "void", attempts, audit.ResultFailure)
+			metrics.IncWaitDelivery("void")
 			return
 		}
-		if !voided {
-			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "void")
+		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
+		written, retryErr := d.Store.RetryWaitDelivery(ctx, wait.ID, claim.ClaimGen, next, err.Error())
+		if retryErr != nil {
+			logger.Error("record wait delivery retry", "claim_gen", claim.ClaimGen, "error", retryErr)
 			return
 		}
-		logger.Warn("wait delivery exhausted retries; request cancel intent recorded",
-			"claim_gen", claim.ClaimGen, "attempts", attempts, "error", err)
-		d.auditDelivery(wait, "void", attempts, audit.ResultFailure)
-		metrics.IncWaitDelivery("void")
+		if !written {
+			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "retry")
+			return
+		}
+		logger.Warn("wait delivery deferred", "claim_gen", claim.ClaimGen, "attempts", attempts,
+			"next_attempt_at", next, "error", err)
+		d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("retry")
 		return
 	}
-	next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
-	written, retryErr := d.Store.RetryWaitDelivery(ctx, wait.ID, claim.ClaimGen, next, err.Error())
-	if retryErr != nil {
-		logger.Error("record wait delivery retry", "claim_gen", claim.ClaimGen, "error", retryErr)
-		return
-	}
-	if !written {
-		logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "retry")
-		return
-	}
-	logger.Warn("wait delivery deferred", "claim_gen", claim.ClaimGen, "attempts", attempts,
-		"next_attempt_at", next, "error", err)
-	d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
-	metrics.IncWaitDelivery("retry")
 }
 
 func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputStore, claim domain.MessageInputClaim) {
@@ -587,8 +623,9 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 	if ctx.Err() != nil {
 		return
 	}
-	if status, ok := messageRejectionStatus(err); ok {
-		d.rejectMessage(ctx, store, claim, logger, status, runtimeInputErrorMessage(err))
+	failure := ClassifyInputError(err)
+	if failure.Class != InputFailureRetryable {
+		d.rejectMessage(ctx, store, claim, logger, failure.Status, failure.Message)
 		return
 	}
 	d.retryMessage(ctx, store, claim, logger, err)
@@ -614,7 +651,7 @@ func (d *WaitDeliverer) retryMessage(ctx context.Context, store MessageInputStor
 	receipt := claim.Receipt
 	attempts := receipt.DeliveryAttempts + 1
 	if attempts >= d.maxAttempts() {
-		d.rejectMessage(ctx, store, claim, logger, 503, runtimeInputErrorMessage(cause))
+		d.rejectMessage(ctx, store, claim, logger, http.StatusServiceUnavailable, InputErrorMessage(cause))
 		return
 	}
 	next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
@@ -632,7 +669,7 @@ func (d *WaitDeliverer) retryMessage(ctx context.Context, store MessageInputStor
 	d.auditMessageInput(receipt, domain.Request{}, "retry", audit.ResultFailure, "retry")
 }
 
-func (d *WaitDeliverer) auditMessageInput(receipt domain.MessageInputReceipt, request domain.Request,
+func (d *WaitDeliverer) auditMessageInput(receipt domain.InputReceipt, request domain.Request,
 	result, auditResult, outcome string) {
 	attrs := []any{
 		"tenant_id", receipt.TenantID,
@@ -653,59 +690,22 @@ func (d *WaitDeliverer) auditMessageInput(receipt domain.MessageInputReceipt, re
 }
 
 func userRejectionStatus(err error) (int, bool) {
-	switch {
-	case errors.Is(err, actor.ErrInputInvalid):
-		return 400, true
-	case errors.Is(err, actor.ErrInputTooLarge):
-		return 413, true
-	default:
-		return 0, false
+	failure := ClassifyInputError(err)
+	if failure.Class == InputFailureShape {
+		return failure.Status, true
 	}
+	return 0, false
 }
 
 func messageRejectionStatus(err error) (int, bool) {
-	switch {
-	case errors.Is(err, actor.ErrInputInvalid):
-		return 400, true
-	case errors.Is(err, actor.ErrInputTooLarge):
-		return 413, true
-	case errors.Is(err, actor.ErrInputUnsupported):
-		return 501, true
-	case errors.Is(err, actor.ErrSubmissionNotFound):
-		return 404, true
-	case errors.Is(err, actor.ErrInputTargetNotFound):
-		return 404, true
-	case errors.Is(err, actor.ErrInputConflict):
-		return 409, true
-	case errors.Is(err, actor.ErrHarnessConflict):
-		return 409, true
-	case isPermanentDeliveryError(err):
-		return 400, true
-	default:
+	failure := ClassifyInputError(err)
+	if failure.Class == InputFailureRetryable {
 		return 0, false
 	}
+	return failure.Status, true
 }
 
-func runtimeInputErrorMessage(err error) string {
-	if err == nil {
-		return ""
-	}
-	text := err.Error()
-	for _, prefix := range []string{
-		actor.ErrInputInvalid.Error() + ": ",
-		actor.ErrInputTooLarge.Error() + ": ",
-		actor.ErrInputUnsupported.Error() + ": ",
-		actor.ErrInputConflict.Error() + ": ",
-		actor.ErrSubmissionNotFound.Error() + ": ",
-		actor.ErrInputTargetNotFound.Error() + ": ",
-		actor.ErrHarnessConflict.Error() + ": ",
-	} {
-		if strings.HasPrefix(text, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(text, prefix))
-		}
-	}
-	return text
-}
+func runtimeInputErrorMessage(err error) string { return InputErrorMessage(err) }
 
 func (d *WaitDeliverer) auditDelivery(wait domain.RequestWait, result string, attempts int, auditResult string) {
 	attrs := []any{

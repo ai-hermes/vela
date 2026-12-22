@@ -78,15 +78,16 @@ type API struct {
 	SessionCookieSecure string
 	// Notifier is optional; when nil the Store is used if it implements
 	// RequestNotifier. Otherwise SSE falls back to EventPollInterval polling.
-	Notifier          RequestNotifier
-	AdminToken        string
-	Prober            Prober
-	Provisioner       Provisioner
-	ProvisionTimeout  time.Duration
-	Resolver          actor.RequestResolver
-	Logger            *slog.Logger
-	EventPollInterval time.Duration
-	HeartbeatInterval time.Duration
+	Notifier              RequestNotifier
+	AdminToken            string
+	Prober                Prober
+	Provisioner           Provisioner
+	ProvisionTimeout      time.Duration
+	Resolver              actor.RequestResolver
+	Logger                *slog.Logger
+	EventPollInterval     time.Duration
+	HeartbeatInterval     time.Duration
+	InputImmediateTimeout time.Duration
 	// Metrics overrides the process-wide Prometheus registry in tests. When
 	// nil the default registry is used.
 	Metrics *metrics.Metrics
@@ -208,6 +209,27 @@ func (a API) authorize(c *gin.Context) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "tenant key required"})
 			return
 		}
+		if credentials, ok := a.Store.(interface {
+			AuthenticateCredential(context.Context, string) (domain.TenantCredential, error)
+		}); ok {
+			credential, err := credentials.AuthenticateCredential(c.Request.Context(), token)
+			if errors.Is(err, pgx.ErrNoRows) {
+				a.auditDenied(c, http.StatusUnauthorized)
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+				return
+			}
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+				return
+			}
+			if credential.APIKeyID != uuid.Nil {
+				c.Set(ctxResolvedBy, credential.APIKeyID.String())
+			}
+			c.Set(ctxAuthMode, authModeBearer)
+			c.Set("tenant", credential.TenantID)
+			c.Next()
+			return
+		}
 		tenant, err := a.Store.Authenticate(c.Request.Context(), token)
 		if errors.Is(err, pgx.ErrNoRows) {
 			a.auditDenied(c, http.StatusUnauthorized)
@@ -217,13 +239,6 @@ func (a API) authorize(c *gin.Context) {
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
 			return
-		}
-		if credentials, ok := a.Store.(interface {
-			AuthenticateCredential(context.Context, string) (domain.TenantCredential, error)
-		}); ok {
-			if credential, err := credentials.AuthenticateCredential(c.Request.Context(), token); err == nil && credential.APIKeyID != uuid.Nil {
-				c.Set(ctxResolvedBy, credential.APIKeyID.String())
-			}
 		}
 		c.Set(ctxAuthMode, authModeBearer)
 		c.Set("tenant", tenant)
@@ -503,12 +518,12 @@ func (a API) events(c *gin.Context) {
 		if err != nil {
 			return true
 		}
-		if err := a.attachWaitView(c.Request.Context(), &next); err != nil {
-			return true
-		}
 		nextVersion := requestVersion(next)
 		if nextVersion == version {
 			return false
+		}
+		if err := a.attachWaitView(c.Request.Context(), &next); err != nil {
+			return true
 		}
 		if terminal(next.Status) {
 			// Stop progress before publishing the terminal frame so no

@@ -378,11 +378,17 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
   resolves a `clarification` wait.
 
 Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
-state check: the same normalized `(target, kind, payload)` digest returns the
-prior result (`202` with the same `inputId`/`waitId`, or the stored rejection
-status/message for a failed attempt), even after the wait is resolved/cleared
-or the request is terminal; a different digest returns
-`409 {"error":"idempotency key conflict"}`.
+state check. Every tenant input — targeted wait decisions and no-target
+messages — writes one durable row in `vela.request_input_receipts`, keyed by
+`(request_uuid, idempotency_key)` and linked to the wait when targeted. The
+same normalized `(target, kind, payload)` digest replays the original outcome
+forever (`202` with the same `inputId`/`waitId`/`createdSubmissionId`, or the
+original rejection HTTP status and error message), even after the wait is
+voided, cleared, reopened by another key, or the request is terminal; a
+different digest returns `409 {"error":"idempotency key conflict"}`. Receipts
+for multiple keys on the same request/wait coexist and are never overwritten:
+a rejected key remains rejected forever and a later successful key has its own
+receipt; **a new key is required to retry after a rejection**.
 
 Success/queued response (`202`):
 
@@ -395,20 +401,47 @@ Success/queued response (`202`):
 }
 ```
 
-When the Actor is waking or a transient network/readiness failure occurs, the
-decision is persisted and the response is `202` with
-`"accepted":false,"delivery":"queued"`; the background deliverer retries using
-the same claim/`claim_gen` fence. For a no-target message that created a
-separate submission, the response may include `createdSubmissionId` (v2 §6).
+When the Actor is suspended, waking, or unreachable, or the short bounded
+immediate-delivery attempt times out, the decision is persisted and the
+response is `202` with `"accepted":false,"delivery":"queued"` promptly; the
+background deliverer wakes/retries using the same claim/`claim_gen` fence. The
+tenant HTTP request **never synchronously wakes a sleeping/suspended Actor**.
+For a no-target message that created a separate submission, the accepted
+response may include `createdSubmissionId` (v2 §6).
 
-When the Actor is reachable the control plane attempts delivery synchronously:
-runtime `202` returns `accepted:true`; runtime `4xx` (shape / override
-unsupported) reopens the wait (`open`, `pendingInputs[].lastRejection`
-updated, SSE `request` frame emitted) and is returned with its status/error
-(`400`/`413`/...). A disappeared target clears the wait and returns
-`409 {"error":"input already resolved"}`. If the background deliverer later
-gets a runtime rejection, the wait reopens with `lastRejection` and the
-failed receipt is replayed for the same key/digest.
+When the pinned Actor is already ready, the control plane makes one bounded
+delivery attempt (using a detached write-back context so a client disconnect
+cannot leave the wait in `delivering` until lease expiry):
+
+- runtime `202` returns `202` with `accepted:true`.
+- runtime `400`/`413` (shape / override unsupported) reopens a targeted wait
+  (`open`, `pendingInputs[].lastRejection` updated, SSE `request` frame
+  emitted) and is returned with its status/error (a no-target message receipt
+  is rejected with that status/error instead). The rejected receipt is
+  permanent for that key; a new key may retry on the reopened wait.
+- runtime `404` with submission-not-found, `501` input-unsupported, or a
+  permanent harness mismatch voids the wait and records request cancel intent
+  (`cancel_reason="wait_delivery_failed"`, converging to
+  `failed(wait_delivery_failed)`), returning that original `404`/`501`/`409`
+  status and error. Replays of the same key always return that original
+  failure, including after the wait is void/cleared or the request settled; a
+  new key sees the void wait (`409 input already resolved`).
+- a disappeared target (runtime `404` pending-input-not-found, or a `409`
+  whose `GET /submissions/:id` no longer lists the pending id) clears/voids the
+  wait **without** request cancel intent and returns
+  `409 {"error":"input already resolved"}`; its receipt also replays that
+  failure forever.
+- runtime `409` whose target presence cannot be proven returns
+  `202 delivery:"queued"` and is retried/verified by the background deliverer
+  without exhausting the retry cap; transient/network failures also queue.
+
+If the background deliverer later gets a runtime shape rejection, the wait
+reopens with `lastRejection` and the failed receipt replays the stored
+`400`/`413` for the same key/digest. A no-target message is not a wait
+resolution: it uses the same durable receipt table as its queue, so it is
+persisted and delivered/retried even when the Actor is waking or unreachable
+(a deliberate deviation from the waits-design §5.1 synchronous proxy note,
+because there is no wait row to carry the durable decision/retry state).
 
 Audited as `request.input` with safe fields (`tenant_id`, `agent_id`,
 `request_id`, `actor`, `submission_id`, `kind`, `target`, `source`); payload

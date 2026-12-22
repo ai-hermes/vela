@@ -151,6 +151,9 @@ func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (b
 	if err != nil {
 		return false, fmt.Errorf("accept wait: %w", err)
 	}
+	if _, err := q.AcceptWaitReceipt(ctx, id); err != nil {
+		return false, fmt.Errorf("accept tenant input receipt for wait %s: %w", id, err)
+	}
 	if requestUUID.Valid {
 		if _, err := q.MarkRequestAccepted(ctx, requestUUID.UUID); err != nil {
 			return false, fmt.Errorf("mark request accepted for wait %s: %w", id, err)

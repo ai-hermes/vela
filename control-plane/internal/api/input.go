@@ -23,9 +23,11 @@ import (
 )
 
 const (
-	maxInputPayloadBytes = 256 << 10
-	maxInputKeyRunes     = 200
-	inputDeliveryLease   = time.Minute
+	maxInputPayloadBytes         = 256 << 10
+	maxInputKeyRunes             = 200
+	inputDeliveryLease           = time.Minute
+	defaultInputImmediateTimeout = 2 * time.Second
+	inputWritebackTimeout        = 5 * time.Second
 )
 
 type inputStore interface {
@@ -34,6 +36,7 @@ type inputStore interface {
 	RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error)
+	VoidWaitDeliveryStatus(context.Context, uuid.UUID, int64, int, string, string) (bool, error)
 	ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error)
 	AcceptWait(context.Context, uuid.UUID, int64) (bool, error)
 	PrepareMessageInput(context.Context, domain.MessageInputPrepareParams) (domain.MessageInputPrepareResult, error)
@@ -84,6 +87,17 @@ func (r apiDedicatedResumer) RecoverAggregate(ctx context.Context, tenantID stri
 		return recoverer.RecoverAggregate(ctx, tenantID, agentID, aggregateID)
 	}
 	return errors.New("dedicated aggregate recovery is unavailable")
+}
+
+func (a API) inputImmediateTimeout() time.Duration {
+	if a.InputImmediateTimeout > 0 {
+		return a.InputImmediateTimeout
+	}
+	return defaultInputImmediateTimeout
+}
+
+func inputWriteContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), inputWritebackTimeout)
 }
 
 func (a API) inputHandler() worker.SubmissionInputHandler {
@@ -147,14 +161,18 @@ func (a API) inputRequest(c *gin.Context) {
 			return
 		}
 		if resolution.Replay {
-			a.respondWaitReplay(c, request, parsed, resolution)
+			a.respondReceiptReplay(c, request, parsed, resolution.Receipt)
 			return
 		}
 		wait := resolution.Wait
 		claim := resolution.Claim
-		deliverErr := handler.Deliver(c.Request.Context(), wait, request)
+		deliverCtx, cancelDeliver := context.WithTimeout(c.Request.Context(), a.inputImmediateTimeout())
+		deliverErr := handler.DeliverImmediate(deliverCtx, wait, request)
+		cancelDeliver()
 		if deliverErr == nil {
-			accepted, acceptErr := store.AcceptWait(c.Request.Context(), wait.ID, claim.ClaimGen)
+			writeCtx, cancelWrite := inputWriteContext(c.Request.Context())
+			accepted, acceptErr := store.AcceptWait(writeCtx, wait.ID, claim.ClaimGen)
+			cancelWrite()
 			if acceptErr != nil {
 				a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "accept_failed")
 				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "input could not be recorded"})
@@ -185,7 +203,7 @@ func (a API) inputRequest(c *gin.Context) {
 		return
 	}
 	if prepared.Replay {
-		a.respondMessageReplay(c, request, parsed, prepared.Receipt)
+		a.respondReceiptReplay(c, request, parsed, prepared.Receipt)
 		return
 	}
 	receipt := prepared.Receipt
@@ -195,15 +213,19 @@ func (a API) inputRequest(c *gin.Context) {
 			"request has not been submitted to an actor")
 		return
 	}
-	_, result, deliverErr := handler.DeliverInput(c.Request.Context(), request, *request.ActorSubmissionID, actor.InputRequest{
+	deliverCtx, cancelDeliver := context.WithTimeout(c.Request.Context(), a.inputImmediateTimeout())
+	_, result, deliverErr := handler.DeliverInputImmediate(deliverCtx, request, *request.ActorSubmissionID, actor.InputRequest{
 		IdempotencyKey: "cpi:" + receipt.ID.String(),
 		Kind:           "message",
 		Payload:        parsed.Payload,
 	})
+	cancelDeliver()
 	if deliverErr == nil {
-		_, acceptErr := store.AcceptMessageInput(c.Request.Context(), receipt.ID, claim.ClaimGen, domain.MessageInputAccept{
+		writeCtx, cancelWrite := inputWriteContext(c.Request.Context())
+		_, acceptErr := store.AcceptMessageInput(writeCtx, receipt.ID, claim.ClaimGen, domain.MessageInputAccept{
 			RuntimeInputID: result.InputID, CreatedSubmissionID: result.CreatedSubmissionID,
 		})
+		cancelWrite()
 		if acceptErr != nil {
 			a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultFailure, "accept_failed")
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "input could not be recorded"})
@@ -407,30 +429,12 @@ func (a API) writeInputStoreError(c *gin.Context, request domain.Request, parsed
 	c.JSON(status, gin.H{"error": message})
 }
 
-func (a API) respondWaitReplay(c *gin.Context, request domain.Request, parsed parsedInput, result domain.TenantInputResult) {
-	if result.RejectionStatus > 0 {
-		message := result.RejectionError
-		if message == "" {
-			message = "input rejected"
-		}
-		a.auditInput(c, request, parsed.Kind, parsed.Target, result.Wait.ID.String(), audit.ResultFailure, "replayed_rejection")
-		c.JSON(result.RejectionStatus, gin.H{"error": message})
-		return
+func (a API) respondReceiptReplay(c *gin.Context, request domain.Request, parsed parsedInput, receipt domain.InputReceipt) {
+	inputID := receipt.ID
+	waitID := receipt.WaitID
+	if waitID != nil {
+		inputID = *waitID
 	}
-	accepted := result.Wait.State == "accepted"
-	delivery := ""
-	if !accepted {
-		delivery = "queued"
-	}
-	a.auditInput(c, request, parsed.Kind, parsed.Target, result.Wait.ID.String(), audit.ResultSuccess, "replayed")
-	waitID := result.Wait.ID
-	writeInputResponse(c, inputResponse{
-		RequestID: request.ID, InputID: result.Wait.ID, WaitID: &waitID,
-		Accepted: accepted, Delivery: delivery,
-	})
-}
-
-func (a API) respondMessageReplay(c *gin.Context, request domain.Request, parsed parsedInput, receipt domain.MessageInputReceipt) {
 	if receipt.State == "rejected" {
 		status := http.StatusBadRequest
 		if receipt.RejectionStatus != nil && *receipt.RejectionStatus > 0 {
@@ -440,7 +444,7 @@ func (a API) respondMessageReplay(c *gin.Context, request domain.Request, parsed
 		if receipt.LastError != nil && *receipt.LastError != "" {
 			message = *receipt.LastError
 		}
-		a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultFailure, "replayed_rejection")
+		a.auditInput(c, request, parsed.Kind, parsed.Target, inputID.String(), audit.ResultFailure, "replayed_rejection")
 		c.JSON(status, gin.H{"error": message})
 		return
 	}
@@ -449,52 +453,52 @@ func (a API) respondMessageReplay(c *gin.Context, request domain.Request, parsed
 	if !accepted {
 		delivery = "queued"
 	}
-	a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "replayed")
-	writeInputResponse(c, inputResponse{
-		RequestID: request.ID, InputID: receipt.ID, Accepted: accepted, Delivery: delivery,
+	a.auditInput(c, request, parsed.Kind, parsed.Target, inputID.String(), audit.ResultSuccess, "replayed")
+	response := inputResponse{
+		RequestID: request.ID, InputID: inputID, Accepted: accepted, Delivery: delivery,
 		CreatedSubmissionID: receipt.CreatedSubmissionID,
-	})
+	}
+	if waitID != nil {
+		response.WaitID = waitID
+	}
+	writeInputResponse(c, response)
 }
 
 func (a API) handleWaitDeliveryError(c *gin.Context, store inputStore, request domain.Request,
 	parsed parsedInput, wait domain.RequestWait, claimGen int64, err error) {
-	message := runtimeInputErrorMessage(err)
-	switch {
-	case errors.Is(err, actor.ErrInputInvalid):
-		_, _ = store.ReopenWaitUserInput(c.Request.Context(), wait.ID, claimGen, http.StatusBadRequest, message)
-		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "runtime_rejected")
-		c.JSON(http.StatusBadRequest, gin.H{"error": message})
-	case errors.Is(err, actor.ErrInputTooLarge):
-		_, _ = store.ReopenWaitUserInput(c.Request.Context(), wait.ID, claimGen, http.StatusRequestEntityTooLarge, message)
-		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "runtime_rejected")
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": message})
-	case errors.Is(err, actor.ErrInputTargetNotFound), errors.Is(err, worker.ErrWaitTargetDisappeared):
-		_, _ = store.ClearWaitDelivery(c.Request.Context(), wait.ID, claimGen, err.Error())
+	failure := worker.ClassifyInputError(err)
+	switch failure.Class {
+	case worker.InputFailureTargetGone:
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.ClearWaitDelivery(writeCtx, wait.ID, claimGen, err.Error())
+		cancel()
 		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "already_resolved")
-		c.JSON(http.StatusConflict, gin.H{"error": "input already resolved"})
-	case errors.Is(err, actor.ErrInputConflict):
-		next := time.Now().UTC()
-		_, _ = store.RetryWaitConflict(c.Request.Context(), wait.ID, claimGen, next, err.Error())
+		c.JSON(failure.Status, gin.H{"error": failure.Message})
+	case worker.InputFailureConflict:
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.RetryWaitConflict(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
+		cancel()
 		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultSuccess, "queued")
 		waitID := wait.ID
 		writeInputResponse(c, inputResponse{
 			RequestID: request.ID, InputID: wait.ID, WaitID: &waitID, Accepted: false, Delivery: "queued",
 		})
-	case errors.Is(err, actor.ErrSubmissionNotFound), errors.Is(err, actor.ErrHarnessConflict), errors.Is(err, actor.ErrInputUnsupported):
-		_, _ = store.VoidWaitDelivery(c.Request.Context(), wait.ID, claimGen, err.Error(), "wait_delivery_failed")
-		status := http.StatusBadRequest
-		if errors.Is(err, actor.ErrSubmissionNotFound) {
-			status = http.StatusNotFound
-		} else if errors.Is(err, actor.ErrHarnessConflict) {
-			status = http.StatusConflict
-		} else if errors.Is(err, actor.ErrInputUnsupported) {
-			status = http.StatusNotImplemented
-		}
+	case worker.InputFailureShape:
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.ReopenWaitUserInput(writeCtx, wait.ID, claimGen, failure.Status, failure.Message)
+		cancel()
+		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "runtime_rejected")
+		c.JSON(failure.Status, gin.H{"error": failure.Message})
+	case worker.InputFailurePermanent:
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.VoidWaitDeliveryStatus(writeCtx, wait.ID, claimGen, failure.Status, failure.Message, "wait_delivery_failed")
+		cancel()
 		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultFailure, "runtime_permanent_failure")
-		c.JSON(status, gin.H{"error": message})
+		c.JSON(failure.Status, gin.H{"error": failure.Message})
 	default:
-		next := time.Now().UTC()
-		_, _ = store.RetryWaitDelivery(c.Request.Context(), wait.ID, claimGen, next, err.Error())
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.RetryWaitDelivery(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
+		cancel()
 		a.auditInput(c, request, parsed.Kind, parsed.Target, wait.ID.String(), audit.ResultSuccess, "queued")
 		waitID := wait.ID
 		writeInputResponse(c, inputResponse{
@@ -504,16 +508,23 @@ func (a API) handleWaitDeliveryError(c *gin.Context, store inputStore, request d
 }
 
 func (a API) handleMessageDeliveryError(c *gin.Context, store inputStore, request domain.Request,
-	parsed parsedInput, receipt domain.MessageInputReceipt, claimGen int64, err error) {
-	message := runtimeInputErrorMessage(err)
-	if status, ok := messageRejectionStatus(err); ok {
-		_, _ = store.RejectMessageInput(c.Request.Context(), receipt.ID, claimGen, status, message)
+	parsed parsedInput, receipt domain.InputReceipt, claimGen int64, err error) {
+	failure := worker.ClassifyInputError(err)
+	if failure.Class != worker.InputFailureRetryable {
+		status := failure.Status
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		writeCtx, cancel := inputWriteContext(c.Request.Context())
+		_, _ = store.RejectMessageInput(writeCtx, receipt.ID, claimGen, status, failure.Message)
+		cancel()
 		a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultFailure, "runtime_rejected")
-		c.JSON(status, gin.H{"error": message})
+		c.JSON(status, gin.H{"error": failure.Message})
 		return
 	}
-	next := time.Now().UTC()
-	_, _ = store.RetryMessageInput(c.Request.Context(), receipt.ID, claimGen, next, err.Error())
+	writeCtx, cancel := inputWriteContext(c.Request.Context())
+	_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())
+	cancel()
 	a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "queued")
 	writeInputResponse(c, inputResponse{
 		RequestID: request.ID, InputID: receipt.ID, Accepted: false, Delivery: "queued",
@@ -522,7 +533,9 @@ func (a API) handleMessageDeliveryError(c *gin.Context, store inputStore, reques
 
 func (a API) rejectMessageImmediate(c *gin.Context, store inputStore, request domain.Request,
 	parsed parsedInput, receiptID uuid.UUID, claimGen int64, status int, message string) {
-	_, _ = store.RejectMessageInput(c.Request.Context(), receiptID, claimGen, status, message)
+	writeCtx, cancel := inputWriteContext(c.Request.Context())
+	_, _ = store.RejectMessageInput(writeCtx, receiptID, claimGen, status, message)
+	cancel()
 	a.auditInput(c, request, parsed.Kind, "", receiptID.String(), audit.ResultFailure, "rejected")
 	c.JSON(status, gin.H{"error": message})
 }
@@ -562,42 +575,4 @@ func (a API) auditInput(c *gin.Context, request domain.Request, kind, target, in
 		attrs = append(attrs, "reason", reason)
 	}
 	audit.Log(a.logger(), "request.input", result, attrs...)
-}
-
-func messageRejectionStatus(err error) (int, bool) {
-	switch {
-	case errors.Is(err, actor.ErrInputInvalid):
-		return http.StatusBadRequest, true
-	case errors.Is(err, actor.ErrInputTooLarge):
-		return http.StatusRequestEntityTooLarge, true
-	case errors.Is(err, actor.ErrInputUnsupported):
-		return http.StatusNotImplemented, true
-	case errors.Is(err, actor.ErrSubmissionNotFound), errors.Is(err, actor.ErrInputTargetNotFound):
-		return http.StatusNotFound, true
-	case errors.Is(err, actor.ErrInputConflict), errors.Is(err, actor.ErrHarnessConflict):
-		return http.StatusConflict, true
-	default:
-		return 0, false
-	}
-}
-
-func runtimeInputErrorMessage(err error) string {
-	if err == nil {
-		return ""
-	}
-	text := err.Error()
-	for _, prefix := range []string{
-		actor.ErrInputInvalid.Error() + ": ",
-		actor.ErrInputTooLarge.Error() + ": ",
-		actor.ErrInputUnsupported.Error() + ": ",
-		actor.ErrInputConflict.Error() + ": ",
-		actor.ErrSubmissionNotFound.Error() + ": ",
-		actor.ErrInputTargetNotFound.Error() + ": ",
-		actor.ErrHarnessConflict.Error() + ": ",
-	} {
-		if strings.HasPrefix(text, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(text, prefix))
-		}
-	}
-	return text
 }

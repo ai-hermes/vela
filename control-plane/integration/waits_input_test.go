@@ -1176,3 +1176,372 @@ func TestInputFirstWriterWinsAgainstTimeoutAndConcurrentInput(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func newInputTestServerWithTimeout(t *testing.T, db *store.Store, runtime actor.Runtime, timeout time.Duration) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(api.API{
+		Store: db, Health: db, AdminToken: adminToken, Resolver: fixedResolver{runtime},
+		EventPollInterval: 10 * time.Millisecond, HeartbeatInterval: time.Hour,
+		InputImmediateTimeout: timeout,
+	}.Router())
+	t.Cleanup(server.Close)
+	return server
+}
+
+type blockingInputRuntime struct {
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+}
+
+func (r *blockingInputRuntime) Ready(context.Context) error { return nil }
+func (r *blockingInputRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+	return actor.Submission{}, errors.New("not used")
+}
+func (r *blockingInputRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
+	return nil, "", errors.New("not used")
+}
+func (r *blockingInputRuntime) Input(ctx context.Context, _ int64, _ actor.InputRequest) (actor.InputResult, error) {
+	r.mu.Lock()
+	r.calls++
+	entered := r.entered
+	r.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return actor.InputResult{}, ctx.Err()
+}
+func (r *blockingInputRuntime) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestInputImmediatePermanentFailureReplaysAfterVoidAndSettle(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	server := newInputTestServer(t, db, runtime, nil)
+
+	cases := []struct {
+		name       string
+		requestID  string
+		submission int64
+		pending    string
+		err        error
+		wantStatus int
+	}{
+		{"submission_404", "input-fail-404", 460, "pi_fail_404",
+			fmt.Errorf("%w: submission gone", actor.ErrSubmissionNotFound), http.StatusNotFound},
+		{"unsupported_501", "input-fail-501", 461, "pi_fail_501",
+			actor.ErrInputUnsupported, http.StatusNotImplemented},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.setInputErr(tc.err)
+			runtime.setQuery("", "", nil)
+			request, waitID := createWaitRequest(t, ctx, db, conn, tc.requestID, tc.submission, tc.pending,
+				"tool_approval", fmt.Sprintf(`{"id":%q,"kind":"tool_approval"}`, tc.pending))
+			body := map[string]any{
+				"idempotencyKey": "fail-" + tc.name, "target": tc.pending,
+				"kind": "approve", "payload": map[string]any{},
+			}
+			status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, body, nil)
+			if status != tc.wantStatus {
+				t.Fatalf("immediate failure status=%d raw=%s", status, raw)
+			}
+			var failure struct {
+				Error string `json:"error"`
+			}
+			decodeBody(t, raw, &failure)
+			if failure.Error == "" {
+				t.Fatalf("immediate failure missing error: %s", raw)
+			}
+			state, _, _ := waitDBState(t, ctx, conn, waitID)
+			if state != "void" {
+				t.Fatalf("wait state=%s, want void", state)
+			}
+			var cancelRequested pgtype.Timestamptz
+			var cancelReason pgtype.Text
+			if err := conn.QueryRow(ctx, `SELECT cancel_requested_at, cancel_reason
+				FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&cancelRequested, &cancelReason); err != nil {
+				t.Fatal(err)
+			}
+			if !cancelRequested.Valid || !cancelReason.Valid || cancelReason.String != "wait_delivery_failed" {
+				t.Fatalf("cancel intent=%+v/%+v, want wait_delivery_failed", cancelRequested, cancelReason)
+			}
+			var receiptState string
+			var rejectionStatus pgtype.Int4
+			var lastError pgtype.Text
+			var receiptWaitID uuid.NullUUID
+			if err := conn.QueryRow(ctx, `SELECT state, rejection_status, last_error, wait_id
+				FROM vela.request_input_receipts WHERE request_uuid=$1 AND idempotency_key=$2`,
+				request.ID, "fail-"+tc.name).Scan(&receiptState, &rejectionStatus, &lastError, &receiptWaitID); err != nil {
+				t.Fatal(err)
+			}
+			if receiptState != "rejected" || !rejectionStatus.Valid || int(rejectionStatus.Int32) != tc.wantStatus ||
+				!lastError.Valid || lastError.String != failure.Error ||
+				!receiptWaitID.Valid || receiptWaitID.UUID != waitID {
+				t.Fatalf("receipt state=%s status=%+v err=%+v wait=%+v", receiptState, rejectionStatus, lastError, receiptWaitID)
+			}
+			callsBefore := len(runtime.calls())
+			status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, body, nil)
+			var replayFailure struct {
+				Error string `json:"error"`
+			}
+			decodeBody(t, raw, &replayFailure)
+			if status != tc.wantStatus || replayFailure.Error != failure.Error || len(runtime.calls()) != callsBefore {
+				t.Fatalf("replay status=%d raw=%s calls=%d", status, raw, len(runtime.calls()))
+			}
+			status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+				"idempotencyKey": "fail-" + tc.name, "target": tc.pending,
+				"kind": "reject", "payload": map[string]any{"reason": "different"},
+			}, nil)
+			if status != http.StatusConflict || !strings.Contains(string(raw), "idempotency key conflict") {
+				t.Fatalf("different digest status=%d raw=%s", status, raw)
+			}
+			status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+				"idempotencyKey": "retry-" + tc.name, "target": tc.pending,
+				"kind": "approve", "payload": map[string]any{},
+			}, nil)
+			if status != http.StatusConflict || !strings.Contains(string(raw), "input already resolved") {
+				t.Fatalf("new key after void status=%d raw=%s", status, raw)
+			}
+			if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+				ID: request.ID, Status: "failed",
+				Result:    json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`),
+				LastError: "wait_delivery_failed",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, body, nil)
+			decodeBody(t, raw, &replayFailure)
+			if status != tc.wantStatus || replayFailure.Error != failure.Error || len(runtime.calls()) != callsBefore {
+				t.Fatalf("post-settle replay status=%d raw=%s calls=%d", status, raw, len(runtime.calls()))
+			}
+		})
+	}
+
+	// A disappeared target clears the wait without cancel intent, and the
+	// immediate 409 failure is also replayed forever.
+	requestGone, waitGone := createWaitRequest(t, ctx, db, conn, "input-gone-replay", 462, "pi_gone_replay",
+		"tool_approval", `{"id":"pi_gone_replay","kind":"tool_approval"}`)
+	runtime.setInputErr(actor.ErrInputConflict)
+	runtime.setQuery(`{"status":"running","pendingInputs":[]}`, "running", nil)
+	bodyGone := map[string]any{
+		"idempotencyKey": "gone-key", "target": "pi_gone_replay",
+		"kind": "approve", "payload": map[string]any{},
+	}
+	status, raw := doInputHTTP(t, server.URL, requestGone.ID, testAPIToken, bodyGone, nil)
+	if status != http.StatusConflict || !strings.Contains(string(raw), "input already resolved") {
+		t.Fatalf("gone status=%d raw=%s", status, raw)
+	}
+	state, _, _ := waitDBState(t, ctx, conn, waitGone)
+	if state != "void" {
+		t.Fatalf("gone wait state=%s", state)
+	}
+	callsBefore := len(runtime.calls())
+	status, raw = doInputHTTP(t, server.URL, requestGone.ID, testAPIToken, bodyGone, nil)
+	if status != http.StatusConflict || !strings.Contains(string(raw), "input already resolved") || len(runtime.calls()) != callsBefore {
+		t.Fatalf("gone replay status=%d raw=%s calls=%d", status, raw, len(runtime.calls()))
+	}
+}
+
+func TestInputRejectedKeyReceiptSurvivesLaterSuccessfulKey(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	runtime.setResult(actor.InputResult{InputID: "rt-k2"})
+	server := newInputTestServer(t, db, runtime, nil)
+	request, waitID := createWaitRequest(t, ctx, db, conn, "input-multi-key", 463, "pi_multi",
+		"tool_approval", `{"id":"pi_multi","kind":"tool_approval","arguments":{"command":"ls"}}`)
+
+	runtime.setInputErr(fmt.Errorf("%w: override not supported", actor.ErrInputInvalid))
+	bodyK1 := map[string]any{
+		"idempotencyKey": "k1", "target": "pi_multi", "kind": "approve",
+		"payload": map[string]any{"arguments": map[string]any{"command": "ls"}},
+	}
+	status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, bodyK1, nil)
+	if status != http.StatusBadRequest || !strings.Contains(string(raw), "override not supported") {
+		t.Fatalf("k1 status=%d raw=%s", status, raw)
+	}
+	state, _, _ := waitDBState(t, ctx, conn, waitID)
+	if state != "open" {
+		t.Fatalf("wait after k1=%s, want open", state)
+	}
+
+	runtime.setInputErr(nil)
+	bodyK2 := map[string]any{
+		"idempotencyKey": "k2", "target": "pi_multi", "kind": "reject",
+		"payload": map[string]any{"reason": "no"},
+	}
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, bodyK2, nil)
+	if status != http.StatusAccepted {
+		t.Fatalf("k2 status=%d raw=%s", status, raw)
+	}
+	responseK2 := decodeInputResponse(t, raw)
+	if responseK2.InputID != waitID || !responseK2.Accepted {
+		t.Fatalf("k2 response=%+v", responseK2)
+	}
+	var receiptCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_input_receipts WHERE request_uuid=$1 AND wait_id=$2`,
+		request.ID, waitID).Scan(&receiptCount); err != nil || receiptCount != 2 {
+		t.Fatalf("receipt count=%d err=%v, want 2", receiptCount, err)
+	}
+	rows, err := conn.Query(ctx, `SELECT idempotency_key, state, rejection_status, last_error
+		FROM vela.request_input_receipts WHERE request_uuid=$1 ORDER BY idempotency_key`, request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	receipts := map[string]string{}
+	for rows.Next() {
+		var key, state string
+		var status pgtype.Int4
+		var lastError pgtype.Text
+		if err := rows.Scan(&key, &state, &status, &lastError); err != nil {
+			t.Fatal(err)
+		}
+		receipts[key] = state
+		if key == "k1" {
+			if state != "rejected" || !status.Valid || status.Int32 != 400 ||
+				!lastError.Valid || !strings.Contains(lastError.String, "override not supported") {
+				t.Fatalf("k1 receipt state=%s status=%+v err=%+v", state, status, lastError)
+			}
+		}
+		if key == "k2" && state != "accepted" {
+			t.Fatalf("k2 receipt state=%s", state)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if receipts["k1"] != "rejected" || receipts["k2"] != "accepted" {
+		t.Fatalf("receipts=%v", receipts)
+	}
+
+	callsBefore := len(runtime.calls())
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, bodyK1, nil)
+	if status != http.StatusBadRequest || !strings.Contains(string(raw), "override not supported") || len(runtime.calls()) != callsBefore {
+		t.Fatalf("k1 replay after k2 status=%d raw=%s calls=%d", status, raw, len(runtime.calls()))
+	}
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "k1", "target": "pi_multi", "kind": "reject",
+		"payload": map[string]any{"reason": "different"},
+	}, nil)
+	if status != http.StatusConflict || !strings.Contains(string(raw), "idempotency key conflict") {
+		t.Fatalf("k1 different digest status=%d raw=%s", status, raw)
+	}
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, bodyK2, nil)
+	responseK2 = decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || responseK2.InputID != waitID || !responseK2.Accepted ||
+		len(runtime.calls()) != callsBefore {
+		t.Fatalf("k2 replay status=%d response=%+v calls=%d", status, responseK2, len(runtime.calls()))
+	}
+}
+
+func TestInputImmediateTimeoutQueuesWithoutLeavingDelivering(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &blockingInputRuntime{entered: make(chan struct{}, 1)}
+	server := newInputTestServerWithTimeout(t, db, runtime, 60*time.Millisecond)
+	request, waitID := createWaitRequest(t, ctx, db, conn, "input-timeout", 464, "pi_timeout",
+		"tool_approval", `{"id":"pi_timeout","kind":"tool_approval"}`)
+
+	start := time.Now()
+	status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "timeout-key", "target": "pi_timeout",
+		"kind": "approve", "payload": map[string]any{},
+	}, nil)
+	elapsed := time.Since(start)
+	response := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || response.Accepted || response.Delivery != "queued" || response.InputID != waitID {
+		t.Fatalf("timeout status=%d response=%+v raw=%s", status, response, raw)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("immediate timeout took %v, want bounded promptly", elapsed)
+	}
+	var state string
+	var leaseOwner pgtype.Text
+	var attempts int
+	if err := conn.QueryRow(ctx, `SELECT state, lease_owner, delivery_attempts
+		FROM vela.request_waits WHERE id=$1`, waitID).Scan(&state, &leaseOwner, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if state != "resolved" || leaseOwner.Valid || attempts != 1 {
+		t.Fatalf("timed-out wait state=%s owner=%+v attempts=%d", state, leaseOwner, attempts)
+	}
+	if runtime.callCount() != 1 {
+		t.Fatalf("runtime calls=%d, want 1", runtime.callCount())
+	}
+	// Replaying the same key returns the queued receipt without calling runtime.
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "timeout-key", "target": "pi_timeout",
+		"kind": "approve", "payload": map[string]any{},
+	}, nil)
+	response = decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || response.Accepted || response.Delivery != "queued" || runtime.callCount() != 1 {
+		t.Fatalf("timeout replay status=%d response=%+v calls=%d", status, response, runtime.callCount())
+	}
+}
+
+func TestInputClientDisconnectCleansUpClaimedWait(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &blockingInputRuntime{entered: make(chan struct{}, 1)}
+	server := newInputTestServer(t, db, runtime, nil)
+	request, waitID := createWaitRequest(t, ctx, db, conn, "input-disconnect", 465, "pi_disconnect",
+		"tool_approval", `{"id":"pi_disconnect","kind":"tool_approval"}`)
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{
+		"idempotencyKey": "disconnect-key", "target": "pi_disconnect",
+		"kind": "approve", "payload": map[string]any{},
+	})
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
+		server.URL+"/v1/requests/"+request.ID.String()+"/input", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+testAPIToken)
+	httpReq.Header.Set("Content-Type", "application/json")
+	done := make(chan error, 1)
+	go func() {
+		res, err := http.DefaultClient.Do(httpReq)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, res.Body)
+			_ = res.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-runtime.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runtime Input was never entered")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client request did not return after disconnect")
+	}
+	eventually(t, 3*time.Second, func() bool {
+		var state string
+		var leaseOwner pgtype.Text
+		if err := conn.QueryRow(ctx, `SELECT state, lease_owner FROM vela.request_waits WHERE id=$1`, waitID).
+			Scan(&state, &leaseOwner); err != nil {
+			return false
+		}
+		return state == "resolved" && !leaseOwner.Valid
+	})
+	var state string
+	var leaseOwner pgtype.Text
+	if err := conn.QueryRow(ctx, `SELECT state, lease_owner FROM vela.request_waits WHERE id=$1`, waitID).
+		Scan(&state, &leaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if state != "resolved" || leaseOwner.Valid {
+		t.Fatalf("disconnect left wait state=%s owner=%+v", state, leaseOwner)
+	}
+}

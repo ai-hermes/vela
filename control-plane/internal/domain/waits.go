@@ -220,23 +220,24 @@ type TenantInputParams struct {
 	Lease          time.Duration
 }
 
-// TenantInputResult is either a receipt replay or a freshly claimed wait for
-// immediate delivery. RejectionStatus/Error are set when replaying a failed
-// receipt that reverted the wait to open.
+// TenantInputResult is either a receipt replay (Receipt populated) or a
+// freshly claimed wait for immediate delivery (Claim populated).
 type TenantInputResult struct {
-	Replay          bool
-	Wait            RequestWait
-	Claim           *WaitClaim
-	RejectionStatus int
-	RejectionError  string
+	Replay  bool
+	Receipt InputReceipt
+	Wait    RequestWait
+	Claim   *WaitClaim
 }
 
-// MessageInputReceipt is a durable receipt/queue row for a no-target message.
-type MessageInputReceipt struct {
+// InputReceipt is a durable receipt/queue row for a tenant input. Targeted
+// wait decisions carry WaitID; no-target messages leave WaitID nil and use the
+// row as their delivery queue.
+type InputReceipt struct {
 	ID                  uuid.UUID
 	TenantID            string
 	AgentID             uuid.UUID
 	RequestUUID         uuid.UUID
+	WaitID              *uuid.UUID
 	IdempotencyKey      string
 	RequestHash         string
 	Kind                string
@@ -259,7 +260,7 @@ type MessageInputReceipt struct {
 
 // MessageInputClaim is one claimed no-target message receipt with its fence.
 type MessageInputClaim struct {
-	Receipt  MessageInputReceipt
+	Receipt  InputReceipt
 	ClaimGen int64
 }
 
@@ -279,7 +280,7 @@ type MessageInputPrepareParams struct {
 // queued message for immediate delivery.
 type MessageInputPrepareResult struct {
 	Replay  bool
-	Receipt MessageInputReceipt
+	Receipt InputReceipt
 	Claim   *MessageInputClaim
 }
 

@@ -1,10 +1,15 @@
--- Tenant input receipts for kind:"message" without a target (waits design §5.1,
--- v2 §6) and rejection feedback on request waits (v2 §4.3 / Q3).
+-- Unified tenant input receipts (waits design §5.1, v2 §4.3 / §6).
 --
--- Target-wait receipts continue to live on vela.request_waits
--- (resolution_key/resolution_hash); no-target messages are not wait resolutions,
--- so they get a focused durable receipt/queue table with the same claim_gen
--- fencing as wait delivery.
+-- One durable receipt row per (request_uuid, idempotency_key) is the single
+-- idempotency authority for all tenant inputs: targeted wait decisions and
+-- no-target messages. Receipts are written before the first delivery attempt
+-- and retain their outcome (accepted or rejected status/message) forever,
+-- independent of wait state or request settlement, so a later key can never
+-- overwrite an earlier key's replay result.
+--
+-- Targeted waits additionally keep resolution_key/resolution_hash for
+-- wait-level audit and the wait delivery queue; no-target messages use this
+-- table as their durable delivery queue (wait_id IS NULL, claim_gen fencing).
 
 ALTER TABLE vela.request_waits
     ADD COLUMN last_rejection text NULL,
@@ -15,9 +20,10 @@ CREATE TABLE vela.request_input_receipts (
     tenant_id             text NOT NULL,
     agent_id              uuid NOT NULL,
     request_uuid          uuid NOT NULL,
+    wait_id               uuid NULL REFERENCES vela.request_waits(id) ON DELETE SET NULL,
     idempotency_key       text NOT NULL,
     request_hash          text NOT NULL,
-    kind                  text NOT NULL CHECK (kind IN ('message')),
+    kind                  text NOT NULL CHECK (kind IN ('approve', 'reject', 'message')),
     payload               jsonb NOT NULL,
     state                 text NOT NULL CHECK (state IN ('queued', 'delivering', 'accepted', 'rejected')),
     input_id              text NULL,
@@ -38,4 +44,7 @@ CREATE TABLE vela.request_input_receipts (
 );
 
 CREATE INDEX request_input_receipts_delivery ON vela.request_input_receipts (next_attempt_at)
-    WHERE state IN ('queued', 'delivering');
+    WHERE wait_id IS NULL AND state IN ('queued', 'delivering');
+
+CREATE INDEX request_input_receipts_wait ON vela.request_input_receipts (wait_id)
+    WHERE wait_id IS NOT NULL;

@@ -515,21 +515,28 @@ paths:
           normalizes to `"followUp"` before digesting). Serialized payload
           must be at most 256 KiB, otherwise `413`.
 
-        Idempotency is receipt-first per `(request, idempotencyKey)`: a replay
-        with the same normalized digest returns the same `inputId`/`waitId`
-        (or stored rejection) even after the wait is resolved/cleared; a
-        different digest returns `409 idempotency key conflict`.
+        Idempotency is receipt-first per `(request, idempotencyKey)`: one
+        durable receipt row per key (linked to `waitId` for targeted waits)
+        replays the same `inputId`/`waitId` or the original rejection
+        status/error forever, even after the wait is voided/cleared, another
+        key succeeds, or the request settles. A different digest returns
+        `409 idempotency key conflict`; a new key is required to retry after a
+        rejection.
 
-        When the Actor is reachable the control plane attempts delivery
-        synchronously using the same claim/`claim_gen` fence as the background
-        deliverer. Runtime `202` returns `202` with `accepted: true`. Waking or
-        transient network failures persist the decision and return
-        `202 {..., "delivery":"queued"}`; the background deliverer retries. A
-        later runtime rejection reopens the wait with `pendingInputs[].lastRejection`
-        (SSE `request` frame updated) while keeping the failed receipt.
-        Runtime `4xx` on the immediate attempt is returned to the tenant
-        (`400`/`409`/`413`/...) and reopens the wait (shape errors) or clears a
-        disappeared target; `503`/`501` map permanent failures as documented.
+        The immediate path only attempts already-ready Actors with a short
+        bounded timeout and never wakes a sleeping/suspended Actor inside the
+        HTTP request: suspended/waking/unreachable or timeout returns
+        `202 {..., "delivery":"queued"}` and the background deliverer retries.
+        Runtime `202` returns `202` with `accepted: true`. Runtime `400`/`413`
+        shape/override rejections reopen a targeted wait with
+        `pendingInputs[].lastRejection` (or reject a message receipt) and
+        return the original 4xx. Permanent
+        failures (submission `404`/unsupported `501`/harness mismatch) void the
+        wait and record request cancel intent `wait_delivery_failed`, returning
+        the original status/error; a disappeared target clears the wait
+        without cancel intent and returns `409 input already resolved`.
+        No-target `message` inputs use the same durable receipt table as a
+        queue even when the Actor is waking/unreachable.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []

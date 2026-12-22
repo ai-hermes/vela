@@ -10,11 +10,12 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type MessageInputReceipt struct {
+type InputReceipt struct {
 	ID                  uuid.UUID          `json:"id"`
 	TenantID            string             `json:"tenant_id"`
 	AgentID             uuid.UUID          `json:"agent_id"`
 	RequestUUID         uuid.UUID          `json:"request_uuid"`
+	WaitID              uuid.NullUUID      `json:"wait_id"`
 	IdempotencyKey      string             `json:"idempotency_key"`
 	RequestHash         string             `json:"request_hash"`
 	Kind                string             `json:"kind"`
@@ -35,10 +36,10 @@ type MessageInputReceipt struct {
 	RejectedAt          pgtype.Timestamptz `json:"rejected_at"`
 }
 
-func scanMessageInputReceipt(row interface{ Scan(...any) error }) (MessageInputReceipt, error) {
-	var i MessageInputReceipt
+func scanInputReceipt(row interface{ Scan(...any) error }) (InputReceipt, error) {
+	var i InputReceipt
 	err := row.Scan(
-		&i.ID, &i.TenantID, &i.AgentID, &i.RequestUUID, &i.IdempotencyKey, &i.RequestHash,
+		&i.ID, &i.TenantID, &i.AgentID, &i.RequestUUID, &i.WaitID, &i.IdempotencyKey, &i.RequestHash,
 		&i.Kind, &i.Payload, &i.State, &i.InputID, &i.CreatedSubmissionID, &i.RejectionStatus,
 		&i.LastError, &i.DeliveryAttempts, &i.NextAttemptAt, &i.ClaimGen, &i.LeaseOwner,
 		&i.LeaseExpiresAt, &i.CreatedAt, &i.UpdatedAt, &i.AcceptedAt, &i.RejectedAt,
@@ -46,32 +47,34 @@ func scanMessageInputReceipt(row interface{ Scan(...any) error }) (MessageInputR
 	return i, err
 }
 
-const messageInputReceiptColumns = `id, tenant_id, agent_id, request_uuid, idempotency_key,
+const inputReceiptColumns = `id, tenant_id, agent_id, request_uuid, wait_id, idempotency_key,
        request_hash, kind, payload, state, input_id, created_submission_id,
        rejection_status, last_error, delivery_attempts, next_attempt_at, claim_gen,
        lease_owner, lease_expires_at, created_at, updated_at, accepted_at, rejected_at`
 
-const insertMessageInputReceipt = `-- name: InsertMessageInputReceipt :execrows
+const insertInputReceipt = `-- name: InsertInputReceipt :execrows
 INSERT INTO vela.request_input_receipts
-    (id, tenant_id, agent_id, request_uuid, idempotency_key, request_hash, kind, payload, state)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued')
+    (id, tenant_id, agent_id, request_uuid, wait_id, idempotency_key, request_hash, kind, payload, state)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 `
 
-type InsertMessageInputReceiptParams struct {
-	ID             uuid.UUID `json:"id"`
-	TenantID       string    `json:"tenant_id"`
-	AgentID        uuid.UUID `json:"agent_id"`
-	RequestUUID    uuid.UUID `json:"request_uuid"`
-	IdempotencyKey string    `json:"idempotency_key"`
-	RequestHash    string    `json:"request_hash"`
-	Kind           string    `json:"kind"`
-	Payload        []byte    `json:"payload"`
+type InsertInputReceiptParams struct {
+	ID             uuid.UUID     `json:"id"`
+	TenantID       string        `json:"tenant_id"`
+	AgentID        uuid.UUID     `json:"agent_id"`
+	RequestUUID    uuid.UUID     `json:"request_uuid"`
+	WaitID         uuid.NullUUID `json:"wait_id"`
+	IdempotencyKey string        `json:"idempotency_key"`
+	RequestHash    string        `json:"request_hash"`
+	Kind           string        `json:"kind"`
+	Payload        []byte        `json:"payload"`
+	State          string        `json:"state"`
 }
 
-func (q *Queries) InsertMessageInputReceipt(ctx context.Context, arg InsertMessageInputReceiptParams) (int64, error) {
-	result, err := q.db.Exec(ctx, insertMessageInputReceipt,
-		arg.ID, arg.TenantID, arg.AgentID, arg.RequestUUID, arg.IdempotencyKey,
-		arg.RequestHash, arg.Kind, arg.Payload,
+func (q *Queries) InsertInputReceipt(ctx context.Context, arg InsertInputReceiptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertInputReceipt,
+		arg.ID, arg.TenantID, arg.AgentID, arg.RequestUUID, arg.WaitID, arg.IdempotencyKey,
+		arg.RequestHash, arg.Kind, arg.Payload, arg.State,
 	)
 	if err != nil {
 		return 0, err
@@ -79,8 +82,8 @@ func (q *Queries) InsertMessageInputReceipt(ctx context.Context, arg InsertMessa
 	return result.RowsAffected(), nil
 }
 
-const getMessageInputReceiptByKey = `-- name: GetMessageInputReceiptByKey :one
-SELECT id, tenant_id, agent_id, request_uuid, idempotency_key, request_hash, kind, payload,
+const getInputReceiptByKey = `-- name: GetInputReceiptByKey :one
+SELECT id, tenant_id, agent_id, request_uuid, wait_id, idempotency_key, request_hash, kind, payload,
        state, input_id, created_submission_id, rejection_status, last_error,
        delivery_attempts, next_attempt_at, claim_gen, lease_owner, lease_expires_at,
        created_at, updated_at, accepted_at, rejected_at
@@ -88,18 +91,18 @@ FROM vela.request_input_receipts
 WHERE request_uuid = $1 AND idempotency_key = $2
 `
 
-type GetMessageInputReceiptByKeyParams struct {
+type GetInputReceiptByKeyParams struct {
 	RequestUUID    uuid.UUID `json:"request_uuid"`
 	IdempotencyKey string    `json:"idempotency_key"`
 }
 
-func (q *Queries) GetMessageInputReceiptByKey(ctx context.Context, arg GetMessageInputReceiptByKeyParams) (MessageInputReceipt, error) {
-	row := q.db.QueryRow(ctx, getMessageInputReceiptByKey, arg.RequestUUID, arg.IdempotencyKey)
-	return scanMessageInputReceipt(row)
+func (q *Queries) GetInputReceiptByKey(ctx context.Context, arg GetInputReceiptByKeyParams) (InputReceipt, error) {
+	row := q.db.QueryRow(ctx, getInputReceiptByKey, arg.RequestUUID, arg.IdempotencyKey)
+	return scanInputReceipt(row)
 }
 
-const getMessageInputReceiptByID = `-- name: GetMessageInputReceiptByID :one
-SELECT id, tenant_id, agent_id, request_uuid, idempotency_key, request_hash, kind, payload,
+const getInputReceiptByID = `-- name: GetInputReceiptByID :one
+SELECT id, tenant_id, agent_id, request_uuid, wait_id, idempotency_key, request_hash, kind, payload,
        state, input_id, created_submission_id, rejection_status, last_error,
        delivery_attempts, next_attempt_at, claim_gen, lease_owner, lease_expires_at,
        created_at, updated_at, accepted_at, rejected_at
@@ -107,9 +110,9 @@ FROM vela.request_input_receipts
 WHERE id = $1
 `
 
-func (q *Queries) GetMessageInputReceiptByID(ctx context.Context, id uuid.UUID) (MessageInputReceipt, error) {
-	row := q.db.QueryRow(ctx, getMessageInputReceiptByID, id)
-	return scanMessageInputReceipt(row)
+func (q *Queries) GetInputReceiptByID(ctx context.Context, id uuid.UUID) (InputReceipt, error) {
+	row := q.db.QueryRow(ctx, getInputReceiptByID, id)
+	return scanInputReceipt(row)
 }
 
 const claimMessageInputByID = `-- name: ClaimMessageInputByID :one
@@ -119,24 +122,25 @@ SET state = 'delivering',
     lease_owner = $2,
     lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
     updated_at = clock_timestamp()
-WHERE id = $1 AND state = 'queued'
-RETURNING id, tenant_id, agent_id, request_uuid, idempotency_key, request_hash, kind, payload,
+WHERE id = $1 AND wait_id IS NULL AND state = 'queued'
+RETURNING id, tenant_id, agent_id, request_uuid, wait_id, idempotency_key, request_hash, kind, payload,
           state, input_id, created_submission_id, rejection_status, last_error,
           delivery_attempts, next_attempt_at, claim_gen, lease_owner, lease_expires_at,
           created_at, updated_at, accepted_at, rejected_at
 `
 
-func (q *Queries) ClaimMessageInputByID(ctx context.Context, id uuid.UUID, owner string, leaseMicros int64) (MessageInputReceipt, error) {
+func (q *Queries) ClaimMessageInputByID(ctx context.Context, id uuid.UUID, owner string, leaseMicros int64) (InputReceipt, error) {
 	row := q.db.QueryRow(ctx, claimMessageInputByID, id, owner, leaseMicros)
-	return scanMessageInputReceipt(row)
+	return scanInputReceipt(row)
 }
 
 const claimDueMessageInputs = `-- name: ClaimDueMessageInputs :many
 WITH due AS (
     SELECT id
     FROM vela.request_input_receipts
-    WHERE (state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp()))
-       OR (state = 'delivering' AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp()))
+    WHERE wait_id IS NULL
+      AND ((state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= clock_timestamp()))
+        OR (state = 'delivering' AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())))
     ORDER BY COALESCE(next_attempt_at, created_at), id
     FOR UPDATE SKIP LOCKED
     LIMIT $2
@@ -150,21 +154,21 @@ SET state = 'delivering',
     updated_at = clock_timestamp()
 FROM due
 WHERE r.id = due.id
-RETURNING r.id, r.tenant_id, r.agent_id, r.request_uuid, r.idempotency_key, r.request_hash, r.kind, r.payload,
+RETURNING r.id, r.tenant_id, r.agent_id, r.request_uuid, r.wait_id, r.idempotency_key, r.request_hash, r.kind, r.payload,
           r.state, r.input_id, r.created_submission_id, r.rejection_status, r.last_error,
           r.delivery_attempts, r.next_attempt_at, r.claim_gen, r.lease_owner, r.lease_expires_at,
           r.created_at, r.updated_at, r.accepted_at, r.rejected_at
 `
 
-func (q *Queries) ClaimDueMessageInputs(ctx context.Context, owner string, leaseMicros int64, limit int32) ([]MessageInputReceipt, error) {
+func (q *Queries) ClaimDueMessageInputs(ctx context.Context, owner string, leaseMicros int64, limit int32) ([]InputReceipt, error) {
 	rows, err := q.db.Query(ctx, claimDueMessageInputs, owner, limit, leaseMicros)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []MessageInputReceipt{}
+	items := []InputReceipt{}
 	for rows.Next() {
-		item, err := scanMessageInputReceipt(rows)
+		item, err := scanInputReceipt(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +190,7 @@ SET state = 'accepted',
     lease_expires_at = NULL,
     last_error = NULL,
     updated_at = clock_timestamp()
-WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+WHERE id = $1 AND wait_id IS NULL AND claim_gen = $2 AND state = 'delivering'
 `
 
 type AcceptMessageInputParams struct {
@@ -213,7 +217,7 @@ SET state = 'rejected',
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = clock_timestamp()
-WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+WHERE id = $1 AND wait_id IS NULL AND claim_gen = $2 AND state = 'delivering'
 `
 
 type RejectMessageInputParams struct {
@@ -240,7 +244,7 @@ SET state = 'queued',
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = clock_timestamp()
-WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+WHERE id = $1 AND wait_id IS NULL AND claim_gen = $2 AND state = 'delivering'
 `
 
 type RetryMessageInputParams struct {
@@ -267,11 +271,92 @@ SET state = 'rejected',
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = clock_timestamp()
-WHERE request_uuid = $1 AND state IN ('queued', 'delivering')
+WHERE request_uuid = $1 AND wait_id IS NULL AND state IN ('queued', 'delivering')
 `
 
 func (q *Queries) RejectRequestMessageInputs(ctx context.Context, requestUuid uuid.UUID) (int64, error) {
 	result, err := q.db.Exec(ctx, rejectRequestMessageInputs, requestUuid)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const acceptWaitReceipt = `-- name: AcceptWaitReceipt :execrows
+UPDATE vela.request_input_receipts r
+SET state = 'accepted',
+    rejection_status = NULL,
+    last_error = NULL,
+    accepted_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+FROM vela.request_waits w
+WHERE w.id = $1
+  AND w.resolution_key IS NOT NULL
+  AND r.wait_id = w.id
+  AND r.request_uuid = w.request_uuid
+  AND r.idempotency_key = w.resolution_key
+  AND r.state IN ('queued', 'delivering')
+`
+
+func (q *Queries) AcceptWaitReceipt(ctx context.Context, waitId uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, acceptWaitReceipt, waitId)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rejectWaitReceipt = `-- name: RejectWaitReceipt :execrows
+UPDATE vela.request_input_receipts r
+SET state = 'rejected',
+    rejection_status = $2,
+    last_error = $3,
+    rejected_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+FROM vela.request_waits w
+WHERE w.id = $1
+  AND w.resolution_key IS NOT NULL
+  AND r.wait_id = w.id
+  AND r.request_uuid = w.request_uuid
+  AND r.idempotency_key = w.resolution_key
+  AND r.state IN ('queued', 'delivering')
+`
+
+type RejectWaitReceiptParams struct {
+	WaitID          uuid.UUID   `json:"wait_id"`
+	RejectionStatus int32       `json:"rejection_status"`
+	LastError       pgtype.Text `json:"last_error"`
+}
+
+func (q *Queries) RejectWaitReceipt(ctx context.Context, arg RejectWaitReceiptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rejectWaitReceipt, arg.WaitID, arg.RejectionStatus, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const retryWaitReceipt = `-- name: RetryWaitReceipt :execrows
+UPDATE vela.request_input_receipts r
+SET state = 'queued',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+FROM vela.request_waits w
+WHERE w.id = $1
+  AND w.resolution_key IS NOT NULL
+  AND r.wait_id = w.id
+  AND r.request_uuid = w.request_uuid
+  AND r.idempotency_key = w.resolution_key
+  AND r.state IN ('queued', 'delivering')
+`
+
+func (q *Queries) RetryWaitReceipt(ctx context.Context, waitId uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, retryWaitReceipt, waitId)
 	if err != nil {
 		return 0, err
 	}

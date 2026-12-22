@@ -249,7 +249,8 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
      原样返回该 `4xx`；
    - 唤醒中 / 网络失败 → `202 {…,"delivery":"queued"}`，交给投递器；之后若 runtime 拒绝，wait 回到
      `open` 并在请求对象 `pendingInputs[].lastRejection` 暴露原因（SSE 推送，§10 Q3）。
-6. 不带 `target` 的 `message`（v2 §6 排队注入）不是 wait 解决，按 cancel 的方式同步代理（需唤醒）。
+6. 不带 `target` 的 `message`（v2 §6 排队注入）不是 wait 解决；实现上使用持久收据/队列
+   （`request_input_receipts`，见 §10.3），不在租户 HTTP 请求内同步唤醒 Actor。
 
 ### 5.2 子调用（`subagent_call`）
 
@@ -447,21 +448,38 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   新端点 `POST /v1/requests/:id/input`、`POST /v1/events`（Q1）。
 
 
-### 10.3 4.3 实现记录（2026-12-22）
+### 10.3 4.3 实现记录（2026-12-22，同 PR 修复评审项）
 
 - 租户输入响应统一为 `202 {"requestId":<control-plane request uuid>,"inputId":<id>,"waitId":<wait id, 仅 target>,"accepted":bool}`；
   `accepted=false` 时附 `"delivery":"queued"`；无 `target` 的 message 若 runtime 创建独立 submission，
   附 `createdSubmissionId`。`inputId` 对 target wait 为 wait.id，对无 target message 为收据 id（稳定重放）。
+- 迁移 016 的 `request_input_receipts` 是所有租户输入（target wait 决策与无 target message）的**唯一**
+  收据表：`(request_uuid, idempotency_key)` 唯一，`wait_id` 关联 wait；`state` 为
+  `queued|delivering|accepted|rejected`，被拒时持久化 HTTP 状态码/错误文本。同一 request/wait 可有多个
+  key 收据，后到的成功 key 不会覆盖先前被拒 key 的收据。收据查询先于 wait 状态检查，同 key 同 digest
+  永久重放原结果（含立即 404/501/目标消失失败，wait 已 void/cleared 或请求已结算后仍重放），不同 digest
+  `409 idempotency key conflict`；被拒后必须换新 key 才能重试。
 - `pendingInputs[].lastRejection` 为 runtime 拒绝消息字符串；持久化在 `request_waits.last_rejection`
-  （状态码 `last_rejection_status`，供同 key 重放失败响应），在成功受理/清理时清空。
-- 无 `target` 的 `kind:"message"` 不是 wait 解决：迁移 016 新增 `request_input_receipts`
-  作为持久收据 + 队列（`claim_gen` 栅栏，与 wait 投递同一领取/重试语义；runtime 幂等键固定为
-  `cpi:<receipt.id>`）。同 key 同 digest 重放返回同一 `inputId` 与当前状态（accepted 或 queued；
-  被拒则重放存储的 4xx/5xx）；跨表同 key 视为冲突。
-- 立即投递的 `4xx`：`ErrInputInvalid`(400) / `ErrInputTooLarge`(413) 将 wait 从 `delivering`
-  撤销回 `open`，保留 `resolution_key/hash` 失败收据并写入 `lastRejection`；同 key 同 digest 重放
-  该失败响应，不同 digest 为 `409 idempotency key conflict`。后台投递器对带租户收据（`resolution_key/hash`）的 `resolution_source='user'`
-  同类拒绝走同一路径；`timeout`/`subagent`/`event` 等保持 4.4b 永久失败语义。
-- `409` 目标仍存在（无法证明）按 4.4b 可重试处理并返回 `202 delivery:"queued"`；目标已消失则清理
-  wait 并返回 `409 input already resolved`（不写取消意图）。
+  （状态码 `last_rejection_status`，仅用于展示），在成功受理/新 key 解决/清理时清空；重放权威在收据表。
+- 无 `target` 的 `kind:"message"` 不是 wait 解决：使用 `request_input_receipts`（`wait_id IS NULL`）作为
+  持久收据 + 队列（`claim_gen` 栅栏，与 wait 投递同一领取/重试语义；runtime 幂等键固定为
+  `cpi:<receipt.id>`）。这是对 §5.1「按 cancel 方式同步代理」的有意偏离：没有 wait 行承载决策/重试，
+  因此必须持久化排队，Actor 唤醒/不可达时也返回 `202 delivery:"queued"` 并异步重试。
+- 立即投递只在 Actor 已 ready 时做一次有界尝试（短超时；不唤醒休眠/挂起 Actor，聚合非 `active` 直接
+  排队）；写回使用 detached 且有界上下文，客户端断开也不会把 wait 留在 `delivering` 直到租约过期。
+  - `ErrInputInvalid`(400) / `ErrInputTooLarge`(413)：wait 从 `delivering` 撤销回 `open`，写入
+    `lastRejection` 并返回原 4xx；收据记 rejected，同 key 永久重放该失败，新 key 可在 open wait 重试。
+  - 永久失败（runtime submission `404`、`501`、harness 不匹配）：wait `void` **并写请求取消意图
+    `wait_delivery_failed`**，返回原 `404`/`501`/`409`；收据永久重放同一失败/状态码，最终请求收敛为
+    `failed(wait_delivery_failed)`（Q7）。
+  - 目标消失（`404 pending input not found` 或 `409` 校验后 pending 已不在列表）：清理 wait 为 `void`
+    **不写取消意图**，返回 `409 input already resolved`；收据同样永久重放该 409。
+  - 无法证明的 `409` 按 4.4b 可重试处理并返回 `202 delivery:"queued"`（不耗尽重试上限）。
+- 错误分类（永久失败/可重试/冲突/目标消失/400-413 形状）统一由 `worker.ClassifyInputError` 提供，
+  API 立即路径与后台投递器共用同一映射（含 HTTP 状态与错误文本）。
+- 后台投递器对带租户收据（`resolution_key/hash`）的 `resolution_source='user'` 形状拒绝走同一 reopen
+  路径；`timeout`/`subagent`/`event` 等保持 4.4b 永久失败语义。
 - `resolved_by` 记录 bearer API key id 或 console session id；`request.input` 审计不落 payload/参数。
+- `/v1` bearer 认证复用一次 key 查询（`AuthenticateCredential`），不再在认证后额外查一次 key；
+  SSE 仅在 request 版本变化后才查询 wait 视图。
+- Console 待审批/待输入卡片在 PR #76 实现，不在本 PR。
