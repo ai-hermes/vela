@@ -1,17 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  callAgentArtifactsError,
-  extractResultArtifacts,
-  mergeArtifacts,
-  projectArtifactsForResponse,
+  normalizeCallAgentArguments,
   renderResultOutputText,
   validateArtifacts,
   validateResultInputArtifacts,
-  validatedArtifacts,
 } from "../src/artifacts.js";
 import { ARTIFACT_REF_MAX_BYTES, ARTIFACTS_MAX_ITEMS } from "../src/protocol.js";
-import { frameworkSubmissionView } from "../src/adapters/openai-agents/framework-adapter.js";
 
 test("artifact validator accepts refs and normalizes allowed fields only", () => {
   const refs = [
@@ -85,88 +80,69 @@ test("artifact validator rejects wrong shapes, required uri and unknown fields",
   }
 });
 
-test("artifact helpers validate result input, call_agent args, rendering and projection", () => {
+test("result input artifacts remain strictly validated", () => {
   assert.deepEqual(validateResultInputArtifacts({ output: "x" }), {});
   assert.match(validateResultInputArtifacts({ output: "x", artifacts: [{ uri: "" }] }).error ?? "", /payload\.artifacts/);
+  assert.match(
+    validateResultInputArtifacts({ output: "x", artifacts: [{ uri: "s3://b/x", extra: true }] }).error ?? "",
+    /Unknown payload\.artifacts\[0\] field: extra/,
+  );
+});
 
-  assert.equal(callAgentArtifactsError({ agent: "a", prompt: "p" }), undefined);
-  assert.equal(callAgentArtifactsError({ agent: "a", prompt: "p", artifacts: [{ uri: "s3://b/x" }] }), undefined);
-  assert.match(callAgentArtifactsError({ artifacts: [{ uri: "" }] }) ?? "", /artifacts\[0\]\.uri/);
-  assert.match(callAgentArtifactsError({ artifacts: "nope" }) ?? "", /artifacts must be an array/);
+test("call_agent artifacts are normalized and extra item fields are dropped", () => {
+  assert.deepEqual(normalizeCallAgentArguments({ agent: "a", prompt: "p" }), {});
+  const artifact = { uri: "s3://b/x", mediaType: "text/plain", name: "x" };
+  assert.deepEqual(
+    normalizeCallAgentArguments({ agent: "a", prompt: "p", artifacts: [artifact] }),
+    { normalizedArguments: { agent: "a", prompt: "p", artifacts: [artifact] } },
+  );
+  assert.deepEqual(
+    normalizeCallAgentArguments({
+      agent: "a",
+      prompt: "p",
+      artifacts: [{ ...artifact, extra: "dropped", nested: { ignored: true } }],
+    }),
+    { normalizedArguments: { agent: "a", prompt: "p", artifacts: [artifact] } },
+  );
+  // Extra fields are dropped before the serialized-size bound is checked.
+  assert.deepEqual(
+    normalizeCallAgentArguments({
+      agent: "a",
+      prompt: "p",
+      artifacts: [{ uri: "s3://b/x", extra: "x".repeat(4096) }],
+    }),
+    { normalizedArguments: { agent: "a", prompt: "p", artifacts: [{ uri: "s3://b/x" }] } },
+  );
+  assert.match(
+    normalizeCallAgentArguments({ artifacts: [{ uri: "" }] }).error ?? "",
+    /artifacts\[0\]\.uri/,
+  );
+  // Optional known fields with unexpected types are normalized away, not treated as failures.
+  assert.deepEqual(
+    normalizeCallAgentArguments({
+      agent: "a",
+      prompt: "p",
+      artifacts: [{ uri: "s3://b/x", mediaType: 5, name: false, size: -1, digest: {} }],
+    }),
+    { normalizedArguments: { agent: "a", prompt: "p", artifacts: [{ uri: "s3://b/x" }] } },
+  );
+  assert.match(normalizeCallAgentArguments({ artifacts: "nope" }).error ?? "", /artifacts must be an array/);
+  assert.match(
+    normalizeCallAgentArguments({ artifacts: [{ uri: `s3://b/${"a".repeat(2200)}` }] }).error ?? "",
+    /exceeds 2048 bytes/,
+  );
+  assert.match(
+    normalizeCallAgentArguments({
+      artifacts: Array.from({ length: 65 }, (_, index) => ({ uri: `s3://b/${index}` })),
+    }).error ?? "",
+    /at most 64 items/,
+  );
+});
 
+test("renderResultOutputText preserves result output and artifact refs", () => {
   const artifact = { uri: "s3://b/x", name: "x" };
   const rendered = renderResultOutputText("result text", [artifact]);
   assert.match(rendered, /result text/);
   assert.match(rendered, /s3:\/\/b\/x/);
   assert.equal(renderResultOutputText("plain"), "plain");
-
-  assert.deepEqual(extractResultArtifacts({ output: "x", artifacts: [artifact] }), [artifact]);
-  assert.deepEqual(
-    extractResultArtifacts(JSON.stringify({ output: "x", artifacts: [artifact] })),
-    [artifact],
-  );
-  assert.equal(extractResultArtifacts({ output: "x" }), undefined);
-  assert.equal(extractResultArtifacts("not-json"), undefined);
-  assert.equal(extractResultArtifacts({ artifacts: [{ uri: "" }] }), undefined);
-
-  assert.equal(validatedArtifacts([]), undefined);
-  assert.equal(validatedArtifacts([{ uri: "" }]), undefined);
-  assert.deepEqual(validatedArtifacts([artifact]), [artifact]);
-
-  assert.deepEqual(
-    projectArtifactsForResponse({ submissionId: 1, artifacts: [artifact] }, true),
-    { submissionId: 1, artifacts: [artifact] },
-  );
-  assert.deepEqual(
-    projectArtifactsForResponse({ submissionId: 1, artifacts: [artifact] }, false),
-    { submissionId: 1 },
-  );
-  assert.deepEqual(
-    projectArtifactsForResponse({ submissionId: 1, artifacts: [{ uri: "" }] }, true),
-    { submissionId: 1 },
-  );
-  assert.deepEqual(
-    projectArtifactsForResponse({ submissionId: 1, artifacts: [] }, true),
-    { submissionId: 1 },
-  );
-});
-
-test("frameworkSubmissionView exposes validated artifacts when present", () => {
-  const base = {
-    submissionId: 7,
-    requestId: "r",
-    conversationId: "default",
-    aggregateId: "default",
-    prompt: "p",
-    type: "input" as const,
-    status: "done" as const,
-    answer: "ok",
-    error: null,
-    model: "m",
-    api: "chat_completions" as const,
-    createdAt: 1,
-    updatedAt: 2,
-  };
-  const artifact = { uri: "s3://b/x", name: "x" };
-  assert.deepEqual(frameworkSubmissionView({ ...base, artifacts: [artifact] } as never).artifacts, [artifact]);
-  assert.equal("artifacts" in frameworkSubmissionView(base as never), false);
-  assert.equal(
-    "artifacts" in frameworkSubmissionView({ ...base, artifacts: [{ uri: "" }] } as never),
-    false,
-  );
-});
-
-test("mergeArtifacts preserves arrival order, dedupes identical refs and caps at 64", () => {
-  const a = { uri: "s3://b/a", name: "a" };
-  const b = { uri: "s3://b/b", mediaType: "text/plain" };
-  const c = { uri: "s3://b/c", size: 3 };
-  assert.deepEqual(mergeArtifacts([a, b], [b, c, a]), [a, b, c]);
-  assert.deepEqual(mergeArtifacts(undefined, [a, a, b]), [a, b]);
-  assert.deepEqual(mergeArtifacts([{ uri: "" }], [a]), [a]);
-
-  const first = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://b/first-${index}` }));
-  const second = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://b/second-${index}` }));
-  const merged = mergeArtifacts(first, [...first, ...second]);
-  assert.equal(merged.length, ARTIFACTS_MAX_ITEMS);
-  assert.deepEqual(merged, [...first, ...second.slice(0, 24)]);
 });

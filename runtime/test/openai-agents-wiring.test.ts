@@ -290,7 +290,7 @@ test("framework shim hides input by default and exposes it when durable pending 
   assert.equal(enabled.capabilities().features.approvals, "live+decisions");
   assert.equal(enabled.capabilities().features.subagentCalls, true);
   assert.equal(enabled.capabilities().features.eventWaits, true);
-  assert.equal(enabled.capabilities().features.artifacts, true);
+  assert.equal("artifacts" in enabled.capabilities().features, false);
   assert.equal("inputInjection" in enabled.capabilities().features, false);
 
   const disabled = createOpenAIHarnessAdapter({

@@ -43,7 +43,6 @@ import {
   PROTOCOL_VERSION,
   WAIT_FOR_EVENT_TOOL_NAME,
   validateConfigRef,
-  type ArtifactRef,
   type CancelRequest,
   type CancelState,
   type Capabilities,
@@ -60,11 +59,8 @@ import {
   type ToolCallRecord,
 } from "../../protocol.js";
 import {
-  callAgentArtifactsError,
-  extractResultArtifacts,
-  mergeArtifacts,
+  normalizeCallAgentArguments,
   validateResultInputArtifacts,
-  validatedArtifacts,
 } from "../../artifacts.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
@@ -310,8 +306,13 @@ function interruptionInfo(item: unknown): InterruptionInfo {
     callId,
     name,
     kind: pendingKindForTool(name),
-    arguments: parseArguments(rawArgs),
+    arguments: normalizeCallAgentToolArguments(name, parseArguments(rawArgs)),
   };
+}
+
+function normalizeCallAgentToolArguments(name: string, args: ProtocolObject): ProtocolObject {
+  if (name !== CALL_AGENT_TOOL_NAME) return args;
+  return normalizeCallAgentArguments(args).normalizedArguments ?? args;
 }
 
 function withinPendingArgumentsLimit(info: InterruptionInfo): boolean {
@@ -996,13 +997,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Apply the terminal status with a compare-and-set so a stale run cannot clobber a newer one. */
   async function finalizeRun(
     run: LiveRun,
-    fields: {
-      status: SubmissionState;
-      answer: string | null;
-      error: string | null;
-      usage?: RunUsage[];
-      artifacts?: ArtifactRef[];
-    },
+    fields: { status: SubmissionState; answer: string | null; error: string | null; usage?: RunUsage[] },
     result?: StreamedRun,
   ): Promise<void> {
     const submissionId = run.submission.submissionId;
@@ -1026,14 +1021,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         reportPersistence("writeCheckpoint", error);
       }
     }
-    const mergedArtifacts = mergeArtifacts(run.submission.artifacts, fields.artifacts);
     const updated: SubmissionRecord = {
       ...run.submission,
       status: fields.status,
       answer: fields.answer,
       error: fields.error,
       ...(fields.usage === undefined ? {} : { usage: fields.usage }),
-      ...(mergedArtifacts.length === 0 ? {} : { artifacts: mergedArtifacts }),
       updatedAt: now(),
     };
     try {
@@ -1281,7 +1274,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (item.type === "tool_call_item") {
       const raw = item.rawItem as unknown as FunctionCallItem;
       const existing = run.tools.get(raw.callId);
-      const args = parseArguments(raw.arguments);
+      const args = normalizeCallAgentToolArguments(raw.name, parseArguments(raw.arguments));
       const info: InterruptionInfo = {
         callId: raw.callId,
         name: raw.name,
@@ -1379,28 +1372,21 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       if (interruptions.length === 0) {
         const answer = finalAnswer(result.newItems, result.finalOutput);
         const usage = runUsageFromSdk(result.state.usage, effectiveModelName(model, run.submission.model));
-        const outputArtifacts = extractResultArtifacts(result.finalOutput);
         await persistHistory(session, result);
         await finalizeRun(
           run,
-          {
-            status: "done",
-            answer,
-            error: null,
-            ...(usage === undefined ? {} : { usage }),
-            ...(outputArtifacts === undefined ? {} : { artifacts: outputArtifacts }),
-          },
+          { status: "done", answer, error: null, ...(usage === undefined ? {} : { usage }) },
           result,
         );
         return;
       }
       const withInfo = interruptions.map((item) => ({ item, info: interruptionInfo(item) }));
       const badArtifacts = withInfo.filter(({ info }) =>
-        info.name === CALL_AGENT_TOOL_NAME && callAgentArtifactsError(info.arguments) !== undefined,
+        info.name === CALL_AGENT_TOOL_NAME && normalizeCallAgentArguments(info.arguments).error !== undefined,
       );
       if (badArtifacts.length > 0) {
         for (const { item, info } of badArtifacts) {
-          const message = callAgentArtifactsError(info.arguments) ?? "invalid call_agent artifacts";
+          const message = normalizeCallAgentArguments(info.arguments).error ?? "invalid call_agent artifacts";
           await settleSyntheticError(run, info.callId, info.name, info.arguments, "invalid_artifacts", message);
           result.state.reject(item, { message: JSON.stringify({ error: { code: "invalid_artifacts", message } }) });
         }
@@ -1946,11 +1932,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const store = conversationStore(conversationId);
         const record = await store.findBySubmissionId(submissionId);
         if (!record) throw new NotFoundError();
-        let resultArtifacts: ArtifactRef[] | undefined;
         if (request.kind === "result") {
           const checked = validateResultInputArtifacts(request.payload);
           if (checked.error !== undefined) throw new BadRequestError(checked.error);
-          resultArtifacts = checked.artifacts;
         }
         const rawTarget = (request as { target?: unknown }).target;
         const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
@@ -2024,23 +2008,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             submissionId,
           };
           if (await store.compareAndSwapCheckpoint(submissionId, expected, candidate)) {
-            if (resultArtifacts !== undefined && resultArtifacts.length > 0) {
-              const latest = (await store.findBySubmissionId(submissionId)) ?? record;
-              const mergedArtifacts = mergeArtifacts(latest.artifacts, resultArtifacts);
-              const updated: SubmissionRecord = {
-                ...latest,
-                artifacts: mergedArtifacts,
-                updatedAt: now(),
-              };
-              try {
-                await store.updateSubmission(updated, {
-                  onlyIfActive: true,
-                  allowInterrupted: durablePendingActive(),
-                });
-              } catch (error) {
-                reportPersistence("updateSubmission", error);
-              }
-            }
             if (candidate.phase === "ready_to_resume") {
               // Registers resumeTasks synchronously before the lock is released.
               scheduleResumeAfterDecision(submissionId, conversationId);
@@ -2078,7 +2045,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           runUsage: "final",
           configRevision: "echo",
           ...(pendingEnabled
-            ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true, artifacts: true }
+            ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }
             : {}),
         },
       };
@@ -2293,11 +2260,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
       const statusRecord: SubmissionStatus = { ...record };
-      if (Object.hasOwn(statusRecord, "artifacts")) {
-        const artifacts = validatedArtifacts(statusRecord.artifacts);
-        if (artifacts === undefined) delete statusRecord.artifacts;
-        else statusRecord.artifacts = artifacts;
-      }
+      // Decision L: GET never exposes top-level artifacts (also strips any legacy stored field).
+      delete (statusRecord as unknown as Record<string, unknown>).artifacts;
       if (isTerminalStatus(record.status)) return statusRecord;
       let unresolved: ReturnType<typeof unresolvedPending> = [];
       if (durablePendingActive()) {

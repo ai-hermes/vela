@@ -59,7 +59,7 @@ test("capabilities declare pending features only when durable pending is enabled
   assert.equal(enabled.capabilities().features.approvals, "live+decisions");
   assert.equal(enabled.capabilities().features.subagentCalls, true);
   assert.equal(enabled.capabilities().features.eventWaits, true);
-  assert.equal(enabled.capabilities().features.artifacts, true);
+  assert.equal("artifacts" in enabled.capabilities().features, false);
   assert.equal("inputInjection" in enabled.capabilities().features, false);
   assert.equal(enabled.capabilities().features.suspend, true);
 

@@ -32,7 +32,7 @@ import {
   type InputRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
-import { projectArtifactsForResponse, validateArtifacts } from "./artifacts.js";
+import { validateArtifacts } from "./artifacts.js";
 import { workspaceRoot } from "./config.js";
 
 const token = process.env.VELA_API_TOKEN;
@@ -446,13 +446,15 @@ const server = createServer(async (req, res) => {
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
-        const adapter = readyAdapter();
-        const record = await adapter.status(id);
+        const record = await readyAdapter().status(id);
         if (!record) throw new HttpError(404, "Unknown submission");
-        result = projectArtifactsForResponse(
-          record as Record<string, unknown>,
-          adapter.capabilities().features.artifacts === true,
-        );
+        // Decision L: GET must never expose top-level artifacts, regardless of stored legacy data.
+        if (typeof record === "object" && record !== null && Object.hasOwn(record, "artifacts")) {
+          const { artifacts: _omit, ...rest } = record as unknown as Record<string, unknown>;
+          result = rest;
+        } else {
+          result = record;
+        }
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/stream$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");

@@ -160,7 +160,7 @@ test("createAdapterFromEnv: pi-durable pending capabilities follow VELA_DURABLE_
   assert.equal(enabled.capabilities().features.subagentCalls, true);
   assert.equal(enabled.capabilities().features.eventWaits, true);
   assert.equal(enabled.capabilities().features.inputInjection, "steer+followUp");
-  assert.equal(enabled.capabilities().features.artifacts, true);
+  assert.equal("artifacts" in enabled.capabilities().features, false);
   assert.equal(enabled.capabilities().features.suspend, true);
   assert.equal(enabled.capabilities().features.cancel, "cooperative");
 

@@ -1193,9 +1193,14 @@ test("message input: receipt and createdSubmissionId survive process restart and
   }
 });
 
-test("artifacts: result passthrough, GET exposure, idempotency and call_agent validation", { timeout: 60000 }, async () => {
+test("artifacts: result passthrough, call_agent normalization and GET omission", { timeout: 60000 }, async () => {
   const marker = randomUUID().slice(0, 8);
-  const inputArtifacts = [{ uri: `s3://bucket/${marker}/input.txt`, mediaType: "text/plain" }];
+  const inputArtifacts = [{
+    uri: `s3://bucket/${marker}/input.txt`,
+    mediaType: "text/plain",
+    extra: "dropped",
+  }];
+  const normalizedInputArtifacts = [{ uri: inputArtifacts[0]!.uri, mediaType: "text/plain" }];
   const resultArtifacts = [{
     uri: `s3://bucket/${marker}/report.pdf`,
     mediaType: "application/pdf",
@@ -1204,6 +1209,7 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
     digest: "sha256:abc",
   }];
   const outputMarker = `result-${marker}`;
+  const freeTextArtifact = `s3://bucket/${marker}/free-text.pdf`;
   const mock = await scriptedMock([
     {
       toolCalls: [{
@@ -1236,11 +1242,12 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
         ? `bad-artifacts-seen-${marker}`
         : `bad-artifacts-missing-${marker}`,
     }),
+    { text: JSON.stringify({ answer: "free text", artifacts: [{ uri: freeTextArtifact }] }) },
   ]);
   const actor = await launch(`artifacts-${marker}`, mock.url);
   try {
     const caps = await actor.api("/capabilities");
-    assert.equal(caps.features.artifacts, true);
+    assert.equal("artifacts" in caps.features, false);
 
     const submitted = await actor.api("/submissions", {
       requestId: `artifacts-${marker}`,
@@ -1252,7 +1259,7 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
     assert.deepEqual(pending.arguments, {
       agent: "analyst",
       prompt: `make ${marker}`,
-      artifacts: inputArtifacts,
+      artifacts: normalizedInputArtifacts,
     });
     assert.equal("artifacts" in pendingRecord, false);
 
@@ -1271,6 +1278,13 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
       }, 400);
       assert.match(error.error, /artifacts/, label);
     }
+    const unknownPayloadField = await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: `invalid-payload-field-${marker}`,
+      kind: "result",
+      target: pending.id,
+      payload: { output: "x", artifacts: resultArtifacts, extra: true },
+    }, 400);
+    assert.match(unknownPayloadField.error, /Unknown payload field/);
     assert.deepEqual(
       (await actor.api(`/submissions/${submitted.submissionId}`)).pendingInputs[0].id,
       pending.id,
@@ -1289,7 +1303,7 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
     const done = await actor.waitDone(submitted.submissionId);
     assert.equal(done.status, "done");
     assert.match(allText(done), new RegExp(`artifacts-seen-${marker}`));
-    assert.deepEqual(done.artifacts, resultArtifacts);
+    assert.equal("artifacts" in done, false, "GET must never expose artifacts");
     const resumedMessages = allText(mock.calls[1]?.body?.messages);
     assert.match(resumedMessages, new RegExp(outputMarker));
     assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
@@ -1305,149 +1319,18 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
     }, 202);
     const badDone = await actor.waitDone(bad.submissionId);
     assert.equal("pendingInputs" in badDone, false);
+    assert.equal("artifacts" in badDone, false);
     assert.match(allText(badDone), new RegExp(`bad-artifacts-seen-${marker}`));
-  } finally {
-    await actor.stop();
-    await mock.close();
-  }
-});
 
-test("artifacts: parallel result inputs merge in arrival order and dedupe identical refs", { timeout: 60000 }, async () => {
-  const marker = randomUUID().slice(0, 8);
-  const a = { uri: `s3://bucket/${marker}/a.pdf`, name: "a.pdf" };
-  const b = { uri: `s3://bucket/${marker}/b.pdf`, mediaType: "application/pdf" };
-  const c = { uri: `s3://bucket/${marker}/c.pdf`, size: 5 };
-  const mock = await scriptedMock([
-    {
-      toolCalls: [
-        { id: `call_a_${marker}`, name: "call_agent", arguments: { agent: "a", prompt: "one" } },
-        { id: `call_b_${marker}`, name: "call_agent", arguments: { agent: "b", prompt: "two" } },
-      ],
-    },
-    { text: "merged-final" },
-  ]);
-  const actor = await launch(`artifacts-merge-${marker}`, mock.url);
-  try {
-    const submitted = await actor.api("/submissions", {
-      requestId: `artifacts-merge-${marker}`,
-      prompt: "parallel artifacts",
+    // Model free text (including JSON that looks like artifact refs) is never treated as artifacts.
+    const free = await actor.api("/submissions", {
+      requestId: `free-text-${marker}`,
+      prompt: "emit free text",
     }, 202);
-    const pendingRecord = await actor.waitPending(submitted.submissionId, 2);
-    const first = pendingRecord.pendingInputs.find((entry: any) => entry.callId === `call_a_${marker}`);
-    const second = pendingRecord.pendingInputs.find((entry: any) => entry.callId === `call_b_${marker}`);
-    assert.ok(first && second);
-
-    await actor.api(`/submissions/${submitted.submissionId}/input`, {
-      idempotencyKey: `result-a-${marker}`,
-      kind: "result",
-      target: first.id,
-      payload: { output: "child-a", artifacts: [a, b, a] },
-    }, 202);
-    const mid = await actor.api(`/submissions/${submitted.submissionId}`);
-    assert.deepEqual(mid.artifacts, [a, b], "first result is visible immediately");
-
-    await actor.api(`/submissions/${submitted.submissionId}/input`, {
-      idempotencyKey: `result-b-${marker}`,
-      kind: "result",
-      target: second.id,
-      payload: { output: "child-b", artifacts: [b, c] },
-    }, 202);
-    const done = await actor.waitDone(submitted.submissionId);
-    assert.equal(done.status, "done");
-    assert.deepEqual(done.artifacts, [a, b, c], "arrival order preserved with identical refs deduped");
-  } finally {
-    await actor.stop();
-    await mock.close();
-  }
-});
-
-test("artifacts: more than 64 distinct result refs keep the first 64 in arrival order", { timeout: 60000 }, async () => {
-  const marker = randomUUID().slice(0, 8);
-  const first = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://bucket/${marker}/first-${index}` }));
-  const second = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://bucket/${marker}/second-${index}` }));
-  const mock = await scriptedMock([
-    {
-      toolCalls: [
-        { id: `call_cap_a_${marker}`, name: "call_agent", arguments: { agent: "a", prompt: "one" } },
-        { id: `call_cap_b_${marker}`, name: "call_agent", arguments: { agent: "b", prompt: "two" } },
-      ],
-    },
-    { text: "capped-final" },
-  ]);
-  const actor = await launch(`artifacts-cap-${marker}`, mock.url);
-  try {
-    const submitted = await actor.api("/submissions", {
-      requestId: `artifacts-cap-${marker}`,
-      prompt: "many artifacts",
-    }, 202);
-    const pendingRecord = await actor.waitPending(submitted.submissionId, 2);
-    const firstPending = pendingRecord.pendingInputs.find((entry: any) => entry.callId === `call_cap_a_${marker}`);
-    const secondPending = pendingRecord.pendingInputs.find((entry: any) => entry.callId === `call_cap_b_${marker}`);
-    assert.ok(firstPending && secondPending);
-    await actor.api(`/submissions/${submitted.submissionId}/input`, {
-      idempotencyKey: `cap-a-${marker}`,
-      kind: "result",
-      target: firstPending.id,
-      payload: { output: "a", artifacts: first },
-    }, 202);
-    await actor.api(`/submissions/${submitted.submissionId}/input`, {
-      idempotencyKey: `cap-b-${marker}`,
-      kind: "result",
-      target: secondPending.id,
-      payload: { output: "b", artifacts: second },
-    }, 202);
-    const done = await actor.waitDone(submitted.submissionId);
-    assert.equal(done.artifacts.length, 64);
-    assert.deepEqual(done.artifacts, [...first, ...second.slice(0, 24)]);
-  } finally {
-    await actor.stop();
-    await mock.close();
-  }
-});
-
-test("artifacts: child submission artifacts are not exposed on the parent unless delivered", { timeout: 60000 }, async () => {
-  const marker = randomUUID().slice(0, 8);
-  const childArtifact = { uri: `s3://bucket/${marker}/child.pdf` };
-  const parentArtifact = { uri: `s3://bucket/${marker}/parent.pdf` };
-  const mock = await scriptedMock([
-    { toolCalls: [{ id: `parent_call_${marker}`, name: "call_agent", arguments: { agent: "child", prompt: "p" } }] },
-    { toolCalls: [{ id: `child_call_${marker}`, name: "call_agent", arguments: { agent: "leaf", prompt: "c" } }] },
-    { text: "child-final" },
-    { text: "parent-final" },
-  ]);
-  const actor = await launch(`artifacts-scope-${marker}`, mock.url);
-  try {
-    const parent = await actor.api("/submissions", {
-      requestId: `parent-${marker}`,
-      aggregateId: `parent-${marker}`,
-      prompt: "parent",
-    }, 202);
-    const parentPending = (await actor.waitPending(parent.submissionId)).pendingInputs[0];
-
-    const child = await actor.api("/submissions", {
-      requestId: `child-${marker}`,
-      aggregateId: `child-${marker}`,
-      prompt: "child",
-    }, 202);
-    const childPending = (await actor.waitPending(child.submissionId)).pendingInputs[0];
-    await actor.api(`/submissions/${child.submissionId}/input`, {
-      idempotencyKey: `child-result-${marker}`,
-      kind: "result",
-      target: childPending.id,
-      payload: { output: "child", artifacts: [childArtifact] },
-    }, 202);
-    const childDone = await actor.waitDone(child.submissionId);
-    assert.deepEqual(childDone.artifacts, [childArtifact]);
-
-    await actor.api(`/submissions/${parent.submissionId}/input`, {
-      idempotencyKey: `parent-result-${marker}`,
-      kind: "result",
-      target: parentPending.id,
-      payload: { output: "parent", artifacts: [parentArtifact] },
-    }, 202);
-    const parentDone = await actor.waitDone(parent.submissionId);
-    assert.deepEqual(parentDone.artifacts, [parentArtifact]);
-    assert.equal(parentDone.artifacts.some((ref: any) => ref.uri === childArtifact.uri), false);
+    const freeDone = await actor.waitDone(free.submissionId);
+    assert.equal(freeDone.status, "done");
+    assert.equal("artifacts" in freeDone, false);
+    assert.ok(allText(freeDone).includes(freeTextArtifact));
   } finally {
     await actor.stop();
     await mock.close();

@@ -4,7 +4,9 @@
  *
  * Capability-gated: `runUsage` shape on terminal GET, `config` echo and duplicate-requestId
  * admission rules (with an explicit skip for the `verify` branch when the adapter echoes only),
- * and `artifacts` validation/exposure including `call_agent` schema and argument validation.
+ * and §7.2 artifacts validation/passthrough per decision L (`features.artifacts` absent/false, GET
+ * never exposes `artifacts`, `/input kind:"result"` strict validation, `call_agent` extra fields
+ * dropped without failure, model free text never parsed as refs).
  * Runs with `VELA_DURABLE_PENDING=1` in spawned mode so `/input kind:"result"` and `call_agent`
  * are available for artifact passthrough checks.
  */
@@ -14,7 +16,6 @@ import { test } from "node:test";
 import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 import {
   assertAnswerContains,
-  assertArtifacts,
   assertCapabilities,
   assertErrorResponse,
   assertRunUsage,
@@ -44,9 +45,10 @@ async function runGroup8(t, adapter) {
     assert.equal(capsResponse.status, 200, capsResponse.text);
     const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
     const features = capabilities.features;
-    if (!runtime.external) {
-      assert.equal(features.artifacts, true, "durable-pending runtime must declare artifacts");
-    }
+    assert.ok(
+      features.artifacts === undefined || features.artifacts === false,
+      `features.artifacts must be absent/false per decision L (got ${JSON.stringify(features.artifacts)})`,
+    );
 
     await sub("runUsage shape on terminal GET", async (subT) => {
       if (features.runUsage !== "final" && features.runUsage !== "live+final") {
@@ -195,23 +197,16 @@ async function runGroup8(t, adapter) {
       }
     });
 
-    await sub("artifacts capability, validation and result exposure", async (subT) => {
-      if (features.artifacts !== true) {
-        assert.ok(
-          features.artifacts === false || features.artifacts === undefined,
-          "artifacts capability must be false/absent when not supported",
-        );
-        subT.skip(`adapter does not advertise features.artifacts (${JSON.stringify(features.artifacts)})`);
-        return;
-      }
+    await sub("artifacts result validation, passthrough and GET omission", async (subT) => {
       if (runtime.external) {
         subT.skip("external target owns its model; artifact passthrough requires a scripted pending");
         return;
       }
-      if (features.subagentCalls !== true) {
-        subT.skip("artifacts validation requires a pending input (subagentCalls not advertised)");
-        return;
-      }
+      assert.equal(
+        features.subagentCalls,
+        true,
+        "VELA_DURABLE_PENDING=1 runtime must advertise subagentCalls for artifact passthrough checks",
+      );
 
       const marker = randomUUID().slice(0, 8);
       const callId = `call_artifacts_${marker}`;
@@ -248,6 +243,7 @@ async function runGroup8(t, adapter) {
       const pending = pendingRecord.pendingInputs[0];
       assert.equal(pending.kind, "subagent_call");
       assert.deepEqual(pending.arguments.artifacts, inputArtifacts, "pending must preserve artifacts refs");
+      assert.equal("artifacts" in pendingRecord, false, "GET must never expose artifacts");
 
       // call_agent schema advertises the fixed §4.5 artifacts field.
       const offeredTools = mock.calls[0]?.body?.tools ?? [];
@@ -263,21 +259,26 @@ async function runGroup8(t, adapter) {
         ["too-many-artifacts", {
           output: "x",
           artifacts: Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` })),
-        }],
+        }, /artifacts/],
         ["oversize-artifact", {
           output: "x",
           artifacts: [{ uri: `s3://bucket/${"a".repeat(2200)}` }],
-        }],
+        }, /artifacts/],
         ["unknown-artifact-field", {
           output: "x",
           artifacts: [{ uri: "s3://bucket/x", extra: true }],
-        }],
+        }, /Unknown .*artifacts/],
         ["missing-artifact-uri", {
           output: "x",
           artifacts: [{}],
-        }],
+        }, /artifacts/],
+        ["unknown-result-payload-field", {
+          output: "x",
+          artifacts: resultArtifacts,
+          extra: true,
+        }, /Unknown payload field/],
       ];
-      for (const [label, payload] of invalidBodies) {
+      for (const [label, payload, pattern] of invalidBodies) {
         const response = await client.raw("POST", `/submissions/${id}/input`, {
           body: {
             idempotencyKey: unique(label),
@@ -287,13 +288,14 @@ async function runGroup8(t, adapter) {
           },
         });
         assertErrorResponse(response, 400, label);
-        assert.match(response.body.error, /artifacts/, label);
+        assert.match(response.body.error, pattern, label);
       }
       const afterInvalid = await client.status(id);
       assert.ok(
         (afterInvalid.body.pendingInputs ?? []).some((entry) => entry.id === pending.id),
         "rejected artifact payloads must leave the pending unresolved",
       );
+      assert.equal("artifacts" in afterInvalid.body, false);
 
       const validBody = {
         idempotencyKey: unique("artifacts-result"),
@@ -310,20 +312,90 @@ async function runGroup8(t, adapter) {
       const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, `artifacts-seen-${marker}`, "artifact result answer");
-      assertArtifacts(done.artifacts, "GET artifacts");
-      assert.deepEqual(done.artifacts, resultArtifacts, "GET must expose the result artifact refs");
+      assert.equal("artifacts" in done, false, "GET must never expose artifacts");
       assert.match(messagesText(mock.calls.at(-1)), new RegExp(resultArtifacts[0].uri));
+
+      // Model free text that looks like an artifact JSON object is never parsed into artifacts.
+      const freeUri = `s3://bucket/${marker}/free-text.pdf`;
+      mock.setScript([{
+        text: JSON.stringify({ answer: "free-text", artifacts: [{ uri: freeUri }] }),
+      }]);
+      const free = await client.submit({
+        requestId: unique("artifacts-free-text"),
+        aggregateId: newAggregate("artifacts-free-text"),
+        prompt: "return JSON text",
+      });
+      assert.equal(free.status, 202, free.text);
+      const freeDone = await client.waitForTerminal(free.body.submissionId, { timeoutMs: 25000 });
+      assert.equal(freeDone.status, "done", JSON.stringify(freeDone).slice(0, 500));
+      assert.equal("artifacts" in freeDone, false, "free text must not become artifacts");
     });
 
-    await sub("call_agent argument artifacts validation", async (subT) => {
-      if (features.artifacts !== true || features.subagentCalls !== true) {
-        subT.skip("requires artifacts true and subagentCalls true");
-        return;
-      }
+    await sub("call_agent extra artifact fields are dropped without failure", async (subT) => {
       if (runtime.external) {
         subT.skip("external target owns its model; scripted call_agent probe is unavailable");
         return;
       }
+      assert.equal(features.subagentCalls, true, "requires subagentCalls for call_agent passthrough");
+      const marker = randomUUID().slice(0, 8);
+      const callId = `call_extra_artifacts_${marker}`;
+      const uri = `s3://bucket/${marker}/extra.txt`;
+      const outputMarker = `extra-result-${marker}`;
+      mock.setScript([
+        {
+          toolCalls: [{
+            id: callId,
+            name: "call_agent",
+            arguments: {
+              agent: "analyst",
+              prompt: `extra fields ${marker}`,
+              artifacts: [{ uri, mediaType: "text/plain", extra: "dropped", nested: { nope: 1 } }],
+            },
+          }],
+        },
+        (call) => ({
+          text: messagesText(call).includes(outputMarker)
+            ? `extra-ok-${marker}`
+            : `extra-missing-${marker}`,
+        }),
+      ]);
+      const submitted = await client.submit({
+        requestId: unique("artifacts-extra"),
+        aggregateId: newAggregate("artifacts-extra"),
+        prompt: "delegate with extra artifact fields",
+      });
+      assert.equal(submitted.status, 202, submitted.text);
+      const id = submitted.body?.submissionId;
+      const pendingRecord = await client.waitForPending(id, { count: 1, timeoutMs: 20000 });
+      const pending = pendingRecord.pendingInputs[0];
+      assert.equal(pending.kind, "subagent_call");
+      assert.deepEqual(
+        pending.arguments.artifacts,
+        [{ uri, mediaType: "text/plain" }],
+        "extra artifact item fields must be dropped and the call must still park",
+      );
+      assert.equal("artifacts" in pendingRecord, false);
+      const accepted = await client.raw("POST", `/submissions/${id}/input`, {
+        body: {
+          idempotencyKey: unique("artifacts-extra-result"),
+          kind: "result",
+          target: pending.id,
+          payload: { output: outputMarker },
+        },
+      });
+      assert.equal(accepted.status, 202, accepted.text);
+      const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
+      assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
+      assertAnswerContains(done, `extra-ok-${marker}`, "extra-fields call answer");
+      assert.equal("artifacts" in done, false, "GET must never expose artifacts");
+    });
+
+    await sub("call_agent invalid artifact bounds fail without parking", async (subT) => {
+      if (runtime.external) {
+        subT.skip("external target owns its model; scripted call_agent probe is unavailable");
+        return;
+      }
+      assert.equal(features.subagentCalls, true, "requires subagentCalls for call_agent validation");
       const marker = randomUUID().slice(0, 8);
       mock.setScript([
         {
@@ -356,6 +428,7 @@ async function runGroup8(t, adapter) {
         !Array.isArray(done.pendingInputs) || done.pendingInputs.length === 0,
         "invalid call_agent artifacts must not park a pending input",
       );
+      assert.equal("artifacts" in done, false);
     });
   } finally {
     await runtime.stop();

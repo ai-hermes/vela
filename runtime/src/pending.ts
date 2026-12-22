@@ -46,7 +46,7 @@ import {
   type ProtocolObject,
 } from "./protocol.js";
 import {
-  callAgentArtifactsError,
+  normalizeCallAgentArguments,
   renderResultOutputText,
   validateResultInputArtifacts,
 } from "./artifacts.js";
@@ -367,7 +367,11 @@ async function pendingFromRecord(
     };
   }
   const inner = isPlainObject(checkpoint.checkpoint) ? checkpoint.checkpoint as Record<string, unknown> : {};
-  const args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
+  let args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
+  if (pendingKind === "subagent_call") {
+    const checked = normalizeCallAgentArguments(args);
+    if (checked.normalizedArguments !== undefined) args = checked.normalizedArguments;
+  }
   const input = record.input;
   const callId = callIdFromTaskInput(input);
   const name = pendingKind === "subagent_call"
@@ -579,18 +583,22 @@ async function parkForResolution(
   context: Context,
   pendingKind: "subagent_call" | "event",
 ): Promise<ToolExecutionResult | ToolPark> {
+  let effectiveArgs = args;
+  if (pendingKind === "subagent_call") {
+    const checked = normalizeCallAgentArguments(args);
+    if (checked.error !== undefined) {
+      return errorResult("invalid_artifacts", checked.error);
+    }
+    if (checked.normalizedArguments !== undefined) {
+      effectiveArgs = checked.normalizedArguments;
+    }
+  }
   const limit = pendingArgumentsMaxBytes(pendingKind);
-  if (utf8Bytes(args) > limit) {
+  if (utf8Bytes(effectiveArgs) > limit) {
     return errorResult(
       "arguments_too_large",
       `${pendingKind === "subagent_call" ? CALL_AGENT_TOOL_NAME : WAIT_FOR_EVENT_TOOL_NAME} arguments exceed ${limit} bytes`,
     );
-  }
-  if (pendingKind === "subagent_call") {
-    const artifactsError = callAgentArtifactsError(args);
-    if (artifactsError !== undefined) {
-      return errorResult("invalid_artifacts", artifactsError);
-    }
   }
   const signalState = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION, context);
   if (signalState !== undefined) {

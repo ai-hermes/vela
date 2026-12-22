@@ -422,18 +422,22 @@ real side effects and must be validated against a real model before they are tru
 - `VELA_DURABLE_PENDING`: unified durable-pending switch shared by `pi-durable` and
   `openai-agents`; default **off** until the control-plane wait orchestration (4.3/4.4b–d) is
   ready. Explicitly enable with `1`/`true`/`yes`/`on`: park tools (`call_agent`,
-  `wait_for_event`) and the approval gate are active, `/input` resolves pending inputs (including
-  §7.2 result artifacts), and `pi-durable` `/capabilities` declares
-  `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`, `artifacts:true`,
+  `wait_for_event`) and the approval gate are active, `/input` resolves pending inputs, and
+  §7.2 artifact refs are validated/passed through (strict `/input kind:"result"` validation with
+  refs rendered to the model; `call_agent` artifacts validated permissively with extra item fields
+  dropped and refs shown in pending arguments). `pi-durable` `/capabilities` declares
+  `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`,
   `inputInjection:"steer+followUp"`; `openai-agents` declares the same pending fields
-  (`approvals`, `subagentCalls`, `eventWaits`, `artifacts`) but **omits `inputInjection`** because
-  message injection is not supported (its `/input` answers `400` for `kind:"message"` while the
-  switch is on). Off/default (`0`/`false`/`no`/`off`, empty/unset): `call_agent` /
-  `wait_for_event` are not registered, tools listed in `VELA_APPROVAL_TOOLS` fail closed with an
-  `approval_required` error result, `/input` is not exposed (`501`), and `/capabilities` omits those
-  pending fields including `artifacts` (keeping `cancel:"cooperative"`, `suspend:true`,
-  `durableResume:true`, `runUsage:"final"`, `configRevision:"echo"`). Unrecognized values (for
-  example a typo) fail startup instead of silently enabling or disabling pending behaviour.
+  (`approvals`, `subagentCalls`, `eventWaits`) but **omits `inputInjection`** because message
+  injection is not supported (its `/input` answers `400` for `kind:"message"` while the switch is
+  on). Neither adapter declares `features.artifacts`, and `GET /submissions/:id` never exposes
+  `artifacts` (decision L: `GET` exposure deferred; model free text is never parsed as refs).
+  Off/default (`0`/`false`/`no`/`off`, empty/unset): `call_agent` / `wait_for_event` are not
+  registered, tools listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error
+  result, `/input` is not exposed (`501`), and `/capabilities` omits those pending fields (keeping
+  `cancel:"cooperative"`, `suspend:true`, `durableResume:true`, `runUsage:"final"`,
+  `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
+  silently enabling or disabling pending behaviour.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
   approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`
   approve/reject/error; with it off/default they fail closed and never execute.

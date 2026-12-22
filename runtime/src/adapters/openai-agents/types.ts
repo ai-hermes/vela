@@ -13,7 +13,6 @@
  */
 
 import type {
-  ArtifactRef,
   CancelRequest,
   CancelState,
   Capabilities,
@@ -140,8 +139,6 @@ export interface SubmissionRecord {
   error: string | null;
   usage?: RunUsage[];
   config?: ConfigRef;
-  /** v2 §7.2 validated artifact references from a result input or final output. */
-  artifacts?: ArtifactRef[];
   model: string;
   api: OpenAIAdapterApi;
   createdAt: number;

@@ -15,7 +15,11 @@ import {
   type ToolCallContent,
   type ToolCallRecord,
 } from "../../protocol.js";
-import { renderResultOutputText, validateResultInputArtifacts } from "../../artifacts.js";
+import {
+  normalizeCallAgentArguments,
+  renderResultOutputText,
+  validateResultInputArtifacts,
+} from "../../artifacts.js";
 import type { PendingDecision } from "./pending.js";
 import type { CapturedToolCall } from "./types.js";
 
@@ -75,7 +79,10 @@ export function createNeutralTools(options: CreateNeutralToolsOptions): Function
           `${name}:local`;
         const prior = options.replay?.get(callId);
         if (isSettled(prior)) return outputText(prior.output);
-        const args = plainArguments(input);
+        let args = plainArguments(input);
+        if (name === CALL_AGENT_TOOL_NAME) {
+          args = normalizeCallAgentArguments(args).normalizedArguments ?? args;
+        }
         const startedAt = now();
         const decision = options.injections.get(callId);
         let text: string;
