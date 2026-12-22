@@ -80,7 +80,11 @@ jobs:
           }
           pick runtime runtime "$RUNTIME"
           pick control_plane control-plane "$CONTROL_PLANE"
-          pick python_sdk python-sdk "$PYTHON_SDK"
+          if [ "$FORCE" = true ] || [ "$PYTHON_SDK" = true ]; then
+            echo "python_sdk=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python_sdk=false" >> "$GITHUB_OUTPUT"
+          fi
           pick console console "$CONSOLE"
           pick studio studio "$STUDIO"
           images=$(jq -cn '$ARGS.positional' --args ${modules[@]+"${modules[@]}"})
