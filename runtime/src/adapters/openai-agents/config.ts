@@ -40,6 +40,8 @@ export interface ResolvedConfig {
   approvalTools: string[];
   /** Durable-pending switch (`VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending: boolean;
+  /** Explicit opt-in for the fixed multi-agent handoff demo topology (`VELA_HANDOFF_DEMO`). */
+  handoffDemo: boolean;
 }
 
 /** Legacy aliases accepted for `VELA_LLM_API`, matching `runtime/src/llm.ts`. */
@@ -105,14 +107,14 @@ export function parseApprovalTools(explicit: readonly string[] | undefined, env:
   return out;
 }
 
-function parseBoolean(raw: string | undefined): boolean | undefined {
+function parseBoolean(raw: string | undefined, field = "VELA_DURABLE_PENDING"): boolean | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim().toLowerCase();
   if (value === "") return undefined;
   if (["1", "true", "yes", "on"].includes(value)) return true;
   if (["0", "false", "no", "off"].includes(value)) return false;
   throw new ConfigError(
-    `VELA_DURABLE_PENDING must be 1/true/yes/on or 0/false/no/off (got ${JSON.stringify(raw)})`,
+    `${field} must be 1/true/yes/on or 0/false/no/off (got ${JSON.stringify(raw)})`,
   );
 }
 
@@ -123,6 +125,15 @@ export function resolveDurablePending(
 ): boolean {
   if (explicit !== undefined) return explicit;
   return parseBoolean(env.VELA_DURABLE_PENDING) ?? false;
+}
+
+/** Explicit handoff demo switch; default off keeps the configured single-agent instructions. */
+export function resolveHandoffDemo(
+  explicit: boolean | undefined,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (explicit !== undefined) return explicit;
+  return parseBoolean(env.VELA_HANDOFF_DEMO, "VELA_HANDOFF_DEMO") ?? false;
 }
 
 /**
@@ -167,6 +178,7 @@ export function resolveConfig(
   const instructions = trimmed(options.instructions) ?? DEFAULT_INSTRUCTIONS;
   const approvalTools = parseApprovalTools(options.approvalTools, env);
   const durablePending = resolveDurablePending(options.durablePending, env);
+  const handoffDemo = resolveHandoffDemo(options.handoffDemo, env);
 
   return {
     baseURL,
@@ -180,6 +192,7 @@ export function resolveConfig(
     instructions,
     approvalTools,
     durablePending,
+    handoffDemo,
   };
 }
 

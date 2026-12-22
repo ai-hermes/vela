@@ -169,6 +169,8 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
     assert.equal(piCaps.features.runUsage, "final");
     assert.equal(piCaps.features.configRevision, "echo");
     assert.equal("artifacts" in piCaps.features, false);
+    assert.equal(piCaps.features.handoff ?? false, false);
+    assert.equal(piCaps.features.agentIdentity ?? false, false);
 
     const oaCaps = await oa.api("/capabilities");
     assert.equal(oaCaps.protocolVersion, "2");
@@ -194,6 +196,8 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       configRevision: "echo",
     });
     assert.equal("artifacts" in oaCaps.features, false);
+    assert.equal(oaCaps.features.handoff ?? false, false);
+    assert.equal(oaCaps.features.agentIdentity ?? false, false);
   } finally {
     await pi.stop();
     await oa.stop();

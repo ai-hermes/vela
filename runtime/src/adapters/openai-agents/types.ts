@@ -13,6 +13,7 @@
  */
 
 import type {
+  AgentIdentity,
   CancelRequest,
   CancelState,
   Capabilities,
@@ -22,6 +23,7 @@ import type {
   ProtocolObject,
   RunUsage,
   SubmissionRunState,
+  ToolCallKind,
   ToolCallRecord,
   ToolCallContent,
   ToolCallPage,
@@ -69,6 +71,12 @@ export interface OpenAIAdapterOptions {
   approvalTools?: readonly string[];
   /** Durable pending switch (env `VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending?: boolean;
+  /**
+   * Explicit opt-in for the built-in multi-agent handoff demo topology (env `VELA_HANDOFF_DEMO`).
+   * Default off: single agent using configured instructions, no injected agents, and
+   * `handoff`/`agentIdentity` are not declared.
+   */
+  handoffDemo?: boolean;
   /**
    * Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint.
    * @internal
@@ -156,6 +164,9 @@ export type SubmissionStatus = SubmissionRecord & {
 export interface ProgressTool {
   callId: string;
   name: string;
+  kind?: ToolCallKind;
+  parentCallId?: string | null;
+  agent?: AgentIdentity;
   status: ToolCallStatus;
   output?: string;
   elapsedMs?: number;
@@ -216,6 +227,8 @@ export interface OpenAIHarnessAdapter {
 export interface CapturedToolCall {
   callId: string;
   name: string;
+  /** Optional producing agent override; normally supplied by the per-agent tool sink. */
+  agent?: AgentIdentity;
   arguments: ProtocolObject;
   status: ToolCallStatus;
   isError: boolean;

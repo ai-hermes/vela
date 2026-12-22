@@ -128,6 +128,31 @@ export function assertErrorResponse(response, allowedStatuses, label) {
   assert.ok(response.body.error.length > 0, `${label}: "error" must be non-empty`);
 }
 
+/** Validate one §5 neutral agent identity (`id`/`name` non-empty, summary ≤512 chars). */
+export function assertAgentIdentity(agent, label = "agent") {
+  assert.ok(isPlainObject(agent), `${label}: must be an object`);
+  assert.ok(typeof agent.id === "string" && agent.id.length > 0, `${label}: id must be a non-empty string`);
+  assert.ok(typeof agent.name === "string" && agent.name.length > 0, `${label}: name must be a non-empty string`);
+  if (agent.handoffFrom !== undefined && agent.handoffFrom !== null) {
+    assert.ok(
+      typeof agent.handoffFrom === "string" && agent.handoffFrom.length > 0,
+      `${label}: handoffFrom must be a non-empty string or null`,
+    );
+  }
+  if (agent.instructionsSummary !== undefined && agent.instructionsSummary !== null) {
+    assert.equal(
+      typeof agent.instructionsSummary,
+      "string",
+      `${label}: instructionsSummary must be a string or null`,
+    );
+    assert.ok(
+      [...agent.instructionsSummary].length <= 512,
+      `${label}: instructionsSummary is bounded to 512 characters`,
+    );
+  }
+  return agent;
+}
+
 export function assertToolRecord(record, label = "tool record") {
   assert.ok(isPlainObject(record), `${label}: must be an object`);
   assert.ok(typeof record.callId === "string" && record.callId.length > 0, `${label}: callId`);
@@ -157,6 +182,9 @@ export function assertToolRecord(record, label = "tool record") {
   if (record.adapter !== undefined) {
     assert.ok(isPlainObject(record.adapter), `${label}: adapter must be an object`);
     assert.equal(typeof record.adapter.harness, "string", `${label}: adapter.harness`);
+  }
+  if (record.agent !== undefined) {
+    assertAgentIdentity(record.agent, `${label}.agent`);
   }
 }
 

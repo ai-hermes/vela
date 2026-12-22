@@ -422,6 +422,8 @@ export function pendingArgumentsMaxBytes(kind: PendingInputKind): number {
   return kind === "subagent_call" ? PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES : PENDING_ARGUMENTS_MAX_BYTES;
 }
 export const PENDING_SUMMARY_MAX_CHARS = 512;
+/** §5 bounded `agent.instructionsSummary` character cap (never the full instructions text). */
+export const AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS = 512;
 export const ARTIFACT_REF_MAX_BYTES = 2 * 1024;
 export const ARTIFACTS_MAX_ITEMS = 64;
 /** §4.2 default pending TTL owned by the control plane (decision F2). */

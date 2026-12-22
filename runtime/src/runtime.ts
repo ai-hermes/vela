@@ -33,6 +33,8 @@ import {
   type ToolCallDiagnostic,
   type ToolCallPage,
   type ToolCallRecord,
+  type ToolCallKind,
+  type AgentIdentity,
 } from "./protocol.js";
 import {
   acceptsInputKind,
@@ -124,6 +126,9 @@ const PROGRESS_DETAILS_BYTES = 8 * 1024;
 export interface ProgressTool {
   callId: string;
   name: string;
+  kind?: ToolCallKind;
+  parentCallId?: string | null;
+  agent?: AgentIdentity;
   status: ToolSlot["status"];
   output?: string;
   droppedBytes?: number;
