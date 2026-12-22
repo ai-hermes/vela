@@ -308,3 +308,52 @@ func TestDatabaseMaxConnsConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.WaitDeliveryInterval != time.Second || cfg.WaitDeliveryBatch != 20 ||
+		cfg.WaitDeliveryLease != 30*time.Second || cfg.WaitDeliveryMaxAttempts != 5 ||
+		cfg.WaitDeliveryRetryBase != 2*time.Second || cfg.WaitDeliveryRetryMax != time.Minute ||
+		cfg.WaitTimeoutInterval != time.Second || cfg.WaitTimeoutBatch != 50 ||
+		cfg.WaitCancelInterval != time.Second || cfg.WaitCancelBatch != 20 ||
+		cfg.WaitCancelLease != 30*time.Second || cfg.CancelMaxAttempts != 5 ||
+		cfg.CancelRetryBase != 5*time.Second || cfg.CancelRetryMax != time.Minute {
+		t.Fatalf("wait worker defaults = %+v", cfg)
+	}
+	t.Setenv("CONTROL_WAIT_DELIVERY_INTERVAL", "50ms")
+	t.Setenv("CONTROL_WAIT_DELIVERY_BATCH", "3")
+	t.Setenv("CONTROL_WAIT_DELIVERY_LEASE", "5s")
+	t.Setenv("CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS", "7")
+	t.Setenv("CONTROL_WAIT_DELIVERY_RETRY_BASE", "9s")
+	t.Setenv("CONTROL_WAIT_DELIVERY_RETRY_MAX", "2s")
+	t.Setenv("CONTROL_WAIT_TIMEOUT_INTERVAL", "20ms")
+	t.Setenv("CONTROL_WAIT_TIMEOUT_BATCH", "4")
+	t.Setenv("CONTROL_WAIT_CANCEL_INTERVAL", "30ms")
+	t.Setenv("CONTROL_WAIT_CANCEL_BATCH", "6")
+	t.Setenv("CONTROL_WAIT_CANCEL_LEASE", "7s")
+	t.Setenv("CONTROL_CANCEL_MAX_ATTEMPTS", "2")
+	t.Setenv("CONTROL_CANCEL_RETRY_BASE", "11s")
+	t.Setenv("CONTROL_CANCEL_RETRY_MAX", "1s")
+	cfg = loadDefaults(t)
+	if cfg.WaitDeliveryInterval != 50*time.Millisecond || cfg.WaitDeliveryBatch != 3 ||
+		cfg.WaitDeliveryLease != 5*time.Second || cfg.WaitDeliveryMaxAttempts != 7 ||
+		cfg.WaitTimeoutInterval != 20*time.Millisecond || cfg.WaitTimeoutBatch != 4 ||
+		cfg.WaitCancelInterval != 30*time.Millisecond || cfg.WaitCancelBatch != 6 ||
+		cfg.WaitCancelLease != 7*time.Second || cfg.CancelMaxAttempts != 2 {
+		t.Fatalf("wait worker overrides = %+v", cfg)
+	}
+	if cfg.WaitDeliveryRetryMax != 9*time.Second || cfg.CancelRetryMax != 11*time.Second {
+		t.Fatalf("retry max clamp = %v / %v", cfg.WaitDeliveryRetryMax, cfg.CancelRetryMax)
+	}
+	for _, invalid := range []string{"0", "-1", "abc"} {
+		t.Setenv("CONTROL_WAIT_DELIVERY_BATCH", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid wait delivery batch %q accepted", invalid)
+		}
+	}
+	t.Setenv("CONTROL_WAIT_DELIVERY_BATCH", "20")
+	t.Setenv("CONTROL_CANCEL_MAX_ATTEMPTS", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("zero cancel max attempts accepted")
+	}
+}

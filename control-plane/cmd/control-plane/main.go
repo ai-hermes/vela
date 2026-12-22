@@ -175,6 +175,23 @@ func main() {
 		}
 		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
 		run("reconciler", reconciler.Run)
+		handlers := worker.NewResolutionHandlers(db, resolver, provisioner)
+		deliverer := &worker.WaitDeliverer{
+			Store: db, Handlers: handlers, Logger: logger,
+			Interval: cfg.WaitDeliveryInterval, Batch: cfg.WaitDeliveryBatch, Lease: cfg.WaitDeliveryLease,
+			MaxAttempts: cfg.WaitDeliveryMaxAttempts, RetryBase: cfg.WaitDeliveryRetryBase, RetryMax: cfg.WaitDeliveryRetryMax,
+		}
+		run("wait-deliverer", deliverer.Run)
+		timeoutScanner := &worker.WaitTimeoutScanner{
+			Store: db, Logger: logger, Interval: cfg.WaitTimeoutInterval, Batch: cfg.WaitTimeoutBatch,
+		}
+		run("wait-timeout", timeoutScanner.Run)
+		canceler := &worker.Canceler{
+			Store: db, Resolver: resolver, Resumer: provisioner, Logger: logger,
+			Interval: cfg.WaitCancelInterval, Batch: cfg.WaitCancelBatch, Lease: cfg.WaitCancelLease,
+			MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
+		}
+		run("canceler", canceler.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
 		server := &http.Server{

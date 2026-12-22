@@ -402,3 +402,57 @@ func (a *actorStub) Submit(_ context.Context, _ string, _ string, aggregateID st
 	a.lastAggregateID = aggregateID
 	return a.submission, a.submitError
 }
+
+func TestDispatcherSkipsQueuedRequestWithCancelIntent(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", CancelRequestedAt: &now,
+	}}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 1, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 0 || store.admitted || store.dispatchCalls != 0 {
+		t.Fatal("cancelled queued request was dispatched")
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("cancelled queued message was not ACKed: %#v", queue.acks)
+	}
+}
+
+type cancelRaceDispatchStore struct {
+	*dispatchStoreStub
+	calls  int
+	second domain.Request
+}
+
+func (s *cancelRaceDispatchStore) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Request, error) {
+	s.calls++
+	if s.calls >= 2 {
+		return s.second, nil
+	}
+	return s.dispatchStoreStub.GetRequestByID(ctx, id)
+}
+
+func TestDispatcherRechecksCancelIntentBeforeSubmit(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	base := &dispatchStoreStub{request: domain.Request{ID: id, RequestID: "same", Status: "queued"}}
+	store := &cancelRaceDispatchStore{
+		dispatchStoreStub: base,
+		second:            domain.Request{ID: id, RequestID: "same", Status: "queued", CancelRequestedAt: &now},
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{submission: actor.Submission{SubmissionID: 1, RequestID: "same"}}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if runtime.submitCalls != 0 || base.admitted || base.dispatchCalls != 0 {
+		t.Fatal("request cancelled while waking was still submitted")
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("cancelled raced message was not ACKed: %#v", queue.acks)
+	}
+}

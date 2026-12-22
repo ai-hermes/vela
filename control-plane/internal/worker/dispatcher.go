@@ -137,6 +137,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.Logger.Warn("request is not dispatchable", "request_id", id, "status", request.Status)
 		return
 	}
+	if request.CancelRequestedAt != nil {
+		d.Logger.Info("skipping queued request with cancel intent", "request_id", id)
+		d.ack(ctx, message.ID, d.Logger, "ack cancelled request")
+		return
+	}
 	if request.DispatchNextAttemptAt != nil && d.now().Before(*request.DispatchNextAttemptAt) {
 		return
 	}
@@ -182,10 +187,28 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			return
 		}
 	}
-	submission, err := runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+	// Re-read under the dispatcher's current state right before Submit so a
+	// cancel intent recorded while the Actor was waking prevents dispatch.
+	current, err := d.Store.GetRequestByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.Logger.Error("request disappeared before dispatch", "request_id", id)
+			d.ack(ctx, message.ID, d.Logger, "ack missing request message")
+			return
+		}
+		d.Logger.Error("reload request before dispatch", "request_id", id, "error", err)
+		return
+	}
+	if current.Status != "queued" || current.CancelRequestedAt != nil {
+		d.Logger.Info("request is no longer dispatchable", "request_id", id,
+			"status", current.Status, "cancel_requested", current.CancelRequestedAt != nil)
+		d.ack(ctx, message.ID, d.Logger, "ack cancelled request")
+		return
+	}
+	submission, err := runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 	if err != nil && dedicated {
 		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
-			submission, err = runtime.Submit(ctx, request.RequestID, request.Prompt, request.AggregateID)
+			submission, err = runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 		} else {
 			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
 		}
