@@ -46,7 +46,7 @@ print(server.base_url)
 
 | Path | Purpose |
 | --- | --- |
-| `vela_runtime_sdk/protocol.py` | Neutral wire dataclasses (`Capabilities`, `SubmissionRecord`, `ProgressSnapshot`, `ToolCallRecord`, `PendingInput`, `InputRequest`, `InputResult`, `ConfigRef`, `RunUsage`, `ArtifactRef`, ...), constants, strict validation, artifact/config validation, input digest, tool pagination cursor |
+| `vela_runtime_sdk/protocol.py` | Neutral wire dataclasses (`Capabilities`, `SubmissionRecord`, `ProgressSnapshot`, `ToolCallRecord`, `PendingInput`, `InputRequest`, `InputResult`, `ConfigRef`, `RunUsage`, `ArtifactRef`, ...), constants, strict validation, artifact/config validation, input digest, `bound_tool_record`/pending summary bounds, stable tool pagination cursor |
 | `vela_runtime_sdk/adapter.py` | `HarnessAdapter` abstract base class, `AdapterHealth`, `SubmissionAdmission` |
 | `vela_runtime_sdk/envelope.py` | `RuntimeServer` HTTP/SSE envelope: routing, auth, validation, limits, SSE, error mapping, graceful shutdown |
 | `vela_runtime_sdk/store.py` | `StateStore` seam, `MemoryStateStore`, `FileStateStore` (atomic write/rename), checkpoint helpers |
@@ -65,14 +65,14 @@ the adapter owns harness state and all harness work.
 | `harness_id` (property) | Stable non-empty label; `/capabilities.harness` and health `harnessId` |
 | `capabilities()` | Static; must not open the harness or perform I/O. Return `build_capabilities(...)` so every required v1 feature key is present |
 | `open()` / `close()` / `health()` / `ready()` | Lifecycle; `health().state` is `"ready"` for HTTP 200 on `/health`/`/readyz`, `"sleeping"` after `prepare_sleep`, `"closed"` before open. `close()` is idempotent |
-| `submit(SubmitRequest)` | Durable admission; returns `SubmissionAdmission(submissionId, requestId, created)` immediately without waiting for the run. Same `requestId` + same prompt/aggregate returns the existing submission (`created=False`); conflicting prompt/aggregate raises `HttpError(409, ...)` (see configuration note below) |
+| `submit(SubmitRequest)` | Durable admission; returns `SubmissionAdmission(submissionId, requestId, created)` immediately without waiting for the run. Any duplicate `requestId` returns the existing submission (`created=False`) regardless of prompt/aggregate/config; the first admission's config wins and is never compared, overridden or answered 409 (v2 §7.3 / decision J) |
 | `status(submission_id)` | Returns `SubmissionRecord` or `None` (envelope maps `None` to 404 `{"error":"submission not found"}`). Terminal status is `done`/`unanswered`; non-terminal status exposes `state` (`running`/`waiting`/`interrupted`) and unresolved `pendingInputs` when applicable. Terminal views omit `state`/`pendingInputs`; `artifacts` is never exposed on `GET` (decision L) |
 | `progress(submission_id, emit, stop)` | Resolve unknown id by raising `AdapterNotFoundError` **before** emitting. Call `emit(ProgressSnapshot)` for each full snapshot (monotonic `seq`), return on terminal or when `stop` is set. The envelope encodes `event: progress` SSE, sends `: keepalive` comments while idle, and closes cleanly on terminal |
-| `tool_calls(submission_id, limit, cursor)` | Retained history page `{"tools": [...], "nextCursor": ...}`. Unknown id raises `AdapterNotFoundError`; invalid cursor raises `HttpError(400, "invalid cursor")`. Use `paginate_tool_records` for stable keyset pagination |
+| `tool_calls(submission_id, limit, cursor)` | Retained history page `{"tools": [...], "nextCursor": ...}`. Unknown id raises `AdapterNotFoundError`; invalid cursor raises `HttpError(400, "invalid cursor")`. Use `paginate_tool_records` (ordered by `startedAt`; missing `startedAt` sorts last in write order; cursor carries a write-order tie-breaker so duplicate `(startedAt, callId)` keys never skip/repeat) |
 | `prepare_sleep()` | Raise `AdapterBusyError` (409) while a run is executing; return successfully when idle or all in-flight runs are `interrupted` waiting on pending inputs (v2 §4.7); set health to `sleeping` |
 | `wake()` | Set health to `ready`; idempotent. Raise `AdapterUnsupportedError` if unsupported |
 | `supports_cancel()` / `cancel(id, CancelRequest)` | Optional v2 §3. `cancel` is cooperative/idempotent: terminal submission returns `CancelResult("settled")` (HTTP 200); in-flight returns `aborted`/`already_placed` (HTTP 202); unknown raises `AdapterNotFoundError`. Terminal state is `status:"unanswered"`, `reason:"aborted"` |
-| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling. Unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
+| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; `kind:"message"` is rejected (501) unless capabilities advertise `inputInjection`. Unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
 
 Error mapping (`map_adapter_error`):
 
@@ -115,25 +115,29 @@ store.save_checkpoint(submission_id, {...})           # namespace "checkpoints"
 | `VELA_HOST`, `VELA_PORT` | example server | Bind address/port (default `127.0.0.1:8787`; `0` = ephemeral) |
 | `VELA_HARNESS_ID` | example server | `/capabilities.harness` and health `harnessId` (default `reference`) |
 | `VELA_STATE_DIR` | example server | Enables `FileStateStore` at this directory; otherwise in-memory |
-| `VELA_REFERENCE_PENDING` | example server | `1`/`true` enables reference pending/input capabilities |
-| `VELA_REFERENCE_REQUEST_ID_MISMATCH` | example server | `conflict` (default, task/API requirement) or `idempotent` (TCK §7.3 duplicate replay) |
+
+Pending/approval support is intentionally **not** exposed as an env switch on the example server:
+it is only constructible in-process with `ReferenceAdapter(enable_pending=True, script=...)` for
+SDK unit tests. External TCK pending groups (3/4) require a real model adapter (4.6); the reference
+server omits all pending capabilities so those groups skip honestly.
 
 ## Protocol coverage matrix
 
 | Area | Status in SDK envelope / reference adapter |
 | --- | --- |
-| v1 endpoints `/health`, `/readyz`, `/capabilities`, `POST /submissions`, `GET /submissions/:id`, `/stream`, `/tools`, `/prepare-sleep`, `/wake` | Implemented. Bearer auth on all; JSON errors; 404 unknown; 401 missing/wrong bearer |
+| v1 endpoints `/health`, `/readyz`, `/capabilities`, `POST /submissions`, `GET /submissions/:id`, `/stream`, `/tools`, `/prepare-sleep`, `/wake` | Implemented. Bearer auth on all; JSON errors; 404 unknown; 401 missing/wrong bearer; unsupported `Transfer-Encoding` rejected with 400 + `Connection: close` (no pipelined request smuggling) |
 | v1 capabilities vocabulary | `build_capabilities` always emits all required v1 keys; unimplemented features are honest `false`/`"none"` |
-| `POST /submissions` validation | `requestId` 1–200 non-blank, `prompt` non-blank, `aggregateId` DNS-1123 label (default `default`), optional `config` §7.3; unknown top-level fields ignored; 64 KiB body cap (413); `202 {submissionId, requestId, created}` (`created` is an additive field) |
-| `POST /submissions` idempotency | Same `requestId` + same prompt/aggregate replays existing submission (`created:false`); mismatch policy configurable on reference adapter (default 409 `requestId conflict`) |
-| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; never exposes top-level `artifacts` (decision L) |
+| `POST /submissions` validation | `requestId` non-blank ≤200 UTF-16 code units (matching the TS envelope), `prompt` non-blank, `aggregateId` DNS-1123 label (default `default`), optional `config` §7.3; unknown top-level fields ignored; 64 KiB body cap (413); `202 {submissionId, requestId, created}` (`created` is an additive field) |
+| `POST /submissions` idempotency | Duplicate `requestId` always returns the existing submission (`created:false`) regardless of prompt/aggregate/config; first admission's config wins and is never compared/overridden (v2 §7.3 / decision J; never 409) |
+| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; never exposes top-level `artifacts` (decision L); submission ids above JS safe-integer range answer 400 `Invalid submission ID` |
 | `GET /submissions/:id/stream` | SSE `event: progress` snapshots with monotonic `seq`, `state`, `thinking`, `text`, `tools`, `updatedAt`, optional `pendingInputs`; keepalive comments; clean close on terminal; terminal replay frame; JSON 404 before headers |
-| `GET /submissions/:id/tools` | `limit` default 50, integer 1..200 (400 otherwise); opaque cursor validated (400 invalid); stable keyset pagination by `startedAt` (unset sorts last); `{"tools":[],"nextCursor":null}` empty page |
+| `GET /submissions/:id/tools` | `limit` default 50, integer 1..200 (400 otherwise); opaque cursor validated (400 invalid); stable keyset pagination ordered by `startedAt` (missing sorts last by write order; cursor includes write-order tie-breaker for duplicate `(startedAt, callId)`); records bounded to v1 budgets (64 KiB total; arguments 8 KiB, output 24 KiB, details 24 KiB, structuredOutput 8 KiB, usage 4 KiB; diagnostics ≤64 entries, each ≤2048; error ≤512 chars) with `truncated`/`originalBytes`; `{"tools":[],"nextCursor":null}` empty page |
 | `POST /submissions/:id/cancel` | Strict body: empty/`{}` or `{"reason": str ≤200 chars}`, unknown fields 400; 501 when unsupported; 404 unknown; terminal `200 settled`; in-flight `202 aborted`; terminal view `unanswered` + `reason:"aborted"` |
-| `POST /submissions/:id/input` | 501 unless adapter supports input; strict top-level/payload validation; 320 KiB raw body / 256 KiB serialized payload caps (413); message mode omitted normalizes to `followUp` before digest; idempotency receipts/conflict/already-resolved/kind mismatch/unknown target/terminal message; 202 `{submissionId,inputId,accepted,createdSubmissionId?}`; §7.2 artifacts validated strictly on `kind:"result"` |
-| `POST /prepare-sleep` / `POST /wake` | 409 while a run is executing; 200 sleeping/wake ready; interrupted pending runs may sleep and wake with identical pending inputs |
-| v2 capabilities | `cancel:"cooperative"`, `runUsage:"final"`, `configRevision:"echo"` in reference; optional `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true` only with `enable_pending=True`; `artifacts`, `handoff`, `agentIdentity`, `inputInjection` not advertised |
-| Not implemented (honest gaps) | `GET /submissions/:id/tools/:callId/output` (reserved v2; `toolCallFullOutput:"none"`), `configRevision:"verify"`, live usage (`live+final`), `features.artifacts`/GET artifacts (decision L), handoff/agent identity records, nested tool calls, message injection capability advertisement, parallel pending inputs in the reference adapter, cross-process file locking, durable resume of an in-flight reference run after a process restart |
+| `POST /submissions/:id/input` | 501 unless adapter supports input; `kind:"message"` additionally requires advertised `inputInjection` (501 otherwise, no new submission); strict top-level/payload validation; 320 KiB raw body / 256 KiB serialized payload caps (413); message mode omitted normalizes to `followUp` before digest; idempotency receipts/conflict/already-resolved/kind mismatch/unknown target/terminal message; 202 `{submissionId,inputId,accepted,createdSubmissionId?}`; §7.2 artifacts validated strictly on `kind:"result"` |
+| `POST /prepare-sleep` / `POST /wake` | 409 while a run is executing; 200 sleeping/wake ready; interrupted pending runs may sleep and wake with identical pending inputs; submit/input while sleeping answer 409 (`wake` first) |
+| Durable restart (`FileStateStore`) | `close()` never finalizes pending/interrupted (or active scripted) runs; `open()` restores non-terminal submissions, pending entries, receipts, bounded tool history, next submission id and persisted scripted run cursors. After restart `GET` shows identical `pendingInputs`/`state:"interrupted"`, `/wake` works and `/input` resumes to `done`. `MemoryStateStore` keeps `durableResume:false` |
+| v2 capabilities | `cancel:"cooperative"`, `runUsage:"final"`, `configRevision:"echo"`, `suspend:true` in reference; `durableResume:true` only with a non-memory durable store; optional `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`, `inputInjection:"followUp"` only with `enable_pending=True`; default example server / default adapter omit all pending keys plus `artifacts`, `handoff`, `agentIdentity` |
+| Not implemented (honest gaps) | `GET /submissions/:id/tools/:callId/output` (reserved v2; `toolCallFullOutput:"none"`), `configRevision:"verify"`, live usage (`live+final`), `features.artifacts`/GET artifacts (decision L), handoff/agent identity records, nested tool calls, `inputInjection` steer/busy-merge semantics, parallel pending inputs in the reference adapter, cross-process file locking |
 
 Reference adapter default capabilities:
 
@@ -161,9 +165,28 @@ Reference adapter default capabilities:
 }
 ```
 
-`durableResume` becomes `true` when the reference adapter is constructed with a `FileStateStore`.
-The reference adapter reports deterministic submission-level `usage[]` (`runUsage:"final"`) and
-carries scripted per-tool `usage` when supplied, so `features.usage` is `true`.
+`durableResume` becomes `true` when the reference adapter is constructed with a `FileStateStore`
+(and stays `false` for `MemoryStateStore`, even if `durable_resume=True` is passed).
+
+Reference adapter behavior notes:
+
+- **Usage counts are synthetic/deterministic**: the reference adapter is not a tokenizer; it reports
+  `inputTokens=max(1, len(prompt))`, `outputTokens=max(1, len(answer))`, `requests=1` so the v1
+  `usage[]` shape and `runUsage:"final"` can be exercised deterministically.
+- **Sleeping behavior**: `prepare_sleep()` sets health to `sleeping`; `submit`/`input` answer 409
+  until `wake()` (or `/readyz`, which returns the adapter to ready). The control plane contract
+  still requires `wake` before delivering `/input`.
+- **Pending/input gating**: default `ReferenceAdapter()` has no input capability (`POST .../input`
+  501). `enable_pending=True` advertises `approvals`, `subagentCalls`, `eventWaits` and
+  `inputInjection:"followUp"`; `mode:"steer"` is rejected 400 because it is not advertised.
+  No-target message submissions derive their new `requestId` from `(submissionId, idempotencyKey)`
+  (not the message text), so different keys with identical text create distinct submissions.
+- **Restart recovery**: scripted turns are persisted in the checkpoint and cursor updates are saved
+  after each tool/turn boundary. On `close()` running workers stop without terminalizing; on
+  `open()` unresolved pending runs remain `state:"interrupted"` with no worker until `/input`
+  resolves them, while queued/active or already-decided runs restart from the persisted cursor.
+  Pending entries store bounded `summary` (≤512 code points) and `arguments`; receipts stay
+  replayable after terminal completion/restart.
 
 ## LangGraph adapter (4.6) integration points
 
@@ -194,12 +217,12 @@ with these hooks:
 
 ## TCK smoke (external target mode)
 
-The reference server can be driven by the repository TCK without spawning the Node runtime:
+The reference server can be driven by the repository TCK without spawning the Node runtime. The
+default server has no pending env switch and advertises no pending capabilities:
 
 ```sh
 VELA_API_TOKEN=tck-external-token-1234567890 \
 VELA_PORT=8901 VELA_HARNESS_ID=reference \
-VELA_REFERENCE_REQUEST_ID_MISMATCH=idempotent \
 python3 sdk/python/examples/reference_server.py &
 
 TCK_TARGET_URL=http://127.0.0.1:8901 \
@@ -208,36 +231,36 @@ TCK_TARGET_HARNESS=reference \
 node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-Observed results (Node 24, Python 3.14, reference adapter):
+Observed results (Node 24.10.0, Python 3.14.5, reference server default, pending off):
 
 - **Group 1 basic**: all 6 subtests pass (capabilities, submit idempotency, terminal status/answer,
   SSE ordering/close, tools pagination, auth/validation/oversize/unknown routes).
 - **Group 2 cancel**: validation/unknown and terminal `settled` pass; in-flight/concurrent subtests
-  skip because external mode owns its model and cannot hold a TCK mock call open.
+  skip (external mode owns its model and cannot hold a TCK mock call open).
 - **Group 9 compatibility/capabilities**: all 4 subtests pass.
-- **Group 8 reserved fields**: `runUsage` and `config` echo/duplicate pass in
-  `VELA_REFERENCE_REQUEST_ID_MISMATCH=idempotent`; `verify`, and scripted artifact/`call_agent`
-  subtests skip (external target owns its model; `configRevision:"echo"`).
-- **Group 5 suspend**: `prepare-sleep` busy check passes; pending/restart/event subtests skip
-  because the default reference adapter does not advertise pending capabilities and external mode
-  cannot restart the process.
-- **Groups 3/4/6/7**: capability-gated skips because the default reference adapter honestly does
-  not advertise approvals/subagent/event/inputInjection/handoff/agentIdentity.
-- Summary with `VELA_REFERENCE_REQUEST_ID_MISMATCH=idempotent`: 33 tests, 19 pass, 0 fail,
-  14 skipped.
+- **Group 8 reserved fields**: `runUsage` and `config` echo/duplicate `requestId` admission pass
+  with the default server (no env override); `verify` and scripted artifact/`call_agent` subtests
+  skip (external target owns its model; `configRevision:"echo"`).
+- **Group 5 suspend**: the running/`prepare-sleep` subtest passes; pending restart and event-wake
+  subtests skip because the default reference server advertises no pending capabilities and
+  external mode cannot restart the TCK process.
+- **Groups 3/4/6/7**: capability-gated skips because the default reference server honestly does
+  not advertise `approvals`/`subagentCalls`/`eventWaits`/`inputInjection`/`handoff`/`agentIdentity`.
+  External TCK groups 3/4 need a real model/adapter (4.6); pending flows are covered by in-process
+  SDK tests (`ReferenceAdapter(enable_pending=True, script=...)`).
+- **Summary**: `tests 33`, `pass 19`, `fail 0`, `skipped 14` (exit 0).
 
-### Protocol ambiguity: duplicate `requestId` with a different prompt
+## Protocol notes / ambiguities (no wire changes)
 
-- The task requirement for this SDK says `POST /submissions` with the same `requestId` but a
-  different prompt/aggregate returns **409**; the reference adapter defaults to that
-  (`request_id_mismatch="conflict"`).
-- TCK group 8 (`fields.test.mjs`) sends a duplicate `requestId` with `prompt:"ignored duplicate"`
-  and a different `config` and expects **202** with the existing submission, because v2 §7.3 says
-  duplicate `requestId` idempotency wins and config is never compared/overridden. The existing TS
-  adapters also only look up by `requestId` and ignore prompt differences.
-- This SDK exposes the policy on the reference adapter:
-  `ReferenceAdapter(request_id_mismatch="conflict" | "idempotent")` (and the example server env
-  `VELA_REFERENCE_REQUEST_ID_MISMATCH`). With the default `conflict`, TCK group 8's duplicate
-  `requestId` subtest fails with 409; with `idempotent`, all TCK external groups pass/skip as
-  listed above. This is reported as a spec/task ambiguity rather than silently choosing one
-  behavior.
+- **Pending resolution mapping** follows §4.1: `clarification` pending resolves with `message`
+  (requires `target`); `custom` pending accepts any JSON payload (`kind:"custom"`); `error` payloads
+  (including `code:"expired"`) are accepted as normal decisions and returned to the run as error
+  results, not rejected with 400. Pending TTL expiry is control-plane driven; adapter `expiresAt` is
+  only a hint. The reference adapter does not generate `clarification`/`custom` pendings unless a
+  script explicitly uses `pendingKind`.
+- **Character limits** follow the TS envelope where it differs from plain code-point counts:
+  `requestId` (200) and `config` fields (256) use UTF-16 code units; cancel `reason` (200) and input
+  `idempotencyKey` (200) count Unicode code points. Submission ids must fit the JS safe-integer
+  range; larger ids answer 400 `Invalid submission ID`.
+- **Duplicate `requestId`** follows v2 §7.3 / decision J: idempotency wins over prompt/aggregate/
+  config differences; there is no conflict mode and no 409.

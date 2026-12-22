@@ -8,13 +8,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import http.client
 import json
 import os
+import socket
 import time
 import unittest
 from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
-from vela_runtime_sdk import ReferenceAdapter, RuntimeServer
+from vela_runtime_sdk import (
+    MemoryStateStore,
+    ReferenceAdapter,
+    RuntimeServer,
+)
+from vela_runtime_sdk.protocol import build_capabilities
 
 TOKEN = "test-token-1234567890"
 
@@ -271,8 +277,67 @@ class AuthAndLifecycleTests(EnvelopeTestBase):
                 self.assertIsInstance(response.json()["error"], str)
 
 
+class RequestFramingTests(EnvelopeTestBase):
+    def test_chunked_transfer_encoding_is_rejected_and_connection_closed(self) -> None:
+        smuggled_body = json.dumps({"requestId": "smuggled", "prompt": "smuggled"})
+        second_request = (
+            "POST /submissions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(smuggled_body.encode('utf-8'))}\r\n"
+            "\r\n"
+            f"{smuggled_body}"
+        )
+        first_request = (
+            "POST /submissions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "5\r\nhello\r\n0\r\n\r\n"
+        )
+        raw = (first_request + second_request).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as client:
+            client.sendall(raw)
+            client.settimeout(1.5)
+            chunks = []
+            while True:
+                try:
+                    data = client.recv(65536)
+                except socket.timeout:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+        response_bytes = b"".join(chunks)
+        self.assertEqual(response_bytes.count(b"HTTP/1.1 "), 1)
+        first_line = response_bytes.split(b"\r\n", 1)[0]
+        status = int(first_line.split()[1])
+        self.assertIn(status, (400, 411), response_bytes[:200])
+        self.assertIn(b"Connection: close", response_bytes)
+        self.assertIn(b'"error"', response_bytes)
+        # The chunked body and pipelined request were never parsed as submissions.
+        for submission_id in (1, 2):
+            self.assertEqual(
+                self.request("GET", f"/submissions/{submission_id}").status,
+                404,
+            )
+
+    def test_transfer_encoding_with_content_length_is_also_rejected(self) -> None:
+        response = self.request(
+            "POST",
+            "/submissions",
+            body={"requestId": "te-cl", "prompt": "p"},
+            headers={"Transfer-Encoding": "identity"},
+        )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.headers.get("connection"), "close")
+        self.assertIsInstance(response.json()["error"], str)
+
+
 class SubmissionAndStatusTests(EnvelopeTestBase):
-    def test_submit_validation_idempotency_conflict_and_oversize(self) -> None:
+    def test_submit_validation_idempotency_and_oversize(self) -> None:
         invalid_json = self.request("POST", "/submissions", raw="{")
         self.assertEqual(invalid_json.status, 400)
         self.assertEqual(invalid_json.json()["error"], "Invalid JSON")
@@ -327,19 +392,24 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         self.assertFalse(duplicate.json()["created"])
         self.assertEqual(duplicate.json()["submissionId"], first_body["submissionId"])
 
-        conflict_prompt = self.request(
-            "POST",
-            "/submissions",
-            body={"requestId": "req-1", "prompt": "different"},
-        )
-        self.assertEqual(conflict_prompt.status, 409)
-        self.assertIsInstance(conflict_prompt.json()["error"], str)
-        conflict_aggregate = self.request(
-            "POST",
-            "/submissions",
-            body={"requestId": "req-1", "prompt": "hello", "aggregateId": "other"},
-        )
-        self.assertEqual(conflict_aggregate.status, 409)
+        for duplicate_body in (
+            {"requestId": "req-1", "prompt": "different"},
+            {"requestId": "req-1", "prompt": "hello", "aggregateId": "other"},
+            {
+                "requestId": "req-1",
+                "prompt": "different",
+                "aggregateId": "other",
+                "config": {"revisionId": "rev_other", "digest": "sha256:other"},
+            },
+        ):
+            with self.subTest(duplicate_body=duplicate_body):
+                duplicate = self.request("POST", "/submissions", body=duplicate_body)
+                self.assertEqual(duplicate.status, 202, duplicate.text)
+                self.assertFalse(duplicate.json()["created"])
+                self.assertEqual(
+                    duplicate.json()["submissionId"],
+                    first_body["submissionId"],
+                )
 
         record = self.wait_terminal(first_body["submissionId"])
         self.assertEqual(record["status"], "done")
@@ -354,6 +424,9 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         unknown = self.request("GET", "/submissions/999999999")
         self.assertEqual(unknown.status, 404)
         self.assertEqual(unknown.json(), {"error": "submission not found"})
+        huge_id = self.request("GET", "/submissions/" + "9" * 40)
+        self.assertEqual(huge_id.status, 400)
+        self.assertEqual(huge_id.json(), {"error": "Invalid submission ID"})
 
         self.adapter.set_script([{"text": "slow", "delay": 0.2}])
         submitted = self.submit("req-slow", "slow")
@@ -562,6 +635,62 @@ class CancelAndInputTests(EnvelopeTestBase):
         self.assertEqual(response.json(), {"error": "not supported"})
         malformed = self.request("POST", "/submissions/999999999/input", raw="{")
         self.assertEqual(malformed.status, 501)
+
+    def test_message_requires_input_injection_and_creates_no_submission(self) -> None:
+        store = MemoryStateStore()
+        calls = []
+
+        class NoInjectionAdapter(ReferenceAdapter):
+            def capabilities(self):
+                return build_capabilities("no-injection", {})
+
+            def supports_input(self) -> bool:
+                return True
+
+            def input(self, submission_id, request):
+                calls.append((submission_id, request))
+                raise AssertionError("envelope must reject message before adapter.input")
+
+        adapter = NoInjectionAdapter(store=store)
+        server = RuntimeServer(adapter, token=TOKEN, port=0, heartbeat_interval=0.03)
+        server.start()
+        try:
+            old_server, old_adapter, old_port = self.server, self.adapter, self.port
+            self.server, self.adapter, self.port = server, adapter, server.port
+            try:
+                submitted = self.submit("req-no-injection", "p")
+                submission_id = submitted.json()["submissionId"]
+                self.wait_terminal(submission_id)
+                submissions_before = set(store.list("submissions"))
+                message = self.request(
+                    "POST",
+                    f"/submissions/{submission_id}/input",
+                    body={
+                        "idempotencyKey": "k-message",
+                        "kind": "message",
+                        "payload": {"text": "should not inject"},
+                    },
+                )
+                self.assertEqual(message.status, 501, message.text)
+                self.assertIsInstance(message.json()["error"], str)
+                self.assertEqual(calls, [])
+                self.assertEqual(set(store.list("submissions")), submissions_before)
+                # Non-message inputs still reach the adapter.
+                custom = self.request(
+                    "POST",
+                    f"/submissions/{submission_id}/input",
+                    body={
+                        "idempotencyKey": "k-custom",
+                        "kind": "custom",
+                        "target": "pi_x",
+                        "payload": {"ok": True},
+                    },
+                )
+                self.assertEqual(custom.status, 503)
+            finally:
+                self.server, self.adapter, self.port = old_server, old_adapter, old_port
+        finally:
+            server.stop()
 
     def test_pending_input_validation_idempotency_and_terminal_message(self) -> None:
         adapter = ReferenceAdapter(

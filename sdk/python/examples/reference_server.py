@@ -7,10 +7,12 @@ Environment:
 - ``VELA_HOST`` (default ``127.0.0.1``), ``VELA_PORT`` (default ``8787``)
 - ``VELA_HARNESS_ID`` (default ``reference``)
 - ``VELA_STATE_DIR`` (optional; enables the durable file state store)
-- ``VELA_REFERENCE_PENDING=1`` (optional; enables pending/input support)
-- ``VELA_REFERENCE_REQUEST_ID_MISMATCH=conflict|idempotent`` (default
-  ``conflict``: same ``requestId`` with a different prompt/aggregate answers 409;
-  ``idempotent`` mirrors the TCK §7.3 duplicate-requestId replay behaviour)
+
+The reference adapter serves v1 text/tool scripted runs only. Pending/approval
+capabilities are intentionally not enabled on this server: external TCK groups 3/4
+require a real model/adapter (4.6), and the server advertises no pending features so
+those groups skip honestly. Pending flows are covered by in-process SDK tests with
+``ReferenceAdapter(enable_pending=True, script=...)``.
 
 Usage::
 
@@ -47,14 +49,7 @@ def main() -> int:
     harness = os.environ.get("VELA_HARNESS_ID", "reference")
     state_dir = os.environ.get("VELA_STATE_DIR")
     store = FileStateStore(state_dir) if state_dir else MemoryStateStore()
-    enable_pending = os.environ.get("VELA_REFERENCE_PENDING", "") in ("1", "true", "yes")
-    request_id_mismatch = os.environ.get("VELA_REFERENCE_REQUEST_ID_MISMATCH", "conflict")
-    adapter = ReferenceAdapter(
-        harness=harness,
-        store=store,
-        enable_pending=enable_pending,
-        request_id_mismatch=request_id_mismatch,
-    )
+    adapter = ReferenceAdapter(harness=harness, store=store)
     server = RuntimeServer(adapter, token=token, host=host, port=port)
     server.start()
     print(

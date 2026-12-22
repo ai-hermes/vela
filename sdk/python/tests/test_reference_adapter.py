@@ -13,16 +13,22 @@ import unittest
 from vela_runtime_sdk import (
     AdapterBusyError,
     AdapterNotFoundError,
+    AdapterUnsupportedError,
     ConfigRef,
     FileStateStore,
     HttpError,
+    MemoryStateStore,
     ReferenceAdapter,
     ReferenceToolCall,
     ReferenceTurn,
     SubmitRequest,
     ToolCallPage,
 )
-from vela_runtime_sdk.protocol import InputRequest, parse_input_request
+from vela_runtime_sdk.protocol import (
+    MAX_TOOL_RECORD_BYTES,
+    InputRequest,
+    parse_input_request,
+)
 
 
 def wait_for(predicate, timeout: float = 3.0, interval: float = 0.01):
@@ -88,9 +94,22 @@ class ReferenceAdapterLifecycleTests(unittest.TestCase):
         self.assertEqual(features["approvals"], "live+decisions")
         self.assertTrue(features["subagentCalls"])
         self.assertTrue(features["eventWaits"])
+        self.assertEqual(features["inputInjection"], "followUp")
         self.assertNotIn("artifacts", features)
         self.assertTrue(adapter.supports_input())
         self.assertFalse(ReferenceAdapter().supports_input())
+        default_features = ReferenceAdapter().capabilities().to_dict()["features"]
+        for key in (
+            "approvals",
+            "subagentCalls",
+            "eventWaits",
+            "inputInjection",
+            "artifacts",
+            "handoff",
+            "agentIdentity",
+        ):
+            self.assertNotIn(key, default_features)
+        self.assertFalse(default_features["durableResume"])
 
     def test_capabilities_are_static_before_open(self) -> None:
         adapter = ReferenceAdapter()
@@ -99,7 +118,7 @@ class ReferenceAdapterLifecycleTests(unittest.TestCase):
 
 
 class ReferenceAdapterSubmissionTests(unittest.TestCase):
-    def test_submit_idempotency_conflict_usage_and_config(self) -> None:
+    def test_submit_idempotency_usage_and_config(self) -> None:
         adapter = ReferenceAdapter(script=[{"text": "hello"}])
         adapter.open()
         config = ConfigRef(revisionId="rev_1", digest="sha256:abc")
@@ -113,12 +132,20 @@ class ReferenceAdapterSubmissionTests(unittest.TestCase):
         self.assertFalse(again.created)
         self.assertEqual(again.submissionId, first.submissionId)
 
-        with self.assertRaises(HttpError) as ctx:
-            adapter.submit(SubmitRequest(requestId="req-1", prompt="different", aggregateId="agg"))
-        self.assertEqual(ctx.exception.status, 409)
-        with self.assertRaises(HttpError) as ctx:
-            adapter.submit(SubmitRequest(requestId="req-1", prompt="p", aggregateId="other"))
-        self.assertEqual(ctx.exception.status, 409)
+        # Duplicate requestId is idempotent regardless of prompt/aggregate/config (v2 §7.3).
+        for request in (
+            SubmitRequest(requestId="req-1", prompt="different", aggregateId="agg"),
+            SubmitRequest(requestId="req-1", prompt="p", aggregateId="other"),
+            SubmitRequest(
+                requestId="req-1",
+                prompt="different",
+                aggregateId="other",
+                config=ConfigRef(revisionId="rev_2", digest="sha256:other"),
+            ),
+        ):
+            duplicate = adapter.submit(request)
+            self.assertFalse(duplicate.created)
+            self.assertEqual(duplicate.submissionId, first.submissionId)
 
         record = wait_terminal(adapter, first.submissionId)
         self.assertEqual(record.status, "done")
@@ -139,16 +166,23 @@ class ReferenceAdapterSubmissionTests(unittest.TestCase):
         self.assertIsNone(adapter.status(999))
         adapter.close()
 
-    def test_idempotent_mismatch_mode_replays_existing_submission(self) -> None:
-        adapter = ReferenceAdapter(request_id_mismatch="idempotent")
+    def test_default_duplicate_request_id_replays_existing_submission(self) -> None:
+        adapter = ReferenceAdapter()
         adapter.open()
         first = adapter.submit(SubmitRequest(requestId="req-idem", prompt="first"))
-        duplicate = adapter.submit(SubmitRequest(requestId="req-idem", prompt="ignored duplicate"))
+        duplicate = adapter.submit(
+            SubmitRequest(
+                requestId="req-idem",
+                prompt="ignored duplicate",
+                aggregateId="other",
+                config=ConfigRef(revisionId="rev_b", digest="sha256:b"),
+            )
+        )
         self.assertEqual(duplicate.submissionId, first.submissionId)
         self.assertFalse(duplicate.created)
-        self.assertEqual(wait_terminal(adapter, first.submissionId).answer, "ok")
-        with self.assertRaises(ValueError):
-            ReferenceAdapter(request_id_mismatch="bogus")
+        record = wait_terminal(adapter, first.submissionId)
+        self.assertEqual(record.answer, "ok")
+        self.assertIsNone(record.config)
         adapter.close()
 
     def test_config_is_not_compared_on_duplicate_request_id(self) -> None:
@@ -675,6 +709,167 @@ class ReferenceAdapterPendingTests(unittest.TestCase):
         adapter.close()
 
 
+class ReferenceAdapterMessageAndSleepTests(unittest.TestCase):
+    def test_message_is_gated_on_input_injection_capability(self) -> None:
+        default = ReferenceAdapter()
+        default.open()
+        terminal = default.submit(SubmitRequest(requestId="req-msg-default", prompt="p"))
+        wait_terminal(default, terminal.submissionId)
+        message = parse_input_request(
+            {
+                "idempotencyKey": "k-message",
+                "kind": "message",
+                "payload": {"text": "hello"},
+            }
+        )
+        with self.assertRaises(AdapterUnsupportedError):
+            default.input(terminal.submissionId, message)
+        default.close()
+
+        # Pending opt-in advertises only followUp and rejects steer honestly.
+        pending = ReferenceAdapter(enable_pending=True, script=[{"text": "slow", "delay": 2.0}])
+        pending.open()
+        self.assertEqual(
+            pending.capabilities().to_dict()["features"]["inputInjection"],
+            "followUp",
+        )
+        admission = pending.submit(SubmitRequest(requestId="req-steer", prompt="p"))
+        steer = parse_input_request(
+            {
+                "idempotencyKey": "k-steer",
+                "kind": "message",
+                "payload": {"text": "hello", "mode": "steer"},
+            }
+        )
+        with self.assertRaises(HttpError) as ctx:
+            pending.input(admission.submissionId, steer)
+        self.assertEqual(ctx.exception.status, 400)
+        pending.cancel(admission.submissionId)
+        pending.close()
+
+    def test_message_new_submission_request_id_uses_submission_and_key(self) -> None:
+        adapter = ReferenceAdapter(enable_pending=True, script=[{"text": "slow", "delay": 2.0}])
+        adapter.open()
+        original = adapter.submit(SubmitRequest(requestId="req-msg-root", prompt="root"))
+        wait_for(
+            lambda: (record := adapter.status(original.submissionId)) is not None
+            and record.status in ("queued", "placed")
+        )
+        first_request = parse_input_request(
+            {
+                "idempotencyKey": "key-one",
+                "kind": "message",
+                "payload": {"text": "same text"},
+            }
+        )
+        second_request = parse_input_request(
+            {
+                "idempotencyKey": "key-two",
+                "kind": "message",
+                "payload": {"text": "same text"},
+            }
+        )
+        first = adapter.input(original.submissionId, first_request)
+        second = adapter.input(original.submissionId, second_request)
+        self.assertIsNotNone(first.createdSubmissionId)
+        self.assertIsNotNone(second.createdSubmissionId)
+        self.assertNotEqual(first.createdSubmissionId, second.createdSubmissionId)
+        first_record = adapter.status(first.createdSubmissionId)
+        second_record = adapter.status(second.createdSubmissionId)
+        self.assertIsNotNone(first_record)
+        self.assertIsNotNone(second_record)
+        self.assertNotEqual(first_record.requestId, second_record.requestId)
+        # Replaying the same key returns the same created submission.
+        self.assertEqual(adapter.input(original.submissionId, first_request), first)
+        for submission_id in (
+            original.submissionId,
+            first.createdSubmissionId,
+            second.createdSubmissionId,
+        ):
+            adapter.cancel(submission_id)
+        adapter.close()
+
+    def test_sleeping_adapter_rejects_submit_and_input_until_wake(self) -> None:
+        adapter = ReferenceAdapter(
+            enable_pending=True,
+            script=[
+                {
+                    "toolCalls": [
+                        {
+                            "callId": "c1",
+                            "name": "bash",
+                            "arguments": {},
+                            "pendingKind": "tool_approval",
+                        }
+                    ]
+                },
+                {"text": "woke"},
+            ],
+        )
+        adapter.open()
+        admission = adapter.submit(SubmitRequest(requestId="req-sleep", prompt="p"))
+        wait_pending(adapter, admission.submissionId)
+        adapter.prepare_sleep()
+        self.assertEqual(adapter.health().state, "sleeping")
+        with self.assertRaises(HttpError) as ctx:
+            adapter.submit(SubmitRequest(requestId="req-while-sleep", prompt="p"))
+        self.assertEqual(ctx.exception.status, 409)
+        approve = parse_input_request(
+            {
+                "idempotencyKey": "k-sleep",
+                "kind": "approve",
+                "target": "pi_c1",
+                "payload": {},
+            }
+        )
+        with self.assertRaises(HttpError) as ctx:
+            adapter.input(admission.submissionId, approve)
+        self.assertEqual(ctx.exception.status, 409)
+        adapter.wake()
+        accepted = adapter.input(admission.submissionId, approve)
+        self.assertEqual(accepted.inputId, "in_pi_c1")
+        done = wait_terminal(adapter, admission.submissionId)
+        self.assertEqual(done.answer, "woke")
+        adapter.close()
+
+    def test_reference_stores_bounded_tool_records(self) -> None:
+        adapter = ReferenceAdapter(
+            script=[
+                {
+                    "toolCalls": [
+                        {
+                            "callId": "big",
+                            "name": "bash",
+                            "isError": True,
+                            "error": "line\n" + "e" * 2000,
+                            "arguments": {"command": "c" * (20 * 1024)},
+                            "output": "o" * (100 * 1024),
+                            "details": {"blob": "d" * (100 * 1024)},
+                            "structuredOutput": {"blob": "s" * (40 * 1024)},
+                            "usage": {"model": "m", "inputTokens": 1, "outputTokens": 2, "x": "u" * 8000},
+                        }
+                    ]
+                },
+                {"text": "done"},
+            ]
+        )
+        adapter.open()
+        admission = adapter.submit(SubmitRequest(requestId="req-big-tool", prompt="p"))
+        wait_terminal(adapter, admission.submissionId)
+        tool = adapter.tool_calls(admission.submissionId, 50).tools[0]
+        wire_bytes = len(
+            __import__("json")
+            .dumps(tool, ensure_ascii=False, separators=(",", ":"))
+            .encode("utf-8")
+        )
+        self.assertLessEqual(wire_bytes, MAX_TOOL_RECORD_BYTES)
+        self.assertTrue(tool["truncated"])
+        self.assertGreater(tool["originalBytes"], wire_bytes)
+        self.assertLessEqual(len(tool["error"]), 512)
+        self.assertNotIn("\n", tool["error"])
+        adapter.close()
+
+
 class ReferenceAdapterPersistenceTests(unittest.TestCase):
     def test_file_store_persists_submission_idempotency_config_usage_and_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -723,14 +918,137 @@ class ReferenceAdapterPersistenceTests(unittest.TestCase):
             )
             self.assertFalse(duplicate.created)
             self.assertEqual(duplicate.submissionId, admission.submissionId)
-            with self.assertRaises(HttpError) as ctx:
-                reopened.submit(
-                    SubmitRequest(requestId="req-persist", prompt="different", aggregateId="agg")
-                )
-            self.assertEqual(ctx.exception.status, 409)
+            duplicate_other = reopened.submit(
+                SubmitRequest(requestId="req-persist", prompt="different", aggregateId="agg")
+            )
+            self.assertFalse(duplicate_other.created)
+            self.assertEqual(duplicate_other.submissionId, admission.submissionId)
             # New admissions continue the persisted id counter.
             second = reopened.submit(SubmitRequest(requestId="req-2", prompt="p"))
             self.assertGreater(second.submissionId, admission.submissionId)
+            reopened.close()
+
+
+class ReferenceAdapterRestartTests(unittest.TestCase):
+    def test_pending_survives_close_and_reopen_then_input_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = [
+                {
+                    "toolCalls": [
+                        {
+                            "callId": "c1",
+                            "name": "bash",
+                            "arguments": {"command": "echo original"},
+                            "pendingKind": "tool_approval",
+                            "summary": "approve bash",
+                        }
+                    ]
+                },
+                {"text": "after-restart"},
+            ]
+            adapter = ReferenceAdapter(
+                store=FileStateStore(tmp),
+                enable_pending=True,
+                script=script,
+            )
+            self.assertTrue(adapter.capabilities().to_dict()["features"]["durableResume"])
+            adapter.open()
+            admission = adapter.submit(SubmitRequest(requestId="req-restart", prompt="p"))
+            pending_record = wait_pending(adapter, admission.submissionId)
+            before = pending_record.pendingInputs
+            self.assertEqual(pending_record.state, "interrupted")
+            self.assertEqual(before[0]["id"], "pi_c1")
+            adapter.prepare_sleep()
+            self.assertEqual(adapter.health().state, "sleeping")
+            adapter.close()
+            adapter.close()  # idempotent
+
+            # Reopen a brand-new adapter on the same state directory with no script.
+            reopened = ReferenceAdapter(
+                store=FileStateStore(tmp),
+                enable_pending=True,
+            )
+            self.assertTrue(
+                reopened.capabilities().to_dict()["features"]["durableResume"]
+            )
+            reopened.open()
+            record = reopened.status(admission.submissionId)
+            self.assertIsNotNone(record)
+            self.assertNotIn(record.status, ("done", "unanswered"))
+            self.assertEqual(record.state, "interrupted")
+            self.assertEqual(record.pendingInputs, before)
+
+            reopened.prepare_sleep()
+            self.assertEqual(reopened.health().state, "sleeping")
+            reopened.wake()
+            self.assertEqual(reopened.health().state, "ready")
+            after_wake = reopened.status(admission.submissionId)
+            self.assertEqual(after_wake.pendingInputs, before)
+            self.assertEqual(after_wake.state, "interrupted")
+
+            request = parse_input_request(
+                {
+                    "idempotencyKey": "restart-key",
+                    "kind": "approve",
+                    "target": "pi_c1",
+                    "payload": {"arguments": {"command": "echo changed"}},
+                }
+            )
+            accepted = reopened.input(admission.submissionId, request)
+            self.assertEqual(accepted.inputId, "in_pi_c1")
+            done = wait_terminal(reopened, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.answer, "after-restart")
+            self.assertIsNone(done.pendingInputs)
+            tools = reopened.tool_calls(admission.submissionId, 50).tools
+            self.assertEqual(len(tools), 1)
+            self.assertEqual(tools[0]["callId"], "c1")
+            self.assertEqual(tools[0]["status"], "done")
+            self.assertEqual(tools[0]["arguments"], {"command": "echo changed"})
+            reopened.close()
+
+            # Terminal state, tools, and input receipt replay survive another reopen.
+            third = ReferenceAdapter(
+                store=FileStateStore(tmp),
+                enable_pending=True,
+            )
+            third.open()
+            final_record = third.status(admission.submissionId)
+            self.assertEqual(final_record.status, "done")
+            self.assertEqual(final_record.answer, "after-restart")
+            self.assertIsNone(final_record.state)
+            self.assertIsNone(final_record.pendingInputs)
+            self.assertEqual(third.input(admission.submissionId, request), accepted)
+            self.assertEqual(
+                [tool["callId"] for tool in third.tool_calls(admission.submissionId, 50).tools],
+                ["c1"],
+            )
+            # New admissions continue the persisted submission id counter.
+            second = third.submit(SubmitRequest(requestId="req-after-restart", prompt="ok"))
+            self.assertGreater(second.submissionId, admission.submissionId)
+            wait_terminal(third, second.submissionId)
+            third.close()
+            third.close()
+
+    def test_active_run_survives_close_and_resumes_on_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = ReferenceAdapter(
+                store=FileStateStore(tmp),
+                script=[{"text": "active-resumed", "delay": 0.4}],
+            )
+            adapter.open()
+            admission = adapter.submit(SubmitRequest(requestId="req-active", prompt="p"))
+            wait_for(
+                lambda: (record := adapter.status(admission.submissionId)) is not None
+                and record.status == "placed"
+            )
+            adapter.close()
+
+            reopened = ReferenceAdapter(store=FileStateStore(tmp))
+            reopened.open()
+            done = wait_terminal(reopened, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.answer, "active-resumed")
             reopened.close()
 
 

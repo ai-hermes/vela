@@ -51,13 +51,17 @@ from .protocol import (
 logger = logging.getLogger("vela_runtime_sdk.envelope")
 
 _SUBMISSION_PATH = re.compile(r"^/submissions/([1-9]\d*)(?:/(stream|tools|cancel|input))?$")
+_MAX_SAFE_INTEGER = 2**53 - 1
 
 
 def _parse_submission_path(path: str) -> tuple[int, str | None] | None:
     match = _SUBMISSION_PATH.fullmatch(path)
     if match is None:
         return None
-    return int(match.group(1)), match.group(2)
+    value = int(match.group(1))
+    if value > _MAX_SAFE_INTEGER:
+        raise HttpError(400, "Invalid submission ID")
+    return value, match.group(2)
 
 
 def _query_first(query: dict[str, list[str]], name: str) -> str | None:
@@ -400,6 +404,12 @@ def _serve_stream(handler: BaseHTTPRequestHandler, runtime: RuntimeServer, submi
 
 def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
     try:
+        if handler.headers.get("Transfer-Encoding") is not None:
+            # Chunked/unknown transfer codings are not supported by this envelope. Reject before
+            # reading any body and close the connection so bytes cannot be parsed as a second
+            # request on the same keep-alive socket.
+            handler.close_connection = True
+            raise HttpError(400, "Transfer-Encoding is not supported")
         parsed_url = urlsplit(handler.path)
         path = parsed_url.path
         query = parse_qs(parsed_url.query, keep_blank_values=True)
@@ -510,6 +520,8 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 except (ValueError, TypeError):
                     raise HttpError(400, "Invalid JSON") from None
                 input_request = parse_input_request(parsed)
+                if input_request.kind == "message" and not adapter.capabilities().features.get("inputInjection"):
+                    raise AdapterUnsupportedError("not supported")
                 accepted = adapter.input(submission_id, input_request)
                 input_id = accepted.inputId
                 if not isinstance(input_id, str) or input_id == "":

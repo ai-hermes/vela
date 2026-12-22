@@ -82,7 +82,11 @@ class HarnessAdapter(ABC):
 
     @abstractmethod
     def close(self) -> None:
-        """Release the harness. Must not throw for already-closed state."""
+        """Release the harness. Must not throw for already-closed state.
+
+        Durable adapters must not finalize pending/interrupted submissions on close;
+        a later ``open()`` restores non-terminal state from the store.
+        """
 
     @abstractmethod
     def health(self) -> AdapterHealth:
@@ -96,9 +100,9 @@ class HarnessAdapter(ABC):
     def submit(self, request: SubmitRequest) -> SubmissionAdmission:
         """Durably admit one request; must not wait for the model run to finish.
 
-        The same ``requestId`` with the same prompt/aggregate returns the existing
-        submission (``created=False``). A conflicting prompt/aggregate must raise
-        :class:`vela_runtime_sdk.errors.HttpError` with status 409.
+        The same ``requestId`` always returns the existing submission
+        (``created=False``) regardless of prompt/aggregate/config (v2 §7.3 / decision J;
+        the first admission's config wins and is never compared or overridden).
         """
 
     @abstractmethod
@@ -155,6 +159,10 @@ class HarnessAdapter(ABC):
         return type(self).input is not HarnessAdapter.input
 
     def input(self, submission_id: int, request: InputRequest) -> InputResult:
-        """Resolve a pending input or inject a message (v2 §4.2/§6)."""
+        """Resolve a pending input or inject a message (v2 §4.2/§6).
+
+        ``kind:"message"`` must be rejected when capabilities do not advertise
+        ``inputInjection``.
+        """
 
         raise AdapterUnsupportedError("not supported")

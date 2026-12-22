@@ -18,10 +18,22 @@ from vela_runtime_sdk.errors import (
 from vela_runtime_sdk.protocol import (
     ARTIFACTS_MAX_ITEMS,
     INPUT_PAYLOAD_MAX_BYTES,
+    MAX_TOOL_ARGUMENTS_BYTES,
+    MAX_TOOL_DIAGNOSTICS,
+    MAX_TOOL_DIAGNOSTIC_CHARS,
+    MAX_TOOL_DETAILS_BYTES,
+    MAX_TOOL_ERROR_CHARS,
+    MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_RECORD_BYTES,
+    MAX_TOOL_STRUCTURED_BYTES,
+    MAX_TOOL_USAGE_BYTES,
     PendingInput,
     ProgressSnapshot,
     SubmissionRecord,
+    ToolCallDiagnostic,
     ToolCallRecord,
+    bound_pending_summary,
+    bound_tool_record,
     build_capabilities,
     decode_tool_cursor,
     encode_tool_cursor,
@@ -87,6 +99,13 @@ class ProtocolValidationTests(unittest.TestCase):
             parse_submit_request({"requestId": "r", "prompt": "   "})
         with self.assertRaises(HttpError):
             parse_submit_request({"requestId": "r" * 201, "prompt": "x"})
+        # requestId length uses JS UTF-16 code units like the TS envelope.
+        with self.assertRaises(HttpError):
+            parse_submit_request({"requestId": "😀" * 101, "prompt": "x"})
+        self.assertEqual(
+            parse_submit_request({"requestId": "😀" * 100, "prompt": "x"}).requestId,
+            "😀" * 100,
+        )
         with self.assertRaises(HttpError):
             parse_submit_request({"requestId": "r", "prompt": "x", "aggregateId": "UPPER"})
 
@@ -302,8 +321,34 @@ class ProtocolValidationTests(unittest.TestCase):
         third = paginate_tool_records(records, 2, second_after_append.nextCursor)
         self.assertEqual([r["callId"] for r in third.tools], ["none"])
 
+        # Missing startedAt sorts last by write order (not callId); duplicate
+        # (startedAt, callId) keys are paginated by write-order tie-breaker.
+        tricky = [
+            {"callId": "dup", "startedAt": 100, "marker": "d1"},
+            {"callId": "dup", "startedAt": 100, "marker": "d2"},
+            {"callId": "z", "startedAt": None, "marker": "m1"},
+            {"callId": "a", "startedAt": None, "marker": "m2"},
+            {"callId": "dup", "startedAt": 100, "marker": "d3"},
+        ]
+        collected = []
+        page_cursor = None
+        while True:
+            page = paginate_tool_records(
+                tricky, 1, page_cursor
+            )
+            collected.extend(item["marker"] for item in page.tools)
+            if page.nextCursor is None:
+                break
+            page_cursor = page.nextCursor
+        self.assertEqual(collected, ["d1", "d2", "d3", "m1", "m2"])
+
         cursor = encode_tool_cursor(100, "a")
         self.assertEqual(decode_tool_cursor(cursor), {"startedAt": 100, "callId": "a"})
+        indexed_cursor = encode_tool_cursor(100, "a", 2)
+        self.assertEqual(
+            decode_tool_cursor(indexed_cursor),
+            {"startedAt": 100, "callId": "a", "index": 2},
+        )
         for bad in ("", "not-a-valid-cursor", "e30", cursor + "!!"):
             self.assertIsNone(decode_tool_cursor(bad), bad)
         with self.assertRaises(HttpError) as ctx:
@@ -312,6 +357,84 @@ class ProtocolValidationTests(unittest.TestCase):
         for bad_limit in (0, 201, -1, True):
             with self.assertRaises(HttpError):
                 paginate_tool_records(records, bad_limit)  # type: ignore[arg-type]
+
+    def test_bound_tool_record_budgets_and_truncation(self) -> None:
+        small = ToolCallRecord(
+            callId="c1",
+            name="bash",
+            arguments={"command": "ls"},
+            output=[{"type": "text", "text": "ok"}],
+            diagnostics=[{"severity": "info", "message": "fine"}],
+            startedAt=1,
+        )
+        bounded_small = bound_tool_record(small)
+        self.assertIsInstance(bounded_small, ToolCallRecord)
+        self.assertFalse(bounded_small.truncated)
+        self.assertIsNone(bounded_small.originalBytes)
+
+        huge = ToolCallRecord(
+            callId="big",
+            name="bash",
+            status="done",
+            error="line\n" + "e" * 2000,
+            arguments={"blob": "a" * (40 * 1024)},
+            output=[{"type": "text", "text": "o" * (80 * 1024)}],
+            details={"blob": "d" * (80 * 1024)},
+            structuredOutput={"blob": "s" * (40 * 1024)},
+            usage={"model": "m", "inputTokens": 1, "outputTokens": 2, "extra": "u" * 8000},
+            diagnostics=[
+                ToolCallDiagnostic(
+                    severity="warn",
+                    message="m" * 5000,
+                    code="c" * 3000,
+                )
+                for _ in range(MAX_TOOL_DIAGNOSTICS + 10)
+            ],
+            startedAt=1,
+            endedAt=2,
+            durationMs=1,
+        )
+        original_bytes = len(
+            json.dumps(huge.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        bounded = bound_tool_record(huge)
+        self.assertIsInstance(bounded, ToolCallRecord)
+        wire = bounded.to_dict()
+        total = len(json.dumps(wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(total, MAX_TOOL_RECORD_BYTES)
+        self.assertTrue(bounded.truncated)
+        self.assertEqual(bounded.originalBytes, original_bytes)
+        self.assertGreaterEqual(bounded.originalBytes or 0, total)
+
+        def encoded_len(value: object) -> int:
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+        self.assertLessEqual(encoded_len(wire["arguments"]), MAX_TOOL_ARGUMENTS_BYTES)
+        self.assertLessEqual(encoded_len(wire["output"]), MAX_TOOL_OUTPUT_BYTES)
+        if "details" in wire:
+            self.assertLessEqual(encoded_len(wire["details"]), MAX_TOOL_DETAILS_BYTES)
+        if "structuredOutput" in wire:
+            self.assertLessEqual(encoded_len(wire["structuredOutput"]), MAX_TOOL_STRUCTURED_BYTES)
+        if "usage" in wire:
+            self.assertLessEqual(encoded_len(wire["usage"]), MAX_TOOL_USAGE_BYTES)
+        self.assertLessEqual(len(wire["diagnostics"]), MAX_TOOL_DIAGNOSTICS)
+        for diagnostic in wire["diagnostics"]:
+            self.assertLessEqual(
+                len(diagnostic["message"].encode("utf-8")),
+                MAX_TOOL_DIAGNOSTIC_CHARS,
+            )
+            if "code" in diagnostic:
+                self.assertLessEqual(
+                    len(diagnostic["code"].encode("utf-8")),
+                    MAX_TOOL_DIAGNOSTIC_CHARS,
+                )
+        self.assertLessEqual(len(wire["error"]), MAX_TOOL_ERROR_CHARS)
+        self.assertNotIn("\n", wire["error"])
+
+        # Dict input returns a dict and is bounded the same way.
+        as_dict = bound_tool_record(huge.to_dict())
+        self.assertIsInstance(as_dict, dict)
+        self.assertTrue(as_dict["truncated"])
 
     def test_wire_dataclasses_omit_optional_fields(self) -> None:
         pending = PendingInput(
@@ -325,6 +448,18 @@ class ProtocolValidationTests(unittest.TestCase):
         )
         self.assertNotIn("summary", pending.to_dict())
         self.assertEqual(pending.to_dict()["expiresAt"], None)
+        long_pending = PendingInput(
+            id="pi_2",
+            kind="custom",
+            callId=None,
+            name="custom",
+            arguments={},
+            createdAt=1,
+            expiresAt=None,
+            summary="s" * 600,
+        )
+        self.assertEqual(len(long_pending.to_dict()["summary"]), 512)
+        self.assertEqual(len(bound_pending_summary("s" * 600) or ""), 512)
 
         terminal = SubmissionRecord(
             submissionId=1,

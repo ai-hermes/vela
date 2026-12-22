@@ -14,7 +14,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .errors import HttpError
 
@@ -38,6 +38,17 @@ CONFIG_REF_FIELD_MAX_CHARS = 256
 DEFAULT_TOOL_PAGE_LIMIT = 50
 MIN_TOOL_PAGE_LIMIT = 1
 MAX_TOOL_PAGE_LIMIT = 200
+
+# v1 ToolCallRecord budgets (mirrors runtime/src/tool-audit.ts).
+MAX_TOOL_RECORD_BYTES = 64 * 1024
+MAX_TOOL_ARGUMENTS_BYTES = 8 * 1024
+MAX_TOOL_OUTPUT_BYTES = 24 * 1024
+MAX_TOOL_DETAILS_BYTES = 24 * 1024
+MAX_TOOL_STRUCTURED_BYTES = 8 * 1024
+MAX_TOOL_USAGE_BYTES = 4 * 1024
+MAX_TOOL_ERROR_CHARS = 512
+MAX_TOOL_DIAGNOSTICS = 64
+MAX_TOOL_DIAGNOSTIC_CHARS = 2048
 
 SUBMIT_BODY_MAX_BYTES = 64 * 1024
 INPUT_BODY_MAX_BYTES = 320 * 1024
@@ -102,6 +113,12 @@ def code_point_len(value: str) -> int:
     return len(value)
 
 
+def utf16_len(value: str) -> int:
+    """Count UTF-16 code units (matching JavaScript ``String.length``)."""
+
+    return len(value.encode("utf-16-le")) // 2
+
+
 def utf8_len(value: str) -> int:
     return len(value.encode("utf-8"))
 
@@ -153,6 +170,16 @@ def input_digest(target: Optional[str], kind: str, payload: Any) -> str:
 
     canonical = stable_stringify({"target": target, "kind": kind, "payload": payload})
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def bound_pending_summary(summary: Any) -> str | None:
+    """Bound a pending ``summary`` to its 512-code-point wire limit."""
+
+    if not isinstance(summary, str):
+        return None
+    if len(summary) > PENDING_SUMMARY_MAX_CHARS:
+        return summary[:PENDING_SUMMARY_MAX_CHARS]
+    return summary
 
 
 # ---------------------------------------------------------------------------------------------
@@ -266,8 +293,9 @@ class PendingInput:
             "createdAt": self.createdAt,
             "expiresAt": self.expiresAt,
         }
-        if self.summary is not None:
-            out["summary"] = self.summary
+        summary = bound_pending_summary(self.summary)
+        if summary is not None:
+            out["summary"] = summary
         return out
 
     @classmethod
@@ -331,7 +359,10 @@ class ToolCallRecord:
             "error": self.error,
             "arguments": self.arguments,
             "output": self.output,
-            "diagnostics": self.diagnostics,
+            "diagnostics": [
+                item.to_dict() if isinstance(item, ToolCallDiagnostic) else item
+                for item in self.diagnostics
+            ],
             "startedAt": self.startedAt,
             "endedAt": self.endedAt,
             "durationMs": self.durationMs,
@@ -563,7 +594,7 @@ def parse_submit_request(parsed: Any) -> SubmitRequest:
     if (
         not isinstance(request_id, str)
         or request_id.strip() == ""
-        or len(request_id) > 200
+        or utf16_len(request_id) > 200
         or not isinstance(prompt, str)
         or prompt.strip() == ""
     ):
@@ -594,7 +625,7 @@ def parse_config_ref(value: Any) -> ConfigRef:
         field_value = value.get(name)
         if not isinstance(field_value, str) or field_value.strip() == "":
             raise HttpError(400, f"config.{name} must be a non-empty string")
-        if code_point_len(field_value) > CONFIG_REF_FIELD_MAX_CHARS:
+        if utf16_len(field_value) > CONFIG_REF_FIELD_MAX_CHARS:
             raise HttpError(
                 400,
                 f"config.{name} must be at most {CONFIG_REF_FIELD_MAX_CHARS} characters",
@@ -848,13 +879,263 @@ def parse_input_request(parsed: Any) -> InputRequest:
 
 
 # ---------------------------------------------------------------------------------------------
+# Retained ToolCallRecord bounding (v1)
+# ---------------------------------------------------------------------------------------------
+
+
+def _slice_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    low = 0
+    high = len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(text[:mid].encode("utf-8")) <= max_bytes:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def _bound_protocol_json(value: Any, max_bytes: int) -> tuple[Any, int, bool]:
+    serialized = json_dumps_compact(value)
+    size = utf8_len(serialized)
+    if size <= max_bytes:
+        return value, size, False
+    if isinstance(value, str):
+        bounded = _slice_utf8(value, max(0, max_bytes - 2))
+        return bounded, utf8_len(json_dumps_compact(bounded)), True
+    if value is None:
+        return value, 4, False
+    if isinstance(value, bool):
+        return value, size, False
+    if isinstance(value, (int, float)):
+        return value, size, False
+    if isinstance(value, list):
+        out: list[Any] = []
+        total = 2
+        for item in value:
+            overhead = 1 if out else 0
+            if total + overhead + 4 > max_bytes:
+                return out, total, True
+            bounded, bounded_bytes, truncated = _bound_protocol_json(
+                item, max_bytes - total - overhead
+            )
+            out.append(bounded)
+            total += overhead + bounded_bytes
+            if truncated:
+                return out, total, True
+        return out, total, False
+    if isinstance(value, dict):
+        out_obj: dict[str, Any] = {}
+        total = 2
+        truncated = False
+        for key, item in value.items():
+            key_cost = utf8_len(json_dumps_compact(str(key))) + 1
+            overhead = (1 if out_obj else 0) + key_cost
+            if total + overhead + 4 > max_bytes:
+                truncated = True
+                break
+            bounded, bounded_bytes, item_truncated = _bound_protocol_json(
+                item, max_bytes - total - overhead
+            )
+            out_obj[key] = bounded
+            total += overhead + bounded_bytes
+            if item_truncated:
+                truncated = True
+                break
+        return out_obj, total, truncated
+    return value, size, False
+
+
+def _normalize_diagnostic(
+    value: Any,
+) -> tuple[dict[str, Any] | None, bool]:
+    if isinstance(value, ToolCallDiagnostic):
+        severity = value.severity
+        message: Any = value.message
+        code: Any = value.code
+    elif isinstance(value, dict):
+        severity = value.get("severity")
+        message = value.get("message")
+        code = value.get("code")
+    else:
+        return None, False
+    if severity not in ("info", "warn", "error"):
+        return None, False
+    raw_message = message if isinstance(message, str) else str(message if message is not None else "")
+    truncated = utf8_len(raw_message) > MAX_TOOL_DIAGNOSTIC_CHARS
+    normalized_message = _slice_utf8(raw_message, MAX_TOOL_DIAGNOSTIC_CHARS)
+    diagnostic: dict[str, Any] = {
+        "severity": severity,
+        "message": normalized_message,
+    }
+    if isinstance(code, str) and code != "":
+        truncated = truncated or utf8_len(code) > MAX_TOOL_DIAGNOSTIC_CHARS
+        diagnostic["code"] = _slice_utf8(code, MAX_TOOL_DIAGNOSTIC_CHARS)
+    return diagnostic, truncated
+
+
+def bound_tool_record(
+    record: ToolCallRecord | dict[str, Any],
+) -> ToolCallRecord | dict[str, Any]:
+    """Bound one retained tool record to the v1 per-field and 64 KiB total budgets.
+
+    Mirrors ``boundToolCallRecord`` in ``runtime/src/tool-audit.ts``: sets
+    ``truncated`` when anything was cut and ``originalBytes`` to the pre-bound
+    serialized size. Accepts a :class:`ToolCallRecord` or wire dict and returns the
+    same shape.
+    """
+
+    as_dict = isinstance(record, dict)
+    source = ToolCallRecord.from_dict(record) if as_dict else record
+    original = utf8_len(json_dumps_compact(source.to_dict()))
+    truncated = False
+
+    def bound_json(value: Any, max_bytes: int) -> Any:
+        nonlocal truncated
+        if value is None:
+            return None
+        bounded, _, was_truncated = _bound_protocol_json(value, max_bytes)
+        if was_truncated:
+            truncated = True
+        return bounded
+
+    agent = source.agent
+    bounded_agent: AgentIdentity | None = None
+    if agent is not None:
+        if (
+            not isinstance(agent.id, str)
+            or agent.id.strip() == ""
+            or not isinstance(agent.name, str)
+            or agent.name.strip() == ""
+        ):
+            truncated = True
+        else:
+            handoff_from = agent.handoffFrom
+            if handoff_from is not None and not isinstance(handoff_from, str):
+                handoff_from = None
+                truncated = True
+            summary = agent.instructionsSummary
+            if summary is not None:
+                if not isinstance(summary, str):
+                    summary = None
+                    truncated = True
+                else:
+                    chars = list(summary)
+                    if len(chars) > AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS:
+                        summary = "".join(chars[: AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS - 1]) + "…"
+                        truncated = True
+            bounded_agent = AgentIdentity(
+                id=agent.id,
+                name=agent.name,
+                handoffFrom=handoff_from,
+                instructionsSummary=summary,
+            )
+
+    diagnostics: list[dict[str, Any]] = []
+    for item in source.diagnostics or []:
+        if len(diagnostics) >= MAX_TOOL_DIAGNOSTICS:
+            truncated = True
+            break
+        normalized, was_truncated = _normalize_diagnostic(item)
+        if normalized is None:
+            continue
+        if was_truncated:
+            truncated = True
+        diagnostics.append(normalized)
+
+    error = source.error
+    if error is None or error == "":
+        normalized_error: str | None = None
+    else:
+        single = re.sub(r"\s+", " ", str(error)).strip()
+        if len(single) > MAX_TOOL_ERROR_CHARS:
+            single = single[:MAX_TOOL_ERROR_CHARS]
+            truncated = True
+        normalized_error = single if single != "" else None
+
+    arguments = bound_json(source.arguments if source.arguments is not None else {}, MAX_TOOL_ARGUMENTS_BYTES)
+    if not isinstance(arguments, dict):
+        arguments = {}
+    output = bound_json(source.output if source.output is not None else [], MAX_TOOL_OUTPUT_BYTES)
+    if not isinstance(output, list):
+        output = []
+    details = bound_json(source.details, MAX_TOOL_DETAILS_BYTES)
+    structured = bound_json(source.structuredOutput, MAX_TOOL_STRUCTURED_BYTES)
+    usage = bound_json(source.usage, MAX_TOOL_USAGE_BYTES)
+    if usage is not None and not isinstance(usage, dict):
+        usage = None
+
+    bounded = ToolCallRecord(
+        callId=source.callId,
+        name=source.name,
+        kind=source.kind,
+        parentCallId=source.parentCallId,
+        status=source.status,
+        isError=source.isError,
+        error=normalized_error,
+        arguments=arguments,
+        output=output,
+        diagnostics=diagnostics,
+        startedAt=source.startedAt,
+        endedAt=source.endedAt,
+        durationMs=source.durationMs,
+        truncated=False,
+        details=details,
+        structuredOutput=structured,
+        usage=usage,
+        originalBytes=source.originalBytes,
+        adapter=source.adapter,
+        agent=bounded_agent,
+    )
+
+    def size() -> int:
+        return utf8_len(json_dumps_compact(bounded.to_dict()))
+
+    steps: list[Callable[[], None]] = [
+        lambda: setattr(bounded, "structuredOutput", None),
+        lambda: setattr(bounded, "usage", None),
+        lambda: setattr(bounded, "details", bound_json(bounded.details, 8 * 1024)),
+        lambda: setattr(bounded, "output", bound_json(bounded.output, 8 * 1024)),
+        lambda: setattr(bounded, "diagnostics", bounded.diagnostics[:8]),
+        lambda: setattr(bounded, "details", None),
+        lambda: setattr(bounded, "output", []),
+        lambda: setattr(bounded, "diagnostics", []),
+    ]
+    for step in steps:
+        if size() <= MAX_TOOL_RECORD_BYTES:
+            break
+        step()
+        truncated = True
+
+    bounded.truncated = truncated
+    if truncated:
+        bounded.originalBytes = original
+    if as_dict:
+        return bounded.to_dict()
+    return bounded
+
+
+# ---------------------------------------------------------------------------------------------
 # Tool history pagination cursor
 # ---------------------------------------------------------------------------------------------
 
 
-def encode_tool_cursor(started_at: int | None, call_id: str) -> str:
-    payload = json_dumps_compact({"v": 1, "startedAt": started_at, "callId": call_id})
-    encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+def encode_tool_cursor(
+    started_at: int | None,
+    call_id: str,
+    index: int | None = None,
+) -> str:
+    payload: dict[str, Any] = {"v": 1, "startedAt": started_at, "callId": call_id}
+    if index is not None:
+        payload["index"] = index
+    encoded = base64.urlsafe_b64encode(
+        json_dumps_compact(payload).encode("utf-8")
+    ).decode("ascii")
     return encoded.rstrip("=")
 
 
@@ -879,22 +1160,31 @@ def decode_tool_cursor(cursor: str) -> Optional[dict[str, Any]]:
         return None
     if not is_non_empty_string(call_id):
         return None
-    return {"startedAt": started_at, "callId": call_id}
+    decoded: dict[str, Any] = {"startedAt": started_at, "callId": call_id}
+    if "index" in parsed:
+        index = parsed["index"]
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            return None
+        decoded["index"] = index
+    return decoded
+
+
+def _has_started_at(record: dict[str, Any]) -> bool:
+    started_at = record.get("startedAt")
+    return isinstance(started_at, int) and not isinstance(started_at, bool)
 
 
 def _tool_sort_key(index: int, record: dict[str, Any]) -> tuple[int, int, str, int]:
-    started_at = record.get("startedAt")
-    call_id = str(record.get("callId", ""))
-    if isinstance(started_at, int) and not isinstance(started_at, bool):
-        return (0, started_at, call_id, index)
-    return (1, 0, call_id, index)
+    if _has_started_at(record):
+        return (0, int(record["startedAt"]), str(record.get("callId", "")), index)
+    # v1: records without startedAt sort last by write order.
+    return (1, 0, "", index)
 
 
-def _tool_cursor_key(record: dict[str, Any]) -> tuple[int, int, str]:
-    started_at = record.get("startedAt")
+def _tool_legacy_key(record: dict[str, Any]) -> tuple[int, int, str]:
     call_id = str(record.get("callId", ""))
-    if isinstance(started_at, int) and not isinstance(started_at, bool):
-        return (0, started_at, call_id)
+    if _has_started_at(record):
+        return (0, int(record["startedAt"]), call_id)
     return (1, 0, call_id)
 
 
@@ -903,7 +1193,13 @@ def paginate_tool_records(
     limit: int,
     cursor: str | None = None,
 ) -> ToolCallPage:
-    """Stable keyset pagination ordered by ``startedAt`` (unset sorts last by write order)."""
+    """Stable keyset pagination ordered by ``startedAt``.
+
+    Records with ``startedAt`` sort ascending; ties break by ``callId`` and then by
+    write order. Records missing ``startedAt`` sort last in write order. The cursor
+    includes the write-order index so duplicate ``(startedAt, callId)`` keys never
+    repeat or skip rows. Cursors without an index remain accepted for compatibility.
+    """
 
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < MIN_TOOL_PAGE_LIMIT or limit > MAX_TOOL_PAGE_LIMIT:
         raise HttpError(
@@ -916,24 +1212,36 @@ def paginate_tool_records(
         decoded = decode_tool_cursor(cursor)
         if decoded is None:
             raise HttpError(400, "invalid cursor")
-        cursor_key = (
-            (0, decoded["startedAt"], decoded["callId"])
-            if decoded["startedAt"] is not None
-            else (1, 0, decoded["callId"])
-        )
-        indexed = [
-            pair for pair in indexed if _tool_cursor_key(pair[1]) > cursor_key
-        ]
+        if "index" in decoded:
+            cursor_key = _tool_sort_key(
+                decoded["index"],
+                {
+                    "startedAt": decoded["startedAt"],
+                    "callId": decoded["callId"],
+                },
+            )
+            indexed = [
+                pair for pair in indexed if _tool_sort_key(pair[0], pair[1]) > cursor_key
+            ]
+        else:
+            cursor_key = (
+                (0, decoded["startedAt"], decoded["callId"])
+                if decoded["startedAt"] is not None
+                else (1, 0, decoded["callId"])
+            )
+            indexed = [
+                pair for pair in indexed if _tool_legacy_key(pair[1]) > cursor_key
+            ]
     page_pairs = indexed[:limit]
     remaining = len(indexed) > limit
     page = [pair[1] for pair in page_pairs]
     next_cursor = None
-    if remaining and page:
-        last = page[-1]
-        started_at = last.get("startedAt")
+    if remaining and page_pairs:
+        last_index, last = page_pairs[-1]
         next_cursor = encode_tool_cursor(
-            started_at if isinstance(started_at, int) and not isinstance(started_at, bool) else None,
+            int(last["startedAt"]) if _has_started_at(last) else None,
             str(last.get("callId", "")),
+            last_index,
         )
     return ToolCallPage(tools=page, nextCursor=next_cursor)
 

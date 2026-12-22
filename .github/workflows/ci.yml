@@ -144,10 +144,14 @@ jobs:
           TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
 
   python-sdk:
-    name: Python SDK (compile, unittest)
+    name: Python SDK (compile, unittest, Python ${{ matrix.python-version }})
     needs: changes
     if: needs.changes.outputs.python_sdk == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     defaults:
       run:
         working-directory: sdk/python
@@ -156,7 +160,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Compile package
         run: python3 -m compileall -q vela_runtime_sdk

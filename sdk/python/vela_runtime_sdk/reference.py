@@ -5,12 +5,16 @@ It is intentionally not a model client: a submission executes a scripted list of
 for SDK tests, local smoke runs and as a worked example of the adapter seam:
 
 - durable submission idempotency/status/checkpoints through ``StateStore``;
-- retained tool records with stable pagination;
+- retained bounded tool records with stable pagination;
 - cooperative cancellation (terminal ``unanswered`` + ``reason:"aborted"``);
 - optional v2 pending/input (``enable_pending=True``): tool calls can park on
   ``tool_approval``/``subagent_call``/``event``/``clarification``/``custom`` and be
   resolved via ``POST /submissions/:id/input`` with idempotency receipts;
-- honest capabilities: only implemented features are advertised.
+- restart recovery on ``FileStateStore``: ``close()`` leaves non-terminal work in the
+  store, and ``open()`` restores pending entries, receipts, tool history, submission
+  ids and scripted run checkpoints so ``wake``/``/input`` can resume after restart;
+- honest capabilities: only implemented features are advertised (``durableResume`` is
+  true only for a durable store; ``inputInjection:"followUp"`` only with pending).
 """
 
 from __future__ import annotations
@@ -45,6 +49,8 @@ from .protocol import (
     SubmissionRecord,
     ToolCallPage,
     ToolCallRecord,
+    bound_pending_summary,
+    bound_tool_record,
     build_capabilities,
     json_dumps_compact,
     paginate_tool_records,
@@ -171,8 +177,44 @@ def _coerce_turn(value: ReferenceTurn | dict[str, Any]) -> ReferenceTurn:
     )
 
 
+def _tool_call_to_dict(tool_call: ReferenceToolCall) -> dict[str, Any]:
+    return {
+        "name": tool_call.name,
+        "callId": tool_call.call_id,
+        "arguments": tool_call.arguments,
+        "output": tool_call.output,
+        "isError": tool_call.is_error,
+        "error": tool_call.error,
+        "kind": tool_call.kind,
+        "parentCallId": tool_call.parent_call_id,
+        "agent": tool_call.agent,
+        "details": tool_call.details,
+        "structuredOutput": tool_call.structured_output,
+        "usage": tool_call.usage,
+        "pendingKind": tool_call.pending_kind,
+        "summary": tool_call.summary,
+        "expiresAt": tool_call.expires_at,
+        "delay": tool_call.delay,
+    }
+
+
+def _turn_to_dict(turn: ReferenceTurn) -> dict[str, Any]:
+    return {
+        "text": turn.text,
+        "delay": turn.delay,
+        "toolCalls": [_tool_call_to_dict(tc) for tc in turn.tool_calls],
+    }
+
+
 class _Run:
-    def __init__(self, submission_id: int, prompt: str, script: list[ReferenceTurn]) -> None:
+    def __init__(
+        self,
+        submission_id: int,
+        prompt: str,
+        script: list[ReferenceTurn],
+        run_state: dict[str, Any] | None = None,
+    ) -> None:
+        run_state = run_state or {}
         self.submission_id = submission_id
         self.prompt = prompt
         self.script = script
@@ -181,13 +223,20 @@ class _Run:
         self.shutdown_requested = False
         self.ended = False
         self.seq = 0
-        self.text = ""
+        self.text = str(run_state.get("text", ""))
         self.thinking = ""
+        self.turn_index = int(run_state.get("turnIndex", 0) or 0)
+        self.tool_index = int(run_state.get("toolIndex", 0) or 0)
+        self.call_counter = int(run_state.get("callCounter", 0) or 0)
         self.tools: dict[str, dict[str, Any]] = {}
         self.thread: threading.Thread | None = None
 
 
 class _Cancelled(Exception):
+    pass
+
+
+class _Shutdown(Exception):
     pass
 
 
@@ -205,14 +254,10 @@ class ReferenceAdapter(HarnessAdapter):
         enable_pending: bool = False,
         durable_resume: bool | None = None,
         clock: Callable[[], int] | None = None,
-        request_id_mismatch: str = "conflict",
     ) -> None:
         if not isinstance(harness, str) or harness == "":
             raise ValueError("harness must be a non-empty string")
-        if request_id_mismatch not in ("conflict", "idempotent"):
-            raise ValueError("request_id_mismatch must be 'conflict' or 'idempotent'")
         self._harness_id = harness
-        self._request_id_mismatch = request_id_mismatch
         self._store = store if store is not None else MemoryStateStore()
         self._script: list[ReferenceTurn] | None = (
             [_coerce_turn(turn) for turn in script] if script is not None else None
@@ -220,9 +265,14 @@ class ReferenceAdapter(HarnessAdapter):
         self._default_answer = default_answer
         self._model = model
         self._enable_pending = enable_pending
-        self._durable_resume = (
-            durable_resume if durable_resume is not None else isinstance(self._store, FileStateStore)
-        )
+        if isinstance(self._store, MemoryStateStore):
+            self._durable_resume = False
+        else:
+            self._durable_resume = (
+                durable_resume
+                if durable_resume is not None
+                else isinstance(self._store, FileStateStore)
+            )
         self._clock = clock or _now_ms
         self._state = "closed"
         self._lock = threading.RLock()
@@ -259,12 +309,14 @@ class ReferenceAdapter(HarnessAdapter):
             features["approvals"] = "live+decisions"
             features["subagentCalls"] = True
             features["eventWaits"] = True
+            features["inputInjection"] = "followUp"
         return build_capabilities(self._harness_id, features)
 
     def open(self) -> AdapterHealth:
         with self._lock:
             if self._state == "closed":
                 self._state = "ready"
+                self._restore_nonterminal_locked()
             return self._health_locked()
 
     def close(self) -> None:
@@ -272,7 +324,8 @@ class ReferenceAdapter(HarnessAdapter):
             self._state = "closed"
             runs = list(self._runs.values())
             for run in runs:
-                run.shutdown_requested = True
+                if not run.cancel_requested:
+                    run.shutdown_requested = True
                 run.cancel.set()
             self._condition.notify_all()
         for run in runs:
@@ -399,23 +452,123 @@ class ReferenceAdapter(HarnessAdapter):
         records.append(record.to_dict())
         self._store.put(_TOOLS_NS, str(submission_id), records)
 
+    def _persist_run_cursor_locked(
+        self,
+        run: _Run,
+        *,
+        script: list[ReferenceTurn] | None = None,
+    ) -> None:
+        checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
+            run.submission_id
+        )
+        run_state = checkpoint.setdefault("run", {})
+        if not isinstance(run_state, dict):
+            run_state = {}
+            checkpoint["run"] = run_state
+        run_state.setdefault("prompt", run.prompt)
+        if script is not None or not isinstance(run_state.get("script"), list):
+            run_state["script"] = [_turn_to_dict(turn) for turn in (script or run.script)]
+        run_state["turnIndex"] = run.turn_index
+        run_state["toolIndex"] = run.tool_index
+        run_state["callCounter"] = run.call_counter
+        run_state["text"] = run.text
+        self._save_checkpoint_locked(run.submission_id, checkpoint)
+
+    def _start_run_locked(
+        self,
+        submission_id: int,
+        record: dict[str, Any],
+        checkpoint: dict[str, Any] | None,
+    ) -> _Run | None:
+        existing = self._runs.get(submission_id)
+        if existing is not None and not existing.ended:
+            return existing
+        run_state = checkpoint.get("run") if isinstance(checkpoint, dict) else None
+        if not isinstance(run_state, dict):
+            return None
+        script_values = run_state.get("script")
+        if not isinstance(script_values, list):
+            script_values = []
+        try:
+            script = [_coerce_turn(item) for item in script_values]
+        except (TypeError, ValueError):
+            return None
+        prompt = str(run_state.get("prompt", record.get("prompt", "")))
+        run = _Run(submission_id, prompt, script, run_state)
+        self._runs[submission_id] = run
+        thread = threading.Thread(
+            target=self._execute_run,
+            args=(run,),
+            name=f"vela-reference-{submission_id}",
+            daemon=True,
+        )
+        run.thread = thread
+        thread.start()
+        return run
+
+    def _restore_nonterminal_locked(self) -> None:
+        submissions = self._store.list(_SUBMISSIONS_NS)
+        for key, record in submissions.items():
+            if not isinstance(record, dict):
+                continue
+            if record.get("status") in TERMINAL_STATUSES:
+                continue
+            raw_id = record.get("submissionId", key)
+            try:
+                submission_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if submission_id in self._runs:
+                continue
+            checkpoint = self._load_checkpoint_locked(submission_id)
+            if checkpoint is None:
+                checkpoint = self._new_checkpoint(submission_id)
+                self._save_checkpoint_locked(submission_id, checkpoint)
+            if not isinstance(checkpoint.get("run"), dict):
+                # Legacy/non-checkpointed work cannot be restored; degrade honestly.
+                record["status"] = "unanswered"
+                record["answer"] = None
+                record["reason"] = "shutdown"
+                self._save_submission_locked(submission_id, record)
+                continue
+            if self._unresolved_entries(checkpoint):
+                if checkpoint.get("phase") != "waiting":
+                    checkpoint["phase"] = "waiting"
+                    self._save_checkpoint_locked(submission_id, checkpoint)
+                continue
+            self._start_run_locked(submission_id, record, checkpoint)
+
+    def _ensure_run_resumed_locked(
+        self,
+        submission_id: int,
+        record: dict[str, Any],
+    ) -> None:
+        existing = self._runs.get(submission_id)
+        if existing is not None and not existing.ended:
+            self._condition.notify_all()
+            return
+        checkpoint = self._load_checkpoint_locked(submission_id)
+        if checkpoint is None:
+            return
+        self._start_run_locked(submission_id, record, checkpoint)
+
+    def _require_awake_locked(self, action: str) -> None:
+        if self._state == "sleeping":
+            raise HttpError(409, f"adapter is sleeping; wake before {action}")
+
     # ------------------------------------------------------------------
     # Admission / status
     # ------------------------------------------------------------------
 
     def submit(self, request: SubmitRequest) -> SubmissionAdmission:
         with self._lock:
+            self._require_awake_locked("submit")
             return self._submit_locked(request)
 
     def _submit_locked(self, request: SubmitRequest) -> SubmissionAdmission:
         digest = _request_digest(request.prompt, request.aggregateId)
         existing = self._store.get(_REQUESTS_NS, request.requestId)
         if isinstance(existing, dict):
-            if (
-                existing.get("digest") != digest
-                and self._request_id_mismatch == "conflict"
-            ):
-                raise HttpError(409, "requestId conflict")
             submission_id = existing.get("submissionId")
             if isinstance(submission_id, int) and self._load_submission_locked(submission_id):
                 return SubmissionAdmission(
@@ -423,7 +576,8 @@ class ReferenceAdapter(HarnessAdapter):
                     requestId=request.requestId,
                     created=False,
                 )
-            raise HttpError(409, "requestId conflict")
+            # Stale index entry (submission record missing): drop it and re-admit.
+            self._store.delete(_REQUESTS_NS, request.requestId)
 
         def allocate(previous: Any) -> int:
             return (int(previous) if isinstance(previous, int) else 0) + 1
@@ -436,6 +590,7 @@ class ReferenceAdapter(HarnessAdapter):
             "requestId": request.requestId,
             "aggregateId": request.aggregateId,
             "promptDigest": digest,
+            "prompt": request.prompt,
             "status": "queued",
             "answer": None,
             "reason": None,
@@ -454,10 +609,19 @@ class ReferenceAdapter(HarnessAdapter):
                 "requestId": request.requestId,
             },
         )
+        script = self._script_for_prompt(request.prompt)
         checkpoint = self._new_checkpoint(submission_id)
+        checkpoint["run"] = {
+            "prompt": request.prompt,
+            "script": [_turn_to_dict(turn) for turn in script],
+            "turnIndex": 0,
+            "toolIndex": 0,
+            "callCounter": 0,
+            "text": "",
+        }
         self._save_checkpoint_locked(submission_id, checkpoint)
 
-        run = _Run(submission_id, request.prompt, self._script_for_prompt(request.prompt))
+        run = _Run(submission_id, request.prompt, script, checkpoint["run"])
         self._runs[submission_id] = run
         thread = threading.Thread(
             target=self._execute_run,
@@ -666,6 +830,18 @@ class ReferenceAdapter(HarnessAdapter):
         with self._lock:
             if not self._enable_pending:
                 raise AdapterUnsupportedError("not supported")
+            input_injection = self.capabilities().features.get("inputInjection")
+            if request.kind == "message" and not input_injection:
+                raise AdapterUnsupportedError("not supported")
+            if (
+                request.kind == "message"
+                and isinstance(request.payload, dict)
+                and request.payload.get("mode") == "steer"
+                and input_injection != "steer+followUp"
+                and input_injection != "steer"
+            ):
+                raise HttpError(400, "inputInjection does not support steer")
+            self._require_awake_locked("input")
             record = self._load_submission_locked(submission_id)
             if record is None:
                 raise AdapterNotFoundError("submission not found")
@@ -707,15 +883,22 @@ class ReferenceAdapter(HarnessAdapter):
                         digest,
                         input_id,
                     )
+                    self._ensure_run_resumed_locked(submission_id, record)
                     return InputResult(inputId=input_id)
                 mode = request.payload.get("mode", "followUp")
                 active = self._runs.get(submission_id)
                 if active is not None and not active.ended and mode == "reject":
                     raise HttpError(409, "conversation is busy")
                 text = request.payload["text"]
-                new_request_id = (
-                    f"msg-{submission_id}-{digest.split(':', 1)[-1][:24]}"
-                )
+                message_key = hashlib.sha256(
+                    stable_stringify(
+                        {
+                            "submissionId": submission_id,
+                            "idempotencyKey": request.idempotencyKey,
+                        }
+                    ).encode("utf-8")
+                ).hexdigest()[:24]
+                new_request_id = f"msg-{submission_id}-{message_key}"
                 admission = self._submit_locked(
                     SubmitRequest(
                         requestId=new_request_id,
@@ -762,6 +945,7 @@ class ReferenceAdapter(HarnessAdapter):
                 digest,
                 input_id,
             )
+            self._ensure_run_resumed_locked(submission_id, record)
             return InputResult(inputId=input_id)
 
     @staticmethod
@@ -842,35 +1026,57 @@ class ReferenceAdapter(HarnessAdapter):
     def _execute_run(self, run: _Run) -> None:
         try:
             with self._lock:
-                if run.cancel_requested or run.shutdown_requested:
+                if run.cancel_requested:
                     self._finalize_cancelled_locked(run)
                     return
+                if run.shutdown_requested:
+                    raise _Shutdown()
                 record = self._load_submission_locked(run.submission_id)
                 if record is not None:
                     record["status"] = "placed"
                     self._save_submission_locked(run.submission_id, record)
+                self._persist_run_cursor_locked(run, script=run.script)
                 self._bump_run_locked(run)
 
-            tool_index = 0
-            for turn in run.script:
+            while run.turn_index < len(run.script):
+                turn = run.script[run.turn_index]
                 if turn.delay > 0 and run.cancel.wait(turn.delay):
-                    raise _Cancelled()
-                for tool_call in turn.tool_calls:
-                    if run.cancel.is_set():
+                    if run.cancel_requested:
                         raise _Cancelled()
-                    self._execute_tool_call(run, tool_call, tool_index)
-                    tool_index += 1
-                    if run.cancel.is_set():
+                    raise _Shutdown()
+                while run.tool_index < len(turn.tool_calls):
+                    if run.cancel_requested:
                         raise _Cancelled()
-                if turn.text:
+                    if run.shutdown_requested:
+                        raise _Shutdown()
+                    tool_index = run.tool_index
+                    call_index = run.call_counter
                     with self._lock:
-                        run.text += turn.text
+                        self._persist_run_cursor_locked(run)
+                    self._execute_tool_call(run, turn.tool_calls[tool_index], call_index)
+                    with self._lock:
+                        run.tool_index += 1
+                        run.call_counter += 1
+                        self._persist_run_cursor_locked(run)
                         self._bump_run_locked(run)
+                    if run.cancel_requested:
+                        raise _Cancelled()
+                    if run.shutdown_requested:
+                        raise _Shutdown()
+                with self._lock:
+                    if turn.text:
+                        run.text += turn.text
+                    run.turn_index += 1
+                    run.tool_index = 0
+                    self._persist_run_cursor_locked(run)
+                    self._bump_run_locked(run)
 
             with self._lock:
-                if run.cancel_requested or run.shutdown_requested:
+                if run.cancel_requested:
                     self._finalize_cancelled_locked(run)
                     return
+                if run.shutdown_requested:
+                    raise _Shutdown()
                 record = self._load_submission_locked(run.submission_id)
                 if record is not None and record.get("status") not in TERMINAL_STATUSES:
                     answer = run.text
@@ -890,6 +1096,9 @@ class ReferenceAdapter(HarnessAdapter):
                 self._bump_run_locked(run)
                 if self._runs.get(run.submission_id) is run:
                     self._runs.pop(run.submission_id, None)
+        except _Shutdown:
+            with self._lock:
+                self._abandon_for_shutdown_locked(run)
         except _Cancelled:
             with self._lock:
                 self._finalize_cancelled_locked(run)
@@ -907,12 +1116,20 @@ class ReferenceAdapter(HarnessAdapter):
                 if self._runs.get(run.submission_id) is run:
                     self._runs.pop(run.submission_id, None)
 
+    def _abandon_for_shutdown_locked(self, run: _Run) -> None:
+        # close() stops worker threads without finalizing pending/interrupted work; the
+        # record and checkpoint stay non-terminal so open()/input() can resume them.
+        run.ended = True
+        self._bump_run_locked(run)
+        if self._runs.get(run.submission_id) is run:
+            self._runs.pop(run.submission_id, None)
+
     def _finalize_cancelled_locked(self, run: _Run) -> None:
         record = self._load_submission_locked(run.submission_id)
         if record is not None and record.get("status") not in TERMINAL_STATUSES:
             record["status"] = "unanswered"
             record["answer"] = None
-            record["reason"] = "shutdown" if run.shutdown_requested else "aborted"
+            record["reason"] = "aborted"
             self._save_submission_locked(run.submission_id, record)
         checkpoint = self._load_checkpoint_locked(run.submission_id)
         if checkpoint is not None and checkpoint.get("phase") != "closed":
@@ -941,6 +1158,8 @@ class ReferenceAdapter(HarnessAdapter):
             self._bump_run_locked(run)
 
         if tool_call.delay > 0 and run.cancel.wait(tool_call.delay):
+            if run.shutdown_requested and not run.cancel_requested:
+                raise _Shutdown()
             self._settle_tool_locked(
                 run,
                 call_id=call_id,
@@ -979,6 +1198,8 @@ class ReferenceAdapter(HarnessAdapter):
                 return
             decision = self._park_pending(run, tool_call, call_id, kind, arguments)
             if decision is None:
+                if run.shutdown_requested and not run.cancel_requested:
+                    raise _Shutdown()
                 self._settle_tool_locked(
                     run,
                     call_id=call_id,
@@ -1041,33 +1262,47 @@ class ReferenceAdapter(HarnessAdapter):
         kind: str,
         arguments: dict[str, Any],
     ) -> dict[str, Any] | None:
-        pending_id = f"pi_{call_id}"
         with self._lock:
             checkpoint = self._load_checkpoint_locked(run.submission_id) or self._new_checkpoint(
                 run.submission_id
             )
             pending = checkpoint.setdefault("pending", [])
-            existing_ids = {entry.get("id") for entry in pending if isinstance(entry, dict)}
-            if pending_id in existing_ids:
-                suffix = 2
-                while f"{pending_id}_{suffix}" in existing_ids:
-                    suffix += 1
-                pending_id = f"{pending_id}_{suffix}"
-            pending.append(
-                {
+            entry = None
+            for candidate in pending:
+                if (
+                    isinstance(candidate, dict)
+                    and candidate.get("callId") == call_id
+                    and candidate.get("kind") == kind
+                    and candidate.get("name") == tool_call.name
+                ):
+                    entry = candidate
+                    break
+            if entry is None:
+                pending_id = f"pi_{call_id}"
+                existing_ids = {e.get("id") for e in pending if isinstance(e, dict)}
+                if pending_id in existing_ids:
+                    suffix = 2
+                    while f"{pending_id}_{suffix}" in existing_ids:
+                        suffix += 1
+                    pending_id = f"{pending_id}_{suffix}"
+                entry = {
                     "id": pending_id,
                     "kind": kind,
                     "callId": call_id,
                     "name": tool_call.name,
                     "arguments": arguments,
-                    "summary": tool_call.summary,
+                    "summary": bound_pending_summary(tool_call.summary),
                     "createdAt": self._clock(),
                     "expiresAt": tool_call.expires_at,
                     "decision": None,
                 }
-            )
-            checkpoint["phase"] = "waiting"
-            self._save_checkpoint_locked(run.submission_id, checkpoint)
+                pending.append(entry)
+                checkpoint["phase"] = "waiting"
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+            else:
+                pending_id = entry["id"]
+            if entry.get("decision") is not None:
+                return entry["decision"]
             run.tools[call_id] = {
                 "callId": call_id,
                 "name": tool_call.name,
@@ -1172,8 +1407,9 @@ class ReferenceAdapter(HarnessAdapter):
                 else None
             ),
         )
+        bounded = bound_tool_record(record)
         with self._lock:
-            self._append_tool_record_locked(run.submission_id, record)
+            self._append_tool_record_locked(run.submission_id, bounded)
             run.tools[call_id] = {
                 "callId": call_id,
                 "name": name,
