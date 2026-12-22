@@ -1,0 +1,402 @@
+import { useEffect, useId, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AlertTriangle, Check, Clock, Send, X } from 'lucide-react';
+import type { PendingInput } from '../api/types';
+import {
+  argumentsEditorText,
+  boundedJsonText,
+  buildClarificationMessageAction,
+  buildToolApproveAction,
+  buildToolRejectAction,
+  childRequestPath,
+  formatLastRejection,
+  pendingDeadlineInfo,
+  pendingInputKindMeta,
+  type PendingInputAction,
+} from '../lib/pendingInputs';
+import { formatTimestamp } from '../lib/utils';
+import { Badge } from './ui/badge';
+import { Button } from './ui/button';
+import { Input } from './ui/input';
+import { Label } from './ui/label';
+import { Textarea } from './ui/textarea';
+
+export interface PendingInputsPanelProps {
+  pendingInputs: PendingInput[];
+  approvalsEnabled: boolean;
+  submittingId?: string | null;
+  actionError?: string;
+  actionNotice?: string;
+  onAction: (action: PendingInputAction) => void | Promise<void>;
+  /** Test/hydration override for relative deadline countdown. */
+  now?: number;
+}
+
+function ArgumentsBlock({ value }: { value: unknown }) {
+  if (value === undefined) return null;
+  const rendered = boundedJsonText(value);
+  return (
+    <div className="space-y-1">
+      <div className="text-xs font-medium text-muted-foreground">参数</div>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 text-xs">
+        {rendered.text || '（空）'}
+      </pre>
+      {rendered.truncated && (
+        <div className="text-xs text-amber-800">参数较长，仅展示前部内容。</div>
+      )}
+    </div>
+  );
+}
+
+function PendingCardHeader({ input }: { input: PendingInput }) {
+  const meta = pendingInputKindMeta(input.kind);
+  const title = input.name || input.summary || input.id;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant={meta.variant}>{meta.label}</Badge>
+        <span className="break-all text-sm font-medium">{title}</span>
+        <code className="rounded bg-muted px-1 text-[11px] text-muted-foreground">
+          {input.kind}
+        </code>
+        <code className="rounded bg-muted px-1 text-[11px] text-muted-foreground">
+          {input.id}
+        </code>
+      </div>
+      {input.summary && input.summary !== title && (
+        <div className="break-words text-sm text-muted-foreground">{input.summary}</div>
+      )}
+      {(input.callId || input.name) && (
+        <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+          {input.callId && (
+            <span>
+              callId：<code className="rounded bg-muted px-1">{input.callId}</code>
+            </span>
+          )}
+          {input.name && input.name !== title && <span>name：{input.name}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PendingMetadata({
+  input,
+  now,
+}: {
+  input: PendingInput;
+  now?: number;
+}) {
+  const deadline = pendingDeadlineInfo(input, now);
+  const rejection = formatLastRejection(input.lastRejection);
+  return (
+    <>
+      {deadline && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <Clock className="h-3.5 w-3.5" />
+          <span>截止时间：{formatTimestamp(deadline.timestamp)}</span>
+          <span className={deadline.expired ? 'font-medium text-red-700' : ''}>
+            （{deadline.countdown}）
+          </span>
+        </div>
+      )}
+      {rejection && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="break-words">
+            上次投递被拒绝：{rejection}。该待处理项仍未解决，可重试或修改后提交。
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function ToolApprovalCard({
+  input,
+  busy,
+  submitting,
+  now,
+  onAction,
+}: {
+  input: PendingInput;
+  busy: boolean;
+  submitting: boolean;
+  now?: number;
+  onAction: (action: PendingInputAction) => void | Promise<void>;
+}) {
+  const editorId = useId();
+  const reasonId = useId();
+  const [editorText, setEditorText] = useState(() => argumentsEditorText(input.arguments));
+  const [editorError, setEditorError] = useState('');
+  const [reason, setReason] = useState('');
+
+  const approve = () => {
+    if (busy) return;
+    const built = buildToolApproveAction(input, editorText);
+    if (!built.ok) {
+      setEditorError(built.error);
+      return;
+    }
+    setEditorError('');
+    void onAction(built.action);
+  };
+
+  const reject = () => {
+    if (busy) return;
+    setEditorError('');
+    void onAction(buildToolRejectAction(input, reason));
+  };
+
+  return (
+    <section
+      aria-label={`待审批：${input.name || input.id}`}
+      className="space-y-3 rounded-md border border-amber-200 bg-amber-50/40 p-3"
+    >
+      <PendingCardHeader input={input} />
+      <PendingMetadata input={input} now={now} />
+      <ArgumentsBlock value={input.arguments} />
+
+      <div className="space-y-1.5">
+        <Label htmlFor={reasonId} className="text-xs">
+          拒绝原因（可选）
+        </Label>
+        <Input
+          id={reasonId}
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          placeholder="例如：命令影响生产数据"
+          disabled={busy}
+        />
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={editorId} className="text-xs">
+          修改参数后批准（可选，JSON 对象）
+        </Label>
+        <Textarea
+          id={editorId}
+          value={editorText}
+          onChange={(event) => {
+            setEditorText(event.target.value);
+            if (editorError) setEditorError('');
+          }}
+          className="font-mono text-xs"
+          aria-invalid={editorError ? true : undefined}
+          aria-describedby={editorError ? `${editorId}-error` : undefined}
+          disabled={busy}
+        />
+        {editorError && (
+          <div id={`${editorId}-error`} role="alert" className="text-xs text-red-700">
+            {editorError}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" onClick={approve} disabled={busy}>
+          <Check className="h-3.5 w-3.5" />
+          {submitting ? '正在批准…' : '批准'}
+        </Button>
+        <Button type="button" size="sm" variant="destructive" onClick={reject} disabled={busy}>
+          <X className="h-3.5 w-3.5" />
+          {submitting ? '正在提交…' : '拒绝'}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+function ClarificationCard({
+  input,
+  busy,
+  submitting,
+  now,
+  onAction,
+}: {
+  input: PendingInput;
+  busy: boolean;
+  submitting: boolean;
+  now?: number;
+  onAction: (action: PendingInputAction) => void | Promise<void>;
+}) {
+  const textId = useId();
+  const [text, setText] = useState('');
+  const [localError, setLocalError] = useState('');
+
+  const send = () => {
+    if (busy) return;
+    const built = buildClarificationMessageAction(input, text);
+    if (!built.ok) {
+      setLocalError(built.error);
+      return;
+    }
+    setLocalError('');
+    void onAction(built.action);
+  };
+
+  return (
+    <section
+      aria-label={`澄清回复：${input.name || input.id}`}
+      className="space-y-3 rounded-md border bg-card p-3"
+    >
+      <PendingCardHeader input={input} />
+      <PendingMetadata input={input} now={now} />
+      {input.summary && (
+        <div className="whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 text-sm">
+          {input.summary}
+        </div>
+      )}
+      <ArgumentsBlock value={input.arguments} />
+      <div className="space-y-1.5">
+        <Label htmlFor={textId} className="text-xs">
+          回复内容
+        </Label>
+        <Textarea
+          id={textId}
+          value={text}
+          onChange={(event) => {
+            setText(event.target.value);
+            if (localError) setLocalError('');
+          }}
+          placeholder="输入对模型澄清问题的回复"
+          disabled={busy}
+          aria-invalid={localError ? true : undefined}
+          aria-describedby={localError ? `${textId}-error` : undefined}
+        />
+        {localError && (
+          <div id={`${textId}-error`} role="alert" className="text-xs text-red-700">
+            {localError}
+          </div>
+        )}
+      </div>
+      <div>
+        <Button type="button" size="sm" onClick={send} disabled={busy}>
+          <Send className="h-3.5 w-3.5" />
+          {submitting ? '正在发送…' : '发送回复'}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+function ReadOnlyPendingCard({
+  input,
+  now,
+}: {
+  input: PendingInput;
+  now?: number;
+}) {
+  const childPath = childRequestPath(input.childRequestId);
+  const kind = input.kind;
+  return (
+    <section aria-label={`待处理输入（只读）：${input.id}`} className="space-y-3 rounded-md border p-3">
+      <PendingCardHeader input={input} />
+      <PendingMetadata input={input} now={now} />
+      {input.summary && (
+        <div className="whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-3 text-sm">
+          {input.summary}
+        </div>
+      )}
+      <ArgumentsBlock value={input.arguments} />
+      <div className="rounded-md border border-dashed bg-muted/20 p-2.5 text-xs text-muted-foreground">
+        {kind === 'subagent_call'
+          ? '子 Agent 调用由控制面在子请求完成后自动解决，控制台只读展示。'
+          : kind === 'event'
+            ? '事件等待由事件源或超时自动解决，控制台只读展示。'
+            : '该待处理输入类型不在控制台提供操作，仅作只读展示。'}
+      </div>
+      {childPath && (
+        <div className="text-sm">
+          <Link
+            to={childPath}
+            className="font-medium text-primary underline underline-offset-4"
+          >
+            查看子请求 {input.childRequestId}
+          </Link>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Render approval/clarification cards for a waiting request (fail-closed on missing capabilities). */
+export function PendingInputsPanel({
+  pendingInputs,
+  approvalsEnabled,
+  submittingId,
+  actionError,
+  actionNotice,
+  onAction,
+  now,
+}: PendingInputsPanelProps) {
+  const [clock, setClock] = useState(() => now ?? Date.now());
+  useEffect(() => {
+    if (now !== undefined) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, [now]);
+
+  if (!approvalsEnabled || pendingInputs.length === 0) return null;
+  const busy = submittingId !== null && submittingId !== undefined;
+  const displayNow = now ?? clock;
+  return (
+    <section aria-label="待处理输入" className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-medium">待处理输入</h3>
+        <Badge variant="warning">{pendingInputs.length}</Badge>
+      </div>
+      {actionError && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+        >
+          {actionError}
+        </div>
+      )}
+      {actionNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+        >
+          {actionNotice}
+        </div>
+      )}
+      <div className="space-y-3">
+        {pendingInputs.map((input) => {
+          const submitting = submittingId === input.id;
+          if (input.kind === 'tool_approval') {
+            return (
+              <ToolApprovalCard
+                key={input.id}
+                input={input}
+                busy={busy}
+                submitting={submitting}
+                now={displayNow}
+                onAction={onAction}
+              />
+            );
+          }
+          if (input.kind === 'clarification') {
+            return (
+              <ClarificationCard
+                key={input.id}
+                input={input}
+                busy={busy}
+                submitting={submitting}
+                now={displayNow}
+                onAction={onAction}
+              />
+            );
+          }
+          return <ReadOnlyPendingCard key={input.id} input={input} now={displayNow} />;
+        })}
+      </div>
+    </section>
+  );
+}

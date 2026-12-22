@@ -53,6 +53,25 @@ npm run dev
 - `/requests/:id`：`GET /v1/requests/:id` 请求详情页（含完整 prompt 与复制按钮、answer、
   failure、lastError，原始 result 仅折叠诊断显示），支持刷新与返回列表；404/错误单独提示。
   页面下方「工具调用」区块通过 `GET /v1/requests/:id/tools` 展示工具调用历史（详见下节）。
+  请求处于 `waiting: true` 时详情与列表都会显示「等待输入」徽标。
+
+### 请求详情页 · 待处理输入 / 审批卡片
+
+详情接口返回 `pendingInputs` 且能力接口 `GET /v1/requests/:id/capabilities` 的
+`features.approvals` 为真值（如 `"live+decisions"`）时，页面在详情顶部渲染待处理卡片；
+能力缺失或请求失败时 fail-closed，不渲染卡片：
+
+- `tool_approval`：展示工具名/摘要/有界 pretty JSON 参数；支持批准、拒绝（可选原因）和
+  「修改参数后批准」JSON 文本域（仅接受 JSON 对象，与原始参数等价时不发送 `arguments`，
+  非法 JSON 在本地拦截并提示）；展示 `deadlineAt` 时间戳/剩余倒计时与 `lastRejection` 警告。
+- `clarification`：展示澄清内容、参数与截止时间，提供文本输入并发送
+  `kind:"message"`（`target` 为 pending id，payload `{text}`）。
+- `subagent_call` / `event` / `custom` 与未知类型：只读展示摘要/参数/类型，不提供审批操作；
+  `subagent_call` 有 `childRequestId` 时链接到子请求详情；子请求详情显示 `parentRequestId` 链接。
+- 提交调用 `POST /v1/requests/:id/input`（cookie 会话自动带 `X-CSRF-Token`），每次动作使用
+  `crypto` 随机幂等键，同一动作重试复用同一键，载荷变化后轮换；202 含
+  `delivery:"queued"` 时提示排队投递。提交中禁用所有操作；成功与 409/404 冲突后自动刷新
+  详情，409 清晰提示待处理项可能已解决/过期；400/403/413/网络错误非破坏性展示。
 
 ### 请求详情页 · 工具调用面板
 
@@ -197,7 +216,7 @@ kubectl apply -f console/deploy/kubernetes/console.yaml
 npm run dev             # 开发服务器（含 /api 代理）
 npm run build           # tsc --noEmit && vite build
 npm run typecheck       # tsc --noEmit
-npm test                # node:test 运行 SSE、aggregate bindings、tool calls、会话与 CSRF 单测
+npm test                # node:test 运行 SSE、aggregate bindings、tool calls、pending inputs、会话与 CSRF 单测
 npm run test:e2e        # Playwright 端到端测试（需环境变量与浏览器）
 npm run test:e2e:list   # 列出 Playwright 用例
 ```
@@ -209,9 +228,9 @@ src/
   api/          types.ts（契约类型）、client.ts（fetch 封装）、sse.ts（SSE 解析器）
   stores/       auth（服务端会话状态）、agents、playground（Zustand）
   components/   Layout、StatusBadge、TokenRequired、ToolCallsPanel、ui/（button/input/textarea/card/badge/select/table/label）
-  lib/          utils、aggregateBindings、toolCalls（工具历史纯函数）
+  lib/          utils、aggregateBindings、toolCalls（工具历史纯函数）、pendingInputs（审批/输入逻辑）
   pages/        PlaygroundPage、RequestsPage、RequestDetailPage、AgentsPage、AdminPage
-test/           sse.test.ts、aggregate-bindings.test.ts、tool-calls.test.ts、auth-session.test.ts
+test/           sse.test.ts、aggregate-bindings.test.ts、tool-calls.test.ts、pending-inputs.test.ts、auth-session.test.ts
 e2e/            Playwright 端到端用例与 helpers
 deploy/kubernetes/console.yaml  Console Deployment/Service/NetworkPolicy
 Dockerfile, nginx.conf          生产镜像与 nginx 反代配置

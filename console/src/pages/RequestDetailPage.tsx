@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
-import { ApiError, cancelRequest, getRequest, getRequestCapabilities } from '../api/client';
+import {
+  ApiError,
+  cancelRequest,
+  getRequest,
+  getRequestCapabilities,
+  submitRequestInput,
+} from '../api/client';
 import {
   isTerminalStatus,
   type CancelState,
@@ -9,9 +15,19 @@ import {
 } from '../api/types';
 import { useAuthStore } from '../stores/auth';
 import { errorMessage, formatTimestamp } from '../lib/utils';
+import {
+  isApprovalsEnabled,
+  parentRequestPath,
+  shouldShowWaitingIndicator,
+  submitPendingInputAction,
+  type IdempotencyKeyState,
+  type PendingInputAction,
+} from '../lib/pendingInputs';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
+import { PendingInputsPanel } from '../components/PendingInputsPanel';
+import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 
@@ -77,6 +93,11 @@ export function RequestDetailPage() {
   const [cancelError, setCancelError] = useState('');
   const [cancelState, setCancelState] = useState<CancelState | null>(null);
   const [cancelSupported, setCancelSupported] = useState(false);
+  const [approvalsEnabled, setApprovalsEnabled] = useState(false);
+  const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
+  const [pendingActionError, setPendingActionError] = useState('');
+  const [pendingActionNotice, setPendingActionNotice] = useState('');
+  const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -107,6 +128,10 @@ export function RequestDetailPage() {
   useEffect(() => {
     setCancelError('');
     setCancelState(null);
+    setPendingActionError('');
+    setPendingActionNotice('');
+    setSubmittingInputId(null);
+    pendingKeyRef.current = null;
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
@@ -116,6 +141,7 @@ export function RequestDetailPage() {
   const requestStatus = request?.status;
   useEffect(() => {
     setCancelSupported(false);
+    setApprovalsEnabled(false);
     if (!requestId || requestStatus !== 'admitted') return;
     const controller = new AbortController();
     void getRequestCapabilities(requestId, controller.signal)
@@ -123,14 +149,41 @@ export function RequestDetailPage() {
         if (controller.signal.aborted) return;
         const cancel = response.capabilities?.features?.cancel;
         setCancelSupported(cancel === true || cancel === 'cooperative' || cancel === 'abort');
+        setApprovalsEnabled(isApprovalsEnabled(response.capabilities));
       })
       .catch(() => {
         // Capability discovery is best-effort: missing/failed capabilities hide
         // optional actions (fail closed / degrade), never break the page.
-        if (!controller.signal.aborted) setCancelSupported(false);
+        if (!controller.signal.aborted) {
+          setCancelSupported(false);
+          setApprovalsEnabled(false);
+        }
       });
     return () => controller.abort();
   }, [requestId, requestStatus]);
+
+  const onPendingInputAction = async (action: PendingInputAction) => {
+    if (!request || submittingInputId) return;
+    setSubmittingInputId(action.input.id);
+    setPendingActionError('');
+    setPendingActionNotice('');
+    try {
+      const outcome = await submitPendingInputAction({
+        action,
+        keyState: pendingKeyRef.current,
+        submit: (body) => submitRequestInput(request.id, body),
+        refresh: () => load(),
+      });
+      pendingKeyRef.current = outcome.keyState;
+      if (!outcome.refreshed && outcome.response?.request) {
+        setRequest(outcome.response.request);
+      }
+      if (outcome.error) setPendingActionError(outcome.error);
+      if (outcome.notice) setPendingActionNotice(outcome.notice);
+    } finally {
+      setSubmittingInputId(null);
+    }
+  };
 
   const onCancel = async () => {
     if (!request || cancelling) return;
@@ -214,6 +267,9 @@ export function RequestDetailPage() {
               <CardTitle className="flex flex-wrap items-center gap-2">
                 请求详情
                 <StatusBadge status={request.status} />
+                {shouldShowWaitingIndicator(request) && (
+                  <Badge variant="warning">等待输入</Badge>
+                )}
               </CardTitle>
               <CardDescription>
                 通过 <code>GET /v1/requests/{request.id}</code> 获取，仅详情接口返回完整 prompt。
@@ -225,7 +281,7 @@ export function RequestDetailPage() {
                   size="sm"
                   variant="destructive"
                   onClick={() => void onCancel()}
-                  disabled={cancelling || loading}
+                  disabled={cancelling || loading || submittingInputId !== null}
                 >
                   <Ban className="h-4 w-4" />
                   {cancelling ? '正在取消…' : '取消请求'}
@@ -235,7 +291,7 @@ export function RequestDetailPage() {
                 size="sm"
                 variant={isTerminalStatus(request.status) ? 'outline' : 'default'}
                 onClick={() => void load()}
-                disabled={loading || cancelling}
+                disabled={loading || cancelling || submittingInputId !== null}
               >
                 <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
                 刷新
@@ -253,6 +309,32 @@ export function RequestDetailPage() {
                 {cancelStateLabel(cancelState)}。终态会异步更新，可稍后点击“刷新”查看。
               </div>
             )}
+            {pendingActionError && (
+              <div
+                role="alert"
+                aria-live="assertive"
+                className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+              >
+                {pendingActionError}
+              </div>
+            )}
+            {pendingActionNotice && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+              >
+                {pendingActionNotice}
+              </div>
+            )}
+            {request.pendingInputs && request.pendingInputs.length > 0 && (
+              <PendingInputsPanel
+                pendingInputs={request.pendingInputs}
+                approvalsEnabled={approvalsEnabled}
+                submittingId={submittingInputId}
+                onAction={onPendingInputAction}
+              />
+            )}
             <div className="space-y-2 rounded-md border p-4">
               <Field label="id">
                 <code className="rounded bg-muted px-1 text-xs">{request.id}</code>
@@ -266,6 +348,16 @@ export function RequestDetailPage() {
               <Field label="aggregateId">
                 <code className="rounded bg-muted px-1 text-xs">{request.aggregateId}</code>
               </Field>
+              {request.parentRequestId && (
+                <Field label="parentRequestId">
+                  <Link
+                    to={parentRequestPath(request.parentRequestId) ?? '#'}
+                    className="break-all font-mono text-xs underline underline-offset-4"
+                  >
+                    {request.parentRequestId}
+                  </Link>
+                </Field>
+              )}
               <Field label="status">
                 <StatusBadge status={request.status} />
               </Field>
@@ -291,7 +383,9 @@ export function RequestDetailPage() {
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 {request.status === 'queued'
                   ? `等待调度${request.lastError ? `：${request.lastError}` : ''}`
-                  : '已投递到 Actor，等待回答。可点击“刷新”更新状态。'}
+                  : shouldShowWaitingIndicator(request)
+                    ? '请求正在等待输入或审批；处理后状态会继续推进，可点击“刷新”更新。'
+                    : '已投递到 Actor，等待回答。可点击“刷新”更新状态。'}
               </div>
             )}
 

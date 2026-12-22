@@ -96,6 +96,52 @@ export interface Failure {
   reason?: string;
 }
 
+/** Known pendingInputs kinds; unknown values from newer runtimes degrade to read-only. */
+export type PendingInputKind =
+  | 'tool_approval'
+  | 'clarification'
+  | 'subagent_call'
+  | 'event'
+  | 'custom'
+  | (string & {});
+
+/**
+ * Reason a queued wait decision was later rejected by the runtime. The control
+ * plane may expose either a plain message string or a structured object; the
+ * UI renders both defensively.
+ */
+export type PendingInputLastRejection =
+  | string
+  | {
+      message?: string;
+      reason?: string;
+      error?: string;
+      code?: string;
+      [key: string]: unknown;
+    };
+
+/**
+ * One open control-plane wait displayed as a pending input card
+ * (docs/control-plane-waits.md §7). Display fields mirror the runtime
+ * `pendingInputs[]` element; `deadlineAt`, `lastRejection` and
+ * `childRequestId` are control-plane additions.
+ */
+export interface PendingInput {
+  id: string;
+  kind: PendingInputKind;
+  callId?: string | null;
+  name?: string;
+  arguments?: unknown;
+  summary?: string | null;
+  createdAt?: string | number | null;
+  expiresAt?: string | number | null;
+  /** Control-plane deadline (RFC 3339 timestamp). */
+  deadlineAt?: string | null;
+  lastRejection?: PendingInputLastRejection | null;
+  /** Sub-request created for a `subagent_call` wait. */
+  childRequestId?: string | null;
+}
+
 /** Control-plane Request object (docs/api-contract.md §2). */
 export interface Request {
   id: string;
@@ -116,6 +162,12 @@ export interface Request {
   /** Raw Actor JSON, diagnostics only. Never parsed by the UI. */
   result?: unknown;
   lastError?: string;
+  /** Additive: true while the request has at least one open wait (status stays admitted). */
+  waiting?: boolean;
+  /** Additive: open submission_input waits; detail/SSE only (list responses carry `waiting`). */
+  pendingInputs?: PendingInput[];
+  /** Additive: parent request for a request spawned by a `subagent_call` wait. */
+  parentRequestId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,12 +207,41 @@ export interface CancelRequestResponse {
   };
 }
 
+/** Tenant input kinds accepted by `POST /v1/requests/:id/input` (result/error are internal). */
+export type RequestInputKind = 'approve' | 'reject' | 'message';
+
+/** Strict body for `POST /v1/requests/:id/input` (docs/runtime-protocol-v2.md §4.2). */
+export interface SubmitRequestInputBody {
+  idempotencyKey: string;
+  target?: string;
+  kind: RequestInputKind;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * `POST /v1/requests/:id/input` response. `202` echoes the requestId and wait
+ * (`inputId`) accepted by the control plane; `delivery:"queued"` means the
+ * Actor was waking/unreachable and a later rejection appears as
+ * `pendingInputs[].lastRejection`.
+ */
+export interface SubmitRequestInputResponse {
+  requestId?: string;
+  submissionId?: number;
+  inputId?: string;
+  accepted?: boolean;
+  delivery?: 'queued' | 'delivered' | string;
+  createdSubmissionId?: number;
+  /** Additive convenience when the control plane includes the refreshed request. */
+  request?: Request;
+}
+
 /** Static runtime `/capabilities` subset used by capability-gated Console actions. */
 export interface RuntimeCapabilities {
   protocolVersion?: string;
   harness?: string;
   features?: {
     cancel?: boolean | 'cooperative' | 'abort' | string;
+    approvals?: boolean | 'live' | 'live+decisions' | string;
     [key: string]: unknown;
   };
 }
