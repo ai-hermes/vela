@@ -174,6 +174,12 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
   若仍有工具在执行（例如并行工具中只有一个在等审批），`state` 保持 `"running"`，同时
   `pendingInputs` 非空。消费方以 `pendingInputs` 是否非空判断「有待处理输入」，以 `interrupted`
   判断「run 已静止、可休眠」（§4.7）。
+- **`GET` 的 `state`**：`GET /submissions/:id` 对**非终态** submission 增加可选 `state`，取值与
+  语义同 progress 快照的 `state`（含 v2 新增的 `interrupted`），终态不返回。这让轮询方
+  （控制面）无需订阅 progress 流即可判断「已静止」。凡声明任一挂起类能力（`approvals` /
+  `subagentCalls` / `eventWaits`）的 adapter 必须返回；未声明时可省略，消费方按「未知」处理，
+  不得当作 `interrupted`。`GET` **不**返回 `seq`：progress `seq` 只在单条流内单调（不同连接、进程
+  重启后都会重新计数），不能用作跨轮询的顺序依据；观测排序由消费方自行负责。
 - **大小上限**：`arguments` 按 UTF-8 序列化字节计，`subagent_call` ≤64 KiB（容纳 §4.5 的 32768
   字符 prompt），其它 `kind` ≤8 KiB。adapter 在登记前检查，超限不登记、不截断，直接以工具错误
   （`code:"arguments_too_large"`）交还模型。
@@ -493,7 +499,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 - `POST /prepare-sleep`：所有 in-flight run 均为 `interrupted` 时必须成功（§4.7）；有 `running` 仍 `409`。
 - `POST /submissions`：请求体增加可选 `config`（§7.3）；digest 不一致 `409`。
-- `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`usage`、`artifacts`、`config`。
+- `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`state`（仅非终态，§4.1）、`usage`、
+  `artifacts`、`config`。
 
 **capabilities（新增 key / 扩展取值）**
 
@@ -585,6 +592,7 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
    看到结果并完成；`error` 注回后 run 继续；多个并行 pending。
 5. **挂起态休眠**：任一挂起类 pending 存在时 `prepare-sleep` 成功 → `wake` → `GET` 的
    `pendingInputs` 与休眠前一致 → `/input` 恢复并完成。running 时 `prepare-sleep` 仍 `409`。
+   挂起期间 `GET` 的 `state` 为 `interrupted`，与 progress 快照一致；终态 `GET` 不含 `state`。
 6. **input / message**：busy 时 `steer`/`followUp`；idle 行为符合 §6；`clarification` 带 `target`。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
 8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
@@ -648,6 +656,9 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
 - **J `verify` 下重复 `requestId`（2026-12-21）**：幂等优先，返回既有 submission，不做 digest 校验；
   校验只作用于新 admission（§7.3）。重试携带不同 `config` 是否视为错误，留待 `AgentConfigRevision`
   设计时以收紧方式追加。
+- **K `GET` 的 `state` 与观测顺序（2026-12-22）**：`GET /submissions/:id` 对非终态 submission 增加
+  可选 `state`（声明挂起类能力时必须返回，§4.1），供控制面判定休眠；不暴露 `seq`（只在单条流内
+  单调），控制面以自身时钟为观测排序（`docs/control-plane-waits.md` I4）。
 
 ### 需要拍板
 

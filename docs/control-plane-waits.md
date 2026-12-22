@@ -128,9 +128,9 @@ ALTER TABLE vela.agent_requests
     ADD COLUMN parent_wait_id    uuid NULL REFERENCES vela.request_waits(id),
     ADD COLUMN call_depth        integer NOT NULL DEFAULT 0 CHECK (call_depth >= 0),
     ADD COLUMN call_path         uuid[] NOT NULL DEFAULT '{}',  -- 祖先 agent_id 链，环检测
-    ADD COLUMN runtime_state     text NULL,          -- 最近一次 GET 的 progress state（终态不写）
-    ADD COLUMN runtime_observed_at timestamptz NULL,
-    ADD COLUMN observed_seq      bigint NULL,        -- 最近应用的 progress seq，乱序观测丢弃（I4）
+    ADD COLUMN runtime_state     text NULL,          -- 最近一次应用的 GET `state`（v2 §4.1，终态不写）
+    ADD COLUMN runtime_observed_at timestamptz NULL, -- 最近应用观测的发出时间（DB 时钟），乱序观测丢弃（I4）
+    ADD COLUMN observed_seq      bigint NULL,        -- 已废弃（2026-12-22 决策 Q11），不再读写
     ADD COLUMN cancel_requested_at timestamptz NULL, -- 持久化的取消意图（§5.2、§5.4）
     ADD COLUMN cancel_reason     text NULL,
     ADD CONSTRAINT requests_parent_fk FOREIGN KEY (tenant_id, parent_request_id)
@@ -156,8 +156,9 @@ CREATE INDEX agent_requests_cancel ON vela.agent_requests (cancel_requested_at)
 补两条复合 FK。上面分开写只为可读。
 
 `runtime_state` 只是缓存，权威在 runtime；它服务于 R1/R2 的 SQL 判定，避免为判定而唤醒 Actor。
-它**只**取自 runtime `GET` 的 progress `state`，控制面不因「看到 pending」自行推断为 `interrupted`
-（`interrupted` 是否意味着「没有任何工具在执行」见 Q9）。
+它**只**取自 runtime `GET` 的 `state`（v2 §4.1，非终态时返回），控制面不因「看到 pending」自行推断为
+`interrupted`（`interrupted` 是否意味着「没有任何工具在执行」见 Q9）。`GET` 未返回 `state` 时写 `NULL`
+（未知），空闲判定按「非 interrupted」处理。
 
 ### 3.3 展示快照 `display`
 
@@ -185,12 +186,12 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
 
 | 迁移 | 条件 | 原子动作（同一事务） |
 | --- | --- | --- |
-| ∅ → `open` | reconciler 应用一次**新于** `observed_seq` 的观测，看到新 pending id | 先 `SELECT … FOR UPDATE` 锁请求行并复核 `status='admitted'`、`actor_submission_id` 一致、`cancel_requested_at IS NULL`，否则丢弃观测；`INSERT … ON CONFLICT DO NOTHING`；计算 `deadline_at`；`subagent_call` 同时派生子请求（§5.2）；审计 `request.wait.open` |
+| ∅ → `open` | reconciler 应用一次**发出时间晚于** `runtime_observed_at` 的观测（I4），看到新 pending id | 先 `SELECT … FOR UPDATE` 锁请求行并复核 `status='admitted'`、`actor_submission_id` 一致、`cancel_requested_at IS NULL`，否则丢弃观测；`INSERT … ON CONFLICT DO NOTHING`；计算 `deadline_at`；`subagent_call` 同时派生子请求（§5.2）；审计 `request.wait.open` |
 | `open` → `resolved` | 任一解决源 | `UPDATE … WHERE state='open'`（首写胜出）；写 `resolution*`、`next_attempt_at=now()`；审计 `request.input`（来源） |
 | 同 key 重放 | `(request_uuid, resolution_key)` 已存在 | **不看 wait 当前 state**：同 hash → 返回原结果；不同 hash → `409 idempotency key conflict` |
 | 不同 key 解决非 `open` | 已被其他源解决 | `409 input already resolved` |
 | `resolved` → `delivering` | 投递器或内联投递，同一领取函数 `FOR UPDATE SKIP LOCKED` | `claim_gen++`，写租约 |
-| `delivering` → `accepted` | runtime `202`（或同 key 重放返回的同一 `inputId`） | `UPDATE … WHERE claim_gen=$gen AND state='delivering'`；写 `accepted_at`，**保留** `resolution` |
+| `delivering` → `accepted` | runtime `202`（或同 key 重放返回的同一 `inputId`） | `UPDATE … WHERE claim_gen=$gen AND state='delivering'`；写 `accepted_at`，**保留** `resolution`；同事务把请求 `runtime_state` 置 `NULL`、`runtime_observed_at` 推进到当前 DB 时间（I4，使受理前发出的旧观测失效） |
 | `delivering` → `resolved` | 可重试失败（网络、503、唤醒中、409 但无法证明已受理） | 同样以 `claim_gen` 为栅栏；`delivery_attempts++`，指数退避 |
 | `open/resolved/delivering` → `void` | 请求终态；runtime 已不再列出该 pending 且我方仍 `open`（adapter 自行过期，记 `resolution_source='runtime'`）；cancel | 子请求置取消意图（§5.2）；清理（§3.3） |
 | `accepted`/`void` → cleared | runtime 不再列出该 pending，或请求终态 | 清空 `resolution`、`display.arguments`，写 `cleared_at`；行保留以作收据 |
@@ -204,8 +205,19 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
   租户的 `idempotencyKey` 只用于控制面侧去重（`resolution_key`），不透传。只有 `202`（含重放 `202`）
   算受理；`409` 一律不算，按可重试处理直到 runtime 返回确定结果或 pending 消失。
 - **I3 先落库后投递**：解决先持久化再异步投递，控制面重启、Actor 休眠都不丢决策。
-- **I4 runtime 是权威，观测有序**：wait 表是镜像 + 待投递队列。观测按 progress `seq` 单调应用
-  （`observed_seq`），旧于已应用 seq 的轮询结果整体丢弃。对账：新增 → `open`；runtime 已消失且我方
+- **I4 runtime 是权威，观测有序**：wait 表是镜像 + 待投递队列。runtime `GET` 不提供跨轮询的序号
+  （progress `seq` 只在单条流内单调，v2 §4.1），观测顺序由控制面自己的 DB 时钟决定：
+  - **发出时间**：reconciler 在加载候选请求的同一查询里取 `clock_timestamp()` 作为本批观测的
+    `issued_at`。它早于 `GET` 实际发出，只会让观测显得更旧（偏保守），不会让旧观测冒充新观测；
+    各副本共用 DB 时钟，不受本机时钟漂移影响。
+  - **单调应用**：在锁请求行的事务内，仅当 `issued_at > runtime_observed_at`（或后者为 `NULL`）时
+    应用，并把 `runtime_observed_at` 推进到 `issued_at`；否则整批丢弃。
+  - **「已消失」判定**：只有 `issued_at` 晚于该 wait 的 `created_at` 时，「runtime 未列出」才可导致
+    `open → void` 或 `accepted/void → cleared`，防止 pending 登记之前发出的轮询误清新 wait。
+  - **受理后**：`delivering → accepted` 同事务推进 `runtime_observed_at`（见上表），受理前发出的
+    `state:"interrupted"` 观测不会再让请求被判空闲。
+
+  对账：新增 → `open`；runtime 已消失且我方
   `open` → `void`；我方 `accepted` 而 runtime 仍列出 → **不重投**（受理 ≠ 消费，run 可能等「全部齐」才
   继续），仅在超过 `CONTROL_WAIT_ACCEPT_STALL`（默认 10m）后告警并以原 `resolution`（未清空）同 key
   重投一次核对。`resolution` 在 cleared 前永不清空，所以任何重投都有原文。
@@ -307,7 +319,7 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 ## 6. 与 Actor 休眠 / reconciler 的配合（R1、R2）
 
 - **观测**：reconciler 对 admitted 请求调用 `GET /submissions/:id`，在既有终态判定前处理
-  `state:"interrupted"` 与 `pendingInputs`（I4 对账），并写 `runtime_state`。
+  `state`（v2 §4.1）与 `pendingInputs`（I4 对账），并写 `runtime_state`。
 - **空闲判定**（替换 `ListIdleActive` 的 NOT EXISTS）：
 
   ```sql
@@ -379,6 +391,7 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | 任务 | 内容 | 依赖 |
 | --- | --- | --- |
 | 4.4a | 迁移 014（§3）+ store/sqlc + reconciler 有序对账（I4）+ `runtime_state` + `SettleRequest`（I6） | 4.1/4.2 的 runtime 能返回 `pendingInputs` |
+| 4.4a′ | runtime `GET` 返回非终态 `state`（v2 §4.1，两个 adapter）；reconciler 改用 `issued_at` / `runtime_observed_at` 排序与「已消失」判定（I4，Q11），不再读写 `observed_seq` | 4.4a；先于 4.4b 的 void 路径与 4.4c |
 | 4.4b | 投递器（claim_gen 栅栏）+ 超时扫描 + 取消器 + 处理器注册表 | 4.4a |
 | 4.3 | `POST /v1/requests/:id/input` + 请求对象 `waiting/pendingInputs` + 审计 + SSE 版本 + Console 卡片 | 4.4a/b |
 | 4.4c | 休眠栅栏 `suspending`（§6 R1/R2）+ 删除前取消 + 集成测试：挂起 → 休眠 → 审批 → 唤醒 → 完成；休眠与投递竞争 | 4.4b，3.2 |
@@ -403,6 +416,7 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q8 | `resolution` 载荷上限 | 256 KiB（与 3.2 Q1 一致），超出 `413`，大结果走 `artifacts[]` |
 | Q9 | `interrupted` 定义 | 存在未决 pending **且**没有正在执行的工具；否则 `running` + 非空 `pendingInputs` |
 | Q10 | `sub:` id 冲突 | 冲突时加随机后缀；子请求身份 = `parent_wait_id`；`/v1` 不保留前缀 |
+| Q11 | 观测状态与顺序（2026-12-22） | runtime `GET` 对非终态返回可选 `state`（v2 §4.1 / 已拍板 K），`runtime_state` 取自它；不用 progress `seq`（只在单条流内单调），改由控制面 DB 时钟的 `issued_at` 排序（I4）。`observed_seq` 列保留不用，不改迁移 014 |
 
 ### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
 
