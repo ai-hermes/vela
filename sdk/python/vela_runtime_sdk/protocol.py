@@ -1,0 +1,949 @@
+"""Neutral Runtime Protocol v1/v2 wire shapes, bounds and validation helpers.
+
+The prose contract lives in ``docs/runtime-protocol.md`` (v1, frozen) and
+``docs/runtime-protocol-v2.md`` (v2 RC). This module deliberately has no HTTP or
+harness dependencies so adapters can be unit-tested without a server.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from .errors import HttpError
+
+ProtocolJson = Any
+ProtocolObject = dict[str, Any]
+
+PROTOCOL_VERSION = "2"
+DEFAULT_AGGREGATE_ID = "default"
+
+CANCEL_REASON_MAX_CHARS = 200
+IDEMPOTENCY_KEY_MAX_CHARS = 200
+INPUT_PAYLOAD_MAX_BYTES = 256 * 1024
+PENDING_ARGUMENTS_MAX_BYTES = 8 * 1024
+PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES = 64 * 1024
+PENDING_SUMMARY_MAX_CHARS = 512
+AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS = 512
+ARTIFACT_REF_MAX_BYTES = 2 * 1024
+ARTIFACTS_MAX_ITEMS = 64
+CONFIG_REF_FIELD_MAX_CHARS = 256
+
+DEFAULT_TOOL_PAGE_LIMIT = 50
+MIN_TOOL_PAGE_LIMIT = 1
+MAX_TOOL_PAGE_LIMIT = 200
+
+SUBMIT_BODY_MAX_BYTES = 64 * 1024
+INPUT_BODY_MAX_BYTES = 320 * 1024
+
+CANCEL_STATES = ("aborted", "settled", "already_placed")
+INPUT_KINDS = ("approve", "reject", "message", "result", "error", "custom")
+INPUT_MESSAGE_MODES = ("steer", "followUp", "reject")
+PENDING_KINDS = ("tool_approval", "clarification", "subagent_call", "event", "custom")
+TOOL_KINDS = ("model", "nested", "handoff")
+TOOL_STATUSES = (
+    "pending",
+    "running",
+    "sleeping",
+    "waiting",
+    "done",
+    "error",
+    "blocked",
+    "interrupted",
+    "aborted",
+    "unavailable",
+)
+TERMINAL_STATUSES = ("done", "unanswered")
+SUBMISSION_STATUSES = ("queued", "placed", "done", "unanswered")
+RUN_STATES = ("running", "waiting", "interrupted")
+
+_AGGREGATE_ID_PATTERN = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_ARTIFACT_FIELDS = {"uri", "mediaType", "name", "size", "digest"}
+_RUN_USAGE_FIELDS = {
+    "model",
+    "inputTokens",
+    "outputTokens",
+    "cachedInputTokens",
+    "reasoningTokens",
+    "requests",
+}
+
+
+def is_plain_object(value: Any) -> bool:
+    return isinstance(value, dict)
+
+
+def has_own(record: dict[str, Any], key: str) -> bool:
+    return key in record
+
+
+def is_non_empty_string(value: Any) -> bool:
+    return isinstance(value, str) and len(value) > 0
+
+
+def is_non_negative_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def code_point_len(value: str) -> int:
+    """Count Unicode code points (matching the control plane's rune count)."""
+
+    return len(value)
+
+
+def utf8_len(value: str) -> int:
+    return len(value.encode("utf-8"))
+
+
+def json_dumps_compact(value: Any) -> str:
+    """Serialize strict JSON compactly (the same shape used for byte bounds/digests)."""
+
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
+def json_loads_strict(text: str) -> Any:
+    """Parse strict JSON, rejecting NaN/Infinity like ``JSON.parse``."""
+
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def is_valid_aggregate_id(value: Any) -> bool:
+    return isinstance(value, str) and _AGGREGATE_ID_PATTERN.fullmatch(value) is not None
+
+
+def pending_arguments_max_bytes(kind: str) -> int:
+    return PENDING_SUBAGENT_ARGUMENTS_MAX_BYTES if kind == "subagent_call" else PENDING_ARGUMENTS_MAX_BYTES
+
+
+def stable_stringify(value: Any) -> str:
+    """Deterministic JSON with sorted object keys (used for idempotency digests)."""
+
+    if value is None or not isinstance(value, (dict, list)):
+        return json_dumps_compact(value)
+    if isinstance(value, list):
+        return "[" + ",".join(stable_stringify(item) for item in value) + "]"
+    keys = sorted(value.keys())
+    return "{" + ",".join(
+        f"{json_dumps_compact(key)}:{stable_stringify(value[key])}" for key in keys
+    ) + "}"
+
+
+def input_digest(target: Optional[str], kind: str, payload: Any) -> str:
+    """Digest of ``(target, kind, payload)`` used for ``/input`` idempotency receipts."""
+
+    canonical = stable_stringify({"target": target, "kind": kind, "payload": payload})
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------
+# Wire dataclasses
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class ConfigRef:
+    revisionId: str
+    digest: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"revisionId": self.revisionId, "digest": self.digest}
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "ConfigRef":
+        return cls(revisionId=value["revisionId"], digest=value["digest"])
+
+
+@dataclass
+class RunUsage:
+    model: str
+    inputTokens: int | float
+    outputTokens: int | float
+    cachedInputTokens: int | float | None = None
+    reasoningTokens: int | float | None = None
+    requests: int | float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "model": self.model,
+            "inputTokens": self.inputTokens,
+            "outputTokens": self.outputTokens,
+        }
+        if self.cachedInputTokens is not None:
+            out["cachedInputTokens"] = self.cachedInputTokens
+        if self.reasoningTokens is not None:
+            out["reasoningTokens"] = self.reasoningTokens
+        if self.requests is not None:
+            out["requests"] = self.requests
+        return out
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "RunUsage":
+        return cls(
+            model=value["model"],
+            inputTokens=value["inputTokens"],
+            outputTokens=value["outputTokens"],
+            cachedInputTokens=value.get("cachedInputTokens"),
+            reasoningTokens=value.get("reasoningTokens"),
+            requests=value.get("requests"),
+        )
+
+
+@dataclass
+class ArtifactRef:
+    uri: str
+    mediaType: str | None = None
+    name: str | None = None
+    size: int | float | None = None
+    digest: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"uri": self.uri}
+        if self.mediaType is not None:
+            out["mediaType"] = self.mediaType
+        if self.name is not None:
+            out["name"] = self.name
+        if self.size is not None:
+            out["size"] = self.size
+        if self.digest is not None:
+            out["digest"] = self.digest
+        return out
+
+
+@dataclass
+class AgentIdentity:
+    id: str
+    name: str
+    handoffFrom: str | None = None
+    instructionsSummary: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "name": self.name}
+        if self.handoffFrom is not None:
+            out["handoffFrom"] = self.handoffFrom
+        if self.instructionsSummary is not None:
+            out["instructionsSummary"] = self.instructionsSummary
+        return out
+
+
+@dataclass
+class PendingInput:
+    id: str
+    kind: str
+    callId: str | None
+    name: str
+    arguments: ProtocolObject
+    createdAt: int
+    expiresAt: int | None = None
+    summary: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "callId": self.callId,
+            "name": self.name,
+            "arguments": self.arguments,
+            "createdAt": self.createdAt,
+            "expiresAt": self.expiresAt,
+        }
+        if self.summary is not None:
+            out["summary"] = self.summary
+        return out
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "PendingInput":
+        return cls(
+            id=value["id"],
+            kind=value["kind"],
+            callId=value.get("callId"),
+            name=value["name"],
+            arguments=value.get("arguments", {}),
+            createdAt=value["createdAt"],
+            expiresAt=value.get("expiresAt"),
+            summary=value.get("summary"),
+        )
+
+
+@dataclass
+class ToolCallDiagnostic:
+    severity: str
+    message: str
+    code: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"severity": self.severity, "message": self.message}
+        if self.code is not None:
+            out["code"] = self.code
+        return out
+
+
+@dataclass
+class ToolCallRecord:
+    callId: str
+    name: str
+    kind: str = "model"
+    parentCallId: str | None = None
+    status: str = "done"
+    isError: bool = False
+    error: str | None = None
+    arguments: ProtocolObject = field(default_factory=dict)
+    output: list[ProtocolObject] = field(default_factory=list)
+    diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    startedAt: int = 0
+    endedAt: int | None = None
+    durationMs: int | None = None
+    truncated: bool = False
+    details: Any = None
+    structuredOutput: Any = None
+    usage: ProtocolObject | None = None
+    originalBytes: int | None = None
+    adapter: dict[str, Any] | None = None
+    agent: AgentIdentity | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "callId": self.callId,
+            "name": self.name,
+            "kind": self.kind,
+            "parentCallId": self.parentCallId,
+            "status": self.status,
+            "isError": self.isError,
+            "error": self.error,
+            "arguments": self.arguments,
+            "output": self.output,
+            "diagnostics": self.diagnostics,
+            "startedAt": self.startedAt,
+            "endedAt": self.endedAt,
+            "durationMs": self.durationMs,
+            "truncated": self.truncated,
+        }
+        if self.details is not None:
+            out["details"] = self.details
+        if self.structuredOutput is not None:
+            out["structuredOutput"] = self.structuredOutput
+        if self.usage is not None:
+            out["usage"] = self.usage
+        if self.originalBytes is not None:
+            out["originalBytes"] = self.originalBytes
+        if self.adapter is not None:
+            out["adapter"] = self.adapter
+        if self.agent is not None:
+            out["agent"] = self.agent.to_dict()
+        return out
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "ToolCallRecord":
+        agent = value.get("agent")
+        return cls(
+            callId=value["callId"],
+            name=value["name"],
+            kind=value.get("kind", "model"),
+            parentCallId=value.get("parentCallId"),
+            status=value.get("status", "done"),
+            isError=bool(value.get("isError", False)),
+            error=value.get("error"),
+            arguments=value.get("arguments") or {},
+            output=value.get("output") or [],
+            diagnostics=value.get("diagnostics") or [],
+            startedAt=value.get("startedAt", 0),
+            endedAt=value.get("endedAt"),
+            durationMs=value.get("durationMs"),
+            truncated=bool(value.get("truncated", False)),
+            details=value.get("details"),
+            structuredOutput=value.get("structuredOutput"),
+            usage=value.get("usage"),
+            originalBytes=value.get("originalBytes"),
+            adapter=value.get("adapter"),
+            agent=AgentIdentity(
+                id=agent["id"],
+                name=agent["name"],
+                handoffFrom=agent.get("handoffFrom"),
+                instructionsSummary=agent.get("instructionsSummary"),
+            ) if isinstance(agent, dict) else None,
+        )
+
+
+@dataclass
+class ToolCallPage:
+    tools: list[dict[str, Any]]
+    nextCursor: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"tools": self.tools, "nextCursor": self.nextCursor}
+
+
+@dataclass
+class ProgressSnapshot:
+    seq: int
+    submissionId: int
+    state: str
+    thinking: str
+    text: str
+    tools: list[dict[str, Any]]
+    updatedAt: str
+    pendingInputs: list[dict[str, Any]] | None = None
+    usage: list[dict[str, Any]] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "seq": self.seq,
+            "submissionId": self.submissionId,
+            "state": self.state,
+            "thinking": self.thinking,
+            "text": self.text,
+            "tools": self.tools,
+            "updatedAt": self.updatedAt,
+        }
+        if self.pendingInputs:
+            out["pendingInputs"] = self.pendingInputs
+        if self.usage:
+            out["usage"] = self.usage
+        return out
+
+
+@dataclass
+class SubmissionRecord:
+    submissionId: int
+    status: str
+    answer: Any = None
+    reason: str | None = None
+    state: str | None = None
+    pendingInputs: list[dict[str, Any]] | None = None
+    usage: list[dict[str, Any]] | None = None
+    config: dict[str, str] | None = None
+    requestId: str | None = None
+    aggregateId: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "submissionId": self.submissionId,
+            "status": self.status,
+            "answer": self.answer,
+        }
+        if self.reason is not None:
+            out["reason"] = self.reason
+        # v2 §4.1: `state` and `pendingInputs` are only exposed for non-terminal submissions.
+        if self.state is not None and self.status not in TERMINAL_STATUSES:
+            out["state"] = self.state
+        if self.pendingInputs and self.status not in TERMINAL_STATUSES:
+            out["pendingInputs"] = self.pendingInputs
+        if self.usage:
+            out["usage"] = self.usage
+        if self.config is not None:
+            out["config"] = self.config
+        if self.requestId is not None:
+            out["requestId"] = self.requestId
+        if self.aggregateId is not None:
+            out["aggregateId"] = self.aggregateId
+        # Decision L: GET never exposes top-level artifacts.
+        out.pop("artifacts", None)
+        return out
+
+
+@dataclass
+class SubmitRequest:
+    requestId: str
+    prompt: str
+    aggregateId: str = DEFAULT_AGGREGATE_ID
+    config: ConfigRef | None = None
+
+
+@dataclass
+class CancelRequest:
+    reason: str | None = None
+
+
+@dataclass
+class CancelResult:
+    state: str
+
+
+@dataclass
+class InputRequest:
+    idempotencyKey: str
+    kind: str
+    payload: Any
+    target: str | None = None
+
+    def digest(self) -> str:
+        return input_digest(self.target, self.kind, self.payload)
+
+
+@dataclass
+class InputResult:
+    inputId: str
+    createdSubmissionId: int | None = None
+
+
+@dataclass
+class Capabilities:
+    harness: str
+    features: dict[str, Any]
+    protocolVersion: str = PROTOCOL_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "protocolVersion": self.protocolVersion,
+            "harness": self.harness,
+            "features": dict(self.features),
+        }
+
+
+# ---------------------------------------------------------------------------------------------
+# Capabilities
+# ---------------------------------------------------------------------------------------------
+
+# Every key the v1 TCK requires in `features`. Unimplemented capabilities are honest
+# `false`/`"none"` until an adapter overrides them.
+V1_FEATURE_DEFAULTS: dict[str, Any] = {
+    "toolCallArguments": "none",
+    "toolCallDetails": "none",
+    "toolCallOutput": "none",
+    "nestedToolCalls": False,
+    "toolCallHistory": False,
+    "toolCallPagination": False,
+    "toolCallFullOutput": "none",
+    "thinking": False,
+    "images": False,
+    "usage": False,
+    "cancel": False,
+    "suspend": False,
+    "durableResume": False,
+}
+
+
+def build_capabilities(
+    harness: str,
+    features: dict[str, Any] | None = None,
+    *,
+    protocol_version: str = PROTOCOL_VERSION,
+) -> Capabilities:
+    """Build a capabilities document with every required v1 key present.
+
+    ``features`` is merged over :data:`V1_FEATURE_DEFAULTS`; optional v2 keys are
+    included only when the adapter explicitly supplies them.
+    """
+
+    merged = dict(V1_FEATURE_DEFAULTS)
+    if features:
+        merged.update(features)
+    return Capabilities(harness=harness, features=merged, protocolVersion=protocol_version)
+
+
+# ---------------------------------------------------------------------------------------------
+# Request validation (strict JSON bodies)
+# ---------------------------------------------------------------------------------------------
+
+
+def parse_submit_request(parsed: Any) -> SubmitRequest:
+    if not is_plain_object(parsed):
+        raise HttpError(400, "Invalid request body")
+    request_id = parsed.get("requestId")
+    prompt = parsed.get("prompt")
+    if (
+        not isinstance(request_id, str)
+        or request_id.strip() == ""
+        or len(request_id) > 200
+        or not isinstance(prompt, str)
+        or prompt.strip() == ""
+    ):
+        raise HttpError(400, "requestId (1–200 chars) and prompt are required")
+    aggregate_id = parsed.get("aggregateId", DEFAULT_AGGREGATE_ID)
+    if not is_valid_aggregate_id(aggregate_id):
+        raise HttpError(400, "invalid aggregateId")
+    config: ConfigRef | None = None
+    if "config" in parsed:
+        config = parse_config_ref(parsed["config"])
+    # Unknown top-level fields are ignored for v1 additive tolerance.
+    return SubmitRequest(
+        requestId=request_id,
+        prompt=prompt,
+        aggregateId=aggregate_id,
+        config=config,
+    )
+
+
+def parse_config_ref(value: Any) -> ConfigRef:
+    if not is_plain_object(value):
+        raise HttpError(400, "config must be an object")
+    for key in value:
+        if key not in ("revisionId", "digest"):
+            raise HttpError(400, f"Unknown config field: {key}")
+    fields: dict[str, str] = {}
+    for name in ("revisionId", "digest"):
+        field_value = value.get(name)
+        if not isinstance(field_value, str) or field_value.strip() == "":
+            raise HttpError(400, f"config.{name} must be a non-empty string")
+        if code_point_len(field_value) > CONFIG_REF_FIELD_MAX_CHARS:
+            raise HttpError(
+                400,
+                f"config.{name} must be at most {CONFIG_REF_FIELD_MAX_CHARS} characters",
+            )
+        fields[name] = field_value
+    return ConfigRef(revisionId=fields["revisionId"], digest=fields["digest"])
+
+
+def parse_cancel_request(text: str) -> CancelRequest:
+    if text == "":
+        return CancelRequest()
+    try:
+        parsed = json_loads_strict(text)
+    except (ValueError, TypeError):
+        raise HttpError(400, "Invalid JSON") from None
+    if not is_plain_object(parsed):
+        raise HttpError(400, "Invalid cancel request")
+    for key in parsed:
+        if key != "reason":
+            raise HttpError(400, f"Unknown field: {key}")
+    if "reason" not in parsed:
+        return CancelRequest()
+    reason = parsed["reason"]
+    if not isinstance(reason, str):
+        raise HttpError(400, "reason must be a string")
+    if code_point_len(reason) > CANCEL_REASON_MAX_CHARS:
+        raise HttpError(
+            400,
+            f"reason must be at most {CANCEL_REASON_MAX_CHARS} characters",
+        )
+    return CancelRequest(reason=reason)
+
+
+def validate_result_usage(usage: Any) -> list[dict[str, Any]]:
+    if not isinstance(usage, list):
+        raise HttpError(400, "payload.usage must be an array")
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(usage):
+        context = f"payload.usage[{index}]"
+        if not is_plain_object(item):
+            raise HttpError(400, f"{context} must be an object")
+        for key in item:
+            if key not in _RUN_USAGE_FIELDS:
+                raise HttpError(400, f"Unknown {context} field: {key}")
+        if not isinstance(item.get("model"), str):
+            raise HttpError(400, f"{context}.model must be a string")
+        for field_name in ("inputTokens", "outputTokens"):
+            if not is_non_negative_number(item.get(field_name)):
+                raise HttpError(
+                    400,
+                    f"{context}.{field_name} must be a non-negative number",
+                )
+        for field_name in ("cachedInputTokens", "reasoningTokens", "requests"):
+            if field_name in item and not is_non_negative_number(item[field_name]):
+                raise HttpError(
+                    400,
+                    f"{context}.{field_name} must be a non-negative number",
+                )
+        entry: dict[str, Any] = {
+            "model": item["model"],
+            "inputTokens": item["inputTokens"],
+            "outputTokens": item["outputTokens"],
+        }
+        for field_name in ("cachedInputTokens", "reasoningTokens", "requests"):
+            if field_name in item:
+                entry[field_name] = item[field_name]
+        normalized.append(entry)
+    return normalized
+
+
+def validate_artifacts(
+    value: Any,
+    context: str = "artifacts",
+    *,
+    allow_unknown_fields: bool = False,
+) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+    """Validate §7.2 artifact references. Returns ``(refs, error)``."""
+
+    if not isinstance(value, list):
+        return None, f"{context} must be an array"
+    if len(value) > ARTIFACTS_MAX_ITEMS:
+        return None, f"{context} must contain at most {ARTIFACTS_MAX_ITEMS} items"
+    artifacts: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        path = f"{context}[{index}]"
+        if not is_plain_object(item):
+            return None, f"{path} must be an object"
+        if not allow_unknown_fields:
+            for key in item:
+                if key not in _ARTIFACT_FIELDS:
+                    return None, f"Unknown {path} field: {key}"
+        uri = item.get("uri")
+        if not isinstance(uri, str) or uri == "":
+            return None, f"{path}.uri must be a non-empty string"
+        for field_name in ("mediaType", "name", "digest"):
+            if (
+                field_name in item
+                and not isinstance(item[field_name], str)
+                and not allow_unknown_fields
+            ):
+                return None, f"{path}.{field_name} must be a string"
+        if (
+            "size" in item
+            and not is_non_negative_number(item["size"])
+            and not allow_unknown_fields
+        ):
+            return None, f"{path}.size must be a non-negative number"
+        ref: dict[str, Any] = {"uri": uri}
+        for field_name in ("mediaType", "name", "digest"):
+            if isinstance(item.get(field_name), str):
+                ref[field_name] = item[field_name]
+        if is_non_negative_number(item.get("size")):
+            ref["size"] = item["size"]
+        try:
+            serialized = json_dumps_compact(ref)
+        except (ValueError, TypeError):
+            return None, f"{path} must be JSON-serializable"
+        if utf8_len(serialized) > ARTIFACT_REF_MAX_BYTES:
+            return None, f"{path} exceeds {ARTIFACT_REF_MAX_BYTES} bytes when serialized"
+        artifacts.append(ref)
+    return artifacts, None
+
+
+def normalize_call_agent_arguments(
+    arguments: Any,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Validate/normalize ``call_agent`` arguments per §4.5/§7.2.
+
+    Extra item fields inside ``arguments.artifacts`` are dropped rather than failing
+    the tool call; other fixed-schema bounds are checked by the adapter/tool layer.
+    """
+
+    if not is_plain_object(arguments) or "artifacts" not in arguments:
+        return None, None
+    checked, error = validate_artifacts(
+        arguments["artifacts"],
+        "artifacts",
+        allow_unknown_fields=True,
+    )
+    if error is not None:
+        return None, error
+    normalized = dict(arguments)
+    normalized["artifacts"] = checked or []
+    return normalized, None
+
+
+def validate_input_payload(kind: str, payload: Any) -> Any:
+    """Validate one §4.2/§6 ``payload`` by kind and return the normalized payload."""
+
+    if kind == "custom":
+        return payload
+    if not is_plain_object(payload):
+        raise HttpError(400, f"payload for {kind} must be an object")
+
+    def reject_unknown(allowed: tuple[str, ...]) -> None:
+        for key in payload:
+            if key not in allowed:
+                raise HttpError(400, f"Unknown payload field: {key}")
+
+    if kind == "approve":
+        reject_unknown(("arguments",))
+        if "arguments" in payload and not is_plain_object(payload["arguments"]):
+            raise HttpError(400, "payload.arguments must be an object")
+        return dict(payload)
+    if kind == "reject":
+        reject_unknown(("reason",))
+        if "reason" in payload and not isinstance(payload["reason"], str):
+            raise HttpError(400, "payload.reason must be a string")
+        return dict(payload)
+    if kind == "message":
+        reject_unknown(("text", "mode"))
+        if not is_non_empty_string(payload.get("text")):
+            raise HttpError(400, "payload.text must be a non-empty string")
+        normalized = dict(payload)
+        if "mode" in payload:
+            if payload["mode"] not in INPUT_MESSAGE_MODES:
+                raise HttpError(400, "payload.mode must be one of steer, followUp, reject")
+        else:
+            # §4.2/§6: omitted mode normalizes to "followUp" before computing the digest.
+            normalized["mode"] = "followUp"
+        return normalized
+    if kind == "result":
+        reject_unknown(("output", "usage", "artifacts"))
+        if "output" not in payload:
+            raise HttpError(400, "payload.output is required")
+        normalized = dict(payload)
+        if "usage" in payload:
+            normalized["usage"] = validate_result_usage(payload["usage"])
+        if "artifacts" in payload:
+            checked, error = validate_artifacts(payload["artifacts"], "payload.artifacts")
+            if error is not None:
+                raise HttpError(400, error)
+            normalized["artifacts"] = checked or []
+        return normalized
+    if kind == "error":
+        reject_unknown(("code", "message"))
+        if not is_non_empty_string(payload.get("code")):
+            raise HttpError(400, "payload.code must be a non-empty string")
+        if not isinstance(payload.get("message"), str):
+            raise HttpError(400, "payload.message must be a string")
+        return dict(payload)
+    raise HttpError(400, "Invalid input kind")
+
+
+def parse_input_request(parsed: Any) -> InputRequest:
+    """Validate a §4.2 ``/input`` body (already parsed JSON) and normalize it."""
+
+    if not is_plain_object(parsed):
+        raise HttpError(400, "Invalid input request")
+    for key in parsed:
+        if key not in ("idempotencyKey", "kind", "target", "payload"):
+            raise HttpError(400, f"Unknown input request field: {key}")
+
+    idempotency_key = parsed.get("idempotencyKey")
+    if not is_non_empty_string(idempotency_key) or idempotency_key.strip() == "":
+        raise HttpError(400, "idempotencyKey must be a non-empty string")
+    if code_point_len(idempotency_key) > IDEMPOTENCY_KEY_MAX_CHARS:
+        raise HttpError(
+            400,
+            f"idempotencyKey must be at most {IDEMPOTENCY_KEY_MAX_CHARS} characters",
+        )
+    kind = parsed.get("kind")
+    if not isinstance(kind, str) or kind not in INPUT_KINDS:
+        raise HttpError(400, "Invalid input kind")
+
+    target_required = kind != "message"
+    target: str | None = None
+    if "target" in parsed:
+        if not is_non_empty_string(parsed["target"]):
+            raise HttpError(400, "target must be a non-empty string")
+        target = parsed["target"]
+    elif target_required:
+        raise HttpError(400, f"target is required for kind {kind}")
+
+    if "payload" not in parsed:
+        raise HttpError(400, "payload is required")
+    payload = validate_input_payload(kind, parsed["payload"])
+    try:
+        serialized = json_dumps_compact(payload)
+    except (ValueError, TypeError):
+        raise HttpError(400, "payload is required") from None
+    if utf8_len(serialized) > INPUT_PAYLOAD_MAX_BYTES:
+        raise HttpError(413, "payload exceeds 256 KiB")
+
+    return InputRequest(
+        idempotencyKey=idempotency_key,
+        kind=kind,
+        target=target,
+        payload=payload,
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Tool history pagination cursor
+# ---------------------------------------------------------------------------------------------
+
+
+def encode_tool_cursor(started_at: int | None, call_id: str) -> str:
+    payload = json_dumps_compact({"v": 1, "startedAt": started_at, "callId": call_id})
+    encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+    return encoded.rstrip("=")
+
+
+def decode_tool_cursor(cursor: str) -> Optional[dict[str, Any]]:
+    if not isinstance(cursor, str) or cursor == "":
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]+", cursor) is None:
+        return None
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json_loads_strict(raw.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error):
+        return None
+    if not is_plain_object(parsed) or parsed.get("v") != 1:
+        return None
+    started_at = parsed.get("startedAt")
+    call_id = parsed.get("callId")
+    if started_at is not None and (
+        not isinstance(started_at, int) or isinstance(started_at, bool)
+    ):
+        return None
+    if not is_non_empty_string(call_id):
+        return None
+    return {"startedAt": started_at, "callId": call_id}
+
+
+def _tool_sort_key(index: int, record: dict[str, Any]) -> tuple[int, int, str, int]:
+    started_at = record.get("startedAt")
+    call_id = str(record.get("callId", ""))
+    if isinstance(started_at, int) and not isinstance(started_at, bool):
+        return (0, started_at, call_id, index)
+    return (1, 0, call_id, index)
+
+
+def _tool_cursor_key(record: dict[str, Any]) -> tuple[int, int, str]:
+    started_at = record.get("startedAt")
+    call_id = str(record.get("callId", ""))
+    if isinstance(started_at, int) and not isinstance(started_at, bool):
+        return (0, started_at, call_id)
+    return (1, 0, call_id)
+
+
+def paginate_tool_records(
+    records: list[dict[str, Any]],
+    limit: int,
+    cursor: str | None = None,
+) -> ToolCallPage:
+    """Stable keyset pagination ordered by ``startedAt`` (unset sorts last by write order)."""
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < MIN_TOOL_PAGE_LIMIT or limit > MAX_TOOL_PAGE_LIMIT:
+        raise HttpError(
+            400,
+            f"limit must be an integer between {MIN_TOOL_PAGE_LIMIT} and {MAX_TOOL_PAGE_LIMIT}",
+        )
+    indexed = list(enumerate(records))
+    indexed.sort(key=lambda pair: _tool_sort_key(pair[0], pair[1]))
+    if cursor is not None:
+        decoded = decode_tool_cursor(cursor)
+        if decoded is None:
+            raise HttpError(400, "invalid cursor")
+        cursor_key = (
+            (0, decoded["startedAt"], decoded["callId"])
+            if decoded["startedAt"] is not None
+            else (1, 0, decoded["callId"])
+        )
+        indexed = [
+            pair for pair in indexed if _tool_cursor_key(pair[1]) > cursor_key
+        ]
+    page_pairs = indexed[:limit]
+    remaining = len(indexed) > limit
+    page = [pair[1] for pair in page_pairs]
+    next_cursor = None
+    if remaining and page:
+        last = page[-1]
+        started_at = last.get("startedAt")
+        next_cursor = encode_tool_cursor(
+            started_at if isinstance(started_at, int) and not isinstance(started_at, bool) else None,
+            str(last.get("callId", "")),
+        )
+    return ToolCallPage(tools=page, nextCursor=next_cursor)
+
+
+def run_state_for(pending_count: int, tools: list[dict[str, Any]]) -> str:
+    """v2 §4.1: interrupted iff there is pending input and no executing tool."""
+
+    if pending_count > 0:
+        executing = any(
+            tool.get("status") in ("pending", "running") for tool in tools
+        )
+        return "running" if executing else "interrupted"
+    return "running"

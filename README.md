@@ -13,6 +13,7 @@ Enterprise-grade, high-availability managed Agent runtime: durable execution on
 | [`runtime/`](runtime/README.md) | Agent runtime (TypeScript): `pi-durable` Harness + `pg-storage` inside a Substrate Actor, shared external PostgreSQL, calling AgentGateway through `pi-ai` |
 | [`console/`](console/README.md) | Platform operator console (Vite + React): operating and debugging the control plane for the platform team |
 | [`studio/`](studio/README.md) | End-user Agent workspace (Vite + React + Node BFF + PostgreSQL) with Dex OIDC terminal-user login |
+| [`sdk/python/`](sdk/python/README.md) | Python SDK for building Vela Runtime Protocol v1/v2 adapters (standard library only) |
 
 `console/` and `studio/` are separate frontends with different audiences: `console/` is the
 platform operator / debugging surface, while `studio/` is the end-user Agent workspace.
