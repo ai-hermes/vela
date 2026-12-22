@@ -52,10 +52,13 @@ type InputRequest struct {
 }
 
 // InputResult is the 202 {"submissionId","inputId","accepted":true} response.
+// CreatedSubmissionID is the optional v2 §6 field for a no-target message that
+// created a separately trackable submission.
 type InputResult struct {
-	SubmissionID int64  `json:"submissionId"`
-	InputID      string `json:"inputId"`
-	Accepted     bool   `json:"accepted"`
+	SubmissionID        int64  `json:"submissionId"`
+	InputID             string `json:"inputId"`
+	Accepted            bool   `json:"accepted"`
+	CreatedSubmissionID *int64 `json:"createdSubmissionId,omitempty"`
 }
 
 // InputRuntime is the optional runtime capability behind

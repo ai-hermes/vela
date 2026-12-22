@@ -15,6 +15,7 @@ const waitColumns = `id, tenant_id, agent_id, subject_type, request_uuid, subjec
        deadline_at, resolution_kind, resolution_source, resolution, resolution_key,
        resolution_hash, resolved_by, child_request_id, delivery_attempts,
        next_attempt_at, claim_gen, lease_owner, lease_expires_at, last_error,
+       last_rejection, last_rejection_status,
        created_at, updated_at, resolved_at, accepted_at, cleared_at`
 
 func scanWait(row interface{ Scan(...any) error }) (VelaRequestWait, error) {
@@ -25,7 +26,7 @@ func scanWait(row interface{ Scan(...any) error }) (VelaRequestWait, error) {
 		&i.State, &i.DeadlineAt, &i.ResolutionKind, &i.ResolutionSource, &i.Resolution,
 		&i.ResolutionKey, &i.ResolutionHash, &i.ResolvedBy, &i.ChildRequestID,
 		&i.DeliveryAttempts, &i.NextAttemptAt, &i.ClaimGen, &i.LeaseOwner,
-		&i.LeaseExpiresAt, &i.LastError, &i.CreatedAt, &i.UpdatedAt, &i.ResolvedAt,
+		&i.LeaseExpiresAt, &i.LastError, &i.LastRejection, &i.LastRejectionStatus, &i.CreatedAt, &i.UpdatedAt, &i.ResolvedAt,
 		&i.AcceptedAt, &i.ClearedAt,
 	)
 	return i, err
@@ -50,7 +51,7 @@ SET state = 'delivering',
     updated_at = clock_timestamp()
 FROM due
 WHERE w.id = due.id
-RETURNING w.id, w.tenant_id, w.agent_id, w.subject_type, w.request_uuid, w.subject_ref, w.submission_id, w.pending_id, w.kind, w.name, w.call_id, w.display, w.route, w.state, w.deadline_at, w.resolution_kind, w.resolution_source, w.resolution, w.resolution_key, w.resolution_hash, w.resolved_by, w.child_request_id, w.delivery_attempts, w.next_attempt_at, w.claim_gen, w.lease_owner, w.lease_expires_at, w.last_error, w.created_at, w.updated_at, w.resolved_at, w.accepted_at, w.cleared_at`
+RETURNING w.id, w.tenant_id, w.agent_id, w.subject_type, w.request_uuid, w.subject_ref, w.submission_id, w.pending_id, w.kind, w.name, w.call_id, w.display, w.route, w.state, w.deadline_at, w.resolution_kind, w.resolution_source, w.resolution, w.resolution_key, w.resolution_hash, w.resolved_by, w.child_request_id, w.delivery_attempts, w.next_attempt_at, w.claim_gen, w.lease_owner, w.lease_expires_at, w.last_error, w.last_rejection, w.last_rejection_status, w.created_at, w.updated_at, w.resolved_at, w.accepted_at, w.cleared_at`
 
 func (q *Queries) ClaimDueWaits(ctx context.Context, owner string, leaseMicros int64, limit int32) ([]VelaRequestWait, error) {
 	rows, err := q.db.Query(ctx, claimDueWaits, owner, limit, leaseMicros)
@@ -130,6 +131,8 @@ UPDATE vela.request_waits
 SET state = 'void',
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     delivery_attempts = delivery_attempts + 1,
     last_error = $3,

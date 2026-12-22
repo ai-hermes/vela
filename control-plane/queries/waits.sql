@@ -19,6 +19,8 @@ UPDATE vela.request_waits
 SET state = 'void',
     resolution_source = 'runtime',
     resolution = NULL,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
@@ -31,6 +33,8 @@ WHERE request_uuid = $1 AND subject_type = 'submission_input'
 UPDATE vela.request_waits
 SET resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE request_uuid = $1 AND subject_type = 'submission_input'
@@ -53,6 +57,8 @@ SET state = 'accepted',
     lease_owner = NULL,
     lease_expires_at = NULL,
     last_error = NULL,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     updated_at = clock_timestamp()
 WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
 RETURNING request_uuid;
@@ -73,6 +79,8 @@ SET state = 'resolved',
     resolution_key = $6,
     resolution_hash = $7,
     resolved_by = $8,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     resolved_at = clock_timestamp(),
     updated_at = clock_timestamp(),
     next_attempt_at = clock_timestamp()
@@ -84,6 +92,8 @@ SET state = 'void',
     resolution_source = $2,
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE id = $1 AND state IN ('open', 'resolved', 'delivering');
@@ -93,6 +103,8 @@ UPDATE vela.request_waits
 SET state = CASE WHEN state IN ('open', 'resolved', 'delivering') THEN 'void' ELSE state END,
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE id = $1 AND cleared_at IS NULL;
@@ -102,7 +114,7 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submiss
        pending_id, kind, name, call_id, display, route, state, deadline_at,
        resolution_kind, resolution_source, resolution, resolution_key, resolution_hash,
        resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen,
-       lease_owner, lease_expires_at, last_error, created_at, updated_at, resolved_at,
+       lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status, created_at, updated_at, resolved_at,
        accepted_at, cleared_at
 FROM vela.request_waits
 WHERE id = $1;
@@ -112,7 +124,7 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submiss
        pending_id, kind, name, call_id, display, route, state, deadline_at,
        resolution_kind, resolution_source, resolution, resolution_key, resolution_hash,
        resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen,
-       lease_owner, lease_expires_at, last_error, created_at, updated_at, resolved_at,
+       lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status, created_at, updated_at, resolved_at,
        accepted_at, cleared_at
 FROM vela.request_waits
 WHERE request_uuid = $1 AND resolution_key = $2;
@@ -139,6 +151,8 @@ UPDATE vela.request_waits
 SET state = CASE WHEN state IN ('open', 'resolved', 'delivering') THEN 'void' ELSE state END,
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     updated_at = clock_timestamp()
 WHERE request_uuid = $1 AND cleared_at IS NULL;
@@ -150,6 +164,8 @@ SET state = 'resolved',
     resolution_source = 'subagent',
     resolution = $3,
     resolved_by = $4,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     resolved_at = clock_timestamp(),
     updated_at = clock_timestamp(),
     next_attempt_at = clock_timestamp()
@@ -198,7 +214,7 @@ SET state = 'delivering',
     updated_at = clock_timestamp()
 FROM due
 WHERE w.id = due.id
-RETURNING w.id, w.tenant_id, w.agent_id, w.subject_type, w.request_uuid, w.subject_ref, w.submission_id, w.pending_id, w.kind, w.name, w.call_id, w.display, w.route, w.state, w.deadline_at, w.resolution_kind, w.resolution_source, w.resolution, w.resolution_key, w.resolution_hash, w.resolved_by, w.child_request_id, w.delivery_attempts, w.next_attempt_at, w.claim_gen, w.lease_owner, w.lease_expires_at, w.last_error, w.created_at, w.updated_at, w.resolved_at, w.accepted_at, w.cleared_at;
+RETURNING w.id, w.tenant_id, w.agent_id, w.subject_type, w.request_uuid, w.subject_ref, w.submission_id, w.pending_id, w.kind, w.name, w.call_id, w.display, w.route, w.state, w.deadline_at, w.resolution_kind, w.resolution_source, w.resolution, w.resolution_key, w.resolution_hash, w.resolved_by, w.child_request_id, w.delivery_attempts, w.next_attempt_at, w.claim_gen, w.lease_owner, w.lease_expires_at, w.last_error, w.last_rejection, w.last_rejection_status, w.created_at, w.updated_at, w.resolved_at, w.accepted_at, w.cleared_at;
 
 -- name: RetryWaitDelivery :execrows
 UPDATE vela.request_waits
@@ -226,6 +242,8 @@ UPDATE vela.request_waits
 SET state = 'void',
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
+    last_rejection = NULL,
+    last_rejection_status = NULL,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
     delivery_attempts = delivery_attempts + 1,
     last_error = $3,
@@ -298,3 +316,65 @@ SET cancel_accepted_at = COALESCE(cancel_accepted_at, clock_timestamp()),
     cancel_next_attempt_at = NULL
 WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
   AND cancel_requested_at IS NOT NULL;
+
+-- name: GetSubmissionWaitByPending :one
+SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submission_id,
+       pending_id, kind, name, call_id, display, route, state, deadline_at,
+       resolution_kind, resolution_source, resolution, resolution_key, resolution_hash,
+       resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen,
+       lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status,
+       created_at, updated_at, resolved_at, accepted_at, cleared_at
+FROM vela.request_waits
+WHERE tenant_id = $1 AND request_uuid = $2 AND pending_id = $3
+  AND subject_type = 'submission_input'
+FOR UPDATE;
+
+-- name: ClaimWaitByID :one
+UPDATE vela.request_waits
+SET state = 'delivering',
+    claim_gen = claim_gen + 1,
+    lease_owner = $2,
+    lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE id = $1 AND state = 'resolved'
+RETURNING id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submission_id, pending_id, kind, name, call_id, display, route, state, deadline_at, resolution_kind, resolution_source, resolution, resolution_key, resolution_hash, resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen, lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status, created_at, updated_at, resolved_at, accepted_at, cleared_at;
+
+-- name: ReopenWaitUserInput :one
+UPDATE vela.request_waits
+SET state = 'open',
+    resolution_kind = NULL,
+    resolution_source = NULL,
+    resolution = NULL,
+    resolved_at = NULL,
+    next_attempt_at = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_error = $3,
+    last_rejection = $3,
+    last_rejection_status = $2,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND claim_gen = $4 AND state = 'delivering'
+RETURNING request_uuid;
+
+-- name: RequestHasOpenWait :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.request_waits
+    WHERE tenant_id = $1 AND request_uuid = $2 AND state = 'open'
+)::boolean;
+
+-- name: ListOpenSubmissionWaits :many
+SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submission_id,
+       pending_id, kind, name, call_id, display, route, state, deadline_at,
+       resolution_kind, resolution_source, resolution, resolution_key, resolution_hash,
+       resolved_by, child_request_id, delivery_attempts, next_attempt_at, claim_gen,
+       lease_owner, lease_expires_at, last_error, last_rejection, last_rejection_status,
+       created_at, updated_at, resolved_at, accepted_at, cleared_at
+FROM vela.request_waits
+WHERE tenant_id = $1 AND request_uuid = $2
+  AND subject_type = 'submission_input' AND state = 'open'
+ORDER BY created_at, id;
+
+-- name: ListRequestWaiting :many
+SELECT DISTINCT request_uuid
+FROM vela.request_waits
+WHERE tenant_id = $1 AND request_uuid = ANY($2::uuid[]) AND state = 'open';

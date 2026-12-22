@@ -445,3 +445,23 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 - §4.5 / §4.1：`subagent_call` 的 `arguments` 上限放宽到 64 KiB（3.2 Q6）。
 - `api-contract.md`：请求对象 additive 字段 `waiting` / `pendingInputs` / `parentRequestId`；
   新端点 `POST /v1/requests/:id/input`、`POST /v1/events`（Q1）。
+
+
+### 10.3 4.3 实现记录（2026-12-22）
+
+- 租户输入响应统一为 `202 {"requestId":<control-plane request uuid>,"inputId":<id>,"waitId":<wait id, 仅 target>,"accepted":bool}`；
+  `accepted=false` 时附 `"delivery":"queued"`；无 `target` 的 message 若 runtime 创建独立 submission，
+  附 `createdSubmissionId`。`inputId` 对 target wait 为 wait.id，对无 target message 为收据 id（稳定重放）。
+- `pendingInputs[].lastRejection` 为 runtime 拒绝消息字符串；持久化在 `request_waits.last_rejection`
+  （状态码 `last_rejection_status`，供同 key 重放失败响应），在成功受理/清理时清空。
+- 无 `target` 的 `kind:"message"` 不是 wait 解决：迁移 016 新增 `request_input_receipts`
+  作为持久收据 + 队列（`claim_gen` 栅栏，与 wait 投递同一领取/重试语义；runtime 幂等键固定为
+  `cpi:<receipt.id>`）。同 key 同 digest 重放返回同一 `inputId` 与当前状态（accepted 或 queued；
+  被拒则重放存储的 4xx/5xx）；跨表同 key 视为冲突。
+- 立即投递的 `4xx`：`ErrInputInvalid`(400) / `ErrInputTooLarge`(413) 将 wait 从 `delivering`
+  撤销回 `open`，保留 `resolution_key/hash` 失败收据并写入 `lastRejection`；同 key 同 digest 重放
+  该失败响应，不同 digest 为 `409 idempotency key conflict`。后台投递器对带租户收据（`resolution_key/hash`）的 `resolution_source='user'`
+  同类拒绝走同一路径；`timeout`/`subagent`/`event` 等保持 4.4b 永久失败语义。
+- `409` 目标仍存在（无法证明）按 4.4b 可重试处理并返回 `202 delivery:"queued"`；目标已消失则清理
+  wait 并返回 `409 input already resolved`（不写取消意图）。
+- `resolved_by` 记录 bearer API key id 或 console session id；`request.input` 审计不落 payload/参数。

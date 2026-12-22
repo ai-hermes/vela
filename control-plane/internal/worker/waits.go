@@ -79,53 +79,50 @@ type SubmissionInputHandler struct {
 	Resumer  DedicatedResumer
 }
 
-func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.RequestWait, request domain.Request) error {
-	if wait.ResolutionKind == nil || strings.TrimSpace(*wait.ResolutionKind) == "" {
-		return permanentDelivery(fmt.Errorf("wait %s has no resolution kind", wait.ID))
-	}
-	if wait.PendingID == nil || strings.TrimSpace(*wait.PendingID) == "" {
-		return permanentDelivery(fmt.Errorf("wait %s has no pending id", wait.ID))
-	}
+// RuntimeInputHandler delivers an arbitrary runtime /input request through the
+// same resolve/resume/ready path used by submission_input waits.
+type RuntimeInputHandler interface {
+	DeliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error)
+}
+
+// DeliverInput resolves the pinned Actor, resumes a suspended dedicated Actor,
+// waits for readiness, and sends one runtime /input request. It returns the
+// resolved runtime so targeted waits can verify unproven 409 conflicts.
+func (h SubmissionInputHandler) DeliverInput(ctx context.Context, request domain.Request, submissionID int64, input actor.InputRequest) (actor.Runtime, actor.InputResult, error) {
 	if request.Status != "admitted" {
-		return permanentDelivery(fmt.Errorf("wait %s request %s is %s", wait.ID, request.ID, request.Status))
-	}
-	submissionID := int64(0)
-	if request.ActorSubmissionID != nil {
-		submissionID = *request.ActorSubmissionID
-	} else if wait.SubmissionID != nil {
-		submissionID = *wait.SubmissionID
+		return nil, actor.InputResult{}, permanentDelivery(fmt.Errorf("request %s is %s", request.ID, request.Status))
 	}
 	if submissionID <= 0 {
-		return permanentDelivery(fmt.Errorf("wait %s has no actor submission", wait.ID))
+		return nil, actor.InputResult{}, permanentDelivery(fmt.Errorf("request %s has no actor submission", request.ID))
 	}
 	if h.Resolver == nil {
-		return errors.New("wait delivery resolver is not configured")
+		return nil, actor.InputResult{}, errors.New("wait delivery resolver is not configured")
 	}
 	runtime, err := h.Resolver.Resolve(ctx, request)
 	if err != nil {
 		if errors.Is(err, actor.ErrHarnessConflict) {
-			return permanentDelivery(err)
+			return nil, actor.InputResult{}, permanentDelivery(err)
 		}
-		return fmt.Errorf("resolve actor for wait delivery: %w", err)
+		return nil, actor.InputResult{}, fmt.Errorf("resolve actor for wait delivery: %w", err)
 	}
 	dedicated := false
 	aggregateID := request.AggregateID
 	if h.Resumer != nil && h.Store != nil && request.BindingID != uuid.Nil {
 		binding, err := h.Store.GetBinding(ctx, request.BindingID)
 		if err != nil {
-			return fmt.Errorf("load binding for wait delivery: %w", err)
+			return runtime, actor.InputResult{}, fmt.Errorf("load binding for wait delivery: %w", err)
 		}
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
 		if dedicated {
 			if err := h.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
-				return fmt.Errorf("resume dedicated actor for wait delivery: %w", err)
+				return runtime, actor.InputResult{}, fmt.Errorf("resume dedicated actor for wait delivery: %w", err)
 			}
 		}
 	}
 	if readyErr := runtime.Ready(ctx); readyErr != nil {
 		if errors.Is(readyErr, actor.ErrHarnessConflict) {
-			return permanentDelivery(readyErr)
+			return runtime, actor.InputResult{}, permanentDelivery(readyErr)
 		}
 		if dedicated {
 			if recoverErr := h.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, aggregateID); recoverErr == nil {
@@ -136,20 +133,40 @@ func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.Request
 		}
 		if readyErr != nil {
 			if errors.Is(readyErr, actor.ErrHarnessConflict) {
-				return permanentDelivery(readyErr)
+				return runtime, actor.InputResult{}, permanentDelivery(readyErr)
 			}
-			return fmt.Errorf("actor ready for wait delivery: %w", readyErr)
+			return runtime, actor.InputResult{}, fmt.Errorf("actor ready for wait delivery: %w", readyErr)
 		}
 	}
 	inputRuntime, ok := runtime.(actor.InputRuntime)
 	if !ok {
-		return permanentDelivery(fmt.Errorf("%w: resolved runtime does not expose input", actor.ErrInputUnsupported))
+		return runtime, actor.InputResult{}, permanentDelivery(fmt.Errorf("%w: resolved runtime does not expose input", actor.ErrInputUnsupported))
+	}
+	if len(bytes.TrimSpace(input.Payload)) == 0 {
+		input.Payload = json.RawMessage(`{}`)
+	}
+	result, err := inputRuntime.Input(ctx, submissionID, input)
+	return runtime, result, err
+}
+
+func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.RequestWait, request domain.Request) error {
+	if wait.ResolutionKind == nil || strings.TrimSpace(*wait.ResolutionKind) == "" {
+		return permanentDelivery(fmt.Errorf("wait %s has no resolution kind", wait.ID))
+	}
+	if wait.PendingID == nil || strings.TrimSpace(*wait.PendingID) == "" {
+		return permanentDelivery(fmt.Errorf("wait %s has no pending id", wait.ID))
+	}
+	submissionID := int64(0)
+	if request.ActorSubmissionID != nil {
+		submissionID = *request.ActorSubmissionID
+	} else if wait.SubmissionID != nil {
+		submissionID = *wait.SubmissionID
 	}
 	payload := wait.Resolution
 	if len(bytes.TrimSpace(payload)) == 0 {
 		payload = json.RawMessage(`{}`)
 	}
-	_, err = inputRuntime.Input(ctx, submissionID, actor.InputRequest{
+	runtime, _, err := h.DeliverInput(ctx, request, submissionID, actor.InputRequest{
 		IdempotencyKey: "cpw:" + wait.ID.String(),
 		Target:         *wait.PendingID,
 		Kind:           *wait.ResolutionKind,
@@ -158,7 +175,7 @@ func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.Request
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, actor.ErrInputConflict) {
+	if errors.Is(err, actor.ErrInputConflict) && runtime != nil {
 		raw, status, queryErr := runtime.Query(ctx, submissionID)
 		if queryErr != nil {
 			return fmt.Errorf("%w: verify pending after conflict: %v", actor.ErrInputConflict, queryErr)
@@ -197,6 +214,17 @@ type WaitDeliveryStore interface {
 	VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error)
 	ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error)
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
+}
+
+type waitRejectionStore interface {
+	ReopenWaitUserInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
+}
+
+type MessageInputStore interface {
+	ClaimDueMessageInputs(context.Context, string, time.Duration, int) ([]domain.MessageInputClaim, error)
+	AcceptMessageInput(context.Context, uuid.UUID, int64, domain.MessageInputAccept) (bool, error)
+	RejectMessageInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
+	RetryMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 }
 
 type WaitDeliverer struct {
@@ -297,6 +325,21 @@ func (d *WaitDeliverer) Once(ctx context.Context) error {
 			break
 		}
 		d.process(ctx, claims[0])
+	}
+	if messageStore, ok := d.Store.(MessageInputStore); ok {
+		for processed := 0; processed < d.batch(); processed++ {
+			if ctx.Err() != nil {
+				return nil
+			}
+			claims, err := messageStore.ClaimDueMessageInputs(ctx, d.owner(), d.lease(), 1)
+			if err != nil {
+				return err
+			}
+			if len(claims) == 0 {
+				break
+			}
+			d.processMessage(ctx, messageStore, claims[0])
+		}
 	}
 	return nil
 }
@@ -401,6 +444,27 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		metrics.IncWaitDelivery("retry")
 		return
 	}
+	if wait.ResolutionSource != nil && *wait.ResolutionSource == "user" &&
+		wait.ResolutionKey != nil && wait.ResolutionHash != nil {
+		if status, ok := userRejectionStatus(err); ok {
+			if rejectStore, ok := d.Store.(waitRejectionStore); ok {
+				reopened, reopenErr := rejectStore.ReopenWaitUserInput(ctx, wait.ID, claim.ClaimGen, status, runtimeInputErrorMessage(err))
+				if reopenErr != nil {
+					logger.Error("reopen wait after user input rejection", "claim_gen", claim.ClaimGen, "error", reopenErr)
+					return
+				}
+				if !reopened {
+					logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "rejected")
+					return
+				}
+				logger.Warn("user wait input rejected by runtime; wait reopened with lastRejection",
+					"claim_gen", claim.ClaimGen, "status", status, "error", err)
+				d.auditDelivery(wait, "rejected", wait.DeliveryAttempts, audit.ResultFailure)
+				metrics.IncWaitDelivery("rejected")
+				return
+			}
+		}
+	}
 	if isPermanentDeliveryError(err) {
 		attempts := wait.DeliveryAttempts + 1
 		voided, voidErr := d.Store.VoidWaitDelivery(ctx, wait.ID, claim.ClaimGen,
@@ -451,6 +515,196 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		"next_attempt_at", next, "error", err)
 	d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
 	metrics.IncWaitDelivery("retry")
+}
+
+func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputStore, claim domain.MessageInputClaim) {
+	receipt := claim.Receipt
+	logger := d.logger().With(
+		"tenant_id", receipt.TenantID, "agent_id", receipt.AgentID.String(),
+		"request_id", receipt.RequestUUID.String(), "input_id", receipt.ID.String(), "kind", receipt.Kind,
+	)
+	if receipt.DeliveryAttempts >= d.maxAttempts() {
+		lastError := fmt.Sprintf("message delivery lease expired after %d attempts", receipt.DeliveryAttempts)
+		rejected, rejectErr := store.RejectMessageInput(ctx, receipt.ID, claim.ClaimGen, 503, lastError)
+		if rejectErr != nil {
+			logger.Error("reject message after reclaimed lease cap", "claim_gen", claim.ClaimGen, "error", rejectErr)
+			return
+		}
+		if !rejected {
+			logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "rejected")
+			return
+		}
+		d.auditMessageInput(receipt, domain.Request{}, "rejected", audit.ResultFailure, "retry_cap")
+		return
+	}
+	request, err := d.Store.GetRequestByID(ctx, receipt.RequestUUID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			d.rejectMessage(ctx, store, claim, logger, 404, "request not found")
+			return
+		}
+		d.retryMessage(ctx, store, claim, logger, err)
+		return
+	}
+	submissionID := int64(0)
+	if request.ActorSubmissionID != nil {
+		submissionID = *request.ActorSubmissionID
+	}
+	if submissionID <= 0 {
+		d.rejectMessage(ctx, store, claim, logger, 409, "request has not been submitted to an actor")
+		return
+	}
+	handler, ok := d.Handlers["submission_input"]
+	if !ok {
+		d.rejectMessage(ctx, store, claim, logger, 501, "input delivery is not configured")
+		return
+	}
+	runtimeHandler, ok := handler.(RuntimeInputHandler)
+	if !ok {
+		d.rejectMessage(ctx, store, claim, logger, 501, "input delivery is not configured")
+		return
+	}
+	_, result, err := runtimeHandler.DeliverInput(ctx, request, submissionID, actor.InputRequest{
+		IdempotencyKey: "cpi:" + receipt.ID.String(),
+		Kind:           "message",
+		Payload:        receipt.Payload,
+	})
+	if err == nil {
+		accepted, acceptErr := store.AcceptMessageInput(ctx, receipt.ID, claim.ClaimGen, domain.MessageInputAccept{
+			RuntimeInputID: result.InputID, CreatedSubmissionID: result.CreatedSubmissionID,
+		})
+		if acceptErr != nil {
+			logger.Error("mark message accepted", "claim_gen", claim.ClaimGen, "error", acceptErr)
+			return
+		}
+		if !accepted {
+			logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "accepted")
+			return
+		}
+		d.auditMessageInput(receipt, request, "accepted", audit.ResultSuccess, "accepted")
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if status, ok := messageRejectionStatus(err); ok {
+		d.rejectMessage(ctx, store, claim, logger, status, runtimeInputErrorMessage(err))
+		return
+	}
+	d.retryMessage(ctx, store, claim, logger, err)
+}
+
+func (d *WaitDeliverer) rejectMessage(ctx context.Context, store MessageInputStore, claim domain.MessageInputClaim,
+	logger *slog.Logger, status int, message string) {
+	rejected, err := store.RejectMessageInput(ctx, claim.Receipt.ID, claim.ClaimGen, status, message)
+	if err != nil {
+		logger.Error("reject message input", "claim_gen", claim.ClaimGen, "error", err)
+		return
+	}
+	if !rejected {
+		logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "rejected")
+		return
+	}
+	logger.Warn("message input rejected by runtime", "claim_gen", claim.ClaimGen, "status", status, "error", message)
+	d.auditMessageInput(claim.Receipt, domain.Request{}, "rejected", audit.ResultFailure, "rejected")
+}
+
+func (d *WaitDeliverer) retryMessage(ctx context.Context, store MessageInputStore, claim domain.MessageInputClaim,
+	logger *slog.Logger, cause error) {
+	receipt := claim.Receipt
+	attempts := receipt.DeliveryAttempts + 1
+	if attempts >= d.maxAttempts() {
+		d.rejectMessage(ctx, store, claim, logger, 503, runtimeInputErrorMessage(cause))
+		return
+	}
+	next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
+	written, err := store.RetryMessageInput(ctx, receipt.ID, claim.ClaimGen, next, cause.Error())
+	if err != nil {
+		logger.Error("record message input retry", "claim_gen", claim.ClaimGen, "error", err)
+		return
+	}
+	if !written {
+		logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "retry")
+		return
+	}
+	logger.Warn("message delivery deferred", "claim_gen", claim.ClaimGen, "attempts", attempts,
+		"next_attempt_at", next, "error", cause)
+	d.auditMessageInput(receipt, domain.Request{}, "retry", audit.ResultFailure, "retry")
+}
+
+func (d *WaitDeliverer) auditMessageInput(receipt domain.MessageInputReceipt, request domain.Request,
+	result, auditResult, outcome string) {
+	attrs := []any{
+		"tenant_id", receipt.TenantID,
+		"agent_id", receipt.AgentID.String(),
+		"request_id", receipt.RequestUUID.String(),
+		"kind", "message",
+		"source", "user",
+		"result", result,
+		"outcome", outcome,
+	}
+	if request.ActorSubmissionID != nil {
+		attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
+	}
+	if request.HarnessID != "" {
+		attrs = append(attrs, "actor", request.HarnessID)
+	}
+	audit.Log(d.logger(), "request.input", auditResult, attrs...)
+}
+
+func userRejectionStatus(err error) (int, bool) {
+	switch {
+	case errors.Is(err, actor.ErrInputInvalid):
+		return 400, true
+	case errors.Is(err, actor.ErrInputTooLarge):
+		return 413, true
+	default:
+		return 0, false
+	}
+}
+
+func messageRejectionStatus(err error) (int, bool) {
+	switch {
+	case errors.Is(err, actor.ErrInputInvalid):
+		return 400, true
+	case errors.Is(err, actor.ErrInputTooLarge):
+		return 413, true
+	case errors.Is(err, actor.ErrInputUnsupported):
+		return 501, true
+	case errors.Is(err, actor.ErrSubmissionNotFound):
+		return 404, true
+	case errors.Is(err, actor.ErrInputTargetNotFound):
+		return 404, true
+	case errors.Is(err, actor.ErrInputConflict):
+		return 409, true
+	case errors.Is(err, actor.ErrHarnessConflict):
+		return 409, true
+	case isPermanentDeliveryError(err):
+		return 400, true
+	default:
+		return 0, false
+	}
+}
+
+func runtimeInputErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	for _, prefix := range []string{
+		actor.ErrInputInvalid.Error() + ": ",
+		actor.ErrInputTooLarge.Error() + ": ",
+		actor.ErrInputUnsupported.Error() + ": ",
+		actor.ErrInputConflict.Error() + ": ",
+		actor.ErrSubmissionNotFound.Error() + ": ",
+		actor.ErrInputTargetNotFound.Error() + ": ",
+		actor.ErrHarnessConflict.Error() + ": ",
+	} {
+		if strings.HasPrefix(text, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(text, prefix))
+		}
+	}
+	return text
 }
 
 func (d *WaitDeliverer) auditDelivery(wait domain.RequestWait, result string, attempts int, auditResult string) {

@@ -52,6 +52,7 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 		"Error", "Request", "Agent", "Binding", "AggregateBinding", "Tenant", "APIKey",
 		"Answer", "Failure", "Registration", "TenantLoginResponse", "SessionResponse", "Progress",
 		"ToolCallRecord", "ToolHistoryResponse", "CancelRequest", "CancelResponse",
+		"PendingInput", "InputRequest", "InputResponse",
 	} {
 		if _, ok := schemas[schema]; !ok {
 			t.Errorf("missing schema %q", schema)
@@ -93,6 +94,7 @@ func TestOpenAPICoversRouterRoutes(t *testing.T) {
 		"/v1/requests/{id}/tools":               {"get"},
 		"/v1/requests/{id}/capabilities":        {"get"},
 		"/v1/requests/{id}/cancel":              {"post"},
+		"/v1/requests/{id}/input":               {"post"},
 		"/v1/requests/{id}/events":              {"get"},
 		"/admin/v1/tenants":                     {"get", "post"},
 		"/admin/v1/tenants/{tenantId}/api-keys": {"get", "post"},

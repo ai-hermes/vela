@@ -247,6 +247,9 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
 		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
 	}
+	if _, err := q.RejectRequestMessageInputs(ctx, input.ID); err != nil {
+		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
+	}
 	if request.ParentWaitID.Valid {
 		kind, payload, err := parentWaitResolution(input, request)
 		if err != nil {
@@ -731,6 +734,14 @@ func waitFromDB(row db.VelaRequestWait) domain.RequestWait {
 	if row.LastError.Valid {
 		value := row.LastError.String
 		wait.LastError = &value
+	}
+	if row.LastRejection.Valid {
+		value := row.LastRejection.String
+		wait.LastRejection = &value
+	}
+	if row.LastRejectionStatus.Valid {
+		value := int(row.LastRejectionStatus.Int32)
+		wait.LastRejectionStatus = &value
 	}
 	if row.CreatedAt.Valid {
 		wait.CreatedAt = row.CreatedAt.Time

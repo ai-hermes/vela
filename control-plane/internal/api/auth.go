@@ -25,6 +25,7 @@ const (
 	maxCredentialLength    = 512
 	ctxAuthMode            = "vela.authMode"
 	ctxSessionToken        = "vela.sessionToken"
+	ctxResolvedBy          = "vela.resolvedBy"
 	authModeBearer         = "bearer"
 	authModeCookie         = "cookie"
 	auditEventLogin        = "session.login"

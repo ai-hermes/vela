@@ -28,7 +28,7 @@ type httpFlusher interface {
 }
 
 func (s *sseStream) writeRequest(id string, request domain.Request) error {
-	data, err := json.Marshal(presentRequest(request, false))
+	data, err := json.Marshal(presentRequestOptions(request, false, true))
 	if err != nil {
 		return err
 	}

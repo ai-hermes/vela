@@ -13,7 +13,7 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, origin, parent_request_id
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -45,12 +45,14 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.CancelNextAttemptAt,
 		&i.CancelClaimGen,
 		&i.CancelAcceptedAt,
+		&i.Origin,
+		&i.ParentRequestID,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
 `
@@ -82,6 +84,8 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.AggregateID,
 		&i.DispatchAttempts,
 		&i.DispatchNextAttemptAt,
+		&i.Origin,
+		&i.ParentRequestID,
 	)
 	return i, err
 }
@@ -105,7 +109,7 @@ func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (Ge
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -136,6 +140,8 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.AggregateID,
 		&i.DispatchAttempts,
 		&i.DispatchNextAttemptAt,
+		&i.Origin,
+		&i.ParentRequestID,
 	)
 	return i, err
 }
@@ -236,7 +242,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
 FROM vela.agent_requests
 WHERE tenant_id = $1
   AND agent_id = COALESCE($2::uuid, agent_id)
@@ -295,6 +301,8 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]V
 			&i.AggregateID,
 			&i.DispatchAttempts,
 			&i.DispatchNextAttemptAt,
+			&i.Origin,
+			&i.ParentRequestID,
 		); err != nil {
 			return nil, err
 		}
