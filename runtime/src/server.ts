@@ -32,6 +32,7 @@ import {
   type InputRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
+import { projectArtifactsForResponse, validateArtifacts } from "./artifacts.js";
 import { workspaceRoot } from "./config.js";
 
 const token = process.env.VELA_API_TOKEN;
@@ -248,26 +249,6 @@ function validateResultUsage(usage: unknown): void {
   });
 }
 
-function validateArtifacts(artifacts: unknown): void {
-  if (!Array.isArray(artifacts)) throw new HttpError(400, "payload.artifacts must be an array");
-  artifacts.forEach((item, index) => {
-    const context = `payload.artifacts[${index}]`;
-    if (!isPlainObject(item)) throw new HttpError(400, `${context} must be an object`);
-    rejectUnknownFields(item, ["uri", "mediaType", "name", "size", "digest"], context);
-    if (!isNonEmptyString(item.uri)) {
-      throw new HttpError(400, `${context}.uri must be a non-empty string`);
-    }
-    for (const field of ["mediaType", "name", "digest"] as const) {
-      if (item[field] !== undefined && typeof item[field] !== "string") {
-        throw new HttpError(400, `${context}.${field} must be a string`);
-      }
-    }
-    if (item.size !== undefined && !isNonNegativeNumber(item.size)) {
-      throw new HttpError(400, `${context}.size must be a non-negative number`);
-    }
-  });
-}
-
 function validateInputPayload(kind: InputKind, payload: unknown): unknown {
   if (kind === "custom") return payload;
   if (!isPlainObject(payload)) {
@@ -300,7 +281,10 @@ function validateInputPayload(kind: InputKind, payload: unknown): unknown {
       rejectUnknownFields(payload, ["output", "usage", "artifacts"], "payload");
       if (!hasOwn(payload, "output")) throw new HttpError(400, "payload.output is required");
       if (payload.usage !== undefined) validateResultUsage(payload.usage);
-      if (payload.artifacts !== undefined) validateArtifacts(payload.artifacts);
+      if (payload.artifacts !== undefined) {
+        const checked = validateArtifacts(payload.artifacts, "payload.artifacts");
+        if (checked.error !== undefined) throw new HttpError(400, checked.error);
+      }
       return payload;
     case "error":
       rejectUnknownFields(payload, ["code", "message"], "payload");
@@ -462,9 +446,13 @@ const server = createServer(async (req, res) => {
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
-        const record = await readyAdapter().status(id);
+        const adapter = readyAdapter();
+        const record = await adapter.status(id);
         if (!record) throw new HttpError(404, "Unknown submission");
-        result = record;
+        result = projectArtifactsForResponse(
+          record as Record<string, unknown>,
+          adapter.capabilities().features.artifacts === true,
+        );
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/stream$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");

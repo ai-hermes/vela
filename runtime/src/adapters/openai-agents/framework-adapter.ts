@@ -30,6 +30,7 @@ import {
   createOpenAIHarnessAdapter as createOpenAISpikeHarnessAdapter,
 } from "./adapter.js";
 import { resolveDurablePending } from "./config.js";
+import { validatedArtifacts } from "../../artifacts.js";
 import {
   OPENAI_HARNESS,
   type AdapterHealth,
@@ -122,6 +123,8 @@ export function frameworkSubmissionView(
 ): FrameworkSubmission {
   const config = record.config === undefined ? {} : { config: record.config };
   const usage = record.usage === undefined ? {} : { usage: record.usage };
+  const storedArtifacts = validatedArtifacts(record.artifacts);
+  const artifacts = storedArtifacts === undefined ? {} : { artifacts: storedArtifacts };
   const pendingInputs = (record as SubmissionRecord & { pendingInputs?: PendingInput[] }).pendingInputs;
   const pending = pendingInputs === undefined || pendingInputs.length === 0 ? {} : { pendingInputs };
   const recordState = (record as SubmissionRecord & { state?: "running" | "waiting" | "interrupted" }).state;
@@ -141,6 +144,7 @@ export function frameworkSubmissionView(
       },
       ...config,
       ...usage,
+      ...artifacts,
     };
   }
   if (record.status === "running" || (record.status === "interrupted" && durablePending)) {
@@ -150,6 +154,7 @@ export function frameworkSubmissionView(
       ...config,
       ...state,
       ...pending,
+      ...artifacts,
     };
   }
   return {
@@ -158,6 +163,7 @@ export function frameworkSubmissionView(
     ...(record.error === null ? {} : { reason: record.error }),
     ...config,
     ...usage,
+    ...artifacts,
   };
 }
 

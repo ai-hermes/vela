@@ -20,6 +20,7 @@ import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
   validateConfigRef,
+  type ArtifactRef,
   type CancelRequest,
   type CancelState,
   type ConfigRef,
@@ -49,6 +50,7 @@ import {
   DEFAULT_MESSAGE_MODE,
   messageInputId,
 } from "./pending.js";
+import { validateResultInputArtifacts, validatedArtifacts } from "./artifacts.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
@@ -584,6 +586,19 @@ const SubmissionUsageDoc = defineDocFamily<{ usage: ProtocolJson }, null>({
 });
 
 /**
+ * Latest validated §7.2 artifact refs received for a submission via `/input kind:"result"`.
+ * Exposed on `GET /submissions/:id` when non-empty; refs only (content never stored).
+ */
+const SubmissionArtifactsDoc = defineDocFamily<{ artifacts: ProtocolJson }, null>({
+  kind: "vela.submission-artifacts",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ artifacts: [] }),
+  checkpointWhen: () => true,
+});
+
+/**
  * Aggregate per-model usage from a submission's own `pi.assistant` entries (v2 §7.1). Only
  * counters the provider actually reported are included; unknown optional values stay absent.
  */
@@ -887,6 +902,11 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
+      const storedArtifacts = await h.snapshot(SubmissionArtifactsDoc, String(id), ctx);
+      const artifacts = storedArtifacts === undefined
+        ? undefined
+        : validatedArtifacts(storedArtifacts.artifacts);
+      if (artifacts !== undefined) out.artifacts = artifacts;
       if (record.status === "done" || record.status === "unanswered") {
         // Terminal submissions never expose pending or state; release the derived-pending cache entry.
         invalidatePendingInputs(h, id);
@@ -1110,6 +1130,12 @@ export class AgentRuntime {
       const sub = await h.submission(id as SubmissionId, ctx);
       if (!sub) throw new HttpError(404, "submission not found");
       const record = await sub.status(ctx);
+      let resultArtifacts: ArtifactRef[] | undefined;
+      if (request.kind === "result") {
+        const checked = validateResultInputArtifacts(request.payload);
+        if (checked.error !== undefined) throw new HttpError(400, checked.error);
+        resultArtifacts = checked.artifacts;
+      }
       const digest = pendingInputDigest(request.target, request.kind, request.payload);
       const receiptDoc = await h.snapshot(PendingInputReceiptDoc, String(id), ctx);
       const receipts = receiptDoc?.receipts ?? {};
@@ -1188,6 +1214,10 @@ export class AgentRuntime {
           },
         };
         doc.receipts = nextReceipts;
+        if (resultArtifacts !== undefined && resultArtifacts.length > 0) {
+          const artifactsDoc = await tx.doc(SubmissionArtifactsDoc, String(id), null);
+          artifactsDoc.artifacts = resultArtifacts as unknown as ProtocolJson;
+        }
         return { inputId };
       }, ctx);
       if ("refused" in outcome) {

@@ -431,7 +431,7 @@ real side effects and must be validated against a real model before they are tru
   listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error result, `/input` is
   not exposed (`501`), and `/capabilities` omits those pending fields (keeping
   `cancel:"cooperative"`, `suspend:true`, `durableResume:true`, `runUsage:"final"`,
-  `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
+  `artifacts:true`, `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
   silently enabling or disabling pending behaviour.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
   approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`

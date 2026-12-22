@@ -35,7 +35,7 @@ never imports runtime or adapter source code, so any adapter can be checked with
 
 ## Case groups
 
-Currently implemented (v2 §10.3 items 1–6 and 9):
+Currently implemented (v2 §10.3 items 1–6, 8 and 9):
 
 | File | Group | Coverage |
 | --- | --- | --- |
@@ -46,10 +46,11 @@ Currently implemented (v2 §10.3 items 1–6 and 9):
 | `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/message.test.mjs` | 6 — Input / message (`kind:"message"`) | capability-gated on `features.inputInjection`; when enabled: busy `steer`/`followUp`, busy `reject` 409 without queueing, `createdSubmissionId` returned for busy `followUp` and idle non-terminal new runs (with GET answer/progress visibility), terminal `done`/`unanswered` rejected with 409 (with and without target), omitted-mode/default `followUp` normalization and idempotency replay/conflict, unknown target 404, non-clarification target 400, message without target does not implicitly resolve pending, and approval payloads still work; when absent/false: asserts honest capability and clear `400`/`501` rejection |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
+| `test/fields.test.mjs` | 8 — Reserved fields (`usage`/`config`/`artifacts`) | capability-gated `runUsage` shape on terminal GET (per-model required fields, optional unknown counters omitted, no zero placeholders); `config` echo and duplicate-`requestId` idempotency (no override/409), with an explicit skip for the `verify` branch when only `"echo"` is advertised; `artifacts` validation (`/input kind:"result"` >64 items / >2 KiB item / unknown field / missing uri → 400), valid result refs accepted and exposed on GET, `call_agent` schema + argument artifact validation; runs with `VELA_DURABLE_PENDING=1` in spawned mode so `/input` and `call_agent` are available |
 
-Future groups (7 handoff, 8 reserved fields) will be added as
-`test/*.test.mjs` modules using the same `lib/` helpers, gated on the capabilities declared by
-`/capabilities`.
+Future group 7 (handoff) will be added as a `test/*.test.mjs` module using the same `lib/`
+helpers, gated on the capabilities declared by `/capabilities`. Group 8 runs its spawned targets
+with `VELA_DURABLE_PENDING=1` (the default-off pending capabilities remain covered by groups 1/2/9).
 
 Built-in adapters do not expose a spec-defined tool that produces a `clarification` pending, so
 group 6 covers unknown-target `404` and non-clarification-target `400` validation black-box; the

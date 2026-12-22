@@ -1750,3 +1750,150 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     await rm(stateRoot, { recursive: true, force: true });
   }
 });
+
+test("artifacts: result passthrough, GET exposure, idempotency and call_agent validation", async () => {
+  const marker = `oa-art-${Date.now()}`;
+  const inputArtifacts = [{ uri: `s3://bucket/${marker}/input.txt`, mediaType: "text/plain" }];
+  const resultArtifacts = [{
+    uri: `s3://bucket/${marker}/report.pdf`,
+    mediaType: "application/pdf",
+    name: "report.pdf",
+    size: 1234,
+    digest: "sha256:abc",
+  }];
+  const outputMarker = `result-${marker}`;
+  const mock = await createMockModelServer((call) => {
+    if (call.index === 1) {
+      return {
+        toolCalls: [{
+          id: `call_art_${marker}`,
+          name: "call_agent",
+          arguments: { agent: "analyst", prompt: `make ${marker}`, artifacts: inputArtifacts },
+        }],
+      };
+    }
+    const text = JSON.stringify(call.body.messages ?? []);
+    return {
+      text: text.includes(outputMarker) && text.includes(resultArtifacts[0]!.uri)
+        ? `artifacts-seen-${marker}`
+        : `artifacts-missing-${marker}`,
+    };
+  });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-artifacts-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    assert.equal(adapter.capabilities().features.artifacts, true);
+    await adapter.open();
+    const { submissionId } = await adapter.submit(`artifacts-${marker}`, "produce artifacts");
+    const pending = await waitPending(adapter, submissionId);
+    const target = pending.pendingInputs![0]!;
+    assert.equal(target.kind, "subagent_call");
+    assert.deepEqual(target.arguments, {
+      agent: "analyst",
+      prompt: `make ${marker}`,
+      artifacts: inputArtifacts,
+    });
+    assert.equal("artifacts" in pending, false);
+
+    const invalidPayloads: Array<[string, unknown]> = [
+      ["too-many", Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` }))],
+      ["oversize", [{ uri: `s3://bucket/${"a".repeat(2200)}` }]],
+      ["unknown-field", [{ uri: "s3://bucket/x", extra: true }]],
+      ["missing-uri", [{}]],
+    ];
+    for (const [label, artifacts] of invalidPayloads) {
+      await assert.rejects(
+        () =>
+          adapter.input(submissionId, {
+            idempotencyKey: `invalid-${label}-${marker}`,
+            kind: "result",
+            target: target.id,
+            payload: { output: "x", artifacts: artifacts as never },
+          }),
+        (error: unknown) => {
+          assert.equal((error as { status?: number }).status, 400, label);
+          assert.match((error as Error).message, /artifacts/, label);
+          return true;
+        },
+      );
+    }
+    const stillPending = await adapter.status(submissionId);
+    assert.equal("artifacts" in stillPending, false);
+    assert.deepEqual(stillPending.pendingInputs?.map((item) => item.id), [target.id]);
+
+    const body = {
+      idempotencyKey: `result-${marker}`,
+      kind: "result" as const,
+      target: target.id,
+      payload: { output: { answer: outputMarker }, artifacts: resultArtifacts },
+    };
+    const accepted = await adapter.input(submissionId, body);
+    assert.deepEqual(accepted, { inputId: `in_${target.id}` });
+    assert.deepEqual(await adapter.input(submissionId, body), accepted);
+
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.equal(done.answer, `artifacts-seen-${marker}`);
+    assert.deepEqual(done.artifacts, resultArtifacts);
+    const resumedMessages = JSON.stringify(mock.calls[1]?.body?.messages ?? []);
+    assert.match(resumedMessages, new RegExp(outputMarker));
+    assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
+    const tools = await adapter.toolCalls(submissionId, 50);
+    const toolRecord = tools.tools.find((record) => record.callId === `call_art_${marker}`);
+    assert.ok(toolRecord);
+    assert.match(JSON.stringify(toolRecord.output), new RegExp(resultArtifacts[0]!.uri));
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("invalid call_agent argument artifacts return a tool error without parking", async () => {
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? {
+          toolCalls: [{
+            id: "call_bad_artifacts",
+            name: "call_agent",
+            arguments: {
+              agent: "analyst",
+              prompt: "bad",
+              artifacts: [{ uri: `s3://bucket/${"a".repeat(2200)}` }],
+            },
+          }],
+        }
+      : {
+          text: JSON.stringify(call.body.messages ?? []).includes("invalid_artifacts")
+            ? "bad-artifacts-seen"
+            : "bad-artifacts-missing",
+        },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-bad-artifacts-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit("bad-artifacts", "invalid call_agent artifacts");
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.equal(done.answer, "bad-artifacts-seen");
+    assert.equal("pendingInputs" in done, false);
+    const tools = await adapter.toolCalls(submissionId, 50);
+    const record = tools.tools.find((entry) => entry.callId === "call_bad_artifacts");
+    assert.ok(record);
+    assert.equal(record.isError, true);
+    assert.match(JSON.stringify(record.output), /invalid_artifacts/);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});

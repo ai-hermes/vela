@@ -249,3 +249,77 @@ export function assertAnswerContains(record, expected, label = "submission") {
     `${label}: expected answer to contain ${JSON.stringify(expected)}, got ${JSON.stringify(text).slice(0, 500)}`,
   );
 }
+
+const RUN_USAGE_KEYS = new Set([
+  "model",
+  "inputTokens",
+  "outputTokens",
+  "cachedInputTokens",
+  "reasoningTokens",
+  "requests",
+]);
+const ARTIFACT_KEYS = new Set(["uri", "mediaType", "name", "size", "digest"]);
+
+/** Validate one §7.1 `usage[]` entry. */
+export function assertRunUsageEntry(entry, label = "usage entry") {
+  assert.ok(isPlainObject(entry), `${label}: must be an object`);
+  for (const key of Object.keys(entry)) {
+    assert.ok(RUN_USAGE_KEYS.has(key), `${label}: unknown field ${JSON.stringify(key)}`);
+  }
+  assert.ok(typeof entry.model === "string" && entry.model.length > 0, `${label}: model`);
+  for (const key of ["inputTokens", "outputTokens"]) {
+    assert.ok(
+      typeof entry[key] === "number" && Number.isFinite(entry[key]) && entry[key] >= 0,
+      `${label}: ${key} must be a non-negative number`,
+    );
+  }
+  for (const key of ["cachedInputTokens", "reasoningTokens", "requests"]) {
+    if (Object.hasOwn(entry, key)) {
+      assert.ok(
+        typeof entry[key] === "number" && Number.isFinite(entry[key]) && entry[key] >= 0,
+        `${label}: ${key} must be a non-negative number when present`,
+      );
+    }
+  }
+  // Unknown optional counters are omitted, not filled with zero placeholders.
+  for (const key of ["cachedInputTokens", "reasoningTokens"]) {
+    if (Object.hasOwn(entry, key)) {
+      assert.ok(entry[key] > 0, `${label}: ${key} must not be a zero placeholder`);
+    }
+  }
+}
+
+export function assertRunUsage(list, label = "usage") {
+  assert.ok(Array.isArray(list) && list.length > 0, `${label} must be a non-empty array`);
+  for (const [index, entry] of list.entries()) {
+    assertRunUsageEntry(entry, `${label}[${index}]`);
+  }
+}
+
+/** Validate one §7.2 `ArtifactRef` entry. */
+export function assertArtifactRef(entry, label = "artifact") {
+  assert.ok(isPlainObject(entry), `${label}: must be an object`);
+  for (const key of Object.keys(entry)) {
+    assert.ok(ARTIFACT_KEYS.has(key), `${label}: unknown field ${JSON.stringify(key)}`);
+  }
+  assert.ok(typeof entry.uri === "string" && entry.uri.length > 0, `${label}: uri`);
+  for (const key of ["mediaType", "name", "digest"]) {
+    if (entry[key] !== undefined) {
+      assert.equal(typeof entry[key], "string", `${label}: ${key} must be a string`);
+    }
+  }
+  if (entry.size !== undefined) {
+    assert.ok(
+      typeof entry.size === "number" && Number.isFinite(entry.size) && entry.size >= 0,
+      `${label}: size must be a non-negative number`,
+    );
+  }
+}
+
+export function assertArtifacts(list, label = "artifacts") {
+  assert.ok(Array.isArray(list), `${label} must be an array`);
+  assert.ok(list.length <= 64, `${label} must contain at most 64 items`);
+  for (const [index, entry] of list.entries()) {
+    assertArtifactRef(entry, `${label}[${index}]`);
+  }
+}

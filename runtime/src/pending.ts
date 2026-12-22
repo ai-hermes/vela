@@ -45,6 +45,11 @@ import {
   type ProtocolJson,
   type ProtocolObject,
 } from "./protocol.js";
+import {
+  callAgentArtifactsError,
+  renderResultOutputText,
+  validateResultInputArtifacts,
+} from "./artifacts.js";
 
 /** Signal kind/value for a pending decision, delivered under key `approval` or `resolution`. */
 export const PENDING_INPUT_SIGNAL_NAME = "vela.pending-input";
@@ -180,16 +185,6 @@ function errorResult(code: string, message: string): ToolExecutionResult {
     output: [{ type: "text", text: `${code}: ${message}` }],
     diagnostics: [{ severity: "error", code, message }],
   };
-}
-
-function renderOutput(output: unknown): string {
-  if (typeof output === "string") return output;
-  try {
-    const serialized = JSON.stringify(output);
-    return serialized === undefined ? "null" : serialized;
-  } catch {
-    return String(output);
-  }
 }
 
 function ownerFromLive(live: Readonly<{ run?: { inputs?: readonly number[] } }> | undefined): number | null {
@@ -591,6 +586,12 @@ async function parkForResolution(
       `${pendingKind === "subagent_call" ? CALL_AGENT_TOOL_NAME : WAIT_FOR_EVENT_TOOL_NAME} arguments exceed ${limit} bytes`,
     );
   }
+  if (pendingKind === "subagent_call") {
+    const artifactsError = callAgentArtifactsError(args);
+    if (artifactsError !== undefined) {
+      return errorResult("invalid_artifacts", artifactsError);
+    }
+  }
   const signalState = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION, context);
   if (signalState !== undefined) {
     if (signalState.kind === "expired") return errorResult("expired", "pending input expired");
@@ -600,7 +601,13 @@ async function parkForResolution(
       if (!Object.hasOwn(payload, "output")) {
         return errorResult("invalid_result", "result payload is missing output");
       }
-      return { output: [{ type: "text", text: renderOutput(payload.output) }] };
+      const checked = validateResultInputArtifacts(payload);
+      if (checked.error !== undefined) {
+        return errorResult("invalid_artifacts", checked.error);
+      }
+      return {
+        output: [{ type: "text", text: renderResultOutputText(payload.output, checked.artifacts) }],
+      };
     }
     if (value.kind === "error") {
       const payload = isPlainObject(value.payload) ? value.payload : {};

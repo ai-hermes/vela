@@ -113,6 +113,7 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   suspend: true,
   durableResume: true,
   runUsage: "final",
+  artifacts: true,
   configRevision: "echo",
 };
 

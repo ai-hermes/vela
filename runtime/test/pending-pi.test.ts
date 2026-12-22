@@ -1191,3 +1191,122 @@ test("message input: receipt and createdSubmissionId survive process restart and
     await actor.stop();
   }
 });
+
+test("artifacts: result passthrough, GET exposure, idempotency and call_agent validation", { timeout: 60000 }, async () => {
+  const marker = randomUUID().slice(0, 8);
+  const inputArtifacts = [{ uri: `s3://bucket/${marker}/input.txt`, mediaType: "text/plain" }];
+  const resultArtifacts = [{
+    uri: `s3://bucket/${marker}/report.pdf`,
+    mediaType: "application/pdf",
+    name: "report.pdf",
+    size: 1234,
+    digest: "sha256:abc",
+  }];
+  const outputMarker = `result-${marker}`;
+  const mock = await scriptedMock([
+    {
+      toolCalls: [{
+        id: `call_art_${marker}`,
+        name: "call_agent",
+        arguments: { agent: "analyst", prompt: `make ${marker}`, artifacts: inputArtifacts },
+      }],
+    },
+    (call) => {
+      const text = allText(call.body);
+      return {
+        text: text.includes(outputMarker) && text.includes(resultArtifacts[0]!.uri)
+          ? `artifacts-seen-${marker}`
+          : `artifacts-missing-${marker}`,
+      };
+    },
+    {
+      toolCalls: [{
+        id: `bad_art_${marker}`,
+        name: "call_agent",
+        arguments: {
+          agent: "analyst",
+          prompt: "bad artifacts",
+          artifacts: [{ uri: `s3://bucket/${"a".repeat(2200)}` }],
+        },
+      }],
+    },
+    (call) => ({
+      text: allText(call.body).includes("invalid_artifacts")
+        ? `bad-artifacts-seen-${marker}`
+        : `bad-artifacts-missing-${marker}`,
+    }),
+  ]);
+  const actor = await launch(`artifacts-${marker}`, mock.url);
+  try {
+    const caps = await actor.api("/capabilities");
+    assert.equal(caps.features.artifacts, true);
+
+    const submitted = await actor.api("/submissions", {
+      requestId: `artifacts-${marker}`,
+      prompt: "produce artifacts",
+    }, 202);
+    const pendingRecord = await actor.waitPending(submitted.submissionId);
+    const pending = pendingRecord.pendingInputs[0];
+    assert.equal(pending.kind, "subagent_call");
+    assert.deepEqual(pending.arguments, {
+      agent: "analyst",
+      prompt: `make ${marker}`,
+      artifacts: inputArtifacts,
+    });
+    assert.equal("artifacts" in pendingRecord, false);
+
+    const invalidPayloads = [
+      ["too-many", Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` }))],
+      ["oversize", [{ uri: `s3://bucket/${"a".repeat(2200)}` }]],
+      ["unknown-field", [{ uri: "s3://bucket/x", extra: true }]],
+      ["missing-uri", [{}]],
+    ] as const;
+    for (const [label, artifacts] of invalidPayloads) {
+      const error = await actor.api(`/submissions/${submitted.submissionId}/input`, {
+        idempotencyKey: `invalid-${label}-${marker}`,
+        kind: "result",
+        target: pending.id,
+        payload: { output: "x", artifacts },
+      }, 400);
+      assert.match(error.error, /artifacts/, label);
+    }
+    assert.deepEqual(
+      (await actor.api(`/submissions/${submitted.submissionId}`)).pendingInputs[0].id,
+      pending.id,
+    );
+
+    const body = {
+      idempotencyKey: `result-${marker}`,
+      kind: "result",
+      target: pending.id,
+      payload: { output: { answer: outputMarker }, artifacts: resultArtifacts },
+    };
+    const accepted = await actor.api(`/submissions/${submitted.submissionId}/input`, body, 202);
+    assert.equal(accepted.inputId, `in_${pending.id}`);
+    assert.deepEqual(await actor.api(`/submissions/${submitted.submissionId}/input`, body, 202), accepted);
+
+    const done = await actor.waitDone(submitted.submissionId);
+    assert.equal(done.status, "done");
+    assert.match(allText(done), new RegExp(`artifacts-seen-${marker}`));
+    assert.deepEqual(done.artifacts, resultArtifacts);
+    const resumedMessages = allText(mock.calls[1]?.body?.messages);
+    assert.match(resumedMessages, new RegExp(outputMarker));
+    assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
+    const tools = (await actor.api(`/submissions/${submitted.submissionId}/tools?limit=50`)).tools;
+    const toolRecord = tools.find((record: any) => record.callId === `call_art_${marker}`);
+    assert.ok(toolRecord);
+    assert.match(allText(toolRecord.output), new RegExp(resultArtifacts[0]!.uri));
+
+    // Invalid artifacts in call_agent arguments return a tool error and do not park.
+    const bad = await actor.api("/submissions", {
+      requestId: `bad-artifacts-${marker}`,
+      prompt: "invalid call_agent artifacts",
+    }, 202);
+    const badDone = await actor.waitDone(bad.submissionId);
+    assert.equal("pendingInputs" in badDone, false);
+    assert.match(allText(badDone), new RegExp(`bad-artifacts-seen-${marker}`));
+  } finally {
+    await actor.stop();
+    await mock.close();
+  }
+});

@@ -190,6 +190,7 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       suspend: true,
       durableResume: true,
       runUsage: "final",
+      artifacts: true,
       configRevision: "echo",
     });
   } finally {

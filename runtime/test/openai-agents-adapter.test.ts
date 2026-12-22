@@ -45,6 +45,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     suspend: true,
     durableResume: true,
     runUsage: "final",
+    artifacts: true,
     configRevision: "echo",
   });
 });
