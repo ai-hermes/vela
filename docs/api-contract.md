@@ -409,6 +409,91 @@ tenant HTTP request **never synchronously wakes a sleeping/suspended Actor**.
 For a no-target message that created a separate submission, the accepted
 response may include `createdSubmissionId` (v2 §6).
 
+**Policy Hook gate (`docs/policy-hooks.md`)**: after request/body/kind
+validation, receipt/pending replay checks, and target wait/request validation
+(guaranteed 404/409/400 inputs do not call the hook), the control plane runs
+the most-specific enabled policy hook for `event:"request.input"` (agent hook
+then tenant default; no hook = unchanged). The hook request body carries safe
+metadata plus the control-plane-computed `permissionDelta` (`kind`, `target`,
+target pending `kind`/name/safe summary, `overrides`; never raw
+arguments/payload). Hook responses are strictly
+`{decision:"allow"|"deny"|"pending", reason?}`; response-side permission
+widenings are rejected. Receipt-first replay of an already accepted/rejected
+input and replay of an active pending decision (including the resolved-allow
+window before its continuation receipt exists) do **not** re-run hooks.
+
+- Hook `deny` → `403 {"error":"input denied by policy","reason":"<sanitized reason>"}`
+  **and a permanent `403` rejected receipt** so retries of the same
+  `idempotencyKey` replay the same `403` without re-running the hook; no wait
+  mutation and no runtime call.
+- Hook `allow` → normal input flow (`permissionDelta` is request context only).
+- Hook `pending` → creates a `policy_decision` wait blocking the input and
+  returns `202`:
+
+```json
+{
+  "requestId": "<request uuid>",
+  "inputId": "<stable input id>",
+  "waitId": "<policy decision wait id>",
+  "accepted": false,
+  "delivery": "pending",
+  "status": "pending",
+  "policyDecisionId": "<action id>",
+  "deadlineAt": "<RFC3339>"
+}
+```
+
+  `inputId` is stable across pending → allow replay for the same
+  `idempotencyKey`: the original target `submission_input` wait id for targeted
+  inputs, or the policy action id (also used as the continuation message
+  receipt id) for a no-target message. `waitId` is the policy wait while
+  pending and the target wait after an allow continuation. The original target
+  wait stays `open`, no input receipt is written, and `policy_decision` waits
+  do not appear in `pendingInputs` (request `waiting`/list waiting only reflect
+  open `submission_input` waits).
+- Hook failure (timeout, network, blocked/private address, non-2xx, malformed
+  response, unknown decision, secret unavailable, invalid url) is always
+  fail-closed: `503 {"error":"policy evaluation failed"}`, **no receipt**,
+  no wait/runtime changes; the same key may be retried. There is no
+  fail-open fallback.
+- Audit event `request.policy` (safe metadata only, never payload/arguments/secret)
+  and metrics `vela_policy_evaluations_total{result}` /
+  `vela_policy_decisions_total{decision}` are recorded.
+
+### New: policy decision callback (`POST /v1/policy-decisions/:id`)
+
+Authenticated by the pending decision's hook secret, **not** by platform admin
+token/cookie. Required headers:
+
+- `X-Vela-Policy-Timestamp`: current UTC Unix seconds; enforced ±300s replay
+  window.
+- `X-Vela-Policy-Signature`: `v1=<hex(HMAC-SHA256(secret, timestamp + "." + id
+  + "." + rawBody))>`.
+
+The decision id is resolved within the hook's own tenant and must belong to
+that hook (unknown/cross-tenant/cross-hook → `404`; invalid/missing signature
+or stale timestamp → `401`). Path `id` is the `policyDecisionId` from the
+pending input `202` response. Strict JSON body (≤64 KiB):
+
+```json
+{ "decision": "allow", "reason": "optional" }
+```
+
+- `decision`: `"allow" | "deny"`; response-side `permissionDelta` or any other
+  unknown field → `400` (wait stays open).
+- First-writer-wins against concurrent callbacks and the timeout scanner;
+  already resolved → `409 {"error":"policy decision already resolved"}`.
+- Success `200 {"id","policyDecisionId","waitId","requestId","decision","state":"resolved","reason"?}`.
+  On `allow` the stored input action is continued through the existing
+  target-wait/message delivery paths (queued receipt, claim fences preserved);
+  on `deny` the action is rejected with a `403` rejected receipt so retries of
+  the original idempotency key replay `403` without re-running hooks. Pending
+  timeout always resolves as `deny` (never `allow`). Continuation failure
+  rejects only the intercepted input (`503` rejected receipt), voids the
+  policy wait and clears its resolution, and never sets request cancel intent
+  or settles the user request. Completed `policy_decision` waits are cleared
+  (resolution/display) and do not alter request runtime observation state.
+
 When the pinned Actor is already ready, the control plane makes one bounded
 delivery attempt (using a detached write-back context so a client disconnect
 cannot leave the wait in `delivering` until lease expiry):
@@ -529,6 +614,41 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
+
+### New: policy hooks (admin only)
+
+Per-agent and tenant-default policy hooks for `event:"request.input"` (full
+protocol, webhook headers/signature, request-body `permissionDelta`,
+pending/callback, secret key rotation and egress semantics in
+`docs/policy-hooks.md`):
+
+| Method / path | Behavior |
+| --- | --- |
+| `POST /admin/v1/tenants/:tenantId/policy-hooks` | Create hook; `201 {"hook":PolicyHook}`. Body `{agentId?, url, enabled?, events?, timeoutMs?, secret}`; `secret` is required and non-empty. `agentId` omitted/null = tenant default. |
+| `GET /admin/v1/tenants/:tenantId/policy-hooks` | `{"hooks":[PolicyHook]}` (secrets redacted). |
+| `GET /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | `{"hook":PolicyHook}`; unknown/cross-tenant `404`. |
+| `PATCH /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | Partial update; omit `secret` to preserve, non-empty string replaces (encrypted with current key version); `secret:null`/empty rejected `400`; `200 {"hook":PolicyHook}`. |
+| `DELETE /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | `204`. |
+| `POST /admin/v1/tenants/:tenantId/policy-hooks/:hookId/test` | Sends signed `event:"policy.test"` webhook via the same https-only, dial-time IP-filtered, no-redirect/no-proxy client; `200 {"ok":bool,"decision"?,"reason"?,"statusCode"?,"error"?}` with only safe low-cardinality fields. |
+
+`PolicyHook` response: `{id, tenantId, agentId?, url, enabled, events, timeoutMs,
+hasSecret, createdAt, updatedAt}` — plaintext secret is never returned or
+logged. Validation: URL must be `https` without userinfo (≤2048; plaintext
+http rejected); `events` non-empty subset of `["request.input"]`; `timeoutMs`
+100..30000 (default 3000); `secret` 1..512 bytes required. There is no
+Unused credential references and fail-open policies are not part of the schema.
+Outbound egress rejects private/loopback/
+link-local/unspecified/multicast/shared IPs at dial time after DNS resolution
+unless the host is explicitly listed in `CONTROL_POLICY_ALLOWLIST`, never
+follows redirects, never inherits proxy env vars, and caps responses at 64 KiB.
+Secret encryption requires an independent 32-byte key in
+`CONTROL_POLICY_SECRET_KEY` (optional base64/hex; when absent API starts normally,
+hook creation returns 503 and existing hooks fail closed; malformed values are a
+startup config error); `CONTROL_POLICY_SECRET_KEY_PREVIOUS` and
+`CONTROL_POLICY_SECRET_KEY_VERSION` support rotation with stored
+`secret_key_version`. Duplicate hook for the same `(tenant, agent-or-default)`
+scope → `409`; unknown/cross-tenant tenant or agent → `404`. Resolution order
+is agent-specific enabled hook first, then tenant default; no hook = unchanged.
 
 ### New: Agent isolation policy (admin only)
 

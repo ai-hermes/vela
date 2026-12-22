@@ -244,12 +244,21 @@ func (h SubmissionInputHandler) deliver(ctx context.Context, wait domain.Request
 
 // NewResolutionHandlers registers the handlers implemented in this batch and
 // explicit unsupported placeholders for future subject types.
-func NewResolutionHandlers(store BindingGetter, resolver actor.RequestResolver, resumer DedicatedResumer) ResolutionHandlers {
-	return ResolutionHandlers{
+func NewResolutionHandlers(store BindingGetter, resolver actor.RequestResolver, resumer DedicatedResumer, logger ...*slog.Logger) ResolutionHandlers {
+	var log *slog.Logger
+	if len(logger) > 0 {
+		log = logger[0]
+	}
+	handlers := ResolutionHandlers{
 		"submission_input": SubmissionInputHandler{Store: store, Resolver: resolver, Resumer: resumer},
 		"config_revision":  UnsupportedResolutionHandler{SubjectType: "config_revision"},
-		"policy_decision":  UnsupportedResolutionHandler{SubjectType: "policy_decision"},
 	}
+	if policyStore, ok := store.(PolicyDecisionStore); ok {
+		handlers["policy_decision"] = PolicyDecisionHandler{Store: policyStore, Logger: log}
+	} else {
+		handlers["policy_decision"] = UnsupportedResolutionHandler{SubjectType: "policy_decision"}
+	}
+	return handlers
 }
 
 type WaitDeliveryStore interface {
@@ -265,6 +274,39 @@ type WaitDeliveryStore interface {
 
 type waitRejectionStore interface {
 	ReopenWaitUserInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
+}
+
+// PolicyWaitFailureStore is the policy-specific failure path: reject only the
+// intercepted input and void its policy_decision wait without recording
+// request cancel intent (waits design §5.5).
+type PolicyWaitFailureStore interface {
+	VoidPolicyDecisionDelivery(context.Context, uuid.UUID, int64, int, string) (bool, error)
+}
+
+func (d *WaitDeliverer) failPolicyWait(ctx context.Context, wait domain.RequestWait, claimGen int64,
+	status int, lastError string, logger *slog.Logger) bool {
+	if wait.SubjectType != "policy_decision" {
+		return false
+	}
+	store, ok := d.Store.(PolicyWaitFailureStore)
+	if !ok {
+		logger.Error("policy decision failure store is unavailable", "claim_gen", claimGen)
+		return true
+	}
+	voided, err := store.VoidPolicyDecisionDelivery(ctx, wait.ID, claimGen, status, lastError)
+	if err != nil {
+		logger.Error("void policy decision delivery", "claim_gen", claimGen, "error", err)
+		return true
+	}
+	if !voided {
+		logger.Info("stale wait claim result ignored", "claim_gen", claimGen, "result", "rejected")
+		return true
+	}
+	logger.Warn("policy decision continuation failed; intercepted input rejected without cancelling request",
+		"claim_gen", claimGen, "attempts", wait.DeliveryAttempts, "status", status, "error", lastError)
+	d.auditDelivery(wait, "rejected", wait.DeliveryAttempts, audit.ResultFailure)
+	metrics.IncWaitDelivery("rejected")
+	return true
 }
 
 type MessageInputStore interface {
@@ -400,6 +442,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	)
 	if wait.DeliveryAttempts >= d.maxAttempts() {
 		lastError := fmt.Sprintf("wait delivery lease expired after %d attempts", wait.DeliveryAttempts)
+		if d.failPolicyWait(ctx, wait, claim.ClaimGen, http.StatusServiceUnavailable, lastError, logger) {
+			return
+		}
 		voided, voidErr := d.Store.VoidWaitDelivery(ctx, wait.ID, claim.ClaimGen,
 			lastError, "wait_delivery_failed")
 		if voidErr != nil {
@@ -474,6 +519,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	failure := ClassifyInputError(err)
 	switch failure.Class {
 	case InputFailureTargetGone:
+		if d.failPolicyWait(ctx, wait, claim.ClaimGen, http.StatusServiceUnavailable, err.Error(), logger) {
+			return
+		}
 		attempts := wait.DeliveryAttempts + 1
 		cleared, clearErr := d.Store.ClearWaitDelivery(ctx, wait.ID, claim.ClaimGen, err.Error())
 		if clearErr != nil {
@@ -511,6 +559,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		metrics.IncWaitDelivery("retry")
 		return
 	case InputFailureShape:
+		if d.failPolicyWait(ctx, wait, claim.ClaimGen, http.StatusServiceUnavailable, err.Error(), logger) {
+			return
+		}
 		if wait.ResolutionSource != nil && *wait.ResolutionSource == "user" &&
 			wait.ResolutionKey != nil && wait.ResolutionHash != nil {
 			if rejectStore, ok := d.Store.(waitRejectionStore); ok {
@@ -532,6 +583,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		}
 		fallthrough
 	case InputFailurePermanent:
+		if d.failPolicyWait(ctx, wait, claim.ClaimGen, http.StatusServiceUnavailable, err.Error(), logger) {
+			return
+		}
 		attempts := wait.DeliveryAttempts + 1
 		voided, voidErr := d.Store.VoidWaitDeliveryStatus(ctx, wait.ID, claim.ClaimGen,
 			failure.Status, failure.Message, "wait_delivery_failed")
@@ -551,6 +605,9 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	default:
 		attempts := wait.DeliveryAttempts + 1
 		if attempts >= d.maxAttempts() {
+			if d.failPolicyWait(ctx, wait, claim.ClaimGen, http.StatusServiceUnavailable, err.Error(), logger) {
+				return
+			}
 			voided, voidErr := d.Store.VoidWaitDeliveryStatus(ctx, wait.ID, claim.ClaimGen,
 				http.StatusServiceUnavailable, err.Error(), "wait_delivery_failed")
 			if voidErr != nil {

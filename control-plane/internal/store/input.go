@@ -83,6 +83,28 @@ func replayInputReceipt(row db.InputReceipt, requestHash string) (domain.TenantI
 	return domain.TenantInputResult{Replay: true, Receipt: inputReceiptFromDB(row)}, nil
 }
 
+// LookupInputReceipt performs the receipt-first check before policy hooks or
+// wait state validation. It returns found=false when no receipt exists.
+func (s *Store) LookupInputReceipt(ctx context.Context, tenantID string, requestUUID uuid.UUID, idempotencyKey, requestHash string) (domain.TenantInputResult, bool, error) {
+	row, err := s.queries.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
+		RequestUUID: requestUUID, IdempotencyKey: idempotencyKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.TenantInputResult{}, false, nil
+	}
+	if err != nil {
+		return domain.TenantInputResult{}, false, fmt.Errorf("lookup tenant input receipt: %w", err)
+	}
+	if row.TenantID != tenantID {
+		return domain.TenantInputResult{}, false, nil
+	}
+	replay, err := replayInputReceipt(row, requestHash)
+	if err != nil {
+		return domain.TenantInputResult{}, false, err
+	}
+	return replay, true, nil
+}
+
 // ResolveTenantInput performs receipt-first tenant input resolution for a
 // targeted submission_input wait. The request row is locked first; receipt
 // lookup happens before any wait state check, and open->resolved plus the
@@ -91,9 +113,13 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 	if params.IdempotencyKey == "" {
 		return domain.TenantInputResult{}, errors.New("idempotency key is required")
 	}
-	micros, err := leaseMicros(params.Lease)
-	if err != nil {
-		return domain.TenantInputResult{}, err
+	var micros int64
+	if !params.QueueOnly {
+		leaseValue, leaseErr := leaseMicros(params.Lease)
+		if leaseErr != nil {
+			return domain.TenantInputResult{}, leaseErr
+		}
+		micros = leaseValue
 	}
 	if params.Owner == "" {
 		params.Owner = "api-input"
@@ -143,12 +169,19 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 		return domain.TenantInputResult{}, fmt.Errorf("%w: input kind %s does not match pending kind %s",
 			domain.ErrInputKindMismatch, params.Kind, waitRow.Kind)
 	}
-	receiptID := uuid.New()
+	receiptID := params.ReceiptID
+	if receiptID == uuid.Nil {
+		receiptID = uuid.New()
+	}
+	receiptState := "delivering"
+	if params.QueueOnly {
+		receiptState = "queued"
+	}
 	if _, err := q.InsertInputReceipt(ctx, db.InsertInputReceiptParams{
 		ID: receiptID, TenantID: params.TenantID, AgentID: request.AgentID,
 		RequestUUID: params.RequestUUID, WaitID: uuid.NullUUID{UUID: waitRow.ID, Valid: true},
 		IdempotencyKey: params.IdempotencyKey, RequestHash: params.RequestHash,
-		Kind: params.Kind, Payload: params.Payload, State: "delivering",
+		Kind: params.Kind, Payload: params.Payload, State: receiptState,
 	}); err != nil {
 		if isUniqueViolation(err) {
 			existing, lookupErr := q.GetInputReceiptByKey(ctx, db.GetInputReceiptByKeyParams{
@@ -182,6 +215,19 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 	}
 	if rows == 0 {
 		return domain.TenantInputResult{}, domain.ErrInputAlreadyResolved
+	}
+	if params.QueueOnly {
+		if _, err := q.TouchRequestUpdatedAt(ctx, params.RequestUUID); err != nil {
+			return domain.TenantInputResult{}, fmt.Errorf("touch request after wait resolution: %w", err)
+		}
+		resolvedRow, err := q.GetWait(ctx, waitRow.ID)
+		if err != nil {
+			return domain.TenantInputResult{}, fmt.Errorf("load resolved wait: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return domain.TenantInputResult{}, fmt.Errorf("commit tenant input resolution: %w", err)
+		}
+		return domain.TenantInputResult{Wait: waitFromDB(resolvedRow)}, nil
 	}
 	claimRow, err := q.ClaimWaitByID(ctx, waitRow.ID, params.Owner, micros)
 	if err != nil {
@@ -255,9 +301,13 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 	if params.IdempotencyKey == "" {
 		return domain.MessageInputPrepareResult{}, errors.New("idempotency key is required")
 	}
-	micros, err := leaseMicros(params.Lease)
-	if err != nil {
-		return domain.MessageInputPrepareResult{}, err
+	var micros int64
+	if !params.QueueOnly {
+		leaseValue, leaseErr := leaseMicros(params.Lease)
+		if leaseErr != nil {
+			return domain.MessageInputPrepareResult{}, leaseErr
+		}
+		micros = leaseValue
 	}
 	if params.Owner == "" {
 		params.Owner = "api-input"
@@ -297,7 +347,10 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 	default:
 		return domain.MessageInputPrepareResult{}, domain.ErrInputRequestNotAdmitted
 	}
-	id := uuid.New()
+	id := params.ReceiptID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
 	if _, err := q.InsertInputReceipt(ctx, db.InsertInputReceiptParams{
 		ID: id, TenantID: params.TenantID, AgentID: request.AgentID,
 		RequestUUID: params.RequestUUID, IdempotencyKey: params.IdempotencyKey,
@@ -318,7 +371,7 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("insert tenant input receipt: %w", err)
 	}
 	var claimed *db.InputReceipt
-	if request.Status == "admitted" && request.ActorSubmissionID.Valid {
+	if !params.QueueOnly && request.Status == "admitted" && request.ActorSubmissionID.Valid {
 		claimRow, claimErr := q.ClaimMessageInputByID(ctx, id, params.Owner, micros)
 		if claimErr == nil {
 			claimed = &claimRow
@@ -474,6 +527,19 @@ func (s *Store) DeferMessageInput(ctx context.Context, id uuid.UUID, claimGen in
 		return false, fmt.Errorf("commit defer message input %s: %w", id, err)
 	}
 	return rows == 1, nil
+}
+
+// LookupSubmissionWaitForPolicy reads the target submission_input wait for
+// policy input validation before calling a hook. It does not lock or mutate.
+func (s *Store) LookupSubmissionWaitForPolicy(ctx context.Context, tenantID string, requestUUID uuid.UUID, pendingID string) (domain.RequestWait, error) {
+	row, err := s.queries.LookupSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
+		TenantID: tenantID, RequestUUID: requestUUID,
+		PendingID: pgtype.Text{String: pendingID, Valid: true},
+	})
+	if err != nil {
+		return domain.RequestWait{}, err
+	}
+	return waitFromDB(row), nil
 }
 
 // GetRequestWaitView returns the tenant-visible waiting flag and the open

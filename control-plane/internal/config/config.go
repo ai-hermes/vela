@@ -7,28 +7,34 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/policy"
 )
 
 type Config struct {
-	Mode                string
-	ListenAddr          string
-	AdminToken          string
-	ProfilesFile        string
-	BootstrapFile       string
-	DatabaseURL         string
-	RedisAddr           string
-	RedisPassword       string
-	RedisDB             int
-	Stream              string
-	ConsumerGroup       string
-	ConsumerName        string
-	PollInterval        time.Duration
-	ReconcileInterval   time.Duration
-	PendingMinIdle      time.Duration
-	ActorRequestTimeout time.Duration
-	DispatchMaxAttempts int
-	DispatchRetryBase   time.Duration
-	DispatchRetryMax    time.Duration
+	Mode                    string
+	ListenAddr              string
+	AdminToken              string
+	PolicySecretKey         string
+	PolicySecretKeyPrevious string
+	PolicySecretKeyVersion  int
+	PolicyAllowlist         []string
+	ProfilesFile            string
+	BootstrapFile           string
+	DatabaseURL             string
+	RedisAddr               string
+	RedisPassword           string
+	RedisDB                 int
+	Stream                  string
+	ConsumerGroup           string
+	ConsumerName            string
+	PollInterval            time.Duration
+	ReconcileInterval       time.Duration
+	PendingMinIdle          time.Duration
+	ActorRequestTimeout     time.Duration
+	DispatchMaxAttempts     int
+	DispatchRetryBase       time.Duration
+	DispatchRetryMax        time.Duration
 	// Projected Pod identity credential bundle presented to the Substrate
 	// router, and the Service DNS trust bundle that signs its serving
 	// certificate. Both rotate; the client re-reads them per handshake.
@@ -110,49 +116,52 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		Mode:                  env("CONTROL_MODE", "all"),
-		ListenAddr:            env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
-		AdminToken:            os.Getenv("CONTROL_ADMIN_TOKEN"),
-		ProfilesFile:          os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
-		BootstrapFile:         os.Getenv("CONTROL_BOOTSTRAP_FILE"),
-		DatabaseURL:           env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
-		RedisAddr:             env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
-		RedisPassword:         os.Getenv("CONTROL_REDIS_PASSWORD"),
-		Stream:                env("CONTROL_REDIS_STREAM", "vela:requests"),
-		ConsumerGroup:         env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
-		ConsumerName:          env("CONTROL_REDIS_CONSUMER", hostname()),
-		PollInterval:          duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
-		ReconcileInterval:     duration("CONTROL_RECONCILE_INTERVAL", time.Second),
-		PendingMinIdle:        duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
-		ActorRequestTimeout:   duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
-		DispatchMaxAttempts:   5,
-		DispatchRetryBase:     duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
-		DispatchRetryMax:      duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
-		ActorClientCert:       env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
-		ActorServerCA:         env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
-		AteAPIAddr:            env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
-		AteAPIServerName:      env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
-		ProvisionTimeout:      duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
-		ProvisionLease:        duration("CONTROL_PROVISION_LEASE", 90*time.Second),
-		ProvisionWaitPoll:     duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
-		FailedRetryBase:       duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
-		FailedRetryMax:        duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
-		SuspendPrepareTimeout: duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
-		WaitDeliveryInterval:  duration("CONTROL_WAIT_DELIVERY_INTERVAL", time.Second),
-		WaitDeliveryLease:     duration("CONTROL_WAIT_DELIVERY_LEASE", 30*time.Second),
-		WaitDeliveryRetryBase: duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
-		WaitDeliveryRetryMax:  duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
-		WaitTimeoutInterval:   duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
-		CancelInterval:        duration("CONTROL_CANCEL_INTERVAL", time.Second),
-		CancelLease:           duration("CONTROL_CANCEL_LEASE", 30*time.Second),
-		CancelRetryBase:       duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
-		CancelRetryMax:        duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
-		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
-		SkillCacheDir:         env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
-		SkillCredentialsFile:  os.Getenv("CONTROL_SKILL_CREDENTIALS_FILE"),
-		SkillCredentials:      os.Getenv("CONTROL_SKILL_CREDENTIALS"),
+		Mode:                    env("CONTROL_MODE", "all"),
+		ListenAddr:              env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
+		AdminToken:              os.Getenv("CONTROL_ADMIN_TOKEN"),
+		PolicySecretKey:         os.Getenv("CONTROL_POLICY_SECRET_KEY"),
+		PolicySecretKeyPrevious: os.Getenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS"),
+		ProfilesFile:            os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
+		BootstrapFile:           os.Getenv("CONTROL_BOOTSTRAP_FILE"),
+		DatabaseURL:             env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
+		RedisAddr:               env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
+		RedisPassword:           os.Getenv("CONTROL_REDIS_PASSWORD"),
+		Stream:                  env("CONTROL_REDIS_STREAM", "vela:requests"),
+		ConsumerGroup:           env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
+		ConsumerName:            env("CONTROL_REDIS_CONSUMER", hostname()),
+		PollInterval:            duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
+		ReconcileInterval:       duration("CONTROL_RECONCILE_INTERVAL", time.Second),
+		PendingMinIdle:          duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
+		ActorRequestTimeout:     duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		DispatchMaxAttempts:     5,
+		DispatchRetryBase:       duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
+		DispatchRetryMax:        duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
+		ActorClientCert:         env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
+		ActorServerCA:           env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
+		AteAPIAddr:              env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
+		AteAPIServerName:        env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
+		ProvisionTimeout:        duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
+		ProvisionLease:          duration("CONTROL_PROVISION_LEASE", 90*time.Second),
+		ProvisionWaitPoll:       duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
+		FailedRetryBase:         duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
+		FailedRetryMax:          duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
+		SuspendPrepareTimeout:   duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
+		WaitDeliveryInterval:    duration("CONTROL_WAIT_DELIVERY_INTERVAL", time.Second),
+		WaitDeliveryLease:       duration("CONTROL_WAIT_DELIVERY_LEASE", 30*time.Second),
+		WaitDeliveryRetryBase:   duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
+		WaitDeliveryRetryMax:    duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
+		WaitTimeoutInterval:     duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
+		CancelInterval:          duration("CONTROL_CANCEL_INTERVAL", time.Second),
+		CancelLease:             duration("CONTROL_CANCEL_LEASE", 30*time.Second),
+		CancelRetryBase:         duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
+		CancelRetryMax:          duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
+		MetricsListenAddr:       os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
+		SkillCacheDir:           env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
+		SkillCredentialsFile:    os.Getenv("CONTROL_SKILL_CREDENTIALS_FILE"),
+		SkillCredentials:        os.Getenv("CONTROL_SKILL_CREDENTIALS"),
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
+	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	var err error
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
 	if err != nil {
@@ -283,6 +292,37 @@ func Load() (Config, error) {
 	}
 	if (cfg.Mode == "all" || cfg.Mode == "api") && len(cfg.AdminToken) < 32 {
 		return Config{}, fmt.Errorf("CONTROL_ADMIN_TOKEN must contain at least 32 characters")
+	}
+	if cfg.Mode == "all" || cfg.Mode == "api" {
+		versionRaw := strings.TrimSpace(os.Getenv("CONTROL_POLICY_SECRET_KEY_VERSION"))
+		currentKey := strings.TrimSpace(cfg.PolicySecretKey)
+		previousKey := strings.TrimSpace(cfg.PolicySecretKeyPrevious)
+		if currentKey == "" {
+			// Policy Hook secret encryption is optional so existing deployments
+			// upgrade without a new mandatory env var. Hook creation fails with
+			// 503 and existing hooks fail closed at runtime when unconfigured.
+			if previousKey != "" {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_PREVIOUS requires CONTROL_POLICY_SECRET_KEY")
+			}
+			if versionRaw != "" {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_VERSION requires CONTROL_POLICY_SECRET_KEY")
+			}
+			cfg.PolicySecretKeyVersion = 0
+		} else {
+			cfg.PolicySecretKeyVersion = 1
+			if versionRaw != "" {
+				parsed, err := strconv.Atoi(versionRaw)
+				if err != nil || parsed <= 0 {
+					return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY_VERSION must be a positive integer")
+				}
+				cfg.PolicySecretKeyVersion = parsed
+			} else if previousKey != "" {
+				cfg.PolicySecretKeyVersion = 2
+			}
+			if _, err := policy.ParseKeyRing(currentKey, previousKey, cfg.PolicySecretKeyVersion); err != nil {
+				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY: %w", err)
+			}
+		}
 	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
 		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")

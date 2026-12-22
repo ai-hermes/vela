@@ -159,6 +159,9 @@ type inputResponseBody struct {
 	Accepted            bool       `json:"accepted"`
 	Delivery            string     `json:"delivery"`
 	CreatedSubmissionID *int64     `json:"createdSubmissionId"`
+	Status              string     `json:"status"`
+	PolicyDecisionID    string     `json:"policyDecisionId"`
+	DeadlineAt          *time.Time `json:"deadlineAt"`
 }
 
 func decodeInputResponse(t *testing.T, body []byte) inputResponseBody {

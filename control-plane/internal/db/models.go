@@ -154,6 +154,20 @@ type VelaRequestWait struct {
 	ClearedAt           pgtype.Timestamptz `json:"cleared_at"`
 }
 
+type VelaPolicyHook struct {
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.NullUUID      `json:"agent_id"`
+	URL              string             `json:"url"`
+	Enabled          bool               `json:"enabled"`
+	Events           []string           `json:"events"`
+	TimeoutMs        int32              `json:"timeout_ms"`
+	SecretCiphertext []byte             `json:"secret_ciphertext"`
+	SecretKeyVersion int32              `json:"secret_key_version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
 type VelaOutbox struct {
 	ID            int64              `json:"id"`
 	AggregateID   uuid.UUID          `json:"aggregate_id"`

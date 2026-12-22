@@ -17,6 +17,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/policy"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -91,6 +92,16 @@ type API struct {
 	EventPollInterval     time.Duration
 	HeartbeatInterval     time.Duration
 	InputImmediateTimeout time.Duration
+	// PolicyKeyRing encrypts/decrypts policy hook signing secrets with
+	// versioned keys. It is required for policy hook admin/callback APIs.
+	PolicyKeyRing *policy.KeyRing
+	// PolicyAllowlist explicitly permits private/internal hosts for outbound
+	// policy webhooks; all other hosts reject private/loopback/link-local IPs
+	// at dial time.
+	PolicyAllowlist []string
+	// PolicyHTTPClient overrides the HTTP client used to call policy hooks
+	// (primarily for tests).
+	PolicyHTTPClient *http.Client
 	// Metrics overrides the process-wide Prometheus registry in tests. When
 	// nil the default registry is used.
 	Metrics *metrics.Metrics
@@ -195,6 +206,13 @@ func (a API) engine() *gin.Engine {
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/suspend", a.suspendAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume", a.resumeAggregateBinding)
+	admin.POST("/tenants/:tenantId/policy-hooks", a.createPolicyHook)
+	admin.GET("/tenants/:tenantId/policy-hooks", a.listPolicyHooks)
+	admin.GET("/tenants/:tenantId/policy-hooks/:hookId", a.getPolicyHook)
+	admin.PATCH("/tenants/:tenantId/policy-hooks/:hookId", a.updatePolicyHook)
+	admin.DELETE("/tenants/:tenantId/policy-hooks/:hookId", a.deletePolicyHook)
+	admin.POST("/tenants/:tenantId/policy-hooks/:hookId/test", a.testPolicyHook)
+	router.POST("/v1/policy-decisions/:id", a.resolvePolicyDecision)
 	router.NoRoute(notFound)
 	router.NoMethod(methodNotAllowed)
 	return router

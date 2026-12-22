@@ -31,6 +31,7 @@ var FileNames = []string{
 	"016_input_receipts.sql",
 	"017_suspend_fence.sql",
 	"018_agent_config_revisions.sql",
+	"019_policy_hooks.sql",
 }
 
-const Version = 18
+const Version = 19

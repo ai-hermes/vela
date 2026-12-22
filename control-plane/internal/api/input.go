@@ -53,6 +53,9 @@ type inputResponse struct {
 	Accepted            bool       `json:"accepted"`
 	Delivery            string     `json:"delivery,omitempty"`
 	CreatedSubmissionID *int64     `json:"createdSubmissionId,omitempty"`
+	Status              string     `json:"status,omitempty"`
+	PolicyDecisionID    string     `json:"policyDecisionId,omitempty"`
+	DeadlineAt          *time.Time `json:"deadlineAt,omitempty"`
 }
 
 type parsedInput struct {
@@ -149,6 +152,9 @@ func (a API) inputRequest(c *gin.Context) {
 	}
 	owner := "api-input-" + uuid.NewString()
 	handler := a.inputHandler()
+	if a.inputPolicyGate(c, store, request, parsed, resolvedBy) {
+		return
+	}
 
 	if parsed.HasTarget {
 		resolution, err := store.ResolveTenantInput(c.Request.Context(), domain.TenantInputParams{

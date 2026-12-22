@@ -537,6 +537,19 @@ paths:
         without cancel intent and returns `409 input already resolved`.
         No-target `message` inputs use the same durable receipt table as a
         queue even when the Actor is waking/unreachable.
+
+        Policy hook gate (admin-configured `request.input` webhook): after
+        receipt/pending replay checks and target wait/request validation, the
+        control plane sends safe metadata plus a computed `permissionDelta`
+        object in the hook request body. Hook responses are strictly
+        `{decision:"allow"|"deny"|"pending", reason?}`. `deny` writes a `403`
+        rejected receipt (replayed by later retries with the same key, without
+        re-running the hook). Hook failure (timeout/network/non-2xx/malformed/
+        unknown decision) is fail-closed `503`, writes no receipt, and may be
+        retried. `pending` creates a `policy_decision` wait and returns `202`
+        with `delivery:"pending"`, `status:"pending"`, `policyDecisionId`,
+        `deadlineAt`, and a stable `inputId` across pending -> allow replay;
+        policy waits do not appear in `pendingInputs`/`waiting`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -1482,6 +1495,263 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/policy-hooks:
+    post:
+      tags: [admin]
+      summary: Create a per-agent or tenant-default policy hook
+      description: |
+        Admin token or admin cookie (cookie writes require `X-CSRF-Token`).
+        `agentId` omitted/null creates the tenant default hook; a UUID creates
+        the per-agent hook. Only one hook per scope is allowed (`409` on
+        duplicate). `secret` is required, accepted once, encrypted with the
+        configured key version, and never returned or logged; responses expose
+        only `hasSecret`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyHookCreate'
+      responses:
+        '201':
+          description: Policy hook created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyHookResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List policy hooks of a tenant
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Policy hooks (secrets redacted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyHooksResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/policy-hooks/{hookId}:
+    get:
+      tags: [admin]
+      summary: Read one policy hook (secret redacted)
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PolicyHookId'
+      responses:
+        '200':
+          description: Policy hook
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyHookResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      tags: [admin]
+      summary: Update a policy hook
+      description: |
+        Partial update. Omitting `secret` preserves the existing encrypted
+        secret; supplying a non-empty string replaces it (encrypted with the
+        current key version). `secret: null` or an empty string is rejected
+        (`400`) because every configured hook must have a signing secret.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PolicyHookId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyHookUpdate'
+      responses:
+        '200':
+          description: Policy hook updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyHookResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: [admin]
+      summary: Delete a policy hook
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PolicyHookId'
+      responses:
+        '204':
+          description: Deleted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/policy-hooks/{hookId}/test:
+    post:
+      tags: [admin]
+      summary: Send a synthetic policy.test webhook to a hook
+      description: |
+        Calls the configured webhook with event `policy.test` using the same
+        https-only guarded egress, signing headers, timeout, and strict
+        response validation as `request.input`. Returns `200` with only safe
+        fields: `{"ok":true,"decision":...,"statusCode":...}` or
+        `{"ok":false,"error":"<low-cardinality-kind>","statusCode"?:...}`.
+        No request/wait state is changed and no raw internal error is exposed.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PolicyHookId'
+      responses:
+        '200':
+          description: Hook test result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyHookTestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/policy-decisions/{id}:
+    post:
+      tags: [policy]
+      summary: Resolve a pending policy_decision wait (signed policy callback)
+      description: |
+        Authenticated by the pending decision's hook secret, not by platform
+        admin credentials. Required headers:
+        - `X-Vela-Policy-Timestamp`: current UTC Unix seconds; requests outside
+          the ±300s replay window are rejected (`401`).
+        - `X-Vela-Policy-Signature`: `v1=<hex HMAC-SHA256(secret,
+          timestamp + "." + id + "." + rawBody)>`.
+        The decision id is resolved only within the hook's own tenant and must
+        belong to that hook. Invalid/missing signature or stale timestamp ->
+        `401`; unknown/cross-tenant decision -> `404`.
+
+        Path `id` is the `policyDecisionId` from the pending input `202`
+        response. Strict JSON body `{"decision":"allow"|"deny","reason"?}`;
+        response-side permissionDelta fields are rejected (`400`).
+        First-writer-wins: already resolved/timed-out -> `409`. On `allow` the
+        stored input action is continued (targeted wait resolved and queued, or
+        no-target message queued); on `deny` the stored action gets a `403`
+        rejected receipt so retries of its idempotency key replay `403`.
+        Continuation failure rejects only the intercepted input (`503` receipt),
+        voids the policy wait, and never cancels the request.
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Policy decision action id (`policyDecisionId`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyDecisionRequest'
+      responses:
+        '200':
+          description: Policy decision resolved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyDecisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          description: Callback body exceeds 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 components:
   securitySchemes:
     bearerAuth:
@@ -1528,6 +1798,13 @@ components:
       schema:
         type: string
         pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+    PolicyHookId:
+      name: hookId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
     RequestId:
       name: id
       in: path
@@ -1940,23 +2217,224 @@ components:
           type: string
           format: uuid
           description: |
-            Stable control-plane input id: the wait id for targeted waits, or
-            the message receipt id for a no-target message.
+            Stable control-plane input id across pending -> allow replay for
+            the same idempotency key: the target `submission_input` wait id for
+            targeted inputs, or the policy action id (also the continuation
+            receipt id) for a no-target message whose hook returned `pending`.
         waitId:
           type: string
           format: uuid
-          description: Present for targeted waits (same value as `inputId`).
+          description: |
+            Wait backing this response: the policy_decision wait while
+            `status:"pending"`, or the target submission_input wait after an
+            allow continuation/immediate targeted input.
         accepted:
           type: boolean
           description: True when the runtime accepted synchronously.
         delivery:
           type: string
-          enum: [queued]
-          description: Present when the decision is persisted and queued for delivery.
+          enum: [queued, pending]
+          description: |
+            `queued` when persisted and queued for delivery; `pending` when a
+            policy hook returned `pending` and a `policy_decision` wait blocks
+            the input.
+        status:
+          type: string
+          enum: [pending]
+          description: Present as `pending` for policy-pending input responses.
+        policyDecisionId:
+          type: string
+          description: Policy action id to resolve at signed `POST /v1/policy-decisions/{id}`.
+        deadlineAt:
+          type: string
+          format: date-time
+          description: Policy decision deadline when `status` is `pending`.
         createdSubmissionId:
           type: integer
           format: int64
           description: Optional v2 §6 submission created by a no-target message.
+    PermissionDelta:
+      type: object
+      additionalProperties: false
+      description: |
+        Control-plane-computed request-body permissionDelta sent to a policy
+        hook for this input action. It never contains raw arguments/payload.
+        Hook responses cannot widen permissions.
+      properties:
+        kind:
+          type: string
+          enum: [approve, reject, message]
+        target:
+          type: string
+          description: Runtime pending id for targeted inputs; omitted for message.
+        pending:
+          type: object
+          additionalProperties: false
+          description: Safe metadata about the target pending wait.
+          properties:
+            kind:
+              type: string
+            name:
+              type: string
+            summary:
+              type: string
+        overrides:
+          type: boolean
+          description: True when an approve payload carries replacement arguments.
+    PolicyHookCreate:
+      type: object
+      required: [url, secret]
+      additionalProperties: false
+      properties:
+        agentId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Omit/null for the tenant default hook.
+        url:
+          type: string
+          maxLength: 2048
+          description: https webhook URL (no userinfo); plaintext http is rejected.
+        enabled:
+          type: boolean
+          default: true
+        events:
+          type: array
+          default: [request.input]
+          items:
+            type: string
+            enum: [request.input]
+        timeoutMs:
+          type: integer
+          default: 3000
+          minimum: 100
+          maximum: 30000
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+          description: Required HMAC signing/encryption secret (stored encrypted with a key version, never returned).
+    PolicyHookUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        agentId:
+          type: string
+          format: uuid
+          nullable: true
+        url:
+          type: string
+          maxLength: 2048
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+            enum: [request.input]
+        timeoutMs:
+          type: integer
+          minimum: 100
+          maximum: 30000
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+          description: Non-empty string replaces the encrypted secret; omit to preserve; null/empty is rejected.
+    PolicyHook:
+      type: object
+      required: [id, tenantId, url, enabled, events, timeoutMs, hasSecret, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        url:
+          type: string
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+        timeoutMs:
+          type: integer
+        hasSecret:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    PolicyHookResponse:
+      type: object
+      required: [hook]
+      properties:
+        hook:
+          $ref: '#/components/schemas/PolicyHook'
+    PolicyHooksResponse:
+      type: object
+      required: [hooks]
+      properties:
+        hooks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyHook'
+    PolicyHookTestResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        decision:
+          type: string
+          enum: [allow, deny, pending]
+        reason:
+          type: string
+        statusCode:
+          type: integer
+        error:
+          type: string
+          description: Low-cardinality safe kind (timeout, network, blocked, http_status, invalid_response, invalid_decision, secret_unavailable, invalid_url).
+    PolicyDecisionRequest:
+      type: object
+      required: [decision]
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum: [allow, deny]
+        reason:
+          type: string
+    PolicyDecisionResponse:
+      type: object
+      required: [id, policyDecisionId, waitId, decision, state]
+      properties:
+        id:
+          type: string
+        policyDecisionId:
+          type: string
+        waitId:
+          type: string
+          format: uuid
+        requestId:
+          type: string
+          format: uuid
+        decision:
+          type: string
+          enum: [allow, deny]
+        state:
+          type: string
+          enum: [resolved]
+        reason:
+          type: string
     RequestListResponse:
       type: object
       required: [items, nextCursor]

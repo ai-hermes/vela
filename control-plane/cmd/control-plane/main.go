@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/policy"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -176,7 +178,7 @@ func main() {
 		}
 		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
 		run("reconciler", reconciler.Run)
-		handlers := worker.NewResolutionHandlers(db, resolver, provisioner)
+		handlers := worker.NewResolutionHandlers(db, resolver, provisioner, logger)
 		deliverer := &worker.WaitDeliverer{
 			Store: db, Handlers: handlers, Logger: logger,
 			Interval: cfg.WaitDeliveryInterval, Batch: cfg.WaitDeliveryBatch, Lease: cfg.WaitDeliveryLease,
@@ -195,6 +197,15 @@ func main() {
 		run("canceler", canceler.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
+		var policyKeyRing *policy.KeyRing
+		if strings.TrimSpace(cfg.PolicySecretKey) != "" || strings.TrimSpace(cfg.PolicySecretKeyPrevious) != "" {
+			ring, keyErr := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion)
+			if keyErr != nil {
+				logger.Error("invalid policy secret key configuration")
+				os.Exit(2)
+			}
+			policyKeyRing = ring
+		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
 		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)
@@ -206,7 +217,8 @@ func main() {
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{
-				Store: db, Health: db, AdminToken: cfg.AdminToken, Prober: resolver, Resolver: resolver,
+				Store: db, Health: db, AdminToken: cfg.AdminToken, PolicyKeyRing: policyKeyRing,
+				PolicyAllowlist: cfg.PolicyAllowlist, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 				Skills:     materializer,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
