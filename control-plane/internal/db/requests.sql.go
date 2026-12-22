@@ -315,23 +315,6 @@ func (q *Queries) MarkAdmitted(ctx context.Context, arg MarkAdmittedParams) (int
 	return result.RowsAffected(), nil
 }
 
-const markCompleted = `-- name: MarkCompleted :exec
-UPDATE vela.agent_requests
-SET status = 'completed', result = $2, last_error = NULL,
-    updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'admitted'
-`
-
-type MarkCompletedParams struct {
-	ID     uuid.UUID `json:"id"`
-	Result []byte    `json:"result"`
-}
-
-func (q *Queries) MarkCompleted(ctx context.Context, arg MarkCompletedParams) error {
-	_, err := q.db.Exec(ctx, markCompleted, arg.ID, arg.Result)
-	return err
-}
-
 const markDispatchError = `-- name: MarkDispatchError :exec
 UPDATE vela.agent_requests
 SET last_error = $2, updated_at = clock_timestamp()
@@ -346,44 +329,6 @@ type MarkDispatchErrorParams struct {
 func (q *Queries) MarkDispatchError(ctx context.Context, arg MarkDispatchErrorParams) error {
 	_, err := q.db.Exec(ctx, markDispatchError, arg.ID, arg.LastError)
 	return err
-}
-
-const markFailed = `-- name: MarkFailed :exec
-UPDATE vela.agent_requests
-SET status = 'failed', result = $2, last_error = $3,
-    updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'admitted'
-`
-
-type MarkFailedParams struct {
-	ID        uuid.UUID   `json:"id"`
-	Result    []byte      `json:"result"`
-	LastError pgtype.Text `json:"last_error"`
-}
-
-func (q *Queries) MarkFailed(ctx context.Context, arg MarkFailedParams) error {
-	_, err := q.db.Exec(ctx, markFailed, arg.ID, arg.Result, arg.LastError)
-	return err
-}
-
-const markQueuedFailed = `-- name: MarkQueuedFailed :execrows
-UPDATE vela.agent_requests
-SET status = 'failed', result = NULL, last_error = $2,
-    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'queued'
-`
-
-type MarkQueuedFailedParams struct {
-	ID        uuid.UUID   `json:"id"`
-	LastError pgtype.Text `json:"last_error"`
-}
-
-func (q *Queries) MarkQueuedFailed(ctx context.Context, arg MarkQueuedFailedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markQueuedFailed, arg.ID, arg.LastError)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }
 
 const recordDispatchFailure = `-- name: RecordDispatchFailure :one
@@ -407,31 +352,6 @@ func (q *Queries) RecordDispatchFailure(ctx context.Context, arg RecordDispatchF
 	var dispatch_attempts int32
 	err := row.Scan(&dispatch_attempts)
 	return dispatch_attempts, err
-}
-
-const failBindingRequests = `-- name: FailBindingRequests :execrows
-UPDATE vela.agent_requests
-SET status = 'failed', result = $2, last_error = $3,
-    dispatch_next_attempt_at = NULL, updated_at = clock_timestamp()
-WHERE binding_id = $1 AND status IN ('queued', 'admitted')
-`
-
-type FailBindingRequestsParams struct {
-	BindingID uuid.UUID   `json:"binding_id"`
-	Result    []byte      `json:"result"`
-	LastError pgtype.Text `json:"last_error"`
-}
-
-func (q *Queries) FailBindingRequests(ctx context.Context, arg FailBindingRequestsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, failBindingRequests,
-		arg.BindingID,
-		arg.Result,
-		arg.LastError,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }
 
 const aggregateHasInFlight = `-- name: AggregateHasInFlight :one

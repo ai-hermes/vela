@@ -29,7 +29,7 @@ type DispatchStore interface {
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, uuid.UUID, string, time.Time) (int, error)
-	MarkQueuedFailed(context.Context, uuid.UUID, string) error
+	SettleRequest(context.Context, domain.SettleRequestInput) error
 }
 
 // DedicatedResumer resumes suspended per-aggregate Actors before dispatch.
@@ -208,7 +208,9 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 	if errors.Is(err, actor.ErrHarnessConflict) {
 		d.Logger.Warn("dispatch failed permanently: actor harness mismatch", "request_id", request.ID,
 			"tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
-		if failErr := d.Store.MarkQueuedFailed(ctx, request.ID, actor.ErrHarnessConflict.Error()); failErr != nil {
+		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "failed", LastError: actor.ErrHarnessConflict.Error(),
+		}); failErr != nil {
 			d.Logger.Error("mark harness-mismatch request failed", "request_id", request.ID, "error", failErr)
 			return
 		}
@@ -234,7 +236,9 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 	}
 	if attempts >= maxAttempts {
 		reason := fmt.Sprintf("dispatch failed after %d attempts; the pinned Actor is unavailable", attempts)
-		if failErr := d.Store.MarkQueuedFailed(ctx, request.ID, reason); failErr != nil {
+		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "failed", LastError: reason,
+		}); failErr != nil {
 			d.Logger.Error("mark queued request failed", "request_id", request.ID, "error", failErr)
 			return
 		}

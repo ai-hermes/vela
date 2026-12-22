@@ -388,16 +388,9 @@ func (s *Store) RecordDispatchFailure(ctx context.Context, id uuid.UUID, message
 }
 
 func (s *Store) MarkQueuedFailed(ctx context.Context, id uuid.UUID, message string) error {
-	rows, err := s.queries.MarkQueuedFailed(ctx, db.MarkQueuedFailedParams{
-		ID: id, LastError: pgtype.Text{String: message, Valid: true},
+	return s.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: id, Status: "failed", LastError: message,
 	})
-	if err != nil {
-		return err
-	}
-	if rows != 1 {
-		return fmt.Errorf("request %s cannot be failed from queued", id)
-	}
-	return nil
 }
 
 func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {
@@ -413,12 +406,12 @@ func (s *Store) ListAdmitted(ctx context.Context, after uuid.UUID, limit int) ([
 }
 
 func (s *Store) MarkCompleted(ctx context.Context, id uuid.UUID, result json.RawMessage) error {
-	return s.queries.MarkCompleted(ctx, db.MarkCompletedParams{ID: id, Result: result})
+	return s.SettleRequest(ctx, domain.SettleRequestInput{ID: id, Status: "completed", Result: result})
 }
 
 func (s *Store) MarkFailed(ctx context.Context, id uuid.UUID, result json.RawMessage, message string) error {
-	return s.queries.MarkFailed(ctx, db.MarkFailedParams{
-		ID: id, Result: result, LastError: pgtype.Text{String: message, Valid: true},
+	return s.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: id, Status: "failed", Result: result, LastError: message,
 	})
 }
 
