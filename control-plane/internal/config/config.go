@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
 )
 
@@ -70,6 +71,11 @@ type Config struct {
 	CancelMaxAttempts       int
 	CancelRetryBase         time.Duration
 	CancelRetryMax          time.Duration
+	// Subagent call-tree limits (waits design §5.2 / v2 §4.5).
+	SubagentMaxDepth    int
+	SubagentMaxFanout   int
+	SubagentMaxCalls    int
+	SubagentMaxDuration time.Duration
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
@@ -392,6 +398,14 @@ func Load() (Config, error) {
 			cfg.ArtifactKeys = keyRing
 		}
 	}
+	subagentLimits, err := domain.SubagentLimitsFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SubagentMaxDepth = subagentLimits.MaxDepth
+	cfg.SubagentMaxFanout = subagentLimits.MaxFanout
+	cfg.SubagentMaxCalls = subagentLimits.MaxCalls
+	cfg.SubagentMaxDuration = subagentLimits.MaxDuration
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
 		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")
 	}

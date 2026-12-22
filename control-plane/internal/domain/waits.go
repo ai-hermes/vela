@@ -49,6 +49,10 @@ type ObservationResult struct {
 	Applied     bool
 	Opened      []OpenedWait
 	Unsupported []OpenedWait
+	// Dispatched lists subagent children created in this observation.
+	Dispatched []SubagentDispatched
+	// Rejected lists subagent_call waits resolved immediately as errors.
+	Rejected []SubagentRejection
 }
 
 // SettleRequestInput is the single terminal transition input (I6). Status is

@@ -121,6 +121,10 @@ item so a slow item cannot expire later items' leases.
 | `CONTROL_CANCEL_MAX_ATTEMPTS` | `5` | Failure attempt cap before `failed(cancel_unconfirmed)`; accepted/settled runtime cancels are recorded with `cancel_accepted_at` and never retried or counted as failures |
 | `CONTROL_CANCEL_RETRY_BASE` | `5s` | Cancel failure backoff base |
 | `CONTROL_CANCEL_RETRY_MAX` | `1m` | Cancel failure backoff cap |
+| `CONTROL_SUBAGENT_MAX_DEPTH` | `5` | Max subagent call depth (`call_depth` of root is 0) |
+| `CONTROL_SUBAGENT_MAX_FANOUT` | `8` | Max non-terminal (`queued`/`admitted`) subagent children per parent request |
+| `CONTROL_SUBAGENT_MAX_CALLS` | `32` | Max total `origin='subagent'` requests per call tree (`root_request_id`) |
+| `CONTROL_SUBAGENT_MAX_DURATION` | `1h` | Wall-clock call-tree budget anchored at the root request `created_at` |
 
 Decision notes: `/input` target-missing 404 (`pending input not found`) clears
 the wait without canceling the request; submission-missing 404 is permanent
@@ -130,7 +134,22 @@ void; target gone → clear wait without cancel intent; GET failure → retry.
 When the request cancel reason is `wait_delivery_failed`, its final
 `SettleRequest` result is `failed` with reason `wait_delivery_failed` (Q7).
 Metrics: `vela_wait_delivery_total{result}`, `vela_wait_timeouts_total`,
-`vela_wait_cancel_total{result}`.
+`vela_wait_cancel_total{result}`, `vela_subagent_dispatch_total{result}`.
+
+Subagent orchestration (`subagent_call` / `call_agent`, waits design §5.2) is
+dispatched in the same transaction that opens the wait. The alias is resolved
+against the calling Agent's **active** `AgentConfigRevision` alias table only;
+validation failures resolve the wait immediately as `error` (`invalid_arguments`,
+`forbidden`, `cycle`, `depth_exceeded`, `budget_exceeded`, `unavailable`) and
+never create a child request. Valid calls insert a child request
+(`origin='subagent'`, `parent_wait_id`, `parent_request_id`, `root_request_id`,
+`call_depth`, `call_path`, inherited `aggregateId`, `request_id="sub:"+waitId`
+with random-suffix retry on collision) plus an outbox event, so the child uses
+the normal Relay/Dispatcher, reconciler, wait, API and cancellation paths. The
+call-tree depth/fanout/total-calls/duration limits are inherited through the
+existing immutable call-tree columns and the root request `created_at` (no new
+migration or budget column). Audits are safe (`request.subagent.dispatch` +
+`request.input`, identifiers only; no prompt/arguments).
 
 ## Presigned artifacts (v2 batch 5.3)
 

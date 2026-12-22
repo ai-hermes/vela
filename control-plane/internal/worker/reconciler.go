@@ -327,6 +327,53 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		}
 		audit.Log(logger, "request.wait.open", audit.ResultSuccess, attrs...)
 	}
+	for _, dispatched := range result.Dispatched {
+		// Safe identifiers only: no call_agent prompt or arguments.
+		audit.Log(logger, "request.subagent.dispatch", audit.ResultSuccess,
+			"tenant_id", request.TenantID,
+			"agent_id", request.AgentID.String(),
+			"request_id", request.ID.String(),
+			"wait_id", dispatched.WaitID.String(),
+			"pending_id", dispatched.PendingID,
+			"child_request_id", dispatched.ChildRequestID.String(),
+			"target_agent_id", dispatched.TargetAgentID.String(),
+			"result", "created",
+		)
+		metrics.IncSubagentDispatch("created")
+	}
+	for _, rejected := range result.Rejected {
+		// Invalid/rejected subagent calls resolve the wait as an error; audit
+		// only safe identifiers and the error code, never call_agent payloads.
+		audit.Log(logger, "request.subagent.dispatch", audit.ResultDenied,
+			"tenant_id", request.TenantID,
+			"agent_id", request.AgentID.String(),
+			"request_id", request.ID.String(),
+			"wait_id", rejected.WaitID.String(),
+			"pending_id", rejected.PendingID,
+			"kind", rejected.Kind,
+			"code", rejected.Code,
+			"result", "rejected",
+		)
+		metrics.IncSubagentDispatch(rejected.Code)
+		inputAttrs := []any{
+			"tenant_id", request.TenantID,
+			"agent_id", request.AgentID.String(),
+			"request_id", request.ID.String(),
+			"wait_id", rejected.WaitID.String(),
+			"pending_id", rejected.PendingID,
+			"kind", "error",
+			"target", rejected.PendingID,
+			"source", "runtime",
+			"code", rejected.Code,
+		}
+		if request.ActorSubmissionID != nil {
+			inputAttrs = append(inputAttrs, "submission_id", *request.ActorSubmissionID)
+		}
+		if request.HarnessID != "" {
+			inputAttrs = append(inputAttrs, "actor", request.HarnessID)
+		}
+		audit.Log(logger, "request.input", audit.ResultSuccess, inputAttrs...)
+	}
 	for _, unsupported := range result.Unsupported {
 		attrs := []any{
 			"tenant_id", request.TenantID,

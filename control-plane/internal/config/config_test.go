@@ -450,3 +450,48 @@ func TestPolicySecretKeyAndAllowlistConfig(t *testing.T) {
 		t.Fatalf("migrate mode should not require policy key: %v", err)
 	}
 }
+
+func TestSubagentConfigDefaultsOverridesAndValidation(t *testing.T) {
+	for _, name := range []string{
+		"CONTROL_SUBAGENT_MAX_DEPTH", "CONTROL_SUBAGENT_MAX_FANOUT",
+		"CONTROL_SUBAGENT_MAX_CALLS", "CONTROL_SUBAGENT_MAX_DURATION",
+	} {
+		t.Setenv(name, "")
+	}
+	cfg := loadDefaults(t)
+	if cfg.SubagentMaxDepth != 5 || cfg.SubagentMaxFanout != 8 ||
+		cfg.SubagentMaxCalls != 32 || cfg.SubagentMaxDuration != time.Hour {
+		t.Fatalf("subagent defaults = %d/%d/%d/%v",
+			cfg.SubagentMaxDepth, cfg.SubagentMaxFanout, cfg.SubagentMaxCalls, cfg.SubagentMaxDuration)
+	}
+	t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "2")
+	t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "3")
+	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "7")
+	t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "30s")
+	cfg = loadDefaults(t)
+	if cfg.SubagentMaxDepth != 2 || cfg.SubagentMaxFanout != 3 ||
+		cfg.SubagentMaxCalls != 7 || cfg.SubagentMaxDuration != 30*time.Second {
+		t.Fatalf("subagent overrides = %d/%d/%d/%v",
+			cfg.SubagentMaxDepth, cfg.SubagentMaxFanout, cfg.SubagentMaxCalls, cfg.SubagentMaxDuration)
+	}
+	for _, env := range []struct {
+		name  string
+		value string
+	}{
+		{"CONTROL_SUBAGENT_MAX_DEPTH", "0"},
+		{"CONTROL_SUBAGENT_MAX_FANOUT", "-1"},
+		{"CONTROL_SUBAGENT_MAX_CALLS", "x"},
+		{"CONTROL_SUBAGENT_MAX_DURATION", "0s"},
+	} {
+		t.Run(env.name, func(t *testing.T) {
+			t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "2")
+			t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "3")
+			t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "7")
+			t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "30s")
+			t.Setenv(env.name, env.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("invalid %s=%q accepted", env.name, env.value)
+			}
+		})
+	}
+}

@@ -37,6 +37,8 @@ type Metrics struct {
 	WaitTimeouts   prometheus.Counter
 	WaitCancels    *prometheus.CounterVec
 
+	SubagentDispatches *prometheus.CounterVec
+
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
 
@@ -102,6 +104,10 @@ func New() *Metrics {
 		WaitCancels: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_wait_cancel_total",
 			Help: "Total cancel-intent processing outcomes by low-cardinality result.",
+		}, []string{"result"}),
+		SubagentDispatches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_subagent_dispatch_total",
+			Help: "Total subagent_call dispatch outcomes by low-cardinality result.",
 		}, []string{"result"}),
 		PolicyEvaluations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_policy_evaluations_total",
@@ -174,6 +180,7 @@ func New() *Metrics {
 		m.WaitDeliveries,
 		m.WaitTimeouts,
 		m.WaitCancels,
+		m.SubagentDispatches,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
 		m.ArtifactOperations,
@@ -215,6 +222,9 @@ func (m *Metrics) initSeries() {
 	}
 	for _, result := range []string{"cancelled", "accepted", "retry", "unconfirmed"} {
 		m.WaitCancels.WithLabelValues(result)
+	}
+	for _, result := range []string{"created", "invalid_arguments", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "unavailable"} {
+		m.SubagentDispatches.WithLabelValues(result)
 	}
 	for _, result := range []string{"allow", "deny", "pending", "error", "timeout"} {
 		m.PolicyEvaluations.WithLabelValues(result)
@@ -350,6 +360,11 @@ func IncWaitTimeout() { Default().WaitTimeouts.Inc() }
 
 func IncWaitCancel(result string) {
 	Default().WaitCancels.WithLabelValues(normalizeOneOf(result, "cancelled", "accepted", "retry", "unconfirmed")).Inc()
+}
+
+func IncSubagentDispatch(result string) {
+	Default().SubagentDispatches.WithLabelValues(normalizeOneOf(result,
+		"created", "invalid_arguments", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "unavailable")).Inc()
 }
 
 func IncPolicyEvaluation(result string) {

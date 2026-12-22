@@ -57,6 +57,8 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	seen := make(map[string]struct{}, len(observation.PendingInputs))
 	opened := make([]domain.OpenedWait, 0)
 	unsupported := make([]domain.OpenedWait, 0)
+	dispatched := make([]domain.SubagentDispatched, 0)
+	rejected := make([]domain.SubagentRejection, 0)
 	var inserted int64
 	for _, pending := range observation.PendingInputs {
 		if pending.ID == "" {
@@ -114,6 +116,45 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			}
 			continue
 		}
+		if kind == "subagent_call" {
+			// Subagent waits use a deterministic id so a "sub:" request_id
+			// collision (Q10) is reproducible and the wait stays addressable.
+			waitID, insertErr := q.OpenSubagentWait(ctx, db.OpenSubagentWaitParams{
+				ID:       domain.SubagentWaitID(observation.RequestID, pending.ID),
+				TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
+				SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
+				Name:       nullableText(pending.Name),
+				CallID:     nullableText(pending.CallID),
+				Display:    display,
+				DeadlineAt: pgtype.Timestamptz{Time: waitDeadline(pending, now), Valid: true},
+			})
+			if errors.Is(insertErr, pgx.ErrNoRows) {
+				continue
+			}
+			if insertErr != nil {
+				return domain.ObservationResult{}, fmt.Errorf("open subagent wait: %w", insertErr)
+			}
+			inserted++
+			openedWait := domain.OpenedWait{
+				ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
+			}
+			opened = append(opened, openedWait)
+			// Dispatch in the same transaction as wait creation (waits design
+			// §5.2): invalid/failed checks resolve the wait as error, otherwise
+			// a child request + outbox event are created and wait stays open.
+			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
+				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now)
+			if dispatchErr != nil {
+				return domain.ObservationResult{}, dispatchErr
+			}
+			if rejection != nil {
+				rejected = append(rejected, *rejection)
+			}
+			if dispatch.ChildRequestID != uuid.Nil {
+				dispatched = append(dispatched, dispatch)
+			}
+			continue
+		}
 		waitID, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
 			SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
@@ -148,7 +189,10 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	}
 	runtimeState := normalizeRuntimeState(observation.RuntimeState)
 	waitChanged := inserted > 0 || voided > 0 || cleared > 0
-	result := domain.ObservationResult{Applied: true, Opened: opened, Unsupported: unsupported}
+	result := domain.ObservationResult{
+		Applied: true, Opened: opened, Unsupported: unsupported,
+		Dispatched: dispatched, Rejected: rejected,
+	}
 	runtimeStateParam := pgtype.Text{}
 	if runtimeState != "" {
 		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}

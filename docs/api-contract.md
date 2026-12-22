@@ -134,6 +134,17 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 changes (open/resolved/accepted/void/`lastRejection`) bump `updatedAt` in the
 same transaction so SSE versioning and `Last-Event-ID` see them.
 
+Subagent children are ordinary requests exposed through the same endpoints: a
+`subagent_call` pending opens a child request in the same transaction with
+`parentRequestId` set to the parent request, `aggregateId` inherited from the
+parent (Q4), `agentId` equal to the resolved alias target, and a display
+`requestId` of `sub:<parent wait id>` (a random `:<suffix>` is appended only if
+a tenant request already owns that id, Q10). The parent request reports
+`waiting:true` and its `pendingInputs[]` item carries `childRequestId` until
+the child settles and the control plane injects the child answer/error back
+into the parent runtime. Alias/cycle/depth/fanout/budget validation failures
+resolve that same wait as an error; they are not new tenant API responses.
+
 ## 3. Derived fields
 
 The control plane derives these from `result` so the UI never parses pi-durable

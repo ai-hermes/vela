@@ -303,6 +303,31 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
    - 租户对 `queued` 子请求调 `POST /v1/requests/:id/cancel` 目前返回 `409`（`api-contract.md` §7）；
      内部取消不走这个端点，因此不受影响。
 
+**5.2 实现注记（批次 5.1，additive，不改 wire 协议）**
+
+- 校验顺序：`call_agent` 参数形状（`agent`/`prompt` 必填、无未知顶层字段、alias 合法、prompt ≤32768
+  字符）→ alias 解析（仅调用方 active revision）→ 环 → 深度 → 扇出 → 预算（时长/总调用数）→ 目标
+  Agent/binding。失败直接以 `resolution_kind='error', resolution_source='runtime'` 解决刚创建的 wait，
+  **不创建子请求**；错误码：参数形状 `invalid_arguments`、别名/跨租户/禁用目标 `forbidden`、环
+  `cycle`、深度 `depth_exceeded`、扇出/预算 `budget_exceeded`、目标 dedicated aggregate 未 provision
+  `unavailable`。子请求身份仍是 `parent_wait_id`；`sub:` 冲突重试由子事务 savepoint 保护。
+- 限额与预算（env，默认值有界）：
+  - `CONTROL_SUBAGENT_MAX_DEPTH=5`：`parent.call_depth + 1 > max` 拒绝（根请求 depth=0，depth=5 允许）。
+  - `CONTROL_SUBAGENT_MAX_FANOUT=8`：每个父请求**非终态**（`queued|admitted`）子请求数上限；超限
+    `budget_exceeded`。
+  - `CONTROL_SUBAGENT_MAX_CALLS=32`：同一调用树（`root_request_id`，根请求自身为 `NULL` 时取自己）
+    下全部 `origin='subagent'` 请求总数上限。
+  - `CONTROL_SUBAGENT_MAX_DURATION=1h`：从根请求 `created_at` 起算的整棵调用树 wall-clock 预算；
+    超过即 `budget_exceeded`。
+- **无新增迁移/列**：预算与限额沿既有不可变调用树列（`root_request_id` / `parent_request_id` /
+  `call_depth` / `call_path`）与根请求 `created_at` 下传：所有后代共享同一根的调用数/时长预算，深度与
+  扇出由当前节点继承同一组 env 上限；子请求无需额外 budget 字段即可在重启/递归后一致执行。
+- 审计：`request.subagent.dispatch`（成功/拒绝，仅 tenant/agent/request/wait/pending/child/
+  target_agent_id/code，不含 prompt/arguments）与错误注入的 `request.input`（`source:"runtime"`,
+  `kind:"error"`）；指标 `vela_subagent_dispatch_total{result}`。成功派发仍写既有 outbox
+  （`agent.request.queued.v1`）→ Relay → Dispatcher；目标为 dedicated Agent 时必须已存在对应继承
+  `aggregateId` 的 active aggregate binding，否则 `unavailable`（不创建子请求）。
+
 ### 5.3 事件（`event`）
 
 - `source:"timer"`：`deadline_at = min(at, 创建+TTL, expiresAt)`。超时扫描在**同一条件更新**里按
