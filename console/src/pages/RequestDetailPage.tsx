@@ -16,13 +16,18 @@ import {
 import { useAuthStore } from '../stores/auth';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import {
-  isApprovalsEnabled,
+  isApprovalsDecisionsEnabled,
   parentRequestPath,
   shouldShowWaitingIndicator,
   submitPendingInputAction,
   type IdempotencyKeyState,
   type PendingInputAction,
 } from '../lib/pendingInputs';
+import {
+  REQUEST_POLL_INTERVAL_MS,
+  createPollController,
+  shouldPollRequest,
+} from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
@@ -93,18 +98,21 @@ export function RequestDetailPage() {
   const [cancelError, setCancelError] = useState('');
   const [cancelState, setCancelState] = useState<CancelState | null>(null);
   const [cancelSupported, setCancelSupported] = useState(false);
-  const [approvalsEnabled, setApprovalsEnabled] = useState(false);
+  const [approvalDecisionsEnabled, setApprovalDecisionsEnabled] = useState(false);
   const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
   const [pendingActionError, setPendingActionError] = useState('');
   const [pendingActionNotice, setPendingActionNotice] = useState('');
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
       if (!tenantId || !id) return;
-      setLoading(true);
-      setError('');
-      setNotFound(false);
+      const silent = options.silent === true;
+      if (!silent) {
+        setLoading(true);
+        setError('');
+        setNotFound(false);
+      }
       try {
         const response = await getRequest(id);
         if (signal?.aborted) return;
@@ -112,6 +120,8 @@ export function RequestDetailPage() {
       } catch (err) {
         if (signal?.aborted) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Background polling keeps the last good snapshot on transient errors.
+        if (silent) return;
         setRequest(null);
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
@@ -119,7 +129,7 @@ export function RequestDetailPage() {
           setError(errorMessage(err));
         }
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!silent && !signal?.aborted) setLoading(false);
       }
     },
     [tenantId, id],
@@ -141,7 +151,7 @@ export function RequestDetailPage() {
   const requestStatus = request?.status;
   useEffect(() => {
     setCancelSupported(false);
-    setApprovalsEnabled(false);
+    setApprovalDecisionsEnabled(false);
     if (!requestId || requestStatus !== 'admitted') return;
     const controller = new AbortController();
     void getRequestCapabilities(requestId, controller.signal)
@@ -149,18 +159,34 @@ export function RequestDetailPage() {
         if (controller.signal.aborted) return;
         const cancel = response.capabilities?.features?.cancel;
         setCancelSupported(cancel === true || cancel === 'cooperative' || cancel === 'abort');
-        setApprovalsEnabled(isApprovalsEnabled(response.capabilities));
+        setApprovalDecisionsEnabled(isApprovalsDecisionsEnabled(response.capabilities));
       })
       .catch(() => {
-        // Capability discovery is best-effort: missing/failed capabilities hide
-        // optional actions (fail closed / degrade), never break the page.
+        // Capability discovery is best-effort: missing/failed capabilities keep
+        // pending cards read-only (fail closed), never break the page.
         if (!controller.signal.aborted) {
           setCancelSupported(false);
-          setApprovalsEnabled(false);
+          setApprovalDecisionsEnabled(false);
         }
       });
     return () => controller.abort();
   }, [requestId, requestStatus]);
+
+  const shouldPoll = shouldPollRequest(request);
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const controller = new AbortController();
+    const poller = createPollController({
+      intervalMs: REQUEST_POLL_INTERVAL_MS,
+      isActive: () => !controller.signal.aborted,
+      poll: () => load(controller.signal, { silent: true }),
+    });
+    poller.start();
+    return () => {
+      controller.abort();
+      poller.stop();
+    };
+  }, [shouldPoll, load]);
 
   const onPendingInputAction = async (action: PendingInputAction) => {
     if (!request || submittingInputId) return;
@@ -330,7 +356,7 @@ export function RequestDetailPage() {
             {request.pendingInputs && request.pendingInputs.length > 0 && (
               <PendingInputsPanel
                 pendingInputs={request.pendingInputs}
-                approvalsEnabled={approvalsEnabled}
+                decisionsEnabled={approvalDecisionsEnabled}
                 submittingId={submittingInputId}
                 onAction={onPendingInputAction}
               />

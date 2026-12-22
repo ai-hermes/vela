@@ -21,16 +21,20 @@ import {
   childRequestPath,
   describeInputActionError,
   formatLastRejection,
+  isApprovalsDecisionsEnabled,
   isApprovalsEnabled,
   nextIdempotencyKeyState,
   parentRequestPath,
   parseToolArgumentsEditor,
   pendingDeadlineInfo,
   pendingInputAvailableActions,
+  pendingInputCardMode,
   pendingInputKindMeta,
   pendingInputActionSignature,
+  pendingInputReadOnlyHint,
   shouldShowWaitingIndicator,
   submitPendingInputAction,
+  toolApprovalEditorState,
   type PendingInputAction,
 } from '../src/lib/pendingInputs.ts';
 
@@ -61,6 +65,7 @@ test('submitRequestInput posts the strict input body with CSRF and surfaces 202 
   const payload: SubmitRequestInputResponse = {
     requestId: 'req-1',
     inputId: 'wait-1',
+    waitId: 'wait-1',
     accepted: true,
     delivery: 'queued',
   };
@@ -164,30 +169,86 @@ test('createIdempotencyKey generates distinct random keys', () => {
   assert.notEqual(first, second);
 });
 
-test('getRequestCapabilities + isApprovalsEnabled gate approval UI fail-closed', async () => {
-  assert.equal(isApprovalsEnabled(undefined), false);
-  assert.equal(isApprovalsEnabled({}), false);
-  assert.equal(isApprovalsEnabled({ features: {} }), false);
-  assert.equal(isApprovalsEnabled({ features: { approvals: false } }), false);
-  assert.equal(isApprovalsEnabled({ features: { approvals: 'false' } }), false);
-  assert.equal(isApprovalsEnabled({ features: { approvals: '' } }), false);
-  assert.equal(isApprovalsEnabled({ features: { approvals: true } }), true);
-  assert.equal(isApprovalsEnabled({ features: { approvals: 'live' } }), true);
+test('only features.approvals === "live+decisions" enables decision actions; live/missing fail closed', async () => {
+  for (const capability of [undefined, {}, { features: {} }] as const) {
+    assert.equal(isApprovalsDecisionsEnabled(capability), false);
+    assert.equal(isApprovalsEnabled(capability), false);
+  }
+  for (const approvals of [false, true, '', 'false', 'none', '0', 'live', 'LIVE', 'live+decisions '] as const) {
+    assert.equal(
+      isApprovalsDecisionsEnabled({ features: { approvals } }),
+      false,
+      `approvals=${String(approvals)} must not enable decisions`,
+    );
+    assert.equal(isApprovalsEnabled({ features: { approvals } }), false);
+  }
+  assert.equal(
+    isApprovalsDecisionsEnabled({ features: { approvals: 'live+decisions' } }),
+    true,
+  );
   assert.equal(isApprovalsEnabled({ features: { approvals: 'live+decisions' } }), true);
 
-  const fakeFetch: typeof fetch = async () =>
-    new Response(
-      JSON.stringify({
-        capabilities: {
-          protocolVersion: '2',
-          harness: 'pi-durable',
-          features: { cancel: 'cooperative', approvals: 'live+decisions' },
-        },
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    );
-  const response = await withFetchStub(fakeFetch, () => getRequestCapabilities('req-1'));
-  assert.equal(isApprovalsEnabled(response.capabilities), true);
+  const responseFor = async (approvals: string) => {
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          capabilities: {
+            protocolVersion: '2',
+            harness: 'pi-durable',
+            features: { cancel: 'cooperative', approvals },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    return withFetchStub(fakeFetch, () => getRequestCapabilities('req-1'));
+  };
+  assert.equal(isApprovalsDecisionsEnabled((await responseFor('live+decisions')).capabilities), true);
+  assert.equal(isApprovalsDecisionsEnabled((await responseFor('live')).capabilities), false);
+});
+
+test('pending cards stay rendered read-only unless decisions capability is enabled', () => {
+  assert.equal(pendingInputCardMode('tool_approval', true), 'actions');
+  assert.equal(pendingInputCardMode('clarification', true), 'actions');
+  assert.equal(pendingInputCardMode('subagent_call', true), 'read-only');
+  assert.equal(pendingInputCardMode('event', true), 'read-only');
+  assert.equal(pendingInputCardMode('custom', true), 'read-only');
+  assert.equal(pendingInputCardMode('future-kind', true), 'read-only');
+
+  // `live` or missing/failed capabilities: every kind (including actionable ones) is read-only.
+  for (const kind of ['tool_approval', 'clarification', 'subagent_call', 'event', 'custom', 'future-kind']) {
+    assert.equal(pendingInputCardMode(kind, false), 'read-only', `${kind} must be read-only`);
+  }
+
+  const approvalHint = pendingInputReadOnlyHint('tool_approval', false);
+  assert.match(approvalHint, /live\+decisions/);
+  assert.match(approvalHint, /只读/);
+  assert.match(pendingInputReadOnlyHint('clarification', false), /只读/);
+  assert.match(pendingInputReadOnlyHint('subagent_call', false), /子 Agent 调用/);
+  assert.match(pendingInputReadOnlyHint('event', false), /事件等待/);
+  assert.match(pendingInputReadOnlyHint('custom', false), /只读/);
+});
+
+test('tool approval submit label reflects valid modified arguments', () => {
+  const pending = makePending();
+  const originalEditor = argumentsEditorText(pending.arguments);
+  const unchanged = toolApprovalEditorState(originalEditor, pending.arguments);
+  assert.equal(unchanged.modified, false);
+  assert.equal(unchanged.approveLabel, '批准');
+  assert.equal(unchanged.modifiedHint, null);
+
+  const reordered = toolApprovalEditorState('{ "command": "ls" }', pending.arguments);
+  assert.equal(reordered.modified, false);
+  assert.equal(reordered.approveLabel, '批准');
+
+  const modified = toolApprovalEditorState('{"command":"ls -la"}', pending.arguments);
+  assert.equal(modified.modified, true);
+  assert.equal(modified.approveLabel, '批准并应用修改');
+  assert.match(modified.modifiedHint ?? '', /修改后的参数/);
+
+  const invalid = toolApprovalEditorState('{"command":', pending.arguments);
+  assert.equal(invalid.modified, false);
+  assert.equal(invalid.approveLabel, '批准');
+  assert.equal(invalid.parsed.ok, false);
 });
 
 test('pendingInputAvailableActions offers actions only for tool_approval and clarification', () => {

@@ -53,15 +53,56 @@ export function isActionablePendingKind(kind: PendingInputKind | string | undefi
   return pendingInputAvailableActions(kind).length > 0;
 }
 
-/** `features.approvals` is fail-closed: missing/false/empty capabilities hide approval cards. */
-export function isApprovalsEnabled(capabilities: RuntimeCapabilities | null | undefined): boolean {
-  const approvals = capabilities?.features?.approvals;
-  if (typeof approvals === 'boolean') return approvals;
-  if (typeof approvals === 'string') {
-    const normalized = approvals.trim().toLowerCase();
-    return normalized !== '' && normalized !== 'false' && normalized !== 'none' && normalized !== '0';
+export type PendingInputCardMode = 'actions' | 'read-only';
+
+/**
+ * Decide whether a pending card may expose decision controls. Only
+ * `features.approvals === "live+decisions"` enables actions; missing/failed
+ * capabilities and `"live"` (live visibility only) fail closed to read-only.
+ */
+export function pendingInputCardMode(
+  kind: PendingInputKind | string | undefined,
+  decisionsEnabled: boolean,
+): PendingInputCardMode {
+  return decisionsEnabled && isActionablePendingKind(kind) ? 'actions' : 'read-only';
+}
+
+/** Clear read-only explanation shown on cards that cannot submit decisions. */
+export function pendingInputReadOnlyHint(
+  kind: PendingInputKind | string | undefined,
+  decisionsEnabled: boolean,
+): string {
+  if (kind === 'tool_approval' || kind === 'clarification') {
+    if (!decisionsEnabled) {
+      return '当前运行时未开启控制台决策操作（需要 features.approvals = "live+decisions"），该待处理项仅作只读展示。';
+    }
   }
-  return false;
+  switch (kind) {
+    case 'subagent_call':
+      return '子 Agent 调用由控制面在子请求完成后自动解决，控制台只读展示。';
+    case 'event':
+      return '事件等待由事件源或超时自动解决，控制台只读展示。';
+    default:
+      return '该待处理输入类型不在控制台提供操作，仅作只读展示。';
+  }
+}
+
+/**
+ * Console decisions require the explicit `live+decisions` capability.
+ * `"live"` only advertises live pending visibility; boolean/other truthy
+ * values do not promise decision support. Missing/failed capabilities fail closed.
+ */
+export function isApprovalsDecisionsEnabled(
+  capabilities: RuntimeCapabilities | null | undefined,
+): boolean {
+  return capabilities?.features?.approvals === 'live+decisions';
+}
+
+/** Backwards-compatible alias for decision-action gating (fail-closed). */
+export function isApprovalsEnabled(
+  capabilities: RuntimeCapabilities | null | undefined,
+): boolean {
+  return isApprovalsDecisionsEnabled(capabilities);
 }
 
 export function childRequestPath(childRequestId: string | null | undefined): string | null {
@@ -150,6 +191,32 @@ export function parseToolArgumentsEditor(text: string, original: unknown): Parse
   const changed = canonicalJson(parsed) !== canonicalJson(originalObject);
   if (!changed) return { ok: true, changed: false };
   return { ok: true, changed: true, arguments: parsed };
+}
+
+export interface ToolApprovalEditorState {
+  parsed: ParsedToolArguments;
+  /** True only when the editor holds valid JSON that differs from the original arguments. */
+  modified: boolean;
+  approveLabel: string;
+  /** Non-null indicator when modified arguments will be submitted. */
+  modifiedHint: string | null;
+}
+
+/** Derive the approve button label and modified-arguments indicator from editor state. */
+export function toolApprovalEditorState(
+  editorText: string,
+  original: unknown,
+): ToolApprovalEditorState {
+  const parsed = parseToolArgumentsEditor(editorText, original);
+  const modified = parsed.ok && parsed.changed;
+  return {
+    parsed,
+    modified,
+    approveLabel: modified ? '批准并应用修改' : '批准',
+    modifiedHint: modified
+      ? '参数已修改：点击“批准并应用修改”将提交修改后的参数。'
+      : null,
+  };
 }
 
 export interface PendingInputAction {

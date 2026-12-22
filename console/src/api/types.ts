@@ -228,6 +228,8 @@ export interface SubmitRequestInputResponse {
   requestId?: string;
   submissionId?: number;
   inputId?: string;
+  /** Wait id echoed by the control plane (newer responses also expose `inputId`). */
+  waitId?: string;
   accepted?: boolean;
   delivery?: 'queued' | 'delivered' | string;
   createdSubmissionId?: number;

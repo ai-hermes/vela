@@ -57,21 +57,33 @@ npm run dev
 
 ### 请求详情页 · 待处理输入 / 审批卡片
 
-详情接口返回 `pendingInputs` 且能力接口 `GET /v1/requests/:id/capabilities` 的
-`features.approvals` 为真值（如 `"live+decisions"`）时，页面在详情顶部渲染待处理卡片；
-能力缺失或请求失败时 fail-closed，不渲染卡片：
+详情接口返回 `pendingInputs` 时，页面在详情顶部**始终**渲染待处理卡片（与
+`features.approvals` 是否存在无关）；但只有能力接口 `GET /v1/requests/:id/capabilities`
+返回 `features.approvals === "live+decisions"` 时才启用决策操作：
 
-- `tool_approval`：展示工具名/摘要/有界 pretty JSON 参数；支持批准、拒绝（可选原因）和
-  「修改参数后批准」JSON 文本域（仅接受 JSON 对象，与原始参数等价时不发送 `arguments`，
-  非法 JSON 在本地拦截并提示）；展示 `deadlineAt` 时间戳/剩余倒计时与 `lastRejection` 警告。
-- `clarification`：展示澄清内容、参数与截止时间，提供文本输入并发送
+- **能力判定（规范澄清）**：`features.approvals === "live"` 只表示实时 pending 可见性，
+  **不**启用决策按钮；`"live+decisions"` 才启用 approve / reject / 改参（以及 clarification
+  的 message）。其他非 `"live+decisions"` 值、能力缺失或能力接口失败一律 fail-closed。
+- 未启用决策操作时，所有卡片（包括 `tool_approval` / `clarification`）均以只读方式渲染并
+  显示明确的只读提示，不提供任何操作控件或消息发送；`subagent_call` 的子请求链接仍然保留。
+- `tool_approval`（仅 `live+decisions`）：展示工具名/摘要/有界 pretty JSON 参数；支持批准、
+  拒绝（可选原因）和「修改参数后批准」JSON 文本域（仅接受 JSON 对象，与原始参数等价时不发送
+  `arguments`，非法 JSON 在本地拦截并提示）；展示 `deadlineAt` 时间戳/剩余倒计时与
+  `lastRejection` 警告。参数编辑器内容有效且与原参数不同时显示修改状态提示，主按钮文案变为
+  「批准并应用修改」；未修改时仍为「批准」。
+- `clarification`（仅 `live+decisions`）：展示澄清内容、参数与截止时间，提供文本输入并发送
   `kind:"message"`（`target` 为 pending id，payload `{text}`）。
-- `subagent_call` / `event` / `custom` 与未知类型：只读展示摘要/参数/类型，不提供审批操作；
-  `subagent_call` 有 `childRequestId` 时链接到子请求详情；子请求详情显示 `parentRequestId` 链接。
+- `subagent_call` / `event` / `custom` 与未知类型：始终只读展示摘要/参数/类型，不提供审批
+  操作；`subagent_call` 有 `childRequestId` 时链接到子请求详情；子请求详情显示
+  `parentRequestId` 链接。
 - 提交调用 `POST /v1/requests/:id/input`（cookie 会话自动带 `X-CSRF-Token`），每次动作使用
-  `crypto` 随机幂等键，同一动作重试复用同一键，载荷变化后轮换；202 含
-  `delivery:"queued"` 时提示排队投递。提交中禁用所有操作；成功与 409/404 冲突后自动刷新
-  详情，409 清晰提示待处理项可能已解决/过期；400/403/413/网络错误非破坏性展示。
+  `crypto` 随机幂等键，同一动作重试复用同一键，载荷变化后轮换；响应可包含 `requestId`、
+  `inputId`、`waitId`、`accepted`、`delivery`；202 含 `delivery:"queued"` 时提示排队投递。
+  提交中禁用所有操作；成功与 409/404 冲突后自动刷新详情，409 清晰提示待处理项可能已解决/
+  过期；400/403/413/网络错误非破坏性展示。
+- **等待时轮询**：请求非终态且 `waiting: true` 或 `pendingInputs` 非空时，详情页每 2 秒
+  静默轮询一次（避免与上一次轮询重叠，不显示全页 loading、瞬时错误保留旧快照）；请求终态、
+  不再等待或组件卸载时清除定时器。
 
 ### 请求详情页 · 工具调用面板
 

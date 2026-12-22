@@ -381,8 +381,13 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   「仅 wait 变化时重连」的测试。`event: progress` 原样透传 runtime 的 `pendingInputs`。
 - 新端点：`POST /v1/requests/:id/input`（§5.1）、`POST /v1/events`（§5.3）。cookie 会话写操作要求
   `X-CSRF-Token`（沿用）。
-- Console：按 `features.approvals` 渲染待审批卡片（approve / reject / 改参）；`subagent_call` / `event`
-  只读展示，`subagent_call` 链接到子请求。
+- Console：只要详情返回 `pendingInputs` 就渲染待处理卡片（与 `features.approvals` 无关）；
+  `subagent_call` / `event` / `custom` 与未知类型始终只读展示，`subagent_call` 链接到子请求。
+  能力判定明确如下（规范澄清）：`features.approvals === "live"` 仅表示实时 pending 可见性，
+  **不**开启决策操作；只有 `features.approvals === "live+decisions"` 才启用 approve / reject /
+  改参（以及 clarification 的 message）操作。`live`、其他非 `live+decisions` 值、能力缺失或
+  能力接口失败时一律 fail-closed：`tool_approval` / `clarification` 也按只读卡片渲染并显示
+  只读提示，不提供任何按钮或消息发送。
 - 审计：`request.wait.open`、`request.input`（tenant/agent/request/actor/submission/kind/target/source，
   不含 payload）、`request.wait.expired`、`request.wait.delivery`（结果 + 尝试次数）。
 

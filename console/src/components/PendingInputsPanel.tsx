@@ -10,8 +10,12 @@ import {
   buildToolRejectAction,
   childRequestPath,
   formatLastRejection,
+  isActionablePendingKind,
   pendingDeadlineInfo,
+  pendingInputCardMode,
   pendingInputKindMeta,
+  pendingInputReadOnlyHint,
+  toolApprovalEditorState,
   type PendingInputAction,
 } from '../lib/pendingInputs';
 import { formatTimestamp } from '../lib/utils';
@@ -23,7 +27,8 @@ import { Textarea } from './ui/textarea';
 
 export interface PendingInputsPanelProps {
   pendingInputs: PendingInput[];
-  approvalsEnabled: boolean;
+  /** True only when capabilities advertise `features.approvals === "live+decisions"`. */
+  decisionsEnabled: boolean;
   submittingId?: string | null;
   actionError?: string;
   actionNotice?: string;
@@ -133,6 +138,7 @@ function ToolApprovalCard({
   const [editorText, setEditorText] = useState(() => argumentsEditorText(input.arguments));
   const [editorError, setEditorError] = useState('');
   const [reason, setReason] = useState('');
+  const editorState = toolApprovalEditorState(editorText, input.arguments);
 
   const approve = () => {
     if (busy) return;
@@ -194,12 +200,18 @@ function ToolApprovalCard({
             {editorError}
           </div>
         )}
+        {!editorError && editorState.modifiedHint && (
+          <div role="status" className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            {editorState.modifiedHint}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" onClick={approve} disabled={busy}>
           <Check className="h-3.5 w-3.5" />
-          {submitting ? '正在批准…' : '批准'}
+          {submitting ? '正在批准…' : editorState.approveLabel}
         </Button>
         <Button type="button" size="sm" variant="destructive" onClick={reject} disabled={busy}>
           <X className="h-3.5 w-3.5" />
@@ -286,12 +298,14 @@ function ClarificationCard({
 function ReadOnlyPendingCard({
   input,
   now,
+  decisionsEnabled,
 }: {
   input: PendingInput;
   now?: number;
+  decisionsEnabled: boolean;
 }) {
   const childPath = childRequestPath(input.childRequestId);
-  const kind = input.kind;
+  const hint = pendingInputReadOnlyHint(input.kind, decisionsEnabled);
   return (
     <section aria-label={`待处理输入（只读）：${input.id}`} className="space-y-3 rounded-md border p-3">
       <PendingCardHeader input={input} />
@@ -303,11 +317,7 @@ function ReadOnlyPendingCard({
       )}
       <ArgumentsBlock value={input.arguments} />
       <div className="rounded-md border border-dashed bg-muted/20 p-2.5 text-xs text-muted-foreground">
-        {kind === 'subagent_call'
-          ? '子 Agent 调用由控制面在子请求完成后自动解决，控制台只读展示。'
-          : kind === 'event'
-            ? '事件等待由事件源或超时自动解决，控制台只读展示。'
-            : '该待处理输入类型不在控制台提供操作，仅作只读展示。'}
+        {hint}
       </div>
       {childPath && (
         <div className="text-sm">
@@ -323,10 +333,14 @@ function ReadOnlyPendingCard({
   );
 }
 
-/** Render approval/clarification cards for a waiting request (fail-closed on missing capabilities). */
+/**
+ * Render pending-input cards whenever pendingInputs exists. Decision controls
+ * require `features.approvals === "live+decisions"`; everything else renders
+ * read-only (fail-closed) including tool_approval and clarification cards.
+ */
 export function PendingInputsPanel({
   pendingInputs,
-  approvalsEnabled,
+  decisionsEnabled,
   submittingId,
   actionError,
   actionNotice,
@@ -340,15 +354,22 @@ export function PendingInputsPanel({
     return () => window.clearInterval(timer);
   }, [now]);
 
-  if (!approvalsEnabled || pendingInputs.length === 0) return null;
+  if (pendingInputs.length === 0) return null;
   const busy = submittingId !== null && submittingId !== undefined;
   const displayNow = now ?? clock;
+  const hasActionableInputs = pendingInputs.some((input) => isActionablePendingKind(input.kind));
   return (
     <section aria-label="待处理输入" className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-medium">待处理输入</h3>
         <Badge variant="warning">{pendingInputs.length}</Badge>
+        {hasActionableInputs && !decisionsEnabled && <Badge variant="outline">只读</Badge>}
       </div>
+      {hasActionableInputs && !decisionsEnabled && (
+        <div className="rounded-md border border-dashed bg-muted/20 p-2.5 text-xs text-muted-foreground">
+          未检测到控制台决策能力（需要 features.approvals = "live+decisions"），审批/澄清卡片仅只读展示。
+        </div>
+      )}
       {actionError && (
         <div
           role="alert"
@@ -370,31 +391,40 @@ export function PendingInputsPanel({
       <div className="space-y-3">
         {pendingInputs.map((input) => {
           const submitting = submittingId === input.id;
-          if (input.kind === 'tool_approval') {
-            return (
-              <ToolApprovalCard
-                key={input.id}
-                input={input}
-                busy={busy}
-                submitting={submitting}
-                now={displayNow}
-                onAction={onAction}
-              />
-            );
+          if (pendingInputCardMode(input.kind, decisionsEnabled) === 'actions') {
+            if (input.kind === 'tool_approval') {
+              return (
+                <ToolApprovalCard
+                  key={input.id}
+                  input={input}
+                  busy={busy}
+                  submitting={submitting}
+                  now={displayNow}
+                  onAction={onAction}
+                />
+              );
+            }
+            if (input.kind === 'clarification') {
+              return (
+                <ClarificationCard
+                  key={input.id}
+                  input={input}
+                  busy={busy}
+                  submitting={submitting}
+                  now={displayNow}
+                  onAction={onAction}
+                />
+              );
+            }
           }
-          if (input.kind === 'clarification') {
-            return (
-              <ClarificationCard
-                key={input.id}
-                input={input}
-                busy={busy}
-                submitting={submitting}
-                now={displayNow}
-                onAction={onAction}
-              />
-            );
-          }
-          return <ReadOnlyPendingCard key={input.id} input={input} now={displayNow} />;
+          return (
+            <ReadOnlyPendingCard
+              key={input.id}
+              input={input}
+              now={displayNow}
+              decisionsEnabled={decisionsEnabled}
+            />
+          );
         })}
       </div>
     </section>
