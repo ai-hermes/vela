@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,9 @@ import {
   agentTopologyFor,
   summarizeInstructions,
 } from "../src/adapters/openai-agents/handoff.js";
+import { stableStringify } from "../src/adapters/openai-agents/pending.js";
+import { LOCAL_TOOL_NAMES } from "../src/adapters/openai-agents/tools.js";
+import { CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME } from "../src/protocol.js";
 import { boundToolCallRecord } from "../src/tool-audit.js";
 import type { OpenAIHarnessAdapter, ProgressSnapshot } from "../src/adapters/openai-agents/types.js";
 import type { ToolCallRecord } from "../src/protocol.js";
@@ -201,6 +205,42 @@ test("config digest covers the handoff agent topology", () => {
   const digest = computeConfigDigest(config);
   assert.match(digest, /^sha256:[0-9a-f]{64}$/);
   assert.notEqual(digest, computeConfigDigest({ ...config, instructions: "different" }));
+  const demo = resolveConfig(
+    { baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", handoffDemo: true, env: {} },
+    {},
+  );
+  assert.notEqual(digest, computeConfigDigest(demo));
+});
+
+test("default config digest stays compatible with pre-handoff checkpoints", () => {
+  const expectedDigest = (config: ReturnType<typeof resolveConfig>) => {
+    const toolNames = [
+      ...LOCAL_TOOL_NAMES,
+      ...(config.durablePending ? [CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME] : []),
+    ];
+    const payload = {
+      agentName: "vela",
+      toolNames,
+      model: config.model,
+      api: config.api,
+      baseURL: config.baseURL,
+      instructions: config.instructions,
+      approvalTools: [...config.approvalTools].sort(),
+    };
+    return `sha256:${createHash("sha256").update(stableStringify(payload)).digest("hex")}`;
+  };
+  for (const durablePending of [false, true]) {
+    const config = resolveConfig(
+      { baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", durablePending, env: {} },
+      {},
+    );
+    assert.equal(config.handoffDemo, false);
+    assert.equal(
+      computeConfigDigest(config),
+      expectedDigest(config),
+      `default digest must not include handoff topology fields (durablePending=${durablePending})`,
+    );
+  }
 });
 
 test("default single-agent mode injects no handoff agents and omits handoff/agentIdentity capabilities", async () => {

@@ -254,12 +254,19 @@ function toolNamesForConfig(config: ResolvedConfig): string[] {
 export function computeConfigDigest(config: ResolvedConfig): string {
   const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   const payload = {
-    agentName: topology.rootName,
-    agents: topology.agents.map((spec) => ({
-      name: spec.name,
-      instructions: spec.instructions,
-      handoffs: spec.handoffs,
-    })),
+    agentName: config.handoffDemo ? topology.rootName : AGENT_NAME,
+    // Keep the default single-agent digest byte-for-byte compatible with pre-handoff
+    // checkpoints so enabling durable pending does not turn existing saved runs into
+    // config_drift after upgrade; the topology field is only part of the demo switch.
+    ...(config.handoffDemo
+      ? {
+          agents: topology.agents.map((spec) => ({
+            name: spec.name,
+            instructions: spec.instructions,
+            handoffs: spec.handoffs,
+          })),
+        }
+      : {}),
     toolNames: toolNamesForConfig(config),
     model: config.model,
     api: config.api,
