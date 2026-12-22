@@ -214,6 +214,14 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 				return domain.AggregateClaim{}, domain.ErrAggregateQuota
 			}
 		}
+	case "suspending":
+		if !row.ActiveBindingID.Valid {
+			return domain.AggregateClaim{}, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return domain.AggregateClaim{}, err
+		}
+		return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, BindingID: row.ActiveBindingID.UUID, Record: record}, nil
 	case "deleting":
 		return domain.AggregateClaim{}, errors.New("aggregate binding is being deleted")
 	default:
@@ -230,6 +238,82 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 		return domain.AggregateClaim{}, err
 	}
 	return domain.AggregateClaim{Outcome: domain.AggregateClaimClaimed, Record: aggregateBindingRecordFromDB(claimed)}, nil
+}
+
+// ClaimAggregateSuspending atomically fences an active aggregate into the
+// transient suspending state before prepare-sleep/external suspend. It only
+// succeeds when the aggregate is still active, pinned to bindingID, has the
+// same observed last_activity_at (candidate not invalidated by a touch), and
+// satisfies the R2 idle predicate (no queued/running/cancel-intent/pending
+// delivery requests). Zero rows means a delivery or queue won the race.
+func (s *Store) ClaimAggregateSuspending(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, owner string, lease time.Duration, seen *time.Time) (bool, error) {
+	micros, err := leaseMicros(lease)
+	if err != nil {
+		return false, err
+	}
+	if owner == "" {
+		owner = "suspend"
+	}
+	seenParam := pgtype.Timestamptz{}
+	if seen != nil {
+		seenParam = pgtype.Timestamptz{Time: *seen, Valid: true}
+	}
+	rows, err := s.queries.ClaimAggregateSuspending(ctx, db.ClaimAggregateSuspendingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		LeaseOwner: owner, LeaseMicros: micros,
+		ActiveBindingID: bindingID, LastActivityAt: seenParam,
+	})
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+func (s *Store) RestoreAggregateSuspending(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, owner string) (bool, error) {
+	rows, err := s.queries.RestoreAggregateSuspending(ctx, db.RestoreAggregateSuspendingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LeaseOwner: owner,
+	})
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+func (s *Store) CommitAggregateSuspending(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, owner string) (int64, error) {
+	return s.queries.CommitAggregateSuspending(ctx, db.CommitAggregateSuspendingParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LeaseOwner: owner,
+	})
+}
+
+func (s *Store) ReclaimExpiredSuspending(ctx context.Context) (int, error) {
+	rows, err := s.queries.ReclaimExpiredSuspending(ctx)
+	return int(rows), err
+}
+
+// TouchAggregateActivity refreshes last_activity_at only while the aggregate is
+// active and still points at bindingID. A false result means the aggregate is
+// suspending/suspended (or moved to another binding) and the caller must check
+// its state before calling the runtime.
+func (s *Store) TouchAggregateActivity(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (bool, error) {
+	rows, err := s.queries.TouchAggregateActivity(ctx, db.TouchAggregateActivityParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
+	})
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+func (s *Store) CancelAggregateRequests(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, reason string) (int64, error) {
+	if reason == "" {
+		reason = "aggregate_deleted"
+	}
+	return s.queries.CancelAggregateRequests(ctx, db.CancelAggregateRequestsParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		Reason: nullableText(reason),
+	})
 }
 
 func (s *Store) GetAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
@@ -663,10 +747,48 @@ func (s *Store) ListDeleteCandidates(ctx context.Context, olderThan time.Time, l
 	return aggregateBindingRecordsFromDB(rows), nil
 }
 
+// ClaimAggregateDeleting writes cancel intent for queued/admitted requests
+// belonging to the aggregate before attempting the suspended -> deleting
+// transition. It only returns 1 once no in-flight requests remain, so the
+// canceler converges them first and a later scan can delete the Actor.
 func (s *Store) ClaimAggregateDeleting(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
-	return s.queries.ClaimAggregateDeleting(ctx, db.ClaimAggregateDeletingParams{
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.GetAggregateBindingForUpdate(ctx, db.GetAggregateBindingForUpdateParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !row.ActiveBindingID.Valid || row.ActiveBindingID.UUID != bindingID {
+		return 0, nil
+	}
+	if row.State != "deleting" && row.State != "suspended" {
+		return 0, nil
+	}
+	if _, err := q.CancelAggregateRequests(ctx, db.CancelAggregateRequestsParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		Reason: nullableText("aggregate_deleted"),
+	}); err != nil {
+		return 0, err
+	}
+	rows, err := q.ClaimAggregateDeleting(ctx, db.ClaimAggregateDeletingParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
 	})
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return rows, nil
 }
 
 func (s *Store) MarkAggregateRetired(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {

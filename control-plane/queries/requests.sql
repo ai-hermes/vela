@@ -46,6 +46,12 @@ SET dispatch_attempts = dispatch_attempts + 1,
 WHERE id = $1 AND status = 'queued'
 RETURNING dispatch_attempts;
 
+-- name: DeferDispatch :execrows
+UPDATE vela.agent_requests
+SET dispatch_next_attempt_at = $2,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued';
+
 -- name: ListAdmitted :many
 WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
 SELECT r.*, batch.issued_at
@@ -74,3 +80,13 @@ SELECT EXISTS (
     WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
       AND status IN ('queued', 'admitted')
 )::boolean;
+
+
+-- name: CancelAggregateRequests :execrows
+UPDATE vela.agent_requests
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = $4,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND status IN ('queued', 'admitted')
+  AND cancel_requested_at IS NULL;

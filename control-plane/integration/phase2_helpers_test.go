@@ -176,6 +176,23 @@ func startPhase2Router(t *testing.T, pki *phase2PKI, backend string) string {
 	return raw.Addr().String()
 }
 
+type stubSubmission struct {
+	requestID string
+	status    string
+	state     string
+	pending   []map[string]any
+	inputs    []actor.InputRequest
+}
+
+type stubRequestBehavior struct {
+	status      string
+	state       string
+	pending     []map[string]any
+	afterStatus string
+	afterState  string
+	afterCancel string
+}
+
 type phase2ActorStub struct {
 	mu            sync.Mutex
 	server        *httptest.Server
@@ -186,7 +203,8 @@ type phase2ActorStub struct {
 	readyCalls    int
 	submitCalls   int
 	nextID        int64
-	submissions   map[int64]string
+	submissions   map[int64]*stubSubmission
+	behaviors     map[string]stubRequestBehavior
 	uids          map[string]string
 }
 
@@ -194,11 +212,45 @@ func newPhase2ActorStub(t *testing.T, atespace, token string) *phase2ActorStub {
 	t.Helper()
 	stub := &phase2ActorStub{
 		atespace: atespace, token: token, prepareStatus: http.StatusOK,
-		submissions: make(map[int64]string),
+		submissions: make(map[int64]*stubSubmission),
+		behaviors:   make(map[string]stubRequestBehavior),
 	}
 	stub.server = httptest.NewServer(http.HandlerFunc(stub.serveHTTP))
 	t.Cleanup(stub.server.Close)
 	return stub
+}
+
+func (s *phase2ActorStub) setRequestBehavior(requestID string, behavior stubRequestBehavior) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if behavior.status == "" {
+		behavior.status = "placed"
+	}
+	if behavior.afterStatus == "" {
+		behavior.afterStatus = "done"
+	}
+	s.behaviors[requestID] = behavior
+}
+
+func (s *phase2ActorStub) inputCallCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, submission := range s.submissions {
+		total += len(submission.inputs)
+	}
+	return total
+}
+
+func (s *phase2ActorStub) submissionInputs(requestID string) []actor.InputRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, submission := range s.submissions {
+		if submission.requestID == requestID {
+			return append([]actor.InputRequest(nil), submission.inputs...)
+		}
+	}
+	return nil
 }
 
 func (s *phase2ActorStub) URL() string { return s.server.URL }
@@ -207,6 +259,12 @@ func (s *phase2ActorStub) setPrepareStatus(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prepareStatus = status
+}
+
+func (s *phase2ActorStub) readyCallCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readyCalls
 }
 
 func (s *phase2ActorStub) prepareCount() int {
@@ -300,20 +358,112 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.submitCalls++
 		s.nextID++
 		id := s.nextID
-		s.submissions[id] = input.RequestID
+		submission := &stubSubmission{requestID: input.RequestID, status: "done"}
+		if behavior, ok := s.behaviors[input.RequestID]; ok {
+			submission.status = behavior.status
+			submission.state = behavior.state
+			for _, pending := range behavior.pending {
+				copied := make(map[string]any, len(pending))
+				for k, v := range pending {
+					copied[k] = v
+				}
+				submission.pending = append(submission.pending, copied)
+			}
+		}
+		s.submissions[id] = submission
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]any{"submissionId": id, "requestId": input.RequestID})
-	case r.Method == http.MethodGet && strings.HasPrefix(path, "/submissions/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/submissions/") && !strings.HasSuffix(path, "/stream"):
 		idText := strings.TrimPrefix(path, "/submissions/")
+		id := parseSubmissionID(idText)
 		s.mu.Lock()
-		_, ok := s.submissions[parseSubmissionID(idText)]
-		s.mu.Unlock()
+		submission, ok := s.submissions[id]
 		if !ok {
+			s.mu.Unlock()
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "done", "answerEntry": map[string]any{"model": []any{}}})
+		body := map[string]any{"status": submission.status}
+		if submission.status != "done" && submission.status != "failed" && submission.status != "unanswered" {
+			if submission.state != "" {
+				body["state"] = submission.state
+			}
+			if len(submission.pending) > 0 {
+				body["pendingInputs"] = submission.pending
+			}
+		} else if submission.status == "done" {
+			body["answerEntry"] = map[string]any{"model": []any{}}
+		}
+		s.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(body)
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/submissions/") && strings.HasSuffix(path, "/input"):
+		idText := strings.TrimSuffix(strings.TrimPrefix(path, "/submissions/"), "/input")
+		id := parseSubmissionID(idText)
+		var input actor.InputRequest
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		submission, ok := s.submissions[id]
+		if !ok {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"submission not found"}`)
+			return
+		}
+		if input.Target != "" {
+			found := -1
+			for i, pending := range submission.pending {
+				if pendingID, _ := pending["id"].(string); pendingID == input.Target {
+					found = i
+					break
+				}
+			}
+			if found < 0 {
+				s.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":"pending input not found"}`)
+				return
+			}
+			submission.pending = append(submission.pending[:found], submission.pending[found+1:]...)
+		}
+		submission.inputs = append(submission.inputs, input)
+		if len(submission.pending) == 0 {
+			if behavior, ok := s.behaviors[submission.requestID]; ok {
+				if behavior.afterStatus != "" {
+					submission.status = behavior.afterStatus
+					submission.state = behavior.afterState
+				}
+			} else {
+				submission.status = "done"
+				submission.state = ""
+			}
+		}
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"submissionId": id, "inputId": "input-" + input.Target + "-" + input.IdempotencyKey, "accepted": true,
+		})
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/submissions/") && strings.HasSuffix(path, "/cancel"):
+		idText := strings.TrimSuffix(strings.TrimPrefix(path, "/submissions/"), "/cancel")
+		id := parseSubmissionID(idText)
+		s.mu.Lock()
+		submission, ok := s.submissions[id]
+		if !ok {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		submission.status = "failed"
+		submission.state = ""
+		submission.pending = nil
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"submissionId": id, "cancel": map[string]string{"state": "aborted"},
+		})
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

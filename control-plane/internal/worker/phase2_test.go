@@ -174,6 +174,10 @@ func (l *lifecycleStub) ReclaimExpiredProvisioning(context.Context) (int, error)
 	l.calls = append(l.calls, "reclaim")
 	return 0, errors.New("reclaim failed")
 }
+func (l *lifecycleStub) ReclaimExpiredSuspending(context.Context) (int, error) {
+	l.calls = append(l.calls, "reclaim-suspending")
+	return 1, nil
+}
 func (l *lifecycleStub) RetryFailed(context.Context, int) (int, error) {
 	l.calls = append(l.calls, "retry")
 	return 1, nil
@@ -204,7 +208,7 @@ func TestReconcilerRunsLifecycleTasksIndependently(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	r.once(context.Background())
-	want := []string{"reclaim", "retry", "suspend", "egress", "identity", "delete"}
+	want := []string{"reclaim", "reclaim-suspending", "retry", "suspend", "egress", "identity", "delete"}
 	if len(lifecycle.calls) != len(want) {
 		t.Fatalf("lifecycle calls = %v, want %v", lifecycle.calls, want)
 	}

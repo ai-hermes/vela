@@ -118,28 +118,36 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 	}
 	dedicated := false
 	aggregateID := request.AggregateID
-	if h.Resumer != nil && h.Store != nil && request.BindingID != uuid.Nil {
-		binding, err := h.Store.GetBinding(ctx, request.BindingID)
+	var binding domain.Binding
+	if h.Store != nil && request.BindingID != uuid.Nil {
+		loaded, err := h.Store.GetBinding(ctx, request.BindingID)
 		if err != nil {
 			return runtime, actor.InputResult{}, fmt.Errorf("load binding for wait delivery: %w", err)
 		}
+		binding = loaded
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
 		if dedicated {
 			if immediate {
-				stateGetter, ok := h.Store.(AggregateBindingStateGetter)
-				if !ok {
-					return runtime, actor.InputResult{}, fmt.Errorf("%w: aggregate state is unavailable", actor.ErrInputUnavailable)
+				if _, ok := h.Store.(AggregateFenceStore); ok {
+					if err := fenceDedicatedAggregate(ctx, h.Store, h.Resumer, request, binding, false); err != nil {
+						return runtime, actor.InputResult{}, err
+					}
+				} else {
+					stateGetter, ok := h.Store.(AggregateBindingStateGetter)
+					if !ok {
+						return runtime, actor.InputResult{}, fmt.Errorf("%w: aggregate state is unavailable", actor.ErrInputUnavailable)
+					}
+					record, stateErr := stateGetter.GetAggregateBinding(ctx, request.TenantID, request.AgentID, binding.AggregateID)
+					if stateErr != nil {
+						return runtime, actor.InputResult{}, fmt.Errorf("%w: load aggregate state: %v", actor.ErrInputUnavailable, stateErr)
+					}
+					if record.State != "active" {
+						return runtime, actor.InputResult{}, fmt.Errorf("%w: actor aggregate is %s", actor.ErrInputUnavailable, record.State)
+					}
 				}
-				record, stateErr := stateGetter.GetAggregateBinding(ctx, request.TenantID, request.AgentID, binding.AggregateID)
-				if stateErr != nil {
-					return runtime, actor.InputResult{}, fmt.Errorf("%w: load aggregate state: %v", actor.ErrInputUnavailable, stateErr)
-				}
-				if record.State != "active" {
-					return runtime, actor.InputResult{}, fmt.Errorf("%w: actor aggregate is %s", actor.ErrInputUnavailable, record.State)
-				}
-			} else if err := h.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
-				return runtime, actor.InputResult{}, fmt.Errorf("resume dedicated actor for wait delivery: %w", err)
+			} else if err := fenceDedicatedAggregate(ctx, h.Store, h.Resumer, request, binding, true); err != nil {
+				return runtime, actor.InputResult{}, err
 			}
 		}
 	}
@@ -169,6 +177,11 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 		input.Payload = json.RawMessage(`{}`)
 	}
 	result, err := inputRuntime.Input(ctx, submissionID, input)
+	if err == nil && dedicated {
+		if touchErr := touchAggregateAfterSuccess(ctx, h.Store, request, binding); touchErr != nil {
+			return runtime, result, touchErr
+		}
+	}
 	return runtime, result, err
 }
 
@@ -259,6 +272,7 @@ type MessageInputStore interface {
 	AcceptMessageInput(context.Context, uuid.UUID, int64, domain.MessageInputAccept) (bool, error)
 	RejectMessageInput(context.Context, uuid.UUID, int64, int, string) (bool, error)
 	RetryMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
+	DeferMessageInput(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 }
 
 type WaitDeliverer struct {
@@ -437,6 +451,24 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		return
 	}
 	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, ErrAggregateSuspending) {
+		attempts := wait.DeliveryAttempts + 1
+		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
+		written, retryErr := d.Store.RetryWaitConflict(ctx, wait.ID, claim.ClaimGen, next, err.Error())
+		if retryErr != nil {
+			logger.Error("defer wait delivery during aggregate suspend", "claim_gen", claim.ClaimGen, "error", retryErr)
+			return
+		}
+		if !written {
+			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "deferred")
+			return
+		}
+		logger.Info("wait delivery deferred while dedicated aggregate suspends",
+			"claim_gen", claim.ClaimGen, "next_attempt_at", next)
+		d.auditDelivery(wait, "retry", wait.DeliveryAttempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("retry")
 		return
 	}
 	failure := ClassifyInputError(err)
@@ -627,6 +659,22 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 		return
 	}
 	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, ErrAggregateSuspending) {
+		next := d.now().Add(deliveryBackoff(receipt.DeliveryAttempts+1, d.RetryBase, d.RetryMax))
+		written, retryErr := store.DeferMessageInput(ctx, receipt.ID, claim.ClaimGen, next, err.Error())
+		if retryErr != nil {
+			logger.Error("defer message input during aggregate suspend", "claim_gen", claim.ClaimGen, "error", retryErr)
+			return
+		}
+		if !written {
+			logger.Info("stale message claim result ignored", "claim_gen", claim.ClaimGen, "result", "deferred")
+			return
+		}
+		logger.Info("message input deferred while dedicated aggregate suspends",
+			"claim_gen", claim.ClaimGen, "next_attempt_at", next)
+		d.auditMessageInput(receipt, request, "retry", audit.ResultFailure, "retry")
 		return
 	}
 	failure := ClassifyInputError(err)
@@ -964,6 +1012,20 @@ func (c *Canceler) processCancelClaim(ctx context.Context, claim domain.CancelCl
 		if ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, ErrAggregateSuspending) {
+			next := c.now().Add(deliveryBackoff(claim.Attempt+1, c.RetryBase, c.RetryMax))
+			if deferrer, ok := c.Store.(interface {
+				DeferCancel(context.Context, uuid.UUID, int64, time.Time) (bool, error)
+			}); ok {
+				if _, deferErr := deferrer.DeferCancel(ctx, request.ID, claimGen, next); deferErr != nil {
+					logger.Error("defer cancel during aggregate suspend", "claim_gen", claimGen, "error", deferErr)
+					return
+				}
+			}
+			logger.Info("cancel deferred while dedicated aggregate suspends",
+				"claim_gen", claimGen, "next_attempt_at", next)
+			return
+		}
 		logger.Warn("cancel admitted request failed", "error", err)
 		attempts := claim.Attempt + 1
 		next := c.now()
@@ -1044,16 +1106,18 @@ func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (
 	}
 	dedicated := false
 	aggregateID := request.AggregateID
-	if c.Resumer != nil && c.Store != nil && request.BindingID != uuid.Nil {
-		binding, err := c.Store.GetBinding(ctx, request.BindingID)
+	var binding domain.Binding
+	if c.Store != nil && request.BindingID != uuid.Nil {
+		loaded, err := c.Store.GetBinding(ctx, request.BindingID)
 		if err != nil {
 			return actor.CancelResult{}, fmt.Errorf("load binding for cancel: %w", err)
 		}
+		binding = loaded
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
 		if dedicated {
-			if err := c.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
-				return actor.CancelResult{}, fmt.Errorf("resume dedicated actor for cancel: %w", err)
+			if err := fenceDedicatedAggregate(ctx, c.Store, c.Resumer, request, binding, true); err != nil {
+				return actor.CancelResult{}, err
 			}
 		}
 	}
@@ -1081,7 +1145,13 @@ func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (
 	if len(runes) > 200 {
 		reason = string(runes[:200])
 	}
-	return cancelRuntime.Cancel(ctx, *request.ActorSubmissionID, reason)
+	result, err := cancelRuntime.Cancel(ctx, *request.ActorSubmissionID, reason)
+	if err == nil && dedicated {
+		if touchErr := touchAggregateAfterSuccess(ctx, c.Store, request, binding); touchErr != nil {
+			return result, touchErr
+		}
+	}
+	return result, err
 }
 
 func deliveryBackoff(attempts int, base, limit time.Duration) time.Duration {

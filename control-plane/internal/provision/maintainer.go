@@ -21,11 +21,14 @@ type BindingResolver interface {
 
 type MaintainerStore interface {
 	ReclaimExpiredProvisioning(context.Context, time.Duration, time.Duration) (int, error)
+	ReclaimExpiredSuspending(context.Context) (int, error)
 	ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error)
 	ListIdleActive(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error)
 	ListEgressCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
-	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+	ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error)
+	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
+	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
 	UpdateAggregateEgressHash(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
 	ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	ListDeleteCandidates(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error)
@@ -125,6 +128,22 @@ func (m *Maintainer) ReclaimExpiredProvisioning(ctx context.Context) (int, error
 	return count, nil
 }
 
+// ReclaimExpiredSuspending restores suspending aggregates whose fence lease
+// expired (crash between claim and commit/restore) back to active so the next
+// scan can re-evaluate them.
+func (m *Maintainer) ReclaimExpiredSuspending(ctx context.Context) (int, error) {
+	count, err := m.Store.ReclaimExpiredSuspending(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reclaim expired suspending: %w", err)
+	}
+	if count > 0 {
+		audit.Log(m.logger(), "aggregate.suspend_reclaim", audit.ResultSuccess,
+			"count", count, "reason", "suspending_lease_expired")
+		m.logger().Warn("reclaimed expired suspending leases", "count", count, "reason", "suspending_lease_expired")
+	}
+	return count, nil
+}
+
 func (m *Maintainer) RetryFailed(ctx context.Context, limit int) (int, error) {
 	if m.Provisioner == nil {
 		return 0, errors.New("provisioner is not configured")
@@ -187,9 +206,14 @@ func (m *Maintainer) SuspendIdle(ctx context.Context, limit int) (int, error) {
 			"aggregate_id", record.AggregateID, "actor_name", record.DesiredActorName,
 		)
 		binding, rows, err := m.Provisioner.suspendActiveBinding(
-			ctx, m.Store, m.Resolver, record, nil, m.prepareTimeout(), m.operationTimeout(),
+			ctx, m.Store, m.Resolver, record, nil, record.LastActivityAt,
+			m.Provisioner.owner(), m.Provisioner.lease(), m.prepareTimeout(), m.operationTimeout(),
 		)
 		if err != nil {
+			if errors.Is(err, errSuspendClaimMiss) {
+				logger.Debug("idle suspend aborted: activity won the fence", "reason", "fence_missed")
+				continue
+			}
 			if errors.Is(err, actor.ErrActorBusy) {
 				m.recordSuspend(record, record.ActiveBindingID, "busy", nil)
 				logger.Debug("idle suspend skipped: actor busy", "reason", "actor_busy")

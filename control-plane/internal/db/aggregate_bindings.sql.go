@@ -476,7 +476,12 @@ WHERE ab.state = 'active'
   AND COALESCE(ab.last_activity_at, ab.created_at) < $1
   AND NOT EXISTS (
       SELECT 1 FROM vela.agent_requests r
-      WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+      WHERE r.binding_id = ab.active_binding_id
+        AND (r.status = 'queued'
+             OR (r.status = 'admitted' AND COALESCE(r.runtime_state, '') <> 'interrupted')
+             OR (r.status IN ('queued', 'admitted') AND r.cancel_requested_at IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM vela.request_waits w
+                        WHERE w.request_uuid = r.id AND w.state IN ('resolved', 'delivering')))
   )
 ORDER BY COALESCE(ab.last_activity_at, ab.created_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
 LIMIT $2
@@ -1012,11 +1017,7 @@ WHERE ab.active_binding_id IS NOT NULL
   AND (
       ab.state = 'deleting'
       OR (ab.state = 'suspended'
-          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1
-          AND NOT EXISTS (
-              SELECT 1 FROM vela.agent_requests r
-              WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
-          ))
+          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1)
   )
 ORDER BY COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
 LIMIT $2
@@ -1110,4 +1111,163 @@ func (q *Queries) GetAggregateBindingView(ctx context.Context, arg GetAggregateB
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const claimAggregateSuspending = `-- name: ClaimAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings ab
+SET state = 'suspending',
+    lease_owner = $4,
+    lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE ab.tenant_id = $1 AND ab.agent_id = $2 AND ab.aggregate_id = $3
+  AND ab.state = 'active'
+  AND ab.active_binding_id = $6
+  AND ab.last_activity_at IS NOT DISTINCT FROM $7::timestamptz
+  AND NOT EXISTS (
+      SELECT 1 FROM vela.agent_requests r
+      WHERE r.binding_id = ab.active_binding_id
+        AND (r.status = 'queued'
+             OR (r.status = 'admitted' AND COALESCE(r.runtime_state, '') <> 'interrupted')
+             OR (r.status IN ('queued', 'admitted') AND r.cancel_requested_at IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM vela.request_waits w
+                        WHERE w.request_uuid = r.id AND w.state IN ('resolved', 'delivering')))
+  )
+`
+
+type ClaimAggregateSuspendingParams struct {
+	TenantID        string             `json:"tenant_id"`
+	AgentID         uuid.UUID          `json:"agent_id"`
+	AggregateID     string             `json:"aggregate_id"`
+	LeaseOwner      string             `json:"lease_owner"`
+	LeaseMicros     int64              `json:"lease_micros"`
+	ActiveBindingID uuid.UUID          `json:"active_binding_id"`
+	LastActivityAt  pgtype.Timestamptz `json:"last_activity_at"`
+}
+
+func (q *Queries) ClaimAggregateSuspending(ctx context.Context, arg ClaimAggregateSuspendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimAggregateSuspending,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.LeaseOwner,
+		arg.LeaseMicros,
+		arg.ActiveBindingID,
+		arg.LastActivityAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const restoreAggregateSuspending = `-- name: RestoreAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspending' AND active_binding_id = $4 AND lease_owner = $5
+`
+
+type RestoreAggregateSuspendingParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+	LeaseOwner      string    `json:"lease_owner"`
+}
+
+func (q *Queries) RestoreAggregateSuspending(ctx context.Context, arg RestoreAggregateSuspendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, restoreAggregateSuspending,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+		arg.LeaseOwner,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const commitAggregateSuspending = `-- name: CommitAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'suspended',
+    suspended_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspending' AND active_binding_id = $4 AND lease_owner = $5
+`
+
+type CommitAggregateSuspendingParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+	LeaseOwner      string    `json:"lease_owner"`
+}
+
+func (q *Queries) CommitAggregateSuspending(ctx context.Context, arg CommitAggregateSuspendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, commitAggregateSuspending,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+		arg.LeaseOwner,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reclaimExpiredSuspending = `-- name: ReclaimExpiredSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE state = 'suspending'
+  AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
+`
+
+func (q *Queries) ReclaimExpiredSuspending(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimExpiredSuspending)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const touchAggregateActivity = `-- name: TouchAggregateActivity :execrows
+UPDATE vela.aggregate_bindings
+SET last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'active' AND active_binding_id = $4
+`
+
+type TouchAggregateActivityParams struct {
+	TenantID        string    `json:"tenant_id"`
+	AgentID         uuid.UUID `json:"agent_id"`
+	AggregateID     string    `json:"aggregate_id"`
+	ActiveBindingID uuid.UUID `json:"active_binding_id"`
+}
+
+func (q *Queries) TouchAggregateActivity(ctx context.Context, arg TouchAggregateActivityParams) (int64, error) {
+	result, err := q.db.Exec(ctx, touchAggregateActivity,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

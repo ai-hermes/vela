@@ -378,3 +378,10 @@ ORDER BY created_at, id;
 SELECT DISTINCT request_uuid
 FROM vela.request_waits
 WHERE tenant_id = $1 AND request_uuid = ANY($2::uuid[]) AND state = 'open';
+
+
+-- name: DeferCancel :execrows
+UPDATE vela.agent_requests
+SET cancel_next_attempt_at = $3
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
+  AND cancel_requested_at IS NOT NULL AND cancel_accepted_at IS NULL;

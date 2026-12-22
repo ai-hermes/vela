@@ -387,6 +387,16 @@ func (s *Store) RecordDispatchFailure(ctx context.Context, id uuid.UUID, message
 	return int(attempts), err
 }
 
+func (s *Store) DeferDispatch(ctx context.Context, id uuid.UUID, nextAttemptAt time.Time) (bool, error) {
+	rows, err := s.queries.DeferDispatch(ctx, db.DeferDispatchParams{
+		ID: id, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+	})
+	if err != nil {
+		return false, fmt.Errorf("defer dispatch %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
 func (s *Store) MarkQueuedFailed(ctx context.Context, id uuid.UUID, message string) error {
 	return s.SettleRequest(ctx, domain.SettleRequestInput{
 		ID: id, Status: "failed", LastError: message,
@@ -468,6 +478,9 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	if row.CancelAcceptedAt.Valid {
 		value := row.CancelAcceptedAt.Time
 		request.CancelAcceptedAt = &value
+	}
+	if row.RuntimeState.Valid {
+		request.RuntimeState = row.RuntimeState.String
 	}
 	return request
 }
