@@ -56,6 +56,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
 	seen := make(map[string]struct{}, len(observation.PendingInputs))
 	opened := make([]domain.OpenedWait, 0)
+	unsupported := make([]domain.OpenedWait, 0)
 	var inserted int64
 	for _, pending := range observation.PendingInputs {
 		if pending.ID == "" {
@@ -73,6 +74,45 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		display, marshalErr := marshalWaitDisplay(pending)
 		if marshalErr != nil {
 			return domain.ObservationResult{}, marshalErr
+		}
+		if kind == "event" {
+			plan, planErr := prepareEventWait(pending, now)
+			if planErr != nil {
+				return domain.ObservationResult{}, planErr
+			}
+			waitID, insertErr := q.OpenEventWait(ctx, db.OpenEventWaitParams{
+				TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
+				SubmissionID: observation.SubmissionID, PendingID: pending.ID,
+				Name:       nullableText(pending.Name),
+				CallID:     nullableText(pending.CallID),
+				Display:    display,
+				Route:      plan.route,
+				DeadlineAt: pgtype.Timestamptz{Time: plan.deadline, Valid: true},
+			})
+			if errors.Is(insertErr, pgx.ErrNoRows) {
+				continue
+			}
+			if insertErr != nil {
+				return domain.ObservationResult{}, fmt.Errorf("open event wait: %w", insertErr)
+			}
+			inserted++
+			openedWait := domain.OpenedWait{
+				ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
+			}
+			opened = append(opened, openedWait)
+			if !plan.supported {
+				rows, resolveErr := q.ResolveWait(ctx, db.ResolveWaitParams{
+					ID: waitID, RequestUUID: observation.RequestID,
+					ResolutionKind: "error", ResolutionSource: "runtime", Resolution: plan.resolution,
+				})
+				if resolveErr != nil {
+					return domain.ObservationResult{}, fmt.Errorf("resolve unsupported event wait: %w", resolveErr)
+				}
+				if rows == 1 {
+					unsupported = append(unsupported, openedWait)
+				}
+			}
+			continue
 		}
 		waitID, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
@@ -108,7 +148,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	}
 	runtimeState := normalizeRuntimeState(observation.RuntimeState)
 	waitChanged := inserted > 0 || voided > 0 || cleared > 0
-	result := domain.ObservationResult{Applied: true, Opened: opened}
+	result := domain.ObservationResult{Applied: true, Opened: opened, Unsupported: unsupported}
 	runtimeStateParam := pgtype.Text{}
 	if runtimeState != "" {
 		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}

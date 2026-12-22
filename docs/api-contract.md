@@ -467,14 +467,58 @@ Additive tenant-authenticated read returning the pinned Actor's static runtime
   the cancel button; missing/failed capabilities hide the optional action
   (fail-closed / degrade, never guess).
 
-### Planned (not implemented): events (Runtime Protocol v2 §4)
+### New: events (`POST /v1/events`)
 
-Design: `docs/control-plane-waits.md`. Waits, request fields, and tenant input
-have shipped (see sections 2 and 4). Only the webhook event endpoint remains
-planned; do not build against it yet. All additions are additive.
+Runtime Protocol v2 §4.6 / waits design §5.3 additive endpoint. Tenant key or
+`vela_tenant_session` cookie (admin token rejected with `401`; cookie writes
+require `X-CSRF-Token`). Matches only waits of the authenticated tenant.
 
-- `POST /v1/events` `{key, payload}` resolves matching webhook waits and returns `{"matched": n}`.
-  Events that arrive before their wait is registered are not buffered (`matched: 0`).
+Body: strict JSON `{key, payload}`; unknown fields or trailing JSON return
+`400 {"error":"invalid JSON"}`.
+
+- `key`: non-empty, non-blank string, at most 200 characters. Blank/missing
+  or too-long keys return `400`.
+- `payload`: required JSON value of any type (including `null`). Missing
+  `payload` or invalid JSON returns `400`. The serialized `payload` must be
+  at most 64 KiB, otherwise `413 {"error":"payload exceeds 64 KiB"}`; the raw
+  request body is additionally capped at 70 KiB and oversized bodies return
+  `413`.
+
+Resolves all `open` event waits for `(tenantId, key)` whose route is
+`{"source":"webhook","key":key}` to `resolution_kind:"result"`,
+`resolution_source:"event"` and resolution `{"output": payload}`. Resolution
+is first-writer-wins against timeout/timer/cancel; the owning request's
+`updatedAt` (and therefore SSE version / `Last-Event-ID` reconnect) is bumped
+in the same transaction, and the wait is queued for background delivery to
+the runtime as `/input kind:"result"` (payload `{"output": payload}`).
+
+Response `200`:
+
+```json
+{ "matched": 1 }
+```
+
+`matched` is the count of open waits actually resolved by this call. Events
+are not idempotency-keyed and are never buffered before their wait is
+registered: an event arriving before registration returns
+`{"matched":0}` (retry later), and repeating an event after its waits were
+resolved also returns `{"matched":0}`.
+
+Audited per matched wait as `request.input` with `source:"event"` and safe
+fields (`tenant_id`, `agent_id`, `request_id`, `actor`, `submission_id`,
+`kind:"result"`, `target`, `input_id`, `event_key`); payloads are never logged.
+
+Timer event waits (`{"source":"timer","at": <epoch ms>}`) have no endpoint:
+the control plane sets `deadlineAt = min(created_at + TTL(event), runtime
+expiresAt, at)`. When due, the timeout scanner resolves in one conditional
+update: if `at` is earliest or tied it wins with `resolution_kind:"result"`,
+`resolution_source:"timer"`, resolution
+`{"output":{"source":"timer","firedAt":"<RFC3339 UTC ms, e.g. 2026-12-22T01:02:03.456Z>"}}`;
+otherwise the wait expires as `error {code:"expired"}` with
+`resolution_source:"timeout"`. An unknown/invalid event `source`/arguments
+observed from runtime is resolved immediately as `error
+{code:"unsupported"}` with `resolution_source:"runtime"` rather than staying
+open forever.
 
 ### New: admin lists
 
