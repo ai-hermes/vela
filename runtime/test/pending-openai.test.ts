@@ -1456,6 +1456,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("approvals" in defaultAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
+  assert.equal("inputInjection" in defaultAdapter.capabilities().features, false);
 
   const enabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1467,6 +1468,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
   assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
   assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
+  assert.equal("inputInjection" in enabledAdapter.capabilities().features, false);
 
   const disabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1479,6 +1481,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("approvals" in disabledAdapter.capabilities().features, false);
   assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
   assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
+  assert.equal("inputInjection" in disabledAdapter.capabilities().features, false);
   assert.throws(
     () => createOpenAIHarnessAdapter({
       baseURL: "http://127.0.0.1:1/v1",
@@ -1698,6 +1701,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal(caps.features.approvals, "live+decisions");
     assert.equal(caps.features.subagentCalls, true);
     assert.equal(caps.features.eventWaits, true);
+    assert.equal("inputInjection" in caps.features, false);
     const submitted = await api("/submissions", { requestId: "http-pending-1", prompt: "run" }, 202);
     const id = submitted.submissionId as number;
     const pendingRecord = await eventually(async () => {
@@ -1731,6 +1735,12 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
       400,
     );
     assert.equal(typeof messageTarget.error, "string");
+    const messageNoTarget = await api(
+      `/submissions/${id}/input`,
+      { idempotencyKey: "http-msg-no-target", kind: "message", payload: { text: "hi" } },
+      400,
+    );
+    assert.match(messageNoTarget.error, /message input is not supported/);
   } finally {
     await terminate(child, "SIGTERM").catch(async () => {
       if (child.exitCode === null) await terminate(child, "SIGKILL");

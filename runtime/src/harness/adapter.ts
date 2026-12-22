@@ -73,8 +73,8 @@ export type AdapterSubmission = {
 /** Result of {@link HarnessAdapter.cancel}; `settled` means the submission was already terminal. */
 export type AdapterCancelResult = { state: CancelState };
 
-/** Result of {@link HarnessAdapter.input}; repeating an idempotency key returns the same `inputId`. */
-export type AdapterInputResult = { inputId: string };
+/** Result of {@link HarnessAdapter.input}; repeating an idempotency key returns the same result. */
+export type AdapterInputResult = { inputId: string; createdSubmissionId?: number };
 
 /** One harness implementation behind the HTTP envelope. */
 export interface HarnessAdapter {

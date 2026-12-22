@@ -207,14 +207,19 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
 | `error` | `{ "code": string, "message": string }`；以 error 结果交还模型，run 继续 |
 | `custom` | 中立 JSON |
 
-返回 `202 {"submissionId":139,"inputId":"...","accepted":true}`。语义：
+返回 `202 {"submissionId":139,"inputId":"...","accepted":true}`。`kind:"message"` 无 `target`
+注入并为消息创建了独立可跟踪的 submission（busy `followUp`、idle 起新 run）时，可附加
+`"createdSubmissionId":140`（§6）；`submissionId` 始终回显被寻址的 submission 以保持兼容。语义：
 
 - **大小上限**：`payload` 按 UTF-8 序列化字节计 ≤256 KiB，超出 → `413`。更大的结果用
   `artifacts[]`（§7.2）传引用。
 
-- **幂等**：以 `(submissionId, idempotencyKey)` 去重；重复返回同一结果；同一 key 不同 payload →
-  `409 {"error":"idempotency key conflict"}`。对已解决的 `target` 再投递不同 key → `409
-  {"error":"input already resolved"}`。
+- **幂等**：以 `(submissionId, idempotencyKey)` 去重；重复返回同一结果（含 `createdSubmissionId`）；
+  同一 key 不同 payload → `409 {"error":"idempotency key conflict"}`。对已解决的 `target` 再投递不同
+  key → `409 {"error":"input already resolved"}`。`kind:"message"` 省略 `mode` 时按默认
+  `"followUp"` 归一化后再计算 digest，因此同 key 的省略 `mode` 与显式 `"followUp"` 是同一请求。
+- **终态**：`kind:"message"`（带或不带 `target`）投递到已经终态（`done` / `unanswered`）的
+  submission 返回 `409`，不创建新的 run/submission；已存在的同 key 收据重放仍返回原 `202`。
 - **target 校验**：未知 `target` → `404`；`kind` 与 pending 的 `kind` 不匹配（例如对
   `subagent_call` 发 `approve`）→ `400`。
 - **超时**：超时策略归控制面。控制面为每条 pending 设定截止时间：平台默认 TTL（建议 7 天），可被
@@ -403,11 +408,18 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 给正在跑 / 等待的 run 注入消息或决策的统一入口就是 §4.2 的 `POST /submissions/:id/input`。
 `kind:"message"` 走本节的排队语义。
 
-- **排队语义**（对齐 pi-durable `whenBusy`）：`mode:"steer"` busy 时引导当前 run、idle 时可拒绝或起
-  新 run；`mode:"followUp"` busy 时排到当前 run 之后、idle 起新 run；`mode:"reject"` 不满足即
-  `409`，不排队。
-- **幂等/顺序**：同 `idempotencyKey` 只受理一次（重试返回同一 `inputId`）；注入至少一次、按队列
-  顺序消费，副作用仍非 exactly-once。
+- **排队语义**（对齐 pi-durable `whenBusy`，`mode` 省略时默认 `"followUp"`）：`mode:"steer"` busy 时
+  引导当前 run、idle 时可拒绝或起新 run；`mode:"followUp"` busy 时排到当前 run 之后、idle 起新
+  run；`mode:"reject"` 不满足即 `409`，不排队。pi-durable 在非终态 submission 且会话 idle 时三种
+  mode 都按 `Conversation.submit` 规则起新 run。
+- **终态与可见性**：已在 `done`/`unanswered` 的 submission 拒绝新的 `kind:"message"`（`409`）。
+  无 `target` 的 message 若创建了独立可跟踪的 submission（busy `followUp`、idle 起新 run），
+  202 响应附加可选 `createdSubmissionId`；调用方可对 `GET /submissions/:createdSubmissionId`
+  查询进度/答案/usage 或 cancel。busy `steer` 合并进当前 active run，可省略该字段。同
+  `idempotencyKey` 重放返回相同的 `inputId` 与 `createdSubmissionId`。
+- **幂等/顺序**：同 `idempotencyKey` 只受理一次（重试返回同一结果）；省略 `mode` 与显式
+  `"followUp"` 按归一化后的 digest 视为同一 payload；注入至少一次、按队列顺序消费，副作用仍非
+  exactly-once。
 - **审批 vs 消息**：同一端点、不同 `kind`，审批需 `target`、消息不需要；control-plane 只需代理一个写端点。
 - **与挂起的关系**：run 处于 `interrupted` 且存在 `kind:"clarification"` pending 时，`message` 应带
   `target` 解决该 pending；不带 `target` 的 `message` 按本节排队语义处理，不隐式解决任何 pending。
@@ -491,7 +503,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 **端点（新增，全部可选）**
 
 - `POST /submissions/:id/cancel`（§3）。
-- `POST /submissions/:id/input`（§4/§6，审批、子调用结果、事件、消息合一；`payload` ≤256 KiB，超出 `413`）。
+- `POST /submissions/:id/input`（§4/§6，审批、子调用结果、事件、消息合一；`payload` ≤256 KiB，超出
+  `413`；`kind:"message"` 创建独立 submission 时 202 可附加 `createdSubmissionId`）。
 - （可选，未在本文细化）`GET /submissions/:id/tools/:callId/output`，v1 已 reserved 给 v2，用于
   `fullOutput` 超 path-only 的受限下载。
 
@@ -593,7 +606,9 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
 5. **挂起态休眠**：任一挂起类 pending 存在时 `prepare-sleep` 成功 → `wake` → `GET` 的
    `pendingInputs` 与休眠前一致 → `/input` 恢复并完成。running 时 `prepare-sleep` 仍 `409`。
    挂起期间 `GET` 的 `state` 为 `interrupted`，与 progress 快照一致；终态 `GET` 不含 `state`。
-6. **input / message**：busy 时 `steer`/`followUp`；idle 行为符合 §6；`clarification` 带 `target`。
+6. **input / message**：busy 时 `steer`/`followUp`；busy `reject` `409`；`followUp` 与 idle 新 run
+   返回 `createdSubmissionId` 且可通过 `GET` 跟踪答案/进度；终态（`done`/`unanswered`）`409`；
+   同 key 重放/冲突（含省略 `mode` 与显式 `"followUp"` 等价）；`clarification` 带 `target`。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
 8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
    `artifacts` 形状与上限。

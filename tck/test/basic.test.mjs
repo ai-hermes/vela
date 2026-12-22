@@ -47,7 +47,7 @@ async function runGroup1(t, adapter) {
       const capabilities = assertCapabilities(response.body, expectedHarness);
       if (!runtime.external) {
         // Groups 1/2/9 run a default-off runtime; pending features must not be advertised.
-        for (const key of ["approvals", "subagentCalls", "eventWaits"]) {
+        for (const key of ["approvals", "subagentCalls", "eventWaits", "inputInjection"]) {
           assert.ok(
             capabilities.features[key] === undefined || capabilities.features[key] === false,
             `default-off runtime must not declare ${key}`,

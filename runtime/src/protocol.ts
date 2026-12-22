@@ -117,7 +117,7 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
 };
 
 export interface BuildCapabilitiesOptions {
-  /** Set true only for an adapter running with durable pending enabled (TCK groups 3–5). */
+  /** Set true only for an adapter running with durable pending enabled (TCK groups 3–6). */
   durablePending?: boolean;
 }
 
@@ -127,11 +127,13 @@ export function buildCapabilities(
 ): Capabilities {
   const features: CapabilitiesFeatures = { ...CAPABILITIES_FEATURES };
   if (options.durablePending === true) {
-    // v2 §4 durable pending capabilities, measured by TCK groups 3–5. Default-off producers omit
-    // them so consumers degrade instead of assuming HITL/subagent/event waits are available.
+    // v2 §4/§6 durable pending capabilities, measured by TCK groups 3–6. Default-off producers omit
+    // them so consumers degrade instead of assuming HITL/subagent/event waits or message injection
+    // are available.
     features.approvals = "live+decisions";
     features.subagentCalls = true;
     features.eventWaits = true;
+    features.inputInjection = "steer+followUp";
   }
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -316,9 +318,16 @@ export type InputRequest =
 
 /** §4.2 `202` response. */
 export interface InputResponse {
+  /** The addressed submission id (always echoed for compatibility). */
   submissionId: number;
   inputId: string;
   accepted: true;
+  /**
+   * Additive §6 field: pi-durable submission admitted for a `kind:"message"` injection when it
+   * gets its own trackable run/submission (busy `followUp`, idle new run). Omitted when the
+   * message merges into the addressed active run (busy `steer`) or for non-message inputs.
+   */
+  createdSubmissionId?: number;
 }
 
 /** §7.1 per-model token usage of this submission only (sub-calls excluded). */

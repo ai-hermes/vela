@@ -441,9 +441,23 @@ const server = createServer(async (req, res) => {
         }
         const input = await inputBody(req);
         const accepted = await adapter.input(id, input);
-        const inputId = (accepted as { inputId?: unknown } | null)?.inputId;
+        const acceptedRecord = (accepted ?? {}) as { inputId?: unknown; createdSubmissionId?: unknown };
+        const inputId = acceptedRecord.inputId;
         if (!isNonEmptyString(inputId)) throw new HttpError(503, "Invalid inputId from adapter");
-        result = { submissionId: id, inputId, accepted: true };
+        let createdSubmissionId: number | undefined;
+        if (acceptedRecord.createdSubmissionId !== undefined) {
+          const created = acceptedRecord.createdSubmissionId;
+          if (typeof created !== "number" || !Number.isSafeInteger(created) || created <= 0) {
+            throw new HttpError(503, "Invalid createdSubmissionId from adapter");
+          }
+          if (created !== id) createdSubmissionId = created;
+        }
+        result = {
+          submissionId: id,
+          inputId,
+          accepted: true,
+          ...(createdSubmissionId === undefined ? {} : { createdSubmissionId }),
+        };
         status = 202;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*$/.test(path)) {
         const id = Number(path.split("/").at(-1));

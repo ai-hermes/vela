@@ -10,7 +10,13 @@ import { test, before, after } from "node:test";
 import { Pool } from "pg";
 import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
-import { parseApprovalTools, parseDurablePending } from "../src/pending.js";
+import {
+  acceptsInputKind,
+  DEFAULT_MESSAGE_MODE,
+  messageInputId,
+  parseApprovalTools,
+  parseDurablePending,
+} from "../src/pending.js";
 import { pendingArgumentsMaxBytes } from "../src/protocol.js";
 import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
 
@@ -62,13 +68,17 @@ function tempWorkspace(): string {
   return root;
 }
 
-function scriptedMock(turns: ModelTurn[]): Promise<MockModelServer> {
+type ScriptedTurn = ModelTurn | ((call: any) => ModelTurn | Promise<ModelTurn>);
+
+function scriptedMock(turns: ScriptedTurn[]): Promise<MockModelServer> {
   const queue = [...turns];
-  return createMockModelServer(() => {
+  return createMockModelServer((call) => {
     const next = queue.shift();
+    if (typeof next === "function") return next(call);
     return next ?? { text: "fallback-final" };
   }).then((mock) => { mocks.push(mock); return mock; });
 }
+
 
 async function launch(
   harnessId: string,
@@ -246,6 +256,14 @@ test("Q6 helper and approval/park env parsing", () => {
   for (const value of ["flase", "disable", "2"]) {
     assert.throws(() => parseDurablePending(value), /VELA_DURABLE_PENDING/, value);
   }
+  assert.equal(DEFAULT_MESSAGE_MODE, "followUp");
+  assert.notEqual(messageInputId(1, "k"), messageInputId(2, "k"));
+  assert.notEqual(messageInputId(1, "a"), messageInputId(1, "b"));
+  assert.match(messageInputId(1, "k"), /^msg_[0-9a-f]{24}$/);
+  assert.equal(acceptsInputKind("clarification", "message"), true);
+  assert.equal(acceptsInputKind("tool_approval", "message"), false);
+  assert.equal(acceptsInputKind("subagent_call", "message"), false);
+  assert.equal(acceptsInputKind("event", "message"), false);
 });
 
 test("approval gate: approve, replay/conflict, modified arguments, reject and expired error", { timeout: 60000 }, async () => {
@@ -296,9 +314,6 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     }, 404);
     await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "wrong-kind", kind: "result", target: pending.id, payload: { output: null },
-    }, 400);
-    await actor.api(`/submissions/${first.submissionId}/input`, {
-      idempotencyKey: "message-no", kind: "message", payload: { text: "hi" },
     }, 400);
     await actor.api(`/submissions/${first.submissionId}/input`, {
       idempotencyKey: "message-pending", kind: "message", target: pending.id, payload: { text: "hi" },
@@ -683,6 +698,10 @@ test("VELA_DURABLE_PENDING off: park tools are absent and approval tools fail cl
     assert.equal("approvals" in caps.features, false);
     assert.equal("subagentCalls" in caps.features, false);
     assert.equal("eventWaits" in caps.features, false);
+    assert.equal("inputInjection" in caps.features, false);
+    assert.deepEqual(await actor.api("/submissions/1/input", {
+      idempotencyKey: "off-message", kind: "message", payload: { text: "hi" },
+    }, 501), { error: "not supported" });
     const first = await actor.api("/submissions", { requestId: "disabled-1", prompt: "run bash" }, 202);
     const done = await actor.waitDone(first.submissionId);
     assert.equal(done.status, "done");
@@ -860,6 +879,314 @@ test("real PostgreSQL: reopening with the production registry causes no tool-sch
         || (Array.isArray(message?.toolsAdded) && message.toolsAdded.length > 0);
     });
     assert.deepEqual(drift, [], `unexpected tool schema drift entries: ${JSON.stringify(drift).slice(0, 1000)}`);
+  } finally {
+    await actor.stop();
+  }
+});
+
+
+test("message input: steer injects into a busy run and replays idempotently", { timeout: 45000 }, async () => {
+  const marker = `steer-${randomUUID().slice(0, 8)}`;
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "steer_bash", name: "bash", arguments: { command: "sleep 1; printf steered > steer.txt" } }] },
+    (call) => ({
+      text: JSON.stringify(call.body.messages).includes(marker)
+        ? `steer-seen-${marker}`
+        : `steer-missing-${marker}`,
+    }),
+  ]);
+  const actor = await launch(`msg-steer-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const caps = await actor.api("/capabilities");
+    assert.equal(caps.features.inputInjection, "steer+followUp");
+    const submitted = await actor.api("/submissions", {
+      requestId: "msg-steer-base", aggregateId: `steer-${randomUUID().slice(0, 8)}`, prompt: "start busy",
+    }, 202);
+    await mock.waitForCalls(1);
+    await actor.firstStreamSnapshot(
+      submitted.submissionId,
+      (snapshot) => snapshot.state === "running"
+        && snapshot.tools?.some((tool: any) => tool.name === "bash"),
+    );
+    const body = {
+      idempotencyKey: "steer-key", kind: "message", payload: { text: marker, mode: "steer" },
+    };
+    const accepted = await actor.api(`/submissions/${submitted.submissionId}/input`, body, 202);
+    assert.equal(accepted.submissionId, submitted.submissionId);
+    assert.equal(accepted.accepted, true);
+    assert.match(accepted.inputId, /^msg_[0-9a-f]{24}$/);
+    assert.equal("createdSubmissionId" in accepted, false, "busy steer merges into the active run");
+    assert.deepEqual(await actor.api(`/submissions/${submitted.submissionId}/input`, body, 202), accepted);
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      ...body, payload: { text: `${marker}-changed`, mode: "steer" },
+    }, 409);
+    const done = await actor.waitDone(submitted.submissionId);
+    assert.match(allText(done.answerEntry), new RegExp(`steer-seen-${marker}`));
+    assert.equal(readFileSync(conversationFile(done, actor.workspace, "steer.txt"), "utf8"), "steered");
+    assert.match(JSON.stringify(mock.calls.at(-1)?.body.messages), new RegExp(marker));
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("message input: followUp queues after the busy run, exposes createdSubmissionId and normalizes mode", { timeout: 45000 }, async () => {
+  const marker = `follow-${randomUUID().slice(0, 8)}`;
+  const firstAnswer = `first-${marker}`;
+  const mock = await scriptedMock([
+    { text: firstAnswer, delayMs: 800 },
+    (call) => ({
+      text: JSON.stringify(call.body.messages).includes(marker)
+        ? `follow-seen-${marker}`
+        : `follow-missing-${marker}`,
+    }),
+  ]);
+  const actor = await launch(`msg-follow-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const submitted = await actor.api("/submissions", {
+      requestId: "msg-follow-base", aggregateId: `follow-${randomUUID().slice(0, 8)}`, prompt: "start slow",
+    }, 202);
+    await mock.waitForCalls(1);
+    // Omitted mode normalizes to followUp for both behavior and the receipt digest.
+    const accepted = await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "follow-key", kind: "message", payload: { text: marker },
+    }, 202);
+    assert.equal(accepted.accepted, true);
+    assert.equal(typeof accepted.createdSubmissionId, "number");
+    assert.notEqual(accepted.createdSubmissionId, submitted.submissionId);
+    // Explicit "followUp" with the same key+text is the same normalized request (replay, not 409).
+    const explicitBody = {
+      idempotencyKey: "follow-key", kind: "message", payload: { text: marker, mode: "followUp" },
+    };
+    assert.deepEqual(await actor.api(`/submissions/${submitted.submissionId}/input`, explicitBody, 202), accepted);
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      ...explicitBody, payload: { text: `${marker}-changed`, mode: "followUp" },
+    }, 409);
+    const done = await actor.waitDone(submitted.submissionId);
+    assert.match(allText(done.answerEntry), new RegExp(firstAnswer));
+    await mock.waitForCalls(2);
+    assert.match(JSON.stringify(mock.calls[0]?.body.messages), /start slow/);
+    assert.equal(JSON.stringify(mock.calls[0]?.body.messages).includes(marker), false);
+    assert.match(JSON.stringify(mock.calls[1]?.body.messages), new RegExp(marker));
+    const created = await actor.waitDone(accepted.createdSubmissionId);
+    assert.match(allText(created.answerEntry), new RegExp(`follow-seen-${marker}`));
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("message input: reject is 409 while busy; terminal done/unanswered submissions return 409", { timeout: 60000 }, async () => {
+  const marker = `reject-${randomUUID().slice(0, 8)}`;
+  const mock = await scriptedMock([
+    { text: `slow-${marker}`, delayMs: 900 },
+    { text: `cancel-me-${marker}`, delayMs: 900 },
+  ]);
+  const actor = await launch(`msg-reject-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const busy = await actor.api("/submissions", {
+      requestId: "msg-reject-busy", aggregateId: `reject-${randomUUID().slice(0, 8)}`, prompt: "busy reject",
+    }, 202);
+    await mock.waitForCalls(1);
+    const rejected = await actor.api(`/submissions/${busy.submissionId}/input`, {
+      idempotencyKey: "reject-key", kind: "message", payload: { text: `${marker}-text`, mode: "reject" },
+    }, 409);
+    assert.equal(typeof rejected.error, "string");
+    const busyDone = await actor.waitDone(busy.submissionId);
+    assert.match(allText(busyDone.answerEntry), new RegExp(`slow-${marker}`));
+    await delay(200);
+    assert.equal(mock.calls.length, 1, "reject must not queue or start a run");
+
+    // Done submissions reject messages without creating a new submission/run.
+    const doneRejected = await actor.api(`/submissions/${busy.submissionId}/input`, {
+      idempotencyKey: "terminal-done-key", kind: "message", payload: { text: "nope" },
+    }, 409);
+    assert.match(doneRejected.error, /terminal/);
+    const doneRejectedTarget = await actor.api(`/submissions/${busy.submissionId}/input`, {
+      idempotencyKey: "terminal-done-target-key", kind: "message", target: "pi_1", payload: { text: "nope" },
+    }, 409);
+    assert.match(doneRejectedTarget.error, /terminal/);
+
+    // Unanswered (cancelled) submissions reject messages the same way.
+    const cancellable = await actor.api("/submissions", {
+      requestId: "msg-terminal-cancel", aggregateId: `terminal-${randomUUID().slice(0, 8)}`, prompt: "cancel me",
+    }, 202);
+    await mock.waitForCalls(2);
+    await actor.api(`/submissions/${cancellable.submissionId}/cancel`, { reason: "test" }, 202);
+    await eventually(async () => {
+      const record = await actor.api(`/submissions/${cancellable.submissionId}`);
+      return record.status === "unanswered" ? record : undefined;
+    });
+    const unansweredRejected = await actor.api(`/submissions/${cancellable.submissionId}/input`, {
+      idempotencyKey: "terminal-unanswered-key", kind: "message", payload: { text: "nope" },
+    }, 409);
+    assert.match(unansweredRejected.error, /terminal/);
+    const unansweredRejectedTarget = await actor.api(`/submissions/${cancellable.submissionId}/input`, {
+      idempotencyKey: "terminal-unanswered-target-key", kind: "message", target: "pi_1", payload: { text: "nope" },
+    }, 409);
+    assert.match(unansweredRejectedTarget.error, /terminal/);
+    await delay(200);
+    assert.equal(mock.calls.length, 2, "terminal message rejection must not start any run");
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("message input: idle non-terminal submission starts a new tracked run (createdSubmissionId)", { timeout: 60000 }, async () => {
+  const marker = `idle-${randomUUID().slice(0, 8)}`;
+  const mock = await scriptedMock([
+    { text: "aborted-slow", delayMs: 2500 },
+    { text: `queued-base-done-${marker}` },
+    (call) => ({
+      text: JSON.stringify(call.body.messages).includes(marker)
+        ? `idle-seen-${marker}`
+        : `idle-missing-${marker}`,
+    }),
+  ]);
+  const actor = await launch(`msg-idle-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const aggregateId = `idle-${randomUUID().slice(0, 8)}`;
+    const first = await actor.api("/submissions", {
+      requestId: "msg-idle-first", aggregateId, prompt: "first slow",
+    }, 202);
+    await mock.waitForCalls(1);
+    const queued = await actor.api("/submissions", {
+      requestId: "msg-idle-queued", aggregateId, prompt: "queued base",
+    }, 202);
+    const queuedRecord = await actor.api(`/submissions/${queued.submissionId}`);
+    assert.equal(queuedRecord.status, "queued");
+    await actor.api(`/submissions/${first.submissionId}/cancel`, { reason: "leave queued" }, 202);
+    await eventually(async () => {
+      const record = await actor.api(`/submissions/${first.submissionId}`);
+      return record.status === "unanswered" ? record : undefined;
+    });
+    await delay(150);
+    const idle = await actor.api(`/submissions/${queued.submissionId}`);
+    assert.equal(idle.status, "queued", "queued follow-up remains non-terminal in an idle conversation");
+
+    const accepted = await actor.api(`/submissions/${queued.submissionId}/input`, {
+      idempotencyKey: "idle-default-key", kind: "message", payload: { text: marker },
+    }, 202);
+    assert.equal(accepted.accepted, true);
+    assert.equal(typeof accepted.createdSubmissionId, "number");
+    assert.notEqual(accepted.createdSubmissionId, queued.submissionId);
+    assert.deepEqual(await actor.api(`/submissions/${queued.submissionId}/input`, {
+      idempotencyKey: "idle-default-key", kind: "message", payload: { text: marker, mode: "followUp" },
+    }, 202), accepted);
+    const queuedDone = await actor.waitDone(queued.submissionId);
+    assert.match(allText(queuedDone.answerEntry), new RegExp(`queued-base-done-${marker}`));
+    const created = await actor.waitDone(accepted.createdSubmissionId);
+    assert.match(allText(created.answerEntry), new RegExp(`idle-seen-${marker}`));
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("message input: target validation and no implicit resolution of pending inputs", { timeout: 60000 }, async () => {
+  const marker = `pending-${randomUUID().slice(0, 8)}`;
+  const followMarker = `follow-${marker}`;
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "call_msg_pending", name: "call_agent", arguments: { agent: "analyst", prompt: "work" } }] },
+    { text: `pending-done-${marker}` },
+    (call) => ({
+      text: JSON.stringify(call.body.messages).includes(followMarker)
+        ? `follow-seen-${followMarker}`
+        : `follow-missing-${followMarker}`,
+    }),
+  ]);
+  const actor = await launch(`msg-target-${randomUUID().slice(0, 8)}`, mock.url);
+  try {
+    const submitted = await actor.api("/submissions", {
+      requestId: "msg-target-base", aggregateId: `target-${randomUUID().slice(0, 8)}`, prompt: "park",
+    }, 202);
+    const pendingRecord = await actor.waitPending(submitted.submissionId, 1);
+    const pending = pendingRecord.pendingInputs[0];
+    assert.equal(pending.kind, "subagent_call");
+
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "msg-target-pending", kind: "message", target: pending.id, payload: { text: "no" },
+    }, 400);
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "msg-target-unknown", kind: "message", target: "pi_999999", payload: { text: "no" },
+    }, 404);
+
+    const followBody = {
+      idempotencyKey: "msg-no-target", kind: "message", payload: { text: followMarker, mode: "followUp" },
+    };
+    const accepted = await actor.api(`/submissions/${submitted.submissionId}/input`, followBody, 202);
+    assert.equal(accepted.accepted, true);
+    assert.equal(typeof accepted.createdSubmissionId, "number");
+    assert.notEqual(accepted.createdSubmissionId, submitted.submissionId);
+    const stillPending = await actor.api(`/submissions/${submitted.submissionId}`);
+    assert.deepEqual(stillPending.pendingInputs, pendingRecord.pendingInputs);
+    assert.deepEqual(await actor.api(`/submissions/${submitted.submissionId}/input`, followBody, 202), accepted);
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      ...followBody, payload: { text: `${followMarker}-changed`, mode: "followUp" },
+    }, 409);
+
+    const resolved = await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "msg-target-result", kind: "result", target: pending.id,
+      payload: { output: "agent-result" },
+    }, 202);
+    assert.equal(resolved.inputId, `in_${pending.id}`);
+    const done = await actor.waitDone(submitted.submissionId);
+    assert.match(allText(done.answerEntry), new RegExp(`pending-done-${marker}`));
+    await mock.waitForCalls(3);
+    assert.match(JSON.stringify(mock.calls[2]?.body.messages), new RegExp(followMarker));
+    const created = await actor.waitDone(accepted.createdSubmissionId);
+    assert.match(allText(created.answerEntry), new RegExp(`follow-seen-${followMarker}`));
+    // Once the original submission is terminal, any new message key is rejected with 409.
+    await actor.api(`/submissions/${submitted.submissionId}/input`, {
+      idempotencyKey: "msg-target-resolved", kind: "message", target: pending.id, payload: { text: "late" },
+    }, 409);
+  } finally {
+    await actor.stop();
+  }
+});
+
+test("message input: receipt and createdSubmissionId survive process restart and replay", { timeout: 60000 }, async () => {
+  const marker = `durable-${randomUUID().slice(0, 8)}`;
+  const mock = await scriptedMock([
+    { text: "durable-base", delayMs: 900 },
+    { text: "durable-message" },
+  ]);
+  const harnessId = `msg-restart-${randomUUID().slice(0, 8)}`;
+  const workspace = tempWorkspace();
+  let actor = await launch(harnessId, mock.url, {}, workspace);
+  try {
+    const base = await actor.api("/submissions", { requestId: "msg-restart-base", prompt: "base" }, 202);
+    await mock.waitForCalls(1);
+    const body = {
+      idempotencyKey: "msg-restart-key", kind: "message", payload: { text: marker },
+    };
+    const accepted = await actor.api(`/submissions/${base.submissionId}/input`, body, 202);
+    assert.equal(typeof accepted.createdSubmissionId, "number");
+    assert.notEqual(accepted.createdSubmissionId, base.submissionId);
+    await actor.waitDone(base.submissionId);
+    await mock.waitForCalls(2);
+    const created = await actor.waitDone(accepted.createdSubmissionId);
+    assert.match(allText(created.answerEntry), /durable-message/);
+    await delay(100);
+    await terminate(actor.child, "SIGKILL");
+    await eventually(async () => {
+      const result = await db.query(
+        `SELECT expires_at <= CLOCK_TIMESTAMP() AS expired FROM "${schema}".durable_leases WHERE harness_id = $1`,
+        [harnessId],
+      );
+      return result.rows[0]?.expired ? true : undefined;
+    });
+    actor = await launch(harnessId, mock.url, {}, workspace);
+    const caps = await actor.api("/capabilities");
+    assert.equal(caps.features.inputInjection, "steer+followUp");
+    // Replay after terminal+restart returns the original 202 (including createdSubmissionId).
+    assert.deepEqual(await actor.api(`/submissions/${base.submissionId}/input`, body, 202), accepted);
+    // Explicit default mode is the same normalized request.
+    assert.deepEqual(await actor.api(`/submissions/${base.submissionId}/input`, {
+      idempotencyKey: "msg-restart-key", kind: "message", payload: { text: marker, mode: "followUp" },
+    }, 202), accepted);
+    await delay(250);
+    assert.equal(mock.calls.length, 2, "replay after restart must not inject again");
+    await actor.api(`/submissions/${base.submissionId}/input`, {
+      ...body, payload: { text: `${marker}-changed` },
+    }, 409);
   } finally {
     await actor.stop();
   }

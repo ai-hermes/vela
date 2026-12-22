@@ -112,9 +112,13 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 默认）。显式开启（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `durablePending: true`）时，
 `/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，
 `input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5 在这种模式下
-通过。关闭/默认（`0|false|no|off`、空串/未设置或 `durablePending: false`）时省略上述三个 pending
-能力，`input` 方法不暴露（`/submissions/:id/input` 返回 `501`），approval 工具 fail-closed、中立
-park 工具不注册。未识别的值（如 `flase`、`disable`）在启动/解析配置时直接报错，不会静默切换。
+通过，组 6 按 `inputInjection` absent 校验其诚实拒绝。`inputInjection` **始终不声明（absent）**：SDK 0.24.0 的 `RunState.addInput` 只为「已恢复
+的 RunState 在下一次模型调用前」暂存输入，不能在流式 busy run 中安全 steer，也没有 pi-durable
+式的 durable 排队队列；本 adapter 不伪造该能力，`kind:"message"` 在开启时返回 `400`
+（`message input is not supported`）。关闭/默认（`0|false|no|off`、空串/未设置或
+`durablePending: false`）时省略上述三个 pending 能力，`input` 方法不暴露
+（`/submissions/:id/input` 返回 `501`），approval 工具 fail-closed、中立 park 工具不注册。
+未识别的值（如 `flase`、`disable`）在启动/解析配置时直接报错，不会静默切换。
 
 `thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。`durableResume` 为 `true`：可以从 `RunState` checkpoint 恢复未完成的 run，但仅限有 checkpoint 的 turn/tool 边界，恢复失败则安全降级（见 §0.4），且工具副作用为 at-least-once。
 
@@ -123,6 +127,9 @@ park 工具不注册。未识别的值（如 `flase`、`disable`）在启动/解
 **已完成（Phase 1 + Phase 2 + v2 cancel/usage/config，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）与 config 持久化回显。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
 **未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。approval/subagent/event 已实现并在显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭，能力仅在开启时声明）。
+**运行中消息注入未实现**：`inputInjection` 不声明（absent），`kind:"message"` 返回 `400`
+（关闭时 `/input` 返回 `501`），原因见 §0.5/§0.11（SDK 无原生命中排队语义，`RunState.addInput`
+仅适用于恢复态的下一次模型调用，不能安全覆盖 busy stream/持久 checkpoint）。
 
 **待验证（需连真机/Responses 端点）**：Responses 流事件、usage、reasoning 字段细节；`thinking` 在不同模型上的实际可得性；hosted 工具的可观测性；Responses 下 `previousResponseId` / compaction 的隔离影响（本 adapter 不使用）。
 
@@ -268,8 +275,9 @@ framework shim 不暴露 `input`）。未识别的值直接抛配置错误，不
   Q6 在 interruption→pending 构建时先检查（`subagent_call` ≤64 KiB、其它 ≤8 KiB），超限不发布
   pending/progress，直接以 `arguments_too_large` 工具错误交还模型。
 - **/input 决策**：`approve`（可带改参）、`reject`、`result`、`error`；`message` / `custom` 在
-  pending 查询后返回 400；校验顺序为收据 → pending 查询（不存在/不属于本 submission → 404）→
-  kind/override 校验（400）→ 已解决（409）。收据以 `(submissionId, idempotencyKey)` 存于
+  pending 查询后返回 400（`message` 无 `target` 也直接返回 400，因为 `inputInjection` 未声明；
+  不伪造 pi-durable 的 busy 排队语义；也不返回 `createdSubmissionId`）；校验顺序为收据 → pending
+  查询（不存在/不属于本 submission → 404）→ kind/override 校验（400）→ 已解决（409）。收据以 `(submissionId, idempotencyKey)` 存于
   checkpoint，`inputId = in_<pendingId>`；最后一条决策与 `phase:"ready_to_resume"` 同一次 CAS 写入
   后返回 202，后台再 CAS 认领 `resuming` 并 `RunState.fromString` + `state.approve/reject` +
   `Runner.run`。恢复/取消竞争时由 resuming task 的 AbortController 阻止未注册 live run 的工具执行。
@@ -528,8 +536,9 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 
 **仅显式开启时声明（TCK 组 3–5 通过）**：`approvals:"live+decisions"` / `subagentCalls:true` /
 `eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**总是缺失**（不声明）：
-`inputInjection`、一等 handoff、`agentIdentity`、`artifacts`、hosted tool 内部细节、嵌套调用、
-mid-model-call 的确定性 checkpoint、exactly-once 副作用。
+`inputInjection`（SDK 0.24.0 无原生命中排队语义，`RunState.addInput` 仅适用于恢复态；未实现即
+不声明，TCK 组 6 验证其诚实降级与 `400`/`501` 拒绝）、一等 handoff、`agentIdentity`、`artifacts`、
+hosted tool 内部细节、嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 
 **控制面/Console 降级**：凭 `features` 隐藏/禁用 cancel 与 approval UI；本 adapter
 本来就不产生 handoff/approval；`thinking` 为空照常渲染；不把 progress 当权威
