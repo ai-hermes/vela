@@ -57,9 +57,9 @@ type Config struct {
 	WaitDeliveryRetryMax    time.Duration
 	WaitTimeoutInterval     time.Duration
 	WaitTimeoutBatch        int
-	WaitCancelInterval      time.Duration
-	WaitCancelBatch         int
-	WaitCancelLease         time.Duration
+	CancelInterval          time.Duration
+	CancelBatch             int
+	CancelLease             time.Duration
 	CancelMaxAttempts       int
 	CancelRetryBase         time.Duration
 	CancelRetryMax          time.Duration
@@ -135,8 +135,8 @@ func Load() (Config, error) {
 		WaitDeliveryRetryBase: duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
 		WaitDeliveryRetryMax:  duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
 		WaitTimeoutInterval:   duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
-		WaitCancelInterval:    duration("CONTROL_WAIT_CANCEL_INTERVAL", time.Second),
-		WaitCancelLease:       duration("CONTROL_WAIT_CANCEL_LEASE", 30*time.Second),
+		CancelInterval:        duration("CONTROL_CANCEL_INTERVAL", time.Second),
+		CancelLease:           duration("CONTROL_CANCEL_LEASE", 30*time.Second),
 		CancelRetryBase:       duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
 		CancelRetryMax:        duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
 		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
@@ -190,7 +190,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.WaitCancelBatch, err = positiveInt("CONTROL_WAIT_CANCEL_BATCH", 20)
+	cfg.CancelBatch, err = positiveInt("CONTROL_CANCEL_BATCH", 20)
 	if err != nil {
 		return Config{}, err
 	}

@@ -36,6 +36,8 @@ type Request struct {
 	CancelReason        *string    `json:"-"`
 	CancelAttempts      int        `json:"-"`
 	CancelNextAttemptAt *time.Time `json:"-"`
+	CancelClaimGen      int64      `json:"-"`
+	CancelAcceptedAt    *time.Time `json:"-"`
 	// IssuedAt is the DB clock time captured with this request's reconciler
 	// candidate batch; it orders runtime observations (I4). Not persisted.
 	IssuedAt time.Time `json:"-"`

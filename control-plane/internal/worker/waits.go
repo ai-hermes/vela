@@ -14,11 +14,17 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 var ErrResolutionUnsupported = errors.New("resolution handler is unsupported")
+
+// ErrWaitTargetDisappeared means a 409 conflict was resolved by checking the
+// runtime: the pending target is no longer listed, so the wait can be cleared
+// without cancelling the healthy request.
+var ErrWaitTargetDisappeared = errors.New("wait target disappeared")
 
 type permanentDeliveryError struct{ err error }
 
@@ -149,10 +155,28 @@ func (h SubmissionInputHandler) Deliver(ctx context.Context, wait domain.Request
 		Kind:           *wait.ResolutionKind,
 		Payload:        payload,
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(err, actor.ErrInputConflict) {
+		raw, status, queryErr := runtime.Query(ctx, submissionID)
+		if queryErr != nil {
+			return fmt.Errorf("%w: verify pending after conflict: %v", actor.ErrInputConflict, queryErr)
+		}
+		var view struct {
+			PendingInputs []domain.PendingInput `json:"pendingInputs"`
+		}
+		if decodeErr := json.Unmarshal(raw, &view); decodeErr != nil {
+			return fmt.Errorf("%w: decode pending after conflict: %v", actor.ErrInputConflict, decodeErr)
+		}
+		for _, pending := range view.PendingInputs {
+			if pending.ID == *wait.PendingID {
+				return fmt.Errorf("%w: pending target %s still present (status %s)", actor.ErrInputConflict, *wait.PendingID, status)
+			}
+		}
+		return fmt.Errorf("%w: pending target %s no longer listed (status %s)", ErrWaitTargetDisappeared, *wait.PendingID, status)
+	}
+	return err
 }
 
 // NewResolutionHandlers registers the handlers implemented in this batch and
@@ -170,6 +194,7 @@ type WaitDeliveryStore interface {
 	AcceptWait(context.Context, uuid.UUID, int64) (bool, error)
 	RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error)
+	ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error)
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 }
 
@@ -257,15 +282,20 @@ func (d *WaitDeliverer) Run(ctx context.Context) error {
 }
 
 func (d *WaitDeliverer) Once(ctx context.Context) error {
-	claims, err := d.Store.ClaimDueWaits(ctx, d.owner(), d.lease(), d.batch())
-	if err != nil {
-		return err
-	}
-	for _, claim := range claims {
+	// Claim one wait at a time so each item's lease starts immediately before
+	// processing it; a slow earlier item cannot expire later items' leases.
+	for processed := 0; processed < d.batch(); processed++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		d.process(ctx, claim)
+		claims, err := d.Store.ClaimDueWaits(ctx, d.owner(), d.lease(), 1)
+		if err != nil {
+			return err
+		}
+		if len(claims) == 0 {
+			break
+		}
+		d.process(ctx, claims[0])
 	}
 	return nil
 }
@@ -276,6 +306,24 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		"tenant_id", wait.TenantID, "agent_id", wait.AgentID.String(),
 		"wait_id", wait.ID.String(), "subject_type", wait.SubjectType, "kind", wait.Kind,
 	)
+	if wait.DeliveryAttempts >= d.maxAttempts() {
+		lastError := fmt.Sprintf("wait delivery lease expired after %d attempts", wait.DeliveryAttempts)
+		voided, voidErr := d.Store.VoidWaitDelivery(ctx, wait.ID, claim.ClaimGen,
+			lastError, "wait_delivery_failed")
+		if voidErr != nil {
+			logger.Error("void wait after reclaimed lease cap", "claim_gen", claim.ClaimGen, "error", voidErr)
+			return
+		}
+		if !voided {
+			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "void")
+			return
+		}
+		logger.Warn("wait delivery lease reclaims exhausted attempts; request cancel intent recorded",
+			"claim_gen", claim.ClaimGen, "attempts", wait.DeliveryAttempts)
+		d.auditDelivery(wait, "void", wait.DeliveryAttempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("void")
+		return
+	}
 	var request domain.Request
 	var err error
 	handler, ok := d.Handlers[wait.SubjectType]
@@ -307,9 +355,48 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 			return
 		}
 		d.auditDelivery(wait, "accepted", wait.DeliveryAttempts, audit.ResultSuccess)
+		metrics.IncWaitDelivery("accepted")
 		return
 	}
 	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, actor.ErrInputTargetNotFound) || errors.Is(err, ErrWaitTargetDisappeared) {
+		attempts := wait.DeliveryAttempts + 1
+		cleared, clearErr := d.Store.ClearWaitDelivery(ctx, wait.ID, claim.ClaimGen, err.Error())
+		if clearErr != nil {
+			logger.Error("clear wait after disappeared target", "claim_gen", claim.ClaimGen, "error", clearErr)
+			return
+		}
+		if !cleared {
+			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "cleared")
+			return
+		}
+		logger.Info("wait target disappeared; wait cleared without cancelling request",
+			"claim_gen", claim.ClaimGen, "attempts", attempts)
+		d.auditDelivery(wait, "cleared", attempts, audit.ResultSuccess)
+		metrics.IncWaitDelivery("cleared")
+		return
+	}
+	if errors.Is(err, actor.ErrInputConflict) {
+		// 409 is unproven: keep retrying with capped backoff until the target
+		// disappears or the request/wait is cancelled or terminal. Do not void
+		// or cancel the request merely because of max delivery attempts.
+		attempts := wait.DeliveryAttempts + 1
+		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
+		written, retryErr := d.Store.RetryWaitDelivery(ctx, wait.ID, claim.ClaimGen, next, err.Error())
+		if retryErr != nil {
+			logger.Error("record wait conflict retry", "claim_gen", claim.ClaimGen, "error", retryErr)
+			return
+		}
+		if !written {
+			logger.Info("stale wait claim result ignored", "claim_gen", claim.ClaimGen, "result", "retry")
+			return
+		}
+		logger.Warn("wait input conflict unresolved; retrying", "claim_gen", claim.ClaimGen,
+			"attempts", attempts, "next_attempt_at", next, "error", err)
+		d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("retry")
 		return
 	}
 	if isPermanentDeliveryError(err) {
@@ -327,6 +414,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		logger.Warn("wait delivery failed permanently; request cancel intent recorded",
 			"claim_gen", claim.ClaimGen, "attempts", attempts, "error", err)
 		d.auditDelivery(wait, "void", attempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("void")
 		return
 	}
 	attempts := wait.DeliveryAttempts + 1
@@ -344,6 +432,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 		logger.Warn("wait delivery exhausted retries; request cancel intent recorded",
 			"claim_gen", claim.ClaimGen, "attempts", attempts, "error", err)
 		d.auditDelivery(wait, "void", attempts, audit.ResultFailure)
+		metrics.IncWaitDelivery("void")
 		return
 	}
 	next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
@@ -359,6 +448,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	logger.Warn("wait delivery deferred", "claim_gen", claim.ClaimGen, "attempts", attempts,
 		"next_attempt_at", next, "error", err)
 	d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
+	metrics.IncWaitDelivery("retry")
 }
 
 func (d *WaitDeliverer) auditDelivery(wait domain.RequestWait, result string, attempts int, auditResult string) {
@@ -459,6 +549,7 @@ func (s *WaitTimeoutScanner) Once(ctx context.Context) error {
 			attrs = append(attrs, "name", *item.Name)
 		}
 		audit.Log(s.logger(), "request.wait.expired", audit.ResultSuccess, attrs...)
+		metrics.IncWaitTimeout()
 		inputAttrs := []any{
 			"tenant_id", item.TenantID,
 			"agent_id", item.AgentID.String(),
@@ -480,8 +571,9 @@ func (s *WaitTimeoutScanner) Once(ctx context.Context) error {
 type CancelStore interface {
 	SettleQueuedCancellations(context.Context, int) ([]domain.SettledCancellation, error)
 	ClaimCancelCandidates(context.Context, time.Duration, int) ([]domain.CancelClaim, error)
-	ScheduleCancelRetry(context.Context, uuid.UUID, int, time.Time) (bool, error)
-	SettleCancelUnconfirmed(context.Context, uuid.UUID, int, string) (bool, error)
+	RecordCancelFailure(context.Context, uuid.UUID, int64, time.Time) (int, bool, error)
+	MarkCancelAccepted(context.Context, uuid.UUID, int64) (bool, error)
+	SettleCancelUnconfirmed(context.Context, uuid.UUID, int64, string) (bool, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 }
 
@@ -576,79 +668,79 @@ func (c *Canceler) Once(ctx context.Context) error {
 			attrs = append(attrs, "cancel_reason", *item.CancelReason)
 		}
 		audit.Log(c.logger(), "request.cancel", audit.ResultSuccess, attrs...)
+		metrics.IncWaitCancel("cancelled")
+		metrics.IncRequestTerminal("failed")
 	}
-	claims, err := c.Store.ClaimCancelCandidates(ctx, c.lease(), c.batch())
-	if err != nil {
-		return err
-	}
-	for _, claim := range claims {
+	// Claim one admitted cancel candidate at a time so each item gets its own
+	// lease immediately before processing; a slow first item cannot expire a
+	// later item's lease or inflate its cancel attempts.
+	for processed := 0; processed < c.batch(); processed++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		c.processCancelClaim(ctx, claim)
+		claims, err := c.Store.ClaimCancelCandidates(ctx, c.lease(), 1)
+		if err != nil {
+			return err
+		}
+		if len(claims) == 0 {
+			break
+		}
+		c.processCancelClaim(ctx, claims[0])
 	}
 	return nil
 }
 
 func (c *Canceler) processCancelClaim(ctx context.Context, claim domain.CancelClaim) {
 	request := claim.Request
-	attempt := claim.Attempt
+	claimGen := claim.ClaimGen
 	logger := c.logger().With(
 		"tenant_id", request.TenantID, "agent_id", request.AgentID.String(),
-		"request_id", request.ID.String(), "attempt", attempt,
+		"request_id", request.ID.String(),
 	)
-	auditBase := func(result, state string, extra ...any) {
-		attrs := []any{
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"state", state,
-			"attempt", attempt,
-		}
-		if request.ActorSubmissionID != nil {
-			attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
-		}
-		attrs = append(attrs, extra...)
-		audit.Log(c.logger(), "request.cancel", result, attrs...)
-	}
 	result, err := c.cancelAdmitted(ctx, request)
-	if ctx.Err() != nil {
-		return
-	}
 	if err != nil {
-		logger.Warn("cancel admitted request failed", "error", err)
-		auditBase(audit.ResultFailure, "error")
-		if attempt >= c.maxAttempts() {
-			c.settleUnconfirmed(ctx, request, attempt, logger, auditBase)
+		if ctx.Err() != nil {
 			return
 		}
-		next := c.now().Add(deliveryBackoff(attempt, c.RetryBase, c.RetryMax))
-		if _, scheduleErr := c.Store.ScheduleCancelRetry(ctx, request.ID, attempt, next); scheduleErr != nil {
-			logger.Error("schedule cancel retry", "error", scheduleErr)
+		logger.Warn("cancel admitted request failed", "error", err)
+		attempts := claim.Attempt + 1
+		next := c.now()
+		if attempts < c.maxAttempts() {
+			next = c.now().Add(deliveryBackoff(attempts, c.RetryBase, c.RetryMax))
 		}
-		return
-	}
-	auditBase(audit.ResultSuccess, result.State)
-	if result.State == "settled" {
-		next := c.now().Add(deliveryBackoff(attempt, c.RetryBase, c.RetryMax))
-		if _, scheduleErr := c.Store.ScheduleCancelRetry(ctx, request.ID, attempt, next); scheduleErr != nil {
-			logger.Error("schedule cancel terminal observation", "error", scheduleErr)
+		storedAttempts, recorded, recordErr := c.Store.RecordCancelFailure(ctx, request.ID, claimGen, next)
+		if recordErr != nil {
+			logger.Error("record cancel failure", "error", recordErr)
+			return
 		}
+		if !recorded {
+			logger.Info("stale cancel claim result ignored", "result", "failure")
+			return
+		}
+		c.auditCancel(audit.ResultFailure, "error", request, storedAttempts)
+		if storedAttempts >= c.maxAttempts() {
+			c.settleUnconfirmed(ctx, request, claimGen, storedAttempts, logger)
+			return
+		}
+		metrics.IncWaitCancel("retry")
 		return
 	}
-	if attempt >= c.maxAttempts() {
-		c.settleUnconfirmed(ctx, request, attempt, logger, auditBase)
+	accepted, err := c.Store.MarkCancelAccepted(ctx, request.ID, claimGen)
+	if err != nil {
+		logger.Error("mark cancel accepted", "error", err)
 		return
 	}
-	next := c.now().Add(deliveryBackoff(attempt, c.RetryBase, c.RetryMax))
-	if _, scheduleErr := c.Store.ScheduleCancelRetry(ctx, request.ID, attempt, next); scheduleErr != nil {
-		logger.Error("schedule cancel retry", "error", scheduleErr)
+	if !accepted {
+		logger.Info("stale cancel claim result ignored", "result", "accepted")
+		return
 	}
+	c.auditCancel(audit.ResultSuccess, result.State, request, claim.Attempt)
+	metrics.IncWaitCancel("accepted")
 }
 
-func (c *Canceler) settleUnconfirmed(ctx context.Context, request domain.Request, attempt int,
-	logger *slog.Logger, auditBase func(string, string, ...any)) {
-	settled, err := c.Store.SettleCancelUnconfirmed(ctx, request.ID, attempt, "cancel_unconfirmed")
+func (c *Canceler) settleUnconfirmed(ctx context.Context, request domain.Request, claimGen int64,
+	attempts int, logger *slog.Logger) {
+	settled, err := c.Store.SettleCancelUnconfirmed(ctx, request.ID, claimGen, "cancel_unconfirmed")
 	if err != nil {
 		logger.Error("settle cancel unconfirmed", "error", err)
 		return
@@ -658,7 +750,23 @@ func (c *Canceler) settleUnconfirmed(ctx context.Context, request domain.Request
 		return
 	}
 	logger.Warn("cancel unconfirmed after max attempts; request failed")
-	auditBase(audit.ResultFailure, "cancel_unconfirmed")
+	c.auditCancel(audit.ResultFailure, "cancel_unconfirmed", request, attempts)
+	metrics.IncWaitCancel("unconfirmed")
+	metrics.IncRequestTerminal("failed")
+}
+
+func (c *Canceler) auditCancel(result, state string, request domain.Request, attempt int) {
+	attrs := []any{
+		"tenant_id", request.TenantID,
+		"agent_id", request.AgentID.String(),
+		"request_id", request.ID.String(),
+		"state", state,
+		"attempt", attempt,
+	}
+	if request.ActorSubmissionID != nil {
+		attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
+	}
+	audit.Log(c.logger(), "request.cancel", result, attrs...)
 }
 
 func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (actor.CancelResult, error) {
@@ -728,7 +836,7 @@ func deliveryBackoff(attempts int, base, limit time.Duration) time.Duration {
 		return base
 	}
 	delay := base
-	for i := 1; i < attempts; i++ {
+	for i := 1; i < attempts && delay < limit; i++ {
 		if delay >= limit/2 {
 			return limit
 		}

@@ -159,3 +159,36 @@ func TestClientInputValidatesRequestShapeBeforeHTTP(t *testing.T) {
 		t.Fatal("invalid request reached the Actor")
 	}
 }
+
+func TestClientInput404BodyClassification(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr error
+	}{
+		{"submission_not_found", `{"error":"submission not found"}`, ErrSubmissionNotFound},
+		{"unknown_submission", `{"error":"Unknown submission"}`, ErrSubmissionNotFound},
+		{"pending_input_not_found", `{"error":"pending input not found"}`, ErrInputTargetNotFound},
+		{"unknown_target", `{"error":"unknown target"}`, ErrInputTargetNotFound},
+		{"unknown_404_shape", `{"error":"something else"}`, ErrInputUnavailable},
+		{"empty_404", ``, ErrInputUnavailable},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			client, _ := newCancelClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(test.body))
+			})
+			_, err := client.Input(context.Background(), 7, InputRequest{
+				IdempotencyKey: "k", Target: "p", Kind: "approve", Payload: json.RawMessage(`{}`),
+			})
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+			if test.wantErr == ErrInputUnavailable &&
+				(errors.Is(err, ErrSubmissionNotFound) || errors.Is(err, ErrInputTargetNotFound)) {
+				t.Fatalf("unknown 404 mapped to permanent sentinel: %v", err)
+			}
+		})
+	}
+}

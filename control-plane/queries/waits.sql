@@ -1,6 +1,7 @@
 -- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
-       cancel_requested_at, cancel_attempts, parent_request_id, parent_wait_id, last_error
+       cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
+       parent_request_id, parent_wait_id, last_error
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;
@@ -152,7 +153,7 @@ SET state = 'resolved',
     resolved_at = clock_timestamp(),
     updated_at = clock_timestamp(),
     next_attempt_at = clock_timestamp()
-WHERE id = $1 AND state = 'open';
+WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp();
 
 -- name: CancelChildRequests :execrows
 UPDATE vela.agent_requests
@@ -190,6 +191,7 @@ WITH due AS (
 )
 UPDATE vela.request_waits w
 SET state = 'delivering',
+    delivery_attempts = w.delivery_attempts + CASE WHEN w.state = 'delivering' THEN 1 ELSE 0 END,
     claim_gen = w.claim_gen + 1,
     lease_owner = $1,
     lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
@@ -212,7 +214,6 @@ WHERE id = $1 AND claim_gen = $2 AND state = 'delivering';
 -- name: VoidWaitDelivery :one
 UPDATE vela.request_waits
 SET state = 'void',
-    resolution_source = $4,
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
@@ -229,7 +230,6 @@ SELECT id, tenant_id, agent_id, request_uuid, child_request_id, kind, name, pend
 FROM vela.request_waits
 WHERE state = 'open' AND deadline_at <= clock_timestamp()
 ORDER BY deadline_at, id
-FOR UPDATE SKIP LOCKED
 LIMIT $1;
 
 -- name: ExpireWait :execrows
@@ -257,13 +257,14 @@ WITH due AS (
     FROM vela.agent_requests
     WHERE cancel_requested_at IS NOT NULL
       AND status = 'admitted'
+      AND cancel_accepted_at IS NULL
       AND (cancel_next_attempt_at IS NULL OR cancel_next_attempt_at <= clock_timestamp())
     ORDER BY cancel_requested_at, id
     FOR UPDATE SKIP LOCKED
     LIMIT $2
 )
 UPDATE vela.agent_requests r
-SET cancel_attempts = r.cancel_attempts + 1,
+SET cancel_claim_gen = r.cancel_claim_gen + 1,
     cancel_next_attempt_at = clock_timestamp() + ($1::bigint * interval '1 microsecond')
 FROM due
 WHERE r.id = due.id
@@ -271,10 +272,19 @@ RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash
           r.status, r.actor_submission_id, r.result, r.last_error, r.created_at,
           r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts,
           r.dispatch_next_attempt_at, r.cancel_requested_at, r.cancel_reason,
-          r.cancel_attempts, r.cancel_next_attempt_at;
+          r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at;
 
--- name: ScheduleCancelRetry :execrows
+-- name: RecordCancelFailure :one
 UPDATE vela.agent_requests
-SET cancel_next_attempt_at = $3
-WHERE id = $1 AND cancel_attempts = $2 AND status = 'admitted'
+SET cancel_attempts = cancel_attempts + 1,
+    cancel_next_attempt_at = $3
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
+  AND cancel_requested_at IS NOT NULL AND cancel_accepted_at IS NULL
+RETURNING cancel_attempts;
+
+-- name: MarkCancelAccepted :execrows
+UPDATE vela.agent_requests
+SET cancel_accepted_at = COALESCE(cancel_accepted_at, clock_timestamp()),
+    cancel_next_attempt_at = NULL
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
   AND cancel_requested_at IS NOT NULL;

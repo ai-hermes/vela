@@ -188,7 +188,7 @@ func main() {
 		run("wait-timeout", timeoutScanner.Run)
 		canceler := &worker.Canceler{
 			Store: db, Resolver: resolver, Resumer: provisioner, Logger: logger,
-			Interval: cfg.WaitCancelInterval, Batch: cfg.WaitCancelBatch, Lease: cfg.WaitCancelLease,
+			Interval: cfg.CancelInterval, Batch: cfg.CancelBatch, Lease: cfg.CancelLease,
 			MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
 		}
 		run("canceler", canceler.Run)

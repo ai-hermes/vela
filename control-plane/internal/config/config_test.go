@@ -315,8 +315,8 @@ func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
 		cfg.WaitDeliveryLease != 30*time.Second || cfg.WaitDeliveryMaxAttempts != 5 ||
 		cfg.WaitDeliveryRetryBase != 2*time.Second || cfg.WaitDeliveryRetryMax != time.Minute ||
 		cfg.WaitTimeoutInterval != time.Second || cfg.WaitTimeoutBatch != 50 ||
-		cfg.WaitCancelInterval != time.Second || cfg.WaitCancelBatch != 20 ||
-		cfg.WaitCancelLease != 30*time.Second || cfg.CancelMaxAttempts != 5 ||
+		cfg.CancelInterval != time.Second || cfg.CancelBatch != 20 ||
+		cfg.CancelLease != 30*time.Second || cfg.CancelMaxAttempts != 5 ||
 		cfg.CancelRetryBase != 5*time.Second || cfg.CancelRetryMax != time.Minute {
 		t.Fatalf("wait worker defaults = %+v", cfg)
 	}
@@ -328,9 +328,9 @@ func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
 	t.Setenv("CONTROL_WAIT_DELIVERY_RETRY_MAX", "2s")
 	t.Setenv("CONTROL_WAIT_TIMEOUT_INTERVAL", "20ms")
 	t.Setenv("CONTROL_WAIT_TIMEOUT_BATCH", "4")
-	t.Setenv("CONTROL_WAIT_CANCEL_INTERVAL", "30ms")
-	t.Setenv("CONTROL_WAIT_CANCEL_BATCH", "6")
-	t.Setenv("CONTROL_WAIT_CANCEL_LEASE", "7s")
+	t.Setenv("CONTROL_CANCEL_INTERVAL", "30ms")
+	t.Setenv("CONTROL_CANCEL_BATCH", "6")
+	t.Setenv("CONTROL_CANCEL_LEASE", "7s")
 	t.Setenv("CONTROL_CANCEL_MAX_ATTEMPTS", "2")
 	t.Setenv("CONTROL_CANCEL_RETRY_BASE", "11s")
 	t.Setenv("CONTROL_CANCEL_RETRY_MAX", "1s")
@@ -338,8 +338,8 @@ func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
 	if cfg.WaitDeliveryInterval != 50*time.Millisecond || cfg.WaitDeliveryBatch != 3 ||
 		cfg.WaitDeliveryLease != 5*time.Second || cfg.WaitDeliveryMaxAttempts != 7 ||
 		cfg.WaitTimeoutInterval != 20*time.Millisecond || cfg.WaitTimeoutBatch != 4 ||
-		cfg.WaitCancelInterval != 30*time.Millisecond || cfg.WaitCancelBatch != 6 ||
-		cfg.WaitCancelLease != 7*time.Second || cfg.CancelMaxAttempts != 2 {
+		cfg.CancelInterval != 30*time.Millisecond || cfg.CancelBatch != 6 ||
+		cfg.CancelLease != 7*time.Second || cfg.CancelMaxAttempts != 2 {
 		t.Fatalf("wait worker overrides = %+v", cfg)
 	}
 	if cfg.WaitDeliveryRetryMax != 9*time.Second || cfg.CancelRetryMax != 11*time.Second {

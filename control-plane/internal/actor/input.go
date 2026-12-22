@@ -26,6 +26,11 @@ var ErrInputInvalid = errors.New("invalid actor input request")
 // design §4/I2, delivery treats 409 as retryable rather than permanent.
 var ErrInputConflict = errors.New("actor input conflict")
 
+// ErrInputTargetNotFound means the submission exists but the targeted pending
+// input is unknown or already expired. The pending is gone while the request
+// itself may still be healthy.
+var ErrInputTargetNotFound = errors.New("actor pending input not found")
+
 // ErrInputTooLarge means the runtime rejected the input payload with 413.
 var ErrInputTooLarge = errors.New("actor input payload too large")
 
@@ -112,8 +117,22 @@ func (c *Client) Input(ctx context.Context, submissionID int64, input InputReque
 	case http.StatusBadRequest:
 		return InputResult{}, fmt.Errorf("%w: %s", ErrInputInvalid, inputErrorMessage(response.Body, "invalid input request"))
 	case http.StatusNotFound:
-		drainBody(response.Body)
-		return InputResult{}, fmt.Errorf("%w: %d", ErrSubmissionNotFound, response.StatusCode)
+		message := inputErrorMessage(response.Body, "")
+		lower := strings.ToLower(message)
+		switch {
+		case strings.Contains(lower, "submission not found") || strings.Contains(lower, "unknown submission"):
+			return InputResult{}, fmt.Errorf("%w: %s", ErrSubmissionNotFound, message)
+		case strings.Contains(lower, "pending input not found") || strings.Contains(lower, "unknown target") ||
+			strings.Contains(lower, "target not found") || strings.Contains(lower, "input not found"):
+			return InputResult{}, fmt.Errorf("%w: %s", ErrInputTargetNotFound, message)
+		default:
+			// Unknown 404 shape: be conservative and retryable instead of
+			// permanently voiding the wait and cancelling a healthy request.
+			if message == "" {
+				message = "not found"
+			}
+			return InputResult{}, fmt.Errorf("%w: 404 %s", ErrInputUnavailable, message)
+		}
 	case http.StatusConflict:
 		return InputResult{}, fmt.Errorf("%w: %s", ErrInputConflict, inputErrorMessage(response.Body, "input conflict"))
 	case http.StatusRequestEntityTooLarge:

@@ -36,6 +36,9 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_dispatch_attempts_total",
 		"vela_dispatch_failures_total",
 		"vela_dispatch_deferred_total",
+		"vela_wait_delivery_total",
+		"vela_wait_timeouts_total",
+		"vela_wait_cancel_total",
 		"vela_provision_total",
 		"vela_provision_duration_seconds",
 		"vela_aggregate_resume_total",
@@ -149,6 +152,25 @@ func TestPackageHelpersUseDefaultRegistry(t *testing.T) {
 	IncDispatchFailure("tenant-specific-error")
 	if got := testutil.ToFloat64(m.DispatchFailures.WithLabelValues("other")); got < 1 {
 		t.Fatalf("unexpected reason did not normalize to other: %v", got)
+	}
+	beforeDelivery := testutil.ToFloat64(m.WaitDeliveries.WithLabelValues("accepted"))
+	IncWaitDelivery("accepted")
+	if got := testutil.ToFloat64(m.WaitDeliveries.WithLabelValues("accepted")); got != beforeDelivery+1 {
+		t.Fatalf("wait delivery counter = %v, want %v", got, beforeDelivery+1)
+	}
+	IncWaitDelivery("tenant-specific")
+	if got := testutil.ToFloat64(m.WaitDeliveries.WithLabelValues("other")); got < 1 {
+		t.Fatalf("unexpected wait delivery result did not normalize to other: %v", got)
+	}
+	beforeTimeout := testutil.ToFloat64(m.WaitTimeouts)
+	IncWaitTimeout()
+	if got := testutil.ToFloat64(m.WaitTimeouts); got != beforeTimeout+1 {
+		t.Fatalf("wait timeout counter = %v, want %v", got, beforeTimeout+1)
+	}
+	beforeCancel := testutil.ToFloat64(m.WaitCancels.WithLabelValues("accepted"))
+	IncWaitCancel("accepted")
+	if got := testutil.ToFloat64(m.WaitCancels.WithLabelValues("accepted")); got != beforeCancel+1 {
+		t.Fatalf("wait cancel counter = %v, want %v", got, beforeCancel+1)
 	}
 }
 

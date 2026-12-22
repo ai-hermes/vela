@@ -12,7 +12,8 @@ import (
 
 const getRequestForWaitUpdate = `-- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
-       cancel_requested_at, cancel_attempts, parent_request_id, parent_wait_id, last_error
+       cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
+       parent_request_id, parent_wait_id, last_error
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE
@@ -27,7 +28,10 @@ type GetRequestForWaitUpdateRow struct {
 	RuntimeState      pgtype.Text        `json:"runtime_state"`
 	RuntimeObservedAt pgtype.Timestamptz `json:"runtime_observed_at"`
 	CancelRequestedAt pgtype.Timestamptz `json:"cancel_requested_at"`
+	CancelReason      pgtype.Text        `json:"cancel_reason"`
 	CancelAttempts    int32              `json:"cancel_attempts"`
+	CancelClaimGen    int64              `json:"cancel_claim_gen"`
+	CancelAcceptedAt  pgtype.Timestamptz `json:"cancel_accepted_at"`
 	ParentRequestID   uuid.NullUUID      `json:"parent_request_id"`
 	ParentWaitID      uuid.NullUUID      `json:"parent_wait_id"`
 	LastError         pgtype.Text        `json:"last_error"`
@@ -45,7 +49,10 @@ func (q *Queries) GetRequestForWaitUpdate(ctx context.Context, id uuid.UUID) (Ge
 		&i.RuntimeState,
 		&i.RuntimeObservedAt,
 		&i.CancelRequestedAt,
+		&i.CancelReason,
 		&i.CancelAttempts,
+		&i.CancelClaimGen,
+		&i.CancelAcceptedAt,
 		&i.ParentRequestID,
 		&i.ParentWaitID,
 		&i.LastError,

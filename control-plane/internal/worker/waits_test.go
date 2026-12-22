@@ -10,7 +10,9 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 type waitTestRuntime struct {
@@ -18,6 +20,10 @@ type waitTestRuntime struct {
 	inputCalls  []actor.InputRequest
 	inputSubID  int64
 	inputErr    error
+	queryRaw    string
+	queryStatus string
+	queryErr    error
+	queryCalls  int
 	cancelState string
 	cancelErr   error
 	cancelCalls int
@@ -28,7 +34,18 @@ func (r *waitTestRuntime) Submit(context.Context, string, string, string) (actor
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *waitTestRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
-	return nil, "", errors.New("not used")
+	r.queryCalls++
+	if r.queryErr != nil {
+		return nil, "", r.queryErr
+	}
+	if r.queryRaw == "" {
+		return nil, "", errors.New("not used")
+	}
+	status := r.queryStatus
+	if status == "" {
+		status = "running"
+	}
+	return json.RawMessage(r.queryRaw), status, nil
 }
 func (r *waitTestRuntime) Input(_ context.Context, submissionID int64, input actor.InputRequest) (actor.InputResult, error) {
 	r.inputSubID = submissionID
@@ -141,6 +158,50 @@ func TestSubmissionInputHandlerClassifiesRuntimeRejections(t *testing.T) {
 	}
 }
 
+func TestSubmissionInputHandlerConflictVerification(t *testing.T) {
+	pending, kind, submission := "pi_1", "approve", int64(1)
+	wait := domain.RequestWait{ID: uuid.New(), PendingID: &pending, ResolutionKind: &kind, Resolution: json.RawMessage(`{}`), SubmissionID: &submission}
+	request := domain.Request{ID: uuid.New(), TenantID: "t", AgentID: uuid.New(), Status: "admitted", ActorSubmissionID: &submission}
+	for _, test := range []struct {
+		name      string
+		queryRaw  string
+		queryErr  error
+		wantErr   error
+		wantPerma bool
+	}{
+		{name: "target_present", queryRaw: `{"status":"running","pendingInputs":[{"id":"pi_1"}]}`, wantErr: actor.ErrInputConflict},
+		{name: "target_gone", queryRaw: `{"status":"running","pendingInputs":[{"id":"other"}]}`, wantErr: ErrWaitTargetDisappeared},
+		{name: "query_failed", queryErr: errors.New("transport down"), wantErr: actor.ErrInputConflict},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime := &waitTestRuntime{inputErr: actor.ErrInputConflict, queryRaw: test.queryRaw, queryErr: test.queryErr}
+			handler := SubmissionInputHandler{Store: waitTestBindings{binding: domain.Binding{ID: uuid.New()}}, Resolver: waitTestResolver{runtime: runtime}}
+			err := handler.Deliver(context.Background(), wait, request)
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+			if runtime.queryCalls != 1 {
+				t.Fatalf("query calls = %d, want 1", runtime.queryCalls)
+			}
+			if isPermanentDeliveryError(err) != test.wantPerma {
+				t.Fatalf("permanent = %v, want %v", isPermanentDeliveryError(err), test.wantPerma)
+			}
+		})
+	}
+}
+
+func TestSubmissionInputHandlerTargetNotFoundNotPermanent(t *testing.T) {
+	runtime := &waitTestRuntime{inputErr: actor.ErrInputTargetNotFound}
+	handler := SubmissionInputHandler{Store: waitTestBindings{binding: domain.Binding{ID: uuid.New()}}, Resolver: waitTestResolver{runtime: runtime}}
+	pending, kind, submission := "pi_1", "approve", int64(1)
+	wait := domain.RequestWait{ID: uuid.New(), PendingID: &pending, ResolutionKind: &kind, Resolution: json.RawMessage(`{}`), SubmissionID: &submission}
+	request := domain.Request{ID: uuid.New(), TenantID: "t", AgentID: uuid.New(), Status: "admitted", ActorSubmissionID: &submission}
+	err := handler.Deliver(context.Background(), wait, request)
+	if !errors.Is(err, actor.ErrInputTargetNotFound) || isPermanentDeliveryError(err) {
+		t.Fatalf("error = %v permanent=%v", err, isPermanentDeliveryError(err))
+	}
+}
+
 func TestResolutionHandlerRegistryPlaceholdersUnsupported(t *testing.T) {
 	handlers := NewResolutionHandlers(waitTestBindings{}, waitTestResolver{runtime: &waitTestRuntime{}}, nil)
 	if _, ok := handlers["submission_input"]; !ok {
@@ -223,10 +284,13 @@ func (s *loopCancelStore) SettleQueuedCancellations(context.Context, int) ([]dom
 func (s *loopCancelStore) ClaimCancelCandidates(context.Context, time.Duration, int) ([]domain.CancelClaim, error) {
 	return nil, nil
 }
-func (s *loopCancelStore) ScheduleCancelRetry(context.Context, uuid.UUID, int, time.Time) (bool, error) {
+func (s *loopCancelStore) RecordCancelFailure(context.Context, uuid.UUID, int64, time.Time) (int, bool, error) {
+	return 0, false, nil
+}
+func (s *loopCancelStore) MarkCancelAccepted(context.Context, uuid.UUID, int64) (bool, error) {
 	return false, nil
 }
-func (s *loopCancelStore) SettleCancelUnconfirmed(context.Context, uuid.UUID, int, string) (bool, error) {
+func (s *loopCancelStore) SettleCancelUnconfirmed(context.Context, uuid.UUID, int64, string) (bool, error) {
 	return false, nil
 }
 func (s *loopCancelStore) GetBinding(context.Context, uuid.UUID) (domain.Binding, error) {
@@ -277,6 +341,9 @@ func (s *loopDeliveryStore) RetryWaitDelivery(context.Context, uuid.UUID, int64,
 func (s *loopDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
 	return false, nil
 }
+func (s *loopDeliveryStore) ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error) {
+	return false, nil
+}
 func (s *loopDeliveryStore) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
 	return domain.Request{}, nil
 }
@@ -303,4 +370,105 @@ func TestWaitDelivererRunStopsOnContextAndKeepsPolling(t *testing.T) {
 	if store.count() < 2 {
 		t.Fatalf("deliverer did not poll repeatedly: calls=%d", store.count())
 	}
+}
+
+type metricDeliveryStore struct {
+	claimed bool
+}
+
+func (s *metricDeliveryStore) ClaimDueWaits(context.Context, string, time.Duration, int) ([]domain.WaitClaim, error) {
+	if s.claimed {
+		return nil, nil
+	}
+	s.claimed = true
+	return []domain.WaitClaim{{
+		Wait: domain.RequestWait{
+			ID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+			SubjectType: "submission_input", Kind: "tool_approval", State: "delivering",
+		},
+		ClaimGen: 1,
+	}}, nil
+}
+func (s *metricDeliveryStore) AcceptWait(context.Context, uuid.UUID, int64) (bool, error) {
+	return true, nil
+}
+func (s *metricDeliveryStore) RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
+	return false, nil
+}
+func (s *metricDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
+	return false, nil
+}
+func (s *metricDeliveryStore) ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error) {
+	return false, nil
+}
+func (s *metricDeliveryStore) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
+	return domain.Request{Status: "admitted"}, nil
+}
+
+type metricTimeoutStore struct{}
+
+func (metricTimeoutStore) ExpireDueWaits(context.Context, int) ([]domain.ExpiredWait, error) {
+	return []domain.ExpiredWait{{ID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(), Kind: "tool_approval"}}, nil
+}
+
+type metricCancelStore struct{}
+
+func (metricCancelStore) SettleQueuedCancellations(context.Context, int) ([]domain.SettledCancellation, error) {
+	return []domain.SettledCancellation{{ID: uuid.New(), TenantID: "tenant", AgentID: uuid.New()}}, nil
+}
+func (metricCancelStore) ClaimCancelCandidates(context.Context, time.Duration, int) ([]domain.CancelClaim, error) {
+	return nil, nil
+}
+func (metricCancelStore) RecordCancelFailure(context.Context, uuid.UUID, int64, time.Time) (int, bool, error) {
+	return 0, false, nil
+}
+func (metricCancelStore) MarkCancelAccepted(context.Context, uuid.UUID, int64) (bool, error) {
+	return false, nil
+}
+func (metricCancelStore) SettleCancelUnconfirmed(context.Context, uuid.UUID, int64, string) (bool, error) {
+	return false, nil
+}
+func (metricCancelStore) GetBinding(context.Context, uuid.UUID) (domain.Binding, error) {
+	return domain.Binding{}, nil
+}
+
+func TestWaitWorkerMetrics(t *testing.T) {
+	m := metrics.Default()
+	deliveryBefore := testutil.ToFloat64(m.WaitDeliveries.WithLabelValues("accepted"))
+	deliverer := &WaitDeliverer{
+		Store: &metricDeliveryStore{}, Handlers: ResolutionHandlers{"submission_input": okResolutionHandler{}},
+		Batch: 1,
+	}
+	if err := deliverer.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(m.WaitDeliveries.WithLabelValues("accepted")); got != deliveryBefore+1 {
+		t.Fatalf("wait delivery accepted metric = %v, want %v", got, deliveryBefore+1)
+	}
+
+	timeoutBefore := testutil.ToFloat64(m.WaitTimeouts)
+	if err := (&WaitTimeoutScanner{Store: metricTimeoutStore{}, Batch: 1}).Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(m.WaitTimeouts); got != timeoutBefore+1 {
+		t.Fatalf("wait timeout metric = %v, want %v", got, timeoutBefore+1)
+	}
+
+	cancelBefore := testutil.ToFloat64(m.WaitCancels.WithLabelValues("cancelled"))
+	terminalBefore := testutil.ToFloat64(m.RequestsTerminal.WithLabelValues("failed"))
+	if err := (&Canceler{Store: metricCancelStore{}, Batch: 1}).Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(m.WaitCancels.WithLabelValues("cancelled")); got != cancelBefore+1 {
+		t.Fatalf("wait cancel metric = %v, want %v", got, cancelBefore+1)
+	}
+	if got := testutil.ToFloat64(m.RequestsTerminal.WithLabelValues("failed")); got != terminalBefore+1 {
+		t.Fatalf("canceler terminal metric = %v, want %v", got, terminalBefore+1)
+	}
+}
+
+type okResolutionHandler struct{}
+
+func (okResolutionHandler) Deliver(context.Context, domain.RequestWait, domain.Request) error {
+	return nil
 }

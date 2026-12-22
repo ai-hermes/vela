@@ -43,6 +43,7 @@ WITH due AS (
 )
 UPDATE vela.request_waits w
 SET state = 'delivering',
+    delivery_attempts = w.delivery_attempts + CASE WHEN w.state = 'delivering' THEN 1 ELSE 0 END,
     claim_gen = w.claim_gen + 1,
     lease_owner = $1,
     lease_expires_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
@@ -101,7 +102,6 @@ func (q *Queries) RetryWaitDelivery(ctx context.Context, arg RetryWaitDeliveryPa
 const voidWaitDelivery = `-- name: VoidWaitDelivery :one
 UPDATE vela.request_waits
 SET state = 'void',
-    resolution_source = $4,
     resolution = NULL,
     display = CASE WHEN display IS NULL THEN NULL ELSE display - 'arguments' END,
     cleared_at = COALESCE(cleared_at, clock_timestamp()),
@@ -115,14 +115,13 @@ RETURNING request_uuid
 `
 
 type VoidWaitDeliveryParams struct {
-	ID               uuid.UUID   `json:"id"`
-	ClaimGen         int64       `json:"claim_gen"`
-	LastError        pgtype.Text `json:"last_error"`
-	ResolutionSource string      `json:"resolution_source"`
+	ID        uuid.UUID   `json:"id"`
+	ClaimGen  int64       `json:"claim_gen"`
+	LastError pgtype.Text `json:"last_error"`
 }
 
 func (q *Queries) VoidWaitDelivery(ctx context.Context, arg VoidWaitDeliveryParams) (uuid.NullUUID, error) {
-	row := q.db.QueryRow(ctx, voidWaitDelivery, arg.ID, arg.ClaimGen, arg.LastError, arg.ResolutionSource)
+	row := q.db.QueryRow(ctx, voidWaitDelivery, arg.ID, arg.ClaimGen, arg.LastError)
 	var requestUUID uuid.NullUUID
 	err := row.Scan(&requestUUID)
 	return requestUUID, err
@@ -133,7 +132,6 @@ SELECT id, tenant_id, agent_id, request_uuid, child_request_id, kind, name, pend
 FROM vela.request_waits
 WHERE state = 'open' AND deadline_at <= clock_timestamp()
 ORDER BY deadline_at, id
-FOR UPDATE SKIP LOCKED
 LIMIT $1
 `
 
@@ -178,7 +176,7 @@ SET state = 'resolved',
     resolved_at = clock_timestamp(),
     next_attempt_at = clock_timestamp(),
     updated_at = clock_timestamp()
-WHERE id = $1 AND state = 'open'
+WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp()
 `
 
 type ExpireWaitParams struct {
@@ -237,13 +235,14 @@ WITH due AS (
     FROM vela.agent_requests
     WHERE cancel_requested_at IS NOT NULL
       AND status = 'admitted'
+      AND cancel_accepted_at IS NULL
       AND (cancel_next_attempt_at IS NULL OR cancel_next_attempt_at <= clock_timestamp())
     ORDER BY cancel_requested_at, id
     FOR UPDATE SKIP LOCKED
     LIMIT $2
 )
 UPDATE vela.agent_requests r
-SET cancel_attempts = r.cancel_attempts + 1,
+SET cancel_claim_gen = r.cancel_claim_gen + 1,
     cancel_next_attempt_at = clock_timestamp() + ($1::bigint * interval '1 microsecond')
 FROM due
 WHERE r.id = due.id
@@ -251,7 +250,8 @@ RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash
           r.status, r.actor_submission_id, r.result, r.last_error, r.created_at,
           r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts,
           r.dispatch_next_attempt_at, r.cancel_requested_at, r.cancel_reason,
-          r.cancel_attempts, r.cancel_next_attempt_at
+          r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen,
+          r.cancel_accepted_at
 `
 
 func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, limit int32) ([]VelaAgentRequest, error) {
@@ -268,7 +268,8 @@ func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, 
 			&i.Status, &i.ActorSubmissionID, &i.Result, &i.LastError, &i.CreatedAt,
 			&i.UpdatedAt, &i.AgentID, &i.BindingID, &i.AggregateID, &i.DispatchAttempts,
 			&i.DispatchNextAttemptAt, &i.CancelRequestedAt, &i.CancelReason,
-			&i.CancelAttempts, &i.CancelNextAttemptAt,
+			&i.CancelAttempts, &i.CancelNextAttemptAt, &i.CancelClaimGen,
+			&i.CancelAcceptedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -280,21 +281,43 @@ func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, 
 	return items, nil
 }
 
-const scheduleCancelRetry = `-- name: ScheduleCancelRetry :execrows
+const recordCancelFailure = `-- name: RecordCancelFailure :one
 UPDATE vela.agent_requests
-SET cancel_next_attempt_at = $3
-WHERE id = $1 AND cancel_attempts = $2 AND status = 'admitted'
-  AND cancel_requested_at IS NOT NULL
+SET cancel_attempts = cancel_attempts + 1,
+    cancel_next_attempt_at = $3
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
+  AND cancel_requested_at IS NOT NULL AND cancel_accepted_at IS NULL
+RETURNING cancel_attempts
 `
 
-type ScheduleCancelRetryParams struct {
+type RecordCancelFailureParams struct {
 	ID            uuid.UUID          `json:"id"`
-	Attempt       int32              `json:"attempt"`
+	ClaimGen      int64              `json:"claim_gen"`
 	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
 }
 
-func (q *Queries) ScheduleCancelRetry(ctx context.Context, arg ScheduleCancelRetryParams) (int64, error) {
-	result, err := q.db.Exec(ctx, scheduleCancelRetry, arg.ID, arg.Attempt, arg.NextAttemptAt)
+func (q *Queries) RecordCancelFailure(ctx context.Context, arg RecordCancelFailureParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordCancelFailure, arg.ID, arg.ClaimGen, arg.NextAttemptAt)
+	var attempts int32
+	err := row.Scan(&attempts)
+	return attempts, err
+}
+
+const markCancelAccepted = `-- name: MarkCancelAccepted :execrows
+UPDATE vela.agent_requests
+SET cancel_accepted_at = COALESCE(cancel_accepted_at, clock_timestamp()),
+    cancel_next_attempt_at = NULL
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
+  AND cancel_requested_at IS NOT NULL
+`
+
+type MarkCancelAcceptedParams struct {
+	ID       uuid.UUID `json:"id"`
+	ClaimGen int64     `json:"claim_gen"`
+}
+
+func (q *Queries) MarkCancelAccepted(ctx context.Context, arg MarkCancelAcceptedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markCancelAccepted, arg.ID, arg.ClaimGen)
 	if err != nil {
 		return 0, err
 	}

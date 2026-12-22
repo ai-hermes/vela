@@ -104,7 +104,9 @@ type SettledCancellation struct {
 // CancelClaim is one admitted request claimed by the canceler with its attempt
 // generation (cancel_attempts after increment).
 type CancelClaim struct {
-	Request Request
+	Request  Request
+	ClaimGen int64
+	// Attempt is the number of failure attempts recorded before this claim.
 	Attempt int
 }
 

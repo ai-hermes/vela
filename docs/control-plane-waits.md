@@ -190,10 +190,10 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
 | `open` → `resolved` | 任一解决源 | `UPDATE … WHERE state='open'`（首写胜出）；写 `resolution*`、`next_attempt_at=now()`；审计 `request.input`（来源） |
 | 同 key 重放 | `(request_uuid, resolution_key)` 已存在 | **不看 wait 当前 state**：同 hash → 返回原结果；不同 hash → `409 idempotency key conflict` |
 | 不同 key 解决非 `open` | 已被其他源解决 | `409 input already resolved` |
-| `resolved` → `delivering` | 投递器或内联投递，同一领取函数 `FOR UPDATE SKIP LOCKED` | `claim_gen++`，写租约 |
+| `resolved` → `delivering` | 投递器或内联投递，同一领取函数 `FOR UPDATE SKIP LOCKED`（按条领取/续租，慢条目不会拖过后续条目的租约） | `claim_gen++`，写租约；回收过期 `delivering` 租约时 `delivery_attempts++`（有界） |
 | `delivering` → `accepted` | runtime `202`（或同 key 重放返回的同一 `inputId`） | `UPDATE … WHERE claim_gen=$gen AND state='delivering'`；写 `accepted_at`，**保留** `resolution`；同事务把请求 `runtime_state` 置 `NULL`、`runtime_observed_at` 推进到当前 DB 时间（I4，使受理前发出的旧观测失效） |
-| `delivering` → `resolved` | 可重试失败（网络、503、唤醒中、409 但无法证明已受理） | 同样以 `claim_gen` 为栅栏；`delivery_attempts++`，指数退避 |
-| `open/resolved/delivering` → `void` | 请求终态；runtime 已不再列出该 pending 且我方仍 `open`（adapter 自行过期，记 `resolution_source='runtime'`）；cancel | 子请求置取消意图（§5.2）；清理（§3.3） |
+| `delivering` → `resolved` | 可重试失败（网络、503、唤醒中、409 但无法证明已受理） | 同样以 `claim_gen` 为栅栏；`delivery_attempts++`，指数退避。409 先经 runtime `GET /submissions/:id` 检查目标 pending：仍在 → 继续有界退避、**不因达到最大尝试次数而 void/cancel**；GET 失败按可重试；目标已从 `pendingInputs` 消失 → 见下一条 |
+| `open/resolved/delivering` → `void` | 请求终态；runtime 已不再列出该 pending 且我方仍 `open`（adapter 自行过期，记 `resolution_source='runtime'`）；target 404 / 409 校验发现 pending 已消失（清理但**不写取消意图**，请求继续）；投递永久失败（submission 404 / 400 / 413 / 501 / 超过重试上限）→ 清理并写 `cancel_reason='wait_delivery_failed'`；cancel | 永久失败路径保留原 `resolution_source`；清理（§3.3）。请求健康时只清 wait，不置 `cancel_requested_at` |
 | `accepted`/`void` → cleared | runtime 不再列出该 pending，或请求终态 | 清空 `resolution`、`display.arguments`，写 `cleared_at`；行保留以作收据 |
 
 不变量：
@@ -277,8 +277,12 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
      - `queued`：在 dispatcher 领取所用的同一行锁下直接置 `failed(cancelled)`；dispatcher 领取时
        也检查 `cancel_requested_at`，已置则不派发。这样「dispatcher 已读到 queued、随后父被取消」也会
        在派发前或派发后被收敛（派发后即落入下一条）；
-     - `admitted`：唤醒（若休眠）→ runtime `cancel` → 等 reconciler 观测终态；失败退避重试，超过
-       `CONTROL_CANCEL_MAX_ATTEMPTS` 后 `SettleRequest(failed, cancel_unconfirmed)`。
+     - `admitted`：唤醒（若休眠）→ runtime `cancel` → 等 reconciler 观测终态；runtime 受理/终态
+      （`aborted` / `already_placed` / `settled`）记录 `cancel_accepted_at` 并停止重发，不计失败次数；
+      只有失败计入 `cancel_attempts`，退避重试，超过 `CONTROL_CANCEL_MAX_ATTEMPTS` 后
+      `SettleRequest(failed, cancel_unconfirmed)`。当请求 `cancel_reason='wait_delivery_failed'` 时，
+      最终 `SettleRequest` 结果统一为 `failed` + reason `wait_delivery_failed`（Q7），不暴露运行时
+      原因或 `cancel_unconfirmed`；显式租户/内部取消原因保持既有结果。
    - 子请求进入终态又经 `SettleRequest` 给孙请求写意图，递归。
    - 租户对 `queued` 子请求调 `POST /v1/requests/:id/cancel` 目前返回 `409`（`api-contract.md` §7）；
      内部取消不走这个端点，因此不受影响。
@@ -298,14 +302,23 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 - TTL：平台默认 `CONTROL_WAIT_DEFAULT_TTL=168h`；按 kind 覆盖 `CONTROL_WAIT_TTL_<KIND>`
   （审批建议 24h、event 30d）。Agent 级覆盖随 `AgentConfigRevision`（4.7），本文不加列。
 - `deadline_at = min(created_at + TTL(kind), runtime expiresAt)`；控制面取较早者（v2 §4.2）。
-- 扫描器：`SELECT … WHERE state='open' AND deadline_at <= now() FOR UPDATE SKIP LOCKED LIMIT n`，
-  条件更新为 `resolved(error {code:"expired"}, source:'timeout')`（timer 例外见 §5.3）。对**每种** kind
-  都投递 `error expired`；`tool_approval` 收到 `error` 的语义由 runtime 定为「不执行工具、以工具错误
-  结果继续」（3.2 §2.5，fail-closed）。`subagent_call` 超时同时给子请求写取消意图。
-- 投递永久失败（runtime `404 submission not found`、`400` 形状错误、超过
-  `CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS`）：同一事务内 wait → `void`、记 `last_error`，**并给请求写
-  取消意图**（`cancel_reason='wait_delivery_failed'`）。之后由取消器（§5.2 第 6 条）负责唤醒、取消与
-  有界失败收敛，请求不会因 wait 被 void 而永远停在 `admitted`。审计 `failure`。
+- 扫描器：先选出 `state='open' AND deadline_at <= now()` 的候选，**逐条事务**处理：先锁请求行
+  （`request_uuid` 存在时），再以条件更新 wait → `resolved(error {code:"expired"}, source:'timeout',
+  next_attempt_at=now)`（timer 例外见 §5.3）。不保留会因同批一条死锁/失败而回滚整批的长事务。
+  对**每种** kind 都投递 `error expired`；`tool_approval` 收到 `error` 的语义由 runtime 定为「不执行
+  工具、以工具错误结果继续」（3.2 §2.5，fail-closed）。`subagent_call` 超时同时给子请求写取消意图。
+- 投递永久失败（runtime submission 缺失的 `404`，body 为 `{"error":"submission not found"}` 或
+  `{"error":"Unknown submission"}`；`400` 形状/改参错误；`413`；`501`；harness 不一致；或超过
+  `CONTROL_WAIT_DELIVERY_MAX_ATTEMPTS`）：同一事务内 wait → `void`、记 `last_error`、保留原
+  `resolution_source`，**并给请求写取消意图**（`cancel_reason='wait_delivery_failed'`）。之后由取消器
+  （§5.2 第 6 条）负责唤醒、取消与有界失败收敛，最终结果为 `failed(wait_delivery_failed)`（Q7）。
+  审计 `request.wait.delivery`（`result` + `attempts`，不落 resolution/参数原文）。
+- `404` 目标缺失（body 为 `{"error":"pending input not found"}`）：只 void/清理该 wait（`resolution`
+  与 `display.arguments` 清空），**不写请求取消意图**，请求继续；未知 404 body 保守按可重试处理，避免
+  误取消健康请求。
+- `409`（幂等冲突/已解决/无法证明）：通过 runtime `GET /submissions/:id` 检查 `pendingInputs[].id`
+  是否仍含该 wait 目标；仍在 → 继续有上限的退避重试，**不因达到最大投递次数而 void/取消请求**；
+  目标已消失 → 只 void/清理 wait，不写取消意图；GET 本身失败 → 按可重试处理。
 
 ### 5.5 ConfigRevision 与 Policy Hook 挂点
 
@@ -376,7 +389,11 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 ## 8. 多副本与故障
 
 - 所有扫描（超时、投递、取消）用 `FOR UPDATE SKIP LOCKED` + `lease_expires_at`；租约过期的
-  `delivering` 视同 `resolved` 重新领取，并 `claim_gen++`。无需 leader 选举。
+  `delivering` 视同 `resolved` 重新领取，并 `claim_gen++`、`delivery_attempts++`（重复卡住的 wait
+  达到上限后 void + 取消意图）。无需 leader 选举。投递器/取消器逐条领取，避免批内慢条目耗尽后续条目
+  的租约；取消成功（`cancel_accepted_at`）不重发、不计失败次数。
+- **锁顺序**：所有写 wait 的路径（观测、结算、人工解决、超时、投递写回、清理、取消器）统一先锁请求
+  行再锁/写 wait 行；超时与投递/取消按条独立事务，避免批事务死锁回滚。
 - **栅栏**：投递结果（`accepted` / 退避 / `void`）写回都带 `WHERE claim_gen=$gen AND state='delivering'`；
   旧 worker 在被接管或 wait 被 cancel 后才返回，其写回影响 0 行并被丢弃。runtime 侧同 key 去重保证
   两个 worker 都投递了也只生效一次。

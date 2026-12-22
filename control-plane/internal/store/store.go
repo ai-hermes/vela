@@ -459,5 +459,10 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 		value := row.CancelNextAttemptAt.Time
 		request.CancelNextAttemptAt = &value
 	}
+	request.CancelClaimGen = row.CancelClaimGen
+	if row.CancelAcceptedAt.Valid {
+		value := row.CancelAcceptedAt.Time
+		request.CancelAcceptedAt = &value
+	}
 	return request
 }
