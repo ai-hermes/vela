@@ -8,9 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -27,6 +31,7 @@ const (
 	MaxConfigAliases        = 64
 	MaxSkillImageLength     = 512
 	MaxRevisionIDLength     = 128
+	MaxAliasLength          = 64
 	MaxRejectedReasonLength = 1024
 )
 
@@ -53,11 +58,14 @@ var (
 	ErrSkillUnsafeArchive         = errors.New("skill archive contains an unsafe entry")
 	ErrSkillInvalidArtifact       = errors.New("invalid skill artifact")
 	ErrSkillCredentialUnavailable = errors.New("skill credential is unavailable")
+	ErrSkillRegistryForbidden     = errors.New("skill registry destination is not allowed")
+	ErrApprovalPrincipal          = errors.New("pending approval requires a different admin principal")
 )
 
 var (
 	revisionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	labelPattern      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	aliasPattern      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 	credentialPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	registryPattern   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$`)
 	repoSegment       = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
@@ -106,11 +114,17 @@ type SubagentAlias struct {
 	TargetAgentID uuid.UUID `json:"targetAgentId"`
 }
 
+type ConfigRevisionFilter struct {
+	CursorTime *time.Time
+	CursorID   *uuid.UUID
+}
+
 type MaterializedSkill struct {
 	Name   string `json:"name,omitempty"`
 	Image  string `json:"image"`
 	Digest string `json:"digest"`
-	Path   string `json:"path"`
+	// Path is internal to the materializer and is never serialized or returned.
+	Path string `json:"-"`
 }
 
 // ConfigMaterialization is the metadata recorded when a revision is
@@ -135,18 +149,17 @@ type ConfigRevision struct {
 	RejectedReason     *string             `json:"rejectedReason,omitempty"`
 	RejectedAt         *time.Time          `json:"rejectedAt,omitempty"`
 	ArchivedAt         *time.Time          `json:"archivedAt,omitempty"`
-	MaterializedPath   *string             `json:"materializedPath,omitempty"`
 	MaterializedAt     *time.Time          `json:"materializedAt,omitempty"`
 	MaterializedSkills []MaterializedSkill `json:"materializedSkills,omitempty"`
 	Aliases            []SubagentAlias     `json:"aliases,omitempty"`
 }
 
 func ValidRevisionID(value string) bool {
-	return len(value) <= MaxRevisionIDLength && revisionIDPattern.MatchString(value)
+	return value != "active" && len(value) <= MaxRevisionIDLength && revisionIDPattern.MatchString(value)
 }
 
 func ValidAliasName(value string) bool {
-	return len(value) <= 64 && labelPattern.MatchString(value)
+	return len(value) <= MaxAliasLength && aliasPattern.MatchString(value)
 }
 
 func ValidSkillName(value string) bool {
@@ -220,89 +233,493 @@ func EffectiveSkillName(ref SkillRef) string {
 	return DefaultSkillName(parsed)
 }
 
-// CanonicalJSON parses arbitrary JSON rejecting duplicate object keys and
-// re-encodes it with recursively sorted object keys and no insignificant
-// whitespace (HTML escaping disabled). Numbers keep their lexical form.
+// CanonicalJSON parses JSON and re-encodes it according to RFC 8785 (JCS):
+// object keys are sorted by UTF-16 code units, numbers use ECMAScript
+// Number::toString formatting, strings use minimal JSON escaping without
+// HTML escaping, and no insignificant whitespace is emitted. Duplicate object
+// keys, invalid UTF-8 and unpaired surrogates are rejected.
 func CanonicalJSON(raw []byte) ([]byte, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	value, err := decodeCanonicalValue(decoder)
-	if err != nil {
-		return nil, err
+	if !utf8.Valid(raw) {
+		return nil, errors.New("JSON is not valid UTF-8")
 	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return nil, errors.New("unexpected trailing JSON")
-		}
+	parser := jcsParser{data: raw}
+	value, err := parser.parseDocument()
+	if err != nil {
 		return nil, err
 	}
 	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
+	if err := writeJCSValue(&buffer, value); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+	return buffer.Bytes(), nil
 }
 
-func decodeCanonicalValue(decoder *json.Decoder) (any, error) {
-	token, err := decoder.Token()
+type jcsParser struct {
+	data  []byte
+	pos   int
+	depth int
+}
+
+func (p *jcsParser) parseDocument() (any, error) {
+	value, err := p.parseValue()
 	if err != nil {
 		return nil, err
 	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return token, nil
+	p.skipSpace()
+	if p.pos != len(p.data) {
+		return nil, errors.New("unexpected trailing JSON")
 	}
-	switch delim {
-	case '{':
-		object := make(map[string]any)
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return nil, err
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return nil, errors.New("invalid JSON object key")
-			}
-			if _, duplicate := object[key]; duplicate {
-				return nil, errors.New("duplicate JSON object key")
-			}
-			value, err := decodeCanonicalValue(decoder)
-			if err != nil {
-				return nil, err
-			}
-			object[key] = value
+	return value, nil
+}
+
+func (p *jcsParser) skipSpace() {
+	for p.pos < len(p.data) {
+		switch p.data[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
 		}
-		end, err := decoder.Token()
+	}
+}
+
+func (p *jcsParser) parseValue() (any, error) {
+	p.skipSpace()
+	if p.pos >= len(p.data) {
+		return nil, errors.New("unexpected end of JSON")
+	}
+	switch p.data[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"':
+		return p.parseString()
+	case 't':
+		if bytes.HasPrefix(p.data[p.pos:], []byte("true")) {
+			p.pos += 4
+			return true, nil
+		}
+		return nil, errors.New("invalid JSON literal")
+	case 'f':
+		if bytes.HasPrefix(p.data[p.pos:], []byte("false")) {
+			p.pos += 5
+			return false, nil
+		}
+		return nil, errors.New("invalid JSON literal")
+	case 'n':
+		if bytes.HasPrefix(p.data[p.pos:], []byte("null")) {
+			p.pos += 4
+			return nil, nil
+		}
+		return nil, errors.New("invalid JSON literal")
+	default:
+		if p.data[p.pos] == '-' || (p.data[p.pos] >= '0' && p.data[p.pos] <= '9') {
+			return p.parseNumber()
+		}
+		return nil, errors.New("invalid JSON value")
+	}
+}
+
+func (p *jcsParser) parseObject() (any, error) {
+	p.depth++
+	if p.depth > 512 {
+		return nil, errors.New("JSON nesting is too deep")
+	}
+	defer func() { p.depth-- }()
+	p.pos++ // {
+	object := make(map[string]any)
+	p.skipSpace()
+	if p.pos < len(p.data) && p.data[p.pos] == '}' {
+		p.pos++
+		return object, nil
+	}
+	for {
+		p.skipSpace()
+		if p.pos >= len(p.data) || p.data[p.pos] != '"' {
+			return nil, errors.New("invalid JSON object key")
+		}
+		key, err := p.parseString()
 		if err != nil {
 			return nil, err
 		}
-		if end != json.Delim('}') {
+		if _, duplicate := object[key]; duplicate {
+			return nil, errors.New("duplicate JSON object key")
+		}
+		p.skipSpace()
+		if p.pos >= len(p.data) || p.data[p.pos] != ':' {
 			return nil, errors.New("invalid JSON object")
 		}
-		return object, nil
-	case '[':
-		array := make([]any, 0)
-		for decoder.More() {
-			value, err := decodeCanonicalValue(decoder)
-			if err != nil {
-				return nil, err
-			}
-			array = append(array, value)
-		}
-		end, err := decoder.Token()
+		p.pos++
+		value, err := p.parseValue()
 		if err != nil {
 			return nil, err
 		}
-		if end != json.Delim(']') {
+		object[key] = value
+		p.skipSpace()
+		if p.pos >= len(p.data) {
+			return nil, errors.New("invalid JSON object")
+		}
+		switch p.data[p.pos] {
+		case ',':
+			p.pos++
+		case '}':
+			p.pos++
+			return object, nil
+		default:
+			return nil, errors.New("invalid JSON object")
+		}
+	}
+}
+
+func (p *jcsParser) parseArray() (any, error) {
+	p.depth++
+	if p.depth > 512 {
+		return nil, errors.New("JSON nesting is too deep")
+	}
+	defer func() { p.depth-- }()
+	p.pos++ // [
+	array := make([]any, 0)
+	p.skipSpace()
+	if p.pos < len(p.data) && p.data[p.pos] == ']' {
+		p.pos++
+		return array, nil
+	}
+	for {
+		value, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		array = append(array, value)
+		p.skipSpace()
+		if p.pos >= len(p.data) {
 			return nil, errors.New("invalid JSON array")
 		}
-		return array, nil
-	default:
-		return nil, errors.New("invalid JSON delimiter")
+		switch p.data[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			return array, nil
+		default:
+			return nil, errors.New("invalid JSON array")
+		}
 	}
+}
+
+func (p *jcsParser) parseString() (string, error) {
+	p.pos++ // opening quote
+	var builder strings.Builder
+	for p.pos < len(p.data) {
+		current := p.data[p.pos]
+		switch {
+		case current == '"':
+			p.pos++
+			return builder.String(), nil
+		case current == '\\':
+			p.pos++
+			if p.pos >= len(p.data) {
+				return "", errors.New("unterminated JSON escape")
+			}
+			escape := p.data[p.pos]
+			p.pos++
+			switch escape {
+			case '"', '\\', '/':
+				builder.WriteByte(escape)
+			case 'b':
+				builder.WriteByte('\b')
+			case 'f':
+				builder.WriteByte('\f')
+			case 'n':
+				builder.WriteByte('\n')
+			case 'r':
+				builder.WriteByte('\r')
+			case 't':
+				builder.WriteByte('\t')
+			case 'u':
+				value, err := p.parseHex4()
+				if err != nil {
+					return "", err
+				}
+				if value >= 0xD800 && value <= 0xDBFF {
+					if p.pos+2 > len(p.data) || p.data[p.pos] != '\\' || p.data[p.pos+1] != 'u' {
+						return "", errors.New("unpaired UTF-16 surrogate")
+					}
+					p.pos += 2
+					low, err := p.parseHex4()
+					if err != nil {
+						return "", err
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return "", errors.New("unpaired UTF-16 surrogate")
+					}
+					builder.WriteRune(utf16.DecodeRune(rune(value), rune(low)))
+				} else if value >= 0xDC00 && value <= 0xDFFF {
+					return "", errors.New("unpaired UTF-16 surrogate")
+				} else {
+					builder.WriteRune(rune(value))
+				}
+			default:
+				return "", errors.New("invalid JSON escape")
+			}
+		case current < 0x20:
+			return "", errors.New("unescaped control character in JSON string")
+		case current < utf8.RuneSelf:
+			builder.WriteByte(current)
+			p.pos++
+		default:
+			r, size := utf8.DecodeRune(p.data[p.pos:])
+			if r == utf8.RuneError && size == 1 {
+				return "", errors.New("invalid UTF-8 in JSON string")
+			}
+			builder.WriteRune(r)
+			p.pos += size
+		}
+	}
+	return "", errors.New("unterminated JSON string")
+}
+
+func (p *jcsParser) parseHex4() (uint16, error) {
+	if p.pos+4 > len(p.data) {
+		return 0, errors.New("truncated unicode escape")
+	}
+	var value uint16
+	for i := 0; i < 4; i++ {
+		c := p.data[p.pos+i]
+		value <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			value |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			value |= uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			value |= uint16(c-'A') + 10
+		default:
+			return 0, errors.New("invalid unicode escape")
+		}
+	}
+	p.pos += 4
+	return value, nil
+}
+
+func (p *jcsParser) parseNumber() (any, error) {
+	start := p.pos
+	if p.data[p.pos] == '-' {
+		p.pos++
+	}
+	if p.pos >= len(p.data) {
+		return nil, errors.New("invalid JSON number")
+	}
+	if p.data[p.pos] == '0' {
+		p.pos++
+		if p.pos < len(p.data) && p.data[p.pos] >= '0' && p.data[p.pos] <= '9' {
+			return nil, errors.New("leading zero in JSON number")
+		}
+	} else if p.data[p.pos] >= '1' && p.data[p.pos] <= '9' {
+		for p.pos < len(p.data) && p.data[p.pos] >= '0' && p.data[p.pos] <= '9' {
+			p.pos++
+		}
+	} else {
+		return nil, errors.New("invalid JSON number")
+	}
+	if p.pos < len(p.data) && p.data[p.pos] == '.' {
+		p.pos++
+		if p.pos >= len(p.data) || p.data[p.pos] < '0' || p.data[p.pos] > '9' {
+			return nil, errors.New("invalid JSON number fraction")
+		}
+		for p.pos < len(p.data) && p.data[p.pos] >= '0' && p.data[p.pos] <= '9' {
+			p.pos++
+		}
+	}
+	if p.pos < len(p.data) && (p.data[p.pos] == 'e' || p.data[p.pos] == 'E') {
+		p.pos++
+		if p.pos < len(p.data) && (p.data[p.pos] == '+' || p.data[p.pos] == '-') {
+			p.pos++
+		}
+		if p.pos >= len(p.data) || p.data[p.pos] < '0' || p.data[p.pos] > '9' {
+			return nil, errors.New("invalid JSON number exponent")
+		}
+		for p.pos < len(p.data) && p.data[p.pos] >= '0' && p.data[p.pos] <= '9' {
+			p.pos++
+		}
+	}
+	return json.Number(string(p.data[start:p.pos])), nil
+}
+
+func writeJCSValue(buffer *bytes.Buffer, value any) error {
+	switch typed := value.(type) {
+	case nil:
+		buffer.WriteString("null")
+	case bool:
+		if typed {
+			buffer.WriteString("true")
+		} else {
+			buffer.WriteString("false")
+		}
+	case string:
+		writeJCSString(buffer, typed)
+	case json.Number:
+		number, err := strconv.ParseFloat(string(typed), 64)
+		if err != nil || math.IsInf(number, 0) || math.IsNaN(number) {
+			return errors.New("JSON number is outside IEEE-754 double range")
+		}
+		formatted, err := formatJCSNumber(number)
+		if err != nil {
+			return err
+		}
+		buffer.WriteString(formatted)
+	case []any:
+		buffer.WriteByte('[')
+		for i, item := range typed {
+			if i > 0 {
+				buffer.WriteByte(',')
+			}
+			if err := writeJCSValue(buffer, item); err != nil {
+				return err
+			}
+		}
+		buffer.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sortUTF16Strings(keys)
+		buffer.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				buffer.WriteByte(',')
+			}
+			writeJCSString(buffer, key)
+			buffer.WriteByte(':')
+			if err := writeJCSValue(buffer, typed[key]); err != nil {
+				return err
+			}
+		}
+		buffer.WriteByte('}')
+	default:
+		return fmt.Errorf("unsupported JSON value %T", value)
+	}
+	return nil
+}
+
+func sortUTF16Strings(values []string) {
+	// Insertion sort is fine for config object keys and avoids allocating
+	// UTF-16 slices for every comparison in the common small-object case.
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && compareUTF16(values[j], values[j-1]) < 0; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}
+
+func compareUTF16(a, b string) int {
+	left := utf16.Encode([]rune(a))
+	right := utf16.Encode([]rune(b))
+	limit := len(left)
+	if len(right) < limit {
+		limit = len(right)
+	}
+	for i := 0; i < limit; i++ {
+		if left[i] != right[i] {
+			if left[i] < right[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case len(left) < len(right):
+		return -1
+	case len(left) > len(right):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func writeJCSString(buffer *bytes.Buffer, value string) {
+	buffer.WriteByte('"')
+	const hexDigits = "0123456789abcdef"
+	for _, r := range value {
+		switch r {
+		case '"':
+			buffer.WriteString(`\"`)
+		case '\\':
+			buffer.WriteString(`\\`)
+		case '\b':
+			buffer.WriteString(`\b`)
+		case '\f':
+			buffer.WriteString(`\f`)
+		case '\n':
+			buffer.WriteString(`\n`)
+		case '\r':
+			buffer.WriteString(`\r`)
+		case '\t':
+			buffer.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				buffer.WriteString(`\u00`)
+				buffer.WriteByte(hexDigits[(r>>4)&0xf])
+				buffer.WriteByte(hexDigits[r&0xf])
+			} else {
+				buffer.WriteRune(r)
+			}
+		}
+	}
+	buffer.WriteByte('"')
+}
+
+// formatJCSNumber formats an IEEE-754 double using the ECMAScript
+// Number::toString algorithm required by RFC 8785 section 3.2.2.3.
+func formatJCSNumber(value float64) (string, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "", errors.New("non-finite JSON number")
+	}
+	if value == 0 {
+		return "0", nil
+	}
+	negative := math.Signbit(value)
+	if negative {
+		value = -value
+	}
+	raw := strconv.FormatFloat(value, 'e', -1, 64)
+	mantissa, exponentPart, ok := strings.Cut(raw, "e")
+	if !ok {
+		return "", errors.New("cannot format JSON number")
+	}
+	digits := strings.Replace(mantissa, ".", "", 1)
+	exponent, err := strconv.Atoi(exponentPart)
+	if err != nil {
+		return "", errors.New("cannot format JSON number")
+	}
+	k := len(digits)
+	n := exponent + 1
+	var output string
+	switch {
+	case k <= n && n <= 21:
+		output = digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		output = digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		output = "0." + strings.Repeat("0", -n) + digits
+	default:
+		exponent = n - 1
+		mantissaPart := digits
+		if k > 1 {
+			mantissaPart = digits[:1] + "." + digits[1:]
+		}
+		sign := "+"
+		if exponent < 0 {
+			sign = "-"
+			exponent = -exponent
+		}
+		output = mantissaPart + "e" + sign + strconv.Itoa(exponent)
+	}
+	if negative {
+		output = "-" + output
+	}
+	return output, nil
 }
 
 // NormalizeAgentConfig canonicalizes, validates and digests a revision
@@ -426,10 +843,16 @@ func validateJSONObject(name string, raw json.RawMessage, max int) error {
 // DecodeAgentConfig decodes an already-canonical revision config without
 // re-validating target agents.
 func DecodeAgentConfig(raw json.RawMessage) (AgentConfig, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return AgentConfig{}, errors.New("config is empty")
+	}
 	var config AgentConfig
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
+		return AgentConfig{}, err
+	}
+	if err := ensureEOF(decoder); err != nil {
 		return AgentConfig{}, err
 	}
 	return config, nil

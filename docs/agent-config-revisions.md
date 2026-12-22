@@ -1,12 +1,12 @@
-# AgentConfigRevision（批次 4.7 设计）
+# AgentConfigRevision（批次 4.7 实现）
 
-状态：**已实现**（2026-12-22）。对应迁移 `018_agent_config_revisions.sql`、
-`docs/runtime-protocol-v2.md` §4.5 / §7.3 / §10（决策 H、J）、
-`docs/control-plane-waits.md` §5.5 / §10 Q5、`docs/api-contract.md` §4。
+状态：**已实现**（2026-12-22，按 #87 / Q18 / v2 决策 O 对齐）。对应迁移
+`018_agent_config_revisions.sql`、`docs/runtime-protocol-v2.md` §4.5 / §7.3 / §11（决策 H、J、O）、
+`docs/control-plane-waits.md` §5.5 / §10 Q18、`docs/api-contract.md` §4。
 
 本文定义 Agent 配置版本（`AgentConfigRevision`）、子调用别名表（H2）、只读 OCI Skill
-物化原语，以及它们与现有租户契约、等待状态机的边界。**不修改** runtime wire 协议，也不改变
-`/v1/requests` 的任何既有字段/状态语义。
+拉取/校验原语，以及它们与现有租户契约、等待状态机的边界。**不修改** runtime wire 协议，也不改变
+`/v1/requests` 的任何既有字段/状态语义；runtime `configRevision` 保持 `"echo"`。
 
 ## 1. 数据模型（迁移 018）
 
@@ -16,59 +16,58 @@
 | --- | --- | --- |
 | `id` | `uuid PK` | 内部行标识 |
 | `tenant_id`, `agent_id` | 复合 FK → `vela.agents(tenant_id, id)` | 租户/Agent 隔离 |
-| `revision_id` | text, `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` | API/运营方提供或生成；`(tenant_id, agent_id, revision_id)` 唯一 |
+| `revision_id` | text，`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`，且 `<> 'active'` | API/运营方提供或生成；保留 `active` 避免与活跃查询路由冲突；`(tenant_id, agent_id, revision_id)` 唯一 |
 | `digest` | `sha256:<64hex>` | 规范化 `config` 的 SHA-256 |
 | `status` | `draft` \| `pending_approval` \| `active` \| `rejected` \| `archived` | 生命周期状态 |
-| `config` | jsonb object, `octet_length(config::text) <= 256 KiB` | 规范化配置快照（API 规范化字节上限 128 KiB；DB 硬上限 256 KiB 以容纳 jsonb 文本分隔符） |
-| `created_by` | text (1–200) | `admin`（Bearer）或 `admin-session`（Cookie） |
+| `config` | jsonb object，`octet_length(config::text) <= 256 KiB` | canonical 字节的 jsonb 镜像，仅用于校验/查询；触发器保证与 `canonical_config` 一致 |
+| `canonical_config` | bytea，1..256 KiB | **权威存储**：RFC 8785 (JCS) 规范化后的精确 UTF-8 字节；API 返回这份字节 |
+| `created_by` | text (1–200) | admin 主体：`admin-token:<sha256 前缀>`（Bearer）或 `admin-session:<session uuid>`（Cookie 会话） |
 | `created_at`, `updated_at` | timestamptz | |
 | `activated_at` | timestamptz NULL | `active` 时必填（CHECK） |
 | `rejected_reason`, `rejected_at` | text ≤1024 / timestamptz NULL | 拒绝原因与时间 |
 | `archived_at` | timestamptz NULL | 归档时间 |
-| `materialized_path` | text NULL | Skill 物化根目录（仅 admin 响应可见） |
-| `materialized_at` | timestamptz NULL | 最近一次成功物化时间 |
-| `materialized_skills` | jsonb array NULL | 无密钥的物化元数据 `[{name,image,digest,path}]` |
+| `materialized_at` | timestamptz NULL | 最近一次成功拉取/校验时间 |
+| `materialized_skills` | jsonb array NULL | 无密钥、**无本地路径**的校验元数据 `[{name,image,digest}]` |
 
 不变式与保护：
 
 - 部分唯一索引 `agent_config_revisions_active_uq (tenant_id, agent_id) WHERE status = 'active'`：
   每个 Agent 至多一个 `active` revision。
-- 触发器 `protect_agent_config_revision`：`tenant_id/agent_id/revision_id/digest/config/created_by`
-  不可变；状态只允许以下迁移（数据库层与 store 双重校验）：
-  - `draft` → `pending_approval` \| `active` \| `rejected` \| `archived`
-  - `pending_approval` → `active` \| `rejected` \| `archived`
-  - `active` → `archived`
-  - `rejected` → `archived`
-- `config` 中的 `digest` 只对规范化配置计算；修改配置必须创建新 revision，不能原地修改。
+- 触发器 `protect_agent_config_revision`（BEFORE INSERT/UPDATE/DELETE）：
+  - 插入时校验 `config` jsonb 与 `canonical_config` 字节一致；
+  - `tenant_id/agent_id/revision_id/digest/config/canonical_config/created_by` 不可变；
+  - **DELETE 一律拒绝**（API 也不提供 DELETE 端点），revision 只能归档；
+  - 状态机只允许：`draft` → `pending_approval` | `active` | `rejected` | `archived`；
+    `pending_approval` → `active` | `rejected` | `archived`；`active` → `archived`；
+    `rejected` → `archived`（数据库层与 store 双重校验）。
+- 配置内容只能通过创建新 revision 修改；旧 revision 的字节与别名永久保留。
 
-### 1.2 `vela.agent_config_aliases`（决策 H / Q5 H2）
+### 1.2 `vela.agent_config_aliases`（决策 H / O / Q18）
 
 | 列 | 说明 |
 | --- | --- |
 | `tenant_id`, `agent_id`, `revision_id` | 复合 FK → `agent_config_revisions(tenant_id, agent_id, revision_id)` |
-| `alias` | DNS-1123 label（1–63，小写字母/数字/`-`，首尾字母数字） |
+| `alias` | 小写字母/数字/`-`，首尾字母数字，1–64 字符（与 v2 §4.5 目标引用 `maxLength: 64` 对齐） |
 | `target_agent_id` | 复合 FK → `agents(tenant_id, id)`；`CHECK (target_agent_id <> agent_id)` |
 
-主键 `(tenant_id, agent_id, revision_id, alias)` 消除同一 revision 内重复别名歧义；
-目标 Agent 必须存在且属于同一租户，禁止自指向。别名随 revision 声明，触发器禁止 UPDATE/DELETE，因此 revision 内容与别名表均不可变；
-不提供独立别名修改/删除端点，换目标或回滚通过发布新 revision（配置内 `subagents`）完成。
-原 `docs/control-plane-waits.md` Q5 的过渡期静态白名单表不在本任务新增；4.7 的别名表以 revision
-为单位，后续 5.1 派发可直接调用：
+主键 `(tenant_id, agent_id, revision_id, alias)`；目标 Agent 必须存在且属于同一租户，禁止自指向。
+别名随 revision 声明，触发器禁止 UPDATE/DELETE，不提供独立别名修改/删除端点；换目标或回滚通过发布
+新 revision（配置内 `subagents`）完成。不存在「租户内 Agent 名称 + 静态白名单」过渡写法（决策 O）。
+
+解析只查询 `(tenant_id, agent_id)` 当前 `active` revision 的别名行：
 
 ```go
 ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 ```
 
-解析只查询 `(tenant_id, agent_id)` 当前 `active` revision 的别名行：
-
 - 没有 `active` revision → `domain.ErrNoActiveConfigRevision`（"agent has no active config revision"）；
 - 有 `active` revision 但别名不存在 → `domain.ErrAliasNotFound`（含别名）；
 - 非法别名格式 → `domain.ErrInvalidAlias`；
-- 不实现 5.1 子调用派发/环检测/预算。
+- 不实现 5.1 子调用派发/环检测/预算；不读取非 active revision 的别名。
 
-## 2. 配置 schema 与规范化
+## 2. 配置 schema 与 RFC 8785 规范化
 
-`config` 是 JSON object（严格未知字段拒绝，重复 JSON key 拒绝）：
+`config` 是 JSON object（严格未知字段拒绝，重复 JSON key 拒绝，非法 UTF-8/未配对 surrogate 拒绝）：
 
 ```jsonc
 {
@@ -91,17 +90,20 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 }
 ```
 
-- 总量 ≤128 KiB（规范化后字节数；DB 以 256 KiB 硬上限兜底 jsonb 文本分隔符）。
+- 总量 ≤128 KiB（规范化后 UTF-8 字节数；DB 以 256 KiB 硬上限兜底）。
 - `skills[].image` 必须是 `<registry>/<repository>@sha256:<64hex>`；仅 tag、缺 digest、大写 digest、
   `..`/非法 repository 段均拒绝。
-- `subagents` 的 alias 必须为 DNS-1123 label，target 必须为 UUID、同租户存在且不等于自身；
-  JSON 重复 key 由规范化器直接拒绝。
-- **规范化/摘要**：递归按 key 字典序排序对象键、去除无意义空白、禁用 HTML 转义；数组顺序保留，
-  数字保留词法形式；重复 key 报错。`digest = "sha256:" + hex(sha256(canonical_bytes))`。
-  语义相同但 key 顺序/空白不同的配置得到相同 digest 与相同存储字节。
-- 存储 `config` 为规范化 JSON；读取/响应直接返回该规范化对象。
+- `subagents` 的 alias 为 1–64 字符小写字母/数字/`-`（首尾字母数字）；target 为 UUID、同租户存在且
+  不等于自身；JSON 重复 key 直接拒绝。
+- **规范化/摘要（RFC 8785 JCS）**：对象 key 按 **UTF-16 code unit** 排序；数字按 ECMAScript
+  `Number::toString()`（IEEE-754 double，`-0` → `0`，`1.50` → `1.5`，指数使用 `e+21`/`e-7` 形式）；
+  字符串仅做最小 JSON 转义（`\" \\ \b \f \n \r \t` 与 `\u00xx` 小写十六进制，不转义 `/`、非 ASCII、
+  `<>&`、U+2028/2029）；无空白。`digest = "sha256:" + hex(sha256(canonical UTF-8 bytes))`。
+- **精确字节返回**：控制面把 canonical 字节存入 `canonical_config`，读取/响应从该列返回
+  `config`（`json.RawMessage`），不依赖 PostgreSQL jsonb 的 key/数字重写。客户端对返回的 `config`
+  原始字节复算 `sha256` 必然等于 `digest`；同一规范化字节跨 DB 往返保持稳定。
 
-## 3. 生命周期与事务
+## 3. 生命周期、审批主体与事务
 
 | 动作 | 允许的前置状态 | 结果 |
 | --- | --- | --- |
@@ -110,60 +112,117 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 | Reject | `draft` / `pending_approval` | → `rejected`，写 `rejected_reason`/`rejected_at` |
 | Archive | 任意非 `archived` 状态 | → `archived`，写 `archived_at`；若原为 `active` 则该 Agent 暂无 active |
 
+- 只允许 admin `activate` / `reject` / `archive`（admin token 或 admin cookie + `X-CSRF-Token`）。
 - Activate/Reject/Archive 都在事务内先锁 `agents` 行（按 `(tenant_id, agent_id)` 串行化），再锁
   revision 行；配合部分唯一索引保证并发激活不会产生两个 active。非法迁移返回 `409`。
-- 激活时若目标 revision 声明了 `skills`，**在事务外**先完成只读物化，再进入激活事务；物化失败
+- **审批主体（Q18 / 决策 O）**：`created_by` 记录创建者 admin 主体；cookie 主体来自服务端会话 UUID，
+  bearer 主体来自 admin token 指纹，不放原始 token。
+  - 激活必须能确定 admin 主体（主体为空/未知 → `403 {"error":"admin principal is unavailable"}`）；
+  - `pending_approval` 的批准者必须与 `created_by` **不同**；本人激活返回
+    `403 {"error":"pending approval requires a different admin principal"}`；
+    API 与 store 双重 fail-closed 检查。
+  - 同一 admin 共享 token 视为同一主体，不能批准自己创建的 `pending_approval`；另一个 admin cookie
+    会话可批准。
+  - `draft`（创建时未要求审批）允许任意 admin（含创建者）直接激活；`requireApproval:true` 已直接进入
+    `pending_approval`，不能绕过为 draft。
+  - `reject` / `archive` 仅要求 admin 身份；创建者可撤回自己的 `pending_approval`。
+- 激活时若目标 revision 声明了 `skills`，**在事务外**先完成只读拉取与校验，再进入激活事务；失败
   不改变 revision 状态、不影响现有 active revision（可重试）。详见 §4。
-- 已 `active` 的 revision 再次 activate / reject 返回 `409`；已 `archived` 再 archive 返回 `409`。
 
-### 3.1 `pending_approval` 与等待状态机（诚实范围）
+### 3.1 `pending_approval` 与等待状态机（Q18 推迟）
 
-4.7 实现 admin token（或 admin cookie+CSRF）直接 `activate` / `reject`，**不创建**
-`vela.request_waits` 的 `config_revision` wait 行，也不把 `pending_approval` 伪装成等待状态机已接通。
-`internal/worker/waits.go` 中 `config_revision` 仍注册为 `UnsupportedResolutionHandler`（既有占位，
-行为与 4.7 前一致）。后续批次可复用 `request_waits(subject_type='config_revision',
-subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本任务不实现该投递路径。
+4.7 **不创建** `vela.request_waits` 的 `config_revision` wait 行，也不注册处理器；本批审批仅由 admin
+直接 `activate` / `reject`。`internal/worker/waits.go` 中 `config_revision` 仍是既有
+`UnsupportedResolutionHandler` 占位。后续批次可复用 `request_waits(subject_type='config_revision',
+subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本任务不实现该投递路径。Agent 级 wait TTL
+覆盖也随后续 revision schema 扩展，本批不加。
 
-## 4. OCI Skill 只读拉取与物化（`internal/skills`）
+## 4. OCI Skill 只读拉取与校验（`internal/skills`）
 
-### 4.1 何时拉取与失败行为
+### 4.1 何时拉取、失败行为与范围
 
 - **Create revision 不联网**：只校验 image 引用语法/digest 固定、字段边界与别名；不访问 registry。
 - **Activate 时拉取**：若配置声明 `skills`，API 在激活事务前调用 `skills.Materializer.Materialize`
-  逐个拉取/校验/解包，成功后把 `materialized_path`、`materialized_at`、`materialized_skills` 随激活
-  原子写入 revision。失败时：
-  - 引用/归档/大小/digest 校验失败、凭据不可用 → `400 {"error":"invalid skill artifact"}`
-    （凭据缺失为 `400 {"error":"skill credential is unavailable"}`）；
-  - registry 网络/非 200/IO 失败 → `503 {"error":"skill materialization failed"}`；
-  - revision 保持原状态（通常 `draft`），现有 active revision 不变；已成功物化的不可变目录可被
-    后续重试复用（幂等）。
+  逐个拉取/校验/解包到控制面内部只读缓存；成功后仅把 `materialized_at` 与无路径的校验元数据随激活
+  原子写入 revision。
+- **本批范围（Q18 / 决策 O）**：只拉取并校验 digest，**不向 Actor 分发/挂载**，不创建 runtime 配置；
+  本地缓存路径与根目录不出现在 API 响应、Schema、DB 元数据、文档或日志中；
+  内部缓存目录名仅含 tenant hash、agent UUID 与 digest。`.staging-*` 临时目录失败即删，并定期清理过期
+  残留（默认 1 小时）。
+- 失败映射：
+  - 引用/归档/大小/digest 校验失败、凭据不可用、registry 目标被禁止 → `400 {"error":"invalid skill artifact"}`
+    （缺失/不可用凭据为 `400 {"error":"skill credential is unavailable"}`）；
+  - registry 网络/非 200/IO/超时失败 → `503 {"error":"skill materialization failed"}`；
+  - revision 保持原状态（通常 `draft`），现有 active revision 不变；已成功物化的不可变目录可被后续
+    重试复用（幂等，不联网）。
 - 未配置 `Skills` materializer 时激活含 skills 的 revision → `503 {"error":"skill materialization is unavailable"}`。
-- 本任务只提供控制面拉取/物化原语与元数据，不部署、不挂载到集群 Actor（留待后续物化/挂载批次）。
 
-### 4.2 registry v2 拉取流程
+### 4.2 registry v2 拉取流程与出站安全
 
-1. `GET {registry}/v2/{repository}/manifests/{manifestDigest}`，`Accept` 支持 OCI manifest
-   (`application/vnd.oci.image.manifest.v1+json`) 与 Docker v2 manifest；响应体读取上限 1 MiB；
-   **校验 manifest 字节的 sha256 等于引用中固定的 digest**，不匹配立即失败。
-2. 解析 manifest（`schemaVersion == 2`，`layers` 非空且 ≤64）；每个 layer 声明
-   `digest=sha256:<64hex>` 且 `size` 在 blob 上限内。
-3. 逐个 `GET {registry}/v2/{repository}/blobs/{layerDigest}`：读取上限默认 32 MiB，校验实际长度
-   与 manifest 声明 size 一致、校验 blob 字节 sha256 等于 layer digest。
-4. 解包 layer（按魔数识别 gzip；否则按裸 tar）到临时目录：只接受普通文件与目录；
-   拒绝绝对路径、`..` 路径段、反斜杠/NUL、symlink/hardlink/设备/FIFO、重复路径、保留 marker 名、
-   超限条目（默认 4096）与超限解包总字节（默认 64 MiB）。
+1. `GET {registry}/v2/{repository}/manifests/{digest}`，`Accept` 同时声明 OCI index / OCI manifest /
+   Docker manifest list / Docker v2 manifest；响应体上限 1 MiB。校验 manifest 字节 sha256 等于引用
+   固定 digest。若返回 index/list，选择 `linux/amd64`（否则首个可用）子 manifest，校验 descriptor
+   `digest`、`size > 0` 与大小，再按 digest 拉取并校验子 manifest（深度 ≤2）。
+2. manifest 必须 `schemaVersion == 2`，`layers` 非空且 ≤64；每个 layer 必须提供 `digest=sha256:<64hex>`
+   且 `size > 0`（缺失/0 拒绝），`size <= MaxBlobBytes`。
+3. 逐个 `GET /v2/{repository}/blobs/{layerDigest}`：读取上限默认 32 MiB，校验实际长度严格等于 manifest
+   声明 size 并校验 blob sha256 等于 layer digest。
+4. 解包 layer（按魔数识别 gzip，`Multistream(false)` 且单流有界读取；否则按裸 tar）到临时目录：
+   只接受普通文件与目录；拒绝绝对路径、`..` 路径段、反斜杠/NUL、symlink/hardlink/设备/FIFO、重复路径、
+   保留 marker 名与非法 `.` 文件；`entries`（**包含 `.` 目录条目**）总数、单文件字节、解包总字节、
+   总下载字节和上下文取消均强制设限（见 4.4）。
 5. 最终权限：文件 `0444`、目录 `0555`；写入 `.vela-skill.json` marker（仅含 digest/image）；
    原子 `rename` 到 `<root>/<tenantHash>/<agentId>/<digestHex>`。已存在且 marker digest 匹配则
    直接复用（不联网、不改写）；不匹配/非目录/符号链接报错。
-6. **路径隔离**：根目录来自 `CONTROL_SKILL_CACHE_DIR`（默认 `/var/lib/vela/skills`）；
-   tenant 目录名为 `sha256(tenant_id)` 的十六进制（防路径穿越/跨租户碰撞）；agentId 为 UUID；
-   目标目录名为 digest 十六进制；所有目标路径用 `filepath.Rel` 校验包含关系。
-7. **只读/不写回**：只发 GET；不向 registry 上传/写入；默认拒绝 HTTP 重定向；不跟随符号链接。
-8. **凭据**：`credentialRef` 经 `Materializer.Credentials[ref]` 或 `ResolveCredential(ctx, ref)`
-   解析为 `Credential{Username,Password,Token}`，仅放入请求 `Authorization` 头（Bearer 或 Basic）。
-   凭据/解析后的 secret 不写入 DB、不进入物化元数据/响应/错误/审计日志；审计只记录安全标识与错误摘要。
-   配置与响应中的 `credentialRef` 是非密钥引用名，不是 secret。测试通过 `RegistryURL` 指向
-   `httptest` 假 registry；生产默认 HTTPS（`https://<registry>`）。
+6. **路径隔离**：根目录来自 `CONTROL_SKILL_CACHE_DIR`（默认 `/var/lib/vela/skills`）；tenant 目录名为
+   `sha256(tenant_id)` 十六进制；agentId 为 UUID；目标目录名为 digest 十六进制；所有目标路径用
+   `filepath.Rel` 校验包含关系；文件系统错误不把本地绝对路径带回 API/日志。
+7. **只读/不写回**：只发 GET；不向 registry 上传/写入；不跟随符号链接。
+
+### 4.3 出站 SSRF / allowlist / 重定向
+
+- `CONTROL_SKILL_REGISTRY_ALLOWLIST`（逗号分隔）可限制 registry、token realm 与重定向目标：
+  - 条目 `host[:port]`：仅允许 HTTPS，匹配该 host（可带端口）；显式匹配允许内网/回环地址用于受控内部/
+    测试 registry；
+  - 条目 `http://host[:port]`：显式允许该精确 origin 的明文 HTTP（仅用于显式 allowlist 的测试/内部
+    registry）；生产默认强制 HTTPS；
+  - 选择 `http://` allowlist 条目时，引用中的同一 host 也使用 HTTP；否则默认 `https://<registry>`。
+  - 未配置 allowlist 时允许任意 **公网 HTTPS** host，但私网/回环仍被连接层拒绝。
+- **连接层 SSRF 防护**：自定义 `net.Dialer.Control` 在真正连接前检查解析后的 IP，拒绝 loopback、
+  RFC1918/ULA 私网、link-local、unspecified、multicast、broadcast、0.0.0.0/8 及 IPv4-mapped 私网地址；
+  检查与连接使用同一解析结果（DNS rebinding safe）。显式 allowlist 匹配的 host:port 才可访问私有地址。
+- **不继承代理环境变量**：HTTP Transport 固定 `Proxy: nil`，且禁用透明压缩解包。
+- **重定向**：手动跟随最多 10 跳（301/302/303/307/308）；每一跳重新校验 scheme、allowlist 与 SSRF
+  （redirect 目标不在 allowlist/非 http(s) → `ErrSkillRegistryForbidden`）；跨 origin 重定向**丢弃**
+  `Authorization`，避免 GHCR/Docker Hub/ECR 307→CDN 时泄露凭据。
+- **注册表规范化**：`docker.io` / `index.docker.io` 映射为 `registry-1.docker.io`。
+- **认证（registry v2）**：
+  - 支持 `WWW-Authenticate: Bearer realm/service/scope` token 流程：匿名或私有凭据（token 端点用
+    HTTP Basic）；解析 JSON `token`/`access_token`，按 scope 缓存在本次拉取内存中；首次 401 后重试，
+    凭据不会发送到 token/registry 以外的 origin（token 端点由 challenge realm 决定，同样经过 SSRF/
+    allowlist 校验）。
+  - 支持私有 Basic auth（主动发送或 401 Basic challenge 后重试一次）；空凭据被清理为匿名，**绝不发送**
+    `Basic Og==`。
+  - `credentialRef` 经 `Materializer.Credentials` 或 `ResolveCredential` 解析；也可通过
+    `CONTROL_SKILL_CREDENTIALS_FILE`（JSON 文件）或 `CONTROL_SKILL_CREDENTIALS`（内联 JSON）配置
+    `{"ref":{"username","password","token"}}`，由 `main.go` 接入；两者不能同时设置。凭据/解析后的
+    secret 不写入 DB、不进入响应/错误/审计日志；`credentialRef` 只是非密钥引用名。
+
+### 4.4 资源上限（防解压/下载炸弹）
+
+默认值（可通过 Materializer 字段覆盖）：
+
+| 限制 | 默认 | 作用域 |
+| --- | --- | --- |
+| `MaxManifestBytes` | 1 MiB | 单次 manifest/index 响应 |
+| `MaxBlobBytes` | 32 MiB | 单个 layer blob |
+| `MaxEntryBytes` | 16 MiB | 单条 tar 文件条目 |
+| `MaxExtractedBytes` | 64 MiB | 一次 `Materialize` 跨全部 layer/skill 的解包文件总字节 |
+| `MaxEntries` | 4096 | 一次 `Materialize` 跨全部 layer/skill 的条目总数（含 `.`） |
+| `MaxTotalDownloadBytes` | 128 MiB | 一次 `Materialize` 跨全部 skill 的 manifest+blob 下载总量 |
+
+- 超限统一返回 `ErrSkillSizeLimit`（API 映射 `400 invalid skill artifact`）；gzip 解压流另由有界
+  reader 限制（防解压炸弹），且 `tar` 流读取与文件复制循环检查 `ctx` 取消。
 
 ## 5. API 与审计
 
@@ -172,7 +231,7 @@ subject_ref=revision_id)` 与处理器调用本文的激活/拒绝逻辑；本�
 
 ```
 POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions
-GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions
+GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions      (limit/cursor 分页)
 GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/active
 GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId
 GET    /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/aliases
@@ -187,11 +246,18 @@ POST   /admin/v1/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/
 GET /v1/agents/:agentId/config-revisions/active   (tenant API key / tenant session)
 ```
 
-- 租户响应省略 `materializedPath` / `materializedAt` / `materializedSkills`（避免暴露控制面主机路径）；
-  保留 `config`、`digest`、`status`、`aliases` 等。
-- 跨租户/未知 Agent 或 revision 一律 `404`；非法 revisionId/config/alias/skill 引用 `400`；
-  重复 revisionId、非法状态迁移、并发冲突 `409`；存储/依赖不可用 `503`。
-- 审计（`audit.Log`，仅安全标识，绝不落 config 原文/凭据）：`config_revision.create`、
+- 列表按 `createdAt DESC, id DESC` keyset 分页：`limit` 1..100（默认 20）、`cursor` 不透明；返回
+  `{"revisions":[...],"nextCursor": null|string}`；非法 query 返回 `400 {"error":"invalid query"}`。
+  列表别名通过 `ANY($revision_ids)` 一次批查，不做 N+1。
+- `ConfigRevision`：`tenantId`、`agentId`、`revisionId`、`digest`、`status`、canonical `config`、`createdBy`、
+  `createdAt`、`updatedAt`、可选 `activatedAt`、`rejectedReason`、`rejectedAt`、`archivedAt`、
+  `materializedAt`、`materializedSkills`（仅元数据，无本地路径）、`aliases`；不包含任何本地路径字段。
+- 租户响应省略 `materializedAt` / `materializedSkills`（避免暴露控制面细节），保留 `config`、`digest`、
+  `status`、`aliases` 等。
+- 跨租户/未知 Agent 或 revision 一律 `404`；非法 revisionId（含保留值 `active`）/config/alias/skill
+  引用 `400`；审批主体不满足或不可确定 `403`；重复 revisionId、非法状态迁移、并发冲突 `409`；
+  存储/依赖不可用或存储配置解码失败 `503`。
+- 审计（`audit.Log`，仅安全标识，绝不落 config 原文/凭据/本地路径）：`config_revision.create`、
   `config_revision.activate`、`config_revision.reject`、`config_revision.archive`，结果
   `success`/`failure`；字段含 `tenant_id`、`agent_id`、`revision_id`、`digest`、`status`、
   `created_by`、`materialized_skills` 数量或 `reason_length`，失败含截断 `error`。

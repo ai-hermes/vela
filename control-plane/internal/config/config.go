@@ -100,6 +100,12 @@ type Config struct {
 	DatabaseMaxConns int
 	// SkillCacheDir is the root directory for read-only materialized OCI skills.
 	SkillCacheDir string
+	// SkillRegistryAllowlist restricts OCI registry/token/redirect hosts.
+	SkillRegistryAllowlist []string
+	// SkillCredentialsFile/SkillCredentials hold registry credentialRefs. The
+	// inline JSON value is treated as a secret and is never logged.
+	SkillCredentialsFile string
+	SkillCredentials     string
 }
 
 func Load() (Config, error) {
@@ -143,7 +149,10 @@ func Load() (Config, error) {
 		CancelRetryMax:        duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
 		MetricsListenAddr:     os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
 		SkillCacheDir:         env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
+		SkillCredentialsFile:  os.Getenv("CONTROL_SKILL_CREDENTIALS_FILE"),
+		SkillCredentials:      os.Getenv("CONTROL_SKILL_CREDENTIALS"),
 	}
+	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
 	var err error
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
 	if err != nil {
@@ -282,6 +291,24 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("insecure PostgreSQL requires CONTROL_ALLOW_INSECURE_PG=1")
 	}
 	return cfg, nil
+}
+
+func splitList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			values = append(values, part)
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
 }
 
 func env(name, fallback string) string {

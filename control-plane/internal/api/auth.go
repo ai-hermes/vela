@@ -26,6 +26,7 @@ const (
 	ctxAuthMode            = "vela.authMode"
 	ctxSessionToken        = "vela.sessionToken"
 	ctxResolvedBy          = "vela.resolvedBy"
+	ctxPrincipal           = "vela.principal"
 	authModeBearer         = "bearer"
 	authModeCookie         = "cookie"
 	auditEventLogin        = "session.login"

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -19,8 +21,8 @@ type configRevisionStore interface {
 	CreateConfigRevision(context.Context, string, uuid.UUID, string, json.RawMessage, string, bool) (domain.ConfigRevision, error)
 	GetConfigRevision(context.Context, string, uuid.UUID, string) (domain.ConfigRevision, error)
 	GetActiveConfigRevision(context.Context, string, uuid.UUID) (domain.ConfigRevision, error)
-	ListConfigRevisions(context.Context, string, uuid.UUID) ([]domain.ConfigRevision, error)
-	ActivateConfigRevision(context.Context, string, uuid.UUID, string, *domain.ConfigMaterialization) (domain.ConfigRevision, error)
+	ListConfigRevisions(context.Context, string, uuid.UUID, domain.ConfigRevisionFilter, int) ([]domain.ConfigRevision, error)
+	ActivateConfigRevision(context.Context, string, uuid.UUID, string, string, *domain.ConfigMaterialization) (domain.ConfigRevision, error)
 	RejectConfigRevision(context.Context, string, uuid.UUID, string, string) (domain.ConfigRevision, error)
 	ArchiveConfigRevision(context.Context, string, uuid.UUID, string) (domain.ConfigRevision, error)
 	ListSubagentAliases(context.Context, string, uuid.UUID, string) ([]domain.SubagentAlias, error)
@@ -38,6 +40,99 @@ func revisionIDParam(c *gin.Context) (string, bool) {
 		return "", false
 	}
 	return revisionID, true
+}
+
+type configRevisionJSON struct {
+	TenantID           string                     `json:"tenantId"`
+	AgentID            uuid.UUID                  `json:"agentId"`
+	RevisionID         string                     `json:"revisionId"`
+	Digest             string                     `json:"digest"`
+	Status             string                     `json:"status"`
+	CreatedBy          string                     `json:"createdBy"`
+	CreatedAt          time.Time                  `json:"createdAt"`
+	UpdatedAt          time.Time                  `json:"updatedAt"`
+	ActivatedAt        *time.Time                 `json:"activatedAt,omitempty"`
+	RejectedReason     *string                    `json:"rejectedReason,omitempty"`
+	RejectedAt         *time.Time                 `json:"rejectedAt,omitempty"`
+	ArchivedAt         *time.Time                 `json:"archivedAt,omitempty"`
+	MaterializedAt     *time.Time                 `json:"materializedAt,omitempty"`
+	MaterializedSkills []domain.MaterializedSkill `json:"materializedSkills,omitempty"`
+	Aliases            []domain.SubagentAlias     `json:"aliases,omitempty"`
+}
+
+// marshalRevisionObject embeds the stored canonical config bytes verbatim.
+// encoding/json would re-escape HTML-sensitive characters (and U+2028/U+2029)
+// inside json.RawMessage, which would break sha256(returned config) == digest.
+func marshalRevisionObject(revision domain.ConfigRevision) ([]byte, error) {
+	if len(revision.Config) == 0 {
+		return nil, errors.New("stored config is empty")
+	}
+	meta, err := json.Marshal(configRevisionJSON{
+		TenantID: revision.TenantID, AgentID: revision.AgentID, RevisionID: revision.RevisionID,
+		Digest: revision.Digest, Status: revision.Status, CreatedBy: revision.CreatedBy,
+		CreatedAt: revision.CreatedAt, UpdatedAt: revision.UpdatedAt,
+		ActivatedAt: revision.ActivatedAt, RejectedReason: revision.RejectedReason,
+		RejectedAt: revision.RejectedAt, ArchivedAt: revision.ArchivedAt,
+		MaterializedAt: revision.MaterializedAt, MaterializedSkills: revision.MaterializedSkills,
+		Aliases: revision.Aliases,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var buffer bytes.Buffer
+	buffer.WriteString(`{"config":`)
+	buffer.Write(revision.Config)
+	if len(meta) > 2 {
+		buffer.WriteByte(',')
+		buffer.Write(meta[1:])
+	} else {
+		buffer.WriteByte('}')
+	}
+	return buffer.Bytes(), nil
+}
+
+func marshalRevisionResponse(revision domain.ConfigRevision) ([]byte, error) {
+	object, err := marshalRevisionObject(revision)
+	if err != nil {
+		return nil, err
+	}
+	var buffer bytes.Buffer
+	buffer.WriteString(`{"revision":`)
+	buffer.Write(object)
+	buffer.WriteByte('}')
+	return buffer.Bytes(), nil
+}
+
+func marshalRevisionList(revisions []domain.ConfigRevision, nextCursor *string) ([]byte, error) {
+	var buffer bytes.Buffer
+	buffer.WriteString(`{"revisions":[`)
+	for i, revision := range revisions {
+		if i > 0 {
+			buffer.WriteByte(',')
+		}
+		object, err := marshalRevisionObject(revision)
+		if err != nil {
+			return nil, err
+		}
+		buffer.Write(object)
+	}
+	buffer.WriteString(`],"nextCursor":`)
+	cursorJSON, err := json.Marshal(nextCursor)
+	if err != nil {
+		return nil, err
+	}
+	buffer.Write(cursorJSON)
+	buffer.WriteByte('}')
+	return buffer.Bytes(), nil
+}
+
+func writeRevisionResponse(c *gin.Context, status int, revision domain.ConfigRevision) {
+	payload, err := marshalRevisionResponse(revision)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	c.Data(status, "application/json; charset=utf-8", payload)
 }
 
 func (a API) createConfigRevision(c *gin.Context) {
@@ -60,9 +155,10 @@ func (a API) createConfigRevision(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
 		return
 	}
-	createdBy := "admin"
-	if c.GetString(ctxAuthMode) == authModeCookie {
-		createdBy = "admin-session"
+	createdBy := adminPrincipal(c)
+	if createdBy == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin principal is unavailable"})
+		return
 	}
 	revision, err := store.CreateConfigRevision(c.Request.Context(), tenantID, agentID, input.RevisionID, input.Config, createdBy, input.RequireApproval)
 	if !a.writeConfigRevisionError(c, err) {
@@ -74,7 +170,7 @@ func (a API) createConfigRevision(c *gin.Context) {
 	audit.Log(a.logger(), "config_revision.create", audit.ResultSuccess,
 		"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revision.RevisionID,
 		"digest", revision.Digest, "status", revision.Status, "created_by", revision.CreatedBy)
-	c.JSON(http.StatusCreated, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusCreated, revision)
 }
 
 func (a API) listConfigRevisions(c *gin.Context) {
@@ -87,11 +183,49 @@ func (a API) listConfigRevisions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	revisions, err := store.ListConfigRevisions(c.Request.Context(), c.Param("tenantId"), agentID)
+	limit := 20
+	var filter domain.ConfigRevisionFilter
+	if raw, present := c.GetQuery("limit"); present {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 100 {
+			invalidQuery(c)
+			return
+		}
+		limit = value
+	}
+	if raw, present := c.GetQuery("cursor"); present {
+		createdAt, id, err := decodeCursor(raw)
+		if err != nil {
+			invalidQuery(c)
+			return
+		}
+		filter.CursorTime = &createdAt
+		filter.CursorID = &id
+	}
+	revisions, err := store.ListConfigRevisions(c.Request.Context(), c.Param("tenantId"), agentID, filter, limit+1)
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"revisions": revisions})
+	var nextCursor *string
+	if len(revisions) > limit {
+		revisions = revisions[:limit]
+		last := revisions[len(revisions)-1]
+		cursor, err := encodeCursor(last.CreatedAt, last.ID)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+			return
+		}
+		nextCursor = &cursor
+	}
+	if revisions == nil {
+		revisions = []domain.ConfigRevision{}
+	}
+	payload, err := marshalRevisionList(revisions, nextCursor)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
 }
 
 func (a API) getConfigRevision(c *gin.Context) {
@@ -112,7 +246,7 @@ func (a API) getConfigRevision(c *gin.Context) {
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) getActiveAdminConfigRevision(c *gin.Context) {
@@ -129,7 +263,7 @@ func (a API) getActiveAdminConfigRevision(c *gin.Context) {
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) getActiveTenantConfigRevision(c *gin.Context) {
@@ -146,10 +280,9 @@ func (a API) getActiveTenantConfigRevision(c *gin.Context) {
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
-	revision.MaterializedPath = nil
 	revision.MaterializedAt = nil
 	revision.MaterializedSkills = nil
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) listConfigRevisionAliases(c *gin.Context) {
@@ -204,6 +337,21 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "invalid config revision status transition"})
 		return
 	}
+	approver := adminPrincipal(c)
+	if approver == "" {
+		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
+			"status", current.Status, "error", "admin principal is unavailable")
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin principal is unavailable"})
+		return
+	}
+	if current.Status == domain.ConfigRevisionStatusPendingApproval && approver == current.CreatedBy {
+		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
+			"status", current.Status, "error", audit.Error(domain.ErrApprovalPrincipal))
+		c.JSON(http.StatusForbidden, gin.H{"error": domain.ErrApprovalPrincipal.Error()})
+		return
+	}
 	config, err := domain.DecodeAgentConfig(current.Config)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "stored config revision is invalid"})
@@ -228,7 +376,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		}
 		materialized = &result
 	}
-	revision, err := store.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, materialized)
+	revision, err := store.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, approver, materialized)
 	if !a.writeConfigRevisionError(c, err) {
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
@@ -242,7 +390,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	audit.Log(a.logger(), "config_revision.activate", audit.ResultSuccess,
 		"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 		"digest", revision.Digest, "status", revision.Status, "materialized_skills", skillCount)
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) rejectConfigRevision(c *gin.Context) {
@@ -290,7 +438,7 @@ func (a API) rejectConfigRevision(c *gin.Context) {
 	audit.Log(a.logger(), "config_revision.reject", audit.ResultSuccess,
 		"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 		"digest", revision.Digest, "status", revision.Status, "reason_length", len(input.Reason))
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) archiveConfigRevision(c *gin.Context) {
@@ -318,7 +466,7 @@ func (a API) archiveConfigRevision(c *gin.Context) {
 	audit.Log(a.logger(), "config_revision.archive", audit.ResultSuccess,
 		"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 		"digest", revision.Digest, "status", revision.Status)
-	c.JSON(http.StatusOK, gin.H{"revision": revision})
+	writeRevisionResponse(c, http.StatusOK, revision)
 }
 
 func (a API) writeSkillError(c *gin.Context, err error) {
@@ -329,7 +477,8 @@ func (a API) writeSkillError(c *gin.Context, err error) {
 		errors.Is(err, domain.ErrSkillSizeLimit),
 		errors.Is(err, domain.ErrSkillUnsafeArchive),
 		errors.Is(err, domain.ErrSkillInvalidArtifact),
-		errors.Is(err, domain.ErrInvalidSkillReference):
+		errors.Is(err, domain.ErrInvalidSkillReference),
+		errors.Is(err, domain.ErrSkillRegistryForbidden):
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid skill artifact"})
 	default:
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "skill materialization failed"})
@@ -342,6 +491,8 @@ func (a API) writeConfigRevisionError(c *gin.Context, err error) bool {
 		return true
 	case errors.Is(err, pgx.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
+	case errors.Is(err, domain.ErrApprovalPrincipal):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, domain.ErrConfigConflict), errors.Is(err, domain.ErrConfigTransition),
 		errors.Is(err, domain.ErrSkillsNotMaterialized):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})

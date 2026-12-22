@@ -17,23 +17,20 @@ UPDATE vela.agent_config_revisions
 SET status = 'active',
     activated_at = clock_timestamp(),
     updated_at = clock_timestamp(),
-    materialized_path = COALESCE($4::text, materialized_path),
-    materialized_at = CASE WHEN $4::text IS NOT NULL OR $5::jsonb IS NOT NULL
-                           THEN clock_timestamp() ELSE materialized_at END,
-    materialized_skills = COALESCE($5::jsonb, materialized_skills)
+    materialized_at = CASE WHEN $4::bytea IS NOT NULL THEN clock_timestamp() ELSE materialized_at END,
+    materialized_skills = COALESCE(convert_from($4::bytea, 'UTF8')::jsonb, materialized_skills)
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills
+          materialized_at, materialized_skills
 `
 
 type ActivateConfigRevisionParams struct {
-	TenantID           string      `json:"tenant_id"`
-	AgentID            uuid.UUID   `json:"agent_id"`
-	RevisionID         string      `json:"revision_id"`
-	MaterializedPath   pgtype.Text `json:"materialized_path"`
-	MaterializedSkills []byte      `json:"materialized_skills"`
+	TenantID           string    `json:"tenant_id"`
+	AgentID            uuid.UUID `json:"agent_id"`
+	RevisionID         string    `json:"revision_id"`
+	MaterializedSkills []byte    `json:"materialized_skills"`
 }
 
 func (q *Queries) ActivateConfigRevision(ctx context.Context, arg ActivateConfigRevisionParams) (VelaAgentConfigRevision, error) {
@@ -41,7 +38,6 @@ func (q *Queries) ActivateConfigRevision(ctx context.Context, arg ActivateConfig
 		arg.TenantID,
 		arg.AgentID,
 		arg.RevisionID,
-		arg.MaterializedPath,
 		arg.MaterializedSkills,
 	)
 	return scanConfigRevision(row)
@@ -75,9 +71,9 @@ SET status = 'archived',
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval', 'active', 'rejected')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills
+          materialized_at, materialized_skills
 `
 
 type ArchiveConfigRevisionParams struct {
@@ -104,15 +100,15 @@ type CountTenantAgentsByIDsParams struct {
 
 func (q *Queries) CountTenantAgentsByIDs(ctx context.Context, arg CountTenantAgentsByIDsParams) (int32, error) {
 	row := q.db.QueryRow(ctx, countTenantAgentsByIDs, arg.TenantID, arg.AgentIDs)
-	var column int32
-	err := row.Scan(&column)
-	return column, err
+	var count int32
+	err := row.Scan(&count)
+	return count, err
 }
 
 const getActiveConfigRevision = `-- name: GetActiveConfigRevision :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND status = 'active'
 `
@@ -128,9 +124,9 @@ func (q *Queries) GetActiveConfigRevision(ctx context.Context, arg GetActiveConf
 }
 
 const getConfigRevision = `-- name: GetConfigRevision :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 `
@@ -147,9 +143,9 @@ func (q *Queries) GetConfigRevision(ctx context.Context, arg GetConfigRevisionPa
 }
 
 const getConfigRevisionForUpdate = `-- name: GetConfigRevisionForUpdate :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 FOR UPDATE
@@ -187,11 +183,11 @@ func (q *Queries) HasActiveConfigRevision(ctx context.Context, arg HasActiveConf
 
 const insertConfigRevision = `-- name: InsertConfigRevision :one
 INSERT INTO vela.agent_config_revisions
-    (tenant_id, agent_id, revision_id, digest, status, config, created_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+    (tenant_id, agent_id, revision_id, digest, status, config, canonical_config, created_by)
+VALUES ($1, $2, $3, $4, $5, convert_from($6::bytea, 'UTF8')::jsonb, $6::bytea, $7)
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills
+          materialized_at, materialized_skills
 `
 
 type InsertConfigRevisionParams struct {
@@ -243,21 +239,32 @@ func (q *Queries) InsertSubagentAlias(ctx context.Context, arg InsertSubagentAli
 }
 
 const listConfigRevisions = `-- name: ListConfigRevisions :many
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2
+  AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))
 ORDER BY created_at DESC, id DESC
+LIMIT $5
 `
 
 type ListConfigRevisionsParams struct {
-	TenantID string    `json:"tenant_id"`
-	AgentID  uuid.UUID `json:"agent_id"`
+	TenantID        string             `json:"tenant_id"`
+	AgentID         uuid.UUID          `json:"agent_id"`
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        uuid.NullUUID      `json:"cursor_id"`
+	LimitCount      int32              `json:"limit_count"`
 }
 
 func (q *Queries) ListConfigRevisions(ctx context.Context, arg ListConfigRevisionsParams) ([]VelaAgentConfigRevision, error) {
-	rows, err := q.db.Query(ctx, listConfigRevisions, arg.TenantID, arg.AgentID)
+	rows, err := q.db.Query(ctx, listConfigRevisions,
+		arg.TenantID,
+		arg.AgentID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.LimitCount,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +321,45 @@ func (q *Queries) ListSubagentAliases(ctx context.Context, arg ListSubagentAlias
 	return items, nil
 }
 
+const listSubagentAliasesForRevisions = `-- name: ListSubagentAliasesForRevisions :many
+SELECT revision_id, alias, target_agent_id
+FROM vela.agent_config_aliases
+WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = ANY($3::text[])
+ORDER BY revision_id, alias
+`
+
+type ListSubagentAliasesForRevisionsParams struct {
+	TenantID    string    `json:"tenant_id"`
+	AgentID     uuid.UUID `json:"agent_id"`
+	RevisionIds []string  `json:"revision_ids"`
+}
+
+type ListSubagentAliasesForRevisionsRow struct {
+	RevisionID    string    `json:"revision_id"`
+	Alias         string    `json:"alias"`
+	TargetAgentID uuid.UUID `json:"target_agent_id"`
+}
+
+func (q *Queries) ListSubagentAliasesForRevisions(ctx context.Context, arg ListSubagentAliasesForRevisionsParams) ([]ListSubagentAliasesForRevisionsRow, error) {
+	rows, err := q.db.Query(ctx, listSubagentAliasesForRevisions, arg.TenantID, arg.AgentID, arg.RevisionIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSubagentAliasesForRevisionsRow{}
+	for rows.Next() {
+		var i ListSubagentAliasesForRevisionsRow
+		if err := rows.Scan(&i.RevisionID, &i.Alias, &i.TargetAgentID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const rejectConfigRevision = `-- name: RejectConfigRevision :one
 UPDATE vela.agent_config_revisions
 SET status = 'rejected',
@@ -322,9 +368,9 @@ SET status = 'rejected',
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills
+          materialized_at, materialized_skills
 `
 
 type RejectConfigRevisionParams struct {
@@ -386,7 +432,6 @@ func scanConfigRevision(row configRevisionScanner) (VelaAgentConfigRevision, err
 		&i.RejectedReason,
 		&i.RejectedAt,
 		&i.ArchivedAt,
-		&i.MaterializedPath,
 		&i.MaterializedAt,
 		&i.MaterializedSkills,
 	)

@@ -625,6 +625,7 @@ func (a API) authorizeAdmin(c *gin.Context) {
 			return
 		}
 		c.Set(ctxAuthMode, authModeBearer)
+		c.Set(ctxPrincipal, adminTokenPrincipal(a.AdminToken))
 		c.Header("Cache-Control", "no-store")
 		c.Next()
 		return
@@ -656,8 +657,21 @@ func (a API) authorizeAdmin(c *gin.Context) {
 		return
 	}
 	c.Set(ctxAuthMode, authModeCookie)
+	if session.ID != uuid.Nil {
+		c.Set(ctxResolvedBy, session.ID.String())
+		c.Set(ctxPrincipal, adminSessionPrincipal(session.ID))
+	}
 	c.Header("Cache-Control", "no-store")
 	c.Next()
+}
+func adminTokenPrincipal(token string) string {
+	return "admin-token:" + hashCredential(token)[:16]
+}
+func adminSessionPrincipal(id uuid.UUID) string {
+	return "admin-session:" + id.String()
+}
+func adminPrincipal(c *gin.Context) string {
+	return c.GetString(ctxPrincipal)
 }
 func writeRegistryError(c *gin.Context, err error) bool {
 	switch {

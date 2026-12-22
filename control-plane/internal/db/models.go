@@ -69,7 +69,6 @@ type VelaAgentConfigRevision struct {
 	RejectedReason     pgtype.Text        `json:"rejected_reason"`
 	RejectedAt         pgtype.Timestamptz `json:"rejected_at"`
 	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
-	MaterializedPath   pgtype.Text        `json:"materialized_path"`
 	MaterializedAt     pgtype.Timestamptz `json:"materialized_at"`
 	MaterializedSkills []byte             `json:"materialized_skills"`
 }

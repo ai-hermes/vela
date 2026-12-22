@@ -1171,9 +1171,10 @@ paths:
       tags: [tenant]
       summary: Get the active config revision of an Agent
       description: |
-        Returns the tenant-visible active revision (config, digest, status and
-        aliases). Internal materialized filesystem metadata is omitted. Returns
-        `404` when the Agent is unknown/cross-tenant or has no active revision.
+        Returns the tenant-visible active revision (canonical config bytes,
+        digest, status and aliases). Materialization metadata/local paths are
+        omitted. Returns `404` when the Agent is unknown/cross-tenant or has no
+        active revision.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -1201,11 +1202,13 @@ paths:
       tags: [admin]
       summary: Create an immutable Agent config revision
       description: |
-        Validates and canonicalizes `config`, computes `digest`
-        (`sha256:<hex>` over canonical JSON), validates skill references and
-        subagent aliases, and stores the revision as `draft` or
+        Validates and canonicalizes `config` with RFC 8785 (JCS), computes
+        `digest` (`sha256:<hex>` over the canonical UTF-8 bytes), validates
+        skill references and subagent aliases, and stores the exact canonical
+        bytes as the revision's `config`. Starts as `draft` or
         `pending_approval` when `requireApproval` is true. Admin token or admin
-        cookie (with CSRF) required. Never returns or logs registry credentials.
+        cookie (with CSRF) required; `createdBy` records the admin principal.
+        Never returns or logs registry credentials or local cache paths.
       security:
         - bearerAuth: []
         - adminCookieAuth: []
@@ -1242,16 +1245,22 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
     get:
       tags: [admin]
-      summary: List config revisions of an Agent
+      summary: List config revisions of an Agent (paginated)
+      description: |
+        Returns revisions ordered by `createdAt DESC, id DESC` with keyset
+        pagination (`limit` 1..100, default 20; opaque `cursor`). Invalid
+        pagination query parameters return `400 {"error":"invalid query"}`.
       security:
         - bearerAuth: []
         - adminCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/TenantId'
         - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
       responses:
         '200':
-          description: Config revisions ordered newest first
+          description: Config revisions ordered newest first with nextCursor
           content:
             application/json:
               schema:
@@ -1354,10 +1363,15 @@ paths:
       tags: [admin]
       summary: Activate a draft or pending_approval config revision
       description: |
-        Materializes declared OCI skills read-only before activation, then
-        atomically archives the previous active revision (if any) and marks
-        this revision active. Materialization failures leave the revision
-        status unchanged: invalid/unsafe artifacts or credentials return `400`,
+        Pulls and digest-validates declared OCI skills (never exposes local
+        cache paths) before activation, then atomically archives the previous
+        active revision (if any) and marks this revision active. A
+        `pending_approval` revision requires an admin principal different from
+        `createdBy`; self-approval or an indeterminate principal returns
+        `403 {"error":"pending approval requires a different admin principal"}`.
+        Draft revisions may be activated directly by any admin. Materialization
+        failures leave the revision status unchanged: invalid/unsafe artifacts,
+        forbidden registry destinations or credentials return `400`,
         registry/network failures return `503`. Cookie sessions must send
         `X-CSRF-Token`.
       security:
@@ -1584,7 +1598,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Forbidden:
-      description: Invalid CSRF token
+      description: Invalid CSRF token, self/unidentifiable approval principal, or unavailable admin principal
       content:
         application/json:
           schema:
@@ -2355,7 +2369,7 @@ components:
         revisionId:
           type: string
           pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
-          description: Optional operator/API supplied id; generated when omitted.
+          description: Optional operator/API supplied id; generated when omitted; `active` is reserved and rejected.
         requireApproval:
           type: boolean
           default: false
@@ -2365,8 +2379,10 @@ components:
     AgentConfig:
       type: object
       description: |
-        Canonicalized revision config. Object keys are sorted recursively and
-        the revision digest is `sha256:<hex>` over those canonical bytes.
+        Canonicalized revision config per RFC 8785 (JCS): object keys sorted by
+        UTF-16 code units, ECMAScript number formatting, minimal string escaping
+        and no insignificant whitespace. The revision digest is `sha256:<hex>`
+        over these exact UTF-8 bytes; responses return the same bytes.
       additionalProperties: false
       properties:
         prompt:
@@ -2395,7 +2411,7 @@ components:
         subagents:
           type: object
           maxProperties: 64
-          description: Alias (DNS-1123 label) -> target Agent UUID in the same tenant; self-targets are rejected.
+          description: Alias (1-64 lowercase letters/digits/hyphens) -> target Agent UUID in the same tenant; self-targets are rejected.
           additionalProperties:
             type: string
             format: uuid
@@ -2436,6 +2452,7 @@ components:
           $ref: '#/components/schemas/AgentConfig'
         createdBy:
           type: string
+          description: Admin principal (`admin-token:<hash-prefix>` or `admin-session:<session-uuid>`).
         createdAt:
           type: string
           format: date-time
@@ -2453,14 +2470,13 @@ components:
         archivedAt:
           type: string
           format: date-time
-        materializedPath:
-          type: string
-          description: Admin-only server-side materialization root; omitted on tenant responses.
         materializedAt:
           type: string
           format: date-time
+          description: Last successful digest validation/materialization time (admin view).
         materializedSkills:
           type: array
+          description: Validated skill metadata; local cache paths are never exposed.
           items:
             $ref: '#/components/schemas/MaterializedSkill'
         aliases:
@@ -2469,7 +2485,7 @@ components:
             $ref: '#/components/schemas/ConfigRevisionAlias'
     MaterializedSkill:
       type: object
-      required: [image, digest, path]
+      required: [image, digest]
       properties:
         name:
           type: string
@@ -2477,14 +2493,14 @@ components:
           type: string
         digest:
           type: string
-        path:
-          type: string
     ConfigRevisionAlias:
       type: object
       required: [alias, targetAgentId]
       properties:
         alias:
           type: string
+          maxLength: 64
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$'
         targetAgentId:
           type: string
           format: uuid
@@ -2496,12 +2512,15 @@ components:
           $ref: '#/components/schemas/ConfigRevision'
     ConfigRevisionsResponse:
       type: object
-      required: [revisions]
+      required: [revisions, nextCursor]
       properties:
         revisions:
           type: array
           items:
             $ref: '#/components/schemas/ConfigRevision'
+        nextCursor:
+          type: string
+          nullable: true
     ConfigRevisionAliasesResponse:
       type: object
       required: [aliases]

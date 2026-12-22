@@ -56,7 +56,7 @@ func (s *Store) CreateConfigRevision(ctx context.Context, tenantID string, agent
 		revisionID = "rev_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
 	if !domain.ValidRevisionID(revisionID) {
-		return domain.ConfigRevision{}, fmt.Errorf("%w: revisionId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}", domain.ErrInvalidRevisionID)
+		return domain.ConfigRevision{}, fmt.Errorf("%w: revisionId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} and must not be \"active\"", domain.ErrInvalidRevisionID)
 	}
 	status := domain.ConfigRevisionStatusDraft
 	if requireApproval {
@@ -88,8 +88,13 @@ func (s *Store) CreateConfigRevision(ctx context.Context, tenantID string, agent
 			return domain.ConfigRevision{}, configRevisionWriteError(err)
 		}
 	}
-	revision := configRevisionFromDB(row)
-	revision.Aliases = aliasesFromMap(aliasNames, normalized.Aliases)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
+	if len(aliasNames) > 0 {
+		revision.Aliases = aliasesFromMap(aliasNames, normalized.Aliases)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ConfigRevision{}, err
 	}
@@ -126,12 +131,17 @@ func (s *Store) GetConfigRevision(ctx context.Context, tenantID string, agentID 
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision := configRevisionFromDB(row)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
 	aliases, err := s.ListSubagentAliases(ctx, tenantID, agentID, revisionID)
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision.Aliases = aliases
+	if len(aliases) > 0 {
+		revision.Aliases = aliases
+	}
 	return revision, nil
 }
 
@@ -142,39 +152,78 @@ func (s *Store) GetActiveConfigRevision(ctx context.Context, tenantID string, ag
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision := configRevisionFromDB(row)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
 	aliases, err := s.ListSubagentAliases(ctx, tenantID, agentID, revision.RevisionID)
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision.Aliases = aliases
+	if len(aliases) > 0 {
+		revision.Aliases = aliases
+	}
 	return revision, nil
 }
 
-func (s *Store) ListConfigRevisions(ctx context.Context, tenantID string, agentID uuid.UUID) ([]domain.ConfigRevision, error) {
-	rows, err := s.queries.ListConfigRevisions(ctx, db.ListConfigRevisionsParams{
-		TenantID: tenantID, AgentID: agentID,
-	})
+// ListConfigRevisions returns revisions ordered newest first with keyset
+// pagination and loads aliases in one batched query.
+func (s *Store) ListConfigRevisions(ctx context.Context, tenantID string, agentID uuid.UUID, filter domain.ConfigRevisionFilter, limit int) ([]domain.ConfigRevision, error) {
+	if _, err := s.queries.GetAgent(ctx, db.GetAgentParams{TenantID: tenantID, ID: agentID}); err != nil {
+		return nil, err
+	}
+	params := db.ListConfigRevisionsParams{
+		TenantID: tenantID, AgentID: agentID, LimitCount: int32(limit),
+	}
+	if filter.CursorTime != nil {
+		params.CursorCreatedAt = pgtype.Timestamptz{Time: *filter.CursorTime, Valid: true}
+	}
+	if filter.CursorID != nil {
+		params.CursorID = uuid.NullUUID{UUID: *filter.CursorID, Valid: true}
+	}
+	rows, err := s.queries.ListConfigRevisions(ctx, params)
 	if err != nil {
 		return nil, err
 	}
 	revisions := make([]domain.ConfigRevision, 0, len(rows))
+	if len(rows) == 0 {
+		return revisions, nil
+	}
+	revisionIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
-		revision := configRevisionFromDB(row)
-		aliases, err := s.ListSubagentAliases(ctx, tenantID, agentID, revision.RevisionID)
+		revision, err := configRevisionFromDB(row)
 		if err != nil {
 			return nil, err
 		}
-		revision.Aliases = aliases
 		revisions = append(revisions, revision)
+		revisionIDs = append(revisionIDs, revision.RevisionID)
+	}
+	aliasRows, err := s.queries.ListSubagentAliasesForRevisions(ctx, db.ListSubagentAliasesForRevisionsParams{
+		TenantID: tenantID, AgentID: agentID, RevisionIds: revisionIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	byRevision := make(map[string][]domain.SubagentAlias, len(revisions))
+	for _, row := range aliasRows {
+		byRevision[row.RevisionID] = append(byRevision[row.RevisionID], domain.SubagentAlias{
+			Alias: row.Alias, TargetAgentID: row.TargetAgentID,
+		})
+	}
+	for i := range revisions {
+		if aliases := byRevision[revisions[i].RevisionID]; len(aliases) > 0 {
+			revisions[i].Aliases = aliases
+		}
 	}
 	return revisions, nil
 }
 
 // ActivateConfigRevision atomically archives the current active revision (if
 // any) and activates the target draft/pending_approval revision. Skills must
-// already be materialized read-only when the config declares any.
-func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID string, materialized *domain.ConfigMaterialization) (domain.ConfigRevision, error) {
+// already be materialized read-only when the config declares any. A
+// pending_approval revision requires a non-empty approver principal distinct
+// from created_by.
+func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID, approver string, materialized *domain.ConfigMaterialization) (domain.ConfigRevision, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.ConfigRevision{}, err
@@ -190,12 +239,18 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
+	if strings.TrimSpace(approver) == "" {
+		return domain.ConfigRevision{}, domain.ErrApprovalPrincipal
+	}
+	if current.Status == domain.ConfigRevisionStatusPendingApproval && approver == current.CreatedBy {
+		return domain.ConfigRevision{}, domain.ErrApprovalPrincipal
+	}
 	if current.Status != domain.ConfigRevisionStatusDraft && current.Status != domain.ConfigRevisionStatusPendingApproval {
 		return domain.ConfigRevision{}, fmt.Errorf("%w: cannot activate revision in status %s", domain.ErrConfigTransition, current.Status)
 	}
 	config, err := domain.DecodeAgentConfig(current.Config)
 	if err != nil {
-		return domain.ConfigRevision{}, fmt.Errorf("%w: stored config is invalid", domain.ErrInvalidConfig)
+		return domain.ConfigRevision{}, fmt.Errorf("stored config is invalid: %w", err)
 	}
 	if len(config.Skills) > 0 && (materialized == nil || len(materialized.Skills) == 0) {
 		return domain.ConfigRevision{}, domain.ErrSkillsNotMaterialized
@@ -209,9 +264,6 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 		TenantID: tenantID, AgentID: agentID, RevisionID: revisionID,
 	}
 	if materialized != nil && len(materialized.Skills) > 0 {
-		if materialized.Path != "" {
-			params.MaterializedPath = pgtype.Text{String: materialized.Path, Valid: true}
-		}
 		raw, err := json.Marshal(materialized.Skills)
 		if err != nil {
 			return domain.ConfigRevision{}, err
@@ -225,12 +277,17 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.ConfigRevision{}, configRevisionWriteError(err)
 	}
-	revision := configRevisionFromDB(row)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
 	aliases, err := listAliasesWith(ctx, q, tenantID, agentID, revisionID)
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision.Aliases = aliases
+	if len(aliases) > 0 {
+		revision.Aliases = aliases
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ConfigRevision{}, err
 	}
@@ -272,12 +329,17 @@ func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agent
 	if err != nil {
 		return domain.ConfigRevision{}, configRevisionWriteError(err)
 	}
-	revision := configRevisionFromDB(row)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
 	aliases, err := listAliasesWith(ctx, q, tenantID, agentID, revisionID)
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision.Aliases = aliases
+	if len(aliases) > 0 {
+		revision.Aliases = aliases
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ConfigRevision{}, err
 	}
@@ -312,12 +374,17 @@ func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.ConfigRevision{}, configRevisionWriteError(err)
 	}
-	revision := configRevisionFromDB(row)
+	revision, err := configRevisionFromDB(row)
+	if err != nil {
+		return domain.ConfigRevision{}, err
+	}
 	aliases, err := listAliasesWith(ctx, q, tenantID, agentID, revisionID)
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	revision.Aliases = aliases
+	if len(aliases) > 0 {
+		revision.Aliases = aliases
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ConfigRevision{}, err
 	}
@@ -343,7 +410,7 @@ func listAliasesWith(ctx context.Context, q *db.Queries, tenantID string, agentI
 }
 
 // ResolveSubagentAlias resolves an alias against the agent's active config
-// revision. It distinguishes "no active revision" from "unknown alias".
+// revision only. It distinguishes "no active revision" from "unknown alias".
 func (s *Store) ResolveSubagentAlias(ctx context.Context, tenantID string, agentID uuid.UUID, alias string) (uuid.UUID, error) {
 	if !domain.ValidAliasName(alias) {
 		return uuid.Nil, fmt.Errorf("%w: alias is invalid", domain.ErrInvalidAlias)
@@ -369,7 +436,10 @@ func (s *Store) ResolveSubagentAlias(ctx context.Context, tenantID string, agent
 	return uuid.Nil, fmt.Errorf("%w: %s", domain.ErrAliasNotFound, alias)
 }
 
-func configRevisionFromDB(row db.VelaAgentConfigRevision) domain.ConfigRevision {
+func configRevisionFromDB(row db.VelaAgentConfigRevision) (domain.ConfigRevision, error) {
+	if len(row.Config) == 0 {
+		return domain.ConfigRevision{}, errors.New("stored config revision has empty config")
+	}
 	revision := domain.ConfigRevision{
 		ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID,
 		RevisionID: row.RevisionID, Digest: row.Digest, Status: row.Status,
@@ -397,19 +467,17 @@ func configRevisionFromDB(row db.VelaAgentConfigRevision) domain.ConfigRevision 
 		value := row.ArchivedAt.Time
 		revision.ArchivedAt = &value
 	}
-	if row.MaterializedPath.Valid {
-		value := row.MaterializedPath.String
-		revision.MaterializedPath = &value
-	}
 	if row.MaterializedAt.Valid {
 		value := row.MaterializedAt.Time
 		revision.MaterializedAt = &value
 	}
-	if len(bytes.TrimSpace(row.MaterializedSkills)) > 0 && !bytes.Equal(bytes.TrimSpace(row.MaterializedSkills), []byte("null")) {
+	trimmed := bytes.TrimSpace(row.MaterializedSkills)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		var skills []domain.MaterializedSkill
-		if err := json.Unmarshal(row.MaterializedSkills, &skills); err == nil {
-			revision.MaterializedSkills = skills
+		if err := json.Unmarshal(trimmed, &skills); err != nil {
+			return domain.ConfigRevision{}, fmt.Errorf("decode stored materialized skills: %w", err)
 		}
+		revision.MaterializedSkills = skills
 	}
-	return revision
+	return revision, nil
 }

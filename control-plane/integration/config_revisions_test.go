@@ -116,7 +116,7 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 			"metadata": map[string]any{"b": 2, "a": map[string]any{"y": true, "x": 1}},
 		},
 	}, 201)
-	if rev1.Status != "draft" || rev1.CreatedBy != "admin" || !strings.HasPrefix(rev1.Digest, "sha256:") || len(rev1.Digest) != 71 {
+	if rev1.Status != "draft" || !strings.HasPrefix(rev1.CreatedBy, "admin-token:") || !strings.HasPrefix(rev1.Digest, "sha256:") || len(rev1.Digest) != 71 {
 		t.Fatalf("unexpected created revision: %#v", rev1)
 	}
 	if len(rev1.Aliases) != 0 {
@@ -138,20 +138,34 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 		"revisionId": "bad id", "config": map[string]any{"prompt": "x"},
 	}, 400)
 	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
+		"revisionId": "active", "config": map[string]any{"prompt": "x"},
+	}, 400)
+	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
 		"revisionId": "rev-self", "config": map[string]any{"subagents": map[string]string{"self": agentA.Agent.ID.String()}},
 	}, 400)
 
-	// Canonicalization: key order/whitespace does not change the digest.
+	// Canonicalization (RFC 8785 JCS): key order/whitespace/number form does
+	// not change the digest, and the returned config bytes hash to digest.
 	rawOne := adminRaw(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID), adminToken,
-		`{"revisionId":"rev-order-1","config":{"prompt":"canon","metadata":{"b":2,"a":1}}}`, 201)
+		`{"revisionId":"rev-order-1","config":{"prompt":"canon<&> ","modelParams":{"ratio":1.50},"metadata":{"b":2,"a":1}}}`, 201)
 	var parsedOne struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}
 	if err := json.Unmarshal(rawOne.body, &parsedOne); err != nil {
 		t.Fatal(err)
 	}
+	if integrationDigest([]byte(parsedOne.Revision.Config)) != parsedOne.Revision.Digest {
+		t.Fatalf("returned config bytes hash %s, digest %s", integrationDigest([]byte(parsedOne.Revision.Config)), parsedOne.Revision.Digest)
+	}
+	if !strings.Contains(string(parsedOne.Revision.Config), `"ratio":1.5`) || strings.Contains(string(parsedOne.Revision.Config), "1.50") {
+		t.Fatalf("number not canonicalized per JCS: %s", parsedOne.Revision.Config)
+	}
+	if !strings.Contains(string(parsedOne.Revision.Config), "canon<&> ") ||
+		strings.Contains(string(parsedOne.Revision.Config), `\u003c`) || strings.Contains(string(parsedOne.Revision.Config), `\u2028`) {
+		t.Fatalf("returned canonical bytes were re-escaped: %s", rawOne.body)
+	}
 	rawTwo := adminRaw(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID), adminToken,
-		`{"config":{"metadata":{"a":1,"b":2},"prompt":"canon"},"revisionId":"rev-order-2"}`, 201)
+		`{"config":{"metadata":{"a":1,"b":2},"prompt":"canon<&> ","modelParams":{"ratio":1.5}},"revisionId":"rev-order-2"}`, 201)
 	var parsedTwo struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}
@@ -163,6 +177,20 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	}
 	if string(parsedOne.Revision.Config) != string(parsedTwo.Revision.Config) {
 		t.Fatalf("canonical config differs: %s vs %s", parsedOne.Revision.Config, parsedTwo.Revision.Config)
+	}
+	// Canonical bytes survive the PostgreSQL round-trip exactly.
+	roundTrip := adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"/rev-order-1", adminToken, "", 200)
+	var roundTripParsed struct {
+		Revision domain.ConfigRevision `json:"revision"`
+	}
+	if err := json.Unmarshal(roundTrip.body, &roundTripParsed); err != nil {
+		t.Fatal(err)
+	}
+	if string(roundTripParsed.Revision.Config) != string(parsedOne.Revision.Config) {
+		t.Fatalf("round-trip config bytes changed: %s vs %s", roundTripParsed.Revision.Config, parsedOne.Revision.Config)
+	}
+	if integrationDigest([]byte(roundTripParsed.Revision.Config)) != roundTripParsed.Revision.Digest {
+		t.Fatalf("round-trip config does not hash to digest")
 	}
 
 	pending := createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
@@ -191,7 +219,9 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	call(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"/missing", adminToken, nil, 404, nil)
 
 	// Activate rev1, then activate pending: previous active is archived in the
-	// same transaction and exactly one active remains.
+	// same transaction and exactly one active remains. pending_approval rejects
+	// self-approval by the creator principal (admin token) and is approved by a
+	// distinct admin session principal.
 	activated1 := struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}{}
@@ -199,7 +229,16 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	if activated1.Revision.Status != "active" || activated1.Revision.ActivatedAt == nil {
 		t.Fatalf("activation result = %#v", activated1.Revision)
 	}
-	call(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminToken, nil, 200, &activated1)
+	call(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminToken, nil, 403, nil)
+	adminCookie, adminLogin := loginAdmin(t, server.URL, adminToken)
+	adminHeaders := map[string]string{"Cookie": authCookieHeader(adminCookie), "X-CSRF-Token": adminLogin.CSRFToken}
+	pendingApproved := multitenantDo(t, "POST", server.URL+revisionPath("integration", agentA.Agent.ID)+"/rev-pending/activate", adminHeaders, nil)
+	if pendingApproved.status != 200 {
+		t.Fatalf("distinct admin session activation status=%d body=%s", pendingApproved.status, pendingApproved.body)
+	}
+	if err := json.Unmarshal(pendingApproved.body, &activated1); err != nil {
+		t.Fatal(err)
+	}
 	if activated1.Revision.Status != "active" || activated1.Revision.RevisionID != "rev-pending" {
 		t.Fatalf("second activation result = %#v", activated1.Revision)
 	}
@@ -252,6 +291,12 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	call(t, server.URL, "POST", revisionPath("integration", agentA.Agent.ID)+"/rev-db-1/activate", adminToken, nil, 200, nil)
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET config='{}'::jsonb WHERE tenant_id='integration' AND agent_id=$1 AND revision_id='rev-db-1'`, agentA.Agent.ID); err == nil || !strings.Contains(err.Error(), "immutable") {
 		t.Fatalf("config immutability error = %v", err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET canonical_config='{}'::bytea WHERE tenant_id='integration' AND agent_id=$1 AND revision_id='rev-db-1'`, agentA.Agent.ID); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("canonical_config immutability error = %v", err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM vela.agent_config_revisions WHERE tenant_id='integration' AND agent_id=$1 AND revision_id='rev-db-1'`, agentA.Agent.ID); err == nil || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("revision delete protection error = %v", err)
 	}
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET status='draft' WHERE tenant_id='integration' AND agent_id=$1 AND revision_id='rev-db-1'`, agentA.Agent.ID); err == nil || !strings.Contains(err.Error(), "invalid agent config revision status transition") {
 		t.Fatalf("status transition error = %v", err)
@@ -318,6 +363,14 @@ func TestAgentConfigRevisionAliasesValidationAndResolution(t *testing.T) {
 	}, 400)
 	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
 		"revisionId": "rev-bad-alias", "config": map[string]any{"subagents": map[string]string{"Bad_Alias": agentB.Agent.ID.String()}},
+	}, 400)
+	alias64 := strings.Repeat("a", 64)
+	alias65 := strings.Repeat("a", 65)
+	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
+		"revisionId": "rev-alias-64", "config": map[string]any{"subagents": map[string]string{alias64: agentB.Agent.ID.String()}},
+	}, 201)
+	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
+		"revisionId": "rev-alias-65", "config": map[string]any{"subagents": map[string]string{alias65: agentB.Agent.ID.String()}},
 	}, 400)
 	createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
 		"revisionId": "rev-missing-target", "config": map[string]any{"subagents": map[string]string{"x": uuid.NewString()}},
@@ -480,26 +533,45 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 	var activated struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}
-	call(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/rev-skill/activate", adminToken, nil, 200, &activated)
-	if activated.Revision.Status != "active" || activated.Revision.MaterializedPath == nil || len(activated.Revision.MaterializedSkills) != 1 {
+	rawActivated := adminRaw(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/rev-skill/activate", adminToken, "", 200)
+	if strings.Contains(string(rawActivated.body), root) || strings.Contains(string(rawActivated.body), "materializedPath") || strings.Contains(string(rawActivated.body), `"path"`) {
+		t.Fatalf("activation response exposed local cache path: %s", rawActivated.body)
+	}
+	if err := json.Unmarshal(rawActivated.body, &activated); err != nil {
+		t.Fatal(err)
+	}
+	if activated.Revision.Status != "active" || activated.Revision.MaterializedAt == nil || len(activated.Revision.MaterializedSkills) != 1 {
 		t.Fatalf("activation result = %#v", activated.Revision)
 	}
 	skill := activated.Revision.MaterializedSkills[0]
-	if skill.Name != "demo" || skill.Digest != registry.manifestDigest || skill.Path == "" {
-		t.Fatalf("materialized skill = %#v", skill)
+	if skill.Name != "demo" || skill.Digest != registry.manifestDigest || skill.Path != "" {
+		t.Fatalf("materialized skill metadata = %#v", skill)
 	}
-	content, err := os.ReadFile(filepath.Join(skill.Path, "SKILL.md"))
+	var skillDir string
+	if err := filepath.WalkDir(root, func(current string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !entry.IsDir() && entry.Name() == "SKILL.md" {
+			skillDir = filepath.Dir(current)
+			return filepath.SkipAll
+		}
+		return nil
+	}); err != nil || skillDir == "" {
+		t.Fatalf("materialized skill dir not found: dir=%q err=%v", skillDir, err)
+	}
+	content, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
 	if err != nil || string(content) != "skill body" {
 		t.Fatalf("materialized content = %q, err=%v", content, err)
 	}
-	fileInfo, err := os.Stat(filepath.Join(skill.Path, "SKILL.md"))
+	fileInfo, err := os.Stat(filepath.Join(skillDir, "SKILL.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fileInfo.Mode().Perm() != 0o444 {
 		t.Fatalf("materialized file mode = %o, want 444", fileInfo.Mode().Perm())
 	}
-	dirInfo, err := os.Stat(skill.Path)
+	dirInfo, err := os.Stat(skillDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,8 +583,8 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 			t.Fatalf("unexpected auth header %q", header)
 		}
 	}
-	if strings.Contains(logBuffer.String(), "registry-secret-token") {
-		t.Fatal("audit/log output leaked registry secret")
+	if strings.Contains(logBuffer.String(), "registry-secret-token") || strings.Contains(logBuffer.String(), root) {
+		t.Fatal("audit/log output leaked registry secret or local cache path")
 	}
 
 	// Tenant active lookup exposes config/digest but not materialized paths.
@@ -521,7 +593,7 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 	if tenantResponse.status != 200 {
 		t.Fatalf("tenant active status = %d body=%s", tenantResponse.status, tenantResponse.body)
 	}
-	if strings.Contains(string(tenantResponse.body), "materializedPath") || strings.Contains(string(tenantResponse.body), "materializedSkills") {
+	if strings.Contains(string(tenantResponse.body), "materializedPath") || strings.Contains(string(tenantResponse.body), "materializedSkills") || strings.Contains(string(tenantResponse.body), root) {
 		t.Fatalf("tenant response leaked materialization metadata: %s", tenantResponse.body)
 	}
 	var tenantView struct {
@@ -574,4 +646,127 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 	if fetched.Revision.Status != "draft" {
 		t.Fatalf("registry failure changed status to %s", fetched.Revision.Status)
 	}
+}
+
+func TestAgentConfigRevisionApprovalPrincipalAndDraftDirectActivation(t *testing.T) {
+	ctx, db, _ := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agent := register(t, server.URL, "integration", "approval-agent")
+	cookieA, loginA := loginAdmin(t, server.URL, adminToken)
+	cookieB, loginB := loginAdmin(t, server.URL, adminToken)
+	headersA := map[string]string{"Cookie": authCookieHeader(cookieA), "X-CSRF-Token": loginA.CSRFToken}
+	headersB := map[string]string{"Cookie": authCookieHeader(cookieB), "X-CSRF-Token": loginB.CSRFToken}
+
+	// Draft activation is allowed directly by its creator (no approval was requested).
+	created := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID), headersA,
+		map[string]any{"revisionId": "rev-draft-session", "config": map[string]any{"prompt": "draft"}})
+	if created.status != 201 {
+		t.Fatalf("draft create status=%d body=%s", created.status, created.body)
+	}
+	draftActivated := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-draft-session/activate", headersA, nil)
+	if draftActivated.status != 200 {
+		t.Fatalf("draft self-activate status=%d body=%s", draftActivated.status, draftActivated.body)
+	}
+
+	// pending_approval cannot be approved by the creating session.
+	pending := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID), headersA,
+		map[string]any{"revisionId": "rev-pending-session", "requireApproval": true, "config": map[string]any{"prompt": "needs other"}})
+	if pending.status != 201 {
+		t.Fatalf("pending create status=%d body=%s", pending.status, pending.body)
+	}
+	selfApproval := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-session/activate", headersA, nil)
+	if selfApproval.status != 403 || !strings.Contains(string(selfApproval.body), "different admin principal") {
+		t.Fatalf("self approval status=%d body=%s", selfApproval.status, selfApproval.body)
+	}
+	// A different admin session can approve it.
+	otherApproval := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-session/activate", headersB, nil)
+	if otherApproval.status != 200 {
+		t.Fatalf("different session approval status=%d body=%s", otherApproval.status, otherApproval.body)
+	}
+	// Store-level fail-closed check when approver principal is unavailable or same.
+	pending2 := createRevision(t, server.URL, agent.Agent.ID, map[string]any{
+		"revisionId": "rev-pending-store", "requireApproval": true, "config": map[string]any{"prompt": "store"},
+	}, 201)
+	if _, err := db.ActivateConfigRevision(ctx, "integration", agent.Agent.ID, pending2.RevisionID, "", nil); !errors.Is(err, domain.ErrApprovalPrincipal) {
+		t.Fatalf("empty approver err = %v, want approval principal error", err)
+	}
+	if _, err := db.ActivateConfigRevision(ctx, "integration", agent.Agent.ID, pending2.RevisionID, pending2.CreatedBy, nil); !errors.Is(err, domain.ErrApprovalPrincipal) {
+		t.Fatalf("same approver err = %v, want approval principal error", err)
+	}
+	// Rejecting a pending revision with the creating admin is allowed.
+	rejected := multitenantDo(t, "POST", server.URL+revisionPath("integration", agent.Agent.ID)+"/rev-pending-store/reject", headersA, map[string]string{"reason": "withdraw"})
+	// The revision was created by the admin token, so the session principal is different anyway.
+	if rejected.status != 200 {
+		t.Fatalf("reject status=%d body=%s", rejected.status, rejected.body)
+	}
+}
+
+func TestAgentConfigRevisionPaginationAndBatchAliases(t *testing.T) {
+	ctx, db, _ := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "page-agent-a")
+	agentB := register(t, server.URL, "integration", "page-agent-b")
+	createdIDs := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		id := "rev-page-" + string(rune('0'+i))
+		createRevision(t, server.URL, agentA.Agent.ID, map[string]any{
+			"revisionId": id,
+			"config": map[string]any{
+				"prompt":    "page",
+				"subagents": map[string]string{"target": agentB.Agent.ID.String()},
+			},
+		}, 201)
+		createdIDs = append(createdIDs, id)
+	}
+	seen := make(map[string]bool)
+	var all []domain.ConfigRevision
+	cursor := ""
+	pages := 0
+	for {
+		path := revisionPath("integration", agentA.Agent.ID) + "?limit=2"
+		if cursor != "" {
+			path += "&cursor=" + cursor
+		}
+		response := adminRaw(t, server.URL, "GET", path, adminToken, "", 200)
+		var page struct {
+			Revisions  []domain.ConfigRevision `json:"revisions"`
+			NextCursor *string                 `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(response.body, &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Revisions) == 0 || len(page.Revisions) > 2 {
+			t.Fatalf("page size = %d", len(page.Revisions))
+		}
+		for _, revision := range page.Revisions {
+			if seen[revision.RevisionID] {
+				t.Fatalf("duplicate revision %s across pages", revision.RevisionID)
+			}
+			seen[revision.RevisionID] = true
+			if len(revision.Aliases) != 1 || revision.Aliases[0].Alias != "target" {
+				t.Fatalf("batch alias missing for %s: %#v", revision.RevisionID, revision.Aliases)
+			}
+			all = append(all, revision)
+		}
+		pages++
+		if page.NextCursor == nil {
+			break
+		}
+		cursor = *page.NextCursor
+		if pages > 10 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if len(all) != len(createdIDs) {
+		t.Fatalf("listed %d revisions, want %d", len(all), len(createdIDs))
+	}
+	for _, id := range createdIDs {
+		if !seen[id] {
+			t.Fatalf("revision %s missing from paginated list", id)
+		}
+	}
+	adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"?limit=0", adminToken, "", 400)
+	adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"?limit=101", adminToken, "", 400)
+	adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"?cursor=not-a-cursor", adminToken, "", 400)
+	adminRaw(t, server.URL, "GET", revisionPath("integration", uuid.New()), adminToken, "", 404)
 }

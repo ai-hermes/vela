@@ -3,6 +3,8 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -85,5 +87,115 @@ func TestParseSkillImage(t *testing.T) {
 		if _, err := ParseSkillImage(image); !errors.Is(err, ErrInvalidSkillReference) {
 			t.Errorf("ParseSkillImage(%q) err = %v, want invalid", image, err)
 		}
+	}
+}
+
+func TestCanonicalJSONRFC8785Vectors(t *testing.T) {
+	sample := []byte(`{
+		"numbers": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],
+		"string": "\u20ac$\u000f\u000aA'\u0042\u0022\u005c\\\"\/",
+		"literals": [null, true, false]
+	}`)
+	got, err := CanonicalJSON(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`
+	if string(got) != want {
+		t.Fatalf("RFC 8785 sample mismatch:\n got: %s\nwant: %s", got, want)
+	}
+
+	// UTF-16 code-unit key ordering differs from Unicode code point order for
+	// astral characters vs U+FB33.
+	sorting := []byte(`{"\u20ac":1,"\r":2,"\ufb33":3,"1":4,"\u0080":5,"\ud83d\ude00":6,"\u00f6":7}`)
+	got, err = CanonicalJSON(sorting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSorting := "{\"\\r\":2,\"1\":4,\"\u0080\":5,\"ö\":7,\"€\":1,\"😀\":6,\"\ufb33\":3}"
+	if string(got) != wantSorting {
+		t.Fatalf("UTF-16 key sort mismatch:\n got: %s\nwant: %s", got, wantSorting)
+	}
+
+	for _, invalid := range []string{
+		`{"prompt":"a","prompt":"b"}`,
+		`{"a":"\ud800"}`,
+		`{"a":"\udc00"}`,
+		`{"a":01}`,
+		`{"a":1} trailing`,
+	} {
+		if _, err := CanonicalJSON([]byte(invalid)); err == nil {
+			t.Errorf("CanonicalJSON(%s) accepted invalid JSON", invalid)
+		}
+	}
+	if _, err := CanonicalJSON([]byte{0xff, 0xfe}); err == nil {
+		t.Fatal("invalid UTF-8 accepted")
+	}
+}
+
+func TestJCSNumberFormattingRFC8785Vectors(t *testing.T) {
+	vectors := []struct {
+		bits string
+		want string
+	}{
+		{"0000000000000000", "0"},
+		{"8000000000000000", "0"},
+		{"0000000000000001", "5e-324"},
+		{"8000000000000001", "-5e-324"},
+		{"7fefffffffffffff", "1.7976931348623157e+308"},
+		{"ffefffffffffffff", "-1.7976931348623157e+308"},
+		{"4340000000000000", "9007199254740992"},
+		{"c340000000000000", "-9007199254740992"},
+		{"4430000000000000", "295147905179352830000"},
+		{"44b52d02c7e14af5", "9.999999999999997e+22"},
+		{"44b52d02c7e14af6", "1e+23"},
+		{"44b52d02c7e14af7", "1.0000000000000001e+23"},
+		{"444b1ae4d6e2ef4e", "999999999999999700000"},
+		{"444b1ae4d6e2ef4f", "999999999999999900000"},
+		{"444b1ae4d6e2ef50", "1e+21"},
+		{"444b1ae4d6e2ef51", "1.0000000000000001e+21"},
+		{"3eb0c6f7a0b5ed8d", "0.000001"},
+		{"3eb0c6f7a0b5ed8c", "9.999999999999997e-7"},
+		{"3ff0000000000000", "1"},
+		{"bff0000000000000", "-1"},
+		{"3fe0000000000000", "0.5"},
+	}
+	for _, vector := range vectors {
+		bits, err := strconv.ParseUint(vector.bits, 16, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := formatJCSNumber(math.Float64frombits(bits))
+		if err != nil {
+			t.Fatalf("formatJCSNumber(%s): %v", vector.bits, err)
+		}
+		if got != vector.want {
+			t.Errorf("formatJCSNumber(%s) = %q, want %q", vector.bits, got, vector.want)
+		}
+	}
+}
+
+func TestConfigValidationReservedRevisionAndAliasLength(t *testing.T) {
+	if ValidRevisionID("active") {
+		t.Fatal("reserved revisionId \"active\" accepted")
+	}
+	if ValidRevisionID("Active") == false {
+		t.Fatal("non-reserved mixed-case revisionId rejected")
+	}
+	alias64 := strings.Repeat("a", 64)
+	alias65 := strings.Repeat("a", 65)
+	if !ValidAliasName(alias64) {
+		t.Fatal("64-character alias rejected")
+	}
+	if ValidAliasName(alias65) {
+		t.Fatal("65-character alias accepted")
+	}
+	agentID := uuid.New()
+	targetID := uuid.New()
+	if _, err := NormalizeAgentConfig(json.RawMessage(`{"subagents":{"`+alias64+`":"`+targetID.String()+`"}}`), agentID); err != nil {
+		t.Fatalf("64-character alias config rejected: %v", err)
+	}
+	if _, err := NormalizeAgentConfig(json.RawMessage(`{"subagents":{"`+alias65+`":"`+targetID.String()+`"}}`), agentID); !errors.Is(err, ErrInvalidAlias) {
+		t.Fatalf("65-character alias error = %v", err)
 	}
 }

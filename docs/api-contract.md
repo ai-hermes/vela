@@ -710,38 +710,70 @@ Create request:
 }
 ```
 
-- `config` is strictly validated (unknown fields and duplicate JSON object keys rejected),
-  canonicalized (recursively sorted keys, compact, no HTML escaping), and digested as
-  `sha256:<hex>` over the canonical bytes. Total config ≤128 KiB. `revisionId` matches
-  `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` and is unique per `(tenantId, agentId)`; omitted ids
-  are generated. Skill images must be digest-pinned `registry/repository@sha256:<64hex>`;
-  `name` defaults to a sanitized repository basename and must be unique within the revision.
-  Alias names are DNS-1123 labels, targets must exist in the same tenant and cannot equal
-  the owning Agent. Validation failures return `400`; duplicate `revisionId` returns `409`.
+- `config` is strictly validated (unknown fields, duplicate JSON object keys, invalid
+  UTF-8/unpaired surrogates rejected) and canonicalized per **RFC 8785 (JCS)**: object keys
+  sorted by UTF-16 code units, ECMAScript number formatting, minimal JSON string escaping,
+  no insignificant whitespace. `digest = "sha256:" + hex(sha256(canonical UTF-8 bytes))`.
+  The control plane stores the exact canonical bytes and returns them as `config`, so
+  `sha256(returned config bytes) == digest` and round-trips are byte-stable (jsonb key/number
+  rewriting is not relied upon). Total config ≤128 KiB. `revisionId` matches
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` and is unique per `(tenantId, agentId)`; `active` is
+  reserved and rejected (`400`); omitted ids are generated. Skill images must be
+  digest-pinned `registry/repository@sha256:<64hex>`; `name` defaults to a sanitized
+  repository basename and must be unique within the revision. Alias names are 1–64
+  lowercase letters/digits/hyphens (start/end alphanumeric), targets must exist in the same
+  tenant and cannot equal the owning Agent. Validation failures return `400`; duplicate
+  `revisionId` returns `409`.
 - Initial status is `draft`, or `pending_approval` when `requireApproval:true`.
-- `GET .../config-revisions` returns `{"revisions":[ConfigRevision]}` newest first;
+  `createdBy` is the admin principal (`admin-token:<hash-prefix>` or
+  `admin-session:<session-uuid>`), never the raw token.
+- `GET .../config-revisions` supports `limit` (1..100, default 20) and opaque `cursor`
+  keyset pagination per §5, ordered `createdAt DESC, id DESC`; returns
+  `{"revisions":[ConfigRevision], "nextCursor": null|string}`. Invalid pagination query
+  parameters return `400 {"error":"invalid query"}`. Unknown/cross-tenant Agent returns
+  `404`. Aliases are loaded in one batch query.
   `GET .../config-revisions/:revisionId` returns `{"revision":ConfigRevision}`;
   `GET .../aliases` returns `{"aliases":[{"alias","targetAgentId"}]}`.
 - `ConfigRevision` includes `tenantId`, `agentId`, `revisionId`, `digest`, `status`
   (`draft` | `pending_approval` | `active` | `rejected` | `archived`), canonical `config`,
   `createdBy`, `createdAt`, `updatedAt`, optional `activatedAt`, `rejectedReason`,
-  `rejectedAt`, `archivedAt`, `materializedPath`, `materializedAt`, `materializedSkills`,
-  and `aliases`.
+  `rejectedAt`, `archivedAt`, `materializedAt`, `materializedSkills` (metadata
+  `{name,image,digest}` only), and `aliases`. **No local cache path field or value
+  appears in responses, schemas, DB metadata or logs**; OCI skills in this batch are only
+  pulled and digest-validated, never distributed to Actors.
 - `POST .../activate`: only `draft`/`pending_approval` are activatable; archives the
   previous `active` revision and activates this one in one transaction (at most one
   active revision per Agent). If the revision declares `skills`, they are pulled and
-  materialized read-only **before** the activation transaction; invalid/unsafe/digest/
-  credential failures return `400`, registry/network failures return `503`, and the
-  revision status and previous active revision are unchanged. Illegal transitions return
-  `409`.
+  validated read-only **before** the activation transaction; invalid/unsafe/digest/
+  forbidden-registry/credential failures return `400`, registry/network failures return
+  `503`, and the revision status and previous active revision are unchanged. Illegal
+  transitions return `409`.
+  - Activation requires an identifiable admin principal; an indeterminate principal
+    returns `403 {"error":"admin principal is unavailable"}`.
+  - `pending_approval` requires an admin principal **different** from `createdBy`; the same
+    principal returns `403 {"error":"pending approval requires a different admin principal"}`.
+  - `draft` (created without approval) may be activated directly by any admin, including
+    the creator; this is not an approval bypass because `requireApproval:true` starts in
+    `pending_approval` and cannot transition back to `draft`.
 - `POST .../reject`: optional body `{"reason":"..."}` (≤1024 bytes); only
   `draft`/`pending_approval`; sets status `rejected` and `rejectedReason`/`rejectedAt`.
+  Any admin can reject (including the creator withdrawing their pending revision).
 - `POST .../archive`: archives any non-archived revision; archiving an `active` revision
   leaves the Agent without an active revision. Illegal transitions return `409`.
+  Revisions cannot be deleted (no API route; DB trigger rejects DELETE).
 - `GET .../config-revisions/active` returns the active revision or `404` when none exists.
-- `pending_approval` is resolved by the admin `activate`/`reject` endpoints in this batch;
-  no `request_waits` row is created and the `config_revision` wait resolution handler
-  remains an explicit unsupported placeholder for a later batch.
+- `pending_approval` is resolved by the admin `activate`/`reject` endpoints in this batch
+  only; no `request_waits` row is created (`config_revision` wait is deferred, Q18) and the
+  handler remains an explicit unsupported placeholder for a later batch.
+- OCI registry pulls use `CONTROL_SKILL_REGISTRY_ALLOWLIST`, force HTTPS unless an explicit
+  `http://` allowlist entry permits that origin (test/internal), reject private/loopback/
+  link-local/unspecified/multicast IPs at connect time (DNS rebinding safe, allowlist
+  exception), never inherit proxy env vars, validate every redirect hop, drop credentials
+  across origins, support registry v2 Bearer token challenges and private Basic auth, and
+  enforce download/entry/entry-size/extracted-size limits. `docker.io`/`index.docker.io`
+  map to `registry-1.docker.io`. Registry credential refs are configured via
+  `CONTROL_SKILL_CREDENTIALS_FILE` or `CONTROL_SKILL_CREDENTIALS` and are never
+  logged/returned; empty credentials are not sent.
 
 Tenant read-only active lookup (additive, does not change `/v1/requests`):
 
@@ -750,8 +782,8 @@ GET /v1/agents/:agentId/config-revisions/active → {"revision": ConfigRevision}
 ```
 
 Requires the tenant API key or tenant session. Cross-tenant/unknown Agent or no active
-revision returns `404`. The tenant view omits `materializedPath`, `materializedAt` and
-`materializedSkills`; it includes `config`, `digest`, `status` and `aliases`.
+revision returns `404`. The tenant view omits `materializedAt` and `materializedSkills`;
+it includes `config`, `digest`, `status` and `aliases`, and never exposes local paths.
 
 ## 5. Pagination
 

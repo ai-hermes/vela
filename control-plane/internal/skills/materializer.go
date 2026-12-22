@@ -2,7 +2,8 @@
 // It fetches digest-pinned manifests and blobs over the registry v2 API,
 // verifies every digest and size, and extracts tar/tar.gz layers into an
 // immutable read-only directory keyed by digest. It never writes to the
-// registry, never persists credentials and never logs them.
+// registry, never persists credentials and never logs them. Materialized
+// local paths are internal cache details and are never returned by the API.
 package skills
 
 import (
@@ -11,12 +12,12 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,22 +32,18 @@ import (
 )
 
 const (
-	defaultMaxManifestBytes  int64 = 1 << 20
-	defaultMaxBlobBytes      int64 = 32 << 20
-	defaultMaxExtractedBytes int64 = 64 << 20
-	defaultMaxEntries              = 4096
-	markerFileName                 = ".vela-skill.json"
+	defaultMaxManifestBytes      int64 = 1 << 20
+	defaultMaxBlobBytes          int64 = 32 << 20
+	defaultMaxExtractedBytes     int64 = 64 << 20
+	defaultMaxEntryBytes         int64 = 16 << 20
+	defaultMaxTotalDownloadBytes int64 = 128 << 20
+	defaultMaxEntries                  = 4096
+	defaultStagingMaxAge               = time.Hour
+	maxManifestDepth                   = 2
+	markerFileName                     = ".vela-skill.json"
 )
 
 var blobDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
-// Credential is an optional registry credential resolved from a credential
-// reference. Secrets are only placed in the Authorization request header.
-type Credential struct {
-	Username string
-	Password string
-	Token    string
-}
 
 // CredentialResolver resolves a credentialRef to a registry credential.
 // Implementations must not log or return the secret in errors.
@@ -55,21 +52,32 @@ type CredentialResolver func(ctx context.Context, ref string) (Credential, bool,
 // Materializer pulls and extracts skill artifacts into Root.
 type Materializer struct {
 	Root string
-	// HTTPClient is injectable for tests. When nil a default client with a
-	// 30s timeout and redirect refusal is used.
+	// HTTPClient is optional test injection; when its Transport is non-nil it
+	// replaces the default SSRF-safe transport (productions must leave nil).
+	// Timeout is honored and redirects are always handled manually.
 	HTTPClient *http.Client
 	// RegistryURL overrides the scheme+host used for every image reference.
 	// Production leaves it empty (HTTPS); tests point it at httptest servers.
+	// The override origin is implicitly allowlisted for that exact origin only.
 	RegistryURL string
+	// RegistryAllowlist restricts registry/token/redirect destinations. Entries
+	// are host[:port] (HTTPS required) or an explicit http(s)://host[:port]
+	// origin; an http:// entry explicitly permits insecure HTTP, and an
+	// explicit allowlist match permits private/loopback addresses for that host.
+	// Empty means "any public HTTPS host" (private addresses still blocked).
+	RegistryAllowlist []string
 	// Credentials maps credentialRef to a credential. ResolveCredential takes
 	// precedence when both are set.
 	Credentials       map[string]Credential
 	ResolveCredential CredentialResolver
 
-	MaxManifestBytes  int64
-	MaxBlobBytes      int64
-	MaxExtractedBytes int64
-	MaxEntries        int
+	MaxManifestBytes      int64
+	MaxBlobBytes          int64
+	MaxExtractedBytes     int64
+	MaxEntryBytes         int64
+	MaxEntries            int
+	MaxTotalDownloadBytes int64
+	StagingMaxAge         time.Duration
 }
 
 // NewMaterializer returns a Materializer rooted at root with default bounds.
@@ -81,17 +89,40 @@ type descriptor struct {
 	MediaType string `json:"mediaType"`
 	Digest    string `json:"digest"`
 	Size      int64  `json:"size"`
+	Platform  *struct {
+		OS           string `json:"os"`
+		Architecture string `json:"architecture"`
+	} `json:"platform,omitempty"`
 }
 
 type ociManifest struct {
 	SchemaVersion int          `json:"schemaVersion"`
 	MediaType     string       `json:"mediaType"`
 	Layers        []descriptor `json:"layers"`
+	Manifests     []descriptor `json:"manifests"`
 }
 
 type marker struct {
 	Digest string `json:"digest"`
 	Image  string `json:"image"`
+}
+
+type materializeBudget struct {
+	maxDownload  int64
+	maxExtracted int64
+	maxEntry     int64
+	maxEntries   int
+	downloaded   int64
+	extracted    int64
+	entries      int
+}
+
+func (b *materializeBudget) consumeDownload(n int64) error {
+	b.downloaded += n
+	if b.downloaded > b.maxDownload {
+		return fmt.Errorf("%w: total skill download exceeds limit", domain.ErrSkillSizeLimit)
+	}
+	return nil
 }
 
 func (m *Materializer) maxManifest() int64 {
@@ -115,6 +146,13 @@ func (m *Materializer) maxExtracted() int64 {
 	return defaultMaxExtractedBytes
 }
 
+func (m *Materializer) maxEntry() int64 {
+	if m.MaxEntryBytes > 0 {
+		return m.MaxEntryBytes
+	}
+	return defaultMaxEntryBytes
+}
+
 func (m *Materializer) maxEntries() int {
 	if m.MaxEntries > 0 {
 		return m.MaxEntries
@@ -122,22 +160,18 @@ func (m *Materializer) maxEntries() int {
 	return defaultMaxEntries
 }
 
-func (m *Materializer) httpClient() *http.Client {
-	if m.HTTPClient == nil {
-		return &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+func (m *Materializer) maxTotalDownload() int64 {
+	if m.MaxTotalDownloadBytes > 0 {
+		return m.MaxTotalDownloadBytes
 	}
-	copy := *m.HTTPClient
-	if copy.CheckRedirect == nil {
-		copy.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+	return defaultMaxTotalDownloadBytes
+}
+
+func (m *Materializer) stagingMaxAge() time.Duration {
+	if m.StagingMaxAge > 0 {
+		return m.StagingMaxAge
 	}
-	return &copy
+	return defaultStagingMaxAge
 }
 
 // Materialize pulls every skill ref into immutable read-only directories
@@ -147,6 +181,9 @@ func (m *Materializer) Materialize(ctx context.Context, tenantID string, agentID
 	if len(refs) == 0 {
 		return domain.ConfigMaterialization{}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return domain.ConfigMaterialization{}, err
+	}
 	if strings.TrimSpace(m.Root) == "" {
 		return domain.ConfigMaterialization{}, errors.New("skill materialization root is not configured")
 	}
@@ -155,15 +192,29 @@ func (m *Materializer) Materialize(ctx context.Context, tenantID string, agentID
 	}
 	root, err := filepath.Abs(m.Root)
 	if err != nil {
-		return domain.ConfigMaterialization{}, fmt.Errorf("resolve skill root: %w", err)
+		return domain.ConfigMaterialization{}, errors.New("resolve skill cache root failed")
 	}
 	base := filepath.Join(root, tenantPathComponent(tenantID), agentID.String())
 	if err := os.MkdirAll(base, 0o755); err != nil {
-		return domain.ConfigMaterialization{}, fmt.Errorf("create skill cache directory: %w", err)
+		return domain.ConfigMaterialization{}, errors.New("create skill cache directory failed")
+	}
+	cleanupStaleStaging(base, m.stagingMaxAge())
+	rules, err := m.effectiveAllowlist()
+	if err != nil {
+		return domain.ConfigMaterialization{}, errors.New("invalid skill registry allowlist")
+	}
+	client := m.newHTTPClient(rules)
+	defer client.CloseIdleConnections()
+	budget := &materializeBudget{
+		maxDownload: m.maxTotalDownload(), maxExtracted: m.maxExtracted(),
+		maxEntry: m.maxEntry(), maxEntries: m.maxEntries(),
 	}
 	result := domain.ConfigMaterialization{Path: base, Skills: make([]domain.MaterializedSkill, 0, len(refs))}
 	for _, ref := range refs {
-		skill, err := m.materializeOne(ctx, base, tenantID, ref)
+		if err := ctx.Err(); err != nil {
+			return domain.ConfigMaterialization{}, err
+		}
+		skill, err := m.materializeOne(ctx, base, ref, budget, client, rules)
 		if err != nil {
 			return domain.ConfigMaterialization{}, err
 		}
@@ -177,7 +228,10 @@ func tenantPathComponent(tenantID string) string {
 	return "t-" + hex.EncodeToString(sum[:])
 }
 
-func (m *Materializer) materializeOne(ctx context.Context, base, tenantID string, ref domain.SkillRef) (domain.MaterializedSkill, error) {
+func (m *Materializer) materializeOne(ctx context.Context, base string, ref domain.SkillRef, budget *materializeBudget, client *http.Client, rules []allowlistRule) (domain.MaterializedSkill, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.MaterializedSkill{}, err
+	}
 	image, err := domain.ParseSkillImage(ref.Image)
 	if err != nil {
 		return domain.MaterializedSkill{}, err
@@ -197,38 +251,25 @@ func (m *Materializer) materializeOne(ctx context.Context, base, tenantID string
 	if err != nil {
 		return domain.MaterializedSkill{}, err
 	}
-	client := m.httpClient()
-	baseURL := m.registryBase(image)
-	manifestURL := baseURL + "/v2/" + escapeRepository(image.Repository) + "/manifests/" + image.Digest
-	manifestBytes, err := fetch(ctx, client, manifestURL, "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json", credential, m.maxManifest(), "manifest")
+	session := newFetchSession(m, client, rules, credential, image.Repository)
+	baseURL := m.registryBaseFor(image, rules)
+	escapedRepo := escapeRepository(image.Repository)
+	manifestURL := baseURL + "/v2/" + escapedRepo + "/manifests/" + image.Digest
+	manifestBytes, err := session.get(ctx, manifestURL, acceptManifest, budget, m.maxManifest(), "manifest")
 	if err != nil {
 		return domain.MaterializedSkill{}, err
 	}
 	if err := verifyDigest(manifestBytes, image.Digest); err != nil {
 		return domain.MaterializedSkill{}, fmt.Errorf("%w: manifest digest mismatch", domain.ErrSkillDigestMismatch)
 	}
-	var manifest ociManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return domain.MaterializedSkill{}, fmt.Errorf("%w: manifest is not valid JSON", domain.ErrSkillInvalidArtifact)
-	}
-	if manifest.SchemaVersion != 2 || len(manifest.Layers) == 0 {
-		return domain.MaterializedSkill{}, fmt.Errorf("%w: manifest must be schemaVersion 2 with at least one layer", domain.ErrSkillInvalidArtifact)
-	}
-	if len(manifest.Layers) > 64 {
-		return domain.MaterializedSkill{}, fmt.Errorf("%w: too many manifest layers", domain.ErrSkillSizeLimit)
-	}
-	for _, layer := range manifest.Layers {
-		if !blobDigestPattern.MatchString(layer.Digest) {
-			return domain.MaterializedSkill{}, fmt.Errorf("%w: layer digest is invalid", domain.ErrSkillInvalidArtifact)
-		}
-		if layer.Size < 0 || layer.Size > m.maxBlob() {
-			return domain.MaterializedSkill{}, fmt.Errorf("%w: layer exceeds blob size limit", domain.ErrSkillSizeLimit)
-		}
+	manifest, err := m.resolveManifest(ctx, session, baseURL, escapedRepo, manifestBytes, budget, 0)
+	if err != nil {
+		return domain.MaterializedSkill{}, err
 	}
 
 	staging, err := os.MkdirTemp(base, ".staging-")
 	if err != nil {
-		return domain.MaterializedSkill{}, fmt.Errorf("create skill staging directory: %w", err)
+		return domain.MaterializedSkill{}, errors.New("create skill staging directory failed")
 	}
 	cleanup := true
 	defer func() {
@@ -237,20 +278,22 @@ func (m *Materializer) materializeOne(ctx context.Context, base, tenantID string
 		}
 	}()
 	seen := make(map[string]string)
-	var extracted int64
 	for _, layer := range manifest.Layers {
-		blobURL := baseURL + "/v2/" + escapeRepository(image.Repository) + "/blobs/" + layer.Digest
-		blob, err := fetch(ctx, client, blobURL, "application/octet-stream", credential, m.maxBlob(), "blob")
+		if err := ctx.Err(); err != nil {
+			return domain.MaterializedSkill{}, err
+		}
+		blobURL := baseURL + "/v2/" + escapedRepo + "/blobs/" + layer.Digest
+		blob, err := session.get(ctx, blobURL, "application/octet-stream", budget, m.maxBlob(), "blob")
 		if err != nil {
 			return domain.MaterializedSkill{}, err
 		}
-		if layer.Size > 0 && int64(len(blob)) != layer.Size {
+		if int64(len(blob)) != layer.Size {
 			return domain.MaterializedSkill{}, fmt.Errorf("%w: blob size does not match manifest", domain.ErrSkillInvalidArtifact)
 		}
 		if err := verifyDigest(blob, layer.Digest); err != nil {
 			return domain.MaterializedSkill{}, fmt.Errorf("%w: blob digest mismatch", domain.ErrSkillDigestMismatch)
 		}
-		if err := extractLayer(blob, staging, seen, &extracted, m.maxExtracted(), m.maxEntries()); err != nil {
+		if err := extractLayer(ctx, blob, staging, seen, budget, m.maxEntry(), m.maxExtracted(), m.maxEntries()); err != nil {
 			return domain.MaterializedSkill{}, err
 		}
 	}
@@ -260,7 +303,7 @@ func (m *Materializer) materializeOne(ctx context.Context, base, tenantID string
 	}
 	markerPath := filepath.Join(staging, markerFileName)
 	if err := os.WriteFile(markerPath, markerBytes, 0o600); err != nil {
-		return domain.MaterializedSkill{}, fmt.Errorf("write skill marker: %w", err)
+		return domain.MaterializedSkill{}, errors.New("write skill marker failed")
 	}
 	if err := makeReadOnly(staging); err != nil {
 		return domain.MaterializedSkill{}, err
@@ -271,35 +314,152 @@ func (m *Materializer) materializeOne(ctx context.Context, base, tenantID string
 			cleanup = false
 			return domain.MaterializedSkill{Name: name, Image: ref.Image, Digest: image.Digest, Path: existing}, nil
 		}
-		return domain.MaterializedSkill{}, fmt.Errorf("install materialized skill: %w", err)
+		return domain.MaterializedSkill{}, errors.New("install materialized skill failed")
 	}
 	cleanup = false
 	return domain.MaterializedSkill{Name: name, Image: ref.Image, Digest: image.Digest, Path: target}, nil
 }
 
+func (m *Materializer) resolveManifest(ctx context.Context, session *fetchSession, baseURL, escapedRepo string, raw []byte, budget *materializeBudget, depth int) (ociManifest, error) {
+	if depth > maxManifestDepth {
+		return ociManifest{}, fmt.Errorf("%w: manifest index nesting is too deep", domain.ErrSkillInvalidArtifact)
+	}
+	var manifest ociManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return ociManifest{}, fmt.Errorf("%w: manifest is not valid JSON", domain.ErrSkillInvalidArtifact)
+	}
+	if manifest.SchemaVersion != 2 {
+		return ociManifest{}, fmt.Errorf("%w: manifest must be schemaVersion 2", domain.ErrSkillInvalidArtifact)
+	}
+	mediaType := strings.ToLower(manifest.MediaType)
+	isIndex := len(manifest.Manifests) > 0 || strings.Contains(mediaType, "image.index") ||
+		strings.Contains(mediaType, "manifest.list")
+	if isIndex {
+		if len(manifest.Layers) > 0 || len(manifest.Manifests) == 0 {
+			return ociManifest{}, fmt.Errorf("%w: invalid manifest index", domain.ErrSkillInvalidArtifact)
+		}
+		selected, err := selectManifestDescriptor(manifest.Manifests)
+		if err != nil {
+			return ociManifest{}, err
+		}
+		if !blobDigestPattern.MatchString(selected.Digest) {
+			return ociManifest{}, fmt.Errorf("%w: indexed manifest digest is invalid", domain.ErrSkillInvalidArtifact)
+		}
+		if selected.Size <= 0 {
+			return ociManifest{}, fmt.Errorf("%w: indexed manifest size is missing or zero", domain.ErrSkillInvalidArtifact)
+		}
+		if selected.Size > m.maxManifest() {
+			return ociManifest{}, fmt.Errorf("%w: indexed manifest exceeds size limit", domain.ErrSkillSizeLimit)
+		}
+		childURL := baseURL + "/v2/" + escapedRepo + "/manifests/" + selected.Digest
+		childBytes, err := session.get(ctx, childURL, acceptManifest, budget, m.maxManifest(), "manifest")
+		if err != nil {
+			return ociManifest{}, err
+		}
+		if int64(len(childBytes)) != selected.Size {
+			return ociManifest{}, fmt.Errorf("%w: indexed manifest size does not match descriptor", domain.ErrSkillInvalidArtifact)
+		}
+		if err := verifyDigest(childBytes, selected.Digest); err != nil {
+			return ociManifest{}, fmt.Errorf("%w: indexed manifest digest mismatch", domain.ErrSkillDigestMismatch)
+		}
+		return m.resolveManifest(ctx, session, baseURL, escapedRepo, childBytes, budget, depth+1)
+	}
+	if len(manifest.Layers) == 0 {
+		return ociManifest{}, fmt.Errorf("%w: manifest must contain at least one layer", domain.ErrSkillInvalidArtifact)
+	}
+	if len(manifest.Layers) > 64 {
+		return ociManifest{}, fmt.Errorf("%w: too many manifest layers", domain.ErrSkillSizeLimit)
+	}
+	for _, layer := range manifest.Layers {
+		if !blobDigestPattern.MatchString(layer.Digest) {
+			return ociManifest{}, fmt.Errorf("%w: layer digest is invalid", domain.ErrSkillInvalidArtifact)
+		}
+		if layer.Size <= 0 {
+			return ociManifest{}, fmt.Errorf("%w: layer size is missing or zero", domain.ErrSkillInvalidArtifact)
+		}
+		if layer.Size > m.maxBlob() {
+			return ociManifest{}, fmt.Errorf("%w: layer exceeds blob size limit", domain.ErrSkillSizeLimit)
+		}
+	}
+	return manifest, nil
+}
+
+func selectManifestDescriptor(descriptors []descriptor) (descriptor, error) {
+	if len(descriptors) == 0 {
+		return descriptor{}, fmt.Errorf("%w: manifest index has no entries", domain.ErrSkillInvalidArtifact)
+	}
+	var linuxCandidate *descriptor
+	for i := range descriptors {
+		platform := descriptors[i].Platform
+		if platform == nil {
+			continue
+		}
+		if platform.OS == "linux" && platform.Architecture == "amd64" {
+			return descriptors[i], nil
+		}
+		if platform.OS == "linux" && linuxCandidate == nil {
+			linuxCandidate = &descriptors[i]
+		}
+	}
+	if linuxCandidate != nil {
+		return *linuxCandidate, nil
+	}
+	return descriptors[0], nil
+}
+
 func (m *Materializer) registryBase(image domain.SkillImage) string {
+	return m.registryBaseFor(image, nil)
+}
+
+func (m *Materializer) registryBaseFor(image domain.SkillImage, rules []allowlistRule) string {
 	if m.RegistryURL != "" {
 		return strings.TrimRight(m.RegistryURL, "/")
 	}
-	return "https://" + image.Registry
+	host := registryHost(image.Registry)
+	if hostPort, _, err := net.SplitHostPort(host); err == nil {
+		for _, rule := range rules {
+			if rule.scheme == "http" && rule.matchesHostPort(hostPort, effectivePort(mustParseURL("http://"+host))) {
+				return "http://" + host
+			}
+		}
+	} else {
+		for _, rule := range rules {
+			if rule.scheme == "http" && strings.EqualFold(rule.host, host) &&
+				(rule.port == "" || rule.port == "80") {
+				return "http://" + host
+			}
+		}
+	}
+	return "https://" + host
+}
+
+func mustParseURL(raw string) *url.URL {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return &url.URL{Scheme: "http"}
+	}
+	return parsed
 }
 
 func (m *Materializer) resolveCredential(ctx context.Context, ref string) (*Credential, error) {
 	if ref == "" {
 		return nil, nil
 	}
+	var credential Credential
 	if m.ResolveCredential != nil {
-		credential, ok, err := m.ResolveCredential(ctx, ref)
+		resolved, ok, err := m.ResolveCredential(ctx, ref)
 		if err != nil || !ok {
 			return nil, domain.ErrSkillCredentialUnavailable
 		}
-		return &credential, nil
+		credential = resolved
+	} else {
+		resolved, ok := m.Credentials[ref]
+		if !ok {
+			return nil, domain.ErrSkillCredentialUnavailable
+		}
+		credential = resolved
 	}
-	credential, ok := m.Credentials[ref]
-	if !ok {
-		return nil, domain.ErrSkillCredentialUnavailable
-	}
-	return &credential, nil
+	return normalizeCredential(&credential), nil
 }
 
 func escapeRepository(repository string) string {
@@ -308,42 +468,6 @@ func escapeRepository(repository string) string {
 		segments[i] = url.PathEscape(segment)
 	}
 	return strings.Join(segments, "/")
-}
-
-func fetch(ctx context.Context, client *http.Client, endpoint, accept string, credential *Credential, limit int64, kind string) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build skill registry %s request: %w", kind, err)
-	}
-	request.Header.Set("Accept", accept)
-	if credential != nil {
-		if credential.Token != "" {
-			request.Header.Set("Authorization", "Bearer "+credential.Token)
-		} else {
-			raw := credential.Username + ":" + credential.Password
-			request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(raw)))
-		}
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("skill registry %s request failed: %w", kind, err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		return nil, fmt.Errorf("skill registry %s returned status %d", kind, response.StatusCode)
-	}
-	if response.ContentLength > limit {
-		return nil, fmt.Errorf("%w: %s exceeds limit", domain.ErrSkillSizeLimit, kind)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("read skill registry %s: %w", kind, err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %s exceeds limit", domain.ErrSkillSizeLimit, kind)
-	}
-	return data, nil
 }
 
 func verifyDigest(data []byte, expected string) error {
@@ -355,34 +479,76 @@ func verifyDigest(data []byte, expected string) error {
 	return nil
 }
 
-func extractLayer(blob []byte, staging string, seen map[string]string, extracted *int64, maxExtracted int64, maxEntries int) error {
+var errBoundedStream = fmt.Errorf("%w: layer stream exceeds uncompressed limit", domain.ErrSkillSizeLimit)
+
+type boundedReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		return 0, errBoundedStream
+	}
+	if int64(len(p)) > b.remaining+1 {
+		p = p[:b.remaining+1]
+	}
+	n, err := b.reader.Read(p)
+	b.remaining -= int64(n)
+	if b.remaining < 0 {
+		return n, errBoundedStream
+	}
+	return n, err
+}
+
+func extractLayer(ctx context.Context, blob []byte, staging string, seen map[string]string, budget *materializeBudget, maxEntry, maxExtracted int64, maxEntries int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var reader io.Reader = bytes.NewReader(blob)
 	if len(blob) >= 2 && blob[0] == 0x1f && blob[1] == 0x8b {
 		gzipReader, err := gzip.NewReader(bytes.NewReader(blob))
 		if err != nil {
 			return fmt.Errorf("%w: invalid gzip layer", domain.ErrSkillInvalidArtifact)
 		}
+		gzipReader.Multistream(false)
 		defer gzipReader.Close()
 		reader = gzipReader
 	}
+	remainingExtracted := maxExtracted - budget.extracted
+	if remainingExtracted < 0 {
+		remainingExtracted = 0
+	}
+	streamLimit := remainingExtracted + int64(maxEntries)*2048 + 4096
+	reader = &boundedReader{reader: reader, remaining: streamLimit}
 	archive := tar.NewReader(reader)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, errBoundedStream) || errors.Is(err, domain.ErrSkillSizeLimit) {
+				return errBoundedStream
+			}
 			return fmt.Errorf("%w: invalid tar layer", domain.ErrSkillInvalidArtifact)
+		}
+		budget.entries++
+		if budget.entries > maxEntries {
+			return fmt.Errorf("%w: archive has too many entries", domain.ErrSkillSizeLimit)
 		}
 		cleaned, err := safeEntryPath(header.Name)
 		if err != nil {
 			return err
 		}
 		if cleaned == "." {
+			if header.Typeflag != tar.TypeDir {
+				return fmt.Errorf("%w: root entry must be a directory", domain.ErrSkillUnsafeArchive)
+			}
 			continue
-		}
-		if len(seen) >= maxEntries {
-			return fmt.Errorf("%w: archive has too many entries", domain.ErrSkillSizeLimit)
 		}
 		target := filepath.Join(staging, filepath.FromSlash(cleaned))
 		if !contained(staging, target) {
@@ -406,32 +572,65 @@ func extractLayer(blob []byte, staging string, seen map[string]string, extracted
 		seen[cleaned] = kind
 		if kind == "dir" {
 			if err := os.MkdirAll(target, 0o755); err != nil {
-				return fmt.Errorf("create skill directory: %w", err)
+				return errors.New("create skill directory failed")
 			}
 			continue
 		}
-		if header.Size < 0 {
-			return fmt.Errorf("%w: invalid file size", domain.ErrSkillInvalidArtifact)
+		if header.Size < 0 || header.Size > maxEntry {
+			return fmt.Errorf("%w: file exceeds per-entry size limit", domain.ErrSkillSizeLimit)
 		}
-		if *extracted+header.Size > maxExtracted {
+		if header.Size > maxExtracted-budget.extracted {
 			return fmt.Errorf("%w: extracted content exceeds limit", domain.ErrSkillSizeLimit)
 		}
-		*extracted += header.Size
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return fmt.Errorf("create skill parent directory: %w", err)
+			return errors.New("create skill parent directory failed")
 		}
 		file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
-			return fmt.Errorf("create skill file: %w", err)
+			return errors.New("create skill file failed")
 		}
-		written, copyErr := io.CopyN(file, archive, header.Size)
+		buffer := make([]byte, 32<<10)
+		remaining := header.Size
+		copyErr := error(nil)
+		for remaining > 0 {
+			if err := ctx.Err(); err != nil {
+				copyErr = err
+				break
+			}
+			chunk := int64(len(buffer))
+			if chunk > remaining {
+				chunk = remaining
+			}
+			n, readErr := archive.Read(buffer[:chunk])
+			if n > 0 {
+				if _, writeErr := file.Write(buffer[:n]); writeErr != nil {
+					copyErr = errors.New("write skill file failed")
+					break
+				}
+				remaining -= int64(n)
+			}
+			if readErr != nil {
+				if remaining == 0 && errors.Is(readErr, io.EOF) {
+					break
+				}
+				if errors.Is(readErr, io.EOF) {
+					copyErr = fmt.Errorf("%w: truncated skill file", domain.ErrSkillInvalidArtifact)
+				} else if errors.Is(readErr, errBoundedStream) || errors.Is(readErr, domain.ErrSkillSizeLimit) {
+					copyErr = errBoundedStream
+				} else {
+					copyErr = fmt.Errorf("%w: invalid tar layer", domain.ErrSkillInvalidArtifact)
+				}
+				break
+			}
+		}
 		closeErr := file.Close()
-		if copyErr != nil || written != header.Size {
-			return fmt.Errorf("%w: truncated skill file", domain.ErrSkillInvalidArtifact)
+		if copyErr != nil {
+			return copyErr
 		}
 		if closeErr != nil {
-			return fmt.Errorf("close skill file: %w", closeErr)
+			return errors.New("close skill file failed")
 		}
+		budget.extracted += header.Size
 	}
 }
 
@@ -459,7 +658,7 @@ func makeReadOnly(root string) error {
 	var dirs []string
 	err := filepath.WalkDir(root, func(current string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return walkErr
+			return errors.New("inspect materialized skill failed")
 		}
 		if entry.IsDir() {
 			dirs = append(dirs, current)
@@ -468,14 +667,17 @@ func makeReadOnly(root string) error {
 		if entry.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: symlink in materialized output", domain.ErrSkillUnsafeArchive)
 		}
-		return os.Chmod(current, 0o444)
+		if err := os.Chmod(current, 0o444); err != nil {
+			return errors.New("secure materialized skill failed")
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if err := os.Chmod(dirs[i], 0o555); err != nil {
-			return err
+			return errors.New("secure materialized skill failed")
 		}
 	}
 	return nil
@@ -487,7 +689,7 @@ func existingTarget(target, digest string) (string, bool, error) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("inspect materialized skill: %w", err)
+		return "", false, errors.New("inspect materialized skill failed")
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return "", false, fmt.Errorf("%w: materialized target is not a directory", domain.ErrSkillUnsafeArchive)
@@ -501,6 +703,29 @@ func existingTarget(target, digest string) (string, bool, error) {
 		return "", false, fmt.Errorf("%w: materialized target digest does not match", domain.ErrSkillUnsafeArchive)
 	}
 	return target, true, nil
+}
+
+func cleanupStaleStaging(base string, maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = defaultStagingMaxAge
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".staging-") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) >= maxAge {
+			_ = forceRemoveAll(filepath.Join(base, entry.Name()))
+		}
+	}
 }
 
 func forceRemoveAll(root string) error {

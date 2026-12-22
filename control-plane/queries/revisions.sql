@@ -1,10 +1,10 @@
 -- name: InsertConfigRevision :one
 INSERT INTO vela.agent_config_revisions
-    (tenant_id, agent_id, revision_id, digest, status, config, created_by)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+    (tenant_id, agent_id, revision_id, digest, status, config, canonical_config, created_by)
+VALUES ($1, $2, $3, $4, $5, convert_from($6::bytea, 'UTF8')::jsonb, $6::bytea, $7)
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills;
+          materialized_at, materialized_skills;
 
 -- name: InsertSubagentAlias :exec
 INSERT INTO vela.agent_config_aliases
@@ -12,40 +12,48 @@ INSERT INTO vela.agent_config_aliases
 VALUES ($1, $2, $3, $4, $5);
 
 -- name: GetConfigRevision :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3;
 
 -- name: GetConfigRevisionForUpdate :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 FOR UPDATE;
 
 -- name: GetActiveConfigRevision :one
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2 AND status = 'active';
 
 -- name: ListConfigRevisions :many
-SELECT id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+SELECT id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
        created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-       materialized_path, materialized_at, materialized_skills
+       materialized_at, materialized_skills
 FROM vela.agent_config_revisions
 WHERE tenant_id = $1 AND agent_id = $2
-ORDER BY created_at DESC, id DESC;
+  AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::uuid))
+ORDER BY created_at DESC, id DESC
+LIMIT $5;
 
 -- name: ListSubagentAliases :many
 SELECT alias, target_agent_id
 FROM vela.agent_config_aliases
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
 ORDER BY alias;
+
+-- name: ListSubagentAliasesForRevisions :many
+SELECT revision_id, alias, target_agent_id
+FROM vela.agent_config_aliases
+WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = ANY($3::text[])
+ORDER BY revision_id, alias;
 
 -- name: CountTenantAgentsByIDs :one
 SELECT count(*)::integer
@@ -64,15 +72,13 @@ UPDATE vela.agent_config_revisions
 SET status = 'active',
     activated_at = clock_timestamp(),
     updated_at = clock_timestamp(),
-    materialized_path = COALESCE($4::text, materialized_path),
-    materialized_at = CASE WHEN $4::text IS NOT NULL OR $5::jsonb IS NOT NULL
-                           THEN clock_timestamp() ELSE materialized_at END,
-    materialized_skills = COALESCE($5::jsonb, materialized_skills)
+    materialized_at = CASE WHEN $4::bytea IS NOT NULL THEN clock_timestamp() ELSE materialized_at END,
+    materialized_skills = COALESCE(convert_from($4::bytea, 'UTF8')::jsonb, materialized_skills)
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills;
+          materialized_at, materialized_skills;
 
 -- name: RejectConfigRevision :one
 UPDATE vela.agent_config_revisions
@@ -82,9 +88,9 @@ SET status = 'rejected',
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills;
+          materialized_at, materialized_skills;
 
 -- name: ArchiveConfigRevision :one
 UPDATE vela.agent_config_revisions
@@ -93,9 +99,9 @@ SET status = 'archived',
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3
   AND status IN ('draft', 'pending_approval', 'active', 'rejected')
-RETURNING id, tenant_id, agent_id, revision_id, digest, status, config, created_by,
+RETURNING id, tenant_id, agent_id, revision_id, digest, status, canonical_config AS config, created_by,
           created_at, updated_at, activated_at, rejected_reason, rejected_at, archived_at,
-          materialized_path, materialized_at, materialized_skills;
+          materialized_at, materialized_skills;
 
 -- name: ResolveActiveSubagentAlias :one
 SELECT a.target_agent_id
