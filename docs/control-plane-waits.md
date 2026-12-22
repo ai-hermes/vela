@@ -308,10 +308,14 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 - `source:"timer"`：`deadline_at = min(at, 创建+TTL, expiresAt)`。超时扫描在**同一条件更新**里按
   「哪个截止先到」选结果：`at` 最早（或并列）→ `resolved(result {output:{source:"timer",firedAt}},
   source:'timer')`；否则 → `error expired`。因此不会出现「计时器本该成功却被判过期」。
+  `firedAt` 固定为触发截止时间的 UTC RFC3339 毫秒串（`YYYY-MM-DDTHH:MM:SS.mmmZ`，如
+  `2026-12-22T01:02:03.456Z`）；`at` 最早或并列时它等于 `at`。
 - `source:"webhook"`：新增租户端点 `POST /v1/events`（additive）`{key, payload}`：按 `(tenant_id, key)`
-  把所有 `open` 的 event wait 条件更新为 `resolved(result {output: payload})`，返回
-  `{"matched": n}`。`payload` 上限 64 KiB。事件早于 wait 登记到达时不缓存（§10 Q6）。
-- 未知 `source` → 观测时直接 `resolved(error, code:"unsupported")`。
+  把所有 `open` 的 event wait 条件更新为 `resolved(result {output: payload}, source:'event')`，返回
+  `{"matched": n}`。`payload` 上限 64 KiB（序列化后），请求体硬上限 70 KiB。事件早于 wait 登记到达时
+  不缓存（§10 Q6）；事件不按幂等键去重，同一事件在 wait 解决后重放返回 `matched:0`。
+- 未知 `source`（或缺失/非法 `key`/`at`）→ 观测时直接 `resolved(error, code:"unsupported",
+  source:'runtime')`，不会永远停留在 `open`。
 
 ### 5.4 超时（F）
 

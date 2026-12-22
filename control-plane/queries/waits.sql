@@ -260,16 +260,32 @@ WHERE state = 'open' AND deadline_at <= clock_timestamp()
 ORDER BY deadline_at, id
 LIMIT $1;
 
--- name: ExpireWait :execrows
-UPDATE vela.request_waits
+-- name: ExpireWait :one
+WITH target AS (
+    SELECT id, deadline_at,
+           CASE WHEN kind = 'event'
+                     AND route IS NOT NULL
+                     AND route->>'source' = 'timer'
+                     AND route->>'at' ~ '^-?[0-9]+$'
+                THEN (route->>'at')::numeric <= extract(epoch from deadline_at) * 1000
+                ELSE false END AS timer_fires
+    FROM vela.request_waits
+    WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp()
+)
+UPDATE vela.request_waits w
 SET state = 'resolved',
-    resolution_kind = 'error',
-    resolution_source = 'timeout',
-    resolution = $2,
+    resolution_kind = CASE WHEN t.timer_fires THEN 'result' ELSE 'error' END,
+    resolution_source = CASE WHEN t.timer_fires THEN 'timer' ELSE 'timeout' END,
+    resolution = CASE WHEN t.timer_fires THEN jsonb_build_object(
+        'output', jsonb_build_object('source', 'timer', 'firedAt',
+            to_char(t.deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+        ELSE $2::jsonb END,
     resolved_at = clock_timestamp(),
     next_attempt_at = clock_timestamp(),
     updated_at = clock_timestamp()
-WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp();
+FROM target t
+WHERE w.id = t.id AND w.state = 'open' AND w.deadline_at <= clock_timestamp()
+RETURNING w.resolution_kind, w.resolution_source, w.resolution;
 
 -- name: DueQueuedCancellations :many
 SELECT id, tenant_id, agent_id, actor_submission_id, cancel_reason

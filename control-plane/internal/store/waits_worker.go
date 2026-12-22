@@ -236,25 +236,29 @@ func (s *Store) expireOneDueWait(ctx context.Context, row db.DueOpenWaitRow, pay
 		}
 	}
 	resolved, err := q.ExpireWait(ctx, db.ExpireWaitParams{ID: row.ID, Resolution: payload})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ExpiredWait{}, false, nil
+	}
 	if err != nil {
 		return domain.ExpiredWait{}, false, fmt.Errorf("expire wait %s: %w", row.ID, err)
-	}
-	if resolved == 0 {
-		return domain.ExpiredWait{}, false, nil
 	}
 	if row.RequestUUID.Valid {
 		if _, err := q.TouchRequestUpdatedAt(ctx, row.RequestUUID.UUID); err != nil {
 			return domain.ExpiredWait{}, false, fmt.Errorf("touch request for expired wait %s: %w", row.ID, err)
 		}
 	}
-	if err := cancelWaitChild(ctx, q, row.ID, "parent_wait_error"); err != nil {
-		return domain.ExpiredWait{}, false, fmt.Errorf("cancel child of expired wait %s: %w", row.ID, err)
+	if resolved.ResolutionKind == "error" {
+		if err := cancelWaitChild(ctx, q, row.ID, "parent_wait_error"); err != nil {
+			return domain.ExpiredWait{}, false, fmt.Errorf("cancel child of expired wait %s: %w", row.ID, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ExpiredWait{}, false, fmt.Errorf("commit expire wait %s: %w", row.ID, err)
 	}
 	item := domain.ExpiredWait{
 		ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID, Kind: row.Kind,
+		ResolutionKind: resolved.ResolutionKind, ResolutionSource: resolved.ResolutionSource,
+		Resolution: append(json.RawMessage(nil), resolved.Resolution...),
 	}
 	if row.RequestUUID.Valid {
 		value := row.RequestUUID.UUID

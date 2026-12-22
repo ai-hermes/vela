@@ -196,16 +196,32 @@ func (q *Queries) DueOpenWaits(ctx context.Context, limit int32) ([]DueOpenWaitR
 	return items, nil
 }
 
-const expireWait = `-- name: ExpireWait :execrows
-UPDATE vela.request_waits
+const expireWait = `-- name: ExpireWait :one
+WITH target AS (
+    SELECT id, deadline_at,
+           CASE WHEN kind = 'event'
+                     AND route IS NOT NULL
+                     AND route->>'source' = 'timer'
+                     AND route->>'at' ~ '^-?[0-9]+$'
+                THEN (route->>'at')::numeric <= extract(epoch from deadline_at) * 1000
+                ELSE false END AS timer_fires
+    FROM vela.request_waits
+    WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp()
+)
+UPDATE vela.request_waits w
 SET state = 'resolved',
-    resolution_kind = 'error',
-    resolution_source = 'timeout',
-    resolution = $2,
+    resolution_kind = CASE WHEN t.timer_fires THEN 'result' ELSE 'error' END,
+    resolution_source = CASE WHEN t.timer_fires THEN 'timer' ELSE 'timeout' END,
+    resolution = CASE WHEN t.timer_fires THEN jsonb_build_object(
+        'output', jsonb_build_object('source', 'timer', 'firedAt',
+            to_char(t.deadline_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+        ELSE $2::jsonb END,
     resolved_at = clock_timestamp(),
     next_attempt_at = clock_timestamp(),
     updated_at = clock_timestamp()
-WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp()
+FROM target t
+WHERE w.id = t.id AND w.state = 'open' AND w.deadline_at <= clock_timestamp()
+RETURNING w.resolution_kind, w.resolution_source, w.resolution
 `
 
 type ExpireWaitParams struct {
@@ -213,12 +229,17 @@ type ExpireWaitParams struct {
 	Resolution []byte    `json:"resolution"`
 }
 
-func (q *Queries) ExpireWait(ctx context.Context, arg ExpireWaitParams) (int64, error) {
-	result, err := q.db.Exec(ctx, expireWait, arg.ID, arg.Resolution)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type ExpireWaitRow struct {
+	ResolutionKind   string `json:"resolution_kind"`
+	ResolutionSource string `json:"resolution_source"`
+	Resolution       []byte `json:"resolution"`
+}
+
+func (q *Queries) ExpireWait(ctx context.Context, arg ExpireWaitParams) (ExpireWaitRow, error) {
+	row := q.db.QueryRow(ctx, expireWait, arg.ID, arg.Resolution)
+	var i ExpireWaitRow
+	err := row.Scan(&i.ResolutionKind, &i.ResolutionSource, &i.Resolution)
+	return i, err
 }
 
 const dueQueuedCancellations = `-- name: DueQueuedCancellations :many

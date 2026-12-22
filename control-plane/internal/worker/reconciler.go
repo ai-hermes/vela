@@ -327,6 +327,25 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		}
 		audit.Log(logger, "request.wait.open", audit.ResultSuccess, attrs...)
 	}
+	for _, unsupported := range result.Unsupported {
+		attrs := []any{
+			"tenant_id", request.TenantID,
+			"agent_id", request.AgentID.String(),
+			"request_id", request.ID.String(),
+			"wait_id", unsupported.ID.String(),
+			"pending_id", unsupported.PendingID,
+			"kind", "error",
+			"target", unsupported.PendingID,
+			"source", "runtime",
+		}
+		if request.ActorSubmissionID != nil {
+			attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
+		}
+		if request.HarnessID != "" {
+			attrs = append(attrs, "actor", request.HarnessID)
+		}
+		audit.Log(logger, "request.input", audit.ResultSuccess, attrs...)
+	}
 }
 
 // noteNotFound counts consecutive unknown-submission answers for one request

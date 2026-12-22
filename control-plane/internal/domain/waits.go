@@ -46,8 +46,9 @@ type OpenedWait struct {
 // ObservationResult reports whether an observation was applied and which
 // waits it opened.
 type ObservationResult struct {
-	Applied bool
-	Opened  []OpenedWait
+	Applied     bool
+	Opened      []OpenedWait
+	Unsupported []OpenedWait
 }
 
 // SettleRequestInput is the single terminal transition input (I6). Status is
@@ -77,19 +78,6 @@ type ResolveWaitParams struct {
 type WaitClaim struct {
 	Wait     RequestWait
 	ClaimGen int64
-}
-
-// ExpiredWait identifies one open wait resolved by the timeout scanner so the
-// worker can audit it without exposing its resolution payload.
-type ExpiredWait struct {
-	ID             uuid.UUID
-	TenantID       string
-	AgentID        uuid.UUID
-	RequestUUID    *uuid.UUID
-	ChildRequestID *uuid.UUID
-	Kind           string
-	Name           *string
-	PendingID      *string
 }
 
 // SettledCancellation identifies a queued request settled directly by the

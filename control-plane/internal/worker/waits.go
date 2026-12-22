@@ -840,6 +840,32 @@ func (s *WaitTimeoutScanner) Once(ctx context.Context) error {
 		return err
 	}
 	for _, item := range expired {
+		if item.ResolutionSource == "timer" {
+			inputAttrs := []any{
+				"tenant_id", item.TenantID,
+				"agent_id", item.AgentID.String(),
+				"wait_id", item.ID.String(),
+				"kind", item.Kind,
+				"source", "timer",
+				"resolution_kind", item.ResolutionKind,
+			}
+			if item.RequestUUID != nil {
+				inputAttrs = append(inputAttrs, "request_id", item.RequestUUID.String())
+			}
+			if item.PendingID != nil {
+				inputAttrs = append(inputAttrs, "target", *item.PendingID)
+			}
+			var resolution struct {
+				Output struct {
+					FiredAt string `json:"firedAt"`
+				} `json:"output"`
+			}
+			if json.Unmarshal(item.Resolution, &resolution) == nil && resolution.Output.FiredAt != "" {
+				inputAttrs = append(inputAttrs, "fired_at", resolution.Output.FiredAt)
+			}
+			audit.Log(s.logger(), "request.input", audit.ResultSuccess, inputAttrs...)
+			continue
+		}
 		attrs := []any{
 			"tenant_id", item.TenantID,
 			"agent_id", item.AgentID.String(),

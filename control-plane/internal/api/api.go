@@ -167,6 +167,7 @@ func (a API) engine() *gin.Engine {
 	v1.GET("/requests/:id/capabilities", a.getRequestCapabilities)
 	v1.POST("/requests/:id/cancel", a.cancelRequest)
 	v1.POST("/requests/:id/input", a.inputRequest)
+	v1.POST("/events", a.postEvent)
 	v1.GET("/requests/:id/events", a.events)
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
 	admin.POST("/tenants", a.createTenant)
