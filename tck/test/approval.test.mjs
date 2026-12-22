@@ -139,7 +139,6 @@ async function runGroup3(t, adapter) {
       });
       assertErrorResponse(kindMismatch, 400, "kind mismatch");
       for (const [label, body] of [
-        ["message without target", { idempotencyKey: unique("msg"), kind: "message", payload: { text: "hi" } }],
         ["message with target", { idempotencyKey: unique("msg"), kind: "message", target: pending.id, payload: { text: "hi" } }],
         ["custom", { idempotencyKey: unique("custom"), kind: "custom", target: pending.id, payload: null }],
         ["unknown kind", { idempotencyKey: unique("bad-kind"), kind: "bogus", target: pending.id, payload: {} }],

@@ -293,6 +293,7 @@ cannot select another Harness through the request.
 | Endpoint | Semantics |
 | --- | --- |
 | `POST /submissions` | `{requestId,prompt,aggregateId?}`; durably accepted, returns `202` and `submissionId` without waiting for completion |
+| `POST /submissions/:id/input` | v2 pending/message input (requires `VELA_DURABLE_PENDING` enabled): resolves `pendingInputs[]` or injects a message; returns `202 {submissionId,inputId,accepted:true}` |
 | `GET /submissions/:id` | Returns durable submission state; includes `answerEntry` once done |
 | `GET /submissions/:id/stream` | Internal SSE endpoint for control-plane forwarding; emits full live progress snapshots (see below) |
 | `GET /health` | `200` when ready, `503` otherwise; includes the current epoch |
@@ -422,16 +423,32 @@ real side effects and must be validated against a real model before they are tru
   `openai-agents`; default **off** until the control-plane wait orchestration (4.3/4.4b–d) is
   ready. Explicitly enable with `1`/`true`/`yes`/`on`: park tools (`call_agent`,
   `wait_for_event`) and the approval gate are active, `/input` resolves pending inputs, and
-  `/capabilities` declares `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`.
-  Off/default (`0`/`false`/`no`/`off`, empty/unset): `call_agent` / `wait_for_event` are not
-  registered, tools listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error
-  result, `/input` is not exposed, and `/capabilities` omits those three pending fields (keeping
+  `pi-durable` `/capabilities` declares `approvals:"live+decisions"`, `subagentCalls:true`,
+  `eventWaits:true`, `inputInjection:"steer+followUp"`; `openai-agents` declares the same pending
+  fields but **omits `inputInjection`** because message injection is not supported (its `/input`
+  answers `400` for `kind:"message"` while the switch is on). Off/default
+  (`0`/`false`/`no`/`off`, empty/unset): `call_agent` / `wait_for_event` are not registered, tools
+  listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error result, `/input` is
+  not exposed (`501`), and `/capabilities` omits those pending fields (keeping
   `cancel:"cooperative"`, `suspend:true`, `durableResume:true`, `runUsage:"final"`,
   `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
   silently enabling or disabling pending behaviour.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
   approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`
   approve/reject/error; with it off/default they fail closed and never execute.
+- `POST /submissions/:id/input` (`kind:"message"`, `pi-durable` with `VELA_DURABLE_PENDING`
+  enabled): without `target`, the message is admitted into the submission's conversation with
+  pi-durable `whenBusy` semantics — `mode:"steer"` maps to `whenBusy:"steer"`, `mode:"followUp"`
+  (the default when `mode` is omitted) maps to `whenBusy:"followUp"`, and `mode:"reject"` maps to
+  `whenBusy:"reject"` (returns `409` while busy, never queues). When the conversation is idle all
+  three modes start a new run per `Conversation.submit` rules. With `target`, the input must name a
+  `clarification` pending of that submission: unknown targets `404`, non-clarification pending
+  `400`, already-resolved clarification `409`. A message without `target` never implicitly resolves
+  a pending input. Receipts are keyed by `(submissionId, idempotencyKey)` and keep the same
+  `inputId` across replay/restart; message receipts use `pendingId:null` and do not collide with
+  pending-resolution receipts. Built-in tools currently generate only `tool_approval`,
+  `subagent_call` and `event` pendings, so the clarification-resolution path is implemented and
+  validated by kind/target checks but cannot be produced black-box with built-in tools.
 - `VELA_HARNESS_ADAPTER`: selects the harness adapter; `pi-durable` (default) or
   `openai-agents`. Unknown values fail at startup. See "Harness adapters".
 - `VELA_OPENAI_ADAPTER_MODULE`: optional override of the dynamic module specifier used when

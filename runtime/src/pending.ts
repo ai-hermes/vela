@@ -39,6 +39,7 @@ import {
   WAIT_FOR_EVENT_TOOL_NAME,
   pendingArgumentsMaxBytes,
   type InputKind,
+  type InputMessageMode,
   type PendingInput,
   type PendingInputKind,
   type ProtocolJson,
@@ -82,7 +83,8 @@ export type PendingMeta = {
  * after the pending disappears and after the submission settles (§2.4).
  */
 export type PendingInputReceipt = {
-  pendingId: string;
+  /** Resolved pending id, or `null` for a message injected without a target. */
+  pendingId: string | null;
   kind: InputKind;
   /** Pending kind at decision time (lets a replay/conflict check validate kind before 409). */
   pendingKind?: PendingInputKind;
@@ -91,7 +93,25 @@ export type PendingInputReceipt = {
   inputId: string;
   outcome: "accepted";
   at: number;
+  /** Present for `kind:"message"` injections without a target (queue semantics, v2 §6). */
+  message?: {
+    mode: InputMessageMode;
+    /** The pi-durable submission admitted for the injected message. */
+    submissionId: number;
+  };
 };
+
+/** v2 §6 default when `payload.mode` is omitted. */
+export const DEFAULT_MESSAGE_MODE: InputMessageMode = "followUp";
+
+/** Deterministic `/input` id for a message injected without a target; unique per submission/key. */
+export function messageInputId(submissionId: number, idempotencyKey: string): string {
+  const hash = createHash("sha256")
+    .update(`${submissionId}\u0000${idempotencyKey}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `msg_${hash}`;
+}
 
 type PendingReceiptDoc = {
   receipts: { [key: string]: PendingInputReceipt };
@@ -279,7 +299,9 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
   if (checkpoint.phase === "parked") {
     const inner = checkpoint.checkpoint;
     if (!isPlainObject(inner) || inner.phase !== "parked") return undefined;
-    if (inner.kind === "subagent_call" || inner.kind === "event") return inner.kind;
+    if (inner.kind === "subagent_call" || inner.kind === "event" || inner.kind === "clarification") {
+      return inner.kind;
+    }
   }
   return undefined;
 }
@@ -351,7 +373,11 @@ async function pendingFromRecord(
   const args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
   const input = record.input;
   const callId = callIdFromTaskInput(input);
-  const name = pendingKind === "subagent_call" ? CALL_AGENT_TOOL_NAME : WAIT_FOR_EVENT_TOOL_NAME;
+  const name = pendingKind === "subagent_call"
+    ? CALL_AGENT_TOOL_NAME
+    : pendingKind === "event"
+      ? WAIT_FOR_EVENT_TOOL_NAME
+      : typeof inner.name === "string" && inner.name !== "" ? inner.name : "clarification";
   const owner = typeof inner.submissionId === "number" ? inner.submissionId : null;
   const createdAt = typeof inner.createdAt === "number" ? inner.createdAt : base.createdAt;
   let summary = name;
@@ -360,6 +386,9 @@ async function pendingFromRecord(
     summary = `wait for event ${args.key}`;
   } else if (pendingKind === "event" && args.source === "timer" && typeof args.at === "number") {
     summary = `wait until ${args.at}`;
+  } else if (pendingKind === "clarification") {
+    const question = typeof args.question === "string" ? args.question : typeof args.text === "string" ? args.text : "";
+    summary = question === "" ? "clarification requested" : question;
   }
   return {
     owner,
@@ -518,6 +547,7 @@ export function acceptsInputKind(pendingKind: PendingInputKind, inputKind: Input
   if (pendingKind === "subagent_call" || pendingKind === "event") {
     return inputKind === "result" || inputKind === "error";
   }
+  if (pendingKind === "clarification") return inputKind === "message";
   if (pendingKind === "custom") return inputKind === "custom";
   return false;
 }
@@ -575,6 +605,13 @@ async function parkForResolution(
       const code = typeof payload.code === "string" && payload.code.length > 0 ? payload.code : "error";
       const message = typeof payload.message === "string" ? payload.message : "";
       return errorResult(code, message);
+    }
+    if (value.kind === "message") {
+      const payload = isPlainObject(value.payload) ? value.payload : {};
+      if (typeof payload.text !== "string") {
+        return errorResult("invalid_message", "message payload is missing text");
+      }
+      return { output: [{ type: "text", text: payload.text }] };
     }
     return errorResult(
       "unsupported_input_kind",

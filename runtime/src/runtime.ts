@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, Harness, LiveDoc, defineDocFamily,
+  AssistantEntry, ConversationBusy, Harness, LiveDoc, defineDocFamily,
   type Conversation, type ConversationId, type Cursor, type DocumentWatch, type EntryRecord, type EnvTarget,
   type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type TaskId, type ToolSlot,
 } from "@earendil-works/pi-durable";
@@ -24,6 +24,7 @@ import {
   type CancelState,
   type ConfigRef,
   type InputRequest,
+  type MessageInputPayload,
   type PendingInput,
   type PendingInputKind,
   type ProtocolJson,
@@ -45,6 +46,8 @@ import {
   PendingInputSignal,
   pendingInputDigest,
   type PendingSignalValue,
+  DEFAULT_MESSAGE_MODE,
+  messageInputId,
 } from "./pending.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
@@ -1006,7 +1009,7 @@ export class AgentRuntime {
     h: Harness,
     submissionId: number,
     target: string,
-    receipts: Readonly<Record<string, { pendingId: string; pendingKind?: PendingInputKind }>>,
+    receipts: Readonly<Record<string, { pendingId: string | null; pendingKind?: PendingInputKind }>>,
     context: Context,
   ): Promise<PendingInputKind | undefined> {
     const receipt = Object.values(receipts).find((entry) => entry.pendingId === target);
@@ -1016,7 +1019,67 @@ export class AgentRuntime {
     return pendingTombstoneKind(h, submissionId, target, context);
   }
 
-  /** v2 §4.2 durable `/input`: deliver a decision signal and store its receipt atomically. */
+  /**
+   * Inject a `kind:"message"` without a target into the submission's conversation using pi-durable
+   * `whenBusy` queue semantics (v2 §6): `steer` guides the busy run, `followUp` queues after it,
+   * `reject` refuses a busy conversation with 409; when idle all three start a new run per
+   * `Conversation.submit` (default mode: `followUp`). Admission and its durable receipt land in one
+   * commit, so a crash cannot inject twice or lose the idempotency record.
+   */
+  private async injectMessage(
+    h: Harness,
+    submissionId: number,
+    conversationId: number,
+    request: InputRequest,
+    digest: string,
+    context: Context,
+  ): Promise<{ inputId: string }> {
+    const payload = request.payload as MessageInputPayload;
+    if (typeof payload?.text !== "string" || payload.text === "") {
+      throw new HttpError(400, "payload.text must be a non-empty string");
+    }
+    const mode = payload.mode ?? DEFAULT_MESSAGE_MODE;
+    if (mode !== "steer" && mode !== "followUp" && mode !== "reject") {
+      throw new HttpError(400, "payload.mode must be one of steer, followUp, reject");
+    }
+    const conversation = await h.conversation(conversationId as ConversationId, context);
+    if (!conversation) throw new HttpError(404, "submission not found");
+    const inputId = messageInputId(submissionId, request.idempotencyKey);
+    try {
+      await h.commit(async (tx) => {
+        const admitted = await conversation.admit(tx, {
+          type: "input",
+          content: payload.text,
+          whenBusy: mode,
+        });
+        const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
+        // Computed own property so keys like "__proto__" stay ordinary receipt entries.
+        doc.receipts = {
+          ...doc.receipts,
+          [request.idempotencyKey]: {
+            pendingId: null,
+            kind: "message",
+            idempotencyKey: request.idempotencyKey,
+            digest,
+            inputId,
+            outcome: "accepted" as const,
+            at: Date.now(),
+            message: { mode, submissionId: admitted },
+          },
+        };
+        return admitted;
+      }, context);
+    } catch (error) {
+      if (error instanceof ConversationBusy) {
+        throw new HttpError(409, "conversation is busy");
+      }
+      throw error;
+    }
+    invalidatePendingInputs(h, submissionId);
+    return { inputId };
+  }
+
+  /** v2 §4.2 durable `/input`: deliver a decision signal or inject a message, storing receipts atomically. */
   input(id: number, request: InputRequest): Promise<{ inputId: string }> {
     return this.serial(async () => {
       const h = this.ready();
@@ -1036,7 +1099,7 @@ export class AgentRuntime {
       const rawTarget = (request as { target?: unknown }).target;
       const target = typeof rawTarget === "string" && rawTarget !== "" ? rawTarget : undefined;
       if (request.kind === "message" && target === undefined) {
-        throw new HttpError(400, "message input is not supported");
+        return await this.injectMessage(h, id, Number(record.conversationId), request, digest, ctx);
       }
       if (target === undefined) throw new HttpError(400, "target is required");
       const derived = await derivePendingInputs(h, id, Number(record.conversationId), ctx);
@@ -1044,12 +1107,10 @@ export class AgentRuntime {
       if (!match) {
         // Target lookup happened first; only a valid Vela pending of this submission that was
         // already resolved can answer 409, everything else (ordinary task, other submission's
-        // pending, unknown id) is 404.
+        // pending, unknown id) is 404. A kind mismatch stays 400 (e.g. message at a resolved
+        // non-clarification pending), which keeps "message only resolves clarification" honest.
         const resolvedKind = await this.resolvedPendingKind(h, id, target, receipts, ctx);
         if (resolvedKind === undefined) throw new HttpError(404, "pending input not found");
-        if (request.kind === "message" || request.kind === "custom") {
-          throw new HttpError(400, `${request.kind} input is not supported`);
-        }
         if (!acceptsInputKind(resolvedKind, request.kind)) {
           throw new HttpError(
             400,
@@ -1057,9 +1118,6 @@ export class AgentRuntime {
           );
         }
         throw new HttpError(409, "input already resolved");
-      }
-      if (request.kind === "message" || request.kind === "custom") {
-        throw new HttpError(400, `${request.kind} input is not supported`);
       }
       if (!acceptsInputKind(match.pendingKind, request.kind)) {
         throw new HttpError(

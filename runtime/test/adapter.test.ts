@@ -147,6 +147,7 @@ test("createAdapterFromEnv: pi-durable pending capabilities follow VELA_DURABLE_
   assert.equal("approvals" in explicitOff.capabilities().features, false);
   assert.equal("subagentCalls" in explicitOff.capabilities().features, false);
   assert.equal("eventWaits" in explicitOff.capabilities().features, false);
+  assert.equal("inputInjection" in explicitOff.capabilities().features, false);
 
   const enabled = await createAdapterFromEnv({
     harnessId: "unit-pi-enabled",
@@ -157,6 +158,7 @@ test("createAdapterFromEnv: pi-durable pending capabilities follow VELA_DURABLE_
   assert.equal(enabled.capabilities().features.approvals, "live+decisions");
   assert.equal(enabled.capabilities().features.subagentCalls, true);
   assert.equal(enabled.capabilities().features.eventWaits, true);
+  assert.equal(enabled.capabilities().features.inputInjection, "steer+followUp");
   assert.equal(enabled.capabilities().features.suspend, true);
   assert.equal(enabled.capabilities().features.cancel, "cooperative");
 
