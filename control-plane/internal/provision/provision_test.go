@@ -168,6 +168,33 @@ func (s *fakeStore) SuspendAggregateBinding(_ context.Context, _ string, _ uuid.
 	return 1, nil
 }
 
+func (s *fakeStore) ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error) {
+	s.suspendCalls++
+	if s.suspendErr != nil {
+		return false, s.suspendErr
+	}
+	return true, nil
+}
+
+func (s *fakeStore) RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error) {
+	return true, nil
+}
+
+func (s *fakeStore) CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error) {
+	if s.suspendRows != nil {
+		return *s.suspendRows, nil
+	}
+	return 1, nil
+}
+
+func (s *fakeStore) ReclaimExpiredSuspending(context.Context) (int, error) {
+	return 0, nil
+}
+
+func (s *fakeStore) CancelAggregateRequests(context.Context, string, uuid.UUID, string, string) (int64, error) {
+	return 0, nil
+}
+
 func (s *fakeStore) ResetAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID string) (domain.AggregateBindingRecord, error) {
 	if s.resetErr != nil {
 		return domain.AggregateBindingRecord{}, s.resetErr

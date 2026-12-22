@@ -384,6 +384,20 @@ func (s *Store) MarkCancelAccepted(ctx context.Context, id uuid.UUID, claimGen i
 	return rows == 1, nil
 }
 
+// DeferCancel reschedules a cancel attempt without recording a failure.
+// Used when the dedicated aggregate fence reports suspending (wait for the
+// suspend attempt to settle or its lease to be reclaimed).
+func (s *Store) DeferCancel(ctx context.Context, id uuid.UUID, claimGen int64, nextAttemptAt time.Time) (bool, error) {
+	rows, err := s.queries.DeferCancel(ctx, db.DeferCancelParams{
+		ID: id, ClaimGen: claimGen,
+		NextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+	})
+	if err != nil {
+		return false, fmt.Errorf("defer cancel %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
 // SettleCancelUnconfirmed settles an admitted cancel-intent request failed
 // with cancel_unconfirmed through the single terminal exit (I6), fenced by
 // cancel_claim_gen. Q7 final-reason override is applied by settleRequestTx.

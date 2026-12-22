@@ -63,6 +63,11 @@ type Store interface {
 	RetireAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 	ResetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+	ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error)
+	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
+	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
+	ReclaimExpiredSuspending(context.Context) (int, error)
+	CancelAggregateRequests(context.Context, string, uuid.UUID, string, string) (int64, error)
 }
 
 type Provisioner struct {
@@ -479,6 +484,9 @@ func (p *Provisioner) waitForClaim(ctx context.Context, tenantID string, agentID
 			if claim.Outcome == domain.AggregateClaimResume || claim.Outcome == domain.AggregateClaimReuse {
 				return claim, nil
 			}
+		case "suspending":
+			// A suspend fence is in flight; wait for it to settle to active or
+			// suspended, or for its lease to be reclaimed.
 		case "failed", "retired", "deleting":
 			detail := ""
 			if record.LastError != nil {
@@ -702,6 +710,8 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 			default:
 				return fmt.Errorf("%w: unknown claim outcome %q", ErrProvisionFailed, claim.Outcome)
 			}
+		case "suspending":
+			// Wait for the in-flight suspend fence to settle or be reclaimed.
 		default:
 			return fmt.Errorf("%w: aggregate binding state %s cannot be resumed", ErrProvisionFailed, record.State)
 		}
@@ -859,6 +869,10 @@ func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agen
 		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
 	}
 	if inFlight {
+		if _, cancelErr := p.Store.CancelAggregateRequests(ctx, tenantID, agentID, aggregateID, "aggregate_deleted"); cancelErr != nil {
+			p.logger().Warn("record cancel intent before retire",
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", cancelErr)
+		}
 		audit.Log(p.logger(), "aggregate.retire", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"actor_name", actorName, "error", audit.Error(domain.ErrAggregateInFlight))
@@ -913,6 +927,10 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 		return domain.AggregateBinding{}, fmt.Errorf("check aggregate in-flight requests: %w", err)
 	}
 	if inFlight {
+		if _, cancelErr := p.Store.CancelAggregateRequests(ctx, tenantID, agentID, aggregateID, "aggregate_deleted"); cancelErr != nil {
+			p.logger().Warn("record cancel intent before reset",
+				"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", cancelErr)
+		}
 		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"actor_name", previousName, "error", audit.Error(domain.ErrAggregateInFlight))
@@ -950,20 +968,30 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 
 type suspendBindingStore interface {
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
-	SuspendAggregateBinding(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
+	ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error)
+	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
+	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
 }
 
-// suspendActiveBinding performs the shared actor-side half of suspension
-// (binding validation, prepare-sleep, ate-api suspend, conditional DB update).
-// It is used by both the automatic idle maintainer and the manual admin API.
-// The caller records audit/metrics exactly once.
+var errSuspendClaimMiss = errors.New("aggregate suspend fence missed")
+
+// suspendActiveBinding performs the shared actor-side half of suspension:
+// validate the pinned binding, atomically claim active -> suspending with the
+// R2 idle predicate (fence), call prepare-sleep and external suspend, then
+// commit suspending -> suspended. Any failure before the external suspend
+// succeeds restores active and refreshes last_activity_at so the aggregate is
+// not retried until another idle window passes. It is used by both the
+// automatic idle maintainer and the manual admin API; callers record
+// audit/metrics exactly once.
 func (p *Provisioner) suspendActiveBinding(
 	ctx context.Context,
 	bindings suspendBindingStore,
 	resolver BindingResolver,
 	record domain.AggregateBindingRecord,
 	expected *domain.Binding,
-	prepareTimeout, operationTimeout time.Duration,
+	seen *time.Time,
+	owner string,
+	lease, prepareTimeout, operationTimeout time.Duration,
 ) (domain.Binding, int64, error) {
 	if record.ActiveBindingID == nil {
 		return domain.Binding{}, 0, errors.New("aggregate binding has no active binding")
@@ -983,8 +1011,37 @@ func (p *Provisioner) suspendActiveBinding(
 	if resolver == nil {
 		return binding, 0, errors.New("actor resolver is not configured")
 	}
+	if owner == "" {
+		owner = p.owner()
+	}
+	if lease <= 0 {
+		lease = p.lease()
+	}
+	claimed, err := bindings.ClaimAggregateSuspending(ctx, record.TenantID, record.AgentID, record.AggregateID,
+		binding.ID, owner, lease, seen)
+	if err != nil {
+		return binding, 0, fmt.Errorf("claim aggregate suspend: %w", err)
+	}
+	if !claimed {
+		return binding, 0, errSuspendClaimMiss
+	}
+	restore := func() {
+		restoreCtx := ctx
+		cancel := func() {}
+		if restoreCtx.Err() != nil {
+			restoreCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		}
+		defer cancel()
+		if _, err := bindings.RestoreAggregateSuspending(restoreCtx, record.TenantID, record.AgentID,
+			record.AggregateID, binding.ID, owner); err != nil {
+			p.logger().Warn("restore aggregate active after suspend failure",
+				"tenant_id", record.TenantID, "agent_id", record.AgentID,
+				"aggregate_id", record.AggregateID, "binding_id", binding.ID, "error", err)
+		}
+	}
 	client, err := resolver.ClientForBinding(ctx, binding)
 	if err != nil {
+		restore()
 		return binding, 0, fmt.Errorf("resolve actor route: %w", err)
 	}
 	if prepareTimeout <= 0 {
@@ -994,6 +1051,7 @@ func (p *Provisioner) suspendActiveBinding(
 	prepareErr := client.PrepareSleep(prepareCtx)
 	cancel()
 	if prepareErr != nil {
+		restore()
 		if errors.Is(prepareErr, actor.ErrActorBusy) {
 			return binding, 0, fmt.Errorf("%w: %v", actor.ErrActorBusy, prepareErr)
 		}
@@ -1001,10 +1059,12 @@ func (p *Provisioner) suspendActiveBinding(
 	}
 	profile, ok := p.Profiles[binding.ClusterID]
 	if !ok {
+		restore()
 		return binding, 0, errors.New("actor cluster profile is not configured")
 	}
 	ateClient, err := p.ateFor(profile)
 	if err != nil {
+		restore()
 		return binding, 0, err
 	}
 	if operationTimeout <= 0 {
@@ -1014,13 +1074,15 @@ func (p *Provisioner) suspendActiveBinding(
 	defer cancel()
 	suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
+		restore()
 		return binding, 0, fmt.Errorf("suspend actor: %w", err)
 	}
 	if suspended.UID != binding.ActorUID || suspended.State != "ACTOR_STATE_SUSPENDED" {
+		restore()
 		return binding, 0, fmt.Errorf("suspend actor returned unexpected identity or state: expected_uid=%q observed_uid=%q state=%q",
 			binding.ActorUID, suspended.UID, suspended.State)
 	}
-	rows, err := bindings.SuspendAggregateBinding(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+	rows, err := bindings.CommitAggregateSuspending(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, owner)
 	if err != nil {
 		return binding, 0, fmt.Errorf("mark aggregate binding suspended: %w", err)
 	}
@@ -1080,8 +1142,13 @@ func (p *Provisioner) SuspendAggregate(ctx context.Context, tenantID string, age
 		p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, wrapped)
 		return wrapped
 	}
-	binding, rows, err := p.suspendActiveBinding(ctx, p.Store, p.Resolver, record, &agentBinding, p.prepareTimeout(), p.operationTimeout())
+	binding, rows, err := p.suspendActiveBinding(ctx, p.Store, p.Resolver, record, &agentBinding,
+		record.LastActivityAt, p.owner(), p.lease(), p.prepareTimeout(), p.operationTimeout())
 	if err != nil {
+		if errors.Is(err, errSuspendClaimMiss) {
+			p.recordAdminSuspend(record, bindingID, "failed", audit.ResultFailure, domain.ErrAggregateStateChanged)
+			return domain.ErrAggregateStateChanged
+		}
 		outcome := "failed"
 		if errors.Is(err, actor.ErrActorBusy) {
 			outcome = "busy"

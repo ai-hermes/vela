@@ -25,6 +25,7 @@ type ReconcileStore interface {
 // is independent so one failing task never blocks the others.
 type Lifecycle interface {
 	ReclaimExpiredProvisioning(context.Context) (int, error)
+	ReclaimExpiredSuspending(context.Context) (int, error)
 	RetryFailed(context.Context, int) (int, error)
 	SuspendIdle(context.Context, int) (int, error)
 	ReconcileEgress(context.Context, int) (int, error)
@@ -91,6 +92,11 @@ func (r *Reconciler) runLifecycle(ctx context.Context) {
 	} else if count > 0 {
 		logger.Info("reclaimed expired provisioning leases", "count", count)
 	}
+	if count, err := r.Lifecycle.ReclaimExpiredSuspending(ctx); err != nil {
+		logger.Error("reclaim expired suspending leases", "error", err)
+	} else if count > 0 {
+		logger.Info("reclaimed expired suspending leases", "count", count)
+	}
 	if count, err := r.Lifecycle.RetryFailed(ctx, 20); err != nil {
 		logger.Error("retry failed dedicated aggregates", "error", err)
 	} else if count > 0 {
@@ -152,9 +158,33 @@ func (r *Reconciler) reconcileAdmitted(ctx context.Context) {
 	wg.Wait()
 }
 
+type aggregateBindingGetter interface {
+	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
+}
+
 func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Request) {
 	first := requests[0]
 	logger := r.Logger.With("tenant_id", first.TenantID, "agent_id", first.AgentID, "binding_id", first.BindingID)
+	// R1: while a dedicated aggregate is suspending/suspended, interrupted
+	// requests are waiting for an input and must not be polled (or woken by a
+	// grouped Ready call). Delivery/cancel workers are the only wake source.
+	if getter, ok := r.Store.(aggregateBindingGetter); ok {
+		record, stateErr := getter.GetAggregateBinding(ctx, first.TenantID, first.AgentID, first.AggregateID)
+		if stateErr == nil && record.ActiveBindingID != nil && *record.ActiveBindingID == first.BindingID &&
+			(record.State == "suspending" || record.State == "suspended") {
+			kept := requests[:0]
+			for _, request := range requests {
+				if request.RuntimeState == "interrupted" {
+					continue
+				}
+				kept = append(kept, request)
+			}
+			if len(kept) == 0 {
+				return
+			}
+			requests = kept
+		}
+	}
 	runtime, err := r.Resolver.Resolve(ctx, first)
 	if err != nil {
 		logger.Warn("resolve reconciliation route", "error", err)

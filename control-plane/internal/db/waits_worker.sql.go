@@ -352,3 +352,24 @@ func (q *Queries) MarkCancelAccepted(ctx context.Context, arg MarkCancelAccepted
 	}
 	return result.RowsAffected(), nil
 }
+
+const deferCancel = `-- name: DeferCancel :execrows
+UPDATE vela.agent_requests
+SET cancel_next_attempt_at = $3
+WHERE id = $1 AND cancel_claim_gen = $2 AND status = 'admitted'
+  AND cancel_requested_at IS NOT NULL AND cancel_accepted_at IS NULL
+`
+
+type DeferCancelParams struct {
+	ID            uuid.UUID          `json:"id"`
+	ClaimGen      int64              `json:"claim_gen"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
+func (q *Queries) DeferCancel(ctx context.Context, arg DeferCancelParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferCancel, arg.ID, arg.ClaimGen, arg.NextAttemptAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}

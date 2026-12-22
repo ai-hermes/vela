@@ -357,13 +357,14 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
                   WHERE r.binding_id = ab.active_binding_id
                     AND (r.status = 'queued'
                          OR (r.status = 'admitted' AND COALESCE(r.runtime_state,'') <> 'interrupted')
-                         OR r.cancel_requested_at IS NOT NULL
+                         OR (r.status IN ('queued','admitted') AND r.cancel_requested_at IS NOT NULL)
                          OR EXISTS (SELECT 1 FROM vela.request_waits w
                                     WHERE w.request_uuid = r.id AND w.state IN ('resolved','delivering'))))
   ```
 
-  即：全部 admitted 都在等待，且没有待投递的决策、没有取消意图。runtime `prepare-sleep` 仍是最终闸门
-  （v2 §4.7：有 running 即 409）。
+  即：全部 admitted 都在等待，且没有待投递的决策、没有取消意图。取消意图只在请求仍处于
+  `queued`/`admitted` 时阻塞休眠；终态请求会保留 `cancel_requested_at`，不应永久阻止后续休眠。
+  runtime `prepare-sleep` 仍是最终闸门（v2 §4.7：有 running 即 409）。
 - **休眠栅栏**（`ListIdleActive` 只是候选，不是栅栏）：aggregate 新增中间态 `suspending`
   （`aggregate_bindings.state` CHECK 需扩展）。
   1. 休眠方：`UPDATE … SET state='suspending' WHERE state='active' AND active_binding_id=$b AND
@@ -382,7 +383,11 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   `POST /submissions/:id/input`。shared Agent 不休眠，直接 `Ready` → 投递。
 - **`last_activity_at`**：观测轮询不刷新；栅栏 touch 与投递成功都刷新（避免刚唤醒就被判空闲）。
 - **删除**：`ClaimAggregateDeleting` 已拒绝存在 `admitted` 请求的 aggregate，挂起请求因此会阻塞
-  删除；删除流程需先对这些请求写取消意图（4.4c 一并处理）。
+  删除；删除流程需先对这些请求写取消意图（4.4c 一并处理）。实现语义：自动删除在候选扫描/领取时对
+  aggregate 的 `queued`/`admitted` 请求写 `cancel_reason='aggregate_deleted'`，取消器收敛（queued 直接
+  `failed(cancelled)`，admitted 先唤醒再 runtime cancel 并等 reconciler 结算）后下一次扫描才真正
+  `suspended -> deleting` 并删除 Actor；手动 retire/reset 遇到在途请求同样先写取消意图，但仍按
+  `api-contract.md` §7 返回 `409 aggregate has in-flight requests`。
 
 ## 7. 租户 API 与 Console（additive）
 

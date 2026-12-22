@@ -147,15 +147,16 @@ func TestEnsureAggregateBindingFailureRecordsRetryBackoff(t *testing.T) {
 }
 
 type fakeMaintainerStore struct {
-	reclaimCalls int
-	reclaimBase  time.Duration
-	reclaimMax   time.Duration
-	failed       []domain.AggregateBindingRecord
-	idle         []domain.AggregateBindingRecord
-	egress       []domain.AggregateBindingRecord
-	bindings     map[uuid.UUID]domain.Binding
-	suspended    []uuid.UUID
-	egressHashes map[uuid.UUID]string
+	reclaimCalls      int
+	reclaimSuspending int
+	reclaimBase       time.Duration
+	reclaimMax        time.Duration
+	failed            []domain.AggregateBindingRecord
+	idle              []domain.AggregateBindingRecord
+	egress            []domain.AggregateBindingRecord
+	bindings          map[uuid.UUID]domain.Binding
+	suspended         []uuid.UUID
+	egressHashes      map[uuid.UUID]string
 
 	identityCandidates []domain.AggregateBindingRecord
 	deleteCandidates   []domain.AggregateBindingRecord
@@ -173,6 +174,18 @@ func (s *fakeMaintainerStore) ReclaimExpiredProvisioning(_ context.Context, base
 	s.reclaimCalls++
 	s.reclaimBase, s.reclaimMax = base, max
 	return 2, nil
+}
+func (s *fakeMaintainerStore) ReclaimExpiredSuspending(context.Context) (int, error) {
+	return s.reclaimSuspending, nil
+}
+func (s *fakeMaintainerStore) ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error) {
+	return true, nil
+}
+func (s *fakeMaintainerStore) RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error) {
+	return true, nil
+}
+func (s *fakeMaintainerStore) CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error) {
+	return 1, nil
 }
 func (s *fakeMaintainerStore) ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error) {
 	return s.failed, nil
@@ -291,5 +304,18 @@ func TestMaintainerRetryRespectsDisabledAttempts(t *testing.T) {
 	count, err := maintainer.RetryFailed(context.Background(), 10)
 	if err != nil || count != 0 {
 		t.Fatalf("disabled retry count=%d err=%v", count, err)
+	}
+}
+
+func TestMaintainerReclaimExpiredSuspending(t *testing.T) {
+	store := &fakeMaintainerStore{reclaimSuspending: 3}
+	logger, buf := jsonLogger()
+	m := &Maintainer{Store: store, Logger: logger}
+	count, err := m.ReclaimExpiredSuspending(context.Background())
+	if err != nil || count != 3 {
+		t.Fatalf("reclaim suspending count=%d err=%v, want 3", count, err)
+	}
+	if findAudit(auditEvents(t, buf), "aggregate.suspend_reclaim", "success") == nil {
+		t.Fatalf("missing suspend_reclaim audit: %v", auditEvents(t, buf))
 	}
 }

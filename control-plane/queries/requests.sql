@@ -74,3 +74,13 @@ SELECT EXISTS (
     WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
       AND status IN ('queued', 'admitted')
 )::boolean;
+
+
+-- name: CancelAggregateRequests :execrows
+UPDATE vela.agent_requests
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = $4,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND status IN ('queued', 'admitted')
+  AND cancel_requested_at IS NULL;

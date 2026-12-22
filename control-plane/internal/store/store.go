@@ -469,5 +469,8 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 		value := row.CancelAcceptedAt.Time
 		request.CancelAcceptedAt = &value
 	}
+	if row.RuntimeState.Valid {
+		request.RuntimeState = row.RuntimeState.String
+	}
 	return request
 }

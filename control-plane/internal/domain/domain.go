@@ -46,6 +46,9 @@ type Request struct {
 	// tenant-visible wait state; they are not stored on agent_requests.
 	Waiting       bool               `json:"-"`
 	PendingInputs []PendingInputView `json:"-"`
+	// RuntimeState is the last applied runtime GET state (v2 §4.1), used by
+	// R1/R2 idle/reconcile decisions. Empty means unknown.
+	RuntimeState string `json:"-"`
 	// IssuedAt is the DB clock time captured with this request's reconciler
 	// candidate batch; it orders runtime observations (I4). Not persisted.
 	IssuedAt time.Time `json:"-"`

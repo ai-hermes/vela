@@ -206,10 +206,71 @@ WHERE ab.state = 'active'
   AND COALESCE(ab.last_activity_at, ab.created_at) < $1
   AND NOT EXISTS (
       SELECT 1 FROM vela.agent_requests r
-      WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
+      WHERE r.binding_id = ab.active_binding_id
+        AND (r.status = 'queued'
+             OR (r.status = 'admitted' AND COALESCE(r.runtime_state, '') <> 'interrupted')
+             OR (r.status IN ('queued', 'admitted') AND r.cancel_requested_at IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM vela.request_waits w
+                        WHERE w.request_uuid = r.id AND w.state IN ('resolved', 'delivering')))
   )
 ORDER BY COALESCE(ab.last_activity_at, ab.created_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
 LIMIT $2;
+
+-- name: ClaimAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings ab
+SET state = 'suspending',
+    lease_owner = $4,
+    lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+    updated_at = clock_timestamp()
+WHERE ab.tenant_id = $1 AND ab.agent_id = $2 AND ab.aggregate_id = $3
+  AND ab.state = 'active'
+  AND ab.active_binding_id = $6
+  AND ab.last_activity_at IS NOT DISTINCT FROM $7::timestamptz
+  AND NOT EXISTS (
+      SELECT 1 FROM vela.agent_requests r
+      WHERE r.binding_id = ab.active_binding_id
+        AND (r.status = 'queued'
+             OR (r.status = 'admitted' AND COALESCE(r.runtime_state, '') <> 'interrupted')
+             OR (r.status IN ('queued', 'admitted') AND r.cancel_requested_at IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM vela.request_waits w
+                        WHERE w.request_uuid = r.id AND w.state IN ('resolved', 'delivering')))
+  );
+
+-- name: RestoreAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspending' AND active_binding_id = $4 AND lease_owner = $5;
+
+-- name: CommitAggregateSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'suspended',
+    suspended_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'suspending' AND active_binding_id = $4 AND lease_owner = $5;
+
+-- name: ReclaimExpiredSuspending :execrows
+UPDATE vela.aggregate_bindings
+SET state = 'active',
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE state = 'suspending'
+  AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp());
+
+-- name: TouchAggregateActivity :execrows
+UPDATE vela.aggregate_bindings
+SET last_activity_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND state = 'active' AND active_binding_id = $4;
 
 -- name: ListEgressCandidates :many
 SELECT * FROM vela.aggregate_bindings
@@ -229,11 +290,7 @@ WHERE ab.active_binding_id IS NOT NULL
   AND (
       ab.state = 'deleting'
       OR (ab.state = 'suspended'
-          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1
-          AND NOT EXISTS (
-              SELECT 1 FROM vela.agent_requests r
-              WHERE r.binding_id = ab.active_binding_id AND r.status IN ('queued', 'admitted')
-          ))
+          AND COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at) < $1)
   )
 ORDER BY COALESCE(ab.last_activity_at, ab.suspended_at, ab.updated_at), ab.tenant_id, ab.agent_id, ab.aggregate_id
 LIMIT $2;

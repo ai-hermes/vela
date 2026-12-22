@@ -13,7 +13,7 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, origin, parent_request_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, origin, parent_request_id, runtime_state
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -47,6 +47,7 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.CancelAcceptedAt,
 		&i.Origin,
 		&i.ParentRequestID,
+		&i.RuntimeState,
 	)
 	return i, err
 }
@@ -185,7 +186,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 
 const listAdmitted = `-- name: ListAdmitted :many
 WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, batch.issued_at
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.runtime_state, batch.issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > $1::uuid
 ORDER BY r.id
@@ -229,6 +230,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 			&i.AggregateID,
 			&i.DispatchAttempts,
 			&i.DispatchNextAttemptAt,
+			&i.RuntimeState,
 			&i.IssuedAt,
 		); err != nil {
 			return nil, err
@@ -394,4 +396,34 @@ func (q *Queries) AggregateHasInFlight(ctx context.Context, arg AggregateHasInFl
 	var column bool
 	err := row.Scan(&column)
 	return column, err
+}
+
+const cancelAggregateRequests = `-- name: CancelAggregateRequests :execrows
+UPDATE vela.agent_requests
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = $4,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND status IN ('queued', 'admitted')
+  AND cancel_requested_at IS NULL
+`
+
+type CancelAggregateRequestsParams struct {
+	TenantID    string      `json:"tenant_id"`
+	AgentID     uuid.UUID   `json:"agent_id"`
+	AggregateID string      `json:"aggregate_id"`
+	Reason      pgtype.Text `json:"reason"`
+}
+
+func (q *Queries) CancelAggregateRequests(ctx context.Context, arg CancelAggregateRequestsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelAggregateRequests,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.Reason,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -156,7 +156,13 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		"binding_id", request.BindingID, "request_id", request.ID)
 	if dedicated {
 		logger = logger.With("aggregate_id", binding.AggregateID)
-		if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
+		if _, ok := d.Store.(AggregateFenceStore); ok {
+			if err := fenceDedicatedAggregate(ctx, d.Store, d.Resumer, request, binding, true); err != nil {
+				logger.Warn("aggregate fence before dispatch", "error", err)
+				d.recordError(ctx, message, request, "resume", fmt.Errorf("aggregate fence: %w", err))
+				return
+			}
+		} else if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
 			logger.Warn("resume dedicated actor before dispatch", "error", err)
 			d.recordError(ctx, message, request, "resume", fmt.Errorf("resume dedicated actor: %w", err))
 			return
@@ -223,6 +229,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 		d.recordError(ctx, message, request, "other", fmt.Errorf("record admission: %w", err))
 		return
+	}
+	if dedicated {
+		if touchErr := touchAggregateAfterSuccess(ctx, d.Store, request, binding); touchErr != nil {
+			logger.Warn("refresh aggregate activity after admission", "error", touchErr)
+		}
 	}
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
