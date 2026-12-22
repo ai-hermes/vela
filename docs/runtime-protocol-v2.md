@@ -413,7 +413,13 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 3. **`agent.asTool`（嵌套子 run）**仍用 `kind:"nested"` + `parentCallId`；内层工具再带 `agent`
    标明由哪个子 agent 产生。两种形态都用 `parentCallId` 链表达调用栈。
+4. **非 handoff 记录的 `parentCallId`**：handoff 之后由目标 agent 产生的普通工具（`kind:"model"`）
+   不因 handoff 改变 v1 语义——非嵌套调用的 `parentCallId` 仍为 `null`，由哪个 agent 产生只用 `agent`
+   表达；`parentCallId` 链只串联 handoff 记录之间（第 2 条）与 `kind:"nested"` 调用（第 3 条）（决策 M）。
 
+- **内置 adapter 不注入 agent**：`handoff` / `agentIdentity` 只能反映用户配置的 agent 图；内置 adapter
+  默认不得自行添加 agent 或 handoff（否则会改变租户 instructions 的作用范围）。仅用于 TCK / 演示的固定
+  拓扑必须由显式开关开启，且只在开启时声明这两项能力（决策 M）。
 - **边界**：v2 的 handoff 限定在**同一 submission / 同一 conversation / 同一 Actor**内，Vela 只观测、
   不编排。跨 Actor（跨框架、跨权限、跨沙箱）的多 agent 协作走 §4.5 `subagent_call`，由控制面编排；
   两者不混用。
@@ -728,6 +734,10 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
 - **L §7.2 `GET artifacts` 暂缓（2026-12-22）**：`GET` 上 `artifacts` 的来源语义随 Artifact 端点
   定义；此前不返回、不声明 `features.artifacts`，只对 `/input` result 与 `call_agent` 做校验与透传；
   模型自由文本不得被当作 Artifact 引用。
+- **M handoff 的来源与 `parentCallId`（2026-12-22）**：内置 adapter 默认单 agent、不声明
+  `handoff`/`agentIdentity`；演示/TCK 用的多 agent 拓扑只在显式开关下启用并声明能力（同
+  `VELA_DURABLE_PENDING` 模式）。handoff 后的普通工具 `parentCallId` 保持 v1 语义（非嵌套为 `null`），
+  产生者只用 `agent` 标识（§5）。TCK 组 7 不依赖具体 handoff 工具名，按 `kind:"handoff"` 识别。
 
 ### 需要拍板
 
