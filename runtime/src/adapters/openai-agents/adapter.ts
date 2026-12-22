@@ -77,6 +77,7 @@ import {
   applyTracingPolicy,
   resolveConfig,
   resolveDurablePending,
+  resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
@@ -241,7 +242,7 @@ interface ToolRuntime {
 }
 
 function toolNamesForConfig(config: ResolvedConfig): string[] {
-  const topology = agentTopologyFor(config.instructions);
+  const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   return [
     ...LOCAL_TOOL_NAMES,
     ...topology.agents.flatMap((spec) => spec.handoffs.map((target) => `transfer_to_${target}`)),
@@ -251,7 +252,7 @@ function toolNamesForConfig(config: ResolvedConfig): string[] {
 
 /** Stable digest of the adapter's run configuration (used unless a §7.3 config digest is echoed). */
 export function computeConfigDigest(config: ResolvedConfig): string {
-  const topology = agentTopologyFor(config.instructions);
+  const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   const payload = {
     agentName: topology.rootName,
     agents: topology.agents.map((spec) => ({
@@ -580,6 +581,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   const now = options.now ?? (() => Date.now());
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   const pendingEnabled = resolveDurablePending(options.durablePending, env);
+  const handoffDemo = resolveHandoffDemo(options.handoffDemo, env);
   const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
@@ -756,7 +758,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   }
 
   function makeLiveRun(submission: SubmissionRecord): LiveRun {
-    const topology = agentTopologyFor(config?.instructions ?? "");
+    const topology = agentTopologyFor(config?.instructions ?? "", config?.handoffDemo === true);
     const agentIdentities = agentIdentitiesFor(topology);
     const agentParentCallId = new Map<string, string | null>();
     for (const spec of topology.agents) agentParentCallId.set(spec.name, null);
@@ -926,7 +928,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
     const cfg = config!;
-    const topology = agentTopologyFor(cfg.instructions);
+    const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {
       const tools = buildToolsForAgent(run, store, spec.name, runtime);
@@ -1278,7 +1280,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     run.livePending.delete(captured.callId);
     const resolvedName = agentName ?? run.toolAgents.get(captured.callId) ?? run.currentAgent;
     const identity = captured.agent ?? identityForAgent(run, resolvedName);
-    const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
+    // Decision M: non-nested model tools keep v1 parentCallId semantics (null); the producing
+    // agent is expressed only by `agent`, while handoff records chain to the previous handoff.
+    const parentCallId = null;
     const record = boundToolCallRecord({
       callId: captured.callId,
       name: captured.name,
@@ -1543,7 +1547,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const agentName = item.agent?.name ?? run.currentAgent;
       run.toolAgents.set(raw.callId, agentName);
       const identity = identityForAgent(run, agentName);
-      const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
+      const parentCallId = null;
       const existing = run.tools.get(raw.callId);
       const args = normalizeCallAgentToolArguments(raw.name, parseArguments(raw.arguments));
       const info: InterruptionInfo = {
@@ -2333,8 +2337,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           // for runs checkpointed at a turn/tool boundary; otherwise `wake` degrades). Tool side
           // effects remain at-least-once.
           durableResume: true,
-          handoff: "live+history",
-          agentIdentity: "live+history",
+          ...(handoffDemo
+            ? { handoff: "live+history" as const, agentIdentity: "live+history" as const }
+            : {}),
           runUsage: "final",
           configRevision: "echo",
           ...(pendingEnabled

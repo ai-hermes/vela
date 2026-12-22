@@ -44,11 +44,17 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     cancel: "cooperative",
     suspend: true,
     durableResume: true,
-    handoff: "live+history",
-    agentIdentity: "live+history",
     runUsage: "final",
     configRevision: "echo",
   });
+  assert.equal("handoff" in caps.features, false);
+  assert.equal("agentIdentity" in caps.features, false);
+
+  const demo = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m", env: { VELA_HANDOFF_DEMO: "1" },
+  });
+  assert.equal(demo.capabilities().features.handoff, "live+history");
+  assert.equal(demo.capabilities().features.agentIdentity, "live+history");
 });
 
 test("capabilities declare pending features only when durable pending is enabled", () => {

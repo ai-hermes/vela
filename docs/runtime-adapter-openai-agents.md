@@ -1,6 +1,6 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity + §7.2 artifacts 校验/透传 + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5，组 8 artifacts 校验/透传子用例实际执行）已实现**
+状态：**Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity（显式 `VELA_HANDOFF_DEMO=1` 开启；默认单 agent 不声明） + §7.2 artifacts 校验/透传 + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5，组 8 artifacts 校验/透传子用例实际执行）已实现**
 （`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，Phase 1 spike 见
 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57，
 usage/config 见 §7 / PR #62，durable pending 见 `docs/runtime-durable-pending.md` §3 / §0.11）。
@@ -50,7 +50,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 - `tools.ts`：`read/write/edit/bash`（zod schema + 工具 sink + replay guard），其中 `read/write/edit` 限在会话 workspace 内、`bash` 用白名单环境且有默认/上限超时（见 §0.10）；
 - `adapter.ts`：`createOpenAIHarnessAdapter`（生命周期/提交/进度/恢复/durable pending）；
 - `pending.ts` / `pending-tools.ts`：single-checkpoint 类型与持久化辅助、`call_agent` / `wait_for_event` 中立 park 工具；
-- `handoff.ts`：固定 in-submission 多 agent 拓扑（`vela → research → reviewer`）、`AgentIdentity` 与 ≤512 字 `instructionsSummary` 生成；
+- `handoff.ts`：显式开关下的固定 in-submission 多 agent 演示拓扑（`vela → research → reviewer`）、`AgentIdentity` 与 ≤512 字 `instructionsSummary` 生成；默认单 agent；
 - `server.ts`：自包含 HTTP server + 鉴权（spike 专用，不改共享 `src/server.ts`）；
 - `index.ts`：导出。
 
@@ -103,25 +103,25 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
     "cancel": "cooperative",
     "suspend": true,
     "durableResume": true,
-    "handoff": "live+history",
-    "agentIdentity": "live+history",
     "runUsage": "final",
     "configRevision": "echo"
   }
 }
 ```
 
-上表是**默认关闭/未设置** `VELA_DURABLE_PENDING` 时的形状（等待控制面 4.3/4.4b–d 就绪前的安全
-默认）。`handoff:"live+history"` 与 `agentIdentity:"live+history"` 是实测能力，不受
-`VELA_DURABLE_PENDING` 影响（始终声明，TCK 组 7 覆盖）：每次 run 构造固定拓扑
-`vela → research → reviewer`（SDK `handoff()` 工具 `transfer_to_research` / `transfer_to_reviewer`），
-`RunHandoffCallItem`/`RunHandoffOutputItem` 映射为 `kind:"handoff"` 记录，工具与 progress 的
-`tools[]` 均携带产生者 `agent`；`agent.id`/`name` 为框架 agent name（决策 E，不加 harness 前缀），
-`handoffFrom` 为来源 agent name，`instructionsSummary` 为规范化并截断到 ≤512 字符的摘要（绝非完整
-instructions）。`parentCallId`：首条 handoff 为 `null`，后续 handoff 指向同 submission 的上一条
-handoff callId；handoff 后目标 agent 产生的工具记录 `parentCallId` 指向带它进入的 handoff callId。
-`kind`/`parentCallId`/`agent` 经 `/tools` 分页与进程重启持久保留；handoff 输出也是 checkpoint 边界，
-durable pending 开启时随 `RunState` 一起恢复当前 agent 与 parent 链。显式开启（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `durablePending: true`）时，
+上表是**默认关闭/未设置** `VELA_DURABLE_PENDING` 且未开启 handoff 演示开关时的形状（等待控制面
+4.3/4.4b–d 就绪前的安全默认）。按决策 M，内置 adapter 默认单 agent，使用租户配置的 instructions，
+不注入额外 agent，也不声明 `handoff`/`agentIdentity`。显式设置 `VELA_HANDOFF_DEMO=1|true|yes|on`
+（或 `handoffDemo: true`）时才启用固定演示拓扑 `vela → research → reviewer`（SDK `handoff()` 工具
+`transfer_to_research` / `transfer_to_reviewer`），声明 `handoff:"live+history"` 与
+`agentIdentity:"live+history"`（TCK 组 7 在该模式下执行）：`RunHandoffCallItem`/`RunHandoffOutputItem`
+映射为 `kind:"handoff"` 记录，记录与 progress `tools[]` 携带目标 `agent`；`agent.id`/`name` 为框架
+agent name（决策 E，不加 harness 前缀），`handoffFrom` 为来源 agent name，`instructionsSummary` 为
+规范化并截断到 ≤512 字符的摘要（绝非完整 instructions）。`parentCallId`：首条 handoff 为 `null`，
+后续 handoff 指向同 submission 的上一条 handoff callId；handoff 后目标 agent 产生的**非嵌套**普通工具
+保持 v1 语义 `parentCallId:null`，产生者只用 `agent` 表示（决策 M）；`kind`/`parentCallId`/`agent`
+经 `/tools` 分页与进程重启持久保留；handoff 输出也是 checkpoint 边界，durable pending 开启时随
+`RunState` 一起恢复当前 agent。显式开启（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `durablePending: true`）时，
 `/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，
 `input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5
 在这种模式下通过，组 8 的 artifacts 校验/透传子用例实际执行，组 6 按 `inputInjection` absent 校验其诚实拒绝。
@@ -141,7 +141,7 @@ durable pending 开启时随 `RunState` 一起恢复当前 agent 与 parent 链�
 
 **已完成（Phase 1 + Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity + §7.2 artifacts 校验/透传，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）、config 持久化回显与 §7.2 artifacts（仅在 durable pending 开启时生效的校验/透传：`/input kind:"result"` 严格校验并把引用交给模型，`call_agent` 宽容校验并丢弃额外条目字段；按决策 L，不声明 `features.artifacts`、`GET` 永不返回 `artifacts`、不持久化聚合、不解析模型自由文本；仅引用）。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
-**已完成补充（handoff/agentIdentity，实测）**：固定 `vela → research → reviewer` 多 agent 拓扑与 `handoff.ts`；`RunHandoffCallItem`/`RunHandoffOutputItem` → `kind:"handoff"` 记录（`agent`/`handoffFrom`/`parentCallId` 链、≤512 字 `instructionsSummary`）；目标 agent 的工具记录与 progress `tools[]` 带 `agent` 与 handoff `parentCallId`；`/tools` 分页与重启持久化；handoff 输出 checkpoint 边界与 durable pending 恢复；TCK 组 7 通过（`runtime/test/openai-agents-handoff.test.ts`）。
+**已完成补充（handoff/agentIdentity，显式开关下实测）**：`VELA_HANDOFF_DEMO=1` 时启用固定 `vela → research → reviewer` 演示拓扑与 `handoff.ts`；`RunHandoffCallItem`/`RunHandoffOutputItem` → `kind:"handoff"` 记录（`agent`/`handoffFrom`/`parentCallId` 链、≤512 字 `instructionsSummary`）；目标 agent 的非嵌套工具记录与 progress `tools[]` 带 `agent` 且 `parentCallId:null`（决策 M）；`/tools` 分页与重启持久化；handoff 输出 checkpoint 边界与 durable pending 恢复；TCK 组 7 在 `VELA_HANDOFF_DEMO=1` 下通过。默认关闭时不声明这两项能力且只构造配置的单 agent。
 
 **未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；自定义多 agent 图；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）。approval/subagent/event 已实现并在显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭，能力仅在开启时声明）。
 **运行中消息注入未实现**：`inputInjection` 不声明（absent），`kind:"message"` 返回 `400`
@@ -430,7 +430,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 - **Responses vs Chat Completions**：默认 Responses（决策 G），Chat Completions 为显式降级项；mock e2e 用后者（§0.7）。
 - **thinking**：SDK 无独立 `RunReasoningItem` 文本入口的统一保证；归一化流事件 `response.reasoning_summary_text.delta` 与 `reasoning_item` 可提取，**仅 reasoning 模型有**，否则为空（不伪造）。
 - **nested（agent.asTool）**：本 spike **未实现**，capabilities `nestedToolCalls:false`；非 handoff 顶层工具 `parentCallId` 为 `null`。
-- **handoff**：**已实现**（capabilities `handoff:"live+history"` / `agentIdentity:"live+history"`）；SDK `RunHandoffCallItem`/`RunHandoffOutputItem` 映射为 `kind:"handoff"` 记录（目标 `agent` + `handoffFrom` + `parentCallId` 链 + ≤512 字 `instructionsSummary`），目标 agent 的后续工具记录/进度带 `agent` 并以 handoff callId 为 `parentCallId`；固定拓扑 `vela → research → reviewer`；详见 §4.2。
+- **handoff**：默认单 agent 不声明；显式 `VELA_HANDOFF_DEMO=1` 时声明 `handoff:"live+history"` / `agentIdentity:"live+history"`。SDK `RunHandoffCallItem`/`RunHandoffOutputItem` 映射为 `kind:"handoff"` 记录（目标 `agent` + `handoffFrom` + handoff `parentCallId` 链 + ≤512 字 `instructionsSummary`），目标 agent 的后续**非嵌套**工具记录/进度带 `agent` 且 `parentCallId:null`（决策 M）；演示拓扑 `vela → research → reviewer`；详见 §4.2。
 - **cancel**：`AbortController` 实测可 abort（`cancelled===true`）；v2 `POST /submissions/:id/cancel` 已接入，capabilities `cancel:"cooperative"`，终态 `unanswered` + `reason:"aborted"`（关停/close 使用不同的 `shutdown` reason，不冒充用户取消）。
 - **suspend / durableResume**：`prepareSleep` 在无 in-flight run（或 durable pending 开启时全部为纯 `waiting` pending）时成功；`running` / `ready_to_resume` / `resuming` / 恢复中返回 409。`wake`/启动恢复持久化 `running`、`ready_to_resume` 与崩溃遗留的 `resuming`；`RunState` **无法 resume 已完成的 run**，恢复失败在开关关闭时降级为 `interrupted`+reason、开启时降级为 `unanswered`+reason。`durableResume:true`（best-effort）。
 - **tracing**：全局 `setTraceProcessors([])` + `setTracingDisabled(true)`，RunConfig 双保险；**不外发**。
@@ -449,7 +449,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `callId` | `RunToolCallItem.rawItem.callId`（模型工具调用 id；`agent.asTool` 外层同） |
 | `name` | `rawItem.name`（+ `rawItem.namespace` 进 `details`） |
 | `kind` | 顶层 function/tool call = `model`；`agent.asTool` 内层子 run 的工具 = `nested`；SDK handoff = `handoff` |
-| `parentCallId` | 嵌套：外层 agent tool 的 `callId`；handoff 记录：上一条 handoff 的 `callId`（首个 `null`）；handoff 后目标 agent 的工具：带它进入的 handoff `callId`（实现上按调用栈维护） |
+| `parentCallId` | 嵌套：外层 agent tool 的 `callId`；handoff 记录：上一条 handoff 的 `callId`（首个 `null`）；handoff 后目标 agent 的普通非嵌套工具保持 v1 语义 `null`（产生者由 `agent` 表示，决策 M） |
 | `agent` | `RunHandoffCallItem.agent` / `RunHandoffOutputItem.sourceAgent`/`targetAgent` / `RunToolCallItem.agent`；`{id,name,handoffFrom,instructionsSummary}`，`id`/`name` 为框架 agent name，摘要 ≤512 字 |
 | `status` | `rawItem.status`：`in_progress`→`running`、`completed`→`done`、`incomplete`→`error`（待验证） |
 | `isError`/`error` | 由 exception / `errorFunction` / `ToolTimeoutError` / guardrail tripwire 推断 |
@@ -473,7 +473,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
   每个工具记录 `kind:"nested"`、`parentCallId=A`。SDK 的
   `agentToolInvocation.toolCallId`/`runContext.toolInput` 帮助建立关联，但它
   **不进 RunState**，恢复后需靠调用栈重放重建。
-- **handoff（已实现，v2 §5）**：固定拓扑 `vela → research → reviewer`，模型看到
+- **handoff（显式 `VELA_HANDOFF_DEMO=1` 时已实现，v2 §5）**：演示拓扑 `vela → research → reviewer`，模型看到
   `transfer_to_research` / `transfer_to_reviewer` 工具。SDK 发出 `RunHandoffCallItem`
   （`rawItem.callId/name/arguments`，`agent` = source）后执行交接并发出
   `RunHandoffOutputItem`（`rawItem.callId/name/output`，`sourceAgent`/`targetAgent`）。
@@ -481,11 +481,11 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
   handoff call/output，`parentCallId` 为同 submission 上一条 handoff 的 callId（首个 `null`），
   `agent` 为**目标** agent 身份（`id`/`name` = 框架 agent name，`handoffFrom` = source name，
   `instructionsSummary` = 规范化截断到 ≤512 字符的摘要，不落完整 instructions）。随后目标 agent
-  的工具记录（及 progress `tools[]`）以带它进入的 handoff callId 为 `parentCallId`，并携带同一
+  的普通非嵌套工具记录（及 progress `tools[]`）保持 `parentCallId:null`（决策 M），只携带同一
   `agent` 身份；handoff 自身在 live progress 中先以 `kind:"handoff"` + 目标 `agent` 显示为
   `running`，输出后转 `done` 并落盘。handoff 输出是 checkpoint 边界；`RunState` 恢复后按
-  `restored.currentAgent` 与已落盘 handoff 记录重建当前 agent / parent 链。当前限制：拓扑固定、
-  不支持自定义 agent 图或 `agent.asTool`，不承诺跨 harness handoff 迁移。
+  `restored.currentAgent` 与已落盘 handoff 记录重建当前 agent / handoff 链。当前限制：演示拓扑
+  固定且仅显式开关开启，不支持自定义 agent 图或 `agent.asTool`，不承诺跨 harness handoff 迁移。
 
 ### 4.3 retained 存储位置
 
@@ -555,8 +555,8 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"`；close 走 `shutdown` |
 | `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。**不做运行时设备自检**；持久性依赖 ActorTemplate `runtime-openai-v9` durableDir + `VELA_STATE_DIR`。设计稿 Q4 仍为「待确认」，更新留给 doc owner（与实现声明的已知文档冲突） |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级（开关关闭 `interrupted`+reason；开启 `unanswered`+reason），工具 at-least-once |
-| `handoff` | `"live+history"` | 固定拓扑 `vela → research → reviewer`；SDK handoff call/output → `kind:"handoff"` 记录 + `parentCallId` 链 + 目标 `agent`；live progress 与 `/tools` 均暴露；TCK 组 7 覆盖（始终声明） |
-| `agentIdentity` | `"live+history"` | 工具记录、handoff 记录与 progress `tools[]` 均带 `agent`（`id`/`name`/`handoffFrom`/≤512 字 `instructionsSummary`）；重启后保留；TCK 组 7 覆盖（始终声明） |
+| `handoff` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 演示拓扑 `vela → research → reviewer`；SDK handoff call/output → `kind:"handoff"` 记录 + handoff `parentCallId` 链 + 目标 `agent`；普通工具 `parentCallId:null`；live progress 与 `/tools` 均暴露；TCK 组 7 在开关开启态覆盖 |
+| `agentIdentity` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 工具记录、handoff 记录与 progress `tools[]` 均带 `agent`（`id`/`name`/`handoffFrom`/≤512 字 `instructionsSummary`）；重启后保留；TCK 组 7 在开关开启态覆盖 |
 | `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
 | `artifacts` | 始终缺失（决策 L 暂缓） | 不声明能力位，`GET /submissions/:id` 永不返回 `artifacts`；仅在 `VELA_DURABLE_PENDING=1` 时做 §7.2 校验与透传：`/input kind:"result"` 严格校验（列表 ≤64、单条序列化 ≤2 KiB、uri 必填、未知字段 400）并把引用交给模型，`call_agent` 参数按 §4.5 schema 宽容校验（额外条目字段丢弃，不导致工具失败）；不持久化聚合，不解析模型自由文本 |
 | `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |
@@ -565,8 +565,9 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `eventWaits` | 开启时 `true`；关闭时缺失 | 同上；`wait_for_event` 工具仅开启时注册 |
 
 **仅显式开启时声明（TCK 组 3–5 通过）**：`approvals:"live+decisions"` / `subagentCalls:true` /
-`eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**始终声明（实测，TCK 组 7）**：
-`handoff:"live+history"`、`agentIdentity:"live+history"`。**总是缺失**（不声明）：
+`eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**仅显式开启
+`VELA_HANDOFF_DEMO=1` 时声明（TCK 组 7 在该模式下通过）**：`handoff:"live+history"`、
+`agentIdentity:"live+history"`；默认单 agent 时省略。**总是缺失**（不声明）：
 `artifacts`（决策 L 暂缓；组 8 artifacts 校验/透传子用例实际执行但不断言能力位）、
 `inputInjection`（SDK 0.24.0 无原生命中排队语义，`RunState.addInput` 仅适用于恢复态；未实现即
 不声明，TCK 组 6 验证其诚实降级与 `400`/`501` 拒绝）、hosted tool 内部细节、嵌套调用、
@@ -604,7 +605,7 @@ mid-model-call 的确定性 checkpoint、exactly-once 副作用。
 | **0 spike** | 最小 `Runner.run` → `POST /submissions`；`Runner.run(...,{stream:true})` → progress SSE；`/capabilities` 诚实声明。 | 用确定性/可注入模型跑通 submit→running→terminal→`answer`；无真实凭证也能本地测试；capabilities 与实际一致。 | **已完成**（mock Chat Completions） |
 | **1 工具历史** | 自定义 `TracingProcessor` + `RunItem` 映射 → adapter 持久层 → `GET /submissions/:id/tools`（分页 `cursor`）。 | 进程重启/刷新后历史可查；`callId/name/status/output/durationMs` 正确；nested/handoff `parentCallId` 语义有测试。 | **已完成（模型工具 + handoff）**；未用 TraceProcessor，改用工具 sink；handoff `parentCallId`/`agent` 已实现并有测试；nested 未实现 |
 | **2 session/恢复** | adapter 自管历史 + `RunState` checkpoint；`/prepare-sleep`（无 in-flight 才成功）、`wake` resume + 安全降级、幂等去重表、存储抽象。 | 中断后恢复同一 run；崩溃后同 `requestId` 幂等重放；无重复外部副作用（replay guard）；`409` 守卫。 | **已完成（file 后端）**：历史自管、checkpoint 恢复、降级、幂等、replay guard、存储抽象（§0.9）；**外部 PG 未做** |
-| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 部分：cancel 已接入（v2 §3 / #57）；approval/subagent/event 已实现，显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭）；**handoff/agentIdentity 已实现并通过 TCK 组 7**；guardrails 未开始 |
+| **3 handoff/guardrails/approvals** | handoff 映射 + guardrail `diagnostics`；接入协议 v2（approval 载荷 / cancel）后打通审批。 | 多 agent 图 parentCallId 正确；tripwire 呈现为 error/diagnostics；审批决策可经中立协议往返。 | 部分：cancel 已接入（v2 §3 / #57）；approval/subagent/event 已实现，显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭）；**handoff/agentIdentity 在显式 `VELA_HANDOFF_DEMO=1` 下实现并通过 TCK 组 7**；guardrails 未开始 |
 | **4 生产化** | provider 兼容（Responses vs Chat Completions）、egress/Secret、tracing 内部化、并发/容量、指标/审计、control-plane 集成。 | egress 精确 SNI + Secret 注入；tracing 不出 OpenAI；并发/hosted tool 边界有文档；控制面 `GET /v1/requests/:id/tools` 端到端。 | 部分：tracing 已禁用；外部 PG/control-plane 未做 |
 
 **下一阶段建议**：

@@ -30,6 +30,12 @@ import {
 } from "../lib/flow.mjs";
 
 const SUBTEST_OPTIONS = { timeout: 35000 };
+const NON_HANDOFF_TOOLS = new Set(["read", "write", "edit", "bash", "call_agent", "wait_for_event"]);
+
+/** Handoff tools are identified by the offered set, not by a framework-specific name prefix. */
+function offeredHandoffTools(names, exclude = "") {
+  return names.filter((name) => name !== exclude && !NON_HANDOFF_TOOLS.has(name));
+}
 
 function advertises(value) {
   return value === true || value === "live" || value === "history" || value === "live+history";
@@ -40,7 +46,8 @@ function advertisesLive(value) {
 }
 
 async function runGroup7(t, adapter) {
-  const runtime = await startRuntime(adapter);
+  // Decision M: the demo multi-agent topology is explicitly enabled for group 7.
+  const runtime = await startRuntime(adapter, { env: { VELA_HANDOFF_DEMO: "1" } });
   const { client, mock } = runtime;
   const expectedHarness = runtime.harness ?? adapter;
   const sub = (name, fn) => t.test(name, SUBTEST_OPTIONS, fn);
@@ -130,10 +137,11 @@ async function runGroup7(t, adapter) {
           };
         }
         if (step === 2) {
-          handoff1Name = names.find((name) => name.startsWith("transfer_to_")) ?? "";
+          const candidates = offeredHandoffTools(names);
+          handoff1Name = candidates[0] ?? "";
           assert.ok(
             handoff1Name,
-            `adapter advertises handoff but offered no transfer_to_* tool: ${names.join(",")}`,
+            `adapter advertises handoff but offered no handoff tool: ${names.join(",")}`,
           );
           return {
             toolCalls: [{ id: handoff1Id, name: handoff1Name, arguments: {} }],
@@ -141,7 +149,7 @@ async function runGroup7(t, adapter) {
           };
         }
         if (step === 3) {
-          const second = names.find((name) => name.startsWith("transfer_to_") && name !== handoff1Name);
+          const second = offeredHandoffTools(names, handoff1Name)[0];
           if (second) {
             usedSecondHandoff = true;
             return {
@@ -237,8 +245,8 @@ async function runGroup7(t, adapter) {
       assert.equal(targetRecord.kind, "model");
       assert.equal(
         targetRecord.parentCallId,
-        lastHandoff.callId,
-        "tools produced by the handed-off agent must chain from its handoff callId",
+        null,
+        "decision M: non-nested tools produced after handoff keep parentCallId null",
       );
       assertAgentIdentity(targetRecord.agent, "target tool agent");
       assert.equal(targetRecord.agent.id, lastHandoff.agent.id, "tool must carry the producing agent identity");
@@ -256,7 +264,7 @@ async function runGroup7(t, adapter) {
       assert.equal(liveTargetTool.kind, "model");
       assertAgentIdentity(liveTargetTool.agent, "live target tool agent");
       assert.equal(liveTargetTool.agent.id, targetRecord.agent.id);
-      assert.equal(liveTargetTool.parentCallId, lastHandoff.callId);
+      assert.equal(liveTargetTool.parentCallId, null);
 
       // Pagination passes handoff records and agent identity through unchanged.
       if (features.toolCallPagination === true) {

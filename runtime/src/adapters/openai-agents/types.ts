@@ -72,6 +72,12 @@ export interface OpenAIAdapterOptions {
   /** Durable pending switch (env `VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending?: boolean;
   /**
+   * Explicit opt-in for the built-in multi-agent handoff demo topology (env `VELA_HANDOFF_DEMO`).
+   * Default off: single agent using configured instructions, no injected agents, and
+   * `handoff`/`agentIdentity` are not declared.
+   */
+  handoffDemo?: boolean;
+  /**
    * Test/fault-injection seam awaited before an `/input`-scheduled resume claims the checkpoint.
    * @internal
    */

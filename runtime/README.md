@@ -119,14 +119,15 @@ own `capabilities`. Selecting an unknown value fails at startup. `openai-agents`
 dynamic `import()` so the module is **not** a compile-time dependency: if it is absent or does not
 export the factory, startup fails with a clear error instead of a build failure.
 
-`openai-agents` always declares the measured v2 handoff/agent-identity capabilities
-(`handoff:"live+history"`, `agentIdentity:"live+history"`): each run builds the fixed in-submission
-topology `vela → research → reviewer`, records SDK handoff call/output items as `kind:"handoff"`
-tool records with a `parentCallId` chain and target `agent` identity (`instructionsSummary` bounded
-to ≤512 chars, never full instructions), and attaches the producing `agent` to subsequent tool
-records and progress `tools[]`. `pi-durable` currently has a single agent with no framework handoff
-tool or sub-conversation orchestration, so it does not declare `handoff`/`agentIdentity`
-(absent/false; TCK group 7 verifies the honest absence and skips).
+`openai-agents` defaults to a single agent using the tenant-configured instructions and does not
+declare `handoff`/`agentIdentity` (decision M). Setting `VELA_HANDOFF_DEMO=1` (or
+`handoffDemo: true`) explicitly enables the fixed demo topology `vela → research → reviewer` and
+declares `handoff:"live+history"` / `agentIdentity:"live+history"`: SDK handoff call/output items
+become `kind:"handoff"` tool records chained by `parentCallId` with target `agent` identity
+(`instructionsSummary` ≤512 chars, never full instructions); subsequent non-nested model tools keep
+v1 `parentCallId:null` and carry the producing `agent` only. `pi-durable` currently has a single
+agent with no framework handoff tool or sub-conversation orchestration, so it does not declare
+`handoff`/`agentIdentity` (absent/false; TCK group 7 verifies the honest absence and skips).
 
 ### The adapter seam (`src/harness/adapter.ts`)
 

@@ -71,6 +71,7 @@ test("handoff call/output items map to kind:handoff records with agent identity 
     api: "chat_completions" as const,
     workspaceRoot,
     stateRoot,
+    handoffDemo: true,
   };
   const adapter = createOpenAIHarnessAdapter(options);
   try {
@@ -108,7 +109,7 @@ test("handoff call/output items map to kind:handoff records with agent identity 
 
     assert.equal(bash.callId, "call_review_bash");
     assert.equal(bash.kind, "model");
-    assert.equal(bash.parentCallId, "call_h2");
+    assert.equal(bash.parentCallId, null, "decision M: non-nested model tools keep parentCallId null");
     assert.equal(bash.agent?.id, "reviewer");
     assert.equal(bash.agent?.handoffFrom, "research");
     assert.equal(bash.arguments.command, "echo reviewer-ok");
@@ -123,7 +124,7 @@ test("handoff call/output items map to kind:handoff records with agent identity 
     );
     assert.ok(liveReviewerTool, "handoff target tool must carry its agent in progress");
     assert.equal(liveReviewerTool.kind, "model");
-    assert.equal(liveReviewerTool.parentCallId, "call_h2");
+    assert.equal(liveReviewerTool.parentCallId, null);
 
     // Pagination passes handoff records and agent fields through unchanged.
     const page1 = await adapter.toolCalls(submissionId, 1);
@@ -157,7 +158,7 @@ test("summarizeInstructions bounds long text and handoff summaries never expose 
   const summary = summarizeInstructions(long);
   assert.equal([...summary].length, AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS);
   assert.notEqual(summary, long);
-  const topology = agentTopologyFor("primary");
+  const topology = agentTopologyFor("primary", true);
   const root = topology.agents.find((agent) => agent.name === "vela")!;
   assert.ok([...root.summary].length <= AGENT_INSTRUCTIONS_SUMMARY_MAX_CHARS);
   assert.notEqual(root.summary, root.instructions);
@@ -202,6 +203,49 @@ test("config digest covers the handoff agent topology", () => {
   assert.notEqual(digest, computeConfigDigest({ ...config, instructions: "different" }));
 });
 
+test("default single-agent mode injects no handoff agents and omits handoff/agentIdentity capabilities", async () => {
+  const mock = await createMockModelServer(() => ({ text: "single-agent ok" }));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-single-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-single-state-"));
+  const options = {
+    baseURL: mock.url,
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions" as const,
+    workspaceRoot,
+    stateRoot,
+    instructions: "TENANT CUSTOM INSTRUCTIONS",
+  };
+  const adapter = createOpenAIHarnessAdapter(options);
+  try {
+    const caps = adapter.capabilities().features;
+    assert.equal(caps.handoff, undefined);
+    assert.equal(caps.agentIdentity, undefined);
+    await adapter.open();
+    const { submissionId } = await adapter.submit("req-single", "hello");
+    const deadline = Date.now() + 10000;
+    let status = await adapter.status(submissionId);
+    while (status.status !== "done" && Date.now() < deadline) {
+      await delay(20);
+      status = await adapter.status(submissionId);
+    }
+    assert.equal(status.status, "done");
+    assert.equal(mock.calls.length, 1);
+    const messages = (mock.calls[0]?.body?.messages ?? []) as Array<{ role?: string; content?: unknown }>;
+    assert.equal(messages[0]?.role, "system");
+    assert.match(String(messages[0]?.content ?? ""), /TENANT CUSTOM INSTRUCTIONS/);
+    const offered = toolNames(mock.calls[0]!);
+    assert.ok(!offered.some((name) => name.startsWith("transfer_to_")), `unexpected handoff tools: ${offered.join(",")}`);
+    const tools = (await adapter.toolCalls(submissionId, 50)).tools;
+    assert.equal(tools.length, 0);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
 test("handoff survives durable pending checkpoint, sleep/wake and /input resume", async () => {
   let step = 0;
   let handoffName = "";
@@ -231,6 +275,7 @@ test("handoff survives durable pending checkpoint, sleep/wake and /input resume"
     workspaceRoot,
     stateRoot,
     durablePending: true,
+    handoffDemo: true,
   });
   try {
     await adapter.open();
@@ -285,7 +330,7 @@ test("handoff survives durable pending checkpoint, sleep/wake and /input resume"
     const subagent = tools.find((tool) => tool.callId === "call_pending_sub");
     assert.ok(subagent);
     assert.equal(subagent.kind, "model");
-    assert.equal(subagent.parentCallId, "call_pending_h1");
+    assert.equal(subagent.parentCallId, null, "decision M: non-nested model tools keep parentCallId null");
     assert.equal(subagent.agent?.id, "research");
     assert.equal(subagent.agent?.handoffFrom, "vela");
   } finally {

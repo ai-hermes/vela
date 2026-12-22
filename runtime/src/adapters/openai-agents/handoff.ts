@@ -66,23 +66,31 @@ export function summarizeInstructions(
   return `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
-/** Build the fixed multi-agent topology for one run from the configured primary instructions. */
-export function agentTopologyFor(rootInstructions: string): AgentTopology {
+/**
+ * Build the agent topology for one run. Default (decision M) is a single root agent using the
+ * tenant-configured instructions, with no injected agents/handoffs. The fixed demo graph
+ * `vela -> research -> reviewer` is only created when the explicit handoff demo switch is on.
+ */
+export function agentTopologyFor(rootInstructions: string, handoffDemo = false): AgentTopology {
   const normalizedRoot = rootInstructions.replace(/\s+/g, " ").trim();
   const rootSummaryBase = summarizeInstructions(normalizedRoot);
   // Keep the summary distinct from the full instructions even when the configured text is short.
   const rootSummary = rootSummaryBase === ""
     ? ""
     : summarizeInstructions(`Primary agent: ${normalizedRoot}`);
+  const root: AgentSpec = {
+    name: ROOT_AGENT_NAME,
+    instructions: rootInstructions,
+    summary: rootSummary,
+    handoffs: handoffDemo ? ["research"] : [],
+  };
+  if (!handoffDemo) {
+    return { rootName: ROOT_AGENT_NAME, agents: [root] };
+  }
   return {
     rootName: ROOT_AGENT_NAME,
     agents: [
-      {
-        name: ROOT_AGENT_NAME,
-        instructions: rootInstructions,
-        summary: rootSummary,
-        handoffs: ["research"],
-      },
+      root,
       {
         name: "research",
         instructions: RESEARCH_INSTRUCTIONS,
