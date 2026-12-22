@@ -99,6 +99,32 @@ func (q *Queries) RetryWaitDelivery(ctx context.Context, arg RetryWaitDeliveryPa
 	return result.RowsAffected(), nil
 }
 
+const retryWaitConflict = `-- name: RetryWaitConflict :execrows
+UPDATE vela.request_waits
+SET state = 'resolved',
+    next_attempt_at = $3,
+    last_error = $4,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+`
+
+type RetryWaitConflictParams struct {
+	ID            uuid.UUID          `json:"id"`
+	ClaimGen      int64              `json:"claim_gen"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+	LastError     pgtype.Text        `json:"last_error"`
+}
+
+func (q *Queries) RetryWaitConflict(ctx context.Context, arg RetryWaitConflictParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryWaitConflict, arg.ID, arg.ClaimGen, arg.NextAttemptAt, arg.LastError)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const voidWaitDelivery = `-- name: VoidWaitDelivery :one
 UPDATE vela.request_waits
 SET state = 'void',

@@ -338,6 +338,9 @@ func (s *loopDeliveryStore) AcceptWait(context.Context, uuid.UUID, int64) (bool,
 func (s *loopDeliveryStore) RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
 	return false, nil
 }
+func (s *loopDeliveryStore) RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
+	return false, nil
+}
 func (s *loopDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {
 	return false, nil
 }
@@ -393,6 +396,9 @@ func (s *metricDeliveryStore) AcceptWait(context.Context, uuid.UUID, int64) (boo
 	return true, nil
 }
 func (s *metricDeliveryStore) RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
+	return false, nil
+}
+func (s *metricDeliveryStore) RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error) {
 	return false, nil
 }
 func (s *metricDeliveryStore) VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error) {

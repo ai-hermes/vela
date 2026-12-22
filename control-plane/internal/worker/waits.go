@@ -193,6 +193,7 @@ type WaitDeliveryStore interface {
 	ClaimDueWaits(context.Context, string, time.Duration, int) ([]domain.WaitClaim, error)
 	AcceptWait(context.Context, uuid.UUID, int64) (bool, error)
 	RetryWaitDelivery(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
+	RetryWaitConflict(context.Context, uuid.UUID, int64, time.Time, string) (bool, error)
 	VoidWaitDelivery(context.Context, uuid.UUID, int64, string, string) (bool, error)
 	ClearWaitDelivery(context.Context, uuid.UUID, int64, string) (bool, error)
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
@@ -380,11 +381,12 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	}
 	if errors.Is(err, actor.ErrInputConflict) {
 		// 409 is unproven: keep retrying with capped backoff until the target
-		// disappears or the request/wait is cancelled or terminal. Do not void
-		// or cancel the request merely because of max delivery attempts.
+		// disappears or the request/wait is cancelled or terminal. Conflicts do
+		// not increment delivery_attempts, so the pre-delivery lease-reclaim cap
+		// check can never void/cancel a healthy request merely due to 409s.
 		attempts := wait.DeliveryAttempts + 1
 		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
-		written, retryErr := d.Store.RetryWaitDelivery(ctx, wait.ID, claim.ClaimGen, next, err.Error())
+		written, retryErr := d.Store.RetryWaitConflict(ctx, wait.ID, claim.ClaimGen, next, err.Error())
 		if retryErr != nil {
 			logger.Error("record wait conflict retry", "claim_gen", claim.ClaimGen, "error", retryErr)
 			return
@@ -394,8 +396,8 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 			return
 		}
 		logger.Warn("wait input conflict unresolved; retrying", "claim_gen", claim.ClaimGen,
-			"attempts", attempts, "next_attempt_at", next, "error", err)
-		d.auditDelivery(wait, "retry", attempts, audit.ResultFailure)
+			"delivery_attempts", wait.DeliveryAttempts, "next_attempt_at", next, "error", err)
+		d.auditDelivery(wait, "retry", wait.DeliveryAttempts, audit.ResultFailure)
 		metrics.IncWaitDelivery("retry")
 		return
 	}

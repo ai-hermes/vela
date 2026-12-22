@@ -399,6 +399,7 @@ type actorStub struct {
 	lastAggregateID string
 	cancelCalls     []int64
 	cancelReasons   []string
+	cancelFailures  int
 }
 
 func (a *actorStub) Ready(context.Context) error { return a.readyError }
@@ -414,6 +415,10 @@ func (a *actorStub) Submit(_ context.Context, _ string, _ string, aggregateID st
 func (a *actorStub) Cancel(_ context.Context, submissionID int64, reason string) (actor.CancelResult, error) {
 	a.cancelCalls = append(a.cancelCalls, submissionID)
 	a.cancelReasons = append(a.cancelReasons, reason)
+	if a.cancelFailures > 0 {
+		a.cancelFailures--
+		return actor.CancelResult{}, errors.New("temporary cancel failure")
+	}
 	return actor.CancelResult{State: "aborted"}, nil
 }
 
@@ -498,6 +503,31 @@ func TestDispatcherCancelsOrphanRuntimeRunWhenAdmissionRacesCancel(t *testing.T)
 	}
 	if store.dispatchCalls != 0 || store.failed {
 		t.Fatalf("raced request recorded dispatch failure/settlement: calls=%d failed=%v", store.dispatchCalls, store.failed)
+	}
+	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("raced message was not ACKed: %#v", queue.acks)
+	}
+}
+
+func TestDispatcherRetriesOrphanRuntimeCancel(t *testing.T) {
+	id := uuid.New()
+	now := time.Now()
+	store := &dispatchStoreStub{request: domain.Request{
+		ID: id, RequestID: "same", Status: "queued", Prompt: "hello",
+	}}
+	store.onMarkAdmitted = func() {
+		store.request.Status = "failed"
+		store.request.CancelRequestedAt = &now
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &actorStub{
+		submission: actor.Submission{SubmissionID: 88, RequestID: "same"}, cancelFailures: 1,
+	}
+	testDispatcher(store, queue, runtime).process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": id.String()},
+	})
+	if len(runtime.cancelCalls) != 2 || runtime.cancelCalls[0] != 88 || runtime.cancelCalls[1] != 88 {
+		t.Fatalf("orphan runtime cancel retries = %v, want two attempts", runtime.cancelCalls)
 	}
 	if len(queue.acks) != 1 || queue.acks[0] != "1-0" {
 		t.Fatalf("raced message was not ACKed: %#v", queue.acks)

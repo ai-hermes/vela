@@ -387,8 +387,8 @@ func TestWaitDelivererPermanentFailureAndRetryableConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, attempts, _, _ = waitColumnsForTest(t, ctx, conn, conflictWait)
-	if row.State != "resolved" || attempts != 1 {
-		t.Fatalf("409 conflict wait = %+v attempts=%d, want retryable resolved", row, attempts)
+	if row.State != "resolved" || attempts != 0 {
+		t.Fatalf("409 conflict wait = %+v attempts=%d, want retryable resolved with attempts=0", row, attempts)
 	}
 	var conflictCancel pgtype.Timestamptz
 	if err := conn.QueryRow(ctx, `SELECT cancel_requested_at FROM vela.agent_requests WHERE id=$1`, conflictReq.ID).Scan(&conflictCancel); err != nil || conflictCancel.Valid {
@@ -580,7 +580,7 @@ func TestWaitDelivererTargetNotFoundConflictDisappearanceAndSubmissionNotFound(t
 			t.Fatal(err)
 		}
 		row, attempts, nextAttempt, _ := waitColumnsForTest(t, ctx, conn, waitID)
-		if row.State != "resolved" || attempts != 1 || !nextAttempt.Valid {
+		if row.State != "resolved" || attempts != 0 || !nextAttempt.Valid {
 			t.Fatalf("409 present wait = %+v attempts=%d next=%+v", row, attempts, nextAttempt)
 		}
 		assertNoCancelIntent(t, req.ID)
@@ -589,6 +589,24 @@ func TestWaitDelivererTargetNotFoundConflictDisappearanceAndSubmissionNotFound(t
 		}
 		if !strings.Contains(logBuffer.String(), `"result":"retry"`) {
 			t.Fatalf("409 present retry audit missing: %s", logBuffer.String())
+		}
+		// N1 regression: repeated 409 retries must never exhaust max attempts or
+		// void/cancel the healthy request (MaxAttempts is 1 here).
+		for i := 0; i < 3; i++ {
+			if _, err := conn.Exec(ctx, `UPDATE vela.request_waits SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE id=$1`, waitID); err != nil {
+				t.Fatal(err)
+			}
+			if err := deliverer.Once(ctx); err != nil {
+				t.Fatal(err)
+			}
+			row, attempts, _, _ = waitColumnsForTest(t, ctx, conn, waitID)
+			if row.State != "resolved" || attempts != 0 {
+				t.Fatalf("409 repeat %d wait = %+v attempts=%d, want resolved attempts=0", i, row, attempts)
+			}
+			assertNoCancelIntent(t, req.ID)
+			if current, err := db.GetRequestByID(ctx, req.ID); err != nil || current.Status != "admitted" {
+				t.Fatalf("409 repeat %d request = %+v err=%v", i, current, err)
+			}
 		}
 	})
 
@@ -620,7 +638,7 @@ func TestWaitDelivererTargetNotFoundConflictDisappearanceAndSubmissionNotFound(t
 			t.Fatal(err)
 		}
 		row, attempts, nextAttempt, _ := waitColumnsForTest(t, ctx, conn, waitID)
-		if row.State != "resolved" || attempts != 1 || !nextAttempt.Valid {
+		if row.State != "resolved" || attempts != 0 || !nextAttempt.Valid {
 			t.Fatalf("409 GET failure wait = %+v attempts=%d next=%+v", row, attempts, nextAttempt)
 		}
 		assertNoCancelIntent(t, req.ID)
@@ -1102,7 +1120,7 @@ func TestCancelerAdmittedRetryBackoffAndUnconfirmed(t *testing.T) {
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(current.Result, &result); err != nil ||
-		result.Status != "failed" || result.Reason != "wait_delivery_failed" {
+		result.Status != "actor_failed" || result.Reason != "wait_delivery_failed" {
 		t.Fatalf("cancel wait_delivery_failed result = %s err=%v", current.Result, err)
 	}
 	logs := logBuffer.String()
@@ -1171,7 +1189,7 @@ func TestSettleRequestQ7WaitDeliveryFailedOverride(t *testing.T) {
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal(current.Result, &result); err != nil ||
-		result.Status != "failed" || result.Reason != "wait_delivery_failed" {
+		result.Status != "actor_failed" || result.Reason != "wait_delivery_failed" {
 		t.Fatalf("Q7 final result = %s err=%v", current.Result, err)
 	}
 	if current.LastError == nil || *current.LastError != "wait_delivery_failed" {

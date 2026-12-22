@@ -277,8 +277,29 @@ func (d *Dispatcher) cancelOrphanRuntime(ctx context.Context, runtime actor.Runt
 	if len(runes) > 200 {
 		reason = string(runes[:200])
 	}
-	if _, err := cancelRuntime.Cancel(ctx, submissionID, reason); err != nil && ctx.Err() == nil {
-		logger.Warn("best-effort cancel of orphan runtime run failed", "submission_id", submissionID, "error", err)
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if _, err := cancelRuntime.Cancel(ctx, submissionID, reason); err == nil {
+			return
+		} else {
+			lastErr = err
+		}
+		if attempt == maxAttempts || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logger.Warn("cancel of orphan runtime run interrupted", "submission_id", submissionID, "attempt", attempt, "error", lastErr)
+			return
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() == nil {
+		logger.Warn("cancel of orphan runtime run failed after retries", "submission_id", submissionID,
+			"attempts", maxAttempts, "error", lastErr)
 	}
 }
 

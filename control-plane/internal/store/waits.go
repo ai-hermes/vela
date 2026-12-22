@@ -223,7 +223,7 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	}
 	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
 		input.Status = "failed"
-		input.Result = json.RawMessage(`{"status":"failed","reason":"wait_delivery_failed"}`)
+		input.Result = json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`)
 		input.LastError = "wait_delivery_failed"
 	}
 	if request.ParentWaitID.Valid && request.ParentRequestID.Valid {

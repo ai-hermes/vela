@@ -61,9 +61,21 @@ func (s *Store) ClaimDueWaits(ctx context.Context, owner string, lease time.Dura
 }
 
 // RetryWaitDelivery records one retryable delivery failure with exponential
-// backoff scheduling, fenced by claim_gen/state. The owning request row is
-// locked before the wait row (lock ordering invariant).
+// backoff scheduling, fenced by claim_gen/state, and counts the attempt. The
+// owning request row is locked before the wait row (lock ordering invariant).
 func (s *Store) RetryWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64, nextAttemptAt time.Time, lastError string) (bool, error) {
+	return s.retryWaitDelivery(ctx, id, claimGen, nextAttemptAt, lastError, true)
+}
+
+// RetryWaitConflict schedules a retry for an unproven 409 conflict without
+// incrementing delivery_attempts. Conflicts must keep retrying until the
+// pending disappears rather than exhausting the permanent-failure cap.
+func (s *Store) RetryWaitConflict(ctx context.Context, id uuid.UUID, claimGen int64, nextAttemptAt time.Time, lastError string) (bool, error) {
+	return s.retryWaitDelivery(ctx, id, claimGen, nextAttemptAt, lastError, false)
+}
+
+func (s *Store) retryWaitDelivery(ctx context.Context, id uuid.UUID, claimGen int64,
+	nextAttemptAt time.Time, lastError string, countAttempt bool) (bool, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, fmt.Errorf("begin retry wait delivery transaction: %w", err)
@@ -77,11 +89,17 @@ func (s *Store) RetryWaitDelivery(ctx context.Context, id uuid.UUID, claimGen in
 	if !locked {
 		return false, nil
 	}
-	rows, err := q.RetryWaitDelivery(ctx, db.RetryWaitDeliveryParams{
+	params := db.RetryWaitDeliveryParams{
 		ID: id, ClaimGen: claimGen,
 		NextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
 		LastError:     nullableText(truncateProtectedText(lastError, 1000)),
-	})
+	}
+	var rows int64
+	if countAttempt {
+		rows, err = q.RetryWaitDelivery(ctx, params)
+	} else {
+		rows, err = q.RetryWaitConflict(ctx, db.RetryWaitConflictParams(params))
+	}
 	if err != nil {
 		return false, fmt.Errorf("retry wait delivery %s: %w", id, err)
 	}

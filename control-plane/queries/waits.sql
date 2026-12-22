@@ -153,7 +153,7 @@ SET state = 'resolved',
     resolved_at = clock_timestamp(),
     updated_at = clock_timestamp(),
     next_attempt_at = clock_timestamp()
-WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp();
+WHERE id = $1 AND state = 'open';
 
 -- name: CancelChildRequests :execrows
 UPDATE vela.agent_requests
@@ -211,6 +211,16 @@ SET state = 'resolved',
     updated_at = clock_timestamp()
 WHERE id = $1 AND claim_gen = $2 AND state = 'delivering';
 
+-- name: RetryWaitConflict :execrows
+UPDATE vela.request_waits
+SET state = 'resolved',
+    next_attempt_at = $3,
+    last_error = $4,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND claim_gen = $2 AND state = 'delivering';
+
 -- name: VoidWaitDelivery :one
 UPDATE vela.request_waits
 SET state = 'void',
@@ -241,7 +251,7 @@ SET state = 'resolved',
     resolved_at = clock_timestamp(),
     next_attempt_at = clock_timestamp(),
     updated_at = clock_timestamp()
-WHERE id = $1 AND state = 'open';
+WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp();
 
 -- name: DueQueuedCancellations :many
 SELECT id, tenant_id, agent_id, actor_submission_id, cancel_reason
