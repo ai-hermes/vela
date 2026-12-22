@@ -24,7 +24,8 @@ const (
 	// pending input; clear the wait without cancelling the healthy request.
 	InputFailureTargetGone
 	// InputFailureShape is a 400/413 runtime rejection of the resolution
-	// shape/override: a user wait reopens, a message receipt is rejected.
+	// shape/override: a user-sourced wait reopens with lastRejection, while a
+	// non-user wait voids permanently and a message receipt is rejected (Q12).
 	InputFailureShape
 	// InputFailurePermanent voids the wait and records cancel intent
 	// wait_delivery_failed (or rejects a message receipt).

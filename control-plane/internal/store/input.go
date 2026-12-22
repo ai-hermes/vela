@@ -291,7 +291,7 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("lookup tenant input receipt: %w", err)
 	}
 	switch request.Status {
-	case "admitted":
+	case "admitted", "queued":
 	case "completed", "failed":
 		return domain.MessageInputPrepareResult{}, domain.ErrInputRequestTerminal
 	default:
@@ -317,18 +317,30 @@ func (s *Store) PrepareMessageInput(ctx context.Context, params domain.MessageIn
 		}
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("insert tenant input receipt: %w", err)
 	}
-	claimRow, err := q.ClaimMessageInputByID(ctx, id, params.Owner, micros)
-	if err != nil {
-		return domain.MessageInputPrepareResult{}, fmt.Errorf("claim message input receipt: %w", err)
+	var claimed *db.InputReceipt
+	if request.Status == "admitted" && request.ActorSubmissionID.Valid {
+		claimRow, claimErr := q.ClaimMessageInputByID(ctx, id, params.Owner, micros)
+		if claimErr == nil {
+			claimed = &claimRow
+		} else if !errors.Is(claimErr, pgx.ErrNoRows) {
+			return domain.MessageInputPrepareResult{}, fmt.Errorf("claim message input receipt: %w", claimErr)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.MessageInputPrepareResult{}, fmt.Errorf("commit message input receipt: %w", err)
 	}
-	receipt := inputReceiptFromDB(claimRow)
-	return domain.MessageInputPrepareResult{
-		Receipt: receipt,
-		Claim:   &domain.MessageInputClaim{Receipt: receipt, ClaimGen: claimRow.ClaimGen},
-	}, nil
+	if claimed != nil {
+		receipt := inputReceiptFromDB(*claimed)
+		return domain.MessageInputPrepareResult{
+			Receipt: receipt,
+			Claim:   &domain.MessageInputClaim{Receipt: receipt, ClaimGen: claimed.ClaimGen},
+		}, nil
+	}
+	stored, err := s.queries.GetInputReceiptByID(ctx, id)
+	if err != nil {
+		return domain.MessageInputPrepareResult{}, fmt.Errorf("load queued message input receipt: %w", err)
+	}
+	return domain.MessageInputPrepareResult{Receipt: inputReceiptFromDB(stored)}, nil
 }
 
 func (s *Store) ClaimDueMessageInputs(ctx context.Context, owner string, lease time.Duration, limit int) ([]domain.MessageInputClaim, error) {
@@ -381,13 +393,49 @@ func (s *Store) RejectMessageInput(ctx context.Context, id uuid.UUID, claimGen i
 }
 
 func (s *Store) RetryMessageInput(ctx context.Context, id uuid.UUID, claimGen int64, nextAttemptAt time.Time, lastError string) (bool, error) {
-	rows, err := s.queries.RetryMessageInput(ctx, db.RetryMessageInputParams{
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin retry message input transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	receipt, err := q.GetInputReceiptByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("load message input receipt %s: %w", id, err)
+	}
+	request, err := q.GetRequestForWaitUpdate(ctx, receipt.RequestUUID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("lock request for message input %s: %w", id, err)
+	}
+	if request.Status == "completed" || request.Status == "failed" {
+		rows, rejectErr := q.RejectMessageInput(ctx, db.RejectMessageInputParams{
+			ID: id, ClaimGen: claimGen, RejectionStatus: 409,
+			LastError: nullableText("message input cannot target a terminal submission"),
+		})
+		if rejectErr != nil {
+			return false, fmt.Errorf("reject terminal message input %s: %w", id, rejectErr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("commit terminal message input rejection %s: %w", id, err)
+		}
+		return rows == 1, nil
+	}
+	rows, err := q.RetryMessageInput(ctx, db.RetryMessageInputParams{
 		ID: id, ClaimGen: claimGen,
 		NextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
 		LastError:     nullableText(truncateProtectedText(lastError, 1000)),
 	})
 	if err != nil {
 		return false, fmt.Errorf("retry message input: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit retry message input %s: %w", id, err)
 	}
 	return rows == 1, nil
 }

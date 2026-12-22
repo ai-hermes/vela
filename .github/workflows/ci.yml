@@ -14,8 +14,77 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed modules
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      runtime: ${{ steps.scope.outputs.runtime }}
+      console: ${{ steps.scope.outputs.console }}
+      studio: ${{ steps.scope.outputs.studio }}
+      control_plane: ${{ steps.scope.outputs.control_plane }}
+      images: ${{ steps.scope.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Markdown-only edits (docs/, README, AGENTS.md, module READMEs) run no jobs.
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            ci:
+              - '.github/workflows/ci.yml'
+            runtime:
+              - 'runtime/**'
+              - '!**/*.md'
+            tck:
+              - 'tck/**'
+              - '!**/*.md'
+            console:
+              - 'console/**'
+              - '!**/*.md'
+            studio:
+              - 'studio/**'
+              - '!**/*.md'
+            control_plane:
+              - 'control-plane/**'
+              - '!**/*.md'
+
+      # Manual runs and edits to this workflow run every job.
+      - name: Resolve job scope
+        id: scope
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ci == 'true' }}
+          RUNTIME: ${{ steps.filter.outputs.runtime == 'true' || steps.filter.outputs.tck == 'true' }}
+          CONSOLE: ${{ steps.filter.outputs.console }}
+          STUDIO: ${{ steps.filter.outputs.studio }}
+          CONTROL_PLANE: ${{ steps.filter.outputs.control_plane }}
+        run: |
+          set -euo pipefail
+          modules=()
+          pick() {
+            if [ "$FORCE" = true ] || [ "$3" = true ]; then
+              echo "$1=true" >> "$GITHUB_OUTPUT"
+              modules+=("$2")
+            else
+              echo "$1=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          pick runtime runtime "$RUNTIME"
+          pick control_plane control-plane "$CONTROL_PLANE"
+          pick console console "$CONSOLE"
+          pick studio studio "$STUDIO"
+          images=$(jq -cn '$ARGS.positional' --args ${modules[@]+"${modules[@]}"})
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "Jobs in scope: ${images}" >> "$GITHUB_STEP_SUMMARY"
+
   runtime:
     name: Runtime (build, typecheck, real-PG tests)
+    needs: changes
+    if: needs.changes.outputs.runtime == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -66,6 +135,8 @@ jobs:
 
   console:
     name: Console (build, typecheck, test)
+    needs: changes
+    if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -93,6 +164,8 @@ jobs:
 
   studio:
     name: Studio (build, typecheck, test)
+    needs: changes
+    if: needs.changes.outputs.studio == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -136,6 +209,8 @@ jobs:
 
   control-plane:
     name: Control plane (build, vet, unit + integration)
+    needs: changes
+    if: needs.changes.outputs.control_plane == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -191,6 +266,8 @@ jobs:
 
   images:
     name: OCI images (${{ matrix.module }})
+    needs: changes
+    if: needs.changes.outputs.images != '[]'
     runs-on: ubuntu-latest
     # Pushing to ghcr.io needs packages: write. Pull requests (including forks)
     # still build, but never log in or push.
@@ -200,15 +277,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - module: runtime
-            dockerfile: runtime/Dockerfile
-          - module: control-plane
-            dockerfile: control-plane/Dockerfile
-          - module: console
-            dockerfile: console/Dockerfile
-          - module: studio
-            dockerfile: studio/Dockerfile
+        module: ${{ fromJSON(needs.changes.outputs.images) }}
     env:
       # GHCR requires a lowercase image path; the owner is already lowercase.
       REGISTRY: ghcr.io
@@ -241,7 +310,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.module }}
-          file: ${{ matrix.dockerfile }}
+          file: ${{ matrix.module }}/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -263,7 +332,8 @@ jobs:
   smoke-image:
     name: Runtime image smoke test
     runs-on: ubuntu-latest
-    needs: runtime
+    needs: [changes, runtime]
+    if: needs.changes.outputs.runtime == 'true'
     steps:
       - uses: actions/checkout@v4
 

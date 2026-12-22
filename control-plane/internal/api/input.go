@@ -208,9 +208,29 @@ func (a API) inputRequest(c *gin.Context) {
 	}
 	receipt := prepared.Receipt
 	claim := prepared.Claim
+	if claim == nil {
+		a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "queued")
+		writeInputResponse(c, inputResponse{
+			RequestID: request.ID, InputID: receipt.ID, Accepted: false, Delivery: "queued",
+		})
+		return
+	}
 	if request.ActorSubmissionID == nil {
-		a.rejectMessageImmediate(c, store, request, parsed, receipt.ID, claim.ClaimGen, http.StatusConflict,
-			"request has not been submitted to an actor")
+		latest, refreshErr := a.Store.GetRequest(c.Request.Context(), tenant(c), request.ID)
+		if refreshErr != nil {
+			a.writeInputStoreError(c, request, parsed, refreshErr)
+			return
+		}
+		request = latest
+	}
+	if request.ActorSubmissionID == nil {
+		writeCtx, cancelWrite := inputWriteContext(c.Request.Context())
+		_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claim.ClaimGen, time.Now().UTC(), "request has not been submitted to an actor")
+		cancelWrite()
+		a.auditInput(c, request, parsed.Kind, "", receipt.ID.String(), audit.ResultSuccess, "queued")
+		writeInputResponse(c, inputResponse{
+			RequestID: request.ID, InputID: receipt.ID, Accepted: false, Delivery: "queued",
+		})
 		return
 	}
 	deliverCtx, cancelDeliver := context.WithTimeout(c.Request.Context(), a.inputImmediateTimeout())

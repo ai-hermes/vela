@@ -1545,3 +1545,327 @@ func TestInputClientDisconnectCleansUpClaimedWait(t *testing.T) {
 		t.Fatalf("disconnect left wait state=%s owner=%+v", state, leaseOwner)
 	}
 }
+
+func TestInputNonUserShapeRejectionIsPermanent(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	request := createAdmittedRequest(t, ctx, db, conn, "input-nonuser-shape", 500)
+	waitID := insertSubmissionWait(t, ctx, conn, request, "pi_timeout_shape", "tool_approval",
+		`{"id":"pi_timeout_shape","kind":"tool_approval"}`, time.Now().Add(time.Hour))
+	if _, err := db.ResolveWait(ctx, domain.ResolveWaitParams{
+		ID: waitID, RequestUUID: request.ID, ResolutionKind: "error", ResolutionSource: "timeout",
+		Resolution: json.RawMessage(`{"code":"expired","message":"wait deadline expired"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.setInputErr(fmt.Errorf("%w: timeout shape rejected", actor.ErrInputTooLarge))
+	deliverer := &worker.WaitDeliverer{
+		Store: db,
+		Handlers: worker.ResolutionHandlers{
+			"submission_input": worker.SubmissionInputHandler{Store: db, Resolver: fixedResolver{runtime}},
+		},
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxAttempts: 5, RetryBase: time.Second, RetryMax: time.Minute, Lease: time.Minute,
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _ := waitDBState(t, ctx, conn, waitID)
+	if state != "void" {
+		t.Fatalf("non-user 413 wait state=%s, want void", state)
+	}
+	var cancelRequested pgtype.Timestamptz
+	var cancelReason pgtype.Text
+	if err := conn.QueryRow(ctx, `SELECT cancel_requested_at, cancel_reason
+		FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&cancelRequested, &cancelReason); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelRequested.Valid || !cancelReason.Valid || cancelReason.String != "wait_delivery_failed" {
+		t.Fatalf("non-user 413 cancel intent=%+v/%+v, want wait_delivery_failed", cancelRequested, cancelReason)
+	}
+	var receiptCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_input_receipts WHERE request_uuid=$1`, request.ID).Scan(&receiptCount); err != nil || receiptCount != 0 {
+		t.Fatalf("non-user 413 created receipts=%d err=%v", receiptCount, err)
+	}
+}
+
+func TestInputMessageOrderedQueueAndNoSubmissionQueueing(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	runtime.setResult(actor.InputResult{InputID: "msg-order"})
+	server := newInputTestServer(t, db, runtime, nil)
+	request := createAdmittedRequest(t, ctx, db, conn, "input-message-order", 510)
+
+	// First message hits a transient failure and stays queued.
+	runtime.setInputErr(actor.ErrInputUnavailable)
+	status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "order-m1", "kind": "message", "payload": map[string]any{"text": "first"},
+	}, nil)
+	first := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || first.Accepted || first.Delivery != "queued" {
+		t.Fatalf("first message status=%d response=%+v raw=%s", status, first, raw)
+	}
+	callsBefore := len(runtime.calls())
+
+	// Second message must queue behind the earlier queued message instead of
+	// delivering immediately.
+	runtime.setInputErr(nil)
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "order-m2", "kind": "message", "payload": map[string]any{"text": "second"},
+	}, nil)
+	second := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || second.Accepted || second.Delivery != "queued" {
+		t.Fatalf("second message status=%d response=%+v raw=%s", status, second, raw)
+	}
+	if len(runtime.calls()) != callsBefore {
+		t.Fatalf("second message delivered immediately behind queued message: calls=%d want=%d", len(runtime.calls()), callsBefore)
+	}
+	var secondState string
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts WHERE id=$1`, second.InputID).Scan(&secondState); err != nil || secondState != "queued" {
+		t.Fatalf("second receipt state=%q err=%v, want queued", secondState, err)
+	}
+
+	// Even if the head message is not yet due, later messages stay blocked.
+	if _, err := conn.Exec(ctx, `UPDATE vela.request_input_receipts
+		SET next_attempt_at = clock_timestamp() + interval '1 hour' WHERE id=$1`, first.InputID); err != nil {
+		t.Fatal(err)
+	}
+	deliverer := &worker.WaitDeliverer{
+		Store: db,
+		Handlers: worker.ResolutionHandlers{
+			"submission_input": worker.SubmissionInputHandler{Store: db, Resolver: fixedResolver{runtime}},
+		},
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxAttempts: 5, RetryBase: time.Second, RetryMax: time.Minute, Lease: time.Minute,
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.calls()) != callsBefore {
+		t.Fatalf("later message bypassed blocked head: calls=%d want=%d", len(runtime.calls()), callsBefore)
+	}
+
+	// Once due, messages deliver in created_at order.
+	if _, err := conn.Exec(ctx, `UPDATE vela.request_input_receipts
+		SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE id=$1`, first.InputID); err != nil {
+		t.Fatal(err)
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var messagePayloads []string
+	for _, call := range runtime.calls() {
+		if call.Kind == "message" {
+			messagePayloads = append(messagePayloads, string(call.Payload))
+		}
+	}
+	if len(messagePayloads) != 3 {
+		t.Fatalf("message calls=%v, want immediate failure + two delivered", messagePayloads)
+	}
+	if !strings.Contains(messagePayloads[1], `"first"`) || !strings.Contains(messagePayloads[2], `"second"`) {
+		t.Fatalf("message delivery order=%v, want first then second", messagePayloads)
+	}
+	var states []string
+	rows, err := conn.Query(ctx, `SELECT state FROM vela.request_input_receipts
+		WHERE request_uuid=$1 ORDER BY created_at, id`, request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var state string
+		if err := rows.Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		states = append(states, state)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 2 || states[0] != "accepted" || states[1] != "accepted" {
+		t.Fatalf("ordered message receipt states=%v", states)
+	}
+
+	// A request without actor_submission_id queues the message instead of
+	// rejecting it, and the worker leaves it queued until admission.
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedReq, created, err := db.CreateRequest(ctx, "integration", agentID, "input-message-no-sub", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create queued request: created=%v err=%v", created, err)
+	}
+	status, raw = doInputHTTP(t, server.URL, queuedReq.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "nosub-m1", "kind": "message", "payload": map[string]any{"text": "wait for actor"},
+	}, nil)
+	noSub := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || noSub.Accepted || noSub.Delivery != "queued" {
+		t.Fatalf("no-submission message status=%d response=%+v raw=%s", status, noSub, raw)
+	}
+	callsBefore = len(runtime.calls())
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var noSubState string
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts WHERE id=$1`, noSub.InputID).Scan(&noSubState); err != nil || noSubState != "queued" {
+		t.Fatalf("no-submission receipt state=%q err=%v, want queued", noSubState, err)
+	}
+	if len(runtime.calls()) != callsBefore {
+		t.Fatalf("no-submission message was delivered before admission")
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+		SET status='admitted', actor_submission_id=511 WHERE id=$1`, queuedReq.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts WHERE id=$1`, noSub.InputID).Scan(&noSubState); err != nil || noSubState != "accepted" {
+		t.Fatalf("no-submission receipt after admission state=%q err=%v, want accepted", noSubState, err)
+	}
+}
+
+func TestInputMessageTerminalConvergenceAndDeliveringFence(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	runtime.setInputErr(actor.ErrInputUnavailable)
+	server := newInputTestServer(t, db, runtime, nil)
+
+	// Queued receipts converge to rejected 409 on terminal settlement.
+	request := createAdmittedRequest(t, ctx, db, conn, "input-msg-terminal-queued", 520)
+	status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "term-q1", "kind": "message", "payload": map[string]any{"text": "queued"},
+	}, nil)
+	queued := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || queued.Accepted || queued.Delivery != "queued" {
+		t.Fatalf("queued message status=%d response=%+v raw=%s", status, queued, raw)
+	}
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var rejectionStatus pgtype.Int4
+	var lastError pgtype.Text
+	if err := conn.QueryRow(ctx, `SELECT state, rejection_status, last_error
+		FROM vela.request_input_receipts WHERE id=$1`, queued.InputID).Scan(&state, &rejectionStatus, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if state != "rejected" || !rejectionStatus.Valid || rejectionStatus.Int32 != 409 ||
+		!lastError.Valid || !strings.Contains(lastError.String, "terminal submission") {
+		t.Fatalf("terminal queued receipt state=%s status=%+v err=%+v", state, rejectionStatus, lastError)
+	}
+
+	// A delivering receipt is decided by its fence write-back, not by settle.
+	request2 := createAdmittedRequest(t, ctx, db, conn, "input-msg-terminal-delivering", 521)
+	status, raw = doInputHTTP(t, server.URL, request2.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "term-d1", "kind": "message", "payload": map[string]any{"text": "delivering"},
+	}, nil)
+	queued2 := decodeInputResponse(t, raw)
+	if status != http.StatusAccepted || queued2.Accepted || queued2.Delivery != "queued" {
+		t.Fatalf("delivering message status=%d response=%+v raw=%s", status, queued2, raw)
+	}
+	claims, err := db.ClaimDueMessageInputs(ctx, "test-claim", time.Minute, 1)
+	if err != nil || len(claims) != 1 || claims[0].Receipt.ID != queued2.InputID {
+		t.Fatalf("claim message input claims=%+v err=%v", claims, err)
+	}
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request2.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts WHERE id=$1`, queued2.InputID).Scan(&state); err != nil || state != "delivering" {
+		t.Fatalf("delivering receipt after settle state=%q err=%v, want delivering", state, err)
+	}
+	if _, err := db.AcceptMessageInput(ctx, queued2.InputID, claims[0].ClaimGen, domain.MessageInputAccept{
+		RuntimeInputID: "late-accept",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts WHERE id=$1`, queued2.InputID).Scan(&state); err != nil || state != "accepted" {
+		t.Fatalf("late accept receipt state=%q err=%v, want accepted", state, err)
+	}
+}
+
+func TestInputReceiptConvergesOnWaitTransitionsAndStaleAccept(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+
+	// Cleanup of a delivering wait converges the associated receipt, and a
+	// stale runtime 202 still records the receipt accepted (never delivering).
+	request, waitID := createWaitRequest(t, ctx, db, conn, "input-consistency-cleanup", 530, "pi_cons_cleanup",
+		"tool_approval", `{"id":"pi_cons_cleanup","kind":"tool_approval"}`)
+	resolved, err := db.ResolveTenantInput(ctx, domain.TenantInputParams{
+		TenantID: request.TenantID, RequestUUID: request.ID, Target: "pi_cons_cleanup",
+		Kind: "approve", Payload: json.RawMessage(`{}`), IdempotencyKey: "cons-cleanup",
+		RequestHash: "hash-cleanup", ResolvedBy: "test", Owner: "test-owner", Lease: time.Minute,
+	})
+	if err != nil || resolved.Claim == nil || resolved.Wait.ID != waitID {
+		t.Fatalf("resolve tenant input resolved=%+v err=%v", resolved, err)
+	}
+	if _, err := db.CleanupWait(ctx, waitID); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts
+		WHERE request_uuid=$1 AND idempotency_key='cons-cleanup'`, request.ID).Scan(&state); err != nil || state != "rejected" {
+		t.Fatalf("cleanup receipt state=%q err=%v, want rejected", state, err)
+	}
+	accepted, err := db.AcceptWait(ctx, waitID, resolved.Claim.ClaimGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted {
+		t.Fatalf("stale AcceptWait reported wait transition accepted")
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts
+		WHERE request_uuid=$1 AND idempotency_key='cons-cleanup'`, request.ID).Scan(&state); err != nil || state != "accepted" {
+		t.Fatalf("stale accept receipt state=%q err=%v, want accepted", state, err)
+	}
+	waitState, _, _ := waitDBState(t, ctx, conn, waitID)
+	if waitState != "void" {
+		t.Fatalf("stale accept changed cleaned wait state=%s, want void", waitState)
+	}
+
+	// Settlement converges a delivering targeted receipt in the same tx.
+	request2, wait2 := createWaitRequest(t, ctx, db, conn, "input-consistency-settle", 531, "pi_cons_settle",
+		"tool_approval", `{"id":"pi_cons_settle","kind":"tool_approval"}`)
+	if _, err := db.ResolveTenantInput(ctx, domain.TenantInputParams{
+		TenantID: request2.TenantID, RequestUUID: request2.ID, Target: "pi_cons_settle",
+		Kind: "approve", Payload: json.RawMessage(`{}`), IdempotencyKey: "cons-settle",
+		RequestHash: "hash-settle", ResolvedBy: "test", Owner: "test-owner", Lease: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request2.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts
+		WHERE request_uuid=$1 AND idempotency_key='cons-settle'`, request2.ID).Scan(&state); err != nil || state != "rejected" {
+		t.Fatalf("settle receipt state=%q err=%v, want rejected", state, err)
+	}
+	wait2State, _, _ := waitDBState(t, ctx, conn, wait2)
+	if wait2State != "void" {
+		t.Fatalf("settled wait state=%s, want void", wait2State)
+	}
+
+	// Generic VoidWait converges the delivering receipt too.
+	request3, wait3 := createWaitRequest(t, ctx, db, conn, "input-consistency-void", 532, "pi_cons_void",
+		"tool_approval", `{"id":"pi_cons_void","kind":"tool_approval"}`)
+	if _, err := db.ResolveTenantInput(ctx, domain.TenantInputParams{
+		TenantID: request3.TenantID, RequestUUID: request3.ID, Target: "pi_cons_void",
+		Kind: "approve", Payload: json.RawMessage(`{}`), IdempotencyKey: "cons-void",
+		RequestHash: "hash-void", ResolvedBy: "test", Owner: "test-owner", Lease: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.VoidWait(ctx, wait3, "runtime"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT state FROM vela.request_input_receipts
+		WHERE request_uuid=$1 AND idempotency_key='cons-void'`, request3.ID).Scan(&state); err != nil || state != "rejected" {
+		t.Fatalf("void receipt state=%q err=%v, want rejected", state, err)
+	}
+}

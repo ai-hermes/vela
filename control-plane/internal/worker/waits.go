@@ -582,12 +582,18 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 		d.retryMessage(ctx, store, claim, logger, err)
 		return
 	}
+	if request.Status == "completed" || request.Status == "failed" {
+		d.rejectMessage(ctx, store, claim, logger, 409, "message input cannot target a terminal submission")
+		return
+	}
 	submissionID := int64(0)
 	if request.ActorSubmissionID != nil {
 		submissionID = *request.ActorSubmissionID
 	}
 	if submissionID <= 0 {
-		d.rejectMessage(ctx, store, claim, logger, 409, "request has not been submitted to an actor")
+		// No actor submission yet: keep the message queued rather than
+		// rejecting it (Q13).
+		d.retryMessage(ctx, store, claim, logger, errors.New("request has not been submitted to an actor"))
 		return
 	}
 	handler, ok := d.Handlers["submission_input"]
