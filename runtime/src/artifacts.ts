@@ -121,8 +121,49 @@ export function renderResultOutputText(output: unknown, artifacts?: readonly Art
 
 /** Extract validated artifacts from a terminal result object (`{ artifacts: [...] }`), if any. */
 export function extractResultArtifacts(value: unknown): ArtifactRef[] | undefined {
-  if (!isPlainObject(value) || !Object.hasOwn(value, "artifacts")) return undefined;
-  return validatedArtifacts(value.artifacts);
+  let candidate = value;
+  if (typeof candidate === "string") {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!isPlainObject(candidate) || !Object.hasOwn(candidate, "artifacts")) return undefined;
+  return validatedArtifacts(candidate.artifacts);
+}
+
+function artifactKey(ref: ArtifactRef): string {
+  return JSON.stringify([
+    ref.uri,
+    ref.mediaType ?? null,
+    ref.name ?? null,
+    ref.size ?? null,
+    ref.digest ?? null,
+  ]);
+}
+
+/**
+ * §7.2 aggregation: merge validated refs in arrival order, deduplicate identical refs, and keep
+ * the first `ARTIFACTS_MAX_ITEMS` distinct refs. Invalid stored lists are ignored rather than
+ * re-exposed; callers validate ingress before merging.
+ */
+export function mergeArtifacts(
+  existing: unknown,
+  incoming: readonly ArtifactRef[] | undefined,
+): ArtifactRef[] {
+  const merged: ArtifactRef[] = [];
+  const seen = new Set<string>();
+  const add = (ref: ArtifactRef): void => {
+    if (merged.length >= ARTIFACTS_MAX_ITEMS) return;
+    const key = artifactKey(ref);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(ref);
+  };
+  for (const ref of validatedArtifacts(existing) ?? []) add(ref);
+  for (const ref of incoming ?? []) add(ref);
+  return merged;
 }
 
 /**

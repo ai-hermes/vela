@@ -62,6 +62,7 @@ import {
 import {
   callAgentArtifactsError,
   extractResultArtifacts,
+  mergeArtifacts,
   validateResultInputArtifacts,
   validatedArtifacts,
 } from "../../artifacts.js";
@@ -1025,13 +1026,14 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         reportPersistence("writeCheckpoint", error);
       }
     }
+    const mergedArtifacts = mergeArtifacts(run.submission.artifacts, fields.artifacts);
     const updated: SubmissionRecord = {
       ...run.submission,
       status: fields.status,
       answer: fields.answer,
       error: fields.error,
       ...(fields.usage === undefined ? {} : { usage: fields.usage }),
-      ...(fields.artifacts === undefined ? {} : { artifacts: fields.artifacts }),
+      ...(mergedArtifacts.length === 0 ? {} : { artifacts: mergedArtifacts }),
       updatedAt: now(),
     };
     try {
@@ -2024,9 +2026,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           if (await store.compareAndSwapCheckpoint(submissionId, expected, candidate)) {
             if (resultArtifacts !== undefined && resultArtifacts.length > 0) {
               const latest = (await store.findBySubmissionId(submissionId)) ?? record;
+              const mergedArtifacts = mergeArtifacts(latest.artifacts, resultArtifacts);
               const updated: SubmissionRecord = {
                 ...latest,
-                artifacts: resultArtifacts,
+                artifacts: mergedArtifacts,
                 updatedAt: now(),
               };
               try {
@@ -2073,10 +2076,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           // effects remain at-least-once.
           durableResume: true,
           runUsage: "final",
-          artifacts: true,
           configRevision: "echo",
           ...(pendingEnabled
-            ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }
+            ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true, artifacts: true }
             : {}),
         },
       };

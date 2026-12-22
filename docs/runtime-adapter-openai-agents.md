@@ -1,6 +1,6 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 + v2 cancel/usage/config + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5）已实现**
+状态：**Phase 2 + v2 cancel/usage/config/artifacts + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5，组 8 artifacts 子用例实际执行）已实现**
 （`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，Phase 1 spike 见
 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57，
 usage/config 见 §7 / PR #62，durable pending 见 `docs/runtime-durable-pending.md` §3 / §0.11）。
@@ -103,7 +103,6 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
     "suspend": true,
     "durableResume": true,
     "runUsage": "final",
-    "artifacts": true,
     "configRevision": "echo"
   }
 }
@@ -111,13 +110,13 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 上表是**默认关闭/未设置** `VELA_DURABLE_PENDING` 时的形状（等待控制面 4.3/4.4b–d 就绪前的安全
 默认）。显式开启（`VELA_DURABLE_PENDING=1|true|yes|on` 或 `durablePending: true`）时，
-`/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，
-`input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5 在这种模式下
-通过，组 6 按 `inputInjection` absent 校验其诚实拒绝。`inputInjection` **始终不声明（absent）**：SDK 0.24.0 的 `RunState.addInput` 只为「已恢复
+`/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`、
+`artifacts:true`，`input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5
+在这种模式下通过，组 8 的 artifacts 子用例实际执行，组 6 按 `inputInjection` absent 校验其诚实拒绝。`inputInjection` **始终不声明（absent）**：SDK 0.24.0 的 `RunState.addInput` 只为「已恢复
 的 RunState 在下一次模型调用前」暂存输入，不能在流式 busy run 中安全 steer，也没有 pi-durable
 式的 durable 排队队列；本 adapter 不伪造该能力，`kind:"message"` 在开启时返回 `400`
 （`message input is not supported`）。关闭/默认（`0|false|no|off`、空串/未设置或
-`durablePending: false`）时省略上述三个 pending 能力，`input` 方法不暴露
+`durablePending: false`）时省略上述四个 pending 能力（含 `artifacts`），`input` 方法不暴露
 （`/submissions/:id/input` 返回 `501`），approval 工具 fail-closed、中立 park 工具不注册。
 未识别的值（如 `flase`、`disable`）在启动/解析配置时直接报错，不会静默切换。
 
@@ -125,7 +124,7 @@ peer `zod@^4`，本仓库 pin `zod@4.1.12`）。文中区分「实测」与「�
 
 ### 0.6 完成 / 未完成 / 待验证
 
-**已完成（Phase 1 + Phase 2 + v2 cancel/usage/config/artifacts，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）、config 持久化回显与 §7.2 artifacts（校验、result 透传、`GET` 校验后暴露、`call_agent` 参数校验；仅引用）。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
+**已完成（Phase 1 + Phase 2 + v2 cancel/usage/config/artifacts，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）、config 持久化回显与 §7.2 artifacts（仅在 durable pending 开启时声明能力；校验、result 透传、`GET` 校验后按到达顺序聚合/去重/封顶 64、终态 final output 引用合并、`call_agent` 参数校验；仅引用）。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
 **未完成**：Responses 真机 e2e（Phase 1 已用 AgentGateway Responses 跑通；mock 仍用 Chat Completions 降级，见 §0.7）；嵌套 `agent.asTool`；handoff；hosted 工具；图片；**外部 PG 后端**（§0.9 已预留接口）；多 agent 图。approval/subagent/event 已实现并在显式开启 `VELA_DURABLE_PENDING=1` 时通过 TCK 组 3–5（默认关闭，能力仅在开启时声明）。
 **运行中消息注入未实现**：`inputInjection` 不声明（absent），`kind:"message"` 返回 `400`
@@ -255,12 +254,12 @@ stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-dur
 **默认关闭（等待控制面 4.3/4.4b–d）**：`VELA_DURABLE_PENDING` 默认 off；显式开启
 （`VELA_DURABLE_PENDING=1|true|yes|on` 或 `OpenAIAdapterOptions.durablePending: true`）才启用
 single-checkpoint pending 行为、暴露 `input`，并声明 `approvals:"live+decisions"` /
-`subagentCalls:true` / `eventWaits:true`（TCK 组 3–5 在此模式下通过）；`suspend:true` /
-`cancel:"cooperative"` / `runUsage:"final"` / `configRevision:"echo"` 始终不变。关闭/默认
-（`0|false|no|off`、空串/未设置或 `durablePending: false`）保持之前的 v1 行为（只写 legacy
-`runs/<id>.state.json`，`open()` 不做 checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，
-approval 工具 fail-closed、中立 park 工具不注册；capabilities 省略上述三个 pending 能力，
-framework shim 不暴露 `input`）。未识别的值直接抛配置错误，不静默启用/关闭。
+`subagentCalls:true` / `eventWaits:true` / `artifacts:true`（TCK 组 3–5 与组 8 artifacts 子用例在
+此模式下通过）；`suspend:true` / `cancel:"cooperative"` / `runUsage:"final"` /
+`configRevision:"echo"` 始终不变。关闭/默认（`0|false|no|off`、空串/未设置或
+`durablePending: false`）保持之前的 v1 行为（只写 legacy `runs/<id>.state.json`，`open()` 不做
+checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工具 fail-closed、中立 park 工具
+不注册；capabilities 省略上述四个 pending 能力（含 `artifacts`），framework shim 不暴露 `input`）。未识别的值直接抛配置错误，不静默启用/关闭。
 
 开启后：
 
@@ -530,14 +529,15 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。**不做运行时设备自检**；持久性依赖 ActorTemplate `runtime-openai-v9` durableDir + `VELA_STATE_DIR`。设计稿 Q4 仍为「待确认」，更新留给 doc owner（与实现声明的已知文档冲突） |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级（开关关闭 `interrupted`+reason；开启 `unanswered`+reason），工具 at-least-once |
 | `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
-| `artifacts` | `true` | §7.2 引用校验（列表 ≤64、单条序列化 ≤2 KiB、uri 必填、未知字段拒绝）、`/input kind:"result"` 透传并把引用交给模型、`GET` 校验后暴露（源为 result 输入或终态 final output 中的 `artifacts`）、`call_agent` 参数校验；仅传引用不传内容 |
+| `artifacts` | 开启时 `true`；默认关闭时缺失 | §7.2 引用校验（列表 ≤64、单条序列化 ≤2 KiB、uri 必填、未知字段拒绝）、`/input kind:"result"` 透传并把引用交给模型、`GET` 校验后聚合暴露（源为 result 输入与终态 final output 中的 `artifacts`，按到达顺序合并、相同引用去重、最多 64 条不同引用，溢出保留前 64）、`call_agent` 参数校验；仅传引用不传内容；能力仅在 `VELA_DURABLE_PENDING=1` 时声明 |
 | `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |
 | `approvals` | 开启时 `"live+decisions"`；关闭时缺失 | 仅当显式开启 `VELA_DURABLE_PENDING=1|true|yes|on`（或 `durablePending: true`）；默认关闭时省略 |
 | `subagentCalls` | 开启时 `true`；关闭时缺失 | 同上；`call_agent` 工具仅开启时注册 |
 | `eventWaits` | 开启时 `true`；关闭时缺失 | 同上；`wait_for_event` 工具仅开启时注册 |
 
 **仅显式开启时声明（TCK 组 3–5 通过）**：`approvals:"live+decisions"` / `subagentCalls:true` /
-`eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**总是缺失**（不声明）：
+`eventWaits:true` / `artifacts:true`（组 8 artifacts 子用例实际执行）；默认关闭或显式关闭
+`VELA_DURABLE_PENDING` 时省略。**总是缺失**（不声明）：
 `inputInjection`（SDK 0.24.0 无原生命中排队语义，`RunState.addInput` 仅适用于恢复态；未实现即
 不声明，TCK 组 6 验证其诚实降级与 `400`/`501` 拒绝）、一等 handoff、`agentIdentity`、
 hosted tool 内部细节、嵌套调用、mid-model-call 的确定性 checkpoint、exactly-once 副作用。

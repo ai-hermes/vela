@@ -50,7 +50,7 @@ import {
   DEFAULT_MESSAGE_MODE,
   messageInputId,
 } from "./pending.js";
-import { validateResultInputArtifacts, validatedArtifacts } from "./artifacts.js";
+import { mergeArtifacts, validateResultInputArtifacts, validatedArtifacts } from "./artifacts.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
@@ -1216,7 +1216,10 @@ export class AgentRuntime {
         doc.receipts = nextReceipts;
         if (resultArtifacts !== undefined && resultArtifacts.length > 0) {
           const artifactsDoc = await tx.doc(SubmissionArtifactsDoc, String(id), null);
-          artifactsDoc.artifacts = resultArtifacts as unknown as ProtocolJson;
+          artifactsDoc.artifacts = mergeArtifacts(
+            artifactsDoc.artifacts,
+            resultArtifacts,
+          ) as unknown as ProtocolJson;
         }
         return { inputId };
       }, ctx);

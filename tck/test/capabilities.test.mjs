@@ -64,7 +64,7 @@ async function runGroup9(t, adapter) {
       );
       if (!runtime.external) {
         // This group runs the default-off runtime: pending capabilities must be absent/false.
-        for (const key of ["approvals", "subagentCalls", "eventWaits", "inputInjection"]) {
+        for (const key of ["approvals", "subagentCalls", "eventWaits", "inputInjection", "artifacts"]) {
           assert.ok(
             capabilities.features[key] === undefined || capabilities.features[key] === false,
             `default-off runtime must not declare ${key}`,

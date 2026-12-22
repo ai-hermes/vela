@@ -113,7 +113,6 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   suspend: true,
   durableResume: true,
   runUsage: "final",
-  artifacts: true,
   configRevision: "echo",
 };
 
@@ -135,6 +134,9 @@ export function buildCapabilities(
     features.subagentCalls = true;
     features.eventWaits = true;
     features.inputInjection = "steer+followUp";
+    // §7.2 artifact validation/passthrough is part of the durable-pending `/input` surface
+    // (result payloads + call_agent argument validation); default-off producers omit it.
+    features.artifacts = true;
   }
   return {
     protocolVersion: PROTOCOL_VERSION,

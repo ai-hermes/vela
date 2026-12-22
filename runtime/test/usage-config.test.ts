@@ -168,6 +168,7 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
     });
     assert.equal(piCaps.features.runUsage, "final");
     assert.equal(piCaps.features.configRevision, "echo");
+    assert.equal("artifacts" in piCaps.features, false);
 
     const oaCaps = await oa.api("/capabilities");
     assert.equal(oaCaps.protocolVersion, "2");
@@ -190,9 +191,9 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       suspend: true,
       durableResume: true,
       runUsage: "final",
-      artifacts: true,
       configRevision: "echo",
     });
+    assert.equal("artifacts" in oaCaps.features, false);
   } finally {
     await pi.stop();
     await oa.stop();

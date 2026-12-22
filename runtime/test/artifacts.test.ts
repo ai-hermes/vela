@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   callAgentArtifactsError,
   extractResultArtifacts,
+  mergeArtifacts,
   projectArtifactsForResponse,
   renderResultOutputText,
   validateArtifacts,
@@ -100,7 +101,12 @@ test("artifact helpers validate result input, call_agent args, rendering and pro
   assert.equal(renderResultOutputText("plain"), "plain");
 
   assert.deepEqual(extractResultArtifacts({ output: "x", artifacts: [artifact] }), [artifact]);
+  assert.deepEqual(
+    extractResultArtifacts(JSON.stringify({ output: "x", artifacts: [artifact] })),
+    [artifact],
+  );
   assert.equal(extractResultArtifacts({ output: "x" }), undefined);
+  assert.equal(extractResultArtifacts("not-json"), undefined);
   assert.equal(extractResultArtifacts({ artifacts: [{ uri: "" }] }), undefined);
 
   assert.equal(validatedArtifacts([]), undefined);
@@ -148,4 +154,19 @@ test("frameworkSubmissionView exposes validated artifacts when present", () => {
     "artifacts" in frameworkSubmissionView({ ...base, artifacts: [{ uri: "" }] } as never),
     false,
   );
+});
+
+test("mergeArtifacts preserves arrival order, dedupes identical refs and caps at 64", () => {
+  const a = { uri: "s3://b/a", name: "a" };
+  const b = { uri: "s3://b/b", mediaType: "text/plain" };
+  const c = { uri: "s3://b/c", size: 3 };
+  assert.deepEqual(mergeArtifacts([a, b], [b, c, a]), [a, b, c]);
+  assert.deepEqual(mergeArtifacts(undefined, [a, a, b]), [a, b]);
+  assert.deepEqual(mergeArtifacts([{ uri: "" }], [a]), [a]);
+
+  const first = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://b/first-${index}` }));
+  const second = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://b/second-${index}` }));
+  const merged = mergeArtifacts(first, [...first, ...second]);
+  assert.equal(merged.length, ARTIFACTS_MAX_ITEMS);
+  assert.deepEqual(merged, [...first, ...second.slice(0, 24)]);
 });

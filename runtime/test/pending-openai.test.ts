@@ -1457,6 +1457,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
   assert.equal("inputInjection" in defaultAdapter.capabilities().features, false);
+  assert.equal("artifacts" in defaultAdapter.capabilities().features, false);
 
   const enabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1468,6 +1469,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
   assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
   assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
+  assert.equal(enabledAdapter.capabilities().features.artifacts, true);
   assert.equal("inputInjection" in enabledAdapter.capabilities().features, false);
 
   const disabledAdapter = createOpenAIHarnessAdapter({
@@ -1482,6 +1484,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
   assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
   assert.equal("inputInjection" in disabledAdapter.capabilities().features, false);
+  assert.equal("artifacts" in disabledAdapter.capabilities().features, false);
   assert.throws(
     () => createOpenAIHarnessAdapter({
       baseURL: "http://127.0.0.1:1/v1",
@@ -1845,6 +1848,142 @@ test("artifacts: result passthrough, GET exposure, idempotency and call_agent va
     const toolRecord = tools.tools.find((record) => record.callId === `call_art_${marker}`);
     assert.ok(toolRecord);
     assert.match(JSON.stringify(toolRecord.output), new RegExp(resultArtifacts[0]!.uri));
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("artifacts: parallel result inputs merge in arrival order and dedupe identical refs", async () => {
+  const marker = `oa-merge-${Date.now()}`;
+  const a = { uri: `s3://bucket/${marker}/a.pdf`, name: "a.pdf" };
+  const b = { uri: `s3://bucket/${marker}/b.pdf`, mediaType: "application/pdf" };
+  const c = { uri: `s3://bucket/${marker}/c.pdf`, size: 5 };
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? {
+          toolCalls: [
+            { id: `call_a_${marker}`, name: "call_agent", arguments: { agent: "a", prompt: "one" } },
+            { id: `call_b_${marker}`, name: "call_agent", arguments: { agent: "b", prompt: "two" } },
+          ],
+        }
+      : { text: "merged-final" },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-artifacts-merge-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit(`artifacts-merge-${marker}`, "parallel artifacts");
+    const pending = await waitPending(adapter, submissionId, 2);
+    const first = pending.pendingInputs!.find((item) => item.callId === `call_a_${marker}`)!;
+    const second = pending.pendingInputs!.find((item) => item.callId === `call_b_${marker}`)!;
+    await adapter.input(submissionId, {
+      idempotencyKey: `result-a-${marker}`,
+      kind: "result",
+      target: first.id,
+      payload: { output: "child-a", artifacts: [a, b, a] },
+    });
+    const mid = await adapter.status(submissionId);
+    assert.deepEqual(mid.artifacts, [a, b], "first result is visible immediately");
+    await adapter.input(submissionId, {
+      idempotencyKey: `result-b-${marker}`,
+      kind: "result",
+      target: second.id,
+      payload: { output: "child-b", artifacts: [b, c] },
+    });
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.deepEqual(done.artifacts, [a, b, c]);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("artifacts: more than 64 distinct result refs keep the first 64 in arrival order", async () => {
+  const marker = `oa-cap-${Date.now()}`;
+  const first = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://bucket/${marker}/first-${index}` }));
+  const second = Array.from({ length: 40 }, (_, index) => ({ uri: `s3://bucket/${marker}/second-${index}` }));
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? {
+          toolCalls: [
+            { id: `call_cap_a_${marker}`, name: "call_agent", arguments: { agent: "a", prompt: "one" } },
+            { id: `call_cap_b_${marker}`, name: "call_agent", arguments: { agent: "b", prompt: "two" } },
+          ],
+        }
+      : { text: "capped-final" },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-artifacts-cap-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit(`artifacts-cap-${marker}`, "many artifacts");
+    const pending = await waitPending(adapter, submissionId, 2);
+    const firstPending = pending.pendingInputs!.find((item) => item.callId === `call_cap_a_${marker}`)!;
+    const secondPending = pending.pendingInputs!.find((item) => item.callId === `call_cap_b_${marker}`)!;
+    await adapter.input(submissionId, {
+      idempotencyKey: `cap-a-${marker}`,
+      kind: "result",
+      target: firstPending.id,
+      payload: { output: "a", artifacts: first },
+    });
+    await adapter.input(submissionId, {
+      idempotencyKey: `cap-b-${marker}`,
+      kind: "result",
+      target: secondPending.id,
+      payload: { output: "b", artifacts: second },
+    });
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.artifacts!.length, 64);
+    assert.deepEqual(done.artifacts, [...first, ...second.slice(0, 24)]);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("artifacts: final output artifacts merge with result artifacts", async () => {
+  const marker = `oa-final-art-${Date.now()}`;
+  const resultA = { uri: `s3://bucket/${marker}/result-a.pdf`, name: "result-a.pdf" };
+  const shared = { uri: `s3://bucket/${marker}/shared.pdf`, mediaType: "application/pdf" };
+  const finalC = { uri: `s3://bucket/${marker}/final-c.pdf`, size: 9 };
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? { toolCalls: [{ id: `call_final_${marker}`, name: "call_agent", arguments: { agent: "a", prompt: "p" } }] }
+      : { text: JSON.stringify({ answer: "final-output", artifacts: [shared, finalC] }) },
+  );
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-artifacts-final-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
+  );
+  try {
+    await adapter.open();
+    const { submissionId } = await adapter.submit(`artifacts-final-${marker}`, "final artifacts");
+    const pending = await waitPending(adapter, submissionId);
+    await adapter.input(submissionId, {
+      idempotencyKey: `result-final-${marker}`,
+      kind: "result",
+      target: pending.pendingInputs![0]!.id,
+      payload: { output: "child", artifacts: [resultA, shared] },
+    });
+    const done = await waitTerminal(adapter, submissionId);
+    assert.equal(done.status, "done");
+    assert.match(done.answer ?? "", /final-output/);
+    assert.deepEqual(done.artifacts, [resultA, shared, finalC]);
   } finally {
     await adapter.close();
     await mock.close();

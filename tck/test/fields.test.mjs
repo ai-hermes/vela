@@ -44,6 +44,9 @@ async function runGroup8(t, adapter) {
     assert.equal(capsResponse.status, 200, capsResponse.text);
     const capabilities = assertCapabilities(capsResponse.body, expectedHarness);
     const features = capabilities.features;
+    if (!runtime.external) {
+      assert.equal(features.artifacts, true, "durable-pending runtime must declare artifacts");
+    }
 
     await sub("runUsage shape on terminal GET", async (subT) => {
       if (features.runUsage !== "final" && features.runUsage !== "live+final") {
