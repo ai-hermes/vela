@@ -1,9 +1,9 @@
 # Runtime Protocol v2（RC）
 
-状态：**v2 RC（Release Candidate）— 批次 1 + 2 + 4.11（artifacts 校验/透传）已实现**（2026-12-22）。wire 形状按定型撰写，但在**冻结条件**满足前
+状态：**v2 RC（Release Candidate）— 批次 1 + 2 + 4（4.1/4.2/4.4a′/4.4b/4.9）+ 4.11（artifacts 校验/透传）已实现**（2026-12-22）。wire 形状按定型撰写，但在**冻结条件**满足前
 允许破坏性调整；冻结后只允许 additive 变更（规则同 §2）。
 
-- **当前实现进度（2026-12-22，批次 1 + 2 + 4.11 artifacts）**：
+- **当前实现进度（2026-12-22，批次 1 + 2 + 4 + 4.11 artifacts）**：
   - **已落地**：
     - 批次 1：§3 cancel（`POST /submissions/:id/cancel`，`pi-durable` 与 `openai-agents` 均声明
       `cancel:"cooperative"`，D1 终态 `unanswered` + `reason:"aborted"`）；§10.3 TCK 骨架与用例组
@@ -21,7 +21,7 @@
       §10.3 TCK 用例组 8 在开启态实际执行 artifacts 校验/透传子用例。
   - **待实现**：§5 handoff、`"verify"` / live usage、§7.2 `GET artifacts` 暴露（决策 L 暂缓，随 Artifact
     上传/下载端点定义）、Artifact 上传/下载端点、§10.3 用例组 7（handoff）、LangGraph（Python）adapter。
-    §4 挂起/恢复、`POST /submissions/:id/input` 与 message 注入已实现（批次 2 完成），但 durable pending
+    §4 挂起/恢复、`POST /submissions/:id/input` 与 message 注入已实现（批次 4：4.1/4.2/4.4a′/4.4b/4.9 完成），但 durable pending
     默认仍关闭，相关能力仅在 `VELA_DURABLE_PENDING=1` 时声明。
 - **冻结条件**：(1) `pi-durable` 与 `openai-agents` 通过 v2 协议 TCK（§10.3）中各自声明能力对应的全部
   用例；(2) 第一个非 TS 的外部 adapter（LangGraph，Python）通过同一 TCK，含挂起态休眠/唤醒用例。

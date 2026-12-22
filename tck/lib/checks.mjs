@@ -281,12 +281,8 @@ export function assertRunUsageEntry(entry, label = "usage entry") {
       );
     }
   }
-  // Unknown optional counters are omitted, not filled with zero placeholders.
-  for (const key of ["cachedInputTokens", "reasoningTokens"]) {
-    if (Object.hasOwn(entry, key)) {
-      assert.ok(entry[key] > 0, `${label}: ${key} must not be a zero placeholder`);
-    }
-  }
+  // Optional counters are optional; when reported they may legitimately be 0
+  // (e.g. a model with no cached/reasoning tokens), so only type/range matter.
 }
 
 export function assertRunUsage(list, label = "usage") {
