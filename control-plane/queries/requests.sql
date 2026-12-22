@@ -47,10 +47,11 @@ WHERE id = $1 AND status = 'queued'
 RETURNING dispatch_attempts;
 
 -- name: ListAdmitted :many
-SELECT *
-FROM vela.agent_requests
-WHERE status = 'admitted' AND id > sqlc.arg(after_id)::uuid
-ORDER BY id
+WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
+SELECT r.*, batch.issued_at
+FROM vela.agent_requests r CROSS JOIN batch
+WHERE r.status = 'admitted' AND r.id > sqlc.arg(after_id)::uuid
+ORDER BY r.id
 LIMIT sqlc.arg(batch_limit);
 
 -- name: ListRequests :many

@@ -11,7 +11,7 @@ import (
 )
 
 const getRequestForWaitUpdate = `-- name: GetRequestForWaitUpdate :one
-SELECT id, tenant_id, agent_id, status, actor_submission_id, observed_seq, runtime_state,
+SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
        cancel_requested_at, parent_request_id, parent_wait_id, last_error
 FROM vela.agent_requests
 WHERE id = $1
@@ -24,8 +24,8 @@ type GetRequestForWaitUpdateRow struct {
 	AgentID           uuid.UUID          `json:"agent_id"`
 	Status            string             `json:"status"`
 	ActorSubmissionID pgtype.Int8        `json:"actor_submission_id"`
-	ObservedSeq       pgtype.Int8        `json:"observed_seq"`
 	RuntimeState      pgtype.Text        `json:"runtime_state"`
+	RuntimeObservedAt pgtype.Timestamptz `json:"runtime_observed_at"`
 	CancelRequestedAt pgtype.Timestamptz `json:"cancel_requested_at"`
 	ParentRequestID   uuid.NullUUID      `json:"parent_request_id"`
 	ParentWaitID      uuid.NullUUID      `json:"parent_wait_id"`
@@ -41,8 +41,8 @@ func (q *Queries) GetRequestForWaitUpdate(ctx context.Context, id uuid.UUID) (Ge
 		&i.AgentID,
 		&i.Status,
 		&i.ActorSubmissionID,
-		&i.ObservedSeq,
 		&i.RuntimeState,
+		&i.RuntimeObservedAt,
 		&i.CancelRequestedAt,
 		&i.ParentRequestID,
 		&i.ParentWaitID,
@@ -102,15 +102,17 @@ SET state = 'void',
 WHERE request_uuid = $1 AND subject_type = 'submission_input'
   AND state = 'open'
   AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])))
+  AND created_at < $3::timestamptz
 `
 
 type VoidMissingSubmissionWaitsParams struct {
-	RequestUUID uuid.UUID `json:"request_uuid"`
-	PendingIDs  []string  `json:"pending_ids"`
+	RequestUUID uuid.UUID          `json:"request_uuid"`
+	PendingIDs  []string           `json:"pending_ids"`
+	IssuedAt    pgtype.Timestamptz `json:"issued_at"`
 }
 
 func (q *Queries) VoidMissingSubmissionWaits(ctx context.Context, arg VoidMissingSubmissionWaitsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, voidMissingSubmissionWaits, arg.RequestUUID, arg.PendingIDs)
+	result, err := q.db.Exec(ctx, voidMissingSubmissionWaits, arg.RequestUUID, arg.PendingIDs, arg.IssuedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -127,15 +129,17 @@ WHERE request_uuid = $1 AND subject_type = 'submission_input'
   AND state IN ('accepted', 'void')
   AND cleared_at IS NULL
   AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])))
+  AND created_at < $3::timestamptz
 `
 
 type ClearMissingSubmissionWaitsParams struct {
-	RequestUUID uuid.UUID `json:"request_uuid"`
-	PendingIDs  []string  `json:"pending_ids"`
+	RequestUUID uuid.UUID          `json:"request_uuid"`
+	PendingIDs  []string           `json:"pending_ids"`
+	IssuedAt    pgtype.Timestamptz `json:"issued_at"`
 }
 
 func (q *Queries) ClearMissingSubmissionWaits(ctx context.Context, arg ClearMissingSubmissionWaitsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, clearMissingSubmissionWaits, arg.RequestUUID, arg.PendingIDs)
+	result, err := q.db.Exec(ctx, clearMissingSubmissionWaits, arg.RequestUUID, arg.PendingIDs, arg.IssuedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -144,27 +148,63 @@ func (q *Queries) ClearMissingSubmissionWaits(ctx context.Context, arg ClearMiss
 
 const updateRequestObservation = `-- name: UpdateRequestObservation :execrows
 UPDATE vela.agent_requests
-SET runtime_state = COALESCE(NULLIF($2::text, ''), runtime_state),
-    runtime_observed_at = clock_timestamp(),
-    observed_seq = COALESCE($3::bigint, observed_seq),
+SET runtime_state = $2,
+    runtime_observed_at = $3,
     updated_at = CASE WHEN $4::boolean THEN clock_timestamp() ELSE updated_at END
 WHERE id = $1 AND status = 'admitted'
 `
 
 type UpdateRequestObservationParams struct {
-	ID           uuid.UUID   `json:"id"`
-	RuntimeState string      `json:"runtime_state"`
-	ObservedSeq  pgtype.Int8 `json:"observed_seq"`
-	Touch        bool        `json:"touch"`
+	ID           uuid.UUID          `json:"id"`
+	RuntimeState pgtype.Text        `json:"runtime_state"`
+	IssuedAt     pgtype.Timestamptz `json:"issued_at"`
+	Touch        bool               `json:"touch"`
 }
 
 func (q *Queries) UpdateRequestObservation(ctx context.Context, arg UpdateRequestObservationParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateRequestObservation,
 		arg.ID,
 		arg.RuntimeState,
-		arg.ObservedSeq,
+		arg.IssuedAt,
 		arg.Touch,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const acceptWait = `-- name: AcceptWait :one
+UPDATE vela.request_waits
+SET state = 'accepted',
+    accepted_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+RETURNING request_uuid
+`
+
+type AcceptWaitParams struct {
+	ID       uuid.UUID `json:"id"`
+	ClaimGen int64     `json:"claim_gen"`
+}
+
+func (q *Queries) AcceptWait(ctx context.Context, arg AcceptWaitParams) (uuid.NullUUID, error) {
+	row := q.db.QueryRow(ctx, acceptWait, arg.ID, arg.ClaimGen)
+	var requestUuid uuid.NullUUID
+	err := row.Scan(&requestUuid)
+	return requestUuid, err
+}
+
+const markRequestAccepted = `-- name: MarkRequestAccepted :execrows
+UPDATE vela.agent_requests
+SET runtime_state = NULL,
+    runtime_observed_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'admitted'
+`
+
+func (q *Queries) MarkRequestAccepted(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, markRequestAccepted, id)
 	if err != nil {
 		return 0, err
 	}

@@ -31,6 +31,9 @@ type Request struct {
 	// and lastError.
 	DispatchAttempts      int        `json:"-"`
 	DispatchNextAttemptAt *time.Time `json:"-"`
+	// IssuedAt is the DB clock time captured with this request's reconciler
+	// candidate batch; it orders runtime observations (I4). Not persisted.
+	IssuedAt time.Time `json:"-"`
 }
 
 type RequestFilter struct {

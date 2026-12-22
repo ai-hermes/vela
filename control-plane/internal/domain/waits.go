@@ -21,13 +21,14 @@ type PendingInput struct {
 	ExpiresAt json.RawMessage `json:"expiresAt,omitempty"`
 }
 
-// RequestObservation is one ordered GET /submissions/:id observation for an
-// admitted request. Seq is nil when the runtime GET response does not expose
-// a progress seq (today it only appears in progress snapshots).
+// RequestObservation is one GET /submissions/:id observation for an admitted
+// request. IssuedAt is the DB clock time captured when the reconciler loaded
+// its candidate batch, before issuing the runtime GET; observations are
+// applied only when IssuedAt advances runtime_observed_at (I4).
 type RequestObservation struct {
 	RequestID     uuid.UUID
 	SubmissionID  int64
-	Seq           *int64
+	IssuedAt      time.Time
 	RuntimeState  string
 	PendingInputs []PendingInput
 }

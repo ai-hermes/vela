@@ -1,5 +1,5 @@
 -- name: GetRequestForWaitUpdate :one
-SELECT id, tenant_id, agent_id, status, actor_submission_id, observed_seq, runtime_state,
+SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
        cancel_requested_at, parent_request_id, parent_wait_id, last_error
 FROM vela.agent_requests
 WHERE id = $1
@@ -23,7 +23,8 @@ SET state = 'void',
     updated_at = clock_timestamp()
 WHERE request_uuid = $1 AND subject_type = 'submission_input'
   AND state = 'open'
-  AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])));
+  AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])))
+  AND created_at < $3::timestamptz;
 
 -- name: ClearMissingSubmissionWaits :execrows
 UPDATE vela.request_waits
@@ -34,14 +35,29 @@ SET resolution = NULL,
 WHERE request_uuid = $1 AND subject_type = 'submission_input'
   AND state IN ('accepted', 'void')
   AND cleared_at IS NULL
-  AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])));
+  AND (pending_id IS NULL OR NOT (pending_id = ANY($2::text[])))
+  AND created_at < $3::timestamptz;
 
 -- name: UpdateRequestObservation :execrows
 UPDATE vela.agent_requests
-SET runtime_state = COALESCE(NULLIF($2::text, ''), runtime_state),
-    runtime_observed_at = clock_timestamp(),
-    observed_seq = COALESCE($3::bigint, observed_seq),
+SET runtime_state = $2,
+    runtime_observed_at = $3,
     updated_at = CASE WHEN $4::boolean THEN clock_timestamp() ELSE updated_at END
+WHERE id = $1 AND status = 'admitted';
+
+-- name: AcceptWait :one
+UPDATE vela.request_waits
+SET state = 'accepted',
+    accepted_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = $1 AND claim_gen = $2 AND state = 'delivering'
+RETURNING request_uuid;
+
+-- name: MarkRequestAccepted :execrows
+UPDATE vela.agent_requests
+SET runtime_state = NULL,
+    runtime_observed_at = clock_timestamp(),
+    updated_at = clock_timestamp()
 WHERE id = $1 AND status = 'admitted';
 
 -- name: ResolveWait :execrows

@@ -259,17 +259,16 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 	var view struct {
 		Status        string                `json:"status"`
 		State         string                `json:"state"`
-		Seq           *int64                `json:"seq"`
 		PendingInputs []domain.PendingInput `json:"pendingInputs"`
 	}
 	if err := json.Unmarshal(raw, &view); err != nil {
 		logger.Warn("decode runtime observation", "request_id", request.ID, "error", err)
 		return
 	}
-	// GET /submissions/:id today exposes the v1 status plus pendingInputs; the
-	// progress state/seq are only present if a runtime includes them. Only an
-	// explicit progress state is cached; never infer "interrupted" from
-	// pendingInputs or copy v1 status values such as "placed" (v2 §4.1/Q9).
+	// GET /submissions/:id exposes an optional state only for non-terminal
+	// submissions (v2 §4.1). Cache only that explicit value; when omitted the
+	// store writes NULL (unknown), never inferring from pendingInputs or v1
+	// status values such as "placed" (Q9/K).
 	runtimeState := ""
 	switch view.State {
 	case "running", "waiting", "interrupted":
@@ -277,7 +276,8 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 	}
 	result, err := r.Store.ObserveRequest(ctx, domain.RequestObservation{
 		RequestID: request.ID, SubmissionID: *request.ActorSubmissionID,
-		Seq: view.Seq, RuntimeState: runtimeState, PendingInputs: view.PendingInputs,
+		IssuedAt: request.IssuedAt, RuntimeState: runtimeState,
+		PendingInputs: view.PendingInputs,
 	})
 	if err != nil {
 		logger.Error("record runtime observation", "request_id", request.ID, "error", err)

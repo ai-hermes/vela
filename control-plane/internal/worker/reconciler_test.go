@@ -187,6 +187,7 @@ func admitted(binding uuid.UUID, submissions ...int64) []domain.Request {
 		id := submission
 		requests = append(requests, domain.Request{
 			ID: uuid.New(), BindingID: binding, ActorSubmissionID: &id,
+			IssuedAt: time.Now().UTC(),
 		})
 	}
 	return requests
@@ -338,7 +339,7 @@ func TestReconcilerObservesPendingInputsFromCurrentGET(t *testing.T) {
 	}
 	observation := store.observed[0]
 	if observation.RequestID != requests[0].ID || observation.SubmissionID != 41 ||
-		observation.RuntimeState != "" || observation.Seq != nil {
+		observation.RuntimeState != "" || !observation.IssuedAt.Equal(requests[0].IssuedAt) {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
 	if len(observation.PendingInputs) != 1 {
@@ -355,16 +356,15 @@ func TestReconcilerObservesPendingInputsFromCurrentGET(t *testing.T) {
 	}
 }
 
-// Synthetic GET response with progress state/seq, which the current runtime
-// does not return from GET /submissions/:id yet. Kept to verify forward-safe
-// parsing when a runtime includes them.
-func TestReconcilerUsesExplicitProgressStateAndSeqWhenProvided(t *testing.T) {
+// v2 §4.1 GET state is optional on non-terminal submissions; only an
+// explicit well-known value is forwarded to the store.
+func TestReconcilerUsesExplicitGETStateWhenProvided(t *testing.T) {
 	binding := uuid.New()
 	requests := admitted(binding, 42)
 	store := &reconcileStoreStub{}
 	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
 		42: {
-			raw:    `{"status":"placed","state":"interrupted","seq":7,"pendingInputs":[{"id":"pi_1","kind":"tool_approval"}]}`,
+			raw:    `{"status":"placed","state":"interrupted","pendingInputs":[{"id":"pi_1","kind":"tool_approval"}]}`,
 			status: "placed",
 		},
 	}}
@@ -376,7 +376,7 @@ func TestReconcilerUsesExplicitProgressStateAndSeqWhenProvided(t *testing.T) {
 		t.Fatalf("observed %d observations, want 1", len(store.observed))
 	}
 	observation := store.observed[0]
-	if observation.RuntimeState != "interrupted" || observation.Seq == nil || *observation.Seq != 7 {
+	if observation.RuntimeState != "interrupted" || !observation.IssuedAt.Equal(requests[0].IssuedAt) {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
 }
@@ -398,7 +398,7 @@ func TestReconcilerObservesAbsentPendingInputsAndSkipsTerminal(t *testing.T) {
 	}
 	observation := store.observed[0]
 	if observation.RequestID != requests[0].ID || observation.RuntimeState != "" ||
-		len(observation.PendingInputs) != 0 || observation.Seq != nil {
+		len(observation.PendingInputs) != 0 || !observation.IssuedAt.Equal(requests[0].IssuedAt) {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
 	if len(store.completed) != 1 || store.completed[0] != requests[1].ID {

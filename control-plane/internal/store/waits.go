@@ -23,13 +23,15 @@ const (
 	maxWaitDisplayBytes = 16 << 10
 )
 
-// ObserveRequest applies one GET /submissions/:id observation. It is
-// idempotent by (request_uuid, pending_id). When the runtime exposes a
-// progress seq, older observations are discarded and waits missing from the
-// authoritative pending set are voided; without seq (current runtime GET),
-// missing pending ids never auto-void existing waits because a concurrent
-// older empty observation could otherwise remove a newer pending.
+// ObserveRequest applies one GET /submissions/:id observation. IssuedAt is
+// the DB clock time captured when the reconciler loaded its candidate batch;
+// only observations newer than runtime_observed_at are applied (I4). Missing
+// pending ids may only void/clear waits created before IssuedAt, so a newer
+// observation's wait cannot be removed by an older empty observation.
 func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
+	if observation.IssuedAt.IsZero() {
+		return domain.ObservationResult{}, errors.New("observation issued_at is required")
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("begin observation transaction: %w", err)
@@ -47,7 +49,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		request.ActorSubmissionID.Int64 != observation.SubmissionID || request.CancelRequestedAt.Valid {
 		return domain.ObservationResult{}, nil
 	}
-	if observation.Seq != nil && request.ObservedSeq.Valid && *observation.Seq < request.ObservedSeq.Int64 {
+	if request.RuntimeObservedAt.Valid && !observation.IssuedAt.After(request.RuntimeObservedAt.Time) {
 		return domain.ObservationResult{}, nil
 	}
 	now := time.Now().UTC()
@@ -91,39 +93,29 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
 		})
 	}
-	var voided, cleared int64
-	if observation.Seq != nil {
-		voided, err = q.VoidMissingSubmissionWaits(ctx, db.VoidMissingSubmissionWaitsParams{
-			RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
-		})
-		if err != nil {
-			return domain.ObservationResult{}, fmt.Errorf("void missing submission waits: %w", err)
-		}
-		cleared, err = q.ClearMissingSubmissionWaits(ctx, db.ClearMissingSubmissionWaitsParams{
-			RequestUUID: observation.RequestID, PendingIDs: pendingIDs,
-		})
-		if err != nil {
-			return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
-		}
+	issuedAt := pgtype.Timestamptz{Time: observation.IssuedAt, Valid: true}
+	voided, err := q.VoidMissingSubmissionWaits(ctx, db.VoidMissingSubmissionWaitsParams{
+		RequestUUID: observation.RequestID, PendingIDs: pendingIDs, IssuedAt: issuedAt,
+	})
+	if err != nil {
+		return domain.ObservationResult{}, fmt.Errorf("void missing submission waits: %w", err)
+	}
+	cleared, err := q.ClearMissingSubmissionWaits(ctx, db.ClearMissingSubmissionWaitsParams{
+		RequestUUID: observation.RequestID, PendingIDs: pendingIDs, IssuedAt: issuedAt,
+	})
+	if err != nil {
+		return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
 	}
 	runtimeState := normalizeRuntimeState(observation.RuntimeState)
-	stateChanged := runtimeState != "" &&
-		(!request.RuntimeState.Valid || request.RuntimeState.String != runtimeState)
-	seqChanged := observation.Seq != nil &&
-		(!request.ObservedSeq.Valid || request.ObservedSeq.Int64 != *observation.Seq)
 	waitChanged := inserted > 0 || voided > 0 || cleared > 0
 	result := domain.ObservationResult{Applied: true, Opened: opened}
-	if !waitChanged && !stateChanged && !seqChanged {
-		// Nothing changed: leave the request row untouched so SSE is not woken.
-		return result, nil
-	}
-	var seq pgtype.Int8
-	if observation.Seq != nil {
-		seq = pgtype.Int8{Int64: *observation.Seq, Valid: true}
+	runtimeStateParam := pgtype.Text{}
+	if runtimeState != "" {
+		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
 	}
 	if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
-		ID: observation.RequestID, RuntimeState: runtimeState,
-		ObservedSeq: seq, Touch: waitChanged,
+		ID: observation.RequestID, RuntimeState: runtimeStateParam,
+		IssuedAt: issuedAt, Touch: waitChanged,
 	}); err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("record request observation: %w", err)
 	}
@@ -131,6 +123,36 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		return domain.ObservationResult{}, fmt.Errorf("commit observation: %w", err)
 	}
 	return result, nil
+}
+
+// AcceptWait performs the guarded delivering -> accepted transition for a
+// delivered runtime input. In the same transaction it clears the request's
+// cached runtime_state and advances runtime_observed_at to the current DB
+// clock so observations issued before acceptance cannot make the request look
+// idle.
+func (s *Store) AcceptWait(ctx context.Context, id uuid.UUID, claimGen int64) (bool, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, fmt.Errorf("begin accept wait transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	requestUUID, err := q.AcceptWait(ctx, db.AcceptWaitParams{ID: id, ClaimGen: claimGen})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("accept wait: %w", err)
+	}
+	if requestUUID.Valid {
+		if _, err := q.MarkRequestAccepted(ctx, requestUUID.UUID); err != nil {
+			return false, fmt.Errorf("mark request accepted for wait %s: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit accept wait: %w", err)
+	}
+	return true, nil
 }
 
 // SettleRequest is the single terminal transition for queued and admitted
