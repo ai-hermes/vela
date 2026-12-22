@@ -309,8 +309,8 @@ Runtime 不直接调用其它 Agent，而是登记一条子调用意图，由控
 
 **目标引用**：模型只能写**别名**。别名表由调用方 Agent 的配置声明（落在 `AgentConfigRevision`，
 例如 `subagents: { analyst: <agentId> }`），别名表即白名单：不在表里的别名一律 `forbidden`。换目标
-或回滚只需发布新 revision，不必改 Prompt。`AgentConfigRevision` 落地前的过渡期，`agent` 可直接
-写租户内 Agent 名称，由控制面的静态白名单校验；过渡期写法在别名表启用后废弃。
+或回滚只需发布新 revision，不必改 Prompt。调用方 Agent 没有 active revision、或别名不在其 active
+revision 的别名表内，一律 `forbidden`；不设「租户内 Agent 名称 + 静态白名单」的过渡写法（决策 O）。
 
 控制面职责（**均不属于 runtime 协议面**，列出以界定边界）：
 
@@ -523,6 +523,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   mismatch"}`，防止旧配置执行新请求；不能获知则仅记录与回显（用于审计与回滚定位）。
 - 生效边界：配置切换只发生在 submission 之间，不改变已 admitted 的 run。
 - 重复 `requestId`：先按 `requestId` 去重，命中即返回既有 submission，`config` 以首次 admission 为准；`echo` 与 `verify` 都不比较、不覆盖，也不返回 `409`。`verify` 的 digest 校验只作用于新 admission（避免已在旧配置下运行的请求因配置切换后的重试被误判失败）。
+- `digest` = `"sha256:"` + 配置对象按 RFC 8785（JCS）规范化后 UTF-8 字节的 SHA-256 十六进制；控制面保存
+  并返回这份规范化字节，任何一方可对返回的配置原样复算 digest（决策 O）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
@@ -724,8 +726,8 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
   `error`（`code:"expired"`）注回、run 继续；adapter 的 `expiresAt` 仅为提示（§4.2）。
 - **G 工具约定**：`call_agent` / `wait_for_event` 的名称与参数 schema 由协议固定，说明文字自定
   （§4.5、§4.6）。
-- **H 子调用目标**：模型只写别名，别名表由调用方 `AgentConfigRevision` 声明并兼作白名单；过渡期
-  允许租户内名称 + 控制面静态白名单（§4.5）。
+- **H 子调用目标**：模型只写别名，别名表由调用方 `AgentConfigRevision` 声明并兼作白名单（§4.5）。
+  原定的过渡期写法（租户内名称 + 控制面静态白名单）已由决策 O 取消。
 - **I 挂起态细节（2026-12-21，`docs/control-plane-waits.md` §10、`docs/runtime-durable-pending.md` §6）**：
   `interrupted` 仅在「有 pending 且无工具执行」时出现（§4.1）；`arguments` 上限
   `subagent_call` 64 KiB、其它 8 KiB（§4.1）；`/input` `payload` ≤256 KiB，超出 `413`（§4.2）；
@@ -744,6 +746,15 @@ TCK 是 v2 的**可执行定义**，也是 RC 冻结与第三方 adapter 接入�
   `handoff`/`agentIdentity`；演示/TCK 用的多 agent 拓扑只在显式开关下启用并声明能力（同
   `VELA_DURABLE_PENDING` 模式）。handoff 后的普通工具 `parentCallId` 保持 v1 语义（非嵌套为 `null`），
   产生者只用 `agent` 标识（§5）。TCK 组 7 不依赖具体 handoff 工具名，按 `kind:"handoff"` 识别。
+- **N Policy Hook（2026-12-22，`docs/control-plane-waits.md` Q17）**：控制面计算本次动作的
+  `permissionDelta` 发给 Hook，Hook 只回 `allow|deny|pending`，不能放宽任何既有校验；只有 fail-closed
+  一种失败策略，`pending` 超时一律按 deny 结算；`pending` 回调以该 Hook 的 secret 做 HMAC 签名鉴权
+  （租户自控，不需要平台 admin 凭据）；出站强制 https 并拒绝私网/回环/链路本地地址，内网 Hook 走
+  显式 allowlist。不影响 runtime 协议面（§4.3）。
+- **O AgentConfigRevision（2026-12-22，`docs/control-plane-waits.md` Q18）**：别名表即唯一白名单，无过渡
+  写法（§4.5）；本批审批只由 admin `activate|reject`，`pending_approval` 不得由创建者本人批准，
+  `config_revision` wait 推迟；OCI Skill 本批只拉取并校验 digest，不向 Actor 分发，`configRevision`
+  保持 `"echo"`；`digest` 采用 RFC 8785 JCS（§7.3）。
 
 ### 需要拍板
 
