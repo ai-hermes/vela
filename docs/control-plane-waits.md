@@ -400,7 +400,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 ## 7. 租户 API 与 Console（additive）
 
 - 请求对象新增可选字段（`status` 保持 `admitted`）：
-  - `waiting`：boolean，存在 `open` wait 时为 `true`；
+  - `waiting`：boolean，存在 `open` 的 `submission_input` wait 时为 `true`；`policy_decision` 等非
+    runtime 挂起不计入（与 `pendingInputs` 一致，只反映 runtime pending）；
   - `pendingInputs`：`open` 的 `submission_input` wait 的 `display`（展示快照）+ 控制面补充的
     `deadlineAt`、`childRequestId`（子调用时）。列表接口只给 `waiting`，详情给 `pendingInputs`。
   - 子请求额外带 `parentRequestId`。
