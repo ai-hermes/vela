@@ -523,7 +523,12 @@ func (a API) events(c *gin.Context) {
 			return false
 		}
 		if err := a.attachWaitView(c.Request.Context(), &next); err != nil {
-			return true
+			// A temporary wait-view query failure must not close the stream;
+			// retry on the next tick with the previous version preserved.
+			if a.Logger != nil {
+				a.Logger.Warn("refresh SSE wait view", "request_id", id, "error", err)
+			}
+			return false
 		}
 		if terminal(next.Status) {
 			// Stop progress before publishing the terminal frame so no
