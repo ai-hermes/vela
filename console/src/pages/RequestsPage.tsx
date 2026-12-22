@@ -11,8 +11,10 @@ import {
 import { useAuthStore } from '../stores/auth';
 import { useAgentsStore } from '../stores/agents';
 import { errorMessage, formatTimestamp } from '../lib/utils';
+import { shouldShowWaitingIndicator } from '../lib/pendingInputs';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge, statusLabel } from '../components/StatusBadge';
+import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Input } from '../components/ui/input';
@@ -241,7 +243,12 @@ export function RequestsPage() {
               {items.map((item) => (
                 <TableRow key={item.id}>
                   <TableCell>
-                    <StatusBadge status={item.status} />
+                    <div className="flex flex-col items-start gap-1">
+                      <StatusBadge status={item.status} />
+                      {shouldShowWaitingIndicator(item) && (
+                        <Badge variant="warning">等待输入</Badge>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell>
                     <Link

@@ -1,7 +1,13 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
-import { ApiError, cancelRequest, getRequest, getRequestCapabilities } from '../api/client';
+import {
+  ApiError,
+  cancelRequest,
+  getRequest,
+  getRequestCapabilities,
+  submitRequestInput,
+} from '../api/client';
 import {
   isTerminalStatus,
   type CancelState,
@@ -9,9 +15,25 @@ import {
 } from '../api/types';
 import { useAuthStore } from '../stores/auth';
 import { errorMessage, formatTimestamp } from '../lib/utils';
+import {
+  isApprovalsDecisionsEnabled,
+  parentRequestPath,
+  shouldShowWaitingIndicator,
+  submitPendingInputAction,
+  type IdempotencyKeyState,
+  type PendingInputAction,
+} from '../lib/pendingInputs';
+import {
+  REQUEST_POLL_INTERVAL_MS,
+  createPollController,
+  createRequestLoadGuard,
+  shouldPollRequest,
+} from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
+import { PendingInputsPanel } from '../components/PendingInputsPanel';
+import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 
@@ -77,20 +99,36 @@ export function RequestDetailPage() {
   const [cancelError, setCancelError] = useState('');
   const [cancelState, setCancelState] = useState<CancelState | null>(null);
   const [cancelSupported, setCancelSupported] = useState(false);
+  const [approvalDecisionsEnabled, setApprovalDecisionsEnabled] = useState(false);
+  const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
+  const [pendingActionError, setPendingActionError] = useState('');
+  const [pendingActionNotice, setPendingActionNotice] = useState('');
+  const [awaitingQueuedDelivery, setAwaitingQueuedDelivery] = useState(false);
+  const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
+  const loadGuardRef = useRef(createRequestLoadGuard());
+  // Mark the active route id during render so an in-flight load for the
+  // previous request cannot apply after navigation, before effects run.
+  loadGuardRef.current.setActiveId(id);
 
   const load = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
       if (!tenantId || !id) return;
-      setLoading(true);
-      setError('');
-      setNotFound(false);
+      const silent = options.silent === true;
+      const token = loadGuardRef.current.next(id);
+      if (!silent) {
+        setLoading(true);
+        setError('');
+        setNotFound(false);
+      }
       try {
         const response = await getRequest(id);
-        if (signal?.aborted) return;
+        if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
         setRequest(response.request);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Background polling keeps the last good snapshot on transient errors.
+        if (silent) return;
         setRequest(null);
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
@@ -98,15 +136,23 @@ export function RequestDetailPage() {
           setError(errorMessage(err));
         }
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!silent && !signal?.aborted && loadGuardRef.current.isCurrent(token)) {
+          setLoading(false);
+        }
       }
     },
     [tenantId, id],
   );
 
   useEffect(() => {
+    setRequest(null);
     setCancelError('');
     setCancelState(null);
+    setPendingActionError('');
+    setPendingActionNotice('');
+    setSubmittingInputId(null);
+    setAwaitingQueuedDelivery(false);
+    pendingKeyRef.current = null;
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
@@ -116,6 +162,7 @@ export function RequestDetailPage() {
   const requestStatus = request?.status;
   useEffect(() => {
     setCancelSupported(false);
+    setApprovalDecisionsEnabled(false);
     if (!requestId || requestStatus !== 'admitted') return;
     const controller = new AbortController();
     void getRequestCapabilities(requestId, controller.signal)
@@ -123,14 +170,63 @@ export function RequestDetailPage() {
         if (controller.signal.aborted) return;
         const cancel = response.capabilities?.features?.cancel;
         setCancelSupported(cancel === true || cancel === 'cooperative' || cancel === 'abort');
+        setApprovalDecisionsEnabled(isApprovalsDecisionsEnabled(response.capabilities));
       })
       .catch(() => {
-        // Capability discovery is best-effort: missing/failed capabilities hide
-        // optional actions (fail closed / degrade), never break the page.
-        if (!controller.signal.aborted) setCancelSupported(false);
+        // Capability discovery is best-effort: missing/failed capabilities keep
+        // pending cards read-only (fail closed), never break the page.
+        if (!controller.signal.aborted) {
+          setCancelSupported(false);
+          setApprovalDecisionsEnabled(false);
+        }
       });
     return () => controller.abort();
   }, [requestId, requestStatus]);
+
+  useEffect(() => {
+    if (request && isTerminalStatus(request.status)) setAwaitingQueuedDelivery(false);
+  }, [request?.status]);
+  const shouldPoll = shouldPollRequest(request, { awaitingQueuedDelivery });
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const controller = new AbortController();
+    const poller = createPollController({
+      intervalMs: REQUEST_POLL_INTERVAL_MS,
+      isActive: () => !controller.signal.aborted,
+      poll: () => load(controller.signal, { silent: true }),
+    });
+    poller.start();
+    return () => {
+      controller.abort();
+      poller.stop();
+    };
+  }, [shouldPoll, load]);
+
+  const onPendingInputAction = async (action: PendingInputAction) => {
+    if (!request || submittingInputId) return;
+    const actionRequestId = request.id;
+    setSubmittingInputId(action.input.id);
+    setPendingActionError('');
+    setPendingActionNotice('');
+    try {
+      const outcome = await submitPendingInputAction({
+        action,
+        keyState: pendingKeyRef.current,
+        submit: (body) => submitRequestInput(actionRequestId, body),
+        refresh: () => load(),
+      });
+      if (!loadGuardRef.current.isActive(actionRequestId)) return;
+      pendingKeyRef.current = outcome.keyState;
+      if (outcome.queued) setAwaitingQueuedDelivery(true);
+      if (!outcome.refreshed && outcome.response?.request) {
+        setRequest(outcome.response.request);
+      }
+      if (outcome.error) setPendingActionError(outcome.error);
+      if (outcome.notice) setPendingActionNotice(outcome.notice);
+    } finally {
+      if (loadGuardRef.current.isActive(actionRequestId)) setSubmittingInputId(null);
+    }
+  };
 
   const onCancel = async () => {
     if (!request || cancelling) return;
@@ -214,6 +310,9 @@ export function RequestDetailPage() {
               <CardTitle className="flex flex-wrap items-center gap-2">
                 请求详情
                 <StatusBadge status={request.status} />
+                {shouldShowWaitingIndicator(request) && (
+                  <Badge variant="warning">等待输入</Badge>
+                )}
               </CardTitle>
               <CardDescription>
                 通过 <code>GET /v1/requests/{request.id}</code> 获取，仅详情接口返回完整 prompt。
@@ -225,7 +324,7 @@ export function RequestDetailPage() {
                   size="sm"
                   variant="destructive"
                   onClick={() => void onCancel()}
-                  disabled={cancelling || loading}
+                  disabled={cancelling || loading || submittingInputId !== null}
                 >
                   <Ban className="h-4 w-4" />
                   {cancelling ? '正在取消…' : '取消请求'}
@@ -235,7 +334,7 @@ export function RequestDetailPage() {
                 size="sm"
                 variant={isTerminalStatus(request.status) ? 'outline' : 'default'}
                 onClick={() => void load()}
-                disabled={loading || cancelling}
+                disabled={loading || cancelling || submittingInputId !== null}
               >
                 <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
                 刷新
@@ -253,6 +352,32 @@ export function RequestDetailPage() {
                 {cancelStateLabel(cancelState)}。终态会异步更新，可稍后点击“刷新”查看。
               </div>
             )}
+            {pendingActionError && (
+              <div
+                role="alert"
+                aria-live="assertive"
+                className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800"
+              >
+                {pendingActionError}
+              </div>
+            )}
+            {pendingActionNotice && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"
+              >
+                {pendingActionNotice}
+              </div>
+            )}
+            {request.pendingInputs && request.pendingInputs.length > 0 && (
+              <PendingInputsPanel
+                pendingInputs={request.pendingInputs}
+                decisionsEnabled={approvalDecisionsEnabled}
+                submittingId={submittingInputId}
+                onAction={onPendingInputAction}
+              />
+            )}
             <div className="space-y-2 rounded-md border p-4">
               <Field label="id">
                 <code className="rounded bg-muted px-1 text-xs">{request.id}</code>
@@ -266,6 +391,16 @@ export function RequestDetailPage() {
               <Field label="aggregateId">
                 <code className="rounded bg-muted px-1 text-xs">{request.aggregateId}</code>
               </Field>
+              {request.parentRequestId && (
+                <Field label="parentRequestId">
+                  <Link
+                    to={parentRequestPath(request.parentRequestId) ?? '#'}
+                    className="break-all font-mono text-xs underline underline-offset-4"
+                  >
+                    {request.parentRequestId}
+                  </Link>
+                </Field>
+              )}
               <Field label="status">
                 <StatusBadge status={request.status} />
               </Field>
@@ -291,7 +426,9 @@ export function RequestDetailPage() {
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 {request.status === 'queued'
                   ? `等待调度${request.lastError ? `：${request.lastError}` : ''}`
-                  : '已投递到 Actor，等待回答。可点击“刷新”更新状态。'}
+                  : shouldShowWaitingIndicator(request)
+                    ? '请求正在等待输入或审批；处理后状态会继续推进，可点击“刷新”更新。'
+                    : '已投递到 Actor，等待回答。可点击“刷新”更新状态。'}
               </div>
             )}
 

@@ -17,6 +17,8 @@ import type {
   RequestResponse,
   SessionStatusResponse,
   SubmitRequestInput,
+  SubmitRequestInputBody,
+  SubmitRequestInputResponse,
   SubmitRequestResponse,
   TenantsResponse,
   TenantLoginResponse,
@@ -230,6 +232,50 @@ export function cancelRequest(
     auth: 'tenant',
     body,
   });
+}
+
+/**
+ * Create a random idempotency key for one pending-input action attempt. Retries
+ * of the same action payload reuse the key so the control plane/runtime dedupe
+ * it; changing the action payload generates a new key.
+ */
+export function createIdempotencyKey(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoApi.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `input-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+/**
+ * Submit an approval/reject/clarification decision for one pending input
+ * (`POST /v1/requests/:id/input`). Cookie sessions get `X-CSRF-Token` via
+ * `apiFetch` (bearer keys are unaffected); the server returns `202` with the
+ * wait `inputId` and, when the Actor is waking, `delivery:"queued"`.
+ */
+export function submitRequestInput(
+  id: string,
+  body: SubmitRequestInputBody,
+): Promise<SubmitRequestInputResponse> {
+  const requestBody: SubmitRequestInputBody = {
+    idempotencyKey: body.idempotencyKey,
+    ...(body.target !== undefined ? { target: body.target } : {}),
+    kind: body.kind,
+    payload: body.payload,
+  };
+  return apiFetch<SubmitRequestInputResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/input`,
+    {
+      method: 'POST',
+      auth: 'tenant',
+      body: requestBody,
+    },
+  );
 }
 
 /** Fetch the pinned Actor's static capabilities so actions can gate on `features.cancel`. */
