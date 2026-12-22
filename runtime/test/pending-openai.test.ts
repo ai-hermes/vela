@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOpenAISpikeHarnessAdapter as createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import {
   inputDigest,
   type OpenAIAdapterOptions,
@@ -136,6 +137,7 @@ test("approve with override executes override args, records actual args, keeps m
     await adapter.open();
     const { submissionId } = await adapter.submit("approve-override", "run command");
     const pending = await waitPending(adapter, submissionId);
+    assert.equal(pending.state, "interrupted");
     const item = pending.pendingInputs![0]!;
     assert.equal(item.id, "pi_call_b");
     assert.equal(item.kind, "tool_approval");
@@ -168,6 +170,7 @@ test("approve with override executes override args, records actual args, keeps m
     assert.equal(done.status, "done");
     assert.equal(done.answer, "approved answer");
     assert.equal("pendingInputs" in done, false);
+    assert.equal("state" in done, false);
 
     const file = await readFile(join(workspaceRoot, "default", "out.txt"), "utf8");
     assert.equal(file.trim(), "override");
@@ -222,6 +225,7 @@ test("reject and expired error fail closed without executing the tool", async ()
       const done = await waitTerminal(adapter, submissionId);
       assert.equal(done.status, "done");
       assert.equal(done.answer, `${label} continued`);
+      assert.equal("state" in done, false);
       assert.equal(existsSync(join(workspaceRoot, "default", "blocked.txt")), false);
       const toolText = JSON.stringify(mock.calls[1]!.body.messages ?? []);
       if (label === "reject") {
@@ -545,13 +549,69 @@ test("neutral tool arguments beyond 64 KiB fail with arguments_too_large without
   }
 });
 
+test("status state: waiting without live run, running while live, omitted terminal", async () => {
+  const mock = await createMockModelServer(() => ({ text: "state answer", delayMs: 500 }));
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-state-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
+  const adapter = createOpenAIHarnessAdapter(
+    adapterOptions(mock, workspaceRoot, stateRoot, { durablePending: false, approvalTools: [], env: {} }),
+  );
+  try {
+    const workspaceStore = new WorkspaceStore(join(stateRoot, "openai-agents"));
+    const waitingId = await workspaceStore.allocateSubmission("default");
+    const waitingStore = new ConversationStore(workspaceRoot, stateRoot, "default");
+    const baseRecord = {
+      submissionId: waitingId,
+      requestId: "manual-waiting",
+      conversationId: "default",
+      aggregateId: "default",
+      prompt: "manual",
+      type: "input" as const,
+      status: "running" as const,
+      answer: null,
+      error: null,
+      model: "m",
+      api: "chat_completions" as const,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    await waitingStore.upsertSubmission(baseRecord);
+    await adapter.open();
+
+    const waiting = await adapter.status(waitingId);
+    assert.equal(waiting.status, "running");
+    assert.equal(waiting.state, "waiting");
+    assert.equal("pendingInputs" in waiting, false);
+    const frames = await collectProgress(adapter, waitingId);
+    assert.equal(frames[0]!.state, "waiting");
+    await waitingStore.upsertSubmission({ ...baseRecord, status: "done", answer: "manual done" });
+    const manualDone = await adapter.status(waitingId);
+    assert.equal(manualDone.status, "done");
+    assert.equal("state" in manualDone, false);
+
+    const submitted = await adapter.submit("live-state", "run");
+    await mock.waitForCalls(1);
+    const running = await adapter.status(submitted.submissionId);
+    assert.equal(running.status, "running");
+    assert.equal(running.state, "running");
+    const done = await waitTerminal(adapter, submitted.submissionId);
+    assert.equal(done.status, "done");
+    assert.equal("state" in done, false);
+  } finally {
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
 test("progress reports running + pendingInputs while another tool executes", async () => {
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? {
           toolCalls: [
             { id: "call_w", name: "write", arguments: { path: "x.txt", content: "x" } },
-            { id: "call_b", name: "bash", arguments: { command: "sleep 0.4; echo ok" } },
+            { id: "call_b", name: "bash", arguments: { command: "sleep 1; echo ok" } },
           ],
         }
       : { text: "done" },
@@ -584,6 +644,11 @@ test("progress reports running + pendingInputs while another tool executes", asy
     );
     assert.ok(runningWithPending);
     assert.equal(runningWithPending.pendingInputs![0]!.id, "pi_call_w");
+    const runningStatus = await eventually(async () => {
+      const status = await adapter.status(submissionId);
+      return status.state === "running" ? status : undefined;
+    }, 5000);
+    assert.equal(runningStatus.state, "running");
     await eventually(async () => (ended ? true : undefined), 10000);
     await feed.stop();
     const finalFrame = frames.at(-1)!;
@@ -612,12 +677,14 @@ test("prepareSleep accepts pure waiting, wake keeps pendingInputs, resume phases
     await adapter.open();
     const { submissionId } = await adapter.submit("sleep-1", "run");
     const before = await waitPending(adapter, submissionId);
+    assert.equal(before.state, "interrupted");
     const skipped = await adapter.prepareSleep();
     assert.equal(skipped.state, "sleeping");
     const woke = await adapter.wake();
     assert.equal(woke.state, "ready");
     const afterWake = await adapter.status(submissionId);
     assert.equal(afterWake.status, "interrupted");
+    assert.equal(afterWake.state, "interrupted");
     assert.deepEqual(afterWake.pendingInputs, before.pendingInputs);
     await adapter.input(submissionId, {
       idempotencyKey: "ks",
@@ -628,6 +695,7 @@ test("prepareSleep accepts pure waiting, wake keeps pendingInputs, resume phases
     const done = await waitTerminal(adapter, submissionId);
     assert.equal(done.status, "done");
     assert.equal(done.answer, "awake done");
+    assert.equal("state" in done, false);
   } finally {
     await adapter.close();
     await mock.close();
@@ -1260,6 +1328,7 @@ test("pending survives a real process restart; crash before/during resume recove
           throw new Error("pending did not survive restart");
         });
         const pending = records[0]!;
+        assert.equal(pending.state, "interrupted");
         assert.equal(pending.pendingInputs![0]!.id, "pi_call_b");
         assert.equal(pending.pendingInputs![0]!.kind, "tool_approval");
         assert.deepEqual(pending.pendingInputs![0]!.arguments, { command: "echo wait > wait.txt" });

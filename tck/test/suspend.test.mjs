@@ -122,6 +122,7 @@ async function runGroup5(t, adapter) {
       const done = await client.waitForTerminal(id, { timeoutMs: 15000 });
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, `late-${marker}`, "running submission answer");
+      assert.equal(Object.hasOwn(done, "state"), false, "terminal GET must omit state");
     });
 
     await sub("pending survives prepare-sleep, process restart and /input completes", async (subT) => {
@@ -147,6 +148,7 @@ async function runGroup5(t, adapter) {
       const pendingRecord = await client.waitForPending(id, { count: 1, timeoutMs: 20000 });
       assert.ok(!["done", "unanswered"].includes(pendingRecord.status), JSON.stringify(pendingRecord).slice(0, 500));
       assertPendingInputs(pendingRecord.pendingInputs);
+      assert.equal(pendingRecord.state, "interrupted", JSON.stringify(pendingRecord).slice(0, 500));
       const before = pendingRecord.pendingInputs;
       assert.equal(before.length, 1);
       assert.equal(before[0].kind, expected.pendingKind);
@@ -154,6 +156,15 @@ async function runGroup5(t, adapter) {
       assert.equal(before[0].callId, expected.callId);
       assert.deepEqual(before[0].arguments, expected.arguments);
       assert.equal(before[0].expiresAt, null);
+
+      const pendingSnapshot = await client.waitForProgress(
+        id,
+        (snapshot) => snapshot.state === "interrupted"
+          && Array.isArray(snapshot.pendingInputs)
+          && snapshot.pendingInputs.length === before.length,
+        { timeoutMs: 10000 },
+      );
+      assert.equal(pendingSnapshot.state, pendingRecord.state, "GET state matches progress snapshot");
 
       const slept = await client.raw("POST", "/prepare-sleep", { body: {} });
       assert.equal(slept.status, 200, slept.text);
@@ -173,6 +184,7 @@ async function runGroup5(t, adapter) {
         { timeoutMs: 20000, label: "durable pending after restart" },
       );
       assert.ok(!["done", "unanswered"].includes(reopened.status), JSON.stringify(reopened).slice(0, 500));
+      assert.equal(reopened.state, "interrupted", "GET state stays interrupted after restart/wake");
       assert.deepEqual(reopened.pendingInputs, before, "pendingInputs must survive restart identically");
 
       const accepted = await client.raw("POST", `/submissions/${id}/input`, {
@@ -191,6 +203,7 @@ async function runGroup5(t, adapter) {
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, expected.successMarker, "post-restart answer");
       assert.equal(hasPendingInputs(done), false);
+      assert.equal(Object.hasOwn(done, "state"), false, "terminal GET must omit state");
 
       const tools = await fetchTools(client, id);
       const record = tools.find((entry) => entry.callId === expected.callId);
@@ -240,6 +253,7 @@ async function runGroup5(t, adapter) {
         (record) => Array.isArray(record.pendingInputs) && record.pendingInputs.length === before.length,
         { timeoutMs: 20000, label: "pending after wake" },
       );
+      assert.equal(afterWake.state, "interrupted", "GET state stays interrupted after wake");
       assert.deepEqual(afterWake.pendingInputs, before);
 
       const accepted = await client.raw("POST", `/submissions/${id}/input`, {
@@ -254,6 +268,7 @@ async function runGroup5(t, adapter) {
       const done = await client.waitForTerminal(id, { timeoutMs: 25000 });
       assert.equal(done.status, "done", JSON.stringify(done).slice(0, 500));
       assertAnswerContains(done, expected.successMarker, "event wake answer");
+      assert.equal(Object.hasOwn(done, "state"), false, "terminal GET must omit state");
       const tools = await fetchTools(client, id);
       const record = tools.find((entry) => entry.callId === expected.callId);
       assert.ok(record, "event record must be retained");

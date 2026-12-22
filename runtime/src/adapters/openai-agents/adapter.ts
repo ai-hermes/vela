@@ -250,6 +250,22 @@ function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
   return status === "done" || status === "error" || status === "unanswered";
 }
 
+/** Shared state rule for live runs and durable checkpoints (§4.1). */
+function submissionRunState(
+  pendingCount: number,
+  tools: Iterable<ProgressTool>,
+): ProgressSnapshot["state"] {
+  if (pendingCount === 0) return "running";
+  let executing = false;
+  for (const tool of tools) {
+    if (tool.status === "running" || tool.status === "pending") {
+      executing = true;
+      break;
+    }
+  }
+  return executing ? "running" : "interrupted";
+}
+
 function outputTextOf(parts: readonly ToolCallContent[]): string {
   let text = "";
   for (const part of parts) if (part.type === "text") text += part.text;
@@ -1177,9 +1193,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (run.listeners.size === 0) return;
     const pendingInputs = run.finalPendingInputs ?? [...run.livePending.values()].map(toWirePending);
     const tools = [...run.tools.values()];
-    const hasRunningTool = tools.some((tool) => tool.status === "running" || tool.status === "pending");
-    const snapshotState: ProgressSnapshot["state"] =
-      pendingInputs.length > 0 ? (hasRunningTool ? "running" : "interrupted") : "running";
+    const snapshotState = submissionRunState(pendingInputs.length, tools);
     const signature = JSON.stringify({
       text: run.text,
       thinking: run.thinking,
@@ -2221,14 +2235,30 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
       const statusRecord: SubmissionStatus = { ...record };
-      if (durablePendingActive() && !isTerminalStatus(record.status)) {
+      if (isTerminalStatus(record.status)) return statusRecord;
+      let unresolved: ReturnType<typeof unresolvedPending> = [];
+      if (durablePendingActive()) {
         try {
           const checkpoint = await readCheckpointCompat(store, record);
-          const unresolved = unresolvedPending(checkpoint);
+          unresolved = unresolvedPending(checkpoint);
           if (unresolved.length > 0) statusRecord.pendingInputs = unresolved.map(toWirePending);
         } catch (error) {
           reportPersistence("readCheckpoint", error);
         }
+      }
+      const run = live.get(submissionId);
+      if (run && !run.ended) {
+        statusRecord.state = unresolved.length > 0
+          ? submissionRunState(unresolved.length, run.tools.values())
+          : "running";
+        return statusRecord;
+      }
+      if (durablePendingActive()) {
+        // Matches DurableProgressFeed: unresolved pending is interrupted, else active/resuming.
+        statusRecord.state = unresolved.length > 0 ? "interrupted" : "running";
+      } else {
+        // Matches TerminalProgressFeed for a non-terminal submission with no live run.
+        statusRecord.state = "waiting";
       }
       return statusRecord;
     },
@@ -2364,11 +2394,10 @@ class LiveProgressFeed implements ProgressFeed {
     this.run.listeners.add(listeners);
     const pendingInputs = this.run.finalPendingInputs ?? [...this.run.livePending.values()].map(toWirePending);
     const tools = [...this.run.tools.values()];
-    const hasRunningTool = tools.some((tool) => tool.status === "running" || tool.status === "pending");
     const snapshot: ProgressSnapshot = {
       seq: this.run.sequence,
       submissionId: this.run.submission.submissionId,
-      state: pendingInputs.length > 0 ? (hasRunningTool ? "running" : "interrupted") : "running",
+      state: submissionRunState(pendingInputs.length, tools),
       thinking: this.run.thinking,
       text: this.run.text,
       tools,
