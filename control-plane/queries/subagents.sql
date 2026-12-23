@@ -20,7 +20,7 @@ FOR UPDATE;
 INSERT INTO vela.subagent_call_trees
     (root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
      root_reserved_tokens, deadline_at)
-VALUES (sqlc.arg(root_request_id), sqlc.arg(tenant_id), sqlc.arg(limit_tokens), 0, sqlc.arg(root_reserved), sqlc.arg(deadline_at))
+VALUES (sqlc.arg(root_request_id), sqlc.arg(tenant_id), sqlc.arg(limit_tokens), 0, sqlc.arg(root_reserved), sqlc.arg(root_reserved), sqlc.arg(deadline_at))
 ON CONFLICT (root_request_id) DO NOTHING;
 
 -- name: GetSubagentTreeForUpdate :one

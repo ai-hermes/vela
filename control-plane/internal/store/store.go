@@ -125,6 +125,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		queries:        db.New(pool),
 		hub:            newNotifyHub(),
 		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
+		log:            optionsConfig.logger,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,
 		listenerDone:   make(chan struct{}),
