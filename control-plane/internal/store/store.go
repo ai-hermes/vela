@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -22,6 +23,7 @@ type Store struct {
 	queries        *db.Queries
 	hub            *notifyHub
 	subagentLimits domain.SubagentLimits
+	log            *slog.Logger
 
 	listenerConfig *pgx.ConnConfig
 	listenerCancel context.CancelFunc
@@ -31,6 +33,24 @@ type Store struct {
 type openConfig struct {
 	maxConns       int
 	subagentLimits domain.SubagentLimits
+	logger         *slog.Logger
+}
+
+// WithLogger injects the store's structured logger (used for ledger anomaly
+// warnings instead of the global slog default).
+func WithLogger(logger *slog.Logger) OpenOption {
+	return func(config *openConfig) {
+		if logger != nil {
+			config.logger = logger
+		}
+	}
+}
+
+func (s *Store) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return slog.Default()
 }
 
 // OpenOption customizes store construction.
@@ -76,7 +96,7 @@ func normalizeSubagentLimits(limits domain.SubagentLimits) domain.SubagentLimits
 }
 
 func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Store, error) {
-	optionsConfig := openConfig{maxConns: 16, subagentLimits: domain.DefaultSubagentLimits()}
+	optionsConfig := openConfig{maxConns: 16, subagentLimits: domain.DefaultSubagentLimits(), logger: slog.Default()}
 	for _, option := range options {
 		option(&optionsConfig)
 	}

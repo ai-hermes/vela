@@ -363,8 +363,8 @@ FROM due
 WHERE r.id = due.id
 `
 
-func (q *Queries) CancelExpiredSubagentRequests(ctx context.Context, limit int32) (int64, error) {
-	result, err := q.db.Exec(ctx, cancelExpiredSubagentRequests, limit)
+func (q *Queries) CancelExpiredSubagentRequests(ctx context.Context, batchLimit int32) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelExpiredSubagentRequests, batchLimit)
 	if err != nil {
 		return 0, err
 	}

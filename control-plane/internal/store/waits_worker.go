@@ -332,9 +332,9 @@ func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.Raw
 		return domain.SettledCancellation{}, false, nil
 	}
 	row := rows[0]
-	if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
+	if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: row.ID, Status: "failed", Result: result, LastError: "request cancelled",
-	}, s.subagentLimits); err != nil {
+	}); err != nil {
 		return domain.SettledCancellation{}, false, fmt.Errorf("settle queued cancelled request %s: %w", row.ID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -442,9 +442,9 @@ func (s *Store) SettleCancelUnconfirmed(ctx context.Context, id uuid.UUID, claim
 		return false, nil
 	}
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancel_unconfirmed"}`)
-	if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
+	if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: id, Status: "failed", Result: result, LastError: lastError,
-	}, s.subagentLimits); err != nil {
+	}); err != nil {
 		return false, fmt.Errorf("settle cancel unconfirmed %s: %w", id, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

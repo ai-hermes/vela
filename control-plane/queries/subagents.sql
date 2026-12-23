@@ -116,7 +116,7 @@ WITH due AS (
            OR (root.budget_deadline_at IS NOT NULL AND root.budget_deadline_at <= clock_timestamp()))
     ORDER BY COALESCE(r.budget_deadline_at, t.deadline_at), r.id
     FOR UPDATE OF r SKIP LOCKED
-    LIMIT sqlc.arg(limit)
+    LIMIT sqlc.arg(batch_limit)
 )
 UPDATE vela.agent_requests r
 SET cancel_requested_at = clock_timestamp(),

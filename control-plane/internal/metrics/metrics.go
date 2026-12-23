@@ -37,7 +37,8 @@ type Metrics struct {
 	WaitTimeouts   prometheus.Counter
 	WaitCancels    *prometheus.CounterVec
 
-	SubagentDispatches *prometheus.CounterVec
+	SubagentDispatches      *prometheus.CounterVec
+	SubagentBudgetAnomalies *prometheus.CounterVec
 
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
@@ -109,6 +110,10 @@ func New() *Metrics {
 			Name: "vela_subagent_dispatch_total",
 			Help: "Total subagent_call dispatch outcomes by low-cardinality result.",
 		}, []string{"result"}),
+		SubagentBudgetAnomalies: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_subagent_budget_anomalies_total",
+			Help: "Total subagent call-tree budget ledger anomalies by kind.",
+		}, []string{"kind"}),
 		PolicyEvaluations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_policy_evaluations_total",
 			Help: "Total policy hook evaluations by low-cardinality outcome.",
@@ -181,6 +186,7 @@ func New() *Metrics {
 		m.WaitTimeouts,
 		m.WaitCancels,
 		m.SubagentDispatches,
+		m.SubagentBudgetAnomalies,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
 		m.ArtifactOperations,
@@ -360,6 +366,10 @@ func IncWaitTimeout() { Default().WaitTimeouts.Inc() }
 
 func IncWaitCancel(result string) {
 	Default().WaitCancels.WithLabelValues(normalizeOneOf(result, "cancelled", "accepted", "retry", "unconfirmed")).Inc()
+}
+
+func IncSubagentBudgetAnomaly(kind string) {
+	Default().SubagentBudgetAnomalies.WithLabelValues(kind).Inc()
 }
 
 func IncSubagentDispatch(result string) {

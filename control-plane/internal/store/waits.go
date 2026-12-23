@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -60,7 +60,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	// Charge root-visible live usage promptly (v2 §7.1) before admitting any
 	// new subagent calls in this observation.
 	if observation.UsageTokens > 0 && !request.RootRequestID.Valid && !request.ParentWaitID.Valid {
-		if err := chargeObservedRootUsage(ctx, q, request, observation.UsageTokens, s.subagentLimits); err != nil {
+		if err := s.chargeObservedRootUsage(ctx, q, request, observation.UsageTokens, s.subagentLimits); err != nil {
 			return domain.ObservationResult{}, err
 		}
 	}
@@ -333,23 +333,24 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 // the parent wait (if any), and records cancel intent on non-terminal child
 // requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return fmt.Errorf("begin settle transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := s.queries.WithTx(tx)
-	if err := settleRequestTx(ctx, q, input, s.subagentLimits); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit settle request %s: %w", input.ID, err)
-	}
-	return nil
+	return retryOnDeadlock(ctx, func() error {
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin settle transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		if err := s.settleRequestTx(ctx, q, input); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit settle request %s: %w", input.ID, err)
+		}
+		return nil
+	})
 }
 
-func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput,
-	limits domain.SubagentLimits) error {
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
 	}
@@ -429,13 +430,13 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 		if request.BudgetTokens.Valid {
 			reserved = request.BudgetTokens.Int64
 		}
-		if err := chargeChildSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, limits); err != nil {
+		if err := s.chargeChildSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, s.subagentLimits); err != nil {
 			return err
 		}
 	} else {
 		// Root's own usage shares the same tree budget; its fair-share
 		// reservation is released and any final usage delta is charged.
-		if err := chargeRootSubagentTreeUsage(ctx, q, request, tokenUsage, limits); err != nil {
+		if err := s.chargeRootSubagentTreeUsage(ctx, q, request, tokenUsage); err != nil {
 			return err
 		}
 	}
@@ -448,7 +449,7 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	return nil
 }
 
-func chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+func (s *Store) chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
 	reserved, tokens int64, limits domain.SubagentLimits) error {
 	rootID := request.ID
 	if request.RootRequestID.Valid {
@@ -464,9 +465,11 @@ func chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Never let a ledger underflow wedge child settlement forever: log
 			// the anomaly and let the request reach its terminal state.
-			slog.Default().Warn("subagent tree reservation underflow during settlement",
+			logger := s.logger()
+			logger.Warn("subagent tree reservation underflow during settlement",
 				"request_id", request.ID.String(), "root_request_id", rootID.String(),
 				"reservation", reserved, "tokens", tokens)
+			metrics.IncSubagentBudgetAnomaly("child_reservation_underflow")
 			return nil
 		}
 		return fmt.Errorf("settle subagent tree usage for request %s: %w", request.ID, err)
@@ -481,8 +484,8 @@ func chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db
 	return nil
 }
 
-func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
-	tokens int64, limits domain.SubagentLimits) error {
+func (s *Store) chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+	tokens int64) error {
 	rootID := request.ID
 	tree, err := q.GetSubagentTreeForUpdate(ctx, db.GetSubagentTreeForUpdateParams{
 		RootRequestID: rootID, TenantID: request.TenantID,
@@ -504,8 +507,9 @@ func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			slog.Default().Warn("subagent tree root reservation underflow during settlement",
+			s.logger().Warn("subagent tree root reservation underflow during settlement",
 				"root_request_id", rootID.String(), "tokens", tokens)
+			metrics.IncSubagentBudgetAnomaly("root_reservation_underflow")
 			return nil
 		}
 		return fmt.Errorf("settle subagent root usage for %s: %w", rootID, err)
@@ -520,7 +524,7 @@ func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.
 	return nil
 }
 
-func chargeObservedRootUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+func (s *Store) chargeObservedRootUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
 	observedTokens int64, limits domain.SubagentLimits) error {
 	rootID := request.ID
 	// Ordinary requests without a subagent call tree must not create/lock a
@@ -555,16 +559,16 @@ func chargeObservedRootUsage(ctx context.Context, q *db.Queries, request db.GetR
 	return nil
 }
 
-func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string, limits domain.SubagentLimits) (int64, error) {
+func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
 		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
 	}
 	var settled int64
 	for _, id := range ids {
-		if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
+		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}, limits); err != nil {
+		}); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++
