@@ -8,6 +8,7 @@ Guidance for coding agents (and humans) working in this repository.
 | --- | --- | --- |
 | `control-plane/` | Tenant API, registry, actor lifecycle (PG + Redis Streams + Substrate mTLS) | Go 1.23 |
 | `runtime/` | Runtime HTTP envelope + `HarnessAdapter` implementations (`pi-durable`, `openai-agents`) | TypeScript (Node 24) |
+| `sdk/python/` | Python runtime SDK + LangGraph `HarnessAdapter` (optional pinned LangGraph deps) | Python 3.10+ |
 | `console/` | Operator console | TypeScript / Vite |
 | `studio/` | End-to-end demo / probe app (not core platform) | TypeScript / Vite |
 | `docs/` | Contracts and design docs | Markdown |
@@ -46,6 +47,21 @@ test -z "$(gofmt -l .)" || gofmt -l .
 go build ./... && go vet ./...
 go test -race -count=1 ./...
 go test -race -count=1 -tags=integration ./integration   # needs PostgreSQL + Redis
+```
+
+**sdk/python** (standard-library SDK + optional LangGraph adapter):
+
+```sh
+cd sdk/python
+python3 -m compileall -q vela_runtime_sdk vela_langgraph_adapter
+python3 -m unittest discover -s tests -v
+
+# LangGraph adapter tests/TCK need the pinned optional deps (use a venv):
+python3 -m venv .venv && . .venv/bin/activate
+python3 -m pip install -r requirements-langgraph.txt
+python3 -m unittest discover -s tests -v
+cd ../..
+TCK_ADAPTERS=langgraph TCK_PYTHON=<venv-python> node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
 **console** / **studio**:

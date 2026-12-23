@@ -16,6 +16,9 @@ from typing import Any
 from unittest import mock
 
 from vela_runtime_sdk import (
+    AdapterNotFoundError,
+    AdapterUnsupportedError,
+    HttpError,
     MemoryStateStore,
     ReferenceAdapter,
     RuntimeServer,
@@ -649,7 +652,13 @@ class CancelAndInputTests(EnvelopeTestBase):
 
             def input(self, submission_id, request):
                 calls.append((submission_id, request))
-                raise AssertionError("envelope must reject message before adapter.input")
+                if request.kind == "message":
+                    if request.target == "pi_unknown":
+                        raise AdapterNotFoundError("pending input not found")
+                    if request.target == "pi_known":
+                        raise HttpError(400, "input kind does not match pending kind")
+                    raise AdapterUnsupportedError("not supported")
+                raise AssertionError("unexpected non-message input")
 
         adapter = NoInjectionAdapter(store=store)
         server = RuntimeServer(adapter, token=TOKEN, port=0, heartbeat_interval=0.03)
@@ -673,7 +682,35 @@ class CancelAndInputTests(EnvelopeTestBase):
                 )
                 self.assertEqual(message.status, 501, message.text)
                 self.assertIsInstance(message.json()["error"], str)
+                # Targeted messages reach adapter target/kind validation (matching TS):
+                # unknown target -> 404, non-matching pending kind -> 400.
                 self.assertEqual(calls, [])
+                targeted_unknown = self.request(
+                    "POST",
+                    f"/submissions/{submission_id}/input",
+                    body={
+                        "idempotencyKey": "k-message-targeted-unknown",
+                        "kind": "message",
+                        "target": "pi_unknown",
+                        "payload": {"text": "unknown target"},
+                    },
+                )
+                self.assertEqual(targeted_unknown.status, 404, targeted_unknown.text)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][1].target, "pi_unknown")
+                targeted_known = self.request(
+                    "POST",
+                    f"/submissions/{submission_id}/input",
+                    body={
+                        "idempotencyKey": "k-message-targeted-known",
+                        "kind": "message",
+                        "target": "pi_known",
+                        "payload": {"text": "kind mismatch"},
+                    },
+                )
+                self.assertEqual(targeted_known.status, 400, targeted_known.text)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1][1].target, "pi_known")
                 self.assertEqual(set(store.list("submissions")), submissions_before)
                 # Non-message inputs still reach the adapter.
                 custom = self.request(
@@ -687,6 +724,7 @@ class CancelAndInputTests(EnvelopeTestBase):
                     },
                 )
                 self.assertEqual(custom.status, 503)
+                self.assertEqual(len(calls), 3)
             finally:
                 self.server, self.adapter, self.port = old_server, old_adapter, old_port
         finally:

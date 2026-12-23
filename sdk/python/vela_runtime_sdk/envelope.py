@@ -520,7 +520,16 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 except (ValueError, TypeError):
                     raise HttpError(400, "Invalid JSON") from None
                 input_request = parse_input_request(parsed)
-                if input_request.kind == "message" and not adapter.capabilities().features.get("inputInjection"):
+                # Python SDK envelope-only policy: untargeted message injection
+                # requires the advertised inputInjection capability. (The TypeScript
+                # envelope does not pre-check this; TS adapters handle message support
+                # themselves, e.g. openai-agents returns 400.) A targeted message always
+                # reaches the adapter so target lookup/kind validation can answer 404/400.
+                if (
+                    input_request.kind == "message"
+                    and input_request.target is None
+                    and not adapter.capabilities().features.get("inputInjection")
+                ):
                     raise AdapterUnsupportedError("not supported")
                 accepted = adapter.input(submission_id, input_request)
                 input_id = accepted.inputId
