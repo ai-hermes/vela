@@ -25,6 +25,13 @@ platform operator / debugging surface, while `studio/` is the end-user Agent wor
 that the two frontends talk to the same control-plane API. Detailed docs and deployment
 manifests live in each directory (`README.md`, `SUBSTRATE.md`, and `deploy/`).
 
+## Reference samples
+
+Design docs for the two batch 5.4 reference samples (external services, not core
+platform guarantees): [overview](docs/reference-samples.md),
+[Memory MCP](docs/reference-samples-memory-mcp.md),
+[Credential/OBO Proxy](docs/reference-samples-credential-obo-proxy.md).
+
 ## Local quick start
 
 Runtime (requires Node 24.10+ and Docker Compose):
