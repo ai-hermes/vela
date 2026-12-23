@@ -284,8 +284,10 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
    取值见 §10 Q4。走既有 outbox → dispatcher 路径。
 4. wait 写 `child_request_id`，保持 `open`。
 5. **子请求终态**：经 I6 `SettleRequest`，在子请求置 `completed|failed` 的同一事务内对父 wait
-   `open→resolved`：`completed` → `result {output: answer, usage}`；`failed` →
-   `error {code: "cancelled"|"failed", message}`。所有终态写入方都走它，不只 reconciler。
+   `open→resolved`：`completed` → `result {output: answer, usage?, artifacts?}`（`artifacts` 按
+   §7.2 校验后透传）；`failed` → `error {code: "cancelled"|"failed", message}`。所有终态写入方都走
+   它，不只 reconciler。预算超限不把已到达的 `completed` 结果改写为 `error`：超额记入共享树账本，
+   结果照常注回（见 5.2 实现注记）。
 6. **取消级联（持久化意图，不做同步调用链）**：
    - 父请求被 cancel / 终态 / 父 wait void：给子请求写 `cancel_requested_at`；
    - 父 wait 超时：父 wait `resolved(error expired)`（**不是** void），子请求写取消意图；
@@ -303,48 +305,67 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
    - 租户对 `queued` 子请求调 `POST /v1/requests/:id/cancel` 目前返回 `409`（`api-contract.md` §7）；
      内部取消不走这个端点，因此不受影响。
 
-**5.2 实现注记（批次 5.1，additive，不改 wire 协议）**
+**5.2 实现注记（批次 5.1，additive，不改 wire 协议；决策 Q19）**
 
 - 校验顺序：`call_agent` 参数形状（`agent`/`prompt` 必填、无未知顶层字段、agent ≤64 字符、
   prompt ≤32768 字符，`artifacts` 按 §7.2 宽容规范化）→ alias 解析（仅调用方 active revision）→
-  环 → 深度 → 树预算 advisory lock → 扇出 → 剩余 token/时长预算 → 总调用数 → 目标 Agent/binding。
-  参数非法、alias 格式/未知、跨租户、目标禁用或 binding/aggregate 不可用都映射为 `forbidden`；
-  全部拒绝只使用协议既有错误码 `forbidden` / `cycle` / `depth_exceeded` / `budget_exceeded`。
-  失败直接以 `resolution_kind='error', resolution_source='runtime'` 解决刚创建的 wait，
-  **不创建子请求**；内部 DB 错误（含 dedicated binding 查询失败）不转为业务拒绝，而是让观测失败、
-  由 reconciler 重试。子请求身份仍是 `parent_wait_id`；`sub:` 冲突仅在确认是 `requests_agent_key`
-  唯一约束冲突时用子事务 savepoint 加随机后缀重试；`parent_wait_id` 复用前校验 tenant /
-  parent_request_id / parent_wait_id / root_request_id / agent_id / call_depth / call_path / origin
-  完整 lineage，不匹配则失败回滚重试。wait id 由数据库生成普通 UUID，去掉了 SHA1 派生；
-  重复观测仍由 `(request_uuid, pending_id)` 与 `parent_wait_id` 唯一约束幂等。
+  环 → 深度 → 锁根请求行/共享树账本 → 扇出 → 截止时间/剩余 token 预算 → 总调用数 → 目标
+  Agent/binding。**拒绝码只用于协议语义**：参数非法、alias 格式/未知、无 active revision → `forbidden`；
+  环 → `cycle`；深度 → `depth_exceeded`；扇出/总调用数/树截止时间/token 预算耗尽 →
+  `budget_exceeded`。目标 Agent 被禁用、binding 缺失、dedicated aggregate 尚未 provision 或 binding
+  过期等**目标不可用**属于可重试内部错误：观测事务回滚、不落 wait/子请求、不把错误永久写成
+  `forbidden`，由 reconciler 下轮重试（就绪后自然派发）。内部 DB 错误同理。拒绝直接以
+  `resolution_kind='error', resolution_source='runtime'` 解决刚创建的 wait，**不创建子请求**。
+  子请求身份仍是 `parent_wait_id`；`sub:` 冲突仅在确认是 `requests_agent_key` 唯一约束名
+  （`Code=23505` + `ConstraintName`，不依赖 locale 相关的 `Detail`）时用子事务 savepoint 加随机
+  后缀重试；`parent_wait_id` 冲突视为异常/lineage mismatch：回滚观测事务并审计
+  `request.subagent.dispatch result:"lineage_mismatch"`，不复用已有子请求。
 - 限额与预算（env 在启动时由 config 校验并注入 store，不在事务内重读；默认值有界）：
   - `CONTROL_SUBAGENT_MAX_DEPTH=5`：`parent.call_depth + 1 > max` 拒绝（根请求 depth=0，depth=5 允许）。
-  - `CONTROL_SUBAGENT_MAX_FANOUT=8`：每个父请求**非终态**（`queued|admitted`）子请求数上限，在树预算
-    advisory lock 与父请求行锁内检查；超限 `budget_exceeded`。
+  - `CONTROL_SUBAGENT_MAX_FANOUT=8`：每个父请求**非终态**（`queued|admitted`）子请求数上限，在根请求
+    行锁内检查；超限 `budget_exceeded`。
   - `CONTROL_SUBAGENT_MAX_CALLS=32`：同一调用树（`root_request_id`，根请求自身为 `NULL` 时取自己）
     下全部 `origin='subagent'` 请求总数上限。
-  - `CONTROL_SUBAGENT_MAX_DURATION=1h`：根请求创建时写入 `budget_deadline_at = created_at + max`；
-    子请求继承父请求的绝对 `budget_deadline_at`，派发时与子请求终态结算时都检查，超时
-    `budget_exceeded`。
-  - `CONTROL_SUBAGENT_MAX_TOKENS=1000000`：根请求创建时写入 `budget_tokens` 初始值；子请求在创建时继承
-    父请求剩余 `budget_tokens`，派发时剩余 ≤0 即 `budget_exceeded`；子请求 `completed` 结算时汇总
-    result `usage[]` 的 `inputTokens + outputTokens`，超过子请求预算则父 wait 以
-    `error{code:"budget_exceeded"}` 而非 `result` 解决，并把实际用量从父请求剩余 `budget_tokens` 扣减
-    （下限 0，供后续兄弟子请求继承）。
-- 迁移 `020_subagent_budget.sql`（additive）：`vela.agent_requests` 新增
-  `budget_tokens bigint NULL CHECK (>=0)`、`budget_deadline_at timestamptz NULL`、`artifacts jsonb NULL`；
-  预算/artifacts 更新不触发 SSE 请求唤醒。未设置预算列的旧/手工请求回退为 env 默认值并按根
-  `created_at` 计算期限。
+  - `CONTROL_SUBAGENT_MAX_DURATION=1h`：根请求创建时以 **DB 时钟**写入
+    `budget_deadline_at = db_now + max`；共享树账本记录该绝对截止时间并传给每个子请求的
+    `budget_deadline_at`。派发时用 DB 时钟比较，超时 `budget_exceeded`；取消器每次 tick 扫描
+    `origin='subagent'` 且未终结、截止时间已过的子请求，写 `cancel_requested_at` +
+    `cancel_reason='subagent_budget_exceeded'`，再按 §5.2 第 6 条收敛（queued 直接失败，admitted
+    走 runtime cancel），不会留下孤儿。旧/手工根请求缺列时回退为 `root.created_at + max`（DB
+    `created_at`），同样用 DB 时钟比较；新根请求不再使用 Go 进程时间。
+  - `CONTROL_SUBAGENT_MAX_TOKENS=1000000`：根请求 `budget_tokens` 是整棵调用树的**上限**；共享账本
+    `vela.subagent_call_trees(root_request_id, limit_tokens, used_tokens, reserved_tokens, deadline_at)`
+    记录已用/已预留。每次派发在根请求行锁下原子执行：`remaining = limit - used - reserved`，若
+    `remaining <= 0` → `budget_exceeded`；否则按当前剩余扇出槽位
+    `slots = max(1, MaxFanout - activeChildren)` 预留 `reservation = max(1, floor(remaining/slots))`
+    （且 `<= remaining`），立即写入 `reserved_tokens += reservation`，子请求 `budget_tokens` 记录该
+    预留额度。因此并发兄弟调用不会各自继承完整剩余额度，任意时刻
+    `used + reserved <= limit`。子请求终结（含 failed/cancelled）时释放其预留并把 result 中报告的
+    `usage[]`（`inputTokens + outputTokens`）计入 `used_tokens`；没有 usage 则计 0（不可测用量按 0
+    处理）。根请求自身终结时也把其 result 报告的 usage 计入同一账本。已到达的 `completed` 结果
+    即使实际用量超过预留/树剩余也**照常以 `result {output, usage?, artifacts?}` 注回父 wait**，
+    账本记录超额（`used_tokens` 可大于 `limit_tokens`，剩余按 0 处理，后续派发被 `budget_exceeded`
+    拒绝）；不把完成答案丢弃。子请求结果里的 `artifacts` 在注回前按 §7.2 严格校验（≤64 条、单条
+    ≤2 KiB、未知字段/类型不符/空 `uri` 拒绝），非法结果使结算事务回滚重试，不会注入非法载荷。
+- 迁移 `020_subagent_budget.sql`（additive，分支暂保持 version 20，集成时若 #90 已合入则重编号为
+  021）：`vela.agent_requests` 新增 `budget_tokens bigint NULL`、`budget_deadline_at timestamptz NULL`、
+  `artifacts jsonb NULL`；`budget_tokens >= 0` 约束以 `NOT VALID` 添加后单独 `VALIDATE CONSTRAINT`，
+  避免大表 ACCESS EXCLUSIVE 扫描；新增共享树账本表 `vela.subagent_call_trees` 与截止时间扫描部分索引。
+  预算/artifacts 列更新不触发 SSE 请求唤醒。旧/手工请求缺预算列时回退为 env 默认值并按根
+  `created_at` 计算期限（DB 时钟）。
 - `call_agent` `artifacts` 传输：按 §7.2 规范化后的引用（保留 `uri`/`mediaType`/`name`/`size`/`digest`，
   丢弃未知/类型不符的可选字段以不严于 §4.5 schema；单条序列化 ≤2 KiB、≤64 条）写入子请求
-  `artifacts` 列，并在子请求 prompt 末尾追加 `\n\n[vela:artifacts]\n<压缩 JSON 数组>`，使子 runtime
-  实际收到引用；无 artifacts 时 prompt 不变。
-- 审计：`request.subagent.dispatch`（成功/拒绝，仅 tenant/agent/request/wait/pending/child/
-  target_agent_id/code，不含 prompt/arguments）与错误注入的 `request.input`（`source:"runtime"`,
-  `kind:"error"`）；指标 `vela_subagent_dispatch_total{result}`（结果集合为
-  `created|forbidden|cycle|depth_exceeded|budget_exceeded`）。拒绝审计只在 wait 错误解决成功
-  提交后记录；未解决仅记录 `result:"unresolved"` 失败审计且不记录 `request.input` 成功注入。
-  成功派发仍写既有 outbox（`agent.request.queued.v1`）→ Relay → Dispatcher。
+  `artifacts` 列，并通过请求对象 additive 字段 `artifacts`（以及父 wait 的 `result.artifacts`）暴露；
+  **不再修改子请求 prompt**（移除自创的 `[vela:artifacts]` 注入块）。限制：当前 runtime 协议
+  （§4.5 / §7.2）没有把调用方传入的 artifacts 引用送到子 Actor 的通道，`GET /submissions/:id` 也不
+  暴露 artifacts（决策 L），因此控制面只持久化/暴露元数据，子 Agent 暂时无法通过协议收到这些引用；
+  待 runtime 协议定义子请求输入通道后再透传。
+- 审计：`request.subagent.dispatch`（成功/拒绝/lineage mismatch，仅 tenant/agent/request/wait/
+  pending/child/target_agent_id/code，不含 prompt/arguments）与错误注入的 `request.input`
+  （`source:"runtime"`, `kind:"error"`）；指标 `vela_subagent_dispatch_total{result}`（结果集合为
+  `created|forbidden|cycle|depth_exceeded|budget_exceeded`）。成功派发仍写既有 outbox
+  （`agent.request.queued.v1`）→ Relay → Dispatcher。目标不可用等重试错误只记录观测错误日志，不写
+  拒绝审计/指标。
 
 ### 5.3 事件（`event`）
 
@@ -447,7 +468,9 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
     runtime 挂起不计入（与 `pendingInputs` 一致，只反映 runtime pending）；
   - `pendingInputs`：`open` 的 `submission_input` wait 的 `display`（展示快照）+ 控制面补充的
     `deadlineAt`、`childRequestId`（子调用时）。列表接口只给 `waiting`，详情给 `pendingInputs`。
-  - 子请求额外带 `parentRequestId`。
+  - 子请求额外带 `parentRequestId`；请求对象 additive 字段还包括 `budgetTokens`（根为树上限、
+    子为预留额度）、`budgetDeadlineAt`（树绝对期限）与 `artifacts`（子请求从 `call_agent` 收到的
+    规范化 §7.2 引用；仅元数据，暂不送达子 runtime，见 Q19）。
 - SSE：既有 SSE 以 `requestVersion = updated_at + status` 判定是否推送（`internal/api/api.go:643`），
   只发 NOTIFY 不会产生新快照。因此**每次租户可见的 wait 变化**（open / resolved / accepted / void /
   lastRejection）都在同一事务内 `UPDATE agent_requests SET updated_at = clock_timestamp()`（既有
@@ -517,6 +540,7 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q16 | 手动 retire/reset 遇在途请求（2026-12-22） | 仍 `409`，无副作用；删除前写取消意图仅限自动删除流程 |
 | Q17 | Policy Hook（4.8，2026-12-22，v2 决策 N） | ① **permissionDelta 由控制面计算并放入 Hook 请求体**，描述这次输入将放开什么（动作 `kind`、`target`、目标 pending 的 `kind`/工具名/安全摘要、是否改参；不含 arguments/payload 原文）；Hook 响应只有 `decision ∈ allow\|deny\|pending` + 可选 `reason`，不得携带任何放宽或改写权限的字段。② **失败策略只有 fail-closed**：超时/非 2xx/非法响应 → 拒绝本次输入、不写收据、可重试；不提供 `allow` 回退。`pending` 到期一律按 `deny` 结算。③ **`pending` 回调鉴权**：以该 Hook 的 secret 做 HMAC 签名（含时间戳，控制面强制校验重放窗口），决策 id 必须属于该 Hook 所在租户；不使用平台 admin 凭据。配置 Hook 必须同时配置 secret；secret 加密密钥独立配置，不得由 admin token 派生，密文带密钥版本以支持轮换。④ **出站基线**：强制 `https`；在建连时按解析出的 IP 拒绝私网/回环/链路本地/未指定地址（防 DNS rebinding），不跟随重定向、不继承代理环境变量；内网 Hook 只能经显式 host allowlist 放行。⑤ 策略续作失败不取消请求（§5.5）。 |
 | Q18 | AgentConfigRevision（4.7，2026-12-22，v2 决策 O） | ① 子调用别名只查 active revision 别名表，无过渡白名单（取代 Q5）。② 本批审批仅 admin `activate`/`reject`；`pending_approval` 的批准者必须与 `created_by` 不同（无法区分主体时拒绝）；`config_revision` wait 推迟（§5.5）。③ OCI Skill 本批只拉取并校验 digest，不向 Actor 分发、不暴露本地物化路径；分发方式另行设计；runtime `configRevision` 保持 `"echo"`。④ `digest` 按 RFC 8785（JCS）规范化，控制面保存并返回规范化字节，返回的配置可原样复算 digest（v2 §7.3）。Agent 级 wait TTL 覆盖仍随后续 revision schema 扩展，本批不加。 |
+| Q19 | 子调用预算、迁移 020 与 artifacts 传递（2026-12-23，批次 5.1） | ① 新增配置 `CONTROL_SUBAGENT_MAX_DEPTH`/`MAX_FANOUT`/`MAX_CALLS`/`MAX_DURATION`/`MAX_TOKENS`（默认 5/8/32/1h/1000000），启动校验后注入 store，事务内不读 env。② 迁移 020 新增 `agent_requests.budget_tokens`/`budget_deadline_at`/`artifacts` 与共享账本 `subagent_call_trees`；根请求保存树上限与 DB 时钟期限，子请求保存预留额度与继承期限；整棵树共享 `used_tokens`/`reserved_tokens`，派发在根行锁下预留、结算释放并计入所有终态（含 failed/cancelled）报告用量与根自身用量；并发兄弟不共享完整剩余额度，`used+reserved` 不会因并发预留超过上限；完成结果即使超预算也按 `result {output, usage?, artifacts?}` 注回，超额记入账本并在后续派发拒绝；截止时间超时由取消器给子请求写取消意图，避免孤儿。③ `call_agent` 的 artifacts 只规范化存入子请求 `artifacts` 列并通过 additive API/父 wait result 暴露，不修改 prompt；runtime 协议当前无子请求输入 artifacts 通道，此限制明确保留。④ 目标 Agent/binding/aggregate 不可用改为可重试内部错误（不永久 `forbidden`）；`forbidden` 只表示参数非法或 alias/active revision 无效。⑤ 分支暂保留 migration version 20；集成时若 #90 先合入则重编号为 021。 |
 
 ### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
 

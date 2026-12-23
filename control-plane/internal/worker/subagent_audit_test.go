@@ -45,7 +45,6 @@ func TestReconcilerSubagentAuditAndMetricsAreSafe(t *testing.T) {
 		Rejected: []domain.SubagentRejection{{
 			WaitID: uuid.New(), PendingID: "p2", Kind: "subagent_call", Name: "call_agent",
 			Code: domain.SubagentCodeForbidden, Message: "subagent alias is not allowed",
-			Resolved: true,
 		}},
 	}}
 	var buffer bytes.Buffer
@@ -91,20 +90,26 @@ func TestReconcilerSubagentAuditAndMetricsAreSafe(t *testing.T) {
 	}
 }
 
-func TestReconcilerSubagentRejectionAuditRequiresSuccessfulResolution(t *testing.T) {
+type subagentObserveErrorStore struct {
+	reconcileStoreStub
+	err error
+}
+
+func (s *subagentObserveErrorStore) ObserveRequest(context.Context, domain.RequestObservation) (domain.ObservationResult, error) {
+	return domain.ObservationResult{}, s.err
+}
+
+func TestReconcilerSubagentLineageMismatchIsAudited(t *testing.T) {
 	submission := int64(42)
 	request := domain.Request{
 		ID: uuid.New(), TenantID: "tenant-a", AgentID: uuid.New(),
-		RequestID: "req-unresolved", HarnessID: "pi-durable", ActorSubmissionID: &submission,
+		RequestID: "req-lineage", HarnessID: "pi-durable", ActorSubmissionID: &submission,
 	}
 	waitID := uuid.New()
-	store := &subagentObserveStore{result: domain.ObservationResult{
-		Applied: true,
-		Rejected: []domain.SubagentRejection{{
-			WaitID: waitID, PendingID: "p-unresolved", Kind: "subagent_call", Name: "call_agent",
-			Code: domain.SubagentCodeForbidden, Message: "subagent alias is not allowed",
-			Resolved: false,
-		}},
+	childID := uuid.New()
+	store := &subagentObserveErrorStore{err: &domain.SubagentLineageError{
+		WaitID: waitID, PendingID: "p-lineage", ParentRequestID: request.ID,
+		TenantID: request.TenantID, ExistingChildID: childID,
 	}}
 	var buffer bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buffer, nil))
@@ -112,24 +117,26 @@ func TestReconcilerSubagentRejectionAuditRequiresSuccessfulResolution(t *testing
 	raw, err := json.Marshal(map[string]any{
 		"status": "interrupted",
 		"pendingInputs": []map[string]any{{
-			"id": "p-unresolved", "kind": "subagent_call", "name": "call_agent",
+			"id": "p-lineage", "kind": "subagent_call", "name": "call_agent",
 			"arguments": map[string]string{"agent": "analyst", "prompt": "secret"},
 		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbiddenBefore := testutil.ToFloat64(metrics.Default().SubagentDispatches.WithLabelValues("forbidden"))
 	reconciler.observe(context.Background(), logger, request, raw)
 	out := buffer.String()
-	if !strings.Contains(out, `"audit_event":"request.subagent.dispatch"`) ||
-		!strings.Contains(out, `"result":"unresolved"`) {
-		t.Fatalf("unresolved rejection audit missing: %s", out)
+	for _, want := range []string{
+		`"audit_event":"request.subagent.dispatch"`,
+		`"audit_result":"failure"`,
+		`"result":"lineage_mismatch"`,
+		`"existing_child_request_id":"` + childID.String() + `"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("lineage mismatch audit missing %q: %s", want, out)
+		}
 	}
 	if strings.Contains(out, `"audit_event":"request.input"`) {
-		t.Fatalf("unresolved rejection emitted error-injection audit: %s", out)
-	}
-	if got := testutil.ToFloat64(metrics.Default().SubagentDispatches.WithLabelValues("forbidden")); got != forbiddenBefore {
-		t.Fatalf("unresolved rejection incremented forbidden metric: %v -> %v", forbiddenBefore, got)
+		t.Fatalf("lineage mismatch emitted input audit: %s", out)
 	}
 }

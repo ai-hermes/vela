@@ -307,9 +307,11 @@ WHERE r.id = due.id
 RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash,
           r.status, r.actor_submission_id, r.result, r.last_error, r.created_at,
           r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts,
-          r.dispatch_next_attempt_at, r.cancel_requested_at, r.cancel_reason,
+          r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id,
+          r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state,
+          r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason,
           r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen,
-          r.cancel_accepted_at
+          r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts
 `
 
 func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, limit int32) ([]VelaAgentRequest, error) {
@@ -325,9 +327,11 @@ func (q *Queries) ClaimCancelCandidates(ctx context.Context, leaseMicros int64, 
 			&i.ID, &i.TenantID, &i.HarnessID, &i.RequestID, &i.Prompt, &i.PromptHash,
 			&i.Status, &i.ActorSubmissionID, &i.Result, &i.LastError, &i.CreatedAt,
 			&i.UpdatedAt, &i.AgentID, &i.BindingID, &i.AggregateID, &i.DispatchAttempts,
-			&i.DispatchNextAttemptAt, &i.CancelRequestedAt, &i.CancelReason,
+			&i.DispatchNextAttemptAt, &i.Origin, &i.ParentRequestID, &i.RootRequestID,
+			&i.ParentWaitID, &i.CallDepth, &i.CallPath, &i.RuntimeState,
+			&i.RuntimeObservedAt, &i.ObservedSeq, &i.CancelRequestedAt, &i.CancelReason,
 			&i.CancelAttempts, &i.CancelNextAttemptAt, &i.CancelClaimGen,
-			&i.CancelAcceptedAt,
+			&i.CancelAcceptedAt, &i.BudgetTokens, &i.BudgetDeadlineAt, &i.Artifacts,
 		); err != nil {
 			return nil, err
 		}

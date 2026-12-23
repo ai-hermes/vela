@@ -16,9 +16,9 @@ func TestIsRequestIDCollisionOnlyMatchesRequestKey(t *testing.T) {
 		{name: "request key constraint", err: &pgconn.PgError{
 			Code: "23505", ConstraintName: "requests_agent_key",
 		}, want: true},
-		{name: "request key detail without name", err: &pgconn.PgError{
+		{name: "request key detail without constraint name is ignored", err: &pgconn.PgError{
 			Code: "23505", Detail: "Key (tenant_id, agent_id, request_id)=(t, a, r) already exists.",
-		}, want: true},
+		}, want: false},
 		{name: "unrelated unique constraint", err: &pgconn.PgError{
 			Code: "23505", ConstraintName: "agent_requests_parent_wait_uq",
 			Detail: "Key (parent_wait_id)=(x) already exists.",

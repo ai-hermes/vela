@@ -34,6 +34,21 @@ func truncateProtectedText(value string, limit int) string {
 	return string(runes[:limit])
 }
 
+// CancelExpiredSubagentRequests writes cancel intent for non-terminal
+// subagent children whose inherited call-tree deadline has passed. The
+// canceler then settles queued children and sends runtime cancel for admitted
+// children, so expired children cannot remain orphans.
+func (s *Store) CancelExpiredSubagentRequests(ctx context.Context, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.queries.CancelExpiredSubagentRequests(ctx, int32(limit))
+	if err != nil {
+		return 0, fmt.Errorf("cancel expired subagent requests: %w", err)
+	}
+	return rows, nil
+}
+
 // ClaimDueWaits atomically claims due resolved waits and delivering waits whose
 // lease expired, incrementing claim_gen and recording a lease (I2/I3, §8).
 // Reclaiming an expired delivering lease also increments delivery_attempts so
@@ -319,7 +334,7 @@ func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.Raw
 	row := rows[0]
 	if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: row.ID, Status: "failed", Result: result, LastError: "request cancelled",
-	}); err != nil {
+	}, s.subagentLimits); err != nil {
 		return domain.SettledCancellation{}, false, fmt.Errorf("settle queued cancelled request %s: %w", row.ID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -429,7 +444,7 @@ func (s *Store) SettleCancelUnconfirmed(ctx context.Context, id uuid.UUID, claim
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancel_unconfirmed"}`)
 	if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: id, Status: "failed", Result: result, LastError: lastError,
-	}); err != nil {
+	}, s.subagentLimits); err != nil {
 		return false, fmt.Errorf("settle cancel unconfirmed %s: %w", id, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

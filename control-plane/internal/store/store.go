@@ -166,12 +166,16 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 	harnessID := binding.HarnessID
 
 	id := uuid.New()
+	dbNow, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("read DB clock for request: %w", err)
+	}
 	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
 		ID: id, TenantID: tenantID, HarnessID: harnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
-		BudgetTokens:     s.subagentLimits.MaxTokens,
-		BudgetDeadlineAt: pgtype.Timestamptz{Time: time.Now().UTC().Add(s.subagentLimits.MaxDuration), Valid: true},
+		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
 	})
 	if err != nil {
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
@@ -249,12 +253,16 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 		return domain.Request{}, false, errors.New("binding does not match aggregate")
 	}
 	id := uuid.New()
+	dbNow, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("read DB clock for request: %w", err)
+	}
 	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
 		ID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
-		BudgetTokens:     s.subagentLimits.MaxTokens,
-		BudgetDeadlineAt: pgtype.Timestamptz{Time: time.Now().UTC().Add(s.subagentLimits.MaxDuration), Valid: true},
+		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
 	})
 	if err != nil {
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
@@ -522,6 +530,17 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	}
 	if row.RuntimeState.Valid {
 		request.RuntimeState = row.RuntimeState.String
+	}
+	if row.BudgetTokens.Valid {
+		value := row.BudgetTokens.Int64
+		request.BudgetTokens = &value
+	}
+	if row.BudgetDeadlineAt.Valid {
+		value := row.BudgetDeadlineAt.Time
+		request.BudgetDeadlineAt = &value
+	}
+	if len(row.Artifacts) > 0 {
+		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
 	}
 	return request
 }

@@ -13,7 +13,7 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, origin, parent_request_id, runtime_state
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -39,21 +39,30 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.AggregateID,
 		&i.DispatchAttempts,
 		&i.DispatchNextAttemptAt,
+		&i.Origin,
+		&i.ParentRequestID,
+		&i.RootRequestID,
+		&i.ParentWaitID,
+		&i.CallDepth,
+		&i.CallPath,
+		&i.RuntimeState,
+		&i.RuntimeObservedAt,
+		&i.ObservedSeq,
 		&i.CancelRequestedAt,
 		&i.CancelReason,
 		&i.CancelAttempts,
 		&i.CancelNextAttemptAt,
 		&i.CancelClaimGen,
 		&i.CancelAcceptedAt,
-		&i.Origin,
-		&i.ParentRequestID,
-		&i.RuntimeState,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
+		&i.Artifacts,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
 `
@@ -87,6 +96,22 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.DispatchNextAttemptAt,
 		&i.Origin,
 		&i.ParentRequestID,
+		&i.RootRequestID,
+		&i.ParentWaitID,
+		&i.CallDepth,
+		&i.CallPath,
+		&i.RuntimeState,
+		&i.RuntimeObservedAt,
+		&i.ObservedSeq,
+		&i.CancelRequestedAt,
+		&i.CancelReason,
+		&i.CancelAttempts,
+		&i.CancelNextAttemptAt,
+		&i.CancelClaimGen,
+		&i.CancelAcceptedAt,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
+		&i.Artifacts,
 	)
 	return i, err
 }
@@ -110,7 +135,7 @@ func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (Ge
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -143,6 +168,22 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.DispatchNextAttemptAt,
 		&i.Origin,
 		&i.ParentRequestID,
+		&i.RootRequestID,
+		&i.ParentWaitID,
+		&i.CallDepth,
+		&i.CallPath,
+		&i.RuntimeState,
+		&i.RuntimeObservedAt,
+		&i.ObservedSeq,
+		&i.CancelRequestedAt,
+		&i.CancelReason,
+		&i.CancelAttempts,
+		&i.CancelNextAttemptAt,
+		&i.CancelClaimGen,
+		&i.CancelAcceptedAt,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
+		&i.Artifacts,
 	)
 	return i, err
 }
@@ -165,7 +206,7 @@ type InsertRequestParams struct {
 	PromptHash       string             `json:"prompt_hash"`
 	AgentID          uuid.UUID          `json:"agent_id"`
 	BindingID        uuid.UUID          `json:"binding_id"`
-	BudgetTokens     int64              `json:"budget_tokens"`
+	BudgetTokens     pgtype.Int8        `json:"budget_tokens"`
 	BudgetDeadlineAt pgtype.Timestamptz `json:"budget_deadline_at"`
 }
 
@@ -191,7 +232,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 
 const listAdmitted = `-- name: ListAdmitted :many
 WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.runtime_state, batch.issued_at
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, batch.issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > $1::uuid
 ORDER BY r.id
@@ -235,7 +276,24 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 			&i.AggregateID,
 			&i.DispatchAttempts,
 			&i.DispatchNextAttemptAt,
+			&i.Origin,
+			&i.ParentRequestID,
+			&i.RootRequestID,
+			&i.ParentWaitID,
+			&i.CallDepth,
+			&i.CallPath,
 			&i.RuntimeState,
+			&i.RuntimeObservedAt,
+			&i.ObservedSeq,
+			&i.CancelRequestedAt,
+			&i.CancelReason,
+			&i.CancelAttempts,
+			&i.CancelNextAttemptAt,
+			&i.CancelClaimGen,
+			&i.CancelAcceptedAt,
+			&i.BudgetTokens,
+			&i.BudgetDeadlineAt,
+			&i.Artifacts,
 			&i.IssuedAt,
 		); err != nil {
 			return nil, err
@@ -249,7 +307,7 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
 FROM vela.agent_requests
 WHERE tenant_id = $1
   AND agent_id = COALESCE($2::uuid, agent_id)
@@ -310,6 +368,22 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]V
 			&i.DispatchNextAttemptAt,
 			&i.Origin,
 			&i.ParentRequestID,
+			&i.RootRequestID,
+			&i.ParentWaitID,
+			&i.CallDepth,
+			&i.CallPath,
+			&i.RuntimeState,
+			&i.RuntimeObservedAt,
+			&i.ObservedSeq,
+			&i.CancelRequestedAt,
+			&i.CancelReason,
+			&i.CancelAttempts,
+			&i.CancelNextAttemptAt,
+			&i.CancelClaimGen,
+			&i.CancelAcceptedAt,
+			&i.BudgetTokens,
+			&i.BudgetDeadlineAt,
+			&i.Artifacts,
 		); err != nil {
 			return nil, err
 		}

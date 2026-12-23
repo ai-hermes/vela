@@ -24,8 +24,6 @@ const (
 	MaxCallAgentPromptRunes = 32768
 	MaxCallAgentArtifacts   = 64
 	MaxArtifactRefBytes     = 2048
-
-	SubagentArtifactsPromptPrefix = "\n\n[vela:artifacts]\n"
 )
 
 // SubagentCode is the closed set of error codes returned to a parent runtime
@@ -203,15 +201,96 @@ func optionalArtifactString(object map[string]json.RawMessage, field string) str
 	return value
 }
 
-// SubagentChildPrompt returns the child request prompt with the normalized
-// artifact references appended in a documented, model-visible block. The child
-// request also stores the references in its artifacts column.
-func SubagentChildPrompt(prompt string, artifactsJSON json.RawMessage) string {
-	trimmed := bytes.TrimSpace(artifactsJSON)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
-		return prompt
+// ValidateResultArtifacts validates and normalizes the §7.2 artifact
+// references carried by a child terminal result before they are injected into
+// the parent wait resolution payload. Unlike call_agent's lenient normalization
+// (which drops unsupported optional fields), a result payload is strict:
+// unknown fields, invalid field types, empty uri, >64 items and >2 KiB per
+// serialized reference are rejected.
+func ValidateResultArtifacts(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
 	}
-	return prompt + SubagentArtifactsPromptPrefix + string(trimmed)
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, fmt.Errorf("artifacts must be an array")
+	}
+	if len(items) > MaxCallAgentArtifacts {
+		return nil, fmt.Errorf("artifacts must contain at most %d items", MaxCallAgentArtifacts)
+	}
+	refs := make([]ArtifactRef, 0, len(items))
+	for index, rawItem := range items {
+		var wire struct {
+			URI       *string `json:"uri"`
+			MediaType *string `json:"mediaType"`
+			Name      *string `json:"name"`
+			Size      *int64  `json:"size"`
+			Digest    *string `json:"digest"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(rawItem))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&wire); err != nil {
+			return nil, fmt.Errorf("artifacts[%d] is invalid: %v", index, err)
+		}
+		var trailing any
+		if err := decoder.Decode(&trailing); err != io.EOF {
+			return nil, fmt.Errorf("artifacts[%d] has trailing JSON", index)
+		}
+		if wire.URI == nil || *wire.URI == "" {
+			return nil, fmt.Errorf("artifacts[%d].uri must be a non-empty string", index)
+		}
+		if wire.Size != nil && *wire.Size < 0 {
+			return nil, fmt.Errorf("artifacts[%d].size must be non-negative", index)
+		}
+		ref := ArtifactRef{URI: *wire.URI}
+		if wire.MediaType != nil {
+			ref.MediaType = *wire.MediaType
+		}
+		if wire.Name != nil {
+			ref.Name = *wire.Name
+		}
+		if wire.Size != nil {
+			value := *wire.Size
+			ref.Size = &value
+		}
+		if wire.Digest != nil {
+			ref.Digest = *wire.Digest
+		}
+		serialized, err := json.Marshal(ref)
+		if err != nil {
+			return nil, fmt.Errorf("artifacts[%d] is not serializable", index)
+		}
+		if len(serialized) > MaxArtifactRefBytes {
+			return nil, fmt.Errorf("artifacts[%d] exceeds %d bytes", index, MaxArtifactRefBytes)
+		}
+		refs = append(refs, ref)
+	}
+	normalized, err := json.Marshal(refs)
+	if err != nil {
+		return nil, fmt.Errorf("normalize artifacts: %v", err)
+	}
+	return normalized, nil
+}
+
+// SubagentLineageError reports a parent_wait_id collision whose existing child
+// cannot be reused (or is an anomalous pre-existing row). The observation
+// transaction rolls back so the reconciler retries instead of reusing another
+// request's child, and the reconciler audits the lineage mismatch.
+type SubagentLineageError struct {
+	WaitID          uuid.UUID
+	PendingID       string
+	ParentRequestID uuid.UUID
+	TenantID        string
+	ExistingChildID uuid.UUID
+}
+
+func (e *SubagentLineageError) Error() string {
+	if e.ExistingChildID != uuid.Nil {
+		return fmt.Sprintf("existing subagent child lineage mismatch for wait %s parent %s: child %s already exists",
+			e.WaitID, e.ParentRequestID, e.ExistingChildID)
+	}
+	return fmt.Sprintf("existing subagent child lineage mismatch for wait %s parent %s", e.WaitID, e.ParentRequestID)
 }
 
 // SubagentDispatched reports a child request created in the same transaction
@@ -225,9 +304,8 @@ type SubagentDispatched struct {
 }
 
 // SubagentRejection reports a subagent_call wait resolved immediately as an
-// error (no child request was created). Resolved is true only after the wait
-// transition committed in the observation transaction so audits reflect the
-// actual outcome.
+// error (no child request was created) in the committed observation
+// transaction.
 type SubagentRejection struct {
 	WaitID    uuid.UUID
 	PendingID string
@@ -235,5 +313,4 @@ type SubagentRejection struct {
 	Name      string
 	Code      SubagentCode
 	Message   string
-	Resolved  bool
 }

@@ -26,12 +26,11 @@ func TestParseCallAgentArgumentsValidationAndArtifacts(t *testing.T) {
 		args.Artifacts[1].Size != nil {
 		t.Fatalf("normalized artifacts = %+v", args.Artifacts)
 	}
-	prompt := SubagentChildPrompt(args.Prompt, args.ArtifactsJSON)
-	if !strings.Contains(prompt, "s3://bucket/key") || !strings.HasPrefix(prompt, "summarize"+SubagentArtifactsPromptPrefix) {
-		t.Fatalf("child prompt = %q", prompt)
+	if strings.Contains(args.Prompt, "[vela:artifacts]") {
+		t.Fatalf("prompt was mutated with artifact markers: %q", args.Prompt)
 	}
-	if got := SubagentChildPrompt("plain", json.RawMessage(`[]`)); got != "plain" {
-		t.Fatalf("empty artifacts changed prompt: %q", got)
+	if !strings.Contains(string(args.ArtifactsJSON), "s3://bucket/key") {
+		t.Fatalf("artifacts JSON = %s", args.ArtifactsJSON)
 	}
 
 	// Alias format is validated by the active-revision resolver (forbidden),
@@ -67,6 +66,35 @@ func TestParseCallAgentArgumentsValidationAndArtifacts(t *testing.T) {
 	} {
 		if _, err := ParseCallAgentArguments(json.RawMessage(raw)); !errors.Is(err, ErrInvalidCallAgentArguments) {
 			t.Fatalf("raw %q err = %v, want ErrInvalidCallAgentArguments", raw, err)
+		}
+	}
+}
+
+func TestValidateResultArtifactsBoundsAndShape(t *testing.T) {
+	valid := `[{"uri":"s3://bucket/report.pdf","mediaType":"application/pdf","name":"report.pdf","size":12,"digest":"sha256:abc"}]`
+	normalized, err := ValidateResultArtifacts(json.RawMessage(valid))
+	if err != nil || !strings.Contains(string(normalized), "s3://bucket/report.pdf") {
+		t.Fatalf("valid artifacts = %s err=%v", normalized, err)
+	}
+	if got, err := ValidateResultArtifacts(nil); err != nil || got != nil {
+		t.Fatalf("empty artifacts = %s err=%v", got, err)
+	}
+	if got, err := ValidateResultArtifacts(json.RawMessage(`null`)); err != nil || got != nil {
+		t.Fatalf("null artifacts = %s err=%v", got, err)
+	}
+	tooMany := `[` + strings.TrimSuffix(strings.Repeat(`{"uri":"s3://b/k"},`, MaxCallAgentArtifacts+1), ",") + `]`
+	large := `[{"uri":"s3://bucket/` + strings.Repeat("a", MaxArtifactRefBytes) + `"}]`
+	for _, raw := range []string{
+		`{}`,
+		`[{"name":"missing-uri"}]`,
+		`[{"uri":""}]`,
+		`[{"uri":"s3://b/k","unknown":true}]`,
+		`[{"uri":"s3://b/k","size":-1}]`,
+		tooMany,
+		large,
+	} {
+		if _, err := ValidateResultArtifacts(json.RawMessage(raw)); err == nil {
+			t.Fatalf("raw %q accepted, want validation error", raw)
 		}
 	}
 }

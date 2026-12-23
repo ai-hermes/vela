@@ -310,6 +310,15 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		PendingInputs: view.PendingInputs,
 	})
 	if err != nil {
+		var lineageErr *domain.SubagentLineageError
+		if errors.As(err, &lineageErr) {
+			attrs := requestWaitAuditAttrs(request, lineageErr.WaitID, lineageErr.PendingID)
+			attrs = append(attrs, "kind", "subagent_call", "result", "lineage_mismatch", "code", "lineage_mismatch")
+			if lineageErr.ExistingChildID != uuid.Nil {
+				attrs = append(attrs, "existing_child_request_id", lineageErr.ExistingChildID.String())
+			}
+			audit.Log(logger, "request.subagent.dispatch", audit.ResultFailure, attrs...)
+		}
 		logger.Error("record runtime observation", "request_id", request.ID, "error", err)
 		return
 	}
@@ -333,16 +342,8 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		metrics.IncSubagentDispatch("created")
 	}
 	for _, rejected := range result.Rejected {
-		// Rejection audits reflect the committed wait transition. A rejection
-		// whose wait resolution did not succeed is noted as a failure and must
-		// not emit the successful error-injection audit.
 		rejectAttrs := append(requestWaitAuditAttrs(request, rejected.WaitID, rejected.PendingID),
 			"kind", rejected.Kind, "code", string(rejected.Code))
-		if !rejected.Resolved {
-			audit.Log(logger, "request.subagent.dispatch", audit.ResultFailure,
-				append(rejectAttrs, "result", "unresolved")...)
-			continue
-		}
 		audit.Log(logger, "request.subagent.dispatch", audit.ResultDenied,
 			append(rejectAttrs, "result", "rejected")...)
 		metrics.IncSubagentDispatch(string(rejected.Code))

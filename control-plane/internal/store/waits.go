@@ -52,7 +52,10 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if request.RuntimeObservedAt.Valid && !observation.IssuedAt.After(request.RuntimeObservedAt.Time) {
 		return domain.ObservationResult{}, nil
 	}
-	now := time.Now().UTC()
+	now, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+	}
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
 	seen := make(map[string]struct{}, len(observation.PendingInputs))
 	opened := make([]domain.OpenedWait, 0)
@@ -302,7 +305,7 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	if err := settleRequestTx(ctx, q, input); err != nil {
+	if err := settleRequestTx(ctx, q, input, s.subagentLimits); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -311,7 +314,8 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 	return nil
 }
 
-func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput,
+	limits domain.SubagentLimits) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
 	}
@@ -338,11 +342,13 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
-	tokenUsage := int64(0)
-	if input.Status == "completed" {
-		tokenUsage = resultTokenUsage(input.Result)
-	}
-	budgetExceeded, budgetMessage := subagentBudgetExceeded(request, tokenUsage, time.Now().UTC())
+	// Reported usage is accounted for every terminal status (completed,
+	// failed, cancelled) when the runtime result carries a usage[] array;
+	// unavailable usage contributes zero. A completed child result is never
+	// replaced by budget_exceeded: budget is enforced by dispatch admission
+	// and deadline cancellation, and overrun is recorded on the shared tree
+	// ledger instead.
+	tokenUsage := resultTokenUsage(input.Result)
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
 		lastError = pgtype.Text{String: input.LastError, Valid: true}
@@ -366,22 +372,9 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
-		var kind string
-		var payload []byte
-		var err error
-		if budgetExceeded {
-			kind = "error"
-			payload, err = json.Marshal(map[string]string{
-				"code": string(domain.SubagentCodeBudgetExceeded), "message": budgetMessage,
-			})
-			if err != nil {
-				return fmt.Errorf("build budget error resolution for request %s: %w", input.ID, err)
-			}
-		} else {
-			kind, payload, err = parentWaitResolution(input, request)
-			if err != nil {
-				return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
-			}
+		kind, payload, err := parentWaitResolution(input, request)
+		if err != nil {
+			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
 		}
 		resolved, err := q.ResolveParentWait(ctx, db.ResolveParentWaitParams{
 			ID: request.ParentWaitID.UUID, ResolutionKind: kind, Resolution: payload,
@@ -394,13 +387,21 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 			if _, err := q.TouchRequestUpdatedAt(ctx, request.ParentRequestID.UUID); err != nil {
 				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
 			}
-			if tokenUsage > 0 {
-				if _, err := q.ConsumeSubagentBudget(ctx, db.ConsumeSubagentBudgetParams{
-					ID: request.ParentRequestID.UUID, Tokens: tokenUsage,
-				}); err != nil {
-					return fmt.Errorf("consume parent subagent budget %s: %w", request.ParentRequestID.UUID, err)
-				}
-			}
+		}
+		// Charge the child's reported usage to the shared root ledger and
+		// release its reservation even if the parent wait was already resolved
+		// by another path (timeout/cancel/void).
+		reserved := int64(0)
+		if request.BudgetTokens.Valid {
+			reserved = request.BudgetTokens.Int64
+		}
+		if err := chargeSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, limits); err != nil {
+			return err
+		}
+	} else if tokenUsage > 0 {
+		// Root's own usage shares the same tree budget.
+		if err := chargeSubagentTreeUsage(ctx, q, request, 0, tokenUsage, limits); err != nil {
+			return err
 		}
 	}
 	if _, err := q.CancelChildRequests(ctx, db.CancelChildRequestsParams{
@@ -412,7 +413,24 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	return nil
 }
 
-func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+func chargeSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+	reserved, tokens int64, limits domain.SubagentLimits) error {
+	rootID := request.ID
+	if request.ParentWaitID.Valid && request.RootRequestID.Valid {
+		rootID = request.RootRequestID.UUID
+	}
+	if _, err := ensureSubagentTreeLocked(ctx, q, request.TenantID, rootID, limits); err != nil {
+		return fmt.Errorf("ensure subagent tree for settlement %s: %w", request.ID, err)
+	}
+	if _, err := q.SettleSubagentTreeUsage(ctx, db.SettleSubagentTreeUsageParams{
+		RootRequestID: rootID, Reserved: reserved, Tokens: tokens, TenantID: request.TenantID,
+	}); err != nil {
+		return fmt.Errorf("settle subagent tree usage for request %s: %w", request.ID, err)
+	}
+	return nil
+}
+
+func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string, limits domain.SubagentLimits) (int64, error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
 		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
@@ -421,7 +439,7 @@ func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.
 	for _, id := range ids {
 		if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
 			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}); err != nil {
+		}, limits); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++
@@ -645,19 +663,6 @@ func resultTokenUsage(result json.RawMessage) int64 {
 	return total
 }
 
-func subagentBudgetExceeded(request db.GetRequestForWaitUpdateRow, tokenUsage int64, now time.Time) (bool, string) {
-	if !request.ParentWaitID.Valid {
-		return false, ""
-	}
-	if request.BudgetDeadlineAt.Valid && now.After(request.BudgetDeadlineAt.Time) {
-		return true, "subagent call time budget exceeded"
-	}
-	if request.BudgetTokens.Valid && tokenUsage > request.BudgetTokens.Int64 {
-		return true, "subagent call token budget exceeded"
-	}
-	return false, ""
-}
-
 func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow) (string, []byte, error) {
 	if input.Status == "completed" {
 		payload := map[string]json.RawMessage{"output": json.RawMessage("null")}
@@ -670,8 +675,9 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 					} `json:"content"`
 				} `json:"model"`
 			} `json:"answerEntry"`
-			Answer json.RawMessage `json:"answer"`
-			Usage  json.RawMessage `json:"usage"`
+			Answer    json.RawMessage `json:"answer"`
+			Usage     json.RawMessage `json:"usage"`
+			Artifacts json.RawMessage `json:"artifacts"`
 		}
 		if err := json.Unmarshal(input.Result, &document); err == nil {
 			if document.AnswerEntry != nil {
@@ -697,6 +703,11 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 			}
 			if !isJSONNull(document.Usage) {
 				payload["usage"] = document.Usage
+			}
+			if artifacts, artifactsErr := domain.ValidateResultArtifacts(document.Artifacts); artifactsErr != nil {
+				return "", nil, fmt.Errorf("validate child result artifacts: %w", artifactsErr)
+			} else if len(artifacts) > 0 {
+				payload["artifacts"] = artifacts
 			}
 		}
 		raw, err := json.Marshal(payload)

@@ -1,7 +1,7 @@
 -- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
        cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
-       parent_request_id, parent_wait_id, last_error, budget_tokens, budget_deadline_at
+       parent_request_id, root_request_id, parent_wait_id, last_error, budget_tokens, budget_deadline_at
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;
@@ -323,8 +323,11 @@ WHERE r.id = due.id
 RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash,
           r.status, r.actor_submission_id, r.result, r.last_error, r.created_at,
           r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts,
-          r.dispatch_next_attempt_at, r.cancel_requested_at, r.cancel_reason,
-          r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at;
+          r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id,
+          r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state,
+          r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason,
+          r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen,
+          r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts;
 
 -- name: RecordCancelFailure :one
 UPDATE vela.agent_requests

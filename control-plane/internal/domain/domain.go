@@ -42,6 +42,10 @@ type Request struct {
 	// requests.
 	Origin          string     `json:"-"`
 	ParentRequestID *uuid.UUID `json:"-"`
+	// Budget/artifacts metadata is additive on the request API.
+	BudgetTokens     *int64          `json:"-"`
+	BudgetDeadlineAt *time.Time      `json:"-"`
+	Artifacts        json.RawMessage `json:"-"`
 	// Waiting/PendingInputs are populated by the API from request_waits for
 	// tenant-visible wait state; they are not stored on agent_requests.
 	Waiting       bool               `json:"-"`
