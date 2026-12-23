@@ -221,7 +221,7 @@ followUp 合并进同一 run 的其它 submission **不**在自己的 `pendingIn
 | Q1 | `/input` 载荷上限 | 256 KiB，超出 `413`，大结果走 `artifacts[]`；修订 v2 §4.2（3.1 §10.2） |
 | Q2 | openai-agents 审批改参 | 模拟支持（§3.4）：按覆盖参数执行，`ToolCallRecord.arguments` 记实际执行参数；模型历史保留原参数，在 adapter 文档中注明 |
 | Q3 | 恢复时配置漂移 | 显式以 `unanswered` + `reason:"config_drift"` 结束，不保留旧配置副本 |
-| Q4 | 休眠时状态目录保留 | **待确认**。Substrate 支持（`DurableDirVolumeSource` 跨 resume 保留，快照 fidelity ≥ `VOLUMES`），但 Vela 的 ActorTemplate 在仓库外配置。前提：`<state>` 必须位于 durable 卷上；4.2 增加启动自检（state 目录不在持久卷上时不声明 `suspend`），并在集群模板上确认。若无法满足，openai-agents 先做 PG `SessionStore` 后端 |
+| Q4 | 休眠时状态目录保留 | **已确认（2026-12-21，批次 4.0c）**：ActorTemplate `runtime-openai-v9` 把 durableDir 挂到 `/var/lib/vela-state` 并设置 `VELA_STATE_DIR`，profile 已切到 v9；实现不做运行时自检（`suspend` 声明依赖该运维前提）。原始分析：Substrate 支持（`DurableDirVolumeSource` 跨 resume 保留，快照 fidelity ≥ `VOLUMES`），但 Vela 的 ActorTemplate 在仓库外配置。前提：`<state>` 必须位于 durable 卷上；4.2 增加启动自检（state 目录不在持久卷上时不声明 `suspend`），并在集群模板上确认。若无法满足，openai-agents 先做 PG `SessionStore` 后端 |
 | Q5 | pi-durable schema 漂移噪声 | adapter 侧规范化工具 schema 键序，作为 4.1 的前置小 PR；同时向上游报 issue |
 | Q6 | `call_agent` prompt 与 pending 上限 | `subagent_call` 的 `arguments` 上限放宽到 64 KiB（其它 kind 仍 8 KiB）；`protocol.ts` 按 kind 区分上限；修订 v2 §4.1/§4.5 |
 | Q7 | `interrupted` 定义 | 同 3.1 §10 Q9：有未决 pending 且没有工具在执行 |
