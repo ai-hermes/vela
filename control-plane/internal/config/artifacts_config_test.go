@@ -19,6 +19,7 @@ func TestArtifactConfigDefaultsAndOptionalKey(t *testing.T) {
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY", "")
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", "")
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
 	cfg := loadDefaults(t)
 	if cfg.ArtifactMaxBytes != 64<<20 {
 		t.Fatalf("ArtifactMaxBytes = %d", cfg.ArtifactMaxBytes)
@@ -38,6 +39,7 @@ func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY", artifactKey(1))
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", "")
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
 	t.Setenv("CONTROL_ARTIFACT_MAX_BYTES", "2048")
 	t.Setenv("CONTROL_ARTIFACT_URL_TTL", "2m")
 	t.Setenv("CONTROL_ARTIFACT_DIR", "/tmp/vela-artifacts-test")
@@ -47,17 +49,35 @@ func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 		t.Fatalf("artifact overrides = %+v", cfg)
 	}
 
-	// Previous key without an explicit version selects version 2.
+	// Previous key without an explicit version selects version 2 and maps the
+	// previous key to version 1.
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", artifactKey(2))
 	cfg = loadDefaults(t)
-	if cfg.ArtifactSigningKeyVersion != 2 {
-		t.Fatalf("version with previous = %d, want 2", cfg.ArtifactSigningKeyVersion)
+	if cfg.ArtifactSigningKeyVersion != 2 || cfg.ArtifactSigningKeyPreviousVersion != 1 {
+		t.Fatalf("version with previous = %d previous %d, want 2/1",
+			cfg.ArtifactSigningKeyVersion, cfg.ArtifactSigningKeyPreviousVersion)
 	}
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION", "3")
 	cfg = loadDefaults(t)
-	if cfg.ArtifactSigningKeyVersion != 3 {
-		t.Fatalf("explicit version = %d, want 3", cfg.ArtifactSigningKeyVersion)
+	if cfg.ArtifactSigningKeyVersion != 3 || cfg.ArtifactSigningKeyPreviousVersion != 2 {
+		t.Fatalf("explicit version = %d previous %d, want 3/2",
+			cfg.ArtifactSigningKeyVersion, cfg.ArtifactSigningKeyPreviousVersion)
 	}
+	// Explicit previous version supports non-contiguous rotation mappings.
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "1")
+	cfg = loadDefaults(t)
+	if cfg.ArtifactSigningKeyVersion != 3 || cfg.ArtifactSigningKeyPreviousVersion != 1 {
+		t.Fatalf("explicit previous version = %d/%d, want 3/1",
+			cfg.ArtifactSigningKeyVersion, cfg.ArtifactSigningKeyPreviousVersion)
+	}
+	// Previous version must be positive and less than current.
+	for _, invalid := range []string{"0", "-1", "3", "4", "x"} {
+		t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid previous version %q accepted", invalid)
+		}
+	}
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
 
 	for _, invalid := range []string{"short", strings.Repeat("0", 62)} {
 		t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY", invalid)
@@ -83,7 +103,12 @@ func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 		t.Fatal("previous key without current key accepted")
 	}
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "1")
+	if _, err := Load(); err == nil {
+		t.Fatal("previous version without previous key accepted")
+	}
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION", "2")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("version without current key accepted")
 	}

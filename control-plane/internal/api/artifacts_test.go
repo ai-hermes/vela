@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -452,7 +454,8 @@ func TestArtifactUploadDownloadFlowHeadersExpiryAndOneShot(t *testing.T) {
 	}
 	if res.Header.Get("Content-Type") != "text/plain" || res.Header.Get("Content-Length") != "5" ||
 		!strings.HasPrefix(res.Header.Get("Content-Disposition"), `attachment; filename="report.txt"`) ||
-		res.Header.Get("Cache-Control") != "private, no-store" {
+		res.Header.Get("Cache-Control") != "private, no-store" ||
+		res.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("download headers = %v", res.Header)
 	}
 	res, raw = artifactHTTP(t, http.MethodHead, downloadURL, nil, nil)
@@ -650,7 +653,14 @@ func TestArtifactFailureAuditsIncludeTenantAndArtifactContext(t *testing.T) {
 	}
 }
 
-func TestArtifactKeyVersionGapIsTypedAndAudited(t *testing.T) {
+func forgedArtifactToken(version int, expires time.Time) string {
+	payload := []byte(`{"v":` + strconv.Itoa(version) +
+		`,"op":"put","t":"tenant-a","a":"` + uuid.NewString() +
+		`","e":` + strconv.FormatInt(expires.Unix(), 10) + `}`)
+	return base64.RawURLEncoding.EncodeToString(payload) + ".bogus-mac"
+}
+
+func TestArtifactMissingKeyVersionAndForgedVersionAreGeneric(t *testing.T) {
 	env := newArtifactAPITestEnv(t)
 	previousRaw := make([]byte, 32)
 	previousRaw[0] = 0xAA
@@ -669,13 +679,104 @@ func TestArtifactKeyVersionGapIsTypedAndAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.service.Keys = ring3
+	// A genuine token whose key version is no longer held is rejected
+	// generically; it does not reveal or log the version.
 	res, raw := artifactHTTP(t, http.MethodPut, env.server.URL+"/v1/artifacts/upload/"+oldToken, []byte("hello"), nil)
-	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), "key version is unavailable") {
+	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), "invalid or expired artifact token") {
 		t.Fatalf("key version gap status=%d body=%s", res.StatusCode, raw)
 	}
+	if strings.Contains(string(raw), "key version") || strings.Contains(string(raw), "unavailable") {
+		t.Fatalf("key version gap leaked detail: %s", raw)
+	}
 	line := findAuditLine(env.logs.String(), "artifact.upload", "denied")
-	if line == "" || !strings.Contains(line, `"error":"key_version_unavailable"`) ||
-		!strings.Contains(line, `"key_version":1`) {
-		t.Fatalf("key version audit = %q\nlogs=%s", line, env.logs.String())
+	if line == "" || !strings.Contains(line, `"error":"invalid_token"`) || strings.Contains(line, `"key_version"`) {
+		t.Fatalf("key version gap audit = %q\nlogs=%s", line, env.logs.String())
+	}
+
+	// A forged token with an arbitrary random version produces the same
+	// generic response and never writes the attacker-controlled version into
+	// audit or warning logs.
+	logsBefore := env.logs.String()
+	forgedVersion := 987654321
+	forged := forgedArtifactToken(forgedVersion, expires)
+	res, raw = artifactHTTP(t, http.MethodPut, env.server.URL+"/v1/artifacts/upload/"+forged, []byte("hello"), nil)
+	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), "invalid or expired artifact token") {
+		t.Fatalf("forged random version status=%d body=%s", res.StatusCode, raw)
+	}
+	newLogs := strings.TrimPrefix(env.logs.String(), logsBefore)
+	if strings.Contains(newLogs, strconv.Itoa(forgedVersion)) || strings.Contains(newLogs, `"key_version"`) {
+		t.Fatalf("forged version leaked into logs: %s", newLogs)
+	}
+	if strings.Contains(newLogs, "signing key version unavailable") {
+		t.Fatalf("forged version triggered key-version warning: %s", newLogs)
+	}
+}
+
+func TestArtifactDownloadContentTypeAllowlistAndExpiredRefGuidance(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	// Active content media types are accepted as metadata but download serves
+	// a sanitized fallback with nosniff and attachment.
+	body, _ := json.Marshal(map[string]any{"name": "page.html", "mediaType": "text/html"})
+	res, raw := artifactHTTP(t, http.MethodPost, env.server.URL+"/v1/artifacts", body,
+		map[string]string{"Authorization": "Bearer tenant-key-a", "Content-Type": "application/json"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", res.StatusCode, raw)
+	}
+	var created struct {
+		Artifact domain.Artifact `json:"artifact"`
+		Upload   struct {
+			URL string `json:"url"`
+		} `json:"upload"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = artifactHTTP(t, http.MethodPut, env.server.URL+created.Upload.URL, []byte("<script>x</script>"), nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", res.StatusCode, raw)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+created.Artifact.ID.String()+"/download-url", nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download-url status=%d body=%s", res.StatusCode, raw)
+	}
+	var download struct {
+		Download struct {
+			URL string `json:"url"`
+		} `json:"download"`
+	}
+	if err := json.Unmarshal(raw, &download); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+download.Download.URL, nil, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download status=%d body=%s", res.StatusCode, raw)
+	}
+	if res.Header.Get("Content-Type") != "application/octet-stream" ||
+		res.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		!strings.HasPrefix(res.Header.Get("Content-Disposition"), `attachment;`) {
+		t.Fatalf("sanitized download headers = %v", res.Header)
+	}
+
+	// Expired artifacts still expose metadata/ref shape, but download intent
+	// rejects them and their ref must not be used in /input (client guidance).
+	pending, err := env.service.CreateUploadIntent(context.Background(), "tenant-a", "key:test", artifacts.CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	*env.now = env.now.Add(16 * time.Minute)
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+pending.Artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"state":"expired"`) {
+		t.Fatalf("expired get status=%d body=%s", res.StatusCode, raw)
+	}
+	var view artifactView
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatal(err)
+	}
+	if err := artifacts.ValidateArtifactRef(view.Ref); err != nil {
+		t.Fatalf("expired ref should still be shape-valid (runtime validates shape only): %v", err)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+pending.Artifact.ID.String()+"/download-url", nil, authTenant("a"))
+	if res.StatusCode != http.StatusGone || !strings.Contains(string(raw), "artifact has expired") {
+		t.Fatalf("expired download-url status=%d body=%s", res.StatusCode, raw)
 	}
 }

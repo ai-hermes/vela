@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -584,6 +585,66 @@ func TestArtifactDeleteFailureRetriesAndLeavesNoOrphan(t *testing.T) {
 	}
 	if err := env.service.ReconcileDeleting(env.ctx, 10); err != nil {
 		t.Fatalf("idempotent reconcile: %v", err)
+	}
+}
+
+type failingUploadCommitStore struct {
+	artifacts.Store
+	fail bool
+}
+
+func (s *failingUploadCommitStore) CompleteArtifactUpload(ctx context.Context, tenantID string, id uuid.UUID,
+	actualSize int64, actualDigest string, now time.Time, finalize func() error) (domain.Artifact, error) {
+	if s.fail {
+		if err := finalize(); err != nil {
+			return domain.Artifact{}, err
+		}
+		return domain.Artifact{}, errors.New("injected upload commit failure")
+	}
+	return s.Store.CompleteArtifactUpload(ctx, tenantID, id, actualSize, actualDigest, now, finalize)
+}
+
+func TestArtifactUploadCommitFailureCleansObjectAndRetries(t *testing.T) {
+	env := newArtifactIntegrationEnv(t, 64)
+	payload := []byte("commit-retry-body")
+	intent := env.createIntent(t, testAPIToken, map[string]any{"name": "commit.txt"})
+	row, err := env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectPath := filepath.Join(env.root, filepath.FromSlash(row.StorageKey))
+
+	wrapper := &failingUploadCommitStore{Store: env.service.Store, fail: true}
+	env.service.Store = wrapper
+	res := env.upload(t, intent.Upload.URL, payload)
+	if res.status != http.StatusServiceUnavailable {
+		t.Fatalf("commit failure upload status=%d body=%s", res.status, res.body)
+	}
+	if _, err := os.Stat(objectPath); !os.IsNotExist(err) {
+		t.Fatalf("finalized object left orphaned after commit failure: %v", err)
+	}
+	row, err = env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil || row.State != domain.ArtifactStatePending {
+		t.Fatalf("row after commit failure = %+v err=%v", row, err)
+	}
+	_ = filepath.Walk(env.root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && strings.HasPrefix(info.Name(), ".tmp-") {
+			t.Fatalf("temporary upload file left behind: %s", path)
+		}
+		return nil
+	})
+
+	wrapper.fail = false
+	res = env.upload(t, intent.Upload.URL, payload)
+	if res.status != http.StatusOK {
+		t.Fatalf("retry upload status=%d body=%s", res.status, res.body)
+	}
+	row, err = env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil || row.State != domain.ArtifactStateUploaded {
+		t.Fatalf("row after retry = %+v err=%v", row, err)
+	}
+	if _, err := os.Stat(objectPath); err != nil {
+		t.Fatalf("uploaded object missing after retry: %v", err)
 	}
 }
 

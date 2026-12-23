@@ -143,22 +143,31 @@ Tenant-scoped artifact metadata plus short-lived presigned upload/download URLs
 (`vela.artifacts`); object bytes live in a `BlobStore` (`FileStore` now,
 S3-compatible later). Responses separate `artifact` metadata from a `ref` object
 containing only Runtime Protocol v2 §7.2 ArtifactRef fields; pass `ref` into
-`/input`, and only after the artifact state is `uploaded` (pending refs are
-reserved). Deletion moves rows through `deleting` before `deleted` with
-periodic retry/GC; startup/periodic maintenance also sweeps pending expiry and
-stale `.tmp-*` staging files. Runtime Protocol decision L remains in force for
-the runtime wire (runtime GET does not expose artifacts and
-`features.artifacts` stays undeclared) even though the control-plane presigned
-endpoints are now available.
+`/input`, and only after the artifact state is `uploaded` (pending/expired refs
+are reserved; this is client guidance only—runtime validation checks shape,
+and control-plane downloads reject pending/expired). Deletion moves rows
+through `deleting` before `deleted` with periodic retry/GC; failed upload
+commits compensate by deleting the finalized object; startup/periodic
+maintenance also sweeps pending expiry and stale `.tmp-*` staging files.
+Downloads use an allow-listed `Content-Type` (fallback
+`application/octet-stream`) with `Content-Disposition: attachment` and
+`X-Content-Type-Options: nosniff`. **`FileStore` is local disk**: multiple API
+replicas require a shared volume (e.g. ReadWriteMany PVC) mounted at the same
+`CONTROL_ARTIFACT_DIR` on every replica; separate per-replica local dirs are
+unsafe and leave untracked files on peer replicas. Runtime Protocol decision L
+remains in force for the runtime wire (runtime GET does not expose artifacts
+and `features.artifacts` stays undeclared) even though the control-plane
+presigned endpoints are now available.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `CONTROL_ARTIFACT_SIGNING_KEY` | unset | Optional 32-byte HMAC signing key (base64 or 64 hex). Absent: API starts, all artifact endpoints fail closed `503`. Malformed configured key fails startup. |
-| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and version ≥ 2. Keep through the URL TTL; tokens for missing versions (rotation gaps) return `401` with a typed key-version error and audit `key_version`. |
+| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and a valid previous version (default `current-1`, requiring current ≥ 2). Keep through the URL TTL. |
+| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION` | `current-1` when previous key set | Optional explicit previous key version for non-contiguous rotation; must be positive and less than current. Invalid mappings fail startup. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` | `1` (`2` when previous set) | Positive key version stamped into new tokens |
 | `CONTROL_ARTIFACT_MAX_BYTES` | `67108864` (64 MiB) | Max declared/actual object size; oversize uploads `413` |
 | `CONTROL_ARTIFACT_URL_TTL` | `15m` | Presigned URL lifetime |
-| `CONTROL_ARTIFACT_DIR` | `/var/lib/vela/artifacts` | Filesystem storage root when signing key is configured |
+| `CONTROL_ARTIFACT_DIR` | `/var/lib/vela/artifacts` | Filesystem storage root when signing key is configured (shared volume required for multi-replica) |
 
 ## Authentication and APIs
 

@@ -18,7 +18,6 @@ CREATE TABLE vela.artifacts (
     upload_expires_at timestamptz NOT NULL,
     uploaded_at       timestamptz NULL,
     deleted_at        timestamptz NULL,
-    UNIQUE (tenant_id, id),
     UNIQUE (uri),
     UNIQUE (storage_key),
     CHECK (state <> 'uploaded' OR uploaded_at IS NOT NULL),

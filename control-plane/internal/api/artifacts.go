@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -98,12 +99,11 @@ func (a API) createArtifact(c *gin.Context) {
 }
 
 func (a API) uploadArtifact(c *gin.Context) {
-	if a.Artifacts == nil || !a.Artifacts.Available() {
-		a.recordArtifactMetric("upload", "error")
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact service is unavailable"})
+	service, ok := a.artifactService(c, "upload")
+	if !ok {
 		return
 	}
-	artifact, err := a.Artifacts.Upload(c.Request.Context(), c.Param("token"), c.Request.Body, c.Request.ContentLength)
+	artifact, err := service.Upload(c.Request.Context(), c.Param("token"), c.Request.Body, c.Request.ContentLength)
 	if err != nil {
 		a.writeArtifactUploadError(c, err)
 		return
@@ -126,21 +126,7 @@ func (a API) writeArtifactTokenError(c *gin.Context, operation, event string, er
 	info := classifyArtifactError(err)
 	tenantID, artifactID, _ := artifacts.OperationContext(err)
 	a.recordArtifactMetric(operation, info.Result)
-	attrs := []any{"error", info.Code}
-	if info.KeyVersion > 0 {
-		attrs = append(attrs, "key_version", info.KeyVersion)
-	}
-	a.auditArtifact(c, event, info.AuditResult, tenantID, artifactID, attrs...)
-	if info.KeyVersion > 0 {
-		fields := []any{"key_version", info.KeyVersion}
-		if tenantID != "" {
-			fields = append(fields, "tenant_id", tenantID)
-		}
-		if artifactID != uuid.Nil {
-			fields = append(fields, "artifact_id", artifactID.String())
-		}
-		a.logger().Warn("artifact token signing key version unavailable", fields...)
-	}
+	a.auditArtifact(c, event, info.AuditResult, tenantID, artifactID, "error", info.Code)
 	c.JSON(info.Status, gin.H{"error": message(info)})
 }
 
@@ -239,11 +225,7 @@ func (a API) downloadArtifactURL(c *gin.Context) {
 	if err != nil {
 		info := classifyArtifactError(err)
 		a.recordArtifactMetric("download_url", info.Result)
-		attrs := []any{"error", info.Code}
-		if info.KeyVersion > 0 {
-			attrs = append(attrs, "key_version", info.KeyVersion)
-		}
-		a.auditArtifact(c, "artifact.download_url", info.AuditResult, tenant(c), id, attrs...)
+		a.auditArtifact(c, "artifact.download_url", info.AuditResult, tenant(c), id, "error", info.Code)
 		message := info.Message
 		switch info.Code {
 		case "expired":
@@ -299,25 +281,21 @@ func (a API) deleteArtifact(c *gin.Context) {
 }
 
 func (a API) downloadArtifact(c *gin.Context) {
-	if a.Artifacts == nil || !a.Artifacts.Available() {
-		a.recordArtifactMetric("download", "error")
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact service is unavailable"})
+	service, ok := a.artifactService(c, "download")
+	if !ok {
 		return
 	}
-	artifact, reader, size, err := a.Artifacts.OpenDownload(c.Request.Context(), c.Param("token"))
+	artifact, reader, size, err := service.OpenDownload(c.Request.Context(), c.Param("token"))
 	if err != nil {
 		a.writeArtifactDownloadError(c, err)
 		return
 	}
 	defer func() { _ = reader.Close() }()
-	contentType := artifact.MediaType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	c.Header("Content-Type", contentType)
+	c.Header("Content-Type", safeDownloadContentType(artifact.MediaType))
 	c.Header("Content-Length", strconv.FormatInt(size, 10))
 	c.Header("Content-Disposition", safeContentDisposition(artifact.Name, artifact.ID.String()))
 	c.Header("Cache-Control", "private, no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
 	if c.Request.Method == http.MethodHead {
 		a.recordArtifactMetric("download", "success")
 		a.auditArtifact(c, "artifact.download", audit.ResultSuccess, artifact.TenantID, artifact.ID, "size", size)
@@ -345,7 +323,6 @@ type artifactErrorInfo struct {
 	AuditResult string
 	Code        string
 	Message     string
-	KeyVersion  int
 }
 
 // classifyArtifactError is the single error -> HTTP/metric/audit/code mapping
@@ -360,14 +337,6 @@ func classifyArtifactError(err error) artifactErrorInfo {
 	case errors.Is(err, artifacts.ErrStorageUnavailable), errors.Is(err, artifacts.ErrBlobNotFound):
 		return artifactErrorInfo{Status: http.StatusServiceUnavailable, Result: "error", AuditResult: audit.ResultFailure,
 			Code: "storage_unavailable", Message: "artifact storage is unavailable"}
-	case errors.Is(err, artifacts.ErrSigningKeyVersionUnavailable):
-		version := 0
-		var keyErr *artifacts.KeyVersionError
-		if errors.As(err, &keyErr) {
-			version = keyErr.Version
-		}
-		return artifactErrorInfo{Status: http.StatusUnauthorized, Result: "denied", AuditResult: audit.ResultDenied,
-			Code: "key_version_unavailable", Message: "artifact token signing key version is unavailable", KeyVersion: version}
 	case errors.Is(err, artifacts.ErrInvalidToken), errors.Is(err, artifacts.ErrTokenExpired):
 		return artifactErrorInfo{Status: http.StatusUnauthorized, Result: "denied", AuditResult: audit.ResultDenied,
 			Code: "invalid_token", Message: "invalid or expired artifact token"}
@@ -403,6 +372,34 @@ func classifyArtifactError(err error) artifactErrorInfo {
 
 func artifactErrorCode(err error) string {
 	return classifyArtifactError(err).Code
+}
+
+// safeDownloadMediaTypes is an allowlist of inert media types safe to echo in
+// a download Content-Type. Anything else falls back to application/octet-stream
+// (always combined with Content-Disposition: attachment and nosniff).
+var safeDownloadMediaTypes = map[string]bool{
+	"application/json":         true,
+	"application/octet-stream": true,
+	"application/pdf":          true,
+	"application/zip":          true,
+	"application/gzip":         true,
+	"image/gif":                true,
+	"image/jpeg":               true,
+	"image/png":                true,
+	"image/webp":               true,
+	"text/csv":                 true,
+	"text/plain":               true,
+}
+
+func safeDownloadContentType(mediaType string) string {
+	if mediaType == "" {
+		return "application/octet-stream"
+	}
+	parsed, _, err := mime.ParseMediaType(mediaType)
+	if err != nil || !safeDownloadMediaTypes[parsed] {
+		return "application/octet-stream"
+	}
+	return parsed
 }
 
 func safeContentDisposition(name, fallback string) string {

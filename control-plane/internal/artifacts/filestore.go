@@ -13,6 +13,10 @@ import (
 // FileStore stores artifacts as regular files beneath a configured root.
 // Keys are validated and confined to the root; local paths never appear in
 // returned errors so they cannot leak into API responses or audit logs.
+// Multiple API replicas require this root to be a shared volume mounted on
+// every replica (e.g. ReadWriteMany PVC): with separate local directories,
+// Delete on one replica treats a missing local file as success while bytes
+// remain untracked on peer replicas.
 type FileStore struct {
 	root string
 }

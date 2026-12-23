@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +79,27 @@ func TestParseSigningKeyAndRotation(t *testing.T) {
 	if _, err := ParseKeyRing(testKey(2), testKey(1), 1); err == nil {
 		t.Fatal("previous key with version 1 accepted")
 	}
+	// Explicit previous version supports non-contiguous rotation mappings and
+	// validates that the previous version is positive and older than current.
+	ringExplicit, err := ParseKeyRingWithVersions(testKey(3), testKey(1), 3, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ringExplicit.Verify(token, TokenOpUpload, time.Now().UTC()); err != nil {
+		t.Fatalf("explicit previous version rejected v1 token: %v", err)
+	}
+	for _, tc := range []struct {
+		current, previous int
+	}{
+		{3, 0}, {3, -1}, {3, 3}, {3, 4},
+	} {
+		if _, err := ParseKeyRingWithVersions(testKey(3), testKey(1), tc.current, tc.previous); err == nil && tc.previous != 0 {
+			t.Fatalf("invalid previous version mapping %d/%d accepted", tc.current, tc.previous)
+		}
+	}
+	if _, err := ParseKeyRingWithVersions(testKey(3), "", 3, 2); err == nil {
+		t.Fatal("previous version without previous key accepted")
+	}
 	var missing *KeyRing
 	if _, err := missing.Sign(TokenOpUpload, "tenant-a", artifactID, expires); !errors.Is(err, ErrSigningUnavailable) {
 		t.Fatalf("nil ring sign error = %v", err)
@@ -87,22 +109,27 @@ func TestParseSigningKeyAndRotation(t *testing.T) {
 	}
 
 	// A rotation gap (version 1 dropped while current is 3 with previous 2)
-	// rejects the old token with a typed key-version error rather than a
-	// generic invalid-token result.
+	// rejects the old token with the same generic invalid-token error as a
+	// forged token; the untrusted version value is never exposed.
 	ring3, err := ParseKeyRing(testKey(3), testKey(2), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, gapErr := ring3.Verify(token, TokenOpUpload, time.Now().UTC())
-	if !errors.Is(gapErr, ErrSigningKeyVersionUnavailable) {
-		t.Fatalf("missing version error = %v, want key version unavailable", gapErr)
+	if !errors.Is(gapErr, ErrInvalidToken) {
+		t.Fatalf("missing version error = %v, want generic invalid token", gapErr)
 	}
-	var versionErr *KeyVersionError
-	if !errors.As(gapErr, &versionErr) || versionErr.Version != 1 {
-		t.Fatalf("key version error = %#v, want version 1", gapErr)
+	if strings.Contains(gapErr.Error(), "1") {
+		t.Fatalf("missing version error leaked version: %v", gapErr)
 	}
-	if errors.Is(gapErr, ErrInvalidToken) {
-		t.Fatal("missing version must be distinguishable from invalid token")
+	// A forged token with an arbitrary huge/random version is rejected
+	// generically without surfacing the attacker-controlled version.
+	forgedPayload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
+		`{"v":%d,"op":"put","t":"tenant-a","a":"%s","e":%d}`,
+		987654321, artifactID, expires.Unix())))
+	_, forgedErr := ring3.Verify(forgedPayload+".bogus", TokenOpUpload, time.Now().UTC())
+	if !errors.Is(forgedErr, ErrInvalidToken) || forgedErr.Error() != ErrInvalidToken.Error() {
+		t.Fatalf("forged random version error = %v, want generic invalid token", forgedErr)
 	}
 	// An expired token returns verified claims alongside ErrTokenExpired so
 	// callers can attribute the failure.

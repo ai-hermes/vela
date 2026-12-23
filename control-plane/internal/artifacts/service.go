@@ -190,50 +190,58 @@ func StorageKey(tenantID string, id uuid.UUID) string {
 	return hex.EncodeToString(sum[:]) + "/" + id.String()
 }
 
-func validateCreateInput(input CreateInput, maxBytes int64) (name, mediaType, digest string, size *int64, err error) {
+type validatedCreateInput struct {
+	Name      string
+	MediaType string
+	Digest    string
+	Size      *int64
+}
+
+func validateCreateInput(input CreateInput, maxBytes int64) (validatedCreateInput, error) {
+	var out validatedCreateInput
 	if input.Name != nil {
 		value := *input.Name
 		if !utf8.ValidString(value) || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 255 {
-			return "", "", "", nil, &InputError{Message: "invalid name"}
+			return out, &InputError{Message: "invalid name"}
 		}
 		for _, r := range value {
 			if r < 0x20 || r == 0x7f {
-				return "", "", "", nil, &InputError{Message: "invalid name"}
+				return out, &InputError{Message: "invalid name"}
 			}
 		}
-		name = value
+		out.Name = value
 	}
 	if input.MediaType != nil {
 		value := *input.MediaType
 		if value == "" || len(value) > 255 || strings.TrimSpace(value) != value {
-			return "", "", "", nil, &InputError{Message: "invalid mediaType"}
+			return out, &InputError{Message: "invalid mediaType"}
 		}
 		for i := 0; i < len(value); i++ {
 			if value[i] < 0x20 || value[i] > 0x7e {
-				return "", "", "", nil, &InputError{Message: "invalid mediaType"}
+				return out, &InputError{Message: "invalid mediaType"}
 			}
 		}
 		slash := strings.IndexByte(value, '/')
 		if slash <= 0 || slash == len(value)-1 {
-			return "", "", "", nil, &InputError{Message: "invalid mediaType"}
+			return out, &InputError{Message: "invalid mediaType"}
 		}
-		mediaType = value
+		out.MediaType = value
 	}
 	if input.Size != nil {
 		value := *input.Size
 		if value <= 0 || value > maxBytes {
-			return "", "", "", nil, &InputError{Message: "invalid size"}
+			return out, &InputError{Message: "invalid size"}
 		}
-		size = &value
+		out.Size = &value
 	}
 	if input.Digest != nil {
 		value := *input.Digest
 		if !sha256DigestPattern.MatchString(value) {
-			return "", "", "", nil, &InputError{Message: "invalid digest"}
+			return out, &InputError{Message: "invalid digest"}
 		}
-		digest = value
+		out.Digest = value
 	}
-	return name, mediaType, digest, size, nil
+	return out, nil
 }
 
 // CreateUploadIntent persists a pending artifact and signs a short-lived PUT
@@ -242,7 +250,7 @@ func (s *Service) CreateUploadIntent(ctx context.Context, tenantID, createdBy st
 	if !s.Available() {
 		return ArtifactIntent{}, ErrSigningUnavailable
 	}
-	name, mediaType, digest, size, err := validateCreateInput(input, s.maxBytes())
+	validated, err := validateCreateInput(input, s.maxBytes())
 	if err != nil {
 		return ArtifactIntent{}, err
 	}
@@ -250,8 +258,8 @@ func (s *Service) CreateUploadIntent(ctx context.Context, tenantID, createdBy st
 	expiresAt := now.Add(s.urlTTL()).UTC().Truncate(time.Second)
 	id := uuid.New()
 	artifact := domain.Artifact{
-		ID: id, TenantID: tenantID, Name: name, MediaType: mediaType,
-		Size: size, Digest: digest, URI: ArtifactURI(tenantID, id),
+		ID: id, TenantID: tenantID, Name: validated.Name, MediaType: validated.MediaType,
+		Size: validated.Size, Digest: validated.Digest, URI: ArtifactURI(tenantID, id),
 		State: domain.ArtifactStatePending, StorageKey: StorageKey(tenantID, id),
 		CreatedBy: createdBy, CreatedAt: now, UpdatedAt: now,
 		UploadExpiresAt: expiresAt,
@@ -295,31 +303,30 @@ func (s *Service) Upload(ctx context.Context, token string, body io.Reader, cont
 	return artifact, nil
 }
 
-func uploadStateError(state string) error {
+// stateError maps an artifact state to the operation-specific availability
+// error. download selects the presigned download/download-intent semantics;
+// otherwise upload semantics are returned.
+func stateError(state string, download bool) error {
 	switch state {
 	case domain.ArtifactStatePending:
+		if download {
+			return domain.ErrArtifactNotUploaded
+		}
 		return nil
 	case domain.ArtifactStateUploaded:
+		if download {
+			return nil
+		}
 		return domain.ErrArtifactAlreadyUploaded
 	case domain.ArtifactStateExpired:
 		return domain.ErrArtifactExpired
-	default:
-		return domain.ErrArtifactNotFound
-	}
-}
-
-func downloadStateError(state string) error {
-	switch state {
-	case domain.ArtifactStateUploaded:
-		return nil
-	case domain.ArtifactStatePending:
-		return domain.ErrArtifactNotUploaded
-	case domain.ArtifactStateExpired:
-		return domain.ErrArtifactExpired
-	case domain.ArtifactStateDeleted, domain.ArtifactStateDeleting:
+	case domain.ArtifactStateDeleting, domain.ArtifactStateDeleted:
 		return domain.ErrArtifactNotFound
 	default:
-		return domain.ErrArtifactNotUploaded
+		if download {
+			return domain.ErrArtifactNotUploaded
+		}
+		return domain.ErrArtifactNotFound
 	}
 }
 
@@ -331,7 +338,7 @@ func (s *Service) upload(ctx context.Context, claims TokenClaims, now time.Time,
 	if artifact.TenantID != claims.TenantID || artifact.ID != claims.Artifact {
 		return domain.Artifact{}, domain.ErrArtifactNotFound
 	}
-	if stateErr := uploadStateError(artifact.State); stateErr != nil {
+	if stateErr := stateError(artifact.State, false); stateErr != nil {
 		return domain.Artifact{}, stateErr
 	}
 	if !now.Before(artifact.UploadExpiresAt) {
@@ -364,12 +371,46 @@ func (s *Service) upload(ctx context.Context, claims TokenClaims, now time.Time,
 	if artifact.Digest != "" && artifact.Digest != actualDigest {
 		return domain.Artifact{}, domain.ErrArtifactDigestMismatch
 	}
+	committed := false
+	finalize := func() error {
+		if err := staged.Commit(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
 	completed, err := s.Store.CompleteArtifactUpload(ctx, artifact.TenantID, artifact.ID,
-		staged.Size(), actualDigest, now, staged.Commit)
+		staged.Size(), actualDigest, now, finalize)
 	if err != nil {
+		if committed {
+			// The object reached its final path before the metadata update or
+			// transaction commit failed. Compensate by removing the final
+			// object unless a fresh read shows the commit actually succeeded
+			// (ambiguous commit error); either way the blob never stays orphaned.
+			recovered, cleanupErr := s.recoverFailedUploadCommit(ctx, artifact.TenantID, artifact.ID, artifact.StorageKey)
+			if recovered != nil {
+				return *recovered, nil
+			}
+			if cleanupErr != nil {
+				return domain.Artifact{}, errors.Join(err, cleanupErr)
+			}
+		}
 		return domain.Artifact{}, err
 	}
 	return completed, nil
+}
+
+func (s *Service) recoverFailedUploadCommit(ctx context.Context, tenantID string, id uuid.UUID, storageKey string) (*domain.Artifact, error) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if current, getErr := s.Store.GetArtifact(cleanupCtx, tenantID, id); getErr == nil &&
+		current.State == domain.ArtifactStateUploaded {
+		return &current, nil
+	}
+	if err := s.Blobs.Delete(cleanupCtx, storageKey); err != nil && !errors.Is(err, ErrBlobNotFound) {
+		return nil, fmt.Errorf("cleanup artifact object after failed upload commit: %w", err)
+	}
+	return nil, nil
 }
 
 // getWithExpiry applies lazy, targeted expiry to the requested artifact only.
@@ -475,7 +516,7 @@ func (s *Service) DownloadIntent(ctx context.Context, tenantID string, id uuid.U
 	if err != nil {
 		return ArtifactIntent{}, err
 	}
-	if stateErr := downloadStateError(artifact.State); stateErr != nil {
+	if stateErr := stateError(artifact.State, true); stateErr != nil {
 		return ArtifactIntent{}, stateErr
 	}
 	expiresAt := now.Add(s.urlTTL()).UTC().Truncate(time.Second)
@@ -519,7 +560,7 @@ func (s *Service) openDownload(ctx context.Context, claims TokenClaims, now time
 	if artifact.TenantID != claims.TenantID || artifact.ID != claims.Artifact {
 		return domain.Artifact{}, nil, 0, domain.ErrArtifactNotFound
 	}
-	if stateErr := downloadStateError(artifact.State); stateErr != nil {
+	if stateErr := stateError(artifact.State, true); stateErr != nil {
 		return domain.Artifact{}, nil, 0, stateErr
 	}
 	reader, size, err := s.Blobs.Open(ctx, artifact.StorageKey)

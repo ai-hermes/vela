@@ -24,6 +24,8 @@ type fakeArtifactStore struct {
 	expireSweepCalls     int
 	lastExpireArtifactAt time.Time
 	lastSweepAt          time.Time
+	failAfterFinalize    error
+	failAfterUpdate      error
 }
 
 func newFakeArtifactStore() *fakeArtifactStore {
@@ -132,6 +134,11 @@ func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID s
 	if err := finalize(); err != nil {
 		return domain.Artifact{}, err
 	}
+	if s.failAfterFinalize != nil {
+		err := s.failAfterFinalize
+		s.failAfterFinalize = nil
+		return domain.Artifact{}, err
+	}
 	size := actualSize
 	artifact.State = domain.ArtifactStateUploaded
 	artifact.Size = &size
@@ -139,6 +146,11 @@ func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID s
 	artifact.UploadedAt = &now
 	artifact.UpdatedAt = now
 	s.items[id] = artifact
+	if s.failAfterUpdate != nil {
+		err := s.failAfterUpdate
+		s.failAfterUpdate = nil
+		return domain.Artifact{}, err
+	}
 	return artifact, nil
 }
 
@@ -546,6 +558,68 @@ func TestPendingRefIsNotDownloadableUntilUploaded(t *testing.T) {
 	}
 	if _, err := service.DownloadIntent(ctx, "tenant-a", intent.Artifact.ID); !errors.Is(err, domain.ErrArtifactNotUploaded) {
 		t.Fatalf("pending download intent error = %v", err)
+	}
+}
+
+func TestUploadCommitFailureCleansObjectAndAllowsRetry(t *testing.T) {
+	service, store, memory := newTestService(t, nil)
+	ctx := context.Background()
+	payload := []byte("commit-failure-body")
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(intent.URL, "/v1/artifacts/upload/")
+	store.failAfterFinalize = errors.New("injected metadata commit failure")
+	if _, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatal("upload with injected commit failure succeeded")
+	}
+	// The finalized object must be removed even though the metadata row
+	// remained pending; otherwise it would be an orphan.
+	if _, _, openErr := memory.Open(ctx, intent.Artifact.StorageKey); !errors.Is(openErr, ErrBlobNotFound) {
+		t.Fatalf("object after failed commit = %v, want blob not found", openErr)
+	}
+	if got := store.items[intent.Artifact.ID].State; got != domain.ArtifactStatePending {
+		t.Fatalf("state after failed commit = %s, want pending", got)
+	}
+	// Retry succeeds and leaves exactly the referenced object.
+	completed, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		t.Fatalf("retry upload: %v", err)
+	}
+	if completed.State != domain.ArtifactStateUploaded {
+		t.Fatalf("retry state = %s", completed.State)
+	}
+	reader, size, err := memory.Open(ctx, intent.Artifact.StorageKey)
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("retry object size=%d err=%v", size, err)
+	}
+	body, _ := io.ReadAll(reader)
+	_ = reader.Close()
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("retry object body = %q", body)
+	}
+}
+
+func TestUploadAmbiguousCommitErrorRecoversUploadedRow(t *testing.T) {
+	service, store, memory := newTestService(t, nil)
+	ctx := context.Background()
+	payload := []byte("ambiguous-commit-body")
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(intent.URL, "/v1/artifacts/upload/")
+	store.failAfterUpdate = errors.New("injected ambiguous commit error")
+	completed, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		t.Fatalf("ambiguous commit should recover uploaded row: %v", err)
+	}
+	if completed.State != domain.ArtifactStateUploaded {
+		t.Fatalf("recovered state = %s", completed.State)
+	}
+	if _, size, openErr := memory.Open(ctx, intent.Artifact.StorageKey); openErr != nil || size != int64(len(payload)) {
+		t.Fatalf("recovered object size=%d err=%v", size, openErr)
 	}
 }
 

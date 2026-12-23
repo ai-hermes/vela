@@ -31,25 +31,11 @@ const (
 )
 
 var (
-	ErrInvalidSigningKey            = errors.New("invalid artifact signing key")
-	ErrSigningUnavailable           = errors.New("artifact signing is unavailable")
-	ErrInvalidToken                 = errors.New("invalid or expired artifact token")
-	ErrTokenExpired                 = errors.New("artifact token expired")
-	ErrSigningKeyVersionUnavailable = errors.New("artifact signing key version unavailable")
+	ErrInvalidSigningKey  = errors.New("invalid artifact signing key")
+	ErrSigningUnavailable = errors.New("artifact signing is unavailable")
+	ErrInvalidToken       = errors.New("invalid or expired artifact token")
+	ErrTokenExpired       = errors.New("artifact token expired")
 )
-
-// KeyVersionError reports that a verified-shape token references a signing key
-// version this replica does not hold (for example after a rotation gap). The
-// token is rejected, but callers can audit/log the version without key material.
-type KeyVersionError struct {
-	Version int
-}
-
-func (e *KeyVersionError) Error() string {
-	return fmt.Sprintf("artifact signing key version %d is unavailable", e.Version)
-}
-
-func (e *KeyVersionError) Unwrap() error { return ErrSigningKeyVersionUnavailable }
 
 // ParseSigningKey validates a 32-byte HMAC key encoded as base64
 // (standard/raw/URL) or 64 hex characters. Error messages never contain key
@@ -95,32 +81,47 @@ func NewKeyRing(current []byte, currentVersion int, previous []byte, previousVer
 		if len(previous) != signingKeyBytes {
 			return nil, ErrInvalidSigningKey
 		}
-		if previousVersion <= 0 || previousVersion == currentVersion {
-			return nil, fmt.Errorf("%w: previous version must be positive and distinct", ErrInvalidSigningKey)
+		if previousVersion <= 0 || previousVersion >= currentVersion {
+			return nil, fmt.Errorf("%w: previous version must be positive and less than current version", ErrInvalidSigningKey)
 		}
 		keys[previousVersion] = append([]byte(nil), previous...)
 	}
 	return &KeyRing{currentVersion: currentVersion, keys: keys}, nil
 }
 
-// ParseKeyRing parses raw configuration values. A previous key requires the
-// current version to be at least 2 and is assigned version current-1.
+// ParseKeyRing parses raw configuration values. When a previous key is
+// configured without an explicit version, it is assigned version
+// currentVersion-1 (contiguous rotation); current version must then be >= 2.
 func ParseKeyRing(currentRaw, previousRaw string, currentVersion int) (*KeyRing, error) {
+	return ParseKeyRingWithVersions(currentRaw, previousRaw, currentVersion, 0)
+}
+
+// ParseKeyRingWithVersions parses raw configuration values with an optional
+// explicit previous key version. An explicit version supports non-contiguous
+// rotation sequences and must be positive and less than the current version.
+func ParseKeyRingWithVersions(currentRaw, previousRaw string, currentVersion, previousVersion int) (*KeyRing, error) {
 	current, err := ParseSigningKey(currentRaw)
 	if err != nil {
 		return nil, err
 	}
-	var previous []byte
-	previousVersion := 0
-	if strings.TrimSpace(previousRaw) != "" {
-		previous, err = ParseSigningKey(previousRaw)
-		if err != nil {
-			return nil, err
+	if strings.TrimSpace(previousRaw) == "" {
+		if previousVersion != 0 {
+			return nil, fmt.Errorf("%w: previous key version requires a previous key", ErrInvalidSigningKey)
 		}
+		return NewKeyRing(current, currentVersion, nil, 0)
+	}
+	previous, err := ParseSigningKey(previousRaw)
+	if err != nil {
+		return nil, err
+	}
+	if previousVersion == 0 {
 		if currentVersion < 2 {
 			return nil, fmt.Errorf("%w: current version must be >= 2 when a previous key is configured", ErrInvalidSigningKey)
 		}
 		previousVersion = currentVersion - 1
+	}
+	if previousVersion <= 0 || previousVersion >= currentVersion {
+		return nil, fmt.Errorf("%w: previous version must be positive and less than current version", ErrInvalidSigningKey)
 	}
 	return NewKeyRing(current, currentVersion, previous, previousVersion)
 }
@@ -148,18 +149,15 @@ type TokenClaims struct {
 	ExpiresAt time.Time
 }
 
-func (r *KeyRing) keyForVersion(version int) ([]byte, error) {
-	if r == nil {
-		return nil, ErrSigningUnavailable
-	}
-	if version <= 0 {
-		return nil, ErrInvalidToken
+func (r *KeyRing) keyForVersion(version int) ([]byte, bool) {
+	if r == nil || version <= 0 {
+		return nil, false
 	}
 	key, ok := r.keys[version]
 	if !ok || len(key) != signingKeyBytes {
-		return nil, &KeyVersionError{Version: version}
+		return nil, false
 	}
-	return key, nil
+	return key, true
 }
 
 func tokenMAC(key []byte, encodedPayload string) string {
@@ -223,9 +221,12 @@ func (r *KeyRing) Verify(token, expectedOp string, now time.Time) (TokenClaims, 
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return TokenClaims{}, ErrInvalidToken
 	}
-	key, err := r.keyForVersion(payload.Version)
-	if err != nil {
-		return TokenClaims{}, err
+	key, ok := r.keyForVersion(payload.Version)
+	if !ok {
+		// Never distinguish an unknown/missing key version from a forged
+		// token, and never expose the attacker-controlled version value in
+		// errors, logs or audit fields before the MAC is verified.
+		return TokenClaims{}, ErrInvalidToken
 	}
 	expected := tokenMAC(key, parts[0])
 	if len(expected) != len(parts[1]) || subtle.ConstantTimeCompare([]byte(expected), []byte(parts[1])) != 1 {

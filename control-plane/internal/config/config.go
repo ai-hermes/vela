@@ -115,13 +115,14 @@ type Config struct {
 	SkillCredentials     string
 	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
 	// artifact endpoints fail closed with 503 while the API still starts.
-	ArtifactSigningKey         string
-	ArtifactSigningKeyPrevious string
-	ArtifactSigningKeyVersion  int
-	ArtifactKeys               *artifacts.KeyRing
-	ArtifactDir                string
-	ArtifactMaxBytes           int64
-	ArtifactURLTTL             time.Duration
+	ArtifactSigningKey                string
+	ArtifactSigningKeyPrevious        string
+	ArtifactSigningKeyVersion         int
+	ArtifactSigningKeyPreviousVersion int
+	ArtifactKeys                      *artifacts.KeyRing
+	ArtifactDir                       string
+	ArtifactMaxBytes                  int64
+	ArtifactURLTTL                    time.Duration
 }
 
 func Load() (Config, error) {
@@ -345,16 +346,21 @@ func Load() (Config, error) {
 			}
 		}
 		artifactVersionRaw := strings.TrimSpace(os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION"))
+		artifactPreviousVersionRaw := strings.TrimSpace(os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION"))
 		artifactCurrent := strings.TrimSpace(cfg.ArtifactSigningKey)
 		artifactPrevious := strings.TrimSpace(cfg.ArtifactSigningKeyPrevious)
 		if artifactCurrent == "" {
 			if artifactPrevious != "" {
 				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS requires CONTROL_ARTIFACT_SIGNING_KEY")
 			}
+			if artifactPreviousVersionRaw != "" {
+				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS")
+			}
 			if artifactVersionRaw != "" {
 				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY")
 			}
 			cfg.ArtifactSigningKeyVersion = 0
+			cfg.ArtifactSigningKeyPreviousVersion = 0
 		} else {
 			cfg.ArtifactSigningKeyVersion = 1
 			if artifactVersionRaw != "" {
@@ -366,7 +372,20 @@ func Load() (Config, error) {
 			} else if artifactPrevious != "" {
 				cfg.ArtifactSigningKeyVersion = 2
 			}
-			keyRing, err := artifacts.ParseKeyRing(artifactCurrent, artifactPrevious, cfg.ArtifactSigningKeyVersion)
+			if artifactPreviousVersionRaw != "" {
+				if artifactPrevious == "" {
+					return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS")
+				}
+				parsed, err := strconv.Atoi(artifactPreviousVersionRaw)
+				if err != nil || parsed <= 0 {
+					return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION must be a positive integer")
+				}
+				cfg.ArtifactSigningKeyPreviousVersion = parsed
+			} else if artifactPrevious != "" && cfg.ArtifactSigningKeyVersion >= 2 {
+				cfg.ArtifactSigningKeyPreviousVersion = cfg.ArtifactSigningKeyVersion - 1
+			}
+			keyRing, err := artifacts.ParseKeyRingWithVersions(
+				artifactCurrent, artifactPrevious, cfg.ArtifactSigningKeyVersion, cfg.ArtifactSigningKeyPreviousVersion)
 			if err != nil {
 				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY: %w", err)
 			}

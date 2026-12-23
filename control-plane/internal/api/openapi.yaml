@@ -752,9 +752,11 @@ paths:
         stable `vela-artifact://` URI; `ref` carries only the Runtime Protocol
         v2 §7.2 reference fields (`uri`, optional `mediaType`/`name`/`size`/
         `digest`, serialized ≤2 KiB) suitable for `/input` `artifacts[]`. A
-        pending artifact's `ref`/URI is not usable in `/input` until upload
-        completes and `state` is `uploaded`. Never contains a secret token or
-        storage path. Requires `CONTROL_ARTIFACT_SIGNING_KEY`; otherwise `503`.
+        pending or expired artifact's `ref`/URI must not be passed to `/input`
+        until upload completes and `state` is `uploaded` (client guidance only:
+        runtime validates shape/bounds, not artifact state). Never contains a
+        secret token or storage path. Requires `CONTROL_ARTIFACT_SIGNING_KEY`;
+        otherwise `503`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -846,7 +848,8 @@ paths:
         Marks the artifact `deleting`, removes the stored object, then marks it
         `deleted`. Idempotent (`204` when already deleting/deleted); if object
         removal fails the row stays `deleting` and maintenance retries it, so
-        object bytes are never orphaned. Cookie writes require `X-CSRF-Token`.
+        object bytes are never orphaned. Failed upload commits also compensate
+        by deleting the finalized object. Cookie writes require `X-CSRF-Token`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -916,9 +919,15 @@ paths:
         (`413`), optional declared size and `sha256` digest (`400`), rejects
         empty objects, expired/used tokens (`401`/`410`/`409`), and atomically
         transitions the artifact `pending -> uploaded`. One-shot per artifact.
-        Unknown token key versions (rotation gaps) return `401` with a clear
-        `key version is unavailable` error and an audit event carrying
-        `key_version`. Returns `artifact` metadata plus `ref` (§7.2 fields).
+        Failed commit after object finalize compensates by deleting the final
+        object (or recovers the uploaded row on an ambiguous commit error).
+        Invalid, expired and unknown-key-version tokens share the same generic
+        `401` response; the untrusted key version is never logged/audited.
+        Signing keys rotate via current plus an optional explicitly mapped
+        previous version (default `current-1`; must be positive and less than
+        current). Returns `artifact` metadata plus `ref` (§7.2 fields). Filesystem storage
+        requires a shared volume mounted at the same `CONTROL_ARTIFACT_DIR` on
+        every API replica for multi-replica correctness.
       security: []
       parameters:
         - $ref: '#/components/parameters/ArtifactToken'
@@ -964,10 +973,12 @@ paths:
       summary: Presigned artifact download
       description: |
         Authenticated by the HMAC-signed token in the path. Streams the object
-        with `Content-Type`, safe `Content-Disposition: attachment`, exact
-        `Content-Length`, and `Cache-Control: private, no-store`. Range
-        requests are not supported (full `200` response). Expired/tampered/
-        unknown-key-version tokens return `401`; non-uploaded artifacts return
+        with an allow-listed `Content-Type` (unsafe/active types fall back to
+        `application/octet-stream`), safe `Content-Disposition: attachment`,
+        exact `Content-Length`, `Cache-Control: private, no-store`, and
+        `X-Content-Type-Options: nosniff`. Range requests are not supported
+        (full `200` response). Expired/tampered/unknown-key-version tokens all
+        return the same generic `401`; non-uploaded/expired artifacts return
         `409`/`410`.
       security: []
       parameters:
@@ -988,6 +999,10 @@ paths:
             Cache-Control:
               schema:
                 type: string
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
           content:
             application/octet-stream:
               schema:
@@ -1030,6 +1045,10 @@ paths:
             Cache-Control:
               schema:
                 type: string
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -2271,7 +2290,7 @@ components:
           type: string
           minLength: 3
           maxLength: 255
-          description: Printable ASCII MIME type (`type/subtype`); not an allow-list.
+          description: Printable ASCII MIME type (`type/subtype`); metadata is not allow-list validated, but download responses sanitize it against a safe allow-list and fall back to `application/octet-stream` with `nosniff`.
         size:
           type: integer
           format: int64
@@ -2286,9 +2305,11 @@ components:
       required: [uri]
       description: |
         Runtime Protocol v2 §7.2 artifact reference. Contains only these five
-        fields; one serialized item must be <= 2 KiB. A ref for a pending
-        artifact (before upload completes, state `pending`) must not be passed
-        to `/input`; use it only once the artifact state is `uploaded`.
+        fields; one serialized item must be <= 2 KiB. A ref for a pending or
+        expired artifact must not be passed to `/input`; use it only once the
+        artifact state is `uploaded`. This is client guidance only: runtime
+        validation checks shape/bounds, not artifact state, and control-plane
+        download endpoints reject pending/expired artifacts.
       properties:
         uri:
           type: string
