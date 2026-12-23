@@ -46,3 +46,13 @@ var (
 	ErrArtifactEmpty           = errors.New("artifact is empty")
 	ErrArtifactNotUploaded     = errors.New("artifact is not uploaded")
 )
+
+// ArtifactRef is the canonical Runtime Protocol v2 §7.2 artifact reference
+// shape shared by control-plane artifacts and subagent orchestration.
+type ArtifactRef struct {
+	URI       string `json:"uri"`
+	MediaType string `json:"mediaType,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Size      *int64 `json:"size,omitempty"`
+	Digest    string `json:"digest,omitempty"`
+}

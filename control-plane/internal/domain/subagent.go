@@ -78,17 +78,6 @@ func DefaultSubagentLimits() SubagentLimits {
 	}
 }
 
-// ArtifactRef is the normalized §7.2 artifact reference shape. Only the fixed
-// wire fields are retained; call_agent validation drops unknown/ill-typed
-// optional fields instead of being stricter than the §4.5 schema.
-type ArtifactRef struct {
-	URI       string `json:"uri"`
-	MediaType string `json:"mediaType,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Size      *int64 `json:"size,omitempty"`
-	Digest    string `json:"digest,omitempty"`
-}
-
 // CallAgentArguments is the validated call_agent tool argument subset the
 // control plane needs for dispatch: target alias, prompt, and optional
 // artifact references propagated to the child request.

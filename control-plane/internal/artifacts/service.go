@@ -144,15 +144,10 @@ func ArtifactURI(tenantID string, id uuid.UUID) string {
 	return "vela-artifact://artifacts/" + url.PathEscape(tenantID) + "/" + id.String()
 }
 
-// ArtifactRef is the Runtime Protocol v2 §7.2 reference shape returned by the
-// artifact metadata API so clients can pass it in `artifacts[]`.
-type ArtifactRef struct {
-	URI       string `json:"uri"`
-	MediaType string `json:"mediaType,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Size      *int64 `json:"size,omitempty"`
-	Digest    string `json:"digest,omitempty"`
-}
+// ArtifactRef is the shared Runtime Protocol v2 §7.2 reference shape from the
+// domain package; the alias keeps existing artifacts call sites concise while
+// avoiding a second incompatible definition for subagent orchestration.
+type ArtifactRef = domain.ArtifactRef
 
 func RefFor(artifact domain.Artifact) ArtifactRef {
 	return ArtifactRef{
