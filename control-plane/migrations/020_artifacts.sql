@@ -10,7 +10,7 @@ CREATE TABLE vela.artifacts (
     size              bigint NULL CHECK (size IS NULL OR size > 0),
     digest            text NULL CHECK (digest IS NULL OR digest ~ '^sha256:[0-9a-f]{64}$'),
     uri               text NOT NULL CHECK (octet_length(uri) > 0 AND octet_length(uri) <= 2048),
-    state             text NOT NULL CHECK (state IN ('pending', 'uploaded', 'expired', 'deleted')),
+    state             text NOT NULL CHECK (state IN ('pending', 'uploaded', 'expired', 'deleting', 'deleted')),
     storage_key       text NOT NULL CHECK (char_length(storage_key) > 0 AND char_length(storage_key) <= 256),
     created_by        text NOT NULL CHECK (char_length(created_by) > 0 AND char_length(created_by) <= 200),
     created_at        timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -28,8 +28,9 @@ CREATE TABLE vela.artifacts (
 CREATE INDEX artifacts_tenant_created_idx
     ON vela.artifacts (tenant_id, created_at DESC, id DESC)
     WHERE state <> 'deleted';
-CREATE INDEX artifacts_tenant_state_idx
-    ON vela.artifacts (tenant_id, state);
 CREATE INDEX artifacts_pending_expiry_idx
     ON vela.artifacts (upload_expires_at)
     WHERE state = 'pending';
+CREATE INDEX artifacts_deleting_idx
+    ON vela.artifacts (updated_at, id)
+    WHERE state = 'deleting';

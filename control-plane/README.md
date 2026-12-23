@@ -141,13 +141,20 @@ Tenant-scoped artifact metadata plus short-lived presigned upload/download URLs
 `PUT /v1/artifacts/upload/:token` /
 `GET|HEAD /v1/artifacts/download/:token`. Metadata lives in migration 020
 (`vela.artifacts`); object bytes live in a `BlobStore` (`FileStore` now,
-S3-compatible later). Runtime Protocol decision L is unchanged (no runtime GET
-artifacts, no `features.artifacts`).
+S3-compatible later). Responses separate `artifact` metadata from a `ref` object
+containing only Runtime Protocol v2 §7.2 ArtifactRef fields; pass `ref` into
+`/input`, and only after the artifact state is `uploaded` (pending refs are
+reserved). Deletion moves rows through `deleting` before `deleted` with
+periodic retry/GC; startup/periodic maintenance also sweeps pending expiry and
+stale `.tmp-*` staging files. Runtime Protocol decision L remains in force for
+the runtime wire (runtime GET does not expose artifacts and
+`features.artifacts` stays undeclared) even though the control-plane presigned
+endpoints are now available.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
 | `CONTROL_ARTIFACT_SIGNING_KEY` | unset | Optional 32-byte HMAC signing key (base64 or 64 hex). Absent: API starts, all artifact endpoints fail closed `503`. Malformed configured key fails startup. |
-| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and version ≥ 2 |
+| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and version ≥ 2. Keep through the URL TTL; tokens for missing versions (rotation gaps) return `401` with a typed key-version error and audit `key_version`. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` | `1` (`2` when previous set) | Positive key version stamped into new tokens |
 | `CONTROL_ARTIFACT_MAX_BYTES` | `67108864` (64 MiB) | Max declared/actual object size; oversize uploads `413` |
 | `CONTROL_ARTIFACT_URL_TTL` | `15m` | Presigned URL lifetime |
@@ -342,10 +349,10 @@ Tenant endpoints:
 | `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","aggregateId":"default","prompt":"你好🙂"}` |
 | `GET /v1/requests/:id` | Read durable state |
 | `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
-| `POST /v1/artifacts` | Create pending artifact + presigned upload URL (cookie writes require CSRF) |
-| `GET /v1/artifacts` | List tenant artifacts (paginated) |
-| `GET /v1/artifacts/:id` | Artifact metadata |
-| `DELETE /v1/artifacts/:id` | Delete artifact and object (`204`, idempotent) |
+| `POST /v1/artifacts` | Create pending artifact + `{artifact, ref}` + presigned upload URL (cookie writes require CSRF) |
+| `GET /v1/artifacts` | List tenant artifacts (`{items:[{artifact,ref}]}`, paginated) |
+| `GET /v1/artifacts/:id` | Artifact metadata + §7.2 `ref` |
+| `DELETE /v1/artifacts/:id` | Delete artifact (`deleting` retry/GC then `deleted`, `204`, idempotent) |
 | `GET /v1/artifacts/:id/download-url` | Presigned download URL for uploaded artifact |
 
 Submission returns 202 with `{request,created}`. For a `dedicated` Agent the

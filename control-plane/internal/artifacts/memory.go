@@ -57,7 +57,7 @@ func (s *MemoryBlobStore) Stage(ctx context.Context, key string, reader io.Reade
 	if written == 0 {
 		return nil, ErrBlobEmpty
 	}
-	return &memoryStagedBlob{store: s, key: key, data: buffer.Bytes(), sha: hasher.HexSum()}, nil
+	return &memoryStagedBlob{store: s, key: key, data: buffer.Bytes(), sha: digestHex(hasher.Sum(nil))}, nil
 }
 
 func (s *MemoryBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, int64, error) {

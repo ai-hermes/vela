@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // FileStore stores artifacts as regular files beneath a configured root.
@@ -168,7 +169,7 @@ func (s *FileStore) Stage(ctx context.Context, key string, reader io.Reader, max
 	}
 	return &fileStagedBlob{
 		store: s, finalPath: finalPath, tempPath: tempPath,
-		size: written, sha: hasher.HexSum(),
+		size: written, sha: digestHex(hasher.Sum(nil)),
 	}, nil
 }
 
@@ -215,4 +216,69 @@ func (s *FileStore) Delete(ctx context.Context, key string) error {
 		return ErrStorageUnavailable
 	}
 	return nil
+}
+
+// CleanupStaleTemps removes crash-left `.tmp-*` staging files older than
+// maxAge beneath the configured root. Only regular files contained in the root
+// are considered; symlinks, directories and files outside containment are
+// never followed or removed.
+func (s *FileStore) CleanupStaleTemps(ctx context.Context, maxAge time.Duration, now time.Time) (int, error) {
+	if s == nil || s.root == "" || maxAge <= 0 {
+		return 0, ErrStorageUnavailable
+	}
+	cutoff := now.Add(-maxAge)
+	removed := 0
+	var firstErr error
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = ErrStorageUnavailable
+			}
+			return nil
+		}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			path := filepath.Join(dir, entry.Name())
+			rel, err := filepath.Rel(s.root, path)
+			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+				strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if info.IsDir() {
+				if err := walk(path); err != nil {
+					return err
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() || !strings.HasPrefix(entry.Name(), ".tmp-") {
+				continue
+			}
+			if !info.ModTime().Before(cutoff) {
+				continue
+			}
+			if err := os.Remove(path); err != nil {
+				if firstErr == nil {
+					firstErr = ErrStorageUnavailable
+				}
+				continue
+			}
+			removed++
+		}
+		return nil
+	}
+	if err := walk(s.root); err != nil {
+		return removed, err
+	}
+	return removed, firstErr
 }

@@ -87,7 +87,7 @@ const listArtifacts = `-- name: ListArtifacts :many
 SELECT ` + artifactColumns + `
 FROM vela.artifacts
 WHERE tenant_id = $1
-  AND state <> 'deleted'
+  AND state NOT IN ('deleting', 'deleted')
   AND (created_at, id) < (
       COALESCE($2::timestamptz, 'infinity'::timestamptz),
       COALESCE($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
@@ -125,28 +125,48 @@ func (q *Queries) ListArtifacts(ctx context.Context, arg ListArtifactsParams) ([
 	return items, nil
 }
 
-const expirePendingArtifacts = `-- name: ExpirePendingArtifacts :exec
-UPDATE vela.artifacts
-SET state = 'expired', updated_at = clock_timestamp()
-WHERE tenant_id = $1
-  AND state = 'pending'
-  AND upload_expires_at <= clock_timestamp()
+const expirePendingArtifacts = `-- name: ExpirePendingArtifacts :execrows
+WITH due AS (
+    SELECT id
+    FROM vela.artifacts
+    WHERE state = 'pending'
+      AND upload_expires_at <= $1
+    ORDER BY upload_expires_at, id
+    LIMIT $2::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE vela.artifacts AS a
+SET state = 'expired', updated_at = $1
+FROM due
+WHERE a.id = due.id;
 `
 
-func (q *Queries) ExpirePendingArtifacts(ctx context.Context, tenantID string) error {
-	_, err := q.db.Exec(ctx, expirePendingArtifacts, tenantID)
-	return err
+type ExpirePendingArtifactsParams struct {
+	Now   pgtype.Timestamptz `json:"now"`
+	Limit int32              `json:"limit"`
+}
+
+func (q *Queries) ExpirePendingArtifacts(ctx context.Context, arg ExpirePendingArtifactsParams) (int64, error) {
+	tag, err := q.db.Exec(ctx, expirePendingArtifacts, arg.Now, arg.Limit)
+	return tag.RowsAffected(), err
 }
 
 const markArtifactExpired = `-- name: MarkArtifactExpired :one
 UPDATE vela.artifacts
-SET state = 'expired', updated_at = clock_timestamp()
+SET state = 'expired', updated_at = $3
 WHERE tenant_id = $1 AND id = $2 AND state = 'pending'
+  AND upload_expires_at <= $3
 RETURNING ` + artifactColumns + `
 `
 
-func (q *Queries) MarkArtifactExpired(ctx context.Context, arg GetArtifactParams) (VelaArtifact, error) {
-	row := q.db.QueryRow(ctx, markArtifactExpired, arg.TenantID, arg.ID)
+type MarkArtifactExpiredParams struct {
+	TenantID  string             `json:"tenant_id"`
+	ID        uuid.UUID          `json:"id"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) MarkArtifactExpired(ctx context.Context, arg MarkArtifactExpiredParams) (VelaArtifact, error) {
+	row := q.db.QueryRow(ctx, markArtifactExpired, arg.TenantID, arg.ID, arg.UpdatedAt)
 	return scanArtifact(row)
 }
 
@@ -155,34 +175,88 @@ UPDATE vela.artifacts
 SET state = 'uploaded',
     size = $3,
     digest = $4,
-    uploaded_at = clock_timestamp(),
-    updated_at = clock_timestamp()
+    uploaded_at = $5,
+    updated_at = $5
 WHERE tenant_id = $1 AND id = $2 AND state = 'pending'
 RETURNING ` + artifactColumns + `
 `
 
 type CompleteArtifactUploadParams struct {
-	TenantID string      `json:"tenant_id"`
-	ID       uuid.UUID   `json:"id"`
-	Size     pgtype.Int8 `json:"size"`
-	Digest   pgtype.Text `json:"digest"`
+	TenantID   string             `json:"tenant_id"`
+	ID         uuid.UUID          `json:"id"`
+	Size       pgtype.Int8        `json:"size"`
+	Digest     pgtype.Text        `json:"digest"`
+	UploadedAt pgtype.Timestamptz `json:"uploaded_at"`
 }
 
 func (q *Queries) CompleteArtifactUpload(ctx context.Context, arg CompleteArtifactUploadParams) (VelaArtifact, error) {
-	row := q.db.QueryRow(ctx, completeArtifactUpload, arg.TenantID, arg.ID, arg.Size, arg.Digest)
+	row := q.db.QueryRow(ctx, completeArtifactUpload, arg.TenantID, arg.ID, arg.Size, arg.Digest, arg.UploadedAt)
 	return scanArtifact(row)
 }
 
-const markArtifactDeleted = `-- name: MarkArtifactDeleted :one
+const markArtifactDeleting = `-- name: MarkArtifactDeleting :one
 UPDATE vela.artifacts
-SET state = 'deleted',
-    deleted_at = clock_timestamp(),
-    updated_at = clock_timestamp()
-WHERE tenant_id = $1 AND id = $2 AND state <> 'deleted'
+SET state = 'deleting',
+    updated_at = $3
+WHERE tenant_id = $1 AND id = $2 AND state NOT IN ('deleting', 'deleted')
 RETURNING ` + artifactColumns + `
 `
 
-func (q *Queries) MarkArtifactDeleted(ctx context.Context, arg GetArtifactParams) (VelaArtifact, error) {
-	row := q.db.QueryRow(ctx, markArtifactDeleted, arg.TenantID, arg.ID)
+type MarkArtifactDeletingParams struct {
+	TenantID  string             `json:"tenant_id"`
+	ID        uuid.UUID          `json:"id"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) MarkArtifactDeleting(ctx context.Context, arg MarkArtifactDeletingParams) (VelaArtifact, error) {
+	row := q.db.QueryRow(ctx, markArtifactDeleting, arg.TenantID, arg.ID, arg.UpdatedAt)
 	return scanArtifact(row)
+}
+
+const finalizeArtifactDeleted = `-- name: FinalizeArtifactDeleted :one
+UPDATE vela.artifacts
+SET state = 'deleted',
+    deleted_at = $3,
+    updated_at = $3
+WHERE tenant_id = $1 AND id = $2 AND state = 'deleting'
+RETURNING ` + artifactColumns + `
+`
+
+type FinalizeArtifactDeletedParams struct {
+	TenantID  string             `json:"tenant_id"`
+	ID        uuid.UUID          `json:"id"`
+	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) FinalizeArtifactDeleted(ctx context.Context, arg FinalizeArtifactDeletedParams) (VelaArtifact, error) {
+	row := q.db.QueryRow(ctx, finalizeArtifactDeleted, arg.TenantID, arg.ID, arg.DeletedAt)
+	return scanArtifact(row)
+}
+
+const listDeletingArtifacts = `-- name: ListDeletingArtifacts :many
+SELECT ` + artifactColumns + `
+FROM vela.artifacts
+WHERE state = 'deleting'
+ORDER BY updated_at ASC, id ASC
+LIMIT $1::int;
+`
+
+func (q *Queries) ListDeletingArtifacts(ctx context.Context, limit int32) ([]VelaArtifact, error) {
+	rows, err := q.db.Query(ctx, listDeletingArtifacts, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaArtifact{}
+	for rows.Next() {
+		item, err := scanArtifact(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

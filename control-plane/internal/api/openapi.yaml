@@ -748,10 +748,13 @@ paths:
         Tenant-authenticated (tenant bearer key or `vela_tenant_session` cookie;
         admin credentials are rejected with `401`). Cookie writes require
         `X-CSRF-Token`. Creates a tenant-scoped pending artifact and returns a
-        short-lived presigned `PUT` URL. The returned `artifact` carries a
-        stable `vela-artifact://` URI and Runtime Protocol v2 §7.2 reference
-        fields (never a secret token or storage path). Requires
-        `CONTROL_ARTIFACT_SIGNING_KEY`; otherwise `503`.
+        short-lived presigned `PUT` URL. `artifact` carries metadata and a
+        stable `vela-artifact://` URI; `ref` carries only the Runtime Protocol
+        v2 §7.2 reference fields (`uri`, optional `mediaType`/`name`/`size`/
+        `digest`, serialized ≤2 KiB) suitable for `/input` `artifacts[]`. A
+        pending artifact's `ref`/URI is not usable in `/input` until upload
+        completes and `state` is `uploaded`. Never contains a secret token or
+        storage path. Requires `CONTROL_ARTIFACT_SIGNING_KEY`; otherwise `503`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -809,8 +812,11 @@ paths:
   /v1/artifacts/{id}:
     get:
       tags: [tenant]
-      summary: Get artifact metadata
-      description: Tenant-scoped; unknown, cross-tenant and deleted artifacts return `404`.
+      summary: Get artifact metadata and §7.2 ref
+      description: |
+        Tenant-scoped; unknown, cross-tenant, deleting and deleted artifacts
+        return `404`. `ref` contains only §7.2 ArtifactRef fields and is usable
+        in `/input` only once `artifact.state` is `uploaded`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -837,8 +843,10 @@ paths:
       tags: [tenant]
       summary: Delete an artifact
       description: |
-        Marks the artifact deleted and removes the stored object. Idempotent
-        (`204` when already deleted). Cookie writes require `X-CSRF-Token`.
+        Marks the artifact `deleting`, removes the stored object, then marks it
+        `deleted`. Idempotent (`204` when already deleting/deleted); if object
+        removal fails the row stays `deleting` and maintenance retries it, so
+        object bytes are never orphaned. Cookie writes require `X-CSRF-Token`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -908,6 +916,9 @@ paths:
         (`413`), optional declared size and `sha256` digest (`400`), rejects
         empty objects, expired/used tokens (`401`/`410`/`409`), and atomically
         transitions the artifact `pending -> uploaded`. One-shot per artifact.
+        Unknown token key versions (rotation gaps) return `401` with a clear
+        `key version is unavailable` error and an audit event carrying
+        `key_version`. Returns `artifact` metadata plus `ref` (§7.2 fields).
       security: []
       parameters:
         - $ref: '#/components/parameters/ArtifactToken'
@@ -955,8 +966,9 @@ paths:
         Authenticated by the HMAC-signed token in the path. Streams the object
         with `Content-Type`, safe `Content-Disposition: attachment`, exact
         `Content-Length`, and `Cache-Control: private, no-store`. Range
-        requests are not supported (full `200` response). Expired/tampered
-        tokens return `401`; non-uploaded artifacts return `409`/`410`.
+        requests are not supported (full `200` response). Expired/tampered/
+        unknown-key-version tokens return `401`; non-uploaded artifacts return
+        `409`/`410`.
       security: []
       parameters:
         - $ref: '#/components/parameters/ArtifactToken'
@@ -2268,6 +2280,35 @@ components:
         digest:
           type: string
           pattern: '^sha256:[0-9a-f]{64}$'
+    ArtifactRef:
+      type: object
+      additionalProperties: false
+      required: [uri]
+      description: |
+        Runtime Protocol v2 §7.2 artifact reference. Contains only these five
+        fields; one serialized item must be <= 2 KiB. A ref for a pending
+        artifact (before upload completes, state `pending`) must not be passed
+        to `/input`; use it only once the artifact state is `uploaded`.
+      properties:
+        uri:
+          type: string
+          minLength: 1
+          description: Stable opaque `vela-artifact://artifacts/<escaped-tenant>/<id>` reference; never contains a token or storage path.
+        mediaType:
+          type: string
+          maxLength: 255
+        name:
+          type: string
+          maxLength: 255
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Declared size while pending; actual verified size once uploaded.
+        digest:
+          type: string
+          maxLength: 255
+          description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
     Artifact:
       type: object
       required: [id, tenantId, uri, state, createdAt, updatedAt, uploadExpiresAt]
@@ -2293,7 +2334,7 @@ components:
           description: Stable opaque `vela-artifact://artifacts/<escaped-tenant>/<id>` reference; never contains a token or storage path.
         state:
           type: string
-          enum: [pending, uploaded, expired, deleted]
+          enum: [pending, uploaded, expired, deleting, deleted]
         createdAt:
           type: string
           format: date-time
@@ -2337,24 +2378,30 @@ components:
           format: date-time
     ArtifactResponse:
       type: object
-      required: [artifact]
+      required: [artifact, ref]
       properties:
         artifact:
           $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
     ArtifactUploadResponse:
       type: object
-      required: [artifact, upload]
+      required: [artifact, ref, upload]
       properties:
         artifact:
           $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
         upload:
           $ref: '#/components/schemas/ArtifactUploadIntent'
     ArtifactDownloadResponse:
       type: object
-      required: [artifact, download]
+      required: [artifact, ref, download]
       properties:
         artifact:
           $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
         download:
           $ref: '#/components/schemas/ArtifactDownloadIntent'
     ArtifactListResponse:
@@ -2364,7 +2411,7 @@ components:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/Artifact'
+            $ref: '#/components/schemas/ArtifactResponse'
         nextCursor:
           type: string
           nullable: true

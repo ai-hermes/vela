@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
+	"time"
 )
 
 var (
@@ -33,23 +35,12 @@ type BlobStore interface {
 	Delete(ctx context.Context, key string) error
 }
 
+// StaleTempCleaner is implemented by blob stores that stage uploads in local
+// temporary files and can remove crash-left files older than a threshold.
+type StaleTempCleaner interface {
+	CleanupStaleTemps(ctx context.Context, maxAge time.Duration, now time.Time) (int, error)
+}
+
+func newSHA256() hash.Hash { return sha256.New() }
+
 func digestHex(sum []byte) string { return hex.EncodeToString(sum) }
-
-func newSHA256() hashWriter {
-	return &sha256Writer{hash: sha256.New()}
-}
-
-type hashWriter interface {
-	io.Writer
-	HexSum() string
-}
-
-type sha256Writer struct {
-	hash interface {
-		io.Writer
-		Sum([]byte) []byte
-	}
-}
-
-func (w *sha256Writer) Write(p []byte) (int, error) { return w.hash.Write(p) }
-func (w *sha256Writer) HexSum() string              { return digestHex(w.hash.Sum(nil)) }

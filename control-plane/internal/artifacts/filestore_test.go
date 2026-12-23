@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -119,6 +120,73 @@ func TestFileStoreRejectsTraversalAndSymlinks(t *testing.T) {
 	}
 	if _, _, err := store.Open(ctx, key); !errors.Is(err, ErrBlobNotFound) {
 		t.Fatalf("symlink open error = %v, want blob not found", err)
+	}
+}
+
+func TestFileStoreCleanupStaleTemps(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(root, "tenant", "artifact")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, ".tmp-stale")
+	fresh := filepath.Join(dir, ".tmp-fresh")
+	normal := filepath.Join(dir, "object-file")
+	for _, path := range []string{stale, fresh, normal} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fresh, now.Add(-time.Minute), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(normal, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinks inside the root are never followed or removed, and an outside
+	// file is never touched.
+	outsideDir := t.TempDir()
+	outside := filepath.Join(outsideDir, ".tmp-outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(outside, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(root, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, ".tmp-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := store.CleanupStaleTemps(ctx, time.Hour, now)
+	if err != nil || removed != 1 {
+		t.Fatalf("cleanup removed=%d err=%v, want 1 nil", removed, err)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale temp still exists: %v", err)
+	}
+	for _, kept := range []string{fresh, normal, outside} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("cleanup removed %s: %v", kept, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".tmp-link")); err != nil {
+		t.Fatalf("symlink temp affected: %v", err)
+	}
+	if _, err := store.CleanupStaleTemps(ctx, 0, now); !errors.Is(err, ErrStorageUnavailable) {
+		t.Fatalf("zero maxAge error = %v", err)
 	}
 }
 

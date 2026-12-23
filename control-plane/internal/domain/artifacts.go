@@ -11,6 +11,7 @@ const (
 	ArtifactStatePending  = "pending"
 	ArtifactStateUploaded = "uploaded"
 	ArtifactStateExpired  = "expired"
+	ArtifactStateDeleting = "deleting"
 	ArtifactStateDeleted  = "deleted"
 )
 

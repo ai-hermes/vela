@@ -55,7 +55,7 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 		"PendingInput", "InputRequest", "InputResponse", "EventRequest", "EventResponse",
 		"PermissionDelta", "PolicyHook", "PolicyHookCreate", "PolicyHookUpdate", "PolicyHookResponse",
 		"PolicyHooksResponse", "PolicyHookTestResponse", "PolicyDecisionRequest", "PolicyDecisionResponse",
-		"Artifact", "ArtifactCreate", "ArtifactUploadIntent", "ArtifactDownloadIntent",
+		"Artifact", "ArtifactRef", "ArtifactCreate", "ArtifactUploadIntent", "ArtifactDownloadIntent",
 		"ArtifactResponse", "ArtifactUploadResponse", "ArtifactDownloadResponse", "ArtifactListResponse",
 	} {
 		if _, ok := schemas[schema]; !ok {

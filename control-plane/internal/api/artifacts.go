@@ -16,6 +16,15 @@ import (
 	"github.com/google/uuid"
 )
 
+type artifactView struct {
+	Artifact domain.Artifact       `json:"artifact"`
+	Ref      artifacts.ArtifactRef `json:"ref"`
+}
+
+func artifactViewFor(artifact domain.Artifact) artifactView {
+	return artifactView{Artifact: artifact, Ref: artifacts.RefFor(artifact)}
+}
+
 func (a API) artifactService(c *gin.Context, operation string) (*artifacts.Service, bool) {
 	if a.Artifacts == nil || !a.Artifacts.Available() {
 		a.recordArtifactMetric(operation, "error")
@@ -65,14 +74,13 @@ func (a API) createArtifact(c *gin.Context) {
 	}
 	intent, err := service.CreateUploadIntent(c.Request.Context(), tenant(c), a.artifactCreator(c), input)
 	if err != nil {
-		result := "error"
 		var inputErr *artifacts.InputError
 		if errors.As(err, &inputErr) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": inputErr.Message})
 		} else {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact service is unavailable"})
 		}
-		a.recordArtifactMetric("create", result)
+		a.recordArtifactMetric("create", "error")
 		a.auditArtifact(c, "artifact.create", audit.ResultFailure, tenant(c), uuid.Nil, "error", artifactErrorCode(err))
 		return
 	}
@@ -82,6 +90,7 @@ func (a API) createArtifact(c *gin.Context) {
 		"size", intent.Artifact.Size, "digest", intent.Artifact.Digest)
 	c.JSON(http.StatusCreated, gin.H{
 		"artifact": intent.Artifact,
+		"ref":      artifacts.RefFor(intent.Artifact),
 		"upload": gin.H{
 			"url": intent.URL, "method": http.MethodPut, "expiresAt": intent.ExpiresAt,
 		},
@@ -102,51 +111,54 @@ func (a API) uploadArtifact(c *gin.Context) {
 	a.recordArtifactMetric("upload", "success")
 	a.auditArtifact(c, "artifact.upload", audit.ResultSuccess, artifact.TenantID, artifact.ID,
 		"state", artifact.State, "size", artifact.Size, "digest", artifact.Digest)
-	c.JSON(http.StatusOK, gin.H{"artifact": artifact})
+	c.JSON(http.StatusOK, artifactViewFor(artifact))
 }
 
 func (a API) writeArtifactUploadError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, artifacts.ErrSigningUnavailable), errors.Is(err, artifacts.ErrStorageUnavailable):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", artifactErrorCode(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact storage is unavailable"})
-	case errors.Is(err, artifacts.ErrInvalidToken), errors.Is(err, artifacts.ErrTokenExpired):
-		a.recordArtifactMetric("upload", "denied")
-		a.auditArtifact(c, "artifact.upload", audit.ResultDenied, "", uuid.Nil, "error", "invalid_token")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired artifact token"})
-	case errors.Is(err, domain.ErrArtifactNotFound):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "not_found")
-		c.JSON(http.StatusNotFound, gin.H{"error": "artifact not found"})
-	case errors.Is(err, domain.ErrArtifactAlreadyUploaded):
-		a.recordArtifactMetric("upload", "conflict")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "already_uploaded")
-		c.JSON(http.StatusConflict, gin.H{"error": "artifact already uploaded"})
-	case errors.Is(err, domain.ErrArtifactExpired):
-		a.recordArtifactMetric("upload", "expired")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "expired")
-		c.JSON(http.StatusGone, gin.H{"error": "artifact upload expired"})
-	case errors.Is(err, artifacts.ErrBlobTooLarge):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "too_large")
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "artifact exceeds maximum size"})
-	case errors.Is(err, domain.ErrArtifactEmpty):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "empty")
-		c.JSON(http.StatusBadRequest, gin.H{"error": "artifact is empty"})
-	case errors.Is(err, domain.ErrArtifactSizeMismatch):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "size_mismatch")
-		c.JSON(http.StatusBadRequest, gin.H{"error": "artifact size does not match declared size"})
-	case errors.Is(err, domain.ErrArtifactDigestMismatch):
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", "digest_mismatch")
-		c.JSON(http.StatusBadRequest, gin.H{"error": "artifact digest does not match declared digest"})
+	a.writeArtifactTokenError(c, "upload", "artifact.upload", err, artifactUploadMessage)
+}
+
+func (a API) writeArtifactDownloadError(c *gin.Context, err error) {
+	a.writeArtifactTokenError(c, "download", "artifact.download", err, artifactDownloadMessage)
+}
+
+func (a API) writeArtifactTokenError(c *gin.Context, operation, event string, err error, message func(artifactErrorInfo) string) {
+	info := classifyArtifactError(err)
+	tenantID, artifactID, _ := artifacts.OperationContext(err)
+	a.recordArtifactMetric(operation, info.Result)
+	attrs := []any{"error", info.Code}
+	if info.KeyVersion > 0 {
+		attrs = append(attrs, "key_version", info.KeyVersion)
+	}
+	a.auditArtifact(c, event, info.AuditResult, tenantID, artifactID, attrs...)
+	if info.KeyVersion > 0 {
+		fields := []any{"key_version", info.KeyVersion}
+		if tenantID != "" {
+			fields = append(fields, "tenant_id", tenantID)
+		}
+		if artifactID != uuid.Nil {
+			fields = append(fields, "artifact_id", artifactID.String())
+		}
+		a.logger().Warn("artifact token signing key version unavailable", fields...)
+	}
+	c.JSON(info.Status, gin.H{"error": message(info)})
+}
+
+func artifactUploadMessage(info artifactErrorInfo) string {
+	if info.Code == "expired" {
+		return "artifact upload expired"
+	}
+	return info.Message
+}
+
+func artifactDownloadMessage(info artifactErrorInfo) string {
+	switch info.Code {
+	case "expired":
+		return "artifact has expired"
+	case "not_uploaded":
+		return "artifact is not available"
 	default:
-		a.recordArtifactMetric("upload", "error")
-		a.auditArtifact(c, "artifact.upload", audit.ResultFailure, "", uuid.Nil, "error", artifactErrorCode(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact upload failed"})
+		return info.Message
 	}
 }
 
@@ -164,7 +176,7 @@ func (a API) getArtifact(c *gin.Context) {
 		a.writeArtifactReadError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"artifact": artifact})
+	c.JSON(http.StatusOK, artifactViewFor(artifact))
 }
 
 func (a API) listArtifacts(c *gin.Context) {
@@ -207,10 +219,11 @@ func (a API) listArtifacts(c *gin.Context) {
 		}
 		nextCursor = &cursor
 	}
-	if artifactsList == nil {
-		artifactsList = []domain.Artifact{}
+	items := make([]artifactView, 0, len(artifactsList))
+	for _, artifact := range artifactsList {
+		items = append(items, artifactViewFor(artifact))
 	}
-	c.JSON(http.StatusOK, gin.H{"items": artifactsList, "nextCursor": nextCursor})
+	c.JSON(http.StatusOK, gin.H{"items": items, "nextCursor": nextCursor})
 }
 
 func (a API) downloadArtifactURL(c *gin.Context) {
@@ -224,30 +237,28 @@ func (a API) downloadArtifactURL(c *gin.Context) {
 	}
 	intent, err := service.DownloadIntent(c.Request.Context(), tenant(c), id)
 	if err != nil {
-		switch {
-		case errors.Is(err, domain.ErrArtifactNotFound):
-			a.recordArtifactMetric("download_url", "error")
-			a.auditArtifact(c, "artifact.download_url", audit.ResultFailure, tenant(c), id, "error", "not_found")
-			c.JSON(http.StatusNotFound, gin.H{"error": "artifact not found"})
-		case errors.Is(err, domain.ErrArtifactExpired):
-			a.recordArtifactMetric("download_url", "expired")
-			a.auditArtifact(c, "artifact.download_url", audit.ResultFailure, tenant(c), id, "error", "expired")
-			c.JSON(http.StatusGone, gin.H{"error": "artifact has expired"})
-		case errors.Is(err, domain.ErrArtifactNotUploaded):
-			a.recordArtifactMetric("download_url", "conflict")
-			a.auditArtifact(c, "artifact.download_url", audit.ResultFailure, tenant(c), id, "error", "not_uploaded")
-			c.JSON(http.StatusConflict, gin.H{"error": "artifact is not uploaded"})
-		default:
-			a.recordArtifactMetric("download_url", "error")
-			a.auditArtifact(c, "artifact.download_url", audit.ResultFailure, tenant(c), id, "error", artifactErrorCode(err))
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact service is unavailable"})
+		info := classifyArtifactError(err)
+		a.recordArtifactMetric("download_url", info.Result)
+		attrs := []any{"error", info.Code}
+		if info.KeyVersion > 0 {
+			attrs = append(attrs, "key_version", info.KeyVersion)
 		}
+		a.auditArtifact(c, "artifact.download_url", info.AuditResult, tenant(c), id, attrs...)
+		message := info.Message
+		switch info.Code {
+		case "expired":
+			message = "artifact has expired"
+		case "not_uploaded":
+			message = "artifact is not uploaded"
+		}
+		c.JSON(info.Status, gin.H{"error": message})
 		return
 	}
 	a.recordArtifactMetric("download_url", "success")
 	a.auditArtifact(c, "artifact.download_url", audit.ResultSuccess, tenant(c), id, "state", intent.Artifact.State)
 	c.JSON(http.StatusOK, gin.H{
 		"artifact": intent.Artifact,
+		"ref":      artifacts.RefFor(intent.Artifact),
 		"download": gin.H{
 			"url": intent.URL, "method": http.MethodGet, "expiresAt": intent.ExpiresAt,
 		},
@@ -323,71 +334,75 @@ func (a API) downloadArtifact(c *gin.Context) {
 	a.auditArtifact(c, "artifact.download", audit.ResultSuccess, artifact.TenantID, artifact.ID, "size", size)
 }
 
-func (a API) writeArtifactDownloadError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, artifacts.ErrInvalidToken), errors.Is(err, artifacts.ErrTokenExpired):
-		a.recordArtifactMetric("download", "denied")
-		a.auditArtifact(c, "artifact.download", audit.ResultDenied, "", uuid.Nil, "error", "invalid_token")
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired artifact token"})
-	case errors.Is(err, domain.ErrArtifactNotFound):
-		a.recordArtifactMetric("download", "error")
-		a.auditArtifact(c, "artifact.download", audit.ResultFailure, "", uuid.Nil, "error", "not_found")
-		c.JSON(http.StatusNotFound, gin.H{"error": "artifact not found"})
-	case errors.Is(err, domain.ErrArtifactExpired):
-		a.recordArtifactMetric("download", "expired")
-		a.auditArtifact(c, "artifact.download", audit.ResultFailure, "", uuid.Nil, "error", "expired")
-		c.JSON(http.StatusGone, gin.H{"error": "artifact has expired"})
-	case errors.Is(err, domain.ErrArtifactNotUploaded):
-		a.recordArtifactMetric("download", "conflict")
-		a.auditArtifact(c, "artifact.download", audit.ResultFailure, "", uuid.Nil, "error", "not_available")
-		c.JSON(http.StatusConflict, gin.H{"error": "artifact is not available"})
-	default:
-		a.recordArtifactMetric("download", "error")
-		a.auditArtifact(c, "artifact.download", audit.ResultFailure, "", uuid.Nil, "error", artifactErrorCode(err))
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact storage is unavailable"})
-	}
+func (a API) writeArtifactReadError(c *gin.Context, err error) {
+	info := classifyArtifactError(err)
+	c.JSON(info.Status, gin.H{"error": info.Message})
 }
 
-func (a API) writeArtifactReadError(c *gin.Context, err error) {
+type artifactErrorInfo struct {
+	Status      int
+	Result      string
+	AuditResult string
+	Code        string
+	Message     string
+	KeyVersion  int
+}
+
+// classifyArtifactError is the single error -> HTTP/metric/audit/code mapping
+// shared by upload, download and metadata endpoints.
+func classifyArtifactError(err error) artifactErrorInfo {
 	switch {
+	case err == nil:
+		return artifactErrorInfo{Status: http.StatusOK, Code: ""}
+	case errors.Is(err, artifacts.ErrSigningUnavailable):
+		return artifactErrorInfo{Status: http.StatusServiceUnavailable, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "signing_unavailable", Message: "artifact service is unavailable"}
+	case errors.Is(err, artifacts.ErrStorageUnavailable), errors.Is(err, artifacts.ErrBlobNotFound):
+		return artifactErrorInfo{Status: http.StatusServiceUnavailable, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "storage_unavailable", Message: "artifact storage is unavailable"}
+	case errors.Is(err, artifacts.ErrSigningKeyVersionUnavailable):
+		version := 0
+		var keyErr *artifacts.KeyVersionError
+		if errors.As(err, &keyErr) {
+			version = keyErr.Version
+		}
+		return artifactErrorInfo{Status: http.StatusUnauthorized, Result: "denied", AuditResult: audit.ResultDenied,
+			Code: "key_version_unavailable", Message: "artifact token signing key version is unavailable", KeyVersion: version}
+	case errors.Is(err, artifacts.ErrInvalidToken), errors.Is(err, artifacts.ErrTokenExpired):
+		return artifactErrorInfo{Status: http.StatusUnauthorized, Result: "denied", AuditResult: audit.ResultDenied,
+			Code: "invalid_token", Message: "invalid or expired artifact token"}
 	case errors.Is(err, domain.ErrArtifactNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": "artifact not found"})
+		return artifactErrorInfo{Status: http.StatusNotFound, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "not_found", Message: "artifact not found"}
+	case errors.Is(err, domain.ErrArtifactAlreadyUploaded):
+		return artifactErrorInfo{Status: http.StatusConflict, Result: "conflict", AuditResult: audit.ResultFailure,
+			Code: "already_uploaded", Message: "artifact already uploaded"}
 	case errors.Is(err, domain.ErrArtifactExpired):
-		c.JSON(http.StatusGone, gin.H{"error": "artifact has expired"})
+		return artifactErrorInfo{Status: http.StatusGone, Result: "expired", AuditResult: audit.ResultFailure,
+			Code: "expired", Message: "artifact has expired"}
+	case errors.Is(err, artifacts.ErrBlobTooLarge):
+		return artifactErrorInfo{Status: http.StatusRequestEntityTooLarge, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "too_large", Message: "artifact exceeds maximum size"}
+	case errors.Is(err, domain.ErrArtifactEmpty):
+		return artifactErrorInfo{Status: http.StatusBadRequest, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "empty", Message: "artifact is empty"}
+	case errors.Is(err, domain.ErrArtifactSizeMismatch):
+		return artifactErrorInfo{Status: http.StatusBadRequest, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "size_mismatch", Message: "artifact size does not match declared size"}
+	case errors.Is(err, domain.ErrArtifactDigestMismatch):
+		return artifactErrorInfo{Status: http.StatusBadRequest, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "digest_mismatch", Message: "artifact digest does not match declared digest"}
+	case errors.Is(err, domain.ErrArtifactNotUploaded):
+		return artifactErrorInfo{Status: http.StatusConflict, Result: "conflict", AuditResult: audit.ResultFailure,
+			Code: "not_uploaded", Message: "artifact is not uploaded"}
 	default:
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "artifact service is unavailable"})
+		return artifactErrorInfo{Status: http.StatusServiceUnavailable, Result: "error", AuditResult: audit.ResultFailure,
+			Code: "unavailable", Message: "artifact service is unavailable"}
 	}
 }
 
 func artifactErrorCode(err error) string {
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, artifacts.ErrSigningUnavailable):
-		return "signing_unavailable"
-	case errors.Is(err, artifacts.ErrStorageUnavailable), errors.Is(err, artifacts.ErrBlobNotFound):
-		return "storage_unavailable"
-	case errors.Is(err, artifacts.ErrInvalidToken), errors.Is(err, artifacts.ErrTokenExpired):
-		return "invalid_token"
-	case errors.Is(err, domain.ErrArtifactNotFound):
-		return "not_found"
-	case errors.Is(err, domain.ErrArtifactAlreadyUploaded):
-		return "already_uploaded"
-	case errors.Is(err, domain.ErrArtifactExpired):
-		return "expired"
-	case errors.Is(err, artifacts.ErrBlobTooLarge):
-		return "too_large"
-	case errors.Is(err, domain.ErrArtifactEmpty):
-		return "empty"
-	case errors.Is(err, domain.ErrArtifactSizeMismatch):
-		return "size_mismatch"
-	case errors.Is(err, domain.ErrArtifactDigestMismatch):
-		return "digest_mismatch"
-	case errors.Is(err, domain.ErrArtifactNotUploaded):
-		return "not_uploaded"
-	default:
-		return "unavailable"
-	}
+	return classifyArtifactError(err).Code
 }
 
 func safeContentDisposition(name, fallback string) string {

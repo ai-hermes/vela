@@ -118,6 +118,7 @@ type Config struct {
 	ArtifactSigningKey         string
 	ArtifactSigningKeyPrevious string
 	ArtifactSigningKeyVersion  int
+	ArtifactKeys               *artifacts.KeyRing
 	ArtifactDir                string
 	ArtifactMaxBytes           int64
 	ArtifactURLTTL             time.Duration
@@ -365,9 +366,11 @@ func Load() (Config, error) {
 			} else if artifactPrevious != "" {
 				cfg.ArtifactSigningKeyVersion = 2
 			}
-			if _, err := artifacts.ParseKeyRing(artifactCurrent, artifactPrevious, cfg.ArtifactSigningKeyVersion); err != nil {
+			keyRing, err := artifacts.ParseKeyRing(artifactCurrent, artifactPrevious, cfg.ArtifactSigningKeyVersion)
+			if err != nil {
 				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY: %w", err)
 			}
+			cfg.ArtifactKeys = keyRing
 		}
 	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {

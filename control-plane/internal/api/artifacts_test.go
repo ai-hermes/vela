@@ -65,7 +65,7 @@ func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, cur
 	result := []domain.Artifact{}
 	for i := len(s.order) - 1; i >= 0; i-- {
 		artifact := s.items[s.order[i]]
-		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted {
+		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
 			continue
 		}
 		if cursorTime != nil && cursorID != nil {
@@ -81,22 +81,41 @@ func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, cur
 	return result, nil
 }
 
-func (s *artifactAPIStore) ExpirePendingArtifacts(_ context.Context, tenantID string) error {
+func (s *artifactAPIStore) ExpireArtifact(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return domain.Artifact{}, domain.ErrArtifactNotFound
+	}
+	if artifact.State == domain.ArtifactStatePending && !now.Before(artifact.UploadExpiresAt) {
+		artifact.State = domain.ArtifactStateExpired
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+	}
+	return artifact, nil
+}
+
+func (s *artifactAPIStore) ExpirePendingArtifacts(_ context.Context, now time.Time, limit int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := 0
 	for id, artifact := range s.items {
-		if artifact.TenantID == tenantID && artifact.State == domain.ArtifactStatePending && !now.Before(artifact.UploadExpiresAt) {
+		if artifact.State == domain.ArtifactStatePending && !now.Before(artifact.UploadExpiresAt) {
 			artifact.State = domain.ArtifactStateExpired
 			artifact.UpdatedAt = now
 			s.items[id] = artifact
+			changed++
+			if limit > 0 && changed >= limit {
+				break
+			}
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID string, id uuid.UUID,
-	actualSize int64, actualDigest string, finalize func() error) (domain.Artifact, error) {
+	actualSize int64, actualDigest string, now time.Time, finalize func() error) (domain.Artifact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	artifact, ok := s.items[id]
@@ -112,8 +131,9 @@ func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID st
 	default:
 		return domain.Artifact{}, domain.ErrArtifactNotFound
 	}
-	if !s.now().Before(artifact.UploadExpiresAt) {
+	if !now.Before(artifact.UploadExpiresAt) {
 		artifact.State = domain.ArtifactStateExpired
+		artifact.UpdatedAt = now
 		s.items[id] = artifact
 		return domain.Artifact{}, domain.ErrArtifactExpired
 	}
@@ -126,7 +146,6 @@ func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID st
 	if err := finalize(); err != nil {
 		return domain.Artifact{}, err
 	}
-	now := s.now()
 	size := actualSize
 	artifact.State = domain.ArtifactStateUploaded
 	artifact.Size = &size
@@ -137,29 +156,65 @@ func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID st
 	return artifact, nil
 }
 
-func (s *artifactAPIStore) MarkArtifactDeleted(_ context.Context, tenantID string, id uuid.UUID) (domain.Artifact, bool, error) {
+func (s *artifactAPIStore) MarkArtifactDeleting(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	artifact, ok := s.items[id]
 	if !ok || artifact.TenantID != tenantID {
 		return domain.Artifact{}, false, domain.ErrArtifactNotFound
 	}
-	if artifact.State == domain.ArtifactStateDeleted {
+	if artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
 		return artifact, false, nil
 	}
-	now := s.now()
-	artifact.State = domain.ArtifactStateDeleted
-	artifact.DeletedAt = &now
+	artifact.State = domain.ArtifactStateDeleting
 	artifact.UpdatedAt = now
 	s.items[id] = artifact
 	return artifact, true, nil
 }
 
+func (s *artifactAPIStore) FinalizeArtifactDeleted(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return domain.Artifact{}, domain.ErrArtifactNotFound
+	}
+	if artifact.State == domain.ArtifactStateDeleted {
+		return artifact, nil
+	}
+	if artifact.State != domain.ArtifactStateDeleting {
+		return domain.Artifact{}, errors.New("artifact is not deleting")
+	}
+	artifact.State = domain.ArtifactStateDeleted
+	artifact.DeletedAt = &now
+	artifact.UpdatedAt = now
+	s.items[id] = artifact
+	return artifact, nil
+}
+
+func (s *artifactAPIStore) ListDeletingArtifacts(_ context.Context, limit int) ([]domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := []domain.Artifact{}
+	for _, id := range s.order {
+		artifact := s.items[id]
+		if artifact.State != domain.ArtifactStateDeleting {
+			continue
+		}
+		result = append(result, artifact)
+		if limit > 0 && len(result) >= limit {
+			break
+		}
+	}
+	return result, nil
+}
+
 type artifactAPITestEnv struct {
-	server *httptest.Server
-	store  *artifactAPIStore
-	logs   *bytes.Buffer
-	now    *time.Time
+	server  *httptest.Server
+	store   *artifactAPIStore
+	service *artifacts.Service
+	logs    *bytes.Buffer
+	now     *time.Time
 }
 
 func newArtifactAPITestEnv(t *testing.T) *artifactAPITestEnv {
@@ -173,17 +228,17 @@ func newArtifactAPITestEnv(t *testing.T) *artifactAPITestEnv {
 	}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	service := &artifacts.Service{
+		Store: store, Blobs: artifacts.NewMemoryBlobStore(), Keys: ring,
+		MaxBytes: 1024, URLTTL: 15 * time.Minute, Now: clock,
+	}
 	api := API{
 		Store: store, AdminToken: strings.Repeat("z", 32), Logger: logger,
-		Metrics: metrics.New(),
-		Artifacts: &artifacts.Service{
-			Store: store, Blobs: artifacts.NewMemoryBlobStore(), Keys: ring,
-			MaxBytes: 1024, URLTTL: 15 * time.Minute, Now: clock,
-		},
+		Metrics: metrics.New(), Artifacts: service,
 	}
 	server := httptest.NewServer(api.Router())
 	t.Cleanup(server.Close)
-	return &artifactAPITestEnv{server: server, store: store, logs: &logs, now: &now}
+	return &artifactAPITestEnv{server: server, store: store, service: service, logs: &logs, now: &now}
 }
 
 func testSigningKey(t *testing.T) string {
@@ -243,6 +298,7 @@ func TestArtifactAuthValidationAndTenantIsolation(t *testing.T) {
 	}
 	var created struct {
 		Artifact domain.Artifact `json:"artifact"`
+		Ref      map[string]any  `json:"ref"`
 		Upload   struct {
 			URL    string `json:"url"`
 			Method string `json:"method"`
@@ -254,6 +310,15 @@ func TestArtifactAuthValidationAndTenantIsolation(t *testing.T) {
 	if created.Artifact.State != domain.ArtifactStatePending || created.Upload.Method != "PUT" ||
 		!strings.HasPrefix(created.Upload.URL, "/v1/artifacts/upload/") {
 		t.Fatalf("created = %s", raw)
+	}
+	// ref carries only §7.2 fields, never metadata that would fail /input validation.
+	if created.Ref["uri"] != created.Artifact.URI || len(created.Ref) > 5 {
+		t.Fatalf("created ref = %#v", created.Ref)
+	}
+	for _, forbidden := range []string{"id", "tenantId", "state", "storageKey"} {
+		if _, ok := created.Ref[forbidden]; ok {
+			t.Fatalf("ref leaked metadata field %q: %#v", forbidden, created.Ref)
+		}
 	}
 
 	// Unknown fields and invalid metadata are rejected.
@@ -299,13 +364,17 @@ func TestArtifactUploadDownloadFlowHeadersExpiryAndOneShot(t *testing.T) {
 		t.Fatalf("create status=%d body=%s", res.StatusCode, raw)
 	}
 	var created struct {
-		Artifact domain.Artifact `json:"artifact"`
+		Artifact domain.Artifact       `json:"artifact"`
+		Ref      artifacts.ArtifactRef `json:"ref"`
 		Upload   struct {
 			URL string `json:"url"`
 		} `json:"upload"`
 	}
 	if err := json.Unmarshal(raw, &created); err != nil {
 		t.Fatal(err)
+	}
+	if created.Ref.URI != created.Artifact.URI {
+		t.Fatalf("created ref = %+v", created.Ref)
 	}
 	uploadURL := env.server.URL + created.Upload.URL
 
@@ -344,13 +413,15 @@ func TestArtifactUploadDownloadFlowHeadersExpiryAndOneShot(t *testing.T) {
 		t.Fatalf("upload status=%d body=%s", res.StatusCode, raw)
 	}
 	var uploaded struct {
-		Artifact domain.Artifact `json:"artifact"`
+		Artifact domain.Artifact       `json:"artifact"`
+		Ref      artifacts.ArtifactRef `json:"ref"`
 	}
 	if err := json.Unmarshal(raw, &uploaded); err != nil {
 		t.Fatal(err)
 	}
-	if uploaded.Artifact.State != domain.ArtifactStateUploaded || uploaded.Artifact.Digest != digest {
-		t.Fatalf("uploaded = %+v", uploaded.Artifact)
+	if uploaded.Artifact.State != domain.ArtifactStateUploaded || uploaded.Artifact.Digest != digest ||
+		uploaded.Ref.Digest != digest || uploaded.Ref.Size == nil || *uploaded.Ref.Size != int64(len(payload)) {
+		t.Fatalf("uploaded = %+v", uploaded)
 	}
 	// One-shot replay conflicts.
 	res, _ = artifactHTTP(t, http.MethodPut, uploadURL, payload, nil)
@@ -363,12 +434,16 @@ func TestArtifactUploadDownloadFlowHeadersExpiryAndOneShot(t *testing.T) {
 		t.Fatalf("download-url status=%d body=%s", res.StatusCode, raw)
 	}
 	var download struct {
+		Ref      artifacts.ArtifactRef `json:"ref"`
 		Download struct {
 			URL string `json:"url"`
 		} `json:"download"`
 	}
 	if err := json.Unmarshal(raw, &download); err != nil {
 		t.Fatal(err)
+	}
+	if download.Ref.URI != created.Artifact.URI {
+		t.Fatalf("download ref = %+v", download.Ref)
 	}
 	downloadURL := env.server.URL + download.Download.URL
 	res, raw = artifactHTTP(t, http.MethodGet, downloadURL, nil, nil)
@@ -449,14 +524,17 @@ func TestArtifactListPagination(t *testing.T) {
 		t.Fatalf("list status=%d body=%s", res.StatusCode, raw)
 	}
 	var page struct {
-		Items      []domain.Artifact `json:"items"`
-		NextCursor *string           `json:"nextCursor"`
+		Items      []artifactView `json:"items"`
+		NextCursor *string        `json:"nextCursor"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil {
 		t.Fatal(err)
 	}
 	if len(page.Items) != 2 || page.NextCursor == nil {
 		t.Fatalf("page = %s", raw)
+	}
+	if page.Items[0].Ref.URI != page.Items[0].Artifact.URI || page.Items[0].Artifact.ID == uuid.Nil {
+		t.Fatalf("page item = %+v", page.Items[0])
 	}
 	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts?limit=2&cursor="+*page.NextCursor, nil, authTenant("a"))
 	if res.StatusCode != http.StatusOK {
@@ -468,13 +546,136 @@ func TestArtifactListPagination(t *testing.T) {
 	if len(page.Items) != 1 || page.NextCursor != nil {
 		t.Fatalf("second page = %s", raw)
 	}
-	if page.Items[0].ID.String() != ids[0] {
-		t.Fatalf("oldest item = %s, want %s", page.Items[0].ID, ids[0])
+	if page.Items[0].Artifact.ID.String() != ids[0] {
+		t.Fatalf("oldest item = %s, want %s", page.Items[0].Artifact.ID, ids[0])
 	}
 	for _, query := range []string{"?limit=0", "?limit=101", "?cursor=bad"} {
 		res, _ = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts"+query, nil, authTenant("a"))
 		if res.StatusCode != http.StatusBadRequest {
 			t.Fatalf("invalid query %s status=%d", query, res.StatusCode)
 		}
+	}
+}
+
+func findAuditLine(logs string, event, result string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, `"audit_event":"`+event+`"`) &&
+			strings.Contains(line, `"audit_result":"`+result+`"`) {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestArtifactFailureAuditsIncludeTenantAndArtifactContext(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	payload := []byte("hello")
+	// Valid upload token, but digest mismatch: failure audit must keep token scope.
+	body, _ := json.Marshal(map[string]any{"digest": "sha256:" + strings.Repeat("0", 64)})
+	res, raw := artifactHTTP(t, http.MethodPost, env.server.URL+"/v1/artifacts", body,
+		map[string]string{"Authorization": "Bearer tenant-key-a", "Content-Type": "application/json"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", res.StatusCode, raw)
+	}
+	var created struct {
+		Artifact domain.Artifact `json:"artifact"`
+		Upload   struct {
+			URL string `json:"url"`
+		} `json:"upload"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = artifactHTTP(t, http.MethodPut, env.server.URL+created.Upload.URL, payload, nil)
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("digest mismatch status=%d", res.StatusCode)
+	}
+	line := findAuditLine(env.logs.String(), "artifact.upload", "failure")
+	if line == "" || !strings.Contains(line, `"tenant_id":"tenant-a"`) ||
+		!strings.Contains(line, `"artifact_id":"`+created.Artifact.ID.String()+`"`) {
+		t.Fatalf("upload failure audit missing context: %q\nlogs=%s", line, env.logs.String())
+	}
+
+	// Valid download token after delete: failure audit must keep token scope.
+	validBody, _ := json.Marshal(map[string]any{"mediaType": "text/plain"})
+	res, raw = artifactHTTP(t, http.MethodPost, env.server.URL+"/v1/artifacts", validBody,
+		map[string]string{"Authorization": "Bearer tenant-key-a", "Content-Type": "application/json"})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create2 status=%d body=%s", res.StatusCode, raw)
+	}
+	var created2 struct {
+		Artifact domain.Artifact `json:"artifact"`
+		Upload   struct {
+			URL string `json:"url"`
+		} `json:"upload"`
+	}
+	if err := json.Unmarshal(raw, &created2); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = artifactHTTP(t, http.MethodPut, env.server.URL+created2.Upload.URL, payload, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("upload2 status=%d body=%s", res.StatusCode, raw)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+created2.Artifact.ID.String()+"/download-url", nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download-url status=%d body=%s", res.StatusCode, raw)
+	}
+	var download struct {
+		Download struct {
+			URL string `json:"url"`
+		} `json:"download"`
+	}
+	if err := json.Unmarshal(raw, &download); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = artifactHTTP(t, http.MethodDelete, env.server.URL+"/v1/artifacts/"+created2.Artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status=%d", res.StatusCode)
+	}
+	res, _ = artifactHTTP(t, http.MethodGet, env.server.URL+download.Download.URL, nil, nil)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("download deleted status=%d", res.StatusCode)
+	}
+	var downloadLine string
+	for _, candidate := range strings.Split(env.logs.String(), "\n") {
+		if strings.Contains(candidate, `"audit_event":"artifact.download"`) &&
+			strings.Contains(candidate, `"audit_result":"failure"`) &&
+			strings.Contains(candidate, `"error":"not_found"`) {
+			downloadLine = candidate
+		}
+	}
+	if downloadLine == "" || !strings.Contains(downloadLine, `"tenant_id":"tenant-a"`) ||
+		!strings.Contains(downloadLine, `"artifact_id":"`+created2.Artifact.ID.String()+`"`) {
+		t.Fatalf("download failure audit missing context: %q\nlogs=%s", downloadLine, env.logs.String())
+	}
+}
+
+func TestArtifactKeyVersionGapIsTypedAndAudited(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	previousRaw := make([]byte, 32)
+	previousRaw[0] = 0xAA
+	ring3, err := artifacts.ParseKeyRing(testSigningKey(t), hex.EncodeToString(previousRaw), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring1, err := artifacts.ParseKeyRing(testSigningKey(t), "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifactID := uuid.New()
+	expires := env.now.Add(time.Minute)
+	oldToken, err := ring1.Sign(artifacts.TokenOpUpload, "tenant-a", artifactID, expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.service.Keys = ring3
+	res, raw := artifactHTTP(t, http.MethodPut, env.server.URL+"/v1/artifacts/upload/"+oldToken, []byte("hello"), nil)
+	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), "key version is unavailable") {
+		t.Fatalf("key version gap status=%d body=%s", res.StatusCode, raw)
+	}
+	line := findAuditLine(env.logs.String(), "artifact.upload", "denied")
+	if line == "" || !strings.Contains(line, `"error":"key_version_unavailable"`) ||
+		!strings.Contains(line, `"key_version":1`) {
+		t.Fatalf("key version audit = %q\nlogs=%s", line, env.logs.String())
 	}
 }

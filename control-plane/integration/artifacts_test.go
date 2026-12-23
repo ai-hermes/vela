@@ -30,12 +30,13 @@ import (
 )
 
 type artifactIntegrationEnv struct {
-	ctx    context.Context
-	db     *store.Store
-	server *httptest.Server
-	logs   *bytes.Buffer
-	clock  *time.Time
-	root   string
+	ctx     context.Context
+	db      *store.Store
+	server  *httptest.Server
+	service *artifacts.Service
+	logs    *bytes.Buffer
+	clock   *time.Time
+	root    string
 }
 
 func newArtifactIntegrationEnv(t *testing.T, maxBytes int64) *artifactIntegrationEnv {
@@ -78,7 +79,7 @@ func newArtifactIntegrationEnv(t *testing.T, maxBytes int64) *artifactIntegratio
 		SessionTTL: time.Hour, Logger: logger, Metrics: metrics.New(), Artifacts: service,
 	}.Router())
 	t.Cleanup(server.Close)
-	return &artifactIntegrationEnv{ctx: ctx, db: db, server: server, logs: &logs, clock: &now, root: root}
+	return &artifactIntegrationEnv{ctx: ctx, db: db, server: server, service: service, logs: &logs, clock: &now, root: root}
 }
 
 func (e *artifactIntegrationEnv) issueTenantKey(t *testing.T, tenant string) string {
@@ -125,7 +126,8 @@ func bearerTenant(token string) map[string]string {
 }
 
 type artifactIntentResponse struct {
-	Artifact domain.Artifact `json:"artifact"`
+	Artifact domain.Artifact       `json:"artifact"`
+	Ref      artifacts.ArtifactRef `json:"ref"`
 	Upload   struct {
 		URL       string    `json:"url"`
 		Method    string    `json:"method"`
@@ -249,7 +251,7 @@ func TestArtifactPresignedLifecycleAuthCSRFIsolationAndPagination(t *testing.T) 
 	})
 	if intent.Artifact.State != domain.ArtifactStatePending || intent.Upload.Method != "PUT" ||
 		!strings.HasPrefix(intent.Artifact.URI, "vela-artifact://artifacts/") ||
-		strings.Contains(intent.Artifact.URI, intent.Upload.URL) {
+		strings.Contains(intent.Artifact.URI, intent.Upload.URL) || intent.Ref.URI != intent.Artifact.URI {
 		t.Fatalf("intent = %+v", intent)
 	}
 	// Pending artifact cannot be downloaded; cross-tenant metadata/URL/delete are 404.
@@ -358,8 +360,11 @@ func TestArtifactPresignedLifecycleAuthCSRFIsolationAndPagination(t *testing.T) 
 		t.Fatalf("list status=%d body=%s", res.status, res.body)
 	}
 	var page struct {
-		Items      []domain.Artifact `json:"items"`
-		NextCursor *string           `json:"nextCursor"`
+		Items []struct {
+			Artifact domain.Artifact       `json:"artifact"`
+			Ref      artifacts.ArtifactRef `json:"ref"`
+		} `json:"items"`
+		NextCursor *string `json:"nextCursor"`
 	}
 	if err := json.Unmarshal(res.body, &page); err != nil {
 		t.Fatal(err)
@@ -520,5 +525,91 @@ func TestArtifactUploadConcurrencyExpiryAtomicCleanupAndMissingKey(t *testing.T)
 	res = artifactIntegrationHTTP(t, http.MethodPut, noArtifactServer.URL+"/v1/artifacts/upload/token", payload, nil)
 	if res.status != http.StatusServiceUnavailable {
 		t.Fatalf("missing signing key upload status=%d body=%s", res.status, res.body)
+	}
+}
+
+type failingDeleteBlobs struct {
+	artifacts.BlobStore
+	failures int
+}
+
+func (b *failingDeleteBlobs) Delete(ctx context.Context, key string) error {
+	if b.failures > 0 {
+		b.failures--
+		return artifacts.ErrStorageUnavailable
+	}
+	return b.BlobStore.Delete(ctx, key)
+}
+
+func TestArtifactDeleteFailureRetriesAndLeavesNoOrphan(t *testing.T) {
+	env := newArtifactIntegrationEnv(t, 64)
+	payload := []byte("delete-retry-body")
+	intent := env.createIntent(t, testAPIToken, map[string]any{"name": "retry.txt"})
+	res := env.upload(t, intent.Upload.URL, payload)
+	if res.status != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", res.status, res.body)
+	}
+	row, err := env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectPath := filepath.Join(env.root, filepath.FromSlash(row.StorageKey))
+	if _, err := os.Stat(objectPath); err != nil {
+		t.Fatalf("uploaded object missing: %v", err)
+	}
+
+	blobs := &failingDeleteBlobs{BlobStore: env.service.Blobs, failures: 1}
+	env.service.Blobs = blobs
+	res = artifactIntegrationHTTP(t, http.MethodDelete, env.server.URL+"/v1/artifacts/"+intent.Artifact.ID.String(), nil, bearerTenant(testAPIToken))
+	if res.status != http.StatusNoContent {
+		t.Fatalf("delete status=%d body=%s", res.status, res.body)
+	}
+	row, err = env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil || row.State != domain.ArtifactStateDeleting {
+		t.Fatalf("row after failed object delete = %+v err=%v", row, err)
+	}
+	if _, err := os.Stat(objectPath); err != nil {
+		t.Fatalf("object should remain tracked while deleting: %v", err)
+	}
+	// Maintenance retry removes the object and finalizes the row; no orphan.
+	if err := env.service.ReconcileDeleting(env.ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	row, err = env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil || row.State != domain.ArtifactStateDeleted || row.DeletedAt == nil {
+		t.Fatalf("row after reconcile = %+v err=%v", row, err)
+	}
+	if _, err := os.Stat(objectPath); !os.IsNotExist(err) {
+		t.Fatalf("object still present after reconcile: %v", err)
+	}
+	if err := env.service.ReconcileDeleting(env.ctx, 10); err != nil {
+		t.Fatalf("idempotent reconcile: %v", err)
+	}
+}
+
+func TestArtifactInjectedClockPersistsStateTimestamps(t *testing.T) {
+	env := newArtifactIntegrationEnv(t, 64)
+	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	*env.clock = fixed
+	payload := []byte("clock-body")
+	intent := env.createIntent(t, testAPIToken, map[string]any{})
+	res := env.upload(t, intent.Upload.URL, payload)
+	if res.status != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", res.status, res.body)
+	}
+	row, err := env.db.GetArtifact(env.ctx, "integration", intent.Artifact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.State != domain.ArtifactStateUploaded || row.UploadedAt == nil ||
+		!row.UploadedAt.Equal(fixed) || !row.UpdatedAt.Equal(fixed) {
+		t.Fatalf("store timestamps = uploaded:%v updated:%v, want %s", row.UploadedAt, row.UpdatedAt, fixed)
+	}
+
+	pending := env.createIntent(t, testAPIToken, map[string]any{})
+	*env.clock = fixed.Add(16 * time.Minute)
+	got, err := env.service.Get(env.ctx, "integration", pending.Artifact.ID)
+	if err != nil || got.State != domain.ArtifactStateExpired || !got.UpdatedAt.Equal(*env.clock) {
+		t.Fatalf("expired artifact = %+v err=%v, want updatedAt %s", got, err, *env.clock)
 	}
 }

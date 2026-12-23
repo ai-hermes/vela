@@ -26,7 +26,7 @@ SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
        created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at
 FROM vela.artifacts
 WHERE tenant_id = $1
-  AND state <> 'deleted'
+  AND state NOT IN ('deleting', 'deleted')
   AND (created_at, id) < (
       COALESCE($2::timestamptz, 'infinity'::timestamptz),
       COALESCE($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
@@ -34,17 +34,26 @@ WHERE tenant_id = $1
 ORDER BY created_at DESC, id DESC
 LIMIT $4::int;
 
--- name: ExpirePendingArtifacts :exec
-UPDATE vela.artifacts
-SET state = 'expired', updated_at = clock_timestamp()
-WHERE tenant_id = $1
-  AND state = 'pending'
-  AND upload_expires_at <= clock_timestamp();
+-- name: ExpirePendingArtifacts :execrows
+WITH due AS (
+    SELECT id
+    FROM vela.artifacts
+    WHERE state = 'pending'
+      AND upload_expires_at <= $1
+    ORDER BY upload_expires_at, id
+    LIMIT $2::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE vela.artifacts AS a
+SET state = 'expired', updated_at = $1
+FROM due
+WHERE a.id = due.id;
 
 -- name: MarkArtifactExpired :one
 UPDATE vela.artifacts
-SET state = 'expired', updated_at = clock_timestamp()
+SET state = 'expired', updated_at = $3
 WHERE tenant_id = $1 AND id = $2 AND state = 'pending'
+  AND upload_expires_at <= $3
 RETURNING id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
           created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at;
 
@@ -53,17 +62,33 @@ UPDATE vela.artifacts
 SET state = 'uploaded',
     size = $3,
     digest = $4,
-    uploaded_at = clock_timestamp(),
-    updated_at = clock_timestamp()
+    uploaded_at = $5,
+    updated_at = $5
 WHERE tenant_id = $1 AND id = $2 AND state = 'pending'
 RETURNING id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
           created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at;
 
--- name: MarkArtifactDeleted :one
+-- name: MarkArtifactDeleting :one
 UPDATE vela.artifacts
-SET state = 'deleted',
-    deleted_at = clock_timestamp(),
-    updated_at = clock_timestamp()
-WHERE tenant_id = $1 AND id = $2 AND state <> 'deleted'
+SET state = 'deleting',
+    updated_at = $3
+WHERE tenant_id = $1 AND id = $2 AND state NOT IN ('deleting', 'deleted')
 RETURNING id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
           created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at;
+
+-- name: FinalizeArtifactDeleted :one
+UPDATE vela.artifacts
+SET state = 'deleted',
+    deleted_at = $3,
+    updated_at = $3
+WHERE tenant_id = $1 AND id = $2 AND state = 'deleting'
+RETURNING id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
+          created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at;
+
+-- name: ListDeletingArtifacts :many
+SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
+       created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at
+FROM vela.artifacts
+WHERE state = 'deleting'
+ORDER BY updated_at ASC, id ASC
+LIMIT $1::int;

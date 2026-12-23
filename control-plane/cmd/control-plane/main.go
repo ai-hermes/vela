@@ -208,21 +208,20 @@ func main() {
 			policyKeyRing = ring
 		}
 		var artifactService *artifacts.Service
-		if strings.TrimSpace(cfg.ArtifactSigningKey) != "" || strings.TrimSpace(cfg.ArtifactSigningKeyPrevious) != "" {
-			artifactKeys, keyErr := artifacts.ParseKeyRing(cfg.ArtifactSigningKey, cfg.ArtifactSigningKeyPrevious, cfg.ArtifactSigningKeyVersion)
-			if keyErr != nil {
-				logger.Error("invalid artifact signing key configuration")
-				os.Exit(2)
-			}
+		if cfg.ArtifactKeys != nil {
 			blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
 			if storeErr != nil {
 				logger.Error("invalid artifact storage configuration")
 				os.Exit(2)
 			}
 			artifactService = &artifacts.Service{
-				Store: db, Blobs: blobStore, Keys: artifactKeys,
-				MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL,
+				Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
+				MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL, Logger: logger,
 			}
+			run("artifact-maintenance", func(context.Context) error {
+				artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
+				return nil
+			})
 		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist

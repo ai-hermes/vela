@@ -85,4 +85,29 @@ func TestParseSigningKeyAndRotation(t *testing.T) {
 	if _, err := missing.Verify(token, TokenOpUpload, time.Now()); !errors.Is(err, ErrSigningUnavailable) {
 		t.Fatalf("nil ring verify error = %v", err)
 	}
+
+	// A rotation gap (version 1 dropped while current is 3 with previous 2)
+	// rejects the old token with a typed key-version error rather than a
+	// generic invalid-token result.
+	ring3, err := ParseKeyRing(testKey(3), testKey(2), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, gapErr := ring3.Verify(token, TokenOpUpload, time.Now().UTC())
+	if !errors.Is(gapErr, ErrSigningKeyVersionUnavailable) {
+		t.Fatalf("missing version error = %v, want key version unavailable", gapErr)
+	}
+	var versionErr *KeyVersionError
+	if !errors.As(gapErr, &versionErr) || versionErr.Version != 1 {
+		t.Fatalf("key version error = %#v, want version 1", gapErr)
+	}
+	if errors.Is(gapErr, ErrInvalidToken) {
+		t.Fatal("missing version must be distinguishable from invalid token")
+	}
+	// An expired token returns verified claims alongside ErrTokenExpired so
+	// callers can attribute the failure.
+	expiredClaims, expiredErr := ring2.Verify(token, TokenOpUpload, expires.Add(time.Second))
+	if !errors.Is(expiredErr, ErrTokenExpired) || expiredClaims.TenantID != "tenant-a" || expiredClaims.Artifact != artifactID {
+		t.Fatalf("expired claims=%+v err=%v", expiredClaims, expiredErr)
+	}
 }

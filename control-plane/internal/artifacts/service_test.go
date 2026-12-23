@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -17,13 +18,16 @@ import (
 )
 
 type fakeArtifactStore struct {
-	items map[uuid.UUID]domain.Artifact
-	order []uuid.UUID
-	now   func() time.Time
+	items                map[uuid.UUID]domain.Artifact
+	order                []uuid.UUID
+	expireArtifactCalls  int
+	expireSweepCalls     int
+	lastExpireArtifactAt time.Time
+	lastSweepAt          time.Time
 }
 
-func newFakeArtifactStore(now func() time.Time) *fakeArtifactStore {
-	return &fakeArtifactStore{items: make(map[uuid.UUID]domain.Artifact), now: now}
+func newFakeArtifactStore() *fakeArtifactStore {
+	return &fakeArtifactStore{items: make(map[uuid.UUID]domain.Artifact)}
 }
 
 func (s *fakeArtifactStore) CreateArtifact(_ context.Context, artifact domain.Artifact) (domain.Artifact, error) {
@@ -42,9 +46,9 @@ func (s *fakeArtifactStore) GetArtifact(_ context.Context, tenantID string, id u
 
 func (s *fakeArtifactStore) ListArtifacts(_ context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	var result []domain.Artifact
-	for _, id := range s.order {
-		artifact := s.items[id]
-		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted {
+	for i := len(s.order) - 1; i >= 0; i-- {
+		artifact := s.items[s.order[i]]
+		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
 			continue
 		}
 		if cursorTime != nil && cursorID != nil {
@@ -60,20 +64,46 @@ func (s *fakeArtifactStore) ListArtifacts(_ context.Context, tenantID string, cu
 	return result, nil
 }
 
-func (s *fakeArtifactStore) ExpirePendingArtifacts(_ context.Context, tenantID string) error {
-	now := s.now()
-	for id, artifact := range s.items {
-		if artifact.TenantID == tenantID && artifact.State == domain.ArtifactStatePending && !now.Before(artifact.UploadExpiresAt) {
-			artifact.State = domain.ArtifactStateExpired
-			artifact.UpdatedAt = now
-			s.items[id] = artifact
+func (s *fakeArtifactStore) ExpireArtifact(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, error) {
+	s.expireArtifactCalls++
+	s.lastExpireArtifactAt = now
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return domain.Artifact{}, domain.ErrArtifactNotFound
+	}
+	if artifact.State == domain.ArtifactStatePending && !now.Before(artifact.UploadExpiresAt) {
+		artifact.State = domain.ArtifactStateExpired
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+	}
+	return artifact, nil
+}
+
+func (s *fakeArtifactStore) ExpirePendingArtifacts(_ context.Context, now time.Time, limit int) (int, error) {
+	s.expireSweepCalls++
+	s.lastSweepAt = now
+	if limit <= 0 {
+		return 0, nil
+	}
+	changed := 0
+	for _, id := range s.order {
+		artifact := s.items[id]
+		if artifact.State != domain.ArtifactStatePending || now.Before(artifact.UploadExpiresAt) {
+			continue
+		}
+		artifact.State = domain.ArtifactStateExpired
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+		changed++
+		if changed >= limit {
+			break
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID string, id uuid.UUID,
-	actualSize int64, actualDigest string, finalize func() error) (domain.Artifact, error) {
+	actualSize int64, actualDigest string, now time.Time, finalize func() error) (domain.Artifact, error) {
 	artifact, ok := s.items[id]
 	if !ok || artifact.TenantID != tenantID {
 		return domain.Artifact{}, domain.ErrArtifactNotFound
@@ -87,8 +117,9 @@ func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID s
 	default:
 		return domain.Artifact{}, domain.ErrArtifactNotFound
 	}
-	if !s.now().Before(artifact.UploadExpiresAt) {
+	if !now.Before(artifact.UploadExpiresAt) {
 		artifact.State = domain.ArtifactStateExpired
+		artifact.UpdatedAt = now
 		s.items[id] = artifact
 		return domain.Artifact{}, domain.ErrArtifactExpired
 	}
@@ -101,7 +132,6 @@ func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID s
 	if err := finalize(); err != nil {
 		return domain.Artifact{}, err
 	}
-	now := s.now()
 	size := actualSize
 	artifact.State = domain.ArtifactStateUploaded
 	artifact.Size = &size
@@ -112,20 +142,67 @@ func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID s
 	return artifact, nil
 }
 
-func (s *fakeArtifactStore) MarkArtifactDeleted(_ context.Context, tenantID string, id uuid.UUID) (domain.Artifact, bool, error) {
+func (s *fakeArtifactStore) MarkArtifactDeleting(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, bool, error) {
 	artifact, ok := s.items[id]
 	if !ok || artifact.TenantID != tenantID {
 		return domain.Artifact{}, false, domain.ErrArtifactNotFound
 	}
-	if artifact.State == domain.ArtifactStateDeleted {
+	if artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
 		return artifact, false, nil
 	}
-	now := s.now()
+	artifact.State = domain.ArtifactStateDeleting
+	artifact.UpdatedAt = now
+	s.items[id] = artifact
+	return artifact, true, nil
+}
+
+func (s *fakeArtifactStore) FinalizeArtifactDeleted(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, error) {
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return domain.Artifact{}, domain.ErrArtifactNotFound
+	}
+	if artifact.State == domain.ArtifactStateDeleted {
+		return artifact, nil
+	}
+	if artifact.State != domain.ArtifactStateDeleting {
+		return domain.Artifact{}, fmt.Errorf("unexpected state %q", artifact.State)
+	}
 	artifact.State = domain.ArtifactStateDeleted
 	artifact.DeletedAt = &now
 	artifact.UpdatedAt = now
 	s.items[id] = artifact
-	return artifact, true, nil
+	return artifact, nil
+}
+
+func (s *fakeArtifactStore) ListDeletingArtifacts(_ context.Context, limit int) ([]domain.Artifact, error) {
+	if limit <= 0 {
+		return []domain.Artifact{}, nil
+	}
+	var result []domain.Artifact
+	for _, id := range s.order {
+		artifact := s.items[id]
+		if artifact.State != domain.ArtifactStateDeleting {
+			continue
+		}
+		result = append(result, artifact)
+		if len(result) >= limit {
+			break
+		}
+	}
+	return result, nil
+}
+
+type failingDeleteBlobStore struct {
+	*MemoryBlobStore
+	failures int
+}
+
+func (s *failingDeleteBlobStore) Delete(ctx context.Context, key string) error {
+	if s.failures > 0 {
+		s.failures--
+		return ErrStorageUnavailable
+	}
+	return s.MemoryBlobStore.Delete(ctx, key)
 }
 
 func newTestService(t *testing.T, now func() time.Time) (*Service, *fakeArtifactStore, *MemoryBlobStore) {
@@ -137,7 +214,7 @@ func newTestService(t *testing.T, now func() time.Time) (*Service, *fakeArtifact
 	if now == nil {
 		now = func() time.Time { return time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) }
 	}
-	store := newFakeArtifactStore(now)
+	store := newFakeArtifactStore()
 	blobs := NewMemoryBlobStore()
 	return &Service{
 		Store: store, Blobs: blobs, Keys: ring,
@@ -173,6 +250,9 @@ func TestCreateUploadIntentValidationAndReference(t *testing.T) {
 	if err != nil || len(raw) > MaxArtifactRefBytes {
 		t.Fatalf("ref bytes=%d err=%v", len(raw), err)
 	}
+	if err := ValidateArtifactRef(ref); err != nil {
+		t.Fatalf("ValidateArtifactRef(%+v) = %v", ref, err)
+	}
 
 	badCases := []CreateInput{
 		{Name: stringPtr("")},
@@ -190,10 +270,25 @@ func TestCreateUploadIntentValidationAndReference(t *testing.T) {
 			t.Fatalf("input %+v error = %v, want InputError", input, err)
 		}
 	}
+	// A ref whose serialized form exceeds 2 KiB is rejected before persistence.
+	_, err = service.CreateUploadIntent(ctx, strings.Repeat("€", 128), "key:test", CreateInput{
+		Name:      stringPtr(strings.Repeat("😀", 255)),
+		MediaType: stringPtr("a/" + strings.Repeat("b", 253)),
+		Digest:    stringPtr("sha256:" + strings.Repeat("a", 64)),
+	})
+	var inputErr *InputError
+	if !errors.As(err, &inputErr) || !strings.Contains(inputErr.Message, "2 KiB") {
+		t.Fatalf("oversize ref error = %v, want InputError 2 KiB", err)
+	}
+	badSize := int64(-1)
+	if err := ValidateArtifactRef(ArtifactRef{URI: "vela-artifact://artifacts/a/b", Size: &badSize}); err == nil {
+		t.Fatal("negative ref size accepted")
+	}
 }
 
 func TestUploadDownloadLifecycleAndValidation(t *testing.T) {
-	service, store, _ := newTestService(t, nil)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	service, store, _ := newTestService(t, func() time.Time { return now })
 	ctx := context.Background()
 	payload := []byte("hello artifact")
 	digest := "sha256:" + sha256String(payload)
@@ -232,13 +327,15 @@ func TestUploadDownloadLifecycleAndValidation(t *testing.T) {
 		t.Fatalf("state after failed uploads = %s", got)
 	}
 
+	now = now.Add(time.Minute)
 	completed, err := service.Upload(ctx, token, bytes.NewReader(payload), size)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if completed.State != domain.ArtifactStateUploaded || completed.Digest != digest ||
-		completed.Size == nil || *completed.Size != size || completed.UploadedAt == nil {
-		t.Fatalf("completed = %+v", completed)
+		completed.Size == nil || *completed.Size != size || completed.UploadedAt == nil ||
+		!completed.UploadedAt.Equal(now) || !completed.UpdatedAt.Equal(now) {
+		t.Fatalf("completed = %+v, want uploadedAt %s", completed, now)
 	}
 	// One-shot: token replay is a conflict.
 	if _, err := service.Upload(ctx, token, bytes.NewReader(payload), size); !errors.Is(err, domain.ErrArtifactAlreadyUploaded) {
@@ -271,8 +368,10 @@ func TestUploadDownloadLifecycleAndValidation(t *testing.T) {
 	}
 
 	// Delete is idempotent and removes the object.
+	now = now.Add(time.Minute)
 	deleted, changed, err := service.Delete(ctx, "tenant-a", completed.ID)
-	if err != nil || !changed || deleted.State != domain.ArtifactStateDeleted {
+	if err != nil || !changed || deleted.State != domain.ArtifactStateDeleted ||
+		deleted.DeletedAt == nil || !deleted.DeletedAt.Equal(now) || !deleted.UpdatedAt.Equal(now) {
 		t.Fatalf("delete changed=%v artifact=%+v err=%v", changed, deleted, err)
 	}
 	if _, err := service.Get(ctx, "tenant-a", completed.ID); !errors.Is(err, domain.ErrArtifactNotFound) {
@@ -283,6 +382,119 @@ func TestUploadDownloadLifecycleAndValidation(t *testing.T) {
 	}
 	if _, _, _, err := service.OpenDownload(ctx, downloadToken); !errors.Is(err, domain.ErrArtifactNotFound) {
 		t.Fatalf("download after delete error = %v", err)
+	}
+}
+
+func TestDeleteFailureRetriesThroughDeletingState(t *testing.T) {
+	service, store, memory := newTestService(t, nil)
+	ctx := context.Background()
+	blobs := &failingDeleteBlobStore{MemoryBlobStore: memory}
+	service.Blobs = blobs
+	payload := []byte("tracked")
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(intent.URL, "/v1/artifacts/upload/")
+	completed, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs.failures = 1
+	artifact, changed, err := service.Delete(ctx, "tenant-a", completed.ID)
+	if !errors.Is(err, ErrStorageUnavailable) || !changed || artifact.State != domain.ArtifactStateDeleting {
+		t.Fatalf("delete with failed blob = state %s changed %v err %v", artifact.State, changed, err)
+	}
+	if got := store.items[completed.ID].State; got != domain.ArtifactStateDeleting {
+		t.Fatalf("persisted state = %s, want deleting", got)
+	}
+	if _, _, openErr := memory.Open(ctx, completed.StorageKey); openErr != nil {
+		t.Fatalf("blob should remain tracked while deleting: %v", openErr)
+	}
+	// Maintenance retry deletes the object and finalizes the row; no orphan remains.
+	if err := service.ReconcileDeleting(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.items[completed.ID].State; got != domain.ArtifactStateDeleted {
+		t.Fatalf("state after reconcile = %s, want deleted", got)
+	}
+	if _, _, openErr := memory.Open(ctx, completed.StorageKey); !errors.Is(openErr, ErrBlobNotFound) {
+		t.Fatalf("blob still present after reconcile: %v", openErr)
+	}
+	if err := service.ReconcileDeleting(ctx, 10); err != nil {
+		t.Fatalf("idempotent reconcile: %v", err)
+	}
+}
+
+func TestExpiryIsTargetedAndUsesInjectedClock(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	service, store, _ := newTestService(t, func() time.Time { return now })
+	ctx := context.Background()
+	first, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(16 * time.Minute)
+	fresh, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Get expires only the accessed row; unrelated pending rows are not written.
+	got, err := service.Get(ctx, "tenant-a", first.Artifact.ID)
+	if err != nil || got.State != domain.ArtifactStateExpired || !got.UpdatedAt.Equal(now) {
+		t.Fatalf("get expired = %+v err=%v", got, err)
+	}
+	if store.expireArtifactCalls != 1 || !store.lastExpireArtifactAt.Equal(now) || store.expireSweepCalls != 0 {
+		t.Fatalf("expire calls=%d at=%s sweep=%d", store.expireArtifactCalls, store.lastExpireArtifactAt, store.expireSweepCalls)
+	}
+	if store.items[second.Artifact.ID].State != domain.ArtifactStatePending {
+		t.Fatalf("unrelated artifact state changed to %s", store.items[second.Artifact.ID].State)
+	}
+	if store.items[fresh.Artifact.ID].State != domain.ArtifactStatePending {
+		t.Fatalf("fresh artifact state changed to %s", store.items[fresh.Artifact.ID].State)
+	}
+
+	// List lazily expires only due rows on the page and leaves fresh rows alone.
+	items, err := service.List(ctx, "tenant-a", nil, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.expireArtifactCalls != 2 || store.expireSweepCalls != 0 {
+		t.Fatalf("expire calls after list=%d sweep=%d", store.expireArtifactCalls, store.expireSweepCalls)
+	}
+	states := make(map[uuid.UUID]string)
+	for _, item := range items {
+		states[item.ID] = item.State
+	}
+	if states[second.Artifact.ID] != domain.ArtifactStateExpired || states[fresh.Artifact.ID] != domain.ArtifactStatePending {
+		t.Fatalf("list states = %+v", states)
+	}
+	if !store.items[fresh.Artifact.ID].UpdatedAt.Equal(now) {
+		t.Fatalf("fresh artifact updatedAt changed: %s", store.items[fresh.Artifact.ID].UpdatedAt)
+	}
+
+	// A subsequent fresh get/list does no expiry write.
+	if _, err := service.Get(ctx, "tenant-a", fresh.Artifact.ID); err != nil {
+		t.Fatal(err)
+	}
+	if store.expireArtifactCalls != 2 {
+		t.Fatalf("fresh get wrote expiry: calls=%d", store.expireArtifactCalls)
+	}
+
+	// Bounded sweep uses the same injected clock.
+	now = now.Add(16 * time.Minute)
+	affected, err := service.SweepExpired(ctx, 10)
+	if err != nil || affected != 1 || store.expireSweepCalls != 1 || !store.lastSweepAt.Equal(now) {
+		t.Fatalf("sweep affected=%d calls=%d at=%s err=%v", affected, store.expireSweepCalls, store.lastSweepAt, err)
+	}
+	if store.items[fresh.Artifact.ID].State != domain.ArtifactStateExpired ||
+		!store.items[fresh.Artifact.ID].UpdatedAt.Equal(now) {
+		t.Fatalf("sweep expired fresh = %+v", store.items[fresh.Artifact.ID])
 	}
 }
 
@@ -302,11 +514,14 @@ func TestUploadDigestMismatchAndExpiry(t *testing.T) {
 		t.Fatalf("digest mismatch error = %v", err)
 	}
 	now = now.Add(16 * time.Minute)
-	if _, err := service.Upload(ctx, token, strings.NewReader("payload"), 7); !errors.Is(err, ErrTokenExpired) {
-		t.Fatalf("expired token error = %v", err)
+	if _, uploadErr := service.Upload(ctx, token, strings.NewReader("payload"), 7); !errors.Is(uploadErr, ErrTokenExpired) {
+		t.Fatalf("expired token error = %v", uploadErr)
 	}
-	if _, err := service.Get(ctx, "tenant-a", intent.Artifact.ID); err != nil {
-		t.Fatal(err)
+	// Expired token still carries verified scope for failure attribution.
+	_, uploadErr := service.Upload(ctx, token, strings.NewReader("payload"), 7)
+	tenantID, artifactID, ok := OperationContext(uploadErr)
+	if !ok || tenantID != "tenant-a" || artifactID != intent.Artifact.ID {
+		t.Fatalf("expired token context = %q %s %v", tenantID, artifactID, ok)
 	}
 	// Pending metadata should now be expired.
 	artifact, err := service.Get(ctx, "tenant-a", intent.Artifact.ID)
@@ -318,10 +533,97 @@ func TestUploadDigestMismatchAndExpiry(t *testing.T) {
 	}
 }
 
+func TestPendingRefIsNotDownloadableUntilUploaded(t *testing.T) {
+	service, _, _ := newTestService(t, nil)
+	ctx := context.Background()
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := RefFor(intent.Artifact)
+	if err := ValidateArtifactRef(ref); err != nil {
+		t.Fatalf("pending ref invalid: %v", err)
+	}
+	if _, err := service.DownloadIntent(ctx, "tenant-a", intent.Artifact.ID); !errors.Is(err, domain.ErrArtifactNotUploaded) {
+		t.Fatalf("pending download intent error = %v", err)
+	}
+}
+
 func stringPtr(value string) *string { return &value }
 func int64Ptr(value int64) *int64    { return &value }
 
 func sha256String(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+type cleanerBlobStore struct {
+	*MemoryBlobStore
+	cleanupCalls int
+	cleanupAt    time.Time
+	cleanupAge   time.Duration
+}
+
+func (s *cleanerBlobStore) CleanupStaleTemps(_ context.Context, maxAge time.Duration, now time.Time) (int, error) {
+	s.cleanupCalls++
+	s.cleanupAge = maxAge
+	s.cleanupAt = now
+	return 1, nil
+}
+
+func TestMaintenanceCleansTempsSweepsExpiryAndRetriesDeletes(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	service, store, memory := newTestService(t, func() time.Time { return now })
+	cleaner := &cleanerBlobStore{MemoryBlobStore: memory}
+	service.Blobs = cleaner
+	ctx := context.Background()
+	pending, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := &failingDeleteBlobStore{MemoryBlobStore: memory, failures: 1}
+	service.Blobs = blocked
+	uploaded, err := service.Upload(ctx, strings.TrimPrefix(pending.URL, "/v1/artifacts/upload/"), strings.NewReader("body"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.Delete(ctx, "tenant-a", uploaded.ID); !errors.Is(err, ErrStorageUnavailable) {
+		t.Fatalf("delete error = %v", err)
+	}
+	expiring, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Combine cleaner and working delete store for one maintenance pass.
+	combined := &combinedBlobStore{cleanerBlobStore: cleaner, failures: 0}
+	service.Blobs = combined
+	now = now.Add(16 * time.Minute)
+	if err := service.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if cleaner.cleanupCalls != 1 || !cleaner.cleanupAt.Equal(now) || cleaner.cleanupAge != DefaultStaleTempAge {
+		t.Fatalf("cleanup calls=%d at=%s age=%s", cleaner.cleanupCalls, cleaner.cleanupAt, cleaner.cleanupAge)
+	}
+	if store.expireSweepCalls != 1 || !store.lastSweepAt.Equal(now) {
+		t.Fatalf("sweep calls=%d at=%s", store.expireSweepCalls, store.lastSweepAt)
+	}
+	if store.items[uploaded.ID].State != domain.ArtifactStateDeleted {
+		t.Fatalf("maintenance did not reconcile deleting row: %s", store.items[uploaded.ID].State)
+	}
+	if store.items[expiring.Artifact.ID].State != domain.ArtifactStateExpired {
+		t.Fatalf("maintenance did not sweep pending expiry: %s", store.items[expiring.Artifact.ID].State)
+	}
+}
+
+type combinedBlobStore struct {
+	*cleanerBlobStore
+	failures int
+}
+
+func (s *combinedBlobStore) Delete(ctx context.Context, key string) error {
+	if s.failures > 0 {
+		s.failures--
+		return ErrStorageUnavailable
+	}
+	return s.cleanerBlobStore.MemoryBlobStore.Delete(ctx, key)
 }

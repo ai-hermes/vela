@@ -31,11 +31,25 @@ const (
 )
 
 var (
-	ErrInvalidSigningKey  = errors.New("invalid artifact signing key")
-	ErrSigningUnavailable = errors.New("artifact signing is unavailable")
-	ErrInvalidToken       = errors.New("invalid or expired artifact token")
-	ErrTokenExpired       = errors.New("artifact token expired")
+	ErrInvalidSigningKey            = errors.New("invalid artifact signing key")
+	ErrSigningUnavailable           = errors.New("artifact signing is unavailable")
+	ErrInvalidToken                 = errors.New("invalid or expired artifact token")
+	ErrTokenExpired                 = errors.New("artifact token expired")
+	ErrSigningKeyVersionUnavailable = errors.New("artifact signing key version unavailable")
 )
+
+// KeyVersionError reports that a verified-shape token references a signing key
+// version this replica does not hold (for example after a rotation gap). The
+// token is rejected, but callers can audit/log the version without key material.
+type KeyVersionError struct {
+	Version int
+}
+
+func (e *KeyVersionError) Error() string {
+	return fmt.Sprintf("artifact signing key version %d is unavailable", e.Version)
+}
+
+func (e *KeyVersionError) Unwrap() error { return ErrSigningKeyVersionUnavailable }
 
 // ParseSigningKey validates a 32-byte HMAC key encoded as base64
 // (standard/raw/URL) or 64 hex characters. Error messages never contain key
@@ -138,9 +152,12 @@ func (r *KeyRing) keyForVersion(version int) ([]byte, error) {
 	if r == nil {
 		return nil, ErrSigningUnavailable
 	}
+	if version <= 0 {
+		return nil, ErrInvalidToken
+	}
 	key, ok := r.keys[version]
 	if !ok || len(key) != signingKeyBytes {
-		return nil, ErrInvalidToken
+		return nil, &KeyVersionError{Version: version}
 	}
 	return key, nil
 }
@@ -208,7 +225,7 @@ func (r *KeyRing) Verify(token, expectedOp string, now time.Time) (TokenClaims, 
 	}
 	key, err := r.keyForVersion(payload.Version)
 	if err != nil {
-		return TokenClaims{}, ErrInvalidToken
+		return TokenClaims{}, err
 	}
 	expected := tokenMAC(key, parts[0])
 	if len(expected) != len(parts[1]) || subtle.ConstantTimeCompare([]byte(expected), []byte(parts[1])) != 1 {
@@ -222,11 +239,14 @@ func (r *KeyRing) Verify(token, expectedOp string, now time.Time) (TokenClaims, 
 		return TokenClaims{}, ErrInvalidToken
 	}
 	expiresAt := time.Unix(payload.Expires, 0).UTC()
-	if !now.UTC().Before(expiresAt) {
-		return TokenClaims{}, ErrTokenExpired
-	}
-	return TokenClaims{
+	claims := TokenClaims{
 		Op: payload.Op, TenantID: payload.Tenant,
 		Artifact: artifactID, ExpiresAt: expiresAt,
-	}, nil
+	}
+	if !now.UTC().Before(expiresAt) {
+		// Return verified claims alongside the expiry error so callers can
+		// attribute the failure in audit logs without trusting unverified data.
+		return claims, ErrTokenExpired
+	}
+	return claims, nil
 }
