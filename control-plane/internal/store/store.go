@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -18,40 +19,95 @@ import (
 var ErrPayloadConflict = errors.New("requestId already exists with different payload")
 
 type Store struct {
-	pool    *pgxpool.Pool
-	queries *db.Queries
-	hub     *notifyHub
+	pool           *pgxpool.Pool
+	queries        *db.Queries
+	hub            *notifyHub
+	subagentLimits domain.SubagentLimits
+	log            *slog.Logger
 
 	listenerConfig *pgx.ConnConfig
 	listenerCancel context.CancelFunc
 	listenerDone   chan struct{}
 }
 
-// OpenOption customizes the pgx pool before it is created.
-type OpenOption func(*pgxpool.Config)
+type openConfig struct {
+	maxConns       int
+	subagentLimits domain.SubagentLimits
+	logger         *slog.Logger
+}
 
-// WithMaxConns overrides the default pool size for a single control-plane
-// process. A non-positive value keeps the default.
-func WithMaxConns(n int) OpenOption {
-	return func(config *pgxpool.Config) {
-		if n > 0 {
-			config.MaxConns = int32(n)
+// WithLogger injects the store's structured logger (used for ledger anomaly
+// warnings instead of the global slog default).
+func WithLogger(logger *slog.Logger) OpenOption {
+	return func(config *openConfig) {
+		if logger != nil {
+			config.logger = logger
 		}
 	}
 }
 
+func (s *Store) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return slog.Default()
+}
+
+// OpenOption customizes store construction.
+type OpenOption func(*openConfig)
+
+// WithMaxConns overrides the default pool size for a single control-plane
+// process. A non-positive value keeps the default.
+func WithMaxConns(n int) OpenOption {
+	return func(config *openConfig) {
+		if n > 0 {
+			config.maxConns = n
+		}
+	}
+}
+
+// WithSubagentLimits injects the startup-validated subagent call-tree limits.
+// The store never re-reads CONTROL_SUBAGENT_* environment variables in a
+// transaction path.
+func WithSubagentLimits(limits domain.SubagentLimits) OpenOption {
+	return func(config *openConfig) {
+		config.subagentLimits = limits
+	}
+}
+
+func normalizeSubagentLimits(limits domain.SubagentLimits) domain.SubagentLimits {
+	defaults := domain.DefaultSubagentLimits()
+	if limits.MaxDepth <= 0 {
+		limits.MaxDepth = defaults.MaxDepth
+	}
+	if limits.MaxFanout <= 0 {
+		limits.MaxFanout = defaults.MaxFanout
+	}
+	if limits.MaxCalls <= 0 {
+		limits.MaxCalls = defaults.MaxCalls
+	}
+	if limits.MaxDuration <= 0 {
+		limits.MaxDuration = defaults.MaxDuration
+	}
+	if limits.MaxTokens <= 0 {
+		limits.MaxTokens = defaults.MaxTokens
+	}
+	return limits
+}
+
 func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Store, error) {
+	optionsConfig := openConfig{maxConns: 16, subagentLimits: domain.DefaultSubagentLimits(), logger: slog.Default()}
+	for _, option := range options {
+		option(&optionsConfig)
+	}
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		// pgx parse errors may include the original DSN and its password.
 		return nil, errors.New("invalid PostgreSQL connection configuration")
 	}
-	config.MaxConns = 16
+	config.MaxConns = int32(optionsConfig.maxConns)
 	config.MinConns = 1
 	config.MaxConnIdleTime = 5 * time.Minute
-	for _, option := range options {
-		option(config)
-	}
 	config.ConnConfig.RuntimeParams["application_name"] = "vela-control-plane"
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -68,6 +124,8 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		pool:           pool,
 		queries:        db.New(pool),
 		hub:            newNotifyHub(),
+		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
+		log:            optionsConfig.logger,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,
 		listenerDone:   make(chan struct{}),
@@ -129,10 +187,16 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 	harnessID := binding.HarnessID
 
 	id := uuid.New()
+	dbNow, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("read DB clock for request: %w", err)
+	}
 	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
 		ID: id, TenantID: tenantID, HarnessID: harnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
+		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
 	})
 	if err != nil {
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
@@ -210,10 +274,16 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 		return domain.Request{}, false, errors.New("binding does not match aggregate")
 	}
 	id := uuid.New()
+	dbNow, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.Request{}, false, fmt.Errorf("read DB clock for request: %w", err)
+	}
 	rows, err := q.InsertRequest(ctx, db.InsertRequestParams{
 		ID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
+		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
 	})
 	if err != nil {
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
@@ -481,6 +551,17 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	}
 	if row.RuntimeState.Valid {
 		request.RuntimeState = row.RuntimeState.String
+	}
+	if row.BudgetTokens.Valid {
+		value := row.BudgetTokens.Int64
+		request.BudgetTokens = &value
+	}
+	if row.BudgetDeadlineAt.Valid {
+		value := row.BudgetDeadlineAt.Time
+		request.BudgetDeadlineAt = &value
+	}
+	if len(row.Artifacts) > 0 {
+		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
 	}
 	return request
 }

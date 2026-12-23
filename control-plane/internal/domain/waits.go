@@ -32,6 +32,10 @@ type RequestObservation struct {
 	IssuedAt      time.Time
 	RuntimeState  string
 	PendingInputs []PendingInput
+	// UsageTokens is the cumulative submission usage reported by GET (v2
+	// §7.1) when the runtime exposes live usage. Root usage is charged as a
+	// delta against the shared call-tree ledger.
+	UsageTokens int64
 }
 
 // OpenedWait describes one wait newly created by a runtime observation so the
@@ -49,6 +53,10 @@ type ObservationResult struct {
 	Applied     bool
 	Opened      []OpenedWait
 	Unsupported []OpenedWait
+	// Dispatched lists subagent children created in this observation.
+	Dispatched []SubagentDispatched
+	// Rejected lists subagent_call waits resolved immediately as errors.
+	Rejected []SubagentRejection
 }
 
 // SettleRequestInput is the single terminal transition input (I6). Status is

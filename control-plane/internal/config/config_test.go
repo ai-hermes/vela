@@ -450,3 +450,61 @@ func TestPolicySecretKeyAndAllowlistConfig(t *testing.T) {
 		t.Fatalf("migrate mode should not require policy key: %v", err)
 	}
 }
+
+func TestSubagentConfigDefaultsOverridesAndValidation(t *testing.T) {
+	for _, name := range []string{
+		"CONTROL_SUBAGENT_MAX_DEPTH", "CONTROL_SUBAGENT_MAX_FANOUT",
+		"CONTROL_SUBAGENT_MAX_CALLS", "CONTROL_SUBAGENT_MAX_DURATION",
+		"CONTROL_SUBAGENT_MAX_TOKENS",
+	} {
+		t.Setenv(name, "")
+	}
+	cfg := loadDefaults(t)
+	if cfg.SubagentMaxDepth != 5 || cfg.SubagentMaxFanout != 8 ||
+		cfg.SubagentMaxCalls != 32 || cfg.SubagentMaxDuration != time.Hour ||
+		cfg.SubagentMaxTokens != 1_000_000 {
+		t.Fatalf("subagent defaults = %d/%d/%d/%v/%d",
+			cfg.SubagentMaxDepth, cfg.SubagentMaxFanout, cfg.SubagentMaxCalls,
+			cfg.SubagentMaxDuration, cfg.SubagentMaxTokens)
+	}
+	if limits := cfg.SubagentLimits(); limits.MaxDepth != 5 || limits.MaxTokens != 1_000_000 {
+		t.Fatalf("SubagentLimits = %+v", limits)
+	}
+	t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "2")
+	t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "3")
+	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "7")
+	t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "30s")
+	t.Setenv("CONTROL_SUBAGENT_MAX_TOKENS", "12345")
+	cfg = loadDefaults(t)
+	if cfg.SubagentMaxDepth != 2 || cfg.SubagentMaxFanout != 3 ||
+		cfg.SubagentMaxCalls != 7 || cfg.SubagentMaxDuration != 30*time.Second ||
+		cfg.SubagentMaxTokens != 12345 {
+		t.Fatalf("subagent overrides = %d/%d/%d/%v/%d",
+			cfg.SubagentMaxDepth, cfg.SubagentMaxFanout, cfg.SubagentMaxCalls,
+			cfg.SubagentMaxDuration, cfg.SubagentMaxTokens)
+	}
+	for _, env := range []struct {
+		name  string
+		value string
+	}{
+		{"CONTROL_SUBAGENT_MAX_DEPTH", "0"},
+		{"CONTROL_SUBAGENT_MAX_FANOUT", "-1"},
+		{"CONTROL_SUBAGENT_MAX_CALLS", "x"},
+		{"CONTROL_SUBAGENT_MAX_DURATION", "0s"},
+		{"CONTROL_SUBAGENT_MAX_TOKENS", "0"},
+		{"CONTROL_SUBAGENT_MAX_TOKENS", "-1"},
+		{"CONTROL_SUBAGENT_MAX_TOKENS", "abc"},
+	} {
+		t.Run(env.name+"="+env.value, func(t *testing.T) {
+			t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "2")
+			t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "3")
+			t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "7")
+			t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "30s")
+			t.Setenv("CONTROL_SUBAGENT_MAX_TOKENS", "12345")
+			t.Setenv(env.name, env.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("invalid %s=%q accepted", env.name, env.value)
+			}
+		})
+	}
+}

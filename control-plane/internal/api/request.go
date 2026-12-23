@@ -31,6 +31,9 @@ type requestResponse struct {
 	Waiting           bool                   `json:"waiting"`
 	PendingInputs     []pendingInputResponse `json:"pendingInputs,omitempty"`
 	ParentRequestID   *uuid.UUID             `json:"parentRequestId,omitempty"`
+	BudgetTokens      *int64                 `json:"budgetTokens,omitempty"`
+	BudgetDeadlineAt  *time.Time             `json:"budgetDeadlineAt,omitempty"`
+	Artifacts         json.RawMessage        `json:"artifacts,omitempty"`
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
 }
@@ -98,6 +101,8 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 		Status: request.Status, ActorSubmissionID: request.ActorSubmissionID,
 		Result: sanitizeResult(request.Result), LastError: request.LastError,
 		Waiting: request.Waiting, ParentRequestID: request.ParentRequestID,
+		BudgetTokens: request.BudgetTokens, BudgetDeadlineAt: request.BudgetDeadlineAt,
+		Artifacts: request.Artifacts,
 		CreatedAt: request.CreatedAt, UpdatedAt: request.UpdatedAt,
 	}
 	if includePendingInputs && len(request.PendingInputs) > 0 {

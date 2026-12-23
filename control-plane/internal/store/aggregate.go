@@ -390,7 +390,7 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
 	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
-		if _, err := settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+		if _, err := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
 			failureResult("actor_replaced"), "aggregate actor replaced"); err != nil {
 			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", err)
 		}
@@ -545,7 +545,7 @@ func (s *Store) FailBindingRequests(ctx context.Context, bindingID uuid.UUID, re
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	settled, err := settleBindingRequestsTx(ctx, q, bindingID, result, lastError)
+	settled, err := s.settleBindingRequestsTx(ctx, q, bindingID, result, lastError)
 	if err != nil {
 		return 0, err
 	}
@@ -670,7 +670,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	newName := domain.DedicatedActorNameForGeneration(
 		agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, newGeneration)
 	if row.ActiveBindingID.Valid {
-		if _, err := settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+		if _, err := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
 			failureResult("aggregate_reset"), "aggregate reset"); err != nil {
 			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", err)
 		}
@@ -712,7 +712,7 @@ func (s *Store) MarkAggregateBindingLost(ctx context.Context, tenantID string, a
 	if rows == 0 {
 		return 0, nil
 	}
-	if _, err := settleBindingRequestsTx(ctx, q, bindingID,
+	if _, err := s.settleBindingRequestsTx(ctx, q, bindingID,
 		failureResult(resultReason), message); err != nil {
 		return 0, fmt.Errorf("fail lost binding requests: %w", err)
 	}

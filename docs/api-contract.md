@@ -128,11 +128,42 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
 | `pendingInputs` | array | **New.** Open `submission_input` waits. Present only in `GET /v1/requests/:id` and SSE `event: request` frames (not list items). Each item carries the runtime display snapshot (`id`, `kind`, `callId`, `name`, `arguments`, `summary`, `createdAt`, `expiresAt`) plus `deadlineAt` (control-plane deadline), optional `childRequestId` (sub-agent calls), and optional `lastRejection` (last runtime rejection message after a user input was rejected and the wait reopened; cleared on accept/clear). |
 | `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
+| `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
+| `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
+| `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt and not yet delivered to the child runtime (runtime protocol has no child-input artifacts channel and `GET /submissions/:id` does not expose artifacts). |
 | `createdAt` / `updatedAt` | timestamp | |
 
 `status` is one of the four values above; there are no other states. Wait
 changes (open/resolved/accepted/void/`lastRejection`) bump `updatedAt` in the
 same transaction so SSE versioning and `Last-Event-ID` see them.
+
+Subagent children are ordinary requests exposed through the same endpoints: a
+`subagent_call` pending opens a child request in the same transaction with
+`parentRequestId` set to the parent request, `aggregateId` inherited from the
+parent (Q4), `agentId` equal to the resolved alias target, and a display
+`requestId` of `sub:<parent wait id>` (a random `:<suffix>` is appended only if
+a tenant request already owns that id, Q10). Wait ids are DB-generated UUIDs
+and repeated observations remain idempotent. The entire call tree shares one
+root token budget (`CONTROL_SUBAGENT_MAX_TOKENS`) and absolute deadline
+(`CONTROL_SUBAGENT_MAX_DURATION`) tracked in a root ledger; children receive a
+reserved allocation (`budgetTokens`) and inherited `budgetDeadlineAt`. The
+parent request reports `waiting:true` and its `pendingInputs[]` item carries
+`childRequestId` until the child settles and the control plane injects the
+child answer/error back into the parent runtime (`result` includes `output`,
+optional `usage` and sanitized `artifacts` (currently `artifacts` is always omitted
+because the frozen runtime `GET` does not expose artifacts per decision L; invalid/oversized artifact entries
+are dropped rather than failing settlement)). Alias/cycle/depth/fanout/budget
+validation failures resolve that same wait as an error using only `forbidden`,
+`cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
+invalid aliases/active revisions map to `forbidden`). Disabled/deleted target
+Agents, missing bindings and unprovisioned dedicated aggregates leave the
+`subagent_call` wait open (without a child) so its deadline applies and later
+observations retry dispatch; they are never mapped to permanent `forbidden`
+responses. Normalized `call_agent` `artifacts` are stored on the
+child request and exposed via the additive `artifacts` field; they are not
+injected into the child prompt, and the runtime protocol currently has no
+channel to deliver them to the child Actor. These are not new tenant API
+responses beyond the additive fields listed in section 2.
 
 ## 3. Derived fields
 

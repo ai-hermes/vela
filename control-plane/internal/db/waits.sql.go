@@ -13,7 +13,7 @@ import (
 const getRequestForWaitUpdate = `-- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
        cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
-       parent_request_id, parent_wait_id, last_error
+       parent_request_id, root_request_id, parent_wait_id, last_error, budget_tokens, budget_deadline_at
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE
@@ -33,8 +33,11 @@ type GetRequestForWaitUpdateRow struct {
 	CancelClaimGen    int64              `json:"cancel_claim_gen"`
 	CancelAcceptedAt  pgtype.Timestamptz `json:"cancel_accepted_at"`
 	ParentRequestID   uuid.NullUUID      `json:"parent_request_id"`
+	RootRequestID     uuid.NullUUID      `json:"root_request_id"`
 	ParentWaitID      uuid.NullUUID      `json:"parent_wait_id"`
 	LastError         pgtype.Text        `json:"last_error"`
+	BudgetTokens      pgtype.Int8        `json:"budget_tokens"`
+	BudgetDeadlineAt  pgtype.Timestamptz `json:"budget_deadline_at"`
 }
 
 func (q *Queries) GetRequestForWaitUpdate(ctx context.Context, id uuid.UUID) (GetRequestForWaitUpdateRow, error) {
@@ -54,8 +57,11 @@ func (q *Queries) GetRequestForWaitUpdate(ctx context.Context, id uuid.UUID) (Ge
 		&i.CancelClaimGen,
 		&i.CancelAcceptedAt,
 		&i.ParentRequestID,
+		&i.RootRequestID,
 		&i.ParentWaitID,
 		&i.LastError,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
 	)
 	return i, err
 }
@@ -488,7 +494,7 @@ const listBindingInFlightRequestIDs = `-- name: ListBindingInFlightRequestIDs :m
 SELECT id
 FROM vela.agent_requests
 WHERE binding_id = $1 AND status IN ('queued', 'admitted')
-ORDER BY id
+ORDER BY COALESCE(root_request_id, id), id
 FOR UPDATE
 `
 

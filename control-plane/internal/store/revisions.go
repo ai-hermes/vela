@@ -412,10 +412,14 @@ func listAliasesWith(ctx context.Context, q *db.Queries, tenantID string, agentI
 // ResolveSubagentAlias resolves an alias against the agent's active config
 // revision only. It distinguishes "no active revision" from "unknown alias".
 func (s *Store) ResolveSubagentAlias(ctx context.Context, tenantID string, agentID uuid.UUID, alias string) (uuid.UUID, error) {
+	return resolveSubagentAliasWith(ctx, s.queries, tenantID, agentID, alias)
+}
+
+func resolveSubagentAliasWith(ctx context.Context, q *db.Queries, tenantID string, agentID uuid.UUID, alias string) (uuid.UUID, error) {
 	if !domain.ValidAliasName(alias) {
 		return uuid.Nil, fmt.Errorf("%w: alias is invalid", domain.ErrInvalidAlias)
 	}
-	target, err := s.queries.ResolveActiveSubagentAlias(ctx, db.ResolveActiveSubagentAliasParams{
+	target, err := q.ResolveActiveSubagentAlias(ctx, db.ResolveActiveSubagentAliasParams{
 		TenantID: tenantID, AgentID: agentID, Alias: alias,
 	})
 	if err == nil {
@@ -424,7 +428,7 @@ func (s *Store) ResolveSubagentAlias(ctx context.Context, tenantID string, agent
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, err
 	}
-	hasActive, activeErr := s.queries.HasActiveConfigRevision(ctx, db.HasActiveConfigRevisionParams{
+	hasActive, activeErr := q.HasActiveConfigRevision(ctx, db.HasActiveConfigRevisionParams{
 		TenantID: tenantID, AgentID: agentID,
 	})
 	if activeErr != nil {

@@ -121,6 +121,11 @@ item so a slow item cannot expire later items' leases.
 | `CONTROL_CANCEL_MAX_ATTEMPTS` | `5` | Failure attempt cap before `failed(cancel_unconfirmed)`; accepted/settled runtime cancels are recorded with `cancel_accepted_at` and never retried or counted as failures |
 | `CONTROL_CANCEL_RETRY_BASE` | `5s` | Cancel failure backoff base |
 | `CONTROL_CANCEL_RETRY_MAX` | `1m` | Cancel failure backoff cap |
+| `CONTROL_SUBAGENT_MAX_DEPTH` | `5` | Max subagent call depth (`call_depth` of root is 0) |
+| `CONTROL_SUBAGENT_MAX_FANOUT` | `8` | Max non-terminal (`queued`/`admitted`) subagent children per parent request |
+| `CONTROL_SUBAGENT_MAX_CALLS` | `32` | Max total `origin='subagent'` requests per call tree (`root_request_id`) |
+| `CONTROL_SUBAGENT_MAX_DURATION` | `1h` | Wall-clock call-tree budget: root requests start at DB `clock_timestamp() + max`, children inherit the absolute `budget_deadline_at`; expired children receive cancel intent from the canceler scan |
+| `CONTROL_SUBAGENT_MAX_TOKENS` | `1000000` | Shared token budget per call tree: root `budget_tokens` is the tree limit, `vela.subagent_call_trees` tracks used/reserved plus root fair-share reservation/charged usage; child dispatch atomically reserves under the root row lock, settlement releases the reservation exactly and charges reported usage (including failed/cancelled children and the root), and overrun cancels other active branches and rejects further dispatch |
 
 Decision notes: `/input` target-missing 404 (`pending input not found`) clears
 the wait without canceling the request; submission-missing 404 is permanent
@@ -130,7 +135,62 @@ void; target gone → clear wait without cancel intent; GET failure → retry.
 When the request cancel reason is `wait_delivery_failed`, its final
 `SettleRequest` result is `failed` with reason `wait_delivery_failed` (Q7).
 Metrics: `vela_wait_delivery_total{result}`, `vela_wait_timeouts_total`,
-`vela_wait_cancel_total{result}`.
+`vela_wait_cancel_total{result}`, `vela_subagent_dispatch_total{result}`.
+
+Subagent orchestration (`subagent_call` / `call_agent`, waits design §5.2) is
+dispatched in the same transaction that opens the wait. Wait ids are ordinary
+DB-generated UUIDs; repeated observations remain idempotent through the
+`(request_uuid, pending_id)` and `parent_wait_id` unique constraints. The alias
+is resolved against the calling Agent's **active** `AgentConfigRevision` alias
+table only; rejection codes are `forbidden` (malformed `call_agent` arguments,
+invalid/unknown aliases, missing active revision), `cycle`, `depth_exceeded` and
+`budget_exceeded` (fanout, total calls, tree deadline, exhausted token budget).
+Target Agent/binding/aggregate unavailability never maps to `forbidden`: the
+wait is committed `open` without a child (other pending inputs in the same
+observation still process), target resolution runs before budget reservation so
+nothing leaks, and later observations retry dispatch for an existing open wait
+without a child. Persistent unavailability resolves through the normal wait
+timeout (`error expired`). Rejections resolve the wait immediately as `error`
+and never create a child request. Valid calls insert
+a child request (`origin='subagent'`, `parent_wait_id`, `parent_request_id`,
+`root_request_id`, `call_depth`, `call_path`, inherited `aggregateId`,
+`request_id="sub:"+waitId` with random-suffix retry only on the
+`requests_agent_key` constraint-name collision) plus an outbox event, so the
+child uses the normal Relay/Dispatcher, reconciler, wait, API and cancellation
+paths. A `parent_wait_id` collision is treated as a lineage mismatch, rolls back
+the observation and is audited.
+
+Migration `021` (version 21) adds `budget_tokens`, `budget_deadline_at` and
+`artifacts` to
+`agent_requests` (constraints added `NOT VALID` then validated separately) and
+creates the shared `vela.subagent_call_trees` ledger. Root requests carry the
+tree token limit and DB-clock deadline; tree creation reserves a root fair share
+`floor(limit / (MaxFanout+1))` (stored separately in `root_reserved_tokens` but
+included in `reserved_tokens`), and each child dispatch locks the root row and
+reserves `max(1, remaining / remaining_fanout_slots)` (never more than the
+remaining tree budget), so concurrent siblings cannot each inherit the full
+remaining budget. Child settlement releases the reservation exactly (no
+`GREATEST(0,...)` masking) and charges reported `usage[]` from every terminal
+child (including failed/cancelled when reported; unreported usage counts as
+zero). Root usage is charged as a delta from live GET usage when observable and
+settled at root terminal, releasing the root reservation. Whenever
+`used+reserved > limit`, other active subagent branches (excluding ancestors)
+receive `subagent_budget_exceeded` cancel intent and further dispatch is
+rejected; `used_tokens` may exceed the limit on a completed overrun, which is
+recorded rather than discarding the completed result. Residual limitation: the
+frozen runtime protocol has no per-request token cap field and built-in
+adapters report usage only at `"final"`, so a running request can exceed its
+reservation; the control plane enforces reservations, admission, prompt
+accounting and sibling cancellation as far as the protocol allows. The canceler
+scans non-terminal children past `budget_deadline_at` and writes cancel intent
+(`subagent_budget_exceeded`) so expired children are settled/cancelled without
+orphans. Invalid child result `artifacts` are dropped per entry (settlement
+never retries forever on bad optional artifacts). Normalized `call_agent` `artifacts` are stored on the child request and
+exposed via the additive `artifacts` request field; they are **not** appended to
+the child prompt, and the runtime protocol currently has no channel to deliver
+them to the child Actor (documented limitation). Audits are safe
+(`request.subagent.dispatch` + `request.input`, identifiers only; no
+prompt/arguments) and include a `lineage_mismatch` failure audit.
 
 ## Presigned artifacts (v2 batch 5.3)
 

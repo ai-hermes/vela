@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -52,11 +53,23 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if request.RuntimeObservedAt.Valid && !observation.IssuedAt.After(request.RuntimeObservedAt.Time) {
 		return domain.ObservationResult{}, nil
 	}
-	now := time.Now().UTC()
+	now, err := q.SelectDBClock(ctx)
+	if err != nil {
+		return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+	}
+	// Charge root-visible live usage promptly (v2 §7.1) before admitting any
+	// new subagent calls in this observation.
+	if observation.UsageTokens > 0 && !request.RootRequestID.Valid && !request.ParentWaitID.Valid {
+		if err := s.chargeObservedRootUsage(ctx, q, request, observation.UsageTokens, s.subagentLimits); err != nil {
+			return domain.ObservationResult{}, err
+		}
+	}
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
 	seen := make(map[string]struct{}, len(observation.PendingInputs))
 	opened := make([]domain.OpenedWait, 0)
 	unsupported := make([]domain.OpenedWait, 0)
+	dispatched := make([]domain.SubagentDispatched, 0)
+	rejected := make([]domain.SubagentRejection, 0)
 	var inserted int64
 	for _, pending := range observation.PendingInputs {
 		if pending.ID == "" {
@@ -114,6 +127,70 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			}
 			continue
 		}
+		if kind == "subagent_call" {
+			// Wait ids are DB-generated UUIDs; (request_uuid, pending_id)
+			// uniqueness makes repeated observations idempotent and the child
+			// identity stays parent_wait_id.
+			waitID, insertErr := q.OpenSubagentWait(ctx, db.OpenSubagentWaitParams{
+				TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
+				SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
+				Name:       nullableText(pending.Name),
+				CallID:     nullableText(pending.CallID),
+				Display:    display,
+				DeadlineAt: pgtype.Timestamptz{Time: waitDeadline(pending, now), Valid: true},
+			})
+			switch {
+			case insertErr == nil:
+				inserted++
+				opened = append(opened, domain.OpenedWait{
+					ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
+				})
+			case errors.Is(insertErr, pgx.ErrNoRows):
+				// Existing wait: only retry dispatch when it is still open
+				// without a child (e.g. a previous target-unavailable
+				// attempt). Resolved/void waits and waits with a child are
+				// left untouched (idempotent).
+				existing, lookupErr := q.GetSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
+					TenantID: request.TenantID, RequestUUID: observation.RequestID,
+					PendingID: nullableText(pending.ID),
+				})
+				if errors.Is(lookupErr, pgx.ErrNoRows) {
+					continue
+				}
+				if lookupErr != nil {
+					return domain.ObservationResult{}, fmt.Errorf("load existing subagent wait %s: %w", pending.ID, lookupErr)
+				}
+				if existing.State != "open" || existing.ChildRequestID.Valid {
+					continue
+				}
+				if existing.DeadlineAt.Valid && !existing.DeadlineAt.Time.After(now) {
+					// Let the timeout scanner resolve the expired wait.
+					continue
+				}
+				waitID = existing.ID
+			default:
+				return domain.ObservationResult{}, fmt.Errorf("open subagent wait: %w", insertErr)
+			}
+			// Dispatch in the same transaction as wait creation (waits design
+			// §5.2): invalid/failed checks resolve the wait as error, otherwise
+			// a child request + outbox event are created and wait stays open.
+			// Target unavailability leaves the wait open for a later retry.
+			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
+				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits)
+			if dispatchErr != nil {
+				if errors.Is(dispatchErr, domain.ErrSubagentTargetUnavailable) {
+					continue
+				}
+				return domain.ObservationResult{}, dispatchErr
+			}
+			if rejection != nil {
+				rejected = append(rejected, *rejection)
+			}
+			if dispatch.ChildRequestID != uuid.Nil {
+				dispatched = append(dispatched, dispatch)
+			}
+			continue
+		}
 		waitID, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
 			SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
@@ -147,8 +224,12 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
 	}
 	runtimeState := normalizeRuntimeState(observation.RuntimeState)
-	waitChanged := inserted > 0 || voided > 0 || cleared > 0
-	result := domain.ObservationResult{Applied: true, Opened: opened, Unsupported: unsupported}
+	waitChanged := inserted > 0 || voided > 0 || cleared > 0 ||
+		len(dispatched) > 0 || len(rejected) > 0
+	result := domain.ObservationResult{
+		Applied: true, Opened: opened, Unsupported: unsupported,
+		Dispatched: dispatched, Rejected: rejected,
+	}
 	runtimeStateParam := pgtype.Text{}
 	if runtimeState != "" {
 		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
@@ -252,22 +333,24 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 // the parent wait (if any), and records cancel intent on non-terminal child
 // requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return fmt.Errorf("begin settle transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := s.queries.WithTx(tx)
-	if err := settleRequestTx(ctx, q, input); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit settle request %s: %w", input.ID, err)
-	}
-	return nil
+	return retryOnDeadlock(ctx, func() error {
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin settle transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		if err := s.settleRequestTx(ctx, q, input); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit settle request %s: %w", input.ID, err)
+		}
+		return nil
+	})
 }
 
-func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
 	}
@@ -294,6 +377,13 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
+	// Reported usage is accounted for every terminal status (completed,
+	// failed, cancelled) when the runtime result carries a usage[] array;
+	// unavailable usage contributes zero. A completed child result is never
+	// replaced by budget_exceeded: budget is enforced by dispatch admission,
+	// deadline cancellation, root reservation and overrun sibling
+	// cancellation, while overrun is recorded on the shared tree ledger.
+	tokenUsage := domain.TokenUsage(input.Result)
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
 		lastError = pgtype.Text{String: input.LastError, Valid: true}
@@ -333,6 +423,22 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
 			}
 		}
+		// Charge the child's reported usage to the shared root ledger and
+		// release its reservation even if the parent wait was already resolved
+		// by another path (timeout/cancel/void).
+		reserved := int64(0)
+		if request.BudgetTokens.Valid {
+			reserved = request.BudgetTokens.Int64
+		}
+		if err := s.chargeChildSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, s.subagentLimits); err != nil {
+			return err
+		}
+	} else {
+		// Root's own usage shares the same tree budget; its fair-share
+		// reservation is released and any final usage delta is charged.
+		if err := s.chargeRootSubagentTreeUsage(ctx, q, request, tokenUsage); err != nil {
+			return err
+		}
 	}
 	if _, err := q.CancelChildRequests(ctx, db.CancelChildRequestsParams{
 		ParentRequestID: input.ID,
@@ -343,14 +449,124 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 	return nil
 }
 
-func settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+func (s *Store) chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+	reserved, tokens int64, limits domain.SubagentLimits) error {
+	rootID := request.ID
+	if request.RootRequestID.Valid {
+		rootID = request.RootRequestID.UUID
+	}
+	if _, err := ensureSubagentTreeLocked(ctx, q, request.TenantID, rootID, limits); err != nil {
+		return fmt.Errorf("ensure subagent tree for settlement %s: %w", request.ID, err)
+	}
+	settled, err := q.SettleSubagentTreeUsage(ctx, db.SettleSubagentTreeUsageParams{
+		RootRequestID: rootID, Reserved: reserved, Tokens: tokens, TenantID: request.TenantID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Never let a ledger underflow wedge child settlement forever: log
+			// the anomaly and let the request reach its terminal state.
+			logger := s.logger()
+			logger.Warn("subagent tree reservation underflow during settlement",
+				"request_id", request.ID.String(), "root_request_id", rootID.String(),
+				"reservation", reserved, "tokens", tokens)
+			metrics.IncSubagentBudgetAnomaly("child_reservation_underflow")
+			return nil
+		}
+		return fmt.Errorf("settle subagent tree usage for request %s: %w", request.ID, err)
+	}
+	if settled.UsedTokens+settled.ReservedTokens > settled.LimitTokens {
+		if _, err := q.CancelActiveSubagentRequests(ctx, db.CancelActiveSubagentRequestsParams{
+			TenantID: request.TenantID, RootRequestID: rootID, ExcludeID: request.ID,
+		}); err != nil {
+			return fmt.Errorf("cancel over-budget subagent requests for root %s: %w", rootID, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+	tokens int64) error {
+	rootID := request.ID
+	tree, err := q.GetSubagentTreeForUpdate(ctx, db.GetSubagentTreeForUpdateParams{
+		RootRequestID: rootID, TenantID: request.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// No subagent call tree exists: ordinary root settlement must not write
+		// a ledger row.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load subagent tree for root settlement %s: %w", request.ID, err)
+	}
+	delta := tokens - tree.RootChargedTokens
+	if delta < 0 {
+		delta = 0
+	}
+	settled, err := q.SettleSubagentRootUsage(ctx, db.SettleSubagentRootUsageParams{
+		RootRequestID: rootID, Tokens: delta, TenantID: request.TenantID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.logger().Warn("subagent tree root reservation underflow during settlement",
+				"root_request_id", rootID.String(), "tokens", tokens)
+			metrics.IncSubagentBudgetAnomaly("root_reservation_underflow")
+			return nil
+		}
+		return fmt.Errorf("settle subagent root usage for %s: %w", rootID, err)
+	}
+	if settled.UsedTokens+settled.ReservedTokens > settled.LimitTokens {
+		if _, err := q.CancelActiveSubagentRequests(ctx, db.CancelActiveSubagentRequestsParams{
+			TenantID: request.TenantID, RootRequestID: rootID, ExcludeID: rootID,
+		}); err != nil {
+			return fmt.Errorf("cancel over-budget subagent requests for root %s: %w", rootID, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) chargeObservedRootUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
+	observedTokens int64, limits domain.SubagentLimits) error {
+	rootID := request.ID
+	// Ordinary requests without a subagent call tree must not create/lock a
+	// ledger row on the hot observation path. Lazy creation happens only when
+	// an actual subagent call is dispatched.
+	tree, err := q.GetSubagentTreeForUpdate(ctx, db.GetSubagentTreeForUpdateParams{
+		RootRequestID: rootID, TenantID: request.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load subagent tree for observation %s: %w", request.ID, err)
+	}
+	delta := observedTokens - tree.RootChargedTokens
+	if delta <= 0 {
+		return nil
+	}
+	charged, err := q.ChargeSubagentRootUsage(ctx, db.ChargeSubagentRootUsageParams{
+		RootRequestID: rootID, Tokens: delta, TenantID: request.TenantID,
+	})
+	if err != nil {
+		return fmt.Errorf("charge observed root usage for %s: %w", request.ID, err)
+	}
+	if charged.UsedTokens+charged.ReservedTokens > charged.LimitTokens {
+		if _, err := q.CancelActiveSubagentRequests(ctx, db.CancelActiveSubagentRequestsParams{
+			TenantID: request.TenantID, RootRequestID: rootID, ExcludeID: rootID,
+		}); err != nil {
+			return fmt.Errorf("cancel over-budget subagent requests for root %s: %w", rootID, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
 		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
 	}
 	var settled int64
 	for _, id := range ids {
-		if err := settleRequestTx(ctx, q, domain.SettleRequestInput{
+		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 			ID: id, Status: "failed", Result: result, LastError: lastError,
 		}); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
@@ -571,8 +787,9 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 					} `json:"content"`
 				} `json:"model"`
 			} `json:"answerEntry"`
-			Answer json.RawMessage `json:"answer"`
-			Usage  json.RawMessage `json:"usage"`
+			Answer    json.RawMessage `json:"answer"`
+			Usage     json.RawMessage `json:"usage"`
+			Artifacts json.RawMessage `json:"artifacts"`
 		}
 		if err := json.Unmarshal(input.Result, &document); err == nil {
 			if document.AnswerEntry != nil {
@@ -598,6 +815,11 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 			}
 			if !isJSONNull(document.Usage) {
 				payload["usage"] = document.Usage
+			}
+			// Artifacts are optional: drop invalid/oversized/unknown
+			// references instead of failing settlement (and retrying forever).
+			if artifacts := domain.SanitizeResultArtifacts(document.Artifacts); len(artifacts) > 0 {
+				payload["artifacts"] = artifacts
 			}
 		}
 		raw, err := json.Marshal(payload)

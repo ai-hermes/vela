@@ -2515,6 +2515,39 @@ components:
           type: string
           format: uuid
           description: Parent request id for child requests (`origin = "subagent"`).
+        budgetTokens:
+          type: integer
+          format: int64
+          description: |
+            Call-tree token budget metadata. On root requests this is the tree
+            limit; on subagent children it is the reserved allocation from the
+            shared root ledger. Remaining tree budget is internal.
+        budgetDeadlineAt:
+          type: string
+          format: date-time
+          description: Absolute call-tree deadline inherited by subagent children.
+        artifacts:
+          type: array
+          description: |
+            Normalized v2 §7.2 artifact references supplied to a child request
+            via `call_agent`. They are stored as request metadata and are not
+            injected into the child prompt or sent to the runtime protocol yet.
+          items:
+            type: object
+            required: [uri]
+            additionalProperties: false
+            properties:
+              uri:
+                type: string
+              mediaType:
+                type: string
+              name:
+                type: string
+              size:
+                type: integer
+                format: int64
+              digest:
+                type: string
         createdAt:
           type: string
           format: date-time
