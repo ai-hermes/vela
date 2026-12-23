@@ -214,3 +214,60 @@ func TestAggregatePhase3MetricsRegisteredAndNormalized(t *testing.T) {
 		t.Fatalf("unexpected lost reason did not normalize to other: %v", got)
 	}
 }
+
+func TestCallbackMetricsRegisteredAndNormalized(t *testing.T) {
+	m := New()
+	_, _, body := scrape(t, m)
+	for _, want := range []string{
+		"vela_callback_deliveries_total",
+		"vela_callback_delivery_duration_seconds",
+		"vela_callback_outbox_pending",
+		"vela_callback_dead_total",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %s", want)
+		}
+	}
+	def := Default()
+	beforeDelivered := testutil.ToFloat64(def.CallbackDeliveries.WithLabelValues("request.completed", "delivered"))
+	IncCallbackDelivery("request.completed", "delivered")
+	if got := testutil.ToFloat64(def.CallbackDeliveries.WithLabelValues("request.completed", "delivered")); got != beforeDelivered+1 {
+		t.Fatalf("callback delivered counter = %v, want %v", got, beforeDelivered+1)
+	}
+	IncCallbackDelivery("tenant-event", "weird")
+	if got := testutil.ToFloat64(def.CallbackDeliveries.WithLabelValues("other", "other")); got < 1 {
+		t.Fatalf("unexpected callback labels did not normalize to other: %v", got)
+	}
+	ObserveCallbackDeliveryDuration(250 * time.Millisecond)
+	beforeDead := testutil.ToFloat64(def.CallbackDeadTotal)
+	IncCallbackDead()
+	if got := testutil.ToFloat64(def.CallbackDeadTotal); got != beforeDead+1 {
+		t.Fatalf("callback dead counter = %v, want %v", got, beforeDead+1)
+	}
+	SetCallbackOutboxPending(3)
+	if got := testutil.ToFloat64(def.CallbackOutboxPending); got != 3 {
+		t.Fatalf("callback outbox pending gauge = %v, want 3", got)
+	}
+	SetCallbackOutboxPending(-1)
+	if got := testutil.ToFloat64(def.CallbackOutboxPending); got != 0 {
+		t.Fatalf("negative callback outbox pending gauge = %v, want 0", got)
+	}
+	families, err := def.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDuration := false
+	for _, family := range families {
+		if family.GetName() != "vela_callback_delivery_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if metric.GetHistogram().GetSampleCount() >= 1 {
+				foundDuration = true
+			}
+		}
+	}
+	if !foundDuration {
+		t.Fatal("callback delivery duration observation was not recorded")
+	}
+}

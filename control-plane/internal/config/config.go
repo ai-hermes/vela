@@ -326,7 +326,7 @@ func Load() (Config, error) {
 	if (cfg.Mode == "all" || cfg.Mode == "api") && len(cfg.AdminToken) < 32 {
 		return Config{}, fmt.Errorf("CONTROL_ADMIN_TOKEN must contain at least 32 characters")
 	}
-	if cfg.Mode == "all" || cfg.Mode == "api" {
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler" {
 		versionRaw := strings.TrimSpace(os.Getenv("CONTROL_POLICY_SECRET_KEY_VERSION"))
 		currentKey := strings.TrimSpace(cfg.PolicySecretKey)
 		previousKey := strings.TrimSpace(cfg.PolicySecretKeyPrevious)
