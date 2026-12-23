@@ -63,8 +63,10 @@ None of the three adapters (`pi-durable`, `openai-agents`, `langgraph`) exposes 
 that produces a `clarification` pending, so group 6 covers clarification only as validation
 black-box (unknown-target `404`, non-clarification-target `400`). The clarification resolution path is
 exercised at the runtime/SDK unit level and documented as a limitation rather than adding a non-spec
-tool. The frozen TS envelope only pre-rejects untargeted `message` when `inputInjection` is absent;
-targeted messages reach adapter target/kind validation (404/400) just like group 3 approval expects.
+tool. The TypeScript runtime envelope does not pre-check `inputInjection`; its adapters handle message
+support themselves (e.g. `openai-agents` returns 400 for an untargeted message). The Python SDK envelope
+pre-rejects only untargeted `message` with 501 when `inputInjection` is absent; targeted messages reach
+adapter target/kind validation (404/400) just like group 3 approval expects.
 
 ## Adapter configuration
 

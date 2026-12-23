@@ -318,3 +318,8 @@ handoff/agentIdentity, group 6 message input top-level).
   `enable_pending=True`, `pi-durable`) implement §6 semantics. LangGraph does not declare
   `inputInjection`; its direct `adapter.input` applies the same terminal/target/kind ordering
   (409/404/400). No adapter advertises `inputInjection` without implementing the §6 queue semantics.
+
+- **`bound_tool_record()` truncation behavior**: when the input already carries `truncated`/`originalBytes`,
+  the helper preserves the original byte count and keeps `truncated: true` if either the input was already
+  truncated or this bounding pass re-budgeted a field; budgets follow v1 (64 KiB record, bounded fields,
+  diagnostics ≤2048, pending summary ≤512).

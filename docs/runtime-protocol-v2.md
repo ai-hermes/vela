@@ -819,10 +819,11 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 - **组 6 clarification 限制**：三个 adapter（`pi-durable`/`openai-agents`/`langgraph`）及参考
   adapter 均不生成 `clarification` pending（无协议定义的生成工具），TCK 只做 validation-only 黑盒
   覆盖，解决路径仅由 SDK 单元测试覆盖；是否需要补充 clarification 的协议级工具/生成约定待定。
-- **targeted `kind:"message"` 与 `inputInjection` 门控顺序**：冻结的 envelope 只对无 `target` 的
-  `message` 做 `inputInjection` 预拒绝（501）；带 `target` 的 message 进入 adapter 做 target/kind
-  校验，未声明 `inputInjection` 的 adapter 可拒绝该 message。是否需要规定 targeted clarification
-  解决路径不依赖 `inputInjection`，待定。
+- **targeted `kind:"message"` 与 `inputInjection` 门控顺序**：TS runtime 的 envelope 不检查
+  `inputInjection`，由 adapter 处理 message（例如 `openai-agents` 对无 target 的 message 返回 400）；
+  Python SDK envelope 仅对无 `target` 的 `message` 做 `inputInjection` 预拒绝（501）；带 `target` 的
+  message 始终进入 adapter 做 target/kind 校验（未知 target 404、kind 不匹配 400）。是否需要统一
+  envelope 门控位置及规定 targeted clarification 解决路径不依赖 `inputInjection`，待定。
 - **unknown-target 状态语义**：当前 TS runtime、Python SDK envelope 与 LangGraph adapter 对未知
   target 返回 404、对已知 pending 的 kind 不匹配返回 400、对已解决返回 409；是否在规范正文中
   显式固定该状态码组合（含 targeted message 顺序）待定。
