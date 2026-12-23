@@ -34,6 +34,7 @@ type requestResponse struct {
 	BudgetTokens      *int64                 `json:"budgetTokens,omitempty"`
 	BudgetDeadlineAt  *time.Time             `json:"budgetDeadlineAt,omitempty"`
 	Artifacts         json.RawMessage        `json:"artifacts,omitempty"`
+	CallbackURL       *string                `json:"callbackUrl,omitempty"`
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
 }
@@ -102,7 +103,7 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 		Result: sanitizeResult(request.Result), LastError: request.LastError,
 		Waiting: request.Waiting, ParentRequestID: request.ParentRequestID,
 		BudgetTokens: request.BudgetTokens, BudgetDeadlineAt: request.BudgetDeadlineAt,
-		Artifacts: request.Artifacts,
+		Artifacts: request.Artifacts, CallbackURL: request.CallbackURL,
 		CreatedAt: request.CreatedAt, UpdatedAt: request.UpdatedAt,
 	}
 	if includePendingInputs && len(request.PendingInputs) > 0 {

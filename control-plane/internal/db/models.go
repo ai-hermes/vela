@@ -118,6 +118,8 @@ type VelaAgentRequest struct {
 	BudgetTokens          pgtype.Int8             `json:"budget_tokens"`
 	BudgetDeadlineAt      pgtype.Timestamptz      `json:"budget_deadline_at"`
 	Artifacts             []byte                  `json:"artifacts"`
+	CallbackEndpointID    uuid.NullUUID           `json:"callback_endpoint_id"`
+	CallbackURL           pgtype.Text             `json:"-"`
 }
 
 type VelaSubagentCallTree struct {
@@ -169,6 +171,39 @@ type VelaRequestWait struct {
 	ResolvedAt          pgtype.Timestamptz `json:"resolved_at"`
 	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
 	ClearedAt           pgtype.Timestamptz `json:"cleared_at"`
+}
+
+type VelaCallbackEndpoint struct {
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.NullUUID      `json:"agent_id"`
+	URL              string             `json:"url"`
+	Enabled          bool               `json:"enabled"`
+	Events           []string           `json:"events"`
+	TimeoutMs        int32              `json:"timeout_ms"`
+	SecretCiphertext []byte             `json:"secret_ciphertext"`
+	SecretKeyVersion int32              `json:"secret_key_version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type VelaCallbackDelivery struct {
+	ID             uuid.UUID          `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	EndpointID     uuid.NullUUID      `json:"endpoint_id"`
+	RequestID      uuid.UUID          `json:"request_id"`
+	Event          string             `json:"event"`
+	DedupeKey      string             `json:"dedupe_key"`
+	Payload        []byte             `json:"payload"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseUntil     pgtype.Timestamptz `json:"lease_until"`
+	LastError      pgtype.Text        `json:"last_error"`
+	LastStatusCode pgtype.Int4        `json:"last_status_code"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	DeliveredAt    pgtype.Timestamptz `json:"delivered_at"`
+	DeadAt         pgtype.Timestamptz `json:"dead_at"`
 }
 
 type VelaPolicyHook struct {

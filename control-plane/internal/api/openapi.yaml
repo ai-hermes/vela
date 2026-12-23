@@ -740,6 +740,31 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/callback-endpoints:
+    get:
+      tags: [tenant]
+      summary: List registered callback endpoints of the authenticated tenant
+      description: |
+        Read-only tenant-authenticated list of this tenant's callback
+        endpoints (safe fields only; secrets are never returned). Disabled
+        endpoints are included with `enabled:false`; endpoints are managed
+        through the admin API.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      responses:
+        '200':
+          description: Registered callback endpoints
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/artifacts:
     post:
       tags: [tenant]
@@ -2014,6 +2039,209 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/callback-endpoints:
+    post:
+      tags: [admin]
+      summary: Register a request callback endpoint
+      description: |
+        Admin token or admin cookie (cookie writes require `X-CSRF-Token`).
+        `secret` is required (1..512 bytes), encrypted with the configured
+        Policy Hook key ring, accepted once, and never returned or logged.
+        `url` must be https (<=2048 bytes, no userinfo/fragment) and is unique
+        per tenant (`409` on duplicate). `agentId` omitted/null allows all
+        agents in the tenant; a UUID scopes the endpoint to one agent.
+        Missing encryption configuration returns `503 secret encryption
+        unavailable`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CallbackEndpointCreate'
+      responses:
+        '201':
+          description: Callback endpoint created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [admin]
+      summary: List callback endpoints of a tenant
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Callback endpoints (secrets redacted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/callback-endpoints/{id}:
+    get:
+      tags: [admin]
+      summary: Read one callback endpoint (secret redacted)
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/EndpointId'
+      responses:
+        '200':
+          description: Callback endpoint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      tags: [admin]
+      summary: Update a callback endpoint
+      description: |
+        Partial update of `enabled`, `events`, `timeoutMs`, `agentId`, and/or
+        `secret` replacement. URL is immutable and not accepted. Omitting
+        `secret` preserves the existing encrypted secret; a non-empty string
+        replaces it encrypted with the current key version; `secret:null` or
+        an empty string is rejected (`400`).
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/EndpointId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CallbackEndpointUpdate'
+      responses:
+        '200':
+          description: Callback endpoint updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: [admin]
+      summary: Delete a callback endpoint
+      description: |
+        Deleting an endpoint clears `agent_requests.callback_endpoint_id`
+        without modifying existing requests.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/EndpointId'
+      responses:
+        '204':
+          description: Deleted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/callback-endpoints/{id}/test:
+    post:
+      tags: [admin]
+      summary: Send a signed callback.test event to a callback endpoint
+      description: |
+        Sends a signed `callback.test` event (not persisted in the outbox)
+        with `X-Vela-Event`, `X-Vela-Delivery-Id`, `X-Vela-Endpoint-Id`,
+        `X-Vela-Timestamp`, and `X-Vela-Signature` using the shared guarded
+        https-only no-redirect/no-proxy client and `CONTROL_CALLBACK_ALLOWLIST`.
+        Returns `200` with only safe low-cardinality fields.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/EndpointId'
+      responses:
+        '200':
+          description: Callback endpoint test result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackEndpointTestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/policy-decisions/{id}:
     post:
       tags: [policy]
@@ -2123,6 +2351,13 @@ components:
         pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
     PolicyHookId:
       name: hookId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EndpointId:
+      name: id
       in: path
       required: true
       schema:
@@ -2453,6 +2688,16 @@ components:
         prompt:
           type: string
           maxLength: 65536
+        callbackUrl:
+          type: string
+          maxLength: 2048
+          description: |
+            Optional registered callback endpoint URL for this request. Must
+            byte-equal an `enabled` endpoint URL for the same tenant whose
+            `agentId` is null or equals the path `agentId`; otherwise
+            `400 {"error":"callback endpoint not registered"}`. Idempotent
+            replay ignores later `callbackUrl` values. Child requests never
+            inherit it.
     Request:
       type: object
       required: [id, tenantId, agentId, harnessId, requestId, aggregateId, promptHash, promptPreview, promptTruncated, status, waiting, createdAt, updatedAt]
@@ -2548,6 +2793,13 @@ components:
                 format: int64
               digest:
                 type: string
+        callbackUrl:
+          type: string
+          description: |
+            Registered callback endpoint URL linked at admission (from the
+            linked endpoint's URL). Present on submit, detail, list items, and
+            SSE request frames when set; omitted when no endpoint is linked.
+            Never contains a signing secret.
         createdAt:
           type: string
           format: date-time
@@ -2931,6 +3183,120 @@ components:
         error:
           type: string
           description: Low-cardinality safe kind (timeout, network, blocked, http_status, invalid_response, invalid_decision, secret_unavailable, invalid_url).
+    CallbackEndpointCreate:
+      type: object
+      required: [url, secret]
+      additionalProperties: false
+      properties:
+        agentId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Omit/null to allow all tenant agents; a UUID restricts to that agent.
+        url:
+          type: string
+          maxLength: 2048
+          description: https callback URL without userinfo or fragment; plaintext http is rejected.
+        enabled:
+          type: boolean
+          default: true
+        events:
+          type: array
+          default: [request.completed, request.failed, request.waiting]
+          items:
+            type: string
+            enum: [request.completed, request.failed, request.waiting]
+        timeoutMs:
+          type: integer
+          default: 10000
+          minimum: 1000
+          maximum: 30000
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+          description: Required HMAC signing secret (stored encrypted with a key version, never returned).
+    CallbackEndpointUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        agentId:
+          type: string
+          format: uuid
+          nullable: true
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+            enum: [request.completed, request.failed, request.waiting]
+        timeoutMs:
+          type: integer
+          minimum: 1000
+          maximum: 30000
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+          description: Non-empty string replaces the encrypted secret; omit to preserve; null/empty is rejected. URL is immutable and rejected if supplied.
+    CallbackEndpoint:
+      type: object
+      required: [id, tenantId, url, enabled, events, timeoutMs, hasSecret, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        url:
+          type: string
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+        timeoutMs:
+          type: integer
+        hasSecret:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    CallbackEndpointResponse:
+      type: object
+      required: [endpoint]
+      properties:
+        endpoint:
+          $ref: '#/components/schemas/CallbackEndpoint'
+    CallbackEndpointsResponse:
+      type: object
+      required: [endpoints]
+      properties:
+        endpoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/CallbackEndpoint'
+    CallbackEndpointTestResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        statusCode:
+          type: integer
+        error:
+          type: string
+          description: Low-cardinality safe kind (timeout, network, blocked, http_status, secret_unavailable, invalid_url).
     PolicyDecisionRequest:
       type: object
       required: [decision]

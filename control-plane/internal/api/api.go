@@ -103,6 +103,13 @@ type API struct {
 	// PolicyHTTPClient overrides the HTTP client used to call policy hooks
 	// (primarily for tests).
 	PolicyHTTPClient *http.Client
+	// CallbackAllowlist explicitly permits private/internal hosts for
+	// outbound request callbacks; all other hosts reject forbidden IP ranges
+	// at dial time.
+	CallbackAllowlist []string
+	// CallbackHTTPClient overrides the HTTP client used for callback /test
+	// (primarily for tests).
+	CallbackHTTPClient *http.Client
 	// Metrics overrides the process-wide Prometheus registry in tests. When
 	// nil the default registry is used.
 	Metrics *metrics.Metrics
@@ -199,6 +206,7 @@ func (a API) engine() *gin.Engine {
 	v1.GET("/artifacts/:id", a.getArtifact)
 	v1.DELETE("/artifacts/:id", a.deleteArtifact)
 	v1.GET("/artifacts/:id/download-url", a.downloadArtifactURL)
+	v1.GET("/callback-endpoints", a.listTenantCallbackEndpoints)
 	// Presigned URLs are authenticated by their HMAC token, not by tenant
 	// bearer/cookie credentials or CSRF; keep them outside the /v1 auth group.
 	router.PUT("/v1/artifacts/upload/:token", a.uploadArtifact)
@@ -232,6 +240,12 @@ func (a API) engine() *gin.Engine {
 	admin.PATCH("/tenants/:tenantId/policy-hooks/:hookId", a.updatePolicyHook)
 	admin.DELETE("/tenants/:tenantId/policy-hooks/:hookId", a.deletePolicyHook)
 	admin.POST("/tenants/:tenantId/policy-hooks/:hookId/test", a.testPolicyHook)
+	admin.POST("/tenants/:tenantId/callback-endpoints", a.createCallbackEndpoint)
+	admin.GET("/tenants/:tenantId/callback-endpoints", a.listCallbackEndpoints)
+	admin.GET("/tenants/:tenantId/callback-endpoints/:id", a.getCallbackEndpoint)
+	admin.PATCH("/tenants/:tenantId/callback-endpoints/:id", a.updateCallbackEndpoint)
+	admin.DELETE("/tenants/:tenantId/callback-endpoints/:id", a.deleteCallbackEndpoint)
+	admin.POST("/tenants/:tenantId/callback-endpoints/:id/test", a.testCallbackEndpoint)
 	router.POST("/v1/policy-decisions/:id", a.resolvePolicyDecision)
 	router.NoRoute(notFound)
 	router.NoMethod(methodNotAllowed)
@@ -352,6 +366,7 @@ func (a API) create(c *gin.Context) {
 		RequestID   string  `json:"requestId"`
 		AggregateID *string `json:"aggregateId"`
 		Prompt      string  `json:"prompt"`
+		CallbackURL *string `json:"callbackUrl"`
 	}
 	if err := decode(c, &input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
@@ -380,10 +395,26 @@ func (a API) create(c *gin.Context) {
 		return
 	}
 	if agent.IsolationPolicy == "dedicated" {
-		a.createDedicated(c, agent, input.RequestID, aggregateID, input.Prompt)
+		a.createDedicated(c, agent, input.RequestID, aggregateID, input.Prompt, input.CallbackURL)
 		return
 	}
-	request, created, err := a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt)
+	var request domain.Request
+	var created bool
+	if input.CallbackURL != nil {
+		callbackStore, ok := a.Store.(callbackRequestStore)
+		if !ok {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "callback endpoints are unavailable"})
+			return
+		}
+		request, created, err = callbackStore.CreateRequestWithCallbackEndpoint(
+			c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt, input.CallbackURL)
+	} else {
+		request, created, err = a.Store.CreateRequest(c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt)
+	}
+	if errors.Is(err, store.ErrCallbackEndpointNotRegistered) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, store.ErrPayloadConflict) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
@@ -401,7 +432,7 @@ func (a API) create(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
-func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string) {
+func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string, callbackURL *string) {
 	ctx := c.Request.Context()
 	hash := domain.HashPrompt(prompt)
 	existing, err := a.Store.GetRequestByNaturalKey(ctx, tenant(c), agent.ID, requestID)
@@ -416,6 +447,21 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 	if !errors.Is(err, pgx.ErrNoRows) {
 		writeRegistryError(c, err)
 		return
+	}
+	if callbackURL != nil {
+		callbackStore, ok := a.Store.(callbackRequestStore)
+		if !ok {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "callback endpoints are unavailable"})
+			return
+		}
+		if _, err := callbackStore.ResolveCallbackEndpointForRequest(ctx, tenant(c), agent.ID, *callbackURL); err != nil {
+			if errors.Is(err, store.ErrCallbackEndpointNotRegistered) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be persisted"})
+			return
+		}
 	}
 	if !agent.Enabled {
 		writeRegistryError(c, store.ErrAgentDisabled)
@@ -448,7 +494,23 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "dedicated actor provisioning is unavailable"})
 		return
 	}
-	request, created, err := a.Store.CreateRequestWithBinding(ctx, tenant(c), agent.ID, bindingID, requestID, aggregateID, prompt)
+	var request domain.Request
+	var created bool
+	if callbackURL != nil {
+		callbackStore, ok := a.Store.(callbackRequestStore)
+		if !ok {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "callback endpoints are unavailable"})
+			return
+		}
+		request, created, err = callbackStore.CreateRequestWithBindingWithCallbackEndpoint(
+			ctx, tenant(c), agent.ID, bindingID, requestID, aggregateID, prompt, callbackURL)
+	} else {
+		request, created, err = a.Store.CreateRequestWithBinding(ctx, tenant(c), agent.ID, bindingID, requestID, aggregateID, prompt)
+	}
+	if errors.Is(err, store.ErrCallbackEndpointNotRegistered) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, store.ErrPayloadConflict) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return

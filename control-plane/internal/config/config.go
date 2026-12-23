@@ -21,22 +21,26 @@ type Config struct {
 	PolicySecretKeyPrevious string
 	PolicySecretKeyVersion  int
 	PolicyAllowlist         []string
-	ProfilesFile            string
-	BootstrapFile           string
-	DatabaseURL             string
-	RedisAddr               string
-	RedisPassword           string
-	RedisDB                 int
-	Stream                  string
-	ConsumerGroup           string
-	ConsumerName            string
-	PollInterval            time.Duration
-	ReconcileInterval       time.Duration
-	PendingMinIdle          time.Duration
-	ActorRequestTimeout     time.Duration
-	DispatchMaxAttempts     int
-	DispatchRetryBase       time.Duration
-	DispatchRetryMax        time.Duration
+	// Request callbacks (batch 5.2a).
+	CallbackAllowlist              []string
+	CallbackPerEndpointConcurrency int
+
+	ProfilesFile        string
+	BootstrapFile       string
+	DatabaseURL         string
+	RedisAddr           string
+	RedisPassword       string
+	RedisDB             int
+	Stream              string
+	ConsumerGroup       string
+	ConsumerName        string
+	PollInterval        time.Duration
+	ReconcileInterval   time.Duration
+	PendingMinIdle      time.Duration
+	ActorRequestTimeout time.Duration
+	DispatchMaxAttempts int
+	DispatchRetryBase   time.Duration
+	DispatchRetryMax    time.Duration
 	// Projected Pod identity credential bundle presented to the Substrate
 	// router, and the Service DNS trust bundle that signs its serving
 	// certificate. Both rotate; the client re-reads them per handshake.
@@ -183,6 +187,7 @@ func Load() (Config, error) {
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
+	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
 	if err != nil {
@@ -237,6 +242,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.WaitTimeoutBatch, err = positiveInt("CONTROL_WAIT_TIMEOUT_BATCH", 50)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.CallbackPerEndpointConcurrency, err = positiveInt("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", 4)
 	if err != nil {
 		return Config{}, err
 	}
