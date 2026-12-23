@@ -121,14 +121,16 @@ type VelaAgentRequest struct {
 }
 
 type VelaSubagentCallTree struct {
-	RootRequestID  uuid.UUID          `json:"root_request_id"`
-	TenantID       string             `json:"tenant_id"`
-	LimitTokens    int64              `json:"limit_tokens"`
-	UsedTokens     int64              `json:"used_tokens"`
-	ReservedTokens int64              `json:"reserved_tokens"`
-	DeadlineAt     pgtype.Timestamptz `json:"deadline_at"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	RootRequestID      uuid.UUID          `json:"root_request_id"`
+	TenantID           string             `json:"tenant_id"`
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
 type VelaRequestWait struct {

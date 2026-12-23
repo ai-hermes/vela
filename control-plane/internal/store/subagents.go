@@ -34,17 +34,20 @@ type subagentDispatcher struct {
 // wait-open transaction (waits design §5.2). Validation failures that have a
 // protocol error code resolve the just-opened wait as an error so the runtime
 // tool returns an error result and the parent run continues; no child request
-// is created in those cases. Unavailable target bindings/aggregates are
-// retryable internal errors (observation rolls back for the reconciler to
-// retry) rather than permanent forbidden rejections.
+// is created in those cases. Target unavailability (deleted/disabled Agent,
+// missing binding, unprovisioned dedicated aggregate) returns
+// domain.ErrSubagentTargetUnavailable without resolving the wait: the caller
+// commits the wait open so its deadline applies and retries dispatch on later
+// observations. Target resolution runs before budget reservation so failed
+// attempts cannot leak reservations.
 func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
-	parentID, waitID uuid.UUID, pending domain.PendingInput, now time.Time,
+	parentRequestID, waitID uuid.UUID, pending domain.PendingInput, now time.Time,
 	limits domain.SubagentLimits) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
 	parent, err := q.GetSubagentParentContext(ctx, db.GetSubagentParentContextParams{
-		ID: parentID, TenantID: tenantID,
+		ID: parentRequestID, TenantID: tenantID,
 	})
 	if err != nil {
-		return domain.SubagentDispatched{}, nil, fmt.Errorf("load subagent parent context %s: %w", parentID, err)
+		return domain.SubagentDispatched{}, nil, fmt.Errorf("load subagent parent context %s: %w", parentRequestID, err)
 	}
 	d := &subagentDispatcher{
 		ctx: ctx, tx: tx, q: q, tenantID: tenantID, waitID: waitID,
@@ -66,24 +69,27 @@ func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenan
 	if err != nil || rejected != nil {
 		return domain.SubagentDispatched{}, rejected, err
 	}
-	budgetTokens, deadline, rejected, err := d.reserveTreeBudget(rootID)
-	if err != nil || rejected != nil {
-		return domain.SubagentDispatched{}, rejected, err
-	}
+	// Resolve the target binding before reserving tree budget: unavailable
+	// targets are retried by later observations and must not leak a
+	// reservation while the wait stays open without a child.
 	bindingID, harnessID, err := d.resolveTargetBinding(targetAgentID)
 	if err != nil {
 		return domain.SubagentDispatched{}, nil, err
+	}
+	budgetTokens, deadline, rejected, err := d.reserveTreeBudget(rootID)
+	if err != nil || rejected != nil {
+		return domain.SubagentDispatched{}, rejected, err
 	}
 	return d.insertChild(args, targetAgentID, bindingID, harnessID, rootID, budgetTokens, deadline)
 }
 
 func (d *subagentDispatcher) reject(code domain.SubagentCode, message string) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
-	if err := resolveSubagentWaitError(d.ctx, d.q, d.parent.ID, d.waitID, string(code), message); err != nil {
+	if err := resolveSubagentWaitError(d.ctx, d.q, d.parent.ID, d.waitID, code, message); err != nil {
 		return domain.SubagentDispatched{}, nil, err
 	}
 	return domain.SubagentDispatched{}, &domain.SubagentRejection{
-		WaitID: d.waitID, PendingID: d.pending.ID, Kind: d.pending.Kind, Name: d.pending.Name,
-		Code: code, Message: message,
+		WaitID: d.waitID, PendingID: d.pending.ID, Kind: d.pending.Kind,
+		Code: code,
 	}, nil
 }
 
@@ -135,9 +141,17 @@ func ensureSubagentTreeLocked(ctx context.Context, q *db.Queries, tenantID strin
 	} else if root.CreatedAt.Valid {
 		deadline = root.CreatedAt.Time.Add(limits.MaxDuration)
 	}
+	// Protect a fair share for the root's own usage among the root and its
+	// maximum concurrent children. The share is released at root settlement;
+	// children can never reserve it away.
+	rootReservation := limitTokens / int64(limits.MaxFanout+1)
+	if rootReservation < 0 {
+		rootReservation = 0
+	}
 	if _, err := q.EnsureSubagentTree(ctx, db.EnsureSubagentTreeParams{
 		RootRequestID: rootID, TenantID: tenantID, LimitTokens: limitTokens,
-		DeadlineAt: pgtype.Timestamptz{Time: deadline, Valid: !deadline.IsZero()},
+		RootReserved: rootReservation,
+		DeadlineAt:   pgtype.Timestamptz{Time: deadline, Valid: !deadline.IsZero()},
 	}); err != nil {
 		return db.GetSubagentTreeForUpdateRow{}, fmt.Errorf("ensure subagent tree %s: %w", rootID, err)
 	}
@@ -215,10 +229,13 @@ func (d *subagentDispatcher) reserveTreeBudget(rootID uuid.UUID) (int64, time.Ti
 func (d *subagentDispatcher) resolveTargetBinding(targetAgentID uuid.UUID) (uuid.UUID, string, error) {
 	targetAgent, err := d.q.GetAgent(d.ctx, db.GetAgentParams{TenantID: d.parent.TenantID, ID: targetAgentID})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, "", fmt.Errorf("%w: target agent %s was deleted", domain.ErrSubagentTargetUnavailable, targetAgentID)
+		}
 		return uuid.Nil, "", fmt.Errorf("subagent target agent %s is unavailable: %w", targetAgentID, err)
 	}
 	if !targetAgent.Enabled {
-		return uuid.Nil, "", fmt.Errorf("subagent target agent %s is disabled", targetAgentID)
+		return uuid.Nil, "", fmt.Errorf("%w: target agent %s is disabled", domain.ErrSubagentTargetUnavailable, targetAgentID)
 	}
 	if targetAgent.IsolationPolicy == "dedicated" {
 		return d.resolveDedicatedBinding(targetAgentID)
@@ -227,10 +244,13 @@ func (d *subagentDispatcher) resolveTargetBinding(targetAgentID uuid.UUID) (uuid
 		TenantID: d.parent.TenantID, AgentID: targetAgentID,
 	})
 	if bindingErr != nil {
+		if errors.Is(bindingErr, pgx.ErrNoRows) {
+			return uuid.Nil, "", fmt.Errorf("%w: target agent %s binding is missing", domain.ErrSubagentTargetUnavailable, targetAgentID)
+		}
 		return uuid.Nil, "", fmt.Errorf("subagent target agent %s binding is unavailable: %w", targetAgentID, bindingErr)
 	}
 	if bindingRow.TenantID != d.parent.TenantID || bindingRow.AgentID != targetAgentID {
-		return uuid.Nil, "", fmt.Errorf("subagent target agent %s binding does not match tenant/agent", targetAgentID)
+		return uuid.Nil, "", fmt.Errorf("%w: target agent %s binding does not match tenant/agent", domain.ErrSubagentTargetUnavailable, targetAgentID)
 	}
 	return bindingRow.ID, bindingRow.HarnessID, nil
 }
@@ -241,23 +261,26 @@ func (d *subagentDispatcher) resolveDedicatedBinding(targetAgentID uuid.UUID) (u
 	})
 	if bindingErr != nil {
 		if errors.Is(bindingErr, pgx.ErrNoRows) {
-			return uuid.Nil, "", fmt.Errorf("subagent target agent %s aggregate %s is not provisioned",
-				targetAgentID, d.parent.AggregateID)
+			return uuid.Nil, "", fmt.Errorf("%w: target agent %s aggregate %s is not provisioned",
+				domain.ErrSubagentTargetUnavailable, targetAgentID, d.parent.AggregateID)
 		}
 		return uuid.Nil, "", fmt.Errorf("load subagent aggregate binding for agent %s aggregate %s: %w",
 			targetAgentID, d.parent.AggregateID, bindingErr)
 	}
 	if !activeBinding.Valid {
-		return uuid.Nil, "", fmt.Errorf("subagent target agent %s aggregate %s is not provisioned",
-			targetAgentID, d.parent.AggregateID)
+		return uuid.Nil, "", fmt.Errorf("%w: target agent %s aggregate %s is not provisioned",
+			domain.ErrSubagentTargetUnavailable, targetAgentID, d.parent.AggregateID)
 	}
 	bindingRow, err := d.q.GetBinding(d.ctx, activeBinding.UUID)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, "", fmt.Errorf("%w: target agent %s aggregate binding is missing", domain.ErrSubagentTargetUnavailable, targetAgentID)
+		}
 		return uuid.Nil, "", fmt.Errorf("load subagent aggregate binding row %s: %w", activeBinding.UUID, err)
 	}
 	if bindingRow.TenantID != d.parent.TenantID || bindingRow.AgentID != targetAgentID ||
 		!bindingRow.AggregateID.Valid || bindingRow.AggregateID.String != d.parent.AggregateID {
-		return uuid.Nil, "", fmt.Errorf("subagent target agent %s aggregate binding is stale", targetAgentID)
+		return uuid.Nil, "", fmt.Errorf("%w: target agent %s aggregate binding is stale", domain.ErrSubagentTargetUnavailable, targetAgentID)
 	}
 	return bindingRow.ID, bindingRow.HarnessID, nil
 }
@@ -356,8 +379,8 @@ func (d *subagentDispatcher) insertChild(args domain.CallAgentArguments, targetA
 	}, nil, nil
 }
 
-func resolveSubagentWaitError(ctx context.Context, q *db.Queries, requestUUID, waitID uuid.UUID, code, message string) error {
-	payload, err := json.Marshal(map[string]string{"code": code, "message": message})
+func resolveSubagentWaitError(ctx context.Context, q *db.Queries, requestUUID, waitID uuid.UUID, code domain.SubagentCode, message string) error {
+	payload, err := json.Marshal(map[string]string{"code": string(code), "message": message})
 	if err != nil {
 		return fmt.Errorf("marshal subagent error resolution for wait %s: %w", waitID, err)
 	}

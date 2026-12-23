@@ -47,7 +47,14 @@ func SubagentCodes() []string {
 	}
 }
 
-var ErrInvalidCallAgentArguments = errors.New("invalid call_agent arguments")
+var (
+	ErrInvalidCallAgentArguments = errors.New("invalid call_agent arguments")
+	// ErrSubagentTargetUnavailable marks a retryable target-resolution
+	// failure (deleted/disabled target Agent, missing binding, or dedicated
+	// aggregate not provisioned). The subagent wait stays open so its
+	// deadline applies and later observations can retry dispatch.
+	ErrSubagentTargetUnavailable = errors.New("subagent target unavailable")
+)
 
 // SubagentLimits are the configured bounds for the subagent call tree. They
 // are inherited implicitly through request lineage and the persisted budget
@@ -221,48 +228,9 @@ func ValidateResultArtifacts(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	refs := make([]ArtifactRef, 0, len(items))
 	for index, rawItem := range items {
-		var wire struct {
-			URI       *string `json:"uri"`
-			MediaType *string `json:"mediaType"`
-			Name      *string `json:"name"`
-			Size      *int64  `json:"size"`
-			Digest    *string `json:"digest"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(rawItem))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&wire); err != nil {
-			return nil, fmt.Errorf("artifacts[%d] is invalid: %v", index, err)
-		}
-		var trailing any
-		if err := decoder.Decode(&trailing); err != io.EOF {
-			return nil, fmt.Errorf("artifacts[%d] has trailing JSON", index)
-		}
-		if wire.URI == nil || *wire.URI == "" {
-			return nil, fmt.Errorf("artifacts[%d].uri must be a non-empty string", index)
-		}
-		if wire.Size != nil && *wire.Size < 0 {
-			return nil, fmt.Errorf("artifacts[%d].size must be non-negative", index)
-		}
-		ref := ArtifactRef{URI: *wire.URI}
-		if wire.MediaType != nil {
-			ref.MediaType = *wire.MediaType
-		}
-		if wire.Name != nil {
-			ref.Name = *wire.Name
-		}
-		if wire.Size != nil {
-			value := *wire.Size
-			ref.Size = &value
-		}
-		if wire.Digest != nil {
-			ref.Digest = *wire.Digest
-		}
-		serialized, err := json.Marshal(ref)
+		ref, err := validateResultArtifact(rawItem)
 		if err != nil {
-			return nil, fmt.Errorf("artifacts[%d] is not serializable", index)
-		}
-		if len(serialized) > MaxArtifactRefBytes {
-			return nil, fmt.Errorf("artifacts[%d] exceeds %d bytes", index, MaxArtifactRefBytes)
+			return nil, fmt.Errorf("artifacts[%d]: %w", index, err)
 		}
 		refs = append(refs, ref)
 	}
@@ -271,6 +239,114 @@ func ValidateResultArtifacts(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("normalize artifacts: %v", err)
 	}
 	return normalized, nil
+}
+
+func validateResultArtifact(rawItem json.RawMessage) (ArtifactRef, error) {
+	var wire struct {
+		URI       *string `json:"uri"`
+		MediaType *string `json:"mediaType"`
+		Name      *string `json:"name"`
+		Size      *int64  `json:"size"`
+		Digest    *string `json:"digest"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(rawItem))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return ArtifactRef{}, fmt.Errorf("is invalid: %v", err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return ArtifactRef{}, fmt.Errorf("has trailing JSON")
+	}
+	if wire.URI == nil || *wire.URI == "" {
+		return ArtifactRef{}, fmt.Errorf("uri must be a non-empty string")
+	}
+	if wire.Size != nil && *wire.Size < 0 {
+		return ArtifactRef{}, fmt.Errorf("size must be non-negative")
+	}
+	ref := ArtifactRef{URI: *wire.URI}
+	if wire.MediaType != nil {
+		ref.MediaType = *wire.MediaType
+	}
+	if wire.Name != nil {
+		ref.Name = *wire.Name
+	}
+	if wire.Size != nil {
+		value := *wire.Size
+		ref.Size = &value
+	}
+	if wire.Digest != nil {
+		ref.Digest = *wire.Digest
+	}
+	serialized, err := json.Marshal(ref)
+	if err != nil {
+		return ArtifactRef{}, fmt.Errorf("is not serializable")
+	}
+	if len(serialized) > MaxArtifactRefBytes {
+		return ArtifactRef{}, fmt.Errorf("exceeds %d bytes", MaxArtifactRefBytes)
+	}
+	return ref, nil
+}
+
+// SanitizeResultArtifacts applies the same §7.2 shape/bounds as
+// ValidateResultArtifacts per item, but drops invalid entries instead of
+// failing the whole result. Settlement must never retry forever because a
+// child emitted an invalid optional artifacts list; the parent wait still
+// resolves as result with output/usage and the valid artifact subset (or no
+// artifacts when none survive).
+func SanitizeResultArtifacts(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil
+	}
+	refs := make([]ArtifactRef, 0, len(items))
+	for _, rawItem := range items {
+		if len(refs) >= MaxCallAgentArtifacts {
+			break
+		}
+		ref, err := validateResultArtifact(rawItem)
+		if err != nil {
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	normalized, err := json.Marshal(refs)
+	if err != nil {
+		return nil
+	}
+	return normalized
+}
+
+// TokenUsage sums reported inputTokens + outputTokens from a v2 §7.1 usage[]
+// document (terminal result or GET observation). Negative values are ignored
+// so malformed usage can never refund/erase already-charged tree budget.
+func TokenUsage(raw json.RawMessage) int64 {
+	var document struct {
+		Usage []struct {
+			InputTokens  int64 `json:"inputTokens"`
+			OutputTokens int64 `json:"outputTokens"`
+		} `json:"usage"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &document) != nil {
+		return 0
+	}
+	var total int64
+	for _, item := range document.Usage {
+		if item.InputTokens > 0 {
+			total += item.InputTokens
+		}
+		if item.OutputTokens > 0 {
+			total += item.OutputTokens
+		}
+	}
+	return total
 }
 
 // SubagentLineageError reports a parent_wait_id collision whose existing child
@@ -310,7 +386,5 @@ type SubagentRejection struct {
 	WaitID    uuid.UUID
 	PendingID string
 	Kind      string
-	Name      string
 	Code      SubagentCode
-	Message   string
 }

@@ -98,3 +98,35 @@ func TestValidateResultArtifactsBoundsAndShape(t *testing.T) {
 		}
 	}
 }
+func TestSanitizeResultArtifactsDropsInvalidEntries(t *testing.T) {
+	tooMany := `[` + strings.TrimSuffix(strings.Repeat(`{"uri":"s3://b/k"},`, MaxCallAgentArtifacts+1), ",") + `]`
+	large := `[{"uri":"s3://bucket/` + strings.Repeat("a", MaxArtifactRefBytes) + `"}]`
+	if got := SanitizeResultArtifacts(json.RawMessage(tooMany)); got == nil {
+		t.Fatal("too-many list should keep valid subset")
+	}
+	var refs []ArtifactRef
+	if err := json.Unmarshal(SanitizeResultArtifacts(json.RawMessage(tooMany)), &refs); err != nil ||
+		len(refs) != MaxCallAgentArtifacts {
+		t.Fatalf("too-many sanitized len=%d err=%v", len(refs), err)
+	}
+	for _, raw := range []string{large, `[{"uri":""}]`, `[{"uri":"s3://b/k","unknown":true}]`, `{}`, `null`, ``} {
+		if got := SanitizeResultArtifacts(json.RawMessage(raw)); len(got) != 0 {
+			t.Fatalf("raw %q sanitized to %s, want empty", raw, got)
+		}
+	}
+	mixed := `[{"uri":"s3://bucket/ok","name":"ok"},{"uri":""},` + large[1:len(large)-1] + `]`
+	got := SanitizeResultArtifacts(json.RawMessage(mixed))
+	if err := json.Unmarshal(got, &refs); err != nil || len(refs) != 1 || refs[0].URI != "s3://bucket/ok" {
+		t.Fatalf("mixed sanitized = %s err=%v", got, err)
+	}
+}
+
+func TestTokenUsageIgnoresNegativeValues(t *testing.T) {
+	raw := json.RawMessage(`{"usage":[{"model":"m","inputTokens":10,"outputTokens":5},{"model":"n","inputTokens":-100,"outputTokens":0}]}`)
+	if got := TokenUsage(raw); got != 15 {
+		t.Fatalf("TokenUsage = %d, want 15", got)
+	}
+	if got := TokenUsage(json.RawMessage(`{}`)); got != 0 {
+		t.Fatalf("empty TokenUsage = %d, want 0", got)
+	}
+}

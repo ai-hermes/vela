@@ -43,8 +43,8 @@ func TestReconcilerSubagentAuditAndMetricsAreSafe(t *testing.T) {
 			WaitID: waitID, PendingID: "p1", ChildRequestID: childID, TargetAgentID: targetID,
 		}},
 		Rejected: []domain.SubagentRejection{{
-			WaitID: uuid.New(), PendingID: "p2", Kind: "subagent_call", Name: "call_agent",
-			Code: domain.SubagentCodeForbidden, Message: "subagent alias is not allowed",
+			WaitID: uuid.New(), PendingID: "p2", Kind: "subagent_call",
+			Code: domain.SubagentCodeForbidden,
 		}},
 	}}
 	var buffer bytes.Buffer

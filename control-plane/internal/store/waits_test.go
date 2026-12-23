@@ -80,16 +80,73 @@ func TestParentWaitResolutionResultPayloadShapes(t *testing.T) {
 	}
 }
 
-func TestParentWaitResolutionRejectsInvalidArtifactBounds(t *testing.T) {
+func TestParentWaitResolutionDropsInvalidArtifacts(t *testing.T) {
 	request := db.GetRequestForWaitUpdateRow{}
 	tooMany := `[` + strings.TrimSuffix(strings.Repeat(`{"uri":"s3://b/k"},`, domain.MaxCallAgentArtifacts+1), ",") + `]`
 	large := `[{"uri":"s3://bucket/` + strings.Repeat("a", domain.MaxArtifactRefBytes) + `"}]`
-	for _, artifacts := range []string{tooMany, large, `[{"uri":""}]`} {
+	for _, artifacts := range []string{large, `[{"uri":""}]`, `[{"uri":"s3://b/k","unknown":true}]`, `{}`} {
 		result := `{"status":"done","answer":"x","artifacts":` + artifacts + `}`
-		if _, _, err := parentWaitResolution(domain.SettleRequestInput{
+		kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
 			Status: "completed", Result: json.RawMessage(result),
-		}, request); err == nil {
-			t.Fatalf("artifacts %q accepted, want validation error", artifacts)
+		}, request)
+		if err != nil {
+			t.Fatalf("artifacts %q failed settlement: %v", artifacts, err)
 		}
+		if kind != "result" {
+			t.Fatalf("kind = %q, want result", kind)
+		}
+		var payload struct {
+			Output    string          `json:"output"`
+			Artifacts json.RawMessage `json:"artifacts"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Output != "x" {
+			t.Fatalf("output = %q, want x", payload.Output)
+		}
+		if len(payload.Artifacts) != 0 {
+			t.Fatalf("invalid artifacts %q leaked into result: %s", artifacts, payload.Artifacts)
+		}
+	}
+
+	// An over-long list is capped to the §7.2 maximum of 64 valid entries.
+	kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
+		Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"many","artifacts":` + tooMany + `}`),
+	}, request)
+	if err != nil || kind != "result" {
+		t.Fatalf("too-many artifacts kind=%q err=%v", kind, err)
+	}
+	var manyPayload struct {
+		Artifacts []struct {
+			URI string `json:"uri"`
+		} `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &manyPayload); err != nil || len(manyPayload.Artifacts) != domain.MaxCallAgentArtifacts {
+		t.Fatalf("too-many payload artifacts=%d err=%v", len(manyPayload.Artifacts), err)
+	}
+
+	// Mixed valid and invalid entries keep only the valid subset.
+	mixed := `[{"uri":"s3://bucket/ok.txt","name":"ok.txt","size":3},{"uri":""},` +
+		`{"uri":"s3://bucket/bad","unknown":true},` + large[1:len(large)-1] + `]`
+	kind, raw, err = parentWaitResolution(domain.SettleRequestInput{
+		Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"mixed","usage":[{"model":"m","inputTokens":1,"outputTokens":2}],"artifacts":` + mixed + `}`),
+	}, request)
+	if err != nil || kind != "result" {
+		t.Fatalf("mixed artifacts kind=%q err=%v", kind, err)
+	}
+	var payload struct {
+		Output    string `json:"output"`
+		Artifacts []struct {
+			URI string `json:"uri"`
+		} `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Output != "mixed" || len(payload.Artifacts) != 1 || payload.Artifacts[0].URI != "s3://bucket/ok.txt" {
+		t.Fatalf("mixed payload = %s", raw)
 	}
 }

@@ -90,8 +90,9 @@ func (q *Queries) LockSubagentRoot(ctx context.Context, arg LockSubagentRootPara
 
 const ensureSubagentTree = `-- name: EnsureSubagentTree :execrows
 INSERT INTO vela.subagent_call_trees
-    (root_request_id, tenant_id, limit_tokens, deadline_at)
-VALUES ($1, $2, $3, $4)
+    (root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
+     root_reserved_tokens, deadline_at)
+VALUES ($1, $2, $3, 0, $4, $4, $5)
 ON CONFLICT (root_request_id) DO NOTHING
 `
 
@@ -99,12 +100,13 @@ type EnsureSubagentTreeParams struct {
 	RootRequestID uuid.UUID          `json:"root_request_id"`
 	TenantID      string             `json:"tenant_id"`
 	LimitTokens   int64              `json:"limit_tokens"`
+	RootReserved  int64              `json:"root_reserved"`
 	DeadlineAt    pgtype.Timestamptz `json:"deadline_at"`
 }
 
 func (q *Queries) EnsureSubagentTree(ctx context.Context, arg EnsureSubagentTreeParams) (int64, error) {
 	result, err := q.db.Exec(ctx, ensureSubagentTree,
-		arg.RootRequestID, arg.TenantID, arg.LimitTokens, arg.DeadlineAt)
+		arg.RootRequestID, arg.TenantID, arg.LimitTokens, arg.RootReserved, arg.DeadlineAt)
 	if err != nil {
 		return 0, err
 	}
@@ -112,7 +114,8 @@ func (q *Queries) EnsureSubagentTree(ctx context.Context, arg EnsureSubagentTree
 }
 
 const getSubagentTreeForUpdate = `-- name: GetSubagentTreeForUpdate :one
-SELECT root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens, deadline_at
+SELECT root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
+       root_reserved_tokens, root_charged_tokens, deadline_at
 FROM vela.subagent_call_trees
 WHERE root_request_id = $1 AND tenant_id = $2
 FOR UPDATE
@@ -124,12 +127,14 @@ type GetSubagentTreeForUpdateParams struct {
 }
 
 type GetSubagentTreeForUpdateRow struct {
-	RootRequestID  uuid.UUID          `json:"root_request_id"`
-	TenantID       string             `json:"tenant_id"`
-	LimitTokens    int64              `json:"limit_tokens"`
-	UsedTokens     int64              `json:"used_tokens"`
-	ReservedTokens int64              `json:"reserved_tokens"`
-	DeadlineAt     pgtype.Timestamptz `json:"deadline_at"`
+	RootRequestID      uuid.UUID          `json:"root_request_id"`
+	TenantID           string             `json:"tenant_id"`
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
 }
 
 func (q *Queries) GetSubagentTreeForUpdate(ctx context.Context, arg GetSubagentTreeForUpdateParams) (GetSubagentTreeForUpdateRow, error) {
@@ -141,6 +146,8 @@ func (q *Queries) GetSubagentTreeForUpdate(ctx context.Context, arg GetSubagentT
 		&i.LimitTokens,
 		&i.UsedTokens,
 		&i.ReservedTokens,
+		&i.RootReservedTokens,
+		&i.RootChargedTokens,
 		&i.DeadlineAt,
 	)
 	return i, err
@@ -151,7 +158,8 @@ UPDATE vela.subagent_call_trees
 SET reserved_tokens = reserved_tokens + $2::bigint,
     updated_at = clock_timestamp()
 WHERE root_request_id = $1 AND tenant_id = $3
-RETURNING limit_tokens, used_tokens, reserved_tokens, deadline_at
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at
 `
 
 type ReserveSubagentTreeBudgetParams struct {
@@ -161,26 +169,31 @@ type ReserveSubagentTreeBudgetParams struct {
 }
 
 type ReserveSubagentTreeBudgetRow struct {
-	LimitTokens    int64              `json:"limit_tokens"`
-	UsedTokens     int64              `json:"used_tokens"`
-	ReservedTokens int64              `json:"reserved_tokens"`
-	DeadlineAt     pgtype.Timestamptz `json:"deadline_at"`
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
 }
 
 func (q *Queries) ReserveSubagentTreeBudget(ctx context.Context, arg ReserveSubagentTreeBudgetParams) (ReserveSubagentTreeBudgetRow, error) {
 	row := q.db.QueryRow(ctx, reserveSubagentTreeBudget, arg.RootRequestID, arg.Reservation, arg.TenantID)
 	var i ReserveSubagentTreeBudgetRow
-	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens, &i.DeadlineAt)
+	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens,
+		&i.RootReservedTokens, &i.RootChargedTokens, &i.DeadlineAt)
 	return i, err
 }
 
 const settleSubagentTreeUsage = `-- name: SettleSubagentTreeUsage :one
 UPDATE vela.subagent_call_trees
-SET reserved_tokens = GREATEST(0, reserved_tokens - $2::bigint),
+SET reserved_tokens = reserved_tokens - $2::bigint,
     used_tokens = used_tokens + $3::bigint,
     updated_at = clock_timestamp()
 WHERE root_request_id = $1 AND tenant_id = $4
-RETURNING limit_tokens, used_tokens, reserved_tokens, deadline_at
+  AND reserved_tokens >= $2::bigint
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at
 `
 
 type SettleSubagentTreeUsageParams struct {
@@ -191,18 +204,137 @@ type SettleSubagentTreeUsageParams struct {
 }
 
 type SettleSubagentTreeUsageRow struct {
-	LimitTokens    int64              `json:"limit_tokens"`
-	UsedTokens     int64              `json:"used_tokens"`
-	ReservedTokens int64              `json:"reserved_tokens"`
-	DeadlineAt     pgtype.Timestamptz `json:"deadline_at"`
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
 }
 
 func (q *Queries) SettleSubagentTreeUsage(ctx context.Context, arg SettleSubagentTreeUsageParams) (SettleSubagentTreeUsageRow, error) {
 	row := q.db.QueryRow(ctx, settleSubagentTreeUsage,
 		arg.RootRequestID, arg.Reserved, arg.Tokens, arg.TenantID)
 	var i SettleSubagentTreeUsageRow
-	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens, &i.DeadlineAt)
+	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens,
+		&i.RootReservedTokens, &i.RootChargedTokens, &i.DeadlineAt)
 	return i, err
+}
+
+const settleSubagentRootUsage = `-- name: SettleSubagentRootUsage :one
+UPDATE vela.subagent_call_trees
+SET reserved_tokens = reserved_tokens - root_reserved_tokens,
+    root_reserved_tokens = 0,
+    used_tokens = used_tokens + $2::bigint,
+    root_charged_tokens = root_charged_tokens + $2::bigint,
+    updated_at = clock_timestamp()
+WHERE root_request_id = $1 AND tenant_id = $3
+  AND reserved_tokens >= root_reserved_tokens
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at
+`
+
+type SettleSubagentRootUsageParams struct {
+	RootRequestID uuid.UUID `json:"root_request_id"`
+	Tokens        int64     `json:"tokens"`
+	TenantID      string    `json:"tenant_id"`
+}
+
+type SettleSubagentRootUsageRow struct {
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
+}
+
+func (q *Queries) SettleSubagentRootUsage(ctx context.Context, arg SettleSubagentRootUsageParams) (SettleSubagentRootUsageRow, error) {
+	row := q.db.QueryRow(ctx, settleSubagentRootUsage, arg.RootRequestID, arg.Tokens, arg.TenantID)
+	var i SettleSubagentRootUsageRow
+	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens,
+		&i.RootReservedTokens, &i.RootChargedTokens, &i.DeadlineAt)
+	return i, err
+}
+
+const chargeSubagentRootUsage = `-- name: ChargeSubagentRootUsage :one
+UPDATE vela.subagent_call_trees
+SET used_tokens = used_tokens + $2::bigint,
+    root_charged_tokens = root_charged_tokens + $2::bigint,
+    updated_at = clock_timestamp()
+WHERE root_request_id = $1 AND tenant_id = $3
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at
+`
+
+type ChargeSubagentRootUsageParams struct {
+	RootRequestID uuid.UUID `json:"root_request_id"`
+	Tokens        int64     `json:"tokens"`
+	TenantID      string    `json:"tenant_id"`
+}
+
+type ChargeSubagentRootUsageRow struct {
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
+}
+
+func (q *Queries) ChargeSubagentRootUsage(ctx context.Context, arg ChargeSubagentRootUsageParams) (ChargeSubagentRootUsageRow, error) {
+	row := q.db.QueryRow(ctx, chargeSubagentRootUsage, arg.RootRequestID, arg.Tokens, arg.TenantID)
+	var i ChargeSubagentRootUsageRow
+	err := row.Scan(&i.LimitTokens, &i.UsedTokens, &i.ReservedTokens,
+		&i.RootReservedTokens, &i.RootChargedTokens, &i.DeadlineAt)
+	return i, err
+}
+
+const cancelActiveSubagentRequests = `-- name: CancelActiveSubagentRequests :execrows
+WITH RECURSIVE ancestors AS (
+    SELECT parent_request_id AS id
+    FROM vela.agent_requests
+    WHERE id = $3::uuid AND parent_request_id IS NOT NULL
+    UNION
+    SELECT r.parent_request_id
+    FROM vela.agent_requests r
+    JOIN ancestors a ON r.id = a.id
+    WHERE r.parent_request_id IS NOT NULL
+),
+due AS (
+    SELECT r.id
+    FROM vela.agent_requests r
+    WHERE r.tenant_id = $1
+      AND r.root_request_id = $2
+      AND r.origin = 'subagent'
+      AND r.status IN ('queued', 'admitted')
+      AND r.cancel_requested_at IS NULL
+      AND r.id <> $3::uuid
+      AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = r.id)
+    ORDER BY r.id
+    FOR UPDATE OF r SKIP LOCKED
+)
+UPDATE vela.agent_requests r
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = 'subagent_budget_exceeded',
+    updated_at = clock_timestamp()
+FROM due
+WHERE r.id = due.id
+`
+
+type CancelActiveSubagentRequestsParams struct {
+	TenantID      string    `json:"tenant_id"`
+	RootRequestID uuid.UUID `json:"root_request_id"`
+	ExcludeID     uuid.UUID `json:"exclude_id"`
+}
+
+func (q *Queries) CancelActiveSubagentRequests(ctx context.Context, arg CancelActiveSubagentRequestsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelActiveSubagentRequests,
+		arg.TenantID, arg.RootRequestID, arg.ExcludeID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const cancelExpiredSubagentRequests = `-- name: CancelExpiredSubagentRequests :execrows

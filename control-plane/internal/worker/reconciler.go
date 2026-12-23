@@ -308,6 +308,7 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		RequestID: request.ID, SubmissionID: *request.ActorSubmissionID,
 		IssuedAt: request.IssuedAt, RuntimeState: runtimeState,
 		PendingInputs: view.PendingInputs,
+		UsageTokens:   domain.TokenUsage(raw),
 	})
 	if err != nil {
 		var lineageErr *domain.SubagentLineageError

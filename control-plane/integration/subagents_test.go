@@ -1091,25 +1091,30 @@ func TestSubagentDedicatedBindingDBErrorPropagates(t *testing.T) {
 	}
 	restored = true
 
-	// Without a provisioned aggregate binding the dispatch fails as a
-	// retryable internal error: observation rolls back (no wait/child) and the
-	// reconciler retries instead of permanently resolving forbidden.
+	// Without a provisioned aggregate binding the target is transiently
+	// unavailable: the observation commits the wait open (no child, no budget
+	// reservation) so its deadline applies and later observations retry.
 	issued = dbClock(t, ctx, conn)
-	_, err = db.ObserveRequest(ctx, domain.RequestObservation{
-		RequestID: parent.ID, SubmissionID: 850, IssuedAt: issued, RuntimeState: "interrupted",
-		PendingInputs: []domain.PendingInput{subagentPending("p-dedicated-unprovisioned", "worker", "dedicated child")},
-	})
-	if err == nil || !strings.Contains(err.Error(), "is not provisioned") {
-		t.Fatalf("unprovisioned dedicated aggregate error = %v, want retryable not provisioned error", err)
+	unprovisioned := observeAt(t, ctx, db, conn, parent.ID, 850, issued,
+		subagentPending("p-dedicated-unprovisioned", "worker", "dedicated child"))
+	if len(unprovisioned.Opened) != 1 || len(unprovisioned.Dispatched) != 0 || len(unprovisioned.Rejected) != 0 {
+		t.Fatalf("unprovisioned observation = %+v", unprovisioned)
 	}
 	if err := conn.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1 AND pending_id='p-dedicated-unprovisioned'),
+		(SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1 AND pending_id='p-dedicated-unprovisioned' AND state='open' AND child_request_id IS NULL),
 		(SELECT count(*) FROM vela.agent_requests WHERE parent_request_id=$1 AND origin='subagent')`,
 		parent.ID).Scan(&waitCount, &childCount); err != nil {
 		t.Fatal(err)
 	}
-	if waitCount != 0 || childCount != 0 {
-		t.Fatalf("unprovisioned dedicated aggregate left wait=%d child=%d, want 0/0", waitCount, childCount)
+	if waitCount != 1 || childCount != 0 {
+		t.Fatalf("unprovisioned dedicated aggregate left wait=%d child=%d, want 1/0", waitCount, childCount)
+	}
+	var treeCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.subagent_call_trees WHERE root_request_id=$1`, parent.ID).Scan(&treeCount); err != nil {
+		t.Fatal(err)
+	}
+	if treeCount != 0 {
+		t.Fatalf("unprovisioned target leaked %d budget reservations", treeCount)
 	}
 }
 
@@ -1227,6 +1232,7 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 	limits := testSubagentLimits()
 	limits.MaxTokens = 1000
 	limits.MaxDuration = 30 * time.Minute
+	rootReserved := limits.MaxTokens / int64(limits.MaxFanout+1)
 	limited := openSubagentStore(t, ctx, limits)
 
 	// Root requests carry the DB-clock tree limit and deadline.
@@ -1291,8 +1297,8 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		t.Fatalf("child deadline = %v, want root deadline %v", child1.BudgetDeadlineAt.Time, rootDeadline)
 	}
 	limit, used, reserved, _ := loadSubagentTree(t, ctx, conn, parent.ID)
-	if limit != 1000 || used != 0 || reserved != child1.BudgetTokens.Int64 {
-		t.Fatalf("ledger after reserve = limit %d used %d reserved %d", limit, used, reserved)
+	if limit != 1000 || used != 0 || reserved != child1.BudgetTokens.Int64+rootReserved {
+		t.Fatalf("ledger after reserve = limit %d used %d reserved %d (root share %d)", limit, used, reserved, rootReserved)
 	}
 
 	// Settling child1 charges reported usage, releases its reservation and
@@ -1309,8 +1315,8 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		t.Fatalf("budgeted child result wait = %+v", parentWait)
 	}
 	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
-	if used != 100 || reserved != 0 {
-		t.Fatalf("ledger after child usage = used %d reserved %d, want 100/0", used, reserved)
+	if used != 100 || reserved != rootReserved {
+		t.Fatalf("ledger after child usage = used %d reserved %d, want 100/%d", used, reserved, rootReserved)
 	}
 
 	// Next child reservation reflects remaining tree budget (fair share).
@@ -1318,7 +1324,7 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		subagentPending("p-budget-remaining", "worker", "use remaining"))
 	wait2 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-budget-remaining")
 	child2 := loadSubagentChild(t, ctx, conn, wait2.ChildRequestID.UUID)
-	expectedReservation := (int64(1000) - 100) / int64(limits.MaxFanout)
+	expectedReservation := (int64(1000) - 100 - rootReserved) / int64(limits.MaxFanout)
 	if !child2.BudgetTokens.Valid || child2.BudgetTokens.Int64 != expectedReservation {
 		t.Fatalf("second child reservation = %+v, want %d", child2.BudgetTokens, expectedReservation)
 	}
@@ -1333,8 +1339,8 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
-	if used != 115 || reserved != 0 {
-		t.Fatalf("ledger after failed child usage = used %d reserved %d, want 115/0", used, reserved)
+	if used != 115 || reserved != rootReserved {
+		t.Fatalf("ledger after failed child usage = used %d reserved %d, want 115/%d", used, reserved, rootReserved)
 	}
 	// Cancelled child reported usage is also charged.
 	observePending(t, ctx, limited, conn, parent.ID, 900,
@@ -1354,8 +1360,8 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
-	if used != 120 || reserved != 0 {
-		t.Fatalf("ledger after cancelled child usage = used %d reserved %d, want 120/0", used, reserved)
+	if used != 120 || reserved != rootReserved {
+		t.Fatalf("ledger after cancelled child usage = used %d reserved %d, want 120/%d", used, reserved, rootReserved)
 	}
 	// Root's own reported usage shares the same ledger.
 	if err := limited.SettleRequest(ctx, domain.SettleRequestInput{
@@ -1406,8 +1412,9 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 		t.Fatalf("over-budget payload = %s err=%v", overParentWait.Resolution, err)
 	}
 	_, overUsed, overReserved, _ := loadSubagentTree(t, ctx, conn, overParent.ID)
-	if overUsed != 150 || overReserved != 0 {
-		t.Fatalf("overrun ledger = used %d reserved %d, want 150/0", overUsed, overReserved)
+	overRootReserved := int64(50) / int64(limits.MaxFanout+1)
+	if overUsed != 150 || overReserved != overRootReserved {
+		t.Fatalf("overrun ledger = used %d reserved %d, want 150/%d", overUsed, overReserved, overRootReserved)
 	}
 	observePending(t, ctx, limited, conn, overParent.ID, 910,
 		subagentPending("p-budget-after-overrun", "worker", "blocked"))
@@ -1487,6 +1494,7 @@ func TestSubagentConcurrentSiblingsShareTreeBudget(t *testing.T) {
 	limits.MaxTokens = 100
 	limits.MaxFanout = 8
 	limits.MaxCalls = 32
+	rootReserved := limits.MaxTokens / int64(limits.MaxFanout+1)
 	limited := openSubagentStore(t, ctx, limits)
 	parent := createSubagentParent(t, ctx, limited, conn, agentA.Agent.ID, "concurrent-budget-parent", "default", 950)
 
@@ -1557,8 +1565,9 @@ func TestSubagentConcurrentSiblingsShareTreeBudget(t *testing.T) {
 		t.Fatalf("concurrent sibling reservations = %d exceed tree limit %d", totalReserved, limits.MaxTokens)
 	}
 	limit, used, reserved, _ := loadSubagentTree(t, ctx, conn, parent.ID)
-	if limit != limits.MaxTokens || used != 0 || reserved != totalReserved || used+reserved > limit {
-		t.Fatalf("concurrent ledger = limit %d used %d reserved %d (total reserved %d)", limit, used, reserved, totalReserved)
+	if limit != limits.MaxTokens || used != 0 || reserved != totalReserved+rootReserved || used+reserved > limit {
+		t.Fatalf("concurrent ledger = limit %d used %d reserved %d (total child reserved %d root share %d)",
+			limit, used, reserved, totalReserved, rootReserved)
 	}
 
 	// Settle every sibling with usage equal to its reservation; total charged
@@ -1584,9 +1593,22 @@ func TestSubagentConcurrentSiblingsShareTreeBudget(t *testing.T) {
 		}
 	}
 	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
-	if used != totalReserved || reserved != 0 || used > limit {
-		t.Fatalf("after concurrent settlement ledger = limit %d used %d reserved %d (want used %d)",
-			limit, used, reserved, totalReserved)
+	if used != totalReserved || reserved != rootReserved || used+reserved > limit {
+		t.Fatalf("after concurrent settlement ledger = limit %d used %d reserved %d (want used %d root share %d)",
+			limit, used, reserved, totalReserved, rootReserved)
+	}
+	// Root settlement releases its fair-share reservation and charges the
+	// root's own reported usage on the same shared ledger.
+	if err := limited.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: parent.ID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"root","usage":[{"model":"m","inputTokens":3,"outputTokens":2}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
+	if used != totalReserved+5 || reserved != 0 || used > limit {
+		t.Fatalf("after root settlement ledger = limit %d used %d reserved %d (want used %d)",
+			limit, used, reserved, totalReserved+5)
 	}
 }
 
@@ -1646,5 +1668,348 @@ func TestSubagentUnrelatedUniqueViolationIsNotRetriedAsRequestIDCollision(t *tes
 	}
 	if waitCount != 0 || childCount != 0 {
 		t.Fatalf("unrelated unique violation left wait=%d child=%d, want 0/0", waitCount, childCount)
+	}
+}
+
+func TestSubagentInvalidResultArtifactsSettleWithoutRollback(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-invalid-art-a")
+	agentB := register(t, server.URL, "integration", "subagent-invalid-art-b")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+
+	large := `{"uri":"s3://bucket/` + strings.Repeat("a", domain.MaxArtifactRefBytes) + `"}`
+	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "invalid-artifacts-parent", "default", 960)
+	observePending(t, ctx, db, conn, parent.ID, 960,
+		subagentPending("p-invalid-artifacts", "worker", "produce artifacts"))
+	wait := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-invalid-artifacts")
+	childID := wait.ChildRequestID.UUID
+	admitSubagentChild(t, ctx, conn, childID, 961)
+	result := `{"status":"done","answer":"ok","usage":[{"model":"m","inputTokens":7,"outputTokens":3}],"artifacts":[` +
+		`{"uri":"s3://bucket/valid.txt","name":"valid.txt","size":3},` +
+		`{"uri":""},{"uri":"s3://bucket/unknown","unknown":true},` + large + `]}`
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: childID, Status: "completed", Result: json.RawMessage(result),
+	}); err != nil {
+		t.Fatalf("settle completed child with invalid artifacts failed: %v", err)
+	}
+	if child := loadSubagentChild(t, ctx, conn, childID); child.Status != "completed" {
+		t.Fatalf("child status = %q, want completed", child.Status)
+	}
+	parentWait := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-invalid-artifacts")
+	if parentWait.State != "resolved" || !parentWait.ResolutionKind.Valid || parentWait.ResolutionKind.String != "result" {
+		t.Fatalf("parent wait after invalid artifacts = %+v", parentWait)
+	}
+	var payload struct {
+		Output    string          `json:"output"`
+		Usage     json.RawMessage `json:"usage"`
+		Artifacts []struct {
+			URI string `json:"uri"`
+		} `json:"artifacts"`
+	}
+	if err := json.Unmarshal(parentWait.Resolution, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Output != "ok" || len(payload.Usage) == 0 || len(payload.Artifacts) != 1 ||
+		payload.Artifacts[0].URI != "s3://bucket/valid.txt" {
+		t.Fatalf("parent result payload = %s", parentWait.Resolution)
+	}
+
+	// A result whose artifacts are all invalid still resolves as result with
+	// output/usage and no artifacts field.
+	parentAllBad := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "invalid-artifacts-all-bad", "default", 962)
+	observePending(t, ctx, db, conn, parentAllBad.ID, 962,
+		subagentPending("p-all-bad-artifacts", "worker", "bad artifacts"))
+	badWait := loadSubagentWaitByPending(t, ctx, conn, parentAllBad.ID, "p-all-bad-artifacts")
+	admitSubagentChild(t, ctx, conn, badWait.ChildRequestID.UUID, 963)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: badWait.ChildRequestID.UUID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"still ok","usage":[{"model":"m","inputTokens":1,"outputTokens":1}],"artifacts":[{"uri":""},` + large + `]}`),
+	}); err != nil {
+		t.Fatalf("settle all-invalid-artifacts child failed: %v", err)
+	}
+	badParentWait := loadSubagentWaitByPending(t, ctx, conn, parentAllBad.ID, "p-all-bad-artifacts")
+	if badParentWait.State != "resolved" || badParentWait.ResolutionKind.String != "result" {
+		t.Fatalf("all-bad-artifacts parent wait = %+v", badParentWait)
+	}
+	var badPayload struct {
+		Output    string          `json:"output"`
+		Usage     json.RawMessage `json:"usage"`
+		Artifacts json.RawMessage `json:"artifacts"`
+	}
+	if err := json.Unmarshal(badParentWait.Resolution, &badPayload); err != nil ||
+		badPayload.Output != "still ok" || len(badPayload.Usage) == 0 || len(badPayload.Artifacts) != 0 {
+		t.Fatalf("all-bad-artifacts payload = %s err=%v", badParentWait.Resolution, err)
+	}
+}
+
+func TestSubagentUnavailableTargetKeepsWaitOpenRetriesAndTimesOut(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-unavail-a")
+	agentB := register(t, server.URL, "integration", "subagent-unavail-b")
+	agentGone := register(t, server.URL, "integration", "subagent-unavail-gone")
+	dedicated := registerAgentWithPolicy(t, server.URL, "integration", "subagent-unavail-dedicated", "dedicated")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+
+	clarification := domain.PendingInput{
+		ID: "p-other", Kind: "clarification", Name: "ask",
+		Arguments: json.RawMessage(`{"question":"continue?"}`),
+	}
+
+	// Disabled target: wait persists open, other pending input still opens,
+	// and no budget reservation is leaked.
+	call(t, server.URL, "PATCH", "/admin/v1/tenants/integration/agents/"+agentB.Agent.ID.String(),
+		adminToken, map[string]any{"enabled": false}, 200, nil)
+	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "unavail-disabled-parent", "default", 970)
+	disabled := observePending(t, ctx, db, conn, parent.ID, 970,
+		subagentPending("p-disabled", "worker", "disabled target"), clarification)
+	if len(disabled.Opened) != 2 || len(disabled.Dispatched) != 0 || len(disabled.Rejected) != 0 {
+		t.Fatalf("disabled observation = %+v", disabled)
+	}
+	waitDisabled := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-disabled")
+	if waitDisabled.State != "open" || waitDisabled.ChildRequestID.Valid {
+		t.Fatalf("disabled target wait = %+v", waitDisabled)
+	}
+	if other := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-other"); other.State != "open" {
+		t.Fatalf("other pending wait = %+v", other)
+	}
+	if countSubagentChildren(t, ctx, conn, parent.ID) != 0 {
+		t.Fatal("disabled target created a child")
+	}
+	var treeCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.subagent_call_trees WHERE root_request_id=$1`, parent.ID).
+		Scan(&treeCount); err != nil || treeCount != 0 {
+		t.Fatalf("disabled target tree count=%d err=%v, want 0", treeCount, err)
+	}
+
+	// Target becomes available: the next observation retries the existing open
+	// wait and dispatches exactly one child.
+	call(t, server.URL, "PATCH", "/admin/v1/tenants/integration/agents/"+agentB.Agent.ID.String(),
+		adminToken, map[string]any{"enabled": true}, 200, nil)
+	recovered := observePending(t, ctx, db, conn, parent.ID, 970,
+		subagentPending("p-disabled", "worker", "disabled target"), clarification)
+	if len(recovered.Opened) != 0 || len(recovered.Dispatched) != 1 || len(recovered.Rejected) != 0 {
+		t.Fatalf("recovered observation = %+v", recovered)
+	}
+	waitDisabled = loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-disabled")
+	if waitDisabled.State != "open" || !waitDisabled.ChildRequestID.Valid {
+		t.Fatalf("recovered wait = %+v", waitDisabled)
+	}
+	if countSubagentChildren(t, ctx, conn, parent.ID) != 1 {
+		t.Fatalf("recovered target children = %d, want 1", countSubagentChildren(t, ctx, conn, parent.ID))
+	}
+	var disabledWaitCount int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_waits
+		WHERE request_uuid=$1 AND pending_id='p-disabled'`, parent.ID).Scan(&disabledWaitCount); err != nil || disabledWaitCount != 1 {
+		t.Fatalf("disabled wait count=%d err=%v, want 1", disabledWaitCount, err)
+	}
+
+	// Activate a revision that also exposes the deleted and dedicated aliases.
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a2", map[string]uuid.UUID{
+		"worker": agentB.Agent.ID, "gone": agentGone.Agent.ID, "dedicated": dedicated.Agent.ID,
+	})
+
+	// Deleted target: remove the Agent row (superuser test connection disables
+	// FK triggers just for the delete) while the alias still resolves to its id.
+	if _, err := conn.Exec(ctx, `SET session_replication_role = replica`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM vela.actor_bindings WHERE tenant_id='integration' AND agent_id=$1`, agentGone.Agent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM vela.agents WHERE tenant_id='integration' AND id=$1`, agentGone.Agent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `SET session_replication_role = origin`); err != nil {
+		t.Fatal(err)
+	}
+	parentGone := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "unavail-deleted-parent", "default", 972)
+	clarificationGone := domain.PendingInput{ID: "p-other-gone", Kind: "clarification", Name: "ask",
+		Arguments: json.RawMessage(`{"question":"continue?"}`)}
+	deleted := observePending(t, ctx, db, conn, parentGone.ID, 972,
+		subagentPending("p-gone", "gone", "deleted target"), clarificationGone)
+	if len(deleted.Opened) != 2 || len(deleted.Dispatched) != 0 || len(deleted.Rejected) != 0 {
+		t.Fatalf("deleted observation = %+v", deleted)
+	}
+	waitGone := loadSubagentWaitByPending(t, ctx, conn, parentGone.ID, "p-gone")
+	if waitGone.State != "open" || waitGone.ChildRequestID.Valid {
+		t.Fatalf("deleted target wait = %+v", waitGone)
+	}
+	if other := loadSubagentWaitByPending(t, ctx, conn, parentGone.ID, "p-other-gone"); other.State != "open" {
+		t.Fatalf("deleted other pending wait = %+v", other)
+	}
+	// Persistent unavailability retries without creating a child, then the
+	// wait deadline resolves it as error expired.
+	persistent := observePending(t, ctx, db, conn, parentGone.ID, 972,
+		subagentPending("p-gone", "gone", "deleted target"), clarificationGone)
+	if len(persistent.Opened) != 0 || len(persistent.Dispatched) != 0 || len(persistent.Rejected) != 0 {
+		t.Fatalf("persistent deleted observation = %+v", persistent)
+	}
+	if countSubagentChildren(t, ctx, conn, parentGone.ID) != 0 {
+		t.Fatal("deleted target created a child")
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.request_waits
+		SET deadline_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, waitGone.ID); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := (&worker.WaitTimeoutScanner{Store: db, Logger: logger, Batch: 20}).Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expired := loadSubagentWaitByPending(t, ctx, conn, parentGone.ID, "p-gone")
+	if code := waitErrorCode(t, expired); code != "expired" {
+		t.Fatalf("deleted target timeout code = %q, want expired", code)
+	}
+	if !expired.ResolutionSource.Valid || expired.ResolutionSource.String != "timeout" {
+		t.Fatalf("deleted target timeout source = %+v", expired.ResolutionSource)
+	}
+
+	// Not-provisioned dedicated target: wait persists open and other pending
+	// input still opens; no budget reservation leaks.
+	parentDedicated := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "unavail-dedicated-parent", "default", 974)
+	clarificationDedicated := domain.PendingInput{ID: "p-other-dedicated", Kind: "clarification", Name: "ask",
+		Arguments: json.RawMessage(`{"question":"continue?"}`)}
+	unprovisioned := observePending(t, ctx, db, conn, parentDedicated.ID, 974,
+		subagentPending("p-dedicated", "dedicated", "not provisioned"), clarificationDedicated)
+	if len(unprovisioned.Opened) != 2 || len(unprovisioned.Dispatched) != 0 || len(unprovisioned.Rejected) != 0 {
+		t.Fatalf("not-provisioned observation = %+v", unprovisioned)
+	}
+	waitDedicated := loadSubagentWaitByPending(t, ctx, conn, parentDedicated.ID, "p-dedicated")
+	if waitDedicated.State != "open" || waitDedicated.ChildRequestID.Valid {
+		t.Fatalf("not-provisioned wait = %+v", waitDedicated)
+	}
+	if other := loadSubagentWaitByPending(t, ctx, conn, parentDedicated.ID, "p-other-dedicated"); other.State != "open" {
+		t.Fatalf("not-provisioned other pending wait = %+v", other)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.subagent_call_trees WHERE root_request_id=$1`, parentDedicated.ID).
+		Scan(&treeCount); err != nil || treeCount != 0 {
+		t.Fatalf("not-provisioned tree count=%d err=%v, want 0", treeCount, err)
+	}
+}
+
+func TestSubagentBudgetOverrunCancelsActiveSiblingsAndChargesRoot(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-overrun-a")
+	agentB := register(t, server.URL, "integration", "subagent-overrun-b")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+	limits := testSubagentLimits()
+	limits.MaxTokens = 100
+	limits.MaxFanout = 2
+	limits.MaxCalls = 32
+	limited := openSubagentStore(t, ctx, limits)
+	parent := createSubagentParent(t, ctx, limited, conn, agentA.Agent.ID, "budget-overrun-parent", "default", 980)
+
+	observePending(t, ctx, limited, conn, parent.ID, 980,
+		subagentPending("p-sibling-1", "worker", "first sibling"),
+		subagentPending("p-sibling-2", "worker", "second sibling"))
+	wait1 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-sibling-1")
+	wait2 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-sibling-2")
+	if !wait1.ChildRequestID.Valid || !wait2.ChildRequestID.Valid {
+		t.Fatalf("sibling waits = %+v / %+v", wait1, wait2)
+	}
+	child1 := wait1.ChildRequestID.UUID
+	child2 := wait2.ChildRequestID.UUID
+	admitSubagentChild(t, ctx, conn, child1, 981)
+	admitSubagentChild(t, ctx, conn, child2, 982)
+
+	// Child 1 exceeds its reservation, pushing used+reserved over the tree
+	// limit: the active sibling is cancelled immediately and new dispatch is
+	// rejected. The completed result is still injected into the parent wait.
+	if err := limited.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: child1, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"first","usage":[{"model":"m","inputTokens":40,"outputTokens":20}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parentWait1 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-sibling-1")
+	if parentWait1.State != "resolved" || parentWait1.ResolutionKind.String != "result" {
+		t.Fatalf("completed overrun parent wait = %+v", parentWait1)
+	}
+	var cancelAt pgtype.Timestamptz
+	var cancelReason pgtype.Text
+	if err := conn.QueryRow(ctx, `SELECT cancel_requested_at, cancel_reason FROM vela.agent_requests WHERE id=$1`, child2).
+		Scan(&cancelAt, &cancelReason); err != nil || !cancelAt.Valid || !cancelReason.Valid ||
+		cancelReason.String != "subagent_budget_exceeded" {
+		t.Fatalf("active sibling cancel = %+v/%+v err=%v", cancelAt, cancelReason, err)
+	}
+	limit, used, reserved, _ := loadSubagentTree(t, ctx, conn, parent.ID)
+	if limit != 100 || used != 60 || reserved != 67 || used+reserved <= limit {
+		t.Fatalf("ledger after overrun = limit %d used %d reserved %d", limit, used, reserved)
+	}
+	observePending(t, ctx, limited, conn, parent.ID, 980,
+		subagentPending("p-after-overrun", "worker", "blocked by overrun"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-after-overrun")); code != "budget_exceeded" {
+		t.Fatalf("post-overrun dispatch code = %q, want budget_exceeded", code)
+	}
+
+	// Failed/cancelled sibling usage is still charged and its reservation
+	// released; the root's remaining reservation keeps new dispatch blocked.
+	if err := limited.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: child2, Status: "failed",
+		Result:    json.RawMessage(`{"status":"actor_failed","usage":[{"model":"m","inputTokens":6,"outputTokens":4}]}`),
+		LastError: "cancelled by budget",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
+	if used != 70 || reserved != 33 {
+		t.Fatalf("ledger after cancelled sibling = used %d reserved %d, want 70/33", used, reserved)
+	}
+	observePending(t, ctx, limited, conn, parent.ID, 980,
+		subagentPending("p-after-cancelled", "worker", "still blocked"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-after-cancelled")); code != "budget_exceeded" {
+		t.Fatalf("post-cancelled dispatch code = %q, want budget_exceeded", code)
+	}
+
+	// Root's live-observed usage is charged promptly as a delta (repeated
+	// observations do not double-charge), and root settlement charges only the
+	// final delta while releasing its reservation.
+	issued := dbClock(t, ctx, conn)
+	if _, err := limited.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: parent.ID, SubmissionID: 980, IssuedAt: issued,
+		RuntimeState: "running", UsageTokens: 25,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
+	if used != 95 || reserved != 33 {
+		t.Fatalf("ledger after live root usage = used %d reserved %d, want 95/33", used, reserved)
+	}
+	issued = dbClock(t, ctx, conn)
+	if _, err := limited.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: parent.ID, SubmissionID: 980, IssuedAt: issued,
+		RuntimeState: "running", UsageTokens: 25,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, used, reserved, _ = loadSubagentTree(t, ctx, conn, parent.ID)
+	if used != 95 || reserved != 33 {
+		t.Fatalf("ledger after repeated live root usage = used %d reserved %d, want 95/33", used, reserved)
+	}
+	observePending(t, ctx, limited, conn, parent.ID, 980,
+		subagentPending("p-after-root-usage", "worker", "blocked by root usage"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-after-root-usage")); code != "budget_exceeded" {
+		t.Fatalf("post-root-usage dispatch code = %q, want budget_exceeded", code)
+	}
+	if err := limited.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: parent.ID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"root","usage":[{"model":"m","inputTokens":20,"outputTokens":10}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var rootReservedLeft, rootCharged int64
+	if err := conn.QueryRow(ctx, `SELECT used_tokens, reserved_tokens, root_reserved_tokens, root_charged_tokens
+		FROM vela.subagent_call_trees WHERE root_request_id=$1`, parent.ID).
+		Scan(&used, &reserved, &rootReservedLeft, &rootCharged); err != nil {
+		t.Fatal(err)
+	}
+	if used != 100 || reserved != 0 || rootReservedLeft != 0 || rootCharged != 30 {
+		t.Fatalf("ledger after root settlement = used %d reserved %d root_reserved %d root_charged %d, want 100/0/0/30",
+			used, reserved, rootReservedLeft, rootCharged)
 	}
 }

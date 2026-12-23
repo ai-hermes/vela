@@ -150,12 +150,15 @@ reserved allocation (`budgetTokens`) and inherited `budgetDeadlineAt`. The
 parent request reports `waiting:true` and its `pendingInputs[]` item carries
 `childRequestId` until the child settles and the control plane injects the
 child answer/error back into the parent runtime (`result` includes `output`,
-optional `usage` and validated `artifacts`). Alias/cycle/depth/fanout/budget
+optional `usage` and sanitized `artifacts`; invalid/oversized artifact entries
+are dropped rather than failing settlement). Alias/cycle/depth/fanout/budget
 validation failures resolve that same wait as an error using only `forbidden`,
 `cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
-invalid aliases/active revisions map to `forbidden`); unavailable target
-bindings/aggregates are retryable internal errors and are not permanent
-`forbidden` responses. Normalized `call_agent` `artifacts` are stored on the
+invalid aliases/active revisions map to `forbidden`). Disabled/deleted target
+Agents, missing bindings and unprovisioned dedicated aggregates leave the
+`subagent_call` wait open (without a child) so its deadline applies and later
+observations retry dispatch; they are never mapped to permanent `forbidden`
+responses. Normalized `call_agent` `artifacts` are stored on the
 child request and exposed via the additive `artifacts` field; they are not
 injected into the child prompt, and the runtime protocol currently has no
 channel to deliver them to the child Actor. These are not new tenant API

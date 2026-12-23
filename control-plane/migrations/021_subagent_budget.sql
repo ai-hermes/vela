@@ -28,6 +28,12 @@ CREATE TABLE vela.subagent_call_trees (
     limit_tokens    bigint NOT NULL CHECK (limit_tokens >= 0),
     used_tokens     bigint NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
     reserved_tokens bigint NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
+    -- reserved_tokens includes the root's fair-share reservation
+    -- (root_reserved_tokens) plus active child reservations. Root usage is
+    -- tracked separately so live-observed GET usage can be charged as a delta
+    -- and final root settlement never double-charges.
+    root_reserved_tokens bigint NOT NULL DEFAULT 0 CHECK (root_reserved_tokens >= 0),
+    root_charged_tokens  bigint NOT NULL DEFAULT 0 CHECK (root_charged_tokens >= 0),
     deadline_at     timestamptz NOT NULL,
     created_at      timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at      timestamptz NOT NULL DEFAULT clock_timestamp(),

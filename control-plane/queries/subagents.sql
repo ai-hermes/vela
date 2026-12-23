@@ -18,12 +18,14 @@ FOR UPDATE;
 
 -- name: EnsureSubagentTree :execrows
 INSERT INTO vela.subagent_call_trees
-    (root_request_id, tenant_id, limit_tokens, deadline_at)
-VALUES ($1, $2, $3, $4)
+    (root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
+     root_reserved_tokens, deadline_at)
+VALUES ($1, $2, $3, 0, $4, $4, $5)
 ON CONFLICT (root_request_id) DO NOTHING;
 
 -- name: GetSubagentTreeForUpdate :one
-SELECT root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens, deadline_at
+SELECT root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
+       root_reserved_tokens, root_charged_tokens, deadline_at
 FROM vela.subagent_call_trees
 WHERE root_request_id = $1 AND tenant_id = $2
 FOR UPDATE;
@@ -33,15 +35,70 @@ UPDATE vela.subagent_call_trees
 SET reserved_tokens = reserved_tokens + $2::bigint,
     updated_at = clock_timestamp()
 WHERE root_request_id = $1 AND tenant_id = $3
-RETURNING limit_tokens, used_tokens, reserved_tokens, deadline_at;
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at;
 
 -- name: SettleSubagentTreeUsage :one
 UPDATE vela.subagent_call_trees
-SET reserved_tokens = GREATEST(0, reserved_tokens - $2::bigint),
+SET reserved_tokens = reserved_tokens - $2::bigint,
     used_tokens = used_tokens + $3::bigint,
     updated_at = clock_timestamp()
 WHERE root_request_id = $1 AND tenant_id = $4
-RETURNING limit_tokens, used_tokens, reserved_tokens, deadline_at;
+  AND reserved_tokens >= $2::bigint
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at;
+
+-- name: SettleSubagentRootUsage :one
+UPDATE vela.subagent_call_trees
+SET reserved_tokens = reserved_tokens - root_reserved_tokens,
+    root_reserved_tokens = 0,
+    used_tokens = used_tokens + $2::bigint,
+    root_charged_tokens = root_charged_tokens + $2::bigint,
+    updated_at = clock_timestamp()
+WHERE root_request_id = $1 AND tenant_id = $3
+  AND reserved_tokens >= root_reserved_tokens
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at;
+
+-- name: ChargeSubagentRootUsage :one
+UPDATE vela.subagent_call_trees
+SET used_tokens = used_tokens + $2::bigint,
+    root_charged_tokens = root_charged_tokens + $2::bigint,
+    updated_at = clock_timestamp()
+WHERE root_request_id = $1 AND tenant_id = $3
+RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
+          root_charged_tokens, deadline_at;
+
+-- name: CancelActiveSubagentRequests :execrows
+WITH RECURSIVE ancestors AS (
+    SELECT parent_request_id AS id
+    FROM vela.agent_requests
+    WHERE id = $3::uuid AND parent_request_id IS NOT NULL
+    UNION
+    SELECT r.parent_request_id
+    FROM vela.agent_requests r
+    JOIN ancestors a ON r.id = a.id
+    WHERE r.parent_request_id IS NOT NULL
+),
+due AS (
+    SELECT r.id
+    FROM vela.agent_requests r
+    WHERE r.tenant_id = $1
+      AND r.root_request_id = $2
+      AND r.origin = 'subagent'
+      AND r.status IN ('queued', 'admitted')
+      AND r.cancel_requested_at IS NULL
+      AND r.id <> $3::uuid
+      AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = r.id)
+    ORDER BY r.id
+    FOR UPDATE OF r SKIP LOCKED
+)
+UPDATE vela.agent_requests r
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = 'subagent_budget_exceeded',
+    updated_at = clock_timestamp()
+FROM due
+WHERE r.id = due.id;
 
 -- name: CancelExpiredSubagentRequests :execrows
 WITH due AS (
