@@ -520,13 +520,11 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 except (ValueError, TypeError):
                     raise HttpError(400, "Invalid JSON") from None
                 input_request = parse_input_request(parsed)
-                # Untargeted message injection requires the advertised capability. A targeted
-                # message still reaches the adapter so target lookup/kind validation can answer
-                # 404/400 (matching the TypeScript envelope), while an adapter without
-                # inputInjection rejects it as unsupported.
+                # All kind:"message" input (targeted clarification resolution or untargeted
+                # injection) requires the advertised inputInjection capability. Do not let a
+                # targeted clarification path bypass capability gating.
                 if (
                     input_request.kind == "message"
-                    and input_request.target is None
                     and not adapter.capabilities().features.get("inputInjection")
                 ):
                     raise AdapterUnsupportedError("not supported")

@@ -1,6 +1,6 @@
 # Runtime adapter：LangGraph（Python）→ Runtime Protocol v1/v2
 
-状态：**已实现并通过 v2 TCK（含挂起态休眠/唤醒用例组 5）**（2026-12-22）。
+状态：**已实现并通过 v2 TCK（含挂起态休眠/唤醒用例组 5）**（2026-12-22，含评审修复）。
 
 实现位于 `sdk/python/vela_langgraph_adapter/`，入口 `sdk/python/examples/langgraph_server.py`；
 复用 `sdk/python/vela_runtime_sdk/` 的 HTTP/SSE envelope（`RuntimeServer`）与 `HarnessAdapter` seam，
@@ -46,9 +46,17 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 - **状态**：`messages`（`add_messages`）、`answer`、`usage`（按 model 聚合 `inputTokens`/`outputTokens`/
   `requests`，终态 `GET` 的 §7.1 `usage[]`）。
 - **本地工具**：`bash`、`read`、`write`、`edit`。
-  - `read`/`write`/`edit` 解析路径（含符号链接）后必须位于 `VELA_WORKSPACE_ROOT` 内；
-  - `bash` 使用白名单环境（不继承 `VELA_*`/API key 等宿主密钥）、默认 120s / 上限 600s 超时，
-    超时杀进程组；
+  - `read`/`write`/`edit` 解析路径（含符号链接）后必须位于 `VELA_WORKSPACE_ROOT` 内；`write`/`edit`
+    通过 `dirfd` 逐级 `O_NOFOLLOW` 打开父目录与目标文件（`edit` 在同一只读/写 fd 上原地改写），
+    拒绝符号链接逃逸与检查后的替换竞态；
+  - `bash` 使用与 TS `runtime/src/safe-env.ts` 一致的白名单环境（`PATH`/`HOME`/locale/`TMPDIR`/
+    `TMP`/`TEMP`/`TERM`/`COLORTERM`/`PAGER`/`EDITOR`/`VISUAL`/颜色变量等，不继承 `VELA_*`/API key）；
+    超时默认 120s、上限 600s，正小数向上取整（`ceil`）并钳制到 `[1, 600]` 秒，缺失/非正/非有限值
+    回落默认 120s；超时、cancel、shutdown/close 都会杀整个进程组，运行中的 `bash` 不再阻塞取消；
+  - **输出有界**：所有本地工具与决策结果输出上限 24 KiB UTF-8（匹配 v1 `MAX_TOOL_OUTPUT_BYTES`），
+    截断时输出以 `[truncated: N bytes total]` 标记开头，`ToolCallRecord.truncated=true`、
+    `originalBytes=N`；`read` 最多读取上限+1 字节、`bash` 增量读取并只保留上限字节，不会把无界输出
+    留在内存、checkpoint 或模型上下文；
   - 不提供内核级沙箱；真正的隔离边界仍是 Actor/容器（与 `docs/runtime-adapter-openai-agents.md` 同结论）。
 - **中立 park 工具**（仅在 `VELA_DURABLE_PENDING=1` 时注册/声明）：
   - `call_agent` 与 `wait_for_event` 名称/参数 schema 严格按 v2 §4.5/§4.6 固定；
@@ -73,9 +81,11 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 ## 3. 挂起 / 持久化 / 重启
 
 - **checkpointer**：`StateStoreCheckpointSaver`（继承 LangGraph `InMemorySaver`）在每次
-  `put`/`put_writes` 后把 LangGraph 序列化 checkpoint（typed bytes 经 base64）写入 SDK
-  `StateStore` 的 `langgraph_checkpoints` namespace，新进程 `open()` 时重新载入；因此
-  `interrupt()` checkpoint、pending 决策恢复所需状态跨进程重启存活。
+  `put`/`put_writes` 后把 LangGraph 序列化 checkpoint（typed bytes 经 base64）按 **thread 独立 key**
+  写入 SDK `StateStore` 的 `langgraph_checkpoints` namespace（每次只重写受影响 thread，O(thread state)，
+  不再全量重写所有 thread），并把每个 thread 修剪为最新 `MAX_CHECKPOINTS_PER_THREAD=32` 个 checkpoint
+  及它们引用的 writes/blobs；新进程 `open()` 时重新载入最新状态；因此 `interrupt()` checkpoint、
+  pending 决策恢复所需状态跨进程重启存活且存储有界。
 - **pending 登记**：适配器自己的 checkpoint（SDK `StateStore` `checkpoints` namespace）保存
   `pending[]`（`id:"pi_<callId>"`、`kind`、`callId`、`name`、`arguments`、`summary`、`createdAt`、
   `expiresAt:null`、`decision`）与 `/input` 收据 `receipts{idempotencyKey}`。
@@ -83,23 +93,31 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   `state`/`pendingInputs`。`GET` 永不暴露 `artifacts`（决策 L）。
 - **`/input`**：校验顺序为收据（同 key 同 digest 原样 202，同 key 不同 digest 409）→ 目标存在
   （404）→ kind 匹配（400）→ 已解决/已关闭（409）。支持 `approve`/`reject`/`result`/`error`；
-  `message`/`custom` 未声明/未实现，返回 400/501（不伪造 `inputInjection`）。收据保留到 submission
-  回收，终态后旧 key 重放仍 202，新 key 对已解决 target 409。
+  `message`/`custom` 未声明/未实现。因为本 adapter 不声明 `inputInjection`，SDK envelope 对所有
+  `kind:"message"`（含带 `target` 的 clarification 解决路径）一律返回 `501 not supported`，不会因
+  `target` 绕过能力门控；直接调用 `adapter.input` 时 message 也会被拒绝（400/404），不伪造
+  `inputInjection`。收据保留到 submission 回收，终态后旧 key 重放仍 202，新 key 对已解决 target 409。
 - **prepare-sleep / wake**：有执行中的 run → 409；全部 in-flight run 为纯 `interrupted` pending 时
-  → 200 `sleeping`；`wake`/`readyz` 回到 `ready`。休眠后进程重启，`/wake` 后 `GET` 返回逐字段一致
-  的 `pendingInputs`，`/input` 经 `Command(resume=...)` 恢复并完成；`pending` 清理后再次
-  `prepare-sleep` 成功。
+  → 200 `sleeping`；`wake`/`readyz` 回到 `ready`。等待 interrupt checkpoint 落盘时按轮询释放 adapter
+  锁（不在持锁状态下等待最长 2s），因此 cancel/status/input 不会被阻塞。休眠后进程重启，`/wake` 后
+  `GET` 返回逐字段一致的 `pendingInputs`，`/input` 经 `Command(resume=...)` 恢复并完成；`pending`
+  清理后再次 `prepare-sleep` 成功。
 - **cancel**：协作式；进行中 submission 立即落终态 `status:"unanswered"` + `reason:"aborted"`
   （202 `cancel.state:"aborted"`），重复/并发/终态后 cancel 幂等（`settled` 200），并让
-  `prepare-sleep` 成功；worker 在模型返回后检查取消标记并丢弃结果，不覆盖终态。关停（`close()`）
-  对正在执行的 run 落 `reason:"shutdown"`，但不终结纯 pending/interrupted 状态。
+  `prepare-sleep` 成功；worker 在模型返回/子进程被杀后检查取消标记并丢弃结果，不覆盖终态。运行中的
+  `bash` 通过 `cancel_event` 轮询及时杀进程组，cancel 无需等待 600s 超时。关停（`close()`）对正在执行
+  的 run 落 `reason:"shutdown"`，同样中断运行中的 `bash`，但不终结纯 pending/interrupted 状态。
+- **早到决策竞态**：`tools` 节点登记 pending 后、`interrupt()` 抛 `GraphInterrupt` 前若决策已全部
+  到达，`except GraphInterrupt` 会检查未解决 pending；为空时立即 `ready_to_resume` 并调度 resume，
+  不会卡在等待态。
 - **重启恢复**：`open()` 扫描非终态 submission：有未解决 pending 的恢复为 `interrupted`（同 id/
   kind/arguments/createdAt）；全部已决策但尚未恢复的重新调度 resume；无 pending 的在途 run 无法
   从模型调用中间恢复，诚实降级为 `unanswered` + `reason:"shutdown"`。
 
 ## 4. 实测 capabilities
 
-默认（未设置 `VELA_DURABLE_PENDING`，`VELA_STATE_DIR` 设置时）：
+默认（未设置 `VELA_DURABLE_PENDING`；**设置 `VELA_STATE_DIR` 使用文件 store 时**如下；未设置
+`VELA_STATE_DIR` 时使用内存 store，`durableResume:false`）：
 
 ```json
 {
@@ -137,7 +155,8 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 
 **不声明**（诚实缺席）：`inputInjection`、`artifacts`、`handoff`、`agentIdentity`；`nestedToolCalls:false`、
 `thinking:false`、`images:false`、`toolCallFullOutput:"none"`、`configRevision:"echo"`（无 `"verify"`）、
-`runUsage:"final"`（无 live usage）。未设置 `VELA_STATE_DIR`（内存 store）时 `durableResume:false`。
+`runUsage:"final"`（无 live usage）。`durableResume` 仅在设置 `VELA_STATE_DIR`（非内存 store）时为
+`true`；未设置 `VELA_STATE_DIR` 时为 `false`。
 
 ## 5. 验证
 
@@ -154,25 +173,36 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
   node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-实测结果（2026-12-22，Python 3.14.5 + Node 24.10.0，pins 如上）：
+实测结果（2026-12-22 评审修复后，Python 3.14.5 + Node 24.10.0，pins 如上）：
 
-- Python 单元测试：`Ran 73 tests ... OK`（含 8 个 LangGraph 测试；未安装可选依赖时这些测试
-  `skipUnless` 跳过，其余 65 个 SDK 测试保持通过）。
-- LangGraph 全量 TCK：`tests 42`，`pass 39`，`fail 0`，`skipped 3`：
+- Python 单元测试（安装可选依赖的 venv）：`Ran 81 tests ... OK`；未安装可选依赖时同一套
+  `Ran 81 tests ... OK (skipped=16)`（16 个 LangGraph 用例 `skipUnless` 跳过，其余 65 个 SDK 用例通过）。
+- LangGraph 全量 TCK：`tests 42`，`pass 39`，`fail 0`，`skipped 3`。**该 39 pass 配置由 TCK 为
+  LangGraph 子进程注入以下环境**（`tck/lib/runtime-process.mjs`）：临时 `VELA_STATE_DIR` /
+  `VELA_WORKSPACE_ROOT`、mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY`、
+  唯一 `VELA_HARNESS_ID`/`VELA_API_TOKEN`、`VELA_HOST=127.0.0.1`、`VELA_PORT=0`；其中组
+  3/4/5/6/8 额外设置 `VELA_DURABLE_PENDING=1`，组 3/5 另加 `VELA_APPROVAL_TOOLS=bash`（组 1/2/9
+  默认关闭）。**挂起态休眠/唤醒（组 5）因此是在 `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash`
+  + 文件 `VELA_STATE_DIR` 下实际执行的**；默认关闭时仅运行其 running→`prepare-sleep` 409 子用例。
   - 组 8 `config verify mismatch on new admission` 跳过（`configRevision:"echo"`，verify 分支不适用）；
   - 组 7 handoff/agentIdentity 跳过（诚实缺席，TCK 校验缺席后跳过）；
   - 组 6 message input 跳过（诚实不声明 `inputInjection`；其"未声明且明确拒绝"子用例通过）。
   - 组 1/2/3/4/5/8/9 及组 6 的拒绝子用例均实际执行并通过，含组 5 跨进程休眠/唤醒与 pending 恢复。
+  - 组 6 的 `clarification` pending 在所有三个 adapter 中都不由内置工具产生，TCK 只做黑盒
+    target/kind 校验（未知 target 404、非 clarification target 400/501），clarification 解决路径仅在
+    SDK 单元测试覆盖，详见 `tck/README.md`。
 
 ## 6. 冻结决定与限制
 
 - **冻结决定**：冻结条件 (1) 两个内置 adapter 既有 TCK 通过；(2) 首个非 TS adapter（本 LangGraph
   adapter）通过同一 TCK 含组 5，均已满足。2026-12-22 将 `docs/runtime-protocol-v2.md` 状态改为
   **「v2 已冻结」**；此后只允许 additive 变更。
-- **未实现/不声明**：`inputInjection`（不伪造 busy steer/followUp 队列语义；无 target 的
-  `message` 在 envelope 层返回 501，带 target 的 `message` 进入 adapter 做 target/kind 校验后
-  返回 400/404，与 TS runtime 行为对齐）、`artifacts`/`handoff`/`agentIdentity`、nested
+- **未实现/不声明**：`inputInjection`（不伪造 busy steer/followUp 队列语义；未声明时 envelope 对
+  所有 `kind:"message"`——含带 target 的 clarification 解决路径——返回 501，不绕过能力门控；
+  adapter 直接调用也会拒绝 message）、`artifacts`/`handoff`/`agentIdentity`、nested
   `agent.asTool`、live usage、`configRevision:"verify"`、`toolCallFullOutput` 下载端点、thinking 流。
+- **clarification 限制**：三个 adapter（pi-durable / openai-agents / langgraph）均不提供会生成
+  `clarification` pending 的协议工具；组 6 只做 validation-only 覆盖（见 `tck/README.md`）。
 - **Q2 改参语义**：审批改参执行并记录实际参数，但模型对话历史保留原始调用参数（与
   `docs/runtime-durable-pending.md` Q2 一致）。
 - **持久化假设**：`VELA_STATE_DIR` 需位于持久卷；`FileStateStore` 的锁只在进程内，不支持多进程

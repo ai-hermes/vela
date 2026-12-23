@@ -9,9 +9,9 @@
  * - When absent/false: asserts the capability is honest and message injection fails cleanly
  *   (400/501) instead of silently succeeding.
  *
- * Built-in adapters do not generate a `clarification` pending (no spec-defined tool does), so
- * clarification resolution is covered by runtime unit validation; this black-box group verifies
- * unknown-target 404 and non-clarification-target 400 semantics.
+ * None of the adapters generate a `clarification` pending (no spec-defined tool does), so
+ * clarification resolution is covered by runtime/SDK unit validation; this black-box group verifies
+ * unknown-target 404, non-clarification-target 400/501 semantics and capability gating.
  */
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";

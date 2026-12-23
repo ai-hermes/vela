@@ -1,21 +1,27 @@
 """Local tools, protocol tool schemas and argument validation for LangGraph.
 
 Tools are confined to the configured workspace for ``read``/``write``/``edit``;
-``bash`` runs with a sanitized environment and a bounded timeout. ``call_agent``
-and ``wait_for_event`` never execute network calls: they only validate the fixed
-protocol schemas and park through ``interrupt()``.
+``bash`` runs with a sanitized environment, a bounded timeout and bounded output.
+``call_agent`` and ``wait_for_event`` never execute network calls: they only
+validate the fixed protocol schemas and park through ``interrupt()``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import selectors
 import signal
 import subprocess
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from vela_runtime_sdk.protocol import (
+    MAX_TOOL_OUTPUT_BYTES,
     json_dumps_compact,
     normalize_call_agent_arguments,
     pending_arguments_max_bytes,
@@ -24,21 +30,47 @@ from vela_runtime_sdk.protocol import (
 
 DEFAULT_BASH_TIMEOUT_SECONDS = 120
 MAX_BASH_TIMEOUT_SECONDS = 600
+MAX_LOCAL_OUTPUT_BYTES = MAX_TOOL_OUTPUT_BYTES
 
+# Keep in sync with runtime/src/safe-env.ts SAFE_SHELL_ENV_KEYS.
 _SAFE_ENV_KEYS = (
     "PATH",
     "HOME",
     "LANG",
     "LC_ALL",
+    "LC_CTYPE",
     "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_TIME",
     "TZ",
     "TERM",
+    "COLORTERM",
     "USER",
+    "LOGNAME",
     "SHELL",
     "TMPDIR",
-    "SYSTEMROOT",
-    "WINDIR",
+    "TMP",
+    "TEMP",
+    "NODE_ENV",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
 )
+
+
+@dataclass
+class ToolExecutionResult:
+    """Bounded result of one local tool execution."""
+
+    output: str
+    is_error: bool = False
+    error: str | None = None
+    truncated: bool = False
+    original_bytes: int | None = None
 
 
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -56,7 +88,46 @@ def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _within_workspace(root: Path, raw_path: Any) -> Path:
+def _slice_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    low = 0
+    high = len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(text[:mid].encode("utf-8")) <= max_bytes:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def cap_tool_output(
+    text: str,
+    *,
+    original_bytes: int | None = None,
+    max_bytes: int = MAX_LOCAL_OUTPUT_BYTES,
+) -> tuple[str, bool, int | None]:
+    """Cap tool output at ``max_bytes`` UTF-8 bytes with a visible marker.
+
+    Returns ``(capped_text, truncated, original_bytes)``. The original byte count
+    is retained for the v1 ``ToolCallRecord.truncated``/``originalBytes`` fields.
+    """
+
+    raw = text.encode("utf-8")
+    original = original_bytes if original_bytes is not None else len(raw)
+    if original <= max_bytes and len(raw) <= max_bytes:
+        return text, False, None
+    marker = f"[truncated: {original} bytes total]\n"
+    budget = max(0, max_bytes - len(marker.encode("utf-8")))
+    body = _slice_utf8(text, budget)
+    return marker + body, True, original
+
+
+def _resolve_workspace_path(root: Path, raw_path: Any) -> tuple[Path, Path]:
     if not isinstance(raw_path, str) or raw_path.strip() == "":
         raise ValueError("path must be a non-empty string")
     root_resolved = root.resolve()
@@ -66,21 +137,108 @@ def _within_workspace(root: Path, raw_path: Any) -> Path:
     resolved = candidate.resolve(strict=False)
     if not resolved.is_relative_to(root_resolved):
         raise ValueError("path escapes the workspace")
-    return resolved
+    if resolved == root_resolved:
+        raise ValueError("path must name a file inside the workspace")
+    return root_resolved, resolved
+
+
+def _within_workspace(root: Path, raw_path: Any) -> Path:
+    return _resolve_workspace_path(root, raw_path)[1]
+
+
+def _open_parent_dir(
+    root_resolved: Path,
+    target_resolved: Path,
+    *,
+    create_dirs: bool,
+) -> tuple[int, str]:
+    """Open the target's parent directory with dirfd + O_NOFOLLOW traversal."""
+
+    relative = target_resolved.relative_to(root_resolved)
+    parts = relative.parts
+    if not parts:
+        raise ValueError("path must name a file inside the workspace")
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+    root_fd = os.open(str(root_resolved), os.O_RDONLY | directory_flag)
+    current_fd = root_fd
+    try:
+        for part in parts[:-1]:
+            if part in ("", ".", ".."):
+                raise ValueError("path escapes the workspace")
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | directory_flag | nofollow_flag,
+                    dir_fd=current_fd,
+                )
+            except FileNotFoundError:
+                if not create_dirs:
+                    raise
+                try:
+                    os.mkdir(part, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | directory_flag | nofollow_flag,
+                    dir_fd=current_fd,
+                )
+            if current_fd != root_fd:
+                os.close(current_fd)
+            current_fd = next_fd
+        if current_fd != root_fd:
+            os.close(root_fd)
+        return current_fd, parts[-1]
+    except BaseException:
+        if current_fd != root_fd:
+            try:
+                os.close(current_fd)
+            except OSError:
+                pass
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        raise
 
 
 def normalize_bash_timeout(value: Any) -> int:
+    """Normalize a model-supplied timeout to whole seconds in ``[1, 600]``.
+
+    Missing/non-numeric/non-finite/non-positive values use the 120s default.
+    Positive fractional values round up (ceil) so ``0.5`` becomes ``1`` rather
+    than an immediate timeout; values above the cap clamp to 600s.
+    """
+
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return DEFAULT_BASH_TIMEOUT_SECONDS
-    if value <= 0:
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0:
         return DEFAULT_BASH_TIMEOUT_SECONDS
-    return min(int(value), MAX_BASH_TIMEOUT_SECONDS)
+    return min(max(1, int(math.ceil(numeric))), MAX_BASH_TIMEOUT_SECONDS)
 
 
-def _run_bash(arguments: dict[str, Any], workspace_root: Path) -> tuple[str, bool, str | None]:
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_bash(
+    arguments: dict[str, Any],
+    workspace_root: Path,
+    cancel_event: threading.Event | None = None,
+) -> ToolExecutionResult:
     command = arguments.get("command")
     if not isinstance(command, str) or command == "":
-        return "", True, "bash command must be a non-empty string"
+        return ToolExecutionResult("", True, "bash command must be a non-empty string")
     timeout = normalize_bash_timeout(arguments.get("timeout"))
     workspace_root.mkdir(parents=True, exist_ok=True)
     try:
@@ -92,85 +250,213 @@ def _run_bash(arguments: dict[str, Any], workspace_root: Path) -> tuple[str, boo
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
         )
     except OSError as error:
-        return "", True, f"bash failed to start: {error}"
+        return ToolExecutionResult("", True, f"bash failed to start: {error}")
+    assert proc.stdout is not None and proc.stderr is not None
+    selector = selectors.DefaultSelector()
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    total_stdout = 0
+    total_stderr = 0
+    timed_out = False
+    cancelled = False
+    deadline = time.monotonic() + timeout
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        for stream in (proc.stdout, proc.stderr):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(min(0.05, remaining))
+            for key, _ in events:
+                stream = key.fileobj
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    try:
+                        selector.unregister(stream)
+                    except Exception:
+                        pass
+                    continue
+                if stream is proc.stdout:
+                    total_stdout += len(chunk)
+                else:
+                    total_stderr += len(chunk)
+                space = MAX_LOCAL_OUTPUT_BYTES - len(stdout_buf) - len(stderr_buf)
+                if space > 0:
+                    piece = chunk[:space]
+                    if stream is proc.stdout:
+                        stdout_buf.extend(piece)
+                    else:
+                        stderr_buf.extend(piece)
+            if proc.poll() is not None and not selector.get_map():
+                break
+    finally:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except OSError:
+            selector.close()
+        except Exception:
+            pass
+    if timed_out or cancelled:
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
             try:
                 proc.kill()
             except OSError:
                 pass
+    else:
         try:
-            stdout, stderr = proc.communicate(timeout=2)
-        except Exception:
-            stdout, stderr = "", ""
-        return stdout + stderr, True, f"bash timed out after {timeout}s"
-    combined = (stdout or "") + (stderr or "")
-    if proc.returncode != 0:
-        detail = f"exit code {proc.returncode}"
-        if combined:
-            detail = f"{detail}: {combined.strip()}"
-        return combined, True, detail
-    return combined, False, None
-
-
-def _read_file(arguments: dict[str, Any], workspace_root: Path) -> tuple[str, bool, str | None]:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
     try:
-        target = _within_workspace(workspace_root, arguments.get("path"))
+        proc.stdout.close()
+    except OSError:
+        pass
+    try:
+        proc.stderr.close()
+    except OSError:
+        pass
+
+    combined_bytes = bytes(stdout_buf) + bytes(stderr_buf)
+    combined = combined_bytes.decode("utf-8", errors="replace")
+    total_bytes = total_stdout + total_stderr
+    output, truncated, original_bytes = cap_tool_output(combined, original_bytes=total_bytes)
+    if cancelled:
+        return ToolExecutionResult(output, True, "bash cancelled", truncated, original_bytes)
+    if timed_out:
+        return ToolExecutionResult(
+            output,
+            True,
+            f"bash timed out after {timeout}s",
+            truncated,
+            original_bytes,
+        )
+    returncode = proc.returncode if proc.returncode is not None else -1
+    if returncode != 0:
+        snippet = _slice_utf8(combined.strip(), 512)
+        detail = f"exit code {returncode}"
+        if snippet:
+            detail = f"{detail}: {snippet}"
+        return ToolExecutionResult(output, True, detail, truncated, original_bytes)
+    return ToolExecutionResult(output, False, None, truncated, original_bytes)
+
+
+def _read_file(
+    arguments: dict[str, Any],
+    workspace_root: Path,
+    cancel_event: threading.Event | None = None,
+) -> ToolExecutionResult:
+    try:
+        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
     except ValueError as error:
-        return "", True, str(error)
+        return ToolExecutionResult("", True, str(error))
     try:
-        return target.read_text(encoding="utf-8", errors="replace"), False, None
+        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=False)
+        try:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                data = handle.read(MAX_LOCAL_OUTPUT_BYTES + 1)
+        finally:
+            os.close(parent_fd)
     except OSError as error:
-        return "", True, f"read failed: {error}"
+        return ToolExecutionResult("", True, f"read failed: {error}")
+    original_bytes = max(size, len(data))
+    text = data[:MAX_LOCAL_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    output, truncated, bounded_original = cap_tool_output(text, original_bytes=original_bytes)
+    return ToolExecutionResult(output, False, None, truncated, bounded_original)
 
 
-def _write_file(arguments: dict[str, Any], workspace_root: Path) -> tuple[str, bool, str | None]:
-    try:
-        target = _within_workspace(workspace_root, arguments.get("path"))
-    except ValueError as error:
-        return "", True, str(error)
+def _write_file(
+    arguments: dict[str, Any],
+    workspace_root: Path,
+    cancel_event: threading.Event | None = None,
+) -> ToolExecutionResult:
     content = arguments.get("content")
     if not isinstance(content, str):
-        return "", True, "write content must be a string"
+        return ToolExecutionResult("", True, "write content must be a string")
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    except OSError as error:
-        return "", True, f"write failed: {error}"
-    return f"wrote {len(content.encode('utf-8'))} bytes to {arguments.get('path')}", False, None
-
-
-def _edit_file(arguments: dict[str, Any], workspace_root: Path) -> tuple[str, bool, str | None]:
-    try:
-        target = _within_workspace(workspace_root, arguments.get("path"))
+        workspace_root.mkdir(parents=True, exist_ok=True)
+        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
     except ValueError as error:
-        return "", True, str(error)
+        return ToolExecutionResult("", True, str(error))
+    data = content.encode("utf-8")
+    try:
+        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=True)
+        try:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow,
+                0o666,
+                dir_fd=parent_fd,
+            )
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        finally:
+            os.close(parent_fd)
+    except OSError as error:
+        return ToolExecutionResult("", True, f"write failed: {error}")
+    return ToolExecutionResult(
+        f"wrote {len(data)} bytes to {arguments.get('path')}",
+        False,
+        None,
+    )
+
+
+def _edit_file(
+    arguments: dict[str, Any],
+    workspace_root: Path,
+    cancel_event: threading.Event | None = None,
+) -> ToolExecutionResult:
     old_text = arguments.get("oldText", arguments.get("old_string"))
     new_text = arguments.get("newText", arguments.get("new_string"))
     if not isinstance(old_text, str) or old_text == "":
-        return "", True, "edit oldText must be a non-empty string"
+        return ToolExecutionResult("", True, "edit oldText must be a non-empty string")
     if not isinstance(new_text, str):
-        return "", True, "edit newText must be a string"
+        return ToolExecutionResult("", True, "edit newText must be a string")
     try:
-        current = target.read_text(encoding="utf-8")
-    except OSError as error:
-        return "", True, f"edit failed to read file: {error}"
-    if old_text not in current:
-        return "", True, "edit oldText not found in file"
-    updated = current.replace(old_text, new_text, 1)
+        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
+    except ValueError as error:
+        return ToolExecutionResult("", True, str(error))
     try:
-        target.write_text(updated, encoding="utf-8")
+        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=False)
+        try:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(name, os.O_RDWR | nofollow, dir_fd=parent_fd)
+            with os.fdopen(fd, "r+b") as handle:
+                raw = handle.read()
+                try:
+                    current = raw.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    return ToolExecutionResult("", True, f"edit failed to read file: {error}")
+                if old_text not in current:
+                    return ToolExecutionResult("", True, "edit oldText not found in file")
+                updated = current.replace(old_text, new_text, 1)
+                handle.seek(0)
+                handle.truncate(0)
+                handle.write(updated.encode("utf-8"))
+                handle.flush()
+        finally:
+            os.close(parent_fd)
     except OSError as error:
-        return "", True, f"edit failed to write file: {error}"
-    return f"edited {arguments.get('path')}", False, None
+        return ToolExecutionResult("", True, f"edit failed to write file: {error}")
+    return ToolExecutionResult(f"edited {arguments.get('path')}", False, None)
 
 
 _LOCAL_EXECUTORS = {
@@ -181,20 +467,33 @@ _LOCAL_EXECUTORS = {
 }
 
 
+def execute_local_tool_result(
+    name: str,
+    arguments: dict[str, Any],
+    workspace_root: Path,
+    cancel_event: threading.Event | None = None,
+) -> ToolExecutionResult:
+    """Execute one local tool and return bounded output plus truncation metadata."""
+
+    executor = _LOCAL_EXECUTORS.get(name)
+    if executor is None:
+        return ToolExecutionResult("", True, f"unknown tool: {name}")
+    try:
+        return executor(arguments if isinstance(arguments, dict) else {}, workspace_root, cancel_event)
+    except Exception as error:  # noqa: BLE001 - tool errors are returned to the model
+        return ToolExecutionResult("", True, f"{name} failed: {error}")
+
+
 def execute_local_tool(
     name: str,
     arguments: dict[str, Any],
     workspace_root: Path,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[str, bool, str | None]:
     """Execute one local tool. Returns ``(output_text, is_error, error_text)``."""
 
-    executor = _LOCAL_EXECUTORS.get(name)
-    if executor is None:
-        return "", True, f"unknown tool: {name}"
-    try:
-        return executor(arguments if isinstance(arguments, dict) else {}, workspace_root)
-    except Exception as error:  # noqa: BLE001 - tool errors are returned to the model
-        return "", True, f"{name} failed: {error}"
+    result = execute_local_tool_result(name, arguments, workspace_root, cancel_event)
+    return result.output, result.is_error, result.error
 
 
 def _function_tool(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:

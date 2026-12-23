@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Callable, Mapping
 
 from langchain_core.messages import HumanMessage
@@ -50,6 +51,7 @@ from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
 from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import RunCancelled, RunShutdown, build_agent_graph
+from .tools import cap_tool_output
 
 logger = logging.getLogger("vela_langgraph_adapter")
 
@@ -58,6 +60,15 @@ _REQUESTS_NS = "requests"
 _TOOLS_NS = "tools"
 _META_NS = "meta"
 _NEXT_ID_KEY = "nextSubmissionId"
+
+
+class CheckpointPhase(str, Enum):
+    RUNNING = "running"
+    WAITING = "waiting"
+    READY_TO_RESUME = "ready_to_resume"
+    RESUMING = "resuming"
+    CLOSED = "closed"
+    DONE = "done"
 
 
 def _now_iso() -> str:
@@ -175,7 +186,7 @@ class LangGraphAdapter(HarnessAdapter):
                         record["reason"] = "shutdown"
                         self._save_submission_locked(run.submission_id, record)
                     if checkpoint is not None:
-                        checkpoint["phase"] = "closed"
+                        checkpoint["phase"] = CheckpointPhase.CLOSED
                         self._save_checkpoint_locked(run.submission_id, checkpoint)
                     run.ended = True
                     run.executing = False
@@ -184,7 +195,7 @@ class LangGraphAdapter(HarnessAdapter):
                 self._condition.notify_all()
         for thread in threads:
             if thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=0.2)
+                thread.join(timeout=0.5)
 
     def health(self) -> AdapterHealth:
         with self._lock:
@@ -200,38 +211,44 @@ class LangGraphAdapter(HarnessAdapter):
             self._condition.notify_all()
 
     def prepare_sleep(self) -> None:
-        with self._lock:
-            for run in self._runs.values():
-                if run.ended or run.cancel_requested or run.shutdown_requested:
-                    continue
-                checkpoint = self._load_checkpoint_locked(run.submission_id)
-                unresolved = self._unresolved_entries(checkpoint)
-                if run.executing and unresolved:
-                    # The graph node registers pending entries just before calling
-                    # interrupt(); wait briefly for the interrupt checkpoint to land so
-                    # prepare-sleep never races the transition into interrupted.
-                    deadline = time.monotonic() + 2.0
-                    while (
-                        run.executing
-                        and not run.cancel_requested
-                        and not run.shutdown_requested
-                        and time.monotonic() < deadline
+        deadline = time.monotonic() + 2.0
+        while True:
+            wait_for_interrupt = False
+            with self._lock:
+                for run in list(self._runs.values()):
+                    if run.ended or run.cancel_requested or run.shutdown_requested:
+                        continue
+                    checkpoint = self._load_checkpoint_locked(run.submission_id)
+                    unresolved = self._unresolved_entries(checkpoint)
+                    if run.executing and unresolved:
+                        # The graph node registers pending entries just before calling
+                        # interrupt(); wait briefly for the interrupt checkpoint to land so
+                        # prepare-sleep never races the transition into interrupted.
+                        if time.monotonic() < deadline:
+                            wait_for_interrupt = True
+                            break
+                    if run.executing:
+                        raise AdapterBusyError("Work remains")
+                    if unresolved:
+                        # Pure waiting/interrupted run: no tool executing, safe to sleep.
+                        continue
+                    if run.thread is not None and run.thread.is_alive():
+                        raise AdapterBusyError("Work remains")
+                    phase = checkpoint.get("phase") if isinstance(checkpoint, dict) else None
+                    if phase in (
+                        CheckpointPhase.RUNNING,
+                        CheckpointPhase.READY_TO_RESUME,
+                        CheckpointPhase.RESUMING,
                     ):
-                        self._condition.wait(timeout=0.02)
-                if run.executing:
+                        raise AdapterBusyError("Work remains")
+                    if phase == CheckpointPhase.WAITING:
+                        continue
                     raise AdapterBusyError("Work remains")
-                if unresolved:
-                    # Pure waiting/interrupted run: no tool executing, safe to sleep.
-                    continue
-                if run.thread is not None and run.thread.is_alive():
-                    raise AdapterBusyError("Work remains")
-                phase = checkpoint.get("phase") if isinstance(checkpoint, dict) else None
-                if phase in ("running", "ready_to_resume", "resuming"):
-                    raise AdapterBusyError("Work remains")
-                if phase == "waiting":
-                    continue
-                raise AdapterBusyError("Work remains")
-            self._state = "sleeping"
+                if not wait_for_interrupt:
+                    self._state = "sleeping"
+                    return
+            # Release the adapter lock while waiting for the interrupt checkpoint.
+            time.sleep(0.01)
 
     def wake(self) -> None:
         with self._lock:
@@ -270,7 +287,7 @@ class LangGraphAdapter(HarnessAdapter):
     def _new_checkpoint(self, submission_id: int, prompt: str) -> dict[str, Any]:
         return {
             "version": 1,
-            "phase": "running",
+            "phase": CheckpointPhase.RUNNING,
             "submissionId": submission_id,
             "prompt": prompt,
             "pending": [],
@@ -541,7 +558,7 @@ class LangGraphAdapter(HarnessAdapter):
             self._save_submission_locked(submission_id, record)
             checkpoint = self._load_checkpoint_locked(submission_id)
             if checkpoint is not None:
-                checkpoint["phase"] = "closed"
+                checkpoint["phase"] = CheckpointPhase.CLOSED
                 self._save_checkpoint_locked(submission_id, checkpoint)
             run = self._runs.get(submission_id)
             if run is not None:
@@ -617,7 +634,7 @@ class LangGraphAdapter(HarnessAdapter):
             }
             entry["decision"] = decision
             unresolved = self._unresolved_entries(checkpoint)
-            checkpoint["phase"] = "waiting" if unresolved else "ready_to_resume"
+            checkpoint["phase"] = CheckpointPhase.WAITING if unresolved else CheckpointPhase.READY_TO_RESUME
             input_id = f"in_{entry['id']}"
             receipts[request.idempotencyKey] = {
                 "pendingId": entry["id"],
@@ -674,7 +691,7 @@ class LangGraphAdapter(HarnessAdapter):
             if record is None or record.get("status") in TERMINAL_STATUSES:
                 raise RunCancelled()
             checkpoint = self._load_checkpoint_locked(run.submission_id)
-            if checkpoint is not None and checkpoint.get("phase") == "closed":
+            if checkpoint is not None and checkpoint.get("phase") == CheckpointPhase.CLOSED:
                 raise RunCancelled()
 
     def _set_run_text(self, run: _Run, text: str) -> None:
@@ -796,9 +813,16 @@ class LangGraphAdapter(HarnessAdapter):
         started_at: int,
         kind: str = "model",
         parent_call_id: str | None = None,
+        truncated: bool = False,
+        original_bytes: int | None = None,
     ) -> None:
         ended_at = self._now_ms()
         duration = max(0, ended_at - started_at)
+        bounded_output, capped_truncated, capped_original = cap_tool_output(output_text)
+        final_truncated = bool(truncated or capped_truncated)
+        final_original = (
+            original_bytes if original_bytes is not None else capped_original
+        ) if final_truncated else None
         record = ToolCallRecord(
             callId=call_id,
             name=name,
@@ -808,12 +832,13 @@ class LangGraphAdapter(HarnessAdapter):
             isError=is_error,
             error=error[:512] if isinstance(error, str) else None,
             arguments=arguments,
-            output=[{"type": "text", "text": output_text}],
+            output=[{"type": "text", "text": bounded_output}],
             diagnostics=[],
             startedAt=started_at,
             endedAt=ended_at,
             durationMs=duration,
-            truncated=False,
+            truncated=final_truncated,
+            originalBytes=final_original,
             adapter={
                 "harness": self._harness_label,
                 "ref": f"submission:{run.submission_id}/call:{call_id}",
@@ -833,7 +858,7 @@ class LangGraphAdapter(HarnessAdapter):
                 "parentCallId": parent_call_id,
                 "status": status,
                 "arguments": arguments,
-                "output": output_text,
+                "output": bounded_output,
                 "elapsedMs": duration,
             }
             self._bump_run_locked(run)
@@ -860,9 +885,9 @@ class LangGraphAdapter(HarnessAdapter):
     def _schedule_resume_locked(self, run: _Run) -> None:
         checkpoint = self._load_checkpoint_locked(run.submission_id)
         if checkpoint is not None:
-            checkpoint["phase"] = "ready_to_resume"
+            checkpoint["phase"] = CheckpointPhase.READY_TO_RESUME
             self._save_checkpoint_locked(run.submission_id, checkpoint)
-            checkpoint["phase"] = "resuming"
+            checkpoint["phase"] = CheckpointPhase.RESUMING
             self._save_checkpoint_locked(run.submission_id, checkpoint)
         run.executing = True
         run.ended = False
@@ -885,6 +910,35 @@ class LangGraphAdapter(HarnessAdapter):
             ):
                 decisions[entry["callId"]] = entry["decision"]
         return decisions
+
+    def _settle_interrupt_locked(
+        self,
+        run: _Run,
+        checkpoint: dict[str, Any] | None,
+    ) -> None:
+        unresolved = self._unresolved_entries(checkpoint)
+        pending = checkpoint.get("pending") if isinstance(checkpoint, dict) else None
+        has_pending = isinstance(pending, list) and bool(pending)
+        if unresolved:
+            if checkpoint is not None:
+                checkpoint["phase"] = CheckpointPhase.WAITING
+                self._save_checkpoint_locked(run.submission_id, checkpoint)
+            run.executing = False
+            self._bump_run_locked(run)
+            self._condition.notify_all()
+            return
+        if checkpoint is not None:
+            checkpoint["phase"] = (
+                CheckpointPhase.READY_TO_RESUME if has_pending else CheckpointPhase.WAITING
+            )
+            self._save_checkpoint_locked(run.submission_id, checkpoint)
+        run.executing = False
+        self._bump_run_locked(run)
+        if has_pending:
+            # All decisions landed before interrupt handling; resume immediately.
+            self._schedule_resume_locked(run)
+        else:
+            self._condition.notify_all()
 
     def _run_graph_worker(self, run: _Run, *, resume: bool) -> None:
         try:
@@ -936,22 +990,7 @@ class LangGraphAdapter(HarnessAdapter):
                     self._bump_run_locked(run)
                     return
                 if isinstance(result, dict) and "__interrupt__" in result:
-                    unresolved = self._unresolved_entries(checkpoint)
-                    if unresolved:
-                        if checkpoint is not None:
-                            checkpoint["phase"] = "waiting"
-                            self._save_checkpoint_locked(run.submission_id, checkpoint)
-                        run.executing = False
-                        self._bump_run_locked(run)
-                        self._condition.notify_all()
-                    else:
-                        # Decisions arrived while the interrupt checkpoint was landing.
-                        if checkpoint is not None:
-                            checkpoint["phase"] = "ready_to_resume"
-                            self._save_checkpoint_locked(run.submission_id, checkpoint)
-                        run.executing = False
-                        self._bump_run_locked(run)
-                        self._schedule_resume_locked(run)
+                    self._settle_interrupt_locked(run, checkpoint)
                     return
                 answer = result.get("answer") if isinstance(result, dict) else ""
                 if not isinstance(answer, str):
@@ -965,7 +1004,7 @@ class LangGraphAdapter(HarnessAdapter):
                         record["usage"] = usage
                     self._save_submission_locked(run.submission_id, record)
                 if checkpoint is not None:
-                    checkpoint["phase"] = "done"
+                    checkpoint["phase"] = CheckpointPhase.DONE
                     self._save_checkpoint_locked(run.submission_id, checkpoint)
                 run.text = answer
                 run.executing = False
@@ -975,12 +1014,7 @@ class LangGraphAdapter(HarnessAdapter):
         except GraphInterrupt:
             with self._lock:
                 checkpoint = self._load_checkpoint_locked(run.submission_id)
-                if checkpoint is not None:
-                    checkpoint["phase"] = "waiting"
-                    self._save_checkpoint_locked(run.submission_id, checkpoint)
-                run.executing = False
-                self._bump_run_locked(run)
-                self._condition.notify_all()
+                self._settle_interrupt_locked(run, checkpoint)
         except RunCancelled:
             with self._lock:
                 run.executing = False
@@ -1004,7 +1038,7 @@ class LangGraphAdapter(HarnessAdapter):
                     self._save_submission_locked(run.submission_id, record)
                 checkpoint = self._load_checkpoint_locked(run.submission_id)
                 if checkpoint is not None:
-                    checkpoint["phase"] = "closed"
+                    checkpoint["phase"] = CheckpointPhase.CLOSED
                     self._save_checkpoint_locked(run.submission_id, checkpoint)
                 run.executing = False
                 run.ended = True
@@ -1048,12 +1082,12 @@ class LangGraphAdapter(HarnessAdapter):
                 }
             self._runs[submission_id] = run
             if unresolved:
-                if checkpoint.get("phase") != "waiting":
-                    checkpoint["phase"] = "waiting"
+                if checkpoint.get("phase") != CheckpointPhase.WAITING:
+                    checkpoint["phase"] = CheckpointPhase.WAITING
                     self._save_checkpoint_locked(submission_id, checkpoint)
                 continue
             phase = checkpoint.get("phase")
-            if phase in ("ready_to_resume", "resuming") and checkpoint.get("pending"):
+            if phase in (CheckpointPhase.READY_TO_RESUME, CheckpointPhase.RESUMING) and checkpoint.get("pending"):
                 self._schedule_resume_locked(run)
                 continue
             # A non-pending in-flight run cannot be resumed mid-model; settle honestly.
@@ -1061,6 +1095,6 @@ class LangGraphAdapter(HarnessAdapter):
             record["answer"] = None
             record["reason"] = "shutdown"
             self._save_submission_locked(submission_id, record)
-            checkpoint["phase"] = "closed"
+            checkpoint["phase"] = CheckpointPhase.CLOSED
             self._save_checkpoint_locked(submission_id, checkpoint)
             run.ended = True

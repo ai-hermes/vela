@@ -673,6 +673,18 @@ class CancelAndInputTests(EnvelopeTestBase):
                 )
                 self.assertEqual(message.status, 501, message.text)
                 self.assertIsInstance(message.json()["error"], str)
+                targeted_message = self.request(
+                    "POST",
+                    f"/submissions/{submission_id}/input",
+                    body={
+                        "idempotencyKey": "k-message-targeted",
+                        "kind": "message",
+                        "target": "pi_any",
+                        "payload": {"text": "should not bypass gating"},
+                    },
+                )
+                self.assertEqual(targeted_message.status, 501, targeted_message.text)
+                self.assertIsInstance(targeted_message.json()["error"], str)
                 self.assertEqual(calls, [])
                 self.assertEqual(set(store.list("submissions")), submissions_before)
                 # Non-message inputs still reach the adapter.

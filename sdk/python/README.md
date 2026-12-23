@@ -82,7 +82,7 @@ the adapter owns harness state and all harness work.
 | `prepare_sleep()` | Raise `AdapterBusyError` (409) while a run is executing; return successfully when idle or all in-flight runs are `interrupted` waiting on pending inputs (v2 §4.7); set health to `sleeping` |
 | `wake()` | Set health to `ready`; idempotent. Raise `AdapterUnsupportedError` if unsupported |
 | `supports_cancel()` / `cancel(id, CancelRequest)` | Optional v2 §3. `cancel` is cooperative/idempotent: terminal submission returns `CancelResult("settled")` (HTTP 200); in-flight returns `aborted`/`already_placed` (HTTP 202); unknown raises `AdapterNotFoundError`. Terminal state is `status:"unanswered"`, `reason:"aborted"` |
-| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; untargeted `kind:"message"` is rejected (501) unless capabilities advertise `inputInjection`; a targeted `message` reaches the adapter so target lookup/kind validation can answer 404/400 (matching the TS runtime), while adapters without `inputInjection` reject it as unsupported. Unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
+| `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; **all** `kind:"message"` requests (targeted or untargeted, including clarification resolution) are rejected with 501 unless capabilities advertise `inputInjection` — a targeted clarification path never bypasses capability gating. Adapters advertising `inputInjection` implement §6 semantics; unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
 
 Error mapping (`map_adapter_error`):
 
@@ -146,7 +146,7 @@ pending/approval via `VELA_DURABLE_PENDING=1`.
 | `GET /submissions/:id/stream` | SSE `event: progress` snapshots with monotonic `seq`, `state`, `thinking`, `text`, `tools`, `updatedAt`, optional `pendingInputs`; keepalive comments; clean close on terminal; terminal replay frame; JSON 404 before headers |
 | `GET /submissions/:id/tools` | `limit` default 50, integer 1..200 (400 otherwise); opaque cursor validated (400 invalid); stable keyset pagination ordered by `startedAt` (missing sorts last by write order; cursor includes write-order tie-breaker for duplicate `(startedAt, callId)`); records bounded to v1 budgets (64 KiB total; arguments 8 KiB, output 24 KiB, details 24 KiB, structuredOutput 8 KiB, usage 4 KiB; diagnostics ≤64 entries, each ≤2048; error ≤512 chars) with `truncated`/`originalBytes`; `{"tools":[],"nextCursor":null}` empty page |
 | `POST /submissions/:id/cancel` | Strict body: empty/`{}` or `{"reason": str ≤200 chars}`, unknown fields 400; 501 when unsupported; 404 unknown; terminal `200 settled`; in-flight `202 aborted`; terminal view `unanswered` + `reason:"aborted"` |
-| `POST /submissions/:id/input` | 501 unless adapter supports input; `kind:"message"` additionally requires advertised `inputInjection` (501 otherwise, no new submission); strict top-level/payload validation; 320 KiB raw body / 256 KiB serialized payload caps (413); message mode omitted normalizes to `followUp` before digest; idempotency receipts/conflict/already-resolved/kind mismatch/unknown target/terminal message; 202 `{submissionId,inputId,accepted,createdSubmissionId?}`; §7.2 artifacts validated strictly on `kind:"result"` |
+| `POST /submissions/:id/input` | 501 unless adapter supports input; all `kind:"message"` (targeted or untargeted, including clarification resolution) require advertised `inputInjection` (501 otherwise, no new submission, no capability bypass); strict top-level/payload validation; 320 KiB raw body / 256 KiB serialized payload caps (413); message mode omitted normalizes to `followUp` before digest; idempotency receipts/conflict/already-resolved/kind mismatch/unknown target/terminal message; 202 `{submissionId,inputId,accepted,createdSubmissionId?}`; §7.2 artifacts validated strictly on `kind:"result"` |
 | `POST /prepare-sleep` / `POST /wake` | 409 while a run is executing; 200 sleeping/wake ready; interrupted pending runs may sleep and wake with identical pending inputs; submit/input while sleeping answer 409 (`wake` first) |
 | Durable restart (`FileStateStore`) | `close()` never finalizes pending/interrupted (or active scripted) runs; `open()` restores non-terminal submissions, pending entries, receipts, bounded tool history, next submission id and persisted scripted run cursors. After restart `GET` shows identical `pendingInputs`/`state:"interrupted"`, `/wake` works and `/input` resumes to `done`. `MemoryStateStore` keeps `durableResume:false` |
 | v2 capabilities | `cancel:"cooperative"`, `runUsage:"final"`, `configRevision:"echo"`, `suspend:true` in reference; `durableResume:true` only with a non-memory durable store; optional `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`, `inputInjection:"followUp"` only with `enable_pending=True`; default example server / default adapter omit all pending keys plus `artifacts`, `handoff`, `agentIdentity` |
@@ -208,22 +208,34 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
 
 - `StateGraph` two-node loop (`agent` via `ChatOpenAI` OpenAI-compatible `/chat/completions`, `tools`),
   thread per submission (`thread_id == str(submissionId)`).
-- Local tools `bash`/`read`/`write`/`edit` confined to `VELA_WORKSPACE_ROOT`, sanitized bash env and
-  bounded timeout. Neutral `call_agent`/`wait_for_event` schemas are fixed per v2 §4.5/§4.6.
+- Local tools `bash`/`read`/`write`/`edit` confined to `VELA_WORKSPACE_ROOT`; `write`/`edit` use
+  dirfd + `O_NOFOLLOW` traversal; bash uses the TS-aligned safe env allow-list, `[1,600]`s timeout
+  (fractional rounds up), polls `cancel_event` and kills the process group on cancel/shutdown/close;
+  all tool/decision outputs are capped at 24 KiB UTF-8 with a `[truncated: N bytes total]` marker and
+  `ToolCallRecord.truncated`/`originalBytes`. Neutral `call_agent`/`wait_for_event` schemas are fixed
+  per v2 §4.5/§4.6.
 - Approval-gated tools (`VELA_APPROVAL_TOOLS`) and park tools register pending entries and pause via
   LangGraph `interrupt()`; all pending decisions must resolve before `Command(resume=...)` resumes.
   Partial resolution keeps `state:"interrupted"` with the remaining `pendingInputs`.
-- `StateStoreCheckpointSaver` persists LangGraph checkpoints (typed bytes base64) in the SDK
-  `StateStore` (`langgraph_checkpoints` namespace); adapter pending entries/receipts live in the
-  `checkpoints` namespace and tool history in `tools`. `prepare-sleep`/restart/`wake` preserves the
-  exact `pendingInputs` and `/input` resumes across process restart.
+- `StateStoreCheckpointSaver` persists LangGraph checkpoints (typed bytes base64) per thread key in
+  the SDK `StateStore` (`langgraph_checkpoints` namespace), rewriting only the affected thread per
+  `put`/`put_writes` and pruning each thread to its latest 32 checkpoints plus referenced writes/blobs;
+  adapter pending entries/receipts live in the `checkpoints` namespace and tool history in `tools`.
+  `prepare-sleep`/restart/`wake` preserves the exact `pendingInputs` and `/input` resumes across
+  process restart. Early decisions arriving before `GraphInterrupt` handling trigger an immediate
+  resume instead of getting stuck.
 - `VELA_DURABLE_PENDING=1` declares `approvals:"live+decisions"`, `subagentCalls:true`,
   `eventWaits:true`; default-off omits them. `inputInjection`, `artifacts`, `handoff`,
   `agentIdentity`, nested tools, live usage and `configRevision:"verify"` are honestly not declared.
-- Spawned LangGraph TCK (2026-12-22, pins above): `tests 42`, `pass 39`, `fail 0`, `skipped 3`
-  (group 8 verify branch, group 7 handoff/agentIdentity honest absence, group 6 inputInjection
-  honest absence; all other groups 1/2/3/4/5/8/9 and group 6 rejection subtest pass, including
-  group 5 cross-process suspend/wake).
+- Spawned LangGraph TCK (2026-12-22 review fixes, pins above): `tests 42`, `pass 39`, `fail 0`,
+  `skipped 3` (group 8 verify branch, group 7 handoff/agentIdentity honest absence, group 6
+  inputInjection honest absence; all other groups 1/2/3/4/5/8/9 and group 6 rejection subtest pass,
+  including group 5 cross-process suspend/wake). The TCK spawns LangGraph with a temp file
+  `VELA_STATE_DIR`/workspace and mock model env, sets `VELA_DURABLE_PENDING=1` for groups 3/4/5/6/8
+  and `VELA_APPROVAL_TOOLS=bash` for groups 3/5 (groups 1/2/9 run default-off). `durableResume` is
+  `true` only with `VELA_STATE_DIR`; without it the adapter uses `MemoryStateStore` and reports
+  `false`. Python unittest: 81 tests with the pinned venv; without LangGraph deps, 65 pass / 16
+  skip.
 
 ```sh
 # from repo root
@@ -276,8 +288,10 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
   node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-Observed result: `tests 42`, `pass 39`, `fail 0`, `skipped 3` (capability-gated: group 8
-`config verify`, group 7 handoff/agentIdentity, group 6 message input top-level).
+Observed result (with the TCK-injected env above; group 5 suspend/wake runs under
+`VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`): `tests 42`,
+`pass 39`, `fail 0`, `skipped 3` (capability-gated: group 8 `config verify`, group 7
+handoff/agentIdentity, group 6 message input top-level).
 
 ## Protocol notes / ambiguities (no wire changes)
 
@@ -293,8 +307,10 @@ Observed result: `tests 42`, `pass 39`, `fail 0`, `skipped 3` (capability-gated:
   range; larger ids answer 400 `Invalid submission ID`.
 - **Duplicate `requestId`** follows v2 §7.3 / decision J: idempotency wins over prompt/aggregate/
   config differences; there is no conflict mode and no 409.
-- **Targeted `kind:"message"` without `inputInjection`**: the envelope only pre-rejects untargeted
-  messages with 501; a targeted message is passed to the adapter so unknown target → 404 and
-  non-clarification target/unsupported message → 400, matching the TS runtime and TCK group 3
-  approval expectations. No adapter advertises `inputInjection` without implementing the §6 queue
+- **All `kind:"message"` without `inputInjection`**: the envelope rejects every message request
+  (targeted or untargeted, including a target pointing at a pending) with 501 before calling the
+  adapter, so a clarification-only path cannot bypass capability gating. Adapters that advertise
+  `inputInjection` (e.g. reference with `enable_pending=True`, `pi-durable`) implement §6 semantics.
+  LangGraph does not declare `inputInjection`; its direct `adapter.input` also rejects message
+  decisions (400/404). No adapter advertises `inputInjection` without implementing the §6 queue
   semantics.

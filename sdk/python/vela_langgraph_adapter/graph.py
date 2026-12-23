@@ -22,7 +22,8 @@ from vela_runtime_sdk.protocol import json_dumps_compact
 from .config import LangGraphConfig
 from .tools import (
     build_tool_definitions,
-    execute_local_tool,
+    cap_tool_output,
+    execute_local_tool_result,
     pending_size_error,
     validate_call_agent,
     validate_wait_for_event,
@@ -121,6 +122,11 @@ def render_output(value: Any, artifacts: Any = None) -> str:
         return json_dumps_compact(value)
     except (TypeError, ValueError):
         return str(value)
+
+
+def _tool_message(call_id: str, name: str, content: str) -> ToolMessage:
+    bounded, _, _ = cap_tool_output(content)
+    return ToolMessage(content=bounded, tool_call_id=call_id, name=name)
 
 
 def _classify_tool_call(
@@ -285,6 +291,40 @@ def build_agent_graph(
             decisions = None
         adapter._ensure_running(run)
 
+        def execute_and_record(
+            call_id: str,
+            name: str,
+            arguments: dict[str, Any],
+            started_at: int,
+        ) -> ToolMessage:
+            adapter._start_tool(run, call_id, name, arguments, started_at)
+            adapter._ensure_running(run)
+            result = execute_local_tool_result(
+                name,
+                arguments,
+                config.workspace_root,
+                cancel_event=run.cancel_event,
+            )
+            adapter._ensure_running(run)
+            record_output = result.output if result.output else (result.error or "")
+            if result.is_error and result.output and result.error and result.error not in result.output:
+                record_output = f"{result.output}\n{result.error}"
+            content = result.output if not result.is_error else (result.error or result.output or "tool error")
+            adapter._record_tool_result(
+                run,
+                call_id=call_id,
+                name=name,
+                arguments=arguments,
+                status="error" if result.is_error else "done",
+                is_error=result.is_error,
+                error=result.error if result.is_error else None,
+                output_text=record_output,
+                started_at=started_at,
+                truncated=result.truncated,
+                original_bytes=result.original_bytes,
+            )
+            return _tool_message(call_id, name, content)
+
         tool_messages: list[ToolMessage] = []
         for item in plan:
             call_id = item["callId"]
@@ -304,37 +344,11 @@ def build_agent_graph(
                     output_text=error_text,
                     started_at=started_at,
                 )
-                tool_messages.append(
-                    ToolMessage(content=error_text, tool_call_id=call_id, name=name)
-                )
+                tool_messages.append(_tool_message(call_id, name, error_text))
                 continue
             if item["action"] == "direct":
                 started_at = adapter._now_ms()
-                adapter._start_tool(run, call_id, name, arguments, started_at)
-                adapter._ensure_running(run)
-                output, is_error, error_text = execute_local_tool(
-                    name,
-                    arguments,
-                    config.workspace_root,
-                )
-                record_output = output if output else (error_text or "")
-                if is_error and output and error_text and error_text not in output:
-                    record_output = f"{output}\n{error_text}"
-                content = output if not is_error else (error_text or output or "tool error")
-                adapter._record_tool_result(
-                    run,
-                    call_id=call_id,
-                    name=name,
-                    arguments=arguments,
-                    status="error" if is_error else "done",
-                    is_error=is_error,
-                    error=error_text if is_error else None,
-                    output_text=record_output,
-                    started_at=started_at,
-                )
-                tool_messages.append(
-                    ToolMessage(content=content, tool_call_id=call_id, name=name)
-                )
+                tool_messages.append(execute_and_record(call_id, name, arguments, started_at))
                 continue
 
             # Pending tool call resumed with a decision.
@@ -361,9 +375,7 @@ def build_agent_graph(
                         output_text=text,
                         started_at=started_at,
                     )
-                    tool_messages.append(
-                        ToolMessage(content=text, tool_call_id=call_id, name=name)
-                    )
+                    tool_messages.append(_tool_message(call_id, name, text))
                     continue
                 decision_kind = decision.get("kind")
                 payload = decision.get("payload")
@@ -371,30 +383,8 @@ def build_agent_graph(
                 if decision_kind == "approve":
                     override = payload.get("arguments")
                     final_arguments = override if isinstance(override, dict) else arguments
-                    adapter._start_tool(run, call_id, name, final_arguments, started_at)
-                    adapter._ensure_running(run)
-                    output, is_error, error_text = execute_local_tool(
-                        name,
-                        final_arguments,
-                        config.workspace_root,
-                    )
-                    record_output = output if output else (error_text or "")
-                    if is_error and output and error_text and error_text not in output:
-                        record_output = f"{output}\n{error_text}"
-                    content = output if not is_error else (error_text or output or "tool error")
-                    adapter._record_tool_result(
-                        run,
-                        call_id=call_id,
-                        name=name,
-                        arguments=final_arguments,
-                        status="error" if is_error else "done",
-                        is_error=is_error,
-                        error=error_text if is_error else None,
-                        output_text=record_output,
-                        started_at=started_at,
-                    )
                     tool_messages.append(
-                        ToolMessage(content=content, tool_call_id=call_id, name=name)
+                        execute_and_record(call_id, name, final_arguments, started_at)
                     )
                 else:
                     text = _decision_text(decision)
@@ -409,9 +399,7 @@ def build_agent_graph(
                         output_text=text,
                         started_at=started_at,
                     )
-                    tool_messages.append(
-                        ToolMessage(content=text, tool_call_id=call_id, name=name)
-                    )
+                    tool_messages.append(_tool_message(call_id, name, text))
                 continue
 
             # call_agent / wait_for_event
@@ -428,7 +416,7 @@ def build_agent_graph(
                     output_text=text,
                     started_at=started_at,
                 )
-                tool_messages.append(ToolMessage(content=text, tool_call_id=call_id, name=name))
+                tool_messages.append(_tool_message(call_id, name, text))
                 continue
             decision_kind = decision.get("kind")
             if decision_kind == "result":
@@ -446,9 +434,7 @@ def build_agent_graph(
                     output_text=text,
                     started_at=started_at,
                 )
-                tool_messages.append(
-                    ToolMessage(content=text, tool_call_id=call_id, name=name)
-                )
+                tool_messages.append(_tool_message(call_id, name, text))
             else:
                 text = _decision_text(decision)
                 adapter._record_tool_result(
@@ -462,9 +448,7 @@ def build_agent_graph(
                     output_text=text,
                     started_at=started_at,
                 )
-                tool_messages.append(
-                    ToolMessage(content=text, tool_call_id=call_id, name=name)
-                )
+                tool_messages.append(_tool_message(call_id, name, text))
         return {"messages": tool_messages}
 
     def route_after_agent(state: AgentState) -> str:

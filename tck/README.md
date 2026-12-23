@@ -41,11 +41,11 @@ Currently implemented (v2 §10.3 items 1–9):
 | --- | --- | --- |
 | `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; submit idempotency; status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
 | `test/cancel.test.mjs` | 2 — Cancel | auth/validation/unknown; terminal idempotency; in-flight cancel → `unanswered` + `reason:"aborted"`; concurrent duplicate cancel; `prepare-sleep` after cancel; skipped when `features.cancel` is false/absent |
-| `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies; fail-closed check when `features.approvals` is absent |
+| `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies (`message` with target expects `400` when `inputInjection` is advertised, otherwise `400/501` capability/kind rejection); fail-closed check when `features.approvals` is absent |
 | `test/subagent-event.test.mjs` | 4 — subagent_call / event | `call_agent` and `wait_for_event` pending shapes; `result`/`error` injection reaches the model and continues; parallel pending decided independently and remains `interrupted` until all resolved; oversized arguments fail as a tool error without exposing pending; gated on `subagentCalls` / `eventWaits` (verifies tools are not registered when absent) |
-| `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
+| `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | runs with `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` (and file `VELA_STATE_DIR` for LangGraph): running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/message.test.mjs` | 6 — Input / message (`kind:"message"`) | capability-gated on `features.inputInjection`; when enabled: busy `steer`/`followUp`, busy `reject` 409 without queueing, `createdSubmissionId` returned for busy `followUp` and idle non-terminal new runs (with GET answer/progress visibility), terminal `done`/`unanswered` rejected with 409 (with and without target), omitted-mode/default `followUp` normalization and idempotency replay/conflict, unknown target 404, non-clarification target 400, message without target does not implicitly resolve pending, and approval payloads still work; when absent/false: asserts honest capability and clear `400`/`501` rejection |
-| `test/handoff.test.mjs` | 7 — Handoff / agent identity | spawned targets run with `VELA_HANDOFF_DEMO=1` (decision M explicit switch); capability-gated on `features.handoff` / `features.agentIdentity`; when `handoff` is advertised (`openai-agents` declares `"live+history"` only with the switch): script the mock model through offered non-built-in handoff tools (no `transfer_to_*` name dependency; root tool → handoff 1 → handoff 2 → target tool → answer), identify records by `kind:"handoff"`, verify `agent`/`handoffFrom`/handoff `parentCallId` chain, target non-nested tools carry the producing `agent` with `parentCallId:null`, live progress `tools[]` carries `kind`/`parentCallId`/`agent`, pagination passthrough, `instructionsSummary` ≤512 and not the full system instructions, and persistence across a process restart; when only `agentIdentity` is advertised: verify agent on tool records/progress; when absent/false (`pi-durable`): verify honest absence and skip explicitly |
+| `test/handoff.test.mjs` | 7 — Handoff / agent identity | spawned targets run with `VELA_HANDOFF_DEMO=1` (decision M explicit switch); capability-gated on `features.handoff` / `features.agentIdentity`; when `handoff` is advertised (`openai-agents` declares `"live+history"` only with the switch): script the mock model through offered non-built-in handoff tools (no `transfer_to_*` name dependency; root tool → handoff 1 → handoff 2 → target tool → answer), identify records by `kind:"handoff"`, verify `agent`/`handoffFrom`/handoff `parentCallId` chain, target non-nested tools carry the producing `agent` with `parentCallId:null`, live progress `tools[]` carries `kind`/`parentCallId`/`agent`, pagination passthrough, `instructionsSummary` ≤512 and not the full system instructions, and persistence across a process restart; when only `agentIdentity` is advertised: verify agent on tool records/progress; when absent/false (`pi-durable`, `langgraph`): verify honest absence and skip explicitly |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; default-off runtime asserts no pending capabilities (including `artifacts`, `handoff`, `agentIdentity`) are declared; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
 | `test/fields.test.mjs` | 8 — Reserved fields (`usage`/`config`/`artifacts`) | capability-gated `runUsage` shape on terminal GET (per-model required fields, optional unknown counters omitted, reported counters may be 0); `config` echo and duplicate-`requestId` idempotency (no override/409), with an explicit skip for the `verify` branch when only `"echo"` is advertised; per decision L, asserts `features.artifacts` is absent/false and GET never exposes `artifacts`; `artifacts` validation (`/input kind:"result"` >64 items / >2 KiB item / unknown artifact or payload field / missing uri → 400), valid result refs accepted and reach the model (model free text is not parsed as refs), `call_agent` fixed schema + permissive argument validation (extra item fields dropped without failure, invalid bounds fail without parking); runs with `VELA_DURABLE_PENDING=1` in spawned mode so `/input` and `call_agent` are available and the artifacts subtests actually run (not skipped) |
 
@@ -54,19 +54,21 @@ turn function inspects `call.body.tools` (`offeredToolNames` in `lib/flow.mjs`) 
 non-built-in handoff tools generically (no `transfer_to_*` name dependency), identifying resulting
 records by `kind:"handoff"`. Spawned targets run with `VELA_HANDOFF_DEMO=1`; the built-in
 `openai-agents` adapter then enables its fixed demo topology `vela → research → reviewer` and the
-group verifies both single-handoff and chained-handoff paths; `pi-durable` advertises neither
-capability and the group verifies the honest absence and skips. Group 8 runs its spawned targets with `VELA_DURABLE_PENDING=1`
-(default-off pending capability honesty, including the always-absent `features.artifacts`,
-remains covered by groups 1/2/9).
+group verifies both single-handoff and chained-handoff paths; `pi-durable` and `langgraph` advertise
+neither capability and the group verifies the honest absence and skips. Group 8 runs its spawned
+targets with `VELA_DURABLE_PENDING=1` (default-off pending capability honesty, including the
+always-absent `features.artifacts`, remains covered by groups 1/2/9).
 
-Built-in adapters do not expose a spec-defined tool that produces a `clarification` pending, so
-group 6 covers unknown-target `404` and non-clarification-target `400` validation black-box; the
-clarification resolution path is exercised at the runtime unit level and documented as a
-limitation rather than adding a non-spec tool.
+None of the three adapters (`pi-durable`, `openai-agents`, `langgraph`) exposes a spec-defined tool
+that produces a `clarification` pending, so group 6 covers clarification only as validation
+black-box (unknown-target `404`, non-clarification-target `400`/`501`, and capability gating — a
+targeted message cannot bypass `inputInjection`). The clarification resolution path is exercised at
+the runtime/SDK unit level and documented as a limitation rather than adding a non-spec tool.
 
 ## Adapter configuration
 
-Both adapters are started by the same `runtime/dist/server.js` with `VELA_HARNESS_ADAPTER`:
+The two built-in TS adapters are started by the same `runtime/dist/server.js` with
+`VELA_HARNESS_ADAPTER`; LangGraph is spawned directly from Python:
 
 | Adapter | Selected by | Extra environment |
 | --- | --- | --- |
@@ -102,13 +104,15 @@ v1 consumer flow, error mapping, terminal cancel and validation checks still run
 spawned mode for full acceptance including the mock-model cases.
 
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
-temp `VELA_WORKSPACE_ROOT`, mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL`/`VELA_LLM_API_KEY`.
-Ambient `VELA_*`, AgentGateway and OpenAI env vars are stripped from the child process. Groups
-3/4/5/6/8 pass `VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the
-per-target `env` option; groups 1/2/9 do not, so they cover default-off capabilities (including
-honest absence of `features.artifacts`) and their scripted `bash` calls run without approval. In group 6, `pi-durable` declares
-`inputInjection:"steer+followUp"` and runs the message cases; `openai-agents` omits
-`inputInjection` and the group verifies its honest `400` rejection.
+temp `VELA_WORKSPACE_ROOT`, temp `VELA_STATE_DIR` (for `openai-agents` and `langgraph`), mock
+`VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY`. Ambient `VELA_*`, AgentGateway
+and OpenAI env vars are stripped from the child process. Groups 3/4/5/6/8 pass
+`VELA_DURABLE_PENDING=1` (groups 3 and 5 also `VELA_APPROVAL_TOOLS=bash`) through the per-target
+`env` option; groups 1/2/9 do not, so they cover default-off capabilities (including honest absence
+of `features.artifacts`) and their scripted `bash` calls run without approval. In group 6,
+`pi-durable` declares `inputInjection:"steer+followUp"` and runs the message cases; `openai-agents`
+omits `inputInjection` and the group verifies its honest `400` rejection; `langgraph` omits
+`inputInjection` and its SDK envelope rejects the message with `501`.
 
 ## Running locally
 
@@ -132,16 +136,20 @@ cd sdk/python && python3 -m pip install -r requirements-langgraph.txt && cd ../.
 TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-Observed result (2026-12-22, Python 3.14.5 / Node 24.10.0, pinned deps above):
+Observed result (2026-12-22 review fixes, Python 3.14.5 / Node 24.10.0, pinned deps above):
 `tests 42`, `pass 39`, `fail 0`, `skipped 3` — skips are capability-gated and honest: group 8
 `config verify mismatch` (`configRevision:"echo"`), group 7 handoff/agentIdentity (adapter declares
 neither), group 6 message input top-level (adapter declares no `inputInjection`; its rejection
 subtest passes). Groups 1/2/3/4/5/8/9 and group 6's rejection subtest all execute and pass,
 including group 5 cross-process `prepare-sleep` → restart → `/wake` → identical `pendingInputs` →
-`/input` resume. Measured LangGraph capabilities: default v1 + `cancel:"cooperative"` +
-`suspend:true` + `durableResume:true` (file store) + `runUsage:"final"` + `configRevision:"echo"`;
-with `VELA_DURABLE_PENDING=1` adds `approvals:"live+decisions"`, `subagentCalls:true`,
-`eventWaits:true`; never declares `inputInjection`/`artifacts`/`handoff`/`agentIdentity`.
+`/input` resume. That 39-pass run uses the TCK-injected env described above: **group 5 executes
+under `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`**; groups
+3/4/6/8 also run with `VELA_DURABLE_PENDING=1`, while groups 1/2/9 run default-off. Measured
+LangGraph capabilities: default v1 + `cancel:"cooperative"` + `suspend:true` +
+`runUsage:"final"` + `configRevision:"echo"`; `durableResume:true` only with `VELA_STATE_DIR`
+(file store; `false` for in-memory); with `VELA_DURABLE_PENDING=1` adds
+`approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`; never declares
+`inputInjection`/`artifacts`/`handoff`/`agentIdentity`.
 
 ## CI
 

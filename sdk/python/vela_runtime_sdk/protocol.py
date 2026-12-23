@@ -1112,9 +1112,13 @@ def bound_tool_record(
         step()
         truncated = True
 
-    bounded.truncated = truncated
-    if truncated:
-        bounded.originalBytes = original
+    final_truncated = bool(truncated or source.truncated)
+    bounded.truncated = final_truncated
+    if final_truncated:
+        if source.originalBytes is not None:
+            bounded.originalBytes = source.originalBytes
+        else:
+            bounded.originalBytes = original
     if as_dict:
         return bounded.to_dict()
     return bounded

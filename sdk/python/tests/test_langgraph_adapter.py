@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -26,8 +27,16 @@ if HAVE_LANGGRAPH:
         execute_local_tool,
         sanitized_env,
     )
+    from vela_langgraph_adapter.adapter import _Run
+    from vela_langgraph_adapter.checkpoint import (
+        MAX_CHECKPOINTS_PER_THREAD,
+        StateStoreCheckpointSaver,
+    )
     from vela_langgraph_adapter.config import parse_approval_tools, parse_bool
     from vela_langgraph_adapter.tools import (
+        MAX_LOCAL_OUTPUT_BYTES,
+        execute_local_tool_result,
+        normalize_bash_timeout,
         validate_call_agent,
         validate_wait_for_event,
     )
@@ -231,6 +240,98 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             self.assertFalse(p_features["durableResume"])
             self.assertNotIn("inputInjection", p_features)
             self.assertTrue(pending.supports_input())
+
+    def test_safe_env_allowlist_matches_ts_baseline(self) -> None:
+        saved = {
+            key: os.environ.get(key)
+            for key in ("LC_CTYPE", "TMP", "TEMP", "VELA_API_TOKEN", "OPENAI_API_KEY")
+        }
+        try:
+            os.environ["LC_CTYPE"] = "C.UTF-8"
+            os.environ["TMP"] = "/tmp"
+            os.environ["TEMP"] = "/tmp"
+            os.environ["VELA_API_TOKEN"] = "secret-token"
+            os.environ["OPENAI_API_KEY"] = "sk-secret"
+            env = sanitized_env()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertEqual(env.get("LC_CTYPE"), "C.UTF-8")
+        self.assertEqual(env.get("TMP"), "/tmp")
+        self.assertEqual(env.get("TEMP"), "/tmp")
+        self.assertNotIn("VELA_API_TOKEN", env)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        for key in env:
+            self.assertFalse(key.startswith("VELA_"))
+
+    def test_bash_timeout_normalization_and_fractional_floor(self) -> None:
+        self.assertEqual(normalize_bash_timeout(None), 120)
+        self.assertEqual(normalize_bash_timeout(0), 120)
+        self.assertEqual(normalize_bash_timeout(-5), 120)
+        self.assertEqual(normalize_bash_timeout("10"), 120)
+        self.assertEqual(normalize_bash_timeout(True), 120)
+        self.assertEqual(normalize_bash_timeout(float("nan")), 120)
+        self.assertEqual(normalize_bash_timeout(float("inf")), 120)
+        self.assertEqual(normalize_bash_timeout(0.01), 1)
+        self.assertEqual(normalize_bash_timeout(0.5), 1)
+        self.assertEqual(normalize_bash_timeout(1.2), 2)
+        self.assertEqual(normalize_bash_timeout(600), 600)
+        self.assertEqual(normalize_bash_timeout(600.1), 600)
+        self.assertEqual(normalize_bash_timeout(9999), 600)
+
+    def test_tool_output_bounds_symlinks_and_large_read(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            large = "a" * 40000
+            (workspace / "large.txt").write_text(large, encoding="utf-8")
+            result = execute_local_tool_result("read", {"path": "large.txt"}, workspace)
+            self.assertFalse(result.is_error)
+            self.assertTrue(result.truncated)
+            self.assertEqual(result.original_bytes, len(large))
+            self.assertLessEqual(len(result.output.encode("utf-8")), MAX_LOCAL_OUTPUT_BYTES)
+            self.assertIn("truncated", result.output)
+
+            result = execute_local_tool_result(
+                "bash",
+                {"command": "python3 -c 'print(\"b\"*40000)'"},
+                workspace,
+            )
+            self.assertFalse(result.is_error, result.error)
+            self.assertTrue(result.truncated)
+            self.assertGreaterEqual(result.original_bytes or 0, 40000)
+            self.assertLessEqual(len(result.output.encode("utf-8")), MAX_LOCAL_OUTPUT_BYTES)
+            self.assertIn("truncated", result.output)
+
+            outside = root / "outside.txt"
+            outside.write_text("safe", encoding="utf-8")
+            link = workspace / "link.txt"
+            link.symlink_to(outside)
+            _, is_error, _ = execute_local_tool(
+                "write", {"path": "link.txt", "content": "evil"}, workspace
+            )
+            self.assertTrue(is_error)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "safe")
+            _, is_error, _ = execute_local_tool(
+                "edit",
+                {"path": "link.txt", "oldText": "safe", "newText": "evil"},
+                workspace,
+            )
+            self.assertTrue(is_error)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "safe")
+
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+            (workspace / "linkdir").symlink_to(outside_dir)
+            _, is_error, _ = execute_local_tool(
+                "write", {"path": "linkdir/new.txt", "content": "evil"}, workspace
+            )
+            self.assertTrue(is_error)
+            self.assertFalse((outside_dir / "new.txt").exists())
 
     def test_tool_confinement_env_and_schemas(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -596,6 +697,224 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         finally:
             adapter.close()
 
+    def test_large_tool_output_bounded_in_history_and_model_context(self) -> None:
+        adapter = self.make_adapter()
+        try:
+            captured: dict = {}
+
+            def second_turn(body):
+                captured["messages"] = body.get("messages", [])
+                return {"text": "bounded-done"}
+
+            self.mock.set_script(
+                [
+                    {
+                        "toolCalls": [
+                            {
+                                "id": "call_big",
+                                "name": "bash",
+                                "arguments": {"command": "python3 -c 'print(\"x\"*50000)'"},
+                            }
+                        ]
+                    },
+                    second_turn,
+                ]
+            )
+            admission = adapter.submit(SubmitRequest(requestId="big-1", prompt="big output"))
+            done = wait_terminal(adapter, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.answer, "bounded-done")
+            tool = adapter.tool_calls(admission.submissionId, 50).tools[0]
+            self.assertTrue(tool["truncated"])
+            self.assertGreaterEqual(tool["originalBytes"], 50000)
+            output_text = tool["output"][0]["text"]
+            self.assertLessEqual(len(output_text.encode("utf-8")), MAX_LOCAL_OUTPUT_BYTES)
+            self.assertIn("truncated", output_text)
+            serialized_messages = json.dumps(captured["messages"])
+            self.assertNotIn("x" * 30000, serialized_messages)
+        finally:
+            adapter.close()
+
+    def test_cancel_and_close_stop_running_bash_promptly(self) -> None:
+        adapter = self.make_adapter()
+        try:
+            self.mock.set_script(
+                [
+                    {
+                        "toolCalls": [
+                            {
+                                "id": "call_sleep_cancel",
+                                "name": "bash",
+                                "arguments": {"command": "sleep 5; printf late > late-cancel.txt"},
+                            }
+                        ]
+                    },
+                    {"text": "should-not-arrive"},
+                ]
+            )
+            admission = adapter.submit(SubmitRequest(requestId="cancel-bash", prompt="sleep"))
+            run = adapter._runs[admission.submissionId]
+            wait_for(lambda: run.tools.get("call_sleep_cancel", {}).get("status") == "running")
+            adapter.cancel(admission.submissionId, CancelRequest())
+            record = adapter.status(admission.submissionId)
+            self.assertEqual(record.status, "unanswered")
+            self.assertEqual(record.reason, "aborted")
+            wait_for(lambda: run.thread is None or not run.thread.is_alive(), timeout=2.0)
+            self.assertFalse((self.workspace / "late-cancel.txt").exists())
+            adapter.prepare_sleep()
+            adapter.wake()
+        finally:
+            adapter.close()
+
+        shutdown_adapter = self.make_adapter()
+        try:
+            self.mock.set_script(
+                [
+                    {
+                        "toolCalls": [
+                            {
+                                "id": "call_sleep_shutdown",
+                                "name": "bash",
+                                "arguments": {"command": "sleep 5; printf late > late-shutdown.txt"},
+                            }
+                        ]
+                    }
+                ]
+            )
+            admission = shutdown_adapter.submit(
+                SubmitRequest(requestId="shutdown-bash", prompt="sleep")
+            )
+            run = shutdown_adapter._runs[admission.submissionId]
+            wait_for(lambda: run.tools.get("call_sleep_shutdown", {}).get("status") == "running")
+            shutdown_adapter.close()
+            record = shutdown_adapter.status(admission.submissionId)
+            self.assertEqual(record.status, "unanswered")
+            self.assertEqual(record.reason, "shutdown")
+            wait_for(lambda: run.thread is None or not run.thread.is_alive(), timeout=2.0)
+            self.assertFalse((self.workspace / "late-shutdown.txt").exists())
+        finally:
+            shutdown_adapter.close()
+
+    def test_prepare_sleep_releases_lock_while_waiting(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="bash")
+        try:
+            with adapter._lock:
+                run = _Run(999, "waiting")
+                run.executing = True
+                adapter._runs[999] = run
+                checkpoint = adapter._new_checkpoint(999, "waiting")
+                checkpoint["pending"] = [
+                    {
+                        "id": "pi_wait",
+                        "kind": "tool_approval",
+                        "callId": "call_wait",
+                        "name": "bash",
+                        "arguments": {"command": "true"},
+                        "summary": None,
+                        "createdAt": 1,
+                        "expiresAt": None,
+                        "decision": None,
+                    }
+                ]
+                adapter._save_checkpoint_locked(999, checkpoint)
+                adapter._save_submission_locked(
+                    999,
+                    {
+                        "submissionId": 999,
+                        "requestId": "req-wait",
+                        "aggregateId": "default",
+                        "prompt": "waiting",
+                        "status": "placed",
+                        "answer": None,
+                        "reason": None,
+                        "config": None,
+                        "usage": None,
+                        "createdAt": 1,
+                        "updatedAt": 1,
+                    },
+                )
+            errors: list[BaseException] = []
+
+            def sleeper() -> None:
+                try:
+                    adapter.prepare_sleep()
+                except BaseException as error:  # noqa: BLE001
+                    errors.append(error)
+
+            thread = threading.Thread(target=sleeper)
+            thread.start()
+            time.sleep(0.05)
+            started = time.monotonic()
+            cancelled = adapter.cancel(999, CancelRequest())
+            cancel_elapsed = time.monotonic() - started
+            self.assertEqual(cancelled.state, "aborted")
+            self.assertLess(cancel_elapsed, 0.5)
+            thread.join(timeout=1.0)
+            self.assertFalse(thread.is_alive(), "prepare_sleep should stop waiting after cancel")
+            self.assertEqual(errors, [])
+            self.assertEqual(adapter.health().state, "sleeping")
+        finally:
+            adapter.close()
+
+    def test_early_decision_before_interrupt_is_not_lost(self) -> None:
+        class EarlyDecisionAdapter(LangGraphAdapter):
+            def _register_pending_calls(self, run, descriptors) -> None:
+                super()._register_pending_calls(run, descriptors)
+                checkpoint = self._load_checkpoint_locked(run.submission_id)
+                pending = checkpoint["pending"][0]
+                self.input(
+                    run.submission_id,
+                    parse_input_request(
+                        {
+                            "idempotencyKey": "early-key",
+                            "kind": "approve",
+                            "target": pending["id"],
+                            "payload": {},
+                        }
+                    ),
+                )
+
+        config = LangGraphConfig.from_env(
+            {
+                "VELA_LLM_BASE_URL": self.mock.base_url,
+                "VELA_LLM_MODEL": "mock-model",
+                "VELA_LLM_API_KEY": "test-key",
+                "VELA_WORKSPACE_ROOT": str(self.workspace),
+                "VELA_STATE_DIR": str(self.state_dir),
+                "VELA_DURABLE_PENDING": "1",
+                "VELA_APPROVAL_TOOLS": "bash",
+            }
+        )
+        adapter = EarlyDecisionAdapter(config=config)
+        adapter.open()
+        try:
+            self.mock.set_script(
+                [
+                    {
+                        "toolCalls": [
+                            {
+                                "id": "call_early",
+                                "name": "bash",
+                                "arguments": {"command": "printf early-output"},
+                            }
+                        ]
+                    },
+                    lambda body: {
+                        "text": "early-done"
+                        if "early-output" in json.dumps(body.get("messages", []))
+                        else "early-missing"
+                    },
+                ]
+            )
+            admission = adapter.submit(SubmitRequest(requestId="early-1", prompt="early"))
+            done = wait_terminal(adapter, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.answer, "early-done")
+            tools = adapter.tool_calls(admission.submissionId, 50).tools
+            self.assertEqual(tools[0]["status"], "done")
+        finally:
+            adapter.close()
+
     def test_envelope_targeted_message_validation_without_input_injection(self) -> None:
         adapter = self.make_adapter(pending=True, approvals="bash")
         server = RuntimeServer(adapter, token="test-token-1234567890", port=0)
@@ -644,7 +963,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     "payload": {"text": "hi"},
                 },
             )
-            self.assertEqual(status, 400, body)
+            self.assertEqual(status, 501, body)
             status, body = request(
                 "POST",
                 f"/submissions/{submission_id}/input",
@@ -655,9 +974,106 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 },
             )
             self.assertEqual(status, 501, body)
+            # The adapter itself also refuses message decisions for its non-clarification pending.
+            with self.assertRaises(HttpError) as mismatch:
+                adapter.input(
+                    submission_id,
+                    parse_input_request(
+                        {
+                            "idempotencyKey": "msg-direct",
+                            "kind": "message",
+                            "target": pending["id"],
+                            "payload": {"text": "hi"},
+                        }
+                    ),
+                )
+            self.assertEqual(mismatch.exception.status, 400)
+            # Approval still completes the interrupted run after the rejected messages.
+            adapter.input(
+                submission_id,
+                parse_input_request(
+                    {
+                        "idempotencyKey": "msg-approve",
+                        "kind": "approve",
+                        "target": pending["id"],
+                        "payload": {},
+                    }
+                ),
+            )
+            done = wait_terminal(adapter, submission_id)
+            self.assertEqual(done.status, "done")
         finally:
             server.stop()
+            adapter.close()
 
+
+
+if HAVE_LANGGRAPH:
+    class CountingMemoryStore(MemoryStateStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.puts: list[tuple[str, str]] = []
+
+        def put(self, namespace: str, key: str, value) -> None:
+            self.puts.append((namespace, key))
+            super().put(namespace, key, value)
+
+
+@unittest.skipUnless(HAVE_LANGGRAPH, "langgraph dependencies are not installed")
+class LangGraphCheckpointSaverTests(unittest.TestCase):
+    @staticmethod
+    def _checkpoint(index: int) -> dict:
+        return {
+            "v": 1,
+            "id": f"{index:032d}",
+            "ts": "2026-01-01T00:00:00Z",
+            "channel_values": {"messages": f"message-{index}"},
+            "channel_versions": {"messages": str(index)},
+            "versions_seen": {},
+            "pending_sends": [],
+        }
+
+    def test_per_thread_isolation_and_bounded_growth(self) -> None:
+        store = CountingMemoryStore()
+        saver = StateStoreCheckpointSaver(store)
+        config_a = {"configurable": {"thread_id": "A", "checkpoint_ns": ""}}
+        config_b = {"configurable": {"thread_id": "B", "checkpoint_ns": ""}}
+        saver.put(config_a, self._checkpoint(1), {}, {"messages": "1"})
+        saver.put(config_b, self._checkpoint(1), {}, {"messages": "1"})
+        self.assertEqual(set(store.list("langgraph_checkpoints")), {"A", "B"})
+
+        store.puts.clear()
+        saver.put(config_a, self._checkpoint(2), {}, {"messages": "2"})
+        checkpoint_writes = [
+            key for namespace, key in store.puts if namespace == "langgraph_checkpoints"
+        ]
+        self.assertEqual(checkpoint_writes, ["A"], "one put must only rewrite that thread")
+
+        for index in range(3, MAX_CHECKPOINTS_PER_THREAD + 20):
+            result = saver.put(config_a, self._checkpoint(index), {}, {"messages": str(index)})
+            saver.put_writes(
+                result,
+                [("messages", f"write-{index}")],
+                task_id=f"task-{index}",
+            )
+        self.assertLessEqual(
+            len(saver.storage["A"][""]), MAX_CHECKPOINTS_PER_THREAD
+        )
+        self.assertLessEqual(len(saver.blobs), MAX_CHECKPOINTS_PER_THREAD + 8)
+        self.assertLessEqual(len(saver.writes), MAX_CHECKPOINTS_PER_THREAD + 8)
+        stored_a = store.list("langgraph_checkpoints")["A"]
+        self.assertLessEqual(
+            len(stored_a["storage"][""]), MAX_CHECKPOINTS_PER_THREAD
+        )
+        stored_b = store.list("langgraph_checkpoints")["B"]
+        self.assertEqual(len(stored_b["storage"][""]), 1)
+
+        reloaded = StateStoreCheckpointSaver(store)
+        latest = reloaded.get_tuple(config_a)
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.checkpoint["id"], f"{MAX_CHECKPOINTS_PER_THREAD + 19:032d}")
+        self.assertIn("messages", latest.checkpoint["channel_values"])
+        self.assertIsNotNone(reloaded.get_tuple(config_b))
 
 if __name__ == "__main__":
     unittest.main()
