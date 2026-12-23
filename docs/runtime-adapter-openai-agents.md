@@ -313,8 +313,8 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
   并设置 `VELA_STATE_DIR`）。
 - **Q4 声明冲突说明**：实现保持 `capabilities().suspend === true`（v1 声明不变），**不做**运行时
   挂载点/设备自检，也不根据状态目录是否位于持久卷动态修改能力声明。`docs/runtime-durable-pending.md`
-  的 Q4 仍标记为「待确认」（本 PR 不改该设计稿）；Q4 的设计稿更新留给 doc owner，这里仅记录运维上
-  已由 `runtime-openai-v9` 的 durableDir / `VELA_STATE_DIR` 确认。
+  的 Q4 已改为「已确认」：持久性由 ActorTemplate `runtime-openai-v9` 的 durableDir /
+  `VELA_STATE_DIR` 保证（运维确认），不做运行时自检。
 
 ---
 
@@ -553,7 +553,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `images` | `false` | `read` 只返回文本 |
 | `usage` | `true` | `state.usage` 持久化 |
 | `cancel` | `"cooperative"` | v2 cancel 端点；`AbortController` 协作式中断，终态 `unanswered` + `reason:"aborted"`；close 走 `shutdown` |
-| `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。**不做运行时设备自检**；持久性依赖 ActorTemplate `runtime-openai-v9` durableDir + `VELA_STATE_DIR`。设计稿 Q4 仍为「待确认」，更新留给 doc owner（与实现声明的已知文档冲突） |
+| `suspend` | `true` | 保持不变（v1 语义）：无 in-flight run 时可 park；durable pending 开启后纯 `waiting` 也可 park，`running`/`ready_to_resume`/`resuming` 仍 409。**不做运行时设备自检**；持久性依赖 ActorTemplate `runtime-openai-v9` durableDir + `VELA_STATE_DIR`。设计稿 Q4 已确认（运维保证，无运行时自检） |
 | `durableResume` | `true` | `wake` 从 `RunState` checkpoint 恢复未完成 run（turn/tool 边界）；无/不可恢复则安全降级（开关关闭 `interrupted`+reason；开启 `unanswered`+reason），工具 at-least-once |
 | `handoff` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 演示拓扑 `vela → research → reviewer`；SDK handoff call/output → `kind:"handoff"` 记录 + handoff `parentCallId` 链 + 目标 `agent`；普通工具 `parentCallId:null`；live progress 与 `/tools` 均暴露；TCK 组 7 在开关开启态覆盖 |
 | `agentIdentity` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 工具记录、handoff 记录与 progress `tools[]` 均带 `agent`（`id`/`name`/`handoffFrom`/≤512 字 `instructionsSummary`）；重启后保留；TCK 组 7 在开关开启态覆盖 |

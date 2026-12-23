@@ -267,8 +267,11 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
   `"followUp"` 归一化后再计算 digest，因此同 key 的省略 `mode` 与显式 `"followUp"` 是同一请求。
 - **终态**：`kind:"message"`（带或不带 `target`）投递到已经终态（`done` / `unanswered`）的
   submission 返回 `409`，不创建新的 run/submission；已存在的同 key 收据重放仍返回原 `202`。
-- **target 校验**：未知 `target` → `404`；`kind` 与 pending 的 `kind` 不匹配（例如对
-  `subagent_call` 发 `approve`）→ `400`。
+- **target 校验**（决策 P 固定）：带 `target` 的输入（含解决 `clarification` 的 `kind:"message"`）
+  状态码固定为：未知 `target` → `404`；`target` 指向已知 pending 但 `kind` 不匹配（例如对
+  `subagent_call` 发 `approve`）→ `400`；`target` 已解决、换 key 再投递 → `409`（见上条幂等）。
+  同 key 重放先于以上校验（返回原收据），终态 submission 上的 `kind:"message"` `409` 也先于 target
+  校验。
 - **超时**：超时策略归控制面。控制面为每条 pending 设定截止时间：平台默认 TTL（建议 7 天），可被
   Agent 配置按 `kind` 覆盖（例如审批 24h、事件等待 30 天）。到期时控制面以 `/input kind:"error"`
   （`code:"expired"`）注回，adapter 把它作为 error 结果交还模型、run 继续，而不是直接终止
@@ -486,6 +489,10 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - **与挂起的关系**：run 处于 `interrupted` 且存在 `kind:"clarification"` pending 时，`message` 应带
   `target` 解决该 pending；不带 `target` 的 `message` 按本节排队语义处理，不隐式解决任何 pending。
 - **`capabilities.inputInjection`**：`false` | `"steer"` | `"followUp"` | `"steer+followUp"`。
+- **门控范围**（决策 P）：`inputInjection` 只约束**不带** `target` 的 `message`。未声明（`false` /
+  缺省）时 runtime 必须拒绝，且不得创建 run/submission、不得解决任何 pending；状态码 `400` 或
+  `501` 均合规，调用方都按「不支持注入」处理。带 `target` 的 `message`（解决 `clarification`）
+  不依赖 `inputInjection`，始终按 §4.2 target 校验处理。
 
 ## 7. 预留字段：`usage` / `artifacts` / `config`
 
@@ -809,21 +816,19 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
   写法（§4.5）；本批审批只由 admin `activate|reject`，`pending_approval` 不得由创建者本人批准，
   `config_revision` wait 推迟；OCI Skill 本批只拉取并校验 digest，不向 Actor 分发，`configRevision`
   保持 `"echo"`；`digest` 采用 RFC 8785 JCS（§7.3）。
+- **P `/input` target 状态码与 `inputInjection` 门控（2026-12-23，冻结后 additive 澄清）**：未知
+  `target` `404`、kind 不匹配 `400`、已解决 `409` 写入正文（§4.2）；`inputInjection` 只约束无
+  `target` 的 `message`，未声明时拒绝且无副作用（`400`/`501` 均合规），带 `target` 的 `message` 不受
+  其门控（§6）。与三个 adapter 及 Python SDK 的现有实测行为一致，不改代码。
 
 ### 需要拍板
 
 v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2），冻结语义与已拍板决策 A–O
-保持不变。LangGraph 接入暴露的以下协议边界仍待后续明确（当前实现按冻结语义与 TS runtime 实测
+保持不变（P 为冻结后的 additive 澄清）。LangGraph 接入暴露的以下协议边界仍待后续明确（当前实现按冻结语义与 TS runtime 实测
 行为对齐，不改变既有规范）：
 
 - **组 6 clarification 限制**：三个 adapter（`pi-durable`/`openai-agents`/`langgraph`）及参考
   adapter 均不生成 `clarification` pending（无协议定义的生成工具），TCK 只做 validation-only 黑盒
   覆盖，解决路径仅由 SDK 单元测试覆盖；是否需要补充 clarification 的协议级工具/生成约定待定。
-- **targeted `kind:"message"` 与 `inputInjection` 门控顺序**：TS runtime 的 envelope 不检查
-  `inputInjection`，由 adapter 处理 message（例如 `openai-agents` 对无 target 的 message 返回 400）；
-  Python SDK envelope 仅对无 `target` 的 `message` 做 `inputInjection` 预拒绝（501）；带 `target` 的
-  message 始终进入 adapter 做 target/kind 校验（未知 target 404、kind 不匹配 400）。是否需要统一
-  envelope 门控位置及规定 targeted clarification 解决路径不依赖 `inputInjection`，待定。
-- **unknown-target 状态语义**：当前 TS runtime、Python SDK envelope 与 LangGraph adapter 对未知
-  target 返回 404、对已知 pending 的 kind 不匹配返回 400、对已解决返回 409；是否在规范正文中
-  显式固定该状态码组合（含 targeted message 顺序）待定。
+- 原列的「targeted `message` 与 `inputInjection` 门控顺序」「unknown-target 状态语义」两项已由决策 P
+  落入正文（§4.2、§6）；clarification 生成约定按 2026-12-23 决定暂不定义。
