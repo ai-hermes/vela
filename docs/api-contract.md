@@ -150,8 +150,9 @@ reserved allocation (`budgetTokens`) and inherited `budgetDeadlineAt`. The
 parent request reports `waiting:true` and its `pendingInputs[]` item carries
 `childRequestId` until the child settles and the control plane injects the
 child answer/error back into the parent runtime (`result` includes `output`,
-optional `usage` and sanitized `artifacts`; invalid/oversized artifact entries
-are dropped rather than failing settlement). Alias/cycle/depth/fanout/budget
+optional `usage` and sanitized `artifacts` (currently `artifacts` is always omitted
+because the frozen runtime `GET` does not expose artifacts per decision L; invalid/oversized artifact entries
+are dropped rather than failing settlement)). Alias/cycle/depth/fanout/budget
 validation failures resolve that same wait as an error using only `forbidden`,
 `cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
 invalid aliases/active revisions map to `forbidden`). Disabled/deleted target

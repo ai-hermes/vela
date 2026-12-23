@@ -8,43 +8,43 @@ SELECT clock_timestamp()::timestamptz;
 SELECT p.id, p.tenant_id, p.agent_id, p.aggregate_id, p.call_depth,
        p.call_path, p.root_request_id, p.created_at
 FROM vela.agent_requests p
-WHERE p.id = $1 AND p.tenant_id = $2;
+WHERE p.id = sqlc.arg(id) AND p.tenant_id = sqlc.arg(tenant_id);
 
 -- name: LockSubagentRoot :one
 SELECT id, tenant_id, budget_tokens, budget_deadline_at, created_at
 FROM vela.agent_requests
-WHERE id = $1 AND tenant_id = $2
+WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id)
 FOR UPDATE;
 
 -- name: EnsureSubagentTree :execrows
 INSERT INTO vela.subagent_call_trees
     (root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
      root_reserved_tokens, deadline_at)
-VALUES ($1, $2, $3, 0, $4, $4, $5)
+VALUES (sqlc.arg(root_request_id), sqlc.arg(tenant_id), sqlc.arg(limit_tokens), 0, sqlc.arg(root_reserved), sqlc.arg(deadline_at))
 ON CONFLICT (root_request_id) DO NOTHING;
 
 -- name: GetSubagentTreeForUpdate :one
 SELECT root_request_id, tenant_id, limit_tokens, used_tokens, reserved_tokens,
        root_reserved_tokens, root_charged_tokens, deadline_at
 FROM vela.subagent_call_trees
-WHERE root_request_id = $1 AND tenant_id = $2
+WHERE root_request_id = sqlc.arg(root_request_id) AND tenant_id = sqlc.arg(tenant_id)
 FOR UPDATE;
 
 -- name: ReserveSubagentTreeBudget :one
 UPDATE vela.subagent_call_trees
-SET reserved_tokens = reserved_tokens + $2::bigint,
+SET reserved_tokens = reserved_tokens + sqlc.arg(reservation)::bigint,
     updated_at = clock_timestamp()
-WHERE root_request_id = $1 AND tenant_id = $3
+WHERE root_request_id = sqlc.arg(root_request_id) AND tenant_id = sqlc.arg(tenant_id)
 RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
           root_charged_tokens, deadline_at;
 
 -- name: SettleSubagentTreeUsage :one
 UPDATE vela.subagent_call_trees
-SET reserved_tokens = reserved_tokens - $2::bigint,
-    used_tokens = used_tokens + $3::bigint,
+SET reserved_tokens = reserved_tokens - sqlc.arg(reserved)::bigint,
+    used_tokens = used_tokens + sqlc.arg(tokens)::bigint,
     updated_at = clock_timestamp()
-WHERE root_request_id = $1 AND tenant_id = $4
-  AND reserved_tokens >= $2::bigint
+WHERE root_request_id = sqlc.arg(root_request_id) AND tenant_id = sqlc.arg(tenant_id)
+  AND reserved_tokens >= sqlc.arg(reserved)::bigint
 RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
           root_charged_tokens, deadline_at;
 
@@ -52,20 +52,20 @@ RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
 UPDATE vela.subagent_call_trees
 SET reserved_tokens = reserved_tokens - root_reserved_tokens,
     root_reserved_tokens = 0,
-    used_tokens = used_tokens + $2::bigint,
-    root_charged_tokens = root_charged_tokens + $2::bigint,
+    used_tokens = used_tokens + sqlc.arg(tokens)::bigint,
+    root_charged_tokens = root_charged_tokens + sqlc.arg(tokens)::bigint,
     updated_at = clock_timestamp()
-WHERE root_request_id = $1 AND tenant_id = $3
+WHERE root_request_id = sqlc.arg(root_request_id) AND tenant_id = sqlc.arg(tenant_id)
   AND reserved_tokens >= root_reserved_tokens
 RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
           root_charged_tokens, deadline_at;
 
 -- name: ChargeSubagentRootUsage :one
 UPDATE vela.subagent_call_trees
-SET used_tokens = used_tokens + $2::bigint,
-    root_charged_tokens = root_charged_tokens + $2::bigint,
+SET used_tokens = used_tokens + sqlc.arg(tokens)::bigint,
+    root_charged_tokens = root_charged_tokens + sqlc.arg(tokens)::bigint,
     updated_at = clock_timestamp()
-WHERE root_request_id = $1 AND tenant_id = $3
+WHERE root_request_id = sqlc.arg(root_request_id) AND tenant_id = sqlc.arg(tenant_id)
 RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
           root_charged_tokens, deadline_at;
 
@@ -73,7 +73,7 @@ RETURNING limit_tokens, used_tokens, reserved_tokens, root_reserved_tokens,
 WITH RECURSIVE ancestors AS (
     SELECT parent_request_id AS id
     FROM vela.agent_requests
-    WHERE id = $3::uuid AND parent_request_id IS NOT NULL
+    WHERE id = sqlc.arg(exclude_id)::uuid AND parent_request_id IS NOT NULL
     UNION
     SELECT r.parent_request_id
     FROM vela.agent_requests r
@@ -83,15 +83,15 @@ WITH RECURSIVE ancestors AS (
 due AS (
     SELECT r.id
     FROM vela.agent_requests r
-    WHERE r.tenant_id = $1
-      AND r.root_request_id = $2
+    WHERE r.tenant_id = sqlc.arg(tenant_id)
+      AND r.root_request_id = sqlc.arg(root_request_id)
       AND r.origin = 'subagent'
       AND r.status IN ('queued', 'admitted')
       AND r.cancel_requested_at IS NULL
-      AND r.id <> $3::uuid
+      AND r.id <> sqlc.arg(exclude_id)::uuid
       AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = r.id)
     ORDER BY r.id
-    FOR UPDATE OF r SKIP LOCKED
+    FOR UPDATE OF r
 )
 UPDATE vela.agent_requests r
 SET cancel_requested_at = clock_timestamp(),
@@ -116,7 +116,7 @@ WITH due AS (
            OR (root.budget_deadline_at IS NOT NULL AND root.budget_deadline_at <= clock_timestamp()))
     ORDER BY COALESCE(r.budget_deadline_at, t.deadline_at), r.id
     FOR UPDATE OF r SKIP LOCKED
-    LIMIT $1
+    LIMIT sqlc.arg(limit)
 )
 UPDATE vela.agent_requests r
 SET cancel_requested_at = clock_timestamp(),
@@ -126,26 +126,26 @@ FROM due
 WHERE r.id = due.id;
 
 -- name: SubagentTargetInAncestors :one
-SELECT (a.agent_id = $2::uuid OR $2::uuid = ANY(a.call_path))::boolean
+SELECT (a.agent_id = sqlc.arg(target_agent_id)::uuid OR sqlc.arg(target_agent_id)::uuid = ANY(a.call_path))::boolean
 FROM vela.agent_requests a
-WHERE a.id = $1 AND a.tenant_id = $3;
+WHERE a.id = sqlc.arg(request_id) AND a.tenant_id = sqlc.arg(tenant_id);
 
 -- name: CountActiveSubagentChildren :one
 SELECT count(*)::integer
 FROM vela.agent_requests
-WHERE tenant_id = $1 AND parent_request_id = $2
+WHERE tenant_id = sqlc.arg(tenant_id) AND parent_request_id = sqlc.arg(parent_request_id)
   AND origin = 'subagent' AND status IN ('queued', 'admitted');
 
 -- name: CountSubagentTreeChildren :one
 SELECT count(*)::integer
 FROM vela.agent_requests
-WHERE tenant_id = $1 AND root_request_id = $2 AND origin = 'subagent';
+WHERE tenant_id = sqlc.arg(tenant_id) AND root_request_id = sqlc.arg(root_request_id) AND origin = 'subagent';
 
 -- name: OpenSubagentWait :one
 INSERT INTO vela.request_waits
     (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
-VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
+VALUES (sqlc.arg(tenant_id), sqlc.arg(agent_id), 'submission_input', sqlc.arg(request_uuid), sqlc.arg(submission_id), sqlc.arg(pending_id), sqlc.arg(kind), sqlc.arg(name), sqlc.arg(call_id), sqlc.arg(display), 'open', sqlc.arg(deadline_at))
 ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
 RETURNING id;
 
@@ -172,16 +172,16 @@ SELECT id, tenant_id, agent_id, request_id, parent_request_id, root_request_id,
        parent_wait_id, call_depth, call_path, origin, budget_tokens,
        budget_deadline_at, artifacts
 FROM vela.agent_requests
-WHERE parent_wait_id = $1 AND tenant_id = $2;
+WHERE parent_wait_id = sqlc.arg(parent_wait_id) AND tenant_id = sqlc.arg(tenant_id);
 
 -- name: SetWaitChildRequest :execrows
 UPDATE vela.request_waits
-SET child_request_id = $2,
+SET child_request_id = sqlc.arg(child_request_id),
     updated_at = clock_timestamp()
-WHERE id = $1 AND child_request_id IS NULL;
+WHERE id = sqlc.arg(id) AND child_request_id IS NULL;
 
 -- name: GetActiveAggregateBindingID :one
 SELECT active_binding_id
 FROM vela.aggregate_bindings
-WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+WHERE tenant_id = sqlc.arg(tenant_id) AND agent_id = sqlc.arg(agent_id) AND aggregate_id = sqlc.arg(aggregate_id)
   AND active_binding_id IS NOT NULL;

@@ -160,8 +160,7 @@ child uses the normal Relay/Dispatcher, reconciler, wait, API and cancellation
 paths. A `parent_wait_id` collision is treated as a lineage mismatch, rolls back
 the observation and is audited.
 
-Migration `020` (kept at version 20 on this branch; renumber to 021 during
-integration if #90 has merged) adds `budget_tokens`, `budget_deadline_at` and
+Migration `021` (version 21) adds `budget_tokens`, `budget_deadline_at` and
 `artifacts` to
 `agent_requests` (constraints added `NOT VALID` then validated separately) and
 creates the shared `vela.subagent_call_trees` ledger. Root requests carry the

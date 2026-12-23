@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -461,7 +462,12 @@ func chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("settle subagent tree usage for request %s: reservation %d underflow", request.ID, reserved)
+			// Never let a ledger underflow wedge child settlement forever: log
+			// the anomaly and let the request reach its terminal state.
+			slog.Default().Warn("subagent tree reservation underflow during settlement",
+				"request_id", request.ID.String(), "root_request_id", rootID.String(),
+				"reservation", reserved, "tokens", tokens)
+			return nil
 		}
 		return fmt.Errorf("settle subagent tree usage for request %s: %w", request.ID, err)
 	}
@@ -482,10 +488,9 @@ func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.
 		RootRequestID: rootID, TenantID: request.TenantID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		if tokens <= 0 {
-			return nil
-		}
-		tree, err = ensureSubagentTreeLocked(ctx, q, request.TenantID, rootID, limits)
+		// No subagent call tree exists: ordinary root settlement must not write
+		// a ledger row.
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("load subagent tree for root settlement %s: %w", request.ID, err)
@@ -499,7 +504,9 @@ func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("settle subagent root usage for %s: root reservation underflow", rootID)
+			slog.Default().Warn("subagent tree root reservation underflow during settlement",
+				"root_request_id", rootID.String(), "tokens", tokens)
+			return nil
 		}
 		return fmt.Errorf("settle subagent root usage for %s: %w", rootID, err)
 	}
@@ -516,9 +523,17 @@ func chargeRootSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.
 func chargeObservedRootUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
 	observedTokens int64, limits domain.SubagentLimits) error {
 	rootID := request.ID
-	tree, err := ensureSubagentTreeLocked(ctx, q, request.TenantID, rootID, limits)
+	// Ordinary requests without a subagent call tree must not create/lock a
+	// ledger row on the hot observation path. Lazy creation happens only when
+	// an actual subagent call is dispatched.
+	tree, err := q.GetSubagentTreeForUpdate(ctx, db.GetSubagentTreeForUpdateParams{
+		RootRequestID: rootID, TenantID: request.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("ensure subagent tree for observation %s: %w", request.ID, err)
+		return fmt.Errorf("load subagent tree for observation %s: %w", request.ID, err)
 	}
 	delta := observedTokens - tree.RootChargedTokens
 	if delta <= 0 {

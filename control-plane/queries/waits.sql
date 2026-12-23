@@ -143,7 +143,7 @@ WHERE id = $1 AND status IN ('queued', 'admitted');
 SELECT id
 FROM vela.agent_requests
 WHERE binding_id = $1 AND status IN ('queued', 'admitted')
-ORDER BY id
+ORDER BY COALESCE(root_request_id, id), id
 FOR UPDATE;
 
 -- name: VoidRequestWaits :execrows

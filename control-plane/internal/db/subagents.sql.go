@@ -312,7 +312,7 @@ due AS (
       AND r.id <> $3::uuid
       AND NOT EXISTS (SELECT 1 FROM ancestors a WHERE a.id = r.id)
     ORDER BY r.id
-    FOR UPDATE OF r SKIP LOCKED
+    FOR UPDATE OF r
 )
 UPDATE vela.agent_requests r
 SET cancel_requested_at = clock_timestamp(),
