@@ -1,3 +1,5 @@
+import type { PendingInput } from '../api/types.ts';
+
 /** Server-backed view models used by Studio. */
 
 export interface Agent {
@@ -44,7 +46,14 @@ export type Block =
       }[];
     }
   | { type: 'failure'; id: string; kind: string; reason?: string; lastError?: string }
-  | { type: 'notice'; id: string; text: string; tone: 'info' | 'warning' };
+  | { type: 'notice'; id: string; text: string; tone: 'info' | 'warning' }
+  | {
+      type: 'pendingInputs';
+      id: string;
+      requestId: string;
+      inputs: PendingInput[];
+      waiting: boolean;
+    };
 
 export interface UserMessage {
   id: string;
@@ -59,6 +68,8 @@ export interface AssistantMessage {
   createdAt: string;
   status: 'streaming' | 'done' | 'error';
   blocks: Block[];
+  /** Vela request id backing this assistant turn (used to refresh/cancel it). */
+  requestId?: string;
   /** 会话超时等分割线，渲染在消息之后 */
   expiredNote?: string;
 }

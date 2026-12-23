@@ -17,7 +17,7 @@ export function SessionPage() {
   const mode = useChatStore((s) => s.mode);
   const loadSession = useChatStore((s) => s.loadSession);
   const sendInSession = useChatStore((s) => s.sendInSession);
-  const abort = useChatStore((s) => s.abort);
+  const stopSession = useChatStore((s) => s.stopSession);
 
   const [value, setValue] = useState('');
   const [promptMode, setPromptMode] = useState('auto');
@@ -160,7 +160,11 @@ export function SessionPage() {
             value={value}
             onChange={setValue}
             onSubmit={() => void submit()}
-            onStop={abort}
+            onStop={() => {
+              void stopSession(session.id).then((outcome) => {
+                if (outcome.error) toast.error(`取消失败：${outcome.error}`);
+              });
+            }}
             streaming={streaming}
             mode={promptMode}
             onModeChange={setPromptMode}

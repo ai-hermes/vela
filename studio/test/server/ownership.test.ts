@@ -92,10 +92,13 @@ function makeVelaStub(requests: FakeRequest[]) {
       });
     }
 
-    const sub = /^\/v1\/requests\/([^/]+)\/(cancel|input|tools)$/.exec(url.pathname);
+    const sub = /^\/v1\/requests\/([^/]+)\/(cancel|input|tools|capabilities)$/.exec(url.pathname);
     if (sub && (method === 'POST' || method === 'GET')) {
       const found = requests.find((r) => r.id === decodeURIComponent(sub[1]));
       if (!found) return json(404, { error: 'request not found' });
+      if (sub[2] === 'capabilities') {
+        return json(200, { capabilities: { protocolVersion: '2', features: { approvals: 'live+decisions' } } });
+      }
       return json(200, { ok: true });
     }
 
@@ -285,6 +288,11 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
 
     const tools = await request(`/api/v1/requests/${requestId}/tools`, { token: 'token-user-2' });
     assert.equal(tools.status, 404);
+
+    const capabilities = await request(`/api/v1/requests/${requestId}/capabilities`, {
+      token: 'token-user-2',
+    });
+    assert.equal(capabilities.status, 404);
   });
 
   test('owners can read and cancel their own requests', async () => {
@@ -297,9 +305,25 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
       method: 'POST',
       token: 'token-user-1',
       csrf: 'csrf-1',
-      body: '{}',
+      body: JSON.stringify({ reason: '用户停止' }),
     });
     assert.equal(cancel.status, 200);
+    const cancelCall = calls.find(
+      (call) => call.method === 'POST' && call.path.endsWith('/cancel'),
+    );
+    assert.equal(cancelCall?.authorization, 'Bearer server-only-tenant-key');
+    assert.equal(cancelCall?.cookie, '');
+    assert.deepEqual(JSON.parse(cancelCall?.body ?? '{}'), { reason: '用户停止' });
+
+    const capabilities = await request(`/api/v1/requests/${requestId}/capabilities`, {
+      token: 'token-user-1',
+    });
+    assert.equal(capabilities.status, 200);
+    assert.equal(capabilities.body.capabilities.features.approvals, 'live+decisions');
+    const capabilitiesCall = calls.find(
+      (call) => call.method === 'GET' && call.path.endsWith('/capabilities'),
+    );
+    assert.equal(capabilitiesCall?.authorization, 'Bearer server-only-tenant-key');
   });
 
   test('ownership claim is idempotent and never overwrites another owner', async () => {

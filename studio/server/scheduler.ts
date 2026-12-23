@@ -1,5 +1,5 @@
 import { cronMatches, parseCron } from './cron.ts';
-import { triggerRun, utcMinuteStart, type TaskRow } from './runs.ts';
+import { reconcileRunStatuses, triggerRun, utcMinuteStart, type TaskRow } from './runs.ts';
 import type { Db } from './db.ts';
 import type { VelaContext } from './vela.ts';
 
@@ -28,6 +28,13 @@ export function startScheduler(db: Db, vela: VelaContext, options: SchedulerOpti
     if (running) return;
     running = true;
     try {
+      // 每个 tick 都做一轮有界的 queued run 状态回写（即使本分钟已触发过任务）。
+      try {
+        await reconcileRunStatuses(vela, db, { limit: 20 });
+      } catch (error) {
+        console.error('[scheduler] reconcile', error);
+      }
+
       const current = now();
       // 统一按 UTC 计算分钟槽位：容器时区不同也不会漂移。
       const minuteStart = utcMinuteStart(current);

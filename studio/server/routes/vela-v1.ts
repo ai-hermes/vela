@@ -103,6 +103,13 @@ async function ownedRequest(
   return detail.data!;
 }
 
+/** 把控制面请求级操作的错误状态透出；未知 5xx 统一 502，保留 501/503 语义。 */
+function forwardedStatus(status: number): number {
+  if (status >= 400 && status < 500) return status;
+  if (status === 501 || status === 503) return status;
+  return 502;
+}
+
 /** 校验 aggregateId 格式，并在 OIDC 下要求其属于当前用户。 */
 async function requireOwnedAggregate(
   ctx: VelaV1Context,
@@ -303,8 +310,19 @@ export async function velaV1Routes(
         path: `/v1/requests/${encodeURIComponent(requestId)}/cancel`,
         body: payload,
       });
-      if (!result.ok) throw new HttpError(result.status >= 400 && result.status < 500 ? result.status : 502, result.error ?? 'vela request failed');
+      if (!result.ok) throw new HttpError(forwardedStatus(result.status), result.error ?? 'vela request failed');
       sendJson(res, result.status, result.data);
+      return true;
+    }
+
+    if (action === 'capabilities') {
+      if (method !== 'GET') throw new HttpError(405, 'method not allowed');
+      await ownedRequest(ctx, requestId);
+      const result = await velaKeyJson(ctx.vela, {
+        path: `/v1/requests/${encodeURIComponent(requestId)}/capabilities`,
+      });
+      if (!result.ok) throw new HttpError(forwardedStatus(result.status), result.error ?? 'vela request failed');
+      sendJson(res, 200, result.data);
       return true;
     }
 
@@ -325,7 +343,7 @@ export async function velaV1Routes(
           ...(body.payload !== undefined ? { payload: body.payload } : {}),
         },
       });
-      if (!result.ok) throw new HttpError(result.status >= 400 && result.status < 500 ? result.status : 502, result.error ?? 'vela request failed');
+      if (!result.ok) throw new HttpError(forwardedStatus(result.status), result.error ?? 'vela request failed');
       sendJson(res, result.status, result.data);
       return true;
     }
@@ -339,7 +357,7 @@ export async function velaV1Routes(
         path: `/v1/requests/${encodeURIComponent(requestId)}/tools`,
         query: { limit, cursor },
       });
-      if (!result.ok) throw new HttpError(result.status >= 400 && result.status < 500 ? result.status : 502, result.error ?? 'vela request failed');
+      if (!result.ok) throw new HttpError(forwardedStatus(result.status), result.error ?? 'vela request failed');
       sendJson(res, 200, result.data ?? { tools: [], nextCursor: null });
       return true;
     }

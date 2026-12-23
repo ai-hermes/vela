@@ -15,6 +15,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Markdown } from './Markdown';
+import { PendingInputsBlock } from './PendingInputsPanel';
 
 /* ------------------------------ 思考推理 ------------------------------ */
 
@@ -451,6 +452,8 @@ export function BlockRenderer({ block }: { block: Block }) {
       return <FailureBlock block={block} />;
     case 'notice':
       return <NoticeBlock block={block} />;
+    case 'pendingInputs':
+      return <PendingInputsBlock block={block} />;
     default:
       return null;
   }

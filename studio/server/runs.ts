@@ -145,6 +145,148 @@ export async function triggerRun(
   }
 }
 
+export interface ReconcileRunsOptions {
+  /** 单次最多检查多少条 queued run（有界） */
+  limit?: number;
+  taskId?: string;
+  /** OIDC 模式：只同步属于该用户的 run */
+  ownerSubject?: string;
+  /** 非 OIDC 无服务端 key 时，用浏览器 cookie 读取控制面 */
+  cookie?: string;
+  csrfToken?: string;
+}
+
+export interface ReconcileRunsResult {
+  checked: number;
+  updated: number;
+}
+
+interface VelaRequestStatus {
+  id?: string;
+  status?: string;
+  answer?: { text?: string };
+  failure?: { kind?: string; reason?: string };
+  lastError?: string;
+}
+
+export interface RunStatusUpdate {
+  status: 'success' | 'failed' | 'skipped';
+  summary: string;
+}
+
+function truncateSummary(value: string, max = 200): string {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= max) return normalized;
+  return `${normalized.slice(0, max)}…`;
+}
+
+/** 控制面请求终态 → 本地 run 状态与摘要；非终态返回 null（保持 queued）。 */
+export function mapVelaRequestToRun(request: VelaRequestStatus): RunStatusUpdate | null {
+  if (request.status === 'completed') {
+    const text = typeof request.answer?.text === 'string' ? request.answer.text.trim() : '';
+    return {
+      status: 'success',
+      summary: text ? `完成：${truncateSummary(text)}` : '已完成（无文本回答）',
+    };
+  }
+  if (request.status === 'failed') {
+    const kind = typeof request.failure?.kind === 'string' ? request.failure.kind : '';
+    const reason = typeof request.failure?.reason === 'string' ? request.failure.reason : '';
+    const lastError = typeof request.lastError === 'string' ? request.lastError.trim() : '';
+    const detail = [kind, reason, lastError].filter(Boolean).join(' · ');
+    return {
+      status: 'failed',
+      summary: detail ? `失败：${truncateSummary(detail)}` : '执行失败',
+    };
+  }
+  if (request.status === 'skipped') {
+    return { status: 'skipped', summary: '请求已跳过' };
+  }
+  return null;
+}
+
+/**
+ * 轮询控制面请求状态，把 queued 的 scheduled_runs 回写为终态。
+ * - 只选择 `status='queued' AND request_id IS NOT NULL` 的 run（有界批次）；
+ * - 控制面错误 / 404 / 网络异常逐条吞掉，不影响调度器；
+ * - UPDATE 带 `status='queued'` 条件，避免覆盖已经终态的行；
+ * - 只有该 run 是任务最近一次运行时才更新 task.last_run_status。
+ */
+export async function reconcileRunStatuses(
+  vela: VelaContext,
+  db: Db,
+  options: ReconcileRunsOptions = {},
+): Promise<ReconcileRunsResult> {
+  const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20) || 20, 1), 50);
+  const params: unknown[] = [];
+  const where: string[] = ["scheduled_runs.status = 'queued'", 'scheduled_runs.request_id IS NOT NULL'];
+  let ownerJoin = '';
+  if (options.ownerSubject) {
+    params.push(options.ownerSubject);
+    ownerJoin = `JOIN scheduled_tasks t ON t.id = scheduled_runs.task_id AND t.owner_subject = $${params.length}`;
+  }
+  if (options.taskId) {
+    params.push(options.taskId);
+    where.push(`scheduled_runs.task_id = $${params.length}`);
+  }
+  params.push(limit);
+
+  const rows = await db.query<{
+    id: string;
+    task_id: string;
+    request_id: string;
+    started_at: Date | string;
+  }>(
+    `SELECT scheduled_runs.id, scheduled_runs.task_id, scheduled_runs.request_id, scheduled_runs.started_at
+     FROM scheduled_runs ${ownerJoin}
+     WHERE ${where.join(' AND ')}
+     ORDER BY scheduled_runs.started_at ASC
+     LIMIT $${params.length}`,
+    params,
+  );
+
+  let updated = 0;
+  await Promise.all(
+    rows.map(async (row) => {
+      try {
+        const result = await velaJson<{ request?: VelaRequestStatus }>(vela, {
+          path: `/v1/requests/${encodeURIComponent(row.request_id)}`,
+          cookie: options.cookie,
+          csrfToken: options.csrfToken,
+        });
+        if (!result.ok || !result.data?.request) return;
+        const next = mapVelaRequestToRun(result.data.request);
+        if (!next) return;
+        const changed = await db.transaction(async (client) => {
+          const updatedRow = await client.query(
+            `UPDATE scheduled_runs
+             SET status = $1, summary = $2, finished_at = now()
+             WHERE id = $3 AND status = 'queued'
+             RETURNING id, task_id, started_at`,
+            [next.status, next.summary, row.id],
+          );
+          const applied = (updatedRow.rows[0] ?? null) as
+            | { id: string; task_id: string; started_at: Date | string }
+            | null;
+          if (!applied) return false;
+          await client.query(
+            `UPDATE scheduled_tasks
+             SET last_run_status = $1, updated_at = now()
+             WHERE id = $2 AND (last_run_at IS NULL OR last_run_at <= $3)`,
+            [next.status, applied.task_id, applied.started_at],
+          );
+          return true;
+        });
+        if (changed) updated += 1;
+      } catch {
+        // 控制面/网络异常不阻塞调度器；下次 tick 或读取时重试。
+      }
+    }),
+  );
+
+  return { checked: rows.length, updated };
+}
+
 export async function getRun(db: Db, id: string): Promise<RunRow | null> {
   return db.one<RunRow>(`SELECT ${RUN_COLUMNS} FROM scheduled_runs WHERE id = $1`, [id]);
 }

@@ -11,7 +11,7 @@ import {
   sendNoContent,
 } from '../http.ts';
 import { describeCron, isValidCron, nextRun } from '../cron.ts';
-import { getRun, getTask, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
+import { getRun, getTask, reconcileRunStatuses, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
 import { claimAggregate, ownsAggregate } from '../ownership.ts';
 import { assertAggregateId, isOwnedBy, iso, type RouteContext } from '../route-context.ts';
 
@@ -95,6 +95,18 @@ export async function scheduledRoutes(
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
     const taskId = url.searchParams.get('taskId');
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50) || 50, 1), 200);
+    // 读取前有界同步 queued run 的 Vela 状态（手动/调度触发的 run 都受益）。
+    try {
+      await reconcileRunStatuses(ctx.vela, ctx.db, {
+        limit: 10,
+        taskId: taskId ?? undefined,
+        ownerSubject: ctx.ownerSubject,
+        cookie: ctx.cookie,
+        csrfToken: ctx.csrfToken,
+      });
+    } catch (error) {
+      console.error('[scheduled] reconcile runs', error);
+    }
     const params: unknown[] = [];
     const where: string[] = [];
     // OIDC 模式：运行记录继承所属任务的主人（跨用户不可见）。
@@ -228,6 +240,16 @@ export async function scheduledRoutes(
   if (action) throw new HttpError(404, 'not found');
 
   if (req.method === 'GET') {
+    try {
+      await reconcileRunStatuses(ctx.vela, ctx.db, {
+        limit: 10,
+        taskId: id,
+        cookie: ctx.cookie,
+        csrfToken: ctx.csrfToken,
+      });
+    } catch (error) {
+      console.error('[scheduled] reconcile task runs', error);
+    }
     const runs = await ctx.db.query<RunRow>(
       `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
        FROM scheduled_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT 20`,

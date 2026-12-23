@@ -1,12 +1,13 @@
 import { create } from 'zustand';
-import { ApiError, getRequest, listAgents, listRequests, submitRequest } from '@/api/client';
-import { streamRequestEvents } from '@/api/sse';
+import { ApiError, cancelRequest, getRequest, listAgents, listRequests, submitRequest } from '../api/client.ts';
+import { streamRequestEvents } from '../api/sse.ts';
 import {
   isTerminalStatus,
+  type CancelState,
   type ProgressSnapshot,
   type ProgressTool,
   type VelaRequest,
-} from '@/api/types';
+} from '../api/types.ts';
 import {
   agentFromVela,
   formatTimestamp,
@@ -16,15 +17,26 @@ import {
   newAggregateId,
   newRequestId,
   progressBlocks,
+  requestSnapshotBlocks,
   sessionFromRequests,
   sessionStatus,
   terminalBlocks,
-} from '@/data/vela';
-import type { Agent, AssistantMessage, Block, Message, Session } from '@/data/types';
-import { useAuthStore } from './auth';
-import { useUiStore } from './ui';
+} from '../data/vela.ts';
+import type { Agent, AssistantMessage, Block, Message, Session } from '../data/types.ts';
+import { useAuthStore } from './auth.ts';
+import { useUiStore } from './ui.ts';
 
 export type DataSourceMode = 'vela';
+
+export interface StopSessionOutcome {
+  /** 是否找到了活动请求并触发/保持取消流程 */
+  requested: boolean;
+  /** 同一请求已有取消在途，未重复发起 */
+  pending?: boolean;
+  state?: CancelState;
+  error?: string;
+  cancelledRequestIds: string[];
+}
 
 interface ChatState {
   mode: DataSourceMode;
@@ -42,12 +54,26 @@ interface ChatState {
   startSession: (prompt: string, agentId: string) => Promise<string>;
   sendInSession: (sessionId: string, prompt: string) => Promise<void>;
   removeSession: (sessionId: string) => void;
+  /** 停止按钮：调用真实控制面 cancel，并中止本地 SSE */
+  stopSession: (sessionId: string, reason?: string) => Promise<StopSessionOutcome>;
+  /** 拉取请求详情并更新对应会话消息（待处理输入提交后刷新） */
+  refreshRequest: (requestId: string) => Promise<void>;
+  /** 标记 queued 投递，持续轮询直到终态/等待状态明确 */
+  markAwaitingQueuedDelivery: (requestId: string) => void;
+  /** 仅中止本地流（退出登录/切换数据源等清理用） */
   abort: () => void;
 }
 
 let controller: AbortController | null = null;
 const activeStreams = new Map<string, AbortController>();
+const activeTargets = new Map<string, { sessionId: string; messageId: string }>();
+const cancelAttempted = new Set<string>();
+const suppressAbortNotice = new Set<string>();
+const awaitingQueuedDelivery = new Set<string>();
+const pollTimers = new Map<string, ReturnType<typeof setInterval>>();
+const pollInFlight = new Set<string>();
 const loadingSessions = new Set<string>();
+const POLL_INTERVAL_MS = 2000;
 
 function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -93,7 +119,141 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
+const CANCEL_NOTICE_IDS = new Set(['cancel-pending', 'cancel-accepted', 'cancel-error']);
+type NoticeBlock = Extract<Block, { type: 'notice' }>;
+
 export const useChatStore = create<ChatState>((set, get) => {
+  /* ------------------------------ 轮询/同步 ------------------------------ */
+
+  const stopPolling = (requestId: string) => {
+    const timer = pollTimers.get(requestId);
+    if (timer !== undefined) {
+      clearInterval(timer);
+      pollTimers.delete(requestId);
+    }
+  };
+
+  const clearPolling = () => {
+    for (const requestId of [...pollTimers.keys()]) stopPolling(requestId);
+    awaitingQueuedDelivery.clear();
+    pollInFlight.clear();
+  };
+
+  const startPolling = (requestId: string) => {
+    if (pollTimers.has(requestId)) return;
+    const timer = setInterval(() => {
+      void pollOnce(requestId);
+    }, POLL_INTERVAL_MS);
+    timer.unref?.();
+    pollTimers.set(requestId, timer);
+  };
+
+  const applyRequestSnapshot = (requestId: string, request: VelaRequest) => {
+    set((state) => ({
+      sessions: state.sessions.map((session) => {
+        let matched = false;
+        const messages = session.messages.map((message) => {
+          if (message.role !== 'assistant' || message.requestId !== requestId) return message;
+          matched = true;
+          return {
+            ...message,
+            blocks: requestSnapshotBlocks(request, message.blocks),
+            status: isTerminalStatus(request.status) ? ('done' as const) : ('streaming' as const),
+          };
+        });
+        if (!matched) return session;
+        if (!isTerminalStatus(request.status)) return { ...session, messages };
+        return {
+          ...session,
+          messages,
+          status: sessionStatus(request.status),
+          updatedAt: formatTimestamp(request.updatedAt) || session.updatedAt,
+        };
+      }),
+    }));
+
+    if (isTerminalStatus(request.status)) {
+      awaitingQueuedDelivery.delete(requestId);
+      stopPolling(requestId);
+    } else if (
+      request.waiting === true ||
+      (Array.isArray(request.pendingInputs) && request.pendingInputs.length > 0) ||
+      awaitingQueuedDelivery.has(requestId)
+    ) {
+      startPolling(requestId);
+    } else {
+      stopPolling(requestId);
+    }
+  };
+
+  const pollOnce = async (requestId: string) => {
+    if (pollInFlight.has(requestId)) return;
+    pollInFlight.add(requestId);
+    try {
+      const { request } = await getRequest(requestId);
+      applyRequestSnapshot(requestId, request);
+      if (isTerminalStatus(request.status)) {
+        awaitingQueuedDelivery.delete(requestId);
+        stopPolling(requestId);
+      } else if (request.waiting === true || (Array.isArray(request.pendingInputs) && request.pendingInputs.length > 0)) {
+        // 等待状态已明确：继续轮询直到终态；queued delivery 标记可清除。
+        awaitingQueuedDelivery.delete(requestId);
+        startPolling(requestId);
+      } else if (!awaitingQueuedDelivery.has(requestId)) {
+        stopPolling(requestId);
+      }
+    } catch (error) {
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        awaitingQueuedDelivery.delete(requestId);
+        stopPolling(requestId);
+      }
+    } finally {
+      pollInFlight.delete(requestId);
+    }
+  };
+
+  const replaceCancelNotice = (sessionId: string, messageId: string, notice: NoticeBlock) => {
+    set((state) => ({
+      sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => {
+        const kept = message.blocks.filter(
+          (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
+        );
+        return { ...message, blocks: [...kept, notice], status: 'done' };
+      }),
+    }));
+  };
+
+  const messageHasTerminalBlock = (sessionId: string, messageId: string): boolean => {
+    const session = get().sessions.find((item) => item.id === sessionId);
+    const message = session?.messages.find((item) => item.id === messageId);
+    if (!message || message.role !== 'assistant') return false;
+    return message.blocks.some(
+      (block) => block.type === 'failure' || (block.type === 'answer' && block.done),
+    );
+  };
+
+  const finishMessageWithRequest = (sessionId: string, messageId: string, request: VelaRequest) => {
+    set((state) => ({
+      sessions: patchSession(state.sessions, sessionId, (session) => ({
+        ...session,
+        status: sessionStatus(request.status),
+        updatedAt: formatTimestamp(request.updatedAt) || nowLabel(),
+        messages: session.messages.map((message) => {
+          if (message.id !== messageId || message.role !== 'assistant') return message;
+          const previous = message.blocks.filter(
+            (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
+          );
+          return {
+            ...message,
+            requestId: request.id,
+            blocks: terminalBlocks(request, previous),
+            status: 'done',
+          };
+        }),
+      })),
+    }));
+  };
+
   /* ------------------------------ Vela 流式 ------------------------------ */
 
   const streamHandlers = (sessionId: string, messageId: string) => {
@@ -109,6 +269,8 @@ export const useChatStore = create<ChatState>((set, get) => {
       }));
     };
     const finish = (request: VelaRequest) => {
+      awaitingQueuedDelivery.delete(request.id);
+      stopPolling(request.id);
       applyBlocks(terminalBlocks(request, lastBlocks), 'done');
       set((state) => ({
         sessions: patchSession(state.sessions, sessionId, (session) => ({
@@ -153,6 +315,13 @@ export const useChatStore = create<ChatState>((set, get) => {
     }));
   };
 
+  const attachRequestId = (sessionId: string, messageId: string, requestId: string) => {
+    set((state) => ({
+      sessions: patchAssistant(state.sessions, sessionId, messageId, (message) =>
+        message.requestId === requestId ? message : { ...message, requestId },
+      ),
+    }));
+  };
 
   const runVela = async (
     sessionId: string,
@@ -179,6 +348,8 @@ export const useChatStore = create<ChatState>((set, get) => {
             requestId: newRequestId(),
           });
 
+      attachRequestId(sessionId, messageId, request.id);
+
       if (isTerminalStatus(request.status)) {
         finish(request);
         return;
@@ -203,6 +374,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     if (activeStreams.has(requestId)) return;
     const subscription = new AbortController();
     activeStreams.set(requestId, subscription);
+    activeTargets.set(requestId, { sessionId, messageId });
     const streamSignal = AbortSignal.any([signal, subscription.signal]);
     const { applyBlocks, finish, lastBlocks: getLast, setLast } = streamHandlers(sessionId, messageId);
     let terminal = false;
@@ -225,14 +397,33 @@ export const useChatStore = create<ChatState>((set, get) => {
             finish(next);
             return;
           }
-          if (next.lastError) {
-            const kept = getLast().filter((block) => block.type !== 'notice');
-            setLast(kept);
-            applyBlocks(
-              [...kept, { type: 'notice', id: 'notice-retry', text: next.lastError, tone: 'warning' }],
-              'streaming',
-            );
+          const previous = getLast();
+          const hadPending = previous.some(
+            (block) =>
+              block.type === 'pendingInputs' ||
+              (block.type === 'notice' && block.id === 'notice-waiting-input'),
+          );
+          const hasPending =
+            next.waiting === true ||
+            (Array.isArray(next.pendingInputs) && next.pendingInputs.length > 0);
+          if (hasPending || hadPending) {
+            const blocks = requestSnapshotBlocks(next, previous);
+            setLast(blocks);
+            applyBlocks(blocks, 'streaming');
           }
+          if (next.lastError) {
+            const kept = getLast().filter(
+              (block) => !(block.type === 'notice' && block.id === 'notice-retry'),
+            );
+            const withRetry: Block[] = [
+              ...kept,
+              { type: 'notice', id: 'notice-retry', text: next.lastError, tone: 'warning' },
+            ];
+            setLast(withRetry);
+            applyBlocks(withRetry, 'streaming');
+          }
+          if (hasPending) startPolling(requestId);
+          else if (hadPending && !awaitingQueuedDelivery.has(requestId)) stopPolling(requestId);
         },
       }).catch((error: unknown) => {
         if (streamSignal.aborted || (error instanceof ApiError && [401, 403, 404].includes(error.status))) throw error;
@@ -248,6 +439,14 @@ export const useChatStore = create<ChatState>((set, get) => {
         finish(current);
         break;
       }
+      if (current) {
+        const blocks = requestSnapshotBlocks(current, getLast());
+        setLast(blocks);
+        applyBlocks(blocks, 'streaming');
+        if (current.waiting || (Array.isArray(current.pendingInputs) && current.pendingInputs.length > 0)) {
+          startPolling(requestId);
+        }
+      }
       applyBlocks([
         ...getLast().filter((block) => block.type !== 'notice'),
         { type: 'notice', id: 'connection', text: '连接中断，正在重新连接；服务端任务仍在执行。', tone: 'info' },
@@ -259,9 +458,16 @@ export const useChatStore = create<ChatState>((set, get) => {
       });
       }
     } catch (error) {
-      handleStreamError(sessionId, messageId, error, getLast());
+      if (error instanceof DOMException && error.name === 'AbortError' && suppressAbortNotice.has(requestId)) {
+        // stopSession 已接管停止提示；不要覆盖为「后台任务继续执行」。
+      } else {
+        handleStreamError(sessionId, messageId, error, getLast());
+      }
     } finally {
       activeStreams.delete(requestId);
+      activeTargets.delete(requestId);
+      cancelAttempted.delete(requestId);
+      suppressAbortNotice.delete(requestId);
       clearStreaming(sessionId);
     }
   };
@@ -337,6 +543,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     setMode: async () => {
       controller?.abort();
       for (const subscription of activeStreams.values()) subscription.abort();
+      activeTargets.clear();
+      cancelAttempted.clear();
+      suppressAbortNotice.clear();
+      clearPolling();
       set({ mode: 'vela', ready: false, error: null, agents: [], sessions: [], streamingSessionId: null });
       try { await loadVela(); }
       catch (error) { set({ ready: true, error: `无法接入 Vela：${errorText(error)}` }); }
@@ -383,6 +593,9 @@ export const useChatStore = create<ChatState>((set, get) => {
           for (const item of items) {
             if (isTerminalStatus(item.status)) continue;
             set({ streamingSessionId: sessionId });
+            if (item.waiting || (Array.isArray(item.pendingInputs) && item.pendingInputs.length > 0)) {
+              startPolling(item.id);
+            }
             void followRequest(sessionId, `a-${item.id}`, item.id, new AbortController().signal);
           }
         }
@@ -457,10 +670,124 @@ export const useChatStore = create<ChatState>((set, get) => {
       set((state) => ({ sessions: state.sessions.filter((session) => session.id !== sessionId) }));
     },
 
+    stopSession: async (sessionId, reason) => {
+      const targets = [...activeTargets.entries()]
+        .filter(([, target]) => target.sessionId === sessionId)
+        .map(([requestId, target]) => ({ requestId, ...target }));
+
+      if (targets.length === 0) {
+        // 提交尚未拿到 request id（或流已结束）：只中止本地等待。
+        if (get().streamingSessionId === sessionId) {
+          controller?.abort();
+          controller = null;
+        }
+        return { requested: false, cancelledRequestIds: [] };
+      }
+
+      const attempts = targets.filter((target) => !cancelAttempted.has(target.requestId));
+      for (const target of attempts) {
+        cancelAttempted.add(target.requestId);
+        suppressAbortNotice.add(target.requestId);
+        replaceCancelNotice(target.sessionId, target.messageId, {
+          type: 'notice',
+          id: 'cancel-pending',
+          text: '正在请求取消…',
+          tone: 'info',
+        });
+      }
+      for (const target of targets) {
+        activeStreams.get(target.requestId)?.abort();
+      }
+      if (attempts.length === 0) {
+        return { requested: true, pending: true, cancelledRequestIds: [] };
+      }
+
+      let firstError: string | undefined;
+      let cancelState: CancelState | undefined;
+      await Promise.all(
+        attempts.map(async (target) => {
+          try {
+            const response = await cancelRequest(target.requestId, reason);
+            if (response.cancel?.state) cancelState = cancelState ?? response.cancel.state;
+            const request = response.request;
+            if (request && isTerminalStatus(request.status)) {
+              finishMessageWithRequest(target.sessionId, target.messageId, request);
+              awaitingQueuedDelivery.delete(target.requestId);
+              stopPolling(target.requestId);
+              return;
+            }
+            if (response.cancel?.state === 'settled') {
+              let settledRequest: VelaRequest | undefined = request;
+              if (!settledRequest) {
+                // 控制面短路的 settled 响应可能只带 cancel；拉一次详情拿到终态结果。
+                settledRequest = await getRequest(target.requestId)
+                  .then((detail) => detail.request)
+                  .catch(() => undefined);
+              }
+              if (settledRequest && isTerminalStatus(settledRequest.status)) {
+                finishMessageWithRequest(target.sessionId, target.messageId, settledRequest);
+              } else if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
+                replaceCancelNotice(target.sessionId, target.messageId, {
+                  type: 'notice',
+                  id: 'cancel-accepted',
+                  text: '请求已处于终态（settled）。',
+                  tone: 'info',
+                });
+              }
+              awaitingQueuedDelivery.delete(target.requestId);
+              stopPolling(target.requestId);
+              return;
+            }
+            if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
+              const text =
+                response.cancel?.state === 'already_placed'
+                  ? '取消已登记（already_placed），后台正在协作停止；刷新会话可查看最终状态。'
+                  : '已请求取消（aborted），后台正在协作停止；刷新会话可查看最终状态。';
+              replaceCancelNotice(target.sessionId, target.messageId, {
+                type: 'notice',
+                id: 'cancel-accepted',
+                text,
+                tone: 'info',
+              });
+            }
+          } catch (error) {
+            const message = errorText(error);
+            firstError = firstError ?? message;
+            if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
+              replaceCancelNotice(target.sessionId, target.messageId, {
+                type: 'notice',
+                id: 'cancel-error',
+                text: `取消失败：${message}。已停止接收更新，后台任务可能继续执行；刷新会话可恢复。`,
+                tone: 'warning',
+              });
+            }
+          }
+        }),
+      );
+
+      return {
+        requested: true,
+        state: cancelState,
+        error: firstError,
+        cancelledRequestIds: attempts.map((target) => target.requestId),
+      };
+    },
+
+    refreshRequest: async (requestId) => {
+      const { request } = await getRequest(requestId);
+      applyRequestSnapshot(requestId, request);
+    },
+
+    markAwaitingQueuedDelivery: (requestId) => {
+      awaitingQueuedDelivery.add(requestId);
+      startPolling(requestId);
+    },
+
     abort: () => {
       for (const subscription of activeStreams.values()) subscription.abort();
       controller?.abort();
       controller = null;
+      clearPolling();
     },
   };
 });

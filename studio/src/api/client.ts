@@ -1,12 +1,16 @@
 import type {
   AdminLoginResponse,
   AgentListResponse,
+  CancelRequestResponse,
   LogoutScope,
+  RequestCapabilitiesResponse,
   RequestListQuery,
   RequestListResponse,
   RequestResponse,
   SessionStatusResponse,
   SubmitRequestInput,
+  SubmitRequestInputBody,
+  SubmitRequestInputResponse,
   SubmitRequestResponse,
   TenantLoginResponse,
 } from './types';
@@ -215,4 +219,64 @@ export function listRequests(query: RequestListQuery = {}): Promise<RequestListR
       cursor: query.cursor,
     },
   });
+}
+
+/**
+ * Cooperatively cancel an admitted request (Runtime Protocol v2 §3). The server
+ * returns the current request plus the runtime's neutral cancel state; the
+ * terminal failed/unanswered state is observed asynchronously.
+ */
+export function cancelRequest(id: string, reason?: string): Promise<CancelRequestResponse> {
+  const body = reason !== undefined ? { reason } : {};
+  return apiFetch<CancelRequestResponse>(`/v1/requests/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    auth: 'tenant',
+    body,
+  });
+}
+
+/** Create a random idempotency key for one pending-input action attempt. */
+export function createIdempotencyKey(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoApi.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `input-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+/** Submit an approval/reject/clarification decision for one pending input. */
+export function submitRequestInput(
+  id: string,
+  body: SubmitRequestInputBody,
+): Promise<SubmitRequestInputResponse> {
+  const requestBody: SubmitRequestInputBody = {
+    idempotencyKey: body.idempotencyKey,
+    ...(body.target !== undefined ? { target: body.target } : {}),
+    kind: body.kind,
+    payload: body.payload,
+  };
+  return apiFetch<SubmitRequestInputResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/input`,
+    {
+      method: 'POST',
+      auth: 'tenant',
+      body: requestBody,
+    },
+  );
+}
+
+/** Fetch the pinned Actor's static capabilities so actions can be capability-gated. */
+export function getRequestCapabilities(
+  id: string,
+  signal?: AbortSignal,
+): Promise<RequestCapabilitiesResponse> {
+  return apiFetch<RequestCapabilitiesResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/capabilities`,
+    { auth: 'tenant', signal },
+  );
 }

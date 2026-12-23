@@ -164,19 +164,111 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
   return blocks;
 }
 
+const PENDING_NOTICE_IDS = new Set([
+  'notice-queued',
+  'notice-admitted',
+  'notice-waiting-input',
+  'notice-retry',
+]);
+
+/** 当前请求的 pendingInputs / waiting 状态 → 块（等待提示 + 待处理输入卡片） */
+export function pendingInputBlocks(request: VelaRequest): Block[] {
+  const blocks: Block[] = [];
+  const inputs = Array.isArray(request.pendingInputs) ? request.pendingInputs : [];
+  if (request.waiting && inputs.length === 0) {
+    blocks.push({
+      type: 'notice',
+      id: 'notice-waiting-input',
+      text: '请求正在等待输入或审批；处理后会继续推进。',
+      tone: 'info',
+    });
+  }
+  if (inputs.length > 0) {
+    blocks.push({
+      type: 'pendingInputs',
+      id: `pending-inputs-${request.id}`,
+      requestId: request.id,
+      inputs,
+      waiting: request.waiting === true,
+    });
+  }
+  return blocks;
+}
+
 /** 非终态（queued / admitted）→ 过程提示块；不要用「已完成」文案 */
 export function pendingBlocks(request: VelaRequest): Block[] {
+  const blocks: Block[] = [];
+  const inputs = Array.isArray(request.pendingInputs) ? request.pendingInputs : [];
   if (request.status === 'queued') {
-    return [
-      {
+    blocks.push({
+      type: 'notice',
+      id: 'notice-queued',
+      text: request.lastError ? `已提交，排队中：${request.lastError}` : '已提交，排队等待执行…',
+      tone: request.lastError ? 'warning' : 'info',
+    });
+  } else if (request.waiting) {
+    if (inputs.length === 0) {
+      blocks.push({
         type: 'notice',
-        id: 'notice-queued',
-        text: request.lastError ? `已提交，排队中：${request.lastError}` : '已提交，排队等待执行…',
-        tone: request.lastError ? 'warning' : 'info',
-      },
-    ];
+        id: 'notice-waiting-input',
+        text: '请求正在等待输入或审批；处理后会继续推进。',
+        tone: 'info',
+      });
+    }
+  } else {
+    blocks.push({ type: 'notice', id: 'notice-admitted', text: '已受理，执行中…', tone: 'info' });
   }
-  return [{ type: 'notice', id: 'notice-admitted', text: '已受理，执行中…', tone: 'info' }];
+  if (inputs.length > 0) {
+    blocks.push({
+      type: 'pendingInputs',
+      id: `pending-inputs-${request.id}`,
+      requestId: request.id,
+      inputs,
+      waiting: request.waiting === true,
+    });
+  }
+  return blocks;
+}
+
+/**
+ * 非终态请求快照（SSE event / detail refresh）→ 保留过程块，替换 waiting/pendingInputs 块。
+ */
+export function requestSnapshotBlocks(request: VelaRequest, previous: Block[] = []): Block[] {
+  if (isTerminal(request)) return terminalBlocks(request, previous);
+  const base = previous.filter((block) => {
+    if (block.type === 'pendingInputs') return false;
+    if (block.type === 'notice' && PENDING_NOTICE_IDS.has(block.id)) return false;
+    return true;
+  });
+  const blocks: Block[] = [...base];
+  const inputs = Array.isArray(request.pendingInputs) ? request.pendingInputs : [];
+  if (request.status === 'queued') {
+    blocks.push({
+      type: 'notice',
+      id: 'notice-queued',
+      text: request.lastError ? `已提交，排队中：${request.lastError}` : '已提交，排队等待执行…',
+      tone: request.lastError ? 'warning' : 'info',
+    });
+  } else if (request.waiting && inputs.length === 0) {
+    blocks.push({
+      type: 'notice',
+      id: 'notice-waiting-input',
+      text: '请求正在等待输入或审批；处理后会继续推进。',
+      tone: 'info',
+    });
+  } else if (blocks.length === 0) {
+    blocks.push({ type: 'notice', id: 'notice-admitted', text: '已受理，执行中…', tone: 'info' });
+  }
+  if (inputs.length > 0) {
+    blocks.push({
+      type: 'pendingInputs',
+      id: `pending-inputs-${request.id}`,
+      requestId: request.id,
+      inputs,
+      waiting: request.waiting === true,
+    });
+  }
+  return blocks;
 }
 
 export function isTerminal(request: VelaRequest): boolean {
@@ -194,6 +286,7 @@ export function requestToMessages(request: VelaRequest, prompt?: string): Messag
   const assistant: AssistantMessage = {
     id: `a-${request.id}`,
     role: 'assistant',
+    requestId: request.id,
     createdAt: formatTimestamp(request.createdAt),
     status: isTerminal(request) ? 'done' : 'streaming',
     blocks: isTerminal(request) ? terminalBlocks(request, []) : pendingBlocks(request),

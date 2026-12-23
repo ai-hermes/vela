@@ -7,8 +7,8 @@ import {
   logoutRequest,
   setCSRFTokens,
   setUnauthorizedHandler,
-} from '@/api/client';
-import type { AdminSession, LogoutScope, TenantSession } from '@/api/types';
+} from '../api/client.ts';
+import type { AdminSession, LogoutScope, TenantSession } from '../api/types.ts';
 
 function syncCSRFTokens(tenant: TenantSession | null, admin: AdminSession | null): void {
   setCSRFTokens({ tenant: tenant?.csrfToken ?? null, admin: admin?.csrfToken ?? null });

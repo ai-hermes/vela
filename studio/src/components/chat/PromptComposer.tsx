@@ -149,7 +149,7 @@ export function PromptComposer({
 
             <div className="flex items-center gap-2">
               {streaming ? (
-                <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止接收" title="停止接收更新，服务端任务继续执行；刷新会话可恢复">
+                <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止生成" title="取消当前请求并停止接收更新">
                   <Square className="size-3 fill-current" />
                 </Button>
               ) : (
