@@ -158,6 +158,25 @@ func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID st
 	return artifact, nil
 }
 
+func (s *artifactAPIStore) CompensateFailedUploadCommit(_ context.Context, tenantID string, id uuid.UUID,
+	storageKey string, remove func() error) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return false, domain.ErrArtifactNotFound
+	}
+	if artifact.State != domain.ArtifactStatePending || artifact.StorageKey != storageKey {
+		return false, nil
+	}
+	if remove != nil {
+		if err := remove(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func (s *artifactAPIStore) MarkArtifactDeleting(_ context.Context, tenantID string, id uuid.UUID, now time.Time) (domain.Artifact, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
