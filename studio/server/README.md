@@ -3,7 +3,7 @@
 Node 24 + TypeScript + PostgreSQL（`pg` 连接池）。零框架，只用 Node 内置模块 + `pg`。
 
 - 自己的资源：`/studio/*`（也接受 `/api/studio/*`；旧路径 `/console`、`/api/console` 作为兼容别名继续可用）—— 定时任务、产物、技能、提问模板
-- 其余 `/api/*` **原样透传**给 Vela 控制面（cookie / CSRF / SSE 都按流转发，不缓冲）
+- `/api/v1/*`：**非 OIDC** 原样透传（cookie / CSRF / SSE 都按流转发，不缓冲）；**OIDC** 由 BFF 拥有的路由接管，按用户归属隔离（不做 open proxy），见 [vela-v1](../server/routes/vela-v1.ts)
 - 前端通过 Vite 代理同源访问：`^/api/studio` → 本服务，`/api` → Vela
 
 ## 运行
@@ -83,11 +83,12 @@ npm run server
 
 | 表 | 说明 |
 | --- | --- |
-| `scheduled_tasks` | 定时任务：cron、prompt、agent、aggregateId、状态、最近运行 |
+| `aggregate_ownership` | OIDC 会话归属：`aggregate_id` 唯一，`owner_subject` = OIDC subject；非 OIDC 不写这张表 |
+| `scheduled_tasks` | 定时任务：cron、prompt、agent、aggregateId、状态、最近运行、`owner_subject` |
 | `scheduled_runs` | 运行记录：状态 `queued/success/failed/skipped`、摘要、关联的 Vela request id；`scheduled_minute`（UTC 分钟）+ `(task_id, scheduled_minute)` 部分唯一约束用于调度去重（手动触发为 NULL） |
-| `artifacts` | 产物：`manual`（手工）或 `vela`（从控制面已完成回答同步），`(source, source_id)` 唯一 |
-| `skills` | 技能：标签 jsonb、安装量、官方/精选/自建标记 |
-| `prompt_templates` | 提问模板：分类、使用次数、收藏/自建标记 |
+| `artifacts` | 产物：`manual`（手工）或 `vela`（从控制面已完成回答同步），`(source, source_id)` 唯一、`owner_subject` |
+| `skills` | 技能：标签 jsonb、安装量、官方/精选/自建标记、`owner_subject`（NULL = 共享目录） |
+| `prompt_templates` | 提问模板：分类、使用次数、收藏/自建标记、`owner_subject`（NULL = 共享目录） |
 
 ## API
 
@@ -120,7 +121,8 @@ npm run server
 - 本服务**不存任何凭据**：用浏览器 cookie 调 Vela `GET /auth/session` 解析当前 tenant（结果缓存 5s）。
   - 该调用始终用 **Cookie**（`authMode: 'cookie'`）：`/auth/session` 只认 Cookie，不认 `Authorization: Bearer`。即使配置了 `VELA_TENANT_KEY` 也不会被 key 抢走，避免非 OIDC 会话永远解析失败。
 - 默认：读接口公开，**写接口要求 tenant 会话**（401）。`STUDIO_REQUIRE_AUTH=true` 可让读接口也要求会话。
-- **非 OIDC = 单租户**：配置 `VELA_TENANT_ID` 后，会话 tenantId 必须等于该值，否则 403。表结构不含 `tenant_id`（桥接只有一个租户，选定方案是单租户锁定而非分表）；需要真正多租户时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
+- **非 OIDC = 单租户**：配置 `VELA_TENANT_ID` 后，会话 tenantId 必须等于该值，否则 403。表结构不含 `tenant_id`（桥接只有一个租户，选定方案是单租户锁定而非分表）。
+- **OIDC = 每用户隔离（Studio 侧）**：控制面仍是共享租户（唯一服务端 key）。BFF 用 `aggregate_ownership` 记每个 OIDC subject 拥有的 `aggregate_id`，所有 `/v1/*` 操作先校验归属；`scheduled_tasks` / `artifacts` / `skills` / `prompt_templates` 以 `owner_subject` 隔离用户自建数据（`NULL` 为共享目录，OIDC 下只读）。跨用户或未归属一律 404（不泄漏存在性）。
 - **非 OIDC 写请求 CSRF**：POST/PUT/PATCH/DELETE 必须带 `X-CSRF-Token`，并与控制面会话的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验。
 - **代理体积上限**：`proxyToVela` 转发 `/api/*` 的请求体上限默认 1 MiB（`VELA_PROXY_MAX_BYTES`），超限 413。
 - 代浏览器调 Vela 写接口时，BFF 带上会话里的 `csrfToken`（或请求头里的 `X-CSRF-Token`）。
@@ -148,6 +150,7 @@ Vela 用打桩 `fetchImpl`，不依赖真实控制面。
 ## 扩展
 
 - 加表/改表：在 `server/migrations/` 新增 `00N_xxx.sql`（只增不改），重启自动应用。
+- OIDC 会话归属：新会话由 BFF 生成 `chat-<hex>` 并 `claimAggregate` 原子登记；沿用已归属的 aggregateId 才放行。升级前已存在的 OIDC 会话没有归属记录，迁移后对既无归属也无人认领的旧会话不再可见/可继续（不向任意用户暴露旧全局数据），需要时可手动播种 `aggregate_ownership`。
 - 加资源：`server/routes/` 新增模块，在 `server/app.ts` 的 `switch` 里挂上即可。
 - 多租户隔离：目前资源是全局的；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
 - 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网；单镜像（BFF + 静态 SPA）用 `STUDIO_STATIC_DIR` 指定 `dist/`，见 `studio/Dockerfile`。

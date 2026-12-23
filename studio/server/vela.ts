@@ -34,6 +34,38 @@ const HOP_BY_HOP = new Set([
   'content-length',
 ]);
 
+/** 把上游响应按流写回客户端（SSE / JSON 都按流转发，不缓冲）。 */
+export async function relayUpstream(res: ServerResponse, upstream: Response): Promise<void> {
+  const outHeaders: Record<string, string | string[]> = {};
+  upstream.headers.forEach((value, key) => {
+    if (HOP_BY_HOP.has(key.toLowerCase())) return;
+    if (key.toLowerCase() === 'set-cookie') return;
+    outHeaders[key] = value;
+  });
+  const setCookie = upstream.headers.getSetCookie?.() ?? [];
+  if (setCookie.length > 0) outHeaders['set-cookie'] = setCookie;
+
+  res.writeHead(upstream.status, outHeaders);
+
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const stream = Readable.fromWeb(upstream.body as never);
+    stream.on('error', () => {
+      res.end();
+      resolve();
+    });
+    res.on('close', () => {
+      stream.destroy();
+      resolve();
+    });
+    stream.on('end', resolve);
+    stream.pipe(res);
+  });
+}
+
 /** 把请求原样转发到控制面（JSON 与 SSE 都按流转发，不缓冲） */
 export async function proxyToVela(
   ctx: VelaContext,
@@ -83,34 +115,52 @@ export async function proxyToVela(
     signal: controller.signal,
   });
 
-  const outHeaders: Record<string, string | string[]> = {};
-  upstream.headers.forEach((value, key) => {
-    if (HOP_BY_HOP.has(key.toLowerCase())) return;
-    if (key.toLowerCase() === 'set-cookie') return;
-    outHeaders[key] = value;
-  });
-  const setCookie = upstream.headers.getSetCookie?.() ?? [];
-  if (setCookie.length > 0) outHeaders['set-cookie'] = setCookie;
+  await relayUpstream(res, upstream);
+}
 
-  res.writeHead(upstream.status, outHeaders);
-
-  if (!upstream.body) {
-    res.end();
-    return;
+/**
+ * 用服务端 tenant key 把 SSE 转发给控制面（OIDC 模式的 request events）。
+ * 与 proxyToVela 不同：不转发浏览器的 cookie/authorization，只用服务端 key。
+ */
+export async function velaStream(
+  ctx: VelaContext,
+  res: ServerResponse,
+  path: string,
+  options: { lastEventId?: string; query?: Record<string, string | number | undefined> } = {},
+): Promise<void> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(options.query ?? {})) {
+    if (value !== undefined && value !== '') params.set(key, String(value));
   }
-  await new Promise<void>((resolve) => {
-    const stream = Readable.fromWeb(upstream.body as never);
-    stream.on('error', () => {
-      res.end();
-      resolve();
-    });
-    res.on('close', () => {
-      stream.destroy();
-      resolve();
-    });
-    stream.on('end', resolve);
-    stream.pipe(res);
+  const qs = params.toString();
+  const target = `${ctx.base}${path}${qs ? `?${qs}` : ''}`;
+
+  const headers = new Headers();
+  headers.set('accept', 'text/event-stream');
+  headers.set('accept-encoding', 'identity');
+  headers.set('cache-control', 'no-cache');
+  if (ctx.key) headers.set('authorization', `Bearer ${ctx.key}`);
+  if (options.lastEventId) headers.set('last-event-id', options.lastEventId);
+
+  const controller = new AbortController();
+  res.on('close', () => controller.abort());
+
+  const upstream = await ctx.fetchImpl(target, {
+    method: 'GET',
+    headers,
+    redirect: 'manual',
+    signal: controller.signal,
   });
+
+  await relayUpstream(res, upstream);
+}
+
+/** 强制使用服务端 key（忽略 cookie），供 OIDC 请求级操作的 JSON 调用。 */
+export function velaKeyJson<T>(
+  ctx: VelaContext,
+  options: Omit<VelaCallOptions, 'authMode' | 'cookie' | 'csrfToken'>,
+): Promise<VelaCallResult<T>> {
+  return velaJson<T>(ctx, { ...options, authMode: 'key' });
 }
 
 function proxyBodyLimit(ctx: VelaContext): number {

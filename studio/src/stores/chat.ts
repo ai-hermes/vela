@@ -160,6 +160,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     agentId: string,
     aggregateId: string,
     prompt: string,
+    preResolvedRequest?: VelaRequest,
   ) => {
     controller?.abort();
     controller = new AbortController();
@@ -169,11 +170,14 @@ export const useChatStore = create<ChatState>((set, get) => {
     const { applyBlocks, finish, lastBlocks: getLast } = streamHandlers(sessionId, messageId);
 
     try {
-      const { request } = await submitRequest(agentId, {
-        prompt,
-        aggregateId,
-        requestId: newRequestId(),
-      });
+      // OIDC 新会话：BFF 已分配 aggregateId（先在 startSession 里提交拿到 request），这里不再重复提交。
+      const { request } = preResolvedRequest
+        ? { request: preResolvedRequest }
+        : await submitRequest(agentId, {
+            prompt,
+            aggregateId,
+            requestId: newRequestId(),
+          });
 
       if (isTerminalStatus(request.status)) {
         finish(request);
@@ -391,6 +395,34 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     startSession: async (prompt, agentId) => {
+      const oidc = useAuthStore.getState().oidc;
+
+      // OIDC：aggregateId 由 BFF 分配并登记归属，提交先拿到 request 再建会话。
+      if (oidc) {
+        let request: VelaRequest;
+        try {
+          request = (await submitRequest(agentId, { prompt, requestId: newRequestId() })).request;
+        } catch (error) {
+          set({ error: errorText(error) });
+          throw error;
+        }
+        const aggregateId = request.aggregateId || request.id;
+        const session: Session = {
+          id: aggregateId,
+          aggregateId,
+          agentId,
+          title: prompt.trim().slice(0, 28) || '新对话',
+          updatedAt: nowLabel(),
+          status: isTerminalStatus(request.status) ? 'idle' : 'running',
+          messages: [],
+          hydrated: true,
+        };
+        set((state) => ({ sessions: [session, ...state.sessions] }));
+        const messageId = appendTurn(aggregateId, prompt);
+        void runVela(aggregateId, messageId, agentId, aggregateId, prompt, request);
+        return aggregateId;
+      }
+
       const aggregateId = newAggregateId();
       const session: Session = {
         id: aggregateId,

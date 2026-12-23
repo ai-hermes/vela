@@ -33,6 +33,8 @@ export function NewChatPage() {
       const id = await startSession(prompt, agent.id);
       setValue('');
       navigate(`/session/${id}`);
+    } catch {
+      // 提交失败：错误已写入 chat store，留在当前页展示。
     } finally {
       setSubmitting(false);
     }

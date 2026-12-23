@@ -12,7 +12,8 @@ import {
   sendNoContent,
 } from '../http.ts';
 import { velaJson } from '../vela.ts';
-import { iso, type RouteContext } from '../route-context.ts';
+import { assertOwned, iso, type RouteContext } from '../route-context.ts';
+import { ownedAggregateIds } from '../ownership.ts';
 
 interface ArtifactRow {
   id: string;
@@ -25,6 +26,7 @@ interface ArtifactRow {
   archived: boolean;
   source: string;
   source_id: string | null;
+  owner_subject: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -32,6 +34,7 @@ interface ArtifactRow {
 interface VelaRequestItem {
   id: string;
   agentId: string;
+  aggregateId?: string;
   promptPreview: string;
   status: string;
   answer?: { text: string };
@@ -95,6 +98,10 @@ export async function artifactRoutes(
         params.push(`%${q}%`);
         where.push(`name ILIKE $${params.length}`);
       }
+      if (ctx.ownerSubject) {
+        params.push(ctx.ownerSubject);
+        where.push(`owner_subject = $${params.length}`);
+      }
 
       const total = Number(
         (await ctx.db.one<{ n: number }>(`SELECT count(*)::int AS n FROM artifacts WHERE ${where.join(' AND ')}`, params))?.n ?? 0,
@@ -121,8 +128,8 @@ export async function artifactRoutes(
       if (!KINDS.includes(kind as (typeof KINDS)[number])) throw new HttpError(400, 'invalid kind');
 
       const row = await ctx.db.one<ArtifactRow>(
-        `INSERT INTO artifacts (id, name, kind, session, agent_id, size, source)
-         VALUES ($1, $2, $3, $4, $5, $6, 'manual') RETURNING *`,
+        `INSERT INTO artifacts (id, name, kind, session, agent_id, size, source, owner_subject)
+         VALUES ($1, $2, $3, $4, $5, $6, 'manual', $7) RETURNING *`,
         [
           `art-${randomUUID().slice(0, 8)}`,
           name,
@@ -130,6 +137,7 @@ export async function artifactRoutes(
           optionalString(body.session, 'session', 200) ?? '',
           optionalString(body.agentId, 'agentId', 200) ?? null,
           optionalString(body.size, 'size', 40) ?? '',
+          ctx.ownerSubject ?? null,
         ],
       );
       sendJson(res, 201, { artifact: artifactDto(row!) });
@@ -155,15 +163,20 @@ export async function artifactRoutes(
       throw new HttpError(result.status === 401 ? 401 : 502, result.error ?? 'vela request failed');
     }
 
+    // OIDC 模式：只同步当前用户拥有的会话（同步用的是服务端 key，会看到整个租户，必须过滤）。
+    let owned: Set<string> | null = null;
+    if (ctx.ownerSubject) owned = await ownedAggregateIds(ctx.db, ctx.ownerSubject);
+
     let created = 0;
     let updated = 0;
     for (const item of result.data?.items ?? []) {
+      if (owned && (item.aggregateId === undefined || !owned.has(item.aggregateId))) continue;
       if (!item.answer) continue;
       const name = `回答 · ${(item.promptPreview || '未命名').slice(0, 24)}`;
       const size = `${item.answer.text.length} 字符`;
       const row = await ctx.db.one<{ inserted: boolean }>(
-        `INSERT INTO artifacts (id, name, kind, session, agent_id, size, source, source_id)
-         VALUES ($1, $2, 'report', $3, $4, $5, 'vela', $6)
+        `INSERT INTO artifacts (id, name, kind, session, agent_id, size, source, source_id, owner_subject)
+         VALUES ($1, $2, 'report', $3, $4, $5, 'vela', $6, $7)
          ON CONFLICT (source, source_id) WHERE source_id IS NOT NULL
          DO UPDATE SET name = EXCLUDED.name, session = EXCLUDED.session, size = EXCLUDED.size, updated_at = now()
          RETURNING (xmax = 0) AS inserted`,
@@ -174,6 +187,7 @@ export async function artifactRoutes(
           item.agentId ?? null,
           size,
           item.id,
+          ctx.ownerSubject ?? null,
         ],
       );
       if (row?.inserted) created += 1;
@@ -190,11 +204,15 @@ export async function artifactRoutes(
   if (req.method === 'GET') {
     const row = await ctx.db.one<ArtifactRow>('SELECT * FROM artifacts WHERE id = $1', [id]);
     if (!row) throw new HttpError(404, 'not found');
+    assertOwned(ctx, row.owner_subject);
     sendJson(res, 200, { artifact: artifactDto(row) });
     return;
   }
 
   if (req.method === 'PATCH') {
+    const existing = await ctx.db.one<ArtifactRow>('SELECT owner_subject FROM artifacts WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    assertOwned(ctx, existing.owner_subject);
     const body = pick<{ name?: string; favorite?: boolean; archived?: boolean; session?: string; size?: string }>(
       await readJson(req),
       ARTIFACT_FIELDS,
@@ -225,6 +243,9 @@ export async function artifactRoutes(
   }
 
   if (req.method === 'DELETE') {
+    const existing = await ctx.db.one<ArtifactRow>('SELECT owner_subject FROM artifacts WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    assertOwned(ctx, existing.owner_subject);
     const deleted = await ctx.db.one<{ id: string }>('DELETE FROM artifacts WHERE id = $1 RETURNING id', [id]);
     if (!deleted) throw new HttpError(404, 'not found');
     sendNoContent(res);

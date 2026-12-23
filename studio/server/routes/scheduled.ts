@@ -12,7 +12,7 @@ import {
 } from '../http.ts';
 import { describeCron, isValidCron, nextRun } from '../cron.ts';
 import { getRun, getTask, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
-import { assertAggregateId, iso, type RouteContext } from '../route-context.ts';
+import { assertAggregateId, isOwnedBy, iso, type RouteContext } from '../route-context.ts';
 
 const TASK_FIELDS = ['name', 'agentId', 'agentName', 'cron', 'prompt', 'aggregateId', 'status'] as const;
 
@@ -94,17 +94,27 @@ export async function scheduledRoutes(
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
     const taskId = url.searchParams.get('taskId');
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50) || 50, 1), 200);
-    const rows = taskId
-      ? await ctx.db.query<RunRow>(
-          `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
-           FROM scheduled_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT $2`,
-          [taskId, limit],
-        )
-      : await ctx.db.query<RunRow>(
-          `SELECT id, task_id, task_name, started_at, finished_at, status, summary, request_id, aggregate_id
-           FROM scheduled_runs ORDER BY started_at DESC LIMIT $1`,
-          [limit],
-        );
+    // OIDC 模式：运行记录继承所属任务的主人（跨用户不可见）。
+    const ownerJoin = ctx.ownerSubject
+      ? 'JOIN scheduled_tasks t ON t.id = scheduled_runs.task_id AND t.owner_subject = $owner'
+      : '';
+    const params: unknown[] = [];
+    if (ctx.ownerSubject) params.push(ctx.ownerSubject);
+    const where: string[] = [];
+    if (taskId) {
+      params.push(taskId);
+      where.push(`scheduled_runs.task_id = $${params.length}`);
+    }
+    params.push(limit);
+    const rows = await ctx.db.query<RunRow>(
+      `SELECT scheduled_runs.id, scheduled_runs.task_id, scheduled_runs.task_name, scheduled_runs.started_at,
+              scheduled_runs.finished_at, scheduled_runs.status, scheduled_runs.summary, scheduled_runs.request_id,
+              scheduled_runs.aggregate_id
+       FROM scheduled_runs ${ownerJoin}
+       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+       ORDER BY scheduled_runs.started_at DESC LIMIT $${params.length}`,
+      params,
+    );
     sendJson(res, 200, { items: rows.map(runDto) });
     return;
   }
@@ -130,6 +140,10 @@ export async function scheduledRoutes(
       if (status === 'active' || status === 'paused') {
         params.push(status);
         where.push(`status = $${params.length}`);
+      }
+      if (ctx.ownerSubject) {
+        params.push(ctx.ownerSubject);
+        where.push(`owner_subject = $${params.length}`);
       }
       const rows = await ctx.db.query<TaskRow>(
         `SELECT * FROM scheduled_tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
@@ -163,10 +177,10 @@ export async function scheduledRoutes(
         throw new HttpError(400, 'invalid aggregateId');
       }
       const row = await ctx.db.one<TaskRow>(
-        `INSERT INTO scheduled_tasks (id, name, agent_id, agent_name, cron, prompt, aggregate_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
+        `INSERT INTO scheduled_tasks (id, name, agent_id, agent_name, cron, prompt, aggregate_id, status, owner_subject)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)
          RETURNING *`,
-        [id, name, agentId, optionalString(body.agentName, 'agentName', 120) ?? '', cron, prompt, aggregateId],
+        [id, name, agentId, optionalString(body.agentName, 'agentName', 120) ?? '', cron, prompt, aggregateId, ctx.ownerSubject ?? null],
       );
       sendJson(res, 201, { task: taskDto(row!, ctx.now()) });
       return;
@@ -179,6 +193,9 @@ export async function scheduledRoutes(
   const id = idParam(rawId);
   const task = await getTask(ctx.db, id);
   if (!task) throw new HttpError(404, 'not found');
+  if (!isOwnedBy(ctx, (task as TaskRow & { owner_subject?: string | null }).owner_subject)) {
+    throw new HttpError(404, 'not found');
+  }
 
   if (action === 'run') {
     if (req.method !== 'POST') throw new HttpError(405, 'method not allowed');
