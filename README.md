@@ -5,6 +5,10 @@
 Enterprise-grade, high-availability managed Agent runtime: durable execution on
 `pi-durable`, Substrate Actors, and a Gin control plane.
 
+New to Vela? Start with the getting-started guide
+([English](docs/getting-started.md) / [中文](docs/getting-started.zh-CN.md)): it walks
+from preparing an Actor to integrating an application through the tenant API.
+
 ## Repository layout
 
 | Directory | Description |
