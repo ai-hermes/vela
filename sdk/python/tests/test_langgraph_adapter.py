@@ -27,7 +27,7 @@ if HAVE_LANGGRAPH:
         execute_local_tool,
         sanitized_env,
     )
-    from vela_langgraph_adapter.adapter import _Run
+    from vela_langgraph_adapter.adapter import _Run, _safe_error_detail
     from vela_langgraph_adapter.checkpoint import (
         MAX_CHECKPOINTS_PER_THREAD,
         StateStoreCheckpointSaver,
@@ -311,74 +311,126 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             outside.write_text("safe", encoding="utf-8")
             link = workspace / "link.txt"
             link.symlink_to(outside)
-            _, is_error, _ = execute_local_tool(
+            result = execute_local_tool_result(
                 "write", {"path": "link.txt", "content": "evil"}, workspace
             )
-            self.assertTrue(is_error)
+            self.assertTrue(result.is_error)
             self.assertEqual(outside.read_text(encoding="utf-8"), "safe")
-            _, is_error, _ = execute_local_tool(
+            result = execute_local_tool_result(
                 "edit",
                 {"path": "link.txt", "oldText": "safe", "newText": "evil"},
                 workspace,
             )
-            self.assertTrue(is_error)
+            self.assertTrue(result.is_error)
             self.assertEqual(outside.read_text(encoding="utf-8"), "safe")
 
             outside_dir = root / "outside-dir"
             outside_dir.mkdir()
             (workspace / "linkdir").symlink_to(outside_dir)
-            _, is_error, _ = execute_local_tool(
+            result = execute_local_tool_result(
                 "write", {"path": "linkdir/new.txt", "content": "evil"}, workspace
             )
-            self.assertTrue(is_error)
+            self.assertTrue(result.is_error)
             self.assertFalse((outside_dir / "new.txt").exists())
+
+            # bash keeps bounded tails for both stdout and stderr (stdout cannot evict stderr).
+            result = execute_local_tool_result(
+                "bash",
+                {
+                    "command": (
+                        "python3 -c 'import sys; "
+                        "sys.stdout.write(\"A\"*40000+\"STDOUT_TAIL\\n\"); "
+                        "sys.stderr.write(\"B\"*40000+\"STDERR_TAIL\\n\")'"
+                    )
+                },
+                workspace,
+            )
+            self.assertFalse(result.is_error, result.error)
+            self.assertTrue(result.truncated)
+            self.assertLessEqual(len(result.output.encode("utf-8")), MAX_LOCAL_OUTPUT_BYTES)
+            self.assertIn("STDOUT_TAIL", result.output)
+            self.assertIn("STDERR_TAIL", result.output)
+            self.assertIn("truncated", result.output)
+            self.assertNotIn("A" * 20000, result.output)
+            self.assertNotIn("B" * 20000, result.output)
 
     def test_tool_confinement_env_and_schemas(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            output, is_error, _ = execute_local_tool(
+            result = execute_local_tool_result(
                 "write", {"path": "notes/a.txt", "content": "hello"}, root
             )
-            self.assertFalse(is_error)
-            self.assertIn("wrote", output)
-            output, is_error, _ = execute_local_tool("read", {"path": "notes/a.txt"}, root)
-            self.assertFalse(is_error)
-            self.assertEqual(output, "hello")
-            output, is_error, _ = execute_local_tool(
+            self.assertFalse(result.is_error)
+            self.assertIn("wrote", result.output)
+            result = execute_local_tool_result("read", {"path": "notes/a.txt"}, root)
+            self.assertFalse(result.is_error)
+            self.assertEqual(result.output, "hello")
+            result = execute_local_tool_result(
                 "edit",
                 {"path": "notes/a.txt", "oldText": "hello", "newText": "world"},
                 root,
             )
-            self.assertFalse(is_error)
+            self.assertFalse(result.is_error)
             self.assertEqual((root / "notes/a.txt").read_text(), "world")
-            _, is_error, error = execute_local_tool("read", {"path": "../escape.txt"}, root)
-            self.assertTrue(is_error)
-            self.assertIn("escapes", error or "")
+            # Undeclared aliases are rejected strictly (schema only declares oldText/newText).
+            result = execute_local_tool_result(
+                "edit",
+                {"path": "notes/a.txt", "old_string": "world", "new_string": "alias"},
+                root,
+            )
+            self.assertTrue(result.is_error)
+            self.assertIn("unknown field", result.error or "")
+            self.assertIn("old_string", result.error or "")
+            result = execute_local_tool_result(
+                "edit",
+                {"path": "notes/a.txt", "oldText": "world", "newString": "alias"},
+                root,
+            )
+            self.assertTrue(result.is_error)
+            self.assertIn("unknown field", result.error or "")
+            self.assertEqual((root / "notes/a.txt").read_text(), "world")
+            result = execute_local_tool_result("read", {"path": "../escape.txt"}, root)
+            self.assertTrue(result.is_error)
+            self.assertIn("escapes", result.error or "")
             env = sanitized_env()
             for key in env:
                 self.assertFalse(key.startswith("VELA_"))
-            output, is_error, _ = execute_local_tool("bash", {"command": "printf ok"}, root)
-            self.assertFalse(is_error)
-            self.assertEqual(output, "ok")
+            result = execute_local_tool_result("bash", {"command": "printf ok"}, root)
+            self.assertFalse(result.is_error)
+            self.assertEqual(result.output, "ok")
 
-        normalized, error = validate_call_agent(
+        validation = validate_call_agent(
             {
                 "agent": "analyst",
                 "prompt": "do work",
                 "artifacts": [{"uri": "s3://b/x", "extra": 1}],
             }
         )
-        self.assertIsNone(error)
-        self.assertEqual(normalized["artifacts"], [{"uri": "s3://b/x"}])
-        _, error = validate_call_agent(
+        self.assertIsNone(validation.error)
+        assert validation.arguments is not None
+        self.assertEqual(validation.arguments["artifacts"], [{"uri": "s3://b/x"}])
+        validation = validate_call_agent(
             {"agent": "analyst", "prompt": "p", "artifacts": [{"uri": "a" * 2200}]}
         )
-        self.assertIn("invalid_artifacts", error or "")
-        _, error = validate_wait_for_event({"source": "webhook", "key": "k" * 201})
-        self.assertIn("Validation failed", error or "")
-        normalized, error = validate_wait_for_event({"source": "timer", "at": 1700000000000})
-        self.assertIsNone(error)
-        self.assertEqual(normalized, {"source": "timer", "at": 1700000000000})
+        self.assertIn("invalid_artifacts", validation.error or "")
+        validation = validate_wait_for_event({"source": "webhook", "key": "k" * 201})
+        self.assertIn("Validation failed", validation.error or "")
+        validation = validate_wait_for_event({"source": "timer", "at": 1700000000000})
+        self.assertIsNone(validation.error)
+        self.assertEqual(validation.arguments, {"source": "timer", "at": 1700000000000})
+
+    def test_safe_error_detail_is_bounded_and_redacted(self) -> None:
+        detail = _safe_error_detail(
+            RuntimeError(
+                "boom api_key=sk-supersecret-123456 token=topsecret "
+                + "payload " * 200
+            )
+        )
+        self.assertTrue(detail.startswith("RuntimeError: boom"))
+        self.assertNotIn("supersecret", detail)
+        self.assertNotIn("topsecret", detail)
+        self.assertLessEqual(len(detail), 310)
+        self.assertNotIn("\n", detail)
 
 
 @unittest.skipUnless(HAVE_LANGGRAPH, "langgraph dependencies are not installed")
@@ -761,6 +813,13 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertEqual(record.reason, "aborted")
             wait_for(lambda: run.thread is None or not run.thread.is_alive(), timeout=2.0)
             self.assertFalse((self.workspace / "late-cancel.txt").exists())
+            self.assertNotEqual(run.tools["call_sleep_cancel"]["status"], "running")
+            history = adapter.tool_calls(admission.submissionId, 50).tools
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["callId"], "call_sleep_cancel")
+            self.assertEqual(history[0]["status"], "aborted")
+            self.assertTrue(history[0]["isError"])
+            self.assertIn("cancel", (history[0].get("error") or "").lower())
             adapter.prepare_sleep()
             adapter.wake()
         finally:
@@ -792,6 +851,13 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertEqual(record.reason, "shutdown")
             wait_for(lambda: run.thread is None or not run.thread.is_alive(), timeout=2.0)
             self.assertFalse((self.workspace / "late-shutdown.txt").exists())
+            self.assertNotEqual(run.tools["call_sleep_shutdown"]["status"], "running")
+            history = shutdown_adapter.tool_calls(admission.submissionId, 50).tools
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["callId"], "call_sleep_shutdown")
+            self.assertEqual(history[0]["status"], "aborted")
+            self.assertTrue(history[0]["isError"])
+            self.assertIn("shutdown", (history[0].get("error") or "").lower())
         finally:
             shutdown_adapter.close()
 
@@ -953,6 +1019,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertEqual(status, 202)
             submission_id = body["submissionId"]
             pending = wait_pending(adapter, submission_id).pendingInputs[0]
+            # Targeted messages reach the adapter just like the TS envelope: a known
+            # non-clarification pending is a kind mismatch (400), an unknown target is 404.
             status, body = request(
                 "POST",
                 f"/submissions/{submission_id}/input",
@@ -963,7 +1031,19 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     "payload": {"text": "hi"},
                 },
             )
-            self.assertEqual(status, 501, body)
+            self.assertEqual(status, 400, body)
+            status, body = request(
+                "POST",
+                f"/submissions/{submission_id}/input",
+                {
+                    "idempotencyKey": "msg-unknown-target",
+                    "kind": "message",
+                    "target": "pi_unknown",
+                    "payload": {"text": "hi"},
+                },
+            )
+            self.assertEqual(status, 404, body)
+            # Untargeted message injection without inputInjection is pre-rejected by the envelope.
             status, body = request(
                 "POST",
                 f"/submissions/{submission_id}/input",
@@ -974,7 +1054,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 },
             )
             self.assertEqual(status, 501, body)
-            # The adapter itself also refuses message decisions for its non-clarification pending.
+            # Direct adapter calls follow the same target/kind validation and reject the
+            # unsupported message kind without bypassing target lookup.
             with self.assertRaises(HttpError) as mismatch:
                 adapter.input(
                     submission_id,
@@ -988,6 +1069,30 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     ),
                 )
             self.assertEqual(mismatch.exception.status, 400)
+            with self.assertRaises(AdapterNotFoundError):
+                adapter.input(
+                    submission_id,
+                    parse_input_request(
+                        {
+                            "idempotencyKey": "msg-direct-unknown",
+                            "kind": "message",
+                            "target": "pi_missing",
+                            "payload": {"text": "hi"},
+                        }
+                    ),
+                )
+            with self.assertRaises(HttpError) as unsupported:
+                adapter.input(
+                    submission_id,
+                    parse_input_request(
+                        {
+                            "idempotencyKey": "msg-direct-untargeted",
+                            "kind": "message",
+                            "payload": {"text": "hi"},
+                        }
+                    ),
+                )
+            self.assertEqual(unsupported.exception.status, 400)
             # Approval still completes the interrupted run after the rejected messages.
             adapter.input(
                 submission_id,
@@ -1073,6 +1178,46 @@ class LangGraphCheckpointSaverTests(unittest.TestCase):
         self.assertIsNotNone(latest)
         self.assertEqual(latest.checkpoint["id"], f"{MAX_CHECKPOINTS_PER_THREAD + 19:032d}")
         self.assertIn("messages", latest.checkpoint["channel_values"])
+        self.assertIsNotNone(reloaded.get_tuple(config_b))
+
+    def test_delete_thread_removes_store_key_and_residual_entries(self) -> None:
+        store = MemoryStateStore()
+        saver = StateStoreCheckpointSaver(store)
+        config_a = {"configurable": {"thread_id": "A", "checkpoint_ns": ""}}
+        config_b = {"configurable": {"thread_id": "B", "checkpoint_ns": ""}}
+        result_a = saver.put(config_a, self._checkpoint(1), {}, {"messages": "1"})
+        saver.put_writes(result_a, [("messages", "write-a")], task_id="task-a")
+        saver.put(config_b, self._checkpoint(1), {}, {"messages": "1"})
+        saver.transcripts[("A", "", "t1")] = None
+        saver.transcript_entries[("A", "", "t1")] = {}
+        saver.transcripts[("B", "", "t2")] = None
+        self.assertIn("A", store.list("langgraph_checkpoints"))
+
+        saver.delete_thread("A")
+
+        self.assertEqual(set(store.list("langgraph_checkpoints")), {"B"})
+        self.assertFalse(
+            [key for key in saver.storage if str(key) == "A"],
+            "delete_thread must remove all in-memory storage for the thread",
+        )
+        self.assertFalse(
+            [key for key in saver.writes if str(key[0]) == "A"],
+            "delete_thread must remove residual writes",
+        )
+        self.assertFalse(
+            [key for key in saver.blobs if str(key[0]) == "A"],
+            "delete_thread must remove residual blobs",
+        )
+        self.assertFalse(
+            [key for key in saver.transcripts if str(key[0]) == "A"],
+            "delete_thread must remove residual transcripts",
+        )
+        self.assertFalse(
+            [key for key in saver.transcript_entries if str(key[0]) == "A"],
+            "delete_thread must remove residual transcript entries",
+        )
+        reloaded = StateStoreCheckpointSaver(store)
+        self.assertIsNone(reloaded.get_tuple(config_a))
         self.assertIsNotNone(reloaded.get_tuple(config_b))
 
 if __name__ == "__main__":

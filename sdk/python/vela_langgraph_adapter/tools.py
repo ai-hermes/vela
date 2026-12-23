@@ -73,6 +73,39 @@ class ToolExecutionResult:
     original_bytes: int | None = None
 
 
+@dataclass
+class CappedOutput:
+    """Bounded output plus v1 truncation metadata."""
+
+    text: str
+    truncated: bool = False
+    original_bytes: int | None = None
+
+
+@dataclass
+class WorkspaceTarget:
+    """Resolved workspace root and in-workspace target path."""
+
+    root: Path
+    target: Path
+
+
+@dataclass
+class ParentDirectory:
+    """An opened parent directory descriptor plus the target's entry name."""
+
+    fd: int
+    name: str
+
+
+@dataclass
+class ToolArgumentValidation:
+    """Normalized tool arguments or a validation error."""
+
+    arguments: dict[str, Any] | None = None
+    error: str | None = None
+
+
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return a minimal environment without host secrets (VELA_*, API keys)."""
 
@@ -105,29 +138,95 @@ def _slice_utf8(text: str, max_bytes: int) -> str:
     return text[:low]
 
 
+def _slice_utf8_tail(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    start = len(raw) - max_bytes
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8", errors="replace")
+
+
+def _decode_utf8_tail(raw: bytes) -> str:
+    start = 0
+    while start < len(raw) and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    return raw[start:].decode("utf-8", errors="replace")
+
+
+def _append_tail(buffer: bytearray, chunk: bytes, limit: int) -> None:
+    if len(chunk) >= limit:
+        buffer.clear()
+        buffer.extend(chunk[-limit:])
+        return
+    buffer.extend(chunk)
+    overflow = len(buffer) - limit
+    if overflow > 0:
+        del buffer[:overflow]
+
+
+def _bounded_bash_output(
+    stdout_raw: bytes,
+    stderr_raw: bytes,
+    total_bytes: int,
+) -> CappedOutput:
+    """Keep bounded tails of both stdout and stderr under one output cap."""
+
+    if total_bytes <= MAX_LOCAL_OUTPUT_BYTES:
+        combined = (stdout_raw + stderr_raw).decode("utf-8", errors="replace")
+        if len(combined.encode("utf-8")) <= MAX_LOCAL_OUTPUT_BYTES:
+            return CappedOutput(combined, False, None)
+        return cap_tool_output(combined, original_bytes=total_bytes)
+    marker = f"[truncated: {total_bytes} bytes total]\n"
+    budget = max(0, MAX_LOCAL_OUTPUT_BYTES - len(marker.encode("utf-8")))
+    stdout_tail = _decode_utf8_tail(stdout_raw)
+    stderr_tail = _decode_utf8_tail(stderr_raw)
+    stdout_len = len(stdout_tail.encode("utf-8"))
+    stderr_len = len(stderr_tail.encode("utf-8"))
+    if stdout_len + stderr_len <= budget:
+        stdout_part, stderr_part = stdout_tail, stderr_tail
+    elif stdout_len == 0:
+        stdout_part, stderr_part = "", _slice_utf8_tail(stderr_tail, budget)
+    elif stderr_len == 0:
+        stdout_part, stderr_part = _slice_utf8_tail(stdout_tail, budget), ""
+    else:
+        half = budget // 2
+        if stdout_len <= half:
+            stdout_budget = stdout_len
+            stderr_budget = budget - stdout_budget
+        elif stderr_len <= half:
+            stderr_budget = stderr_len
+            stdout_budget = budget - stderr_budget
+        else:
+            stdout_budget = half
+            stderr_budget = budget - stdout_budget
+        stdout_part = _slice_utf8_tail(stdout_tail, stdout_budget)
+        stderr_part = _slice_utf8_tail(stderr_tail, stderr_budget)
+    return CappedOutput(marker + stdout_part + stderr_part, True, total_bytes)
+
+
 def cap_tool_output(
     text: str,
     *,
     original_bytes: int | None = None,
     max_bytes: int = MAX_LOCAL_OUTPUT_BYTES,
-) -> tuple[str, bool, int | None]:
-    """Cap tool output at ``max_bytes`` UTF-8 bytes with a visible marker.
-
-    Returns ``(capped_text, truncated, original_bytes)``. The original byte count
-    is retained for the v1 ``ToolCallRecord.truncated``/``originalBytes`` fields.
-    """
+) -> CappedOutput:
+    """Cap tool output at ``max_bytes`` UTF-8 bytes with a visible marker."""
 
     raw = text.encode("utf-8")
     original = original_bytes if original_bytes is not None else len(raw)
     if original <= max_bytes and len(raw) <= max_bytes:
-        return text, False, None
+        return CappedOutput(text, False, None)
     marker = f"[truncated: {original} bytes total]\n"
     budget = max(0, max_bytes - len(marker.encode("utf-8")))
     body = _slice_utf8(text, budget)
-    return marker + body, True, original
+    return CappedOutput(marker + body, True, original)
 
 
-def _resolve_workspace_path(root: Path, raw_path: Any) -> tuple[Path, Path]:
+def _resolve_workspace_path(root: Path, raw_path: Any) -> WorkspaceTarget:
     if not isinstance(raw_path, str) or raw_path.strip() == "":
         raise ValueError("path must be a non-empty string")
     root_resolved = root.resolve()
@@ -139,28 +238,27 @@ def _resolve_workspace_path(root: Path, raw_path: Any) -> tuple[Path, Path]:
         raise ValueError("path escapes the workspace")
     if resolved == root_resolved:
         raise ValueError("path must name a file inside the workspace")
-    return root_resolved, resolved
+    return WorkspaceTarget(root_resolved, resolved)
 
 
 def _within_workspace(root: Path, raw_path: Any) -> Path:
-    return _resolve_workspace_path(root, raw_path)[1]
+    return _resolve_workspace_path(root, raw_path).target
 
 
 def _open_parent_dir(
-    root_resolved: Path,
-    target_resolved: Path,
+    workspace: WorkspaceTarget,
     *,
     create_dirs: bool,
-) -> tuple[int, str]:
+) -> ParentDirectory:
     """Open the target's parent directory with dirfd + O_NOFOLLOW traversal."""
 
-    relative = target_resolved.relative_to(root_resolved)
+    relative = workspace.target.relative_to(workspace.root)
     parts = relative.parts
     if not parts:
         raise ValueError("path must name a file inside the workspace")
     directory_flag = getattr(os, "O_DIRECTORY", 0)
     nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
-    root_fd = os.open(str(root_resolved), os.O_RDONLY | directory_flag)
+    root_fd = os.open(str(workspace.root), os.O_RDONLY | directory_flag)
     current_fd = root_fd
     try:
         for part in parts[:-1]:
@@ -189,7 +287,7 @@ def _open_parent_dir(
             current_fd = next_fd
         if current_fd != root_fd:
             os.close(root_fd)
-        return current_fd, parts[-1]
+        return ParentDirectory(current_fd, parts[-1])
     except BaseException:
         if current_fd != root_fd:
             try:
@@ -292,15 +390,10 @@ def _run_bash(
                     continue
                 if stream is proc.stdout:
                     total_stdout += len(chunk)
+                    _append_tail(stdout_buf, chunk, MAX_LOCAL_OUTPUT_BYTES)
                 else:
                     total_stderr += len(chunk)
-                space = MAX_LOCAL_OUTPUT_BYTES - len(stdout_buf) - len(stderr_buf)
-                if space > 0:
-                    piece = chunk[:space]
-                    if stream is proc.stdout:
-                        stdout_buf.extend(piece)
-                    else:
-                        stderr_buf.extend(piece)
+                    _append_tail(stderr_buf, chunk, MAX_LOCAL_OUTPUT_BYTES)
             if proc.poll() is not None and not selector.get_map():
                 break
     finally:
@@ -331,10 +424,11 @@ def _run_bash(
     except OSError:
         pass
 
-    combined_bytes = bytes(stdout_buf) + bytes(stderr_buf)
-    combined = combined_bytes.decode("utf-8", errors="replace")
     total_bytes = total_stdout + total_stderr
-    output, truncated, original_bytes = cap_tool_output(combined, original_bytes=total_bytes)
+    bounded = _bounded_bash_output(bytes(stdout_buf), bytes(stderr_buf), total_bytes)
+    output = bounded.text
+    truncated = bounded.truncated
+    original_bytes = bounded.original_bytes
     if cancelled:
         return ToolExecutionResult(output, True, "bash cancelled", truncated, original_bytes)
     if timed_out:
@@ -347,7 +441,7 @@ def _run_bash(
         )
     returncode = proc.returncode if proc.returncode is not None else -1
     if returncode != 0:
-        snippet = _slice_utf8(combined.strip(), 512)
+        snippet = _slice_utf8(output.strip(), 512)
         detail = f"exit code {returncode}"
         if snippet:
             detail = f"{detail}: {snippet}"
@@ -361,25 +455,31 @@ def _read_file(
     cancel_event: threading.Event | None = None,
 ) -> ToolExecutionResult:
     try:
-        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
+        workspace = _resolve_workspace_path(workspace_root, arguments.get("path"))
     except ValueError as error:
         return ToolExecutionResult("", True, str(error))
     try:
-        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=False)
+        parent = _open_parent_dir(workspace, create_dirs=False)
         try:
             nofollow = getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(name, os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            fd = os.open(parent.name, os.O_RDONLY | nofollow, dir_fd=parent.fd)
             with os.fdopen(fd, "rb") as handle:
                 size = os.fstat(handle.fileno()).st_size
                 data = handle.read(MAX_LOCAL_OUTPUT_BYTES + 1)
         finally:
-            os.close(parent_fd)
+            os.close(parent.fd)
     except OSError as error:
         return ToolExecutionResult("", True, f"read failed: {error}")
     original_bytes = max(size, len(data))
     text = data[:MAX_LOCAL_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    output, truncated, bounded_original = cap_tool_output(text, original_bytes=original_bytes)
-    return ToolExecutionResult(output, False, None, truncated, bounded_original)
+    bounded = cap_tool_output(text, original_bytes=original_bytes)
+    return ToolExecutionResult(
+        bounded.text,
+        False,
+        None,
+        bounded.truncated,
+        bounded.original_bytes,
+    )
 
 
 def _write_file(
@@ -392,24 +492,24 @@ def _write_file(
         return ToolExecutionResult("", True, "write content must be a string")
     try:
         workspace_root.mkdir(parents=True, exist_ok=True)
-        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
+        workspace = _resolve_workspace_path(workspace_root, arguments.get("path"))
     except ValueError as error:
         return ToolExecutionResult("", True, str(error))
     data = content.encode("utf-8")
     try:
-        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=True)
+        parent = _open_parent_dir(workspace, create_dirs=True)
         try:
             nofollow = getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(
-                name,
+                parent.name,
                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow,
                 0o666,
-                dir_fd=parent_fd,
+                dir_fd=parent.fd,
             )
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
         finally:
-            os.close(parent_fd)
+            os.close(parent.fd)
     except OSError as error:
         return ToolExecutionResult("", True, f"write failed: {error}")
     return ToolExecutionResult(
@@ -424,21 +524,21 @@ def _edit_file(
     workspace_root: Path,
     cancel_event: threading.Event | None = None,
 ) -> ToolExecutionResult:
-    old_text = arguments.get("oldText", arguments.get("old_string"))
-    new_text = arguments.get("newText", arguments.get("new_string"))
+    old_text = arguments.get("oldText")
+    new_text = arguments.get("newText")
     if not isinstance(old_text, str) or old_text == "":
         return ToolExecutionResult("", True, "edit oldText must be a non-empty string")
     if not isinstance(new_text, str):
         return ToolExecutionResult("", True, "edit newText must be a string")
     try:
-        root_resolved, target = _resolve_workspace_path(workspace_root, arguments.get("path"))
+        workspace = _resolve_workspace_path(workspace_root, arguments.get("path"))
     except ValueError as error:
         return ToolExecutionResult("", True, str(error))
     try:
-        parent_fd, name = _open_parent_dir(root_resolved, target, create_dirs=False)
+        parent = _open_parent_dir(workspace, create_dirs=False)
         try:
             nofollow = getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(name, os.O_RDWR | nofollow, dir_fd=parent_fd)
+            fd = os.open(parent.name, os.O_RDWR | nofollow, dir_fd=parent.fd)
             with os.fdopen(fd, "r+b") as handle:
                 raw = handle.read()
                 try:
@@ -453,7 +553,7 @@ def _edit_file(
                 handle.write(updated.encode("utf-8"))
                 handle.flush()
         finally:
-            os.close(parent_fd)
+            os.close(parent.fd)
     except OSError as error:
         return ToolExecutionResult("", True, f"edit failed to write file: {error}")
     return ToolExecutionResult(f"edited {arguments.get('path')}", False, None)
@@ -465,6 +565,25 @@ _LOCAL_EXECUTORS = {
     "write": _write_file,
     "edit": _edit_file,
 }
+
+_LOCAL_TOOL_FIELDS = {
+    "bash": {"command", "timeout"},
+    "read": {"path"},
+    "write": {"path", "content"},
+    "edit": {"path", "oldText", "newText"},
+}
+
+
+def _unknown_field_error(name: str, arguments: dict[str, Any]) -> ToolExecutionResult | None:
+    allowed = _LOCAL_TOOL_FIELDS.get(name, set())
+    for key in arguments:
+        if key not in allowed:
+            return ToolExecutionResult(
+                "",
+                True,
+                f"Validation failed: {name} arguments contain unknown field {key}",
+            )
+    return None
 
 
 def execute_local_tool_result(
@@ -478,8 +597,12 @@ def execute_local_tool_result(
     executor = _LOCAL_EXECUTORS.get(name)
     if executor is None:
         return ToolExecutionResult("", True, f"unknown tool: {name}")
+    checked_arguments = arguments if isinstance(arguments, dict) else {}
+    unknown_error = _unknown_field_error(name, checked_arguments)
+    if unknown_error is not None:
+        return unknown_error
     try:
-        return executor(arguments if isinstance(arguments, dict) else {}, workspace_root, cancel_event)
+        return executor(checked_arguments, workspace_root, cancel_event)
     except Exception as error:  # noqa: BLE001 - tool errors are returned to the model
         return ToolExecutionResult("", True, f"{name} failed: {error}")
 
@@ -489,11 +612,10 @@ def execute_local_tool(
     arguments: dict[str, Any],
     workspace_root: Path,
     cancel_event: threading.Event | None = None,
-) -> tuple[str, bool, str | None]:
-    """Execute one local tool. Returns ``(output_text, is_error, error_text)``."""
+) -> ToolExecutionResult:
+    """Execute one local tool and return its bounded result."""
 
-    result = execute_local_tool_result(name, arguments, workspace_root, cancel_event)
-    return result.output, result.is_error, result.error
+    return execute_local_tool_result(name, arguments, workspace_root, cancel_event)
 
 
 def _function_tool(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -630,45 +752,72 @@ def pending_size_error(kind: str, arguments: dict[str, Any]) -> str | None:
     return None
 
 
-def validate_call_agent(arguments: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+def validate_call_agent(arguments: dict[str, Any]) -> ToolArgumentValidation:
     if not isinstance(arguments, dict):
-        return None, "Validation failed: call_agent arguments must be an object"
+        return ToolArgumentValidation(None, "Validation failed: call_agent arguments must be an object")
     allowed = {"agent", "prompt", "artifacts"}
     unknown = [key for key in arguments if key not in allowed]
     if unknown:
-        return None, f"Validation failed: unknown call_agent field {unknown[0]}"
+        return ToolArgumentValidation(
+            None,
+            f"Validation failed: unknown call_agent field {unknown[0]}",
+        )
     agent = arguments.get("agent")
     prompt = arguments.get("prompt")
     if not isinstance(agent, str) or agent == "" or len(agent) > 64:
-        return None, "Validation failed: call_agent.agent must be a non-empty string up to 64 characters"
+        return ToolArgumentValidation(
+            None,
+            "Validation failed: call_agent.agent must be a non-empty string up to 64 characters",
+        )
     if not isinstance(prompt, str) or len(prompt) > 32768:
-        return None, "Validation failed: call_agent.prompt must be a string up to 32768 characters"
+        return ToolArgumentValidation(
+            None,
+            "Validation failed: call_agent.prompt must be a string up to 32768 characters",
+        )
     normalized: dict[str, Any] = {"agent": agent, "prompt": prompt}
     if "artifacts" in arguments:
         checked, error = normalize_call_agent_arguments(arguments)
         if error is not None:
-            return None, f"invalid_artifacts: {error}"
+            return ToolArgumentValidation(None, f"invalid_artifacts: {error}")
         assert checked is not None
         normalized["artifacts"] = checked.get("artifacts", [])
-    return normalized, None
+    return ToolArgumentValidation(normalized, None)
 
 
-def validate_wait_for_event(arguments: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+def validate_wait_for_event(arguments: dict[str, Any]) -> ToolArgumentValidation:
     if not isinstance(arguments, dict):
-        return None, "Validation failed: wait_for_event arguments must be an object"
+        return ToolArgumentValidation(
+            None,
+            "Validation failed: wait_for_event arguments must be an object",
+        )
     source = arguments.get("source")
     if source == "webhook":
         if set(arguments) != {"source", "key"}:
-            return None, "Validation failed: wait_for_event webhook requires only source and key"
+            return ToolArgumentValidation(
+                None,
+                "Validation failed: wait_for_event webhook requires only source and key",
+            )
         key = arguments.get("key")
         if not isinstance(key, str) or key == "" or len(key) > 200:
-            return None, "Validation failed: wait_for_event.key must be a non-empty string up to 200 characters"
-        return {"source": "webhook", "key": key}, None
+            return ToolArgumentValidation(
+                None,
+                "Validation failed: wait_for_event.key must be a non-empty string up to 200 characters",
+            )
+        return ToolArgumentValidation({"source": "webhook", "key": key}, None)
     if source == "timer":
         if set(arguments) != {"source", "at"}:
-            return None, "Validation failed: wait_for_event timer requires only source and at"
+            return ToolArgumentValidation(
+                None,
+                "Validation failed: wait_for_event timer requires only source and at",
+            )
         at = arguments.get("at")
         if isinstance(at, bool) or not isinstance(at, int):
-            return None, "Validation failed: wait_for_event.at must be an integer epoch ms"
-        return {"source": "timer", "at": at}, None
-    return None, "Validation failed: wait_for_event.source must be webhook or timer"
+            return ToolArgumentValidation(
+                None,
+                "Validation failed: wait_for_event.at must be an integer epoch ms",
+            )
+        return ToolArgumentValidation({"source": "timer", "at": at}, None)
+    return ToolArgumentValidation(
+        None,
+        "Validation failed: wait_for_event.source must be webhook or timer",
+    )

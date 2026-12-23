@@ -195,6 +195,34 @@ class StateStoreCheckpointSaver(InMemorySaver):
             ):
                 del self.blobs[key]
 
+    def delete_thread(self, thread_id: str) -> None:
+        target = str(thread_id)
+        with self._sync_lock:
+            super().delete_thread(thread_id)
+            for key in [
+                key for key in list(self.storage.keys()) if self._matches_thread(key, target)
+            ]:
+                self.storage.pop(key, None)
+            for key in [
+                key for key in list(self.writes.keys()) if self._matches_thread(key[0], target)
+            ]:
+                del self.writes[key]
+            for key in [
+                key for key in list(self.blobs.keys()) if self._matches_thread(key[0], target)
+            ]:
+                del self.blobs[key]
+            for key in [
+                key for key in list(self.transcripts.keys()) if self._matches_thread(key[0], target)
+            ]:
+                del self.transcripts[key]
+            for key in [
+                key
+                for key in list(self.transcript_entries.keys())
+                if self._matches_thread(key[0], target)
+            ]:
+                del self.transcript_entries[key]
+            self._persist_thread(thread_id)
+
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         with self._sync_lock:
             return super().get_tuple(config)

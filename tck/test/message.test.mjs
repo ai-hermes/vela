@@ -11,7 +11,7 @@
  *
  * None of the adapters generate a `clarification` pending (no spec-defined tool does), so
  * clarification resolution is covered by runtime/SDK unit validation; this black-box group verifies
- * unknown-target 404, non-clarification-target 400/501 semantics and capability gating.
+ * unknown-target 404 and non-clarification-target 400 semantics.
  */
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";

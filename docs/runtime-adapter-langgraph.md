@@ -48,15 +48,17 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 - **本地工具**：`bash`、`read`、`write`、`edit`。
   - `read`/`write`/`edit` 解析路径（含符号链接）后必须位于 `VELA_WORKSPACE_ROOT` 内；`write`/`edit`
     通过 `dirfd` 逐级 `O_NOFOLLOW` 打开父目录与目标文件（`edit` 在同一只读/写 fd 上原地改写），
-    拒绝符号链接逃逸与检查后的替换竞态；
+    拒绝符号链接逃逸与检查后的替换竞态；本地工具参数按 schema 严格校验未知字段（`edit` 只接受
+    `path`/`oldText`/`newText`，不接受 `old_string`/`new_string` 等未声明别名）；
   - `bash` 使用与 TS `runtime/src/safe-env.ts` 一致的白名单环境（`PATH`/`HOME`/locale/`TMPDIR`/
     `TMP`/`TEMP`/`TERM`/`COLORTERM`/`PAGER`/`EDITOR`/`VISUAL`/颜色变量等，不继承 `VELA_*`/API key）；
     超时默认 120s、上限 600s，正小数向上取整（`ceil`）并钳制到 `[1, 600]` 秒，缺失/非正/非有限值
     回落默认 120s；超时、cancel、shutdown/close 都会杀整个进程组，运行中的 `bash` 不再阻塞取消；
   - **输出有界**：所有本地工具与决策结果输出上限 24 KiB UTF-8（匹配 v1 `MAX_TOOL_OUTPUT_BYTES`），
     截断时输出以 `[truncated: N bytes total]` 标记开头，`ToolCallRecord.truncated=true`、
-    `originalBytes=N`；`read` 最多读取上限+1 字节、`bash` 增量读取并只保留上限字节，不会把无界输出
-    留在内存、checkpoint 或模型上下文；
+    `originalBytes=N`；`read` 最多读取上限+1 字节、`bash` 增量读取并对 stdout/stderr 各自保留有界
+    **尾部**，合并时保证两个流都保留尾部预算（stdout 不会挤掉 stderr），不会把无界输出留在内存、
+    checkpoint 或模型上下文；
   - 不提供内核级沙箱；真正的隔离边界仍是 Actor/容器（与 `docs/runtime-adapter-openai-agents.md` 同结论）。
 - **中立 park 工具**（仅在 `VELA_DURABLE_PENDING=1` 时注册/声明）：
   - `call_agent` 与 `wait_for_event` 名称/参数 schema 严格按 v2 §4.5/§4.6 固定；
@@ -75,6 +77,8 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   `parentCallId:null`/`status`/`isError`/`error`/`arguments`/`output`/`startedAt`/`endedAt`/
   `durationMs`/`adapter{harness:"langgraph",ref}`），经 `bound_tool_record()` 限量后存入 SDK
   `StateStore` 的 `tools` namespace，`/tools` 使用 `paginate_tool_records` 稳定分页，跨重启保留。
+  cancel/shutdown 中断正在执行的工具（含运行中 `bash`）时也会落终态记录（`status:"aborted"`、
+  `isError:true`、error 标明 cancelled/shutdown），不会遗留 `status:"running"` 记录。
 - **progress**：全量快照（`state`/`text`/`thinking:""`/`tools`/`pendingInputs`/`seq`/`updatedAt`），
   状态变化时递增 `seq` 并通知 SSE；终态/重连按 envelope 约定关流或回放。
 
@@ -85,18 +89,22 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   写入 SDK `StateStore` 的 `langgraph_checkpoints` namespace（每次只重写受影响 thread，O(thread state)，
   不再全量重写所有 thread），并把每个 thread 修剪为最新 `MAX_CHECKPOINTS_PER_THREAD=32` 个 checkpoint
   及它们引用的 writes/blobs；新进程 `open()` 时重新载入最新状态；因此 `interrupt()` checkpoint、
-  pending 决策恢复所需状态跨进程重启存活且存储有界。
+  pending 决策恢复所需状态跨进程重启存活且存储有界。`delete_thread` 会同步删除持久 key 以及
+  内存中的 storage/writes/blobs/transcripts/residual index 条目，不会在重启后复活已删除 thread。
 - **pending 登记**：适配器自己的 checkpoint（SDK `StateStore` `checkpoints` namespace）保存
   `pending[]`（`id:"pi_<callId>"`、`kind`、`callId`、`name`、`arguments`、`summary`、`createdAt`、
   `expiresAt:null`、`decision`）与 `/input` 收据 `receipts{idempotencyKey}`。
 - **`GET /submissions/:id`**：非终态返回 `state` 与权威未解决 `pendingInputs[]`；终态不返回
   `state`/`pendingInputs`。`GET` 永不暴露 `artifacts`（决策 L）。
-- **`/input`**：校验顺序为收据（同 key 同 digest 原样 202，同 key 不同 digest 409）→ 目标存在
-  （404）→ kind 匹配（400）→ 已解决/已关闭（409）。支持 `approve`/`reject`/`result`/`error`；
-  `message`/`custom` 未声明/未实现。因为本 adapter 不声明 `inputInjection`，SDK envelope 对所有
-  `kind:"message"`（含带 `target` 的 clarification 解决路径）一律返回 `501 not supported`，不会因
-  `target` 绕过能力门控；直接调用 `adapter.input` 时 message 也会被拒绝（400/404），不伪造
-  `inputInjection`。收据保留到 submission 回收，终态后旧 key 重放仍 202，新 key 对已解决 target 409。
+- **`/input`**：校验顺序为收据（同 key 同 digest 原样 202，同 key 不同 digest 409）→ `message`
+  终态拒绝（409）→ 目标存在（404）→ kind 匹配（400）→ 已解决/已关闭（409）。支持
+  `approve`/`reject`/`result`/`error`；`message`/`custom` 未声明/未实现。本 adapter 不声明
+  `inputInjection`：按冻结 envelope 的 TS 对齐语义，**无 `target`** 的 `kind:"message"` 在 envelope
+  层直接 `501 not supported`；**带 `target`** 的 message 仍进入 adapter 做 target/kind 校验
+  （未知 target 404、非 clarification target 400、终态 submission 409），找到 clarification 也因未
+  实现 message 解决返回 400（不伪造 `inputInjection`）；直接调用 `adapter.input` 对带/不带 target
+  的 message 同样按校验顺序拒绝（404/400/409）。收据保留到 submission 回收，终态后旧 key 重放仍
+  202，新 key 对已解决 target 409。
 - **prepare-sleep / wake**：有执行中的 run → 409；全部 in-flight run 为纯 `interrupted` pending 时
   → 200 `sleeping`；`wake`/`readyz` 回到 `ready`。等待 interrupt checkpoint 落盘时按轮询释放 adapter
   锁（不在持锁状态下等待最长 2s），因此 cancel/status/input 不会被阻塞。休眠后进程重启，`/wake` 后
@@ -106,7 +114,9 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   （202 `cancel.state:"aborted"`），重复/并发/终态后 cancel 幂等（`settled` 200），并让
   `prepare-sleep` 成功；worker 在模型返回/子进程被杀后检查取消标记并丢弃结果，不覆盖终态。运行中的
   `bash` 通过 `cancel_event` 轮询及时杀进程组，cancel 无需等待 600s 超时。关停（`close()`）对正在执行
-  的 run 落 `reason:"shutdown"`，同样中断运行中的 `bash`，但不终结纯 pending/interrupted 状态。
+  的 run 落 `reason:"shutdown"`，同样中断运行中的 `bash` 并为运行中工具落终态记录，但不终结
+  纯 pending/interrupted 状态。`close()` 对全部 worker 使用有界总等待（3 秒）而非逐个长等，超时
+  不阻塞进程退出；worker 的未预期异常记录 `类型 + 有界脱敏摘要`（不记录 token/payload）。
 - **早到决策竞态**：`tools` 节点登记 pending 后、`interrupt()` 抛 `GraphInterrupt` 前若决策已全部
   到达，`except GraphInterrupt` 会检查未解决 pending；为空时立即 `ready_to_resume` 并调度 resume，
   不会卡在等待态。
@@ -175,8 +185,8 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 
 实测结果（2026-12-22 评审修复后，Python 3.14.5 + Node 24.10.0，pins 如上）：
 
-- Python 单元测试（安装可选依赖的 venv）：`Ran 81 tests ... OK`；未安装可选依赖时同一套
-  `Ran 81 tests ... OK (skipped=16)`（16 个 LangGraph 用例 `skipUnless` 跳过，其余 65 个 SDK 用例通过）。
+- Python 单元测试（安装可选依赖的 venv）：`Ran 83 tests ... OK`；未安装可选依赖时同一套
+  `Ran 83 tests ... OK (skipped=18)`（18 个 LangGraph 用例 `skipUnless` 跳过，其余 65 个 SDK 用例通过）。
 - LangGraph 全量 TCK：`tests 42`，`pass 39`，`fail 0`，`skipped 3`。**该 39 pass 配置由 TCK 为
   LangGraph 子进程注入以下环境**（`tck/lib/runtime-process.mjs`）：临时 `VELA_STATE_DIR` /
   `VELA_WORKSPACE_ROOT`、mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY`、
@@ -189,7 +199,7 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
   - 组 6 message input 跳过（诚实不声明 `inputInjection`；其"未声明且明确拒绝"子用例通过）。
   - 组 1/2/3/4/5/8/9 及组 6 的拒绝子用例均实际执行并通过，含组 5 跨进程休眠/唤醒与 pending 恢复。
   - 组 6 的 `clarification` pending 在所有三个 adapter 中都不由内置工具产生，TCK 只做黑盒
-    target/kind 校验（未知 target 404、非 clarification target 400/501），clarification 解决路径仅在
+    target/kind 校验（未知 target 404、非 clarification target 400），clarification 解决路径仅在
     SDK 单元测试覆盖，详见 `tck/README.md`。
 
 ## 6. 冻结决定与限制
@@ -197,9 +207,10 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 - **冻结决定**：冻结条件 (1) 两个内置 adapter 既有 TCK 通过；(2) 首个非 TS adapter（本 LangGraph
   adapter）通过同一 TCK 含组 5，均已满足。2026-12-22 将 `docs/runtime-protocol-v2.md` 状态改为
   **「v2 已冻结」**；此后只允许 additive 变更。
-- **未实现/不声明**：`inputInjection`（不伪造 busy steer/followUp 队列语义；未声明时 envelope 对
-  所有 `kind:"message"`——含带 target 的 clarification 解决路径——返回 501，不绕过能力门控；
-  adapter 直接调用也会拒绝 message）、`artifacts`/`handoff`/`agentIdentity`、nested
+- **未实现/不声明**：`inputInjection`（不伪造 busy steer/followUp 队列语义；未声明时 envelope 仅对
+  **无 target** 的 `kind:"message"` 返回 501，**带 target** 的 message 进入 adapter 做 target/kind
+  校验后返回 404/400/409，与冻结的 TS envelope 行为对齐；adapter 直接调用也按同样顺序拒绝
+  message）、`artifacts`/`handoff`/`agentIdentity`、nested
   `agent.asTool`、live usage、`configRevision:"verify"`、`toolCallFullOutput` 下载端点、thinking 流。
 - **clarification 限制**：三个 adapter（pi-durable / openai-agents / langgraph）均不提供会生成
   `clarification` pending 的协议工具；组 6 只做 validation-only 覆盖（见 `tck/README.md`）。

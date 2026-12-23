@@ -41,7 +41,7 @@ Currently implemented (v2 §10.3 items 1–9):
 | --- | --- | --- |
 | `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; submit idempotency; status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
 | `test/cancel.test.mjs` | 2 — Cancel | auth/validation/unknown; terminal idempotency; in-flight cancel → `unanswered` + `reason:"aborted"`; concurrent duplicate cancel; `prepare-sleep` after cancel; skipped when `features.cancel` is false/absent |
-| `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies (`message` with target expects `400` when `inputInjection` is advertised, otherwise `400/501` capability/kind rejection); fail-closed check when `features.approvals` is absent |
+| `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies (`message` with target is a kind mismatch `400` regardless of `inputInjection`); fail-closed check when `features.approvals` is absent |
 | `test/subagent-event.test.mjs` | 4 — subagent_call / event | `call_agent` and `wait_for_event` pending shapes; `result`/`error` injection reaches the model and continues; parallel pending decided independently and remains `interrupted` until all resolved; oversized arguments fail as a tool error without exposing pending; gated on `subagentCalls` / `eventWaits` (verifies tools are not registered when absent) |
 | `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | runs with `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` (and file `VELA_STATE_DIR` for LangGraph): running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/message.test.mjs` | 6 — Input / message (`kind:"message"`) | capability-gated on `features.inputInjection`; when enabled: busy `steer`/`followUp`, busy `reject` 409 without queueing, `createdSubmissionId` returned for busy `followUp` and idle non-terminal new runs (with GET answer/progress visibility), terminal `done`/`unanswered` rejected with 409 (with and without target), omitted-mode/default `followUp` normalization and idempotency replay/conflict, unknown target 404, non-clarification target 400, message without target does not implicitly resolve pending, and approval payloads still work; when absent/false: asserts honest capability and clear `400`/`501` rejection |
@@ -61,9 +61,10 @@ always-absent `features.artifacts`, remains covered by groups 1/2/9).
 
 None of the three adapters (`pi-durable`, `openai-agents`, `langgraph`) exposes a spec-defined tool
 that produces a `clarification` pending, so group 6 covers clarification only as validation
-black-box (unknown-target `404`, non-clarification-target `400`/`501`, and capability gating — a
-targeted message cannot bypass `inputInjection`). The clarification resolution path is exercised at
-the runtime/SDK unit level and documented as a limitation rather than adding a non-spec tool.
+black-box (unknown-target `404`, non-clarification-target `400`). The clarification resolution path is
+exercised at the runtime/SDK unit level and documented as a limitation rather than adding a non-spec
+tool. The frozen TS envelope only pre-rejects untargeted `message` when `inputInjection` is absent;
+targeted messages reach adapter target/kind validation (404/400) just like group 3 approval expects.
 
 ## Adapter configuration
 
@@ -112,7 +113,8 @@ and OpenAI env vars are stripped from the child process. Groups 3/4/5/6/8 pass
 of `features.artifacts`) and their scripted `bash` calls run without approval. In group 6,
 `pi-durable` declares `inputInjection:"steer+followUp"` and runs the message cases; `openai-agents`
 omits `inputInjection` and the group verifies its honest `400` rejection; `langgraph` omits
-`inputInjection` and its SDK envelope rejects the message with `501`.
+`inputInjection` and its SDK envelope rejects the untargeted message with `501` (targeted messages
+still reach target/kind validation with `404`/`400`).
 
 ## Running locally
 

@@ -125,8 +125,8 @@ def render_output(value: Any, artifacts: Any = None) -> str:
 
 
 def _tool_message(call_id: str, name: str, content: str) -> ToolMessage:
-    bounded, _, _ = cap_tool_output(content)
-    return ToolMessage(content=bounded, tool_call_id=call_id, name=name)
+    bounded = cap_tool_output(content)
+    return ToolMessage(content=bounded.text, tool_call_id=call_id, name=name)
 
 
 def _classify_tool_call(
@@ -154,9 +154,10 @@ def _classify_tool_call(
                 "action": "error",
                 "error": "Validation failed: call_agent is not supported (subagentCalls disabled)",
             }
-        normalized, error = validate_call_agent(arguments)
-        if error is not None:
-            return {**base, "action": "error", "error": error, "arguments": arguments}
+        validation = validate_call_agent(arguments)
+        if validation.error is not None:
+            return {**base, "action": "error", "error": validation.error, "arguments": arguments}
+        normalized = validation.arguments
         assert normalized is not None
         size_error = pending_size_error("subagent_call", normalized)
         if size_error is not None:
@@ -175,9 +176,10 @@ def _classify_tool_call(
                 "action": "error",
                 "error": "Validation failed: wait_for_event is not supported (eventWaits disabled)",
             }
-        normalized, error = validate_wait_for_event(arguments)
-        if error is not None:
-            return {**base, "action": "error", "error": error, "arguments": arguments}
+        validation = validate_wait_for_event(arguments)
+        if validation.error is not None:
+            return {**base, "action": "error", "error": validation.error, "arguments": arguments}
+        normalized = validation.arguments
         assert normalized is not None
         size_error = pending_size_error("event", normalized)
         if size_error is not None:
@@ -298,14 +300,46 @@ def build_agent_graph(
             started_at: int,
         ) -> ToolMessage:
             adapter._start_tool(run, call_id, name, arguments, started_at)
-            adapter._ensure_running(run)
-            result = execute_local_tool_result(
-                name,
-                arguments,
-                config.workspace_root,
-                cancel_event=run.cancel_event,
-            )
-            adapter._ensure_running(run)
+            result = None
+            try:
+                adapter._ensure_running(run)
+                result = execute_local_tool_result(
+                    name,
+                    arguments,
+                    config.workspace_root,
+                    cancel_event=run.cancel_event,
+                )
+                adapter._ensure_running(run)
+            except (RunCancelled, RunShutdown) as stop:
+                if isinstance(stop, RunShutdown):
+                    stop_error = "tool interrupted by shutdown"
+                elif result is not None and result.is_error and result.error:
+                    stop_error = result.error
+                else:
+                    stop_error = "tool cancelled"
+                stop_output = result.output if result is not None and result.output else stop_error
+                if (
+                    result is not None
+                    and result.is_error
+                    and result.output
+                    and result.error
+                    and result.error not in result.output
+                ):
+                    stop_output = f"{result.output}\n{result.error}"
+                adapter._record_tool_result(
+                    run,
+                    call_id=call_id,
+                    name=name,
+                    arguments=arguments,
+                    status="aborted",
+                    is_error=True,
+                    error=stop_error,
+                    output_text=stop_output,
+                    started_at=started_at,
+                    truncated=bool(result is not None and result.truncated),
+                    original_bytes=result.original_bytes if result is not None else None,
+                )
+                raise
             record_output = result.output if result.output else (result.error or "")
             if result.is_error and result.output and result.error and result.error not in result.output:
                 record_output = f"{result.output}\n{result.error}"

@@ -9,6 +9,7 @@ SDK :class:`StateStore`, so pending/interrupted runs survive process restarts.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -54,6 +55,31 @@ from .graph import RunCancelled, RunShutdown, build_agent_graph
 from .tools import cap_tool_output
 
 logger = logging.getLogger("vela_langgraph_adapter")
+
+_CLOSE_JOIN_TIMEOUT_SECONDS = 3.0
+_ERROR_DETAIL_MAX_CHARS = 300
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)(authorization|api[-_]?key|token|secret|password|credential)\s*[:=]\s*[^\s,;]+"), r"\1=[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+)
+
+
+def _safe_error_detail(error: BaseException) -> str:
+    """Bounded, redacted error summary that is safe for logs (no secrets/payloads)."""
+
+    name = type(error).__name__
+    text = str(error).replace("\r", " ").replace("\n", " ")
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    text = " ".join(text.split())
+    if not text:
+        return name
+    prefix = f"{name}: "
+    remaining = max(0, _ERROR_DETAIL_MAX_CHARS - len(prefix))
+    if len(text) > remaining:
+        text = text[: max(0, remaining - 3)] + "..."
+    return prefix + text
 
 _SUBMISSIONS_NS = "submissions"
 _REQUESTS_NS = "requests"
@@ -193,9 +219,14 @@ class LangGraphAdapter(HarnessAdapter):
                 if run.thread is not None:
                     threads.append(run.thread)
                 self._condition.notify_all()
+        deadline = time.monotonic() + _CLOSE_JOIN_TIMEOUT_SECONDS
         for thread in threads:
-            if thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=0.5)
+            if not thread.is_alive() or thread is threading.current_thread():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
 
     def health(self) -> AdapterHealth:
         with self._lock:
@@ -606,12 +637,16 @@ class LangGraphAdapter(HarnessAdapter):
                 )
 
             if request.kind == "message":
+                if record.get("status") in TERMINAL_STATUSES:
+                    raise HttpError(409, "message input cannot target a terminal submission")
                 if request.target is not None:
                     entry = self._find_pending(checkpoint, request.target)
                     if entry is None:
                         raise AdapterNotFoundError("pending input not found")
                     if entry.get("kind") != "clarification":
                         raise HttpError(400, "input kind does not match pending kind")
+                    if entry.get("decision") is not None:
+                        raise HttpError(409, "input already resolved")
                 raise HttpError(400, "message input is not supported")
 
             if request.target is None:
@@ -818,10 +853,11 @@ class LangGraphAdapter(HarnessAdapter):
     ) -> None:
         ended_at = self._now_ms()
         duration = max(0, ended_at - started_at)
-        bounded_output, capped_truncated, capped_original = cap_tool_output(output_text)
-        final_truncated = bool(truncated or capped_truncated)
+        capped = cap_tool_output(output_text)
+        bounded_output = capped.text
+        final_truncated = bool(truncated or capped.truncated)
         final_original = (
-            original_bytes if original_bytes is not None else capped_original
+            original_bytes if original_bytes is not None else capped.original_bytes
         ) if final_truncated else None
         record = ToolCallRecord(
             callId=call_id,
@@ -1028,7 +1064,7 @@ class LangGraphAdapter(HarnessAdapter):
                 self._bump_run_locked(run)
                 self._condition.notify_all()
         except BaseException as error:  # noqa: BLE001 - keep worker failures isolated
-            logger.error("langgraph run failed: %s", type(error).__name__)
+            logger.error("langgraph run failed: %s", _safe_error_detail(error))
             with self._lock:
                 record = self._load_submission_locked(run.submission_id)
                 if record is not None and record.get("status") not in TERMINAL_STATUSES:

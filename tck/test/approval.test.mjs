@@ -139,6 +139,7 @@ async function runGroup3(t, adapter) {
       });
       assertErrorResponse(kindMismatch, 400, "kind mismatch");
       for (const [label, body] of [
+        ["message with target", { idempotencyKey: unique("msg"), kind: "message", target: pending.id, payload: { text: "hi" } }],
         ["custom", { idempotencyKey: unique("custom"), kind: "custom", target: pending.id, payload: null }],
         ["unknown kind", { idempotencyKey: unique("bad-kind"), kind: "bogus", target: pending.id, payload: {} }],
         ["unknown field", { idempotencyKey: unique("extra"), kind: "approve", target: pending.id, payload: {}, extra: true }],
@@ -147,16 +148,6 @@ async function runGroup3(t, adapter) {
         const response = await client.raw("POST", `/submissions/${id}/input`, { body });
         assertErrorResponse(response, 400, `input ${label}`);
       }
-      const messageWithTarget = await client.raw("POST", `/submissions/${id}/input`, {
-        body: { idempotencyKey: unique("msg"), kind: "message", target: pending.id, payload: { text: "hi" } },
-      });
-      // Adapters that advertise inputInjection validate the pending kind (400); adapters that do
-      // not advertise it may reject message input at the capability gate (501) or kind check (400).
-      assertErrorResponse(
-        messageWithTarget,
-        features.inputInjection ? 400 : [400, 501],
-        "input message with target",
-      );
       const malformed = await client.raw("POST", `/submissions/${id}/input`, {
         rawBody: "{",
         headers: { "content-type": "application/json" },
