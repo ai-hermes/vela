@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
 )
 
@@ -112,53 +113,66 @@ type Config struct {
 	// inline JSON value is treated as a secret and is never logged.
 	SkillCredentialsFile string
 	SkillCredentials     string
+	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
+	// artifact endpoints fail closed with 503 while the API still starts.
+	ArtifactSigningKey                string
+	ArtifactSigningKeyPrevious        string
+	ArtifactSigningKeyVersion         int
+	ArtifactSigningKeyPreviousVersion int
+	ArtifactKeys                      *artifacts.KeyRing
+	ArtifactDir                       string
+	ArtifactMaxBytes                  int64
+	ArtifactURLTTL                    time.Duration
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		Mode:                    env("CONTROL_MODE", "all"),
-		ListenAddr:              env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
-		AdminToken:              os.Getenv("CONTROL_ADMIN_TOKEN"),
-		PolicySecretKey:         os.Getenv("CONTROL_POLICY_SECRET_KEY"),
-		PolicySecretKeyPrevious: os.Getenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS"),
-		ProfilesFile:            os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
-		BootstrapFile:           os.Getenv("CONTROL_BOOTSTRAP_FILE"),
-		DatabaseURL:             env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
-		RedisAddr:               env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
-		RedisPassword:           os.Getenv("CONTROL_REDIS_PASSWORD"),
-		Stream:                  env("CONTROL_REDIS_STREAM", "vela:requests"),
-		ConsumerGroup:           env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
-		ConsumerName:            env("CONTROL_REDIS_CONSUMER", hostname()),
-		PollInterval:            duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
-		ReconcileInterval:       duration("CONTROL_RECONCILE_INTERVAL", time.Second),
-		PendingMinIdle:          duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
-		ActorRequestTimeout:     duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
-		DispatchMaxAttempts:     5,
-		DispatchRetryBase:       duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
-		DispatchRetryMax:        duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
-		ActorClientCert:         env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
-		ActorServerCA:           env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
-		AteAPIAddr:              env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
-		AteAPIServerName:        env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
-		ProvisionTimeout:        duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
-		ProvisionLease:          duration("CONTROL_PROVISION_LEASE", 90*time.Second),
-		ProvisionWaitPoll:       duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
-		FailedRetryBase:         duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
-		FailedRetryMax:          duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
-		SuspendPrepareTimeout:   duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
-		WaitDeliveryInterval:    duration("CONTROL_WAIT_DELIVERY_INTERVAL", time.Second),
-		WaitDeliveryLease:       duration("CONTROL_WAIT_DELIVERY_LEASE", 30*time.Second),
-		WaitDeliveryRetryBase:   duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
-		WaitDeliveryRetryMax:    duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
-		WaitTimeoutInterval:     duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
-		CancelInterval:          duration("CONTROL_CANCEL_INTERVAL", time.Second),
-		CancelLease:             duration("CONTROL_CANCEL_LEASE", 30*time.Second),
-		CancelRetryBase:         duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
-		CancelRetryMax:          duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
-		MetricsListenAddr:       os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
-		SkillCacheDir:           env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
-		SkillCredentialsFile:    os.Getenv("CONTROL_SKILL_CREDENTIALS_FILE"),
-		SkillCredentials:        os.Getenv("CONTROL_SKILL_CREDENTIALS"),
+		Mode:                       env("CONTROL_MODE", "all"),
+		ListenAddr:                 env("CONTROL_LISTEN_ADDR", "127.0.0.1:8080"),
+		AdminToken:                 os.Getenv("CONTROL_ADMIN_TOKEN"),
+		PolicySecretKey:            os.Getenv("CONTROL_POLICY_SECRET_KEY"),
+		PolicySecretKeyPrevious:    os.Getenv("CONTROL_POLICY_SECRET_KEY_PREVIOUS"),
+		ProfilesFile:               os.Getenv("CONTROL_ACTOR_PROFILES_FILE"),
+		BootstrapFile:              os.Getenv("CONTROL_BOOTSTRAP_FILE"),
+		DatabaseURL:                env("CONTROL_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela"),
+		RedisAddr:                  env("CONTROL_REDIS_ADDR", "127.0.0.1:56379"),
+		RedisPassword:              os.Getenv("CONTROL_REDIS_PASSWORD"),
+		Stream:                     env("CONTROL_REDIS_STREAM", "vela:requests"),
+		ConsumerGroup:              env("CONTROL_REDIS_GROUP", "vela-dispatchers"),
+		ConsumerName:               env("CONTROL_REDIS_CONSUMER", hostname()),
+		PollInterval:               duration("CONTROL_POLL_INTERVAL", 500*time.Millisecond),
+		ReconcileInterval:          duration("CONTROL_RECONCILE_INTERVAL", time.Second),
+		PendingMinIdle:             duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
+		ActorRequestTimeout:        duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		DispatchMaxAttempts:        5,
+		DispatchRetryBase:          duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
+		DispatchRetryMax:           duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
+		ActorClientCert:            env("CONTROL_ACTOR_CLIENT_CERT", "/run/podidentity.podcert.ate.dev/credential-bundle.pem"),
+		ActorServerCA:              env("CONTROL_ACTOR_SERVER_CA", "/run/servicedns.podcert.ate.dev/trust-bundle.pem"),
+		AteAPIAddr:                 env("CONTROL_ATE_API_ADDR", "api.ate-system.svc:443"),
+		AteAPIServerName:           env("CONTROL_ATE_API_SERVER_NAME", "api.ate-system.svc"),
+		ProvisionTimeout:           duration("CONTROL_PROVISION_TIMEOUT", 60*time.Second),
+		ProvisionLease:             duration("CONTROL_PROVISION_LEASE", 90*time.Second),
+		ProvisionWaitPoll:          duration("CONTROL_PROVISION_WAIT_POLL", 250*time.Millisecond),
+		FailedRetryBase:            duration("CONTROL_FAILED_RETRY_BASE", 30*time.Second),
+		FailedRetryMax:             duration("CONTROL_FAILED_RETRY_MAX", 10*time.Minute),
+		SuspendPrepareTimeout:      duration("CONTROL_SUSPEND_PREPARE_TIMEOUT", 5*time.Second),
+		WaitDeliveryInterval:       duration("CONTROL_WAIT_DELIVERY_INTERVAL", time.Second),
+		WaitDeliveryLease:          duration("CONTROL_WAIT_DELIVERY_LEASE", 30*time.Second),
+		WaitDeliveryRetryBase:      duration("CONTROL_WAIT_DELIVERY_RETRY_BASE", 2*time.Second),
+		WaitDeliveryRetryMax:       duration("CONTROL_WAIT_DELIVERY_RETRY_MAX", time.Minute),
+		WaitTimeoutInterval:        duration("CONTROL_WAIT_TIMEOUT_INTERVAL", time.Second),
+		CancelInterval:             duration("CONTROL_CANCEL_INTERVAL", time.Second),
+		CancelLease:                duration("CONTROL_CANCEL_LEASE", 30*time.Second),
+		CancelRetryBase:            duration("CONTROL_CANCEL_RETRY_BASE", 5*time.Second),
+		CancelRetryMax:             duration("CONTROL_CANCEL_RETRY_MAX", time.Minute),
+		MetricsListenAddr:          os.Getenv("CONTROL_METRICS_LISTEN_ADDR"),
+		SkillCacheDir:              env("CONTROL_SKILL_CACHE_DIR", "/var/lib/vela/skills"),
+		SkillCredentialsFile:       os.Getenv("CONTROL_SKILL_CREDENTIALS_FILE"),
+		SkillCredentials:           os.Getenv("CONTROL_SKILL_CREDENTIALS"),
+		ArtifactSigningKey:         os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY"),
+		ArtifactSigningKeyPrevious: os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS"),
+		ArtifactDir:                env("CONTROL_ARTIFACT_DIR", "/var/lib/vela/artifacts"),
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
@@ -196,6 +210,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.DatabaseMaxConns, err = positiveInt("CONTROL_DB_MAX_CONNS", 16)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ArtifactMaxBytes, err = positiveInt64("CONTROL_ARTIFACT_MAX_BYTES", artifacts.DefaultMaxBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ArtifactURLTTL, err = positiveDuration("CONTROL_ARTIFACT_URL_TTL", artifacts.DefaultURLTTL)
 	if err != nil {
 		return Config{}, err
 	}
@@ -322,6 +344,52 @@ func Load() (Config, error) {
 			if _, err := policy.ParseKeyRing(currentKey, previousKey, cfg.PolicySecretKeyVersion); err != nil {
 				return Config{}, fmt.Errorf("CONTROL_POLICY_SECRET_KEY: %w", err)
 			}
+		}
+		artifactVersionRaw := strings.TrimSpace(os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION"))
+		artifactPreviousVersionRaw := strings.TrimSpace(os.Getenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION"))
+		artifactCurrent := strings.TrimSpace(cfg.ArtifactSigningKey)
+		artifactPrevious := strings.TrimSpace(cfg.ArtifactSigningKeyPrevious)
+		if artifactCurrent == "" {
+			if artifactPrevious != "" {
+				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS requires CONTROL_ARTIFACT_SIGNING_KEY")
+			}
+			if artifactPreviousVersionRaw != "" {
+				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS")
+			}
+			if artifactVersionRaw != "" {
+				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY")
+			}
+			cfg.ArtifactSigningKeyVersion = 0
+			cfg.ArtifactSigningKeyPreviousVersion = 0
+		} else {
+			cfg.ArtifactSigningKeyVersion = 1
+			if artifactVersionRaw != "" {
+				parsed, err := strconv.Atoi(artifactVersionRaw)
+				if err != nil || parsed <= 0 {
+					return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_VERSION must be a positive integer")
+				}
+				cfg.ArtifactSigningKeyVersion = parsed
+			} else if artifactPrevious != "" {
+				cfg.ArtifactSigningKeyVersion = 2
+			}
+			if artifactPreviousVersionRaw != "" {
+				if artifactPrevious == "" {
+					return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION requires CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS")
+				}
+				parsed, err := strconv.Atoi(artifactPreviousVersionRaw)
+				if err != nil || parsed <= 0 {
+					return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION must be a positive integer")
+				}
+				cfg.ArtifactSigningKeyPreviousVersion = parsed
+			} else if artifactPrevious != "" && cfg.ArtifactSigningKeyVersion >= 2 {
+				cfg.ArtifactSigningKeyPreviousVersion = cfg.ArtifactSigningKeyVersion - 1
+			}
+			keyRing, err := artifacts.ParseKeyRingWithVersions(
+				artifactCurrent, artifactPrevious, cfg.ArtifactSigningKeyVersion, cfg.ArtifactSigningKeyPreviousVersion)
+			if err != nil {
+				return Config{}, fmt.Errorf("CONTROL_ARTIFACT_SIGNING_KEY: %w", err)
+			}
+			cfg.ArtifactKeys = keyRing
 		}
 	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {

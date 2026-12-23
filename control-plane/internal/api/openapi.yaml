@@ -740,6 +740,329 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/artifacts:
+    post:
+      tags: [tenant]
+      summary: Create an artifact and presigned upload URL
+      description: |
+        Tenant-authenticated (tenant bearer key or `vela_tenant_session` cookie;
+        admin credentials are rejected with `401`). Cookie writes require
+        `X-CSRF-Token`. Creates a tenant-scoped pending artifact and returns a
+        short-lived presigned `PUT` URL. `artifact` carries metadata and a
+        stable `vela-artifact://` URI; `ref` carries only the Runtime Protocol
+        v2 §7.2 reference fields (`uri`, optional `mediaType`/`name`/`size`/
+        `digest`, serialized ≤2 KiB) suitable for `/input` `artifacts[]`. A
+        pending or expired artifact's `ref`/URI must not be passed to `/input`
+        until upload completes and `state` is `uploaded` (client guidance only:
+        runtime validates shape/bounds, not artifact state). Never contains a
+        secret token or storage path. Requires `CONTROL_ARTIFACT_SIGNING_KEY`;
+        otherwise `503`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ArtifactCreate'
+      responses:
+        '201':
+          description: Artifact created with presigned upload URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [tenant]
+      summary: List tenant artifacts
+      description: |
+        Newest first, excluding deleted artifacts. `limit` is `1..100`
+        (default `20`); `cursor` is opaque from `nextCursor`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Artifact page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/artifacts/{id}:
+    get:
+      tags: [tenant]
+      summary: Get artifact metadata and §7.2 ref
+      description: |
+        Tenant-scoped; unknown, cross-tenant, deleting and deleted artifacts
+        return `404`. `ref` contains only §7.2 ArtifactRef fields and is usable
+        in `/input` only once `artifact.state` is `uploaded`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      responses:
+        '200':
+          description: Artifact metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: [tenant]
+      summary: Delete an artifact
+      description: |
+        Marks the artifact `deleting`, removes the stored object, then marks it
+        `deleted`. Idempotent (`204` when already deleting/deleted); if object
+        removal fails the row stays `deleting` and maintenance retries it, so
+        object bytes are never orphaned. Failed upload commits also compensate
+        by deleting the finalized object. Cookie writes require `X-CSRF-Token`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      responses:
+        '204':
+          description: Deleted (or already deleted)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/artifacts/{id}/download-url:
+    get:
+      tags: [tenant]
+      summary: Create a presigned download URL
+      description: |
+        Tenant-authenticated read; returns a short-lived presigned `GET` URL
+        only for an `uploaded` artifact. Pending/expired artifacts return
+        `409`/`410`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactId'
+      responses:
+        '200':
+          description: Presigned download URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactDownloadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Artifact has expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/artifacts/upload/{token}:
+    put:
+      tags: [tenant]
+      summary: Presigned artifact upload
+      description: |
+        Authenticated by the HMAC-signed token in the path, not by tenant
+        bearer/cookie credentials or CSRF. Enforces configured max object size
+        (`413`), optional declared size and `sha256` digest (`400`), rejects
+        empty objects, expired/used tokens (`401`/`410`/`409`), and atomically
+        transitions the artifact `pending -> uploaded`. One-shot per artifact.
+        Failed commit after object finalize compensates by deleting the final
+        object (or recovers the uploaded row on an ambiguous commit error).
+        Invalid, expired and unknown-key-version tokens share the same generic
+        `401` response; the untrusted key version is never logged/audited.
+        Signing keys rotate via current plus an optional explicitly mapped
+        previous version (default `current-1`; must be positive and less than
+        current). Returns `artifact` metadata plus `ref` (§7.2 fields). Filesystem storage
+        requires a shared volume mounted at the same `CONTROL_ARTIFACT_DIR` on
+        every API replica for multi-replica correctness.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactToken'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Artifact uploaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Upload token/artifact expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Artifact exceeds maximum size
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/artifacts/download/{token}:
+    get:
+      tags: [tenant]
+      summary: Presigned artifact download
+      description: |
+        Authenticated by the HMAC-signed token in the path. Streams the object
+        with an allow-listed `Content-Type` (unsafe/active types fall back to
+        `application/octet-stream`), safe `Content-Disposition: attachment`,
+        exact `Content-Length`, `Cache-Control: private, no-store`, and
+        `X-Content-Type-Options: nosniff`. Range requests are not supported
+        (full `200` response). Expired/tampered/unknown-key-version tokens all
+        return the same generic `401`; non-uploaded/expired artifacts return
+        `409`/`410`.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactToken'
+      responses:
+        '200':
+          description: Artifact bytes
+          headers:
+            Content-Type:
+              schema:
+                type: string
+            Content-Length:
+              schema:
+                type: integer
+            Content-Disposition:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Artifact has expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    head:
+      tags: [tenant]
+      summary: Presigned artifact download metadata
+      description: Same validation and headers as `GET`, without a response body.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ArtifactToken'
+      responses:
+        '200':
+          description: Artifact headers
+          headers:
+            Content-Type:
+              schema:
+                type: string
+            Content-Length:
+              schema:
+                type: integer
+            Content-Disposition:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Artifact has expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /admin/v1/tenants:
     post:
       tags: [admin]
@@ -1861,6 +2184,20 @@ components:
       description: |
         Maximum number of tool-call records to return. Defaults to `50`;
         values outside `1..200` return `400 {"error":"invalid limit"}`.
+    ArtifactId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ArtifactToken:
+      name: token
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Opaque HMAC-signed presigned URL token.
   responses:
     BadRequest:
       description: Invalid input, JSON or query
@@ -1941,6 +2278,164 @@ components:
         status:
           type: string
           example: ok
+    ArtifactCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mediaType:
+          type: string
+          minLength: 3
+          maxLength: 255
+          description: Printable ASCII MIME type (`type/subtype`); metadata is not allow-list validated, but download responses sanitize it against a safe allow-list and fall back to `application/octet-stream` with `nosniff`.
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Optional declared byte size; must be <= CONTROL_ARTIFACT_MAX_BYTES.
+        digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+    ArtifactRef:
+      type: object
+      additionalProperties: false
+      required: [uri]
+      description: |
+        Runtime Protocol v2 §7.2 artifact reference. Contains only these five
+        fields; one serialized item must be <= 2 KiB. A ref for a pending or
+        expired artifact must not be passed to `/input`; use it only once the
+        artifact state is `uploaded`. This is client guidance only: runtime
+        validation checks shape/bounds, not artifact state, and control-plane
+        download endpoints reject pending/expired artifacts.
+      properties:
+        uri:
+          type: string
+          minLength: 1
+          description: Stable opaque `vela-artifact://artifacts/<escaped-tenant>/<id>` reference; never contains a token or storage path.
+        mediaType:
+          type: string
+          maxLength: 255
+        name:
+          type: string
+          maxLength: 255
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Declared size while pending; actual verified size once uploaded.
+        digest:
+          type: string
+          maxLength: 255
+          description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
+    Artifact:
+      type: object
+      required: [id, tenantId, uri, state, createdAt, updatedAt, uploadExpiresAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+        name:
+          type: string
+        mediaType:
+          type: string
+        size:
+          type: integer
+          format: int64
+          description: Declared size while pending; actual verified size once uploaded.
+        digest:
+          type: string
+          description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
+        uri:
+          type: string
+          description: Stable opaque `vela-artifact://artifacts/<escaped-tenant>/<id>` reference; never contains a token or storage path.
+        state:
+          type: string
+          enum: [pending, uploaded, expired, deleting, deleted]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        uploadExpiresAt:
+          type: string
+          format: date-time
+        uploadedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: string
+          format: date-time
+    ArtifactUploadIntent:
+      type: object
+      required: [url, method, expiresAt]
+      properties:
+        url:
+          type: string
+          description: Control-plane-origin-relative presigned PUT URL.
+        method:
+          type: string
+          enum: [PUT]
+        expiresAt:
+          type: string
+          format: date-time
+    ArtifactDownloadIntent:
+      type: object
+      required: [url, method, expiresAt]
+      properties:
+        url:
+          type: string
+          description: Control-plane-origin-relative presigned GET URL.
+        method:
+          type: string
+          enum: [GET]
+        expiresAt:
+          type: string
+          format: date-time
+    ArtifactResponse:
+      type: object
+      required: [artifact, ref]
+      properties:
+        artifact:
+          $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
+    ArtifactUploadResponse:
+      type: object
+      required: [artifact, ref, upload]
+      properties:
+        artifact:
+          $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
+        upload:
+          $ref: '#/components/schemas/ArtifactUploadIntent'
+    ArtifactDownloadResponse:
+      type: object
+      required: [artifact, ref, download]
+      properties:
+        artifact:
+          $ref: '#/components/schemas/Artifact'
+        ref:
+          $ref: '#/components/schemas/ArtifactRef'
+        download:
+          $ref: '#/components/schemas/ArtifactDownloadIntent'
+    ArtifactListResponse:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ArtifactResponse'
+        nextCursor:
+          type: string
+          nullable: true
     RequestSubmission:
       type: object
       required: [prompt]

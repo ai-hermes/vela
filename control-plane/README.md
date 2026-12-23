@@ -132,6 +132,43 @@ When the request cancel reason is `wait_delivery_failed`, its final
 Metrics: `vela_wait_delivery_total{result}`, `vela_wait_timeouts_total`,
 `vela_wait_cancel_total{result}`.
 
+## Presigned artifacts (v2 batch 5.3)
+
+Tenant-scoped artifact metadata plus short-lived presigned upload/download URLs
+(full design: [docs/artifacts.md](../docs/artifacts.md)). Endpoints are additive:
+`POST/GET /v1/artifacts`, `GET/DELETE /v1/artifacts/:id`,
+`GET /v1/artifacts/:id/download-url`, and token-authenticated
+`PUT /v1/artifacts/upload/:token` /
+`GET|HEAD /v1/artifacts/download/:token`. Metadata lives in migration 020
+(`vela.artifacts`); object bytes live in a `BlobStore` (`FileStore` now,
+S3-compatible later). Responses separate `artifact` metadata from a `ref` object
+containing only Runtime Protocol v2 §7.2 ArtifactRef fields; pass `ref` into
+`/input`, and only after the artifact state is `uploaded` (pending/expired refs
+are reserved; this is client guidance only—runtime validation checks shape,
+and control-plane downloads reject pending/expired). Deletion moves rows
+through `deleting` before `deleted` with periodic retry/GC; failed upload
+commits compensate by deleting the finalized object; startup/periodic
+maintenance also sweeps pending expiry and stale `.tmp-*` staging files.
+Downloads use an allow-listed `Content-Type` (fallback
+`application/octet-stream`) with `Content-Disposition: attachment` and
+`X-Content-Type-Options: nosniff`. **`FileStore` is local disk**: multiple API
+replicas require a shared volume (e.g. ReadWriteMany PVC) mounted at the same
+`CONTROL_ARTIFACT_DIR` on every replica; separate per-replica local dirs are
+unsafe and leave untracked files on peer replicas. Runtime Protocol decision L
+remains in force for the runtime wire (runtime GET does not expose artifacts
+and `features.artifacts` stays undeclared) even though the control-plane
+presigned endpoints are now available.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `CONTROL_ARTIFACT_SIGNING_KEY` | unset | Optional 32-byte HMAC signing key (base64 or 64 hex). Absent: API starts, all artifact endpoints fail closed `503`. Malformed configured key fails startup. |
+| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and a valid previous version (default `current-1`, requiring current ≥ 2). Keep through the URL TTL. |
+| `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION` | `current-1` when previous key set | Optional explicit previous key version for non-contiguous rotation; must be positive and less than current. Invalid mappings fail startup. |
+| `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` | `1` (`2` when previous set) | Positive key version stamped into new tokens |
+| `CONTROL_ARTIFACT_MAX_BYTES` | `67108864` (64 MiB) | Max declared/actual object size; oversize uploads `413` |
+| `CONTROL_ARTIFACT_URL_TTL` | `15m` | Presigned URL lifetime |
+| `CONTROL_ARTIFACT_DIR` | `/var/lib/vela/artifacts` | Filesystem storage root when signing key is configured (shared volume required for multi-replica) |
+
 ## Authentication and APIs
 
 Machine clients use `Authorization: Bearer <token>` on every `/v1` and
@@ -321,6 +358,11 @@ Tenant endpoints:
 | `POST /v1/agents/:agentId/requests` | `{"requestId":"demo-1","aggregateId":"default","prompt":"你好🙂"}` |
 | `GET /v1/requests/:id` | Read durable state |
 | `GET /v1/requests/:id/events` | SSE; supports `Last-Event-ID` |
+| `POST /v1/artifacts` | Create pending artifact + `{artifact, ref}` + presigned upload URL (cookie writes require CSRF) |
+| `GET /v1/artifacts` | List tenant artifacts (`{items:[{artifact,ref}]}`, paginated) |
+| `GET /v1/artifacts/:id` | Artifact metadata + §7.2 `ref` |
+| `DELETE /v1/artifacts/:id` | Delete artifact (`deleting` retry/GC then `deleted`, `204`, idempotent) |
+| `GET /v1/artifacts/:id/download-url` | Presigned download URL for uploaded artifact |
 
 Submission returns 202 with `{request,created}`. For a `dedicated` Agent the
 first request for an `aggregateId` provisions its Actor synchronously; if

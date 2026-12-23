@@ -40,6 +40,8 @@ type Metrics struct {
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
 
+	ArtifactOperations *prometheus.CounterVec
+
 	ProvisionTotal             *prometheus.CounterVec
 	ProvisionDuration          prometheus.Histogram
 	AggregateResumeTotal       *prometheus.CounterVec
@@ -109,6 +111,10 @@ func New() *Metrics {
 			Name: "vela_policy_decisions_total",
 			Help: "Total policy decision outcomes by low-cardinality decision.",
 		}, []string{"decision"}),
+		ArtifactOperations: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_artifact_operations_total",
+			Help: "Total artifact API operations by low-cardinality operation and result.",
+		}, []string{"operation", "result"}),
 		ProvisionTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_provision_total",
 			Help: "Total dedicated actor provisioning outcomes.",
@@ -170,6 +176,7 @@ func New() *Metrics {
 		m.WaitCancels,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
+		m.ArtifactOperations,
 		m.ProvisionTotal,
 		m.ProvisionDuration,
 		m.AggregateResumeTotal,
@@ -214,6 +221,11 @@ func (m *Metrics) initSeries() {
 	}
 	for _, decision := range []string{"allow", "deny", "timeout", "rejected"} {
 		m.PolicyDecisions.WithLabelValues(decision)
+	}
+	for _, operation := range []string{"create", "get", "list", "upload", "download_url", "download", "delete"} {
+		for _, result := range []string{"success", "error", "denied", "expired", "conflict"} {
+			m.ArtifactOperations.WithLabelValues(operation, result)
+		}
 	}
 	for _, outcome := range []string{"success", "failed", "quota", "capacity", "timeout"} {
 		m.ProvisionTotal.WithLabelValues(outcome)
@@ -346,6 +358,13 @@ func IncPolicyEvaluation(result string) {
 
 func IncPolicyDecision(decision string) {
 	Default().PolicyDecisions.WithLabelValues(normalizeOneOf(decision, "allow", "deny", "timeout", "rejected")).Inc()
+}
+
+func IncArtifactOperation(operation, result string) {
+	Default().ArtifactOperations.WithLabelValues(
+		normalizeOneOf(operation, "create", "get", "list", "upload", "download_url", "download", "delete"),
+		normalizeOneOf(result, "success", "error", "denied", "expired", "conflict"),
+	).Inc()
 }
 
 func ObserveProvision(outcome string, duration time.Duration) {

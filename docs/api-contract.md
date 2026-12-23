@@ -605,6 +605,109 @@ observed from runtime is resolved immediately as `error
 {code:"unsupported"}` with `resolution_source:"runtime"` rather than staying
 open forever.
 
+### New: artifacts (presigned upload/download)
+
+Additive tenant-scoped artifact API (full protocol, token scheme, storage,
+security and configuration: `docs/artifacts.md`). Tenant bearer key or
+`vela_tenant_session` cookie (admin token/admin session rejected with `401`);
+cookie writes (`POST`/`DELETE`) require `X-CSRF-Token`. Artifacts are scoped to
+the tenant only (no `agentId` binding) and are not automatically attached to
+requests. Runtime Protocol v2 §7.2 decision L remains in force for the runtime
+wire: presigned artifact endpoints are available in the control plane now, but
+runtime `GET /submissions/:id` still does not expose `artifacts` and producers
+do not declare `features.artifacts`.
+
+| Method / path | Auth | Behavior |
+| --- | --- | --- |
+| `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create pending artifact + `{artifact, ref}` + presigned upload URL (`201`) |
+| `GET /v1/artifacts?limit=&cursor=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`) |
+| `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted) |
+| `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | `deleting` state + object removal + finalize `deleted` (`204`, idempotent) |
+| `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue presigned download URL (`200`) |
+| `PUT /v1/artifacts/upload/:token` | HMAC token | Presigned upload (one-shot, bounded, digest/size verified), returns `{artifact, ref}` |
+| `GET`/`HEAD /v1/artifacts/download/:token` | HMAC token | Presigned download (`Content-Disposition: attachment`, no Range) |
+
+Create body is strict JSON (unknown fields `400`); all fields optional:
+
+```json
+{ "name": "report.pdf", "mediaType": "application/pdf", "size": 182044, "digest": "sha256:..." }
+```
+
+- `name` ≤255 runes/no control chars; `mediaType` printable ASCII
+  `type/subtype` ≤255 bytes (not an allow-list); `size` `1..CONTROL_ARTIFACT_MAX_BYTES`
+  (default 64 MiB); `digest` `sha256:<64 lowercase hex>`. §7.2 `ref`
+  serialization ≤2 KiB and field bounds are validated before persistence.
+- Response `201`:
+  `{"artifact": Artifact, "ref": ArtifactRef, "upload": {"url": "/v1/artifacts/upload/<token>", "method": "PUT", "expiresAt": ...}}`.
+  `Artifact` carries metadata only: `id`, `tenantId`, optional
+  `name`/`mediaType`/`size`/`digest`, `uri`
+  (`vela-artifact://artifacts/<escaped-tenant>/<id>`, stable, no token or
+  storage path), `state` (`pending|uploaded|expired|deleting|deleted`),
+  `createdAt`, `updatedAt`, `uploadExpiresAt`, optional
+  `uploadedAt`/`deletedAt`.
+- `ref` contains **only** the Runtime Protocol v2 §7.2 ArtifactRef fields:
+  `{uri, mediaType?, name?, size?, digest?}` (one serialized item ≤2 KiB).
+  Clients must pass `ref` (not the full `artifact` object, whose extra fields
+  cause runtime `/input` strict validation `400`) into `/input kind:"result"`
+  `artifacts[]` or `call_agent` arguments. A pending or expired artifact's
+  `ref`/URI is reserved and **not usable in `/input`** until upload completes
+  and state is `uploaded`; this is **client guidance only** — runtime `/input`
+  and `call_agent` validate shape/bounds only and cannot verify artifact state,
+  and the control plane does not validate refs on the runtime wire. Download
+  URL/download reject pending (`409`) and expired (`410`) artifacts.
+- Download intent returns
+  `{"artifact": Artifact, "ref": ArtifactRef, "download": {"url": "/v1/artifacts/download/<token>", "method": "GET", "expiresAt": ...}}`.
+  Pending → `409`, expired → `410`, unknown/cross-tenant/deleting/deleted →
+  `404`.
+- Delete marks the row `deleting` before removing object bytes, then finalizes
+  `deleted`; if object deletion fails the row stays `deleting` and
+  startup/periodic maintenance retries it. Upload commit failures compensate by
+  deleting the finalized object (or recover the `uploaded` row on an ambiguous
+  commit error), so no orphaned bytes remain. Reads/lists hide
+  `deleting`/`deleted`; deleted metadata rows are retained.
+- Expiry uses one injected service clock threaded through signing, service
+  checks and store writes. Reads do not run tenant-wide UPDATEs: `GET`/download
+  lazily expire only the specific due artifact, list expires only due rows on
+  its page, and bounded periodic maintenance sweeps pending expiry and cleans
+  stale `.tmp-*` staging files (age threshold, root containment).
+- Presigned URLs are control-plane-origin-relative and authenticated by an
+  HMAC-SHA256 token (`op` `put`/`get`, tenant, artifact UUID, expiry, key
+  version) rather than tenant bearer/cookie/CSRF. Tokens are shared-key
+  verifiable across API replicas; invalid/tampered/expired tokens and tokens
+  whose key version is not held all return the same generic `401`
+  (`invalid or expired artifact token`). The untrusted token version is never
+  logged or audited before MAC verification (no `key_version` field); rotation
+  keeps current + explicitly mapped previous version only, so keep the previous
+  key through the URL TTL and never reuse versions.
+- Upload: bounded by `CONTROL_ARTIFACT_MAX_BYTES` (`413` oversize), empty → `400`,
+  declared size/digest mismatch → `400`, already uploaded/replay → `409`,
+  expired → `410`; atomic temp-file staging + finalize; one-shot; failed commit
+  compensates by deleting the finalized object and allows retry (no orphan).
+- Download: sanitized allow-listed `Content-Type` (active types such as
+  `text/html`/`image/svg+xml` fall back to `application/octet-stream`),
+  `Content-Length`, safe `Content-Disposition: attachment`,
+  `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`; range
+  not supported; `HEAD` same headers without body.
+- Signing key `CONTROL_ARTIFACT_SIGNING_KEY` is optional: absent → API starts
+  but all `/v1/artifacts*` endpoints return `503`; malformed configured key
+  fails startup. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
+  `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` (plus optional
+  `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION`, default `current-1`, must be
+  positive and less than current); URL TTL via `CONTROL_ARTIFACT_URL_TTL`
+  (default `15m`); storage root via `CONTROL_ARTIFACT_DIR` (default
+  `/var/lib/vela/artifacts`).
+- `FileStore` is local disk: multiple API replicas require a shared volume
+  (e.g. ReadWriteMany PVC) mounted at the same `CONTROL_ARTIFACT_DIR` on every
+  replica; separate per-replica local dirs are unsafe because deletion on one
+  replica cannot see/remove bytes on another and treats a missing local file as
+  success, leaving untracked files.
+- Audit events `artifact.create|upload|download_url|download|delete` contain
+  safe identifiers only (never tokens/URLs/storage keys/object bytes/names).
+  Failed upload/download audit events keep verified token `tenant_id` and
+  `artifact_id` context; all token failures use `error:"invalid_token"` with no
+  attacker-controlled key version fields.
+  Metrics: `vela_artifact_operations_total{operation,result}`.
+
 ### New: admin lists
 
 ```

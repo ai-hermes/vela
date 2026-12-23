@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/api"
+	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -206,6 +207,22 @@ func main() {
 			}
 			policyKeyRing = ring
 		}
+		var artifactService *artifacts.Service
+		if cfg.ArtifactKeys != nil {
+			blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
+			if storeErr != nil {
+				logger.Error("invalid artifact storage configuration")
+				os.Exit(2)
+			}
+			artifactService = &artifacts.Service{
+				Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
+				MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL, Logger: logger,
+			}
+			run("artifact-maintenance", func(context.Context) error {
+				artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
+				return nil
+			})
+		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
 		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)
@@ -220,7 +237,7 @@ func main() {
 				Store: db, Health: db, AdminToken: cfg.AdminToken, PolicyKeyRing: policyKeyRing,
 				PolicyAllowlist: cfg.PolicyAllowlist, Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
-				Skills:     materializer,
+				Skills: materializer, Artifacts: artifactService,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
 				MetricsDisabled: cfg.APIMetricsDisabled(),
 				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,
