@@ -1,4 +1,4 @@
-import type { Artifact, PromptTemplate, RunRecord, ScheduledTask, ScheduledTemplate, Skill } from '../../src/data/types.ts';
+import type { PromptTemplate, RunRecord, ScheduledTask, ScheduledTemplate } from '../../src/data/types.ts';
 
 export const TEMPLATES: PromptTemplate[] = [
   {
@@ -10,7 +10,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: 'Vela',
     favorited: true,
     mine: false,
-    featured: true,
   },
   {
     id: 'tpl-retention',
@@ -21,7 +20,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: 'Vela',
     favorited: false,
     mine: false,
-    featured: true,
   },
   {
     id: 'tpl-weekly',
@@ -32,7 +30,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: 'Vela',
     favorited: true,
     mine: false,
-    featured: true,
   },
   {
     id: 'tpl-anomaly',
@@ -43,7 +40,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: '我',
     favorited: false,
     mine: true,
-    featured: false,
   },
   {
     id: 'tpl-ab',
@@ -54,7 +50,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: '我',
     favorited: true,
     mine: true,
-    featured: false,
   },
   {
     id: 'tpl-review',
@@ -65,7 +60,6 @@ export const TEMPLATES: PromptTemplate[] = [
     author: 'Vela',
     favorited: false,
     mine: false,
-    featured: false,
   },
 ];
 
@@ -162,59 +156,6 @@ export const RUN_RECORDS: RunRecord[] = [
   },
 ];
 
-export const ARTIFACTS: Artifact[] = [
-  {
-    id: 'art-1',
-    name: '渠道转化明细表-12月',
-    kind: 'table',
-    session: '上月各渠道转化漏斗怎么样？',
-    updatedAt: '01-06 21:03',
-    favorite: true,
-    archived: false,
-    size: '1.2 MB',
-  },
-  {
-    id: 'art-2',
-    name: '付费转化率趋势图',
-    kind: 'chart',
-    session: '上月各渠道转化漏斗怎么样？',
-    updatedAt: '01-06 21:04',
-    favorite: false,
-    archived: false,
-    size: '86 KB',
-  },
-  {
-    id: 'art-3',
-    name: '12 月业务周报',
-    kind: 'report',
-    session: '12 月业务周报草稿',
-    updatedAt: '12-31 16:55',
-    favorite: true,
-    archived: false,
-    size: '320 KB',
-  },
-  {
-    id: 'art-4',
-    name: '留存归因明细.csv',
-    kind: 'file',
-    session: '次周留存下降的原因',
-    updatedAt: '01-05 18:21',
-    favorite: false,
-    archived: false,
-    size: '4.8 MB',
-  },
-  {
-    id: 'art-5',
-    name: '双旦促活复盘',
-    kind: 'report',
-    session: '活动复盘：双旦促活',
-    updatedAt: '12-28 14:13',
-    favorite: false,
-    archived: true,
-    size: '512 KB',
-  },
-];
-
 export const SKILL_CATEGORIES = [
   '所有场景',
   '数据分析',
@@ -232,18 +173,22 @@ export const SKILL_CATEGORIES = [
   '其他',
 ] as const;
 
-export const SKILLS: Skill[] = [
+export interface SeedSkill {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  icon: string;
+  mine: boolean;
+}
+
+export const SKILLS: SeedSkill[] = [
   {
     id: 'sk-1',
     name: 'funnel-analysis',
     description: '用于漏斗与转化分析。用户提到「热点灵感」「近 7 天热点」等需求时自动调用，输出分环节转化率与环比。',
     tags: ['数据分析', '方案策划', '运营营销'],
-    installs: '3.4M',
-    official: true,
-    featured: true,
     mine: false,
-    isNew: true,
-    verified: true,
     icon: 'chart',
   },
   {
@@ -251,11 +196,7 @@ export const SKILLS: Skill[] = [
     name: 'spreadsheet-ops',
     description: '创建和操作在线表格，支持创建表格、管理工作表与行列结构（增删/合并/调整尺寸/隐藏/冻结）、读写单元格。',
     tags: ['数据分析', '数据处理', '协同办公'],
-    installs: '2.2M',
-    official: true,
-    featured: true,
     mine: false,
-    verified: true,
     icon: 'sheet',
   },
   {
@@ -263,12 +204,7 @@ export const SKILLS: Skill[] = [
     name: 'metric-dictionary',
     description: '查询指标口径与血缘，返回指标定义、计算逻辑、负责人与更新时间，避免口径歧义。',
     tags: ['知识问答', '数据分析'],
-    installs: '1.1M',
-    official: true,
-    featured: true,
     mine: false,
-    isNew: true,
-    verified: true,
     icon: 'book',
   },
   {
@@ -276,11 +212,7 @@ export const SKILLS: Skill[] = [
     name: 'dashboard-builder',
     description: '基于已有数据集搭建看板：选择图表类型、维度与指标，生成可分享的看板链接。',
     tags: ['数据分析', '应用构建'],
-    installs: '875.1k',
-    official: true,
-    featured: true,
     mine: false,
-    verified: true,
     icon: 'layout',
   },
   {
@@ -288,11 +220,7 @@ export const SKILLS: Skill[] = [
     name: 'weekly-report',
     description: '把分析结论整理成周报：自动汇总核心指标、异动与结论，输出可直接发送的文档。',
     tags: ['报告撰写', '协同办公'],
-    installs: '727.4k',
-    official: true,
-    featured: true,
     mine: false,
-    verified: true,
     icon: 'doc',
   },
   {
@@ -300,11 +228,7 @@ export const SKILLS: Skill[] = [
     name: 'sql-runner',
     description: '在只读环境执行 SQL 并返回结果表，支持 explain、限制行数与超时控制。',
     tags: ['数据分析', '开发运维'],
-    installs: '660.7k',
-    official: true,
-    featured: false,
     mine: false,
-    verified: true,
     icon: 'terminal',
   },
   {
@@ -312,11 +236,7 @@ export const SKILLS: Skill[] = [
     name: 'experiment-readout',
     description: '读取 AB 实验指标与显著性，输出结论、风险与上线建议。',
     tags: ['数据分析', '知识问答'],
-    installs: '529.0k',
-    official: true,
-    featured: false,
     mine: false,
-    verified: true,
     icon: 'flask',
   },
   {
@@ -324,9 +244,6 @@ export const SKILLS: Skill[] = [
     name: 'doc-search',
     description: '检索知识库与历史会话，返回带引用来源的答案，支持按时间与空间过滤。',
     tags: ['知识问答'],
-    installs: '234.8k',
-    official: true,
-    featured: false,
     mine: false,
     icon: 'search',
   },
@@ -335,11 +252,7 @@ export const SKILLS: Skill[] = [
     name: 'my-skill-draft',
     description: '我创建的自定义技能草稿：把常用分析步骤固化为一键技能。',
     tags: ['数据分析'],
-    installs: '12',
-    official: false,
-    featured: false,
     mine: true,
-    isNew: true,
     icon: 'sparkles',
   },
   {
@@ -347,9 +260,6 @@ export const SKILLS: Skill[] = [
     name: 'alert-triage',
     description: '对告警做初步归因：拉取相关指标、变更记录与依赖，输出可能原因与排查建议。',
     tags: ['开发运维', '数据分析'],
-    installs: '149.3k',
-    official: true,
-    featured: false,
     mine: false,
     icon: 'bell',
   },

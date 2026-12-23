@@ -1,11 +1,5 @@
 import type { Db } from '../../server/db.ts';
-import {
-  ARTIFACTS,
-  RUN_RECORDS,
-  SCHEDULED_TASKS,
-  SKILLS,
-  TEMPLATES,
-} from './data.ts';
+import { RUN_RECORDS, SCHEDULED_TASKS, SKILLS, TEMPLATES } from './data.ts';
 
 /**
  * 首次启动时用前端 mock 数据播种，保证页面一上来就有内容。
@@ -16,10 +10,9 @@ export async function seedIfEmpty(db: Db): Promise<void> {
   const count = async (table: string) =>
     Number((await db.one<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`))?.n ?? 0);
 
-  const [templates, skills, artifacts, tasks] = await Promise.all([
+  const [templates, skills, tasks] = await Promise.all([
     count('prompt_templates'),
     count('skills'),
-    count('artifacts'),
     count('scheduled_tasks'),
   ]);
 
@@ -27,8 +20,8 @@ export async function seedIfEmpty(db: Db): Promise<void> {
     await db.transaction(async (client) => {
       for (const tpl of TEMPLATES) {
         await client.query(
-          `INSERT INTO prompt_templates (id, title, summary, category, uses, author, favorited, mine, featured)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `INSERT INTO prompt_templates (id, title, summary, category, uses, author, favorited, mine)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (id) DO NOTHING`,
           [
             tpl.id,
@@ -39,7 +32,6 @@ export async function seedIfEmpty(db: Db): Promise<void> {
             tpl.author,
             tpl.favorited,
             tpl.mine,
-            tpl.featured,
           ],
         );
       }
@@ -51,7 +43,7 @@ export async function seedIfEmpty(db: Db): Promise<void> {
       for (const skill of SKILLS) {
         await client.query(
           `INSERT INTO skills (id, name, description, tags, icon, installs, official, featured, mine, is_new, verified)
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)
+           VALUES ($1, $2, $3, $4::jsonb, $5, 0, false, false, $6, false, false)
            ON CONFLICT (id) DO NOTHING`,
           [
             skill.id,
@@ -59,33 +51,7 @@ export async function seedIfEmpty(db: Db): Promise<void> {
             skill.description,
             JSON.stringify(skill.tags),
             skill.icon,
-            parseInstalls(skill.installs),
-            skill.official,
-            skill.featured,
             skill.mine,
-            Boolean(skill.isNew),
-            Boolean(skill.verified),
-          ],
-        );
-      }
-    });
-  }
-
-  if (artifacts === 0) {
-    await db.transaction(async (client) => {
-      for (const artifact of ARTIFACTS) {
-        await client.query(
-          `INSERT INTO artifacts (id, name, kind, session, size, favorite, archived, source)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'manual')
-           ON CONFLICT (id) DO NOTHING`,
-          [
-            artifact.id,
-            artifact.name,
-            artifact.kind,
-            artifact.session,
-            artifact.size,
-            artifact.favorite,
-            artifact.archived,
           ],
         );
       }
@@ -141,14 +107,4 @@ function cronFor(label: string): string {
     return `${Number(weekly[3])} ${Number(weekly[2])} * * ${dow}`;
   }
   return '0 9 * * *';
-}
-
-/** mock 里的 "3.4M" / "875.1k" / "12" → 整数 */
-function parseInstalls(value: string): number {
-  const match = /^([\d.]+)\s*([Mk])?$/.exec(value.trim());
-  if (!match) return 0;
-  const base = Number(match[1]);
-  if (match[2] === 'M') return Math.round(base * 1_000_000);
-  if (match[2] === 'k') return Math.round(base * 1_000);
-  return Math.round(base);
 }

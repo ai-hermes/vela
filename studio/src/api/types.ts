@@ -172,8 +172,39 @@ export interface RuntimeCapabilities {
   features?: {
     cancel?: boolean | 'cooperative' | 'abort' | string;
     approvals?: boolean | 'live' | 'live+decisions' | string;
+    toolCallHistory?: boolean;
     [key: string]: unknown;
   };
+}
+
+/** Runtime Protocol v1 `ToolCallRecord` as returned by `GET /v1/requests/:id/tools`. */
+export interface ToolCallRecord {
+  callId: string;
+  name: string;
+  kind?: 'model' | 'nested' | string;
+  parentCallId?: string | null;
+  status: string;
+  isError?: boolean;
+  error?: string | null;
+  arguments?: Record<string, unknown>;
+  output?: unknown;
+  details?: Record<string, unknown> | null;
+  structuredOutput?: unknown;
+  diagnostics?: Array<{ severity?: string; message?: string; code?: string; [key: string]: unknown }>;
+  usage?: Record<string, unknown> | null;
+  startedAt?: number;
+  endedAt?: number | null;
+  durationMs?: number | null;
+  truncated?: boolean;
+  originalBytes?: number;
+  adapter?: unknown;
+  [key: string]: unknown;
+}
+
+/** `GET /v1/requests/:id/tools` response. */
+export interface RequestToolsResponse {
+  tools: ToolCallRecord[];
+  nextCursor: string | null;
 }
 
 /** `GET /v1/requests/:id/capabilities` response. */

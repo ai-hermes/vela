@@ -97,7 +97,13 @@ function makeVelaStub(requests: FakeRequest[]) {
       const found = requests.find((r) => r.id === decodeURIComponent(sub[1]));
       if (!found) return json(404, { error: 'request not found' });
       if (sub[2] === 'capabilities') {
-        return json(200, { capabilities: { protocolVersion: '2', features: { approvals: 'live+decisions' } } });
+        return json(200, { capabilities: { protocolVersion: '2', features: { approvals: 'live+decisions', toolCallHistory: true } } });
+      }
+      if (sub[2] === 'tools') {
+        return json(200, {
+          tools: [{ callId: 'call-1', name: 'bash', status: 'done', isError: false }],
+          nextCursor: null,
+        });
       }
       return json(200, { ok: true });
     }
@@ -324,6 +330,99 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
       (call) => call.method === 'GET' && call.path.endsWith('/capabilities'),
     );
     assert.equal(capabilitiesCall?.authorization, 'Bearer server-only-tenant-key');
+
+    const tools = await request(`/api/v1/requests/${requestId}/tools`, { token: 'token-user-1' });
+    assert.equal(tools.status, 200);
+    assert.equal(tools.body.tools[0].name, 'bash');
+    const toolsCall = calls.find(
+      (call) => call.method === 'GET' && call.path.includes(`/v1/requests/${requestId}/tools`),
+    );
+    assert.equal(toolsCall?.authorization, 'Bearer server-only-tenant-key');
+    assert.equal(toolsCall?.cookie, '');
+  });
+
+  test('local skills/templates are scoped per user and shared catalog is read-only', async () => {
+    await db.query(
+      `INSERT INTO skills (id, name, description, tags, icon, owner_subject)
+       VALUES ('sk-shared', 'shared-skill', 'shared description', '["数据分析"]'::jsonb, 'sparkles', NULL)`,
+    );
+    await db.query(
+      `INSERT INTO prompt_templates (id, title, summary, category, owner_subject)
+       VALUES ('tpl-shared', 'shared template', 'prompt text', '数据分析', NULL)`,
+    );
+
+    const createdSkill = await request('/api/studio/skills', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ name: 'user1-skill', description: 'mine', tags: ['数据分析'] }),
+    });
+    assert.equal(createdSkill.status, 201);
+    const skillId = createdSkill.body.skill.id as string;
+
+    const list2 = await request('/api/studio/skills', { token: 'token-user-2' });
+    assert.equal(list2.status, 200);
+    assert.ok(list2.body.items.some((item: any) => item.id === 'sk-shared'));
+    assert.ok(!list2.body.items.some((item: any) => item.id === skillId));
+    assert.equal((await request(`/api/studio/skills/${skillId}`, { token: 'token-user-2' })).status, 404);
+    assert.equal(
+      (await request(`/api/studio/skills/${skillId}`, {
+        method: 'DELETE',
+        token: 'token-user-2',
+        csrf: 'csrf-2',
+      })).status,
+      404,
+    );
+    assert.equal(
+      (await request('/api/studio/skills/sk-shared', {
+        method: 'PATCH',
+        token: 'token-user-1',
+        csrf: 'csrf-1',
+        body: JSON.stringify({ name: 'hijack' }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await request(`/api/studio/skills/${skillId}`, {
+        method: 'DELETE',
+        token: 'token-user-1',
+        csrf: 'csrf-1',
+      })).status,
+      204,
+    );
+
+    const createdTemplate = await request('/api/studio/templates', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ title: 'user1-template', summary: 'mine', category: '数据分析' }),
+    });
+    assert.equal(createdTemplate.status, 201);
+    const templateId = createdTemplate.body.template.id as string;
+    const listTemplates2 = await request('/api/studio/templates', { token: 'token-user-2' });
+    assert.ok(listTemplates2.body.items.some((item: any) => item.id === 'tpl-shared'));
+    assert.ok(!listTemplates2.body.items.some((item: any) => item.id === templateId));
+    assert.equal(
+      (await request(`/api/studio/templates/${templateId}`, { token: 'token-user-2' })).status,
+      404,
+    );
+    assert.equal(
+      (await request('/api/studio/templates/tpl-shared', {
+        method: 'PATCH',
+        token: 'token-user-1',
+        csrf: 'csrf-1',
+        body: JSON.stringify({ favorited: true }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await request(`/api/studio/templates/${templateId}`, {
+        method: 'DELETE',
+        token: 'token-user-1',
+        csrf: 'csrf-1',
+      })).status,
+      204,
+    );
   });
 
   test('ownership claim is idempotent and never overwrites another owner', async () => {

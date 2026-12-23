@@ -168,20 +168,22 @@ export function ScheduledTaskPage() {
             <span>
               按计划自动运行任务，也可随时手动触发。在任意对话中描述你想定期做的事，即可快速创建。
             </span>
-            <Button
-              variant="ghost"
-              size="pill"
-              onClick={() => setShowTemplates((value) => !value)}
-              className="h-7 shrink-0 px-3 font-normal"
-            >
-              {showTemplates ? '收起模板' : '展开模板'}
-              <ChevronUp className={cn('size-3 transition-transform', !showTemplates && 'rotate-180')} />
-            </Button>
+            {templates.length > 0 && (
+              <Button
+                variant="ghost"
+                size="pill"
+                onClick={() => setShowTemplates((value) => !value)}
+                className="h-7 shrink-0 px-3 font-normal"
+              >
+                {showTemplates ? '收起模板' : '展开模板'}
+                <ChevronUp className={cn('size-3 transition-transform', !showTemplates && 'rotate-180')} />
+              </Button>
+            )}
           </>
         }
       />
 
-      {showTemplates && (
+      {showTemplates && templates.length > 0 && (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {templates.map((template) => (
             <button

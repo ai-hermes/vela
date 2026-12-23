@@ -1,17 +1,9 @@
 import { useEffect, useRef } from 'react';
-import { Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
-import { BookIcon, ChartIcon, SendIcon, SparkleIcon } from '@/components/common/studio-icons';
+import { Square } from 'lucide-react';
+import { SendIcon } from '@/components/common/studio-icons';
 import { cn } from 'cn';
-import { MODES } from '@/data/options';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { Textarea } from '@/components/ui/textarea';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 interface PromptComposerProps {
   value: string;
@@ -22,24 +14,9 @@ interface PromptComposerProps {
   /** Runtime capabilities advertise cancel; missing/false hides the stop action (fail closed). */
   cancelSupported?: boolean;
   variant?: 'home' | 'session';
-  mode: string;
-  onModeChange: (mode: string) => void;
   placeholder?: string;
   className?: string;
 }
-
-const TOOL_BUTTONS: { icon: React.ComponentType<{ size?: number; className?: string }>; label: string; panel: 'attach' | 'skills' | 'params' }[] = [
-  { icon: Plus, label: '添加附件', panel: 'attach' },
-  { icon: Zap, label: '选择技能', panel: 'skills' },
-  { icon: SlidersHorizontal, label: '参数设置', panel: 'params' },
-];
-
-const MODE_ICONS: Record<string, React.ComponentType<{ size?: number; className?: string }>> = {
-  general: SparkleIcon,
-  auto: Zap,
-  knowledge: BookIcon,
-  analysis: ChartIcon,
-};
 
 export function PromptComposer({
   value,
@@ -49,8 +26,6 @@ export function PromptComposer({
   streaming = false,
   cancelSupported = false,
   variant = 'home',
-  mode,
-  onModeChange,
   placeholder = '输入消息…',
   className,
 }: PromptComposerProps) {
@@ -73,7 +48,6 @@ export function PromptComposer({
   }, [value]);
 
   const canSend = value.trim().length > 0 && !streaming;
-  const currentMode = MODES.find((item) => item.id === mode) ?? MODES[0];
 
   return (
     <div
@@ -106,68 +80,22 @@ export function PromptComposer({
           className="field-sizing-fixed min-h-[84px] resize-none rounded-none border-0 bg-transparent px-0 py-0 text-[15px] leading-[26px] shadow-none focus-visible:ring-0"
         />
 
-        <div className="mt-3 flex items-end justify-between gap-2">
-          <TooltipProvider delayDuration={200}>
-            <div className="flex min-h-8 flex-wrap items-center gap-2">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="outline" size="pill" disabled title="模式选择尚未接入">
-                    {(() => {
-                      const Icon = MODE_ICONS[currentMode.id] ?? SparkleIcon;
-                      return <Icon size={16} />;
-                    })()}
-                    {currentMode.label}
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="w-[200px]">
-                  {MODES.map((item) => (
-                    <DropdownMenuItem key={item.id} onSelect={() => onModeChange(item.id)}>
-                      <span className="min-w-0 flex-1">
-                        <span className="block">{item.label}</span>
-                        <span className="block text-[12px] leading-[18px] text-muted-foreground">
-                          {item.hint}
-                        </span>
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-
-              {TOOL_BUTTONS.map(({ icon: Icon, label }) => (
-                <Tooltip key={label}>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="outline"
-                      size="icon-sm"
-                      aria-label={label}
-                      disabled title={`${label}尚未接入`}
-                    >
-                      <Icon className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{label}</TooltipContent>
-                </Tooltip>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-2">
-              {streaming && cancelSupported ? (
-                <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止生成" title="取消当前请求并停止接收更新">
-                  <Square className="size-3 fill-current" />
-                </Button>
-              ) : (
-                <Button
-                  variant="dark"
-                  size="icon-sm"
-                  onClick={onSubmit}
-                  disabled={!canSend}
-                  aria-label="发送"
-                >
-                  <SendIcon size={16} />
-                </Button>
-              )}
-            </div>
-          </TooltipProvider>
+        <div className="mt-3 flex items-end justify-end gap-2">
+          {streaming && cancelSupported ? (
+            <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止生成" title="取消当前请求并停止接收更新">
+              <Square className="size-3 fill-current" />
+            </Button>
+          ) : (
+            <Button
+              variant="dark"
+              size="icon-sm"
+              onClick={onSubmit}
+              disabled={!canSend}
+              aria-label="发送"
+            >
+              <SendIcon size={16} />
+            </Button>
+          )}
         </div>
 
       </div>

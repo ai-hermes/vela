@@ -37,7 +37,6 @@ function UserMessageItem({ message }: { message: UserMessage }) {
             >
               复制问题
             </DropdownMenuItem>
-            <DropdownMenuItem disabled>编辑问题尚未接入</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

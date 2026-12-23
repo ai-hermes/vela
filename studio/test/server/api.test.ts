@@ -10,11 +10,34 @@ import { startScheduler } from '../../server/scheduler.ts';
 const DATABASE_URL = process.env.STUDIO_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 
 /** Vela 控制面打桩：只实现 BFF 会用到的几个接口 */
-function makeVelaStub(calls: { method: string; path: string; body?: string }[]): typeof fetch {
+interface StubCall {
+  method: string;
+  path: string;
+  body?: string;
+  authorization?: string;
+  cookie?: string;
+  csrf?: string;
+}
+
+function makeVelaStub(calls: StubCall[]): typeof fetch {
+  const artifacts = new Map<
+    string,
+    { artifact: Record<string, unknown>; bytes?: Buffer; deleted?: boolean }
+  >();
+  let artifactSeq = 0;
+
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     const method = (init?.method ?? 'GET').toUpperCase();
-    calls.push({ method, path: url.pathname + url.search, body: init?.body ? String(init.body) : undefined });
+    const headers = new Headers(init?.headers);
+    calls.push({
+      method,
+      path: url.pathname + url.search,
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      authorization: headers.get('authorization') ?? '',
+      cookie: headers.get('cookie') ?? '',
+      csrf: headers.get('x-csrf-token') ?? '',
+    });
 
     const json = (status: number, body: unknown) =>
       new Response(JSON.stringify(body), {
@@ -25,7 +48,7 @@ function makeVelaStub(calls: { method: string; path: string; body?: string }[]):
     if (url.pathname === '/healthz') return json(200, { status: 'ok' });
 
     if (url.pathname === '/auth/session') {
-      const cookie = new Headers(init?.headers).get('cookie');
+      const cookie = headers.get('cookie');
       return json(200, { tenant: cookie ? { tenantId: 'integration', csrfToken: 'x' } : null, admin: null });
     }
 
@@ -63,6 +86,106 @@ function makeVelaStub(calls: { method: string; path: string; body?: string }[]):
       });
     }
 
+    /* ---- 控制面 5.3 artifacts 打桩 ---- */
+    if (url.pathname === '/v1/artifacts' && method === 'POST') {
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
+      artifactSeq += 1;
+      const id = `art-${artifactSeq}`;
+      const createdAt = new Date(Date.UTC(2026, 0, 1, 0, 0, artifactSeq)).toISOString();
+      const artifact: Record<string, unknown> = {
+        id,
+        tenantId: 'integration',
+        name: typeof body.name === 'string' ? body.name : undefined,
+        mediaType: typeof body.mediaType === 'string' ? body.mediaType : undefined,
+        digest: typeof body.digest === 'string' ? body.digest : undefined,
+        uri: `vela-artifact://artifacts/integration/${id}`,
+        state: 'pending',
+        createdAt,
+        updatedAt: createdAt,
+        uploadExpiresAt: createdAt,
+      };
+      artifacts.set(id, { artifact });
+      return json(201, {
+        artifact,
+        ref: { uri: artifact.uri, mediaType: artifact.mediaType, name: artifact.name },
+        upload: { url: `/v1/artifacts/upload/${id}`, method: 'PUT', expiresAt: createdAt },
+      });
+    }
+
+    if (url.pathname === '/v1/artifacts' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 20);
+      const all = [...artifacts.values()]
+        .filter((entry) => !entry.deleted)
+        .reverse()
+        .map((entry) => ({ artifact: entry.artifact, ref: { uri: entry.artifact.uri } }));
+      return json(200, { items: all.slice(0, limit), nextCursor: null });
+    }
+
+    const upload = /^\/v1\/artifacts\/upload\/([^/]+)$/.exec(url.pathname);
+    if (upload && method === 'PUT') {
+      const entry = artifacts.get(decodeURIComponent(upload[1]));
+      if (!entry) return json(404, { error: 'artifact not found' });
+      const raw = init?.body;
+      const bytes =
+        raw instanceof Uint8Array
+          ? Buffer.from(raw)
+          : raw instanceof ArrayBuffer
+            ? Buffer.from(raw)
+            : Buffer.from(typeof raw === 'string' ? raw : '');
+      entry.bytes = bytes;
+      entry.artifact = {
+        ...entry.artifact,
+        state: 'uploaded',
+        size: bytes.length,
+        digest: `sha256:${'0'.repeat(64)}`,
+      };
+      return json(200, { artifact: entry.artifact, ref: { uri: entry.artifact.uri } });
+    }
+
+    const downloadUrl = /^\/v1\/artifacts\/([^/]+)\/download-url$/.exec(url.pathname);
+    if (downloadUrl && method === 'GET') {
+      const entry = artifacts.get(decodeURIComponent(downloadUrl[1]));
+      if (!entry || entry.deleted) return json(404, { error: 'artifact not found' });
+      if (entry.artifact.state === 'pending') return json(409, { error: 'artifact is not uploaded' });
+      if (entry.artifact.state === 'expired') return json(410, { error: 'artifact has expired' });
+      return json(200, {
+        artifact: entry.artifact,
+        ref: { uri: entry.artifact.uri },
+        download: {
+          url: `/v1/artifacts/download/${entry.artifact.id}`,
+          method: 'GET',
+          expiresAt: entry.artifact.uploadExpiresAt,
+        },
+      });
+    }
+
+    const download = /^\/v1\/artifacts\/download\/([^/]+)$/.exec(url.pathname);
+    if (download && (method === 'GET' || method === 'HEAD')) {
+      const entry = artifacts.get(decodeURIComponent(download[1]));
+      if (!entry || entry.deleted) return json(404, { error: 'artifact not found' });
+      const body = entry.bytes ?? Buffer.alloc(0);
+      return new Response(method === 'HEAD' ? null : new Uint8Array(body), {
+        status: 200,
+        headers: {
+          'content-type': String(entry.artifact.mediaType ?? 'application/octet-stream'),
+          'content-disposition': `attachment; filename="${String(entry.artifact.name ?? entry.artifact.id)}"`,
+        },
+      });
+    }
+
+    const artifactDetail = /^\/v1\/artifacts\/([^/]+)$/.exec(url.pathname);
+    if (artifactDetail && method === 'GET') {
+      const entry = artifacts.get(decodeURIComponent(artifactDetail[1]));
+      if (!entry || entry.deleted) return json(404, { error: 'artifact not found' });
+      return json(200, { artifact: entry.artifact, ref: { uri: entry.artifact.uri } });
+    }
+    if (artifactDetail && method === 'DELETE') {
+      const entry = artifacts.get(decodeURIComponent(artifactDetail[1]));
+      if (!entry) return json(404, { error: 'artifact not found' });
+      entry.deleted = true;
+      return new Response(null, { status: 204 });
+    }
+
     return json(404, { error: 'not found' });
   }) as typeof fetch;
 }
@@ -72,7 +195,7 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
   let db: Db;
   let server: Server;
   let base: string;
-  const calls: { method: string; path: string; body?: string }[] = [];
+  const calls: StubCall[] = [];
 
   const request = async (
     path: string,
@@ -145,7 +268,8 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.equal(promptTemplates.body.items.length, 6);
 
     const artifacts = await request('/studio/artifacts');
-    assert.equal(artifacts.body.items.length, 4);
+    assert.equal(artifacts.status, 200);
+    assert.equal(artifacts.body.items.length, 0);
   });
 
   test('writes require a tenant session', async () => {
@@ -279,42 +403,74 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.equal(gone.status, 404);
   });
 
-  test('artifacts: filters, patch, sync idempotency, delete', async () => {
-    const favorites = await request('/studio/artifacts?tab=favorites');
-    assert.ok(favorites.body.items.every((item: any) => item.favorite && !item.archived));
+  test('artifacts: upload intent + presigned PUT/list/detail/download/delete', async () => {
+    const uploaded = await request(
+      `/studio/artifacts?name=${encodeURIComponent('report.txt')}&mediaType=${encodeURIComponent('text/plain')}`,
+      { method: 'POST', body: 'hello artifact' },
+    );
+    assert.equal(uploaded.status, 201);
+    assert.equal(uploaded.body.artifact.state, 'uploaded');
+    assert.equal(uploaded.body.artifact.name, 'report.txt');
+    assert.equal(uploaded.body.artifact.mediaType, 'text/plain');
+    assert.equal(uploaded.body.artifact.size, 14);
+    const id = uploaded.body.artifact.id as string;
 
-    const first = favorites.body.items[0];
-    const patched = await request(`/studio/artifacts/${first.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ favorite: false }),
+    // 控制面 create intent 用浏览器 cookie + CSRF；presigned PUT 不带任何凭据/CSRF。
+    const intentCall = calls.find((call) => call.method === 'POST' && call.path === '/v1/artifacts');
+    assert.ok(intentCall?.cookie?.includes('vela_tenant_session=test'));
+    assert.equal(intentCall?.csrf, 'x');
+    const putCall = calls.find((call) => call.method === 'PUT' && call.path.startsWith('/v1/artifacts/upload/'));
+    assert.ok(putCall);
+    assert.equal(putCall?.authorization, '');
+    assert.equal(putCall?.cookie, '');
+    assert.equal(putCall?.csrf, '');
+
+    const list = await request('/studio/artifacts');
+    assert.equal(list.status, 200);
+    assert.ok(list.body.items.some((item: any) => item.id === id && item.state === 'uploaded'));
+
+    const detail = await request(`/studio/artifacts/${id}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.artifact.id, id);
+
+    const download = await fetch(`${base}/studio/artifacts/${id}/download`, {
+      headers: { cookie: 'vela_tenant_session=test' },
     });
-    assert.equal(patched.body.artifact.favorite, false);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'hello artifact');
+    assert.match(download.headers.get('content-disposition') ?? '', /report\.txt/);
+    const downloadCall = calls.find(
+      (call) => call.method === 'GET' && call.path.startsWith('/v1/artifacts/download/'),
+    );
+    assert.ok(downloadCall);
+    assert.equal(downloadCall?.authorization, '');
+    assert.equal(downloadCall?.cookie, '');
+    assert.equal(downloadCall?.csrf, '');
 
-    const sync1 = await request('/studio/artifacts/sync', { method: 'POST', body: '{}' });
-    assert.equal(sync1.status, 200);
-    assert.equal(sync1.body.created, 1);
-
-    const sync2 = await request('/studio/artifacts/sync', { method: 'POST', body: '{}' });
-    assert.equal(sync2.body.created, 0);
-    assert.equal(sync2.body.updated, 1);
-
-    const all = await request('/studio/artifacts?tab=all&kind=report');
-    assert.ok(all.body.items.some((item: any) => item.source === 'vela'));
-
-    const created = await request('/studio/artifacts', {
-      method: 'POST',
-      body: JSON.stringify({ name: '手动产物', kind: 'table', session: 's' }),
-    });
-    assert.equal(created.status, 201);
-    const removed = await request(`/studio/artifacts/${created.body.artifact.id}`, { method: 'DELETE' });
+    const removed = await request(`/studio/artifacts/${id}`, { method: 'DELETE' });
     assert.equal(removed.status, 204);
+    const gone = await request(`/studio/artifacts/${id}`);
+    assert.equal(gone.status, 404);
+
+    // 旧的假同步端点已移除
+    const sync = await request('/studio/artifacts/sync', { method: 'POST', body: '{}' });
+    assert.equal(sync.status, 404);
+
+    const empty = await request('/studio/artifacts', {
+      method: 'POST',
+      body: '',
+    });
+    assert.equal(empty.status, 400);
   });
 
-  test('skills: pagination, filters, create, install, delete', async () => {
+  test('skills: local catalog pagination, filters, create, delete (no fake install/recommended)', async () => {
     const page1 = await request('/studio/skills?limit=4');
     assert.equal(page1.body.items.length, 4);
     assert.equal(page1.body.total, 10);
     assert.ok(page1.body.nextCursor);
+    assert.equal('installs' in page1.body.items[0], false);
+    assert.equal('featured' in page1.body.items[0], false);
+    assert.equal('verified' in page1.body.items[0], false);
 
     const page2 = await request(`/studio/skills?limit=4&cursor=${page1.body.nextCursor}`);
     assert.equal(page2.body.items.length, 4);
@@ -340,15 +496,12 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     assert.equal(created.body.skill.mine, true);
 
     const installed = await request(`/studio/skills/${created.body.skill.id}/install`, { method: 'POST' });
-    assert.equal(installed.status, 501);
-    const unchanged = await request(`/studio/skills/${created.body.skill.id}`);
-    assert.equal(unchanged.body.skill.installs, 0);
+    assert.equal(installed.status, 404);
+    const recommended = await request('/studio/skills/recommended');
+    assert.equal(recommended.status, 404);
 
     const removed = await request(`/studio/skills/${created.body.skill.id}`, { method: 'DELETE' });
     assert.equal(removed.status, 204);
-
-    const recommended = await request('/studio/skills/recommended');
-    assert.ok(recommended.body.items.length > 0 && recommended.body.items.length <= 5);
 
     const categories = await request('/studio/skills/categories');
     assert.ok(categories.body.items.includes('数据分析'));

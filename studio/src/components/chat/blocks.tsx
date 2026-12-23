@@ -200,9 +200,7 @@ export function TableBlock({ block }: { block: Extract<Block, { type: 'table' }>
         </Table>
       </div>
       {block.total && (
-        <Button variant="link" size="sm" className="mt-1 h-auto px-0 py-0 font-mono text-xs">
-          {block.total}
-        </Button>
+        <div className="mt-1 font-mono text-xs text-muted-foreground">{block.total}</div>
       )}
     </div>
   );
@@ -354,11 +352,6 @@ export function DisclaimerBlock({ block }: { block: Extract<Block, { type: 'disc
     <div className="flex items-center gap-1 pl-1 text-sm leading-6 text-muted-foreground">
       <Info className="size-4 shrink-0" />
       <span>{block.text}</span>
-      {block.actionLabel && (
-        <Button variant="link" size="sm" className="h-auto px-1 py-0 text-sm text-muted-foreground">
-          {block.actionLabel}
-        </Button>
-      )}
     </div>
   );
 }

@@ -74,3 +74,58 @@ export async function ownedAggregateIds(db: Db, ownerSubject: string): Promise<S
   );
   return new Set(rows.map((row) => row.aggregate_id));
 }
+
+/**
+ * 登记控制面 5.3 产物的 Studio 归属（仅 OIDC 模式使用）。
+ * artifact_id 只能属于一个用户：重复登记同一用户幂等，不覆盖他人归属。
+ */
+export async function claimArtifact(
+  db: Db,
+  ownerSubject: string,
+  artifactId: string,
+): Promise<boolean> {
+  const row = await db.one<{ owner_subject: string }>(
+    `INSERT INTO artifact_ownership (artifact_id, owner_subject, created_at)
+     VALUES ($1, $2, now())
+     ON CONFLICT (artifact_id) DO UPDATE
+       SET owner_subject = artifact_ownership.owner_subject
+       WHERE artifact_ownership.owner_subject = EXCLUDED.owner_subject
+     RETURNING owner_subject`,
+    [artifactId, ownerSubject],
+  );
+  return row?.owner_subject === ownerSubject;
+}
+
+/** 当前用户是否拥有该控制面产物。 */
+export async function ownsArtifact(
+  db: Db,
+  ownerSubject: string,
+  artifactId: string,
+): Promise<boolean> {
+  const row = await db.one<{ artifact_id: string }>(
+    'SELECT artifact_id FROM artifact_ownership WHERE artifact_id = $1 AND owner_subject = $2',
+    [artifactId, ownerSubject],
+  );
+  return row !== null;
+}
+
+/** 当前用户拥有的全部控制面产物 id 集合（列表过滤用）。 */
+export async function ownedArtifactIds(db: Db, ownerSubject: string): Promise<Set<string>> {
+  const rows = await db.query<{ artifact_id: string }>(
+    'SELECT artifact_id FROM artifact_ownership WHERE owner_subject = $1',
+    [ownerSubject],
+  );
+  return new Set(rows.map((row) => row.artifact_id));
+}
+
+/** 删除归属映射（仅删除自己拥有的映射）。 */
+export async function releaseArtifact(
+  db: Db,
+  ownerSubject: string,
+  artifactId: string,
+): Promise<void> {
+  await db.query('DELETE FROM artifact_ownership WHERE artifact_id = $1 AND owner_subject = $2', [
+    artifactId,
+    ownerSubject,
+  ]);
+}

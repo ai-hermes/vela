@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { KeyRound, ShieldCheck } from 'lucide-react';
+import { KeyRound } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { useAuthStore } from '@/stores/auth';
 import { useChatStore } from '@/stores/chat';
@@ -23,23 +23,19 @@ interface AccountDialogProps {
 /**
  * 账号 / 数据源面板：
  * - 用 tenant API key 登录控制面（cookie 会话 + CSRF），登录后切到 Vela 数据源
- * - 也可登录 admin（当前版本仅用于持有会话，admin 接口尚未接入页面）
- * - 未登录时显示登录状态
+ * - OIDC 模式显示统一账号登录入口
  */
 export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
   const oidc = useAuthStore((s) => s.oidc);
   const tenantSession = useAuthStore((s) => s.tenantSession);
-  const adminSession = useAuthStore((s) => s.adminSession);
   const backendReachable = useAuthStore((s) => s.backendReachable);
   const loginTenant = useAuthStore((s) => s.loginTenant);
-  const loginAdmin = useAuthStore((s) => s.loginAdmin);
   const logout = useAuthStore((s) => s.logout);
 
   const chatError = useChatStore((s) => s.error);
   const setMode = useChatStore((s) => s.setMode);
 
   const [apiKey, setApiKey] = useState('');
-  const [adminToken, setAdminToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const errorRef = useRef<HTMLDivElement>(null);
@@ -146,59 +142,6 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
               </Field>
             )}
           </section>
-
-          {/* Admin */}
-          {!oidc && <section className="flex flex-col gap-2">
-            <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <ShieldCheck className="size-4 text-muted-foreground" />
-              Admin 会话
-            </div>
-            {adminSession ? (
-              <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2.5">
-                <div className="text-xs leading-[18px] text-muted-foreground">
-                  到期：{new Date(adminSession.expiresAt).toLocaleString('zh-CN', { hour12: false })}
-                </div>
-                <Button variant="outline" size="pill" disabled={busy} onClick={() => void run(() => logout('admin'))}>
-                  退出
-                </Button>
-              </div>
-            ) : (
-              <Field className="gap-1.5">
-                <FieldLabel htmlFor="admin-token" className="text-xs text-muted-foreground">
-                  Admin token（可选）
-                </FieldLabel>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="admin-token"
-                    value={adminToken}
-                    onChange={(event) => setAdminToken(event.target.value)}
-                    placeholder="至少 32 位"
-                    type="password"
-                    autoComplete="off"
-                    className="h-8 min-w-0 flex-1 rounded-lg"
-                  />
-                  <Button
-                    variant="outline"
-                    size="pill"
-                    disabled={busy}
-                    onClick={() => {
-                      if (!adminToken.trim()) {
-                        setMessage('请输入 admin token');
-                        focusError();
-                        return;
-                      }
-                      void run(async () => {
-                        await loginAdmin(adminToken);
-                        setAdminToken('');
-                      });
-                    }}
-                  >
-                    登录
-                  </Button>
-                </div>
-              </Field>
-            )}
-          </section>}
 
           {(message || chatError) && (
             <div

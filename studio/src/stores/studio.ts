@@ -20,23 +20,19 @@ interface StudioState {
   tasks: ScheduledTaskDto[];
   runs: RunDto[];
   artifacts: ArtifactDto[];
-  artifactsTotal: number;
+  artifactsCursor: string | null;
   skills: SkillDto[];
   skillsTotal: number;
   skillsCursor: string | null;
-  recommended: SkillDto[];
   categories: string[];
   templates: TemplateDto[];
 
   probe: () => Promise<boolean>;
   loadScheduled: () => Promise<void>;
-  loadArtifacts: (params?: {
-    tab?: string;
-    kind?: string;
-    agentId?: string;
-    q?: string;
-    sort?: string;
-  }) => Promise<void>;
+  loadArtifacts: (
+    params?: { limit?: number; cursor?: string },
+    options?: { append?: boolean },
+  ) => Promise<void>;
   loadSkills: (
     params?: { tab?: string; category?: string; q?: string; limit?: number },
     options?: { append?: boolean },
@@ -54,12 +50,11 @@ interface StudioState {
   deleteTask: (id: string) => Promise<boolean>;
   runTask: (id: string) => Promise<boolean>;
 
-  patchArtifact: (id: string, body: Record<string, unknown>) => Promise<boolean>;
+  uploadArtifact: (file: File) => Promise<boolean>;
+  downloadArtifact: (artifact: ArtifactDto) => Promise<boolean>;
   deleteArtifact: (id: string) => Promise<boolean>;
-  syncArtifacts: () => Promise<boolean>;
 
   createSkill: (body: { name: string; description: string; tags?: string[] }) => Promise<boolean>;
-  installSkill: (id: string) => Promise<boolean>;
   deleteSkill: (id: string) => Promise<boolean>;
 
   createTemplate: (body: { title: string; summary: string; category: string }) => Promise<boolean>;
@@ -109,11 +104,10 @@ export const useStudio = create<StudioState>((set, get) => {
     tasks: [],
     runs: [],
     artifacts: [],
-    artifactsTotal: 0,
+    artifactsCursor: null,
     skills: [],
     skillsTotal: 0,
     skillsCursor: null,
-    recommended: [],
     categories: [],
     templates: [],
 
@@ -131,28 +125,32 @@ export const useStudio = create<StudioState>((set, get) => {
 
     loadScheduled: () => run(loadScheduledData).then(() => undefined),
 
-    loadArtifacts: (params = {}) =>
+    loadArtifacts: (params = {}, options = {}) =>
       run(async () => {
-        const { items, total } = await studioApi.artifacts(params);
-        set({ artifacts: items, artifactsTotal: total });
+        const { items, nextCursor } = await studioApi.artifacts({
+          limit: params.limit ?? 20,
+          cursor: options.append ? (params.cursor ?? get().artifactsCursor ?? undefined) : undefined,
+        });
+        set((state) => ({
+          artifacts: options.append ? [...state.artifacts, ...items] : items,
+          artifactsCursor: nextCursor,
+        }));
       }).then(() => undefined),
 
     loadSkills: (params = {}, options = {}) =>
       run(async () => {
-        const [list, recommended, categories] = await Promise.all([
+        const [list, categories] = await Promise.all([
           studioApi.skills({
             ...params,
             limit: params.limit ?? 8,
             cursor: options.append ? (get().skillsCursor ?? undefined) : undefined,
           }),
-          options.append ? Promise.resolve(null) : studioApi.recommendedSkills(),
           options.append ? Promise.resolve(null) : studioApi.skillCategories(),
         ]);
         set((state) => ({
           skills: options.append ? [...state.skills, ...list.items] : list.items,
           skillsTotal: list.total,
           skillsCursor: list.nextCursor,
-          recommended: recommended ? recommended.items : state.recommended,
           categories: categories ? categories.items : state.categories,
         }));
       }).then(() => undefined),
@@ -198,51 +196,46 @@ export const useStudio = create<StudioState>((set, get) => {
         if (primaryError !== undefined) throw primaryError;
       }),
 
-    patchArtifact: (id, body) =>
+    uploadArtifact: (file) =>
       run(async () => {
-        await studioApi.patchArtifact(id, body);
-        const { items } = await studioApi.artifacts();
-        set({ artifacts: items });
+        await studioApi.uploadArtifact(file);
+        const { items, nextCursor } = await studioApi.artifacts({ limit: 20 });
+        set({ artifacts: items, artifactsCursor: nextCursor });
+      }),
+
+    downloadArtifact: (artifact) =>
+      run(async () => {
+        const { blob, filename } = await studioApi.downloadArtifact(artifact.id);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename ?? artifact.name ?? artifact.id;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
       }),
 
     deleteArtifact: (id) =>
       run(async () => {
         await studioApi.deleteArtifact(id);
-        const { items } = await studioApi.artifacts();
-        set({ artifacts: items });
-      }),
-
-    syncArtifacts: () =>
-      run(async () => {
-        await studioApi.syncArtifacts();
-        const { items } = await studioApi.artifacts();
-        set({ artifacts: items });
+        const { items, nextCursor } = await studioApi.artifacts({ limit: 20 });
+        set({ artifacts: items, artifactsCursor: nextCursor });
       }),
 
     createSkill: (body) =>
       run(async () => {
         await studioApi.createSkill(body);
-        await get().loadSkills();
-      }),
-
-    installSkill: (id) =>
-      run(async () => {
-        const { skill } = await studioApi.installSkill(id);
-        set((state) => ({
-          skills: state.skills.map((item) => (item.id === id ? skill : item)),
-        }));
       }),
 
     deleteSkill: (id) =>
       run(async () => {
         await studioApi.deleteSkill(id);
-        set((state) => ({ skills: state.skills.filter((item) => item.id !== id) }));
       }),
 
     createTemplate: (body) =>
       run(async () => {
         await studioApi.createTemplate(body);
-        await get().loadTemplates();
       }),
 
     useTemplate: (id) =>

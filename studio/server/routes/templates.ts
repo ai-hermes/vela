@@ -27,7 +27,7 @@ interface TemplateRow {
   updated_at: Date | string;
 }
 
-const TEMPLATE_FIELDS = ['title', 'summary', 'category', 'favorited', 'featured'] as const;
+const TEMPLATE_FIELDS = ['title', 'summary', 'category', 'favorited'] as const;
 
 function templateDto(row: TemplateRow, oidcOwner?: string) {
   return {
@@ -40,7 +40,6 @@ function templateDto(row: TemplateRow, oidcOwner?: string) {
     favorited: row.favorited,
     // OIDC：mine 由归属推导；非 OIDC 沿用存量字段。
     mine: oidcOwner ? row.owner_subject === oidcOwner : row.mine,
-    featured: row.featured,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -70,11 +69,9 @@ export async function templateRoutes(
           params.push(ctx.ownerSubject);
           where.push(`(owner_subject IS NULL OR owner_subject = $${params.length})`);
         }
-        if (tab === 'featured') where.push('featured = true');
-        else if (tab === 'favorited') where.push('favorited = true');
+        if (tab === 'favorited') where.push('favorited = true');
       } else {
-        if (tab === 'featured') where.push('featured = true');
-        else if (tab === 'favorited') where.push('favorited = true');
+        if (tab === 'favorited') where.push('favorited = true');
         else if (tab === 'mine') where.push('mine = true');
       }
       if (q) {
@@ -83,7 +80,7 @@ export async function templateRoutes(
       }
       const rows = await ctx.db.query<TemplateRow>(
         `SELECT * FROM prompt_templates ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-         ORDER BY featured DESC, uses DESC, created_at DESC`,
+         ORDER BY uses DESC, created_at DESC`,
         params,
       );
       sendJson(res, 200, { items: rows.map((row) => templateDto(row, ctx.ownerSubject)) });
@@ -157,7 +154,6 @@ export async function templateRoutes(
       summary?: string;
       category?: string;
       favorited?: boolean;
-      featured?: boolean;
     }>(await readJson(req), TEMPLATE_FIELDS);
 
     const sets: string[] = [];
@@ -171,8 +167,6 @@ export async function templateRoutes(
     if (body.category !== undefined) push('category', requireString(body.category, 'category', 40));
     const favorited = optionalBool(body.favorited, 'favorited');
     if (favorited !== undefined) push('favorited', favorited);
-    const featured = optionalBool(body.featured, 'featured');
-    if (featured !== undefined) push('featured', featured);
     if (sets.length === 0) throw new HttpError(400, 'no fields to update');
 
     params.push(id);
