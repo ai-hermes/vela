@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ type fakeArtifactStore struct {
 	lastSweepAt          time.Time
 	failAfterFinalize    error
 	failAfterUpdate      error
+	failCompensateLock   error
 }
 
 func newFakeArtifactStore() *fakeArtifactStore {
@@ -102,6 +104,26 @@ func (s *fakeArtifactStore) ExpirePendingArtifacts(_ context.Context, now time.T
 		}
 	}
 	return changed, nil
+}
+
+func (s *fakeArtifactStore) CompensateFailedUploadCommit(ctx context.Context, tenantID string, id uuid.UUID,
+	storageKey string, remove func() error) (bool, error) {
+	artifact, ok := s.items[id]
+	if !ok || artifact.TenantID != tenantID {
+		return false, domain.ErrArtifactNotFound
+	}
+	if s.failCompensateLock != nil {
+		return false, s.failCompensateLock
+	}
+	if artifact.State != domain.ArtifactStatePending || artifact.StorageKey != storageKey {
+		return false, nil
+	}
+	if remove != nil {
+		if err := remove(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (s *fakeArtifactStore) CompleteArtifactUpload(_ context.Context, tenantID string, id uuid.UUID,
@@ -601,7 +623,7 @@ func TestUploadCommitFailureCleansObjectAndAllowsRetry(t *testing.T) {
 	}
 }
 
-func TestUploadAmbiguousCommitErrorRecoversUploadedRow(t *testing.T) {
+func TestUploadAmbiguousCommitErrorDoesNotDeleteOrReturnConcurrentRow(t *testing.T) {
 	service, store, memory := newTestService(t, nil)
 	ctx := context.Background()
 	payload := []byte("ambiguous-commit-body")
@@ -611,15 +633,79 @@ func TestUploadAmbiguousCommitErrorRecoversUploadedRow(t *testing.T) {
 	}
 	token := strings.TrimPrefix(intent.URL, "/v1/artifacts/upload/")
 	store.failAfterUpdate = errors.New("injected ambiguous commit error")
-	completed, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload)))
-	if err != nil {
-		t.Fatalf("ambiguous commit should recover uploaded row: %v", err)
+	if _, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatal("ambiguous commit error must not be reported as upload success")
 	}
-	if completed.State != domain.ArtifactStateUploaded {
-		t.Fatalf("recovered state = %s", completed.State)
+	if got := store.items[intent.Artifact.ID].State; got != domain.ArtifactStateUploaded {
+		t.Fatalf("state after ambiguous commit = %s, want uploaded", got)
 	}
 	if _, size, openErr := memory.Open(ctx, intent.Artifact.StorageKey); openErr != nil || size != int64(len(payload)) {
-		t.Fatalf("recovered object size=%d err=%v", size, openErr)
+		t.Fatalf("uploaded object must remain after ambiguous commit: size=%d err=%v", size, openErr)
+	}
+}
+
+func TestUploadCompensationDoesNotDeleteWhenStateReadFails(t *testing.T) {
+	var logBuffer bytes.Buffer
+	service, store, memory := newTestService(t, nil)
+	service.Logger = slog.New(slog.NewTextHandler(&logBuffer, nil))
+	ctx := context.Background()
+	payload := []byte("read-failure-body")
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(intent.URL, "/v1/artifacts/upload/")
+	store.failAfterFinalize = errors.New("injected commit failure")
+	store.failCompensateLock = errors.New("injected compensation lock failure")
+	if _, err := service.Upload(ctx, token, bytes.NewReader(payload), int64(len(payload))); err == nil {
+		t.Fatal("upload failure expected")
+	}
+	if _, _, openErr := memory.Open(ctx, intent.Artifact.StorageKey); openErr != nil {
+		t.Fatalf("compensation must not delete object when lock/read fails: %v", openErr)
+	}
+	if got := store.items[intent.Artifact.ID].State; got != domain.ArtifactStatePending {
+		t.Fatalf("state after failed compensation = %s, want pending", got)
+	}
+	if !strings.Contains(logBuffer.String(), "compensation skipped or failed") {
+		t.Fatalf("missing compensation warning log: %s", logBuffer.String())
+	}
+}
+
+func TestCompensateFailedUploadCommitSkipsNonPendingOrChangedKey(t *testing.T) {
+	service, store, memory := newTestService(t, nil)
+	ctx := context.Background()
+	payload := []byte("compensate-skip-body")
+	intent, err := service.CreateUploadIntent(ctx, "tenant-a", "key:test", CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pretend a concurrent upload already wrote and uploaded a new file.
+	staged, err := memory.Stage(ctx, intent.Artifact.StorageKey, bytes.NewReader(payload), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	store.items[intent.Artifact.ID] = domain.Artifact{
+		ID: intent.Artifact.ID, TenantID: "tenant-a", State: domain.ArtifactStateUploaded,
+		StorageKey: intent.Artifact.StorageKey, UploadExpiresAt: intent.Artifact.UploadExpiresAt,
+	}
+	removed := false
+	deleted, err := store.CompensateFailedUploadCommit(ctx, "tenant-a", intent.Artifact.ID,
+		intent.Artifact.StorageKey, func() error { removed = true; return nil })
+	if err != nil || deleted || removed {
+		t.Fatalf("uploaded row compensation deleted=%v removed=%v err=%v", deleted, removed, err)
+	}
+	// Changed storage key is never removed either.
+	store.items[intent.Artifact.ID] = domain.Artifact{
+		ID: intent.Artifact.ID, TenantID: "tenant-a", State: domain.ArtifactStatePending,
+		StorageKey: intent.Artifact.StorageKey, UploadExpiresAt: intent.Artifact.UploadExpiresAt,
+	}
+	deleted, err = store.CompensateFailedUploadCommit(ctx, "tenant-a", intent.Artifact.ID,
+		"artifacts/other-key", func() error { removed = true; return nil })
+	if err != nil || deleted || removed {
+		t.Fatalf("changed-key compensation deleted=%v removed=%v err=%v", deleted, removed, err)
 	}
 }
 

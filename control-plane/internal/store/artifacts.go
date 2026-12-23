@@ -220,6 +220,40 @@ func (s *Store) CompleteArtifactUpload(ctx context.Context, tenantID string, id 
 	return artifactFromDB(updated), nil
 }
 
+// CompensateFailedUploadCommit locks the artifact row in a fresh transaction
+// and invokes remove only when the row is still pending and still owns
+// storageKey. It never removes a blob on lock/read error or once another
+// upload has transitioned the row to uploaded, preventing compensation from
+// deleting a concurrent uploader's file.
+func (s *Store) CompensateFailedUploadCommit(ctx context.Context, tenantID string, id uuid.UUID,
+	storageKey string, remove func() error) (bool, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, artifactError("begin upload compensation transaction", id, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.GetArtifactForUpdate(ctx, db.GetArtifactParams{TenantID: tenantID, ID: id})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, domain.ErrArtifactNotFound
+		}
+		return false, artifactError("lock for upload compensation", id, err)
+	}
+	if row.State != domain.ArtifactStatePending || row.StorageKey != storageKey {
+		return false, nil
+	}
+	if remove != nil {
+		if err := remove(); err != nil {
+			return false, fmt.Errorf("remove artifact object %s: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, artifactError("commit upload compensation", id, err)
+	}
+	return true, nil
+}
+
 // MarkArtifactDeleting records the deletion intent before any object removal so
 // a failed object delete never loses track of the blob. The row stays
 // `deleting` until the object is gone and FinalizeArtifactDeleted succeeds.

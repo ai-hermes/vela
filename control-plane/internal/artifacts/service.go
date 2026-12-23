@@ -40,6 +40,7 @@ type Store interface {
 	ExpireArtifact(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, error)
 	ExpirePendingArtifacts(context.Context, time.Time, int) (int, error)
 	CompleteArtifactUpload(context.Context, string, uuid.UUID, int64, string, time.Time, func() error) (domain.Artifact, error)
+	CompensateFailedUploadCommit(context.Context, string, uuid.UUID, string, func() error) (bool, error)
 	MarkArtifactDeleting(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, bool, error)
 	FinalizeArtifactDeleted(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, error)
 	ListDeletingArtifacts(context.Context, int) ([]domain.Artifact, error)
@@ -384,33 +385,28 @@ func (s *Service) upload(ctx context.Context, claims TokenClaims, now time.Time,
 	if err != nil {
 		if committed {
 			// The object reached its final path before the metadata update or
-			// transaction commit failed. Compensate by removing the final
-			// object unless a fresh read shows the commit actually succeeded
-			// (ambiguous commit error); either way the blob never stays orphaned.
-			recovered, cleanupErr := s.recoverFailedUploadCommit(ctx, artifact.TenantID, artifact.ID, artifact.StorageKey)
-			if recovered != nil {
-				return *recovered, nil
-			}
-			if cleanupErr != nil {
-				return domain.Artifact{}, errors.Join(err, cleanupErr)
+			// transaction commit failed. Compensate in a NEW transaction under
+			// FOR UPDATE: delete the blob only if the row is still pending and
+			// still owns this storage key. Never delete on read/lock errors and
+			// never return a concurrently uploaded row as this upload's success.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			deleted, cleanupErr := s.Store.CompensateFailedUploadCommit(cleanupCtx, artifact.TenantID, artifact.ID,
+				artifact.StorageKey, func() error {
+					if deleteErr := s.Blobs.Delete(cleanupCtx, artifact.StorageKey); deleteErr != nil &&
+						!errors.Is(deleteErr, ErrBlobNotFound) {
+						return deleteErr
+					}
+					return nil
+				})
+			cancel()
+			if cleanupErr != nil && s.Logger != nil {
+				s.Logger.Warn("artifact upload compensation skipped or failed",
+					"artifact_id", artifact.ID.String(), "deleted", deleted, "error", cleanupErr)
 			}
 		}
 		return domain.Artifact{}, err
 	}
 	return completed, nil
-}
-
-func (s *Service) recoverFailedUploadCommit(ctx context.Context, tenantID string, id uuid.UUID, storageKey string) (*domain.Artifact, error) {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if current, getErr := s.Store.GetArtifact(cleanupCtx, tenantID, id); getErr == nil &&
-		current.State == domain.ArtifactStateUploaded {
-		return &current, nil
-	}
-	if err := s.Blobs.Delete(cleanupCtx, storageKey); err != nil && !errors.Is(err, ErrBlobNotFound) {
-		return nil, fmt.Errorf("cleanup artifact object after failed upload commit: %w", err)
-	}
-	return nil, nil
 }
 
 // getWithExpiry applies lazy, targeted expiry to the requested artifact only.
