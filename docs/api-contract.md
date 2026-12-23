@@ -802,6 +802,26 @@ Tenant key or tenant session only (admin credentials rejected `401`); lists
 this tenant's endpoints, including disabled ones with `enabled:false`, and
 never exposes secrets or ciphertext.
 
+### New: callback deliveries and redrive (additive, batch 5.2c)
+
+Dead-letter/delivery listing and redrive (`docs/callbacks.md` §6.3, §7).
+Tenant routes require the tenant API key or tenant session (admin credentials
+rejected `401`); admin routes require admin token/session. Cookie writes
+require `X-CSRF-Token`.
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /v1/callback-deliveries?status=&requestId=&endpointId=&event=&limit=&cursor=` | Tenant-scoped list of callback delivery records, ordered `createdAt DESC, id DESC` with §5 keyset cursor (`{"items":[CallbackDelivery],"nextCursor":string\|null}`). Optional filters: `status` ∈ `pending\|delivering\|delivered\|dead`; `event` ∈ `request.completed\|request.failed\|request.waiting`; `requestId`/`endpointId` UUID; `limit` 1..100 (default 20). Invalid/unknown filter values return `400 {"error":"invalid query"}`. Cross-tenant rows are never visible. |
+| `POST /v1/callback-deliveries/:id/redrive` | Only `dead` rows can be redriven: sets `status='pending'`, `attempts=0`, `next_attempt_at=now()`, clears `lease_until`/`delivered_at`/`dead_at`/`last_error`/`last_status_code`, and keeps the same delivery id and payload. `200 {"delivery":CallbackDelivery}`. Non-dead row → `409 {"error":"callback delivery is not dead"}`; endpoint disabled → `409 {"error":"callback endpoint is disabled"}`; endpoint deleted → `409 {"error":"callback endpoint is deleted"}`; unknown/cross-tenant → `404`. Concurrent redrives have exactly one winner. Audits `callback.redrive` (`tenant_id`, `actor`, `delivery_id`, `request_id`; no payload/secret/URL). |
+| `GET /admin/v1/tenants/:tenantId/callback-deliveries?...` | Admin equivalent of the tenant list (same filters/pagination/safe fields); unknown tenant `404`. |
+| `POST /admin/v1/tenants/:tenantId/callback-deliveries/:id/redrive` | Admin equivalent of redrive; unknown tenant or unknown/cross-tenant delivery `404`; same `409` conditions and audit. |
+
+`CallbackDelivery` response fields (exactly):
+`{id, endpointId, requestId, event, status, attempts, lastError, lastStatusCode,
+createdAt, deliveredAt, deadAt}` with nullable fields returned as `null` when
+unset. Responses and audit logs never include the delivery `payload`, endpoint
+URL, or signing secret.
+
 ### New: policy hooks (admin only)
 
 Per-agent and tenant-default policy hooks for `event:"request.input"` (full

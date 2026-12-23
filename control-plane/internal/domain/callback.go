@@ -64,3 +64,30 @@ type CallbackClaimResult struct {
 	// (no further redelivery).
 	TimedOutDeadEvents []string
 }
+
+// CallbackDeliverySummary is the safe tenant/admin-facing view of a delivery
+// row (docs/callbacks.md §6.3). It intentionally has no payload, tenant id,
+// dedupe key, endpoint URL, or secret fields.
+type CallbackDeliverySummary struct {
+	ID             uuid.UUID  `json:"id"`
+	EndpointID     *uuid.UUID `json:"endpointId"`
+	RequestID      uuid.UUID  `json:"requestId"`
+	Event          string     `json:"event"`
+	Status         string     `json:"status"`
+	Attempts       int        `json:"attempts"`
+	LastError      *string    `json:"lastError"`
+	LastStatusCode *int       `json:"lastStatusCode"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	DeliveredAt    *time.Time `json:"deliveredAt"`
+	DeadAt         *time.Time `json:"deadAt"`
+}
+
+// CallbackDeliveryFilter narrows the tenant/admin delivery list query.
+type CallbackDeliveryFilter struct {
+	Status     *string
+	RequestID  *uuid.UUID
+	EndpointID *uuid.UUID
+	Event      *string
+	CursorTime *time.Time
+	CursorID   *uuid.UUID
+}

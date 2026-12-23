@@ -302,6 +302,37 @@ data:
                 More than 5% of API responses over 5m are 5xx. Check API logs,
                 control-plane pods, PostgreSQL/Redis and audit auth.denied.
 
+          - alert: VelaCallbackOutboxPendingGrowth
+            expr: >-
+              sum(vela_callback_outbox_pending) > 100
+              and
+              sum(vela_callback_outbox_pending) > sum(vela_callback_outbox_pending offset 30m) * 1.2
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela callback outbox pending backlog is growing"
+              description: >-
+                Non-terminal callback deliveries exceeded 100 and grew more
+                than 20% over the last 30m for 15m. Check reconciler logs,
+                endpoint reachability, secret availability, and netguard
+                blocks; inspect pending/dead deliveries via the tenant or admin
+                API or Console. See docs/operations-runbook.md §7.
+
+          - alert: VelaCallbackDeadDeliveries
+            expr: sum(increase(vela_callback_dead_total[15m])) > 5
+            labels:
+              severity: warning
+            annotations:
+              summary: "Vela callback dead-letter rate is elevated"
+              description: >-
+                More than 5 callback deliveries moved to dead in the last 15m.
+                Check the delivery lastError codes (http_status/gone/timeout/
+                network/blocked/secret_unavailable/endpoint_disabled/
+                endpoint_deleted), endpoint state and receiver responses, then
+                inspect/redrive dead deliveries via the API or Console. See
+                docs/operations-runbook.md §7.
+
           - alert: VelaTargetDown
             expr: up{job=~"vela-api|vela-workers"} == 0
             for: 2m

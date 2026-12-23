@@ -196,3 +196,48 @@ WHERE status = 'delivered'
 SELECT count(*)
 FROM vela.callback_deliveries
 WHERE status IN ('pending', 'delivering');
+
+-- Batch 5.2c delivery listing and dead-letter redrive queries.
+
+-- name: ListCallbackDeliveries :many
+SELECT id, endpoint_id, request_id, event, status, attempts, last_error,
+       last_status_code, created_at, delivered_at, dead_at
+FROM vela.callback_deliveries
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND status = COALESCE(sqlc.narg(status), status)
+  AND request_id = COALESCE(sqlc.narg(request_id), request_id)
+  AND endpoint_id = COALESCE(sqlc.narg(endpoint_id), endpoint_id)
+  AND event = COALESCE(sqlc.narg(event), event)
+  AND (created_at, id) < (
+      COALESCE(sqlc.narg(cursor_created_at)::timestamptz, 'infinity'::timestamptz),
+      COALESCE(sqlc.narg(cursor_id)::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(limit_count)::int;
+
+-- name: GetCallbackDeliveryForRedrive :one
+SELECT d.id, d.endpoint_id, d.request_id, d.event, d.status, d.attempts,
+       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
+       (e.id IS NOT NULL)::boolean AS endpoint_exists,
+       COALESCE(e.enabled, false)::boolean AS endpoint_enabled
+FROM vela.callback_deliveries d
+LEFT JOIN vela.callback_endpoints e
+  ON e.id = d.endpoint_id AND e.tenant_id = d.tenant_id
+WHERE d.tenant_id = sqlc.arg(tenant_id) AND d.id = sqlc.arg(delivery_id)
+FOR UPDATE OF d;
+
+-- name: RedriveCallbackDelivery :one
+UPDATE vela.callback_deliveries
+SET status = 'pending',
+    attempts = 0,
+    next_attempt_at = clock_timestamp(),
+    lease_until = NULL,
+    last_error = NULL,
+    last_status_code = NULL,
+    delivered_at = NULL,
+    dead_at = NULL
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND id = sqlc.arg(delivery_id)
+  AND status = 'dead'
+RETURNING id, endpoint_id, request_id, event, status, attempts, last_error,
+          last_status_code, created_at, delivered_at, dead_at;

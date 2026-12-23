@@ -5,6 +5,9 @@ import type {
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
+  CallbackDeliveryListQuery,
+  CallbackDeliveryListResponse,
+  CallbackDeliveryResponse,
   CancelRequestResponse,
   CreateTenantResponse,
   IssueKeyResponse,
@@ -448,5 +451,52 @@ export function registerAgent(
   return apiFetch<RegisterAgentResponse>(
     `/admin/v1/tenants/${encodeURIComponent(tenantId)}/agents`,
     { method: 'POST', auth: 'admin', body },
+  );
+}
+
+function callbackDeliveryQuery(query: CallbackDeliveryListQuery): Record<string, string | number | undefined> {
+  return {
+    status: query.status || undefined,
+    event: query.event || undefined,
+    requestId: query.requestId?.trim() || undefined,
+    endpointId: query.endpointId?.trim() || undefined,
+    limit: query.limit,
+    cursor: query.cursor,
+  };
+}
+
+export function listCallbackDeliveries(
+  query: CallbackDeliveryListQuery = {},
+): Promise<CallbackDeliveryListResponse> {
+  return apiFetch<CallbackDeliveryListResponse>('/v1/callback-deliveries', {
+    auth: 'tenant',
+    query: callbackDeliveryQuery(query),
+  });
+}
+
+export function redriveCallbackDelivery(id: string): Promise<CallbackDeliveryResponse> {
+  return apiFetch<CallbackDeliveryResponse>(
+    `/v1/callback-deliveries/${encodeURIComponent(id)}/redrive`,
+    { method: 'POST', auth: 'tenant' },
+  );
+}
+
+export function listAdminCallbackDeliveries(
+  tenantId: string,
+  query: CallbackDeliveryListQuery = {},
+): Promise<CallbackDeliveryListResponse> {
+  return apiFetch<CallbackDeliveryListResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/callback-deliveries`,
+    { auth: 'admin', query: callbackDeliveryQuery(query) },
+  );
+}
+
+export function redriveAdminCallbackDelivery(
+  tenantId: string,
+  id: string,
+): Promise<CallbackDeliveryResponse> {
+  return apiFetch<CallbackDeliveryResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/callback-deliveries/${encodeURIComponent(id)}/redrive`,
+    { method: 'POST', auth: 'admin' },
   );
 }

@@ -20,6 +20,14 @@ import (
 // does not byte-match an enabled endpoint in the tenant/agent scope.
 var ErrCallbackEndpointNotRegistered = errors.New("callback endpoint not registered")
 
+// Redrive conflict errors (docs/callbacks.md §6.3). Unknown or cross-tenant
+// deliveries surface as pgx.ErrNoRows (404).
+var (
+	ErrCallbackDeliveryNotDead  = errors.New("callback delivery is not dead")
+	ErrCallbackEndpointDisabled = errors.New("callback endpoint is disabled")
+	ErrCallbackEndpointDeleted  = errors.New("callback endpoint is deleted")
+)
+
 func callbackEndpointFromDB(row db.VelaCallbackEndpoint) domain.CallbackEndpoint {
 	endpoint := domain.CallbackEndpoint{
 		ID: row.ID, TenantID: row.TenantID, URL: row.URL, Enabled: row.Enabled,
@@ -563,4 +571,118 @@ func (s *Store) CountPendingCallbackDeliveries(ctx context.Context) (int, error)
 		return 0, fmt.Errorf("count pending callback deliveries: %w", err)
 	}
 	return int(count), nil
+}
+
+func callbackDeliverySummaryFromDB(row db.VelaCallbackDelivery) domain.CallbackDeliverySummary {
+	summary := domain.CallbackDeliverySummary{
+		ID: row.ID, RequestID: row.RequestID, Event: row.Event,
+		Status: row.Status, Attempts: int(row.Attempts),
+	}
+	if row.EndpointID.Valid {
+		value := row.EndpointID.UUID
+		summary.EndpointID = &value
+	}
+	if row.LastError.Valid {
+		value := row.LastError.String
+		summary.LastError = &value
+	}
+	if row.LastStatusCode.Valid {
+		value := int(row.LastStatusCode.Int32)
+		summary.LastStatusCode = &value
+	}
+	if row.CreatedAt.Valid {
+		summary.CreatedAt = row.CreatedAt.Time
+	}
+	if row.DeliveredAt.Valid {
+		value := row.DeliveredAt.Time
+		summary.DeliveredAt = &value
+	}
+	if row.DeadAt.Valid {
+		value := row.DeadAt.Time
+		summary.DeadAt = &value
+	}
+	return summary
+}
+
+// ListCallbackDeliveries returns tenant-scoped safe delivery rows ordered by
+// createdAt DESC, id DESC using the same keyset cursor as §5 Pagination. The
+// payload column is never selected.
+func (s *Store) ListCallbackDeliveries(ctx context.Context, tenantID string,
+	filter domain.CallbackDeliveryFilter, limit int) ([]domain.CallbackDeliverySummary, error) {
+	params := db.ListCallbackDeliveriesParams{
+		TenantID: tenantID, LimitCount: int32(limit),
+	}
+	if filter.Status != nil {
+		params.Status = pgtype.Text{String: *filter.Status, Valid: true}
+	}
+	if filter.RequestID != nil {
+		params.RequestID = uuid.NullUUID{UUID: *filter.RequestID, Valid: true}
+	}
+	if filter.EndpointID != nil {
+		params.EndpointID = uuid.NullUUID{UUID: *filter.EndpointID, Valid: true}
+	}
+	if filter.Event != nil {
+		params.Event = pgtype.Text{String: *filter.Event, Valid: true}
+	}
+	if filter.CursorTime != nil {
+		params.CursorCreatedAt = pgtype.Timestamptz{Time: *filter.CursorTime, Valid: true}
+	}
+	if filter.CursorID != nil {
+		params.CursorID = uuid.NullUUID{UUID: *filter.CursorID, Valid: true}
+	}
+	rows, err := s.queries.ListCallbackDeliveries(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("list callback deliveries: %w", err)
+	}
+	items := make([]domain.CallbackDeliverySummary, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, callbackDeliverySummaryFromDB(row))
+	}
+	return items, nil
+}
+
+// RedriveCallbackDelivery resets one dead delivery to pending under a row lock
+// so concurrent redrives have exactly one winner. It keeps the same delivery
+// id/payload (receiver dedupe remains valid) and rejects disabled/deleted
+// endpoints with a conflict. Terminal timestamps and stale outcome fields are
+// cleared so the pending row is clean before the worker retries it.
+func (s *Store) RedriveCallbackDelivery(ctx context.Context, tenantID string, id uuid.UUID) (domain.CallbackDeliverySummary, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.CallbackDeliverySummary{}, fmt.Errorf("begin redrive callback delivery transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.GetCallbackDeliveryForRedrive(ctx, db.GetCallbackDeliveryForRedriveParams{
+		TenantID: tenantID, DeliveryID: id,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CallbackDeliverySummary{}, err
+		}
+		return domain.CallbackDeliverySummary{}, fmt.Errorf("load callback delivery %s for redrive: %w", id, err)
+	}
+	summary := callbackDeliverySummaryFromDB(row.VelaCallbackDelivery)
+	if row.Status != "dead" {
+		return summary, ErrCallbackDeliveryNotDead
+	}
+	if !row.EndpointExists {
+		return summary, ErrCallbackEndpointDeleted
+	}
+	if !row.EndpointEnabled {
+		return summary, ErrCallbackEndpointDisabled
+	}
+	updated, err := q.RedriveCallbackDelivery(ctx, db.RedriveCallbackDeliveryParams{
+		TenantID: tenantID, DeliveryID: id,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return summary, ErrCallbackDeliveryNotDead
+	}
+	if err != nil {
+		return domain.CallbackDeliverySummary{}, fmt.Errorf("redrive callback delivery %s: %w", id, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CallbackDeliverySummary{}, fmt.Errorf("commit redrive callback delivery %s: %w", id, err)
+	}
+	return callbackDeliverySummaryFromDB(updated), nil
 }

@@ -32,6 +32,7 @@ import {
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
+import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -514,6 +515,8 @@ export function RequestDetailPage() {
           </CardContent>
         </Card>
       )}
+
+      {request && <CallbackDeliveriesPanel requestId={request.id} />}
 
       {request && <ToolCallsPanel requestId={request.id} />}
     </div>

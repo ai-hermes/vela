@@ -411,3 +411,56 @@ export const AGGREGATE_ID_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 export function isValidAggregateId(value: string): boolean {
   return AGGREGATE_ID_PATTERN.test(value);
 }
+
+
+export type CallbackDeliveryStatus = 'pending' | 'delivering' | 'delivered' | 'dead';
+export type CallbackDeliveryEvent =
+  | 'request.completed'
+  | 'request.failed'
+  | 'request.waiting';
+
+/** Safe callback delivery record (docs/callbacks.md §6.3); never includes payload. */
+export interface CallbackDelivery {
+  id: string;
+  endpointId: string | null;
+  requestId: string;
+  event: CallbackDeliveryEvent;
+  status: CallbackDeliveryStatus;
+  attempts: number;
+  lastError: string | null;
+  lastStatusCode: number | null;
+  createdAt: string;
+  deliveredAt: string | null;
+  deadAt: string | null;
+}
+
+export interface CallbackDeliveryListQuery {
+  status?: CallbackDeliveryStatus | '';
+  event?: CallbackDeliveryEvent | '';
+  requestId?: string;
+  endpointId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface CallbackDeliveryListResponse {
+  items: CallbackDelivery[];
+  nextCursor: string | null;
+}
+
+export interface CallbackDeliveryResponse {
+  delivery: CallbackDelivery;
+}
+
+export const CALLBACK_DELIVERY_STATUSES: CallbackDeliveryStatus[] = [
+  'pending',
+  'delivering',
+  'delivered',
+  'dead',
+];
+
+export const CALLBACK_DELIVERY_EVENTS: CallbackDeliveryEvent[] = [
+  'request.completed',
+  'request.failed',
+  'request.waiting',
+];

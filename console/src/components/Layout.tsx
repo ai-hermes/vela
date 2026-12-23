@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { Bot, FlaskConical, KeyRound, ListChecks, ShieldCheck } from 'lucide-react';
+import { Bot, FlaskConical, KeyRound, ListChecks, Send, ShieldCheck } from 'lucide-react';
 import { ApiError } from '../api/client';
 import type { LogoutScope } from '../api/types';
 import { useAuthStore } from '../stores/auth';
@@ -11,6 +11,7 @@ import { Input } from './ui/input';
 const NAV_ITEMS = [
   { to: '/', label: 'Playground', icon: FlaskConical, end: true },
   { to: '/requests', label: 'Requests', icon: ListChecks, end: false },
+  { to: '/callback-dead-letters', label: '回调死信', icon: Send, end: false },
   { to: '/agents', label: 'Agents', icon: Bot, end: false },
   { to: '/admin', label: 'Admin', icon: ShieldCheck, end: false },
 ];

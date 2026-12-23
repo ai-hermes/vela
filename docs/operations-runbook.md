@@ -477,7 +477,7 @@ curl -sS http://127.0.0.1:9090/-/healthy
 # targets：vela-api 应为 up；vela-workers 应有 dispatcher/reconciler/relay 的 pod target 且 up
 curl -sS 'http://127.0.0.1:9090/api/v1/targets?state=active' | python3 -m json.tool | less
 
-# 规则与告警状态：应出现 group "vela" 及 14 条规则
+# 规则与告警状态：应出现 group "vela" 及 16 条规则
 curl -sS http://127.0.0.1:9090/api/v1/rules | python3 -m json.tool | less
 curl -sS http://127.0.0.1:9090/api/v1/alerts | python3 -m json.tool | less
 ```
@@ -513,11 +513,13 @@ curl -sS 'http://127.0.0.1:9090/api/v1/label/__name__/values' |
 | `VelaAggregateResetFailed` | `increase(vela_aggregate_reset_total{outcome="failed"}[10m]) > 0` | warning | 手动 reset 失败 |
 | `VelaDispatchFailures` | `sum by (reason)(increase(vela_dispatch_failures_total[10m])) > 0` | warning | dispatcher 派发失败（resolve/ready/admission/resume/other） |
 | `VelaDispatchDeferred` | `sum by (reason)(increase(vela_dispatch_deferred_total[10m])) > 0` | info | 失败后进入 backoff 重试；持续出现需排查 |
+| `VelaCallbackOutboxPendingGrowth` | `sum(vela_callback_outbox_pending) > 100` 且 30m 增长 > 20%（for 15m） | warning | 回调 outbox 待投递积压持续增长；见 §7 回调投递与死信处置 |
+| `VelaCallbackDeadDeliveries` | `increase(vela_callback_dead_total[15m]) > 5` | warning | 15m 内进入死信的回调超过 5 条；按 `lastError` 与 endpoint 状态排查后从 API/Console 重投 |
 | `VelaHTTP5xxRate` | 5xx 比例 > 5%（5m，for 5m） | critical | API 5xx 比例过高 |
 | `VelaTargetDown` | `up{job=~"vela-api\|vela-workers"} == 0` for 2m | critical | Prometheus 抓不到 API/worker target |
 
 验证规则已加载且无语法错误：`/api/v1/rules` 中 group `vela` 下应可见上述
-14 条规则（`health: ok`）。若想本地校验配置/规则，可在有 promtool 的环境执行
+16 条规则（`health: ok`）。若想本地校验配置/规则，可在有 promtool 的环境执行
 `promtool check config /etc/prometheus/prometheus.yml` 与
 `promtool check rules /etc/prometheus/rules/vela-alerts.yml`（容器内或本地均可；
 本仓库清单已通过 YAML 语法检查与 PromQL 人工核对）。
@@ -536,6 +538,22 @@ curl -sS 'http://127.0.0.1:9090/api/v1/label/__name__/values' |
 - 指标名与 `docs/observability.md` 一致（`vela_http_requests_total`、
   `vela_http_request_duration_seconds_bucket`、`vela_sse_connections_active`、
   `vela_dispatch_*`、`vela_provision_*`、`vela_aggregate_*` 等）。
+
+### 3.5 回调投递指标
+
+`reconciler` 进程内的回调投递器暴露以下低基数指标（`docs/callbacks.md` §7）：
+
+| 指标 | 类型 / 标签 | 含义 |
+| --- | --- | --- |
+| `vela_callback_deliveries_total{event,outcome}` | counter；`event`=`request.completed\|request.failed\|request.waiting`，`outcome`=`delivered\|retry\|dead` | 每次投递结果计数（成功、进入重试、进入死信） |
+| `vela_callback_delivery_duration_seconds` | histogram | 单次投递耗时（含网络等待，不含排队等待） |
+| `vela_callback_outbox_pending` | gauge | 当前 `pending`/`delivering` 行数（每轮投递后刷新） |
+| `vela_callback_dead_total` | counter | 进入 `dead` 的累计次数（重投成功后再次死信会再次累加） |
+
+`last_error` 只记录低基数代码：`timeout`、`network`、`blocked`、`http_status`、
+`secret_unavailable`、`endpoint_disabled`、`endpoint_deleted`、`gone`；不会记录
+响应体、payload、endpoint URL 或 secret。`dead` 行保留 30 天、`delivered` 行保留
+7 天，由 reconciler 清理任务周期删除；过期前可在 API/Console 查看或重投。
 
 ---
 
@@ -842,12 +860,94 @@ for l in sys.stdin:
 # 注意：日志中绝不包含 token/key/密码/cookie；不要打印/粘贴敏感行。
 ```
 
+### 7.1 回调投递与死信处置
+
+适用告警：`VelaCallbackOutboxPendingGrowth`（outbox pending 持续增长）、
+`VelaCallbackDeadDeliveries`（dead 速率异常）。先看指标与审计日志，再决定是否
+修复 endpoint 或重投；回调失败不会改变请求终态，但接收方可能收不到通知。
+
+安全与签名要点：
+
+- 投递 secret 用 Policy Hook 的密钥环加密存储（
+  `CONTROL_POLICY_SECRET_KEY[_PREVIOUS/_VERSION]`），API/Console/日志永不返回
+  明文 secret、密文或 payload；查询投递记录时也只返回安全字段（无 payload、
+  无 endpoint URL）。
+- 缺少/错误密钥时已有 endpoint 的投递以 `last_error=secret_unavailable` 失败并
+  按退避重试，最终进死信；修复密钥配置（必要时滚动重启 API/worker）后重投。
+- 轮换 secret 用 admin `PATCH /admin/v1/tenants/:tenantId/callback-endpoints/:id`
+  传新的 `secret`（不传则保留）。接收方校验 `X-Vela-Signature:
+  v1=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>`，拒绝
+  `|now - X-Vela-Timestamp| > 300s`；投递至少一次，可能重复/乱序，必须以
+  `X-Vela-Delivery-Id` 幂等（重投保持同一 delivery id）并以
+  `occurredAt`/`GET /v1/requests/:id` 为准。
+- 出站只允许 https，建连时做 IP 校验（`blocked` 表示被 netguard 拦截）；内网
+  endpoint 需加入 `CONTROL_CALLBACK_ALLOWLIST`，不要为排障关闭校验或记录原始
+  payload。日志只含 tenant/request/delivery/event/lastError 等低基数标识。
+
+排查与重投：
+
+```bash
+# 1) 看指标（通过 Prometheus port-forward 后；或直接 kubectl port-forward 9090）
+curl -sS 'http://127.0.0.1:9090/api/v1/query' \
+  --data-urlencode 'query=sum(vela_callback_outbox_pending)'
+curl -sS 'http://127.0.0.1:9090/api/v1/query' \
+  --data-urlencode 'query=sum by (event,outcome) (increase(vela_callback_deliveries_total[15m]))'
+curl -sS 'http://127.0.0.1:9090/api/v1/query' \
+  --data-urlencode 'query=sum by (event) (increase(vela_callback_dead_total[15m]))'
+
+# 2) 租户 API 查看投递/死信（tenant key 或用 Console 会话；分页支持 status/event/requestId/endpointId）
+curl -sS -H "Authorization: Bearer $TENANT_API_KEY" \
+  "https://<vela-host>/v1/callback-deliveries?status=dead&limit=50"
+curl -sS -H "Authorization: Bearer $TENANT_API_KEY" \
+  "https://<vela-host>/v1/callback-deliveries?requestId=<request-uuid>"
+
+# 3) admin API 查看指定租户（admin token 或 admin 会话）
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "https://<vela-host>/admin/v1/tenants/<tenantId>/callback-deliveries?status=dead&limit=50"
+
+# 4) 修复原因后重投单条 dead 记录（保持同一 delivery id；仅 dead 可重投）
+curl -sS -X POST -H "Authorization: Bearer $TENANT_API_KEY" \
+  "https://<vela-host>/v1/callback-deliveries/<delivery-id>/redrive"
+curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "https://<vela-host>/admin/v1/tenants/<tenantId>/callback-deliveries/<delivery-id>/redrive"
+```
+
+Console 操作：请求详情页显示该请求的回调投递记录；左侧「回调死信」页可按
+status/event/requestId/endpointId 过滤、分页浏览并对 `dead` 记录确认后重投。
+Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 admin 时可在
+「回调死信」页输入 `tenantId` 走 admin API。
+
+常见错误与处置：
+
+- **`last_error=http_status` / `gone`**：接收方返回非 2xx 或 410 Gone（410 立即
+  死信）。确认接收方健康/URL 后重投；410 需先让接收方恢复接收或登记新 endpoint。
+- **`last_error=blocked` / `timeout` / `network`**：检查 DNS/TLS/网络连通性、
+  `CONTROL_CALLBACK_ALLOWLIST` 与 `CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY`；
+  确认 receiver 可达且未重定向（3xx 视为失败），再重投。
+- **`last_error=secret_unavailable`**：修复
+  `CONTROL_POLICY_SECRET_KEY[_PREVIOUS/_VERSION]` 并确认 API/worker 已加载；
+  已有 endpoint 重投前可先 `POST .../callback-endpoints/:id/test` 验证签名。
+- **重投返回 `409 callback delivery is not dead`**：记录已处于
+  `pending/delivering/delivered`（可能被其他操作重投或正在重试），刷新列表确认
+  即可；并发重投只有一个请求成功。
+- **重投返回 `409 callback endpoint is disabled`**：admin `PATCH` 将 endpoint
+  `enabled` 设为 `true` 后再重投。
+- **重投返回 `409 callback endpoint is deleted`**：endpoint 删除时
+  `callback_deliveries.endpoint_id` 已被置空（`ON DELETE SET NULL`），该
+  delivery 不能直接重投；需要重新登记 endpoint 并让后续请求/事件产生新投递，
+  旧 dead 行按 30 天保留期清理。
+- **重投返回 `404`**：确认 delivery id 与租户匹配（跨租户/不存在统一 404）。
+- **审计**：成功/失败都会记录 `callback.redrive`（`tenant_id`、`actor`、
+  `delivery_id`、`request_id`，失败时附 `reason`/`error`）；审计与日志不包含
+  payload、secret、endpoint URL 或响应体。
+
 | 故障 | 指标 / 告警 | 审计日志 / 日志字段 | 处理步骤 |
 | --- | --- | --- | --- |
 | **Capacity exhausted**（dedicated actor 容量不足） | 告警 `VelaProvisionCapacityExhausted`；指标 `vela_provision_total{outcome="capacity"}`；API 返回 `503 {"error":"dedicated actor provisioning is unavailable"}`（不写 request 行，可幂等重试） | `audit_event=aggregate.capacity_exhausted`，`audit_result=failure`，字段 `tenant_id`/`agent_id`/`aggregate_id`/`actor_name`/`reason`；另有结构化 `capacity_exhausted` 日志 | 确认 WorkerPool 容量与 Worker 数量：`kubectl --context kind-substrate -n vela-runtime get workerpool runtime -o wide`；按需扩容 `kubectl --context kind-substrate -n vela-runtime patch workerpool runtime --type=merge -p '{"spec":{"replicas":<目标数>}}'`（一个 1000m worker 约对应 1 个 Actor）；确认 worker 就绪后客户端重试同一 `requestId`；检查是否接近容量上限或存在大量活跃 aggregate |
 | **Quota exceeded**（per-agent aggregate 上限） | 告警 `VelaProvisionQuotaExceeded`；`vela_provision_total{outcome="quota"}`；503 `reason=quota_exceeded` | `audit_event=aggregate.quota_exceeded`，`audit_result=denied`，字段 `max_aggregates_per_agent`/`reason` | 确认该租户/Agent 的 aggregate 数量是否合理；可通过 admin API retire/reset 空闲 aggregate（`POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire|reset`）；或提高 `control-plane-config` 的 `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT` 后滚动重启 API/reconciler（注意 env 来自 ConfigMap，需重启 Pod） |
 | **Actor lost / UID drift** | 告警 `VelaActorLost`；`vela_aggregate_lost_total{reason="not_found"|"uid_drift"}`；旧 binding 的 queued/admitted 请求失败（reason `actor_lost` / `actor_uid_drift`） | `audit_event=aggregate.actor_lost` / `aggregate.uid_drift`，`audit_result=failure`，字段 `tenant_id`/`agent_id`/`aggregate_id`/`actor_name`/`binding_id`/`reason` | 确认 ate-api 中 Actor 是否存在/UID 是否变化（`kubectl-ate ... get actor <name> -a vela-runtime`）；reconciler 已把 binding 标 failed，后续自动重试会用**同名**重建 Actor（复用 pi-durable harness 状态）并生成新 binding；若 Actor 被外部重建/删除导致 UID 变化，按既有流程等待重建并让客户端重试；如 harness 状态脏需要干净 harness，使用 admin `reset`（generation+1、新 actor 名）而非手工删库；反复发生需排查 WorkerPool/ate-api 稳定性 |
 | **Dispatch failures / deferred** | 告警 `VelaDispatchFailures`/`VelaDispatchDeferred`；`vela_dispatch_failures_total{reason}`、`vela_dispatch_deferred_total{reason}`（`resolve`/`ready`/`admission`/`resume`/`other`）；请求 `lastError` 最终 `dispatch failed after N attempts...` | dispatcher 日志（含 tenant/request/binding 相关错误摘要，不含 payload）；API 审计可能见 agent/auth 错误 | 按 reason 排查：`resolve` 查绑定/路由/profile；`ready`/`admission` 查 Actor 健康与 ate-api 可达性（`kubectl -n ate-system get pods`、`kubectl-ate get actor`）；`resume` 查 suspended aggregate 与容量；`other` 查 DB/持久化。检查 Redis 流与 dispatcher 日志；必要时重启异常 dispatcher Pod；等待 backoff 自动重试，超过 `CONTROL_DISPATCH_MAX_ATTEMPTS` 的请求需客户端重新发起 |
+| **回调 outbox 积压 / 死信增长** | 告警 `VelaCallbackOutboxPendingGrowth`、`VelaCallbackDeadDeliveries`；`vela_callback_outbox_pending`、`vela_callback_deliveries_total{event,outcome}`、`vela_callback_dead_total` | `callback.redrive`（tenant/actor/delivery/request）；reconciler 日志含 tenant/request/delivery/event 与低基数 `last_error`（无 payload/secret/URL） | 按 §7.1 查看 pending/dead 列表与 `lastError`：先修复 endpoint 状态/密钥/接收方与网络，再通过租户或 admin API/Console 重投 dead；`409 endpoint disabled/deleted` 或 `not dead` 按 §7.1 处理；不要把 payload 或 secret 打进日志/工单 |
 | **Target down（监控抓取失败）** | 告警 `VelaTargetDown`；`up{job=~"vela-api|vela-workers"} == 0` | Prometheus 日志；Pod 状态/事件 | 检查 target pod 是否 Running/Ready、`/metrics` 是否可访问（`kubectl port-forward` 或 job 配置）；确认 `CONTROL_METRICS_ENABLED` 非 false、`CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`、容器端口 9090；确认 `control-plane.yaml` 的 9090 NetworkPolicy 已改为允许 `vela-monitoring`（apply 最新清单）；确认 Prometheus ClusterRole 可 list/watch pods、ServiceAccount 绑定正确；`vela-api`/`vela-workers` 都是 pod SD，检查 pod label 与 9090 容器端口（不是 Service 静态 target） |
 | **HTTP 5xx 比例高** | 告警 `VelaHTTP5xxRate`；`vela_http_requests_total{status=~"5.."}` / 总请求 | API 日志（JSON）、审计 `auth.denied`（401 不计入 5xx）；503 多来自 provisioning capacity/quota | 检查 control-plane-api Pod 状态、PostgreSQL/Redis 连接、`/readyz`；看 4xx/5xx 按 route 分布（Grafana/`/metrics`）；若集中在 provisioning，按 capacity/quota 处理；确认不是配置/迁移版本不匹配 |
 | **Suspend / Egress / Delete / Reset 失败** | `VelaAggregateSuspendFailed`、`VelaEgressUpdateFailed`、`VelaAggregateDeleteFailed`、`VelaAggregateResetFailed`；对应 `vela_aggregate_*_total{outcome="failed"}`（busy 是正常跳过，不告警） | `audit_event=aggregate.suspend` / `aggregate.egress_update` / `aggregate.delete` / `aggregate.reset`，`audit_result=success|busy|failed`，带 `error` 摘要 | `suspend/egress` 失败下轮 reconciler 会重试；`delete` 失败会保持 `deleting` 由下一 tick 补偿（查 ate-api 可达性与 `DeleteActor` 错误）；`reset` 失败检查 409（有 in-flight 请求）或 ate-api。确认 ate-api `PermissionDenied` 时检查 `vela-runtime` atespace 的 AccessPolicy 是否仍授予 control-plane Pod identity `editor` |
