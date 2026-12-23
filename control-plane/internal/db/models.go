@@ -114,6 +114,9 @@ type VelaAgentRequest struct {
 	CancelNextAttemptAt   pgtype.Timestamptz      `json:"cancel_next_attempt_at"`
 	CancelClaimGen        int64                   `json:"cancel_claim_gen"`
 	CancelAcceptedAt      pgtype.Timestamptz      `json:"cancel_accepted_at"`
+	BudgetTokens          pgtype.Int8             `json:"budget_tokens"`
+	BudgetDeadlineAt      pgtype.Timestamptz      `json:"budget_deadline_at"`
+	Artifacts             []byte                  `json:"artifacts"`
 }
 
 type VelaRequestWait struct {

@@ -124,7 +124,8 @@ item so a slow item cannot expire later items' leases.
 | `CONTROL_SUBAGENT_MAX_DEPTH` | `5` | Max subagent call depth (`call_depth` of root is 0) |
 | `CONTROL_SUBAGENT_MAX_FANOUT` | `8` | Max non-terminal (`queued`/`admitted`) subagent children per parent request |
 | `CONTROL_SUBAGENT_MAX_CALLS` | `32` | Max total `origin='subagent'` requests per call tree (`root_request_id`) |
-| `CONTROL_SUBAGENT_MAX_DURATION` | `1h` | Wall-clock call-tree budget anchored at the root request `created_at` |
+| `CONTROL_SUBAGENT_MAX_DURATION` | `1h` | Wall-clock call-tree budget: root requests start at `created_at + max`, children inherit the absolute `budget_deadline_at` |
+| `CONTROL_SUBAGENT_MAX_TOKENS` | `1000000` | Token budget per call tree: root requests start at this value in `budget_tokens`, children inherit the parent's remaining budget and child usage is subtracted on settlement |
 
 Decision notes: `/input` target-missing 404 (`pending input not found`) clears
 the wait without canceling the request; submission-missing 404 is permanent
@@ -137,19 +138,32 @@ Metrics: `vela_wait_delivery_total{result}`, `vela_wait_timeouts_total`,
 `vela_wait_cancel_total{result}`, `vela_subagent_dispatch_total{result}`.
 
 Subagent orchestration (`subagent_call` / `call_agent`, waits design §5.2) is
-dispatched in the same transaction that opens the wait. The alias is resolved
-against the calling Agent's **active** `AgentConfigRevision` alias table only;
-validation failures resolve the wait immediately as `error` (`invalid_arguments`,
-`forbidden`, `cycle`, `depth_exceeded`, `budget_exceeded`, `unavailable`) and
-never create a child request. Valid calls insert a child request
-(`origin='subagent'`, `parent_wait_id`, `parent_request_id`, `root_request_id`,
-`call_depth`, `call_path`, inherited `aggregateId`, `request_id="sub:"+waitId`
-with random-suffix retry on collision) plus an outbox event, so the child uses
-the normal Relay/Dispatcher, reconciler, wait, API and cancellation paths. The
-call-tree depth/fanout/total-calls/duration limits are inherited through the
-existing immutable call-tree columns and the root request `created_at` (no new
-migration or budget column). Audits are safe (`request.subagent.dispatch` +
-`request.input`, identifiers only; no prompt/arguments).
+dispatched in the same transaction that opens the wait. Wait ids are ordinary
+DB-generated UUIDs; repeated observations remain idempotent through the
+`(request_uuid, pending_id)` and `parent_wait_id` unique constraints, and
+reusing an existing child by `parent_wait_id` validates tenant, parent, root,
+agent, depth, call path and origin before reuse. The alias is resolved against
+the calling Agent's **active** `AgentConfigRevision` alias table only; the only
+rejection codes are `forbidden` (also used for malformed `call_agent`
+arguments, invalid/unknown aliases and unavailable/disabled targets/bindings),
+`cycle`, `depth_exceeded` and `budget_exceeded`. Rejections resolve the wait
+immediately as `error` and never create a child request; internal DB errors
+fail the observation so the reconciler retries instead of resolving an error.
+Valid calls insert a child request (`origin='subagent'`, `parent_wait_id`,
+`parent_request_id`, `root_request_id`, `call_depth`, `call_path`, inherited
+`aggregateId`, `request_id="sub:"+waitId` with random-suffix retry only on the
+`requests_agent_key` collision) plus an outbox event, so the child uses the
+normal Relay/Dispatcher, reconciler, wait, API and cancellation paths.
+Migration `020` adds `budget_tokens`, `budget_deadline_at` and `artifacts` to
+`agent_requests`: roots start at the configured token/duration budgets,
+children inherit the parent's remaining token budget and absolute deadline,
+and terminal child usage/deadline is enforced with `budget_exceeded` while
+subtracting reported token usage from the parent's remaining budget. Normalized
+`call_agent` `artifacts` are stored on the child request and appended to its
+prompt as a model-visible `\n\n[vela:artifacts]\n<json-array>` block. Audits
+are safe (`request.subagent.dispatch` + `request.input`, identifiers only; no
+prompt/arguments) and only emitted as successful after the wait resolution
+commits.
 
 ## Presigned artifacts (v2 batch 5.3)
 

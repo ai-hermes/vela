@@ -76,6 +76,7 @@ type Config struct {
 	SubagentMaxFanout   int
 	SubagentMaxCalls    int
 	SubagentMaxDuration time.Duration
+	SubagentMaxTokens   int64
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
@@ -398,14 +399,22 @@ func Load() (Config, error) {
 			cfg.ArtifactKeys = keyRing
 		}
 	}
-	subagentLimits, err := domain.SubagentLimitsFromEnv()
-	if err != nil {
+	subagentDefaults := domain.DefaultSubagentLimits()
+	if cfg.SubagentMaxDepth, err = positiveInt("CONTROL_SUBAGENT_MAX_DEPTH", subagentDefaults.MaxDepth); err != nil {
 		return Config{}, err
 	}
-	cfg.SubagentMaxDepth = subagentLimits.MaxDepth
-	cfg.SubagentMaxFanout = subagentLimits.MaxFanout
-	cfg.SubagentMaxCalls = subagentLimits.MaxCalls
-	cfg.SubagentMaxDuration = subagentLimits.MaxDuration
+	if cfg.SubagentMaxFanout, err = positiveInt("CONTROL_SUBAGENT_MAX_FANOUT", subagentDefaults.MaxFanout); err != nil {
+		return Config{}, err
+	}
+	if cfg.SubagentMaxCalls, err = positiveInt("CONTROL_SUBAGENT_MAX_CALLS", subagentDefaults.MaxCalls); err != nil {
+		return Config{}, err
+	}
+	if cfg.SubagentMaxDuration, err = positiveDuration("CONTROL_SUBAGENT_MAX_DURATION", subagentDefaults.MaxDuration); err != nil {
+		return Config{}, err
+	}
+	if cfg.SubagentMaxTokens, err = positiveInt64("CONTROL_SUBAGENT_MAX_TOKENS", subagentDefaults.MaxTokens); err != nil {
+		return Config{}, err
+	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
 		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")
 	}
@@ -568,6 +577,18 @@ func positiveInt64(name string, fallback int64) (int64, error) {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
 	}
 	return parsed, nil
+}
+
+// SubagentLimits returns the validated subagent call-tree limits for
+// injection into the store/worker paths (no transaction-time env reads).
+func (c Config) SubagentLimits() domain.SubagentLimits {
+	return domain.SubagentLimits{
+		MaxDepth:    c.SubagentMaxDepth,
+		MaxFanout:   c.SubagentMaxFanout,
+		MaxCalls:    c.SubagentMaxCalls,
+		MaxDuration: c.SubagentMaxDuration,
+		MaxTokens:   c.SubagentMaxTokens,
+	}
 }
 
 // APIMetricsDisabled reports whether the API listener must answer 404 for

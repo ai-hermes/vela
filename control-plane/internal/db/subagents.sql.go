@@ -12,7 +12,8 @@ import (
 
 const getSubagentParentContext = `-- name: GetSubagentParentContext :one
 SELECT p.id, p.tenant_id, p.agent_id, p.aggregate_id, p.call_depth,
-       p.root_request_id, p.created_at,
+       p.call_path, p.root_request_id, p.created_at,
+       p.budget_tokens, p.budget_deadline_at,
        COALESCE(root.created_at, p.created_at) AS root_created_at
 FROM vela.agent_requests p
 LEFT JOIN vela.agent_requests root
@@ -26,14 +27,17 @@ type GetSubagentParentContextParams struct {
 }
 
 type GetSubagentParentContextRow struct {
-	ID            uuid.UUID          `json:"id"`
-	TenantID      string             `json:"tenant_id"`
-	AgentID       uuid.UUID          `json:"agent_id"`
-	AggregateID   string             `json:"aggregate_id"`
-	CallDepth     int32              `json:"call_depth"`
-	RootRequestID uuid.NullUUID      `json:"root_request_id"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	RootCreatedAt pgtype.Timestamptz `json:"root_created_at"`
+	ID               uuid.UUID               `json:"id"`
+	TenantID         string                  `json:"tenant_id"`
+	AgentID          uuid.UUID               `json:"agent_id"`
+	AggregateID      string                  `json:"aggregate_id"`
+	CallDepth        int32                   `json:"call_depth"`
+	CallPath         pgtype.Array[uuid.UUID] `json:"call_path"`
+	RootRequestID    uuid.NullUUID           `json:"root_request_id"`
+	CreatedAt        pgtype.Timestamptz      `json:"created_at"`
+	BudgetTokens     pgtype.Int8             `json:"budget_tokens"`
+	BudgetDeadlineAt pgtype.Timestamptz      `json:"budget_deadline_at"`
+	RootCreatedAt    pgtype.Timestamptz      `json:"root_created_at"`
 }
 
 func (q *Queries) GetSubagentParentContext(ctx context.Context, arg GetSubagentParentContextParams) (GetSubagentParentContextRow, error) {
@@ -45,8 +49,11 @@ func (q *Queries) GetSubagentParentContext(ctx context.Context, arg GetSubagentP
 		&i.AgentID,
 		&i.AggregateID,
 		&i.CallDepth,
+		&i.CallPath,
 		&i.RootRequestID,
 		&i.CreatedAt,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
 		&i.RootCreatedAt,
 	)
 	return i, err
@@ -119,15 +126,14 @@ func (q *Queries) LockSubagentBudget(ctx context.Context, tenantID string, rootR
 
 const openSubagentWait = `-- name: OpenSubagentWait :one
 INSERT INTO vela.request_waits
-    (id, tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
+    (tenant_id, agent_id, subject_type, request_uuid, submission_id, pending_id,
      kind, name, call_id, display, state, deadline_at)
-VALUES ($1, $2, $3, 'submission_input', $4, $5, $6, $7, $8, $9, $10, 'open', $11)
+VALUES ($1, $2, 'submission_input', $3, $4, $5, $6, $7, $8, $9, 'open', $10)
 ON CONFLICT (request_uuid, pending_id) WHERE subject_type = 'submission_input' DO NOTHING
 RETURNING id
 `
 
 type OpenSubagentWaitParams struct {
-	ID           uuid.UUID          `json:"id"`
 	TenantID     string             `json:"tenant_id"`
 	AgentID      uuid.UUID          `json:"agent_id"`
 	RequestUUID  uuid.UUID          `json:"request_uuid"`
@@ -142,7 +148,6 @@ type OpenSubagentWaitParams struct {
 
 func (q *Queries) OpenSubagentWait(ctx context.Context, arg OpenSubagentWaitParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, openSubagentWait,
-		arg.ID,
 		arg.TenantID,
 		arg.AgentID,
 		arg.RequestUUID,
@@ -163,28 +168,32 @@ const insertSubagentRequest = `-- name: InsertSubagentRequest :execrows
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
      agent_id, binding_id, status, origin, parent_request_id, root_request_id,
-     parent_wait_id, call_depth, call_path)
+     parent_wait_id, call_depth, call_path, budget_tokens, budget_deadline_at, artifacts)
 SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text,
        $8::uuid, $9::uuid, 'queued', 'subagent', $10::uuid, $11::uuid, $12::uuid,
-       parent.call_depth + 1, parent.call_path || ARRAY[parent.agent_id]::uuid[]
+       parent.call_depth + 1, parent.call_path || ARRAY[parent.agent_id]::uuid[],
+       $13::bigint, $14::timestamptz, $15::jsonb
 FROM vela.agent_requests parent
 WHERE parent.id = $10::uuid AND parent.tenant_id = $2::text
 ON CONFLICT (parent_wait_id) WHERE parent_wait_id IS NOT NULL DO NOTHING
 `
 
 type InsertSubagentRequestParams struct {
-	ID              uuid.UUID `json:"id"`
-	TenantID        string    `json:"tenant_id"`
-	HarnessID       string    `json:"harness_id"`
-	RequestID       string    `json:"request_id"`
-	AggregateID     string    `json:"aggregate_id"`
-	Prompt          string    `json:"prompt"`
-	PromptHash      string    `json:"prompt_hash"`
-	AgentID         uuid.UUID `json:"agent_id"`
-	BindingID       uuid.UUID `json:"binding_id"`
-	ParentRequestID uuid.UUID `json:"parent_request_id"`
-	RootRequestID   uuid.UUID `json:"root_request_id"`
-	ParentWaitID    uuid.UUID `json:"parent_wait_id"`
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	HarnessID        string             `json:"harness_id"`
+	RequestID        string             `json:"request_id"`
+	AggregateID      string             `json:"aggregate_id"`
+	Prompt           string             `json:"prompt"`
+	PromptHash       string             `json:"prompt_hash"`
+	AgentID          uuid.UUID          `json:"agent_id"`
+	BindingID        uuid.UUID          `json:"binding_id"`
+	ParentRequestID  uuid.UUID          `json:"parent_request_id"`
+	RootRequestID    uuid.UUID          `json:"root_request_id"`
+	ParentWaitID     uuid.UUID          `json:"parent_wait_id"`
+	BudgetTokens     int64              `json:"budget_tokens"`
+	BudgetDeadlineAt pgtype.Timestamptz `json:"budget_deadline_at"`
+	Artifacts        []byte             `json:"artifacts"`
 }
 
 func (q *Queries) InsertSubagentRequest(ctx context.Context, arg InsertSubagentRequestParams) (int64, error) {
@@ -201,6 +210,9 @@ func (q *Queries) InsertSubagentRequest(ctx context.Context, arg InsertSubagentR
 		arg.ParentRequestID,
 		arg.RootRequestID,
 		arg.ParentWaitID,
+		arg.BudgetTokens,
+		arg.BudgetDeadlineAt,
+		arg.Artifacts,
 	)
 	if err != nil {
 		return 0, err
@@ -210,24 +222,35 @@ func (q *Queries) InsertSubagentRequest(ctx context.Context, arg InsertSubagentR
 
 const getSubagentChildByParentWait = `-- name: GetSubagentChildByParentWait :one
 SELECT id, tenant_id, agent_id, request_id, parent_request_id, root_request_id,
-       parent_wait_id, call_depth
+       parent_wait_id, call_depth, call_path, origin, budget_tokens,
+       budget_deadline_at, artifacts
 FROM vela.agent_requests
-WHERE parent_wait_id = $1
+WHERE parent_wait_id = $1 AND tenant_id = $2
 `
 
-type GetSubagentChildByParentWaitRow struct {
-	ID              uuid.UUID     `json:"id"`
-	TenantID        string        `json:"tenant_id"`
-	AgentID         uuid.UUID     `json:"agent_id"`
-	RequestID       string        `json:"request_id"`
-	ParentRequestID uuid.NullUUID `json:"parent_request_id"`
-	RootRequestID   uuid.NullUUID `json:"root_request_id"`
-	ParentWaitID    uuid.NullUUID `json:"parent_wait_id"`
-	CallDepth       int32         `json:"call_depth"`
+type GetSubagentChildByParentWaitParams struct {
+	ParentWaitID uuid.UUID `json:"parent_wait_id"`
+	TenantID     string    `json:"tenant_id"`
 }
 
-func (q *Queries) GetSubagentChildByParentWait(ctx context.Context, parentWaitID uuid.UUID) (GetSubagentChildByParentWaitRow, error) {
-	row := q.db.QueryRow(ctx, getSubagentChildByParentWait, parentWaitID)
+type GetSubagentChildByParentWaitRow struct {
+	ID               uuid.UUID               `json:"id"`
+	TenantID         string                  `json:"tenant_id"`
+	AgentID          uuid.UUID               `json:"agent_id"`
+	RequestID        string                  `json:"request_id"`
+	ParentRequestID  uuid.NullUUID           `json:"parent_request_id"`
+	RootRequestID    uuid.NullUUID           `json:"root_request_id"`
+	ParentWaitID     uuid.NullUUID           `json:"parent_wait_id"`
+	CallDepth        int32                   `json:"call_depth"`
+	CallPath         pgtype.Array[uuid.UUID] `json:"call_path"`
+	Origin           string                  `json:"origin"`
+	BudgetTokens     pgtype.Int8             `json:"budget_tokens"`
+	BudgetDeadlineAt pgtype.Timestamptz      `json:"budget_deadline_at"`
+	Artifacts        []byte                  `json:"artifacts"`
+}
+
+func (q *Queries) GetSubagentChildByParentWait(ctx context.Context, arg GetSubagentChildByParentWaitParams) (GetSubagentChildByParentWaitRow, error) {
+	row := q.db.QueryRow(ctx, getSubagentChildByParentWait, arg.ParentWaitID, arg.TenantID)
 	var i GetSubagentChildByParentWaitRow
 	err := row.Scan(
 		&i.ID,
@@ -238,6 +261,11 @@ func (q *Queries) GetSubagentChildByParentWait(ctx context.Context, parentWaitID
 		&i.RootRequestID,
 		&i.ParentWaitID,
 		&i.CallDepth,
+		&i.CallPath,
+		&i.Origin,
+		&i.BudgetTokens,
+		&i.BudgetDeadlineAt,
+		&i.Artifacts,
 	)
 	return i, err
 }
@@ -280,4 +308,23 @@ func (q *Queries) GetActiveAggregateBindingID(ctx context.Context, arg GetActive
 	var activeBindingID uuid.NullUUID
 	err := row.Scan(&activeBindingID)
 	return activeBindingID, err
+}
+
+const consumeSubagentBudget = `-- name: ConsumeSubagentBudget :execrows
+UPDATE vela.agent_requests
+SET budget_tokens = GREATEST(0, budget_tokens - $2::bigint)
+WHERE id = $1 AND budget_tokens IS NOT NULL
+`
+
+type ConsumeSubagentBudgetParams struct {
+	ID     uuid.UUID `json:"id"`
+	Tokens int64     `json:"tokens"`
+}
+
+func (q *Queries) ConsumeSubagentBudget(ctx context.Context, arg ConsumeSubagentBudgetParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeSubagentBudget, arg.ID, arg.Tokens)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

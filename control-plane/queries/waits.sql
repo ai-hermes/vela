@@ -1,7 +1,7 @@
 -- name: GetRequestForWaitUpdate :one
 SELECT id, tenant_id, agent_id, status, actor_submission_id, runtime_state, runtime_observed_at,
        cancel_requested_at, cancel_reason, cancel_attempts, cancel_claim_gen, cancel_accepted_at,
-       parent_request_id, parent_wait_id, last_error
+       parent_request_id, parent_wait_id, last_error, budget_tokens, budget_deadline_at
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;

@@ -139,11 +139,18 @@ Subagent children are ordinary requests exposed through the same endpoints: a
 `parentRequestId` set to the parent request, `aggregateId` inherited from the
 parent (Q4), `agentId` equal to the resolved alias target, and a display
 `requestId` of `sub:<parent wait id>` (a random `:<suffix>` is appended only if
-a tenant request already owns that id, Q10). The parent request reports
-`waiting:true` and its `pendingInputs[]` item carries `childRequestId` until
-the child settles and the control plane injects the child answer/error back
-into the parent runtime. Alias/cycle/depth/fanout/budget validation failures
-resolve that same wait as an error; they are not new tenant API responses.
+a tenant request already owns that id, Q10). Wait ids are DB-generated UUIDs
+and repeated observations remain idempotent. Child requests inherit the
+parent's remaining token budget and absolute deadline; normalized `artifacts`
+from `call_agent` are stored on the child request and appended to its prompt in
+a `[vela:artifacts]` block so the child receives the references. The parent
+request reports `waiting:true` and its `pendingInputs[]` item carries
+`childRequestId` until the child settles and the control plane injects the
+child answer/error back into the parent runtime. Alias/cycle/depth/fanout/budget
+validation failures resolve that same wait as an error using only `forbidden`,
+`cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments, invalid
+aliases and unavailable targets also map to `forbidden`); they are not new
+tenant API responses.
 
 ## 3. Derived fields
 

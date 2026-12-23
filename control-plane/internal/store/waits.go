@@ -117,10 +117,10 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			continue
 		}
 		if kind == "subagent_call" {
-			// Subagent waits use a deterministic id so a "sub:" request_id
-			// collision (Q10) is reproducible and the wait stays addressable.
+			// Wait ids are DB-generated UUIDs; (request_uuid, pending_id)
+			// uniqueness makes repeated observations idempotent and the child
+			// identity stays parent_wait_id.
 			waitID, insertErr := q.OpenSubagentWait(ctx, db.OpenSubagentWaitParams{
-				ID:       domain.SubagentWaitID(observation.RequestID, pending.ID),
 				TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
 				SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
 				Name:       nullableText(pending.Name),
@@ -143,7 +143,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			// §5.2): invalid/failed checks resolve the wait as error, otherwise
 			// a child request + outbox event are created and wait stays open.
 			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
-				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now)
+				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits)
 			if dispatchErr != nil {
 				return domain.ObservationResult{}, dispatchErr
 			}
@@ -338,6 +338,11 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
+	tokenUsage := int64(0)
+	if input.Status == "completed" {
+		tokenUsage = resultTokenUsage(input.Result)
+	}
+	budgetExceeded, budgetMessage := subagentBudgetExceeded(request, tokenUsage, time.Now().UTC())
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
 		lastError = pgtype.Text{String: input.LastError, Valid: true}
@@ -361,9 +366,22 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
-		kind, payload, err := parentWaitResolution(input, request)
-		if err != nil {
-			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
+		var kind string
+		var payload []byte
+		var err error
+		if budgetExceeded {
+			kind = "error"
+			payload, err = json.Marshal(map[string]string{
+				"code": string(domain.SubagentCodeBudgetExceeded), "message": budgetMessage,
+			})
+			if err != nil {
+				return fmt.Errorf("build budget error resolution for request %s: %w", input.ID, err)
+			}
+		} else {
+			kind, payload, err = parentWaitResolution(input, request)
+			if err != nil {
+				return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
+			}
 		}
 		resolved, err := q.ResolveParentWait(ctx, db.ResolveParentWaitParams{
 			ID: request.ParentWaitID.UUID, ResolutionKind: kind, Resolution: payload,
@@ -375,6 +393,13 @@ func settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequ
 		if resolved > 0 && request.ParentRequestID.Valid {
 			if _, err := q.TouchRequestUpdatedAt(ctx, request.ParentRequestID.UUID); err != nil {
 				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
+			}
+			if tokenUsage > 0 {
+				if _, err := q.ConsumeSubagentBudget(ctx, db.ConsumeSubagentBudgetParams{
+					ID: request.ParentRequestID.UUID, Tokens: tokenUsage,
+				}); err != nil {
+					return fmt.Errorf("consume parent subagent budget %s: %w", request.ParentRequestID.UUID, err)
+				}
 			}
 		}
 	}
@@ -601,6 +626,36 @@ func touchRequestForWait(ctx context.Context, q *db.Queries, id uuid.UUID) error
 		}
 	}
 	return nil
+}
+
+func resultTokenUsage(result json.RawMessage) int64 {
+	var document struct {
+		Usage []struct {
+			InputTokens  int64 `json:"inputTokens"`
+			OutputTokens int64 `json:"outputTokens"`
+		} `json:"usage"`
+	}
+	if len(result) == 0 || json.Unmarshal(result, &document) != nil {
+		return 0
+	}
+	var total int64
+	for _, item := range document.Usage {
+		total += item.InputTokens + item.OutputTokens
+	}
+	return total
+}
+
+func subagentBudgetExceeded(request db.GetRequestForWaitUpdateRow, tokenUsage int64, now time.Time) (bool, string) {
+	if !request.ParentWaitID.Valid {
+		return false, ""
+	}
+	if request.BudgetDeadlineAt.Valid && now.After(request.BudgetDeadlineAt.Time) {
+		return true, "subagent call time budget exceeded"
+	}
+	if request.BudgetTokens.Valid && tokenUsage > request.BudgetTokens.Int64 {
+		return true, "subagent call token budget exceeded"
+	}
+	return false, ""
 }
 
 func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow) (string, []byte, error) {

@@ -223,7 +223,7 @@ func (m *Metrics) initSeries() {
 	for _, result := range []string{"cancelled", "accepted", "retry", "unconfirmed"} {
 		m.WaitCancels.WithLabelValues(result)
 	}
-	for _, result := range []string{"created", "invalid_arguments", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "unavailable"} {
+	for _, result := range []string{"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded"} {
 		m.SubagentDispatches.WithLabelValues(result)
 	}
 	for _, result := range []string{"allow", "deny", "pending", "error", "timeout"} {
@@ -364,7 +364,7 @@ func IncWaitCancel(result string) {
 
 func IncSubagentDispatch(result string) {
 	Default().SubagentDispatches.WithLabelValues(normalizeOneOf(result,
-		"created", "invalid_arguments", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "unavailable")).Inc()
+		"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded")).Inc()
 }
 
 func IncPolicyEvaluation(result string) {

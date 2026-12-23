@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	dbquery "github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
@@ -23,14 +24,43 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func clearSubagentEnv(t *testing.T) {
-	t.Helper()
-	for _, name := range []string{
-		"CONTROL_SUBAGENT_MAX_DEPTH", "CONTROL_SUBAGENT_MAX_FANOUT",
-		"CONTROL_SUBAGENT_MAX_CALLS", "CONTROL_SUBAGENT_MAX_DURATION",
-	} {
-		t.Setenv(name, "")
+func testSubagentLimits() domain.SubagentLimits {
+	return domain.SubagentLimits{
+		MaxDepth: 5, MaxFanout: 8, MaxCalls: 32,
+		MaxDuration: time.Hour, MaxTokens: 1_000_000,
 	}
+}
+
+func openSubagentStore(t *testing.T, ctx context.Context, limits domain.SubagentLimits) *store.Store {
+	t.Helper()
+	db, err := store.Open(ctx, testDatabaseURL, store.WithSubagentLimits(limits))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	return db
+}
+
+func observeAtWithLimits(t *testing.T, ctx context.Context, conn *pgx.Conn, limits domain.SubagentLimits,
+	requestID uuid.UUID, submissionID int64, issued time.Time, pending ...domain.PendingInput) domain.ObservationResult {
+	t.Helper()
+	db, err := store.Open(ctx, testDatabaseURL, store.WithSubagentLimits(limits))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	return observeAt(t, ctx, db, conn, requestID, submissionID, issued, pending...)
+}
+
+func observePendingWithLimits(t *testing.T, ctx context.Context, conn *pgx.Conn, limits domain.SubagentLimits,
+	requestID uuid.UUID, submissionID int64, pending ...domain.PendingInput) domain.ObservationResult {
+	t.Helper()
+	db, err := store.Open(ctx, testDatabaseURL, store.WithSubagentLimits(limits))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	return observePending(t, ctx, db, conn, requestID, submissionID, pending...)
 }
 
 func activateSubagentAliases(t *testing.T, base string, agentID uuid.UUID, revisionID string, aliases map[string]uuid.UUID) {
@@ -66,6 +96,13 @@ func createSubagentParent(t *testing.T, ctx context.Context, db *store.Store, co
 
 func subagentPending(id, agent, prompt string) domain.PendingInput {
 	args, _ := json.Marshal(map[string]string{"agent": agent, "prompt": prompt})
+	return domain.PendingInput{
+		ID: id, Kind: "subagent_call", Name: "call_agent", Arguments: args,
+	}
+}
+
+func subagentPendingWithArtifacts(id, agent, prompt string, artifacts []map[string]any) domain.PendingInput {
+	args, _ := json.Marshal(map[string]any{"agent": agent, "prompt": prompt, "artifacts": artifacts})
 	return domain.PendingInput{
 		ID: id, Kind: "subagent_call", Name: "call_agent", Arguments: args,
 	}
@@ -117,6 +154,24 @@ func loadSubagentWait(t *testing.T, ctx context.Context, conn *pgx.Conn, id uuid
 	return row
 }
 
+func loadSubagentWaitByPending(t *testing.T, ctx context.Context, conn *pgx.Conn,
+	requestID uuid.UUID, pendingID string) subagentWaitState {
+	t.Helper()
+	var id uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT id FROM vela.request_waits
+		WHERE request_uuid=$1 AND pending_id=$2 AND subject_type='submission_input'`,
+		requestID, pendingID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return loadSubagentWait(t, ctx, conn, id)
+}
+
+func subagentWaitID(t *testing.T, ctx context.Context, conn *pgx.Conn,
+	requestID uuid.UUID, pendingID string) uuid.UUID {
+	t.Helper()
+	return loadSubagentWaitByPending(t, ctx, conn, requestID, pendingID).ID
+}
+
 func waitErrorCode(t *testing.T, row subagentWaitState) string {
 	t.Helper()
 	if row.State != "resolved" || !row.ResolutionKind.Valid || row.ResolutionKind.String != "error" {
@@ -132,22 +187,25 @@ func waitErrorCode(t *testing.T, row subagentWaitState) string {
 }
 
 type subagentChildState struct {
-	ID              uuid.UUID
-	TenantID        string
-	HarnessID       string
-	RequestID       string
-	AggregateID     string
-	Prompt          string
-	PromptHash      string
-	Status          string
-	Origin          string
-	AgentID         uuid.UUID
-	BindingID       uuid.UUID
-	ParentRequestID uuid.NullUUID
-	RootRequestID   uuid.NullUUID
-	ParentWaitID    uuid.NullUUID
-	CallDepth       int32
-	CallPath        string
+	ID               uuid.UUID
+	TenantID         string
+	HarnessID        string
+	RequestID        string
+	AggregateID      string
+	Prompt           string
+	PromptHash       string
+	Status           string
+	Origin           string
+	AgentID          uuid.UUID
+	BindingID        uuid.UUID
+	ParentRequestID  uuid.NullUUID
+	RootRequestID    uuid.NullUUID
+	ParentWaitID     uuid.NullUUID
+	CallDepth        int32
+	CallPath         string
+	BudgetTokens     pgtype.Int8
+	BudgetDeadlineAt pgtype.Timestamptz
+	Artifacts        []byte
 }
 
 func loadSubagentChild(t *testing.T, ctx context.Context, conn *pgx.Conn, id uuid.UUID) subagentChildState {
@@ -155,11 +213,13 @@ func loadSubagentChild(t *testing.T, ctx context.Context, conn *pgx.Conn, id uui
 	var row subagentChildState
 	if err := conn.QueryRow(ctx, `SELECT id, tenant_id, harness_id, request_id, aggregate_id,
 		prompt, prompt_hash, status, origin, agent_id, binding_id,
-		parent_request_id, root_request_id, parent_wait_id, call_depth, call_path::text
+		parent_request_id, root_request_id, parent_wait_id, call_depth, call_path::text,
+		budget_tokens, budget_deadline_at, artifacts
 		FROM vela.agent_requests WHERE id=$1`, id).Scan(
 		&row.ID, &row.TenantID, &row.HarnessID, &row.RequestID, &row.AggregateID,
 		&row.Prompt, &row.PromptHash, &row.Status, &row.Origin, &row.AgentID, &row.BindingID,
-		&row.ParentRequestID, &row.RootRequestID, &row.ParentWaitID, &row.CallDepth, &row.CallPath); err != nil {
+		&row.ParentRequestID, &row.RootRequestID, &row.ParentWaitID, &row.CallDepth, &row.CallPath,
+		&row.BudgetTokens, &row.BudgetDeadlineAt, &row.Artifacts); err != nil {
 		t.Fatal(err)
 	}
 	return row
@@ -195,7 +255,6 @@ func admitSubagentChild(t *testing.T, ctx context.Context, conn *pgx.Conn, child
 
 func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
-	clearSubagentEnv(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentA := register(t, server.URL, "integration", "subagent-alias-a")
 	agentB := register(t, server.URL, "integration", "subagent-alias-b")
@@ -216,7 +275,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	// No active revision -> forbidden, no child.
 	observeAt(t, ctx, db, conn, parent.ID, 500, issued,
 		subagentPending("p-no-active", "analyst", "secret prompt no active"))
-	waitNoActive := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, "p-no-active"))
+	waitNoActive := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-no-active"))
 	if code := waitErrorCode(t, waitNoActive); code != "forbidden" {
 		t.Fatalf("no active revision code = %q, want forbidden", code)
 	}
@@ -235,7 +294,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	issued = dbClock(t, ctx, conn)
 	observeAt(t, ctx, db, conn, parent.ID, 500, issued,
 		subagentPending("p-draft", "analyst", "secret prompt draft"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, "p-draft"))); code != "forbidden" {
+	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-draft"))); code != "forbidden" {
 		t.Fatalf("draft revision code = %q, want forbidden", code)
 	}
 	if countSubagentChildren(t, ctx, conn, parent.ID) != 0 {
@@ -252,7 +311,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	if len(result.Dispatched) != 1 || len(result.Rejected) != 0 {
 		t.Fatalf("dispatch result = %+v", result)
 	}
-	waitID := domain.SubagentWaitID(parent.ID, "p-ok")
+	waitID := subagentWaitID(t, ctx, conn, parent.ID, "p-ok")
 	waitOK := loadSubagentWait(t, ctx, conn, waitID)
 	if waitOK.State != "open" || !waitOK.ChildRequestID.Valid {
 		t.Fatalf("accepted subagent wait = %+v", waitOK)
@@ -310,26 +369,28 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	observeAt(t, ctx, db, conn, parent.ID, 500, issued,
 		subagentPending("p-unknown", "unknown", "unknown alias prompt"),
 		subagentPending("p-foreign", "foreign", "cross tenant prompt"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, "p-unknown"))); code != "forbidden" {
+	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-unknown"))); code != "forbidden" {
 		t.Fatalf("unknown alias code = %q, want forbidden", code)
 	}
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, "p-foreign"))); code != "forbidden" {
+	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-foreign"))); code != "forbidden" {
 		t.Fatalf("cross-tenant alias code = %q, want forbidden", code)
 	}
 	if countSubagentChildren(t, ctx, conn, parent.ID) != 1 {
 		t.Fatalf("forbidden aliases created children: count=%d", countSubagentChildren(t, ctx, conn, parent.ID))
 	}
 
-	// Malformed call_agent arguments resolve as invalid_arguments, no child.
+	// Malformed call_agent arguments resolve as forbidden, no child.
 	issued = dbClock(t, ctx, conn)
 	observeAt(t, ctx, db, conn, parent.ID, 500, issued,
 		domain.PendingInput{ID: "p-bad-shape", Kind: "subagent_call", Name: "call_agent",
 			Arguments: json.RawMessage(`{"agent":"analyst"}`)},
 		domain.PendingInput{ID: "p-bad-json", Kind: "subagent_call", Name: "call_agent",
-			Arguments: json.RawMessage(`{"agent":"analyst","prompt":"x","extra":true}`)})
-	for _, pendingID := range []string{"p-bad-shape", "p-bad-json"} {
-		if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, pendingID))); code != "invalid_arguments" {
-			t.Fatalf("%s code = %q, want invalid_arguments", pendingID, code)
+			Arguments: json.RawMessage(`{"agent":"analyst","prompt":"x","extra":true}`)},
+		domain.PendingInput{ID: "p-bad-alias", Kind: "subagent_call", Name: "call_agent",
+			Arguments: json.RawMessage(`{"agent":"Bad_Alias","prompt":"x"}`)})
+	for _, pendingID := range []string{"p-bad-shape", "p-bad-json", "p-bad-alias"} {
+		if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parent.ID, pendingID)); code != "forbidden" {
+			t.Fatalf("%s code = %q, want forbidden", pendingID, code)
 		}
 	}
 	if countSubagentChildren(t, ctx, conn, parent.ID) != 1 {
@@ -341,7 +402,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	issued = dbClock(t, ctx, conn)
 	observeAt(t, ctx, db, conn, parent.ID, 500, issued,
 		subagentPending("p-archived", "analyst", "archived revision prompt"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parent.ID, "p-archived"))); code != "forbidden" {
+	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parent.ID, "p-archived"))); code != "forbidden" {
 		t.Fatalf("archived revision code = %q, want forbidden", code)
 	}
 	if countSubagentChildren(t, ctx, conn, parent.ID) != 1 {
@@ -351,7 +412,6 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 
 func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
-	clearSubagentEnv(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentA := register(t, server.URL, "integration", "subagent-limit-a")
 	agentB := register(t, server.URL, "integration", "subagent-limit-b")
@@ -361,28 +421,42 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 	activateSubagentAliases(t, server.URL, agentB.Agent.ID, "rev-b",
 		map[string]uuid.UUID{"a": agentA.Agent.ID, "c": agentC.Agent.ID})
 
+	limits := testSubagentLimits()
+	activeDB := openSubagentStore(t, ctx, limits)
+
 	// Q10 request_id collision: a tenant request on the target agent already
 	// owns "sub:<wait id>"; the child uses a random suffix and never reuses it.
-	t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "5")
-	t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "8")
-	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "32")
-	t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "1h")
-	parentCollision := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "collision-parent", "default", 600)
-	collisionWaitID := domain.SubagentWaitID(parentCollision.ID, "p-collide")
+	// A test trigger pins the DB-generated wait id so the colliding tenant id
+	// can be seeded before the observation.
+	forcedWaitID := uuid.New()
+	if _, err := conn.Exec(ctx, `CREATE OR REPLACE FUNCTION vela.test_force_subagent_wait_id() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.pending_id = 'p-collide' THEN NEW.id = '`+forcedWaitID.String()+`'::uuid; END IF;
+			RETURN NEW;
+		END;
+		$$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `CREATE TRIGGER test_force_subagent_wait_id BEFORE INSERT ON vela.request_waits
+		FOR EACH ROW EXECUTE FUNCTION vela.test_force_subagent_wait_id()`); err != nil {
+		t.Fatal(err)
+	}
+	parentCollision := createSubagentParent(t, ctx, activeDB, conn, agentA.Agent.ID, "collision-parent", "default", 600)
 	tenantOwned, created, err := db.CreateRequest(ctx, "integration", agentB.Agent.ID,
-		"sub:"+collisionWaitID.String(), "default", "tenant owned request")
+		"sub:"+forcedWaitID.String(), "default", "tenant owned request")
 	if err != nil || !created {
 		t.Fatalf("seed colliding tenant request created=%v err=%v", created, err)
 	}
-	observePending(t, ctx, db, conn, parentCollision.ID, 600,
+	observePending(t, ctx, activeDB, conn, parentCollision.ID, 600,
 		subagentPending("p-collide", "b", "collision child prompt"))
-	waitCollide := loadSubagentWait(t, ctx, conn, collisionWaitID)
+	waitCollide := loadSubagentWait(t, ctx, conn, forcedWaitID)
 	if waitCollide.State != "open" || !waitCollide.ChildRequestID.Valid {
 		t.Fatalf("collision wait = %+v", waitCollide)
 	}
 	collisionChildID := waitCollide.ChildRequestID.UUID
 	collisionChild := loadSubagentChild(t, ctx, conn, collisionChildID)
-	prefix := "sub:" + collisionWaitID.String() + ":"
+	prefix := "sub:" + forcedWaitID.String() + ":"
 	if collisionChild.ID == tenantOwned.ID || !strings.HasPrefix(collisionChild.RequestID, prefix) ||
 		len(collisionChild.RequestID) <= len(prefix) {
 		t.Fatalf("collision child request = %+v want suffix prefix %q", collisionChild, prefix)
@@ -396,9 +470,9 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 
 	// Cycle: child B tries to call root agent A (present in child call_path).
 	admitSubagentChild(t, ctx, conn, collisionChildID, 601)
-	observePending(t, ctx, db, conn, collisionChildID, 601,
+	observePending(t, ctx, activeDB, conn, collisionChildID, 601,
 		subagentPending("p-cycle", "a", "cycle back to root"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(collisionChildID, "p-cycle"))); code != "cycle" {
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, collisionChildID, "p-cycle")); code != "cycle" {
 		t.Fatalf("cycle code = %q, want cycle", code)
 	}
 	if countSubagentChildren(t, ctx, conn, collisionChildID) != 0 {
@@ -406,10 +480,12 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 	}
 
 	// Depth: max depth 1 allows A->B but rejects B->C.
-	t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "1")
-	parentDepth := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "depth-parent", "default", 610)
-	observePending(t, ctx, db, conn, parentDepth.ID, 610, subagentPending("p-depth-child", "b", "depth one"))
-	depthWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentDepth.ID, "p-depth-child"))
+	limits = testSubagentLimits()
+	limits.MaxDepth = 1
+	depthDB := openSubagentStore(t, ctx, limits)
+	parentDepth := createSubagentParent(t, ctx, depthDB, conn, agentA.Agent.ID, "depth-parent", "default", 610)
+	observePending(t, ctx, depthDB, conn, parentDepth.ID, 610, subagentPending("p-depth-child", "b", "depth one"))
+	depthWait := loadSubagentWaitByPending(t, ctx, conn, parentDepth.ID, "p-depth-child")
 	if depthWait.State != "open" || !depthWait.ChildRequestID.Valid {
 		t.Fatalf("depth1 child wait = %+v", depthWait)
 	}
@@ -419,8 +495,8 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 		t.Fatalf("depth1 child = %+v", depthChild)
 	}
 	admitSubagentChild(t, ctx, conn, depthChildID, 611)
-	observePending(t, ctx, db, conn, depthChildID, 611, subagentPending("p-depth-grand", "c", "too deep"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(depthChildID, "p-depth-grand"))); code != "depth_exceeded" {
+	observePending(t, ctx, depthDB, conn, depthChildID, 611, subagentPending("p-depth-grand", "c", "too deep"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, depthChildID, "p-depth-grand")); code != "depth_exceeded" {
 		t.Fatalf("depth exceeded code = %q, want depth_exceeded", code)
 	}
 	if countSubagentChildren(t, ctx, conn, depthChildID) != 0 {
@@ -429,18 +505,18 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 
 	// Fanout: max fanout 1 allows one active child per parent; a parallel
 	// second pending in the same observation is rejected as budget_exceeded.
-	t.Setenv("CONTROL_SUBAGENT_MAX_DEPTH", "5")
-	t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "1")
-	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "32")
-	parentFanout := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "fanout-parent", "default", 620)
-	observePending(t, ctx, db, conn, parentFanout.ID, 620,
+	limits = testSubagentLimits()
+	limits.MaxFanout = 1
+	fanoutDB := openSubagentStore(t, ctx, limits)
+	parentFanout := createSubagentParent(t, ctx, fanoutDB, conn, agentA.Agent.ID, "fanout-parent", "default", 620)
+	observePending(t, ctx, fanoutDB, conn, parentFanout.ID, 620,
 		subagentPending("p-fanout-1", "b", "fanout one"),
 		subagentPending("p-fanout-2", "b", "fanout two"))
-	waitFanout1 := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentFanout.ID, "p-fanout-1"))
+	waitFanout1 := loadSubagentWaitByPending(t, ctx, conn, parentFanout.ID, "p-fanout-1")
 	if waitFanout1.State != "open" || !waitFanout1.ChildRequestID.Valid {
 		t.Fatalf("first fanout wait = %+v", waitFanout1)
 	}
-	waitFanout2 := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentFanout.ID, "p-fanout-2"))
+	waitFanout2 := loadSubagentWaitByPending(t, ctx, conn, parentFanout.ID, "p-fanout-2")
 	if code := waitErrorCode(t, waitFanout2); code != "budget_exceeded" {
 		t.Fatalf("fanout second code = %q, want budget_exceeded", code)
 	}
@@ -448,63 +524,122 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 		t.Fatal("fanout limit created more than one child")
 	}
 
+	// Concurrent fanout: two distinct pending ids on the same parent race;
+	// serialization under the parent/budget lock yields one child and one
+	// budget_exceeded rejection.
+	parentFanoutConcurrent := createSubagentParent(t, ctx, fanoutDB, conn, agentA.Agent.ID,
+		"fanout-concurrent-parent", "default", 621)
+	var wg sync.WaitGroup
+	var clockMu sync.Mutex
+	errs := make(chan error, 2)
+	for _, pendingID := range []string{"p-concurrent-fanout-1", "p-concurrent-fanout-2"} {
+		wg.Add(1)
+		go func(pendingID string) {
+			defer wg.Done()
+			for attempt := 0; attempt < 5; attempt++ {
+				clockMu.Lock()
+				issued := dbClock(t, ctx, conn)
+				clockMu.Unlock()
+				result, obsErr := fanoutDB.ObserveRequest(ctx, domain.RequestObservation{
+					RequestID: parentFanoutConcurrent.ID, SubmissionID: 621, IssuedAt: issued,
+					RuntimeState:  "interrupted",
+					PendingInputs: []domain.PendingInput{subagentPending(pendingID, "b", "concurrent fanout")},
+				})
+				if obsErr != nil {
+					errs <- obsErr
+					return
+				}
+				if result.Applied {
+					errs <- nil
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			errs <- errors.New("concurrent fanout observation was never applied")
+		}(pendingID)
+	}
+	wg.Wait()
+	close(errs)
+	for obsErr := range errs {
+		if obsErr != nil {
+			t.Fatal(obsErr)
+		}
+	}
+	if countSubagentChildren(t, ctx, conn, parentFanoutConcurrent.ID) != 1 {
+		t.Fatalf("concurrent fanout created %d children", countSubagentChildren(t, ctx, conn, parentFanoutConcurrent.ID))
+	}
+	openCount, rejectedCount := 0, 0
+	for _, pendingID := range []string{"p-concurrent-fanout-1", "p-concurrent-fanout-2"} {
+		wait := loadSubagentWaitByPending(t, ctx, conn, parentFanoutConcurrent.ID, pendingID)
+		if wait.State == "open" && wait.ChildRequestID.Valid {
+			openCount++
+		} else if wait.ResolutionKind.Valid && waitErrorCode(t, wait) == "budget_exceeded" {
+			rejectedCount++
+		}
+	}
+	if openCount != 1 || rejectedCount != 1 {
+		t.Fatalf("concurrent fanout waits open=%d rejected=%d, want 1/1", openCount, rejectedCount)
+	}
+
 	// Total call-tree budget: max calls 1. A->B consumes the tree budget; B's
 	// own child call inherits the same root budget and is rejected.
-	t.Setenv("CONTROL_SUBAGENT_MAX_FANOUT", "8")
-	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "1")
-	parentCalls := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "calls-parent", "default", 630)
-	observePending(t, ctx, db, conn, parentCalls.ID, 630, subagentPending("p-calls-child", "b", "call budget child"))
-	callWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentCalls.ID, "p-calls-child"))
+	limits = testSubagentLimits()
+	limits.MaxCalls = 1
+	callsDB := openSubagentStore(t, ctx, limits)
+	parentCalls := createSubagentParent(t, ctx, callsDB, conn, agentA.Agent.ID, "calls-parent", "default", 630)
+	observePending(t, ctx, callsDB, conn, parentCalls.ID, 630, subagentPending("p-calls-child", "b", "call budget child"))
+	callWait := loadSubagentWaitByPending(t, ctx, conn, parentCalls.ID, "p-calls-child")
 	if callWait.State != "open" || !callWait.ChildRequestID.Valid {
 		t.Fatalf("call budget child wait = %+v", callWait)
 	}
 	callChildID := callWait.ChildRequestID.UUID
 	admitSubagentChild(t, ctx, conn, callChildID, 631)
-	observePending(t, ctx, db, conn, callChildID, 631, subagentPending("p-calls-grand", "c", "over tree budget"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(callChildID, "p-calls-grand"))); code != "budget_exceeded" {
+	observePending(t, ctx, callsDB, conn, callChildID, 631, subagentPending("p-calls-grand", "c", "over tree budget"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, callChildID, "p-calls-grand")); code != "budget_exceeded" {
 		t.Fatalf("tree call budget code = %q, want budget_exceeded", code)
 	}
 	if countSubagentChildren(t, ctx, conn, callChildID) != 0 {
 		t.Fatal("tree budget exceeded created a grandchild")
 	}
-	// A parallel second child on the root also sees the exhausted tree budget.
-	parentCalls2 := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "calls-parent-2", "default", 632)
-	// rootCalls is a fresh tree, so this one succeeds once; the second pending
-	// then hits the total-calls limit.
-	observePending(t, ctx, db, conn, parentCalls2.ID, 632,
+	// A parallel second child on a fresh root also sees the exhausted tree
+	// budget after the first pending is dispatched.
+	parentCalls2 := createSubagentParent(t, ctx, callsDB, conn, agentA.Agent.ID, "calls-parent-2", "default", 632)
+	observePending(t, ctx, callsDB, conn, parentCalls2.ID, 632,
 		subagentPending("p-calls-a", "b", "tree one"),
 		subagentPending("p-calls-b", "b", "tree two"))
-	if loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentCalls2.ID, "p-calls-a")).State != "open" {
+	if loadSubagentWaitByPending(t, ctx, conn, parentCalls2.ID, "p-calls-a").State != "open" {
 		t.Fatal("first tree call was not dispatched")
 	}
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentCalls2.ID, "p-calls-b"))); code != "budget_exceeded" {
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parentCalls2.ID, "p-calls-b")); code != "budget_exceeded" {
 		t.Fatalf("second tree call code = %q, want budget_exceeded", code)
 	}
 
 	// Duration budget: the deadline is anchored at the root request creation
 	// time and inherited by descendants.
-	t.Setenv("CONTROL_SUBAGENT_MAX_CALLS", "32")
-	t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "1ms")
-	parentDuration := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "duration-parent", "default", 640)
+	limits = testSubagentLimits()
+	limits.MaxDuration = time.Millisecond
+	durationDB := openSubagentStore(t, ctx, limits)
+	parentDuration := createSubagentParent(t, ctx, durationDB, conn, agentA.Agent.ID, "duration-parent", "default", 640)
 	time.Sleep(5 * time.Millisecond)
-	observePending(t, ctx, db, conn, parentDuration.ID, 640,
+	observePending(t, ctx, durationDB, conn, parentDuration.ID, 640,
 		subagentPending("p-duration", "b", "after tree deadline"))
-	if code := waitErrorCode(t, loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentDuration.ID, "p-duration"))); code != "budget_exceeded" {
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parentDuration.ID, "p-duration")); code != "budget_exceeded" {
 		t.Fatalf("duration budget code = %q, want budget_exceeded", code)
 	}
 
 	// Concurrent open attempts for the same pending id are safe: one wait,
 	// one child, one outbox event.
-	t.Setenv("CONTROL_SUBAGENT_MAX_DURATION", "1h")
-	parentConcurrent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "concurrent-parent", "default", 650)
+	limits = testSubagentLimits()
+	concurrentDB := openSubagentStore(t, ctx, limits)
+	parentConcurrent := createSubagentParent(t, ctx, concurrentDB, conn, agentA.Agent.ID, "concurrent-parent", "default", 650)
 	issued := dbClock(t, ctx, conn)
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
+	wg = sync.WaitGroup{}
+	errs = make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, obsErr := db.ObserveRequest(ctx, domain.RequestObservation{
+			_, obsErr := concurrentDB.ObserveRequest(ctx, domain.RequestObservation{
 				RequestID: parentConcurrent.ID, SubmissionID: 650, IssuedAt: issued,
 				RuntimeState:  "interrupted",
 				PendingInputs: []domain.PendingInput{subagentPending("p-concurrent", "b", "concurrent child")},
@@ -519,8 +654,7 @@ func TestSubagentCycleDepthFanoutBudgetCollisionAndConcurrency(t *testing.T) {
 			t.Fatal(obsErr)
 		}
 	}
-	concurrentWaitID := domain.SubagentWaitID(parentConcurrent.ID, "p-concurrent")
-	concurrentWait := loadSubagentWait(t, ctx, conn, concurrentWaitID)
+	concurrentWait := loadSubagentWaitByPending(t, ctx, conn, parentConcurrent.ID, "p-concurrent")
 	if concurrentWait.State != "open" || !concurrentWait.ChildRequestID.Valid {
 		t.Fatalf("concurrent wait = %+v", concurrentWait)
 	}
@@ -565,7 +699,6 @@ func (r *subagentDeliveryRuntime) inputsSnapshot() []actor.InputRequest {
 
 func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
-	clearSubagentEnv(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentA := register(t, server.URL, "integration", "subagent-settle-a")
 	agentB := register(t, server.URL, "integration", "subagent-settle-b")
@@ -578,7 +711,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "settle-result-parent", "default", 700)
 	observePending(t, ctx, db, conn, parent.ID, 700,
 		subagentPending("p-result", "analyst", "do the work"))
-	parentWaitID := domain.SubagentWaitID(parent.ID, "p-result")
+	parentWaitID := subagentWaitID(t, ctx, conn, parent.ID, "p-result")
 	parentWait := loadSubagentWait(t, ctx, conn, parentWaitID)
 	if parentWait.State != "open" || !parentWait.ChildRequestID.Valid {
 		t.Fatalf("result parent wait = %+v", parentWait)
@@ -649,7 +782,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parentFail := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "settle-fail-parent", "default", 710)
 	observePending(t, ctx, db, conn, parentFail.ID, 710,
 		subagentPending("p-fail", "analyst", "will fail"))
-	failWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentFail.ID, "p-fail"))
+	failWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentFail.ID, "p-fail"))
 	admitSubagentChild(t, ctx, conn, failWait.ChildRequestID.UUID, 711)
 	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
 		ID: failWait.ChildRequestID.UUID, Status: "failed",
@@ -657,7 +790,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	failParentWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentFail.ID, "p-fail"))
+	failParentWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentFail.ID, "p-fail"))
 	if code := waitErrorCode(t, failParentWait); code != "failed" {
 		t.Fatalf("failed child parent code = %q, want failed", code)
 	}
@@ -679,7 +812,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	}
 	errorInputs := errorRuntime.inputsSnapshot()
 	if len(errorInputs) != 1 || errorInputs[0].Kind != "error" || errorInputs[0].Target != "p-fail" ||
-		errorInputs[0].IdempotencyKey != "cpw:"+domain.SubagentWaitID(parentFail.ID, "p-fail").String() {
+		errorInputs[0].IdempotencyKey != "cpw:"+subagentWaitID(t, ctx, conn, parentFail.ID, "p-fail").String() {
 		t.Fatalf("delivered error input = %+v", errorInputs)
 	}
 	var deliveredError struct {
@@ -690,7 +823,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 		deliveredError.Code != "failed" || deliveredError.Message != "child blew up" {
 		t.Fatalf("delivered error payload = %s err=%v", errorInputs[0].Payload, err)
 	}
-	if wait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentFail.ID, "p-fail")); wait.State != "accepted" {
+	if wait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentFail.ID, "p-fail")); wait.State != "accepted" {
 		t.Fatalf("failed parent wait after delivery = %+v", wait)
 	}
 
@@ -698,7 +831,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parentCancelChild := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "settle-cancel-child-parent", "default", 720)
 	observePending(t, ctx, db, conn, parentCancelChild.ID, 720,
 		subagentPending("p-cancel-child", "analyst", "will be cancelled"))
-	cancelChildWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentCancelChild.ID, "p-cancel-child"))
+	cancelChildWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentCancelChild.ID, "p-cancel-child"))
 	admitSubagentChild(t, ctx, conn, cancelChildWait.ChildRequestID.UUID, 721)
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET cancel_requested_at=clock_timestamp(), cancel_reason='cancelled_child' WHERE id=$1`,
 		cancelChildWait.ChildRequestID.UUID); err != nil {
@@ -710,7 +843,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cancelledParentWait := loadSubagentWait(t, ctx, conn, domain.SubagentWaitID(parentCancelChild.ID, "p-cancel-child"))
+	cancelledParentWait := loadSubagentWait(t, ctx, conn, subagentWaitID(t, ctx, conn, parentCancelChild.ID, "p-cancel-child"))
 	if code := waitErrorCode(t, cancelledParentWait); code != "cancelled" {
 		t.Fatalf("cancelled child parent code = %q, want cancelled", code)
 	}
@@ -720,7 +853,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parentVoid := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "void-parent", "default", 730)
 	observePending(t, ctx, db, conn, parentVoid.ID, 730,
 		subagentPending("p-void", "analyst", "void child"))
-	voidWaitID := domain.SubagentWaitID(parentVoid.ID, "p-void")
+	voidWaitID := subagentWaitID(t, ctx, conn, parentVoid.ID, "p-void")
 	voidWait := loadSubagentWait(t, ctx, conn, voidWaitID)
 	voidChildID := voidWait.ChildRequestID.UUID
 	if ok, err := db.VoidWait(ctx, voidWaitID, "cancel"); err != nil || !ok {
@@ -750,7 +883,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parentTimeout := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "timeout-parent", "default", 740)
 	observePending(t, ctx, db, conn, parentTimeout.ID, 740,
 		subagentPending("p-timeout", "analyst", "timeout child"))
-	timeoutWaitID := domain.SubagentWaitID(parentTimeout.ID, "p-timeout")
+	timeoutWaitID := subagentWaitID(t, ctx, conn, parentTimeout.ID, "p-timeout")
 	timeoutWait := loadSubagentWait(t, ctx, conn, timeoutWaitID)
 	timeoutChildID := timeoutWait.ChildRequestID.UUID
 	if _, err := conn.Exec(ctx, `UPDATE vela.request_waits
@@ -780,7 +913,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	parentTerminal := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "terminal-parent", "default", 750)
 	observePending(t, ctx, db, conn, parentTerminal.ID, 750,
 		subagentPending("p-terminal", "analyst", "terminal child"))
-	terminalWaitID := domain.SubagentWaitID(parentTerminal.ID, "p-terminal")
+	terminalWaitID := subagentWaitID(t, ctx, conn, parentTerminal.ID, "p-terminal")
 	terminalWait := loadSubagentWait(t, ctx, conn, terminalWaitID)
 	terminalChildID := terminalWait.ChildRequestID.UUID
 	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
@@ -808,7 +941,6 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 
 func TestSubagentAPIParentViewAndOutboxDispatch(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
-	clearSubagentEnv(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentA := register(t, server.URL, "integration", "subagent-api-a")
 	agentB := register(t, server.URL, "integration", "subagent-api-b")
@@ -817,7 +949,7 @@ func TestSubagentAPIParentViewAndOutboxDispatch(t *testing.T) {
 	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "api-parent", "agg-x", 800)
 	observePending(t, ctx, db, conn, parent.ID, 800,
 		subagentPending("p-api", "analyst", "api child prompt"))
-	waitID := domain.SubagentWaitID(parent.ID, "p-api")
+	waitID := subagentWaitID(t, ctx, conn, parent.ID, "p-api")
 	wait := loadSubagentWait(t, ctx, conn, waitID)
 	if wait.State != "open" || !wait.ChildRequestID.Valid {
 		t.Fatalf("api parent wait = %+v", wait)
@@ -903,5 +1035,308 @@ func TestSubagentAPIParentViewAndOutboxDispatch(t *testing.T) {
 	status, body = rawGet(t, server.URL, "/v1/requests/"+parent.ID.String(), testAPIToken)
 	if status != 200 || !strings.Contains(string(body), `"waiting":true`) {
 		t.Fatalf("parent view after child dispatch status=%d body=%s", status, body)
+	}
+}
+
+func TestSubagentDedicatedBindingDBErrorPropagates(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-dedicated-db-a")
+	dedicated := registerAgentWithPolicy(t, server.URL, "integration", "subagent-dedicated-db-target", "dedicated")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": dedicated.Agent.ID})
+	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "dedicated-db-parent", "default", 850)
+
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.aggregate_bindings RENAME TO aggregate_bindings_subagent_test`); err != nil {
+		t.Fatal(err)
+	}
+	restored := false
+	defer func() {
+		if restored {
+			return
+		}
+		if _, err := conn.Exec(ctx, `ALTER TABLE vela.aggregate_bindings_subagent_test RENAME TO aggregate_bindings`); err != nil {
+			t.Errorf("restore aggregate_bindings: %v", err)
+		}
+	}()
+	issued := dbClock(t, ctx, conn)
+	_, err := db.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: parent.ID, SubmissionID: 850, IssuedAt: issued, RuntimeState: "interrupted",
+		PendingInputs: []domain.PendingInput{subagentPending("p-dedicated-dberr", "worker", "dedicated child")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "load subagent aggregate binding") {
+		t.Fatalf("dedicated binding DB error = %v, want propagated load error", err)
+	}
+	var waitCount, childCount int
+	if err := conn.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1 AND pending_id='p-dedicated-dberr'),
+		(SELECT count(*) FROM vela.agent_requests WHERE parent_request_id=$1 AND origin='subagent')`,
+		parent.ID).Scan(&waitCount, &childCount); err != nil {
+		t.Fatal(err)
+	}
+	if waitCount != 0 || childCount != 0 {
+		t.Fatalf("failed dedicated DB error left wait=%d child=%d, want 0/0", waitCount, childCount)
+	}
+	if _, err := conn.Exec(ctx, `ALTER TABLE vela.aggregate_bindings_subagent_test RENAME TO aggregate_bindings`); err != nil {
+		t.Fatal(err)
+	}
+	restored = true
+
+	// Without a provisioned aggregate binding the rejection is forbidden and
+	// no child is created.
+	observePending(t, ctx, db, conn, parent.ID, 850,
+		subagentPending("p-dedicated-unprovisioned", "worker", "dedicated child"))
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-dedicated-unprovisioned")); code != "forbidden" {
+		t.Fatalf("unprovisioned dedicated code = %q, want forbidden", code)
+	}
+	if countSubagentChildren(t, ctx, conn, parent.ID) != 0 {
+		t.Fatal("unprovisioned dedicated aggregate created a child")
+	}
+}
+
+func TestSubagentReadbackLineageMismatchFailsSafely(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-lineage-a")
+	agentB := register(t, server.URL, "integration", "subagent-lineage-b")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "lineage-parent", "default", 860)
+
+	if _, err := conn.Exec(ctx, `CREATE OR REPLACE FUNCTION vela.test_seed_mismatched_subagent_child() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.pending_id = 'p-lineage-mismatch' THEN
+				INSERT INTO vela.agent_requests
+					(id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
+					 status, agent_id, binding_id, origin, parent_request_id, root_request_id,
+					 parent_wait_id, call_depth, call_path)
+				SELECT gen_random_uuid(), NEW.tenant_id, b.harness_id, 'pre-existing-mismatch',
+				       p.aggregate_id, 'x', 'hash', 'queued', b.agent_id, b.id, 'subagent',
+				       p.id, p.id, NEW.id, 99, '{}'::uuid[]
+				FROM vela.agent_requests p
+				JOIN vela.actor_bindings b ON b.id = '`+agentB.Binding.ID.String()+`'::uuid
+				WHERE p.id = NEW.request_uuid;
+			END IF;
+			RETURN NEW;
+		END;
+		$$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `CREATE TRIGGER test_seed_mismatched_subagent_child AFTER INSERT ON vela.request_waits
+		FOR EACH ROW EXECUTE FUNCTION vela.test_seed_mismatched_subagent_child()`); err != nil {
+		t.Fatal(err)
+	}
+	issued := dbClock(t, ctx, conn)
+	_, err := db.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: parent.ID, SubmissionID: 860, IssuedAt: issued, RuntimeState: "interrupted",
+		PendingInputs: []domain.PendingInput{subagentPending("p-lineage-mismatch", "worker", "lineage")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "lineage mismatch") {
+		t.Fatalf("lineage mismatch error = %v, want lineage mismatch", err)
+	}
+	var waitCount, childCount int
+	if err := conn.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM vela.request_waits WHERE request_uuid=$1 AND pending_id='p-lineage-mismatch'),
+		(SELECT count(*) FROM vela.agent_requests WHERE parent_request_id=$1 AND origin='subagent')`,
+		parent.ID).Scan(&waitCount, &childCount); err != nil {
+		t.Fatal(err)
+	}
+	if waitCount != 0 || childCount != 0 {
+		t.Fatalf("lineage mismatch left wait=%d child=%d, want 0/0 (rolled back for retry)", waitCount, childCount)
+	}
+	if _, err := conn.Exec(ctx, `DROP TRIGGER test_seed_mismatched_subagent_child ON vela.request_waits`); err != nil {
+		t.Fatal(err)
+	}
+	observePending(t, ctx, db, conn, parent.ID, 860,
+		subagentPending("p-lineage-mismatch", "worker", "lineage retry"))
+	if loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-lineage-mismatch").State != "open" {
+		t.Fatal("retry after mismatch did not dispatch")
+	}
+	if countSubagentChildren(t, ctx, conn, parent.ID) != 1 {
+		t.Fatalf("retry after mismatch created %d children, want 1", countSubagentChildren(t, ctx, conn, parent.ID))
+	}
+}
+
+func TestSubagentChildLookupTenantScoped(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-tenant-a")
+	agentB := register(t, server.URL, "integration", "subagent-tenant-b")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+	parent := createSubagentParent(t, ctx, db, conn, agentA.Agent.ID, "tenant-lookup-parent", "default", 870)
+	observePending(t, ctx, db, conn, parent.ID, 870,
+		subagentPending("p-tenant-lookup", "worker", "tenant scoped"))
+	wait := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-tenant-lookup")
+	if !wait.ChildRequestID.Valid {
+		t.Fatalf("wait has no child: %+v", wait)
+	}
+	queries := dbquery.New(conn)
+	row, err := queries.GetSubagentChildByParentWait(ctx, dbquery.GetSubagentChildByParentWaitParams{
+		ParentWaitID: wait.ID, TenantID: "integration",
+	})
+	if err != nil || row.ID != wait.ChildRequestID.UUID {
+		t.Fatalf("same-tenant lookup = %+v err=%v", row, err)
+	}
+	if _, err := queries.GetSubagentChildByParentWait(ctx, dbquery.GetSubagentChildByParentWaitParams{
+		ParentWaitID: wait.ID, TenantID: "other",
+	}); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("cross-tenant lookup err = %v, want pgx.ErrNoRows", err)
+	}
+}
+
+func TestSubagentBudgetPropagationArtifactsAndEnforcement(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agentA := register(t, server.URL, "integration", "subagent-budget-a")
+	agentB := register(t, server.URL, "integration", "subagent-budget-b")
+	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-a",
+		map[string]uuid.UUID{"worker": agentB.Agent.ID})
+	limits := testSubagentLimits()
+	limits.MaxTokens = 500
+	limits.MaxDuration = 30 * time.Minute
+	limited := openSubagentStore(t, ctx, limits)
+
+	// Root request created with configured defaults; propagate explicit parent
+	// remaining budget and artifacts to the child.
+	parent := createSubagentParent(t, ctx, limited, conn, agentA.Agent.ID, "budget-parent", "default", 900)
+	var rootTokens int64
+	var rootDeadline time.Time
+	if err := conn.QueryRow(ctx, `SELECT budget_tokens, budget_deadline_at
+		FROM vela.agent_requests WHERE id=$1`, parent.ID).Scan(&rootTokens, &rootDeadline); err != nil {
+		t.Fatal(err)
+	}
+	if rootTokens != 500 || rootDeadline.IsZero() {
+		t.Fatalf("root budget = %d deadline=%v, want 500/future", rootTokens, rootDeadline)
+	}
+	propagatedDeadline := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Microsecond)
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+		SET budget_tokens=321, budget_deadline_at=$2 WHERE id=$1`, parent.ID, propagatedDeadline); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := []map[string]any{{"uri": "s3://bucket/report.pdf", "name": "report.pdf", "size": 12}}
+	observePending(t, ctx, limited, conn, parent.ID, 900,
+		subagentPendingWithArtifacts("p-budget-artifacts", "worker", "use the report", artifacts))
+	wait1 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-budget-artifacts")
+	if !wait1.ChildRequestID.Valid {
+		t.Fatalf("artifact child wait = %+v", wait1)
+	}
+	child1 := loadSubagentChild(t, ctx, conn, wait1.ChildRequestID.UUID)
+	if !child1.BudgetTokens.Valid || child1.BudgetTokens.Int64 != 321 {
+		t.Fatalf("child budget tokens = %+v, want 321", child1.BudgetTokens)
+	}
+	if !child1.BudgetDeadlineAt.Valid || child1.BudgetDeadlineAt.Time.UnixMicro() != propagatedDeadline.UnixMicro() {
+		t.Fatalf("child deadline = %v, want %v", child1.BudgetDeadlineAt.Time, propagatedDeadline)
+	}
+	if !strings.Contains(child1.Prompt, "s3://bucket/report.pdf") ||
+		!strings.Contains(child1.Prompt, domain.SubagentArtifactsPromptPrefix) ||
+		child1.PromptHash != domain.HashPrompt(child1.Prompt) ||
+		!strings.Contains(string(child1.Artifacts), "s3://bucket/report.pdf") {
+		t.Fatalf("child artifacts not propagated: prompt=%q artifacts=%s", child1.Prompt, child1.Artifacts)
+	}
+
+	// Settling the child consumes its reported usage from the parent's remaining
+	// budget; the next child inherits the reduced remaining amount.
+	admitSubagentChild(t, ctx, conn, child1.ID, 901)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: child1.ID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"ok","usage":[{"model":"m","inputTokens":60,"outputTokens":40}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if parentWait := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-budget-artifacts"); parentWait.State != "resolved" ||
+		!parentWait.ResolutionKind.Valid || parentWait.ResolutionKind.String != "result" {
+		t.Fatalf("budgeted child result wait = %+v", parentWait)
+	}
+	var remaining int64
+	if err := conn.QueryRow(ctx, `SELECT budget_tokens FROM vela.agent_requests WHERE id=$1`, parent.ID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 221 {
+		t.Fatalf("parent remaining budget after child usage = %d, want 221", remaining)
+	}
+	observePending(t, ctx, limited, conn, parent.ID, 900,
+		subagentPending("p-budget-remaining", "worker", "use remaining"))
+	wait2 := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "p-budget-remaining")
+	child2 := loadSubagentChild(t, ctx, conn, wait2.ChildRequestID.UUID)
+	if !child2.BudgetTokens.Valid || child2.BudgetTokens.Int64 != 221 {
+		t.Fatalf("second child budget tokens = %+v, want 221", child2.BudgetTokens)
+	}
+
+	// Child exhausts its token budget: parent wait resolves error
+	// budget_exceeded and WaitDeliverer injects kind:"error" into the parent.
+	parentExhaust := createSubagentParent(t, ctx, limited, conn, agentA.Agent.ID, "budget-exhaust-parent", "default", 910)
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+		SET budget_tokens=50, budget_deadline_at=clock_timestamp()+interval '10 minutes' WHERE id=$1`,
+		parentExhaust.ID); err != nil {
+		t.Fatal(err)
+	}
+	observePending(t, ctx, limited, conn, parentExhaust.ID, 910,
+		subagentPending("p-budget-exhaust", "worker", "exhaust tokens"))
+	exhaustWait := loadSubagentWaitByPending(t, ctx, conn, parentExhaust.ID, "p-budget-exhaust")
+	if !exhaustWait.ChildRequestID.Valid {
+		t.Fatalf("exhaust wait = %+v", exhaustWait)
+	}
+	admitSubagentChild(t, ctx, conn, exhaustWait.ChildRequestID.UUID, 911)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: exhaustWait.ChildRequestID.UUID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"too much","usage":[{"model":"m","inputTokens":40,"outputTokens":20}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exhaustParentWait := loadSubagentWaitByPending(t, ctx, conn, parentExhaust.ID, "p-budget-exhaust")
+	if code := waitErrorCode(t, exhaustParentWait); code != "budget_exceeded" {
+		t.Fatalf("token exhaustion parent code = %q, want budget_exceeded", code)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	deliveryRuntime := &subagentDeliveryRuntime{}
+	deliverer := &worker.WaitDeliverer{
+		Store: limited, Handlers: worker.NewResolutionHandlers(limited, fixedResolver{deliveryRuntime}, nil, logger),
+		Logger: logger, MaxAttempts: 5, Lease: time.Minute,
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inputs := deliveryRuntime.inputsSnapshot()
+	var budgetInput *actor.InputRequest
+	for i := range inputs {
+		if inputs[i].Target == "p-budget-exhaust" {
+			budgetInput = &inputs[i]
+		}
+	}
+	if budgetInput == nil || budgetInput.Kind != "error" {
+		t.Fatalf("injected budget inputs = %+v, want error for p-budget-exhaust", inputs)
+	}
+	var injected struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(budgetInput.Payload, &injected); err != nil || injected.Code != "budget_exceeded" {
+		t.Fatalf("injected budget error payload = %s err=%v", budgetInput.Payload, err)
+	}
+
+	// Time deadline expired when a child settles also resolves the parent wait
+	// as budget_exceeded instead of delivering the result.
+	parentDeadline := createSubagentParent(t, ctx, limited, conn, agentA.Agent.ID, "deadline-parent", "default", 920)
+	observePending(t, ctx, limited, conn, parentDeadline.ID, 920,
+		subagentPending("p-deadline-expire", "worker", "wait past deadline"))
+	deadlineWait := loadSubagentWaitByPending(t, ctx, conn, parentDeadline.ID, "p-deadline-expire")
+	if !deadlineWait.ChildRequestID.Valid {
+		t.Fatalf("deadline wait = %+v", deadlineWait)
+	}
+	admitSubagentChild(t, ctx, conn, deadlineWait.ChildRequestID.UUID, 921)
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+		SET budget_deadline_at=clock_timestamp()-interval '1 second' WHERE id=$1`,
+		deadlineWait.ChildRequestID.UUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: deadlineWait.ChildRequestID.UUID, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","answer":"late","usage":[{"model":"m","inputTokens":1,"outputTokens":1}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code := waitErrorCode(t, loadSubagentWaitByPending(t, ctx, conn, parentDeadline.ID, "p-deadline-expire")); code != "budget_exceeded" {
+		t.Fatalf("deadline expired parent code = %q, want budget_exceeded", code)
 	}
 }

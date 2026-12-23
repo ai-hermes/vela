@@ -305,28 +305,46 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 
 **5.2 实现注记（批次 5.1，additive，不改 wire 协议）**
 
-- 校验顺序：`call_agent` 参数形状（`agent`/`prompt` 必填、无未知顶层字段、alias 合法、prompt ≤32768
-  字符）→ alias 解析（仅调用方 active revision）→ 环 → 深度 → 扇出 → 预算（时长/总调用数）→ 目标
-  Agent/binding。失败直接以 `resolution_kind='error', resolution_source='runtime'` 解决刚创建的 wait，
-  **不创建子请求**；错误码：参数形状 `invalid_arguments`、别名/跨租户/禁用目标 `forbidden`、环
-  `cycle`、深度 `depth_exceeded`、扇出/预算 `budget_exceeded`、目标 dedicated aggregate 未 provision
-  `unavailable`。子请求身份仍是 `parent_wait_id`；`sub:` 冲突重试由子事务 savepoint 保护。
-- 限额与预算（env，默认值有界）：
+- 校验顺序：`call_agent` 参数形状（`agent`/`prompt` 必填、无未知顶层字段、agent ≤64 字符、
+  prompt ≤32768 字符，`artifacts` 按 §7.2 宽容规范化）→ alias 解析（仅调用方 active revision）→
+  环 → 深度 → 树预算 advisory lock → 扇出 → 剩余 token/时长预算 → 总调用数 → 目标 Agent/binding。
+  参数非法、alias 格式/未知、跨租户、目标禁用或 binding/aggregate 不可用都映射为 `forbidden`；
+  全部拒绝只使用协议既有错误码 `forbidden` / `cycle` / `depth_exceeded` / `budget_exceeded`。
+  失败直接以 `resolution_kind='error', resolution_source='runtime'` 解决刚创建的 wait，
+  **不创建子请求**；内部 DB 错误（含 dedicated binding 查询失败）不转为业务拒绝，而是让观测失败、
+  由 reconciler 重试。子请求身份仍是 `parent_wait_id`；`sub:` 冲突仅在确认是 `requests_agent_key`
+  唯一约束冲突时用子事务 savepoint 加随机后缀重试；`parent_wait_id` 复用前校验 tenant /
+  parent_request_id / parent_wait_id / root_request_id / agent_id / call_depth / call_path / origin
+  完整 lineage，不匹配则失败回滚重试。wait id 由数据库生成普通 UUID，去掉了 SHA1 派生；
+  重复观测仍由 `(request_uuid, pending_id)` 与 `parent_wait_id` 唯一约束幂等。
+- 限额与预算（env 在启动时由 config 校验并注入 store，不在事务内重读；默认值有界）：
   - `CONTROL_SUBAGENT_MAX_DEPTH=5`：`parent.call_depth + 1 > max` 拒绝（根请求 depth=0，depth=5 允许）。
-  - `CONTROL_SUBAGENT_MAX_FANOUT=8`：每个父请求**非终态**（`queued|admitted`）子请求数上限；超限
-    `budget_exceeded`。
+  - `CONTROL_SUBAGENT_MAX_FANOUT=8`：每个父请求**非终态**（`queued|admitted`）子请求数上限，在树预算
+    advisory lock 与父请求行锁内检查；超限 `budget_exceeded`。
   - `CONTROL_SUBAGENT_MAX_CALLS=32`：同一调用树（`root_request_id`，根请求自身为 `NULL` 时取自己）
     下全部 `origin='subagent'` 请求总数上限。
-  - `CONTROL_SUBAGENT_MAX_DURATION=1h`：从根请求 `created_at` 起算的整棵调用树 wall-clock 预算；
-    超过即 `budget_exceeded`。
-- **无新增迁移/列**：预算与限额沿既有不可变调用树列（`root_request_id` / `parent_request_id` /
-  `call_depth` / `call_path`）与根请求 `created_at` 下传：所有后代共享同一根的调用数/时长预算，深度与
-  扇出由当前节点继承同一组 env 上限；子请求无需额外 budget 字段即可在重启/递归后一致执行。
+  - `CONTROL_SUBAGENT_MAX_DURATION=1h`：根请求创建时写入 `budget_deadline_at = created_at + max`；
+    子请求继承父请求的绝对 `budget_deadline_at`，派发时与子请求终态结算时都检查，超时
+    `budget_exceeded`。
+  - `CONTROL_SUBAGENT_MAX_TOKENS=1000000`：根请求创建时写入 `budget_tokens` 初始值；子请求在创建时继承
+    父请求剩余 `budget_tokens`，派发时剩余 ≤0 即 `budget_exceeded`；子请求 `completed` 结算时汇总
+    result `usage[]` 的 `inputTokens + outputTokens`，超过子请求预算则父 wait 以
+    `error{code:"budget_exceeded"}` 而非 `result` 解决，并把实际用量从父请求剩余 `budget_tokens` 扣减
+    （下限 0，供后续兄弟子请求继承）。
+- 迁移 `020_subagent_budget.sql`（additive）：`vela.agent_requests` 新增
+  `budget_tokens bigint NULL CHECK (>=0)`、`budget_deadline_at timestamptz NULL`、`artifacts jsonb NULL`；
+  预算/artifacts 更新不触发 SSE 请求唤醒。未设置预算列的旧/手工请求回退为 env 默认值并按根
+  `created_at` 计算期限。
+- `call_agent` `artifacts` 传输：按 §7.2 规范化后的引用（保留 `uri`/`mediaType`/`name`/`size`/`digest`，
+  丢弃未知/类型不符的可选字段以不严于 §4.5 schema；单条序列化 ≤2 KiB、≤64 条）写入子请求
+  `artifacts` 列，并在子请求 prompt 末尾追加 `\n\n[vela:artifacts]\n<压缩 JSON 数组>`，使子 runtime
+  实际收到引用；无 artifacts 时 prompt 不变。
 - 审计：`request.subagent.dispatch`（成功/拒绝，仅 tenant/agent/request/wait/pending/child/
   target_agent_id/code，不含 prompt/arguments）与错误注入的 `request.input`（`source:"runtime"`,
-  `kind:"error"`）；指标 `vela_subagent_dispatch_total{result}`。成功派发仍写既有 outbox
-  （`agent.request.queued.v1`）→ Relay → Dispatcher；目标为 dedicated Agent 时必须已存在对应继承
-  `aggregateId` 的 active aggregate binding，否则 `unavailable`（不创建子请求）。
+  `kind:"error"`）；指标 `vela_subagent_dispatch_total{result}`（结果集合为
+  `created|forbidden|cycle|depth_exceeded|budget_exceeded`）。拒绝审计只在 wait 错误解决成功
+  提交后记录；未解决仅记录 `result:"unresolved"` 失败审计且不记录 `request.input` 成功注入。
+  成功派发仍写既有 outbox（`agent.request.queued.v1`）→ Relay → Dispatcher。
 
 ### 5.3 事件（`event`）
 

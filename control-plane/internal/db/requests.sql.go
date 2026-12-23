@@ -149,21 +149,24 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 
 const insertRequest = `-- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
-    (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash, agent_id, binding_id, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued')
+    (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
+     agent_id, binding_id, status, budget_tokens, budget_deadline_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11)
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING
 `
 
 type InsertRequestParams struct {
-	ID          uuid.UUID `json:"id"`
-	TenantID    string    `json:"tenant_id"`
-	HarnessID   string    `json:"harness_id"`
-	RequestID   string    `json:"request_id"`
-	AggregateID string    `json:"aggregate_id"`
-	Prompt      string    `json:"prompt"`
-	PromptHash  string    `json:"prompt_hash"`
-	AgentID     uuid.UUID `json:"agent_id"`
-	BindingID   uuid.UUID `json:"binding_id"`
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	HarnessID        string             `json:"harness_id"`
+	RequestID        string             `json:"request_id"`
+	AggregateID      string             `json:"aggregate_id"`
+	Prompt           string             `json:"prompt"`
+	PromptHash       string             `json:"prompt_hash"`
+	AgentID          uuid.UUID          `json:"agent_id"`
+	BindingID        uuid.UUID          `json:"binding_id"`
+	BudgetTokens     int64              `json:"budget_tokens"`
+	BudgetDeadlineAt pgtype.Timestamptz `json:"budget_deadline_at"`
 }
 
 func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error) {
@@ -177,6 +180,8 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 		arg.PromptHash,
 		arg.AgentID,
 		arg.BindingID,
+		arg.BudgetTokens,
+		arg.BudgetDeadlineAt,
 	)
 	if err != nil {
 		return 0, err

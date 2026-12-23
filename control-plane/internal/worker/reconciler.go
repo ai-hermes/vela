@@ -314,14 +314,8 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 		return
 	}
 	for _, opened := range result.Opened {
-		attrs := []any{
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"wait_id", opened.ID.String(),
-			"pending_id", opened.PendingID,
-			"kind", opened.Kind,
-		}
+		attrs := requestWaitAuditAttrs(request, opened.ID, opened.PendingID)
+		attrs = append(attrs, "kind", opened.Kind)
 		if opened.Name != "" {
 			attrs = append(attrs, "name", opened.Name)
 		}
@@ -329,70 +323,67 @@ func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request d
 	}
 	for _, dispatched := range result.Dispatched {
 		// Safe identifiers only: no call_agent prompt or arguments.
-		audit.Log(logger, "request.subagent.dispatch", audit.ResultSuccess,
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"wait_id", dispatched.WaitID.String(),
-			"pending_id", dispatched.PendingID,
+		attrs := requestWaitAuditAttrs(request, dispatched.WaitID, dispatched.PendingID)
+		attrs = append(attrs,
 			"child_request_id", dispatched.ChildRequestID.String(),
 			"target_agent_id", dispatched.TargetAgentID.String(),
 			"result", "created",
 		)
+		audit.Log(logger, "request.subagent.dispatch", audit.ResultSuccess, attrs...)
 		metrics.IncSubagentDispatch("created")
 	}
 	for _, rejected := range result.Rejected {
-		// Invalid/rejected subagent calls resolve the wait as an error; audit
-		// only safe identifiers and the error code, never call_agent payloads.
+		// Rejection audits reflect the committed wait transition. A rejection
+		// whose wait resolution did not succeed is noted as a failure and must
+		// not emit the successful error-injection audit.
+		rejectAttrs := append(requestWaitAuditAttrs(request, rejected.WaitID, rejected.PendingID),
+			"kind", rejected.Kind, "code", string(rejected.Code))
+		if !rejected.Resolved {
+			audit.Log(logger, "request.subagent.dispatch", audit.ResultFailure,
+				append(rejectAttrs, "result", "unresolved")...)
+			continue
+		}
 		audit.Log(logger, "request.subagent.dispatch", audit.ResultDenied,
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"wait_id", rejected.WaitID.String(),
-			"pending_id", rejected.PendingID,
-			"kind", rejected.Kind,
-			"code", rejected.Code,
-			"result", "rejected",
-		)
-		metrics.IncSubagentDispatch(rejected.Code)
-		inputAttrs := []any{
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"wait_id", rejected.WaitID.String(),
-			"pending_id", rejected.PendingID,
+			append(rejectAttrs, "result", "rejected")...)
+		metrics.IncSubagentDispatch(string(rejected.Code))
+		inputAttrs := append(requestWaitAuditAttrs(request, rejected.WaitID, rejected.PendingID),
 			"kind", "error",
 			"target", rejected.PendingID,
 			"source", "runtime",
-			"code", rejected.Code,
-		}
-		if request.ActorSubmissionID != nil {
-			inputAttrs = append(inputAttrs, "submission_id", *request.ActorSubmissionID)
-		}
-		if request.HarnessID != "" {
-			inputAttrs = append(inputAttrs, "actor", request.HarnessID)
-		}
+			"code", string(rejected.Code),
+		)
+		inputAttrs = appendRequestInputAttrs(inputAttrs, request)
 		audit.Log(logger, "request.input", audit.ResultSuccess, inputAttrs...)
 	}
 	for _, unsupported := range result.Unsupported {
-		attrs := []any{
-			"tenant_id", request.TenantID,
-			"agent_id", request.AgentID.String(),
-			"request_id", request.ID.String(),
-			"wait_id", unsupported.ID.String(),
-			"pending_id", unsupported.PendingID,
+		attrs := append(requestWaitAuditAttrs(request, unsupported.ID, unsupported.PendingID),
 			"kind", "error",
 			"target", unsupported.PendingID,
 			"source", "runtime",
-		}
-		if request.ActorSubmissionID != nil {
-			attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
-		}
-		if request.HarnessID != "" {
-			attrs = append(attrs, "actor", request.HarnessID)
-		}
+		)
+		attrs = appendRequestInputAttrs(attrs, request)
 		audit.Log(logger, "request.input", audit.ResultSuccess, attrs...)
 	}
+}
+
+func requestWaitAuditAttrs(request domain.Request, waitID uuid.UUID, pendingID string) []any {
+	return []any{
+		"tenant_id", request.TenantID,
+		"agent_id", request.AgentID.String(),
+		"request_id", request.ID.String(),
+		"wait_id", waitID.String(),
+		"pending_id", pendingID,
+	}
+}
+
+func appendRequestInputAttrs(attrs []any, request domain.Request) []any {
+	if request.ActorSubmissionID != nil {
+		attrs = append(attrs, "submission_id", *request.ActorSubmissionID)
+	}
+	if request.HarnessID != "" {
+		attrs = append(attrs, "actor", request.HarnessID)
+	}
+	return attrs
 }
 
 // noteNotFound counts consecutive unknown-submission answers for one request
