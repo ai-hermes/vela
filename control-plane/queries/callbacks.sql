@@ -61,20 +61,57 @@ VALUES (sqlc.arg(id), sqlc.arg(tenant_id), sqlc.narg(endpoint_id), sqlc.arg(requ
         sqlc.arg(event), sqlc.arg(dedupe_key), sqlc.arg(payload))
 ON CONFLICT (dedupe_key) DO NOTHING;
 
--- name: GetNextDueCallbackDeliveryForClaim :one
+-- name: ListDueCallbackEndpointsForClaim :many
+SELECT e.id
+FROM vela.callback_endpoints e
+WHERE EXISTS (
+    SELECT 1
+    FROM vela.callback_deliveries d
+    WHERE d.endpoint_id = e.id
+      AND d.status IN ('pending', 'delivering')
+      AND d.next_attempt_at <= clock_timestamp()
+      AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+)
+ORDER BY e.id
+FOR UPDATE OF e SKIP LOCKED
+LIMIT sqlc.arg(claim_limit);
+
+-- name: CountInFlightCallbackDeliveries :one
+SELECT count(*)
+FROM vela.callback_deliveries
+WHERE endpoint_id = sqlc.arg(endpoint_id)
+  AND status = 'delivering'
+  AND lease_until IS NOT NULL
+  AND lease_until > clock_timestamp();
+
+-- name: ListDueCallbackDeliveriesForEndpointForClaim :many
 SELECT d.id, d.tenant_id, d.endpoint_id, d.request_id, d.event, d.dedupe_key,
        d.payload, d.status, d.attempts, d.next_attempt_at, d.lease_until,
        d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
        COALESCE(e.timeout_ms, 10000)::int AS timeout_ms
 FROM vela.callback_deliveries d
 LEFT JOIN vela.callback_endpoints e ON e.id = d.endpoint_id
-WHERE d.status IN ('pending', 'delivering')
+WHERE d.endpoint_id = sqlc.arg(endpoint_id)
+  AND d.status IN ('pending', 'delivering')
   AND d.next_attempt_at <= clock_timestamp()
   AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
-  AND NOT (d.id = ANY(sqlc.arg(excluded_ids)::uuid[]))
 ORDER BY d.next_attempt_at, d.id
 FOR UPDATE OF d SKIP LOCKED
-LIMIT 1;
+LIMIT sqlc.arg(claim_limit);
+
+-- name: ListDueCallbackDeliveriesWithoutEndpointForClaim :many
+SELECT d.id, d.tenant_id, d.endpoint_id, d.request_id, d.event, d.dedupe_key,
+       d.payload, d.status, d.attempts, d.next_attempt_at, d.lease_until,
+       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
+       10000::int AS timeout_ms
+FROM vela.callback_deliveries d
+WHERE d.endpoint_id IS NULL
+  AND d.status IN ('pending', 'delivering')
+  AND d.next_attempt_at <= clock_timestamp()
+  AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+ORDER BY d.next_attempt_at, d.id
+FOR UPDATE OF d SKIP LOCKED
+LIMIT sqlc.arg(claim_limit);
 
 -- name: ClaimCallbackDelivery :one
 UPDATE vela.callback_deliveries
@@ -82,6 +119,22 @@ SET status = 'delivering',
     lease_until = clock_timestamp() + make_interval(secs => (sqlc.arg(lease_millis)::double precision / 1000.0))
 WHERE id = sqlc.arg(id)
 RETURNING lease_until;
+
+-- name: ReclaimExpiredCallbackDelivery :one
+UPDATE vela.callback_deliveries
+SET attempts = attempts + 1,
+    last_error = 'timeout',
+    status = CASE WHEN attempts + 1 >= sqlc.arg(max_attempts) THEN 'dead' ELSE 'delivering' END,
+    lease_until = CASE
+        WHEN attempts + 1 >= sqlc.arg(max_attempts) THEN NULL
+        ELSE clock_timestamp() + make_interval(secs => (sqlc.arg(lease_millis)::double precision / 1000.0))
+    END,
+    dead_at = CASE
+        WHEN attempts + 1 >= sqlc.arg(max_attempts) THEN clock_timestamp()
+        ELSE NULL
+    END
+WHERE id = sqlc.arg(id) AND status = 'delivering'
+RETURNING status, attempts, lease_until;
 
 -- name: CompleteCallbackDelivery :execrows
 UPDATE vela.callback_deliveries

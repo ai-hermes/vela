@@ -21,8 +21,9 @@ type Config struct {
 	PolicySecretKeyPrevious string
 	PolicySecretKeyVersion  int
 	PolicyAllowlist         []string
-	// Request callbacks (batch 5.2a).
-	CallbackAllowlist []string
+	// Request callbacks (batch 5.2a/5.2b).
+	CallbackAllowlist              []string
+	CallbackPerEndpointConcurrency int
 
 	ProfilesFile        string
 	BootstrapFile       string
@@ -188,6 +189,10 @@ func Load() (Config, error) {
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error
+	cfg.CallbackPerEndpointConcurrency, err = positiveInt("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", 4)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
 	if err != nil {
 		return Config{}, err

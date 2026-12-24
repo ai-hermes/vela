@@ -53,7 +53,7 @@ func CallbackRetryDelay(failedAttempt int, randFloat func() float64) time.Durati
 }
 
 type CallbackDeliveryStore interface {
-	ClaimDueCallbackDeliveries(context.Context, int, int) ([]domain.CallbackDeliveryClaim, error)
+	ClaimDueCallbackDeliveries(context.Context, int, int, int) (domain.CallbackClaimResult, error)
 	GetCallbackEndpointForDelivery(context.Context, string, uuid.UUID) (domain.CallbackEndpoint, bool, error)
 	CompleteCallbackDelivery(context.Context, uuid.UUID, time.Time, int) (bool, error)
 	RetryCallbackDelivery(context.Context, uuid.UUID, time.Time, time.Duration, string, *int) (bool, error)
@@ -81,7 +81,6 @@ type CallbackDeliverer struct {
 	// Rand supplies [0,1) values for retry jitter (primarily tests).
 	Rand func() float64
 
-	mu         sync.Mutex
 	clientOnce sync.Once
 	client     *http.Client
 }
@@ -166,7 +165,7 @@ func (d *CallbackDeliverer) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-timer.C:
-			if err := d.Once(ctx); err != nil && ctx.Err() == nil {
+			if _, err := d.claimAndDispatch(ctx); err != nil && ctx.Err() == nil {
 				d.logger().Error("deliver callback events", "error", err)
 			}
 			timer.Reset(d.interval())
@@ -179,19 +178,56 @@ func (d *CallbackDeliverer) Run(ctx context.Context) error {
 	}
 }
 
-// Once claims and delivers one batch of due outbox rows. It is serialized so
-// per-endpoint concurrency is bounded across the process.
+// Once claims and delivers one batch of due outbox rows, waiting for the
+// started deliveries to settle. The production loop uses claimAndDispatch
+// directly so a slow endpoint never blocks other endpoints.
 func (d *CallbackDeliverer) Once(ctx context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	claims, err := d.Store.ClaimDueCallbackDeliveries(ctx, d.batch(), d.perEndpointConcurrency())
+	wg, err := d.claimAndDispatch(ctx)
 	if err != nil {
 		return err
 	}
-	if len(claims) == 0 {
-		d.refreshPending(ctx)
-		return nil
+	wg.Wait()
+	return nil
+}
+
+// claimAndDispatch claims due outbox rows and starts per-endpoint delivery
+// goroutines without waiting for them to finish. The returned WaitGroup
+// completes when all started deliveries have settled (used by tests and Once).
+func (d *CallbackDeliverer) claimAndDispatch(ctx context.Context) (*sync.WaitGroup, error) {
+	result, err := d.Store.ClaimDueCallbackDeliveries(ctx, d.batch(), d.perEndpointConcurrency(), d.maxAttempts())
+	if err != nil {
+		return nil, err
 	}
+	for _, event := range result.TimedOutDeadEvents {
+		metrics.IncCallbackDelivery(event, "dead")
+		metrics.IncCallbackDead()
+	}
+	if len(result.TimedOutDeadEvents) > 0 {
+		d.logger().Warn("callback lease-timeout attempts exhausted; moved to dead",
+			"count", len(result.TimedOutDeadEvents))
+	}
+	if len(result.Deliveries) == 0 {
+		d.refreshPending(ctx)
+		return &sync.WaitGroup{}, nil
+	}
+
+	groups := groupCallbackClaimsByEndpoint(result.Deliveries)
+	var wg sync.WaitGroup
+	for _, group := range groups {
+		wg.Add(1)
+		go func(claims []domain.CallbackDeliveryClaim) {
+			defer wg.Done()
+			d.deliverGroup(ctx, claims)
+		}(group)
+	}
+	d.refreshPending(ctx)
+	return &wg, nil
+}
+
+// deliverGroup delivers one endpoint's claimed rows with bounded concurrency.
+// The group size already respects the global per-endpoint cap, so each claim
+// runs in its own goroutine without exceeding it.
+func (d *CallbackDeliverer) deliverGroup(ctx context.Context, claims []domain.CallbackDeliveryClaim) {
 	var wg sync.WaitGroup
 	for _, claim := range claims {
 		wg.Add(1)
@@ -201,8 +237,28 @@ func (d *CallbackDeliverer) Once(ctx context.Context) error {
 		}(claim)
 	}
 	wg.Wait()
-	d.refreshPending(ctx)
-	return nil
+}
+
+// groupCallbackClaimsByEndpoint partitions claims by endpoint; rows with no
+// endpoint (deleted endpoint) form their own pseudo-group keyed by uuid.Nil.
+func groupCallbackClaimsByEndpoint(claims []domain.CallbackDeliveryClaim) [][]domain.CallbackDeliveryClaim {
+	byKey := make(map[uuid.UUID][]domain.CallbackDeliveryClaim, len(claims))
+	order := make([]uuid.UUID, 0, len(claims))
+	for _, claim := range claims {
+		key := uuid.Nil
+		if claim.Delivery.EndpointID != nil {
+			key = *claim.Delivery.EndpointID
+		}
+		if _, exists := byKey[key]; !exists {
+			order = append(order, key)
+		}
+		byKey[key] = append(byKey[key], claim)
+	}
+	groups := make([][]domain.CallbackDeliveryClaim, 0, len(order))
+	for _, key := range order {
+		groups = append(groups, byKey[key])
+	}
+	return groups
 }
 
 func (d *CallbackDeliverer) refreshPending(ctx context.Context) {

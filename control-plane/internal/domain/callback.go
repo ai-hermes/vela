@@ -50,4 +50,17 @@ type CallbackDeliveryClaim struct {
 	Delivery   CallbackDelivery
 	LeaseUntil time.Time
 	TimeoutMS  int
+	// LeaseExpired reports that the row's previous lease elapsed without a
+	// writeback. That timed-out attempt is already reflected in
+	// Delivery.Attempts.
+	LeaseExpired bool
+}
+
+// CallbackClaimResult is the outcome of one callback outbox claim pass.
+type CallbackClaimResult struct {
+	Deliveries []CallbackDeliveryClaim
+	// TimedOutDeadEvents holds the event of each expired-lease row whose
+	// attempts were exhausted by the lease timeout and moved directly to dead
+	// (no further redelivery).
+	TimedOutDeadEvents []string
 }

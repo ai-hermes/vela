@@ -831,13 +831,13 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 			requests = append(requests, request)
 		}
 		firstID := listCallbackDeliveryRows(t, ctx, conn, requests[0].ID)[0].ID
-		claims, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4)
-		if err != nil || len(claims) == 0 {
-			t.Fatalf("initial claim len=%d err=%v", len(claims), err)
+		claimRes, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4, 7)
+		if err != nil || len(claimRes.Deliveries) == 0 {
+			t.Fatalf("initial claim len=%d err=%v", len(claimRes.Deliveries), err)
 		}
 		var claim domain.CallbackDeliveryClaim
 		found := false
-		for _, candidate := range claims {
+		for _, candidate := range claimRes.Deliveries {
 			if candidate.Delivery.ID == firstID {
 				claim = candidate
 				found = true
@@ -851,18 +851,23 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 			SET lease_until=clock_timestamp() - interval '1 second' WHERE id=$1`, firstID); err != nil {
 			t.Fatal(err)
 		}
-		reclaims, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4)
+		reclaimRes, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4, 7)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var newLease time.Time
-		for _, candidate := range reclaims {
+		reclaimedExpired := false
+		for _, candidate := range reclaimRes.Deliveries {
 			if candidate.Delivery.ID == firstID {
 				newLease = candidate.LeaseUntil
+				reclaimedExpired = candidate.LeaseExpired
 			}
 		}
 		if newLease.IsZero() || !newLease.After(oldLease) {
 			t.Fatalf("reclaim lease = %v old = %v", newLease, oldLease)
+		}
+		if !reclaimedExpired {
+			t.Fatalf("expired-lease row was not flagged as a lease-expiry reclaim")
 		}
 		// Stale worker writes with the old lease are all fenced out.
 		if ok, err := db.CompleteCallbackDelivery(ctx, firstID, oldLease, 200); err != nil || ok {
@@ -874,16 +879,18 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 		if ok, err := db.DeadCallbackDelivery(ctx, firstID, oldLease, "network", nil); err != nil || ok {
 			t.Fatalf("stale dead = %v err=%v", ok, err)
 		}
+		// The lease timeout counts as one attempt.
 		row := loadCallbackDeliveryRow(t, ctx, conn, firstID)
-		if row.Status != "delivering" || row.Attempts != 0 || !row.LeaseUntil.Valid ||
-			!row.LeaseUntil.Time.Equal(newLease) {
+		if row.Status != "delivering" || row.Attempts != 1 || !row.LeaseUntil.Valid ||
+			!row.LeaseUntil.Time.Equal(newLease) || !row.LastError.Valid ||
+			row.LastError.String != "timeout" {
 			t.Fatalf("stale write mutated row = %+v", row)
 		}
 		if ok, err := db.CompleteCallbackDelivery(ctx, firstID, newLease, 204); err != nil || !ok {
 			t.Fatalf("current complete = %v err=%v", ok, err)
 		}
 		row = loadCallbackDeliveryRow(t, ctx, conn, firstID)
-		if row.Status != "delivered" || row.Attempts != 1 || !row.DeliveredAt.Valid ||
+		if row.Status != "delivered" || row.Attempts != 2 || !row.DeliveredAt.Valid ||
 			!row.LastStatusCode.Valid || row.LastStatusCode.Int32 != 204 {
 			t.Fatalf("completed row = %+v", row)
 		}
@@ -904,13 +911,13 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				rows, err := db.ClaimDueCallbackDeliveries(ctx, 2, 10)
+				rowRes, err := db.ClaimDueCallbackDeliveries(ctx, 2, 10, 7)
 				if err != nil {
 					t.Errorf("concurrent claim: %v", err)
 					return
 				}
 				mu.Lock()
-				for _, item := range rows {
+				for _, item := range rowRes.Deliveries {
 					if claimed[item.Delivery.ID] {
 						t.Errorf("delivery %s claimed twice", item.Delivery.ID)
 					}
@@ -921,14 +928,14 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 		}
 		wg.Wait()
 		for {
-			rows, err := db.ClaimDueCallbackDeliveries(ctx, 10, 10)
+			rowRes, err := db.ClaimDueCallbackDeliveries(ctx, 10, 10, 7)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rows) == 0 {
+			if len(rowRes.Deliveries) == 0 {
 				break
 			}
-			for _, item := range rows {
+			for _, item := range rowRes.Deliveries {
 				if claimed[item.Delivery.ID] {
 					t.Fatalf("delivery %s claimed twice", item.Delivery.ID)
 				}
@@ -1052,4 +1059,227 @@ func TestCallbackLeaseFenceMultiWorkerConcurrencyAndCleanup(t *testing.T) {
 			t.Fatalf("callback_outbox_pending = %v, want 1", got)
 		}
 	})
+}
+
+func callbackReceiversClientNoError(receivers []*callbackReceiver, allowlist []string) *http.Client {
+	pool := x509.NewCertPool()
+	for _, receiver := range receivers {
+		pool.AddCert(receiver.server.Certificate())
+	}
+	return callback.NewHTTPClientWithTLSConfig(allowlist, &tls.Config{
+		RootCAs: pool, MinVersion: tls.VersionTLS12,
+	})
+}
+
+func waitForCallback(t *testing.T, timeout time.Duration, msg string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", msg)
+}
+
+func TestCallbackGlobalPerEndpointConcurrencyAcrossReplicas(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	receiver := newCallbackReceiver(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, ring, receiver.server.URL, "GLOBAL_CAP_SECRET", 1000, nil)
+	for i := 0; i < 8; i++ {
+		request := createCallbackTestRequest(t, ctx, db, "cb-global-"+uuid.NewString(), "prompt", receiver.server.URL)
+		if err := db.SettleRequest(ctx, domain.SettleRequestInput{ID: request.ID, Status: "failed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const cap = 2
+	var mu sync.Mutex
+	claimedTotal := 0
+	var wg sync.WaitGroup
+	for replica := 0; replica < 2; replica++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				res, err := db.ClaimDueCallbackDeliveries(ctx, 4, cap, 7)
+				if err != nil {
+					t.Errorf("concurrent claim: %v", err)
+					return
+				}
+				mu.Lock()
+				claimedTotal += len(res.Deliveries)
+				mu.Unlock()
+			}
+		}()
+	}
+	// Observe in-flight from the main goroutine while the replicas claim. The
+	// delivering rows are never completed, so the count plateaus at the cap.
+	maxInFlight := 0
+	for i := 0; i < 100; i++ {
+		var inFlight int
+		if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.callback_deliveries
+			WHERE endpoint_id=$1 AND status='delivering' AND lease_until > clock_timestamp()`,
+			endpoint.ID).Scan(&inFlight); err != nil {
+			t.Fatal(err)
+		}
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	wg.Wait()
+
+	if maxInFlight > cap {
+		t.Fatalf("global in-flight delivering exceeded cap: got %d want <= %d", maxInFlight, cap)
+	}
+	if claimedTotal != cap {
+		t.Fatalf("concurrent replicas claimed %d rows, want exactly cap %d", claimedTotal, cap)
+	}
+	var delivering int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.callback_deliveries
+		WHERE endpoint_id=$1 AND status='delivering'`, endpoint.ID).Scan(&delivering); err != nil {
+		t.Fatal(err)
+	}
+	if delivering != cap {
+		t.Fatalf("delivering rows plateaued at %d, want %d", delivering, cap)
+	}
+}
+
+func TestCallbackEndpointIsolationNoBatchWait(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	slow := newCallbackReceiver(t)
+	slow.configure(http.StatusOK, 2*time.Second)
+	fast := newCallbackReceiver(t)
+	slowHost := callbackReceiverHost(t, slow.server.URL)
+	fastHost := callbackReceiverHost(t, fast.server.URL)
+	// The slow endpoint's timeout must exceed the receiver's sleep so the slow
+	// send ultimately succeeds rather than retrying.
+	createStoreCallbackEndpoint(t, ctx, db, ring, slow.server.URL, "SLOW_SECRET", 10000, nil)
+	createStoreCallbackEndpoint(t, ctx, db, ring, fast.server.URL, "FAST_SECRET", 1000, nil)
+
+	slowRequest := createCallbackTestRequest(t, ctx, db, "cb-slow-"+uuid.NewString(), "prompt", slow.server.URL)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{ID: slowRequest.ID, Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	slowRow := listCallbackDeliveryRows(t, ctx, conn, slowRequest.ID)[0]
+	for i := 0; i < 3; i++ {
+		request := createCallbackTestRequest(t, ctx, db, "cb-fast-"+uuid.NewString(), "prompt", fast.server.URL)
+		if err := db.SettleRequest(ctx, domain.SettleRequestInput{ID: request.ID, Status: "failed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deliverer := &worker.CallbackDeliverer{
+		Store: db, KeyRing: ring, Logger: logger,
+		HTTPClient:             callbackReceiversClientNoError([]*callbackReceiver{slow, fast}, []string{slowHost, fastHost}),
+		Interval:               10 * time.Millisecond,
+		PerEndpointConcurrency: 1,
+		Batch:                  20,
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = deliverer.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// The fast endpoint drains promptly while the slow endpoint is still in
+	// flight, proving a slow endpoint does not block other endpoints.
+	waitForCallback(t, 2*time.Second, "fast endpoint delivery", func() bool {
+		return fast.callCount() == 3
+	})
+	slowState := loadCallbackDeliveryRow(t, ctx, conn, slowRow.ID)
+	if slowState.Status != "delivering" {
+		t.Fatalf("slow endpoint row should still be delivering while fast finished: %+v", slowState)
+	}
+	// The slow endpoint eventually completes once its receiver returns.
+	waitForCallback(t, 5*time.Second, "slow endpoint delivery", func() bool {
+		return loadCallbackDeliveryRow(t, ctx, conn, slowRow.ID).Status == "delivered"
+	})
+}
+
+func TestCallbackLeaseTimeoutCountsAttemptAndDead(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	receiver := newCallbackReceiver(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, ring, receiver.server.URL, "LEASE_TIMEOUT_SECRET", 1000, nil)
+	request := createCallbackTestRequest(t, ctx, db, "cb-lease-timeout", "prompt", receiver.server.URL)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{ID: request.ID, Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	row := listCallbackDeliveryRows(t, ctx, conn, request.ID)[0]
+
+	const maxAttempts = 3
+	// Simulate the in-flight attempt timing out with no writeback.
+	if _, err := conn.Exec(ctx, `UPDATE vela.callback_deliveries
+		SET status='delivering', lease_until = clock_timestamp() - interval '1 second'
+		WHERE id=$1`, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An expired lease must not count as in-flight.
+	var inFlight int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.callback_deliveries
+		WHERE endpoint_id=$1 AND status='delivering' AND lease_until > clock_timestamp()`,
+		endpoint.ID).Scan(&inFlight); err != nil {
+		t.Fatal(err)
+	}
+	if inFlight != 0 {
+		t.Fatalf("expired lease counted as in-flight: %d", inFlight)
+	}
+
+	for attempt := 1; attempt < maxAttempts; attempt++ {
+		res, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4, maxAttempts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.TimedOutDeadEvents) != 0 {
+			t.Fatalf("attempt %d unexpectedly dead: %+v", attempt, res)
+		}
+		if len(res.Deliveries) != 1 {
+			t.Fatalf("attempt %d claims = %d, want 1", attempt, len(res.Deliveries))
+		}
+		claim := res.Deliveries[0]
+		if claim.Delivery.ID != row.ID || !claim.LeaseExpired || claim.Delivery.Attempts != attempt {
+			t.Fatalf("attempt %d claim = %+v", attempt, claim)
+		}
+		rowState := loadCallbackDeliveryRow(t, ctx, conn, row.ID)
+		if rowState.Status != "delivering" || rowState.Attempts != int32(attempt) ||
+			!rowState.LastError.Valid || rowState.LastError.String != "timeout" {
+			t.Fatalf("attempt %d row = %+v", attempt, rowState)
+		}
+		// Simulate this redelivery attempt timing out again.
+		if _, err := conn.Exec(ctx, `UPDATE vela.callback_deliveries
+			SET lease_until = clock_timestamp() - interval '1 second' WHERE id=$1`, row.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The final timeout exhausts maxAttempts: the row goes dead, not redelivered.
+	res, err := db.ClaimDueCallbackDeliveries(ctx, 10, 4, maxAttempts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Deliveries) != 0 {
+		t.Fatalf("exhausted row was redelivered: %+v", res.Deliveries)
+	}
+	if len(res.TimedOutDeadEvents) != 1 || res.TimedOutDeadEvents[0] != callback.EventFailed {
+		t.Fatalf("timed-out dead events = %v", res.TimedOutDeadEvents)
+	}
+	rowState := loadCallbackDeliveryRow(t, ctx, conn, row.ID)
+	if rowState.Status != "dead" || rowState.Attempts != maxAttempts ||
+		!rowState.DeadAt.Valid || !rowState.LastError.Valid ||
+		rowState.LastError.String != "timeout" || rowState.LeaseUntil.Valid {
+		t.Fatalf("exhausted dead row = %+v", rowState)
+	}
 }

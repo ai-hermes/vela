@@ -199,27 +199,70 @@ func (q *Queries) InsertCallbackDelivery(ctx context.Context, arg InsertCallback
 	return err
 }
 
-const getNextDueCallbackDeliveryForClaim = `-- name: GetNextDueCallbackDeliveryForClaim :one
-SELECT d.id, d.tenant_id, d.endpoint_id, d.request_id, d.event, d.dedupe_key,
-       d.payload, d.status, d.attempts, d.next_attempt_at, d.lease_until,
-       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
-       COALESCE(e.timeout_ms, 10000)::int AS timeout_ms
-FROM vela.callback_deliveries d
-LEFT JOIN vela.callback_endpoints e ON e.id = d.endpoint_id
-WHERE d.status IN ('pending', 'delivering')
-  AND d.next_attempt_at <= clock_timestamp()
-  AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
-  AND NOT (d.id = ANY($1::uuid[]))
-ORDER BY d.next_attempt_at, d.id
-FOR UPDATE OF d SKIP LOCKED
-LIMIT 1
+const listDueCallbackEndpointsForClaim = `-- name: ListDueCallbackEndpointsForClaim :many
+SELECT e.id
+FROM vela.callback_endpoints e
+WHERE EXISTS (
+    SELECT 1
+    FROM vela.callback_deliveries d
+    WHERE d.endpoint_id = e.id
+      AND d.status IN ('pending', 'delivering')
+      AND d.next_attempt_at <= clock_timestamp()
+      AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+)
+ORDER BY e.id
+FOR UPDATE OF e SKIP LOCKED
+LIMIT $1
 `
 
-type GetNextDueCallbackDeliveryForClaimParams struct {
-	ExcludedIDs []uuid.UUID `json:"excluded_ids"`
+type ListDueCallbackEndpointsForClaimParams struct {
+	ClaimLimit int32 `json:"claim_limit"`
 }
 
-type GetNextDueCallbackDeliveryForClaimRow struct {
+func (q *Queries) ListDueCallbackEndpointsForClaim(ctx context.Context, arg ListDueCallbackEndpointsForClaimParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listDueCallbackEndpointsForClaim, arg.ClaimLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countInFlightCallbackDeliveries = `-- name: CountInFlightCallbackDeliveries :one
+SELECT count(*)
+FROM vela.callback_deliveries
+WHERE endpoint_id = $1
+  AND status = 'delivering'
+  AND lease_until IS NOT NULL
+  AND lease_until > clock_timestamp()
+`
+
+type CountInFlightCallbackDeliveriesParams struct {
+	EndpointID uuid.UUID `json:"endpoint_id"`
+}
+
+func (q *Queries) CountInFlightCallbackDeliveries(ctx context.Context, arg CountInFlightCallbackDeliveriesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countInFlightCallbackDeliveries, arg.EndpointID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+// CallbackDeliveryRow is the claim-time view of one due outbox row, including
+// the endpoint timeout used for the lease. Shared by the endpoint-specific and
+// endpoint-less claim selectors.
+type CallbackDeliveryRow struct {
 	ID             uuid.UUID          `json:"id"`
 	TenantID       string             `json:"tenant_id"`
 	EndpointID     uuid.NullUUID      `json:"endpoint_id"`
@@ -239,9 +282,8 @@ type GetNextDueCallbackDeliveryForClaimRow struct {
 	TimeoutMs      int32              `json:"timeout_ms"`
 }
 
-func (q *Queries) GetNextDueCallbackDeliveryForClaim(ctx context.Context, excludedIDs []uuid.UUID) (GetNextDueCallbackDeliveryForClaimRow, error) {
-	row := q.db.QueryRow(ctx, getNextDueCallbackDeliveryForClaim, excludedIDs)
-	var i GetNextDueCallbackDeliveryForClaimRow
+func scanCallbackDeliveryRow(row interface{ Scan(...any) error }) (CallbackDeliveryRow, error) {
+	var i CallbackDeliveryRow
 	err := row.Scan(
 		&i.ID, &i.TenantID, &i.EndpointID, &i.RequestID, &i.Event, &i.DedupeKey,
 		&i.Payload, &i.Status, &i.Attempts, &i.NextAttemptAt, &i.LeaseUntil,
@@ -249,6 +291,86 @@ func (q *Queries) GetNextDueCallbackDeliveryForClaim(ctx context.Context, exclud
 		&i.TimeoutMs,
 	)
 	return i, err
+}
+
+const listDueCallbackDeliveriesForEndpointForClaim = `-- name: ListDueCallbackDeliveriesForEndpointForClaim :many
+SELECT d.id, d.tenant_id, d.endpoint_id, d.request_id, d.event, d.dedupe_key,
+       d.payload, d.status, d.attempts, d.next_attempt_at, d.lease_until,
+       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
+       COALESCE(e.timeout_ms, 10000)::int AS timeout_ms
+FROM vela.callback_deliveries d
+LEFT JOIN vela.callback_endpoints e ON e.id = d.endpoint_id
+WHERE d.endpoint_id = $1
+  AND d.status IN ('pending', 'delivering')
+  AND d.next_attempt_at <= clock_timestamp()
+  AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+ORDER BY d.next_attempt_at, d.id
+FOR UPDATE OF d SKIP LOCKED
+LIMIT $2
+`
+
+type ListDueCallbackDeliveriesForEndpointForClaimParams struct {
+	EndpointID uuid.UUID `json:"endpoint_id"`
+	ClaimLimit int32     `json:"claim_limit"`
+}
+
+func (q *Queries) ListDueCallbackDeliveriesForEndpointForClaim(ctx context.Context, arg ListDueCallbackDeliveriesForEndpointForClaimParams) ([]CallbackDeliveryRow, error) {
+	rows, err := q.db.Query(ctx, listDueCallbackDeliveriesForEndpointForClaim, arg.EndpointID, arg.ClaimLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CallbackDeliveryRow{}
+	for rows.Next() {
+		item, err := scanCallbackDeliveryRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDueCallbackDeliveriesWithoutEndpointForClaim = `-- name: ListDueCallbackDeliveriesWithoutEndpointForClaim :many
+SELECT d.id, d.tenant_id, d.endpoint_id, d.request_id, d.event, d.dedupe_key,
+       d.payload, d.status, d.attempts, d.next_attempt_at, d.lease_until,
+       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
+       10000::int AS timeout_ms
+FROM vela.callback_deliveries d
+WHERE d.endpoint_id IS NULL
+  AND d.status IN ('pending', 'delivering')
+  AND d.next_attempt_at <= clock_timestamp()
+  AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+ORDER BY d.next_attempt_at, d.id
+FOR UPDATE OF d SKIP LOCKED
+LIMIT $1
+`
+
+type ListDueCallbackDeliveriesWithoutEndpointForClaimParams struct {
+	ClaimLimit int32 `json:"claim_limit"`
+}
+
+func (q *Queries) ListDueCallbackDeliveriesWithoutEndpointForClaim(ctx context.Context, arg ListDueCallbackDeliveriesWithoutEndpointForClaimParams) ([]CallbackDeliveryRow, error) {
+	rows, err := q.db.Query(ctx, listDueCallbackDeliveriesWithoutEndpointForClaim, arg.ClaimLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CallbackDeliveryRow{}
+	for rows.Next() {
+		item, err := scanCallbackDeliveryRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const claimCallbackDelivery = `-- name: ClaimCallbackDelivery :one
@@ -269,6 +391,42 @@ func (q *Queries) ClaimCallbackDelivery(ctx context.Context, arg ClaimCallbackDe
 	var lease time.Time
 	err := row.Scan(&lease)
 	return lease, err
+}
+
+const reclaimExpiredCallbackDelivery = `-- name: ReclaimExpiredCallbackDelivery :one
+UPDATE vela.callback_deliveries
+SET attempts = attempts + 1,
+    last_error = 'timeout',
+    status = CASE WHEN attempts + 1 >= $3 THEN 'dead' ELSE 'delivering' END,
+    lease_until = CASE
+        WHEN attempts + 1 >= $3 THEN NULL
+        ELSE clock_timestamp() + make_interval(secs => ($2::double precision / 1000.0))
+    END,
+    dead_at = CASE
+        WHEN attempts + 1 >= $3 THEN clock_timestamp()
+        ELSE NULL
+    END
+WHERE id = $1 AND status = 'delivering'
+RETURNING status, attempts, lease_until
+`
+
+type ReclaimExpiredCallbackDeliveryParams struct {
+	ID          uuid.UUID `json:"id"`
+	LeaseMillis int64     `json:"lease_millis"`
+	MaxAttempts int32     `json:"max_attempts"`
+}
+
+type ReclaimExpiredCallbackDeliveryRow struct {
+	Status     string             `json:"status"`
+	Attempts   int32              `json:"attempts"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ReclaimExpiredCallbackDelivery(ctx context.Context, arg ReclaimExpiredCallbackDeliveryParams) (ReclaimExpiredCallbackDeliveryRow, error) {
+	row := q.db.QueryRow(ctx, reclaimExpiredCallbackDelivery, arg.ID, arg.LeaseMillis, arg.MaxAttempts)
+	var i ReclaimExpiredCallbackDeliveryRow
+	err := row.Scan(&i.Status, &i.Attempts, &i.LeaseUntil)
+	return i, err
 }
 
 const completeCallbackDelivery = `-- name: CompleteCallbackDelivery :execrows

@@ -522,3 +522,22 @@ func TestCallbackConfigAllowlist(t *testing.T) {
 		t.Fatalf("callback overrides = %#v", cfg.CallbackAllowlist)
 	}
 }
+
+func TestCallbackPerEndpointConcurrencyConfig(t *testing.T) {
+	t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", "")
+	cfg := loadDefaults(t)
+	if cfg.CallbackPerEndpointConcurrency != 4 {
+		t.Fatalf("callback concurrency default = %d, want 4", cfg.CallbackPerEndpointConcurrency)
+	}
+	t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", "7")
+	cfg = loadDefaults(t)
+	if cfg.CallbackPerEndpointConcurrency != 7 {
+		t.Fatalf("callback concurrency override = %d, want 7", cfg.CallbackPerEndpointConcurrency)
+	}
+	for _, invalid := range []string{"0", "-1", "abc"} {
+		t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY=%q accepted", invalid)
+		}
+	}
+}

@@ -302,7 +302,7 @@ func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.Vel
 	return nil
 }
 
-func callbackDeliveryFromClaimRow(row db.GetNextDueCallbackDeliveryForClaimRow) domain.CallbackDelivery {
+func callbackDeliveryFromClaimRow(row db.CallbackDeliveryRow) domain.CallbackDelivery {
 	delivery := domain.CallbackDelivery{
 		ID: row.ID, TenantID: row.TenantID, RequestID: row.RequestID,
 		Event: row.Event, DedupeKey: row.DedupeKey,
@@ -343,59 +343,141 @@ func callbackDeliveryFromClaimRow(row db.GetNextDueCallbackDeliveryForClaimRow) 
 }
 
 // ClaimDueCallbackDeliveries claims due outbox rows for one delivery worker.
-// It uses FOR UPDATE SKIP LOCKED so multiple reconciler replicas never claim
-// the same row and caps each claim batch per endpoint.
-func (s *Store) ClaimDueCallbackDeliveries(ctx context.Context, limit, perEndpoint int) ([]domain.CallbackDeliveryClaim, error) {
+// Per-endpoint concurrency is enforced globally: endpoint rows are locked with
+// FOR UPDATE SKIP LOCKED so only one replica claims for a given endpoint at a
+// time, and the in-flight (delivering, active lease) count is read from the
+// database before claiming up to perEndpoint - inFlight due rows.
+//
+// Expired-lease delivering rows count their timed-out attempt (attempts++).
+// When that exhausts maxAttempts the row is moved straight to dead and reported
+// via TimedOutDeadEvents instead of being redelivered forever.
+func (s *Store) ClaimDueCallbackDeliveries(ctx context.Context, limit, perEndpoint, maxAttempts int) (domain.CallbackClaimResult, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	if perEndpoint <= 0 {
 		perEndpoint = 4
 	}
+	if maxAttempts <= 0 {
+		maxAttempts = 7
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return nil, fmt.Errorf("begin claim callback deliveries transaction: %w", err)
+		return domain.CallbackClaimResult{}, fmt.Errorf("begin claim callback deliveries transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	claims := make([]domain.CallbackDeliveryClaim, 0, limit)
-	perEndpointClaimed := make(map[uuid.UUID]int, limit)
-	excluded := make([]uuid.UUID, 0)
-	for len(claims) < limit {
-		row, err := q.GetNextDueCallbackDeliveryForClaim(ctx, excluded)
-		if errors.Is(err, pgx.ErrNoRows) {
-			break
+
+	result := domain.CallbackClaimResult{
+		Deliveries: make([]domain.CallbackDeliveryClaim, 0, limit),
+	}
+
+	// Claim per endpoint. Locking endpoint rows first serializes claimers for
+	// each endpoint across replicas, making the per-endpoint cap a global one.
+	endpointIDs, err := q.ListDueCallbackEndpointsForClaim(ctx, db.ListDueCallbackEndpointsForClaimParams{
+		ClaimLimit: int32(limit),
+	})
+	if err != nil {
+		return domain.CallbackClaimResult{}, fmt.Errorf("list due callback endpoints: %w", err)
+	}
+	for _, endpointID := range endpointIDs {
+		inFlight, countErr := q.CountInFlightCallbackDeliveries(ctx, db.CountInFlightCallbackDeliveriesParams{
+			EndpointID: endpointID,
+		})
+		if countErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("count in-flight callback deliveries for endpoint %s: %w", endpointID, countErr)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("list due callback deliveries: %w", err)
+		slots := perEndpoint - int(inFlight)
+		if slots <= 0 {
+			continue
 		}
-		if row.EndpointID.Valid {
-			if perEndpointClaimed[row.EndpointID.UUID] >= perEndpoint {
-				excluded = append(excluded, row.ID)
-				continue
+		if remaining := limit - len(result.Deliveries); slots > remaining {
+			slots = remaining
+		}
+		rows, listErr := q.ListDueCallbackDeliveriesForEndpointForClaim(ctx, db.ListDueCallbackDeliveriesForEndpointForClaimParams{
+			EndpointID: endpointID, ClaimLimit: int32(slots),
+		})
+		if listErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("list due callback deliveries for endpoint %s: %w", endpointID, listErr)
+		}
+		for _, row := range rows {
+			claim, timedOutDead, claimErr := s.claimRow(ctx, q, row, maxAttempts)
+			if claimErr != nil {
+				return domain.CallbackClaimResult{}, claimErr
+			}
+			if claim != nil {
+				result.Deliveries = append(result.Deliveries, *claim)
+			} else if timedOutDead != "" {
+				result.TimedOutDeadEvents = append(result.TimedOutDeadEvents, timedOutDead)
 			}
 		}
-		leaseMillis := int64(row.TimeoutMs) + 30_000
-		leaseUntil, claimErr := q.ClaimCallbackDelivery(ctx, db.ClaimCallbackDeliveryParams{
-			ID: row.ID, LeaseMillis: leaseMillis,
-		})
-		if claimErr != nil {
-			return nil, fmt.Errorf("claim callback delivery %s: %w", row.ID, claimErr)
-		}
-		if row.EndpointID.Valid {
-			perEndpointClaimed[row.EndpointID.UUID]++
-		}
-		delivery := callbackDeliveryFromClaimRow(row)
-		leaseValue := leaseUntil
-		delivery.LeaseUntil = &leaseValue
-		claims = append(claims, domain.CallbackDeliveryClaim{
-			Delivery: delivery, LeaseUntil: leaseUntil, TimeoutMS: int(row.TimeoutMs),
-		})
 	}
+
+	// Deleted endpoints leave endpoint_id NULL; claim those rows too so they
+	// are immediately moved to dead (endpoint_deleted) rather than leaking.
+	if len(result.Deliveries) < limit {
+		rows, listErr := q.ListDueCallbackDeliveriesWithoutEndpointForClaim(ctx, db.ListDueCallbackDeliveriesWithoutEndpointForClaimParams{
+			ClaimLimit: int32(limit - len(result.Deliveries)),
+		})
+		if listErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("list due callback deliveries without endpoint: %w", listErr)
+		}
+		for _, row := range rows {
+			claim, timedOutDead, claimErr := s.claimRow(ctx, q, row, maxAttempts)
+			if claimErr != nil {
+				return domain.CallbackClaimResult{}, claimErr
+			}
+			if claim != nil {
+				result.Deliveries = append(result.Deliveries, *claim)
+			} else if timedOutDead != "" {
+				result.TimedOutDeadEvents = append(result.TimedOutDeadEvents, timedOutDead)
+			}
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit claim callback deliveries: %w", err)
+		return domain.CallbackClaimResult{}, fmt.Errorf("commit claim callback deliveries: %w", err)
 	}
-	return claims, nil
+	return result, nil
+}
+
+// claimRow marks one locked due row as delivering (new claim) or reclaims it
+// after an expired lease. It returns a deliverable claim, or a non-empty
+// timedOutDead event when the lease timeout exhausted attempts and moved the
+// row to dead.
+func (s *Store) claimRow(ctx context.Context, q *db.Queries, row db.CallbackDeliveryRow, maxAttempts int) (*domain.CallbackDeliveryClaim, string, error) {
+	leaseMillis := int64(row.TimeoutMs) + 30_000
+	delivery := callbackDeliveryFromClaimRow(row)
+	if row.Status == "delivering" {
+		reclaimed, err := q.ReclaimExpiredCallbackDelivery(ctx, db.ReclaimExpiredCallbackDeliveryParams{
+			ID: row.ID, LeaseMillis: leaseMillis, MaxAttempts: int32(maxAttempts),
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("reclaim expired callback delivery %s: %w", row.ID, err)
+		}
+		if reclaimed.Status == "dead" {
+			return nil, delivery.Event, nil
+		}
+		delivery.Attempts = int(reclaimed.Attempts)
+		delivery.Status = "delivering"
+		leaseValue := reclaimed.LeaseUntil.Time
+		delivery.LeaseUntil = &leaseValue
+		return &domain.CallbackDeliveryClaim{
+			Delivery: delivery, LeaseUntil: reclaimed.LeaseUntil.Time,
+			TimeoutMS: int(row.TimeoutMs), LeaseExpired: true,
+		}, "", nil
+	}
+	leaseUntil, err := q.ClaimCallbackDelivery(ctx, db.ClaimCallbackDeliveryParams{
+		ID: row.ID, LeaseMillis: leaseMillis,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("claim callback delivery %s: %w", row.ID, err)
+	}
+	delivery.Status = "delivering"
+	delivery.LeaseUntil = &leaseUntil
+	return &domain.CallbackDeliveryClaim{
+		Delivery: delivery, LeaseUntil: leaseUntil, TimeoutMS: int(row.TimeoutMs),
+	}, "", nil
 }
 
 // GetCallbackEndpointForDelivery loads the current endpoint state for a
