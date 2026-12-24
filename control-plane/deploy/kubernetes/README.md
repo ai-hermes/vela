@@ -101,16 +101,19 @@ Full host/kind/Substrate/registry commands are in
 - `control-plane-dispatcher`: 2 replicas in one Redis consumer group
 - `control-plane-reconciler`: 1 replica, per-binding Actor results → PG
 - `postgres` and `redis`: 1 replica each as `StatefulSet`s (`serviceName`
-  `postgres`/`redis`, stable pods `postgres-0`/`redis-0`) with
+  `postgres-headless`/`redis-headless`, stable pods `postgres-0`/`redis-0`) with
   `volumeClaimTemplates` (`data`, 5Gi/2Gi RWO → PVCs `data-postgres-0`/
-  `data-redis-0`). The `postgres`/`redis` Services, selectors and
-  NetworkPolicies are unchanged.
+  `data-redis-0`) and `persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain,
+  whenScaled: Retain}`. The `postgres`/`redis` ClusterIP Services, selectors and
+  NetworkPolicies are unchanged; `postgres-headless`/`redis-headless` provide
+  StatefulSet pod DNS.
 
 ## PostgreSQL/Redis StatefulSets and legacy migration
 
 `control-plane.yaml` declares `StatefulSet postgres` and `StatefulSet redis`
-with `replicas: 1`, `serviceName` matching their Service, and
-`volumeClaimTemplates` named `data`:
+with `replicas: 1`, `serviceName` pointing at their headless Services
+(`postgres-headless`/`redis-headless`), `persistentVolumeClaimRetentionPolicy`
+explicitly `Retain` for delete/scale-down, and `volumeClaimTemplates` named `data`:
 
 | Workload | Pod | PVC (generated) | Size / access |
 | --- | --- | --- | --- |
@@ -136,11 +139,12 @@ preserved; do not delete the PVCs to "reset" a workload unless you intend to
 lose data. Always take a PostgreSQL backup (`backup-postgres.sh`) before
 upgrading images or modifying the StatefulSets.
 
-Immutable StatefulSet fields: `serviceName`, `selector`, `podManagementPolicy`
-and `volumeClaimTemplates` cannot be patched after creation. To change the pod
-template fields that Kubernetes rejects in-place, delete the StatefulSet with
-`--cascade=orphan`, re-apply the manifest, then delete the old pod so it is
-recreated by the new StatefulSet while keeping the same PVC:
+Pod template fields are updated in place by the StatefulSet rolling update above.
+Only the immutable StatefulSet fields (`serviceName`, `selector`,
+`podManagementPolicy`, `volumeClaimTemplates`, and similar creation-time fields)
+cannot be patched after creation. To change those immutable fields, delete the
+StatefulSet with `--cascade=orphan`, re-apply the manifest, then delete the old
+pod so it is recreated by the new StatefulSet while keeping the same PVC:
 
 ```bash
 kubectl --context kind-substrate -n vela-control-plane delete statefulset postgres --cascade=orphan

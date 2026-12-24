@@ -299,7 +299,10 @@ make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
 | `statefulset/redis` | `redis-0` | `data-redis-0` | 2Gi RWO | `svc/redis:6379`（不变） |
 
 - Service 名称/端口/selector 与 NetworkPolicy 的 `app: postgres`/`app: redis`
-  选择器均未变，应用连接串无需修改。
+  选择器均未变，应用连接串无需修改；StatefulSet `serviceName` 指向 headless
+  Service `postgres-headless`/`redis-headless`（用于 Pod DNS），并显式设置
+  `persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}`
+  避免删除/缩容 StatefulSet 时误删数据卷。
 - `updateStrategy: RollingUpdate`：单副本 RWO 下控制器会先终止旧 Pod 再创建
   新 Pod（不会同时起两个写同一卷的 Pod），因此替换期间有短暂不可用；PVC
   `data-postgres-0`/`data-redis-0` 保留并重新挂载，数据不丢失。升级镜像前先按

@@ -17,8 +17,11 @@ metadata:
   name: postgres
   namespace: vela-control-plane
 spec:
-  serviceName: postgres
+  serviceName: postgres-headless
   replicas: 1
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
   # Single-replica RWO: RollingUpdate replaces postgres-0 in place (the old pod
   # terminates before the new one starts, so expect brief downtime) and reuses
   # the existing data-postgres-0 PVC created by volumeClaimTemplates.
@@ -126,14 +129,31 @@ spec:
       port: 5432
       targetPort: postgres
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless
+  namespace: vela-control-plane
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: redis
   namespace: vela-control-plane
 spec:
-  serviceName: redis
+  serviceName: redis-headless
   replicas: 1
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
   # Single-replica RWO: RollingUpdate replaces redis-0 in place (brief
   # downtime; old pod exits before the new one starts) and reuses
   # data-redis-0.
@@ -189,6 +209,20 @@ metadata:
   name: redis
   namespace: vela-control-plane
 spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-headless
+  namespace: vela-control-plane
+spec:
+  clusterIP: None
   selector:
     app: redis
   ports:

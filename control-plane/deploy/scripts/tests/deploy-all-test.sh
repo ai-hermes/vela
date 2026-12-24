@@ -41,7 +41,8 @@ for wl, size in (("postgres", "5Gi"), ("redis", "2Gi")):
     sts = [d for d in by_kind.get("StatefulSet", []) if name(d) == wl]
     assert len(sts) == 1, f"expected one StatefulSet/{wl}, got {len(sts)}"
     doc = sts[0]
-    assert re.search(rf"(?m)^\s*serviceName:\s*{wl}\s*$", doc), f"{wl} missing serviceName"
+    assert re.search(rf"(?m)^\s*serviceName:\s*{wl}-headless\s*$", doc), f"{wl} missing serviceName {wl}-headless"
+    assert re.search(r"(?ms)^\s*persistentVolumeClaimRetentionPolicy:\s*\n\s*whenDeleted:\s*Retain\s*\n\s*whenScaled:\s*Retain\s*$", doc), f"{wl} missing Retain PVC retention policy"
     assert re.search(r"(?m)^\s*replicas:\s*1\s*$", doc), f"{wl} replicas must be 1"
     assert re.search(r"(?m)^\s*app:\s*" + wl + r"\s*$", doc), f"{wl} selector/labels missing"
     assert re.search(r"(?ms)^\s*volumeClaimTemplates:\s*\n(?:.*\n)*?\s*name:\s*data\s*$", doc), f"{wl} missing data volumeClaimTemplate"
@@ -51,6 +52,10 @@ for wl, size in (("postgres", "5Gi"), ("redis", "2Gi")):
     svcs = [d for d in by_kind.get("Service", []) if name(d) == wl]
     assert len(svcs) == 1, f"expected one Service/{wl}"
     assert re.search(rf"(?m)^\s*app:\s*{wl}\s*$", svcs[0]), f"Service/{wl} selector changed"
+    headless = [d for d in by_kind.get("Service", []) if name(d) == f"{wl}-headless"]
+    assert len(headless) == 1, f"expected one headless Service/{wl}-headless"
+    assert re.search(r"(?m)^\s*clusterIP:\s*None\s*$", headless[0]), f"Service/{wl}-headless must be headless"
+    assert re.search(rf"(?m)^\s*app:\s*{wl}\s*$", headless[0]), f"Service/{wl}-headless selector changed"
 
 for d in by_kind.get("Deployment", []):
     assert name(d) not in ("postgres", "redis"), f"legacy Deployment/{name(d)} still present"
