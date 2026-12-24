@@ -17,6 +17,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -78,7 +79,7 @@ spec:
         - name: tls
           secret:
             secretName: obo-proxy-tls
-            defaultMode: 0400
+            defaultMode: 0440
         - name: ca
           configMap:
             name: obo-proxy-ca

@@ -20,6 +20,9 @@ data:
   MEMORY_TLS_KEY: "/etc/memory-mcp/tls/tls.key"
   MEMORY_OIDC_ISSUER: "https://idp.ate-system.svc"
   MEMORY_OIDC_AUDIENCE: "vela-memory"
+  # Trust the OIDC issuer's private CA (memory-mcp-ca ConfigMap, mounted below);
+  # Go's TLS stack reads SSL_CERT_FILE when verifying the IdP JWKS endpoint.
+  SSL_CERT_FILE: "/etc/memory-mcp/ca/issuer-ca.crt"
   MEMORY_ALLOWED_ATESPACES: "vela-runtime"
   # Point at the control-plane service that exposes /admin/v1/actor-bindings/lookup.
   MEMORY_CONTROL_PLANE_URL: "http://control-plane.vela-control-plane.svc.cluster.local:8080"
@@ -93,6 +96,9 @@ spec:
             - name: tls
               mountPath: /etc/memory-mcp/tls
               readOnly: true
+            - name: ca
+              mountPath: /etc/memory-mcp/ca
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /readyz
@@ -130,6 +136,11 @@ spec:
         - name: tls
           secret:
             secretName: memory-mcp-tls
+        # OIDC issuer private CA (create from the Substrate servicedns CTB; see
+        # samples/e2e/README.md §2). SSL_CERT_FILE points here.
+        - name: ca
+          configMap:
+            name: memory-mcp-ca
 ---
 apiVersion: v1
 kind: Service

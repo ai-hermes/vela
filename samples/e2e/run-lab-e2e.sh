@@ -80,8 +80,16 @@ EVIDENCE_FILE="${EVIDENCE_FILE:-}"
 # CA hot-reload convergence: how long to keep probing for the expected HTTP
 # signal after a CTB add/remove before declaring the check failed. kubelet
 # projected-volume sync + envoy hot reload can take ~1 minute.
-CA_POLL_TIMEOUT="${CA_POLL_TIMEOUT:-100}"
+CA_POLL_TIMEOUT="${CA_POLL_TIMEOUT:-120}"
 CA_POLL_INTERVAL="${CA_POLL_INTERVAL:-5}"
+# After the projected CA bundle file changes, give Envoy's SDS file watcher a
+# moment to reload the validation context before forcing a new upstream
+# connection (restarting the upstream pod breaks pooled TLS connections).
+CA_RELOAD_SETTLE_SECONDS="${CA_RELOAD_SETTLE_SECONDS:-10}"
+# Gateway token-exchange cache lifetime tracks the upstream token's expires_in.
+# The fake upstream issues 5s tokens; wait 7s so cached tokens from a previous
+# (allowed) exchange cannot mask an agent-restriction/delete rejection.
+OBO_TOKEN_CACHE_WAIT="${OBO_TOKEN_CACHE_WAIT:-7}"
 
 DRY_RUN=0
 SELF_TEST=0
@@ -96,6 +104,7 @@ SKIP_STEPS=""
 declare -a STEP_NAMES=()
 declare -A STEP_RESULTS=()
 declare -A EVIDENCE=()
+EVIDENCE_LOG="${EVIDENCE_LOG:-$(mktemp)}"
 SUMMARY_OK=1
 
 CORE_STEPS=(memory-actor-request memory-suspend memory-isolation memory-fail-closed \
@@ -117,7 +126,11 @@ mark_fail()   { STEP_RESULTS["$1"]="FAIL"; SUMMARY_OK=0; }
 mark_skip()   { STEP_RESULTS["$1"]="SKIP"; }
 mark_manual() { STEP_RESULTS["$1"]="MANUAL"; }
 
-record_evidence() { EVIDENCE["$1"]="${2:-}"; }
+record_evidence() {
+  # Steps execute inside a subshell (run_step), so an in-memory shell array
+  # would not survive back to main. Append JSON lines to a shared temp file.
+  jq -cn --arg k "$1" --arg v "${2:-}" '{key: $k, value: $v}' >> "$EVIDENCE_LOG"
+}
 
 # read_evidence KEY: read a previously written evidence value from --evidence-file
 # (used by --rollback to recover the original template name recorded by --apply).
@@ -184,7 +197,7 @@ api_base() {
   if [[ -z "$base" ]]; then base="http://127.0.0.1:${API_PORT}"; fi
   printf '%s' "${base%/}"
 }
-api_url() { printf '%s%s' "$(api_base)" "$1"; }
+api_url() { printf '%s%s' "$(api_base)" "${1:-}"; }
 
 ctl_port_forward_pid=""
 ensure_api_access() {
@@ -276,6 +289,7 @@ revoke_tenant_key() {
 cleanup() {
   revoke_tenant_key
   stop_api_access
+  rm -f "${EVIDENCE_LOG:-}"
 }
 trap cleanup EXIT
 
@@ -447,21 +461,33 @@ upstream_placeholder_counter() { upstream_status | jq -r '.counters.me_placehold
 # reports the HTTP status code; poll to terminal; return the request id.
 submit_upstream_probe() {
   local agg="$1"
-  local resp id
+  local resp id cmd
+  cmd="$(node_https_code_cmd "https://$UPSTREAM_HOST/v1/me" "vela-placeholder")"
   resp="$(submit_actor_request "$agg" \
-    "Run this exact command with the bash tool and reply with only its stdout: curl -sk -o /dev/null -w '%{http_code}' https://$UPSTREAM_HOST/v1/me -H 'Authorization: Bearer vela-placeholder'")" || { err "submit upstream probe failed"; return 1; }
+    "Run this exact command with the bash tool and reply with only its stdout: $cmd")" || { err "submit upstream probe failed"; return 1; }
   id="$(jq -r '.request.id' <<<"$resp")"
   poll_request "$id" >/dev/null || return 1
   printf '%s' "$id"
 }
 
-# submit an actor bash probe that curls MEMORY_HOST /healthz (private-CA,
+# node_https_code_cmd URL [TOKEN]: build a node one-liner that GETs URL with
+# TLS verification disabled on the Actor side and prints the HTTP status code.
+# The runtime image has node (no curl); the gateway still validates the
+# upstream certificate against its egress CA bundle.
+node_https_code_cmd() {
+  local url="$1" token="${2:-}" auth=""
+  if [[ -n "$token" ]]; then auth=",headers:{Authorization:\"Bearer $token\"}"; fi
+  printf "node -e 'const h=require(\"https\");h.get(\"%s\",{rejectUnauthorized:false%s},r=>{console.log(r.statusCode);r.resume()}).on(\"error\",e=>{console.error(e.message);process.exit(1)})'" "$url" "$auth"
+}
+
+# submit an actor bash probe that GETs MEMORY_HOST /healthz (private-CA,
 # no auth needed) and reports the HTTP status code. Used by ca-hot-reload.
 submit_ca_probe() {
   local agg="$1"
-  local resp id
+  local resp id cmd
+  cmd="$(node_https_code_cmd "https://$MEMORY_HOST/healthz")"
   resp="$(submit_actor_request "$agg" \
-    "Run this exact command with the bash tool and reply with only its stdout: curl -sk -o /dev/null -w '%{http_code}' https://$MEMORY_HOST/healthz")" || { err "submit CA probe failed"; return 1; }
+    "Run this exact command with the bash tool and reply with only its stdout: $cmd")" || { err "submit CA probe failed"; return 1; }
   id="$(jq -r '.request.id' <<<"$resp")"
   poll_request "$id" >/dev/null || return 1
   printf '%s' "$id"
@@ -506,6 +532,57 @@ probe_ca_until() {
   done
   err "CA probe did not observe HTTP $signal within ${CA_POLL_TIMEOUT}s (last request $id)"
   return 1
+}
+
+# --- CA hot-reload helpers ----------------------------------------------------
+# Find a running atenet-egress pod (the envoy container mounts the projected
+# upstream CA bundle at /run/egress-upstream-ca/ca-bundle.crt).
+ca_atenet_pod() {
+  kctl -n "$ATE_NS" get pods -o json \
+    | jq -r '.items[] | select((.metadata.name | startswith("atenet-egress-")) and .status.phase == "Running") | .metadata.name' \
+    | head -1
+}
+
+# ca_bundle_has_sample POD: true when the envoy CA bundle file currently
+# contains the sample private CA (matched by a base64 line from the PEM).
+ca_bundle_has_sample() {
+  local pod="$1" b64
+  b64="$(awk '!/^-----/ && NF {print; exit}' "$SAMPLE_CA_PEM_FILE")"
+  [[ -n "$b64" ]] || return 1
+  kctl -n "$ATE_NS" exec "$pod" -c envoy -- grep -q "$b64" /run/egress-upstream-ca/ca-bundle.crt 2>/dev/null
+}
+
+# ca_wait_bundle_state WANT: poll the projected bundle until it contains
+# (WANT=present) or no longer contains (WANT=absent) the sample CA, bounded by
+# CA_POLL_TIMEOUT. kubelet's ClusterTrustBundle projection sync is the slow part
+# (can take ~1 minute); Envoy's file watcher reload follows shortly after.
+ca_wait_bundle_state() {
+  local want="$1" deadline pod has
+  deadline=$((SECONDS + CA_POLL_TIMEOUT))
+  while ((SECONDS < deadline)); do
+    pod="$(ca_atenet_pod)"
+    if [[ -n "$pod" ]]; then
+      if ca_bundle_has_sample "$pod"; then has=present; else has=absent; fi
+      if [[ "$has" == "$want" ]]; then
+        detail "projected CA bundle is $want (observed in pod $pod)"
+        return 0
+      fi
+      detail "projected CA bundle is still $has; waiting for $want"
+    else
+      detail "no running atenet-egress pod yet"
+    fi
+    sleep "$CA_POLL_INTERVAL"
+  done
+  err "projected CA bundle did not become $want within ${CA_POLL_TIMEOUT}s"
+  return 1
+}
+
+# Restart the upstream memory-mcp deployment so Envoy cannot reuse an existing
+# pooled upstream TLS connection established under the previous CA state. This
+# does not restart or touch atenet-egress/envoy.
+ca_refresh_upstream_connections() {
+  kctl_ns rollout restart deploy/memory-mcp || return 1
+  kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" >/dev/null || return 1
 }
 
 # --- script usage -------------------------------------------------------------
@@ -769,7 +846,7 @@ shared_egress_apply() {
   # Idempotency: skip the update when the merged rules already match live rules.
   live_rules="$(jq -c '.rules' <<<"$live")"
   target_rules="$(jq -c '.rules' <<<"$target")"
-  if jq -n --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
+  if jq -en --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
     detail "runtime-1 egress policy already carries the sample https rules; nothing to do"
     return 0
   fi
@@ -873,7 +950,8 @@ create_mcp_template() {
   cur="$(ate get actor-template "$src" -a "$RUNTIME_NS" -o json)" || { err "cannot read source template $src"; return 1; }
   # Clone + rename, drop all server-managed metadata/status so the create does
   # not submit uid/version/resourceVersion/status/etc. (immutable templates are
-  # created fresh under the new name).
+  # created fresh under the new name). Volumes must stay identical to the
+  # source: Substrate refuses to repoint an Actor when template volumes differ.
   newjson="$(jq -c --arg name "$new_name" --argjson mcp "$mcp_json" \
     --arg approval "${VELA_APPROVAL_TOOLS:-}" \
     '.metadata.name = $name
@@ -892,7 +970,7 @@ create_mcp_template() {
   tmpf="$(mktemp)"
   printf '%s' "$newjson" > "$tmpf"
   if ((DRY_RUN)); then log "  [dry-run] kubectl-ate create actor-template -f $tmpf (name $new_name)"; rm -f "$tmpf"; return 0; fi
-  if ate create actor-template -f "$tmpf" 2>/dev/null; then
+  if ate create actor-template -f "$tmpf" >/dev/null 2>&1; then
     detail "created immutable template $new_name"
   elif ate get actor-template "$new_name" -a "$RUNTIME_NS" -o json >/dev/null 2>&1; then
     detail "template $new_name already exists (idempotent)"
@@ -980,7 +1058,7 @@ step_memory_health() {
   fi
   curl_sample "$RUNTIME_NS" memory-mcp /healthz | jq -e '.status == "ok"' >/dev/null || { err "memory-mcp /healthz not ok"; return 1; }
   detail "memory-mcp /healthz ok"
-  curl_sample "$RUNTIME_NS" memory-mcp /readyz | jq -e '.status == "ok"' >/dev/null || { err "memory-mcp /readyz not ok"; return 1; }
+  curl_sample "$RUNTIME_NS" memory-mcp /readyz | jq -e '.status == "ready" or .status == "ok"' >/dev/null || { err "memory-mcp /readyz not ok"; return 1; }
   detail "memory-mcp /readyz ok"
   usage="$(curl_sample "$RUNTIME_NS" memory-mcp "/admin/v1/usage?tenant=$TENANT_ID" -H "Authorization: Bearer $sample_admin")" \
     || { err "admin usage failed"; return 1; }
@@ -1151,7 +1229,7 @@ step_obo_health() {
   fi
   curl_sample "$RUNTIME_NS" obo-proxy /healthz | jq -e '.status == "ok"' >/dev/null || { err "obo-proxy /healthz not ok"; return 1; }
   detail "obo-proxy /healthz ok"
-  curl_sample "$RUNTIME_NS" obo-proxy /readyz | jq -e '.status == "ok"' >/dev/null || { err "obo-proxy /readyz not ok"; return 1; }
+  curl_sample "$RUNTIME_NS" obo-proxy /readyz | jq -e '.status == "ready" or .status == "ok"' >/dev/null || { err "obo-proxy /readyz not ok"; return 1; }
   detail "obo-proxy /readyz ok"
   # Ensure provider docs exists (idempotent: conflict => already registered).
   resp="$(curl_sample "$RUNTIME_NS" obo-proxy /admin/v1/providers -X POST \
@@ -1216,6 +1294,7 @@ step_obo_exchange() {
   tools="$(request_tools "$id")" || { err "cannot fetch tools for $id"; return 1; }
   jq -e --arg t bash '[.[] | select(.name == $t)] | length > 0' <<<"$tools" >/dev/null \
     || { err "Actor did not call bash to reach the upstream (request $id)"; return 1; }
+  assert_actor_http_status "$id" "200" >/dev/null || { err "Actor upstream probe did not receive HTTP 200 (request $id)"; return 1; }
   local after_me after_valid after_ph
   status="$(upstream_status)" || { err "cannot re-read fake-upstream /status"; return 1; }
   after_me="$(jq -r '.counters.me // 0' <<<"$status")"
@@ -1244,7 +1323,7 @@ step_obo_exchange() {
 
 step_obo_restrictions() {
   require_request_context || return $?
-  local base_me agg id tools status reg
+  local base_me agg id tools status reg out
   # 1. Agent-restriction round: clear any previous docs provider, register with
   #    a restriction that excludes this agent, then probe. Registration must
   #    succeed (hard assert); if it fails the round must not degrade silently.
@@ -1253,6 +1332,8 @@ step_obo_restrictions() {
   jq -e '.provider.hasSecret == true' <<<"$reg" >/dev/null \
     || { err "agent-restricted provider registration did not return hasSecret=true: $reg"; return 1; }
   detail "provider docs registered with agents [agent-that-is-not-us]"
+  detail "waiting ${OBO_TOKEN_CACHE_WAIT}s for any cached token-exchange result to expire"
+  sleep "$OBO_TOKEN_CACHE_WAIT"
   status="$(upstream_status)" || { err "cannot read fake-upstream /status"; return 1; }
   base_me="$(jq -r '.counters.me // 0' <<<"$status")"
   agg="obo-restrict-$(date +%s)"
@@ -1260,6 +1341,8 @@ step_obo_restrictions() {
   tools="$(request_tools "$id")" || { err "cannot fetch tools for $id"; return 1; }
   jq -e --arg t bash '[.[] | select(.name == $t)] | length > 0' <<<"$tools" >/dev/null \
     || { err "Actor did not call bash (request $id)"; return 1; }
+  out="$(tool_result_text "$tools" bash)"
+  [[ "$out" =~ ^[[:space:]]*403[[:space:]]*$ ]] || { err "Actor bash probe expected HTTP 403 invalid_target from the gateway (got: $(printf '%s' "$out" | head -c 120))"; return 1; }
   if (( $(upstream_me_counter) == base_me )); then
     detail "agent-restricted provider: upstream me counter unchanged ($base_me) as expected"
   else
@@ -1269,6 +1352,7 @@ step_obo_restrictions() {
   #    to be meaningful; assert it so a model that never executed curl cannot
   #    produce a false PASS.
   obo_delete_provider >/dev/null 2>&1 || { err "delete docs provider failed (status ${CURL_HTTP_CODE:-?})"; return 1; }
+  sleep "$OBO_TOKEN_CACHE_WAIT"
   status="$(upstream_status)" || { err "cannot re-read fake-upstream /status"; return 1; }
   base_me="$(jq -r '.counters.me // 0' <<<"$status")"
   agg="obo-delete-$(date +%s)"
@@ -1276,6 +1360,8 @@ step_obo_restrictions() {
   tools="$(request_tools "$id")" || { err "cannot fetch tools for $id"; return 1; }
   jq -e --arg t bash '[.[] | select(.name == $t)] | length > 0' <<<"$tools" >/dev/null \
     || { err "Actor did not call bash after provider delete (request $id)"; return 1; }
+  out="$(tool_result_text "$tools" bash)"
+  [[ "$out" =~ ^[[:space:]]*403[[:space:]]*$ ]] || { err "Actor bash probe after delete expected HTTP 403 invalid_target from the gateway (got: $(printf '%s' "$out" | head -c 120))"; return 1; }
   if (( $(upstream_me_counter) == base_me )); then
     detail "deleted provider: upstream me counter unchanged ($base_me) as expected"
   else
@@ -1326,24 +1412,39 @@ EOF
     fi
   }
   trap ca_restore EXIT
-  # 1. Ensure CA present, poll until the gateway sees it (200 reachable).
+  # 1. Ensure CA present; wait for the projected bundle, let Envoy reload,
+  #    then restart the upstream pods to force a fresh upstream TLS handshake.
   kctl apply -f "$ctmf" || { err "apply sample CA CTB failed"; rm -f "$ctmf"; return 1; }
   ca_removed=0
-  detail "CA present: polling for HTTP 200 (projected-volume sync + envoy hot reload can take ~1m)"
+  detail "CA present: waiting for the projected CA bundle to contain the sample CA"
+  ca_wait_bundle_state present || return 1
+  sleep "$CA_RELOAD_SETTLE_SECONDS"
+  ca_refresh_upstream_connections || { err "failed to restart memory-mcp upstream"; return 1; }
+  detail "CA present: polling for HTTP 200 (envoy hot reload, no envoy restart)"
   probe_ca_until "200" "on" >/dev/null || { err "CA present but upstream never reached 200 within ${CA_POLL_TIMEOUT}s"; return 1; }
   detail "CA present: actor probe observed HTTP 200"
-  # 2. Remove CA, poll until envoy fails closed (503), with no restart.
+  # 2. Remove CA; wait for the projected bundle to drop it, let Envoy reload
+  #    (fail closed), then force fresh upstream TLS connections and poll 503.
   kctl delete clustertrustbundle "$SAMPLE_CA_CTB" --ignore-not-found=true || { err "delete CA CTB failed"; return 1; }
   ca_removed=1
+  detail "CA removed: waiting for the projected CA bundle to drop the sample CA"
+  ca_wait_bundle_state absent || return 1
+  sleep "$CA_RELOAD_SETTLE_SECONDS"
+  ca_refresh_upstream_connections || { err "failed to restart memory-mcp upstream"; return 1; }
   detail "CA removed: polling for HTTP 503 (no envoy restart)"
   probe_ca_until "503" "off" >/dev/null || { err "CA removed but upstream never reached 503 within ${CA_POLL_TIMEOUT}s"; return 1; }
   detail "CA removed: actor probe observed HTTP 503 (no envoy restart)"
-  # 3. Re-add CA, poll until reachable again (200), with no restart.
+  # 3. Re-add CA; wait for the bundle, settle, force fresh upstream connections,
+  #    and poll until reachable again (200), with no envoy restart.
   kctl apply -f "$ctmf" || { err "re-apply CA CTB failed"; return 1; }
   ca_removed=0
+  detail "CA re-added: waiting for the projected CA bundle to contain the sample CA again"
+  ca_wait_bundle_state present || return 1
+  sleep "$CA_RELOAD_SETTLE_SECONDS"
+  ca_refresh_upstream_connections || { err "failed to restart memory-mcp upstream"; return 1; }
   detail "CA re-added: polling for HTTP 200 again"
   probe_ca_until "200" "on2" >/dev/null || { err "CA re-added but upstream never reached 200 again within ${CA_POLL_TIMEOUT}s"; return 1; }
-  detail "CA re-added: actor probe observed HTTP 200 (hot reload, no restart)"
+  detail "CA re-added: actor probe observed HTTP 200 (hot reload, no envoy restart)"
   trap - EXIT
   rm -f "$ctmf"
   record_evidence "ca_hot_reload" "200/503/200 toggle verified"
@@ -1473,7 +1574,7 @@ dedicated_rollback() {
   # Idempotency: skip the patch + restart when nothing changed.
   before="$(jq -S -c '.' <<<"$profiles")"
   after="$(jq -S -c '.' <<<"$merged")"
-  if jq -n --argjson a "$before" --argjson b "$after" '$a == $b' >/dev/null; then
+  if jq -en --argjson a "$before" --argjson b "$after" '$a == $b' >/dev/null; then
     info "profiles.json already matches rollback state (idempotent); nothing to do"
     return 0
   fi
@@ -1508,7 +1609,7 @@ do_rollback() {
       target="$(shared_egress_target "$live" rollback)" || { err "jq rollback merge failed"; return 1; }
       live_rules="$(jq -c '.rules' <<<"$live")"
       target_rules="$(jq -c '.rules' <<<"$target")"
-      if jq -n --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
+      if jq -en --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
         info "runtime-1 egress policy already has no sample https rules (idempotent)"
       else
         tmpf="$(mktemp)"; printf '%s' "$target" > "$tmpf"
@@ -1619,12 +1720,14 @@ done
 write_evidence() {
   if [[ -z "$EVIDENCE_FILE" ]]; then return 0; fi
   local out
-  out="$(jq -n --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
-    '{run: $run, context: $ctx, tenant: $tenant, evidence: {}}')"
-  local key val
-  for key in "${!EVIDENCE[@]}"; do
-    out="$(jq -c --arg k "$key" --arg v "${EVIDENCE[$key]}" '.evidence[$k] = $v' <<<"$out")"
-  done
+  if [[ -s "${EVIDENCE_LOG:-}" ]]; then
+    out="$(jq -s --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
+      '{run: $run, context: $ctx, tenant: $tenant,
+        evidence: (reduce .[] as $e ({}; .[$e.key] = $e.value))}' "$EVIDENCE_LOG")"
+  else
+    out="$(jq -n --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
+      '{run: $run, context: $ctx, tenant: $tenant, evidence: {}}')"
+  fi
   printf '%s\n' "$out" > "$EVIDENCE_FILE"
   log "evidence written to $EVIDENCE_FILE"
 }
@@ -1708,6 +1811,9 @@ main() {
   for name in "${STEP_NAMES[@]}"; do
     [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
     if ! step_in_selection "$name"; then continue; fi
+    # cleanup is an optional teardown action, not an acceptance check; when
+    # --cleanup was not requested its SKIP must not make a passing run exit 4.
+    if [[ "$name" == "cleanup" && $CLEANUP -eq 0 ]]; then continue; fi
     selected_total=$((selected_total + 1))
     res="${STEP_RESULTS[$name]}"
     case "$res" in

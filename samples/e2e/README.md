@@ -147,7 +147,21 @@ verifies these prerequisites, and installs the CTBs + volume patch with
 `--confirm-drift`; the SDS merge-patch + one restart remain the only manual
 operator steps).
 
-3. Create the Kubernetes TLS Secrets from the generated certs (never commit):
+3. The samples validate Substrate-issued Actor JWTs against the in-cluster IdP
+   (`https://idp.ate-system.svc`), whose serving certificate is signed by the
+   servicedns private CA. Extract that trust bundle and publish it as the
+   `memory-mcp-ca` ConfigMap (and, when obo-proxy also uses the IdP, as
+   `issuer-ca.crt` in `obo-proxy-ca`):
+
+   ```sh
+   kubectl --context kind-substrate get clustertrustbundle \
+     servicedns.podcert.ate.dev:identity:primary-bundle \
+     -o jsonpath='{.spec.trustBundle}' > issuer-ca.crt
+   kubectl --context kind-substrate -n vela-runtime create configmap memory-mcp-ca \
+     --from-file=issuer-ca.crt=issuer-ca.crt
+   ```
+
+4. Create the Kubernetes TLS Secrets from the generated certs (never commit):
 
    ```sh
    kubectl --context kind-substrate -n vela-runtime create secret tls memory-mcp-tls \
@@ -201,12 +215,17 @@ ConfigMap that references it.
 `samples/obo-proxy/deploy/kubernetes/configmap.example.yaml` is a **template**:
 its `OBO_CONTROL_PLANE_URL: "https://control-plane.<domain>"` placeholder must be
 customized before applying (an uncustomized example would make obo-proxy fail to
-reach the control-plane lookup). Point it at the in-cluster control-plane (use
-the same plain-HTTP internal URL memory-mcp uses, e.g.
-`http://control-plane.vela-control-plane.svc.cluster.local:8080`, or `https` with
-the corresponding CA mounted), and create the `obo-proxy-ca` ConfigMap
+reach the control-plane lookup). obo-proxy requires an `https` control-plane
+URL (plain `http` is accepted only for loopback); use an in-cluster HTTPS
+endpoint (with the corresponding CA mounted as
+`OBO_CONTROL_PLANE_CA_FILE`) rather than the plain-HTTP internal URL used by
+memory-mcp. Create the `obo-proxy-ca` ConfigMap
 (`deploy/kubernetes/ca-configmap.example.yaml`) with the OIDC issuer and
-control-plane CA PEMs if they are private CAs. The `run-lab-e2e.sh`
+control-plane CA PEMs if they are private CAs. If the upstream token endpoint
+also uses a private CA, include that CA in the trust store visible to the
+obo-proxy process (e.g. set `SSL_CERT_FILE` to a bundle containing it; the
+token client uses the process system roots while still rejecting private IPs
+unless `OBO_SSRF_ALLOWLIST` names the host). The `run-lab-e2e.sh`
 `samples-apply` step refuses to apply the example file while it still contains
 `<domain>`; pass a customized file via `OBO_CONFIGMAP=/path/to/configmap.yaml`
 or pre-create `obo-proxy-config` out of band.
@@ -296,7 +315,10 @@ server. `actor-template.json` already carries `NODE_EXTRA_CA_CERTS` and the
 ```
 
 Create a new template (do **not** delete/recreate `runtime-1`; its UID is pinned
-in `actor_bindings`) and re-point the Actor (suspend first):
+in `actor_bindings`) and re-point the Actor (suspend first). Substrate refuses to
+re-point an Actor when template **volumes** differ, so the source template must
+already carry the `trustBundle` data source (add it when the Actor is first
+created; it cannot be added by re-pointing an existing Actor):
 
 ```sh
 # use a new metadata.name (e.g. runtime-mcp), otherwise actor UID pinning fails
@@ -360,7 +382,10 @@ or let the script start a `kubectl port-forward svc/control-plane :18080`.
 
 - `POST /token` — upstream IdP. Accepts `client_credentials` with
   `FAKE_CLIENT_ID`/`FAKE_CLIENT_SECRET` (defaults `fake-client` /
-  `fake-client-secret`) and returns a short-lived `fake-*` token.
+  `fake-client-secret`) and returns a short-lived `fake-*` token
+  (`FAKE_TOKEN_TTL=5` in the manifest; the restriction-matrix step waits for
+  the gateway's token-exchange cache to expire before probing, so a cached
+  token from the exchange step cannot mask `invalid_target`).
 - `GET /v1/me` — upstream API. Reports only **evidence** (`received`,
   `fingerprint`), never the token: `received=="exchanged-fake-token"` means the
   gateway exchanged through obo-proxy; `placeholder` means it did not.
@@ -390,6 +415,12 @@ Options: `--context`, `--steps <csv|all>`, `--skip <csv>`, `--base-url`,
 `--cleanup`, `--tenant`, `--agent-id`, `--src-template`, `--new-template`,
 `--sample-ca-pem`, `--evidence-file`, `--ca-poll-timeout`, `--model-provider`,
 `--model-id`, `--timeout`, `--dry-run`, `--self-test`.
+
+Cache/reload tuning env vars: `OBO_TOKEN_CACHE_WAIT` (default 7s; must exceed
+the fake upstream token TTL so the gateway token-exchange cache expires before
+the restriction-matrix probes), `CA_RELOAD_SETTLE_SECONDS` (default 10s; grace
+for Envoy's SDS file watcher after the projected CA bundle changes), and
+`CA_POLL_INTERVAL` (default 5s).
 
 **Exit codes** (PASS=0, FAIL=1, incomplete=4, nothing-asserted=5):
 
@@ -449,12 +480,18 @@ Prereqs: `watched_directory` installed (§Prerequisites) and **one**
 
 The script (`ca-hot-reload` step, requires `--apply` and `--sample-ca-pem <pem>`)
 issues the CTB create/delete/re-create commands and asserts the toggle via a
-real Actor `bash` probe (`curl -sk -o /dev/null -w '%{http_code}'
-https://memory-mcp.vela-runtime.svc.cluster.local/healthz`): `200` with the CA
+real Actor `bash` probe (a `node -e` HTTPS GET to
+`https://memory-mcp.vela-runtime.svc.cluster.local/healthz` printing the status
+code, since the runtime image has `node` but not `curl`): `200` with the CA
 present, `503` after deleting it (no envoy restart), `200` again after re-adding
-it. Because kubelet projected-volume sync + envoy `watched_directory` hot reload
-take up to ~1 minute, the step **polls** the probe repeatedly within
-`--ca-poll-timeout` (default 100s) until the expected signal is observed, rather
+it. The step waits for kubelet's projected CA bundle file inside
+`atenet-egress/envoy` to actually contain/drop the sample CA (kubelet's
+ClusterTrustBundle projection sync can take ~1 minute), gives Envoy's
+`watched_directory` file watcher `CA_RELOAD_SETTLE_SECONDS` (default 10s), and
+then restarts the upstream `memory-mcp` pods so Envoy cannot reuse a pooled
+upstream TLS connection established under the previous CA state; `atenet-egress`
+/ Envoy itself is never restarted. It then **polls** the probe within
+`--ca-poll-timeout` (default 120s) until the expected status is observed, rather
 than issuing a single immediate probe. If any step fails after the CTB is
 deleted, the script re-applies the sample CA CTB before returning so memory-mcp
 is never left unreachable. The assertion reads the `bash` tool output from tool
