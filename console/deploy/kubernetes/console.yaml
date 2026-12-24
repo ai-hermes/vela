@@ -16,13 +16,24 @@ spec:
         app: console
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        # nginx:1.27-alpine ships the `nginx` user/group as uid/gid 101.
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        # fsGroup makes the emptyDir /tmp writable by gid 101.
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: console
           image: ghcr.io/ai-hermes/vela-console:main
           imagePullPolicy: IfNotPresent
+          # Skip /docker-entrypoint.sh: its scripts expect root and a writable rootfs.
+          command: ["nginx", "-g", "daemon off;"]
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
           readinessProbe:
             httpGet:
               path: /healthz
@@ -47,10 +58,18 @@ spec:
               cpu: 500m
               memory: 256Mi
           securityContext:
-            # Official nginx:1.27-alpine runs the master process as root and
-            # binds port 80; workers drop to the nginx user.
-            runAsUser: 0
-            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 101
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -81,14 +100,15 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Only the TLS gateway in this namespace may reach the console.
+    # Only the TLS gateway in this namespace may reach the console. Service
+    # port 80 maps to the unprivileged container port 8080 (`http`).
     - from:
         - podSelector:
             matchLabels:
               app: gateway
       ports:
         - protocol: TCP
-          port: 80
+          port: 8080
   egress:
     - to:
         - namespaceSelector:

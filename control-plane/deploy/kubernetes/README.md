@@ -474,14 +474,17 @@ no Ingress Controller). Contract with the console manifest (owned by the
 console branch / main agent):
 
 - Console Deployment/Service `console` in `vela-control-plane`, Service port
-  `80`, pod label `app: console`; console nginx proxies `/api/` to the
-  control-plane API.
-- Console NetworkPolicy allows ingress on port 80 only from pods labeled
-  `app: gateway` in the same namespace.
+  `80` (`targetPort: http`), pod label `app: console`; the console pod listens
+  on unprivileged container port `8080` as non-root uid/gid `101` with
+  `readOnlyRootFilesystem: true` and an emptyDir `/tmp`. Console nginx proxies
+  `/api/` to the control-plane API.
+- Console NetworkPolicy allows ingress on the pod port `8080` only from pods
+  labeled `app: gateway` in the same namespace (the Service stays on port `80`).
 - Gateway Deployment `gateway` (pod label `app: gateway`, Service
   `gateway:443 -> 8443`, image `localhost:5001/vendor/nginx:1.27-alpine`)
   proxies everything to `http://console.vela-control-plane.svc.cluster.local:80`
-  and sets `X-Forwarded-Proto: https`.
+  and sets `X-Forwarded-Proto: https`; its `allow-gateway` egress
+  NetworkPolicy allows the console Pod port `8080`.
 - The gateway mounts the TLS Secret `vela-tls` (`kubernetes.io/tls`, keys
   `tls.crt`/`tls.key`) at `/etc/nginx/tls` with `defaultMode: 0440` and
   `fsGroup: 101`; it runs with `readOnlyRootFilesystem: true`, `/tmp` as an

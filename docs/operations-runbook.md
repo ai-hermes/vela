@@ -106,7 +106,7 @@
 ## 1. 拓扑与部署顺序
 
 ```text
-                  TLS (vela-tls)            HTTP :80              HTTP :8080
+                  TLS (vela-tls)            HTTP :80 → pod :8080  HTTP :8080
 client / LB ──► Service gateway:443 ──► Service console:80 ──► Service control-plane:8080
                 (gateway pod,             (console pod,          (control-plane-api pods)
                  app: gateway)             app: console)
@@ -120,13 +120,17 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 与 console 的契约（由 console 清单/并行分支提供，本分支不修改）：
 
 - Console Deployment/Service 名 `console`，namespace `vela-control-plane`，
-  Service port `80`，Pod label `app: console`。
+  Service port `80`（`targetPort: http`），Pod label `app: console`。console Pod
+  以非 root uid/gid 101 运行（`readOnlyRootFilesystem: true` + `/tmp` emptyDir），
+  在容器端口 8080 监听。
 - console nginx 已负责把 `/api/` 代理到 control-plane API；gateway 只需要把
-  所有请求转发到 `http://console.vela-control-plane.svc.cluster.local:80`。
-- console 清单自带 NetworkPolicy：ingress 80 仅允许来自同一 namespace 内
-  Pod label `app: gateway`。因此 gateway Deployment 必须带 `app: gateway`
-  label；如果使用 Ingress，必须指向 `gateway:443` 而不是直连 console
-  （`ingress.yaml` 已按此配置）。
+  所有请求转发到 `http://console.vela-control-plane.svc.cluster.local:80`
+  （Service 80 → Pod 8080）；`gateway.yaml` 的 `allow-gateway` 出站
+  NetworkPolicy 已同步放行 console Pod 端口 8080。
+- console 清单自带 NetworkPolicy：ingress 8080（Pod 端口）仅允许来自同一
+  namespace 内 Pod label `app: gateway`。因此 gateway Deployment 必须带
+  `app: gateway` label；如果使用 Ingress，必须指向 `gateway:443` 而不是直连
+  console（`ingress.yaml` 已按此配置）。
 
 部署顺序（首次部署/重建）：
 
@@ -141,7 +145,8 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 3. **Console**：apply console 清单（Deployment/Service console + 其
    NetworkPolicy + 镜像，由 console 分支/主 agent 提供），确认
    `kubectl -n vela-control-plane get svc console` 存在且 `console` pod
-   Ready。**先于 gateway**：gateway 的 nginx 在启动时解析
+   Ready（镜像非 root、容器端口 8080，Service 仍为 80；构建使用
+   `npm ci --ignore-scripts`）。**先于 gateway**：gateway 的 nginx 在启动时解析
    `console.vela-control-plane.svc.cluster.local`，Service 不存在会
    CrashLoop（console 就绪后会自动恢复，但按序部署更干净）。
 4. **TLS 证书与 gateway**：用 `gen-self-signed-cert.sh` 生成 `vela-tls`
@@ -378,7 +383,7 @@ openssl x509 -in "$CERT" -noout -dates -ext subjectAltName
 # 网关 pod / 日志
 kubectl --context kind-substrate -n vela-control-plane get pods -l app=gateway
 kubectl --context kind-substrate -n vela-control-plane logs deploy/gateway --tail=50
-# 网关到 console 的连通性（NetworkPolicy allow-gateway 允许 console:80）
+# 网关到 console 的连通性（NetworkPolicy 允许 gateway → console Pod:8080；Service 仍为 80）
 ```
 
 ### 2.3 证书轮换
@@ -951,7 +956,7 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
 | **Target down（监控抓取失败）** | 告警 `VelaTargetDown`；`up{job=~"vela-api|vela-workers"} == 0` | Prometheus 日志；Pod 状态/事件 | 检查 target pod 是否 Running/Ready、`/metrics` 是否可访问（`kubectl port-forward` 或 job 配置）；确认 `CONTROL_METRICS_ENABLED` 非 false、`CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`、容器端口 9090；确认 `control-plane.yaml` 的 9090 NetworkPolicy 已改为允许 `vela-monitoring`（apply 最新清单）；确认 Prometheus ClusterRole 可 list/watch pods、ServiceAccount 绑定正确；`vela-api`/`vela-workers` 都是 pod SD，检查 pod label 与 9090 容器端口（不是 Service 静态 target） |
 | **HTTP 5xx 比例高** | 告警 `VelaHTTP5xxRate`；`vela_http_requests_total{status=~"5.."}` / 总请求 | API 日志（JSON）、审计 `auth.denied`（401 不计入 5xx）；503 多来自 provisioning capacity/quota | 检查 control-plane-api Pod 状态、PostgreSQL/Redis 连接、`/readyz`；看 4xx/5xx 按 route 分布（Grafana/`/metrics`）；若集中在 provisioning，按 capacity/quota 处理；确认不是配置/迁移版本不匹配 |
 | **Suspend / Egress / Delete / Reset 失败** | `VelaAggregateSuspendFailed`、`VelaEgressUpdateFailed`、`VelaAggregateDeleteFailed`、`VelaAggregateResetFailed`；对应 `vela_aggregate_*_total{outcome="failed"}`（busy 是正常跳过，不告警） | `audit_event=aggregate.suspend` / `aggregate.egress_update` / `aggregate.delete` / `aggregate.reset`，`audit_result=success|busy|failed`，带 `error` 摘要 | `suspend/egress` 失败下轮 reconciler 会重试；`delete` 失败会保持 `deleting` 由下一 tick 补偿（查 ate-api 可达性与 `DeleteActor` 错误）；`reset` 失败检查 409（有 in-flight 请求）或 ate-api。确认 ate-api `PermissionDenied` 时检查 `vela-runtime` atespace 的 AccessPolicy 是否仍授予 control-plane Pod identity `editor` |
-| **TLS / Secure cookie / 网关 502/404** | `VelaHTTP5xxRate` 不适用；直接 curl/port-forward 验证 | gateway/console nginx 日志 | 检查 `vela-tls` Secret 存在且类型/keys 正确、gateway Pod Ready、gateway 能解析并连接 console（console Service 存在、label `app: console`、console NetworkPolicy 允许 `app: gateway` 80）；确认访问的是 HTTPS，`X-Forwarded-Proto: https` 到达 control-plane；证书过期用 §2.3 轮换；确认 console 的 `/api/` 代理正常 |
+| **TLS / Secure cookie / 网关 502/404** | `VelaHTTP5xxRate` 不适用；直接 curl/port-forward 验证 | gateway/console nginx 日志 | 检查 `vela-tls` Secret 存在且类型/keys 正确、gateway Pod Ready、gateway 能解析并连接 console（console Service 存在、label `app: console`、Service 80 → Pod 8080、console NetworkPolicy 允许 `app: gateway` 8080）；确认访问的是 HTTPS，`X-Forwarded-Proto: https` 到达 control-plane；证书过期用 §2.3 轮换；确认 console 的 `/api/` 代理正常 |
 | **监控端口被 NetworkPolicy 拦截 / 打开过宽** | 抓取失败 / 安全审计 | netpol YAML | 重新 apply `control-plane.yaml` 确认 `allow-api` 保留 8080 来自 0.0.0.0/0、9090 仅来自 `vela-monitoring`；workers 的 9090 仅来自 `vela-monitoring`；如需在 lab 之外访问 Prometheus UI 请用 port-forward 或限制 `allow-prometheus-ingress` 来源 |
 | **备份/恢复失败** | 脚本非 0 退出；`pg_restore` 报错 | 脚本输出 | 备份失败检查 postgres Pod/磁盘空间、`pg_dump` 权限与 pod 内工具；恢复演练失败检查 dump 是否完整（sha256/大小/`pg_restore --list`）、临时库是否残留并手工 `DROP DATABASE IF EXISTS "vela_restore_drill_..."`；`--live` 被拒绝时按提示先将 control-plane Deployments 缩到 0 并等待 Pod 退出；恢复后如需回滚，把保留的 `vela_pre_restore_*` 改名回 `vela`（确认无连接） |
 | **Admin token 轮换后无法登录/会话失效** | API 401/审计 `session.login_denied` / `auth.denied` | `session.login_denied`、`auth.denied`（只含 method/route/status） | 确认使用 Secret 中最新 `admin-token`（旧 admin session 立即失效是预期行为）；确认 `control-plane-api` rollout 完成（旧 Pod 可能短暂接受旧 token）；console 需重新登录；不要复用旧 token；若 Secret patch 未生效检查 RBAC 与 `kubectl get secret` |

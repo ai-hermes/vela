@@ -2,16 +2,16 @@
 #
 # Why this exists: the kind-substrate lab has no Ingress Controller. This
 # nginx gateway terminates TLS with the `vela-tls` Secret and proxies every
-# request to the `console` Service (port 80). The console nginx already proxies
-# `/api/` to the control-plane API, so the gateway only needs to talk to
-# console and set `X-Forwarded-Proto: https` (the control-plane uses it for
-# `CONTROL_SESSION_COOKIE_SECURE=auto`).
+# request to the `console` Service (port 80, targeting console Pod port 8080).
+# The console nginx already proxies `/api/` to the control-plane API, so the
+# gateway only needs to talk to console and set `X-Forwarded-Proto: https`
+# (the control-plane uses it for `CONTROL_SESSION_COOKIE_SECURE=auto`).
 #
 # Contract with the console manifest:
 #   - namespace: vela-control-plane
 #   - Service `console`, port 80
 #   - pod label `app: console`
-#   - console NetworkPolicy allows ingress on 80 only from pods labeled
+#   - console NetworkPolicy allows ingress on pod port 8080 only from pods labeled
 #     `app: gateway` in the same namespace (this Deployment).
 #
 # The TLS Secret `vela-tls` (type kubernetes.io/tls, keys tls.crt/tls.key) is
@@ -258,9 +258,11 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
     # The only allowed backend: the console Service pods (same namespace).
+    # NetworkPolicy matches the Pod port, not the Service port: console nginx
+    # listens on unprivileged port 8080 and Service console:80 targets it.
     - to:
         - podSelector:
             matchLabels:
               app: console
       ports:
-        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 8080}

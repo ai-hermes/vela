@@ -4,7 +4,7 @@
 #   - no Ingress Controller (e.g. kind-substrate): use gateway.yaml and
 #     port-forward / a NodePort/LB in front of Service `gateway` port 443.
 #   - ingress-nginx available: keep gateway.yaml deployed (the console
-#     NetworkPolicy only allows ingress on port 80 from pods labeled
+#     NetworkPolicy only allows ingress on pod port 8080 from pods labeled
 #     `app: gateway`) and apply this Ingress. The Ingress terminates browser
 #     TLS with `vela-tls` and re-encrypts to Service `gateway:443`, which then
 #     proxies to console. Do NOT point the Ingress directly at the console
