@@ -765,6 +765,79 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/callback-deliveries:
+    get:
+      tags: [tenant]
+      summary: List callback deliveries of the authenticated tenant
+      description: |
+        Tenant-authenticated list of this tenant's callback delivery records
+        (docs/callbacks.md §6.3). Ordered by `createdAt DESC, id DESC` with the
+        shared keyset cursor (§5 Pagination). Supports `status`, `requestId`,
+        `endpointId`, `event`, `limit`, and `cursor`. Response items contain
+        only safe fields and never include the event payload, endpoint URL,
+        or signing secrets.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CallbackDeliveryStatusFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryEventFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryRequestFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryEndpointFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Callback deliveries (safe fields only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackDeliveryListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/callback-deliveries/{id}/redrive:
+    post:
+      tags: [tenant]
+      summary: Redrive one dead callback delivery
+      description: |
+        Resets a `dead` delivery to `pending` with `attempts=0`,
+        `next_attempt_at=now()`, keeping the same delivery id and payload.
+        `409` when the delivery is not dead or its endpoint is disabled or
+        deleted; unknown/cross-tenant `404`. Cookie writes require
+        `X-CSRF-Token`. Audits `callback.redrive`.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/DeliveryId'
+      responses:
+        '200':
+          description: Redriven delivery (safe fields only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackDeliveryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/artifacts:
     post:
       tags: [tenant]
@@ -2242,6 +2315,78 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/callback-deliveries:
+    get:
+      tags: [admin]
+      summary: List callback deliveries of a tenant
+      description: |
+        Admin token or admin cookie. Same filters, pagination, and safe fields
+        as `GET /v1/callback-deliveries`. Unknown tenant `404`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/CallbackDeliveryStatusFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryEventFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryRequestFilter'
+        - $ref: '#/components/parameters/CallbackDeliveryEndpointFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Callback deliveries (safe fields only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackDeliveryListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/callback-deliveries/{id}/redrive:
+    post:
+      tags: [admin]
+      summary: Redrive one dead callback delivery of a tenant
+      description: |
+        Admin token or admin cookie (cookie writes require `X-CSRF-Token`).
+        Same state rules as the tenant redrive endpoint; unknown tenant or
+        unknown/cross-tenant delivery `404`. Audits `callback.redrive` with
+        tenant/actor/delivery/request.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/DeliveryId'
+      responses:
+        '200':
+          description: Redriven delivery (safe fields only)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallbackDeliveryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/policy-decisions/{id}:
     post:
       tags: [policy]
@@ -2360,6 +2505,41 @@ components:
       name: id
       in: path
       required: true
+      schema:
+        type: string
+        format: uuid
+    DeliveryId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CallbackDeliveryStatusFilter:
+      name: status
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [pending, delivering, delivered, dead]
+    CallbackDeliveryEventFilter:
+      name: event
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [request.completed, request.failed, request.waiting]
+    CallbackDeliveryRequestFilter:
+      name: requestId
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    CallbackDeliveryEndpointFilter:
+      name: endpointId
+      in: query
+      required: false
       schema:
         type: string
         format: uuid
@@ -3297,6 +3477,66 @@ components:
         error:
           type: string
           description: Low-cardinality safe kind (timeout, network, blocked, http_status, secret_unavailable, invalid_url).
+    CallbackDelivery:
+      type: object
+      description: Safe callback delivery record; never includes payload, endpoint URL, or secrets.
+      additionalProperties: false
+      required: [id, endpointId, requestId, event, status, attempts, lastError, lastStatusCode, createdAt, deliveredAt, deadAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        endpointId:
+          type: string
+          format: uuid
+          nullable: true
+        requestId:
+          type: string
+          format: uuid
+        event:
+          type: string
+          enum: [request.completed, request.failed, request.waiting]
+        status:
+          type: string
+          enum: [pending, delivering, delivered, dead]
+        attempts:
+          type: integer
+          minimum: 0
+        lastError:
+          type: string
+          nullable: true
+          description: Low-cardinality failure code.
+        lastStatusCode:
+          type: integer
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        deliveredAt:
+          type: string
+          format: date-time
+          nullable: true
+        deadAt:
+          type: string
+          format: date-time
+          nullable: true
+    CallbackDeliveryListResponse:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CallbackDelivery'
+        nextCursor:
+          type: string
+          nullable: true
+    CallbackDeliveryResponse:
+      type: object
+      required: [delivery]
+      properties:
+        delivery:
+          $ref: '#/components/schemas/CallbackDelivery'
     PolicyDecisionRequest:
       type: object
       required: [decision]

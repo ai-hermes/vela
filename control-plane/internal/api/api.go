@@ -207,6 +207,8 @@ func (a API) engine() *gin.Engine {
 	v1.DELETE("/artifacts/:id", a.deleteArtifact)
 	v1.GET("/artifacts/:id/download-url", a.downloadArtifactURL)
 	v1.GET("/callback-endpoints", a.listTenantCallbackEndpoints)
+	v1.GET("/callback-deliveries", a.listTenantCallbackDeliveries)
+	v1.POST("/callback-deliveries/:id/redrive", a.redriveTenantCallbackDelivery)
 	// Presigned URLs are authenticated by their HMAC token, not by tenant
 	// bearer/cookie credentials or CSRF; keep them outside the /v1 auth group.
 	router.PUT("/v1/artifacts/upload/:token", a.uploadArtifact)
@@ -246,6 +248,8 @@ func (a API) engine() *gin.Engine {
 	admin.PATCH("/tenants/:tenantId/callback-endpoints/:id", a.updateCallbackEndpoint)
 	admin.DELETE("/tenants/:tenantId/callback-endpoints/:id", a.deleteCallbackEndpoint)
 	admin.POST("/tenants/:tenantId/callback-endpoints/:id/test", a.testCallbackEndpoint)
+	admin.GET("/tenants/:tenantId/callback-deliveries", a.listAdminCallbackDeliveries)
+	admin.POST("/tenants/:tenantId/callback-deliveries/:id/redrive", a.redriveAdminCallbackDelivery)
 	router.POST("/v1/policy-decisions/:id", a.resolvePolicyDecision)
 	router.NoRoute(notFound)
 	router.NoMethod(methodNotAllowed)

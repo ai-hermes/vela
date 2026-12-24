@@ -561,3 +561,127 @@ func (q *Queries) CountPendingCallbackDeliveries(ctx context.Context) (int64, er
 	err := row.Scan(&count)
 	return count, err
 }
+
+// --- Batch 5.2c delivery listing and dead-letter redrive queries ---
+
+const callbackDeliverySummaryColumns = `id, endpoint_id, request_id, event, status, attempts,
+       last_error, last_status_code, created_at, delivered_at, dead_at`
+
+const listCallbackDeliveries = `-- name: ListCallbackDeliveries :many
+SELECT ` + callbackDeliverySummaryColumns + `
+FROM vela.callback_deliveries
+WHERE tenant_id = $1
+  AND ($2::text IS NULL OR status = $2::text)
+  AND ($3::uuid IS NULL OR request_id = $3::uuid)
+  AND ($4::uuid IS NULL OR endpoint_id = $4::uuid)
+  AND ($5::text IS NULL OR event = $5::text)
+  AND (created_at, id) < (
+      COALESCE($6::timestamptz, 'infinity'::timestamptz),
+      COALESCE($7::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT $8::int
+`
+
+type ListCallbackDeliveriesParams struct {
+	TenantID        string             `json:"tenant_id"`
+	Status          pgtype.Text        `json:"status"`
+	RequestID       uuid.NullUUID      `json:"request_id"`
+	EndpointID      uuid.NullUUID      `json:"endpoint_id"`
+	Event           pgtype.Text        `json:"event"`
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        uuid.NullUUID      `json:"cursor_id"`
+	LimitCount      int32              `json:"limit_count"`
+}
+
+func scanCallbackDeliverySummary(row interface{ Scan(...any) error }) (VelaCallbackDelivery, error) {
+	var i VelaCallbackDelivery
+	err := row.Scan(
+		&i.ID, &i.EndpointID, &i.RequestID, &i.Event, &i.Status, &i.Attempts,
+		&i.LastError, &i.LastStatusCode, &i.CreatedAt, &i.DeliveredAt, &i.DeadAt,
+	)
+	return i, err
+}
+
+func (q *Queries) ListCallbackDeliveries(ctx context.Context, arg ListCallbackDeliveriesParams) ([]VelaCallbackDelivery, error) {
+	rows, err := q.db.Query(ctx, listCallbackDeliveries,
+		arg.TenantID, arg.Status, arg.RequestID, arg.EndpointID, arg.Event,
+		arg.CursorCreatedAt, arg.CursorID, arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaCallbackDelivery{}
+	for rows.Next() {
+		item, err := scanCallbackDeliverySummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getCallbackDeliveryForRedrive = `-- name: GetCallbackDeliveryForRedrive :one
+SELECT d.id, d.endpoint_id, d.request_id, d.event, d.status, d.attempts,
+       d.last_error, d.last_status_code, d.created_at, d.delivered_at, d.dead_at,
+       (e.id IS NOT NULL)::boolean AS endpoint_exists,
+       COALESCE(e.enabled, false)::boolean AS endpoint_enabled
+FROM vela.callback_deliveries d
+LEFT JOIN vela.callback_endpoints e
+  ON e.id = d.endpoint_id AND e.tenant_id = d.tenant_id
+WHERE d.tenant_id = $1 AND d.id = $2
+FOR UPDATE OF d
+`
+
+type GetCallbackDeliveryForRedriveParams struct {
+	TenantID   string    `json:"tenant_id"`
+	DeliveryID uuid.UUID `json:"delivery_id"`
+}
+
+type GetCallbackDeliveryForRedriveRow struct {
+	VelaCallbackDelivery
+	EndpointExists  bool `json:"endpoint_exists"`
+	EndpointEnabled bool `json:"endpoint_enabled"`
+}
+
+func (q *Queries) GetCallbackDeliveryForRedrive(ctx context.Context, arg GetCallbackDeliveryForRedriveParams) (GetCallbackDeliveryForRedriveRow, error) {
+	row := q.db.QueryRow(ctx, getCallbackDeliveryForRedrive, arg.TenantID, arg.DeliveryID)
+	var i GetCallbackDeliveryForRedriveRow
+	err := row.Scan(
+		&i.ID, &i.EndpointID, &i.RequestID, &i.Event, &i.Status, &i.Attempts,
+		&i.LastError, &i.LastStatusCode, &i.CreatedAt, &i.DeliveredAt, &i.DeadAt,
+		&i.EndpointExists, &i.EndpointEnabled,
+	)
+	return i, err
+}
+
+const redriveCallbackDelivery = `-- name: RedriveCallbackDelivery :one
+UPDATE vela.callback_deliveries
+SET status = 'pending',
+    attempts = 0,
+    next_attempt_at = clock_timestamp(),
+    lease_until = NULL,
+    last_error = NULL,
+    last_status_code = NULL,
+    delivered_at = NULL,
+    dead_at = NULL
+WHERE tenant_id = $1
+  AND id = $2
+  AND status = 'dead'
+RETURNING ` + callbackDeliverySummaryColumns + `
+`
+
+type RedriveCallbackDeliveryParams struct {
+	TenantID   string    `json:"tenant_id"`
+	DeliveryID uuid.UUID `json:"delivery_id"`
+}
+
+func (q *Queries) RedriveCallbackDelivery(ctx context.Context, arg RedriveCallbackDeliveryParams) (VelaCallbackDelivery, error) {
+	row := q.db.QueryRow(ctx, redriveCallbackDelivery, arg.TenantID, arg.DeliveryID)
+	return scanCallbackDeliverySummary(row)
+}

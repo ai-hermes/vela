@@ -171,7 +171,7 @@ lease 超时（无写回）同样按一次失败计：reclaim 时 `attempts++`�
 
 ## 7. 审计与可观测
 
-- 审计：endpoint 创建/修改/删除/test、`callback.redrive`（tenant/actor/delivery/request），不记 payload 与 secret。
+- 审计：endpoint 创建/修改/删除/test、`callback.redrive`（tenant/actor_kind/actor/delivery/request），不记 payload 与 secret。admin bearer 与 admin cookie 会话使用同一 `admin-token:*` actor。
 - 指标：`vela_callback_deliveries_total{event,outcome}`（outcome：`delivered|retry|dead`）、
   `vela_callback_delivery_duration_seconds`、`vela_callback_outbox_pending`、`vela_callback_dead_total`；
   `last_error` 只取低基数代码（`timeout|network|blocked|http_status|secret_unavailable|endpoint_disabled|endpoint_deleted|gone`）。
