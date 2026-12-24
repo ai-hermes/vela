@@ -136,6 +136,66 @@ VALUES ('integration', $1, 'mem-1', 'agg-abc123', 'active', $2, 3)`,
 	}
 }
 
+// insertDedicatedBinding inserts a dedicated actor binding plus its aggregate
+// binding row in the given state, mirroring the dedicated row inserted by
+// TestActorBindingLookupAdminSharedAndDedicated but with a controllable state.
+func insertDedicatedBinding(t *testing.T, ctx context.Context, conn *pgx.Conn, agentID uuid.UUID, name, uid, state string) {
+	t.Helper()
+	bindingID := uuid.New()
+	aggregateID := "mem-" + name
+	if _, err := conn.Exec(ctx, `
+INSERT INTO vela.actor_bindings
+  (id, tenant_id, agent_id, cluster_id, atespace, actor_name, actor_uid, harness_id, credential_ref, aggregate_id)
+VALUES ($1, 'integration', $2, 'substrate', 'vela-runtime', $3, $4, 'test:vela-runtime/' || $3, 'vela', $5)`,
+		bindingID, agentID, name, uid, aggregateID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+INSERT INTO vela.aggregate_bindings
+  (tenant_id, agent_id, aggregate_id, desired_actor_name, state, active_binding_id, generation)
+VALUES ('integration', $1, $2, $3, $4, $5, 3)`,
+		agentID, aggregateID, name, state, bindingID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestActorBindingLookupRetiredDeletedAndDisabled(t *testing.T) {
+	ctx, _, server := newRegistry(t)
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+
+	// A dedicated aggregate that was retired keeps active_binding_id after
+	// RetireAggregateBindingAfterDelete; the lookup must not resolve it.
+	dedicated := registerAgentWithPolicy(t, server.URL, "integration", "lookup-retired", "dedicated")
+	retiredUID := uuid.NewString()
+	insertDedicatedBinding(t, ctx, conn, dedicated.Agent.ID, "agg-retired", retiredUID, "retired")
+	if status, body := lookupGet(t, server.URL, adminToken,
+		"atespace=vela-runtime&name=agg-retired&uid="+retiredUID); status != http.StatusNotFound {
+		t.Fatalf("retired aggregate lookup status=%d body=%s; want 404", status, body)
+	}
+
+	// A dedicated aggregate mid-delete must also resolve to no binding.
+	deletingUID := uuid.NewString()
+	insertDedicatedBinding(t, ctx, conn, dedicated.Agent.ID, "agg-deleting", deletingUID, "deleting")
+	if status, body := lookupGet(t, server.URL, adminToken,
+		"atespace=vela-runtime&name=agg-deleting&uid="+deletingUID); status != http.StatusNotFound {
+		t.Fatalf("deleting aggregate lookup status=%d body=%s; want 404", status, body)
+	}
+
+	// A disabled agent fails closed too (no live identity).
+	disabledAgentID, disabledUID := insertSharedBinding(t, ctx, "lookup-disabled")
+	if _, err := conn.Exec(ctx, `UPDATE vela.agents SET enabled = false WHERE id = $1`, disabledAgentID); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := lookupGet(t, server.URL, adminToken,
+		"atespace=test&name=lookup-disabled&uid="+disabledUID); status != http.StatusNotFound {
+		t.Fatalf("disabled agent lookup status=%d body=%s; want 404", status, body)
+	}
+}
+
 func TestActorBindingLookupAdminErrors(t *testing.T) {
 	ctx, _, server := newRegistry(t)
 	_, sharedUID := insertSharedBinding(t, ctx, "lookup-errors")

@@ -569,6 +569,22 @@ const AggregateConversationDoc = defineDocFamily({
 });
 
 /**
+ * Reverse mapping from a conversation id back to the submission aggregate that
+ * created it, persisted in the same init transaction as
+ * {@link AggregateConversationDoc} so `resolveAggregate` survives Actor wake /
+ * process restart. Keyed by the conversation id as a string (the same
+ * session-scoped family pattern as the submission-config doc).
+ */
+const ConversationAggregateDoc = defineDocFamily({
+  kind: "vela.conversation-aggregate",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed: string) => ({ aggregateId: seed ?? "" }),
+  checkpointWhen: () => true,
+});
+
+/**
  * Session-scoped config reference for one submission (v2 §7.3 echo). Keyed by the numeric
  * submission id as a string; the session document scope partitions by harness id.
  */
@@ -689,6 +705,7 @@ export class AgentRuntime {
   private dependencies?: Promise<{ models: MutableModels; registry: Registry }>;
   private readonly cancels = new Map<number, Promise<CancelState>>();
   private readonly conversationAggregates = new Map<number, string>();
+  private rootConversationId?: number;
 
   constructor(private options: {
     connection: PoolConfig;
@@ -788,6 +805,8 @@ export class AgentRuntime {
         const root = await h.root(ctx, {
           agent: { model: { provider: selection.provider, modelId: selection.modelId } },
         });
+        this.rootConversationId = Number(root.id);
+        this.conversationAggregates.set(Number(root.id), DEFAULT_AGGREGATE_ID);
         // root() only applies options when creating the root. An explicit
         // operator selection also migrates an existing durable conversation.
         await this.ensureConversationModel(root, selection);
@@ -818,9 +837,29 @@ export class AgentRuntime {
   /**
    * Map a conversation id back to the submission aggregate for the MCP bridge's
    * `X-Vela-Aggregate` header. Never derived from model arguments.
+   *
+   * Resolution order: the in-memory cache, then the root conversation (which is
+   * always the `default` aggregate), then the durable reverse mapping persisted
+   * on conversation creation / backfilled on submit. A conversation with no
+   * known mapping fails closed (throws) so an MCP tool returns a tool error
+   * instead of silently reading/writing the shared `default` aggregate.
    */
-  private resolveAggregate(conversationId: number): string {
-    return this.conversationAggregates.get(conversationId) ?? DEFAULT_AGGREGATE_ID;
+  async resolveAggregate(conversationId: number): Promise<string> {
+    const cached = this.conversationAggregates.get(conversationId);
+    if (cached !== undefined) return cached;
+    if (this.rootConversationId !== undefined && conversationId === this.rootConversationId) {
+      this.conversationAggregates.set(conversationId, DEFAULT_AGGREGATE_ID);
+      return DEFAULT_AGGREGATE_ID;
+    }
+    const h = this.harness;
+    if (h) {
+      const doc = await h.snapshot(ConversationAggregateDoc, String(conversationId), ctx);
+      if (doc !== undefined && doc.aggregateId !== "") {
+        this.conversationAggregates.set(conversationId, doc.aggregateId);
+        return doc.aggregateId;
+      }
+    }
+    throw new Error(`no submission aggregate mapping for conversation ${conversationId}`);
   }
 
   submit(
@@ -876,19 +915,44 @@ export class AgentRuntime {
   private async aggregateConversation(h: Harness, aggregateId: string): Promise<Conversation> {
     const selection = this.selection ?? selectedModel();
     const mapped = await h.snapshot(AggregateConversationDoc, aggregateId, ctx);
+    let conversation: Conversation | undefined;
     if (mapped !== undefined) {
-      const existing = await h.conversation(mapped.conversationId as ConversationId, ctx);
-      if (existing) return this.ensureConversationModel(existing, selection);
+      conversation = await h.conversation(mapped.conversationId as ConversationId, ctx);
+      if (conversation) conversation = await this.ensureConversationModel(conversation, selection);
     }
-    const created = await h.createConversation({
-      ownership: { kind: "ownerless" },
-      agent: { model: { provider: selection.provider, modelId: selection.modelId } },
-      init: async (tx, conversationId) => {
-        const draft = await tx.doc(AggregateConversationDoc, aggregateId, 0);
-        draft.conversationId = conversationId;
-      },
+    if (!conversation) {
+      conversation = await h.createConversation({
+        ownership: { kind: "ownerless" },
+        agent: { model: { provider: selection.provider, modelId: selection.modelId } },
+        init: async (tx, conversationId) => {
+          const draft = await tx.doc(AggregateConversationDoc, aggregateId, 0);
+          draft.conversationId = conversationId;
+          // Persist the reverse mapping in the same commit as the conversation.
+          const reverse = await tx.doc(ConversationAggregateDoc, String(conversationId), aggregateId);
+          reverse.aggregateId = aggregateId;
+        },
+      }, ctx);
+      conversation = await this.ensureConversationModel(conversation, selection);
+    }
+    this.conversationAggregates.set(Number(conversation.id), aggregateId);
+    // Conversations created before the reverse mapping existed have the forward
+    // mapping but not the reverse one; backfill it lazily on their next submit.
+    await this.ensureReverseAggregateMapping(h, Number(conversation.id), aggregateId);
+    return conversation;
+  }
+
+  /** Write the conversation → aggregate reverse mapping if it is still absent. */
+  private async ensureReverseAggregateMapping(
+    h: Harness,
+    conversationId: number,
+    aggregateId: string,
+  ): Promise<void> {
+    const existing = await h.snapshot(ConversationAggregateDoc, String(conversationId), ctx);
+    if (existing !== undefined && existing.aggregateId !== "") return;
+    await h.commit(async (tx) => {
+      const doc = await tx.doc(ConversationAggregateDoc, String(conversationId), aggregateId);
+      doc.aggregateId = aggregateId;
     }, ctx);
-    return this.ensureConversationModel(created, selection);
   }
 
   /** Same model policy as the root conversation: select on creation, migrate when explicitly configured. */

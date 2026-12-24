@@ -15,6 +15,7 @@ import {
   PostgresStorageLeaseLostError, PostgresStorageLocked,
 } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { AgentRuntime } from "../src/runtime.js";
 
 // Hardcoded isolated Compose endpoint. Neither DATABASE_URL nor VELA_DATABASE_URL
 // can redirect this suite to an existing business database.
@@ -384,6 +385,54 @@ test("aggregateId: default uses root; other values isolate conversations and sha
       alphaFirstConv,
     );
   } finally { await actor.stop(); }
+});
+
+test("reverse aggregate mapping persists across a runtime rebuild and fails closed", { timeout: 30000 }, async () => {
+  // In-process AgentRuntime reads the model from process.env; force the
+  // deterministic provider and a sandboxed workspace like `launch` does.
+  const savedEnv: Record<string, string | undefined> = {};
+  const savedWorkspaceRoot = process.env.VELA_WORKSPACE_ROOT;
+  for (const name of MODEL_ENV) { savedEnv[name] = process.env[name]; delete process.env[name]; }
+  process.env.VELA_WORKSPACE_ROOT = workspaceRoot;
+  const harnessId = "reverse-aggregate-mapping";
+  const make = () => new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema, harnessId });
+  try {
+    const a = make();
+    await a.open();
+    const submitted = await a.submit("reverse-1", "hello", "team-a");
+    const rows = await db.query(
+      `SELECT conversation_id FROM "${schema}".submissions WHERE harness_id = $1 AND id = $2`,
+      [harnessId, submitted.submissionId],
+    );
+    const conversationId = Number(rows.rows[0].conversation_id);
+    assert.notEqual(conversationId, Number(ROOT_CONVERSATION_ID));
+    // The durable reverse mapping is available immediately (in-memory or persisted).
+    assert.equal(await a.resolveAggregate(conversationId), "team-a");
+    await eventually(async () => {
+      const record = await a.query(submitted.submissionId);
+      return record.status === "done" ? record : undefined;
+    });
+    await a.close();
+
+    // Rebuild the runtime (Actor wake / process restart): the in-memory cache
+    // is empty, so resolution must come from the persisted reverse mapping.
+    const b = make();
+    await b.open();
+    try {
+      assert.equal(await b.resolveAggregate(conversationId), "team-a");
+      assert.equal(await b.resolveAggregate(Number(ROOT_CONVERSATION_ID)), "default");
+      await assert.rejects(() => b.resolveAggregate(999999999), /no submission aggregate mapping/);
+    } finally {
+      await b.close();
+    }
+  } finally {
+    for (const name of MODEL_ENV) {
+      if (savedEnv[name] === undefined) delete process.env[name];
+      else process.env[name] = savedEnv[name];
+    }
+    if (savedWorkspaceRoot === undefined) delete process.env.VELA_WORKSPACE_ROOT;
+    else process.env.VELA_WORKSPACE_ROOT = savedWorkspaceRoot;
+  }
 });
 
 test("aggregateId conversation mapping survives a hard restart", { timeout: 30000 }, async () => {

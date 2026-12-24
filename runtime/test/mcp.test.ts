@@ -10,6 +10,8 @@ import {
   mcpToolName,
   MCP_AUTHORIZATION_PLACEHOLDER,
   MCP_MAX_RESULT_BYTES,
+  MCP_MAX_TOOL_NAME_LENGTH,
+  MCP_PROTOCOL_VERSION,
   normalizeMcpToolSegment,
   parseMcpServersConfig,
   parseMcpTimeoutMs,
@@ -96,10 +98,23 @@ interface RecordedRequest {
   body: Record<string, unknown>;
 }
 
+function headerOf(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+  const value = headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * A fake Streamable HTTP MCP server that transparently satisfies the MCP
+ * lifecycle handshake (`initialize` → `notifications/initialized`), then
+ * delegates `tools/*` (and anything else) to `onRequest`. Existing tests only
+ * describe the tool surface, so the handshake the client now performs is
+ * handled here.
+ */
 function startFakeMcpServer(
   onRequest: (req: RecordedRequest) => { status?: number; headers?: Record<string, string>; body?: unknown } | Promise<{ status?: number; headers?: Record<string, string>; body?: unknown }>,
 ): Promise<{ close: () => Promise<void>; url: string; requests: RecordedRequest[] }> {
   const requests: RecordedRequest[] = [];
+  let sessionSeq = 0;
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = "";
     req.on("data", (chunk: Buffer) => { raw += chunk.toString("utf8"); });
@@ -112,6 +127,20 @@ function startFakeMcpServer(
         body,
       };
       requests.push(record);
+      if (record.method === "initialize") {
+        sessionSeq += 1;
+        res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": `fake-session-${sessionSeq}` });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: record.body.id,
+          result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, serverInfo: { name: "fake", version: "1.0.0" } },
+        }));
+        return;
+      }
+      if (record.method === "notifications/initialized") {
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end("");
+        return;
+      }
       void Promise.resolve(onRequest(record)).then((result) => {
         res.writeHead(result.status ?? 200, {
           "Content-Type": "application/json",
@@ -128,6 +157,89 @@ function startFakeMcpServer(
         close: () => new Promise<void>((done, fail) => server.close((err) => (err ? fail(err) : done()))),
         url: `http://127.0.0.1:${port}/mcp`,
         requests,
+      });
+    });
+  });
+}
+
+/**
+ * A stateful fake MCP server that enforces the lifecycle handshake: it rejects
+ * `tools/*` before `initialize`, requires the active `Mcp-Session-Id` on every
+ * `tools/*` call, and 404s an expired session so the client re-establishes it.
+ */
+function startSessionEnforcingMcpServer(
+  options: { rejectAllTools?: boolean } = {},
+): Promise<{
+  close: () => Promise<void>;
+  url: string;
+  requests: RecordedRequest[];
+  initializeCount(): number;
+  expire(): void;
+}> {
+  const requests: RecordedRequest[] = [];
+  const sessions = new Set<string>();
+  let nextSession = 0;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = "";
+    req.on("data", (chunk: Buffer) => { raw += chunk.toString("utf8"); });
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(raw); } catch { /* keep empty */ }
+      const record: RecordedRequest = {
+        method: typeof body.method === "string" ? body.method : "",
+        headers: { ...req.headers },
+        body,
+      };
+      requests.push(record);
+      const sid = headerOf(req.headers, "mcp-session-id");
+      const json = (status: number, payload: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (record.method === "initialize") {
+        nextSession += 1;
+        const sid = `s-${nextSession}`;
+        sessions.add(sid);
+        res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": sid });
+        res.end(JSON.stringify({
+          jsonrpc: "2.0", id: record.body.id,
+          result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, serverInfo: { name: "fake", version: "1.0.0" } },
+        }));
+        return;
+      }
+      if (record.method === "notifications/initialized") {
+        if (sid === undefined || !sessions.has(sid)) {
+          json(404, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "No valid session ID provided" } });
+          return;
+        }
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end("");
+        return;
+      }
+      if (record.method !== "tools/list" && record.method !== "tools/call") {
+        json(400, { jsonrpc: "2.0", id: record.body.id, error: { code: -32601, message: "unknown method" } });
+        return;
+      }
+      if (options.rejectAllTools || sid === undefined || !sessions.has(sid)) {
+        json(404, { jsonrpc: "2.0", id: record.body.id, error: { code: -32000, message: "No valid session ID provided" } });
+        return;
+      }
+      if (record.method === "tools/list") {
+        json(200, { jsonrpc: "2.0", id: record.body.id, result: { tools: [{ name: "remember", inputSchema: { type: "object" } }] } });
+        return;
+      }
+      json(200, { jsonrpc: "2.0", id: record.body.id, result: { content: [{ type: "text", text: "stored" }] } });
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({
+        close: () => new Promise<void>((done, fail) => server.close((err) => (err ? fail(err) : done()))),
+        url: `http://127.0.0.1:${port}/mcp`,
+        requests,
+        initializeCount: () => nextSession,
+        expire: () => sessions.clear(),
       });
     });
   });
@@ -220,11 +332,139 @@ test("McpClient fails closed on an oversized response body", async () => {
   }
 });
 
+test("McpClient rejects an oversized declared Content-Length before streaming", async () => {
+  const fake = await startFakeMcpServer((req) => ({
+    status: 200,
+    headers: { "Content-Length": String(MCP_MAX_RESULT_BYTES + 1) },
+    body: { jsonrpc: "2.0", id: req.body.id, result: {} },
+  }));
+  try {
+    const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
+    await assert.rejects(() => client.callTool("remember", {}, "default"), /exceeded/);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("McpClient aborts a chunked (streaming) oversized response", async () => {
+  const requests: RecordedRequest[] = [];
+  let sessionSeq = 0;
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let raw = "";
+    req.on("data", (chunk: Buffer) => { raw += chunk.toString("utf8"); });
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(raw); } catch { /* keep empty */ }
+      requests.push({ method: typeof body.method === "string" ? body.method : "", headers: { ...req.headers }, body });
+      if (body.method === "initialize") {
+        sessionSeq += 1;
+        res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": `s-${sessionSeq}` });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: MCP_PROTOCOL_VERSION } }));
+        return;
+      }
+      if (body.method === "notifications/initialized") {
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end("");
+        return;
+      }
+      // tools/call: stream a chunked body whose total exceeds the budget (no Content-Length).
+      // The client aborts mid-stream, so swallow the resulting write/connection errors.
+      res.on("error", () => {});
+      res.writeHead(200, { "Content-Type": "application/json" });
+      const chunk = "x".repeat(64 * 1024);
+      for (let i = 0; i < 5; i++) { try { res.write(chunk); } catch { break; } } // 320 KiB > 256 KiB budget
+      try { res.end(); } catch { /* client gone */ }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const client = new McpClient({ name: "memory", url: `http://127.0.0.1:${port}/mcp` }, { timeoutMs: 1000 });
+    await assert.rejects(() => client.callTool("remember", {}, "default"), /exceeded/);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
 test("McpClient fails closed on non-matching ids", async () => {
   const fake = await startFakeMcpServer(() => ({ body: { jsonrpc: "2.0", id: 999, result: {} } }));
   try {
     const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
     await assert.rejects(() => client.listTools(), /did not match request id/);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("McpClient performs the initialize handshake and reuses the session", async () => {
+  const fake = await startSessionEnforcingMcpServer();
+  try {
+    const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
+    const tools = await client.listTools();
+    assert.equal(tools.length, 1);
+    const result = await client.callTool("remember", { text: "hello" }, "team-a");
+    assert.equal(result.isError, false);
+    assert.equal(result.text, "stored");
+
+    // initialize → notifications/initialized → tools/list → tools/call.
+    assert.deepEqual(
+      fake.requests.map((entry) => entry.method),
+      ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+    );
+    const listRequest = fake.requests[2];
+    const callRequest = fake.requests[3];
+    const sessionId = header(listRequest, "mcp-session-id");
+    assert.ok(sessionId, "tools/list must carry the negotiated session id");
+    assert.equal(header(listRequest, "mcp-protocol-version"), MCP_PROTOCOL_VERSION);
+    assert.equal(header(callRequest, "mcp-session-id"), sessionId);
+    assert.equal(header(callRequest, "authorization"), MCP_AUTHORIZATION_PLACEHOLDER);
+    assert.equal(header(callRequest, "x-vela-aggregate"), "team-a");
+  } finally {
+    await fake.close();
+  }
+});
+
+test("McpClient re-initializes once and retries an expired session (HTTP 404)", async () => {
+  const fake = await startSessionEnforcingMcpServer();
+  try {
+    const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
+    await client.listTools();
+    assert.equal(fake.initializeCount(), 1);
+
+    // The server forgets the session; the next tools/call 404s and must be
+    // re-established exactly once.
+    fake.expire();
+    const result = await client.callTool("remember", {}, "team-a");
+    assert.equal(result.isError, false);
+    assert.equal(result.text, "stored");
+    assert.equal(fake.initializeCount(), 2, "one re-initialize, never a loop");
+  } finally {
+    await fake.close();
+  }
+});
+
+test("McpClient does not loop when the session stays expired", async () => {
+  const fake = await startSessionEnforcingMcpServer({ rejectAllTools: true });
+  try {
+    const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
+    await assert.rejects(() => client.callTool("remember", {}, "x"), /HTTP 404/);
+    assert.equal(fake.initializeCount(), 2, "one re-initialize and one retry, then fail closed");
+  } finally {
+    await fake.close();
+  }
+});
+
+test("McpClient treats a non-2xx tools/call HTTP status as a hard failure", async () => {
+  const fake = await startFakeMcpServer((req) => {
+    if (req.method === "tools/call") {
+      return { status: 503, body: { jsonrpc: "2.0", id: req.body.id, error: { code: -32000, message: "unavailable" } } };
+    }
+    return { body: { jsonrpc: "2.0", id: req.body.id, result: { tools: [] } } };
+  });
+  try {
+    const client = new McpClient({ name: "memory", url: fake.url }, { timeoutMs: 500 });
+    // A non-2xx HTTP status is a hard failure, never an interpreted result.
+    await assert.rejects(() => client.callTool("remember", {}, "x"), /returned HTTP 503/);
   } finally {
     await fake.close();
   }
@@ -270,7 +510,7 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     const config: McpServerConfig = { name: "memory", url: fake.url };
     const loaded = await loadMcpTools([config], { timeoutMs: 500 });
     const resolved: string[] = [];
-    const { extension, toolNames } = createMcpExtension(loaded, (conversationId) => {
+    const { extension, toolNames } = createMcpExtension(loaded, async (conversationId) => {
       resolved.push(String(conversationId));
       return "agg-7";
     });
@@ -285,6 +525,50 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     assert.deepEqual(resolved, ["42"]);
     const callRequest = fake.requests.find((entry) => entry.method === "tools/call");
     assert.equal(header(callRequest, "x-vela-aggregate"), "agg-7");
+  } finally {
+    await fake.close();
+  }
+});
+
+test("an unresolved submission aggregate is a tool error, never the default aggregate", async () => {
+  const fake = await startFakeMcpServer((req) => {
+    if (req.method === "tools/list") {
+      return { body: { jsonrpc: "2.0", id: req.body.id, result: { tools: [{ name: "remember", inputSchema: { type: "object" } }] } } };
+    }
+    if (req.method === "tools/call") {
+      return { body: { jsonrpc: "2.0", id: req.body.id, result: { content: [{ type: "text", text: "stored" }] } } };
+    }
+    return { status: 400, body: { jsonrpc: "2.0", id: req.body.id, error: { code: -32601, message: "unknown" } } };
+  });
+  try {
+    const config: McpServerConfig = { name: "memory", url: fake.url };
+    const loaded = await loadMcpTools([config], { timeoutMs: 500 });
+    const { extension } = createMcpExtension(loaded, async () => {
+      throw new Error("no submission aggregate mapping for conversation 42");
+    });
+    const tool = extension.tools![0];
+    const result = await tool.execute({}, toolCallApi(42), undefined as never);
+    const value = result as { isError?: boolean; output?: unknown };
+    assert.equal(value.isError, true);
+    assert.match(JSON.stringify(value.output), /mcp_error/);
+    assert.match(JSON.stringify(value.output), /no submission aggregate mapping/);
+    // Fail closed: the default aggregate must never be silently read/written.
+    assert.equal(fake.requests.some((entry) => entry.method === "tools/call"), false);
+  } finally {
+    await fake.close();
+  }
+});
+
+test("loadMcpTools fails startup when a tool name exceeds 64 characters", async () => {
+  const fake = await startFakeMcpServer((req) => {
+    if (req.method === "tools/list") {
+      return { body: { jsonrpc: "2.0", id: req.body.id, result: { tools: [{ name: "r".repeat(MCP_MAX_TOOL_NAME_LENGTH) }] } } };
+    }
+    return { body: { jsonrpc: "2.0", id: req.body.id, result: {} } };
+  });
+  try {
+    const config: McpServerConfig = { name: "m", url: fake.url };
+    await assert.rejects(() => loadMcpTools([config], { timeoutMs: 500 }), /exceeds 64 characters/);
   } finally {
     await fake.close();
   }

@@ -9,6 +9,13 @@
  * through `ToolCallRecord`/`tool-audit` and can be gated by
  * `VELA_APPROVAL_TOOLS` like any other tool.
  *
+ * Every client performs the MCP lifecycle handshake before its first
+ * `tools/list`: an `initialize` request (negotiating the protocol version),
+ * followed by a `notifications/initialized` notification, capturing the
+ * `Mcp-Session-Id` response header. Subsequent requests send that session id
+ * and the negotiated `MCP-Protocol-Version`. A session that expired (HTTP 404)
+ * is re-established once and the operation retried once — never more.
+ *
  * Every `tools/call` sends the placeholder `Authorization: Bearer
  * vela-placeholder` header (replaced with a gateway-injected Actor JWT by the
  * egress gateway) and `X-Vela-Aggregate` resolved from the runtime's
@@ -43,6 +50,12 @@ export const MCP_MAX_RESULT_BYTES = 256 * 1024;
 export const MCP_MAX_RESPONSE_BYTES = 256 * 1024;
 export const MCP_AUTHORIZATION_PLACEHOLDER = "Bearer vela-placeholder";
 export const MCP_AGGREGATE_HEADER = "X-Vela-Aggregate";
+/** Protocol version the client offers; the server may negotiate a different one. */
+export const MCP_PROTOCOL_VERSION = "2025-06-18";
+export const MCP_CLIENT_NAME = "vela-runtime-mcp";
+export const MCP_CLIENT_VERSION = "1.0.0";
+/** OpenAI/Anthropic tool names are capped at 64 characters. */
+export const MCP_MAX_TOOL_NAME_LENGTH = 64;
 
 export interface McpServerConfig {
   name: string;
@@ -172,6 +185,9 @@ export type McpFetch = (url: string, init: RequestInit) => Promise<Response>;
 export class McpClient {
   private nextId = 1;
   private sessionId?: string;
+  private protocolVersion?: string;
+  private initialized = false;
+  private initializing?: Promise<void>;
 
   constructor(
     private readonly config: { name: string; url: string },
@@ -188,54 +204,63 @@ export class McpClient {
     return this.options.fetchImpl ?? ((url: string, init: RequestInit) => fetch(url, init));
   }
 
-  private async request(
+  private captureSessionId(response: Response): void {
+    const sessionId = response.headers.get("mcp-session-id");
+    if (sessionId) this.sessionId = sessionId;
+  }
+
+  /**
+   * One Streamable HTTP POST. Always writes the placeholder auth header (the
+   * egress gateway replaces it with a real Actor JWT) plus any caller headers
+   * such as `X-Vela-Aggregate`. `MCP-Protocol-Version` and `Mcp-Session-Id` are
+   * added once the handshake has been performed. The body is read and bounded
+   * here so a never-ending stream cannot pin the Actor.
+   */
+  private async post(
     method: string,
     params: Record<string, unknown>,
-    extraHeaders: Record<string, string> = {},
-  ): Promise<JsonRpcResponse> {
-    const id = this.nextId++;
+    extraHeaders: Record<string, string>,
+    options: { notification: boolean },
+  ): Promise<{ response: Response; id?: number; body: Uint8Array }> {
+    const id = options.notification ? undefined : this.nextId++;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       Authorization: MCP_AUTHORIZATION_PLACEHOLDER,
       ...extraHeaders,
     };
+    if (this.protocolVersion !== undefined) {
+      headers["MCP-Protocol-Version"] = this.protocolVersion;
+    }
     if (this.sessionId !== undefined) headers["Mcp-Session-Id"] = this.sessionId;
+
+    const payload = options.notification
+      ? { jsonrpc: "2.0", method, params }
+      : { jsonrpc: "2.0", id, method, params };
 
     let response: Response;
     try {
       response = await this.fetcher()(this.config.url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(this.options.timeoutMs),
         redirect: "error",
       });
     } catch (error) {
       throw new Error(`MCP ${this.config.name} request failed: ${messageOf(error)}`);
     }
-    const sessionId = response.headers.get("mcp-session-id");
-    if (sessionId) this.sessionId = sessionId;
-
-    if (!response.ok) {
-      // Fail closed: never attempt to interpret an error body as a result.
-      throw new Error(`MCP ${this.config.name} returned HTTP ${response.status}`);
-    }
-    const responses = await this.readResponses(response);
-    const match = responses.find((entry) => entry.id === id);
-    if (match === undefined) {
-      throw new Error(`MCP ${this.config.name} response did not match request id ${id}`);
-    }
-    return match;
+    this.captureSessionId(response);
+    const body = await readBoundedBody(response, MCP_MAX_RESPONSE_BYTES);
+    return { response, id, body };
   }
 
-  private async readResponses(response: Response): Promise<JsonRpcResponse[]> {
-    const contentType = response.headers.get("content-type") ?? "";
-    const bytes = await readBoundedBody(response, MCP_MAX_RESPONSE_BYTES);
+  private parseBody(contentType: string, bytes: Uint8Array): JsonRpcResponse[] {
     const text = Buffer.from(bytes).toString("utf8");
     if (contentType.includes("text/event-stream")) {
       return parseSseResponses(text, this.config.name);
     }
+    if (text.trim() === "") return [];
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -243,6 +268,84 @@ export class McpClient {
       throw new Error(`MCP ${this.config.name} returned invalid JSON`);
     }
     return Array.isArray(parsed) ? (parsed as JsonRpcResponse[]) : [parsed as JsonRpcResponse];
+  }
+
+  /** MCP lifecycle handshake: `initialize`, then `notifications/initialized`. */
+  private async initialize(): Promise<void> {
+    // A fresh handshake starts a brand new session; never reuse a stale id.
+    this.sessionId = undefined;
+    this.protocolVersion = undefined;
+    const { response, id, body } = await this.post(
+      "initialize",
+      {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: MCP_CLIENT_NAME, version: MCP_CLIENT_VERSION },
+      },
+      {},
+      { notification: false },
+    );
+    if (!response.ok) {
+      throw new Error(`MCP ${this.config.name} initialize returned HTTP ${response.status}`);
+    }
+    const match = this.parseBody(response.headers.get("content-type") ?? "", body)
+      .find((entry) => entry.id === id);
+    if (match === undefined) {
+      throw new Error(`MCP ${this.config.name} initialize response did not match request id ${String(id)}`);
+    }
+    if (match.error !== undefined) {
+      throw new Error(`MCP ${this.config.name} initialize error: ${match.error.message ?? JSON.stringify(match.error)}`);
+    }
+    const result = match.result as { protocolVersion?: unknown } | undefined;
+    this.protocolVersion = typeof result?.protocolVersion === "string" && result.protocolVersion !== ""
+      ? result.protocolVersion
+      : MCP_PROTOCOL_VERSION;
+    await this.notify("notifications/initialized", {});
+    this.initialized = true;
+  }
+
+  private async notify(method: string, params: Record<string, unknown>): Promise<void> {
+    const { response } = await this.post(method, params, {}, { notification: true });
+    if (!response.ok) {
+      throw new Error(`MCP ${this.config.name} ${method} returned HTTP ${response.status}`);
+    }
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    if (!this.initializing) {
+      this.initializing = this.initialize().finally(() => { this.initializing = undefined; });
+    }
+    await this.initializing;
+  }
+
+  /**
+   * One JSON-RPC request after the handshake. An HTTP 404 means the session
+   * expired or the server never accepted it: re-initialize once and retry the
+   * operation, and never more than once (a second 404 is a real failure).
+   */
+  private async request(
+    method: string,
+    params: Record<string, unknown>,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<JsonRpcResponse> {
+    await this.ensureInitialized();
+    let posted = await this.post(method, params, extraHeaders, { notification: false });
+    if (posted.response.status === 404) {
+      this.initialized = false;
+      await this.ensureInitialized();
+      posted = await this.post(method, params, extraHeaders, { notification: false });
+    }
+    if (!posted.response.ok) {
+      // Fail closed: never attempt to interpret an error body as a result.
+      throw new Error(`MCP ${this.config.name} returned HTTP ${posted.response.status}`);
+    }
+    const match = this.parseBody(posted.response.headers.get("content-type") ?? "", posted.body)
+      .find((entry) => entry.id === posted.id);
+    if (match === undefined) {
+      throw new Error(`MCP ${this.config.name} response did not match request id ${String(posted.id)}`);
+    }
+    return match;
   }
 
   /** `tools/list` (cached by the caller); no aggregate header at startup. */
@@ -290,13 +393,48 @@ export class McpClient {
   }
 }
 
-/** Bound and read an HTTP body in full, failing closed when it exceeds `maxBytes`. */
+/**
+ * Bound and read an HTTP body in full, failing closed when it exceeds
+ * `maxBytes`. A declared `Content-Length` is rejected before any bytes stream;
+ * otherwise the body is consumed chunk-by-chunk and the stream is cancelled the
+ * moment the budget is exceeded, so an oversize body cannot be buffered first.
+ */
 async function readBoundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > maxBytes) {
-    throw new Error(`MCP response exceeded ${maxBytes} bytes`);
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsed = Number(contentLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      throw new Error(`MCP response exceeded ${maxBytes} bytes`);
+    }
   }
-  return new Uint8Array(buffer);
+  const reader = response.body?.getReader();
+  if (!reader) {
+    // No stream available (HEAD/204 or a mock): bound the buffered fallback too.
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(`MCP response exceeded ${maxBytes} bytes`);
+    }
+    return new Uint8Array(buffer);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`MCP response exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function parseSseResponses(text: string, serverName: string): JsonRpcResponse[] {
@@ -408,6 +546,15 @@ export async function loadMcpTools(
         continue;
       }
       const name = mcpToolName(config.name, segment);
+      if (name.length > MCP_MAX_TOOL_NAME_LENGTH) {
+        // Fail-start: an over-long name would make the whole model request fail
+        // at provider validation. Skipping would silently hide a tool the model
+        // was configured to use, so refuse to start with a clear error instead.
+        throw new Error(
+          `MCP tool name ${name} exceeds ${MCP_MAX_TOOL_NAME_LENGTH} characters (` +
+          `server ${config.name}, tool ${definition.name})`,
+        );
+      }
       if (seenToolNames.has(name)) {
         // Collision within or across servers: fail closed at startup.
         throw new Error(`MCP tool name collision for ${name}`);
@@ -425,7 +572,7 @@ export async function loadMcpTools(
   return loaded;
 }
 
-export type McpAggregateResolver = (conversationId: number) => string;
+export type McpAggregateResolver = (conversationId: number) => Promise<string>;
 
 /**
  * Build the `vela.mcp` extension exposing every loaded MCP tool as an ordinary
@@ -467,9 +614,11 @@ function createMcpToolRegistration(
     execute: async (args: unknown, api: ToolExecutionApi): Promise<ToolExecutionResult> => {
       let aggregateId: string;
       try {
-        aggregateId = resolveAggregate(Number(api.conversationId));
-      } catch {
-        aggregateId = "default";
+        aggregateId = await resolveAggregate(Number(api.conversationId));
+      } catch (error) {
+        // Never silently re-read/write the shared `default` aggregate: an
+        // unresolved submission aggregate is a tool error, fail-closed.
+        return errorResult("mcp_error", `cannot resolve submission aggregate: ${messageOf(error)}`);
       }
       try {
         const result = await server.client.callTool(tool.rawName, args, aggregateId);
