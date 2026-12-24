@@ -3,6 +3,7 @@ package exchange
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -231,6 +232,20 @@ func TestExchangeInvalidJWT(t *testing.T) {
 	}
 	if len(h.audit.entries) != 1 || h.audit.entries[0].Result != string(ResultInvalidRequest) {
 		t.Fatalf("audit = %+v", h.audit.entries)
+	}
+}
+
+func TestExchangeJWKSUnavailableReturns503(t *testing.T) {
+	h := newHarness(t)
+	h.verify = &fakeVerifier{err: fmt.Errorf("issuer fetch failed: %w", security.ErrJWKSUnavailable)}
+	h.svc.deps.Verifier = h.verify
+	_, xerr := h.svc.Exchange(context.Background(), baseForm())
+	expectErr(t, xerr, 503, "temporarily_unavailable")
+	if xerr.Description == "" {
+		t.Fatal("issuer unavailable error missing error_description")
+	}
+	if len(h.audit.entries) != 1 || h.audit.entries[0].Result != string(ResultIssuerError) {
+		t.Fatalf("audit = %+v, want issuer_error", h.audit.entries)
 	}
 }
 

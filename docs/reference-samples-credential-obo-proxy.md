@@ -69,7 +69,7 @@ Substrate 的 token exchange 不带客户端认证（ate.dev 指南明确不支�
 | 反查无 Actor 绑定 | 401 | `invalid_token` |
 | 限流 | 429 | `temporarily_unavailable` |
 | 上游 IdP 失败 | 502 | `temporarily_unavailable` |
-| 存储、控制面或密钥环不可用 | 503 | `temporarily_unavailable` |
+| 存储、控制面、密钥环或 issuer/JWKS 不可用 | 503 | `temporarily_unavailable` |
 
 注：无效 `subject_token` JWT 按 RFC 8693 §2.2.2 映射为 `400 invalid_request`（带
 `error_description`），不再返回 `401 invalid_token`。

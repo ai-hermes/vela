@@ -155,7 +155,7 @@ Request parameters: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`
 | actor binding not found | `401` | `invalid_token` |
 | rate limit | `429` | `temporarily_unavailable` |
 | upstream IdP failure | `502` | `temporarily_unavailable` |
-| storage / control-plane / key unavailable | `503` | `temporarily_unavailable` |
+| storage / control-plane / key / issuer/JWKS unavailable | `503` | `temporarily_unavailable` |
 
 `issued_token_type` is always
 `urn:ietf:params:oauth:token-type:access_token`; `requested_token_type`, when
@@ -208,8 +208,8 @@ tenant with no binding is simply never reachable via the exchange path.
 2. **Identity is never mod input.** `tenant`/`agent` come exclusively from the
    verified Actor JWT (`iss`/`exp`/`nbf`/`aud=vela-obo`/`sub`/`actor.ate.dev`,
    ES256 only) plus the control-plane admin lookup, cached ≤60s and fail-closed
-   (invalid JWT ⇒ `400 invalid_request`; no binding ⇒ `401`; control-plane down
-   ⇒ `503`, never a success).
+   (invalid JWT ⇒ `400 invalid_request`; no binding ⇒ `401`; issuer/JWKS or
+   control-plane down ⇒ `503`, never a success).
 3. **SSRF-safe upstream client.** `tokenEndpoint` must be https; the dialer
    validates the resolved IP (blocking loopback/private/link-local/metadata/
    CGNAT/NAT64/6to4 unless the exact host/host:port is allowlisted), never reads

@@ -29,6 +29,7 @@ const (
 	ResultUpstreamFailure   Result = "upstream_failure"
 	ResultControlPlaneError Result = "control_plane_error"
 	ResultStorageError      Result = "storage_error"
+	ResultIssuerError       Result = "issuer_error"
 )
 
 const (
@@ -190,6 +191,10 @@ func (s *Service) Exchange(ctx context.Context, form url.Values) (*TokenResponse
 
 	actor, err := s.deps.Verifier.Verify(ctx, subjectToken)
 	if err != nil {
+		if errors.Is(err, security.ErrJWKSUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+			emit(ResultIssuerError)
+			return nil, newErr(503, "temporarily_unavailable", "issuer or JWKS unavailable", ResultIssuerError)
+		}
 		emit(ResultInvalidRequest)
 		return nil, newErr(400, "invalid_request", "subject_token is invalid", ResultInvalidRequest)
 	}

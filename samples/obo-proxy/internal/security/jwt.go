@@ -33,7 +33,18 @@ var (
 	ErrBadSubject        = errors.New("invalid actor subject")
 	ErrAtespaceForbidden = errors.New("atespace not allowed")
 	ErrBadActorClaim     = errors.New("invalid actor.ate.dev claim")
+	// ErrJWKSUnavailable marks issuer/JWKS infrastructure failures (discovery
+	// or JWKS fetch failures, throttling/backoff with no successful refresh)
+	// as opposed to token validation failures. Callers map it to 503, not 400.
+	ErrJWKSUnavailable = errors.New("JWKS unavailable")
 )
+
+func jwksUnavailable(err error) error {
+	if err == nil {
+		return ErrJWKSUnavailable
+	}
+	return fmt.Errorf("%w: %w", ErrJWKSUnavailable, err)
+}
 
 const (
 	defaultUnknownKidRefresh = 5 * time.Second
@@ -125,9 +136,11 @@ func (v *Verifier) Verify(ctx context.Context, tokenStr string) (Actor, error) {
 		// (throttled) and retry before giving up.
 		var mke *missingKeyError
 		if errors.As(err, &mke) {
-			if keys2, rerr := v.jwks.RefreshKeys(ctx); rerr == nil {
-				tok, err = parseToken(tokenStr, keys2)
+			keys2, rerr := v.jwks.RefreshKeys(ctx)
+			if rerr != nil {
+				return Actor{}, rerr
 			}
+			tok, err = parseToken(tokenStr, keys2)
 		}
 		if err != nil {
 			return Actor{}, err
@@ -232,7 +245,7 @@ func (f *JWKSFetcher) Keys(ctx context.Context) (map[string]any, error) {
 		if err == nil {
 			err = errors.New("JWKS unavailable")
 		}
-		return nil, err
+		return nil, jwksUnavailable(err)
 	}
 	if f.inflight != nil && hasKeys {
 		// Serve stale keys while another goroutine refreshes.
@@ -251,10 +264,10 @@ func (f *JWKSFetcher) Keys(ctx context.Context) (map[string]any, error) {
 		if hasKeys {
 			return keys, nil
 		}
-		return nil, err
+		return nil, jwksUnavailable(err)
 	}
 	if !hasKeys {
-		return nil, errors.New("JWKS contained no usable keys")
+		return nil, jwksUnavailable(errors.New("JWKS contained no usable keys"))
 	}
 	return keys, nil
 }
@@ -266,26 +279,16 @@ func (f *JWKSFetcher) RefreshKeys(ctx context.Context) (map[string]any, error) {
 	now := time.Now()
 	f.mu.Lock()
 	if now.Before(f.backoffUntil) {
-		keys := cloneKeys(f.keys)
-		hasKeys := len(f.keys) > 0
 		err := f.lastErr
 		f.mu.Unlock()
-		if hasKeys {
-			return keys, nil
-		}
 		if err == nil {
-			err = errors.New("JWKS unavailable")
+			err = errors.New("JWKS refresh backoff")
 		}
-		return nil, err
+		return nil, jwksUnavailable(err)
 	}
 	if !f.lastUnknownKidRefresh.IsZero() && now.Sub(f.lastUnknownKidRefresh) < f.minUnknownKidRefresh {
-		keys := cloneKeys(f.keys)
-		hasKeys := len(f.keys) > 0
 		f.mu.Unlock()
-		if hasKeys {
-			return keys, nil
-		}
-		return nil, errors.New("JWKS refresh throttled")
+		return nil, jwksUnavailable(errors.New("JWKS refresh throttled"))
 	}
 	f.lastUnknownKidRefresh = now
 	f.mu.Unlock()
@@ -297,13 +300,10 @@ func (f *JWKSFetcher) RefreshKeys(ctx context.Context) (map[string]any, error) {
 	hasKeys := len(f.keys) > 0
 	f.mu.Unlock()
 	if err != nil {
-		if hasKeys {
-			return keys, nil
-		}
-		return nil, err
+		return nil, jwksUnavailable(err)
 	}
 	if !hasKeys {
-		return nil, errors.New("JWKS contained no usable keys")
+		return nil, jwksUnavailable(errors.New("JWKS contained no usable keys"))
 	}
 	return keys, nil
 }
@@ -334,7 +334,17 @@ func (f *JWKSFetcher) refreshShared(ctx context.Context) (map[string]any, error)
 	f.inflight = call
 	f.mu.Unlock()
 
-	keys, err := f.doRefresh(ctx)
+	// A shared refresh must not be tied to the first caller's request context:
+	// a client disconnect during cold start must not abort the refresh or put
+	// the fetcher into failure backoff for other callers. Bound the detached
+	// refresh with the HTTP client's timeout (or a conservative default).
+	refreshTimeout := f.client.Timeout
+	if refreshTimeout <= 0 {
+		refreshTimeout = 10 * time.Second
+	}
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	keys, err := f.doRefresh(refreshCtx)
+	cancel()
 
 	f.mu.Lock()
 	now := time.Now()
