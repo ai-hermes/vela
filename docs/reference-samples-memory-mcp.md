@@ -1,6 +1,6 @@
 # Reference sample：Memory MCP
 
-状态：**设计稿，决策已拍板（Q21），待实现**。本文是 `docs/reference-samples.md` 的子设计；令牌、
+状态：**设计稿，决策已拍板（Q21 / Q22），待实现**。本文是 `docs/reference-samples.md` 的子设计；身份、
 MCP bridge、egress 的公共部分见总览 §3–§5，这里不重复。
 
 ## 1. 意图
@@ -12,8 +12,9 @@ MCP bridge、egress 的公共部分见总览 §3–§5，这里不重复。
 ## 2. 组件
 
 ```text
-Actor（runtime + MCP bridge）──egress SNI 443──▶ memory-mcp ──▶ Postgres（样例自有 schema）
-   ▲ /var/run/vela/sample-token（控制面按 Actor 签发，aud=memory）
+Actor（MCP bridge，占位 Authorization）──egress 网关（https 拦截，注入 Actor JWT aud=vela-memory）
+   ──▶ memory-mcp ──▶ Postgres（样例自有 schema）
+            └──admin 反查──▶ 控制面 GET /admin/v1/actor-bindings/lookup
 ```
 
 - `samples/memory-mcp/`：Go 实现，`POST /mcp`（MCP Streamable HTTP，JSON-RPC 2.0）、`GET /healthz`、
@@ -23,12 +24,12 @@ Actor（runtime + MCP bridge）──egress SNI 443──▶ memory-mcp ──�
 
 ## 3. 作用域
 
-作用域键 `(tenant, agent, aggregate)`，全部来自令牌与 runtime 上下文：
+作用域键 `(tenant, agent, aggregate)`，全部来自 Actor JWT → 控制面反查与 runtime 上下文：
 
 | Actor 隔离 | tenant / agent | aggregate |
 | --- | --- | --- |
-| `dedicated` | 令牌 claims | 令牌 claim `aggregate`，忽略请求头 |
-| `shared` | 令牌 claims | bridge 写入的 `X-Vela-Aggregate`（DNS-1123 校验）；同 Actor 内可被 bash 伪造，见总览 §3 |
+| `dedicated` | 反查结果 | 反查结果 `aggregateId`，忽略请求头；reset 换代后不变 |
+| `shared` | 反查结果 | bridge 写入的 `X-Vela-Aggregate`（DNS-1123 校验）；同 Actor 内可被 bash 伪造，见总览 §3 |
 
 - `collection`（≤64，默认 `default`）是作用域内的子命名空间，不是权限边界。
 - 跨 agent 读取不支持；子 Agent（`call_agent`）的 agent 不同，默认看不到父的记忆。
@@ -53,7 +54,7 @@ Actor（runtime + MCP bridge）──egress SNI 443──▶ memory-mcp ──�
 - **forget**：软删墓碑，立即对 recall / search 不可见，后台物理清理；只能删本作用域。
 - **幂等**：`remember` 以 `(scope, idempotencyKey)` 去重，同 key 不同内容返回 409。
 
-错误映射：400 参数非法、401 令牌无效 / 过期 / `aud` 不符、409 幂等冲突、413 超限、429 限流
+错误映射：400 参数非法、401 JWT 无效 / 过期 / `aud` 或 atespace 不符 / 反查无绑定、409 幂等冲突、413 超限、429 限流
 （`Retry-After`）、503 存储不可用。bridge 一律转成工具 error 结果，不自动重试。
 
 ## 5. admin 面
@@ -67,8 +68,9 @@ Actor（runtime + MCP bridge）──egress SNI 443──▶ memory-mcp ──�
 
 1. **记忆投毒**：被注入的指令可能被 remember 后在后续会话 recall。缓解：默认 TTL、模型可 forget、
    admin purge、recall 结果标注不可信；配额（每作用域默认 10000 条 / 64 MiB，超限 429）。
-2. **外泄**：只回本作用域；没有列出其它租户的接口；审计不落 `text` / `tags` / 令牌。
-3. **令牌**：只验 ED25519 签名、`aud=memory`、`exp`；令牌由控制面刷新，服务无需轮换逻辑。
+2. **外泄**：只回本作用域；没有列出其它租户的接口；审计不落 `text` / `tags` / JWT。
+3. **身份**：OIDC 验签（JWKS 随签名密钥轮换刷新）、`aud=vela-memory`、atespace allowlist、`exp`；
+   反查缓存 ≤60s，控制面不可达时 fail-closed（503）。
 4. **限流**：每 `(tenant, agent)` token bucket（默认 50 rps / burst 100）。
 5. **审计**：结构化日志记 tenant / agent / aggregate / tool / collection / 结果码 / 字节数；
    指标 `memory_ops_total{tool,result}`。
@@ -78,9 +80,10 @@ Actor（runtime + MCP bridge）──egress SNI 443──▶ memory-mcp ──�
 1. 模型 `remember` 一条后 `recall` 读回，文本逐字节一致，结果带 `untrusted`。
 2. suspend → resume 后仍可读回。
 3. `dedicated` 下两个 aggregate 互不可见；`shared` 下通过 bridge 调用互不可见。
-4. 不同 tenant / agent 的令牌读不到彼此的数据；`aud=obo` 的令牌被拒（401）。
+4. 不同 tenant / agent 的 Actor 读不到彼此的数据；`aud=vela-obo` 或非 Vela atespace 的 JWT 被拒（401）；
+   dedicated reset 后新 Actor 仍读到原 aggregate 的记忆。
 5. `forget` 后不可见；admin purge 后整作用域清空；过期条目不可见。
-6. 服务停掉或令牌过期：工具 error 结果，run 不 hang，`prepare-sleep` 正常。
+6. 服务或控制面反查不可用：工具 error 结果，run 不 hang，`prepare-sleep` 正常。
 
 TCK 不适用（无 wire 变更）。
 
