@@ -41,13 +41,28 @@ interface VelaRequestPage {
 /**
  * BFF 自己的分页游标。Vela 的 `cursor` 是不透明值（只能原样回传，不能解析/构造），
  * 而归属过滤可能在中途凑满结果，导致页尾的未消费条目被永久跳过。因此 BFF 把
- * “Vela 游标 + 该页已消费的原始条目数”编码进自己的游标：续传时重新拉取同一页，
- * 跳过已返回的 offset，再继续过滤。Vela 按 keyset 稳定分页，同一游标重新拉取不会
- * 因新增行而漂移，所以这个 offset 是稳定的。
+ * 「Vela 页锚点 + 最后一个已返回条目的 keyset 位置」编码进自己的游标：
+ *
+ * - `v` 是续传时重新拉取的 Vela 页锚点（null = 从最新一条开始）；
+ * - `id` + `t`（createdAt）一起构成最后一个已返回给该用户的请求的 keyset 位置（marker）。
+ *
+ * 续传时从 `v` 重新拉取，按 keyset 跳过「marker 及之前」的所有条目，再继续归属过滤。
+ * 这样不再用数值偏移定位：无论 marker 之前有新条目插入（首次页 `v=null` 重扫时新条目
+ * 会排在 marker 前面），还是有条目的 status 变化从过滤结果里消失，marker 之前的内容
+ * 都不靠「个数」来跳过，因此既不重复也不会漏。
+ *
+ * 注意：请求 id 是随机 UUID（v4），只在 createdAt 相同时作为 `created_at DESC, id DESC`
+ * 的 tie-break 参与比较；所以 marker 必须同时记录 createdAt，不能只记 id。
  */
 interface OwnerCursor {
   v: string | null;
-  s: number;
+  id: string | null;
+  t: string | null;
+}
+
+interface RequestKeyset {
+  id: string;
+  t: string;
 }
 
 /** Vela 列表单页大小固定为契约上限，保证续传页与首次拉取的页边界一致。 */
@@ -76,12 +91,58 @@ function decodeOwnerCursor(raw: string): OwnerCursor {
   } catch {
     throw new HttpError(400, 'invalid cursor');
   }
-  if (typeof parsed !== 'object' || parsed === null) throw new HttpError(400, 'invalid cursor');
-  const { v, s } = parsed as Record<string, unknown>;
-  if ((v !== null && typeof v !== 'string') || typeof s !== 'number' || !Number.isInteger(s) || s < 0) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new HttpError(400, 'invalid cursor');
   }
-  return { v, s };
+  // 只接受 {v, id, t} 三种字段；其它（含旧版 offset 字段）视为无法识别的游标。
+  if (Object.keys(parsed).some((key) => key !== 'v' && key !== 'id' && key !== 't')) {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  const { v, id, t } = parsed as Record<string, unknown>;
+  if ((v !== null && typeof v !== 'string') || (id !== null && typeof id !== 'string') || (t !== null && typeof t !== 'string')) {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  if (v === '' || id === '' || t === '') throw new HttpError(400, 'invalid cursor');
+  // marker 必须成对：要么同时给出 id + t，要么同时为空（页锚点续传、无 marker）。
+  if ((id === null) !== (t === null)) throw new HttpError(400, 'invalid cursor');
+  return { v, id, t };
+}
+
+/** 从条目读取 keyset 位置；缺少 id 或 createdAt 时返回 null。 */
+function requestKeyset(item: Record<string, unknown>): RequestKeyset | null {
+  const id = item.id;
+  const t = item.createdAt;
+  if (typeof id !== 'string' || id === '' || typeof t !== 'string' || t === '') return null;
+  return { id, t };
+}
+
+/** 把 RFC3339 UTC（`Z`）时间归一化为固定宽度字符串，支持精确到纳秒的字典序比较。 */
+function sortableTimestamp(t: string): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(t);
+  if (!match) return null;
+  const fraction = (match[2] ?? '').padEnd(9, '0');
+  return `${match[1]}.${fraction}Z`;
+}
+
+/**
+ * Vela 列表固定按 `created_at DESC, id DESC` 排序。返回 true 当且仅当 `item` 严格排在
+ * `marker` 之后（更旧），也就是续传时不再需要跳过的位置。
+ */
+function strictlyOlder(item: RequestKeyset, marker: RequestKeyset): boolean {
+  const itemTs = sortableTimestamp(item.t);
+  const markerTs = sortableTimestamp(marker.t);
+  if (itemTs !== null && markerTs !== null) {
+    if (itemTs !== markerTs) return itemTs < markerTs;
+  } else {
+    // 非 UTC 时间（正常不会出现）退化为毫秒比较，避免字符串比较的精度陷阱。
+    const itemMs = Date.parse(item.t);
+    const markerMs = Date.parse(marker.t);
+    if (!Number.isNaN(itemMs) && !Number.isNaN(markerMs) && itemMs !== markerMs) {
+      return itemMs < markerMs;
+    }
+  }
+  // createdAt 相同：`id DESC`，id 更小 = 排得更靠后（更旧）。
+  return item.id < marker.id;
 }
 
 /** 拉取请求详情，并校验其 aggregateId 归属。不归属或不存在都返回 404（不泄漏存在性）。 */
@@ -223,14 +284,16 @@ export async function velaV1Routes(
       return true;
     }
 
-    // 无 aggregateId 过滤：按 Vela 游标稳定分页 + 页内偏移，按归属过滤直到凑满 limit。
+    // 无 aggregateId 过滤：按 Vela keyset（createdAt, id）稳定分页，用「最后一个已返回
+    // 条目的 keyset 位置」做续传 marker，页内按归属过滤直到凑满 limit。
     const owned = await ownedAggregateIds(ctx.db, ctx.ownerSubject);
     const collected: unknown[] = [];
-    const initial = url.searchParams.get('cursor')
-      ? decodeOwnerCursor(url.searchParams.get('cursor')!)
-      : { v: null, s: 0 };
-    let velaCursor: string | undefined = initial.v ?? undefined;
-    let resumeSkip = initial.s;
+    const rawCursor = url.searchParams.get('cursor');
+    const initial: OwnerCursor = rawCursor ? decodeOwnerCursor(rawCursor) : { v: null, id: null, t: null };
+    let anchor: string | null = initial.v;
+    // 续传时先跳过「marker 及之前」的所有条目；marker 为空表示从 anchor 直接继续。
+    let marker: RequestKeyset | null =
+      initial.id !== null && initial.t !== null ? { id: initial.id, t: initial.t } : null;
     let finished = false;
     let next: OwnerCursor | null = null;
 
@@ -241,29 +304,31 @@ export async function velaV1Routes(
           agentId: agentId ?? undefined,
           status: status ?? undefined,
           limit: VELA_PAGE_SIZE,
-          cursor: velaCursor,
+          cursor: anchor ?? undefined,
         },
       });
       if (!result.ok) throw new HttpError(result.status === 404 ? 404 : 502, result.error ?? 'vela request failed');
       const items = result.data?.items ?? [];
       const velaNext = result.data?.nextCursor ?? null;
 
-      // 续传上一次没消费完的页：跳过已返回的原始条目（含未归属条目），不重不漏。
-      let rawIndex = resumeSkip;
-      resumeSkip = 0;
-      for (; rawIndex < items.length; rawIndex += 1) {
-        const item = items[rawIndex];
+      for (const item of items) {
+        if (marker !== null) {
+          const keyset = requestKeyset(item);
+          // 没有 keyset 的条目无法与 marker 比较；保守地继续跳过（真实 Vela 总有 id/createdAt）。
+          if (keyset === null || !strictlyOlder(keyset, marker)) continue;
+          marker = null;
+        }
         const aggregateId = item.aggregateId;
         if (typeof aggregateId === 'string' && owned.has(aggregateId)) {
           collected.push(item);
           if (collected.length >= limit) {
-            const consumed = rawIndex + 1;
-            if (consumed < items.length) {
-              next = { v: velaCursor ?? null, s: consumed };
-            } else if (velaNext !== null) {
-              next = { v: velaNext, s: 0 };
-            } else {
+            const keyset = requestKeyset(item);
+            if (keyset === null) {
+              // 防御：真实 Vela 条目必带 id/createdAt；缺失时宁可提前结束也不产出会重扫的游标。
               finished = true;
+            } else {
+              // 记录「最后一个已返回条目」为下一游标的 marker；页锚点仍是当前这一页。
+              next = { v: anchor, id: keyset.id, t: keyset.t };
             }
             break;
           }
@@ -274,11 +339,12 @@ export async function velaV1Routes(
         finished = true;
         break;
       }
-      velaCursor = velaNext;
+      anchor = velaNext;
     }
     if (next === null && !finished) {
-      // 扫描页数到达上限仍未凑满：用当前进度续传，绝不假装列表已结束或跳过条目。
-      next = { v: velaCursor ?? null, s: 0 };
+      // 扫描页数达到上限仍未凑满：anchor 已推进到下一个未消费页，用页锚点直接续传，
+      // 绝不假装列表已结束或跳过条目。
+      next = { v: anchor, id: null, t: null };
     }
     sendJson(res, 200, { items: collected, nextCursor: next ? encodeOwnerCursor(next) : null });
     return true;
