@@ -483,7 +483,8 @@ console branch / main agent):
 - Gateway Deployment `gateway` (pod label `app: gateway`, Service
   `gateway:443 -> 8443`, image `localhost:5001/vendor/nginx:1.27-alpine`)
   proxies everything to `http://console.vela-control-plane.svc.cluster.local:80`
-  (unchanged) and sets `X-Forwarded-Proto: https`.
+  and sets `X-Forwarded-Proto: https`; its `allow-gateway` egress
+  NetworkPolicy allows the console Pod port `8080`.
 - The gateway mounts the TLS Secret `vela-tls` (`kubernetes.io/tls`, keys
   `tls.crt`/`tls.key`) at `/etc/nginx/tls` with `defaultMode: 0440` and
   `fsGroup: 101`; it runs with `readOnlyRootFilesystem: true`, `/tmp` as an

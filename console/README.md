@@ -203,7 +203,8 @@ Playground 表单校验与真实的 SSE 终态等待。e2e 不包含在 `npm tes
   egress 仅允许 DNS 与到 `app: vela-control-plane, component: api` pod 的 8080。
   namespace 由 control-plane 清单创建，本文件不重建。
 - 部署契约：TLS 由 gateway 终止，gateway 仍转发到 `console` Service 的 80 端口（Service 再
-  指向 Pod 8080，gateway 无需改动）并携带 `X-Forwarded-Proto: https`（nginx 会保留并转给
+  指向 Pod 8080）；`gateway.yaml` 的 `allow-gateway` 出站 NetworkPolicy 已同步放行 console Pod
+  端口 8080（不是 80）。gateway 携带 `X-Forwarded-Proto: https`（nginx 会保留并转给
   control-plane），从而保证 `vela_tenant_session` / `vela_admin_session` cookie 在
   `CONTROL_SESSION_COOKIE_SECURE=auto` 下带 `Secure`。
 - CI 镜像：`.github/workflows/ci.yml` 的 `images` matrix 包含 `console`

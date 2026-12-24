@@ -125,7 +125,8 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
   在容器端口 8080 监听。
 - console nginx 已负责把 `/api/` 代理到 control-plane API；gateway 只需要把
   所有请求转发到 `http://console.vela-control-plane.svc.cluster.local:80`
-  （Service 80 → Pod 8080，gateway 配置无需改动）。
+  （Service 80 → Pod 8080）；`gateway.yaml` 的 `allow-gateway` 出站
+  NetworkPolicy 已同步放行 console Pod 端口 8080。
 - console 清单自带 NetworkPolicy：ingress 8080（Pod 端口）仅允许来自同一
   namespace 内 Pod label `app: gateway`。因此 gateway Deployment 必须带
   `app: gateway` label；如果使用 Ingress，必须指向 `gateway:443` 而不是直连

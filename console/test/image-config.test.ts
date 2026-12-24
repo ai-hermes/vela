@@ -5,7 +5,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const consoleRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = join(consoleRoot, '..');
 const read = (relativePath: string) => readFileSync(join(consoleRoot, relativePath), 'utf8');
+const readRepo = (relativePath: string) => readFileSync(join(repoRoot, relativePath), 'utf8');
 
 test('Dockerfile installs without lifecycle scripts and runs nginx as non-root on 8080', () => {
   const dockerfile = read('Dockerfile');
@@ -70,4 +72,14 @@ test('console manifest runs non-root with Service 80 targeting container port 80
   const networkPolicy = manifest.slice(manifest.indexOf('kind: NetworkPolicy'));
   assert.match(networkPolicy, /ports:\n\s+- protocol: TCP\n\s+port: 8080/);
   assert.doesNotMatch(networkPolicy, /ports:\n\s+- protocol: TCP\n\s+port: 80\n/);
+});
+
+test('gateway egress NetworkPolicy targets the console Pod port, not Service 80', () => {
+  const consoleManifest = read('deploy/kubernetes/console.yaml');
+  const containerPort = consoleManifest.match(/containerPort:\s*(\d+)/)?.[1];
+  assert.equal(containerPort, '8080');
+  const gateway = readRepo('control-plane/deploy/kubernetes/gateway.yaml');
+  const allowGateway = gateway.slice(gateway.indexOf('name: allow-gateway'));
+  const egressPort = allowGateway.match(/app: console[\s\S]*?ports:\s*\n\s*- \{protocol: TCP, port: (\d+)\}/)?.[1];
+  assert.equal(egressPort, containerPort);
 });
