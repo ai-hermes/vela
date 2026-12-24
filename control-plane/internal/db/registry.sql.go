@@ -132,17 +132,42 @@ func (q *Queries) GetAgentByName(ctx context.Context, arg GetAgentByNameParams) 
 	return i, err
 }
 
-const getAgentForUpdate = `-- name: GetAgentForUpdate :one
-SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+const getAgentForKeyShare = `-- name: GetAgentForKeyShare :one
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE
 `
 
-type GetAgentForUpdateParams struct {
+type GetAgentForKeyShareParams struct {
 	TenantID string    `json:"tenant_id"`
 	ID       uuid.UUID `json:"id"`
 }
 
-func (q *Queries) GetAgentForUpdate(ctx context.Context, arg GetAgentForUpdateParams) (VelaAgent, error) {
-	row := q.db.QueryRow(ctx, getAgentForUpdate, arg.TenantID, arg.ID)
+func (q *Queries) GetAgentForKeyShare(ctx context.Context, arg GetAgentForKeyShareParams) (VelaAgent, error) {
+	row := q.db.QueryRow(ctx, getAgentForKeyShare, arg.TenantID, arg.ID)
+	var i VelaAgent
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Name,
+		&i.Enabled,
+		&i.IsDefault,
+		&i.CreatedAt,
+		&i.IsolationPolicy,
+		&i.HarnessAdapter,
+	)
+	return i, err
+}
+
+const lockAgentForUpdate = `-- name: LockAgentForUpdate :one
+SELECT id, tenant_id, name, enabled, is_default, created_at, isolation_policy, harness_adapter FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE
+`
+
+type LockAgentForUpdateParams struct {
+	TenantID string    `json:"tenant_id"`
+	ID       uuid.UUID `json:"id"`
+}
+
+func (q *Queries) LockAgentForUpdate(ctx context.Context, arg LockAgentForUpdateParams) (VelaAgent, error) {
+	row := q.db.QueryRow(ctx, lockAgentForUpdate, arg.TenantID, arg.ID)
 	var i VelaAgent
 	err := row.Scan(
 		&i.ID,

@@ -218,7 +218,14 @@ AND (
       AND f.lease_until IS NOT NULL
       AND f.lease_until > clock_timestamp()
 ) < $1
-ORDER BY e.id
+ORDER BY (
+    SELECT min(d.next_attempt_at)
+    FROM vela.callback_deliveries d
+    WHERE d.endpoint_id = e.id
+      AND d.status IN ('pending', 'delivering')
+      AND d.next_attempt_at <= clock_timestamp()
+      AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+), e.id
 FOR NO KEY UPDATE OF e SKIP LOCKED
 LIMIT $2
 `

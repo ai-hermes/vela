@@ -352,8 +352,10 @@ func callbackDeliveryFromClaimRow(row db.CallbackDeliveryRow) domain.CallbackDel
 
 // ClaimDueCallbackDeliveries claims due outbox rows for one delivery worker.
 // Per-endpoint concurrency is enforced globally: endpoint rows are locked with
-// FOR UPDATE SKIP LOCKED so only one replica claims for a given endpoint at a
-// time, and the in-flight (delivering, active lease) count is read from the
+// FOR NO KEY UPDATE SKIP LOCKED so only one replica claims for a given endpoint
+// at a time (without blocking FOR KEY SHARE FK writes), and candidate endpoints
+// are ordered by earliest due delivery so low-id endpoints cannot starve the
+// rest. The in-flight (delivering, active lease) count is read from the
 // database before claiming up to perEndpoint - inFlight due rows.
 //
 // Expired-lease delivering rows count their timed-out attempt (attempts++).

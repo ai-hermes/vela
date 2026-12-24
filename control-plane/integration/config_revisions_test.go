@@ -314,6 +314,46 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	}
 }
 
+func TestAgentConfigRevisionConcurrentActivationSerializes(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agent := register(t, server.URL, "integration", "concurrent-revision-agent")
+	revisionIDs := []string{"rev-concurrent-a", "rev-concurrent-b"}
+	for _, revisionID := range revisionIDs {
+		if _, err := db.CreateConfigRevision(ctx, "integration", agent.Agent.ID, revisionID,
+			json.RawMessage(`{"prompt":"`+revisionID+`"}`), "admin", false); err != nil {
+			t.Fatalf("create revision %s: %v", revisionID, err)
+		}
+	}
+	var wg sync.WaitGroup
+	failures := make(chan error, len(revisionIDs))
+	for _, revisionID := range revisionIDs {
+		wg.Add(1)
+		go func(revisionID string) {
+			defer wg.Done()
+			if _, err := db.ActivateConfigRevision(ctx, "integration", agent.Agent.ID, revisionID, "admin", nil); err != nil {
+				failures <- err
+			}
+		}(revisionID)
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("concurrent activation: %v", err)
+	}
+	var active, archived int
+	if err := conn.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE status='active'),
+		count(*) FILTER (WHERE status='archived')
+		FROM vela.agent_config_revisions WHERE tenant_id='integration' AND agent_id=$1`,
+		agent.Agent.ID).Scan(&active, &archived); err != nil {
+		t.Fatal(err)
+	}
+	if active != 1 || archived != 1 {
+		t.Fatalf("concurrent activation active=%d archived=%d, want 1 and 1", active, archived)
+	}
+}
+
 func TestAgentConfigRevisionAliasesValidationAndResolution(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)

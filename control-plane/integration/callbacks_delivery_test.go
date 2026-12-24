@@ -161,6 +161,22 @@ func insertCallbackDeliveryState(t *testing.T, ctx context.Context, conn *pgx.Co
 	return id
 }
 
+func insertCallbackDeliveryStateAt(t *testing.T, ctx context.Context, conn *pgx.Conn,
+	endpointID, requestID uuid.UUID, status string, leaseActive bool, dueAt time.Time) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	err := conn.QueryRow(ctx, `INSERT INTO vela.callback_deliveries
+		(tenant_id, endpoint_id, request_id, event, dedupe_key, payload, status, next_attempt_at, lease_until)
+		VALUES ('integration', $1, $2, 'request.failed', $3, '{}', $4, $6,
+		        CASE WHEN $5 THEN clock_timestamp() + interval '1 hour' ELSE NULL END)
+		RETURNING id`,
+		endpointID, requestID, uuid.NewString(), status, leaseActive, dueAt).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 func createCallbackTestRequest(t *testing.T, ctx context.Context, db *store.Store, requestID, prompt, callbackURL string) domain.Request {
 	t.Helper()
 	agentID, err := db.DefaultAgent(ctx, "integration")
@@ -1378,6 +1394,88 @@ func TestCallbackEndpointClaimNotStarvedByFullEndpoints(t *testing.T) {
 			t.Fatalf("full endpoint %s pending rows = %d, want 1 (must stay unclaimed)", id, pending)
 		}
 	}
+}
+
+func TestCallbackEndpointClaimFairnessOrdersByEarliestDueDelivery(t *testing.T) {
+	t.Run("earliest_due_and_rotation", func(t *testing.T) {
+		ctx, db, conn := setupNotifyTest(t)
+		ring := testPolicyKeyRing(t, 1, 0, 1)
+		requestID := createNotifyRequest(t, ctx, db, "cb-fairness-core")
+
+		lowID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+		highID := uuid.MustParse("20000000-0000-0000-0000-000000000002")
+		createStoreCallbackEndpointWithID(t, ctx, db, ring, lowID,
+			"https://fairness-low.example.invalid/hook", "FAIRNESS_LOW_SECRET", 1000, nil)
+		createStoreCallbackEndpointWithID(t, ctx, db, ring, highID,
+			"https://fairness-high.example.invalid/hook", "FAIRNESS_HIGH_SECRET", 1000, nil)
+
+		base := time.Now().UTC()
+		lowDeliveryID := insertCallbackDeliveryStateAt(t, ctx, conn, lowID, requestID,
+			"pending", false, base.Add(-10*time.Second))
+		highDeliveryID := insertCallbackDeliveryStateAt(t, ctx, conn, highID, requestID,
+			"pending", false, base.Add(-60*time.Second))
+
+		// claim_limit=1: the earliest due delivery wins even though lowID sorts
+		// first by endpoint id.
+		res, err := db.ClaimDueCallbackDeliveries(ctx, 1, 4, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Deliveries) != 1 || res.Deliveries[0].Delivery.ID != highDeliveryID {
+			t.Fatalf("first claim = %+v, want earliest-due delivery %s", res.Deliveries, highDeliveryID)
+		}
+		if row := loadCallbackDeliveryRow(t, ctx, conn, lowDeliveryID); row.Status != "pending" {
+			t.Fatalf("later-due low-id delivery was claimed early: %+v", row)
+		}
+
+		// Newer due work on the high-id endpoint must not starve the low-id
+		// endpoint's older due delivery on the next claim.
+		newerHighID := insertCallbackDeliveryStateAt(t, ctx, conn, highID, requestID,
+			"pending", false, base)
+		res, err = db.ClaimDueCallbackDeliveries(ctx, 1, 4, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Deliveries) != 1 || res.Deliveries[0].Delivery.ID != lowDeliveryID {
+			t.Fatalf("second claim = %+v, want older due delivery %s", res.Deliveries, lowDeliveryID)
+		}
+		if row := loadCallbackDeliveryRow(t, ctx, conn, newerHighID); row.Status != "pending" {
+			t.Fatalf("newer due delivery on high-id endpoint was claimed early: %+v", row)
+		}
+	})
+
+	t.Run("deterministic_id_tie_break", func(t *testing.T) {
+		ctx, db, conn := setupNotifyTest(t)
+		ring := testPolicyKeyRing(t, 1, 0, 1)
+		requestID := createNotifyRequest(t, ctx, db, "cb-fairness-tie")
+
+		lowID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+		highID := uuid.MustParse("20000000-0000-0000-0000-000000000002")
+		createStoreCallbackEndpointWithID(t, ctx, db, ring, lowID,
+			"https://tie-low.example.invalid/hook", "TIE_LOW_SECRET", 1000, nil)
+		createStoreCallbackEndpointWithID(t, ctx, db, ring, highID,
+			"https://tie-high.example.invalid/hook", "TIE_HIGH_SECRET", 1000, nil)
+		dueAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+		lowDeliveryID := insertCallbackDeliveryStateAt(t, ctx, conn, lowID, requestID,
+			"pending", false, dueAt)
+		highDeliveryID := insertCallbackDeliveryStateAt(t, ctx, conn, highID, requestID,
+			"pending", false, dueAt)
+
+		res, err := db.ClaimDueCallbackDeliveries(ctx, 1, 4, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Deliveries) != 1 || res.Deliveries[0].Delivery.ID != lowDeliveryID {
+			t.Fatalf("tie-break claim = %+v, want low-id delivery %s", res.Deliveries, lowDeliveryID)
+		}
+		res, err = db.ClaimDueCallbackDeliveries(ctx, 1, 4, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Deliveries) != 1 || res.Deliveries[0].Delivery.ID != highDeliveryID {
+			t.Fatalf("remaining tie claim = %+v, want high-id delivery %s", res.Deliveries, highDeliveryID)
+		}
+	})
 }
 
 func TestCallbackEndpointClaimLockDoesNotBlockKeyShare(t *testing.T) {

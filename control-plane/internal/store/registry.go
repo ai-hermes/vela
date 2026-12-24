@@ -234,8 +234,27 @@ func (s *Store) DefaultAgent(ctx context.Context, tenantID string) (uuid.UUID, e
 }
 
 func (s *Store) SetAgentEnabled(ctx context.Context, tenantID string, id uuid.UUID, enabled bool) (domain.Agent, error) {
-	row, err := s.queries.SetAgentEnabled(ctx, db.SetAgentEnabledParams{TenantID: tenantID, ID: id, Enabled: enabled})
-	return agentFromDB(row), err
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	// Take FOR UPDATE explicitly: a plain UPDATE of non-key columns only takes
+	// FOR NO KEY UPDATE, which does not conflict with admission's FOR KEY SHARE.
+	// FOR UPDATE serializes enable/disable with in-flight admissions and makes
+	// new admissions wait until the new enabled state commits.
+	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: id}); err != nil {
+		return domain.Agent{}, err
+	}
+	row, err := q.SetAgentEnabled(ctx, db.SetAgentEnabledParams{TenantID: tenantID, ID: id, Enabled: enabled})
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Agent{}, err
+	}
+	return agentFromDB(row), nil
 }
 
 func (s *Store) GetBinding(ctx context.Context, id uuid.UUID) (domain.Binding, error) {

@@ -166,8 +166,10 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	// Serializes submissions with disable and other submissions for this Agent.
-	agent, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID})
+	// FOR KEY SHARE serializes with enable/disable (which take FOR UPDATE) but
+	// lets concurrent submissions for this Agent proceed and does not block
+	// unrelated FK key-share checks.
+	agent, err := q.GetAgentForKeyShare(ctx, db.GetAgentForKeyShareParams{TenantID: tenantID, ID: agentID})
 	if err != nil {
 		return domain.Request{}, false, err
 	}
@@ -263,7 +265,7 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	agent, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID})
+	agent, err := q.GetAgentForKeyShare(ctx, db.GetAgentForKeyShareParams{TenantID: tenantID, ID: agentID})
 	if err != nil {
 		return domain.Request{}, false, err
 	}

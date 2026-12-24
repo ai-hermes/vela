@@ -68,6 +68,10 @@ ON CONFLICT (dedupe_key) DO NOTHING;
 -- per-endpoint cap correctness is still enforced by the in-transaction
 -- CountInFlightCallbackDeliveries read under the endpoint row lock; this
 -- predicate only keeps at-cap endpoints out of the candidate set.
+-- Candidates are ordered by their earliest due delivery (MIN(next_attempt_at))
+-- so endpoints with older due work get priority regardless of endpoint id;
+-- e.id is only a deterministic tie-break. This avoids low-id endpoints
+-- consistently winning limited claim slots and delaying other endpoints.
 SELECT e.id
 FROM vela.callback_endpoints e
 WHERE EXISTS (
@@ -86,7 +90,14 @@ AND (
       AND f.lease_until IS NOT NULL
       AND f.lease_until > clock_timestamp()
 ) < sqlc.arg(per_endpoint_cap)
-ORDER BY e.id
+ORDER BY (
+    SELECT min(d.next_attempt_at)
+    FROM vela.callback_deliveries d
+    WHERE d.endpoint_id = e.id
+      AND d.status IN ('pending', 'delivering')
+      AND d.next_attempt_at <= clock_timestamp()
+      AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
+), e.id
 FOR NO KEY UPDATE OF e SKIP LOCKED
 LIMIT sqlc.arg(claim_limit);
 
