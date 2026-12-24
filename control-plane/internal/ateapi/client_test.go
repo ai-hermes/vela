@@ -420,3 +420,116 @@ func TestUpdateActorEgressPolicyUsesMetadataPrecondition(t *testing.T) {
 		t.Fatalf("empty rules error = %v", err)
 	}
 }
+
+func TestCreateActorEgressPolicyConvertsHttpsRules(t *testing.T) {
+	fake := &fakeControl{}
+	client := startFake(t, fake)
+	rules := []actor.EgressRule{
+		{
+			Https: &actor.HttpsRule{
+				Hostnames: []string{"memory.example.com"},
+				Effects: actor.HttpsEffects{ReplaceHeaders: []actor.CredentialHeader{{
+					Header:   "Authorization",
+					Prefix:   "Bearer ",
+					ActorJwt: &actor.ActorJwtSource{Audiences: []string{"vela-memory"}, ExpirationSeconds: 600},
+				}}},
+			},
+		},
+		{
+			Https: &actor.HttpsRule{
+				Hostnames: []string{"api.example.com"},
+				Ports:     &actor.EgressPorts{Numbers: []int32{443}},
+				Effects: actor.HttpsEffects{ReplaceHeaders: []actor.CredentialHeader{{
+					Header: "Authorization",
+					Prefix: "Bearer ",
+					TokenExchange: &actor.TokenExchangeSource{
+						TokenUrl:           "https://obo.example.com/token",
+						SubjectActorJwt:    &actor.ActorJwtSource{Audiences: []string{"vela-obo"}, ExpirationSeconds: 600},
+						Audiences:          []string{"provider:docs"},
+						RequestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+					},
+				}}},
+			},
+		},
+	}
+	if err := client.CreateActorEgressPolicy(context.Background(), "space", "agg-name", rules); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.egressRequests) != 1 || len(fake.egressRequests[0].GetEgressPolicy().GetRules()) != 2 {
+		t.Fatalf("egress requests = %+v", fake.egressRequests)
+	}
+	first := fake.egressRequests[0].GetEgressPolicy().GetRules()[0].GetHttps()
+	if first == nil || first.GetPorts() != nil || len(first.GetHostnames()) != 1 {
+		t.Fatalf("first https rule = %+v", first)
+	}
+	headers := first.GetEffects().GetReplaceHeaders()
+	if len(headers) != 1 || headers[0].GetHeader() != "Authorization" || headers[0].GetPrefix() != "Bearer " ||
+		headers[0].GetCredentialUri() != "" || headers[0].GetActorJwt() == nil ||
+		len(headers[0].GetActorJwt().GetAudiences()) != 1 || headers[0].GetActorJwt().GetExpirationSeconds() != 600 {
+		t.Fatalf("first replaceHeaders = %+v", headers)
+	}
+	second := fake.egressRequests[0].GetEgressPolicy().GetRules()[1].GetHttps()
+	if second == nil || second.GetPorts().GetNumbers()[0] != 443 {
+		t.Fatalf("second https rule = %+v", second)
+	}
+	exchange := second.GetEffects().GetReplaceHeaders()[0].GetTokenExchange()
+	if exchange == nil || exchange.GetTokenUrl() != "https://obo.example.com/token" ||
+		exchange.GetSubjectActorJwt().GetAudiences()[0] != "vela-obo" ||
+		len(exchange.GetAudiences()) != 1 || exchange.GetAudiences()[0] != "provider:docs" {
+		t.Fatalf("token exchange = %+v", exchange)
+	}
+	// An invalid https rule is rejected before it reaches the server.
+	bad := []actor.EgressRule{{
+		Https: &actor.HttpsRule{
+			Hostnames: []string{"*.example.com"},
+			Effects: actor.HttpsEffects{ReplaceHeaders: []actor.CredentialHeader{{
+				Header:   "Authorization",
+				ActorJwt: &actor.ActorJwtSource{Audiences: []string{"x"}, ExpirationSeconds: 600},
+			}}},
+		},
+	}}
+	if err := client.CreateActorEgressPolicy(context.Background(), "space", "agg-name", bad); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("wildcard https rule error = %v", err)
+	}
+	if len(fake.egressRequests) != 1 {
+		t.Fatal("invalid https rules reached server")
+	}
+}
+
+func TestGetActorEgressPolicyConvertsHttpsRules(t *testing.T) {
+	fake := &fakeControl{egressPolicy: &ateapipb.EgressPolicy{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "space", Name: "default", Uid: "policy-uid", Version: 3},
+		Rules: []*ateapipb.EgressRule{{
+			Https: &ateapipb.HttpsRule{
+				Hostnames: []string{"memory.example.com"},
+				Ports:     &ateapipb.Ports{Numbers: []int32{443}},
+				Effects: &ateapipb.HttpRuleEffects{ReplaceHeaders: []*ateapipb.CredentialHeader{{
+					Header:   "Authorization",
+					Prefix:   "Bearer ",
+					ActorJwt: &ateapipb.ActorJwtSource{Audiences: []string{"vela-memory"}, ExpirationSeconds: 600},
+				}}},
+			},
+		}},
+	}}
+	client := startFake(t, fake)
+	policy, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Rules) != 1 || policy.Rules[0].Https == nil {
+		t.Fatalf("policy rules = %+v", policy.Rules)
+	}
+	https := policy.Rules[0].Https
+	if https.Hostnames[0] != "memory.example.com" || https.Ports.Numbers[0] != 443 {
+		t.Fatalf("https rule = %+v", https)
+	}
+	if header := https.Effects.ReplaceHeaders[0]; header.ActorJwt == nil || header.ActorJwt.Audiences[0] != "vela-memory" {
+		t.Fatalf("credential header = %+v", header)
+	}
+	// credentialUri in a read-back policy is unsupported and fails closed.
+	fake.egressPolicy.Rules[0].GetHttps().GetEffects().GetReplaceHeaders()[0].CredentialUri = "ate-secret://p/n/t"
+	fake.egressPolicy.Rules[0].GetHttps().GetEffects().GetReplaceHeaders()[0].ActorJwt = nil
+	if _, err := client.GetActorEgressPolicy(context.Background(), "space", "agg-name"); err == nil {
+		t.Fatal("credentialUri policy accepted")
+	}
+}

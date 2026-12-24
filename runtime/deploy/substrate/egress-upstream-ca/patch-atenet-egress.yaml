@@ -1,0 +1,37 @@
+# Strategic-merge patch for the Substrate atenet-egress Deployment.
+#
+# Adds a projected volume that merges every ClusterTrustBundle labelled
+# `vela.dev/egress-upstream=true` with signerName `vela.dev/egress-upstream`
+# into a single PEM file, and mounts it into the envoy container. Apply with:
+#
+#   kubectl --context kind-substrate -n ate-system apply -f \
+#     runtime/deploy/substrate/egress-upstream-ca/patch-atenet-egress.yaml
+#
+# `kubectl apply` performs a three-way strategic-merge by field ownership, so
+# re-applying is idempotent. Verify the container is actually named `envoy` in
+# your Substrate release before applying (see README.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: atenet-egress
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: envoy
+          volumeMounts:
+            - name: egress-upstream-ca
+              mountPath: /run/egress-upstream-ca
+              readOnly: true
+      volumes:
+        - name: egress-upstream-ca
+          projected:
+            defaultMode: 0444
+            sources:
+              - clusterTrustBundle:
+                  signerName: vela.dev/egress-upstream
+                  labelSelector:
+                    matchLabels:
+                      vela.dev/egress-upstream: "true"
+                  path: ca-bundle.crt

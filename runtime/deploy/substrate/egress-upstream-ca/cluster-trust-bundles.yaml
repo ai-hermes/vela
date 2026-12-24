@@ -1,0 +1,27 @@
+# Example ClusterTrustBundle objects for the Substrate egress upstream CA.
+#
+# Replace every <BASE64-...> placeholder with base64-encoded PEM before
+# applying: `base64 -w0 < file.pem` (Linux GNU coreutils).
+#
+# These are the reference copies of the two objects created in README.md step 1.
+# The System roots bundle is mandatory; without it every public HTTPS egress
+# fails because envoy only knows this projected bundle for upstream validation.
+apiVersion: certificates.k8s.io/v1alpha1
+kind: ClusterTrustBundle
+metadata:
+  name: atenet-egress-upstream-system-roots
+  labels:
+    vela.dev/egress-upstream: "true"
+spec:
+  signerName: vela.dev/egress-upstream
+  trustBundle: <BASE64-SYSTEM-ROOTS>
+---
+apiVersion: certificates.k8s.io/v1alpha1
+kind: ClusterTrustBundle
+metadata:
+  name: atenet-egress-upstream-sample-ca
+  labels:
+    vela.dev/egress-upstream: "true"
+spec:
+  signerName: vela.dev/egress-upstream
+  trustBundle: <BASE64-PRIVATE-CA>

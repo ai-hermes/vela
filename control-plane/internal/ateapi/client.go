@@ -46,9 +46,15 @@ type EgressPolicy struct {
 
 // Egress rule types are shared with the cluster profile configuration.
 type (
-	EgressRule         = actor.EgressRule
-	TlsPassthroughRule = actor.TlsPassthroughRule
-	EgressPorts        = actor.EgressPorts
+	EgressRule          = actor.EgressRule
+	TlsPassthroughRule  = actor.TlsPassthroughRule
+	EgressPorts         = actor.EgressPorts
+	HttpsRule           = actor.HttpsRule
+	HttpsEffects        = actor.HttpsEffects
+	CredentialHeader    = actor.CredentialHeader
+	ActorJwtSource      = actor.ActorJwtSource
+	TokenExchangeSource = actor.TokenExchangeSource
+	FormEntry           = actor.FormEntry
 )
 
 type Client struct {
@@ -179,22 +185,66 @@ func protoEgressRules(rules []actor.EgressRule) ([]*ateapipb.EgressRule, error) 
 	if len(rules) == 0 {
 		return nil, fmt.Errorf("%w: egress rules are required", ErrInvalidArgument)
 	}
+	if err := actor.ValidateEgressRules(rules); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	protoRules := make([]*ateapipb.EgressRule, 0, len(rules))
 	for _, rule := range rules {
-		if rule.TlsPassthrough == nil {
-			return nil, fmt.Errorf("%w: only tlsPassthrough egress rules are supported", ErrInvalidArgument)
+		switch {
+		case rule.TlsPassthrough != nil:
+			protoRules = append(protoRules, &ateapipb.EgressRule{
+				TlsPassthrough: &ateapipb.TlsPassthroughRule{
+					Hostnames: append([]string(nil), rule.TlsPassthrough.Hostnames...),
+					Ports:     &ateapipb.Ports{Numbers: append([]int32(nil), rule.TlsPassthrough.Ports.Numbers...)},
+				},
+			})
+		case rule.Https != nil:
+			protoRules = append(protoRules, &ateapipb.EgressRule{Https: protoHttpsRule(rule.Https)})
 		}
-		if len(rule.TlsPassthrough.Hostnames) == 0 || len(rule.TlsPassthrough.Ports.Numbers) == 0 {
-			return nil, fmt.Errorf("%w: tlsPassthrough requires hostnames and port numbers", ErrInvalidArgument)
-		}
-		protoRules = append(protoRules, &ateapipb.EgressRule{
-			TlsPassthrough: &ateapipb.TlsPassthroughRule{
-				Hostnames: append([]string(nil), rule.TlsPassthrough.Hostnames...),
-				Ports:     &ateapipb.Ports{Numbers: append([]int32(nil), rule.TlsPassthrough.Ports.Numbers...)},
-			},
-		})
 	}
 	return protoRules, nil
+}
+
+func protoHttpsRule(rule *actor.HttpsRule) *ateapipb.HttpsRule {
+	out := &ateapipb.HttpsRule{Hostnames: append([]string(nil), rule.Hostnames...)}
+	if rule.Ports != nil {
+		out.Ports = &ateapipb.Ports{Numbers: append([]int32(nil), rule.Ports.Numbers...)}
+	}
+	out.Effects = &ateapipb.HttpRuleEffects{ReplaceHeaders: make([]*ateapipb.CredentialHeader, 0, len(rule.Effects.ReplaceHeaders))}
+	for _, header := range rule.Effects.ReplaceHeaders {
+		out.Effects.ReplaceHeaders = append(out.Effects.ReplaceHeaders, protoCredentialHeader(header))
+	}
+	return out
+}
+
+func protoActorJwt(source *actor.ActorJwtSource) *ateapipb.ActorJwtSource {
+	return &ateapipb.ActorJwtSource{
+		Audiences:         append([]string(nil), source.Audiences...),
+		ExpirationSeconds: source.ExpirationSeconds,
+	}
+}
+
+func protoCredentialHeader(header actor.CredentialHeader) *ateapipb.CredentialHeader {
+	out := &ateapipb.CredentialHeader{Header: header.Header, Prefix: header.Prefix}
+	if header.ActorJwt != nil {
+		out.ActorJwt = protoActorJwt(header.ActorJwt)
+	}
+	if header.TokenExchange != nil {
+		exchange := header.TokenExchange
+		out.TokenExchange = &ateapipb.TokenExchangeSource{
+			TokenUrl:           exchange.TokenUrl,
+			SubjectActorJwt:    protoActorJwt(exchange.SubjectActorJwt),
+			Resources:          append([]string(nil), exchange.Resources...),
+			Audiences:          append([]string(nil), exchange.Audiences...),
+			Scopes:             append([]string(nil), exchange.Scopes...),
+			RequestedTokenType: exchange.RequestedTokenType,
+		}
+		for _, param := range exchange.AdditionalParameters {
+			out.TokenExchange.AdditionalParameters = append(out.TokenExchange.AdditionalParameters,
+				&ateapipb.FormEntry{Key: param.Key, Value: param.Value})
+		}
+	}
+	return out
 }
 
 func egressPolicyFromProto(policy *ateapipb.EgressPolicy, atespace string) (EgressPolicy, error) {
@@ -213,18 +263,69 @@ func egressPolicyFromProto(policy *ateapipb.EgressPolicy, atespace string) (Egre
 		UID: metadata.GetUid(), Version: metadata.GetVersion(),
 	}
 	for _, rule := range policy.GetRules() {
-		if rule.GetTlsPassthrough() == nil {
+		switch {
+		case rule.GetTlsPassthrough() != nil:
+			tls := rule.GetTlsPassthrough()
+			result.Rules = append(result.Rules, actor.EgressRule{
+				TlsPassthrough: &actor.TlsPassthroughRule{
+					Hostnames: append([]string(nil), tls.GetHostnames()...),
+					Ports:     actor.EgressPorts{Numbers: append([]int32(nil), tls.GetPorts().GetNumbers()...)},
+				},
+			})
+		case rule.GetHttps() != nil:
+			https, err := httpsRuleFromProto(rule.GetHttps())
+			if err != nil {
+				return EgressPolicy{}, err
+			}
+			result.Rules = append(result.Rules, actor.EgressRule{Https: https})
+		default:
 			return EgressPolicy{}, errors.New("ate-api returned an unsupported egress rule")
 		}
-		tls := rule.GetTlsPassthrough()
-		result.Rules = append(result.Rules, actor.EgressRule{
-			TlsPassthrough: &actor.TlsPassthroughRule{
-				Hostnames: append([]string(nil), tls.GetHostnames()...),
-				Ports:     actor.EgressPorts{Numbers: append([]int32(nil), tls.GetPorts().GetNumbers()...)},
-			},
-		})
 	}
 	return result, nil
+}
+
+func httpsRuleFromProto(rule *ateapipb.HttpsRule) (*actor.HttpsRule, error) {
+	out := &actor.HttpsRule{Hostnames: append([]string(nil), rule.GetHostnames()...)}
+	if ports := rule.GetPorts(); ports != nil && len(ports.GetNumbers()) > 0 {
+		out.Ports = &actor.EgressPorts{Numbers: append([]int32(nil), ports.GetNumbers()...)}
+	}
+	if effects := rule.GetEffects(); effects != nil {
+		for _, header := range effects.GetReplaceHeaders() {
+			if header.GetCredentialUri() != "" {
+				return nil, errors.New("ate-api returned an unsupported egress rule (credentialUri)")
+			}
+			converted := actor.CredentialHeader{Header: header.GetHeader(), Prefix: header.GetPrefix()}
+			if source := header.GetActorJwt(); source != nil {
+				converted.ActorJwt = &actor.ActorJwtSource{
+					Audiences:         append([]string(nil), source.GetAudiences()...),
+					ExpirationSeconds: source.GetExpirationSeconds(),
+				}
+			}
+			if exchange := header.GetTokenExchange(); exchange != nil {
+				te := &actor.TokenExchangeSource{
+					TokenUrl:           exchange.GetTokenUrl(),
+					Resources:          append([]string(nil), exchange.GetResources()...),
+					Audiences:          append([]string(nil), exchange.GetAudiences()...),
+					Scopes:             append([]string(nil), exchange.GetScopes()...),
+					RequestedTokenType: exchange.GetRequestedTokenType(),
+				}
+				if source := exchange.GetSubjectActorJwt(); source != nil {
+					te.SubjectActorJwt = &actor.ActorJwtSource{
+						Audiences:         append([]string(nil), source.GetAudiences()...),
+						ExpirationSeconds: source.GetExpirationSeconds(),
+					}
+				}
+				for _, param := range exchange.GetAdditionalParameters() {
+					te.AdditionalParameters = append(te.AdditionalParameters,
+						actor.FormEntry{Key: param.GetKey(), Value: param.GetValue()})
+				}
+				converted.TokenExchange = te
+			}
+			out.Effects.ReplaceHeaders = append(out.Effects.ReplaceHeaders, converted)
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) CreateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []actor.EgressRule) error {

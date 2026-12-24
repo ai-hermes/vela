@@ -16,7 +16,8 @@
         { "name": "VELA_HARNESS_PREFIX", "value": "substrate-lab" },
         { "name": "VELA_LEASE_MS", "value": "10000" },
         { "name": "VELA_HOST", "value": "0.0.0.0" },
-        { "name": "VELA_PORT", "value": "8787" }
+        { "name": "VELA_PORT", "value": "8787" },
+        { "name": "NODE_EXTRA_CA_CERTS", "value": "/run/ate/egress-trust-bundle/trust-bundle.pem" }
       ],
       "volumeMounts": [{ "mountPath": "/run/ate", "name": "system-info" }],
       "wakeupProbe": {
@@ -42,6 +43,12 @@
                 { "field": "ACTOR_METADATA_FIELD_ATESPACE", "path": "atespace" },
                 { "field": "ACTOR_METADATA_FIELD_UID", "path": "actor-uid" }
               ]
+            }
+          },
+          {
+            "trustBundle": {
+              "names": ["egress-mitm.ate.dev", "system-roots.ate.dev"],
+              "path": "egress-trust-bundle/trust-bundle.pem"
             }
           }
         ]

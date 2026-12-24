@@ -281,6 +281,36 @@ Notes:
 
   Then resume the Actor if it crashed while PostgreSQL was replaced.
 
+## Gateway MITM trust and egress upstream CA (5.4 reference samples)
+
+The 5.4 reference samples (`docs/reference-samples.md`) rely on the Substrate
+egress gateway intercepting HTTPS to inject credentials. That MITM requires the
+Actor to trust the gateway CA and the gateway to trust private-CA upstreams.
+
+- **Actor side (already in `actor-template.json`)**: the `system-info` volume
+  carries a second data source that projects the gateway MITM CA plus the
+  public system roots into one PEM file, and the runtime reads it through
+  `NODE_EXTRA_CA_CERTS`:
+
+  ```json
+  { "trustBundle": {
+      "names": ["egress-mitm.ate.dev", "system-roots.ate.dev"],
+      "path": "egress-trust-bundle/trust-bundle.pem" } }
+  ```
+
+  mounted at `/run/ate` (so the file is
+  `/run/ate/egress-trust-bundle/trust-bundle.pem`) with
+  `NODE_EXTRA_CA_CERTS=/run/ate/egress-trust-bundle/trust-bundle.pem`. Apply a
+  new template that includes this source before relying on any `https` egress
+  rule; without it the Actor rejects the gateway's intercepted TLS.
+
+- **Gateway side**: `atenet-egress` only trusts the envoy image's built-in
+  system roots when re-originating TLS upstream, so a private-CA sample service
+  fails with 503. Patch the Substrate deployment to merge system roots + private
+  CAs into the upstream-validation SDS bundle, and (optionally) a token-exchange
+  CA volume. See `egress-upstream-ca/README.md` and remember to reapply after
+  every Substrate upgrade.
+
 ## Changing the Actor template or model
 
 An Actor's UID is written into the control plane's immutable `actor_bindings` row.
