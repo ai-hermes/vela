@@ -12,6 +12,7 @@ import {
 } from '../http.ts';
 import { describeCron, isValidCron, nextRun } from '../cron.ts';
 import { getRun, getTask, triggerRun, type RunRow, type TaskRow } from '../runs.ts';
+import { claimAggregate, ownsAggregate } from '../ownership.ts';
 import { assertAggregateId, isOwnedBy, iso, type RouteContext } from '../route-context.ts';
 
 const TASK_FIELDS = ['name', 'agentId', 'agentName', 'cron', 'prompt', 'aggregateId', 'status'] as const;
@@ -94,13 +95,14 @@ export async function scheduledRoutes(
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
     const taskId = url.searchParams.get('taskId');
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') ?? 50) || 50, 1), 200);
-    // OIDC 模式：运行记录继承所属任务的主人（跨用户不可见）。
-    const ownerJoin = ctx.ownerSubject
-      ? 'JOIN scheduled_tasks t ON t.id = scheduled_runs.task_id AND t.owner_subject = $owner'
-      : '';
     const params: unknown[] = [];
-    if (ctx.ownerSubject) params.push(ctx.ownerSubject);
     const where: string[] = [];
+    // OIDC 模式：运行记录继承所属任务的主人（跨用户不可见）。
+    // ownerSubject 恒为第一个占位参数（$1），JOIN 里不能用命名参数。
+    const ownerJoin = ctx.ownerSubject
+      ? 'JOIN scheduled_tasks t ON t.id = scheduled_runs.task_id AND t.owner_subject = $1'
+      : '';
+    if (ctx.ownerSubject) params.push(ctx.ownerSubject);
     if (taskId) {
       params.push(taskId);
       where.push(`scheduled_runs.task_id = $${params.length}`);
@@ -171,10 +173,25 @@ export async function scheduledRoutes(
       if (!isValidCron(cron)) throw new HttpError(400, 'invalid cron');
       const id = `task-${randomUUID().slice(0, 8)}`;
       let aggregateId: string;
-      try {
-        aggregateId = assertAggregateId(body.aggregateId ?? `scheduled-${id}`);
-      } catch {
-        throw new HttpError(400, 'invalid aggregateId');
+      if (body.aggregateId !== undefined) {
+        // 显式指定：OIDC 下必须属于当前用户（跨用户/未归属统一 404，不泄漏存在性，也绝不认领）。
+        try {
+          aggregateId = assertAggregateId(body.aggregateId);
+        } catch {
+          throw new HttpError(400, 'invalid aggregateId');
+        }
+        if (ctx.ownerSubject && !(await ownsAggregate(ctx.db, ctx.ownerSubject, aggregateId))) {
+          throw new HttpError(404, 'not found');
+        }
+      } else {
+        // 默认生成：OIDC 下原子登记归属，任务 owner 才能看到自己任务的运行结果。
+        aggregateId = assertAggregateId(`scheduled-${id}`);
+        if (
+          ctx.ownerSubject &&
+          !(await claimAggregate(ctx.db, ctx.ownerSubject, { aggregateId, agentId, title: name }))
+        ) {
+          throw new HttpError(409, 'could not allocate aggregateId');
+        }
       }
       const row = await ctx.db.one<TaskRow>(
         `INSERT INTO scheduled_tasks (id, name, agent_id, agent_name, cron, prompt, aggregate_id, status, owner_subject)
@@ -248,11 +265,17 @@ export async function scheduledRoutes(
       push('cron', cron);
     }
     if (body.aggregateId !== undefined) {
+      let aggregateId: string;
       try {
-        push('aggregate_id', assertAggregateId(body.aggregateId));
+        aggregateId = assertAggregateId(body.aggregateId);
       } catch {
         throw new HttpError(400, 'invalid aggregateId');
       }
+      // OIDC 下变更后的 aggregateId 也必须属于当前用户；不许认领他人会话或绕过 owner 校验。
+      if (ctx.ownerSubject && !(await ownsAggregate(ctx.db, ctx.ownerSubject, aggregateId))) {
+        throw new HttpError(404, 'not found');
+      }
+      push('aggregate_id', aggregateId);
     }
     if (body.status !== undefined) {
       if (body.status !== 'active' && body.status !== 'paused') {

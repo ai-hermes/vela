@@ -38,6 +38,52 @@ interface VelaRequestPage {
   nextCursor: string | null;
 }
 
+/**
+ * BFF 自己的分页游标。Vela 的 `cursor` 是不透明值（只能原样回传，不能解析/构造），
+ * 而归属过滤可能在中途凑满结果，导致页尾的未消费条目被永久跳过。因此 BFF 把
+ * “Vela 游标 + 该页已消费的原始条目数”编码进自己的游标：续传时重新拉取同一页，
+ * 跳过已返回的 offset，再继续过滤。Vela 按 keyset 稳定分页，同一游标重新拉取不会
+ * 因新增行而漂移，所以这个 offset 是稳定的。
+ */
+interface OwnerCursor {
+  v: string | null;
+  s: number;
+}
+
+/** Vela 列表单页大小固定为契约上限，保证续传页与首次拉取的页边界一致。 */
+const VELA_PAGE_SIZE = 100;
+/** 单次请求最多扫描的 Vela 页数，防止稀疏页下无限循环；扫完用游标续传。 */
+const MAX_PAGES = 20;
+
+function encodeOwnerCursor(cursor: OwnerCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+function decodeOwnerCursor(raw: string): OwnerCursor {
+  if (raw === '') throw new HttpError(400, 'invalid cursor');
+  let text: string;
+  try {
+    text = Buffer.from(raw, 'base64url').toString('utf8');
+  } catch {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  if (Buffer.from(text, 'utf8').toString('base64url') !== raw) {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null) throw new HttpError(400, 'invalid cursor');
+  const { v, s } = parsed as Record<string, unknown>;
+  if ((v !== null && typeof v !== 'string') || typeof s !== 'number' || !Number.isInteger(s) || s < 0) {
+    throw new HttpError(400, 'invalid cursor');
+  }
+  return { v, s };
+}
+
 /** 拉取请求详情，并校验其 aggregateId 归属。不归属或不存在都返回 404（不泄漏存在性）。 */
 async function ownedRequest(
   ctx: VelaV1Context,
@@ -170,27 +216,64 @@ export async function velaV1Routes(
       return true;
     }
 
-    // 无 aggregateId 过滤：逐页按归属过滤，直到凑满 limit 或控制面翻到头。
+    // 无 aggregateId 过滤：按 Vela 游标稳定分页 + 页内偏移，按归属过滤直到凑满 limit。
     const owned = await ownedAggregateIds(ctx.db, ctx.ownerSubject);
     const collected: unknown[] = [];
-    let cursor: string | null | undefined = url.searchParams.get('cursor') ?? undefined;
-    let nextCursor: string | null = null;
-    for (let page = 0; page < 20; page += 1) {
+    const initial = url.searchParams.get('cursor')
+      ? decodeOwnerCursor(url.searchParams.get('cursor')!)
+      : { v: null, s: 0 };
+    let velaCursor: string | undefined = initial.v ?? undefined;
+    let resumeSkip = initial.s;
+    let finished = false;
+    let next: OwnerCursor | null = null;
+
+    for (let page = 0; page < MAX_PAGES && !finished && next === null; page += 1) {
       const result: VelaCallResult<VelaRequestPage> = await velaKeyJson(ctx.vela, {
         path: '/v1/requests',
-        query: { agentId: agentId ?? undefined, status: status ?? undefined, limit, cursor: cursor ?? undefined },
+        query: {
+          agentId: agentId ?? undefined,
+          status: status ?? undefined,
+          limit: VELA_PAGE_SIZE,
+          cursor: velaCursor,
+        },
       });
       if (!result.ok) throw new HttpError(result.status === 404 ? 404 : 502, result.error ?? 'vela request failed');
-      for (const item of result.data?.items ?? []) {
+      const items = result.data?.items ?? [];
+      const velaNext = result.data?.nextCursor ?? null;
+
+      // 续传上一次没消费完的页：跳过已返回的原始条目（含未归属条目），不重不漏。
+      let rawIndex = resumeSkip;
+      resumeSkip = 0;
+      for (; rawIndex < items.length; rawIndex += 1) {
+        const item = items[rawIndex];
         const aggregateId = item.aggregateId;
-        if (typeof aggregateId === 'string' && owned.has(aggregateId)) collected.push(item);
-        if (collected.length >= limit) break;
+        if (typeof aggregateId === 'string' && owned.has(aggregateId)) {
+          collected.push(item);
+          if (collected.length >= limit) {
+            const consumed = rawIndex + 1;
+            if (consumed < items.length) {
+              next = { v: velaCursor ?? null, s: consumed };
+            } else if (velaNext !== null) {
+              next = { v: velaNext, s: 0 };
+            } else {
+              finished = true;
+            }
+            break;
+          }
+        }
       }
-      nextCursor = result.data?.nextCursor ?? null;
-      if (collected.length >= limit || !nextCursor) break;
-      cursor = nextCursor;
+      if (next !== null || finished) break;
+      if (velaNext === null) {
+        finished = true;
+        break;
+      }
+      velaCursor = velaNext;
     }
-    sendJson(res, 200, { items: collected, nextCursor });
+    if (next === null && !finished) {
+      // 扫描页数到达上限仍未凑满：用当前进度续传，绝不假装列表已结束或跳过条目。
+      next = { v: velaCursor ?? null, s: 0 };
+    }
+    sendJson(res, 200, { items: collected, nextCursor: next ? encodeOwnerCursor(next) : null });
     return true;
   }
 

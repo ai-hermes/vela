@@ -313,4 +313,96 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
     );
     assert.equal(row?.owner_subject, 'user-1');
   });
+
+  test('scheduled task runs list is isolated and visible to the task owner', async () => {
+    const created = await request('/studio/scheduled/tasks', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ name: 'owner-task', agentId: 'agent-a', cron: '0 9 * * *', prompt: 'daily' }),
+    });
+    assert.equal(created.status, 201);
+    const task = created.body.task;
+    assert.match(task.aggregateId, /^scheduled-task-/);
+    // 默认生成的 aggregate 已原子登记归属，task owner 才能看到自己的运行结果。
+    assert.equal(await ownsAggregate(db, 'user-1', task.aggregateId), true);
+    assert.equal(await ownsAggregate(db, 'user-2', task.aggregateId), false);
+
+    const run = await request(`/studio/scheduled/tasks/${task.id}/run`, {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+    });
+    assert.equal(run.status, 202);
+
+    // 走 OIDC 分页 SQL（JOIN scheduled_tasks）的回归：曾因 $owner 命名占位符而 500。
+    const byTask = await request(`/studio/scheduled/runs?taskId=${task.id}`, { token: 'token-user-1' });
+    assert.equal(byTask.status, 200);
+    assert.equal(byTask.body.items.length, 1);
+    assert.equal(byTask.body.items[0].taskId, task.id);
+
+    const all1 = await request('/studio/scheduled/runs', { token: 'token-user-1' });
+    assert.equal(all1.status, 200);
+    assert.equal(all1.body.items.length, 1);
+
+    const all2 = await request('/studio/scheduled/runs', { token: 'token-user-2' });
+    assert.equal(all2.status, 200);
+    assert.equal(all2.body.items.length, 0);
+
+    // 跨用户看不到任务本身，运行记录自然不可见。
+    const crossTask = await request(`/studio/scheduled/tasks/${task.id}`, { token: 'token-user-2' });
+    assert.equal(crossTask.status, 404);
+  });
+
+  test('scheduled task create/patch rejects cross-user and unowned aggregateId', async () => {
+    const user1Aggregate = newAggregateId();
+    const user2Aggregate = newAggregateId();
+    assert.equal(await claimAggregate(db, 'user-1', { aggregateId: user1Aggregate }), true);
+    assert.equal(await claimAggregate(db, 'user-2', { aggregateId: user2Aggregate }), true);
+
+    // user-2 不能把任务指向 user-1 的会话（404，不泄漏存在性）。
+    const cross = await request('/studio/scheduled/tasks', {
+      method: 'POST',
+      token: 'token-user-2',
+      csrf: 'csrf-2',
+      body: JSON.stringify({ name: 'steal', agentId: 'agent-a', cron: '0 9 * * *', prompt: 'x', aggregateId: user1Aggregate }),
+    });
+    assert.equal(cross.status, 404);
+
+    // 未归属的 aggregateId 同样不能被认领。
+    const unowned = await request('/studio/scheduled/tasks', {
+      method: 'POST',
+      token: 'token-user-2',
+      csrf: 'csrf-2',
+      body: JSON.stringify({ name: 'steal2', agentId: 'agent-a', cron: '0 9 * * *', prompt: 'x', aggregateId: 'unowned-agg' }),
+    });
+    assert.equal(unowned.status, 404);
+
+    // user-1 创建指向自己会话的任务。
+    const created = await request('/studio/scheduled/tasks', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ name: 'mine', agentId: 'agent-a', cron: '0 9 * * *', prompt: 'x', aggregateId: user1Aggregate }),
+    });
+    assert.equal(created.status, 201);
+
+    // owner 也不得把任务改指向 user-2 的会话。
+    const patched = await request(`/studio/scheduled/tasks/${created.body.task.id}`, {
+      method: 'PATCH',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ aggregateId: user2Aggregate }),
+    });
+    assert.equal(patched.status, 404);
+
+    // user-2 无法 PATCH user-1 的任务。
+    const crossPatch = await request(`/studio/scheduled/tasks/${created.body.task.id}`, {
+      method: 'PATCH',
+      token: 'token-user-2',
+      csrf: 'csrf-2',
+      body: JSON.stringify({ status: 'paused' }),
+    });
+    assert.equal(crossPatch.status, 404);
+  });
 });
