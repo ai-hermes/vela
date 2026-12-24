@@ -9,6 +9,7 @@ import { scheduledRoutes } from './routes/scheduled.ts';
 import { artifactRoutes } from './routes/artifacts.ts';
 import { skillRoutes } from './routes/skills.ts';
 import { templateRoutes } from './routes/templates.ts';
+import { velaV1Routes } from './routes/vela-v1.ts';
 import { createStaticHandler, type StaticHandler } from './static.ts';
 
 export interface AppOptions {
@@ -95,13 +96,19 @@ export function createApp(options: AppOptions) {
         oidcUser = await options.oidc.identity(req);
         if (!oidcUser) throw new HttpError(401, 'login required');
         options.oidc.assertWrite(req, oidcUser);
-        // Single-tenant bridge: no client-supplied Authorization/cookies reach Vela.
+        // OIDC 模式不再把 /api/v1/* 原样透传：走 BFF 拥有的路由，按用户归属隔离。
         if (path.startsWith('/api/v1/')) {
           if (!options.velaKey) throw new HttpError(503, 'Vela tenant credential is not configured');
-          req.headers.authorization = `Bearer ${options.velaKey}`;
-          delete req.headers.cookie;
-          await proxyToVela(vela, req, res, url);
-          return;
+          const v1path = path.slice('/api/v1'.length) || '/';
+          const handled = await velaV1Routes(
+            { db: options.db, vela, now, ownerSubject: oidcUser.subject },
+            req,
+            res,
+            url,
+            v1path.split('/').filter(Boolean),
+          );
+          if (handled) return;
+          throw new HttpError(404, 'not found');
         }
         if (!STUDIO_PREFIXES.some((prefix) => path.startsWith(`${prefix}/`))) throw new HttpError(404, 'not found');
       }
@@ -140,6 +147,7 @@ export function createApp(options: AppOptions) {
         tenant,
         cookie,
         csrfToken: csrfToken ?? tenant?.csrfToken,
+        ownerSubject: oidcUser?.subject,
         now,
       };
 

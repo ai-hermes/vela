@@ -11,7 +11,7 @@ import {
   sendJson,
   sendNoContent,
 } from '../http.ts';
-import { formatInstalls, iso, num, type RouteContext } from '../route-context.ts';
+import { assertOwned, formatInstalls, iso, num, type RouteContext } from '../route-context.ts';
 
 interface SkillRow {
   id: string;
@@ -25,6 +25,7 @@ interface SkillRow {
   mine: boolean;
   is_new: boolean;
   verified: boolean;
+  owner_subject: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -41,7 +42,7 @@ function parseTags(value: string[] | string): string[] {
   }
 }
 
-function skillDto(row: SkillRow) {
+function skillDto(row: SkillRow, oidcOwner?: string) {
   const installs = num(row.installs);
   return {
     id: row.id,
@@ -53,7 +54,8 @@ function skillDto(row: SkillRow) {
     installsLabel: formatInstalls(installs),
     official: row.official,
     featured: row.featured,
-    mine: row.mine,
+    // OIDC：mine 由归属推导（共享目录不是“我的”）；非 OIDC 沿用存量字段。
+    mine: oidcOwner ? row.owner_subject === oidcOwner : row.mine,
     isNew: row.is_new,
     verified: row.verified,
     createdAt: iso(row.created_at),
@@ -86,18 +88,29 @@ export async function skillRoutes(
 
   if (rawId === 'recommended' && !action) {
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
-    const rows = await ctx.db.query<SkillRow>(
-      'SELECT * FROM skills WHERE featured = true ORDER BY installs DESC LIMIT 5',
-    );
-    sendJson(res, 200, { items: rows.map(skillDto) });
+    const rows = ctx.ownerSubject
+      ? await ctx.db.query<SkillRow>(
+          'SELECT * FROM skills WHERE featured = true AND (owner_subject IS NULL OR owner_subject = $1) ORDER BY installs DESC LIMIT 5',
+          [ctx.ownerSubject],
+        )
+      : await ctx.db.query<SkillRow>(
+          'SELECT * FROM skills WHERE featured = true ORDER BY installs DESC LIMIT 5',
+        );
+    sendJson(res, 200, { items: rows.map((row) => skillDto(row, ctx.ownerSubject)) });
     return;
   }
 
   if (rawId === 'categories' && !action) {
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
-    const rows = await ctx.db.query<{ tag: string }>(
-      `SELECT DISTINCT jsonb_array_elements_text(tags) AS tag FROM skills ORDER BY tag`,
-    );
+    const rows = ctx.ownerSubject
+      ? await ctx.db.query<{ tag: string }>(
+          `SELECT DISTINCT jsonb_array_elements_text(tags) AS tag FROM skills
+           WHERE owner_subject IS NULL OR owner_subject = $1 ORDER BY tag`,
+          [ctx.ownerSubject],
+        )
+      : await ctx.db.query<{ tag: string }>(
+          `SELECT DISTINCT jsonb_array_elements_text(tags) AS tag FROM skills ORDER BY tag`,
+        );
     const seen = new Set<string>();
     const items: string[] = [];
     for (const row of rows) {
@@ -121,9 +134,22 @@ export async function skillRoutes(
 
       const where: string[] = [];
       const params: unknown[] = [];
-      if (tab === 'official') where.push('official = true');
-      else if (tab === 'featured') where.push('featured = true');
-      else if (tab === 'mine') where.push('mine = true');
+      if (ctx.ownerSubject) {
+        if (tab === 'mine') {
+          params.push(ctx.ownerSubject);
+          where.push(`owner_subject = $${params.length}`);
+        } else {
+          // 共享目录 + 自己的技能；他人的 user-created 技能不可见。
+          params.push(ctx.ownerSubject);
+          where.push(`(owner_subject IS NULL OR owner_subject = $${params.length})`);
+        }
+        if (tab === 'official') where.push('official = true');
+        else if (tab === 'featured') where.push('featured = true');
+      } else {
+        if (tab === 'official') where.push('official = true');
+        else if (tab === 'featured') where.push('featured = true');
+        else if (tab === 'mine') where.push('mine = true');
+      }
 
       if (category && category !== '所有场景') {
         params.push(JSON.stringify([category]));
@@ -144,7 +170,7 @@ export async function skillRoutes(
       );
       const nextOffset = offset + rows.length;
       sendJson(res, 200, {
-        items: rows.map(skillDto),
+        items: rows.map((row) => skillDto(row, ctx.ownerSubject)),
         total,
         nextCursor: nextOffset < total ? encodeCursor(nextOffset) : null,
       });
@@ -167,8 +193,8 @@ export async function skillRoutes(
       const tags = (body.tags ?? []).map((tag) => String(tag).slice(0, 40)).slice(0, 8);
 
       const row = await ctx.db.one<SkillRow>(
-        `INSERT INTO skills (id, name, description, tags, icon, official, featured, mine, is_new)
-         VALUES ($1, $2, $3, $4::jsonb, $5, false, $6, true, true) RETURNING *`,
+        `INSERT INTO skills (id, name, description, tags, icon, official, featured, mine, is_new, owner_subject)
+         VALUES ($1, $2, $3, $4::jsonb, $5, false, $6, true, true, $7) RETURNING *`,
         [
           `sk-${randomUUID().slice(0, 8)}`,
           name,
@@ -176,9 +202,10 @@ export async function skillRoutes(
           JSON.stringify(tags),
           optionalString(body.icon, 'icon', 40) ?? 'sparkles',
           optionalBool(body.featured, 'featured') ?? false,
+          ctx.ownerSubject ?? null,
         ],
       );
-      sendJson(res, 201, { skill: skillDto(row!) });
+      sendJson(res, 201, { skill: skillDto(row!, ctx.ownerSubject) });
       return;
     }
 
@@ -198,11 +225,22 @@ export async function skillRoutes(
   if (req.method === 'GET') {
     const row = await ctx.db.one<SkillRow>('SELECT * FROM skills WHERE id = $1', [id]);
     if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { skill: skillDto(row) });
+    // OIDC 下共享目录可读；他人私有技能不可见。
+    if (ctx.ownerSubject && row.owner_subject !== null && row.owner_subject !== ctx.ownerSubject) {
+      throw new HttpError(404, 'not found');
+    }
+    sendJson(res, 200, { skill: skillDto(row, ctx.ownerSubject) });
     return;
   }
 
   if (req.method === 'PATCH') {
+    const existing = await ctx.db.one<SkillRow>('SELECT * FROM skills WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    // OIDC：共享目录（官方/精选）只读；他人私有技能不可写也不可读。
+    if (ctx.ownerSubject) {
+      if (existing.owner_subject === null) throw new HttpError(403, 'shared catalog is read-only');
+      assertOwned(ctx, existing.owner_subject);
+    }
     const body = pick<{
       name?: string;
       description?: string;
@@ -236,11 +274,17 @@ export async function skillRoutes(
       params,
     );
     if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { skill: skillDto(row) });
+    sendJson(res, 200, { skill: skillDto(row, ctx.ownerSubject) });
     return;
   }
 
   if (req.method === 'DELETE') {
+    const existing = await ctx.db.one<SkillRow>('SELECT owner_subject FROM skills WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    if (ctx.ownerSubject) {
+      if (existing.owner_subject === null) throw new HttpError(403, 'shared catalog is read-only');
+      assertOwned(ctx, existing.owner_subject);
+    }
     const deleted = await ctx.db.one<{ id: string }>('DELETE FROM skills WHERE id = $1 RETURNING id', [id]);
     if (!deleted) throw new HttpError(404, 'not found');
     sendNoContent(res);

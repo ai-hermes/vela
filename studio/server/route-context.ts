@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Db } from './db.ts';
 import type { Tenant, VelaContext } from './vela.ts';
+import { HttpError } from './http.ts';
 
 export interface RouteContext {
   db: Db;
@@ -9,6 +10,8 @@ export interface RouteContext {
   tenant: Tenant | null;
   cookie?: string;
   csrfToken?: string;
+  /** OIDC 模式下的用户 subject；非 OIDC 为 undefined（不带用户归属，保持单租户语义） */
+  ownerSubject?: string;
   now: () => Date;
 }
 
@@ -43,4 +46,18 @@ export function assertAggregateId(value: string): string {
     throw new Error('invalid aggregateId');
   }
   return value;
+}
+
+/**
+ * 资源归属校验：非 OIDC（ctx.ownerSubject 为空）不做隔离，返回 true；
+ * OIDC 模式下，资源的 owner_subject 必须等于当前用户，否则视为不存在。
+ */
+export function isOwnedBy(ctx: RouteContext, owner: string | null | undefined): boolean {
+  if (!ctx.ownerSubject) return true;
+  return owner === ctx.ownerSubject;
+}
+
+/** OIDC 下资源不归属当前用户时统一抛 404（不泄漏存在性）。 */
+export function assertOwned(ctx: RouteContext, owner: string | null | undefined): void {
+  if (!isOwnedBy(ctx, owner)) throw new HttpError(404, 'not found');
 }

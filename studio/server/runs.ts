@@ -15,6 +15,7 @@ export interface TaskRow {
   last_run_status: string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  owner_subject?: string | null;
 }
 
 export interface RunRow {

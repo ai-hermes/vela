@@ -10,7 +10,7 @@ import {
   sendJson,
   sendNoContent,
 } from '../http.ts';
-import { iso, num, type RouteContext } from '../route-context.ts';
+import { assertOwned, iso, num, type RouteContext } from '../route-context.ts';
 
 interface TemplateRow {
   id: string;
@@ -22,13 +22,14 @@ interface TemplateRow {
   favorited: boolean;
   mine: boolean;
   featured: boolean;
+  owner_subject: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
 
 const TEMPLATE_FIELDS = ['title', 'summary', 'category', 'favorited', 'featured'] as const;
 
-function templateDto(row: TemplateRow) {
+function templateDto(row: TemplateRow, oidcOwner?: string) {
   return {
     id: row.id,
     title: row.title,
@@ -37,7 +38,8 @@ function templateDto(row: TemplateRow) {
     uses: num(row.uses),
     author: row.author,
     favorited: row.favorited,
-    mine: row.mine,
+    // OIDC：mine 由归属推导；非 OIDC 沿用存量字段。
+    mine: oidcOwner ? row.owner_subject === oidcOwner : row.mine,
     featured: row.featured,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -60,9 +62,21 @@ export async function templateRoutes(
       const q = url.searchParams.get('q')?.trim();
       const where: string[] = [];
       const params: unknown[] = [];
-      if (tab === 'featured') where.push('featured = true');
-      else if (tab === 'favorited') where.push('favorited = true');
-      else if (tab === 'mine') where.push('mine = true');
+      if (ctx.ownerSubject) {
+        if (tab === 'mine') {
+          params.push(ctx.ownerSubject);
+          where.push(`owner_subject = $${params.length}`);
+        } else {
+          params.push(ctx.ownerSubject);
+          where.push(`(owner_subject IS NULL OR owner_subject = $${params.length})`);
+        }
+        if (tab === 'featured') where.push('featured = true');
+        else if (tab === 'favorited') where.push('favorited = true');
+      } else {
+        if (tab === 'featured') where.push('featured = true');
+        else if (tab === 'favorited') where.push('favorited = true');
+        else if (tab === 'mine') where.push('mine = true');
+      }
       if (q) {
         params.push(`%${q}%`);
         where.push(`(title ILIKE $${params.length} OR summary ILIKE $${params.length})`);
@@ -72,7 +86,7 @@ export async function templateRoutes(
          ORDER BY featured DESC, uses DESC, created_at DESC`,
         params,
       );
-      sendJson(res, 200, { items: rows.map(templateDto) });
+      sendJson(res, 200, { items: rows.map((row) => templateDto(row, ctx.ownerSubject)) });
       return;
     }
 
@@ -82,16 +96,17 @@ export async function templateRoutes(
         TEMPLATE_FIELDS,
       );
       const row = await ctx.db.one<TemplateRow>(
-        `INSERT INTO prompt_templates (id, title, summary, category, author, mine)
-         VALUES ($1, $2, $3, $4, '我', true) RETURNING *`,
+        `INSERT INTO prompt_templates (id, title, summary, category, author, mine, owner_subject)
+         VALUES ($1, $2, $3, $4, '我', true, $5) RETURNING *`,
         [
           `tpl-${randomUUID().slice(0, 8)}`,
           requireString(body.title, 'title', 120),
           requireString(body.summary, 'summary', 2000),
           requireString(body.category, 'category', 40),
+          ctx.ownerSubject ?? null,
         ],
       );
-      sendJson(res, 201, { template: templateDto(row!) });
+      sendJson(res, 201, { template: templateDto(row!, ctx.ownerSubject) });
       return;
     }
 
@@ -103,12 +118,18 @@ export async function templateRoutes(
 
   if (action === 'use') {
     if (req.method !== 'POST') throw new HttpError(405, 'method not allowed');
+    const existing = await ctx.db.one<TemplateRow>('SELECT * FROM prompt_templates WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    // OIDC：共享目录可计数引用；他人的私有模板不可见。
+    if (ctx.ownerSubject && existing.owner_subject !== null && existing.owner_subject !== ctx.ownerSubject) {
+      throw new HttpError(404, 'not found');
+    }
     const row = await ctx.db.one<TemplateRow>(
       'UPDATE prompt_templates SET uses = uses + 1, updated_at = now() WHERE id = $1 RETURNING *',
       [id],
     );
     if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { template: templateDto(row) });
+    sendJson(res, 200, { template: templateDto(row, ctx.ownerSubject) });
     return;
   }
 
@@ -117,11 +138,20 @@ export async function templateRoutes(
   if (req.method === 'GET') {
     const row = await ctx.db.one<TemplateRow>('SELECT * FROM prompt_templates WHERE id = $1', [id]);
     if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { template: templateDto(row) });
+    if (ctx.ownerSubject && row.owner_subject !== null && row.owner_subject !== ctx.ownerSubject) {
+      throw new HttpError(404, 'not found');
+    }
+    sendJson(res, 200, { template: templateDto(row, ctx.ownerSubject) });
     return;
   }
 
   if (req.method === 'PATCH') {
+    const existing = await ctx.db.one<TemplateRow>('SELECT * FROM prompt_templates WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    if (ctx.ownerSubject) {
+      if (existing.owner_subject === null) throw new HttpError(403, 'shared catalog is read-only');
+      assertOwned(ctx, existing.owner_subject);
+    }
     const body = pick<{
       title?: string;
       summary?: string;
@@ -151,11 +181,17 @@ export async function templateRoutes(
       params,
     );
     if (!row) throw new HttpError(404, 'not found');
-    sendJson(res, 200, { template: templateDto(row) });
+    sendJson(res, 200, { template: templateDto(row, ctx.ownerSubject) });
     return;
   }
 
   if (req.method === 'DELETE') {
+    const existing = await ctx.db.one<TemplateRow>('SELECT owner_subject FROM prompt_templates WHERE id = $1', [id]);
+    if (!existing) throw new HttpError(404, 'not found');
+    if (ctx.ownerSubject) {
+      if (existing.owner_subject === null) throw new HttpError(403, 'shared catalog is read-only');
+      assertOwned(ctx, existing.owner_subject);
+    }
     const deleted = await ctx.db.one<{ id: string }>(
       'DELETE FROM prompt_templates WHERE id = $1 RETURNING id',
       [id],
