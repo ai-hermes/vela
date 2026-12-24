@@ -17,6 +17,12 @@ import { assertModelCredentials, DETERMINISTIC_PROVIDER, installConfiguredProvid
 import { deterministicDependencies, type EventSink, type Hold } from "./deterministic.js";
 import { createProductionRegistry } from "./tools.js";
 import {
+  createMcpExtension,
+  loadMcpTools,
+  MCP_DEFAULT_TIMEOUT_MS,
+  type McpServerConfig,
+} from "./mcp.js";
+import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
   validateConfigRef,
@@ -682,6 +688,7 @@ export class AgentRuntime {
   private environments?: ExecutionEnvironmentFactory;
   private dependencies?: Promise<{ models: MutableModels; registry: Registry }>;
   private readonly cancels = new Map<number, Promise<CancelState>>();
+  private readonly conversationAggregates = new Map<number, string>();
 
   constructor(private options: {
     connection: PoolConfig;
@@ -692,6 +699,10 @@ export class AgentRuntime {
     event?: EventSink;
     approvalTools?: readonly string[];
     durablePending?: boolean;
+    /** Parsed and validated `VELA_MCP_SERVERS` (empty/undefined disables the bridge). */
+    mcpServers?: readonly McpServerConfig[];
+    /** Bounded per-call MCP timeout; defaults to {@link MCP_DEFAULT_TIMEOUT_MS}. */
+    mcpTimeoutMs?: number;
   }) {}
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
@@ -723,7 +734,17 @@ export class AgentRuntime {
       }
       const models = createModels();
       installConfiguredProviders(models);
-      return { models, registry: await createProductionRegistry({ approvalTools, durablePending }) };
+      const mcpServers = this.options.mcpServers ?? [];
+      const loaded = mcpServers.length > 0
+        ? await loadMcpTools(mcpServers, {
+            timeoutMs: this.options.mcpTimeoutMs ?? MCP_DEFAULT_TIMEOUT_MS,
+          })
+        : [];
+      const mcp = createMcpExtension(loaded, (conversationId) => this.resolveAggregate(conversationId));
+      return {
+        models,
+        registry: await createProductionRegistry({ approvalTools, durablePending, mcp }),
+      };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
     this.dependencies = pending;
@@ -794,6 +815,14 @@ export class AgentRuntime {
     return this.options.durablePending === true || (this.options.approvalTools?.length ?? 0) > 0;
   }
 
+  /**
+   * Map a conversation id back to the submission aggregate for the MCP bridge's
+   * `X-Vela-Aggregate` header. Never derived from model arguments.
+   */
+  private resolveAggregate(conversationId: number): string {
+    return this.conversationAggregates.get(conversationId) ?? DEFAULT_AGGREGATE_ID;
+  }
+
   submit(
     requestId: string,
     prompt: string,
@@ -810,6 +839,7 @@ export class AgentRuntime {
       const conversation = aggregateId === DEFAULT_AGGREGATE_ID
         ? await h.root(ctx)
         : await this.aggregateConversation(h, aggregateId);
+      this.conversationAggregates.set(Number(conversation.id), aggregateId);
       const draft = {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       } as const;

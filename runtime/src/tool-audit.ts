@@ -704,12 +704,13 @@ function auditedTool(name: string): AuditedTool {
 }
 
 /**
- * The audit extension: a `vela.tool-audit` extension whose wraps target the built-in tool names.
- * Install it after the extensions that provide or wrap those tools, so the audit wrapper is the
- * outermost one.
+ * The audit extension: a `vela.tool-audit` extension whose wraps target the built-in tool names
+ * plus any dynamically loaded tool names (the MCP bridge). Install it after the extensions that
+ * provide or wrap those tools, so the audit wrapper is the outermost one.
  */
-export function createToolAuditExtension(): Extension<ToolRegistration> {
-  const wraps = AUDITED_TOOLS.map((name) =>
+export function createToolAuditExtension(additionalNames: readonly string[] = []): Extension<ToolRegistration> {
+  const names = [...new Set([...AUDITED_TOOLS, ...additionalNames])];
+  const wraps = names.map((name) =>
     wrapTool(auditedTool(name), (tool) => ({
       ...tool,
       execute: (args, api, context) =>

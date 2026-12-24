@@ -13,6 +13,10 @@ import {
   type CancelRequest, type ConfigRef, type InputRequest, type ProtocolCapabilities, type ToolCallPage,
 } from "../../protocol.js";
 import { parseApprovalTools, parseDurablePending } from "../../pending.js";
+import {
+  parseMcpServersConfig,
+  parseMcpTimeoutMs,
+} from "../../mcp.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import {
   AdapterBusyError,
@@ -58,6 +62,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     const env = options.env ?? process.env;
     this.harnessId = options.harnessId;
     const durablePending = parseDurablePending(env.VELA_DURABLE_PENDING);
+    const mcpServers = parseMcpServersConfig(env);
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
       schema: schemaName(),
@@ -66,6 +71,9 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       leaseDurationMs: readLeaseMs(env),
       approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
       durablePending,
+      mcpServers,
+      // Timeout is only meaningful (and only validated) when MCP is configured.
+      mcpTimeoutMs: mcpServers === undefined ? undefined : parseMcpTimeoutMs(env),
       event: (event) => console.log(JSON.stringify({ event })),
     });
     if (durablePending) {

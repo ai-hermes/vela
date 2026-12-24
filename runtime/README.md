@@ -54,8 +54,8 @@ The runtime always installs the full pi-durable tool set for real models — the
 - `codemode` (`createCodemodeExtension`), running model-written JavaScript in a QuickJS sandbox
   with a hard budget of 60 s and 256 MiB per script so a runaway script cannot pin the Actor.
 
-`powershell` and any MCP bridge are deliberately not installed: Linux Actors have no `pwsh`, and
-pi-durable ships no MCP extension.
+`powershell` is deliberately not installed (Linux Actors have no `pwsh`). A generic MCP bridge
+is available via `VELA_MCP_SERVERS`; see `### MCP bridge` below.
 
 Every harness — including the deterministic provider — gets an execution environment from
 `Harness.open({ env })`. Each conversation gets its own working directory:
@@ -101,6 +101,29 @@ runtime installs a separate, minimal registry whose only tool is `echo`: a pure,
 helper that returns `length=<code points>`. It drives the deterministic tool/progress tests. It
 is never part of the production registry, and the production coding tools are never installed
 for the deterministic model. The old `text_length` tool has been removed entirely.
+
+### MCP bridge (pi-durable, batch 5.4b)
+
+`VELA_MCP_SERVERS` is a JSON array of `{"name","url"}` objects that wires external
+Streamable HTTP MCP servers into the pi-durable tool registry (design:
+`docs/reference-samples.md` §3–§4). When unset or empty the runtime behaves exactly as before
+(no new capabilities; MCP tools are ordinary tools in `ToolCallRecord`).
+
+- Configuration is parsed and strictly validated at adapter construction (no network):
+  `https` URLs only, DNS-1123 `name` labels, ≤8 servers, unique names, no embedded URL
+  credentials. An invalid value fails startup cleanly. `VELA_MCP_TIMEOUT_MS` (optional) sets the
+  per-call timeout; defaults to 5000 ms and is capped at 60000 ms.
+- On `ready()` the registry loads each server's tools once (`tools/list`, cached) and exposes
+  them as `mcp_<server>_<tool>` — names are lowercased/normalized, and unsafe or colliding names
+  fail startup.
+- Each `tools/call` sends `Authorization: Bearer vela-placeholder` (the egress gateway replaces
+  it with the gateway-signed Actor JWT) plus `X-Vela-Aggregate` resolved from the runtime's
+  conversation → aggregate mapping — never from model-supplied arguments.
+- Responses are bounded (≤256 KiB, fail closed) and synchronous with a bounded timeout; failures
+  become tool error results (no automatic retry, no hang on `prepare-sleep`).
+- Loaded MCP tools are wrapped by `tool-audit` (so they appear in retained tool history) and can
+  be gated by `VELA_APPROVAL_TOOLS` like any other tool. No new `features.*` capability is
+  declared.
 
 ## Harness adapters (Runtime Protocol v1)
 

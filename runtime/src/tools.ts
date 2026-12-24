@@ -127,18 +127,22 @@ export function codingHardeningExtension(): Extension {
  * - `codemode` for scripts over the conversation's tools, with the budget above.
  * - `vela.coding-hardening`: `read`/`write`/`edit` are confined to the conversation workspace and
  *   `bash` cannot leak host credentials through `env` and always has a timeout.
+ * - `vela.mcp` (when configured): the generic MCP bridge's loaded tools, wrapped by the audit
+ *   extension so they appear in `ToolCallRecord`.
  *
- * Deliberately absent: `createPowerShellTool()` (Linux Actors have no `pwsh`) and any MCP bridge
- * (pi-durable ships none). The deterministic `echo` tool is NOT part of this registry.
+ * Deliberately absent: `createPowerShellTool()` (Linux Actors have no `pwsh`). The deterministic
+ * `echo` tool is NOT part of this registry.
  *
- * Building is async (image processor and sandbox initialization) and should happen once per
- * runtime, not once per conversation.
+ * Building is async (image processor, sandbox initialization, and — when configured — the MCP
+ * `tools/list` load) and should happen once per runtime, not once per conversation.
  */
 export interface ProductionRegistryOptions {
   /** Tool names configured in `VELA_APPROVAL_TOOLS` (approval gate policy). */
   approvalTools?: readonly string[];
   /** Unified `VELA_DURABLE_PENDING` switch (default false): park tools + approval gate. */
   durablePending?: boolean;
+  /** Loaded MCP bridge (empty when `VELA_MCP_SERVERS` is unset). */
+  mcp?: { extension: Extension; toolNames: string[] };
 }
 
 export async function createProductionRegistry(options: ProductionRegistryOptions = {}): Promise<Registry> {
@@ -169,14 +173,21 @@ export async function createProductionRegistry(options: ProductionRegistryOption
 
   install(codingHardeningExtension());
 
+  // Install the MCP bridge before the audit extension so its tools are wrapped.
+  const mcpToolNames = options.mcp?.toolNames ?? [];
+  if (options.mcp && mcpToolNames.length > 0) {
+    install(options.mcp.extension);
+  }
+
   // Installed after the audit extension: its hooks see tool calls without wrapping the audit.
   install(createPendingExtension({
     approvalTools: options.approvalTools ?? [],
     durablePending: options.durablePending === true,
   }));
 
-  // Installed last, so its wraps are the outermost layer over the built-in tools.
-  install(createToolAuditExtension());
+  // Installed last, so its wraps are the outermost layer over the built-in
+  // tools and the loaded MCP tools.
+  install(createToolAuditExtension(mcpToolNames));
 
   return registry;
 }
