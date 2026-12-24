@@ -76,7 +76,7 @@ provider 只管「谁能拿 token」；「能到哪个主机」由 profile `http
    `docs/policy-hooks.md` 的 `CONTROL_POLICY_SECRET_KEY`）；access token 只在内存与网关请求头中，
    不落库、不进日志。
 2. **全集群规则**：`https` 规则作用于该 profile 下所有 Actor；未登记 provider 的租户拿不到 token，
-   请求按 5.4a PoC 验证的 fail-closed 行为失败。
+   网关返回 403，上游收不到请求（5.4a PoC 已验证 fail-closed）。
 3. **confused deputy**：subject 来自网关签发的 Actor JWT，provider 来自 egress 规则，模型都无法
    选择；同租户内按 `agents` 收窄。
 4. **SSRF**：Actor 只能到 egress 规则列出的上游主机；obo-proxy 只出站到登记的 `tokenEndpoint`，

@@ -96,16 +96,33 @@ ate.dev egress credential injection 指南）：
 - **实验室**：部署服务 → 模板加 trustBundle → profile 追加 `https` 规则（触发漂移）→ runtime 配
   `VELA_MCP_SERVERS` → 用租户 API 提真实请求验证通路、隔离与失效。
 
-**5.4a 必须先在实验室做 PoC 验证**（不是待决问题；不成立则回到 Q22 重议）：
-1. 网关对集群内样例服务主机名做 `https` 拦截并注入 `actorJwt`，样例服务收到可验签的 JWT。
-2. 网关回源 TLS 能信任样例服务证书（公网证书或网关可配置的 CA）。
-3. `tokenExchange` 端点返回错误时网关 fail-closed（不转发原占位头）。
+**5.4a PoC 结论（2026-12-24，实验室 Substrate v1.1.0）**：
+
+| 前提 | 结果 |
+| --- | --- |
+| 网关对集群内样例服务注入 `actorJwt` | 成立。`https` 与 `http` 规则的 `effects.replaceHeaders` 都会把占位头换成 Actor JWT；claims 与 §3 一致，用 IdP JWKS 验签通过，篡改后验签失败 |
+| 网关回源 TLS 信任样例服务证书 | 默认不成立：回源只信任 envoy 镜像内置的系统根证书，私有 CA 签发的样例服务返回 503；EgressPolicy 没有按规则配置 CA 的字段。按 Q22-4 给 Substrate 部署打补丁后成立（见下） |
+| `tokenExchange` 失败时 fail-closed | 成立。端点返回 `400 invalid_target` 时网关回 403，token 端点 TLS 校验失败时回 503，上游都收不到请求；成功时上游只收到换来的 token |
+
+**Substrate 部署补丁（Q22-4）**，由 `runtime/deploy/substrate/` 提供清单与 README：
+
+1. **回源 CA**：以 signer `vela.dev/egress-upstream` 创建 ClusterTrustBundle，用 label
+   `vela.dev/egress-upstream=true` 标记，其中一份是系统根证书，每个私有 CA 再各建一份。对
+   `atenet-egress` 的 envoy 容器增加 projected 卷，用 `clusterTrustBundle{signerName, labelSelector}`
+   合并后挂到 `/run/egress-upstream-ca/ca-bundle.crt`，再把 configmap 中
+   `sds-egress-upstream-validation.yaml` 的 `trusted_ca` 指向该文件。bundle 必须包含系统根证书，
+   否则所有公网回源都会失败。增删 CA 由文件 SDS 热加载，不需要重启（已实测）。
+2. **token 端点 CA**：obo-proxy 如果使用私有 CA，需要创建 ClusterTrustBundle `atenet-token-exchange-ca`
+   （Substrate 预留的可选卷）。ext-proc 只在启动时读取它，所以创建或轮换后要重启 `atenet-egress`。
+3. 这两项都会修改 Substrate 自身的部署，升级 Substrate 时需要重新应用补丁。
+
+另外实测：`kubectl-ate proxy actor` 在实验室因 router 证书校验失败不可用，PoC 改为让 Actor 自行发起探测。
 
 ## 7. 实现拆分（每个 PR ≤ 500 行）
 
 | 子项 | 内容 |
 | --- | --- |
-| 5.4a | 实验室 PoC（§6）；控制面 `EgressRule.Https` + `replaceHeaders` 映射与校验；runtime 模板 trustBundle 文档 |
+| 5.4a | 控制面 `EgressRule.Https` + `replaceHeaders` 映射与校验；runtime 模板 trustBundle 与 Substrate 部署补丁（Q22-4）清单及文档；PoC 已完成（§6） |
 | 5.4b | 控制面 admin `actor-bindings/lookup`；runtime MCP bridge（pi-durable）；单元测试 |
 | 5.4c | `samples/memory-mcp`：JWT 验签 + 反查、remember / recall / search / forget、admin 清除、TTL、部署清单 |
 | 5.4d | `samples/obo-proxy`：RFC 8693 token 端点、provider 注册、client credentials、审计、部署清单 |
@@ -125,3 +142,4 @@ ate.dev egress credential injection 指南）：
 | Q22-1 | 样例服务身份 | 网关注入 Actor JWT，服务 OIDC 验签 + atespace allowlist；Vela 不签令牌 |
 | Q22-2 | Actor → tenant/agent/aggregate | 控制面新增 admin 只读反查接口，由样例服务调用 |
 | Q22-3 | OBO 形态 | 代理改为 RFC 8693 token exchange 端点，网关 `tokenExchange` 注入上游 token |
+| Q22-4 | 网关回源私有 CA | 修改 Substrate 部署：envoy 回源 `trusted_ca` 改为由 ClusterTrustBundle 合并出的 bundle（系统根证书 + 私有 CA）；token 端点 CA 使用 `atenet-token-exchange-ca`（§6） |
