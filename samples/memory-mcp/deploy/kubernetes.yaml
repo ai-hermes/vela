@@ -1,0 +1,154 @@
+# Memory MCP reference sample deployment manifests.
+# Replace placeholder hostnames/tokens before applying. Secrets are NOT included:
+# create memory-mcp-secrets separately (see README.md); never commit secret values.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: memory-mcp
+  namespace: vela-runtime
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: memory-mcp-config
+  namespace: vela-runtime
+data:
+  MEMORY_LISTEN_ADDR: ":8080"
+  MEMORY_OIDC_ISSUER: "https://idp.ate-system.svc"
+  MEMORY_OIDC_AUDIENCE: "vela-memory"
+  MEMORY_ALLOWED_ATESPACES: "vela-runtime"
+  # Point at the control-plane service that exposes /admin/v1/actor-bindings/lookup.
+  MEMORY_CONTROL_PLANE_URL: "http://control-plane.vela-control-plane.svc.cluster.local:8080"
+  MEMORY_STORE_DRIVER: "postgres"
+  MEMORY_PG_AUTO_MIGRATE: "true"
+  MEMORY_BINDING_CACHE_TTL: "30s"
+  MEMORY_CONTROL_PLANE_TIMEOUT: "5s"
+  MEMORY_JWKS_REFRESH_INTERVAL: "5m"
+  MEMORY_JWKS_MIN_REFRESH_INTERVAL: "5s"
+  MEMORY_MAX_BODY_BYTES: "1048576"
+  MEMORY_QUOTA_MAX_ENTRIES: "10000"
+  MEMORY_QUOTA_MAX_BYTES: "67108864"
+  MEMORY_RATE_LIMIT_RPS: "50"
+  MEMORY_RATE_LIMIT_BURST: "100"
+  MEMORY_SWEEP_INTERVAL: "5m"
+  MEMORY_LOG_LEVEL: "info"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-mcp
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: memory-mcp
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: memory-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: memory-mcp
+    spec:
+      serviceAccountName: memory-mcp
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: memory-mcp
+          image: ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: memory-mcp-config
+          env:
+            - name: MEMORY_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: memory-mcp-secrets
+                  key: admin-token
+            - name: MEMORY_CONTROL_PLANE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: memory-mcp-secrets
+                  key: control-plane-admin-token
+            - name: MEMORY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: memory-mcp-secrets
+                  key: database-url
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memory-mcp
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: memory-mcp
+spec:
+  selector:
+    app.kubernetes.io/name: memory-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: memory-mcp
+  namespace: vela-runtime
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: memory-mcp
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow the egress gateway / in-cluster MCP bridge and control-plane probes.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atenet
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vela-control-plane
+      ports:
+        - protocol: TCP
+          port: 8080
