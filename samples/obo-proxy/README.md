@@ -61,15 +61,17 @@ control plane are all fakes (`httptest`).
 
 ```sh
 # Build (context is samples/obo-proxy)
-docker build -t ghcr.io/ai-hermes/vela/obo-proxy:latest samples/obo-proxy
+docker build -t ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0 samples/obo-proxy
 
 # Push after logging in to GHCR
-docker push ghcr.io/ai-hermes/vela/obo-proxy:latest
+docker push ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0
 ```
 
-The deployment manifest references `ghcr.io/ai-hermes/vela/obo-proxy:latest`;
-tag/push accordingly (or change the image reference to your registry). The
-runtime image runs as UID/GID `65532` with a read-only root filesystem.
+The deployment manifest references `ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0`
+(same `vela-samples` account/tag convention as `memory-mcp`); tag/push accordingly
+or change the image reference to your registry (for the lab, mirror into
+`localhost:5001` via skopeo — see `samples/e2e/README.md` §1). The runtime
+image runs as UID/GID `65532` with a read-only root filesystem.
 
 ## Run locally
 

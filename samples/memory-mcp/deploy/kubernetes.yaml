@@ -160,11 +160,14 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Allow the egress gateway / in-cluster MCP bridge and control-plane probes.
+    # Allow the Substrate egress gateway (atenet-egress runs in the `ate-system`
+    # namespace) and the control plane. `kubernetes.io/metadata.name` carries the
+    # namespace name, so this must be `ate-system` (not the component prefix
+    # `atenet`), otherwise Calico drops the gateway's re-originated MCP requests.
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: atenet
+              kubernetes.io/metadata.name: ate-system
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: vela-control-plane

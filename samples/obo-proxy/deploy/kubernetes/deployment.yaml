@@ -21,7 +21,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: obo-proxy
-          image: ghcr.io/ai-hermes/vela/obo-proxy:latest
+          image: ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: https

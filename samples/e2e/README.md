@@ -52,20 +52,33 @@ Each sample has its own `Dockerfile`; build and mirror into
 
 ```sh
 docker build -t memory-mcp:lab samples/memory-mcp
+# Build obo-proxy under the same vela-samples account/tag convention as memory-mcp:
 docker build -t obo-proxy:lab samples/obo-proxy
 # tag + push into localhost:5001, or mirror from ghcr with skopeo:
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0 \
   docker://localhost:5001/vela-samples/memory-mcp:0.1.0
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
-  docker://ghcr.io/ai-hermes/vela/obo-proxy:latest \
-  docker://localhost:5001/vela/obo-proxy:latest
+  docker://ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0 \
+  docker://localhost:5001/vela-samples/obo-proxy:0.1.0
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/python:3.12-alpine \
   docker://localhost:5001/vendor/python:3.12-alpine
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/postgres:18-alpine \
   docker://localhost:5001/vendor/postgres:18-alpine
+```
+
+Both sample images share the `ghcr.io/ai-hermes/vela-samples/{memory-mcp,obo-proxy}:...`
+account/tag convention (`0.1.0`). To build+push the single-arch images into the
+lab's local registry mirror (no ghcr auth):
+
+```sh
+# from the repo root
+skopeo copy --dest-tls-verify=false \
+  docker://ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0 \
+  docker://localhost:5001/vela-samples/obo-proxy:0.1.0
+# or, after `docker build`: docker tag obo-proxy:lab localhost:5001/vela-samples/obo-proxy:0.1.0 && docker push localhost:5001/vela-samples/obo-proxy:0.1.0
 ```
 
 Set `MEMORY_IMAGE`, `OBO_IMAGE`, `UPSTREAM_IMAGE`, `PG_IMAGE` to the local refs
@@ -115,6 +128,24 @@ observable end-to-end.
    same CA as `atenet-token-exchange-ca` (no `signerName`, optional volume in
    `atenet-egress`) and restart `atenet-egress` once (ext-proc reads it only at
    startup). See `runtime/deploy/substrate/egress-upstream-ca/README.md` §4.
+
+   The `vela.dev/egress-upstream` CTBs must use `apiVersion:
+certificates.k8s.io/v1beta1` (the lab cluster only enables v1beta1), literal
+PEM `trustBundle` (not base64), and — because `signerName` is set — a
+`metadata.name` prefixed `vela.dev:egress-upstream:` + a trailing `:`
+(e.g. `vela.dev:egress-upstream:sample-ca`). You must also (a) apply the
+`patch-atenet-egress.yaml` projected-volume patch, (b) merge-patch the
+`atenet-egress` ConfigMap key `sds-egress-upstream-validation.yaml` to set
+`trusted_ca.filename` → `/run/egress-upstream-ca/ca-bundle.crt` **and**
+`watched_directory.path` → `/run/egress-upstream-ca`, then (c) run **one**
+`kubectl -n ate-system rollout restart deployment/atenet-egress` so the SDS
+config change takes effect; only after that restart do CA add/remove
+hot-reload via `watched_directory`. See
+`runtime/deploy/substrate/egress-upstream-ca/README.md` §2–§3 for the exact
+merge-patch and restart commands (the script's `substrate-egress-ca` step
+verifies these prerequisites, and installs the CTBs + volume patch with
+`--confirm-drift`; the SDS merge-patch + one restart remain the only manual
+operator steps).
 
 3. Create the Kubernetes TLS Secrets from the generated certs (never commit):
 
@@ -167,22 +198,24 @@ pointed at `control-plane.vela-control-plane.svc.cluster.local:8080` (or the lab
 internal URL) — see `samples/memory-mcp/deploy/kubernetes.yaml` for the
 ConfigMap that references it.
 
-## 5. control-plane routing profile (`egressRules`) — append, never replace
+`samples/obo-proxy/deploy/kubernetes/configmap.example.yaml` is a **template**:
+its `OBO_CONTROL_PLANE_URL: "https://control-plane.<domain>"` placeholder must be
+customized before applying (an uncustomized example would make obo-proxy fail to
+reach the control-plane lookup). Point it at the in-cluster control-plane (use
+the same plain-HTTP internal URL memory-mcp uses, e.g.
+`http://control-plane.vela-control-plane.svc.cluster.local:8080`, or `https` with
+the corresponding CA mounted), and create the `obo-proxy-ca` ConfigMap
+(`deploy/kubernetes/ca-configmap.example.yaml`) with the OIDC issuer and
+control-plane CA PEMs if they are private CAs. The `run-lab-e2e.sh`
+`samples-apply` step refuses to apply the example file while it still contains
+`<domain>`; pass a customized file via `OBO_CONFIGMAP=/path/to/configmap.yaml`
+or pre-create `obo-proxy-config` out of band.
 
-`egressRules` lives in the `control-plane-routing` ConfigMap
-`profiles.json` (profile `substrate`) and is **cluster/profile-wide**: appending
-a rule makes every active Actor drift once (`suspend → update egress policy →
-resume`). Do this in a low-traffic window and do **not** touch the existing
-`tlsPassthrough` rules (Postgres 5432 + AgentGateway 443).
+## 5. Egress rules — two explicit paths (shared vs dedicated)
 
-The script performs the append idempotently (dedup + JSON validation) and only
-with `--apply --confirm-drift`:
-
-```sh
-samples/e2e/run-lab-e2e.sh --apply --confirm-drift --steps egress-rules-append
-```
-
-The fragments in `egress-rules.json` are:
+`egress-rules.json` holds **two** `https` egress rule fragments (reused by both
+paths; the control-plane profile and the Substrate EgressPolicy use the same
+camelCase rule JSON, only `credentialUri` is disallowed):
 
 - **Memory MCP**: `https` rule for
   `memory-mcp.vela-runtime.svc.cluster.local:443`, `effects.replaceHeaders` →
@@ -195,8 +228,56 @@ The fragments in `egress-rules.json` are:
   `requestedTokenType: urn:ietf:params:oauth:token-type:access_token`.
 
 > The upstream host and the provider (`provider:<id>`) are configured **together**
-> and fixed by the rule: the model cannot choose either. Register the matching
-> provider in obo-proxy (id `docs`) before exercising the exchange.
+> and fixed by the rule: the model cannot choose either.
+
+The lab's only Agent is the **shared** Actor `runtime-1`
+(`isolation_policy=shared`). The control-plane egress-drift reconciler only
+iterates `aggregate_bindings` (dedicated Actors), so **it never updates the
+shared `runtime-1` EgressPolicy**. You must choose a path (the script defaults
+`--path shared`, which is the primary acceptance path):
+
+### Path A — shared (`--path shared`, primary)
+
+Update `runtime-1`'s Substrate EgressPolicy in place (created from
+`runtime/deploy/substrate/egress-policy.json`), keeping the original two
+`tlsPassthrough` rules **plus** the two sample `https` rules. The script fetches
+the live policy (for its `metadata.uid`/`metadata.version`), dedups, and runs:
+
+```sh
+kubectl-ate --context kind-substrate --token-file /root/.ate/token \
+  get egress-policy runtime-1 -a vela-runtime -o json
+# -> merge tlsPassthrough + sample https rules into one JSON manifest, then:
+kubectl-ate --context kind-substrate --token-file /root/.ate/token \
+  update egress-policy runtime-1 -a vela-runtime -f <merged-manifest.json>
+```
+
+`kubectl-ate update egress-policy` requires `metadata.uid`/`metadata.version`
+preconditions (the `-o json` get output provides them). No control-plane restart
+is needed for the shared path. **Rollback** restores the original
+`tlsPassthrough`-only policy (script `--rollback`, or the same `update` with the
+reference `egress-policy.json` rules).
+
+### Path B — dedicated (`--path dedicated`)
+
+Append the sample rules to `control-plane-routing` `profiles.json`
+(`substrate.egressRules`), point `adapterTemplates.pi-durable` at the new MCP
+template (§6), and `kubectl rollout restart`
+control-plane `api`/`dispatcher`/`reconciler` (profiles are loaded at startup):
+
+```sh
+kubectl --context kind-substrate -n vela-control-plane rollout restart \
+  deploy/control-plane-api deploy/control-plane-dispatcher deploy/control-plane-reconciler
+```
+
+Then register a **dedicated** Agent (`POST /admin/v1/tenants/:tenantId/agents`
+with `"isolationPolicy":"dedicated"`) and pass its id as `--agent-id`. The
+reconciler then drifts **dedicated** Actors (only) onto the new rules. Appending
+to `profiles.json` **does not drift the shared `runtime-1`** — do not claim it
+does. Rollback removes the sample rules from `profiles.json` and restarts again
+(`--rollback` for the dedicated path).
+
+The `egress-rules` step implements both; pick one with `--path`. Both require
+`--apply --confirm-drift` (cluster-wide / drift-inducing).
 
 ## 6. Runtime Actor template: trustBundle + `VELA_MCP_SERVERS` + approval
 
@@ -225,8 +306,20 @@ kubectl-ate --context kind-substrate --token-file /root/.ate/token \
   resume actor runtime-1 -a vela-runtime
 ```
 
-The script's `runtime-template-env` step renders this template (name
-`runtime-mcp`) and, with `--confirm-drift`, installs and re-points it.
+The script's `runtime-template-env` step (requires `--apply --confirm-drift`)
+clones the live template **by reading** `kubectl-ate get actor-template
+<src> -a vela-runtime -o json` (so real image/env/digest are preserved), renames
+it to `runtime-mcp` (immutable templates cannot be updated), injects/replaces
+`VELA_MCP_SERVERS` (and optional `VELA_APPROVAL_TOOLS`), clears the
+server-managed metadata fields, and `create actor-template -f` (idempotent).
+Then per `--path`:
+
+- **shared**: detect `runtime-1`'s current template, `suspend actor runtime-1`,
+  `update actor runtime-1 --template runtime-mcp`, `resume actor runtime-1`
+  (never delete/recreate; the Actor UID is pinned).
+- **dedicated**: set `profiles.json.adapterTemplates["pi-durable"] = runtime-mcp`
+  and `rollout restart` control-plane `api`/`dispatcher`/`reconciler`; dedicated
+  Actors provisioned afterwards use the new template.
 
 **Approval-gated MCP tools**: to exercise `tool_approval` for an MCP tool, add
 it to `VELA_APPROVAL_TOOLS` (comma-separated tool names) in the same template,
@@ -269,18 +362,37 @@ kubectl --context kind-substrate apply -f samples/e2e/fake-upstream/deploy.yaml
 
 ```sh
 samples/e2e/run-lab-e2e.sh --help
-# plan only — never contacts/modifies the cluster:
-samples/e2e/run-lab-e2e.sh --dry-run
-# deploy the samples (idempotent) and run the automatable checks:
-samples/e2e/run-lab-e2e.sh --apply --confirm-drift --agent-id <uuid>
+samples/e2e/run-lab-e2e.sh --self-test   # offline JSON/YAML/Python validation
+samples/e2e/run-lab-e2e.sh --dry-run     # plan only — never contacts/modifies the cluster
+# real lab run (shared path, primary):
+samples/e2e/run-lab-e2e.sh --apply --confirm-drift --path shared \
+  --agent-id <uuid> --evidence-file /tmp/lab-evidence.json
 ```
 
-Options: `--context`, `--steps <csv|all>`, `--skip`, `--base-url`, `--apply`,
-`--confirm-drift`, `--cleanup`, `--tenant`, `--agent-id`, `--model-provider`,
-`--model-id`, `--timeout`, `--dry-run`. Every step reports PASS / FAIL / SKIP /
-MANUAL. The script never deletes `runtime-1` / control-plane resources; model
-and Actor-dependent assertions are marked MANUAL with the exact commands rather
-than faked as PASS.
+Options: `--context`, `--steps <csv|all>`, `--skip <csv>`, `--base-url`,
+`--path shared|dedicated`, `--apply`, `--confirm-drift`, `--rollback`,
+`--cleanup`, `--tenant`, `--agent-id`, `--src-template`, `--new-template`,
+`--sample-ca-pem`, `--evidence-file`, `--model-provider`, `--model-id`,
+`--timeout`, `--dry-run`, `--self-test`.
+
+**Exit codes** (PASS=0, FAIL=1, MANUAL/SKIP=4, nothing-asserted=5):
+
+| Code | Meaning |
+| --- | --- |
+| 0 | every selected step PASSed |
+| 1 | one or more steps FAILed (a hard assertion did not hold) |
+| 4 | no hard failure, but a **core acceptance** step was MANUAL/SKIP under `--apply` — the lab run is **not accepted** |
+| 5 | SKIP-only run (e.g. dry-run plan with no `--apply`) |
+
+A `--apply` run that leaves any of
+`memory-actor-request` / `memory-suspend` / `memory-isolation` /
+`memory-fail-closed` / `obo-exchange` / `obo-restrictions` / `ca-hot-reload` /
+`aggregate-context` MANUAL/SKIP exits `4` — it must never exit 0 with these
+unverified. Core checks use deterministic evidence (tool history, memory-mcp
+admin `usage`, fake-upstream `/status` counters, actor probe HTTP status), not
+model prose. The script never deletes `runtime-1` / control-plane resources.
+Use `--evidence-file` to write a JSON summary (request ids, `/status` counters,
+200/503 signals) — tokens/secrets/JWTs are never written into it.
 
 ## 10. Expected evidence (acceptance criteria)
 
@@ -319,32 +431,50 @@ Prereqs: `watched_directory` installed (§Prerequisites) and **one**
 3. `atenet-token-exchange-ca` is different: ext-proc reads it only at startup,
    so creating/rotating it requires a `atenet-egress` restart.
 
-The script (`ca-hot-reload` step) issues the CTB create/delete commands with
-`--apply`; the 200-vs-503 observation is verified via a gateway-intercepted
-request (the memory MCP recall path, or a real Actor bash/fetch to the HTTPS
-upstream) and is marked MANUAL when no model is configured.
+The script (`ca-hot-reload` step, requires `--apply` and `--sample-ca-pem <pem>`)
+issues the CTB create/delete/re-create commands and asserts the toggle via a
+real Actor `bash` probe (`curl -sk -o /dev/null -w '%{http_code}'
+https://memory-mcp.vela-runtime.svc.cluster.local/healthz`): `200` with the CA
+present, `503` after deleting it (no envoy restart), `200` again after re-adding
+it. The assertion reads the `bash` tool output from tool history — deterministic,
+not model prose. (ConfigMap `watched_directory` itself still requires the **one
+time** `atenet-egress` restart to take effect; subsequent CA add/remove
+hot-reloads without restart.)
 
 ## 12. Cleanup / rollback
 
 `--cleanup` deletes only sample-scoped resources it knows about (memory-mcp /
-obo-proxy / fake-upstream workloads, Services, ConfigMaps, sample CA CTB) and
-revokes the temporary tenant key. It never deletes `runtime-1`, the control
-plane, or the shared `tlsPassthrough` egress rules.
+obo-proxy / fake-upstream / samples-postgres workloads, Services, ConfigMaps,
+sample CA CTB) and revokes the temporary tenant key. It never deletes
+`runtime-1`, the control plane, or the shared `tlsPassthrough` egress rules.
 
-Manual rollback of shared changes:
+`--rollback` restores the egress/template drift for the selected `--path`:
 
 ```sh
-# 1. remove appended sample egress rules from control-plane-routing profiles.json
-#    (edit the ConfigMap's profiles.json back to the two tlsPassthrough rules)
-kubectl --context kind-substrate -n vela-control-plane edit cm control-plane-routing
+# shared: restore runtime-1 EgressPolicy to the two tlsPassthrough rules
+#         (reads live .metadata.uid/.version, keeps only .tlsPassthrough rules):
+samples/e2e/run-lab-e2e.sh --rollback --path shared
 
-# 2. re-point the Actor template if you changed it
+# dedicated: remove the sample https rules from profiles.json + restart
+samples/e2e/run-lab-e2e.sh --rollback --path dedicated
+```
+
+Manual equivalents:
+
+```sh
+# shared — rewrite the EgressPolicy to tlsPassthrough rules only (or update the
+# actor back to its previous template if you repointed it):
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \
-  update actor runtime-1 -a vela-runtime --template <previous-template>
+  get egress-policy runtime-1 -a vela-runtime -o json   # capture uid/version
+kubectl-ate --context kind-substrate --token-file /root/.ate/token \
+  update egress-policy runtime-1 -a vela-runtime -f - <<'EOF'
+{"metadata":{"atespace":"vela-runtime","name":"default","uid":"<uid>","version":<version>},
+ "rules":[ <two tlsPassthrough rules from runtime/deploy/substrate/egress-policy.json> ]}
+EOF
 
-# 3. remove sample CTBs / deployments / secrets
+# remove sample CTBs / deployments / secrets
 kubectl --context kind-substrate delete clustertrustbundle vela.dev:egress-upstream:sample-ca --ignore-not-found=true
-kubectl --context kind-substrate -n vela-runtime delete deploy memory-mcp obo-proxy fake-upstream --ignore-not-found=true
+kubectl --context kind-substrate -n vela-runtime delete deploy memory-mcp obo-proxy fake-upstream samples-postgres --ignore-not-found=true
 ```
 
 ## 13. Troubleshooting
