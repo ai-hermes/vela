@@ -174,12 +174,19 @@ Playground 表单校验与真实的 SSE 终态等待。e2e 不包含在 `npm tes
 
 ## 生产构建与 Kubernetes 部署
 
-- `Dockerfile`：多阶段构建。`node:24-alpine` 执行 `npm ci && npm run build`，运行阶段使用
-  `nginx:1.27-alpine`，静态产物拷贝到 `/usr/share/nginx/html`，使用 `nginx.conf`。
-- `nginx.conf`：监听 80；`/healthz` 返回 200（k8s readiness/liveness）；SPA fallback 到
-  `/index.html`；带指纹的 `/assets/` 长缓存；`/api/` 反代到
-  `http://control-plane.vela-control-plane.svc.cluster.local:8080/`（去掉 `/api` 前缀），
-  保留 `Authorization`/`Cookie`/`X-CSRF-Token`/`X-Request-Id`，转发
+- `Dockerfile`：多阶段构建。`node:24-alpine` 执行 `npm ci --ignore-scripts && npm run build`
+  （依赖无需 install-time lifecycle script，禁用脚本可避免安装期任意代码执行），运行阶段使用
+  `nginx:1.27-alpine`，静态产物以 uid/gid 101 拷贝到 `/usr/share/nginx/html`。容器以非 root
+  `USER 101:101` 运行、监听非特权端口 8080，`EXPOSE 8080`，HEALTHCHECK 请求
+  `http://127.0.0.1:8080/healthz`；跳过镜像默认 `/docker-entrypoint.sh`（其脚本假设 root 与
+  可写 rootfs），`ENTRYPOINT []` + `CMD ["nginx", "-g", "daemon off;"]`。
+- `nginx.main.conf`：替换镜像默认 `/etc/nginx/nginx.conf`：无 `user` 指令，`pid /tmp/nginx.pid`，
+  日志到 stdout/stderr，include `conf.d/*.conf`，支持非 root + 只读根文件系统。
+- `nginx.conf`：监听 8080（IPv4/IPv6）；所有 nginx temp path 指向 `/tmp`（`client_body_temp_path`、
+  `proxy_temp_path`、`fastcgi_temp_path`、`uwsgi_temp_path`、`scgi_temp_path`）；`/healthz` 返回
+  200（k8s readiness/liveness）；SPA fallback 到 `/index.html`；带指纹的 `/assets/` 长缓存；
+  `/api/` 反代到 `http://control-plane.vela-control-plane.svc.cluster.local:8080/`（去掉 `/api`
+  前缀），保留 `Authorization`/`Cookie`/`X-CSRF-Token`/`X-Request-Id`，转发
   `X-Forwarded-Proto`（上游有则保留，否则用 `$scheme`）与 `X-Forwarded-For`；SSE 路径关闭
   `proxy_buffering`/`proxy_request_buffering`/`proxy_cache`/`gzip`，设置
   `proxy_http_version 1.1`、`Connection ""`、`proxy_read_timeout 3600s` 与
@@ -187,14 +194,18 @@ Playground 表单校验与真实的 SSE 终态等待。e2e 不包含在 `npm tes
   `X-Content-Type-Options nosniff`、`X-Frame-Options DENY`、`Referrer-Policy no-referrer`。
 - `deploy/kubernetes/console.yaml`：namespace `vela-control-plane` 内的 Deployment `console`
   （label `app: console`，1 replica，占位镜像 `ghcr.io/ai-hermes/vela-console:main`，
-  containerPort 80，`/healthz` probes，resources）、Service `console`（port 80）以及
-  NetworkPolicy `allow-console`：ingress 80 仅允许同 namespace 的 `app: gateway`（TLS
-  网关）；egress 仅允许 DNS 与到 `app: vela-control-plane, component: api` pod 的 8080。
+  containerPort `http`/8080，`/healthz` probes，resources）；Pod/容器 `securityContext` 为
+  `runAsNonRoot: true`、`runAsUser/runAsGroup/fsGroup: 101`、`allowPrivilegeEscalation: false`、
+  `capabilities.drop: [ALL]`、`readOnlyRootFilesystem: true`，`/tmp` 挂 emptyDir，
+  `automountServiceAccountToken: false`，并以 `command: ["nginx", "-g", "daemon off;"]`
+  跳过 entrypoint。Service `console` 保持 port 80 → `targetPort: http`（8080）；NetworkPolicy
+  `allow-console` ingress 8080（Pod 端口）仅允许同 namespace 的 `app: gateway`（TLS 网关）；
+  egress 仅允许 DNS 与到 `app: vela-control-plane, component: api` pod 的 8080。
   namespace 由 control-plane 清单创建，本文件不重建。
-- 部署契约：TLS 由 gateway 终止，gateway 转发到 `console` Service 的 80 端口并携带
-  `X-Forwarded-Proto: https`（nginx 会保留并转给 control-plane），从而保证
-  `vela_tenant_session` / `vela_admin_session` cookie 在 `CONTROL_SESSION_COOKIE_SECURE=auto`
-  下带 `Secure`。
+- 部署契约：TLS 由 gateway 终止，gateway 仍转发到 `console` Service 的 80 端口（Service 再
+  指向 Pod 8080，gateway 无需改动）并携带 `X-Forwarded-Proto: https`（nginx 会保留并转给
+  control-plane），从而保证 `vela_tenant_session` / `vela_admin_session` cookie 在
+  `CONTROL_SESSION_COOKIE_SECURE=auto` 下带 `Secure`。
 - CI 镜像：`.github/workflows/ci.yml` 的 `images` matrix 包含 `console`
   （`dockerfile: console/Dockerfile`，context `console`），推送 `ghcr.io/<owner>/vela-console`：
   PR 只 build 不 push，`main` / 手动触发推送 `sha-*`、`main`、`latest` tag 并把 digest
@@ -245,5 +256,5 @@ src/
 test/           sse.test.ts、aggregate-bindings.test.ts、tool-calls.test.ts、pending-inputs.test.ts、auth-session.test.ts
 e2e/            Playwright 端到端用例与 helpers
 deploy/kubernetes/console.yaml  Console Deployment/Service/NetworkPolicy
-Dockerfile, nginx.conf          生产镜像与 nginx 反代配置
+Dockerfile, nginx.conf, nginx.main.conf  生产镜像（非 root/8080）与 nginx 配置
 ```
