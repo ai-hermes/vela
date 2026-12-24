@@ -210,17 +210,27 @@ WHERE EXISTS (
       AND d.next_attempt_at <= clock_timestamp()
       AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
 )
+AND (
+    SELECT count(*)
+    FROM vela.callback_deliveries f
+    WHERE f.endpoint_id = e.id
+      AND f.status = 'delivering'
+      AND f.lease_until IS NOT NULL
+      AND f.lease_until > clock_timestamp()
+) < $1
 ORDER BY e.id
-FOR UPDATE OF e SKIP LOCKED
-LIMIT $1
+FOR NO KEY UPDATE OF e SKIP LOCKED
+LIMIT $2
 `
 
 type ListDueCallbackEndpointsForClaimParams struct {
-	ClaimLimit int32 `json:"claim_limit"`
+	PerEndpointCap int32 `json:"per_endpoint_cap"`
+	ClaimLimit     int32 `json:"claim_limit"`
 }
 
 func (q *Queries) ListDueCallbackEndpointsForClaim(ctx context.Context, arg ListDueCallbackEndpointsForClaimParams) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, listDueCallbackEndpointsForClaim, arg.ClaimLimit)
+	rows, err := q.db.Query(ctx, listDueCallbackEndpointsForClaim,
+		arg.PerEndpointCap, arg.ClaimLimit)
 	if err != nil {
 		return nil, err
 	}

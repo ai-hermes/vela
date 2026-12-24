@@ -62,6 +62,12 @@ VALUES (sqlc.arg(id), sqlc.arg(tenant_id), sqlc.narg(endpoint_id), sqlc.arg(requ
 ON CONFLICT (dedupe_key) DO NOTHING;
 
 -- name: ListDueCallbackEndpointsForClaim :many
+-- Endpoints already at their per-endpoint cap (in-flight delivering rows with
+-- an active lease) are filtered out so they do not consume candidate slots and
+-- starve later endpoints (docs/callbacks.md §6.1 endpoint isolation). The
+-- per-endpoint cap correctness is still enforced by the in-transaction
+-- CountInFlightCallbackDeliveries read under the endpoint row lock; this
+-- predicate only keeps at-cap endpoints out of the candidate set.
 SELECT e.id
 FROM vela.callback_endpoints e
 WHERE EXISTS (
@@ -72,8 +78,16 @@ WHERE EXISTS (
       AND d.next_attempt_at <= clock_timestamp()
       AND (d.lease_until IS NULL OR d.lease_until < clock_timestamp())
 )
+AND (
+    SELECT count(*)
+    FROM vela.callback_deliveries f
+    WHERE f.endpoint_id = e.id
+      AND f.status = 'delivering'
+      AND f.lease_until IS NOT NULL
+      AND f.lease_until > clock_timestamp()
+) < sqlc.arg(per_endpoint_cap)
 ORDER BY e.id
-FOR UPDATE OF e SKIP LOCKED
+FOR NO KEY UPDATE OF e SKIP LOCKED
 LIMIT sqlc.arg(claim_limit);
 
 -- name: CountInFlightCallbackDeliveries :one

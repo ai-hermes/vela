@@ -116,6 +116,11 @@ func callbackReceiverHost(t *testing.T, rawURL string) string {
 
 func createStoreCallbackEndpoint(t *testing.T, ctx context.Context, db *store.Store, ring *policy.KeyRing,
 	rawURL, secret string, timeoutMS int, events []string) domain.CallbackEndpoint {
+	return createStoreCallbackEndpointWithID(t, ctx, db, ring, uuid.New(), rawURL, secret, timeoutMS, events)
+}
+
+func createStoreCallbackEndpointWithID(t *testing.T, ctx context.Context, db *store.Store, ring *policy.KeyRing,
+	id uuid.UUID, rawURL, secret string, timeoutMS int, events []string) domain.CallbackEndpoint {
 	t.Helper()
 	ciphertext, keyVersion, err := ring.Encrypt([]byte(secret))
 	if err != nil {
@@ -125,7 +130,7 @@ func createStoreCallbackEndpoint(t *testing.T, ctx context.Context, db *store.St
 		events = callback.DefaultEvents()
 	}
 	endpoint, err := db.CreateCallbackEndpoint(ctx, domain.CallbackEndpoint{
-		ID: uuid.New(), TenantID: "integration", URL: rawURL, Enabled: true,
+		ID: id, TenantID: "integration", URL: rawURL, Enabled: true,
 		Events: events, TimeoutMS: timeoutMS, SecretCiphertext: ciphertext,
 		SecretKeyVersion: keyVersion, HasSecret: true,
 	})
@@ -133,6 +138,27 @@ func createStoreCallbackEndpoint(t *testing.T, ctx context.Context, db *store.St
 		t.Fatal(err)
 	}
 	return endpoint
+}
+
+// insertCallbackDeliveryState writes an outbox row directly with a controlled
+// status/lease for claim-selection tests. leaseActive only applies to
+// 'delivering' rows (an active in-flight lease); the row is always due
+// (next_attempt_at in the past) and never records a trigger outbox write.
+func insertCallbackDeliveryState(t *testing.T, ctx context.Context, conn *pgx.Conn,
+	endpointID, requestID uuid.UUID, status string, leaseActive bool) uuid.UUID {
+	t.Helper()
+	var id uuid.UUID
+	err := conn.QueryRow(ctx, `INSERT INTO vela.callback_deliveries
+		(tenant_id, endpoint_id, request_id, event, dedupe_key, payload, status, next_attempt_at, lease_until)
+		VALUES ('integration', $1, $2, 'request.failed', $3, '{}', $4,
+		        clock_timestamp() - interval '1 second',
+		        CASE WHEN $5 THEN clock_timestamp() + interval '1 hour' ELSE NULL END)
+		RETURNING id`,
+		endpointID, requestID, uuid.NewString(), status, leaseActive).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 func createCallbackTestRequest(t *testing.T, ctx context.Context, db *store.Store, requestID, prompt, callbackURL string) domain.Request {
@@ -1281,5 +1307,115 @@ func TestCallbackLeaseTimeoutCountsAttemptAndDead(t *testing.T) {
 		!rowState.DeadAt.Valid || !rowState.LastError.Valid ||
 		rowState.LastError.String != "timeout" || rowState.LeaseUntil.Valid {
 		t.Fatalf("exhausted dead row = %+v", rowState)
+	}
+}
+
+func TestCallbackEndpointClaimNotStarvedByFullEndpoints(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+
+	const batch = 20
+	const cap = 4
+
+	// A single request satisfies the callback_deliveries -> agent_requests FK
+	// for every directly inserted outbox row below.
+	requestID := createNotifyRequest(t, ctx, db, "cb-starve-core")
+
+	// The first `batch` endpoints (lowest-ordered UUIDs) are full: `cap` active
+	// in-flight rows each plus one due pending row. The ordering by endpoint id
+	// plus LIMIT batch would, before the fix, select exactly these full
+	// endpoints and starve everything after them.
+	fullEndpointIDs := make([]uuid.UUID, 0, batch)
+	for i := 0; i < batch; i++ {
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1))
+		createStoreCallbackEndpointWithID(t, ctx, db, ring, id,
+			fmt.Sprintf("https://full-%d.example.invalid/hook", i+1), "STARVE_FULL_SECRET", 1000, nil)
+		for j := 0; j < cap; j++ {
+			insertCallbackDeliveryState(t, ctx, conn, id, requestID, "delivering", true)
+		}
+		insertCallbackDeliveryState(t, ctx, conn, id, requestID, "pending", false)
+		fullEndpointIDs = append(fullEndpointIDs, id)
+	}
+
+	// A higher-ordered endpoint with a due pending delivery must not be starved
+	// by the full endpoints ahead of it.
+	laterID := uuid.MustParse("10000000-0000-0000-0000-000000000000")
+	createStoreCallbackEndpointWithID(t, ctx, db, ring, laterID,
+		"https://later.example.invalid/hook", "STARVE_LATER_SECRET", 1000, nil)
+	laterDeliveryID := insertCallbackDeliveryState(t, ctx, conn, laterID, requestID, "pending", false)
+
+	res, err := db.ClaimDueCallbackDeliveries(ctx, batch, cap, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedLater := false
+	for _, item := range res.Deliveries {
+		if item.Delivery.ID == laterDeliveryID {
+			claimedLater = true
+		}
+	}
+	if !claimedLater {
+		claimed := make([]uuid.UUID, 0, len(res.Deliveries))
+		for _, item := range res.Deliveries {
+			claimed = append(claimed, item.Delivery.ID)
+		}
+		t.Fatalf("later endpoint's due delivery was starved by full endpoints; claimed=%v", claimed)
+	}
+
+	// The later delivery is now claimed while every full endpoint's due row
+	// stays pending: full endpoints must not consume candidate slots.
+	row := loadCallbackDeliveryRow(t, ctx, conn, laterDeliveryID)
+	if row.Status != "delivering" || !row.LeaseUntil.Valid {
+		t.Fatalf("later delivery not claimed: %+v", row)
+	}
+	for _, id := range fullEndpointIDs {
+		var pending int
+		if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.callback_deliveries
+			WHERE endpoint_id=$1 AND status='pending'`, id).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		if pending != 1 {
+			t.Fatalf("full endpoint %s pending rows = %d, want 1 (must stay unclaimed)", id, pending)
+		}
+	}
+}
+
+func TestCallbackEndpointClaimLockDoesNotBlockKeyShare(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, ring,
+		"https://claim-nokeyupdate.example.invalid/hook", "LOCK_NKU_SECRET", 1000, nil)
+
+	// Hold the claim lock mode (FOR NO KEY UPDATE) on the endpoint row.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM vela.callback_endpoints WHERE id=$1 FOR NO KEY UPDATE`, endpoint.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// ResolveCallbackEndpointForRequest acquires FOR KEY SHARE (submit/settle
+	// outbox FK write path). It must not block behind the claim lock.
+	resolved := make(chan error, 1)
+	go func() {
+		_, err := db.ResolveCallbackEndpointForRequest(ctx, "integration", agentID, endpoint.URL)
+		resolved <- err
+	}()
+	select {
+	case err := <-resolved:
+		if err != nil {
+			t.Fatalf("resolve under NO KEY UPDATE claim lock: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("FOR KEY SHARE resolve blocked behind FOR NO KEY UPDATE claim lock")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -374,8 +374,12 @@ func (s *Store) ClaimDueCallbackDeliveries(ctx context.Context, limit, perEndpoi
 
 	// Claim per endpoint. Locking endpoint rows first serializes claimers for
 	// each endpoint across replicas, making the per-endpoint cap a global one.
+	// Endpoints already at cap are filtered out of the candidate set in SQL so
+	// a backlog of full endpoints cannot starve later endpoints; the in-flight
+	// count read below stays the correctness guard for the global cap.
 	endpointIDs, err := q.ListDueCallbackEndpointsForClaim(ctx, db.ListDueCallbackEndpointsForClaimParams{
-		ClaimLimit: int32(limit),
+		PerEndpointCap: int32(perEndpoint),
+		ClaimLimit:     int32(limit),
 	})
 	if err != nil {
 		return domain.CallbackClaimResult{}, fmt.Errorf("list due callback endpoints: %w", err)
