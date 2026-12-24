@@ -204,10 +204,15 @@ func (p *Provisioner) ateFor(profile actor.Profile) (AteAPI, error) {
 
 // EgressTemplateHash returns a stable SHA-256 hex digest of a cluster
 // profile's egress rules. Rules keep their order and hostname order; port
-// numbers are sorted so equivalent configs hash identically.
+// numbers are sorted so equivalent configs hash identically. Pre-existing
+// tlsPassthrough rules keep the same canonical JSON, so their hash is
+// unchanged by the https extension.
 func EgressTemplateHash(rules []actor.EgressRule) (string, error) {
 	if len(rules) == 0 {
 		return "", errors.New("egress rules are required")
+	}
+	if err := actor.ValidateEgressRules(rules); err != nil {
+		return "", err
 	}
 	type canonicalPorts struct {
 		Numbers []int32 `json:"numbers"`
@@ -216,22 +221,91 @@ func EgressTemplateHash(rules []actor.EgressRule) (string, error) {
 		Hostnames []string       `json:"hostnames"`
 		Ports     canonicalPorts `json:"ports"`
 	}
+	type canonicalActorJwt struct {
+		Audiences         []string `json:"audiences"`
+		ExpirationSeconds int64    `json:"expirationSeconds"`
+	}
+	type canonicalFormEntry struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	type canonicalTokenExchange struct {
+		TokenUrl             string               `json:"tokenUrl"`
+		SubjectActorJwt      canonicalActorJwt    `json:"subjectActorJwt"`
+		Resources            []string             `json:"resources,omitempty"`
+		Audiences            []string             `json:"audiences,omitempty"`
+		Scopes               []string             `json:"scopes,omitempty"`
+		RequestedTokenType   string               `json:"requestedTokenType,omitempty"`
+		AdditionalParameters []canonicalFormEntry `json:"additionalParameters,omitempty"`
+	}
+	type canonicalCredentialHeader struct {
+		Header        string                  `json:"header"`
+		Prefix        string                  `json:"prefix,omitempty"`
+		ActorJwt      *canonicalActorJwt      `json:"actorJwt,omitempty"`
+		TokenExchange *canonicalTokenExchange `json:"tokenExchange,omitempty"`
+	}
+	type canonicalHttpsEffects struct {
+		ReplaceHeaders []canonicalCredentialHeader `json:"replaceHeaders"`
+	}
+	type canonicalHttps struct {
+		Hostnames []string              `json:"hostnames"`
+		Ports     *canonicalPorts       `json:"ports,omitempty"`
+		Effects   canonicalHttpsEffects `json:"effects"`
+	}
 	type canonicalRule struct {
-		TlsPassthrough *canonicalTLS `json:"tlsPassthrough,omitempty"`
+		TlsPassthrough *canonicalTLS   `json:"tlsPassthrough,omitempty"`
+		Https          *canonicalHttps `json:"https,omitempty"`
 	}
 	canonical := make([]canonicalRule, 0, len(rules))
 	for _, rule := range rules {
-		if rule.TlsPassthrough == nil {
-			return "", errors.New("only tlsPassthrough egress rules are supported")
+		switch {
+		case rule.TlsPassthrough != nil:
+			ports := append([]int32(nil), rule.TlsPassthrough.Ports.Numbers...)
+			slices.Sort(ports)
+			canonical = append(canonical, canonicalRule{
+				TlsPassthrough: &canonicalTLS{
+					Hostnames: append([]string(nil), rule.TlsPassthrough.Hostnames...),
+					Ports:     canonicalPorts{Numbers: ports},
+				},
+			})
+		case rule.Https != nil:
+			https := &canonicalHttps{
+				Hostnames: append([]string(nil), rule.Https.Hostnames...),
+				Effects:   canonicalHttpsEffects{ReplaceHeaders: make([]canonicalCredentialHeader, 0, len(rule.Https.Effects.ReplaceHeaders))},
+			}
+			if rule.Https.Ports != nil {
+				ports := append([]int32(nil), rule.Https.Ports.Numbers...)
+				slices.Sort(ports)
+				https.Ports = &canonicalPorts{Numbers: ports}
+			}
+			for _, header := range rule.Https.Effects.ReplaceHeaders {
+				converted := canonicalCredentialHeader{Header: header.Header, Prefix: header.Prefix}
+				if header.ActorJwt != nil {
+					converted.ActorJwt = &canonicalActorJwt{
+						Audiences:         append([]string(nil), header.ActorJwt.Audiences...),
+						ExpirationSeconds: header.ActorJwt.ExpirationSeconds,
+					}
+				}
+				if header.TokenExchange != nil {
+					exchange := header.TokenExchange
+					te := canonicalTokenExchange{
+						TokenUrl:             exchange.TokenUrl,
+						SubjectActorJwt:      canonicalActorJwt{Audiences: append([]string(nil), exchange.SubjectActorJwt.Audiences...), ExpirationSeconds: exchange.SubjectActorJwt.ExpirationSeconds},
+						Resources:            append([]string(nil), exchange.Resources...),
+						Audiences:            append([]string(nil), exchange.Audiences...),
+						Scopes:               append([]string(nil), exchange.Scopes...),
+						RequestedTokenType:   exchange.RequestedTokenType,
+						AdditionalParameters: make([]canonicalFormEntry, 0, len(exchange.AdditionalParameters)),
+					}
+					for _, param := range exchange.AdditionalParameters {
+						te.AdditionalParameters = append(te.AdditionalParameters, canonicalFormEntry{Key: param.Key, Value: param.Value})
+					}
+					converted.TokenExchange = &te
+				}
+				https.Effects.ReplaceHeaders = append(https.Effects.ReplaceHeaders, converted)
+			}
+			canonical = append(canonical, canonicalRule{Https: https})
 		}
-		ports := append([]int32(nil), rule.TlsPassthrough.Ports.Numbers...)
-		slices.Sort(ports)
-		canonical = append(canonical, canonicalRule{
-			TlsPassthrough: &canonicalTLS{
-				Hostnames: append([]string(nil), rule.TlsPassthrough.Hostnames...),
-				Ports:     canonicalPorts{Numbers: ports},
-			},
-		})
 	}
 	encoded, err := json.Marshal(canonical)
 	if err != nil {

@@ -1,0 +1,52 @@
+# Example ClusterTrustBundle objects for the Substrate egress upstream CA.
+#
+# IMPORTANT (lab kind cluster / Substrate v1.1.0, verified against vela-01):
+#   - apiVersion must be certificates.k8s.io/v1beta1. The lab cluster only
+#     enables that version (see docs/operations-runbook.md); v1alpha1 and v1
+#     are rejected by the API server.
+#   - spec.trustBundle is literal PEM text, not base64. Replace each
+#     <...> placeholder with the raw PEM block (-----BEGIN CERTIFICATE----- …
+#     -----END CERTIFICATE-----).
+#   - When spec.signerName is set, metadata.name must start with the signer
+#     name with '/' replaced by ':' plus a trailing ':'. For signerName
+#     vela.dev/egress-upstream, that prefix is "vela.dev:egress-upstream:".
+#   - atenet-token-exchange-ca (below) is referenced by name by atenet-egress
+#     and therefore must NOT set spec.signerName.
+#
+# These are reference copies of the objects created in README.md steps 1 and 4.
+# The system-roots bundle is mandatory; without it every public HTTPS egress
+# fails because envoy only knows this projected bundle for upstream validation.
+apiVersion: certificates.k8s.io/v1beta1
+kind: ClusterTrustBundle
+metadata:
+  name: vela.dev:egress-upstream:system-roots
+  labels:
+    vela.dev/egress-upstream: "true"
+spec:
+  signerName: vela.dev/egress-upstream
+  trustBundle: |
+    <REPLACE-WITH-SYSTEM-ROOTS-PEM>
+---
+apiVersion: certificates.k8s.io/v1beta1
+kind: ClusterTrustBundle
+metadata:
+  name: vela.dev:egress-upstream:sample-ca
+  labels:
+    vela.dev/egress-upstream: "true"
+spec:
+  signerName: vela.dev/egress-upstream
+  trustBundle: |
+    <REPLACE-WITH-PRIVATE-CA-PEM>
+---
+# Optional: only needed when the obo-proxy token-exchange endpoint presents a
+# private CA. atenet-egress already mounts this exact name (optional, path
+# ca.crt), so no signerName and no extra volume are required. The ext-proc
+# sidecar reads it once at startup, so restart atenet-egress after creating or
+# rotating it.
+apiVersion: certificates.k8s.io/v1beta1
+kind: ClusterTrustBundle
+metadata:
+  name: atenet-token-exchange-ca
+spec:
+  trustBundle: |
+    <REPLACE-WITH-OBO-PROXY-CA-PEM>

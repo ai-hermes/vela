@@ -1,11 +1,13 @@
 package actor
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -64,6 +66,10 @@ func (p Profile) AdapterTemplate(harnessAdapter string) string {
 
 type EgressRule struct {
 	TlsPassthrough *TlsPassthroughRule `json:"tlsPassthrough,omitempty"`
+	// Https allows HTTPS that the gateway intercepts (MITM) so it can inject
+	// credentials into request headers. Every Actor behind such a rule must
+	// trust the gateway CA. Field names mirror Substrate ateapipb.HttpsRule.
+	Https *HttpsRule `json:"https,omitempty"`
 }
 
 type TlsPassthroughRule struct {
@@ -73,6 +79,57 @@ type TlsPassthroughRule struct {
 
 type EgressPorts struct {
 	Numbers []int32 `json:"numbers,omitempty"`
+}
+
+// HttpsRule mirrors Substrate ateapipb.HttpsRule, restricted to the credential
+// injection surface this batch supports: hostnames, ports (defaults to 443
+// when omitted) and effects.replaceHeaders. tlsEffects and credentialUri are
+// intentionally not represented.
+type HttpsRule struct {
+	Hostnames []string     `json:"hostnames"`
+	Ports     *EgressPorts `json:"ports,omitempty"`
+	Effects   HttpsEffects `json:"effects"`
+}
+
+// HttpsEffects holds the effects applied when an https rule decides a request.
+type HttpsEffects struct {
+	ReplaceHeaders []CredentialHeader `json:"replaceHeaders"`
+}
+
+// CredentialHeader replaces a placeholder request header with a credential. It
+// mirrors ateapipb.CredentialHeader except credentialUri, which is disallowed
+// for this batch (credential providers authorize by atespace and cannot do
+// tenant isolation). Exactly one of actorJwt and tokenExchange must be set.
+type CredentialHeader struct {
+	Header        string               `json:"header"`
+	Prefix        string               `json:"prefix,omitempty"`
+	ActorJwt      *ActorJwtSource      `json:"actorJwt,omitempty"`
+	TokenExchange *TokenExchangeSource `json:"tokenExchange,omitempty"`
+}
+
+// ActorJwtSource has the gateway mint a JWT for the Actor that sent the request.
+type ActorJwtSource struct {
+	Audiences         []string `json:"audiences"`
+	ExpirationSeconds int64    `json:"expirationSeconds"`
+}
+
+// TokenExchangeSource has the gateway mint an actor JWT and exchange it at
+// tokenUrl (RFC 8693). The returned token becomes the header value.
+type TokenExchangeSource struct {
+	TokenUrl             string          `json:"tokenUrl"`
+	SubjectActorJwt      *ActorJwtSource `json:"subjectActorJwt"`
+	Resources            []string        `json:"resources,omitempty"`
+	Audiences            []string        `json:"audiences,omitempty"`
+	Scopes               []string        `json:"scopes,omitempty"`
+	RequestedTokenType   string          `json:"requestedTokenType,omitempty"`
+	AdditionalParameters []FormEntry     `json:"additionalParameters,omitempty"`
+}
+
+// FormEntry is a single key-value entry in an application/x-www-form-urlencoded
+// request body.
+type FormEntry struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 type cachedClient struct {
@@ -105,9 +162,22 @@ func LoadProfiles(path string) (map[string]Profile, error) {
 	if err != nil {
 		return nil, errors.New("cannot read actor profiles file")
 	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Strict decoding rejects unknown fields anywhere in a profile, which is
+	// what enforces the design rule that unsupported egress fields (for example
+	// credentialUri on a replaceHeaders entry) never silently pass through.
+	decoder.DisallowUnknownFields()
 	var result map[string]Profile
-	if err := json.Unmarshal(data, &result); err != nil {
+	if err := decoder.Decode(&result); err != nil {
 		return nil, errors.New("invalid actor profiles JSON")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("invalid actor profiles JSON")
+	}
+	for id, profile := range result {
+		if err := ValidateEgressRules(profile.EgressRules); err != nil {
+			return nil, fmt.Errorf("invalid actor profile %q egressRules: %w", id, err)
+		}
 	}
 	return result, nil
 }
