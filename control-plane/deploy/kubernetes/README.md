@@ -67,7 +67,7 @@ Full host/kind/Substrate/registry commands are in
   the label `ate.dev/api-access: "true"` (already in `control-plane.yaml`),
   the `allow-api`, `allow-dispatcher` and `allow-reconciler` NetworkPolicies
   allow TCP 443 to `ate-system` / `app: ate-api-server`, and the
-  `vela-runtime` atespace grants the control plane's Pod identity `owner` via
+  `vela-runtime` atespace grants the control plane's Pod identity `editor` via
   an AccessPolicy. Without the AccessPolicy, ate-api answers
   `PermissionDenied`. API provisions/resumes suspended actors; dispatcher
   resumes them before dispatch; reconciler reclaims leases, retries failed
@@ -77,12 +77,16 @@ Full host/kind/Substrate/registry commands are in
   WorkerPool NetworkPolicy depends on the same enforcement.
 - `PodCertificateRequest`, `ClusterTrustBundle` and
   `ClusterTrustBundleProjection` enabled.
-- **Lab images**: Vela images are mirrored into the local registry
+- **Lab images**: Vela images (`vela-control-plane`, `vela-console`,
+  `vela-runtime`, `vela-studio`) are mirrored into the local registry
   (`localhost:5001/vela/vela-control-plane:<tag>`,
   `localhost:5001/vela/vela-console:<tag>`,
-  `localhost:5001/vela/vela-runtime:<tag>`) and passed to `deploy-all.sh`
-  (`--control-plane-image`, `--console-image`). Offline/vendor images keep
-  their manifest digests: `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
+  `localhost:5001/vela/vela-runtime:<tag>`,
+  `localhost:5001/vela/vela-studio:<tag>`). Control-plane/console refs are
+  passed to `deploy-all.sh` (`--control-plane-image`, `--console-image`); the
+  runtime ref is used in ActorTemplates and the runtime migration Job; Studio
+  is deployed separately per `studio/deploy/kubernetes/README.md`.
+  Offline/vendor images keep their manifest digests: `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
   `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`,
   `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
   `localhost:5001/vendor/nginx:1.27-alpine`,
@@ -243,7 +247,7 @@ initialized cluster (it would overwrite live routing data).
 1. **Namespace label** — `vela-control-plane` must have
    `ate.dev/api-access: "true"` (included in `control-plane.yaml`; verify with
    `kubectl get ns vela-control-plane --show-labels`).
-2. **atespace AccessPolicy** — grant the control plane's Pod identity `owner`
+2. **atespace AccessPolicy** — grant the control plane's Pod identity `editor`
    on atespace `vela-runtime`. Admin `kubectl-ate` commands require a token
    with the `api.ate-system.svc` audience:
 
@@ -256,7 +260,7 @@ initialized cluster (it would overwrite live routing data).
      create access-policy -a vela-runtime -f - <<'EOF'
    members:
      - user:spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
-   role: owner
+   role: editor
    EOF
    ```
 
@@ -674,13 +678,15 @@ GC + blob GC, and failure playbook).
 
 ## Image preparation
 
-- Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`) are
-  built/pushed by CI to ghcr and mirrored into the lab registry as
-  `localhost:5001/vela/vela-control-plane:<tag>`,
-  `localhost:5001/vela/vela-console:<tag>` and
-  `localhost:5001/vela/vela-runtime:<tag>`. Pass control-plane/console refs to
+- Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`,
+  `vela-studio`) are built/pushed by CI to ghcr and mirrored into the lab
+  registry as `localhost:5001/vela/vela-control-plane:<tag>`,
+  `localhost:5001/vela/vela-console:<tag>`,
+  `localhost:5001/vela/vela-runtime:<tag>` and
+  `localhost:5001/vela/vela-studio:<tag>`. Pass control-plane/console refs to
   `deploy-all.sh` (`--control-plane-image`, `--console-image`); use the runtime
-  ref in ActorTemplates and the runtime migration Job. The ghcr digest
+  ref in ActorTemplates and the runtime migration Job; deploy Studio separately
+  per `studio/deploy/kubernetes/README.md`. The ghcr digest
   references in the repository manifests are CI defaults; the lab deploys with
   local refs rather than editing manifests. If mirroring from another host,
   use `skopeo copy --override-os linux --override-arch amd64
@@ -701,6 +707,16 @@ GC + blob GC, and failure playbook).
   `--console-image`/`CONSOLE_IMAGE`. `console/deploy/kubernetes/console.yaml`
   keeps `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
   `deploy-all.sh` overrides it when deploying.
+- Studio image is built and pushed by CI (`.github/workflows/ci.yml` OCI
+  images matrix entry `studio`, Dockerfile `studio/Dockerfile`, context
+  `studio`) to `ghcr.io/ai-hermes/vela-studio`: pull requests only build; `main`
+  and manual runs push `sha-*`, branch, and `latest` tags. Mirror it to
+  `localhost:5001/vela/vela-studio:ghcr-<sha>` and deploy it separately per
+  `studio/deploy/kubernetes/README.md`: `kubectl --context kind-substrate -n
+  vela-studio set image deployment/studio
+  studio=localhost:5001/vela/vela-studio:ghcr-<sha>`.
+  `studio/deploy/kubernetes/studio.yaml` keeps
+  `ghcr.io/ai-hermes/vela-studio:main` as the placeholder default.
 
 ## Cleanup (manual)
 

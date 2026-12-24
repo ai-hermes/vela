@@ -114,7 +114,7 @@ Run these commands from the Vela repository root after the cluster and
 Substrate are installed.
 
 1. Create the namespace/atespace and grant the control plane's Pod identity
-   `owner` on `vela-runtime`:
+   `editor` on `vela-runtime`:
 
    ```bash
    kubectl --context kind-substrate create ns vela-runtime
@@ -124,7 +124,7 @@ Substrate are installed.
      create access-policy -a vela-runtime -f - <<'EOF'
    members:
      - user:spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
-   role: owner
+   role: editor
    EOF
    ```
 
