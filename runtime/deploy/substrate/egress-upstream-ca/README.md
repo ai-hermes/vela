@@ -33,8 +33,11 @@ file. Create one ClusterTrustBundle per source, all with
 `spec.signerName: vela.dev/egress-upstream` and the label
 `vela.dev/egress-upstream: "true"`. The projected volume selects them with
 `signerName` + `labelSelector`, so adding/removing CAs only means creating or
-deleting a labelled ClusterTrustBundle — envoy's file SDS hot-reloads without a
-restart.
+deleting a labelled ClusterTrustBundle. Once step 3 has installed the
+`watched_directory` setting below and `atenet-egress` has been restarted, envoy
+observes the projected-file symlink swap and hot-reloads the CA bundle without a
+restart. Without that setting (or before that first restart), a rollout restart
+is required after changing CAs.
 
 The lab cluster only enables `certificates.k8s.io/v1beta1`, and `trustBundle`
 is literal PEM text (not base64). Because `signerName` is set, each object name
@@ -113,10 +116,10 @@ kubectl --context kind-substrate -n ate-system get cm atenet-egress \
   -o jsonpath='{.data.sds-egress-upstream-validation\.yaml}' \
   > /tmp/sds-egress-upstream-validation.yaml
 # In /tmp/sds-egress-upstream-validation.yaml set, for the upstream trust
-# source:
-#     trusted_ca:
-#       filename: /run/egress-upstream-ca/ca-bundle.crt
-# (or the equivalent path field for the CA source in your Substrate version).
+# source (exact v1.1.0 field names):
+#     validation_context:
+#       trusted_ca: { filename: /run/egress-upstream-ca/ca-bundle.crt }
+#       watched_directory: { path: /run/egress-upstream-ca }
 jq -n --rawfile doc /tmp/sds-egress-upstream-validation.yaml \
   '{data: {"sds-egress-upstream-validation.yaml": $doc}}' \
   > /tmp/sds-merge-patch.json
@@ -128,10 +131,17 @@ If `jq` is unavailable, build the same merge patch by hand (only the
 `data.sds-egress-upstream-validation.yaml` key) and pass it to
 `kubectl patch configmap atenet-egress --type=merge --patch-file=...`.
 
-Verify with:
+The SDS config file itself is loaded via `path_config_source` without a
+`watched_directory`, so **restart `atenet-egress` once** for this ConfigMap
+change to take effect. After this restart, the new `watched_directory` above
+hot-reloads subsequent `/run/egress-upstream-ca/ca-bundle.crt` changes:
 
 ```bash
+kubectl --context kind-substrate -n ate-system rollout restart deployment/atenet-egress
 kubectl --context kind-substrate -n ate-system rollout status deployment/atenet-egress
+kubectl --context kind-substrate -n ate-system get configmap atenet-egress \
+  -o jsonpath='{.data.sds-egress-upstream-validation\.yaml}' \
+  | grep -A2 watched_directory
 ```
 
 ## 4. Token-endpoint CA (private-CA obo-proxy)
