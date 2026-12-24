@@ -3,7 +3,16 @@
  * 所有数据由后端返回；连接错误由页面显式展示。
  */
 
+import { getCSRFToken } from './client.ts';
+
 const BASE = '/api/studio';
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function csrfHeaders(method: string): Record<string, string> {
+  if (!WRITE_METHODS.has(method.toUpperCase())) return {};
+  const token = getCSRFToken('tenant');
+  return token ? { 'X-CSRF-Token': token } : {};
+}
 
 export type TaskStatus = 'paused' | 'running' | 'success' | 'failed';
 
@@ -43,19 +52,25 @@ export interface ScheduledTemplateDto {
   cover: 'report' | 'brief' | 'sync' | 'chat';
 }
 
+export type ArtifactState = 'pending' | 'uploaded' | 'expired' | string;
+
 export interface ArtifactDto {
   id: string;
-  name: string;
-  kind: 'table' | 'chart' | 'report' | 'file';
-  session: string;
-  agentId: string | null;
-  size: string;
-  favorite: boolean;
-  archived: boolean;
-  source: 'manual' | 'vela';
-  sourceId: string | null;
+  name: string | null;
+  mediaType: string | null;
+  size: number | null;
+  digest: string | null;
+  uri: string | null;
+  state: ArtifactState | null;
   createdAt: string | null;
   updatedAt: string | null;
+  uploadExpiresAt: string | null;
+  uploadedAt: string | null;
+}
+
+export interface ArtifactListResponse {
+  items: ArtifactDto[];
+  nextCursor: string | null;
 }
 
 export interface SkillDto {
@@ -64,13 +79,7 @@ export interface SkillDto {
   description: string;
   tags: string[];
   icon: string;
-  installs: number;
-  installsLabel: string;
-  official: boolean;
-  featured: boolean;
   mine: boolean;
-  isNew: boolean;
-  verified: boolean;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -84,7 +93,6 @@ export interface TemplateDto {
   author: string;
   favorited: boolean;
   mine: boolean;
-  featured: boolean;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -112,9 +120,11 @@ export class StudioApiError extends Error {
 }
 
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body !== undefined) headers.set('Content-Type', 'application/json');
+  for (const [key, value] of Object.entries(csrfHeaders(method))) headers.set(key, value);
 
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -158,6 +168,81 @@ function query(params: Record<string, string | number | boolean | undefined | nu
 const json = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
 const patch = (body: unknown): RequestInit => ({ method: 'PATCH', body: JSON.stringify(body) });
 
+function parseErrorPayload(text: string, payload: unknown, status: number): string {
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    'error' in payload &&
+    typeof (payload as { error?: unknown }).error === 'string'
+  ) {
+    return (payload as { error: string }).error;
+  }
+  return text || `HTTP ${status}`;
+}
+
+async function uploadArtifact(file: File): Promise<{ artifact: ArtifactDto; ref: unknown }> {
+  const params = new URLSearchParams();
+  const name = file.name || 'artifact';
+  params.set('name', name);
+  if (file.type) params.set('mediaType', file.type);
+  const response = await fetch(`${BASE}/artifacts?${params.toString()}`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', ...csrfHeaders('POST') },
+    body: file,
+    cache: 'no-store',
+    credentials: 'include',
+  });
+  const text = await response.text();
+  let payload: unknown;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = undefined;
+    }
+  }
+  if (!response.ok) throw new StudioApiError(response.status, parseErrorPayload(text, payload, response.status));
+  return payload as { artifact: ArtifactDto; ref: unknown };
+}
+
+function filenameFromDisposition(value: string | null): string | null {
+  if (!value) return null;
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(value);
+  if (utf8?.[1]) {
+    try {
+      return decodeURIComponent(utf8[1].trim());
+    } catch {
+      return utf8[1].trim();
+    }
+  }
+  const plain = /filename="([^"]+)"/i.exec(value);
+  return plain?.[1] ?? null;
+}
+
+async function downloadArtifact(id: string): Promise<{ blob: Blob; filename: string | null }> {
+  const response = await fetch(`${BASE}/artifacts/${encodeURIComponent(id)}/download`, {
+    headers: { Accept: '*/*' },
+    cache: 'no-store',
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    let payload: unknown;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = undefined;
+      }
+    }
+    throw new StudioApiError(response.status, parseErrorPayload(text, payload, response.status));
+  }
+  return {
+    blob: await response.blob(),
+    filename: filenameFromDisposition(response.headers.get('content-disposition')),
+  };
+}
+
 export const studioApi = {
   health: () => call<ConsoleHealth>('/healthz'),
 
@@ -184,27 +269,24 @@ export const studioApi = {
   runs: (taskId?: string) =>
     call<{ items: RunDto[] }>(`/scheduled/runs${query({ taskId })}`),
 
-  /* 产物 */
-  artifacts: (params: { tab?: string; kind?: string; agentId?: string; q?: string; sort?: string; limit?: number; offset?: number } = {}) =>
-    call<{ items: ArtifactDto[]; total: number; limit: number; offset: number }>(`/artifacts${query(params)}`),
-  createArtifact: (body: { name: string; kind: ArtifactDto['kind']; session?: string; size?: string }) =>
-    call<{ artifact: ArtifactDto }>('/artifacts', json(body)),
-  patchArtifact: (id: string, body: Record<string, unknown>) =>
-    call<{ artifact: ArtifactDto }>(`/artifacts/${id}`, patch(body)),
-  deleteArtifact: (id: string) => call<void>(`/artifacts/${id}`, { method: 'DELETE' }),
-  syncArtifacts: (limit = 50) => call<{ created: number; updated: number }>('/artifacts/sync', json({ limit })),
+  /* 产物（控制面 5.3 presigned artifacts，经 BFF 代理） */
+  artifacts: (params: { limit?: number; cursor?: string } = {}) =>
+    call<ArtifactListResponse>(`/artifacts${query(params)}`),
+  artifact: (id: string) =>
+    call<{ artifact: ArtifactDto; ref: unknown }>(`/artifacts/${encodeURIComponent(id)}`),
+  uploadArtifact: (file: File) => uploadArtifact(file),
+  downloadArtifact: (id: string) => downloadArtifact(id),
+  deleteArtifact: (id: string) => call<void>(`/artifacts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  /* 技能 */
+  /* 本地技能目录 */
   skills: (params: { tab?: string; category?: string; q?: string; limit?: number; cursor?: string } = {}) =>
     call<SkillListResponse>(`/skills${query(params)}`),
-  recommendedSkills: () => call<{ items: SkillDto[] }>('/skills/recommended'),
   skillCategories: () => call<{ items: string[] }>('/skills/categories'),
   createSkill: (body: { name: string; description: string; tags?: string[]; icon?: string }) =>
     call<{ skill: SkillDto }>('/skills', json(body)),
   patchSkill: (id: string, body: Record<string, unknown>) =>
-    call<{ skill: SkillDto }>(`/skills/${id}`, patch(body)),
-  deleteSkill: (id: string) => call<void>(`/skills/${id}`, { method: 'DELETE' }),
-  installSkill: (id: string) => call<{ skill: SkillDto }>(`/skills/${id}/install`, { method: 'POST' }),
+    call<{ skill: SkillDto }>(`/skills/${encodeURIComponent(id)}`, patch(body)),
+  deleteSkill: (id: string) => call<void>(`/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   /* 提问模板 */
   templates: (params: { tab?: string; q?: string } = {}) =>

@@ -2,8 +2,8 @@
 
 Node 24 + TypeScript + PostgreSQL（`pg` 连接池）。零框架，只用 Node 内置模块 + `pg`。
 
-- 自己的资源：`/studio/*`（也接受 `/api/studio/*`；旧路径 `/console`、`/api/console` 作为兼容别名继续可用）—— 定时任务、产物、技能、提问模板
-- `/api/v1/*`：**非 OIDC** 原样透传（cookie / CSRF / SSE 都按流转发，不缓冲）；**OIDC** 由 BFF 拥有的路由接管，按用户归属隔离（不做 open proxy），见 [vela-v1](../server/routes/vela-v1.ts)
+- 自己的资源：`/studio/*`（也接受 `/api/studio/*`；旧路径 `/console`、`/api/console` 作为兼容别名继续可用）—— 定时任务、产物（代理控制面 5.3 presigned artifacts）、本地技能目录、提问模板
+- `/api/v1/*`：**非 OIDC** 原样透传（cookie / CSRF / SSE 都按流转发，不缓冲）；**OIDC** 由 BFF 拥有的路由接管，按用户归属隔离（不做 open proxy），见 [vela-v1](../server/routes/vela-v1.ts)。请求工具历史 `GET /api/v1/requests/:id/tools` 在 OIDC 下先校验请求归属再以服务端 key 调控制面。
 - 前端通过 Vite 代理同源访问：`^/api/studio` → 本服务，`/api` → Vela
 
 ## 运行
@@ -31,6 +31,7 @@ npm run server
 | `STUDIO_ALLOW_ANON_WRITES` | `false` | `true` 时允许未登录写（仅本地调试） |
 | `STUDIO_SCHEDULER` | on | `off` 关闭进程内调度器 |
 | `STUDIO_STATIC_DIR` | — | 静态 SPA 目录（如镜像内 `/app/dist`）；不设置则不做静态托管 |
+| `STUDIO_ARTIFACT_MAX_BYTES` | `67108864` | 产物上传经 BFF 的请求体上限（默认 64 MiB，与控制面默认一致）；超限 413 |
 | `STUDIO_CONFIG_FILE` | — | 配置 bundle：单个 JSON 文件的**绝对路径** |
 | `STUDIO_CONFIG_FILES` | — | 配置 bundle：逗号分隔的多个 JSON 文件绝对路径，按顺序合并 |
 
@@ -86,35 +87,38 @@ npm run server
 | `aggregate_ownership` | OIDC 会话归属：`aggregate_id` 唯一，`owner_subject` = OIDC subject；非 OIDC 不写这张表 |
 | `scheduled_tasks` | 定时任务：cron、prompt、agent、aggregateId、状态、最近运行、`owner_subject` |
 | `scheduled_runs` | 运行记录：状态 `queued/success/failed/skipped`、摘要、关联的 Vela request id；`scheduled_minute`（UTC 分钟）+ `(task_id, scheduled_minute)` 部分唯一约束用于调度去重（手动触发为 NULL） |
-| `artifacts` | 产物：`manual`（手工）或 `vela`（从控制面已完成回答同步），`(source, source_id)` 唯一、`owner_subject` |
-| `skills` | 技能：标签 jsonb、安装量、官方/精选/自建标记、`owner_subject`（NULL = 共享目录） |
-| `prompt_templates` | 提问模板：分类、使用次数、收藏/自建标记、`owner_subject`（NULL = 共享目录） |
+| `artifact_ownership` | OIDC 产物归属：`artifact_id`（控制面 5.3 artifact id）唯一，`owner_subject` = OIDC subject；非 OIDC 不写这张表 |
+| `skills` | Studio **本地技能/提示词目录**：标签 jsonb、`owner_subject`（NULL = 共享目录）；安装量/官方/精选等旧列保留在 schema 中但不再读写/暴露 |
+| `prompt_templates` | Studio **本地提问模板目录**：分类、使用次数、收藏/自建标记、`owner_subject`（NULL = 共享目录） |
+| `artifacts`（旧表） | 旧版本地假产物（手工/从回答同步）。**已停用**：API 与页面不再读写；数据保留在原表但不会展示，也不是控制面 5.3 产物 |
 
 ## API
 
 所有响应都是 JSON；错误为 `{"error": "..."}`，状态码遵循控制面风格（400/401/404/405/413/500）。
-请求体是**严格 JSON**：未知字段直接 400。
+请求体是**严格 JSON**（除产物上传为原始字节）；未知字段直接 400。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/healthz` | `{status, schema, vela:{base, reachable}}` |
-| GET | `/studio/scheduled/templates` | 模板卡（静态种子） |
+| GET | `/studio/scheduled/templates` | 模板卡（当前为空数组） |
 | GET | `/studio/scheduled/tasks?q=&agentId=&status=` | 任务列表（含 `cronLabel`、`nextRunAt`） |
 | POST | `/studio/scheduled/tasks` | 创建（校验 cron 与 aggregateId） |
 | GET/PATCH/DELETE | `/studio/scheduled/tasks/:id` | 详情（含最近 20 条运行）/ 更新 / 删除 |
 | POST | `/studio/scheduled/tasks/:id/run` | 立即运行：写 run 记录并提交到 Vela |
 | GET | `/studio/scheduled/runs?taskId=&limit=` | 运行记录 |
-| GET | `/studio/artifacts?tab=&kind=&agentId=&q=&sort=` | `tab=all/favorites/archived` |
-| POST | `/studio/artifacts` | 手工创建 |
-| POST | `/studio/artifacts/sync` | 从 Vela 拉取 `completed` 且有 `answer` 的请求生成产物（幂等） |
-| PATCH/DELETE | `/studio/artifacts/:id` | 收藏 / 归档 / 改名 / 删除 |
-| GET | `/studio/skills?tab=&category=&q=&limit=&cursor=` | 分页（`nextCursor` 为 base64url 偏移） |
-| GET | `/studio/skills/recommended`、`/studio/skills/categories` | 推荐位、分类 |
-| POST/PATCH/DELETE | `/studio/skills`、`/studio/skills/:id` | 自建技能与维护 |
-| POST | `/studio/skills/:id/install` | 安装量 +1 |
-| GET | `/studio/templates?tab=&q=` | 提问模板 |
-| POST/PATCH/DELETE | `/studio/templates`、`/studio/templates/:id` | 维护 |
-| POST | `/studio/templates/:id/use` | 使用次数 +1 |
+| GET | `/studio/artifacts?limit=&cursor=` | 控制面 5.3 产物列表（`{items, nextCursor}`；OIDC 只返回当前用户拥有的产物；**仅包含通过 Studio 上传的产物**，运行时产物按决策 L 暂不接入） |
+| POST | `/studio/artifacts?name=&mediaType=&digest=` | 上传产物：原始字节 body → 控制面 `POST /v1/artifacts` 拿 intent → 对返回的相对上传 URL 发 presigned `PUT`（不带 tenant 凭据/CSRF）；成功 201 `{artifact, ref}` |
+| GET | `/studio/artifacts/:id` | 控制面 5.3 产物详情 `{artifact, ref}`（OIDC 校验归属） |
+| GET/HEAD | `/studio/artifacts/:id/download` | 控制面 `GET /v1/artifacts/:id/download-url` → 对返回的相对下载 URL 发 presigned `GET` 并流式回传（不带 tenant 凭据/CSRF；pending 409 / expired 410） |
+| DELETE | `/studio/artifacts/:id` | 控制面 `DELETE /v1/artifacts/:id`（幂等 204）；OIDC 成功后释放归属映射 |
+| GET | `/studio/skills?tab=&category=&q=&limit=&cursor=` | 本地技能目录分页（`nextCursor` 为 base64url 偏移）；`tab=mine` 看自建 |
+| GET | `/studio/skills/categories` | 本地技能分类（来自 DB tags） |
+| POST/PATCH/DELETE | `/studio/skills`、`/studio/skills/:id` | 本地自建技能条目维护（不再提供假 install/recommended 端点） |
+| GET | `/studio/templates?tab=&q=` | 本地提问模板（`all/favorited/mine`） |
+| POST/PATCH/DELETE | `/studio/templates`、`/studio/templates/:id` | 维护（标题/内容/分类/收藏） |
+| POST | `/studio/templates/:id/use` | 本地使用次数 +1 |
+
+旧的 `POST /studio/artifacts/sync`、`POST /studio/skills/:id/install`、`GET /studio/skills/recommended` 已移除（分别 404）。
 
 ## 鉴权
 
@@ -122,7 +126,9 @@ npm run server
   - 该调用始终用 **Cookie**（`authMode: 'cookie'`）：`/auth/session` 只认 Cookie，不认 `Authorization: Bearer`。即使配置了 `VELA_TENANT_KEY` 也不会被 key 抢走，避免非 OIDC 会话永远解析失败。
 - 默认：读接口公开，**写接口要求 tenant 会话**（401）。`STUDIO_REQUIRE_AUTH=true` 可让读接口也要求会话。
 - **非 OIDC = 单租户**：配置 `VELA_TENANT_ID` 后，会话 tenantId 必须等于该值，否则 403。表结构不含 `tenant_id`（桥接只有一个租户，选定方案是单租户锁定而非分表）。
-- **OIDC = 每用户隔离（Studio 侧）**：控制面仍是共享租户（唯一服务端 key）。BFF 用 `aggregate_ownership` 记每个 OIDC subject 拥有的 `aggregate_id`，所有 `/v1/*` 操作先校验归属；`scheduled_tasks` / `artifacts` / `skills` / `prompt_templates` 以 `owner_subject` 隔离用户自建数据（`NULL` 为共享目录，OIDC 下只读）。跨用户或未归属一律 404（不泄漏存在性）。
+- **OIDC = 每用户隔离（Studio 侧）**：控制面仍是共享租户（唯一服务端 key）。BFF 用 `aggregate_ownership` 记每个 OIDC subject 拥有的 `aggregate_id`，所有 `/v1/*` 操作（含请求详情/events/cancel/input/tools/capabilities）先校验归属；`scheduled_tasks` / `skills` / `prompt_templates` 以 `owner_subject` 隔离用户自建数据（`NULL` 为共享本地目录，OIDC 下只读）。
+- **产物范围**：Studio 产物中心只展示/管理通过 Studio 上传的控制面 5.3 产物；运行时产物（runtime artifacts）按决策 L 暂不接入。
+- **产物归属（OIDC）**：控制面 5.3 产物只按 tenant 隔离，因此 Studio 用 `artifact_ownership`（见迁移 `005_artifact_ownership.sql`）记录「控制面 artifact id → OIDC subject」。OIDC 下：列表只返回当前用户映射的 artifact（逐页扫描控制面板并按归属过滤，使用复合游标）；详情/下载/删除先查映射，不属于当前用户或没有映射一律 404（不泄漏存在性，也不让任意用户看到 legacy tenant 产物）。新建产物在 `POST /v1/artifacts` intent 成功后立即登记归属（上传失败留下的 pending 也归属创建者，可删除）；删除成功后释放映射。**既存/历史产物不会自动归属**：未映射的在 OIDC 下不可见（fail closed），需要时由运维显式写入 `artifact_ownership`。非 OIDC 单租户不写该表，保持 tenant 级可见。
 - **非 OIDC 写请求 CSRF**：POST/PUT/PATCH/DELETE 必须带 `X-CSRF-Token`，并与控制面会话的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验。
 - **代理体积上限**：`proxyToVela` 转发 `/api/*` 的请求体上限默认 1 MiB（`VELA_PROXY_MAX_BYTES`），超限 413。
 - 代浏览器调 Vela 写接口时，BFF 带上会话里的 `csrfToken`（或请求头里的 `X-CSRF-Token`）。
@@ -145,12 +151,12 @@ STUDIO_TEST_DATABASE_URL=postgresql://vela:local-vela-only@127.0.0.1:55440/vela 
 ```
 
 后端用例在临时 schema（`studio_test_*`）里跑，结束时 `DROP SCHEMA ... CASCADE`；没配 `STUDIO_TEST_DATABASE_URL` 时自动跳过。
-Vela 用打桩 `fetchImpl`，不依赖真实控制面。
+Vela 用打桩 `fetchImpl`（含 5.3 artifacts intent / presigned PUT / download-url / presigned GET / delete），不依赖真实控制面；未做真实控制面 5.3 端到端联调。
 
 ## 扩展
 
 - 加表/改表：在 `server/migrations/` 新增 `00N_xxx.sql`（只增不改），重启自动应用。
 - OIDC 会话归属：新会话由 BFF 生成 `chat-<hex>` 并 `claimAggregate` 原子登记；沿用已归属的 aggregateId 才放行。升级前已存在的 OIDC 会话没有归属记录，迁移后对既无归属也无人认领的旧会话不再可见/可继续（不向任意用户暴露旧全局数据），需要时可手动播种 `aggregate_ownership`。
 - 加资源：`server/routes/` 新增模块，在 `server/app.ts` 的 `switch` 里挂上即可。
-- 多租户隔离：目前资源是全局的；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
+- 多租户隔离：非 OIDC 是单租户桥接；OIDC 资源用 `owner_subject` / `artifact_ownership` 隔离（见上文）。若未来一个 Studio 接多个 control-plane tenant，再给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
 - 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网；单镜像（BFF + 静态 SPA）用 `STUDIO_STATIC_DIR` 指定 `dist/`，见 `studio/Dockerfile`。

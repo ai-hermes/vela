@@ -10,7 +10,7 @@ Guidance for coding agents (and humans) working in this repository.
 | `runtime/` | Runtime HTTP envelope + `HarnessAdapter` implementations (`pi-durable`, `openai-agents`) | TypeScript (Node 24) |
 | `sdk/python/` | Python runtime SDK + LangGraph `HarnessAdapter` (optional pinned LangGraph deps) | Python 3.10+ |
 | `console/` | Operator console | TypeScript / Vite |
-| `studio/` | End-to-end demo / probe app (not core platform) | TypeScript / Vite |
+| `studio/` | Official reference implementation of a multi-user end-user Agent app on Vela (how to build an app on the control plane: OIDC, BFF ownership, real artifacts/tools) | TypeScript / Vite |
 | `docs/` | Contracts and design docs | Markdown |
 
 ## Source of truth

@@ -100,7 +100,6 @@ export interface PromptTemplate {
   author: string;
   favorited: boolean;
   mine: boolean;
-  featured: boolean;
 }
 
 export interface ScheduledTemplate {
@@ -127,29 +126,4 @@ export interface RunRecord {
   duration: string;
   status: 'success' | 'failed' | 'running';
   summary: string;
-}
-
-export interface Artifact {
-  id: string;
-  name: string;
-  kind: 'table' | 'chart' | 'report' | 'file';
-  session: string;
-  updatedAt: string;
-  favorite: boolean;
-  archived: boolean;
-  size: string;
-}
-
-export interface Skill {
-  id: string;
-  name: string;
-  description: string;
-  tags: string[];
-  installs: string;
-  official: boolean;
-  featured: boolean;
-  mine: boolean;
-  isNew?: boolean;
-  verified?: boolean;
-  icon: string;
 }

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Bookmark, ChevronDown } from 'lucide-react';
+import { Bookmark, ChevronDown, Wrench } from 'lucide-react';
 import { toast } from 'sonner';
 import { useChatStore } from '@/stores/chat';
 import { useStudio } from '@/stores/studio';
 import { MessageList } from '@/components/chat/MessageList';
 import { PromptComposer } from '@/components/chat/PromptComposer';
+import { SessionToolsSheet } from '@/components/chat/RequestToolsPanel';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 
@@ -31,8 +32,8 @@ export function SessionPage() {
   const stopSession = useChatStore((s) => s.stopSession);
 
   const [value, setValue] = useState('');
-  const [promptMode, setPromptMode] = useState('auto');
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -82,6 +83,33 @@ export function SessionPage() {
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
+
+  const turns = (() => {
+    if (!session) return [];
+    const result: { id: string; label: string; createdAt: string }[] = [];
+    let lastUser = '';
+    for (const message of session.messages) {
+      if (message.role === 'user') {
+        lastUser = message.text.slice(0, 40);
+        continue;
+      }
+      if (message.requestId) {
+        result.push({
+          id: message.requestId,
+          label: lastUser || message.createdAt,
+          createdAt: message.createdAt,
+        });
+      }
+    }
+    return result;
+  })();
+  const activeTurn = [...turns].reverse().find((turn) => {
+    const assistant = session?.messages.find(
+      (message) => message.role === 'assistant' && message.requestId === turn.id,
+    );
+    return assistant && assistant.role === 'assistant' && assistant.status === 'streaming';
+  });
+  const preferredRequestId = activeTurn?.id ?? turns[turns.length - 1]?.id ?? null;
 
   if (!session) {
     return (
@@ -147,6 +175,16 @@ export function SessionPage() {
             <Button
               variant="outline"
               size="pill"
+              onClick={() => setToolsOpen(true)}
+              disabled={turns.length === 0}
+              title={turns.length === 0 ? '本会话还没有请求' : '查看请求的工具调用记录'}
+            >
+              <Wrench className="size-4" />
+              工具记录
+            </Button>
+            <Button
+              variant="outline"
+              size="pill"
               disabled={savingTemplate}
               onClick={async () => {
                 if (!session) return;
@@ -186,11 +224,16 @@ export function SessionPage() {
             }}
             streaming={streaming}
             cancelSupported={cancelSupported}
-            mode={promptMode}
-            onModeChange={setPromptMode}
           />
         </div>
       </div>
+
+      <SessionToolsSheet
+        open={toolsOpen}
+        onOpenChange={setToolsOpen}
+        turns={turns}
+        preferredRequestId={preferredRequestId}
+      />
     </div>
   );
 }

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { BadgeCheck, BookOpen, ChevronDown, Search } from 'lucide-react';
+import { ChevronDown, Plus, Search, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
 import { cn } from 'cn';
 import type { SkillDto } from '@/api/studio';
-import type { Skill } from '@/data/types';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
@@ -10,14 +10,33 @@ import { EmptyState } from '@/components/common/EmptyState';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
-
+import { Textarea } from '@/components/ui/textarea';
 import { skillIcon } from '@/components/common/skill-icons';
 
 function SkillIcon({ name }: { name: string }) {
@@ -25,48 +44,32 @@ function SkillIcon({ name }: { name: string }) {
   return <Icon className="size-4 text-muted-foreground" />;
 }
 
-function toUiSkill(skill: SkillDto): Skill {
-  return {
-    id: skill.id,
-    name: skill.name,
-    description: skill.description,
-    tags: skill.tags,
-    installs: skill.installsLabel,
-    official: skill.official,
-    featured: skill.featured,
-    mine: skill.mine,
-    isNew: skill.isNew,
-    verified: skill.verified,
-    icon: skill.icon,
-  };
-}
-
 function SkillCard({
   skill,
-  compact = false,
-  onClick,
+  onDelete,
 }: {
-  skill: Skill;
-  compact?: boolean;
-  onClick?: () => void;
+  skill: SkillDto;
+  onDelete?: (skill: SkillDto) => void;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={!onClick}
-      title={!onClick ? '尚未接入 Runtime 技能安装' : undefined}
-      className="surface-card flex w-full flex-col p-4 text-left"
-    >
+    <div className="surface-card flex w-full flex-col p-4 text-left">
       <span className="flex items-center gap-1.5">
+        <SkillIcon name={skill.icon} />
         <span className="truncate text-sm leading-[22px] font-semibold text-foreground">
           {skill.name}
         </span>
-        {skill.verified && <BadgeCheck className="size-4 shrink-0 text-[var(--chart-4)]" />}
-        {skill.isNew && (
-          <Badge variant="secondary" className="border-0 bg-[var(--status-success)]/10 text-[var(--status-success)]">
-            NEW
-          </Badge>
+        <Badge variant="secondary" className="ml-auto shrink-0">
+          {skill.mine ? '我的' : '共享目录'}
+        </Badge>
+        {skill.mine && onDelete && (
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label={`删除技能 ${skill.name}`}
+            onClick={() => onDelete(skill)}
+          >
+            <Trash2 className="size-3.5" />
+          </Button>
         )}
       </span>
 
@@ -78,17 +81,10 @@ function SkillCard({
         ))}
       </span>
 
-      <span className="mt-2 line-clamp-2 text-xs leading-5 text-muted-foreground">
+      <span className="mt-2 line-clamp-3 text-xs leading-5 text-muted-foreground">
         {skill.description}
       </span>
-
-      {!compact && (
-        <span className="mt-3 flex items-center gap-1.5 text-xs leading-5 text-muted-foreground">
-          <SkillIcon name={skill.icon} />
-          {skill.installs}
-        </span>
-      )}
-    </button>
+    </div>
   );
 }
 
@@ -101,10 +97,15 @@ export function SkillCenterPage() {
   const [tab, setTab] = useState('all');
   const [category, setCategory] = useState<string>('所有场景');
   const [query, setQuery] = useState('');
+  const [createOpen, setCreateOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [tagsInput, setTagsInput] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<SkillDto | null>(null);
   const loading = studio.busy;
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  // Vela 模式：筛选与分页都交给后端
+  // 筛选与分页都交给 BFF（本地 Studio DB）
   useEffect(() => {
     if (!remote) return;
     void useStudio.getState().loadSkills({
@@ -115,10 +116,9 @@ export function SkillCenterPage() {
     });
   }, [remote, tab, category, query]);
 
-  const visible: Skill[] = studio.skills.map(toUiSkill);
+  const visible: SkillDto[] = studio.skills;
   const hasMore = studio.skillsCursor !== null;
   const categories = ['所有场景', ...studio.categories.filter((item) => item !== '所有场景')];
-  const recommended: Skill[] = studio.recommended.map(toUiSkill);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -130,9 +130,7 @@ export function SkillCenterPage() {
           void useStudio
             .getState()
             .loadSkills({ tab, category, q: query.trim() || undefined, limit: PAGE_SIZE }, { append: true });
-          return;
         }
-
       },
       { rootMargin: '160px' },
     );
@@ -140,47 +138,78 @@ export function SkillCenterPage() {
     return () => observer.disconnect();
   }, [hasMore, remote, tab, category, query]);
 
-  const createSkill = async () => {
+  const openCreate = () => {
+    setName('');
+    setDescription('');
+    setTagsInput(category === '所有场景' ? '' : category);
+    setCreateOpen(true);
+  };
+
+  const submitCreate = async () => {
     if (!remote) return;
-    await useStudio.getState().createSkill({
-      name: '未命名技能',
-      description: '我创建的自定义技能草稿：把常用分析步骤固化为一键技能。',
-      tags: [category === '所有场景' ? '数据分析' : category],
+    const trimmedName = name.trim();
+    const trimmedDescription = description.trim();
+    if (!trimmedName || !trimmedDescription) {
+      toast.error('请填写技能名称和说明');
+      return;
+    }
+    const tags = tagsInput
+      .split(/[,，]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const ok = await useStudio.getState().createSkill({
+      name: trimmedName,
+      description: trimmedDescription,
+      tags,
     });
-    setTab('mine');
+    if (ok) {
+      setCreateOpen(false);
+      setTab('mine');
+      await useStudio.getState().loadSkills({
+        tab: 'mine',
+        category,
+        q: query.trim() || undefined,
+        limit: PAGE_SIZE,
+      });
+      toast.success('已创建本地技能条目');
+    } else {
+      toast.error(useStudio.getState().error ?? '创建失败');
+    }
+  };
+
+  const remove = async (skill: SkillDto) => {
+    if (!remote) return;
+    const ok = await useStudio.getState().deleteSkill(skill.id);
+    if (ok) {
+      await useStudio.getState().loadSkills({
+        tab,
+        category,
+        q: query.trim() || undefined,
+        limit: PAGE_SIZE,
+      });
+      toast.success(`已删除「${skill.name}」`);
+    } else {
+      toast.error(useStudio.getState().error ?? '删除失败');
+    }
   };
 
   return (
     <div className="grid-bg min-h-full">
       <PageContainer>
         <PageHeader
-          title="技能市场"
+          title="本地技能目录"
           subtitle={
-            <>
-              <span>发现更多好用技能，让你的智能体越来越高效！</span>
-              <Badge variant="secondary" className="border-0 bg-[var(--status-success)]/10 text-[var(--status-success)]">
-                <BookOpen className="size-3.5" />
-                技能使用手册
-              </Badge>
-            </>
+            <span>
+              这里维护 Studio 本地复用的技能说明与提示词目录，不会安装或注入到 Agent 运行时；Agent
+              实际调用的工具与历史以会话中的「工具记录」为准。
+            </span>
           }
         />
-
-        <section className="flex flex-col gap-3">
-          <h2 className="text-base leading-6 font-semibold text-foreground">技能推荐</h2>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
-            {recommended.map((skill) => (
-              <SkillCard key={skill.id} skill={skill} compact />
-            ))}
-          </div>
-        </section>
 
         <div className="flex flex-wrap items-center justify-between gap-4">
           <UnderlineTabs
             items={[
               { value: 'all', label: '全部' },
-              { value: 'official', label: '官方' },
-              { value: 'featured', label: '精选' },
               { value: 'mine', label: '我的' },
             ]}
             value={tab}
@@ -193,25 +222,16 @@ export function SkillCenterPage() {
               <Input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索技能"
+                placeholder="搜索技能说明"
                 aria-label="搜索技能"
                 className="h-8 rounded-lg pl-8"
               />
             </div>
 
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="dark" size="pill">
-                  创建技能
-                  <ChevronDown className="size-3.5" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => void createSkill()}>从空白创建</DropdownMenuItem>
-                <DropdownMenuItem disabled>从模板创建</DropdownMenuItem>
-                <DropdownMenuItem disabled>导入技能包</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <Button variant="dark" size="pill" onClick={openCreate} disabled={!remote}>
+              <Plus className="size-4" />
+              创建条目
+            </Button>
           </div>
         </div>
 
@@ -233,23 +253,27 @@ export function SkillCenterPage() {
               {item}
             </Button>
           ))}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-[30px] gap-1 rounded-lg border border-[var(--line-2)] px-3 text-[13px] font-normal text-[var(--text-2)]"
-              >
-                更多
-                <ChevronDown className="size-3" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              <DropdownMenuItem onSelect={() => setCategory('所有场景')}>重置筛选</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setCategory('数据分析')}>数据分析</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setCategory('协同办公')}>协同办公</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {categories.length > 8 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-[30px] gap-1 rounded-lg border border-[var(--line-2)] px-3 text-[13px] font-normal text-[var(--text-2)]"
+                >
+                  更多
+                  <ChevronDown className="size-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                {categories.slice(8).map((item) => (
+                  <DropdownMenuItem key={item} onSelect={() => setCategory(item)}>
+                    {item}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
 
         {studio.error && (
@@ -263,7 +287,7 @@ export function SkillCenterPage() {
             <SkillCard
               key={skill.id}
               skill={skill}
-
+              onDelete={(item) => setPendingDelete(item)}
             />
           ))}
           {loading &&
@@ -276,16 +300,93 @@ export function SkillCenterPage() {
                 </div>
                 <Skeleton className="h-3.5 w-full" />
                 <Skeleton className="h-3.5 w-[80%]" />
-                <Skeleton className="h-4 w-10" />
               </div>
             ))}
         </div>
 
         {visible.length === 0 && !loading && (
-          <EmptyState title="没有符合条件的技能" />
+          <EmptyState title="没有符合条件的本地技能条目" />
         )}
 
         <div ref={sentinelRef} className="h-2" />
+
+        <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>创建本地技能条目</DialogTitle>
+              <DialogDescription>
+                只写入 Studio 本地目录，供团队复用说明与提示词；不会安装到 Agent 运行时。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-col gap-3">
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="skill-name">名称</FieldLabel>
+                <Input
+                  id="skill-name"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="例如：周报口径说明"
+                  maxLength={80}
+                />
+              </Field>
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="skill-description">说明</FieldLabel>
+                <Textarea
+                  id="skill-description"
+                  value={description}
+                  onChange={(event) => setDescription(event.target.value)}
+                  placeholder="描述这个技能条目的用途、输入与注意事项"
+                  rows={4}
+                  maxLength={2000}
+                />
+              </Field>
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="skill-tags">标签（逗号分隔）</FieldLabel>
+                <Input
+                  id="skill-tags"
+                  value={tagsInput}
+                  onChange={(event) => setTagsInput(event.target.value)}
+                  placeholder="数据分析, 报告撰写"
+                />
+              </Field>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" size="pill" onClick={() => setCreateOpen(false)}>
+                取消
+              </Button>
+              <Button variant="dark" size="pill" onClick={() => void submitCreate()} disabled={studio.busy}>
+                创建
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingDelete(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>删除本地技能条目？</AlertDialogTitle>
+              <AlertDialogDescription>
+                「{pendingDelete?.name}」会从 Studio 本地目录移除，此操作无法撤销。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>取消</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() => {
+                  if (pendingDelete) void remove(pendingDelete);
+                  setPendingDelete(null);
+                }}
+              >
+                删除
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </PageContainer>
     </div>
   );

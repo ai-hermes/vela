@@ -1,26 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useIsMobile } from '@/components/hooks/use-mobile';
 import {
-  Archive,
-  ArrowUpDown,
-  BarChart3,
-  ChevronDown,
-  File,
-  FileText,
+  Download,
+  File as FileIcon,
   PanelRight,
   RefreshCw,
   Search,
-  Star,
-  Table2,
+  Upload,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { cn } from 'cn';
 import type { ArtifactDto } from '@/api/studio';
-import { useChatStore } from '@/stores/chat';
-import type { Artifact } from '@/data/types';
+import { artifactEmptyTitle, shouldShowArtifactLoadMore } from '@/data/artifacts';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
-import { UnderlineTabs } from '@/components/common/UnderlineTabs';
 import { DataTable } from '@/components/common/DataTable';
 import {
   AlertDialog,
@@ -32,21 +26,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   Sheet,
@@ -56,19 +38,11 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 
-const KIND_ICON = {
-  table: Table2,
-  chart: BarChart3,
-  report: FileText,
-  file: File,
-} as const;
-
-const KIND_LABEL = {
-  table: '表格',
-  chart: '图表',
-  report: '报告',
-  file: '文件',
-} as const;
+const STATE_META: Record<string, { label: string; className: string }> = {
+  pending: { label: '待上传', className: 'bg-[var(--status-warning)]/10 text-[var(--status-warning)]' },
+  uploaded: { label: '已上传', className: 'bg-[var(--status-success)]/10 text-[var(--status-success)]' },
+  expired: { label: '已过期', className: 'bg-muted text-muted-foreground' },
+};
 
 function fmt(iso: string | null): string {
   if (!iso) return '—';
@@ -78,17 +52,24 @@ function fmt(iso: string | null): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function toUiArtifact(item: ArtifactDto): Artifact {
-  return {
-    id: item.id,
-    name: item.name,
-    kind: item.kind,
-    session: item.session,
-    updatedAt: fmt(item.updatedAt),
-    favorite: item.favorite,
-    archived: item.archived,
-    size: item.size,
+function formatSize(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function artifactName(item: ArtifactDto): string {
+  return item.name ?? item.id;
+}
+
+function StateBadge({ state }: { state: string | null }) {
+  const meta = STATE_META[state ?? ''] ?? {
+    label: state ?? '未知',
+    className: 'bg-muted text-muted-foreground',
   };
+  return <Badge variant="secondary" className={cn('border-0', meta.className)}>{meta.label}</Badge>;
 }
 
 const MIN_PANEL = 320;
@@ -97,46 +78,60 @@ const MAX_PANEL = 640;
 export function ArtifactCenterPage() {
   const studio = useStudio();
   const remote = studio.available;
-  const agents = useChatStore((s) => s.agents);
 
-  const [tab, setTab] = useState('all');
-  const [kind, setKind] = useState('all');
-  const [agent, setAgent] = useState('all');
   const [query, setQuery] = useState('');
-  const [sortDesc, setSortDesc] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [width, setWidth] = useState(420);
   const [panelOpen, setPanelOpen] = useState(true);
-  const [pendingDelete, setPendingDelete] = useState<Artifact | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ArtifactDto | null>(null);
+  const [uploading, setUploading] = useState(false);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const isMobile = useIsMobile();
 
-  // Vela 模式：筛选交给后端
   useEffect(() => {
     if (!remote) return;
-    void useStudio.getState().loadArtifacts({
-      tab,
-      kind,
-      agentId: agent === 'all' ? undefined : agent,
-      q: query.trim() || undefined,
-      sort: sortDesc ? 'desc' : 'asc',
+    void useStudio.getState().loadArtifacts({ limit: 20 });
+  }, [remote]);
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return studio.artifacts;
+    return studio.artifacts.filter((item) => {
+      const text = `${item.name ?? ''} ${item.mediaType ?? ''}`.toLowerCase();
+      return text.includes(needle);
     });
-  }, [remote, tab, kind, agent, query, sortDesc]);
+  }, [studio.artifacts, query]);
 
-  const visible = useMemo(() => studio.artifacts.map(toUiArtifact), [studio.artifacts]);
-
-  const selected = visible.find((item) => item.id === selectedId) ?? null;
+  const selected = studio.artifacts.find((item) => item.id === selectedId) ?? null;
+  const showLoadMore = shouldShowArtifactLoadMore(studio.artifactsCursor, query);
 
   const select = (id: string) => {
     setSelectedId(id);
     setPanelOpen(true);
   };
 
-  const toggle = async (id: string, patch: Partial<Artifact>) => {
-    if (remote) await useStudio.getState().patchArtifact(id, patch as Record<string, unknown>);
+  const upload = async (file: File) => {
+    if (!remote) return;
+    setUploading(true);
+    try {
+      const ok = await useStudio.getState().uploadArtifact(file);
+      if (ok) toast.success(`已上传「${file.name}」`);
+      else toast.error(useStudio.getState().error ?? '上传失败');
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
   };
+
+  const download = async (item: ArtifactDto) => {
+    if (!remote) return;
+    const ok = await useStudio.getState().downloadArtifact(item);
+    if (!ok) toast.error(useStudio.getState().error ?? '下载失败');
+  };
+
   const remove = async (id: string) => {
-    if (remote && await useStudio.getState().deleteArtifact(id) && selectedId === id) setSelectedId(null);
+    if (remote && (await useStudio.getState().deleteArtifact(id)) && selectedId === id) setSelectedId(null);
   };
 
   const startDrag = (event: React.PointerEvent) => {
@@ -161,79 +156,54 @@ export function ArtifactCenterPage() {
     <div className="flex h-full">
       <div className="grid-bg scrollbar min-w-0 flex-1 overflow-y-auto">
         <PageContainer>
-          <PageHeader title="产物中心" subtitle="为你管理所有历史对话中生成的产物" />
+          <PageHeader
+            title="产物中心"
+            subtitle="仅展示通过 Studio 上传的 Vela 控制面预签名产物（presigned artifacts）；运行时产物暂未接入（决策 L）"
+          />
 
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <UnderlineTabs
-              ink="fixed"
-              items={[
-                { value: 'all', label: '全部' },
-                { value: 'favorites', label: '收藏夹' },
-                { value: 'archived', label: '归档' },
-              ]}
-              value={tab}
-              onValueChange={setTab}
-            />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative w-[240px]">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="筛选已加载产物名称或类型"
+                aria-label="搜索产物名称"
+                className="h-8 rounded-lg pl-8"
+              />
+            </div>
 
-            <div className="flex max-w-full flex-wrap items-center gap-3">
-              <Select value={kind} onValueChange={setKind}>
-                <SelectTrigger className="h-8 w-[180px] rounded-lg" aria-label="按类型筛选">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部类型</SelectItem>
-                  <SelectItem value="table">表格</SelectItem>
-                  <SelectItem value="chart">图表</SelectItem>
-                  <SelectItem value="report">报告</SelectItem>
-                  <SelectItem value="file">文件</SelectItem>
-                </SelectContent>
-              </Select>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="pill"
+                onClick={() => void useStudio.getState().loadArtifacts({ limit: 20 })}
+                disabled={studio.busy || !remote}
+                title="刷新产物列表"
+              >
+                <RefreshCw className={cn('size-4', studio.busy && 'animate-spin')} />
+                刷新
+              </Button>
 
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="outline" size="pill" className="w-[180px] justify-between font-normal">
-                    <span className="truncate">
-                      {agent === 'all'
-                        ? '全部智能体'
-                        : (agents.find((item) => item.id === agent)?.name ?? '全部智能体')}
-                    </span>
-                    <ChevronDown className="size-4 opacity-70" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-[200px]">
-                  <DropdownMenuItem onSelect={() => setAgent('all')}>全部智能体</DropdownMenuItem>
-                  {agents.map((item) => (
-                    <DropdownMenuItem key={item.id} onSelect={() => setAgent(item.id)}>
-                      {item.name}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-
-              <div className="relative w-[180px]">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="搜索产物名称"
-                  aria-label="搜索产物名称"
-                  className="h-8 rounded-lg pl-8"
-                />
-              </div>
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="icon-sm"
-                    aria-label="排序"
-                    onClick={() => setSortDesc((value) => !value)}
-                  >
-                    <ArrowUpDown className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>按更新时间排序</TooltipContent>
-              </Tooltip>
+              <input
+                ref={fileRef}
+                type="file"
+                className="hidden"
+                aria-hidden
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void upload(file);
+                }}
+              />
+              <Button
+                variant="dark"
+                size="pill"
+                onClick={() => fileRef.current?.click()}
+                disabled={studio.busy || uploading || !remote}
+              >
+                <Upload className="size-4" />
+                {uploading ? '上传中…' : '上传产物'}
+              </Button>
 
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -250,19 +220,6 @@ export function ArtifactCenterPage() {
                 </TooltipTrigger>
                 <TooltipContent>{panelOpen ? '收起详情栏' : '展开详情栏'}</TooltipContent>
               </Tooltip>
-
-              {remote && (
-                <Button
-                  variant="outline"
-                  size="pill"
-                  onClick={() => void useStudio.getState().syncArtifacts()}
-                  disabled={studio.busy}
-                  title="从 Vela 已完成的回答同步产物"
-                >
-                  <RefreshCw className={cn('size-4', studio.busy && 'animate-spin')} />
-                  同步 Vela
-                </Button>
-              )}
             </div>
           </div>
 
@@ -274,71 +231,111 @@ export function ArtifactCenterPage() {
 
           {visible.length === 0 ? (
             <EmptyState
-              title="暂无内容，快和 Vela 对话吧～"
+              title={artifactEmptyTitle({
+                query,
+                nextCursor: studio.artifactsCursor,
+                loadedCount: studio.artifacts.length,
+              })}
               action={
-                <Button asChild variant="dark" size="pill">
-                  <a href="/">前往对话</a>
-                </Button>
+                remote ? (
+                  <Button variant="dark" size="pill" onClick={() => fileRef.current?.click()} disabled={studio.busy || uploading}>
+                    <Upload className="size-4" />
+                    上传产物
+                  </Button>
+                ) : undefined
               }
             />
           ) : (
-            <DataTable<Artifact>
-              rowId={(row) => row.id}
-              pageSize={10}
-              onRowClick={(row) => select(row.id)}
-              selectedRowId={selectedId}
-              columns={[
-                {
-                  accessorKey: 'name',
-                  header: '名称',
-                  cell: (c) => {
-                    const Icon = KIND_ICON[c.row.original.kind];
-                    return (
+              <DataTable<ArtifactDto>
+                rowId={(row) => row.id}
+                pageSize={10}
+                onRowClick={(row) => select(row.id)}
+                selectedRowId={selectedId}
+                columns={[
+                  {
+                    accessorKey: 'name',
+                    header: '名称',
+                    cell: (c) => (
                       <span className="flex items-center gap-2">
-                        <Icon className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{c.getValue() as string}</span>
+                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{artifactName(c.row.original)}</span>
                       </span>
-                    );
+                    ),
                   },
-                },
-                { accessorKey: 'session', header: '来源会话', cell: (c) => <span className="text-muted-foreground">{c.getValue() as string}</span> },
-                { accessorKey: 'updatedAt', header: '更新时间', cell: (c) => <span className="text-muted-foreground">{c.getValue() as string}</span> },
-                {
-                  id: 'actions',
-                  header: '操作',
-                  enableSorting: false,
-                  cell: (c) => {
-                    const item = c.row.original;
-                    return (
-                      <div className="flex items-center gap-1" onClick={(event) => event.stopPropagation()}>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={item.favorite ? '取消收藏' : '收藏'}
-                          aria-pressed={item.favorite}
-                          onClick={() => void toggle(item.id, { favorite: !item.favorite })}
-                        >
-                          <Star className={cn('size-4', item.favorite && 'fill-[var(--status-warning)] text-[var(--status-warning)]')} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={item.archived ? '取消归档' : '归档'}
-                          aria-pressed={item.archived}
-                          onClick={() => void toggle(item.id, { archived: !item.archived })}
-                        >
-                          <Archive className="size-4" />
-                        </Button>
-                        <Button variant="ghost" size="icon-xs" aria-label="删除" onClick={() => setPendingDelete(item)}>
-                          <X className="size-4" />
-                        </Button>
-                      </div>
-                    );
+                  {
+                    accessorKey: 'state',
+                    header: '状态',
+                    cell: (c) => <StateBadge state={c.row.original.state} />,
                   },
-                },
-              ]}
-              data={visible}
-            />
+                  {
+                    accessorKey: 'mediaType',
+                    header: '类型',
+                    cell: (c) => <span className="text-muted-foreground">{c.row.original.mediaType ?? '—'}</span>,
+                  },
+                  {
+                    id: 'size',
+                    header: '大小',
+                    enableSorting: false,
+                    cell: (c) => <span className="text-muted-foreground">{formatSize(c.row.original.size)}</span>,
+                  },
+                  {
+                    accessorKey: 'updatedAt',
+                    header: '更新时间',
+                    cell: (c) => <span className="text-muted-foreground">{fmt(c.row.original.updatedAt)}</span>,
+                  },
+                  {
+                    id: 'actions',
+                    header: '操作',
+                    enableSorting: false,
+                    cell: (c) => {
+                      const item = c.row.original;
+                      const downloadable = item.state === 'uploaded';
+                      return (
+                        <div className="flex items-center gap-1" onClick={(event) => event.stopPropagation()}>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label="下载"
+                                disabled={!downloadable || studio.busy}
+                                onClick={() => void download(item)}
+                              >
+                                <Download className="size-4" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {downloadable ? '下载' : '仅 uploaded 状态的产物可下载'}
+                            </TooltipContent>
+                          </Tooltip>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label="删除"
+                            disabled={studio.busy}
+                            onClick={() => setPendingDelete(item)}
+                          >
+                            <X className="size-4" />
+                          </Button>
+                        </div>
+                      );
+                    },
+                  },
+                ]}
+                data={visible}
+              />
+          )}
+          {showLoadMore && (
+            <div className="flex justify-center">
+              <Button
+                variant="outline"
+                size="pill"
+                onClick={() => void useStudio.getState().loadArtifacts({ limit: 20 }, { append: true })}
+                disabled={studio.busy}
+              >
+                加载更多
+              </Button>
+            </div>
           )}
         </PageContainer>
       </div>
@@ -372,11 +369,12 @@ export function ArtifactCenterPage() {
           />
           <ArtifactDetail
             selected={selected}
+            busy={studio.busy}
             onClose={() => {
               setSelectedId(null);
               setPanelOpen(false);
             }}
-            onToggle={(id, patch) => void toggle(id, patch)}
+            onDownload={(item) => void download(item)}
           />
         </aside>
       )}
@@ -393,16 +391,17 @@ export function ArtifactCenterPage() {
       >
         <SheetContent side="right" showCloseButton={false} className="w-[min(90vw,420px)] p-0 lg:hidden">
           <SheetHeader className="sr-only">
-            <SheetTitle>{selected?.name ?? '产物详情'}</SheetTitle>
+            <SheetTitle>{selected ? artifactName(selected) : '产物详情'}</SheetTitle>
             <SheetDescription>产物详情</SheetDescription>
           </SheetHeader>
           <ArtifactDetail
             selected={selected}
+            busy={studio.busy}
             onClose={() => {
               setSelectedId(null);
               setPanelOpen(false);
             }}
-            onToggle={(id, patch) => void toggle(id, patch)}
+            onDownload={(item) => void download(item)}
           />
         </SheetContent>
       </Sheet>
@@ -417,7 +416,7 @@ export function ArtifactCenterPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>删除产物？</AlertDialogTitle>
             <AlertDialogDescription>
-              「{pendingDelete?.name}」会被永久删除，此操作无法撤销。
+              「{pendingDelete ? artifactName(pendingDelete) : ''}」会在控制面标记删除并移除存储对象，此操作无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -436,14 +435,17 @@ export function ArtifactCenterPage() {
     </div>
   );
 }
+
 function ArtifactDetail({
   selected,
+  busy,
   onClose,
-  onToggle,
+  onDownload,
 }: {
-  selected: Artifact | null;
+  selected: ArtifactDto | null;
+  busy: boolean;
   onClose: () => void;
-  onToggle: (id: string, patch: Partial<Artifact>) => void;
+  onDownload: (item: ArtifactDto) => void;
 }) {
   if (!selected) {
     return (
@@ -452,38 +454,53 @@ function ArtifactDetail({
       </div>
     );
   }
-  const Icon = KIND_ICON[selected.kind];
+  const downloadable = selected.state === 'uploaded';
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-[50px] shrink-0 items-center justify-between px-4">
-        <span className="truncate text-sm leading-[22px] font-medium text-foreground">{selected.name}</span>
+        <span className="truncate text-sm leading-[22px] font-medium text-foreground">{artifactName(selected)}</span>
         <Button variant="ghost" size="icon-xs" aria-label="关闭" onClick={onClose}>
           <X className="size-4" />
         </Button>
       </div>
 
-      <div className="flex flex-col gap-3 px-4 pb-4">
-        <div className="flex h-[160px] items-center justify-center rounded-xl border border-border bg-[var(--fill-1)]">
-          <Icon className="size-10 text-muted-foreground" />
+      <div className="flex flex-col gap-3 overflow-y-auto px-4 pb-4">
+        <div className="flex h-[120px] items-center justify-center rounded-xl border border-border bg-[var(--fill-1)]">
+          <FileIcon className="size-10 text-muted-foreground" />
         </div>
 
-        <dl className="grid grid-cols-[72px_1fr] gap-y-2 text-[13px] leading-5">
+        <dl className="grid grid-cols-[84px_1fr] gap-y-2 text-[13px] leading-5">
+          <dt className="text-muted-foreground">状态</dt>
+          <dd><StateBadge state={selected.state} /></dd>
           <dt className="text-muted-foreground">类型</dt>
-          <dd className="text-foreground">{KIND_LABEL[selected.kind]}</dd>
-          <dt className="text-muted-foreground">来源会话</dt>
-          <dd className="text-foreground">{selected.session}</dd>
-          <dt className="text-muted-foreground">更新时间</dt>
-          <dd className="text-foreground">{selected.updatedAt}</dd>
+          <dd className="break-all text-foreground">{selected.mediaType ?? '—'}</dd>
           <dt className="text-muted-foreground">大小</dt>
-          <dd className="text-foreground">{selected.size}</dd>
+          <dd className="text-foreground">{formatSize(selected.size)}</dd>
+          <dt className="text-muted-foreground">创建时间</dt>
+          <dd className="text-foreground">{fmt(selected.createdAt)}</dd>
+          <dt className="text-muted-foreground">更新时间</dt>
+          <dd className="text-foreground">{fmt(selected.updatedAt)}</dd>
+          <dt className="text-muted-foreground">上传时间</dt>
+          <dd className="text-foreground">{fmt(selected.uploadedAt)}</dd>
+          <dt className="text-muted-foreground">URI</dt>
+          <dd className="break-all font-mono text-xs text-foreground">{selected.uri ?? '—'}</dd>
+          <dt className="text-muted-foreground">Digest</dt>
+          <dd className="break-all font-mono text-xs text-foreground">{selected.digest ?? '—'}</dd>
+          <dt className="text-muted-foreground">ID</dt>
+          <dd className="break-all font-mono text-xs text-foreground">{selected.id}</dd>
         </dl>
 
         <div className="mt-2 flex gap-2">
-          <Button variant="outline" size="pill" className="flex-1" onClick={() => onToggle(selected.id, { favorite: !selected.favorite })}>
-            {selected.favorite ? '取消收藏' : '收藏'}
-          </Button>
-          <Button variant="outline" size="pill" className="flex-1" onClick={() => onToggle(selected.id, { archived: !selected.archived })}>
-            {selected.archived ? '取消归档' : '归档'}
+          <Button
+            variant="outline"
+            size="pill"
+            className="flex-1"
+            disabled={!downloadable || busy}
+            onClick={() => onDownload(selected)}
+            title={downloadable ? undefined : '仅 uploaded 状态的产物可下载'}
+          >
+            <Download className="size-4" />
+            下载
           </Button>
         </div>
       </div>

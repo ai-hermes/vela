@@ -5,6 +5,7 @@ import type {
   LogoutScope,
   RequestCapabilitiesResponse,
   RequestListQuery,
+  RequestToolsResponse,
   RequestListResponse,
   RequestResponse,
   SessionStatusResponse,
@@ -278,5 +279,25 @@ export function getRequestCapabilities(
   return apiFetch<RequestCapabilitiesResponse>(
     `/v1/requests/${encodeURIComponent(id)}/capabilities`,
     { auth: 'tenant', signal },
+  );
+}
+
+/**
+ * Fetch retained tool-call history for one request (Runtime Protocol v1
+ * `GET /submissions/:id/tools` via control-plane `GET /v1/requests/:id/tools`).
+ * In OIDC mode the BFF verifies request ownership before proxying.
+ */
+export function getRequestTools(
+  id: string,
+  options: { limit?: number; cursor?: string } = {},
+  signal?: AbortSignal,
+): Promise<RequestToolsResponse> {
+  return apiFetch<RequestToolsResponse>(
+    `/v1/requests/${encodeURIComponent(id)}/tools`,
+    {
+      auth: 'tenant',
+      query: { limit: options.limit, cursor: options.cursor },
+      signal,
+    },
   );
 }

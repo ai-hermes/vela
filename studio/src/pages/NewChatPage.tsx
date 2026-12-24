@@ -9,7 +9,6 @@ import { TemplateSection } from '@/components/chat/TemplateSection';
 
 export function NewChatPage() {
   const [value, setValue] = useState('');
-  const [mode, setMode] = useState('general');
   const [submitting, setSubmitting] = useState(false);
 
   const agentId = useUiStore((s) => s.agentId);
@@ -70,8 +69,6 @@ export function NewChatPage() {
             value={value}
             onChange={setValue}
             onSubmit={() => void submit()}
-            mode={mode}
-            onModeChange={setMode}
           />
         </div>
       </div>

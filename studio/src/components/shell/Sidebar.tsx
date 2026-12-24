@@ -24,7 +24,7 @@ import { UserFooter } from './UserFooter';
 const NAV_ITEMS = [
   { to: '/scheduled', label: '定时任务', icon: ClockIcon },
   { to: '/artifacts', label: '产物中心', icon: ArtifactIcon },
-  { to: '/skills', label: '技能市场', icon: ZapIcon },
+  { to: '/skills', label: '本地技能目录', icon: ZapIcon },
 ] as const;
 
 export function AppSidebar() {

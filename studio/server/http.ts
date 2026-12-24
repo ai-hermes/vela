@@ -13,20 +13,30 @@ export class HttpError extends Error {
 const BODY_LIMIT = 70 * 1024;
 
 export async function readJson(req: IncomingMessage): Promise<unknown> {
+  const raw = await readRawBody(req, BODY_LIMIT);
+  if (raw.length === 0) return {};
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'invalid JSON');
+  }
+}
+
+/** 读取原始请求体（文件上传等二进制场景），超过上限返回 413。 */
+export async function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+  const declared = Number(req.headers['content-length'] ?? '');
+  if (Number.isFinite(declared) && declared > limit) {
+    throw new HttpError(413, 'request body too large');
+  }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     size += buf.length;
-    if (size > BODY_LIMIT) throw new HttpError(413, 'request body too large');
+    if (size > limit) throw new HttpError(413, 'request body too large');
     chunks.push(buf);
   }
-  if (size === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new HttpError(400, 'invalid JSON');
-  }
+  return Buffer.concat(chunks);
 }
 
 export function sendJson(

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import {
   HttpError,
   idParam,
-  optionalBool,
   optionalString,
   pick,
   readJson,
@@ -11,7 +10,7 @@ import {
   sendJson,
   sendNoContent,
 } from '../http.ts';
-import { assertOwned, formatInstalls, iso, num, type RouteContext } from '../route-context.ts';
+import { assertOwned, iso, type RouteContext } from '../route-context.ts';
 
 interface SkillRow {
   id: string;
@@ -30,7 +29,7 @@ interface SkillRow {
   updated_at: Date | string;
 }
 
-const SKILL_FIELDS = ['name', 'description', 'tags', 'icon', 'featured'] as const;
+const SKILL_FIELDS = ['name', 'description', 'tags', 'icon'] as const;
 
 function parseTags(value: string[] | string): string[] {
   if (Array.isArray(value)) return value;
@@ -43,21 +42,14 @@ function parseTags(value: string[] | string): string[] {
 }
 
 function skillDto(row: SkillRow, oidcOwner?: string) {
-  const installs = num(row.installs);
   return {
     id: row.id,
     name: row.name,
     description: row.description,
     tags: parseTags(row.tags),
     icon: row.icon,
-    installs,
-    installsLabel: formatInstalls(installs),
-    official: row.official,
-    featured: row.featured,
     // OIDC：mine 由归属推导（共享目录不是“我的”）；非 OIDC 沿用存量字段。
     mine: oidcOwner ? row.owner_subject === oidcOwner : row.mine,
-    isNew: row.is_new,
-    verified: row.verified,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -85,20 +77,6 @@ export async function skillRoutes(
   rest: string[],
 ): Promise<void> {
   const [rawId, action] = rest;
-
-  if (rawId === 'recommended' && !action) {
-    if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
-    const rows = ctx.ownerSubject
-      ? await ctx.db.query<SkillRow>(
-          'SELECT * FROM skills WHERE featured = true AND (owner_subject IS NULL OR owner_subject = $1) ORDER BY installs DESC LIMIT 5',
-          [ctx.ownerSubject],
-        )
-      : await ctx.db.query<SkillRow>(
-          'SELECT * FROM skills WHERE featured = true ORDER BY installs DESC LIMIT 5',
-        );
-    sendJson(res, 200, { items: rows.map((row) => skillDto(row, ctx.ownerSubject)) });
-    return;
-  }
 
   if (rawId === 'categories' && !action) {
     if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
@@ -143,12 +121,8 @@ export async function skillRoutes(
           params.push(ctx.ownerSubject);
           where.push(`(owner_subject IS NULL OR owner_subject = $${params.length})`);
         }
-        if (tab === 'official') where.push('official = true');
-        else if (tab === 'featured') where.push('featured = true');
-      } else {
-        if (tab === 'official') where.push('official = true');
-        else if (tab === 'featured') where.push('featured = true');
-        else if (tab === 'mine') where.push('mine = true');
+      } else if (tab === 'mine') {
+        where.push('mine = true');
       }
 
       if (category && category !== '所有场景') {
@@ -165,7 +139,7 @@ export async function skillRoutes(
         (await ctx.db.one<{ n: number }>(`SELECT count(*)::int AS n FROM skills ${whereSql}`, params))?.n ?? 0,
       );
       const rows = await ctx.db.query<SkillRow>(
-        `SELECT * FROM skills ${whereSql} ORDER BY installs DESC, created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        `SELECT * FROM skills ${whereSql} ORDER BY created_at DESC, id ASC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, limit, offset],
       );
       const nextOffset = offset + rows.length;
@@ -183,7 +157,6 @@ export async function skillRoutes(
         description: string;
         tags?: string[];
         icon?: string;
-        featured?: boolean;
       }>(await readJson(req), SKILL_FIELDS);
       const name = requireString(body.name, 'name', 80);
       const description = requireString(body.description, 'description', 2000);
@@ -194,14 +167,13 @@ export async function skillRoutes(
 
       const row = await ctx.db.one<SkillRow>(
         `INSERT INTO skills (id, name, description, tags, icon, official, featured, mine, is_new, owner_subject)
-         VALUES ($1, $2, $3, $4::jsonb, $5, false, $6, true, true, $7) RETURNING *`,
+         VALUES ($1, $2, $3, $4::jsonb, $5, false, false, true, false, $6) RETURNING *`,
         [
           `sk-${randomUUID().slice(0, 8)}`,
           name,
           description,
           JSON.stringify(tags),
           optionalString(body.icon, 'icon', 40) ?? 'sparkles',
-          optionalBool(body.featured, 'featured') ?? false,
           ctx.ownerSubject ?? null,
         ],
       );
@@ -214,11 +186,6 @@ export async function skillRoutes(
 
   /* ---- 单个技能 ---- */
   const id = idParam(rawId);
-
-  if (action === 'install') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method not allowed');
-    throw new HttpError(501, 'Runtime skill installation is not implemented');
-  }
 
   if (action) throw new HttpError(404, 'not found');
 
@@ -236,7 +203,7 @@ export async function skillRoutes(
   if (req.method === 'PATCH') {
     const existing = await ctx.db.one<SkillRow>('SELECT * FROM skills WHERE id = $1', [id]);
     if (!existing) throw new HttpError(404, 'not found');
-    // OIDC：共享目录（官方/精选）只读；他人私有技能不可写也不可读。
+    // OIDC：共享本地目录只读；他人私有技能不可写也不可读。
     if (ctx.ownerSubject) {
       if (existing.owner_subject === null) throw new HttpError(403, 'shared catalog is read-only');
       assertOwned(ctx, existing.owner_subject);
@@ -246,7 +213,6 @@ export async function skillRoutes(
       description?: string;
       tags?: string[];
       icon?: string;
-      featured?: boolean;
     }>(await readJson(req), SKILL_FIELDS);
 
     const sets: string[] = [];
@@ -264,8 +230,6 @@ export async function skillRoutes(
       if (!Array.isArray(body.tags)) throw new HttpError(400, 'tags must be an array of strings');
       push('tags', JSON.stringify(body.tags.map((tag) => String(tag).slice(0, 40)).slice(0, 8)));
     }
-    const featured = optionalBool(body.featured, 'featured');
-    if (featured !== undefined) push('featured', featured);
     if (sets.length === 0) throw new HttpError(400, 'no fields to update');
 
     params.push(id);

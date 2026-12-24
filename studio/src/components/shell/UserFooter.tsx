@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, ChevronRight, Clock3, Languages, LogOut, Settings2, Sparkles } from 'lucide-react';
+import { BookOpen, Bot, ChevronRight, Clock3, LogOut, Settings2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/stores/auth';
 import { useChatStore } from '@/stores/chat';
@@ -12,9 +12,6 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -83,18 +80,9 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
               <Settings2 className="size-4" />数据源与账号
               <ChevronRight className="ml-auto size-4" />
             </DropdownMenuItem>
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger className="gap-3 rounded-lg py-2.5">
-                <Languages className="size-4" />切换语言
-              </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="rounded-xl p-1">
-                <DropdownMenuItem>简体中文 · 当前</DropdownMenuItem>
-                <DropdownMenuItem disabled>English（暂未支持）</DropdownMenuItem>
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => navigate('/skills')} className="gap-3 rounded-lg py-2.5">
-              <Sparkles className="size-4" />技能市场
+              <BookOpen className="size-4" />本地技能目录
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => navigate('/scheduled')} className="gap-3 rounded-lg py-2.5">
               <Clock3 className="size-4" />定时任务
@@ -118,11 +106,11 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
           <div className="flex shrink-0 items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" aria-label="技能市场" onClick={() => navigate('/skills')} className={shortcutClass}>
-                  <Sparkles />
+                <Button variant="ghost" aria-label="本地技能目录" onClick={() => navigate('/skills')} className={shortcutClass}>
+                  <BookOpen />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>技能市场</TooltipContent>
+              <TooltipContent>本地技能目录</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -140,15 +128,6 @@ export function UserFooter({ collapsed = false }: UserFooterProps) {
               </TooltipTrigger>
               <TooltipContent>数据源与账号</TooltipContent>
             </Tooltip>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" aria-label="切换语言" className={`${shortcutClass} text-sm font-medium`}>CN</Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent side="top" align="end" className="rounded-xl">
-                <DropdownMenuItem>简体中文 · 当前</DropdownMenuItem>
-                <DropdownMenuItem disabled>English（暂未支持）</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
           </div>
         )}
       </div>
