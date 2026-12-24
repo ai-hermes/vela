@@ -25,6 +25,84 @@
 
 ---
 
+## 0. Lab 环境前置条件（vela-01，2026-12-23 实测）
+
+- **主机/内核**：Debian 12，root；内核 **6.12.95**（`bookworm-backports`）。
+  Substrate v1.1.0 需要 Linux >= 6.7（或 6.6.23+）以支持 overlayfs
+  `lowerdir+`；6.1 在 Actor rootfs compose 阶段会 `invalid argument`。先
+  `uname -r` 检查；升级内核时注意 DKMS/第三方模块可能需要重建。
+- **工具/registry**：Docker（`docker.io`）、kind **v0.32.0**、kubectl；
+  `kubectl-ate` 由 Substrate v1.1.0 源码构建
+  （`go build -mod=vendor -o /usr/local/bin/kubectl-ate ./cmd/kubectl-ate`）；
+  本地 registry 为容器 `kind-registry`（`registry:3`，`127.0.0.1:5001`），
+  接入 `kind` 网络，并有 `local-registry-hosting` ConfigMap。
+- **kind 集群** `substrate` / context `kind-substrate`：启用 feature gates
+  `ClusterTrustBundle`、`ClusterTrustBundleProjection`、
+  `PodCertificateRequest` 与 runtimeConfig
+  `certificates.k8s.io/v1beta1: "true"`；`disableDefaultCNI: true`、
+  `podSubnet: 10.244.0.0/16`、`serviceSubnet: 10.96.0.0/12`；extraMounts 把宿主机
+  `/var/lib/ate` 挂到节点 `/var/lib/ate`（Actor rootfs/overlayfs 需在真实 ext4
+  上）；Calico v3.31.0 VXLAN（补丁 `CALICO_IPV4POOL_CIDR=10.244.0.0/16`、
+  `CALICO_IPV4POOL_IPIP=Never`、`CALICO_IPV4POOL_VXLAN=Always`）。节点 containerd
+  配置 `/etc/containerd/certs.d/localhost:5001/hosts.toml` ->
+  `http://kind-registry:5000`，`/etc/containerd/certs.d/docker.io/hosts.toml`
+  配 mirror，添加 `config_path = "/etc/containerd/certs.d"`。Docker Hub 可能
+  无法直连，ghcr 镜像用 `skopeo copy --override-os linux --override-arch amd64
+  --dest-tls-verify=false` 镜像（必要时经 SSH 隧道到 `127.0.0.1:5001`）。
+- **Substrate v1.1.0**：预构建镜像 mirror 在
+  `localhost:5001/agent-substrate/substrate/*:v1.1.0`；部署命令（注意
+  `--kind-cluster-name substrate` 不是默认 `kind`，`--rollout-timeout` 不是
+  camelCase）：
+  ```bash
+  go run -mod=vendor ./cmd/ate-setup deploy ate-system \
+    --kind --kind-cluster-name substrate --context kind-substrate \
+    --credential-provider='{"name":"k8s.io"}' \
+    --image-repo localhost:5001/agent-substrate/substrate --image-tag v1.1.0 \
+    --sandbox-classes=gvisor --rollout-timeout 5m \
+    --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
+  ```
+  gVisor 资产正常从
+  `gs://gvisor/releases/release/20261207.3/x86_64/gvisor.tar.zstd` 下载；GCS
+  慢/不可达时预置内容寻址缓存
+  `/var/lib/ate/sandbox-asset-cache/entries/<sha256("sha256:<asset-sha>")>/data`
+  （解压后的 release + `meta.json`），确认 worker Ready。
+- **部署顺序**：先 runtime（`vela-runtime` namespace/atespace + AccessPolicy、
+  runtime `pg-tls`/`pg-auth`、`postgres.yaml`、WorkerPool 的 `workerImage` 使用
+  kind 节点可达的本地 registry 路径、ActorTemplates、一次性 Job 跑 runtime schema
+  migration：`node /app/dist/migrate.js` + `VELA_DATABASE_URL`、
+  `VELA_PG_DIRECT_TLS=1`、`VELA_PG_CA_PEM`、`VELA_SCHEMA=vela`，否则 `/readyz`
+  持续 503 并报 `relation "vela.durable_leases" does not exist`；创建 `runtime-1`、
+  egress policy、resume 并确认 `ACTOR_STATE_RUNNING`），再 control-plane（迁移会
+  探测该 Actor，缺少时报 `actor health returned 404`）。
+- **kubectl-ate**：`--context kind-substrate --token-file /root/.ate/token`；
+  admin 命令需要 `api.ate-system.svc` audience token（不是默认 audience）：
+  `umask 077; kubectl -n ate-system create token ate-client --duration 8760h
+  --audience api.ate-system.svc > /root/.ate/token`。生产不要使用共享
+  `ate-client` token，改用个人 token。
+- **AgentGateway/模型**：`VELA_MODEL_PROVIDER=agentgateway`、
+  `VELA_MODEL_ID=deepseek-v4.1-flash`（实测）；`gpt-6-astra` 目前上游返回 400
+  `reasoning effort minimal`（runtime 把 thinking off 映射为 minimal）。
+  `AGENTGATEWAY_API_KEY` 是密钥；ActorTemplate v1.1.0 的 `EnvVar` 只支持字面量
+  `value`（没有 `secretKeyRef`），应放在 600 文件/Secret 中并小心以字面量注入，
+  绝不打印或记日志。egress policy 含精确 SNI
+  `agentgateway-aii.datarangers-onpremise.volces.com`（443）与 runtime PG SNI
+  `pg-direct-tls.vela-runtime.svc.cluster.local`（5432）。
+- **密钥与重启**：本地 secrets/证书位于仓库外（`/root/workspace/vela-deploy/`、
+  `/root/.ate/token` 等；目录 700、文件 600），不要提交或打印任何值。主机
+  重启后 kind 集群不会自动恢复：需按同样配置重建集群 + CNI + registry 接线、
+  必要时重新预置 `/var/lib/ate/sandbox-asset-cache`、恢复本地 secrets，并按顺序
+  重新部署 Substrate/runtime/control-plane（仓库中没有自动恢复脚本）。
+- **镜像与 rollout**：Vela 镜像 mirror 为 `localhost:5001/vela/vela-control-plane:...`、
+  `vela-console`、`vela-runtime`、`vela-studio`；offline/vendor 镜像及 manifest digest
+  见 §1.1，Studio 按 `studio/deploy/kubernetes/README.md` 单独部署。
+  无 HPA：控制面副本数固定（api=2、relay=1、dispatcher=2、reconciler=1），
+  以 `rollout status` 等待滚动，API 有 `/healthz`/`/readyz` 探针；WorkerPool
+  容量按需手工扩 `replicas`。详细步骤见
+  `control-plane/deploy/kubernetes/README.md` 与
+  `runtime/deploy/substrate/README.md`。
+
+---
+
 ## 1. 拓扑与部署顺序
 
 ```text
@@ -36,8 +114,7 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
                                                                   metrics :9090
                                                                        ▲
                                           Prometheus (vela-monitoring) ─┘
-                                          scrape api :8080 (Service)
-                                          scrape workers :9090 (pod SD)
+                                          scrape api/workers :9090 (pod SD)
 ```
 
 与 console 的契约（由 console 清单/并行分支提供，本分支不修改）：
@@ -57,8 +134,10 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
    `control-plane/deploy/kubernetes/README.md`）；生成本地 registry 镜像
    （见 §1.1）。
 2. **Control plane**：apply `control-plane.yaml`，执行迁移 Job
-   `control-plane/deploy/kubernetes/migrate.yaml`（schema v11），确认
-   `postgres`、`redis`、`control-plane-*` 就绪。
+   `control-plane/deploy/kubernetes/migrate.yaml`（schema **v21**；manifest 中
+   Job 名当前仍为 `control-plane-migrate-v12`），确认 `postgres`、`redis`、
+   `control-plane-*` 就绪。迁移前需 runtime 侧已就绪且 `runtime-1` 为
+   `ACTOR_STATE_RUNNING`（见 §0，否则报 `actor health returned 404`）。
 3. **Console**：apply console 清单（Deployment/Service console + 其
    NetworkPolicy + 镜像，由 console 分支/主 agent 提供），确认
    `kubectl -n vela-control-plane get svc console` 存在且 `console` pod
@@ -79,23 +158,32 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 
 ### 1.1 镜像准备（主 agent / 服务器本地 registry `localhost:5001`）
 
+- Vela 镜像由 CI 构建推 ghcr 后 mirror 到本地 registry：
+  `localhost:5001/vela/vela-control-plane:<tag>`、
+  `localhost:5001/vela/vela-console:<tag>`、
+  `localhost:5001/vela/vela-runtime:<tag>`、
+  `localhost:5001/vela/vela-studio:<tag>`；control-plane/console 通过
+  `deploy-all.sh` 的 `--control-plane-image` / `--console-image` 传入，
+  runtime 镜像用于 ActorTemplate 与 runtime 迁移 Job，Studio 按
+  `studio/deploy/kubernetes/README.md` 单独部署。仓库 manifest 里的 ghcr
+  digest 是 CI 默认值，lab 不直接改 manifest，而是传本地引用。若从其他主机
+  mirror，可在 SSH 隧道到 `127.0.0.1:5001` 后用
+  `skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false`。
+  console 镜像由 `.github/workflows/ci.yml` 的 OCI images matrix `console`
+  构建，推送 `sha-*`/分支/`latest` tag；Studio 镜像由同一 matrix 的 `studio`
+  条目构建并推 `ghcr.io/ai-hermes/vela-studio`，mirror 为
+  `localhost:5001/vela/vela-studio:ghcr-<sha>` 后按
+  `studio/deploy/kubernetes/README.md` 设置 `deployment/studio` 镜像。
 - `gateway.yaml` 使用 `localhost:5001/vendor/nginx:1.27-alpine`
   （`imagePullPolicy: IfNotPresent`）。将 Docker Hub 的 `nginx:1.27-alpine`
-  镜像到服务器 registry 并打此 tag（`skopeo copy` 或 `docker pull/tag/push`
-  均可）。
+  镜像到服务器 registry 并打此 tag。
 - `monitoring.yaml` 直接复用服务器已有 vendor Prometheus digest：
   `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
-  （与 `otel-system` vendor Prometheus 相同；若服务器 registry 尚无该 digest，
-  可从现有集群/registry 镜像或 `skopeo copy` 补入）。
-- control-plane / runtime / console 镜像由 CI 构建并推送到 ghcr：
-  - console 镜像：`ghcr.io/<owner>/vela-console`（`ci.yml` 的 OCI images
-    matrix 已包含 `console`；PR 仅 build，不登录/不 push；`main` 与手动
-    `workflow_dispatch` 推送 `sha-*`、`main`、`latest` tag，并输出 digest 到
-    job summary）。
-  - 服务器 lab 使用前将 ghcr 镜像 mirror 到本地 registry，例如
-    `localhost:5001/vela/vela-control-plane:ghcr-<sha>`、
-    `localhost:5001/vela/vela-console:ghcr-<sha>`；具体 mirror 由主 agent/
-    镜像准备步骤完成。
+  （与 `otel-system` vendor Prometheus 相同）。
+- offline/vendor 依赖保留 manifest 中的精确 digest：
+  `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`、
+  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`、
+  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`。
 - `deploy-all.sh` 通过 `--control-plane-image` / `--console-image` /
   `--gateway-image` / `--prometheus-image`（或同名/对应环境变量）接收镜像引用，
   不硬编码 ghcr digest；默认 gateway/prometheus 使用上述本地 registry 镜像。
@@ -150,8 +238,9 @@ control-plane/deploy/scripts/deploy-all.sh \
    control-plane 应用 Deployment**，不会覆盖线上 routing profiles/bootstrap，也不会
    触碰 `control-plane-secrets`/`pg-tls`。
 3. **Migration Job**：删除旧 Job 后从 `migrate.yaml` 渲染（镜像替换为
-   `--control-plane-image`）并 apply `control-plane-migrate-v11`，等待完成并打印日志；
-   失败/超时会带日志尾部并退出非 0。**先迁移再滚动应用 Deployment**。
+   `--control-plane-image`）并 apply `control-plane-migrate-v12`（当前 manifest
+   中的 Job 名，schema v21），等待完成并打印日志；失败/超时会带日志尾部并
+   退出非 0。**先迁移再滚动应用 Deployment**。
 4. **Control-plane rollout**：从 `control-plane.yaml` 渲染四个应用 Deployment
    （镜像替换为 `--control-plane-image`）并 `set image` + `rollout status`。
 5. **Console**：渲染并 apply `console/deploy/kubernetes/console.yaml`（仅
@@ -345,10 +434,12 @@ kubectl --context kind-substrate -n vela-monitoring get pods,pvc,svc
 - Prometheus 位于独立 namespace `vela-monitoring`（ServiceAccount
   `prometheus` + ClusterRole/ClusterRoleBinding 仅 `pods/services/endpoints`
   的 get/list/watch，用于 pod SD）。
-- 配置：`vela-api` 抓取 `control-plane.vela-control-plane.svc.cluster.local:8080`
-  的 `/metrics`；`vela-workers` 用 pod SD（namespace `vela-control-plane`，
-  label `app=vela-control-plane` 且 `component in dispatcher|reconciler|relay`，
-  port 9090）抓取 workers；另抓 Prometheus 自身。
+- 配置：`vela-api` 与 `vela-workers` 都用 pod SD（namespace
+  `vela-control-plane`，label `app=vela-control-plane`，port 9090）抓取：
+  `vela-api` 选 `component=api`，`vela-workers` 选
+  `component in dispatcher|reconciler|relay`；API 主端口 8080 在启用专用
+  metrics listener 后对 `/metrics` 返回 404，因此也必须抓 9090。另抓
+  Prometheus 自身。
 - 数据保存在 PVC `prometheus-data`（5Gi，集群默认 local-path），保留 15d；
   Pod 以 uid 65534（nobody）+ `fsGroup: 65534` 运行，只读根文件系统，
   `/prometheus` 与 `/tmp` 可写。
@@ -364,7 +455,7 @@ NetworkPolicy 收紧：
 - `vela-monitoring` 自带 `default-deny` + `allow-dns` +
   `allow-prometheus-ingress`（9090，lab 允许 0.0.0.0/0 便于 port-forward/UI，
   生产应限制来源）+ `allow-prometheus-egress`（DNS + 到 `vela-control-plane`
-  中 `app=vela-control-plane` 的 8080/9090 + 自身 9090）。
+  中 `app=vela-control-plane` 的 9090 + 自身 9090；API 的 8080 不抓取）。
 - 如果监控 UI 打不开或 target down，先确认 `control-plane.yaml` 的 netpol
   更新已 apply（`kubectl -n vela-control-plane get networkpolicy allow-api -o yaml`
   应看到 `vela-monitoring` namespaceSelector）。
@@ -499,7 +590,7 @@ control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
    --exit-on-error` 恢复进临时库；
 3. 执行 sanity 查询并打印：
    - `SELECT COALESCE(max(version),0) FROM vela.schema_migrations;`
-     （当前应为 **11**）；
+     （当前应为 **21**）；
    - `vela.agents`、`vela.agent_requests` 计数；
    - 可选 `vela.tenants`、`vela.aggregate_bindings`、`vela.console_sessions`
      计数（旧 schema 不存在时显示 `n/a`）；
@@ -757,7 +848,7 @@ for l in sys.stdin:
 | **Quota exceeded**（per-agent aggregate 上限） | 告警 `VelaProvisionQuotaExceeded`；`vela_provision_total{outcome="quota"}`；503 `reason=quota_exceeded` | `audit_event=aggregate.quota_exceeded`，`audit_result=denied`，字段 `max_aggregates_per_agent`/`reason` | 确认该租户/Agent 的 aggregate 数量是否合理；可通过 admin API retire/reset 空闲 aggregate（`POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire|reset`）；或提高 `control-plane-config` 的 `CONTROL_DEDICATED_MAX_AGGREGATES_PER_AGENT` 后滚动重启 API/reconciler（注意 env 来自 ConfigMap，需重启 Pod） |
 | **Actor lost / UID drift** | 告警 `VelaActorLost`；`vela_aggregate_lost_total{reason="not_found"|"uid_drift"}`；旧 binding 的 queued/admitted 请求失败（reason `actor_lost` / `actor_uid_drift`） | `audit_event=aggregate.actor_lost` / `aggregate.uid_drift`，`audit_result=failure`，字段 `tenant_id`/`agent_id`/`aggregate_id`/`actor_name`/`binding_id`/`reason` | 确认 ate-api 中 Actor 是否存在/UID 是否变化（`kubectl-ate ... get actor <name> -a vela-runtime`）；reconciler 已把 binding 标 failed，后续自动重试会用**同名**重建 Actor（复用 pi-durable harness 状态）并生成新 binding；若 Actor 被外部重建/删除导致 UID 变化，按既有流程等待重建并让客户端重试；如 harness 状态脏需要干净 harness，使用 admin `reset`（generation+1、新 actor 名）而非手工删库；反复发生需排查 WorkerPool/ate-api 稳定性 |
 | **Dispatch failures / deferred** | 告警 `VelaDispatchFailures`/`VelaDispatchDeferred`；`vela_dispatch_failures_total{reason}`、`vela_dispatch_deferred_total{reason}`（`resolve`/`ready`/`admission`/`resume`/`other`）；请求 `lastError` 最终 `dispatch failed after N attempts...` | dispatcher 日志（含 tenant/request/binding 相关错误摘要，不含 payload）；API 审计可能见 agent/auth 错误 | 按 reason 排查：`resolve` 查绑定/路由/profile；`ready`/`admission` 查 Actor 健康与 ate-api 可达性（`kubectl -n ate-system get pods`、`kubectl-ate get actor`）；`resume` 查 suspended aggregate 与容量；`other` 查 DB/持久化。检查 Redis 流与 dispatcher 日志；必要时重启异常 dispatcher Pod；等待 backoff 自动重试，超过 `CONTROL_DISPATCH_MAX_ATTEMPTS` 的请求需客户端重新发起 |
-| **Target down（监控抓取失败）** | 告警 `VelaTargetDown`；`up{job=~"vela-api|vela-workers"} == 0` | Prometheus 日志；Pod 状态/事件 | 检查 target pod 是否 Running/Ready、`/metrics` 是否可访问（`kubectl port-forward` 或 job 配置）；确认 `CONTROL_METRICS_ENABLED` 非 false、`CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`、容器端口 9090；确认 `control-plane.yaml` 的 9090 NetworkPolicy 已改为允许 `vela-monitoring`（apply 最新清单）；确认 Prometheus ClusterRole 可 list/watch pods、ServiceAccount 绑定正确；API job 静态 target 检查 `control-plane` Service endpoints |
+| **Target down（监控抓取失败）** | 告警 `VelaTargetDown`；`up{job=~"vela-api|vela-workers"} == 0` | Prometheus 日志；Pod 状态/事件 | 检查 target pod 是否 Running/Ready、`/metrics` 是否可访问（`kubectl port-forward` 或 job 配置）；确认 `CONTROL_METRICS_ENABLED` 非 false、`CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`、容器端口 9090；确认 `control-plane.yaml` 的 9090 NetworkPolicy 已改为允许 `vela-monitoring`（apply 最新清单）；确认 Prometheus ClusterRole 可 list/watch pods、ServiceAccount 绑定正确；`vela-api`/`vela-workers` 都是 pod SD，检查 pod label 与 9090 容器端口（不是 Service 静态 target） |
 | **HTTP 5xx 比例高** | 告警 `VelaHTTP5xxRate`；`vela_http_requests_total{status=~"5.."}` / 总请求 | API 日志（JSON）、审计 `auth.denied`（401 不计入 5xx）；503 多来自 provisioning capacity/quota | 检查 control-plane-api Pod 状态、PostgreSQL/Redis 连接、`/readyz`；看 4xx/5xx 按 route 分布（Grafana/`/metrics`）；若集中在 provisioning，按 capacity/quota 处理；确认不是配置/迁移版本不匹配 |
 | **Suspend / Egress / Delete / Reset 失败** | `VelaAggregateSuspendFailed`、`VelaEgressUpdateFailed`、`VelaAggregateDeleteFailed`、`VelaAggregateResetFailed`；对应 `vela_aggregate_*_total{outcome="failed"}`（busy 是正常跳过，不告警） | `audit_event=aggregate.suspend` / `aggregate.egress_update` / `aggregate.delete` / `aggregate.reset`，`audit_result=success|busy|failed`，带 `error` 摘要 | `suspend/egress` 失败下轮 reconciler 会重试；`delete` 失败会保持 `deleting` 由下一 tick 补偿（查 ate-api 可达性与 `DeleteActor` 错误）；`reset` 失败检查 409（有 in-flight 请求）或 ate-api。确认 ate-api `PermissionDenied` 时检查 `vela-runtime` atespace 的 AccessPolicy 是否仍授予 control-plane Pod identity `editor` |
 | **TLS / Secure cookie / 网关 502/404** | `VelaHTTP5xxRate` 不适用；直接 curl/port-forward 验证 | gateway/console nginx 日志 | 检查 `vela-tls` Secret 存在且类型/keys 正确、gateway Pod Ready、gateway 能解析并连接 console（console Service 存在、label `app: console`、console NetworkPolicy 允许 `app: gateway` 80）；确认访问的是 HTTPS，`X-Forwarded-Proto: https` 到达 control-plane；证书过期用 §2.3 轮换；确认 console 的 `/api/` 代理正常 |

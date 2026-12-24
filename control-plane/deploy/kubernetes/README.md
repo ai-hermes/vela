@@ -1,8 +1,61 @@
 # Substrate lab deployment
 
-Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
+Scope: lab host `vela-01`, context `kind-substrate`, dedicated namespace
 `vela-control-plane`, Actor atespace `vela-runtime`. Never target
 `ax-demo`, ambient databases, or business workloads.
+
+## Lab environment checklist (verified 2026-12-23)
+
+Full host/kind/Substrate/registry commands are in
+`runtime/deploy/substrate/README.md`. Control-plane-relevant facts:
+
+- Host `vela-01`, Debian 12 root, kernel **6.12.95** from `bookworm-backports`
+  (Substrate v1.1.0 needs Linux >= 6.7 / >= 6.6.23 for overlayfs `lowerdir+`;
+  6.1 fails at Actor rootfs compose with `invalid argument`). Docker
+  (`docker.io`), kind **v0.32.0**, kubectl, `kubectl-ate` from Substrate v1.1.0
+  (`go build -mod=vendor -o /usr/local/bin/kubectl-ate ./cmd/kubectl-ate`),
+  local registry `kind-registry` on `127.0.0.1:5001` (`registry:3`).
+- Kind cluster `substrate` / context `kind-substrate`: feature gates
+  `ClusterTrustBundle`, `ClusterTrustBundleProjection`,
+  `PodCertificateRequest`; runtimeConfig `certificates.k8s.io/v1beta1: "true"`;
+  `disableDefaultCNI: true`, `podSubnet 10.244.0.0/16`,
+  `serviceSubnet 10.96.0.0/12`; extraMounts host `/var/lib/ate` -> node
+  `/var/lib/ate`; Calico v3.31.0 VXLAN with
+  `CALICO_IPV4POOL_CIDR=10.244.0.0/16`, IPIP Never, VXLAN
+  Always; node containerd `certs.d` maps `localhost:5001` ->
+  `http://kind-registry:5000` and mirrors `docker.io`; Docker Hub may be
+  unreachable, so mirror ghcr with `skopeo copy --override-os linux
+  --override-arch amd64 --dest-tls-verify=false` (SSH tunnel to `127.0.0.1:5001`
+  if needed). Substrate v1.1.0 images are under
+  `localhost:5001/agent-substrate/substrate/*:v1.1.0`; gVisor asset
+  (`gs://gvisor/releases/release/20261207.3/x86_64/gvisor.tar.zstd`) cache can
+  be preseeded at
+  `/var/lib/ate/sandbox-asset-cache/entries/<sha256("sha256:<asset-sha>")>/data`
+  (+ `meta.json`), then verify workers Ready.
+- Runtime ordering: apply runtime PG/WorkerPool/ActorTemplates, run the runtime
+  schema migration one-off Job (`node /app/dist/migrate.js`,
+  `VELA_DATABASE_URL`/`VELA_PG_DIRECT_TLS=1`/`VELA_PG_CA_PEM`/`VELA_SCHEMA=vela`;
+  otherwise `/readyz` 503 `relation "vela.durable_leases" does not exist`), then
+  create `runtime-1` + egress policy, resume and verify `ACTOR_STATE_RUNNING`
+  **before** control-plane migration (absent -> `actor health returned 404`).
+- AgentGateway: `VELA_MODEL_PROVIDER=agentgateway`,
+  `VELA_MODEL_ID=deepseek-v4.1-flash` (verified; `gpt-6-astra` fails upstream
+  400 `reasoning effort minimal`). `AGENTGATEWAY_API_KEY` is a secret;
+  ActorTemplate v1.1.0 `EnvVar` supports only literal `value` (no
+  `secretKeyRef`), so keep it in a 600 file/Secret and inject literally without
+  printing/logging. Egress SNI:
+  `agentgateway-aii.datarangers-onpremise.volces.com:443` and
+  `pg-direct-tls.vela-runtime.svc.cluster.local:5432`.
+- Secrets/certs stay outside the repo (`/root/workspace/vela-deploy/`, token
+  files like `/root/.ate/token`; dirs 700/files 600); never print/commit. Kind
+  clusters are not auto-restored after reboot: recreate cluster/CNI/registry
+  wiring, re-seed the gVisor cache if needed, restore secrets, and redeploy
+  Substrate -> runtime -> control plane (no automated script in repo).
+- `kubectl-ate`: `--context kind-substrate --token-file /root/.ate/token`;
+  admin commands need an `api.ate-system.svc` audience token (`kubectl -n
+  ate-system create token ate-client --duration 8760h --audience
+  api.ate-system.svc`), not the default audience; do not use shared `ate-client`
+  in production.
 
 ## Prerequisites
 
@@ -24,9 +77,22 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
   WorkerPool NetworkPolicy depends on the same enforcement.
 - `PodCertificateRequest`, `ClusterTrustBundle` and
   `ClusterTrustBundleProjection` enabled.
-- The images are pinned to `ghcr.io/ai-hermes/vela-control-plane` by digest;
-  update both `control-plane.yaml` and `migrate.yaml` from the same job's step
-  summary when deploying a new revision.
+- **Lab images**: Vela images (`vela-control-plane`, `vela-console`,
+  `vela-runtime`, `vela-studio`) are mirrored into the local registry
+  (`localhost:5001/vela/vela-control-plane:<tag>`,
+  `localhost:5001/vela/vela-console:<tag>`,
+  `localhost:5001/vela/vela-runtime:<tag>`,
+  `localhost:5001/vela/vela-studio:<tag>`). Control-plane/console refs are
+  passed to `deploy-all.sh` (`--control-plane-image`, `--console-image`); the
+  runtime ref is used in ActorTemplates and the runtime migration Job; Studio
+  is deployed separately per `studio/deploy/kubernetes/README.md`.
+  Offline/vendor images keep their manifest digests: `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
+  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`,
+  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
+  `localhost:5001/vendor/nginx:1.27-alpine`,
+  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
+  Repository manifests still carry ghcr digest defaults; lab deploys pass the
+  mirrored image refs through `deploy-all.sh` rather than editing manifests.
 
 ## Workloads
 
@@ -36,18 +102,14 @@ Scope: `aiinsight-cubesandbox`, context `kind-substrate`, dedicated namespace
 - `control-plane-reconciler`: 1 replica, per-binding Actor results → PG
 - `postgres` and `redis`: 1 replica each, dedicated PVCs
 
-Control-plane components use a non-root, read-only-root image pinned by digest.
-They **do not migrate on startup**: the schema must already be at the version
-the binary expects (currently **v11**: v11 adds dedicated actors phase 3
-`aggregate_bindings.generation` and relaxes `actor_bindings` unique constraints
-for immutable history while preserving registration conflict semantics; v10
-adds `vela.console_sessions` for server-side browser console sessions; v9 adds
-dedicated actors phase 2 `retry_count`, `next_retry_at`,
-`egress_template_hash`, `suspended_at` plus failed-retry/provisioning-lease
-partial indexes; v8 adds `agents.isolation_policy`,
-`actor_bindings.aggregate_id` + partial unique indexes, and
-`aggregate_bindings`).
-Run the migration Job `control-plane-migrate-v12` from `migrate.yaml`.
+Control-plane components use a non-root, read-only-root image. They **do not
+migrate on startup**: the schema must already be at the version the binary
+expects (currently **v21**, see `control-plane/migrations/embed.go`
+`Version = 21` and `021_subagent_budget.sql`; earlier v9–v11 added dedicated
+actors phase 2/3, v10 added `vela.console_sessions`). Run the migration Job
+from `migrate.yaml`; its manifest name is currently
+`control-plane-migrate-v12` (historical name; `deploy-all.sh` reads the Job
+name from the manifest).
 
 ### Console sessions and proxy TLS
 
@@ -148,11 +210,15 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
     `CONTROL_ATE_API_ADDR`; TLS ServerName defaults to
     `CONTROL_ATE_API_SERVER_NAME=api.ate-system.svc`, dialed as
     `dns:///api.ate-system.svc:443` with `round_robin`);
-  - `actorTemplate`: `runtime-v13`, the legacy/pi ActorTemplate used for
-    lazily created per-aggregate Actors (fallback for `pi-durable`);
-  - `adapterTemplates`: `{"pi-durable":"runtime-v13","openai-agents":"runtime-openai-v1"}`,
-    the ActorTemplate per harness adapter selected by an Agent's
-    `harnessAdapter` (template names are environment-configurable);
+  - `actorTemplate`: the ActorTemplate used for lazily created per-aggregate
+    Actors (fallback for `pi-durable`). Set this to the template actually
+    installed in `vela-runtime` (the example
+    `runtime/deploy/substrate/actor-template.json` is named `runtime`);
+  - `adapterTemplates`: map of harness adapter to ActorTemplate name selected
+    by an Agent's `harnessAdapter` (template names are
+    environment-configurable). The repo manifest's `runtime-v13` /
+    `runtime-openai-v1` values are stale examples; update the live ConfigMap
+    to match the templates created on the cluster;
   - `egressRules`: the per-Actor EgressPolicy template, two `tlsPassthrough`
     rules — PostgreSQL 5432 exact SNI
     `pg-direct-tls.vela-runtime.svc.cluster.local` and LLM host 443 exact
@@ -161,16 +227,36 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
   and the `runtime-1` Agent from the authenticated Actor probe. It does not
   carry or import any API key.
 
+`deploy-all.sh` intentionally filters `control-plane-routing` out of the
+manifest apply and never overwrites it. Create it manually before the first
+deploy (or update it out of band), e.g.:
+
+```bash
+kubectl --context kind-substrate -n vela-control-plane create configmap control-plane-routing \
+  --from-file=profiles.json=/path/to/profiles.json \
+  --from-file=bootstrap.json=/path/to/bootstrap.json
+```
+
+Use the shape in `control-plane.yaml` as the template, but set
+`actorTemplate`/`adapterTemplates` to the ActorTemplate names installed in
+`vela-runtime`. Never run `kubectl apply -f control-plane.yaml` wholesale on an
+initialized cluster (it would overwrite live routing data).
+
 ## Dedicated actors prerequisites
 
 1. **Namespace label** — `vela-control-plane` must have
    `ate.dev/api-access: "true"` (included in `control-plane.yaml`; verify with
    `kubectl get ns vela-control-plane --show-labels`).
 2. **atespace AccessPolicy** — grant the control plane's Pod identity `editor`
-   on atespace `vela-runtime` (run with a personal token, see note below):
+   on atespace `vela-runtime`. Admin `kubectl-ate` commands require a token
+   with the `api.ate-system.svc` audience:
 
    ```bash
-   kubectl-ate --context kind-substrate --token-file "$HOME/.ate/token" \
+   umask 077
+   mkdir -p /root/.ate
+   kubectl --context kind-substrate -n ate-system create token ate-client \
+     --duration 8760h --audience api.ate-system.svc > /root/.ate/token
+   kubectl-ate --context kind-substrate --token-file /root/.ate/token \
      create access-policy -a vela-runtime -f - <<'EOF'
    members:
      - user:spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
@@ -183,9 +269,13 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
    and revocable. The `--context` is the lab context (`kind-substrate`).
 3. **profiles.json** — the `substrate` profile carries `ateApiAddr`,
    `actorTemplate`, `adapterTemplates`, and `egressRules` (see above); keep
-   `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`.
-4. **Schema v12** — run the `control-plane-migrate-v12` Job from `migrate.yaml`
-   before starting the control-plane deployments.
+   `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`
+   and template names aligned with the ActorTemplates installed in
+   `vela-runtime`.
+4. **Schema v21 / runtime actor ready** — run the runtime schema migration
+   and resume `runtime-1` first (`runtime/deploy/substrate/README.md`), then
+   run the migration Job from `migrate.yaml` (currently
+   `control-plane-migrate-v12`) before starting the control-plane deployments.
 5. **Capacity** — one 1000m worker holds one Actor, so dedicated Actor count =
    active aggregate count (plus Agent-level Actors). Scale the workerpool
    `replicas` to the expected active aggregates:
@@ -197,11 +287,25 @@ kubectl -n vela-control-plane patch secret control-plane-secrets \
 
 ## Fresh deployment
 
-1. Provision the namespace, dedicated PG/Redis, Secrets, and ConfigMaps.
-2. Keep the four control-plane deployments at 0 replicas and run the migration
-   Job (`migrate.yaml`, `control-plane-migrate-v12`). It registers the bootstrap
+1. Install Substrate v1.1.0 and prepare the runtime side per
+   `runtime/deploy/substrate/README.md`: create `vela-runtime` + atespace +
+   AccessPolicy, runtime `pg-tls`/`pg-auth` secrets, runtime PostgreSQL,
+   WorkerPool (local registry `workerImage`), ActorTemplates, run the runtime
+   schema migration one-off Job, then create `runtime-1`, its egress policy,
+   resume and verify `ACTOR_STATE_RUNNING`. The control-plane migration probes
+   this Actor; if it is absent migration fails with
+   `actor health returned 404`.
+2. Provision namespace `vela-control-plane` (label
+   `ate.dev/api-access: "true"`), dedicated PG/Redis, `pg-tls` (separate
+   namespace-scoped cert), Secrets `control-plane-secrets` (`pg-password`,
+   `database-url`, `actor-token`, `admin-token`), and ConfigMap
+   `control-plane-routing` (`profiles.json` + `bootstrap.json`, created
+   manually). Keep the four control-plane deployments at 0 replicas until the
+   migration Job from `migrate.yaml` (currently
+   `control-plane-migrate-v12`, schema v21) succeeds. It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
-   transaction.
+   transaction. `deploy-all.sh` performs this base → migration → apps order
+   automatically.
 3. Issue a tenant API key through the admin API
    (`POST /admin/v1/tenants/vela/api-keys`, plaintext returned once), then
    start the four deployments.
@@ -330,7 +434,7 @@ ConfigMap or deployment env:
   structured `capacity_exhausted` logs with tenant/agent/aggregate/actor_name
   and keeps `last_error`; no external metrics system is used.
 
-Phase 3 controls (schema v11; defaults are sufficient for the lab, override via
+Phase 3 controls (introduced in schema v11; defaults are sufficient for the lab, override via
 `control-plane-config` ConfigMap or deployment env — note
 `control-plane.yaml` is intentionally unchanged in this branch, add the env key
 to the ConfigMap before enabling):
@@ -496,9 +600,10 @@ Deployment order:
    `control-plane-routing`, every `Secret`, and the four control-plane app
    Deployments before apply. Existing `control-plane-config` is applied from the
    repo template (metrics/rate-limit env).
-3. **Migration Job** (`migrate.yaml`, `control-plane-migrate-v12`): old Job is
-   deleted, the manifest is rendered with `--control-plane-image`, applied, and
-   waited on with logs printed (non-zero on failure/timeout).
+3. **Migration Job** (`migrate.yaml`, currently named
+   `control-plane-migrate-v12`; schema v21): old Job is deleted, the manifest
+   is rendered with `--control-plane-image`, applied, and waited on with logs
+   printed (non-zero on failure/timeout).
 4. **Control-plane rollout**: the four app Deployments are rendered from
    `control-plane.yaml` with `--control-plane-image`, applied, `kubectl set
    image` is run, and each `rollout status` is awaited. Migration always runs
@@ -514,6 +619,11 @@ Deployment order:
    stack (manifest includes its own namespace) with `--prometheus-image`, waits
    for `deployment/prometheus`.
 8. Prints rollout summary, current images, pods and next verification steps.
+
+There is no HPA in the lab manifests: control-plane replica counts are fixed
+(api=2, relay=1, dispatcher=2, reconciler=1), rollouts are awaited with
+`kubectl rollout status`, and the API exposes `/healthz`/`/readyz` probes.
+Scale the runtime WorkerPool `replicas` manually for capacity changes.
 
 Safety invariants:
 
@@ -568,23 +678,45 @@ GC + blob GC, and failure playbook).
 
 ## Image preparation
 
-- `gateway.yaml` expects `localhost:5001/vendor/nginx:1.27-alpine` (retag/mirror
-  upstream `nginx:1.27-alpine` into the server's local registry with
-  `skopeo`/`docker save`+`load`/`push`).
-- `monitoring.yaml` uses the existing vendor Prometheus digest already on the
-  server registry: `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
+- Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`,
+  `vela-studio`) are built/pushed by CI to ghcr and mirrored into the lab
+  registry as `localhost:5001/vela/vela-control-plane:<tag>`,
+  `localhost:5001/vela/vela-console:<tag>`,
+  `localhost:5001/vela/vela-runtime:<tag>` and
+  `localhost:5001/vela/vela-studio:<tag>`. Pass control-plane/console refs to
+  `deploy-all.sh` (`--control-plane-image`, `--console-image`); use the runtime
+  ref in ActorTemplates and the runtime migration Job; deploy Studio separately
+  per `studio/deploy/kubernetes/README.md`. The ghcr digest
+  references in the repository manifests are CI defaults; the lab deploys with
+  local refs rather than editing manifests. If mirroring from another host,
+  use `skopeo copy --override-os linux --override-arch amd64
+  --dest-tls-verify=false` through an SSH tunnel to `127.0.0.1:5001`.
+- `gateway.yaml` expects `localhost:5001/vendor/nginx:1.27-alpine` (mirror
+  upstream `nginx:1.27-alpine` into the local registry). `monitoring.yaml`
+  uses the existing vendor Prometheus digest
+  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
+- Offline/vendor dependencies keep their manifest digests:
+  `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
+  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`,
+  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`.
 - Console image is built and pushed by CI (`.github/workflows/ci.yml` OCI
   images matrix entry `console`, Dockerfile `console/Dockerfile`, context
   `console`) to `ghcr.io/<owner>/vela-console`: pull requests only build; `main`
-  and manual runs push `sha-*`, branch, and `latest` tags. For the lab mirror
-  it to `localhost:5001/vela/vela-console:ghcr-<sha>` and pass it through
+  and manual runs push `sha-*`, branch, and `latest` tags. Mirror it to
+  `localhost:5001/vela/vela-console:ghcr-<sha>` and pass it through
   `--console-image`/`CONSOLE_IMAGE`. `console/deploy/kubernetes/console.yaml`
   keeps `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
   `deploy-all.sh` overrides it when deploying.
-- Control-plane/runtime images remain pinned as described above; re-pin
-  `control-plane.yaml` and `migrate.yaml` together when deploying a new
-  revision, or pass the mirrored image to `deploy-all.sh` (which renders both
-  manifests with `--control-plane-image`).
+- Studio image is built and pushed by CI (`.github/workflows/ci.yml` OCI
+  images matrix entry `studio`, Dockerfile `studio/Dockerfile`, context
+  `studio`) to `ghcr.io/ai-hermes/vela-studio`: pull requests only build; `main`
+  and manual runs push `sha-*`, branch, and `latest` tags. Mirror it to
+  `localhost:5001/vela/vela-studio:ghcr-<sha>` and deploy it separately per
+  `studio/deploy/kubernetes/README.md`: `kubectl --context kind-substrate -n
+  vela-studio set image deployment/studio
+  studio=localhost:5001/vela/vela-studio:ghcr-<sha>`.
+  `studio/deploy/kubernetes/studio.yaml` keeps
+  `ghcr.io/ai-hermes/vela-studio:main` as the placeholder default.
 
 ## Cleanup (manual)
 
@@ -595,7 +727,8 @@ cleanup without the API, confirm no in-flight requests, then delete the Actor
 and mark the binding retired:
 
 ```bash
-kubectl-ate --context kind-substrate delete actor <actor-name> -a vela-runtime
+kubectl-ate --context kind-substrate --token-file /root/.ate/token \
+  delete actor <actor-name> -a vela-runtime
 ```
 
 and update `vela.aggregate_bindings.state` to `retired` (keep
@@ -609,14 +742,16 @@ retrying forever.
 
 ## Updating a release
 
-1. Let CI build and push the new image, then pin its digest in both
-   `control-plane.yaml` and `migrate.yaml` (or pass the mirrored image to
-   `control-plane/deploy/scripts/deploy-all.sh --control-plane-image ...`,
-   which re-runs the migration Job and rolls the control-plane Deployments in
-   the safe order).
-2. Scale the four deployments to 0, run the migration Job (`migrate.yaml`,
-   currently `control-plane-migrate-v12`) with the new image, and verify the
-   schema version before starting them again.
+1. Let CI build and push the new image, mirror it into the local registry, and
+   pass the mirrored ref to
+   `control-plane/deploy/scripts/deploy-all.sh --control-plane-image ...`
+   (or update the manifests if you are not using the script). `deploy-all.sh`
+   re-runs the migration Job and rolls the control-plane Deployments in the
+   safe order.
+2. If migrating manually, scale the four deployments to 0, run the migration
+   Job from `migrate.yaml` (currently named `control-plane-migrate-v12`) with
+   the new image, verify schema version **21** (or the version the new binary
+   expects), then start them again.
 3. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is
    suspended; see `runtime/deploy/substrate/README.md` for the Actor UID

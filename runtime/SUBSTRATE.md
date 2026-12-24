@@ -1,13 +1,21 @@
 # Substrate real-cluster integration
 
 Verified on 2026-12-16, Asia/Shanghai; re-verified on Substrate v1.1.0 on
-2026-12-17.
+2026-12-17; lab setup re-verified on vela-01 on 2026-12-23.
 
 ## Environment
 
-- Host: `aiinsight-cubesandbox`
+- Host: `vela-01`, Debian 12, root; kernel **6.12.95** from `bookworm-backports`
+  (Substrate v1.1.0 needs Linux >= 6.7 / >= 6.6.23 for overlayfs `lowerdir+`;
+  6.1 fails at Actor rootfs compose with `invalid argument`)
 - Kind cluster: `substrate`
 - kubectl context: `kind-substrate`
+- Tools: Docker (`docker.io`), kind v0.32.0, kubectl, `kubectl-ate` built from
+  Substrate v1.1.0 source (`go build -mod=vendor -o /usr/local/bin/kubectl-ate
+  ./cmd/kubectl-ate`); local registry `kind-registry` on `127.0.0.1:5001`
+  (`registry:3`)
+- Kind node mounts host `/var/lib/ate` at `/var/lib/ate` so Actor
+  rootfs/overlayfs lives on real ext4, not the node overlay
 - Substrate: **v1.1.0** (release `16a64bf`; the earlier verification used the
   `b5c09f0` snapshot, see "Retired patches" below)
 - CNI: Calico v3.31.0 (VXLAN), because kindnet does not enforce NetworkPolicy
@@ -16,9 +24,31 @@ Verified on 2026-12-16, Asia/Shanghai; re-verified on Substrate v1.1.0 on
 - sandbox class: gVisor
 
 Install: see `deploy/substrate/README.md`. On kind the cluster must be created
-with `disableDefaultCNI: true` and a CNI that enforces NetworkPolicy, then
-`ate-setup deploy ate-system --kind --context kind-substrate` with
-`--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane`.
+with `disableDefaultCNI: true`, `podSubnet: 10.244.0.0/16`,
+`serviceSubnet: 10.96.0.0/12`, the PodCertificateRequest/ClusterTrustBundle
+feature gates and a CNI that enforces NetworkPolicy, then:
+
+```bash
+go run -mod=vendor ./cmd/ate-setup deploy ate-system \
+  --kind --kind-cluster-name substrate --context kind-substrate \
+  --credential-provider='{"name":"k8s.io"}' \
+  --image-repo localhost:5001/agent-substrate/substrate --image-tag v1.1.0 \
+  --sandbox-classes=gvisor --rollout-timeout 5m \
+  --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/vela-control-plane/sa/vela-control-plane
+```
+
+Use `--kind-cluster-name substrate` (not the default `kind`) and
+`--rollout-timeout` (kebab-case). kubectl-ate admin commands need an
+`api.ate-system.svc` audience token via `--context kind-substrate --token-file
+/root/.ate/token`; do not use the shared `ate-client` token in production.
+GVisor asset: atelet normally fetches
+`gs://gvisor/releases/release/20261207.3/x86_64/gvisor.tar.zstd`; if GCS is slow
+or blocked, pre-seed `/var/lib/ate/sandbox-asset-cache/entries/<sha256("sha256:<asset-sha>")>/data`
+with the extracted release + `meta.json` and verify workers become Ready.
+Kind clusters are not restored automatically after a host reboot; recreate the
+cluster/CNI/registry wiring, re-seed the cache if needed, restore local secrets
+from their 600 files, and redeploy in order (no automated recovery script in
+this repository).
 
 `ax-demo` was neither modified nor depended on.
 
@@ -168,27 +198,31 @@ and multi-tenant DB role/RLS.
 
 ## AgentGateway integration readiness
 
-The runtime supports the pi-ai AgentGateway provider, but the real cluster has
-no injected key and no 443 egress yet, so only code and offline configuration
-were completed; real model calls are not claimed to pass.
+Re-verified on the lab (2026-12-23): `VELA_MODEL_PROVIDER=agentgateway` and
+`VELA_MODEL_ID=deepseek-v4.1-flash` complete real model requests, and the Actor
+egress policy carries exact SNI
+`agentgateway-aii.datarangers-onpremise.volces.com` on port 443.
 
-Enabling requires all of the following:
-
-1. Create/update a dedicated Secret in `vela-runtime` with key
-   `AGENTGATEWAY_API_KEY`; commands and verification output must never print
-   the value.
-2. The Actor runtime template injects `AGENTGATEWAY_API_KEY` via
-   `secretKeyRef` and sets `VELA_MODEL_PROVIDER=agentgateway`,
-   `VELA_MODEL_ID=<registered model>`.
-3. Add AgentGateway 443 egress for each Actor that uses real models; the
-   current policy is per-Actor and is not inherited from runtime-1.
-4. For existing Actors, call `/prepare-sleep` first, then update the template
-   and suspend/resume.
-5. Verify the model answer, PG durable admission, and resumption after
-   suspend/resume with a new requestId; do not use deterministic `length=N`
-   as real-model acceptance.
-
-The current gateway enforces passthrough on the exact SNI hostname, so an
-expansion to wildcard 443 is no longer forced by the platform; it must still
-be recorded as an experiment-level egress expansion and never claimed as
-production isolation.
+- `AGENTGATEWAY_API_KEY` is a secret. ActorTemplate v1.1.0 `EnvVar` supports
+  only a literal `value` (there is no `secretKeyRef`). Keep the key in a mode-
+  600 file or Kubernetes Secret out of band, inject it as a literal env value
+  carefully, and never print/log it or commit it to git.
+- Model env used in the lab: `VELA_MODEL_PROVIDER=agentgateway`,
+  `VELA_MODEL_ID=deepseek-v4.1-flash`. The runtime catalog default
+  `gpt-6-astra` currently fails upstream with HTTP 400
+  `reasoning effort minimal` (the runtime maps thinking `off` to `minimal`);
+  do not use it as the lab default.
+- Model verification: `/readyz` validates provider/model/key selection locally,
+  but an upstream model rejection only appears on the first model call. After
+  resume, submit a request and check a completed answer with
+  `answer.provider:"agentgateway"` and
+  `answer.model:"deepseek-v4.1-flash"`; do not use the deterministic
+  `length=N` echo result as real-model acceptance.
+- Each Actor needs its own EgressPolicy for the gateway host before first
+  resume; the control-plane profile `egressRules` and
+  `deploy/substrate/egress-policy.json` both carry the exact SNI rule (no
+  wildcard).
+- For existing Actors, call `/prepare-sleep` first, then create/update the
+  template (prefer `kubectl-ate update actor --template`, which preserves the
+  Actor UID) and suspend/resume; never recreate an Actor pinned to
+  `actor_bindings`.
