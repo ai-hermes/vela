@@ -54,8 +54,8 @@ The runtime always installs the full pi-durable tool set for real models — the
 - `codemode` (`createCodemodeExtension`), running model-written JavaScript in a QuickJS sandbox
   with a hard budget of 60 s and 256 MiB per script so a runaway script cannot pin the Actor.
 
-`powershell` and any MCP bridge are deliberately not installed: Linux Actors have no `pwsh`, and
-pi-durable ships no MCP extension.
+`powershell` is deliberately not installed (Linux Actors have no `pwsh`). A generic MCP bridge
+is available via `VELA_MCP_SERVERS`; see `### MCP bridge` below.
 
 Every harness — including the deterministic provider — gets an execution environment from
 `Harness.open({ env })`. Each conversation gets its own working directory:
@@ -101,6 +101,49 @@ runtime installs a separate, minimal registry whose only tool is `echo`: a pure,
 helper that returns `length=<code points>`. It drives the deterministic tool/progress tests. It
 is never part of the production registry, and the production coding tools are never installed
 for the deterministic model. The old `text_length` tool has been removed entirely.
+
+### MCP bridge (pi-durable, batch 5.4b)
+
+`VELA_MCP_SERVERS` is a JSON array of `{"name","url"}` objects that wires external
+Streamable HTTP MCP servers into the pi-durable tool registry (design:
+`docs/reference-samples.md` §3–§4). When unset or empty the runtime behaves exactly as before
+(no new capabilities; MCP tools are ordinary tools in `ToolCallRecord`).
+
+- Configuration is parsed and strictly validated at adapter construction (no network):
+  `https` URLs only, DNS-1123 `name` labels, ≤8 servers, unique names, no embedded URL
+  credentials. An invalid value fails startup cleanly. `VELA_MCP_TIMEOUT_MS` (optional) sets the
+  per-call timeout; defaults to 5000 ms and is capped at 60000 ms.
+- On `ready()` the registry loads each server's tools once (`tools/list`, cached) and exposes
+  them as `mcp_<server>_<tool>` — names are lowercased/normalized, and unsafe or colliding names
+  fail startup. Tool names are capped at 64 characters (the OpenAI/Anthropic tool-name limit): a
+  longer name fails startup with a clear error rather than being silently skipped, because a
+  silently dropped tool would reject the whole model request at provider validation.
+- Each client performs the MCP lifecycle handshake before its first `tools/list`: `initialize`
+  (offering protocol version `2025-06-18`) followed by `notifications/initialized`, capturing the
+  `Mcp-Session-Id` response header. Subsequent requests send that session id and the negotiated
+  `MCP-Protocol-Version`. A session that expired (HTTP 404) is re-initialized **once** and the
+  operation retried once — never a loop. Session ids are never logged.
+- Each `tools/call` sends `Authorization: Bearer vela-placeholder` (the egress gateway replaces
+  it with the gateway-signed Actor JWT) plus `X-Vela-Aggregate` resolved from the runtime's
+  durable conversation → aggregate mapping — never from model-supplied arguments. If that mapping
+  is missing the tool fails closed with a tool error instead of silently reading/writing the
+  shared `default` aggregate.
+- Responses are bounded (≤256 KiB, fail closed) and synchronous with a bounded timeout; a declared
+  `Content-Length` over the budget is rejected before any bytes are read, and a chunked stream is
+  consumed chunk-by-chunk and cancelled the moment it exceeds the budget. Failures become tool
+  error results (no automatic retry, no hang on `prepare-sleep`).
+- Loaded MCP tools are wrapped by `tool-audit` (so they appear in retained tool history) and can
+  be gated by `VELA_APPROVAL_TOOLS` like any other tool. No new `features.*` capability is
+  declared.
+
+**Startup dependency.** Loading MCP tools happens inside the runtime's ready-time dependency
+build, so a `tools/list` failure (timeout, non-2xx, invalid JSON-RPC, oversized response, or a
+>64-character tool name) fails `/readyz` and runtime start even for requests that never use MCP.
+This is deliberate: a configured-but-broken MCP server must not silently answer without its
+promised tools. A failed dependency build is not cached, so the next `open()`/`wake()` retries
+`tools/list` from scratch — fix the MCP server config/endpoint and the next start recovers
+without extra state. MCP errors surface as tool error results (`mcp_error`), never as partial
+model output.
 
 ## Harness adapters (Runtime Protocol v1)
 
@@ -336,10 +379,14 @@ conversation and share its history; different values get separate
 conversations and model contexts.
 - The `(harnessId, aggregateId) → conversationId` mapping is stored durably in
 the Harness's session document family (`vela.aggregate-conversation`), which
-is partitioned by `harness_id` in PostgreSQL. It survives Actor restarts and
-suspend/resume, and the mapping is created atomically with the conversation in
-one commit; admission is serialized so concurrent requests cannot create two
-conversations for one aggregate.
+is partitioned by `harness_id` in PostgreSQL. A reverse `conversationId →
+aggregateId` mapping (`vela.conversation-aggregate`) is written in the same
+commit and backfilled on submit for pre-existing conversations, so the MCP
+bridge's `X-Vela-Aggregate` header stays correct across Actor wake / process
+restart. Both mappings survive Actor restarts and suspend/resume, and the
+forward mapping is created atomically with the conversation in one commit;
+admission is serialized so concurrent requests cannot create two conversations
+for one aggregate.
 - A new aggregate conversation selects the same model as the root conversation
 (`selectedModel()`), and an explicit operator selection also configures an
 existing aggregate conversation when its persisted model differs.

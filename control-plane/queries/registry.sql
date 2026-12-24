@@ -75,6 +75,26 @@ FROM vela.tenant_api_keys
 WHERE tenant_id = $1
 ORDER BY created_at, id;
 
+-- name: LookupActorBinding :one
+SELECT b.tenant_id, b.agent_id, a.isolation_policy, b.aggregate_id, ab.generation
+FROM vela.actor_bindings b
+JOIN vela.agents a
+  ON a.tenant_id = b.tenant_id AND a.id = b.agent_id
+LEFT JOIN vela.aggregate_bindings ab
+  ON ab.tenant_id = b.tenant_id AND ab.agent_id = b.agent_id AND ab.active_binding_id = b.id
+WHERE b.atespace = $1 AND b.actor_name = $2 AND b.actor_uid = $3
+  -- Fail closed: a disabled agent has no live identity, and a dedicated
+  -- aggregate that is being deleted or has been retired is no longer a binding
+  -- (RetireAggregateBindingAfterDelete keeps active_binding_id, so the old LEFT
+  -- JOIN alone would still resolve it with a generation).
+  AND a.enabled
+  AND NOT EXISTS (
+      SELECT 1 FROM vela.aggregate_bindings ex
+      WHERE ex.tenant_id = b.tenant_id AND ex.agent_id = b.agent_id
+        AND ex.aggregate_id = b.aggregate_id
+        AND ex.state IN ('retired', 'deleting')
+  );
+
 -- name: ActorNameInUse :one
 SELECT (
     EXISTS (

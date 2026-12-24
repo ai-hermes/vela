@@ -47,6 +47,7 @@ type RequestStore interface {
 	SetAgentEnabled(context.Context, string, uuid.UUID, bool) (domain.Agent, error)
 	ListAggregateBindings(context.Context, string, uuid.UUID) ([]domain.AggregateBinding, error)
 	GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
+	LookupActorBinding(context.Context, string, string, string) (domain.ActorBindingLookup, error)
 }
 
 type Provisioner interface {
@@ -215,6 +216,7 @@ func (a API) engine() *gin.Engine {
 	router.GET("/v1/artifacts/download/:token", a.downloadArtifact)
 	router.HEAD("/v1/artifacts/download/:token", a.downloadArtifact)
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
+	admin.GET("/actor-bindings/lookup", a.lookupActorBinding)
 	admin.POST("/tenants", a.createTenant)
 	admin.GET("/tenants", a.listTenants)
 	admin.POST("/tenants/:tenantId/api-keys", a.issueKey)

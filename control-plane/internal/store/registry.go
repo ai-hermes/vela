@@ -264,3 +264,28 @@ func bindingFromDB(row db.VelaActorBinding) domain.Binding {
 	}
 	return binding
 }
+
+// LookupActorBinding resolves an actor's gateway-injected identity coordinates
+// (atespace, actor name, actor uid) to the owning tenant and agent. It is
+// read-only and returns only the minimal identity the caller needs; generation
+// is set only when the binding is the active binding of its aggregate.
+func (s *Store) LookupActorBinding(ctx context.Context, atespace, actorName, actorUID string) (domain.ActorBindingLookup, error) {
+	row, err := s.queries.LookupActorBinding(ctx, db.LookupActorBindingParams{
+		Atespace: atespace, ActorName: actorName, ActorUid: actorUID,
+	})
+	if err != nil {
+		return domain.ActorBindingLookup{}, err
+	}
+	result := domain.ActorBindingLookup{
+		TenantID:  row.TenantID,
+		AgentID:   row.AgentID,
+		Isolation: row.IsolationPolicy,
+	}
+	if row.AggregateID.Valid {
+		result.AggregateID = row.AggregateID.String
+	}
+	if row.Generation.Valid {
+		result.Generation = int(row.Generation.Int32)
+	}
+	return result, nil
+}

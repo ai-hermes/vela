@@ -1161,6 +1161,54 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/actor-bindings/lookup:
+    get:
+      tags: [admin]
+      summary: Look up an Actor binding by gateway-injected identity coordinates
+      description: |
+        Admin-only, read-only reverse lookup used by external sample services
+        (e.g. Memory MCP, OBO proxy). Maps an Actor JWT's `(atespace,
+        actorName, actorUID)` to the owning tenant/agent. Never mutates state
+        and never exposes credential/harness/cluster details.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - name: atespace
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 200
+        - name: uid
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Actor binding identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActorBindingLookup'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /admin/v1/tenants:
     post:
       tags: [admin]
@@ -3863,6 +3911,24 @@ components:
         updatedAt:
           type: string
           format: date-time
+    ActorBindingLookup:
+      type: object
+      required: [tenantId, agentId, isolation]
+      properties:
+        tenantId:
+          type: string
+        agentId:
+          type: string
+          format: uuid
+        isolation:
+          type: string
+          enum: [shared, dedicated]
+        aggregateId:
+          type: string
+          description: Present only for dedicated bindings; omitted for shared.
+        generation:
+          type: integer
+          description: Present only when the binding is the active binding of a dedicated aggregate.
     AggregateBindingsResponse:
       type: object
       required: [aggregateBindings]

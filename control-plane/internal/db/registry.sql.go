@@ -506,6 +506,54 @@ func (q *Queries) SetAgentEnabled(ctx context.Context, arg SetAgentEnabledParams
 	return i, err
 }
 
+const lookupActorBinding = `-- name: LookupActorBinding :one
+SELECT b.tenant_id, b.agent_id, a.isolation_policy, b.aggregate_id, ab.generation
+FROM vela.actor_bindings b
+JOIN vela.agents a
+  ON a.tenant_id = b.tenant_id AND a.id = b.agent_id
+LEFT JOIN vela.aggregate_bindings ab
+  ON ab.tenant_id = b.tenant_id AND ab.agent_id = b.agent_id AND ab.active_binding_id = b.id
+WHERE b.atespace = $1 AND b.actor_name = $2 AND b.actor_uid = $3
+  -- Fail closed: a disabled agent has no live identity, and a dedicated
+  -- aggregate that is being deleted or has been retired is no longer a binding
+  -- (RetireAggregateBindingAfterDelete keeps active_binding_id, so the old LEFT
+  -- JOIN alone would still resolve it with a generation).
+  AND a.enabled
+  AND NOT EXISTS (
+      SELECT 1 FROM vela.aggregate_bindings ex
+      WHERE ex.tenant_id = b.tenant_id AND ex.agent_id = b.agent_id
+        AND ex.aggregate_id = b.aggregate_id
+        AND ex.state IN ('retired', 'deleting')
+  )
+`
+
+type LookupActorBindingParams struct {
+	Atespace  string `json:"atespace"`
+	ActorName string `json:"actor_name"`
+	ActorUid  string `json:"actor_uid"`
+}
+
+type LookupActorBindingRow struct {
+	TenantID        string      `json:"tenant_id"`
+	AgentID         uuid.UUID   `json:"agent_id"`
+	IsolationPolicy string      `json:"isolation_policy"`
+	AggregateID     pgtype.Text `json:"aggregate_id"`
+	Generation      pgtype.Int4 `json:"generation"`
+}
+
+func (q *Queries) LookupActorBinding(ctx context.Context, arg LookupActorBindingParams) (LookupActorBindingRow, error) {
+	row := q.db.QueryRow(ctx, lookupActorBinding, arg.Atespace, arg.ActorName, arg.ActorUid)
+	var i LookupActorBindingRow
+	err := row.Scan(
+		&i.TenantID,
+		&i.AgentID,
+		&i.IsolationPolicy,
+		&i.AggregateID,
+		&i.Generation,
+	)
+	return i, err
+}
+
 const actorNameInUse = `-- name: ActorNameInUse :one
 SELECT (
     EXISTS (

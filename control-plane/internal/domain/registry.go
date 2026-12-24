@@ -92,6 +92,22 @@ type RegisteredAgent struct {
 	Binding Binding `json:"binding"`
 }
 
+// ActorBindingLookup is the admin-only identity reverse-lookup result for a
+// sample service: it maps a gateway-injected Actor JWT's
+// (atespace, actorName, actorUID) coordinates back to the owning tenant/agent.
+// It deliberately exposes nothing else: no credential reference, harness id,
+// cluster, or binding history.
+type ActorBindingLookup struct {
+	TenantID  string    `json:"tenantId"`
+	AgentID   uuid.UUID `json:"agentId"`
+	Isolation string    `json:"isolation"`
+	// AggregateID is present only for dedicated bindings.
+	AggregateID string `json:"aggregateId,omitempty"`
+	// Generation is present only for dedicated bindings that are the active
+	// binding of their aggregate.
+	Generation int `json:"generation,omitempty"`
+}
+
 // Bootstrap is operator supplied, never accepted from tenant requests.
 type Bootstrap struct {
 	TenantID string `json:"tenantId"`
