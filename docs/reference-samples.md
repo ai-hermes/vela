@@ -1,114 +1,110 @@
 # Reference Samples（批次 5.4 设计稿）
 
-状态：**设计稿，待评审；尚未实现**（2026-12-24）。本文与两个子设计
+状态：**设计稿，决策已拍板（Q21，2026-12-24），待实现**。本文与两个子设计
 （`docs/reference-samples-memory-mcp.md`、`docs/reference-samples-credential-obo-proxy.md`）一起
-定义批次 5.4 的两个参考样例：**Memory MCP** 与 **Credential/OBO Proxy**。Notion backlog 已决策
-「两个都做；先出设计再实现」。
+定义批次 5.4 的两个参考样例：**Memory MCP** 与 **Credential/OBO Proxy**。
 
-本文只做设计，不修改任何已冻结的协议文档（`docs/runtime-protocol.md` v1、
-`docs/runtime-protocol-v2.md` v2、`docs/api-contract.md` 租户 v2），也不新增 DB 迁移。
+本文不修改已冻结的 wire 契约（`docs/runtime-protocol.md` v1、`docs/runtime-protocol-v2.md` v2、
+`docs/api-contract.md` 租户 v2）。实现需要的平台改动（runtime 外部工具扩展点、控制面签发每 Actor
+令牌、profile `egressRules`）都是 Q21 明确授权的，列在 §7，不在 wire 上新增字段。
 
 ## 1. 是什么 / 不是什么
 
-**参考样例（sample / reference deployment）是给 Vela 集成方复制、裁剪、改写的外置资产，不是
-Vela 核心平台的保证。** 两者是同一件事的两种视角：样例演示「如何在 Vela 的既有边界（Actor、
-egress、Secret 注入、actor identity、Policy Hook、审批、子调用）之外接一个外部服务」，并把安全
-模型写死，让人看到什么该做、什么不该做。
+参考样例是给 Vela 集成方复制、裁剪的外置服务，演示如何在 Vela 的边界（Actor、egress、Secret 注入、
+审批）之外接一个外部服务，并把安全模型写清楚。
 
-| | 核心 Vela 保证 | 参考样例（本批） |
+| | 核心 Vela | 参考样例（本批） |
 | --- | --- | --- |
-| 归属 | `runtime/`、`control-plane/`、`docs/*` 冻结契约 | 独立部署的服务 + 集成方自己安装的适配器工具 |
-| 可改 | 被冻结的 wire / 租户 API 不可改（additive only） | 自由改（是样例代码，不是契约） |
-| 运行时 | runtime 进程内 `HarnessAdapter` | 外部进程；Actor 经 egress 直连 |
-| 身份 | Actor/harness、租户 API key、Pod identity mTLS（仅控制面→ate-api） | 注入作用域令牌作为「身份」 |
-| egress | 每 Actor `EgressPolicy`（profile `egressRules` 模板） | 在模板里追加一条 SNI 规则（部署配置） |
-| 凭证 | `ActorTemplate` Secret env 注入；shell 环境白名单剥除 `VELA_*` | 同样用 Secret env 注入，且**只**经适配器读取 |
+| 归属 | `runtime/`、`control-plane/`、冻结契约 | `samples/` 下独立部署的服务 |
+| 接入 Actor | runtime 新增的通用外部工具扩展点（MCP bridge，Q21-3） | 样例服务以 MCP server 形式暴露工具 |
+| 身份 | 控制面为每个 Actor 签发的样例令牌（Q21-1） | 只信令牌 claims，不信模型传参 |
+| egress | profile `egressRules` 追加样例服务 SNI（Q21-2） | — |
+| 配置 | 样例阶段用 env / 部署配置（Q21-6） | — |
 
-**明确不是**：本批不承诺「Vela 支持 MCP」「Vela 提供 OBO/credential broker」「Vela 给第三方服务
-签发 actor workload identity」。这些若要做成平台能力，需要单独的规范/设计决策，且多数会触碰被
-冻结的协议或要新增公开契约。本文会把每一个这样的点放进「非目标 / 待决问题」，而不是悄悄把它
-写成样例就能得到的平台行为。
+**明确不是**：本批不承诺 Vela 给第三方签发通用 workload identity（SPIFFE），不在租户 API 引入终端
+用户身份，不新增 `features.*` 能力位（MCP 工具对协议而言就是普通工具，照常出现在
+`ToolCallRecord`）。
 
-## 2. 两个样例共同的架构不变量（必须遵守）
+## 2. 架构不变量
 
-这份清单来自已拍板的架构决策，两个样例的每一步设计都逐条对齐：
+1. **Runtime 从不调用控制面**。令牌由控制面在创建 / 唤醒 Actor 时写入该 Actor 的 Secret；runtime
+   只读本地文件，样例服务也不回连控制面。
+2. **凭证不进 prompt / 工具结果 / 日志 / egress policy / DB 明文**。上游 access token 永远不离开
+   OBO Proxy（Q21-5 删除 exchange 模式）。
+3. **egress 是 SNI 精确 allowlist**，禁止通配、禁止扩大端口（`dedicated-actors.md` §6）。
+4. **capabilities 诚实**：不新增能力位；MCP bridge 未配置时 runtime 行为与现在完全一致。
+5. **模型传参不是身份**：`tenant/agent/aggregate/scope` 只来自令牌 claims 或 runtime 的提交上下文。
+6. **fail-closed**：服务不可达、令牌过期、越权一律返回工具 error 结果，不降级放行。
+7. **不钉住休眠**：外部调用同步、有界超时（默认 5s，上限 60s），超时即返回 error，不阻塞
+   `prepare-sleep`。
 
-1. **Runtime 从不调用控制面**（v2 §1）。Memory MCP / OBO Proxy 都是**外部服务**，由 Actor 经
-   egress 直连，控制面不处于数据路径上；样例服务也绝不回连控制面。
-2. **不把凭证放进 prompt / 日志 / egress policy / DB 明文**（`runtime/README.md`、`dedicated-actors.md`
-   §6）。样例令牌一律经 `ActorTemplate` Secret env 注入，命名带 `VELA_` 前缀，由
-   `safe-env.ts` 的白名单三角自动从 shell 剥除；仅适配器进程内读取。
-3. **egress 是每 Actor 的 `tlsPassthrough` SNI 精确 allowlist**（`dedicated-actors.md` §6、
-   `runtime/deploy/substrate/egress-policy.json`）。样例服务各追加一条「服务 SNI + 443」规则；
-   **禁止**通配 `*`、禁止扩大 port。这是 profile `egressRules` 的部署配置变更，不是规范变更。
-4. **capabilities 必须诚实**（v2 §8）。样例给 Actor 安装的「memory / obo」工具只是普通工具，
-   **不新增** `features.mcp`/`features.obo` 之类的协议能力位；不声明 = 不伪造。
-5. **模型不可信的传参不能当身份**。模型给工具传的 `tenant` / `user` / `subject` / `scope` 都是可
-   伪造的；两个样例**只**信任注入令牌里的声明（tenant/agent/aggregate/可选 user）。这是防止 prompt
-   injection / 越权读写的核心。
-6. **挂起 / 恢复不受影响**。样例是同步、有界超时的外部 HTTP 调用；超时默认 5s、上限 600s（对齐
-   `safe-env.ts`/`bash-limits.ts` 的钳制风格），挂起的调用不能钉住 `prepare-sleep`（超时即放弃并
-   报错结果）。
-7. **失败一律 fail-closed**。样例服务不可达、令牌过期、越权、上游 401 → 工具返回 error 结果，绝不
-   静默放行 / 降级到更宽权限。
+## 3. 每 Actor 令牌（Q21-1）
 
-## 3. 两个样例的共同部署形状
+现状：ActorTemplate 来自 cluster profile 的 `adapterTemplates[harnessAdapter]`，env 全集群共用，
+无法承载 tenant/agent 维度的身份。因此改为**控制面按 Actor 签发**：
 
-两个样例都是「服务 + 调用方工具 + 配置」三件套，目录建议放在仓库新 `samples/` 下（实现时创建；
-本批只出设计，不建目录）：
+- 控制面持有 ED25519 签名私钥（新配置 `CONTROL_SAMPLE_TOKEN_KEY[_PREVIOUS]`），样例服务只配公钥。
+- 创建 Actor、每次唤醒（resume）时签发令牌，写入该 Actor 专属 Secret，以**文件**挂载到
+  `/var/run/vela/sample-token`（文件可原地更新，不需要重启 Actor）；不放 env。
+- claims：`iss=vela-control-plane`、`aud`（`memory` / `obo`）、`tenant`、`agent`、`actor`、
+  `isolation`（`shared` / `dedicated`）、`aggregate`（仅 dedicated）、`jti`、`exp`（默认 24h）。
+- 控制面在 `exp` 前 1/3 时刷新 Secret；Actor 删除即停止刷新，令牌自然过期。
 
-```text
-samples/
-  memory-mcp/            # Memory MCP 服务（Go 或 TS 二选一，实现时定）
-    server/              # MCP over Streamable HTTP + 持久存储
-    deploy/              # K8s Service / Deployment / Secret / egress 规则片段
-    test/
-  memory-tools/          # 给 Vela adapter 装的 memory 工具（样例，不并入 runtime）
-  obo-proxy/             # Credential/OBO Proxy 服务
-    proxy/  deploy/  test/
-  obo-tools/             # 给 Vela adapter 装的 exchange/request 工具（样例）
-```
+**前置依赖（实现前必须验证，不是待决问题）**：Substrate 支持每 Actor 的 Secret 文件挂载并允许
+更新。不支持则 5.4a 阻塞，回到 Q21-1 重议，不退回到全集群共享令牌。
 
-- **服务**各自有独立生命周期，可单副本或多副本；有状态（令牌/记忆）用外部 Postgres / 加密存储。
-- **调用方工具**是集成方在自己的 harness adapter 里注册的普通工具（对 `openai-agents` 可用 SDK
-  的 MCP client 或自写 HTTP 工具；对 `pi-durable` 用一个小扩展工具；对 `langgraph` 用 LangChain 工具）。
-  这些工具不属于 `runtime/` 的冻结工具集（现状：`runtime/README.md` 明确「任何 MCP bridge 刻意不
-  安装」，`tool_search` 是「deferred / future MCP-style」占位）。
-- **配置**是部署侧改动：① profile `egressRules` 追加样例服务 SNI；② `ActorTemplate` env 注入样例
-  令牌 Secret。都不改任何规范 / 迁移。
+**诚实边界**：
+- `safe-env.ts` 只剥除 `env` 泄漏；模型驱动的 bash 仍可读令牌文件（与 `/proc/<pid>/environ`
+  同理）。泄漏的影响面被限制为**该 Actor 自己的作用域 + 剩余有效期**，这是每 Actor 签发的意义。
+- `shared` 隔离下一个 Actor 服务该 Agent 的多个 aggregate，令牌只到 `agent` 维度；aggregate 由
+  runtime 的提交上下文写入请求头 `X-Vela-Aggregate`，模型无法通过工具参数改写，但同一 Actor 内的
+  bash 可以伪造。需要 aggregate 级硬隔离的 Agent 应使用 `dedicated`（令牌里带 `aggregate`，服务端
+  忽略请求头）。
 
-## 4. 本地跑法 vs 实验室跑法（共同模板）
+## 4. runtime 外部工具扩展点（Q21-3）
 
-- **本地（无 Substrate，纯样例服务自测）**：样例服务各自 `docker compose up` 或 `npm/go run`，用
-  `curl` + 测试令牌直接打服务 API / MCP 端点；调用方工具跑单元测试（mock 服务）。不需要 Vela。
-- **实验室（真 egress + 真 Actor）**：
-  1. 把样例服务部署到集群（内部 DNS + TLS）；
-  2. profile `egressRules` 追加该服务 SNI 一条 443 `tlsPassthrough`；重建/漂移对账后 Actor egress
-     更新（`dedicated-actors.md` §6 的 `egress_template_hash` 漂移流程）；
-  3. `ActorTemplate` env 注入令牌 Secret；suspend → 更新 template → resume，避免在途请求跨配置；
-  4. 用租户 API 提一个真实 model 请求（或 `VELA_MODEL_PROVIDER=agentgateway`）验证 Actor→样例服务
-     的通路与作用域隔离。
-  每个样例的精确步骤见其子文档。
+在 `runtime/` 增加通用 MCP bridge（Streamable HTTP client），两个样例都以 MCP server 暴露工具：
 
-## 5. 指定要读的契约与现状（设计依据）
+- 配置（Q21-6，样例阶段 env）：`VELA_MCP_SERVERS` = JSON 数组
+  `[{ "name": "memory", "url": "https://memory-mcp.<ns>.svc.cluster.local/mcp", "tokenAudience": "memory" }]`，
+  启动时严格校验（https、名称 DNS-1123、≤8 个）；构造阶段不连网。
+- 工具名 `mcp_<server>_<tool>`，在 `ready()` 时 `tools/list` 一次并缓存；不做运行时动态发现。
+- 每次调用读取令牌文件，带 `Authorization: Bearer` 与 `X-Vela-Aggregate`；令牌只在 bridge 进程内。
+- 纳入现有机制：工具调用进 `tool-audit`、可被 `VELA_APPROVAL_TOOLS` 列为需审批（走 v2 §4 pending
+  审批），结果有界（≤256 KiB，超限截断并标注）。
+- openai-agents / LangGraph adapter 后续按同一配置接入；未接入前不声明、不伪造。
 
-设计里引用但不修改的文档：`docs/runtime-protocol.md`（v1）、`docs/runtime-protocol-v2.md`（v2，
-§4 pending/输入、§4.5 `subagent_call`、§4.7 挂起休眠、§7.2 artifacts 参考、§8 capabilities）、
-`docs/api-contract.md`（租户 v2）、`docs/dedicated-actors.md`（Actor 生命周期、§6 egress、
-egress 模板漂移）、`docs/policy-hooks.md`（`request.input` 出站安全基线）、`docs/agent-config-revisions.md`
-（`AgentConfigRevision` / Skill / 别名表）、`docs/artifacts.md`（presigned 参考引用）、
-`runtime/README.md`（`safe-env.ts` 凭证边界、工具集现状）、`control-plane/README.md`
-（egress `egressRules`、Secret env 注入、wait 编排）。
+## 5. egress（Q21-2）
 
-## 6. 两个样例的索引
+profile `egressRules` 为每个样例服务追加一条 `tlsPassthrough`（服务 SNI + 443）。影响面是**整个集群**：
+该 profile 下所有租户的 Actor 都能到达样例服务（靠令牌鉴权，不靠网络），并且所有 active Actor 会按
+`egress_template_hash` 漂移流程 suspend → update → resume 一次。部署时选低峰窗口。OBO 的上游主机
+**不进** Actor egress，只由代理出站。
 
-- **Memory MCP**：`docs/reference-samples-memory-mcp.md` —— 外部 MCP 记忆服务 + Actor 如何经
-  egress/凭证/身份边界发现并调用；按 tenant/agent/aggregate/conversation/user 命名空间；持久
-  存储、检索/工具面、鉴权、挂起/恢复、multi-agent/subagent、安全（prompt injection / 记忆数据
-  外泄）、测试。
-- **Credential/OBO Proxy**：`docs/reference-samples-credential-obo-proxy.md` —— OAuth
-  on-behalf-of / 凭证代理，让 Actor/tool 不持有上游凭证即可调用上游；与 egress TLS passthrough /
-  Secret 注入 / Policy Hook 的衔接；token 交换/委派、用户同意/吊销、租户隔离、密钥存储/轮换、
-  审计、样例 API 与部署、失败/回退、测试。
+## 6. 本地与实验室跑法
 
-两个样例共同的非目标、待决问题总结在各自文末，也会在最终交付回复里汇总。
+- **本地**：样例服务 `go run`，用测试私钥签令牌，`curl` 打 `/mcp`；bridge 用单元测试 + 假 MCP server。
+- **实验室**：部署服务 → 配控制面签名密钥 → 追加 `egressRules`（触发漂移）→ runtime 配
+  `VELA_MCP_SERVERS` → 用租户 API 提真实请求验证通路、隔离与过期。
+
+## 7. 实现拆分（每个 PR ≤ 500 行）
+
+| 子项 | 内容 |
+| --- | --- |
+| 5.4a | 验证 Substrate 每 Actor Secret 文件挂载；控制面签名密钥配置、签发与刷新、Actor 删除停刷；单元 + 集成测试 |
+| 5.4b | runtime MCP bridge（pi-durable）：配置校验、`tools/list`、调用、令牌文件读取、审计 / 审批 / 截断；单元测试（假 MCP server） |
+| 5.4c | `samples/memory-mcp`：存储、remember / recall / search / forget、admin 清除、TTL、部署清单 |
+| 5.4d | `samples/obo-proxy`：provider 注册、client credentials、`obo_request` 透传、审计、部署清单 |
+| 5.4e | 实验室 e2e 脚本与 runbook；`egressRules` 片段 |
+
+## 8. 决策（Q21，2026-12-24 人工拍板）
+
+| # | 问题 | 结论 |
+| --- | --- | --- |
+| Q21-1 | 令牌签发与粒度 | 控制面按 Actor 签发、写入每 Actor Secret（文件挂载）；不使用全集群共享令牌 |
+| Q21-2 | 修改集群级 `egressRules` | 允许追加样例服务 SNI，接受全集群漂移代价 |
+| Q21-3 | 工具接入方式 | runtime 增加通用外部工具 / MCP bridge 扩展点；不 fork adapter |
+| Q21-4 | OBO 授权粒度 | 只做租户级 client credentials；不做终端用户级授权，租户 API 不加用户字段 |
+| Q21-5 | `obo.exchange` | 删除；只保留代理透传，token 不出代理 |
+| Q21-6 | 配置路径 | 样例阶段用 env / 部署配置；对齐 v2 §7.3（`AgentConfigRevision` 物化）留作后续 |
+| Q21-7 | Memory forget 与 TTL | 模型可 forget + admin 清除；默认 TTL 30 天；recall 结果标注为不可信数据 |
