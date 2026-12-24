@@ -27,6 +27,7 @@ jobs:
       control_plane: ${{ steps.scope.outputs.control_plane }}
       python_sdk: ${{ steps.scope.outputs.python_sdk }}
       langgraph: ${{ steps.scope.outputs.langgraph }}
+      samples_memory_mcp: ${{ steps.scope.outputs.samples_memory_mcp }}
       images: ${{ steps.scope.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +58,9 @@ jobs:
             python_sdk:
               - 'sdk/python/**'
               - '!**/*.md'
+            samples_memory_mcp:
+              - 'samples/memory-mcp/**'
+              - '!**/*.md'
 
       # Manual runs and edits to this workflow run every job.
       - name: Resolve job scope
@@ -69,6 +73,7 @@ jobs:
           CONTROL_PLANE: ${{ steps.filter.outputs.control_plane }}
           PYTHON_SDK: ${{ steps.filter.outputs.python_sdk }}
           TCK: ${{ steps.filter.outputs.tck }}
+          SAMPLES_MEMORY_MCP: ${{ steps.filter.outputs.samples_memory_mcp == 'true' }}
         run: |
           set -euo pipefail
           modules=()
@@ -94,6 +99,11 @@ jobs:
           fi
           pick console console "$CONSOLE"
           pick studio studio "$STUDIO"
+          if [ "$FORCE" = true ] || [ "$SAMPLES_MEMORY_MCP" = true ]; then
+            echo "samples_memory_mcp=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "samples_memory_mcp=false" >> "$GITHUB_OUTPUT"
+          fi
           images=$(jq -cn '$ARGS.positional' --args ${modules[@]+"${modules[@]}"})
           echo "images=$images" >> "$GITHUB_OUTPUT"
           echo "Jobs in scope: ${images}" >> "$GITHUB_STEP_SUMMARY"
@@ -336,6 +346,44 @@ jobs:
 
       - name: Check deploy scripts syntax
         run: bash -n deploy/scripts/*.sh
+
+  samples-memory-mcp:
+    name: Samples memory-mcp (vet, race tests, PostgreSQL)
+    needs: changes
+    if: needs.changes.outputs.samples_memory_mcp == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: samples/memory-mcp
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: vela
+          POSTGRES_PASSWORD: local-vela-only
+          POSTGRES_DB: vela
+        ports:
+          - 55442:5432
+        options: >-
+          --health-cmd "pg_isready -U vela -d vela"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      MEMORY_TEST_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55442/vela
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache-dependency-path: samples/memory-mcp/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race + PostgreSQL store)
+        run: go test -race -count=1 ./...
 
   images:
     name: OCI images (${{ matrix.module }})

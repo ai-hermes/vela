@@ -3,7 +3,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -33,6 +35,25 @@ func parseLogLevel(raw string) slog.Level {
 	}
 }
 
+// loadTLSKeyPair validates a certificate/private key pair up front so an
+// invalid pair fails startup deterministically instead of surfacing only after
+// background goroutines have already been launched.
+func loadTLSKeyPair(certFile, keyFile string) (*tls.Certificate, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	return &cert, nil
+}
+
+// serve starts the HTTP server, using TLS when both certificate paths are set.
+func serve(srv *http.Server, tlsCert, tlsKey string) error {
+	if tlsCert != "" {
+		return srv.ListenAndServeTLS(tlsCert, tlsKey)
+	}
+	return srv.ListenAndServe()
+}
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("memory_mcp_fatal", "error", err.Error())
@@ -44,6 +65,13 @@ func run() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	// Fail fast on an invalid certificate/key pair. Config already enforces
+	// that both MEMORY_TLS_CERT and MEMORY_TLS_KEY are set or neither is.
+	if cfg.TLSCert != "" {
+		if _, err := loadTLSKeyPair(cfg.TLSCert, cfg.TLSKey); err != nil {
+			return fmt.Errorf("load TLS key pair: %w", err)
+		}
 	}
 	logger := obs.NewLogger(os.Stdout, parseLogLevel(cfg.LogLevel))
 	slog.SetDefault(logger)
@@ -155,6 +183,7 @@ func run() error {
 
 	logger.Info("memory_mcp_starting",
 		"listen_addr", cfg.ListenAddr,
+		"tls_enabled", cfg.TLSCert != "",
 		"store_driver", cfg.StoreDriver,
 		"oidc_issuer", cfg.OIDCIssuer,
 		"oidc_audience", cfg.OIDCAudience,
@@ -169,7 +198,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serve(srv, cfg.TLSCert, cfg.TLSKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)

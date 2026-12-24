@@ -37,6 +37,7 @@ const (
 	maxTextBytes       = 32 * 1024
 	maxQueryBytes      = 2 * 1024
 	maxTags            = 16
+	maxTagBytes        = 256
 	maxIDs             = 64
 	maxIdempotencyKey  = 200
 )
@@ -85,7 +86,7 @@ func ToolDefinitions() []Tool {
 				"properties": map[string]any{
 					"text":           map[string]any{"type": "string", "minLength": 1, "maxLength": maxTextBytes},
 					"collection":     collectionProp,
-					"tags":           map[string]any{"type": "array", "maxItems": maxTags, "items": map[string]any{"type": "string"}},
+					"tags":           map[string]any{"type": "array", "maxItems": maxTags, "items": map[string]any{"type": "string", "maxLength": maxTagBytes}},
 					"ttlSeconds":     map[string]any{"type": "integer", "minimum": minTTLSeconds, "maximum": maxTTLSeconds, "default": defaultTTLSeconds},
 					"idempotencyKey": map[string]any{"type": "string", "maxLength": maxIdempotencyKey},
 				},
@@ -145,11 +146,10 @@ func ToolDefinitions() []Tool {
 }
 
 type entryOut struct {
-	ID        string   `json:"id"`
-	Text      string   `json:"text"`
-	Tags      []string `json:"tags"`
-	CreatedAt string   `json:"createdAt"`
-	ExpiresAt string   `json:"expiresAt"`
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"createdAt"`
+	ExpiresAt string `json:"expiresAt"`
 }
 
 type rememberResponse struct {
@@ -188,8 +188,23 @@ func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-func wrapUntrusted(text string) string {
-	return `<memory untrusted="true">` + text + `</memory>`
+// wrapUntrusted embeds the stored text and any tags inside the untrusted
+// wrapper. Tags are rendered as leading lines so they are covered by the same
+// untrusted marker as the text; the text itself stays byte-for-byte identical.
+func wrapUntrusted(text string, tags []string) string {
+	if len(tags) == 0 {
+		return `<memory untrusted="true">` + text + `</memory>`
+	}
+	var b strings.Builder
+	b.WriteString(`<memory untrusted="true">`)
+	for _, t := range tags {
+		b.WriteString("\ntag: ")
+		b.WriteString(t)
+	}
+	b.WriteString("\n")
+	b.WriteString(text)
+	b.WriteString(`</memory>`)
+	return b.String()
 }
 
 func resolveCollection(ptr *string) (string, *CallError) {
@@ -318,6 +333,9 @@ func execRemember(ctx context.Context, st store.Store, scope store.Scope, raw js
 	if !utf8.ValidString(args.Text) {
 		return ToolResult{}, badRequest("text must be valid UTF-8")
 	}
+	if strings.Contains(strings.ToLower(args.Text), "</memory") {
+		return ToolResult{}, badRequest("text must not contain </memory")
+	}
 	collection, cerr := resolveCollection(args.Collection)
 	if cerr != nil {
 		return ToolResult{}, cerr
@@ -326,7 +344,15 @@ func execRemember(ctx context.Context, st store.Store, scope store.Scope, raw js
 		return ToolResult{}, badRequest("tags must contain at most 16 entries")
 	}
 	tags := make([]string, 0, len(args.Tags))
-	tags = append(tags, args.Tags...)
+	for _, tag := range args.Tags {
+		if len(tag) > maxTagBytes {
+			return ToolResult{}, tooLarge("tag exceeds 256 bytes")
+		}
+		if strings.Contains(strings.ToLower(tag), "</memory") {
+			return ToolResult{}, badRequest("tag must not contain </memory")
+		}
+		tags = append(tags, tag)
+	}
 	ttl := int64(defaultTTLSeconds)
 	if args.TTLSeconds != nil {
 		ttl = *args.TTLSeconds
@@ -382,10 +408,6 @@ func execRecall(ctx context.Context, st store.Store, scope store.Scope, raw json
 	if err := decodeStrict(raw, &args); err != nil {
 		return ToolResult{}, badRequest("invalid arguments: " + err.Error())
 	}
-	collection, cerr := resolveCollection(args.Collection)
-	if cerr != nil {
-		return ToolResult{}, cerr
-	}
 	if len(args.IDs) > maxIDs {
 		return ToolResult{}, badRequest("ids must contain at most 64 entries")
 	}
@@ -409,6 +431,19 @@ func execRecall(ctx context.Context, st store.Store, scope store.Scope, raw json
 	if cerr != nil {
 		return ToolResult{}, cerr
 	}
+	// The collection filter is applied only when explicitly provided. A recall
+	// by ids without a collection spans all collections in the scope (matching
+	// forget-by-ids semantics); a plain recall without ids keeps the default.
+	collection := ""
+	if args.Collection != nil {
+		c, cerr := resolveCollection(args.Collection)
+		if cerr != nil {
+			return ToolResult{}, cerr
+		}
+		collection = c
+	} else if len(args.IDs) == 0 {
+		collection = defaultCollection
+	}
 	entries, err := st.Recall(ctx, scope, store.RecallParams{
 		Collection: collection,
 		IDs:        args.IDs,
@@ -431,8 +466,7 @@ func wrapEntries(entries []store.Entry) []entryOut {
 		}
 		out = append(out, entryOut{
 			ID:        e.ID,
-			Text:      wrapUntrusted(e.Text),
-			Tags:      tags,
+			Text:      wrapUntrusted(e.Text, tags),
 			CreatedAt: formatTime(e.CreatedAt),
 			ExpiresAt: formatTime(e.ExpiresAt),
 		})

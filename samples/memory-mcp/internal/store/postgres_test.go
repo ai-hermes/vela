@@ -211,3 +211,106 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("sweep removed=%d err=%v", removed, err)
 	}
 }
+
+func TestPostgresStoreIdempotencyStaleRows(t *testing.T) {
+	dsn := os.Getenv("MEMORY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("MEMORY_TEST_DATABASE_URL not set; skipping Postgres store tests")
+	}
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	st, err := NewPostgres(ctx, dsn, PostgresOptions{MaxEntries: 100, MaxBytes: 1 << 20, AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("open postgres store: %v", err)
+	}
+	defer st.Close()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	scope := Scope{Tenant: "pg-idem-stale-" + suffix, Agent: "a", Aggregate: "g"}
+	defer func() { _, _ = st.Purge(context.Background(), PurgeFilter{Tenant: scope.Tenant}) }()
+
+	// forget -> remember with the same key writes a fresh row (new id).
+	forgetIdem := "idem-forget"
+	if _, err := st.Remember(ctx, scope, RememberParams{
+		ID: "pg-idf-1", Collection: "default", Text: "before forget", Tags: []string{},
+		ExpiresAt: now.Add(time.Hour), IdempotencyKey: forgetIdem, ContentHash: "hash-f",
+	}, now); err != nil {
+		t.Fatalf("remember idf1: %v", err)
+	}
+	if n, err := st.Forget(ctx, scope, ForgetParams{IDs: []string{"pg-idf-1"}}, now.Add(time.Second)); err != nil || n != 1 {
+		t.Fatalf("forget idf1: n=%d err=%v", n, err)
+	}
+	fresh, err := st.Remember(ctx, scope, RememberParams{
+		ID: "pg-idf-2", Collection: "default", Text: "before forget", Tags: []string{},
+		ExpiresAt: now.Add(time.Hour), IdempotencyKey: forgetIdem, ContentHash: "hash-f",
+	}, now.Add(2*time.Second))
+	if err != nil || fresh.Deduped || fresh.Entry.ID != "pg-idf-2" {
+		t.Fatalf("remember after forget should be fresh: %+v err=%v", fresh, err)
+	}
+	if got, _ := st.Recall(ctx, scope, RecallParams{IDs: []string{"pg-idf-2"}, Limit: 20}, now.Add(2*time.Second)); len(got) != 1 {
+		t.Fatalf("fresh row not visible: %+v", got)
+	}
+
+	// expired -> remember with the same key writes a fresh row (new id).
+	expIdem := "idem-exp"
+	if _, err := st.Remember(ctx, scope, RememberParams{
+		ID: "pg-ide-1", Collection: "default", Text: "expiring", Tags: []string{},
+		ExpiresAt: now.Add(time.Minute), IdempotencyKey: expIdem, ContentHash: "hash-e",
+	}, now); err != nil {
+		t.Fatalf("remember ide1: %v", err)
+	}
+	expLater := now.Add(2 * time.Minute)
+	expFresh, err := st.Remember(ctx, scope, RememberParams{
+		ID: "pg-ide-2", Collection: "default", Text: "expiring", Tags: []string{},
+		ExpiresAt: expLater.Add(time.Hour), IdempotencyKey: expIdem, ContentHash: "hash-e",
+	}, expLater)
+	if err != nil || expFresh.Deduped || expFresh.Entry.ID != "pg-ide-2" {
+		t.Fatalf("remember after expiry should be fresh: %+v err=%v", expFresh, err)
+	}
+	if got, _ := st.Recall(ctx, scope, RecallParams{IDs: []string{"pg-ide-2"}, Limit: 20}, expLater); len(got) != 1 {
+		t.Fatalf("refreshed row not visible: %+v", got)
+	}
+}
+
+func TestPostgresStoreRecallByIDsAcrossCollections(t *testing.T) {
+	dsn := os.Getenv("MEMORY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("MEMORY_TEST_DATABASE_URL not set; skipping Postgres store tests")
+	}
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	st, err := NewPostgres(ctx, dsn, PostgresOptions{MaxEntries: 100, MaxBytes: 1 << 20, AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("open postgres store: %v", err)
+	}
+	defer st.Close()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	scope := Scope{Tenant: "pg-recall-colls-" + suffix, Agent: "a", Aggregate: "g"}
+	defer func() { _, _ = st.Purge(context.Background(), PurgeFilter{Tenant: scope.Tenant}) }()
+
+	if _, err := st.Remember(ctx, scope, RememberParams{
+		ID: "r1", Collection: "default", Text: "default item", ExpiresAt: now.Add(time.Hour),
+	}, now); err != nil {
+		t.Fatalf("remember r1: %v", err)
+	}
+	if _, err := st.Remember(ctx, scope, RememberParams{
+		ID: "r2", Collection: "notes", Text: "notes item", ExpiresAt: now.Add(time.Hour),
+	}, now.Add(time.Second)); err != nil {
+		t.Fatalf("remember r2: %v", err)
+	}
+
+	// ids without collection spans all collections in the scope.
+	got, err := st.Recall(ctx, scope, RecallParams{IDs: []string{"r1", "r2"}, Limit: 20}, now.Add(2*time.Second))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("cross-collection recall: %+v err=%v", got, err)
+	}
+	// explicit collection narrows the ids.
+	got, err = st.Recall(ctx, scope, RecallParams{Collection: "notes", IDs: []string{"r1", "r2"}, Limit: 20}, now.Add(2*time.Second))
+	if err != nil || len(got) != 1 || got[0].ID != "r2" {
+		t.Fatalf("explicit collection recall: %+v err=%v", got, err)
+	}
+	// explicit collection without ids applies the collection filter.
+	got, err = st.Recall(ctx, scope, RecallParams{Collection: "default", Limit: 20}, now.Add(2*time.Second))
+	if err != nil || len(got) != 1 || got[0].ID != "r1" {
+		t.Fatalf("collection-only recall: %+v err=%v", got, err)
+	}
+}

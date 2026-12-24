@@ -62,7 +62,9 @@ type RememberResult struct {
 	Deduped bool
 }
 
-// RecallParams selects entries by collection/id/time range.
+// RecallParams selects entries by collection/id/time range. An empty
+// Collection means "no collection filter" (used when recalling by id without an
+// explicit collection).
 type RecallParams struct {
 	Collection string
 	IDs        []string

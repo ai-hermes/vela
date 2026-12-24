@@ -114,12 +114,12 @@ func TestRememberRecallSearchForgetUntrusted(t *testing.T) {
 	if !rr.Untrusted || len(rr.Entries) != 1 {
 		t.Fatalf("unexpected recall response: %+v", rr)
 	}
-	wantWrapped := `<memory untrusted="true">` + secretText + `</memory>`
+	wantWrapped := `<memory untrusted="true">` + "\ntag: a\ntag: b\n" + secretText + `</memory>`
 	if rr.Entries[0].Text != wantWrapped {
 		t.Fatalf("wrapped text mismatch: %q", rr.Entries[0].Text)
 	}
-	if len(rr.Entries[0].Tags) != 2 || rr.Entries[0].Tags[0] != "a" {
-		t.Fatalf("unexpected tags: %+v", rr.Entries[0].Tags)
+	if !strings.Contains(rr.Entries[0].Text, "\ntag: a") || !strings.Contains(rr.Entries[0].Text, "\ntag: b") {
+		t.Fatalf("tags not embedded in wrapper: %q", rr.Entries[0].Text)
 	}
 
 	// Recall by id.
@@ -283,3 +283,74 @@ func (f failingStore) Purge(context.Context, store.PurgeFilter) (int64, error) {
 func (f failingStore) Sweep(context.Context, time.Time) (int64, error) { return 0, f.err }
 func (f failingStore) Ping(context.Context) error                      { return f.err }
 func (f failingStore) Close() error                                    { return nil }
+
+func TestRememberUntrustedInjectionRejection(t *testing.T) {
+	st := store.NewMemoryStore(100, 1<<20)
+	scope := testScope()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	reject := []struct {
+		name string
+		args string
+	}{
+		{"text close lower", `{"text":"a </memory> b"}`},
+		{"text close upper", `{"text":"a </MEMORY> b"}`},
+		{"text close mixed", `{"text":"a </MeMoRy> b"}`},
+		{"tag close lower", `{"text":"ok","tags":["x</memory>"]}`},
+		{"tag close upper", `{"text":"ok","tags":["x</MEMORY>"]}`},
+	}
+	for _, tc := range reject {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cerr := execTool(t, st, scope, ToolRemember, tc.args, now)
+			if cerr == nil || cerr.Status != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %+v", cerr)
+			}
+		})
+	}
+
+	// Tag byte-length limit maps to 413, matching the text/query limits.
+	longTag := strings.Repeat("t", maxTagBytes+1)
+	if _, cerr := execTool(t, st, scope, ToolRemember, `{"text":"ok","tags":[`+quote(longTag)+`]}`, now); cerr == nil || cerr.Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for long tag, got %+v", cerr)
+	}
+
+	// Unicode and other angle-bracket content is still accepted and stored;
+	// only the exact closing tag is rejected.
+	unicodeTag := "标签-🙂-<tag>"
+	if _, cerr := execTool(t, st, scope, ToolRemember, `{"text":"un`+"\u00E9"+`té <b>ok</b>","tags":[`+quote(unicodeTag)+`]}`, now); cerr != nil {
+		t.Fatalf("unicode content rejected: %+v", cerr)
+	}
+}
+
+func TestRecallByIDsAcrossCollections(t *testing.T) {
+	st := store.NewMemoryStore(100, 1<<20)
+	scope := testScope()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	d, cerr := execTool(t, st, scope, ToolRemember, `{"text":"default item"}`, now)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	n, cerr := execTool(t, st, scope, ToolRemember, `{"text":"notes item","collection":"notes"}`, now)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	defaultID := d.Payload.(rememberResponse).ID
+	notesID := n.Payload.(rememberResponse).ID
+
+	// Recall by ids without collection spans collections.
+	got, cerr := execTool(t, st, scope, ToolRecall, `{"ids":[`+quote(defaultID)+`,`+quote(notesID)+`]}`, now.Add(time.Second))
+	if cerr != nil || len(got.Payload.(recallResponse).Entries) != 2 {
+		t.Fatalf("cross-collection recall: %+v err=%+v", got, cerr)
+	}
+
+	// Explicit collection narrows the ids to that collection.
+	got, cerr = execTool(t, st, scope, ToolRecall, `{"ids":[`+quote(defaultID)+`,`+quote(notesID)+`],"collection":"notes"}`, now.Add(time.Second))
+	if cerr != nil || len(got.Payload.(recallResponse).Entries) != 1 || got.Payload.(recallResponse).Entries[0].ID != notesID {
+		t.Fatalf("explicit collection recall: %+v err=%+v", got, cerr)
+	}
+
+	// Plain recall without ids or collection still defaults to "default".
+	got, cerr = execTool(t, st, scope, ToolRecall, `{}`, now.Add(time.Second))
+	if cerr != nil || len(got.Payload.(recallResponse).Entries) != 1 || got.Payload.(recallResponse).Entries[0].ID != defaultID {
+		t.Fatalf("default recall: %+v err=%+v", got, cerr)
+	}
+}

@@ -75,12 +75,14 @@ func (m *MemoryStore) Remember(_ context.Context, scope Scope, p RememberParams,
 
 	if p.IdempotencyKey != "" {
 		if id, ok := sc.idem[p.IdempotencyKey]; ok {
-			if existing, ok := sc.entries[id]; ok {
+			if existing, ok := sc.entries[id]; ok && live(existing, now) {
 				if existing.contentHash != p.ContentHash {
 					return RememberResult{}, ErrConflict
 				}
 				return RememberResult{Entry: cloneEntry(existing.entry), Deduped: true}, nil
 			}
+			// The mapped row was deleted, expired or already removed: clear the
+			// stale mapping and fall through to a fresh write (new id).
 			delete(sc.idem, p.IdempotencyKey)
 		}
 	}
@@ -134,7 +136,10 @@ func (m *MemoryStore) Recall(_ context.Context, scope Scope, p RecallParams, now
 	}
 	out := make([]Entry, 0)
 	for _, e := range sc.entries {
-		if !live(e, now) || e.entry.Collection != p.Collection {
+		if !live(e, now) {
+			continue
+		}
+		if p.Collection != "" && e.entry.Collection != p.Collection {
 			continue
 		}
 		if len(idSet) > 0 {

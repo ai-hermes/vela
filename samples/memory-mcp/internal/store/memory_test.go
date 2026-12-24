@@ -342,3 +342,51 @@ func TestMemoryStoreUsagePurgeAndSweep(t *testing.T) {
 		t.Fatalf("sweep removed=%d err=%v", removed, err)
 	}
 }
+
+func TestMemoryStoreIdempotencyStaleRows(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore(100, 1<<20)
+	scope := testScope("t1", "a1", "agg-1")
+
+	// forget -> remember with the same key writes a fresh row (new id).
+	p := RememberParams{
+		ID: "id-1", Collection: "default", Text: "hello", Tags: []string{"t"},
+		ExpiresAt: testNow.Add(time.Hour), IdempotencyKey: "key-1", ContentHash: "hash-a",
+	}
+	first, err := st.Remember(ctx, scope, p, testNow)
+	if err != nil || first.Deduped {
+		t.Fatalf("first remember: %+v err=%v", first, err)
+	}
+	if _, err := st.Forget(ctx, scope, ForgetParams{IDs: []string{"id-1"}}, testNow.Add(time.Second)); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	p.ID = "id-2"
+	second, err := st.Remember(ctx, scope, p, testNow.Add(2*time.Second))
+	if err != nil || second.Deduped || second.Entry.ID != "id-2" {
+		t.Fatalf("remember after forget should be fresh: %+v err=%v", second, err)
+	}
+	entries, _ := st.Recall(ctx, scope, RecallParams{Collection: "default", Limit: 20}, testNow.Add(2*time.Second))
+	if len(entries) != 1 || entries[0].ID != "id-2" {
+		t.Fatalf("fresh row not recalled after forget: %+v", entries)
+	}
+
+	// expired -> remember with the same key writes a fresh row (new id).
+	expKeys := RememberParams{
+		ID: "id-3", Collection: "exp", Text: "short", Tags: nil,
+		ExpiresAt: testNow.Add(time.Minute), IdempotencyKey: "key-exp", ContentHash: "hash-b",
+	}
+	if _, err := st.Remember(ctx, scope, expKeys, testNow); err != nil {
+		t.Fatalf("remember expiring: %v", err)
+	}
+	later := testNow.Add(2 * time.Minute)
+	expKeys.ID = "id-4"
+	expKeys.ExpiresAt = later.Add(time.Hour)
+	refreshed, err := st.Remember(ctx, scope, expKeys, later)
+	if err != nil || refreshed.Deduped || refreshed.Entry.ID != "id-4" {
+		t.Fatalf("remember after expiry should be fresh: %+v err=%v", refreshed, err)
+	}
+	entries, _ = st.Recall(ctx, scope, RecallParams{Collection: "exp", Limit: 20}, later)
+	if len(entries) != 1 || entries[0].ID != "id-4" {
+		t.Fatalf("refreshed row not recalled after expiry: %+v", entries)
+	}
+}

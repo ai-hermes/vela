@@ -135,14 +135,16 @@ func (p *PostgresStore) Remember(ctx context.Context, scope Scope, params Rememb
 	if params.IdempotencyKey != "" {
 		existing, err := scanEntry(tx.QueryRow(ctx,
 			`SELECT `+entryColumns+` FROM memory_mcp.memory_entries
-			 WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND idempotency_key = $4`,
-			scope.Tenant, scope.Agent, scope.Aggregate, params.IdempotencyKey))
+			 WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND idempotency_key = $4
+			   AND deleted_at IS NULL AND expires_at > $5`,
+			scope.Tenant, scope.Agent, scope.Aggregate, params.IdempotencyKey, now))
 		if err == nil {
 			var existingHash string
 			if err := tx.QueryRow(ctx,
 				`SELECT COALESCE(content_hash, '') FROM memory_mcp.memory_entries
-				 WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND idempotency_key = $4`,
-				scope.Tenant, scope.Agent, scope.Aggregate, params.IdempotencyKey).Scan(&existingHash); err != nil {
+				 WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND idempotency_key = $4
+				   AND deleted_at IS NULL AND expires_at > $5`,
+				scope.Tenant, scope.Agent, scope.Aggregate, params.IdempotencyKey, now).Scan(&existingHash); err != nil {
 				return RememberResult{}, fmt.Errorf("load idempotency hash: %w", err)
 			}
 			if existingHash != params.ContentHash {
@@ -152,6 +154,15 @@ func (p *PostgresStore) Remember(ctx context.Context, scope Scope, params Rememb
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return RememberResult{}, fmt.Errorf("lookup idempotency key: %w", err)
+		}
+		// No live row: clear any stale (deleted/expired) rows for this key so the
+		// unique idempotency index cannot reject the fresh insert below.
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM memory_mcp.memory_entries
+			 WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND idempotency_key = $4
+			   AND (deleted_at IS NOT NULL OR expires_at <= $5)`,
+			scope.Tenant, scope.Agent, scope.Aggregate, params.IdempotencyKey, now); err != nil {
+			return RememberResult{}, fmt.Errorf("clear stale idempotency rows: %w", err)
 		}
 	}
 
@@ -214,10 +225,15 @@ func (p *PostgresStore) Recall(ctx context.Context, scope Scope, params RecallPa
 
 	var sb strings.Builder
 	sb.WriteString(`SELECT ` + entryColumns + ` FROM memory_mcp.memory_entries
-		WHERE tenant = $1 AND agent = $2 AND aggregate = $3 AND collection = $4
-		  AND deleted_at IS NULL AND expires_at > $5`)
-	args := []any{scope.Tenant, scope.Agent, scope.Aggregate, params.Collection, now}
-	n := 6
+		WHERE tenant = $1 AND agent = $2 AND aggregate = $3
+		  AND deleted_at IS NULL AND expires_at > $4`)
+	args := []any{scope.Tenant, scope.Agent, scope.Aggregate, now}
+	n := 5
+	if params.Collection != "" {
+		sb.WriteString(` AND collection = $` + strconv.Itoa(n))
+		args = append(args, params.Collection)
+		n++
+	}
 	if len(params.IDs) > 0 {
 		sb.WriteString(` AND id = ANY($` + strconv.Itoa(n) + `::text[])`)
 		args = append(args, params.IDs)

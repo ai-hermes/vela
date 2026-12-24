@@ -1,6 +1,7 @@
 # Memory MCP reference sample deployment manifests.
 # Replace placeholder hostnames/tokens before applying. Secrets are NOT included:
-# create memory-mcp-secrets separately (see README.md); never commit secret values.
+# create memory-mcp-secrets and memory-mcp-tls separately (see README.md); never
+# commit secret values.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -13,7 +14,10 @@ metadata:
   name: memory-mcp-config
   namespace: vela-runtime
 data:
-  MEMORY_LISTEN_ADDR: ":8080"
+  MEMORY_LISTEN_ADDR: ":443"
+  # Paths to the files mounted from the memory-mcp-tls Secret (see Deployment).
+  MEMORY_TLS_CERT: "/etc/memory-mcp/tls/tls.crt"
+  MEMORY_TLS_KEY: "/etc/memory-mcp/tls/tls.key"
   MEMORY_OIDC_ISSUER: "https://idp.ate-system.svc"
   MEMORY_OIDC_AUDIENCE: "vela-memory"
   MEMORY_ALLOWED_ATESPACES: "vela-runtime"
@@ -83,12 +87,17 @@ spec:
                   name: memory-mcp-secrets
                   key: database-url
           ports:
-            - name: http
-              containerPort: 8080
+            - name: https
+              containerPort: 443
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/memory-mcp/tls
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: https
+              scheme: HTTPS
             initialDelaySeconds: 3
             periodSeconds: 5
             timeoutSeconds: 2
@@ -96,7 +105,8 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: https
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 2
@@ -113,6 +123,15 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+              # Binding :443 as a non-root user requires NET_BIND_SERVICE.
+              add: ["NET_BIND_SERVICE"]
+      volumes:
+        # TLS serving certificate/key (paths set via MEMORY_TLS_CERT/KEY in the
+        # ConfigMap). Create: kubectl -n vela-runtime create secret tls
+        # memory-mcp-tls --cert=tls.crt --key=tls.key
+        - name: tls
+          secret:
+            secretName: memory-mcp-tls
 ---
 apiVersion: v1
 kind: Service
@@ -125,9 +144,9 @@ spec:
   selector:
     app.kubernetes.io/name: memory-mcp
   ports:
-    - name: http
-      port: 8080
-      targetPort: http
+    - name: https
+      port: 443
+      targetPort: https
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -151,4 +170,4 @@ spec:
               kubernetes.io/metadata.name: vela-control-plane
       ports:
         - protocol: TCP
-          port: 8080
+          port: 443

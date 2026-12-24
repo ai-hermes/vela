@@ -223,6 +223,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusBadRequest, nil, -32700, "invalid request body")
 		return
 	}
+	// JSON-RPC 2.0 batch requests (a top-level array) are not supported. The
+	// negotiated protocol version 2025-06-18 removed the batch requirement.
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) > 0 && trimmedBody[0] == '[' {
+		writeRPCError(w, http.StatusBadRequest, nil, -32600, "batch requests are not supported")
+		return
+	}
 	var env rpcEnvelope
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
@@ -239,8 +246,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusBadRequest, env.ID, -32600, "invalid request")
 		return
 	}
+	// JSON-RPC 2.0 notifications (requests without an id) MUST NOT produce a
+	// response and MUST NOT execute side-effecting methods. Accept MCP
+	// notifications (notifications/initialized, notifications/cancelled, ...) and
+	// any other notification with 202 and an empty body, without executing them.
 	notification := len(bytes.TrimSpace(env.ID)) == 0
-	if notification && strings.HasPrefix(env.Method, "notifications/") {
+	if notification {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -258,9 +269,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		version := "2025-03-26"
+		version := "2025-06-18"
 		switch params.ProtocolVersion {
-		case "2024-11-05", "2025-03-26", "2025-06-18":
+		case "2024-11-05", "2025-06-18":
 			version = params.ProtocolVersion
 		}
 		writeRPCResult(w, env.ID, map[string]any{
@@ -275,17 +286,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeRPCResult(w, env.ID, map[string]any{"tools": ToolDefinitions()})
 		return
-	case "notifications/initialized":
-		w.WriteHeader(http.StatusAccepted)
-		return
 	case "tools/call":
 		s.handleToolCall(w, r, env, binding)
 		return
 	default:
-		if notification {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
 		writeRPCError(w, http.StatusBadRequest, env.ID, -32601, "method not found")
 		return
 	}

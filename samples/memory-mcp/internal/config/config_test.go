@@ -87,6 +87,8 @@ func TestConfigValidationFailures(t *testing.T) {
 		{"zero quota", map[string]string{"MEMORY_QUOTA_MAX_ENTRIES": "0"}, "MEMORY_QUOTA_MAX_ENTRIES"},
 		{"body limit too large", map[string]string{"MEMORY_MAX_BODY_BYTES": "999999999"}, "MEMORY_MAX_BODY_BYTES"},
 		{"negative rps", map[string]string{"MEMORY_RATE_LIMIT_RPS": "-1"}, "MEMORY_RATE_LIMIT_RPS"},
+		{"tls cert without key", map[string]string{"MEMORY_TLS_CERT": "/tls/tls.crt"}, "MEMORY_TLS_CERT and MEMORY_TLS_KEY"},
+		{"tls key without cert", map[string]string{"MEMORY_TLS_KEY": "/tls/tls.key"}, "MEMORY_TLS_CERT and MEMORY_TLS_KEY"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,6 +104,30 @@ func TestConfigValidationFailures(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err.Error(), tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadWithTLS(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("MEMORY_TLS_CERT", "/tls/tls.crt")
+	t.Setenv("MEMORY_TLS_KEY", "/tls/tls.key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TLSCert != "/tls/tls.crt" || cfg.TLSKey != "/tls/tls.key" {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
+	}
+}
+
+func TestLoadWithoutTLS(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TLSCert != "" || cfg.TLSKey != "" {
+		t.Fatalf("unexpected TLS config: %+v", cfg)
 	}
 }
 

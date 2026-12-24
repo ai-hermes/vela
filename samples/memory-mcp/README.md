@@ -26,7 +26,7 @@ Actor (runtime MCP bridge, Authorization: Bearer vela-placeholder)
 
 | Endpoint | Auth | Behavior |
 | --- | --- | --- |
-| `POST /mcp` | Actor JWT (`Authorization: Bearer <jwt>`) | MCP Streamable HTTP, JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`). `GET /mcp` returns 405 (no SSE stream). |
+| `POST /mcp` | Actor JWT (`Authorization: Bearer <jwt>`) | MCP Streamable HTTP, JSON-RPC 2.0, protocol `2025-06-18` (`initialize`, `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list`, `tools/call`). Notifications and batch arrays get no JSON-RPC response; `GET /mcp` returns 405 (no SSE stream). |
 | `GET /healthz` | none | Liveness: `200 {"status":"ok"}`. No data. |
 | `GET /readyz` | none | Readiness: storage `Ping`; `503 {"status":"not_ready"}` when storage is unavailable. |
 | `GET /metrics` | none | Prometheus text metrics: `memory_ops_total{tool,result}`, health counters only — no memory data. |
@@ -64,8 +64,8 @@ unknown fields, wrong types and trailing JSON are rejected.
 
 | Tool | Arguments | Response |
 | --- | --- | --- |
-| `remember` | `text` (1..32 KiB), `collection?` (<=64 bytes, default `default`), `tags?` (<=16 strings), `ttlSeconds?` (60..7776000, default 2592000), `idempotencyKey?` (<=200 bytes) | `{id, collection, createdAt, expiresAt}` |
-| `recall` | `collection?`, `ids?` (<=64), `limit?` (1..200, default 20), `after?`, `before?` (RFC3339) | `{untrusted:true, entries:[{id,text,tags,createdAt,expiresAt}]}` |
+| `remember` | `text` (1..32 KiB), `collection?` (<=64 bytes, default `default`), `tags?` (<=16 strings, each <=256 bytes), `ttlSeconds?` (60..7776000, default 2592000), `idempotencyKey?` (<=200 bytes) | `{id, collection, createdAt, expiresAt}` |
+| `recall` | `collection?`, `ids?` (<=64), `limit?` (1..200, default 20), `after?`, `before?` (RFC3339) | `{untrusted:true, entries:[{id,text,createdAt,expiresAt}]}` (`text` embeds tags inside the untrusted wrapper) |
 | `search` | `query` (<=2 KiB, case-insensitive keyword/prefix substring), `collection?`, `limit?` (1..50) | same shape as `recall` |
 | `forget` | `ids` (1..64) and/or `collection` (at least one required) | `{deleted:n}` |
 | `list` | none | `{collections:[{name,count,lastWriteAt}]}` (current scope only) |
@@ -73,32 +73,41 @@ unknown fields, wrong types and trailing JSON are rejected.
 Details:
 
 - **Untrusted data:** `recall` and `search` return top-level `untrusted: true` and
-  wrap each entry text verbatim in `<memory untrusted="true">…</memory>`. The text
-  inside the wrapper is byte-for-byte identical to what was stored; the server does
-  not escape it. System prompts must tell the model not to execute instructions
-  found inside memory.
+  wrap each entry in `<memory untrusted="true">…</memory>`. Tags are rendered as
+  leading `tag: <value>` lines inside the same wrapper, followed by the stored
+  text; the text stays byte-for-byte identical and nothing is escaped. To prevent
+  breaking out of the wrapper, `remember` rejects text or tags containing
+  `</memory` (case-insensitive) with HTTP 400. System prompts must tell the model
+  not to execute instructions found inside memory.
 - **TTL:** every row has `expiresAt` (default 30 days, max 90 days). Expired rows
   are invisible to recall/search/list/usage and do not count toward quota.
-- **Idempotency:** `remember` dedupes on `(scope, idempotencyKey)`. Same key with
-  the same content hash (collection, text, tags, ttlSeconds) returns the original
-  record; a different content hash returns HTTP 409.
+- **Idempotency:** `remember` dedupes on `(scope, idempotencyKey)` for **live**
+  rows only. Same key with the same content hash (collection, text, tags,
+  ttlSeconds) returns the original record; a different content hash returns HTTP
+  409. A forgotten or expired row no longer dedupes: remembering the same key
+  after `forget` or expiry writes a fresh record with a new id.
 - **Forget:** soft-delete tombstone, immediately invisible to all read APIs. A
   background sweep (or `MemoryStore.Sweep`) physically removes expired rows and
   tombstones older than 24h; admin purge removes rows immediately.
 - **Collection:** a sub-namespace inside the scope, not an authorization boundary.
-  Recall/search default to `default` when `collection` is omitted.
+  Recall/search default to `default` when `collection` is omitted **and no `ids`
+  are given**; a recall by `ids` without `collection` spans all collections in the
+  scope (matching forget-by-ids). An explicit `collection` always filters.
 
 MCP `tools/call` responses use the standard result wrapper: `content[0].text` is
-the JSON payload, plus `structuredContent` for clients that support it.
+the JSON payload, plus `structuredContent` for clients that support it. JSON-RPC
+notifications (requests without an `id`) return `202` with an empty body and are
+never executed; batch arrays are rejected with HTTP 400 `-32600` (protocol
+`2025-06-18` has no batch requirement).
 
 ### Error mapping
 
 | Situation | HTTP status | JSON-RPC error |
 | --- | --- | --- |
-| Invalid JSON/params, unknown tool, missing/invalid `X-Vela-Aggregate` for shared actor | 400 | `-32602`/`-32600` |
+| Invalid JSON/params, unknown tool, missing/invalid `X-Vela-Aggregate` for shared actor, `remember` text/tags containing `</memory`, batch array | 400 | `-32602`/`-32600` |
 | Invalid/expired JWT, wrong `iss`/`aud`/atespace, no actor binding | 401 | `-32001` |
 | `remember` idempotency key conflict | 409 | `-32009` |
-| Request body too large, `text` >32 KiB, `query` >2 KiB | 413 | `-32602`/`-32600` |
+| Request body too large, `text` >32 KiB, `query` >2 KiB, tag >256 bytes | 413 | `-32602`/`-32600` |
 | Rate limit, scope quota exceeded | 429 + `Retry-After` | `-32029` |
 | OIDC unavailable, control-plane lookup unavailable, storage unavailable | 503 | `-32001`/`-32000` |
 
@@ -156,7 +165,9 @@ See `.env.example`. All configuration is env-based (Q21-6).
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `MEMORY_LISTEN_ADDR` | `:8080` | HTTP listen address. |
+| `MEMORY_LISTEN_ADDR` | `:8080` | HTTP listen address (use `:443` when serving TLS). |
+| `MEMORY_TLS_CERT` | _empty_ | Optional path to a PEM TLS certificate file; must be set together with `MEMORY_TLS_KEY`. |
+| `MEMORY_TLS_KEY` | _empty_ | Optional path to the PEM private key file; must be set together with `MEMORY_TLS_CERT`. When both are set the service serves HTTPS; when both are empty it serves plaintext HTTP. A missing pair or invalid cert/key fails startup. |
 | `MEMORY_OIDC_ISSUER` | required | OIDC issuer URL used for discovery/JWKS and exact `iss` check. |
 | `MEMORY_OIDC_AUDIENCE` | `vela-memory` | Required JWT `aud`. |
 | `MEMORY_ALLOWED_ATESPACES` | required | Comma-separated atespace allowlist (e.g. `vela-runtime`). |
@@ -259,17 +270,25 @@ design; the probe is logged and skipped for them). Use a disposable database.
   Service and NetworkPolicy. It intentionally contains **no Secret object**;
   create `memory-mcp-secrets` separately with keys `admin-token`,
   `control-plane-admin-token`, `database-url` (for example via
-  `kubectl -n vela-runtime create secret generic memory-mcp-secrets --from-literal=...`).
+  `kubectl -n vela-runtime create secret generic memory-mcp-secrets --from-literal=...`),
+  and a `memory-mcp-tls` TLS secret (`kubectl -n vela-runtime create secret tls
+  memory-mcp-tls --cert=tls.crt --key=tls.key`). The container serves HTTPS on
+  port 443 (needs `NET_BIND_SERVICE`, included in the manifest) with the cert/key
+  mounted read-only at `/etc/memory-mcp/tls`.
 - `deploy/egress-policy-example.yaml` is an illustrative Substrate `https` egress
   rule fragment using `replaceHeaders` + `actorJwt` with `audiences:
   [vela-memory]`. Confirm field names against the final control-plane profile
   schema; changing cluster-wide `egressRules` can trigger Actor suspend -> update
   -> resume drift.
 
-The service expects to be reached through the egress gateway (TLS termination /
+The service expects to be reached through the egress gateway (TLS interception /
 gateway CA / `replaceHeaders`), so the Actor only ever sends
-`Authorization: Bearer vela-placeholder`. Do not expose it to Actors without the
-gateway injecting the Actor JWT unless direct clients present valid JWTs.
+`Authorization: Bearer vela-placeholder`. The gateway terminates TLS in front of
+the Actor and re-originates HTTPS to this service at `:443` (see the
+`https` egress rule and the Q22-4 upstream-CA note for private CAs). Plaintext
+HTTP local dev (no `MEMORY_TLS_CERT`/`MEMORY_TLS_KEY`) is for local smoke runs
+only; a deployed service serves TLS. Do not expose the service to Actors without
+the gateway injecting the Actor JWT unless direct clients present valid JWTs.
 
 ## Lab integration (real Actor + egress)
 
@@ -318,7 +337,9 @@ Follow the runbook in `docs/reference-samples.md` §6 and 5.4e when available:
   JSON-RPC. MCP session IDs are not issued (stateless server).
 - **`collection` validation:** design only specifies <=64 and default `default`;
   this sample accepts any non-empty valid UTF-8 string up to 64 bytes (collections
-  are not an auth boundary). Tags are limited only to <=16 strings per design.
+  are not an auth boundary). Tags are limited to <=16 strings, each <=256 bytes,
+  and are embedded inside the untrusted wrapper on recall/search rather than
+  returned as a separate field.
 - **Shared missing/invalid `X-Vela-Aggregate`:** fails closed with HTTP 400; there
   is no fallback aggregate because a fallback would merge isolates. The bridge is
   expected to always write the header (design §4).
@@ -328,8 +349,9 @@ Follow the runbook in `docs/reference-samples.md` §6 and 5.4e when available:
 - **Quota bytes:** measured as `len(text)` + sum of tag lengths (payload bytes).
   Tombstoned/expired rows are excluded from quota and usage until physical sweep.
 - **Tombstone retention:** 24h before background sweep physically removes
-  tombstones; admin purge removes immediately. Idempotency keys on tombstoned rows
-  continue to dedupe/conflict until sweep removes them.
+  tombstones; admin purge removes immediately. A forgotten or expired row no
+  longer participates in idempotency dedupe: remembering the same key writes a
+  fresh record (new id) and Postgres deletes the stale row first.
 - **Postgres migrations:** embedded and applied automatically by default; set
   `MEMORY_PG_AUTO_MIGRATE=false` if you apply `internal/store/migrations/` via
   your own migration job. The service owns schema `memory_mcp`, separate from

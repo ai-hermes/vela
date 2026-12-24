@@ -438,9 +438,14 @@ func TestMCPProtocolAndScopeIsolation(t *testing.T) {
 	tokD2 := e.tokenFor("vela-runtime", "actor-d2", "uid-d2")
 
 	// initialize / notifications / ping / tools/list
-	initRec, initRPC := e.rpc(tokA, "", "initialize", map[string]any{"protocolVersion": "2025-03-26"})
-	if initRec.Code != http.StatusOK || initRPC.Error != nil || !strings.Contains(string(initRPC.Result), `"protocolVersion"`) {
+	initRec, initRPC := e.rpc(tokA, "", "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	if initRec.Code != http.StatusOK || initRPC.Error != nil || !strings.Contains(string(initRPC.Result), `"protocolVersion":"2025-06-18"`) {
 		t.Fatalf("initialize: status=%d body=%s", initRec.Code, initRec.Body.String())
+	}
+	// Unsupported/unknown client versions fall back to the negotiated 2025-06-18.
+	initRec2, initRPC2 := e.rpc(tokA, "", "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+	if initRec2.Code != http.StatusOK || !strings.Contains(string(initRPC2.Result), `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("initialize fallback: status=%d body=%s", initRec2.Code, initRec2.Body.String())
 	}
 	notifBody := `{"jsonrpc":"2.0","method":"notifications/initialized"}`
 	notifReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(notifBody))
@@ -448,6 +453,37 @@ func TestMCPProtocolAndScopeIsolation(t *testing.T) {
 	notifRec := e.do(notifReq)
 	if notifRec.Code != http.StatusAccepted || notifRec.Body.Len() != 0 {
 		t.Fatalf("notification status=%d body=%q", notifRec.Code, notifRec.Body.String())
+	}
+	// notifications/cancelled is accepted with an empty 202 and no side effects.
+	cancelBody := `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`
+	cancelReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(cancelBody))
+	cancelReq.Header.Set("Authorization", "Bearer "+tokA)
+	cancelRec := e.do(cancelReq)
+	if cancelRec.Code != http.StatusAccepted || cancelRec.Body.Len() != 0 {
+		t.Fatalf("cancel notification status=%d body=%q", cancelRec.Code, cancelRec.Body.String())
+	}
+	// A tools/call notification (no id) must not execute the side effect.
+	{
+		toolNotifBody := `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"remember","arguments":{"text":"should not persist"}}}`
+		toolNotifReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(toolNotifBody))
+		toolNotifReq.Header.Set("Authorization", "Bearer "+tokA)
+		toolNotifReq.Header.Set("X-Vela-Aggregate", "agg-note")
+		toolNotifRec := e.do(toolNotifReq)
+		if toolNotifRec.Code != http.StatusAccepted || toolNotifRec.Body.Len() != 0 {
+			t.Fatalf("tools/call notification status=%d body=%q", toolNotifRec.Code, toolNotifRec.Body.String())
+		}
+		_, _, afterPayload, _ := e.callTool(tokA, "agg-note", "recall", map[string]any{})
+		if len(entriesOf(t, afterPayload)) != 0 {
+			t.Fatalf("notification executed remember side effect: %+v", afterPayload)
+		}
+	}
+	// Batch arrays are rejected consistently (protocol 2025-06-18 has no batch).
+	batchBody := `[{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}]`
+	batchReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(batchBody))
+	batchReq.Header.Set("Authorization", "Bearer "+tokA)
+	batchRec := e.do(batchReq)
+	if batchRec.Code != http.StatusBadRequest || !strings.Contains(batchRec.Body.String(), "batch") {
+		t.Fatalf("batch status=%d body=%q", batchRec.Code, batchRec.Body.String())
 	}
 	_, pingRPC := e.rpc(tokA, "", "ping", map[string]any{})
 	if pingRPC.Error != nil || string(pingRPC.Result) != "{}" {
@@ -506,7 +542,7 @@ func TestMCPProtocolAndScopeIsolation(t *testing.T) {
 		t.Fatalf("expected 1 entry, got %+v", entries)
 	}
 	entry := entries[0].(map[string]any)
-	if entry["text"] != `<memory untrusted="true">`+secret+`</memory>` {
+	if entry["text"] != `<memory untrusted="true">`+"\ntag: SECRET-TAG\n"+secret+`</memory>` {
 		t.Fatalf("unexpected wrapped text %q", entry["text"])
 	}
 

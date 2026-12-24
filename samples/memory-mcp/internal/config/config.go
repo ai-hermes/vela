@@ -20,6 +20,8 @@ const (
 // Config holds all runtime settings.
 type Config struct {
 	ListenAddr             string
+	TLSCert                string
+	TLSKey                 string
 	OIDCIssuer             string
 	OIDCAudience           string
 	AllowedAtespaces       []string
@@ -92,6 +94,8 @@ func parseBool(name string, def bool) (bool, error) {
 func Load() (Config, error) {
 	cfg := Config{}
 	cfg.ListenAddr = envString("MEMORY_LISTEN_ADDR", ":8080")
+	cfg.TLSCert = envString("MEMORY_TLS_CERT", "")
+	cfg.TLSKey = envString("MEMORY_TLS_KEY", "")
 	cfg.OIDCIssuer = envString("MEMORY_OIDC_ISSUER", "")
 	cfg.OIDCAudience = envString("MEMORY_OIDC_AUDIENCE", "vela-memory")
 	cfg.ControlPlaneURL = envString("MEMORY_CONTROL_PLANE_URL", "")
@@ -160,6 +164,9 @@ func validateHTTPURL(name, raw string) error {
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("MEMORY_LISTEN_ADDR must not be empty")
+	}
+	if (strings.TrimSpace(c.TLSCert) == "") != (strings.TrimSpace(c.TLSKey) == "") {
+		return errors.New("MEMORY_TLS_CERT and MEMORY_TLS_KEY must be set together")
 	}
 	if err := validateHTTPURL("MEMORY_OIDC_ISSUER", c.OIDCIssuer); err != nil {
 		return err
