@@ -97,8 +97,8 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)
 	}
-	if migrations.Version != 22 {
-		t.Fatalf("migrations.Version = %d, want 22", migrations.Version)
+	if migrations.Version != 23 {
+		t.Fatalf("migrations.Version = %d, want 23", migrations.Version)
 	}
 	agentA := register(t, server.URL, "integration", "config-agent-a")
 	agentB := register(t, server.URL, "integration", "config-agent-b")
@@ -311,6 +311,46 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	}
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET status='active', activated_at=clock_timestamp() WHERE tenant_id='integration' AND agent_id=$1 AND revision_id='rev-db-2'`, agentA.Agent.ID); err == nil {
 		t.Fatal("second active revision was accepted")
+	}
+}
+
+func TestAgentConfigRevisionConcurrentActivationSerializes(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agent := register(t, server.URL, "integration", "concurrent-revision-agent")
+	revisionIDs := []string{"rev-concurrent-a", "rev-concurrent-b"}
+	for _, revisionID := range revisionIDs {
+		if _, err := db.CreateConfigRevision(ctx, "integration", agent.Agent.ID, revisionID,
+			json.RawMessage(`{"prompt":"`+revisionID+`"}`), "admin", false); err != nil {
+			t.Fatalf("create revision %s: %v", revisionID, err)
+		}
+	}
+	var wg sync.WaitGroup
+	failures := make(chan error, len(revisionIDs))
+	for _, revisionID := range revisionIDs {
+		wg.Add(1)
+		go func(revisionID string) {
+			defer wg.Done()
+			if _, err := db.ActivateConfigRevision(ctx, "integration", agent.Agent.ID, revisionID, "admin", nil); err != nil {
+				failures <- err
+			}
+		}(revisionID)
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("concurrent activation: %v", err)
+	}
+	var active, archived int
+	if err := conn.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE status='active'),
+		count(*) FILTER (WHERE status='archived')
+		FROM vela.agent_config_revisions WHERE tenant_id='integration' AND agent_id=$1`,
+		agent.Agent.ID).Scan(&active, &archived); err != nil {
+		t.Fatal(err)
+	}
+	if active != 1 || archived != 1 {
+		t.Fatalf("concurrent activation active=%d archived=%d, want 1 and 1", active, archived)
 	}
 }
 

@@ -37,7 +37,16 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
 -- name: GetAgent :one
 SELECT * FROM vela.agents WHERE tenant_id = $1 AND id = $2;
 
--- name: GetAgentForUpdate :one
+-- name: GetAgentForKeyShare :one
+-- Request admission lock: FOR KEY SHARE lets concurrent submissions for the
+-- same Agent proceed and does not block unrelated FK key-share checks, while
+-- still conflicting with the FOR UPDATE lock taken by enable/disable and
+-- config revision mutations.
+SELECT * FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE;
+
+-- name: LockAgentForUpdate :one
+-- Exclusive row lock for Agent enable/disable and config revision transitions
+-- that must serialize with each other and with admission's FOR KEY SHARE lock.
 SELECT * FROM vela.agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE;
 
 -- name: GetAgentByName :one

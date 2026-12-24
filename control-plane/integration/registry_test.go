@@ -430,8 +430,14 @@ func TestDisableCommitSerializesWithNewSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-	// Hold the same row lock as the admin PATCH; submission must wait for
-	// commit and observe disabled rather than using a stale enabled value.
+	// Hold the same row lock as the admin PATCH (FOR UPDATE, which conflicts
+	// with admission's FOR KEY SHARE); submission must wait for commit and
+	// observe disabled rather than using a stale enabled value.
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, "SELECT id FROM vela.agents WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+		"integration", a.Agent.ID).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.Exec(ctx, "UPDATE vela.agents SET enabled=false WHERE tenant_id=$1 AND id=$2",
 		"integration", a.Agent.ID); err != nil {
 		t.Fatal(err)
@@ -445,7 +451,7 @@ func TestDisableCommitSerializesWithNewSubmission(t *testing.T) {
 		var waiting bool
 		err := conn.QueryRow(ctx, `SELECT EXISTS (
 SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%FOR UPDATE%')`).Scan(&waiting)
+AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%FOR KEY SHARE%')`).Scan(&waiting)
 		return err == nil && waiting
 	})
 	select {
@@ -463,6 +469,208 @@ AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%FOR UPDATE
 	if err := conn.QueryRow(ctx, "SELECT count(*) FROM vela.agent_requests WHERE agent_id=$1", a.Agent.ID).
 		Scan(&requests); err != nil || requests != 0 {
 		t.Fatalf("disabled request persisted: count=%d err=%v", requests, err)
+	}
+}
+
+func TestAgentAdmissionForKeyShareAllowsConcurrentSubmissions(t *testing.T) {
+	ctx, db, server := newRegistry(t)
+	a := register(t, server.URL, "integration", "keyshare-concurrent")
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	observer, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close(ctx)
+
+	// Admission uses FOR KEY SHARE, so it must not block behind another
+	// admission holding the same compatible lock on the Agent row.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, "SELECT id FROM vela.agents WHERE tenant_id=$1 AND id=$2 FOR KEY SHARE",
+		"integration", a.Agent.ID).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+	admitted := make(chan error, 1)
+	go func() {
+		_, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "keyshare-overlap", "default", "hello")
+		admitted <- err
+	}()
+	select {
+	case err := <-admitted:
+		if err != nil {
+			t.Fatalf("admission under FOR KEY SHARE: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("admission blocked behind FOR KEY SHARE lock")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent submissions with different requestIds all admit exactly once.
+	const n = 16
+	var wg sync.WaitGroup
+	ids := make(chan uuid.UUID, n)
+	failures := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			request, created, err := db.CreateRequest(ctx, "integration", a.Agent.ID,
+				"keyshare-"+uuid.NewString(), "default", "hello")
+			if err != nil {
+				failures <- err
+				return
+			}
+			if !created {
+				failures <- errors.New("concurrent distinct requestId was not created")
+				return
+			}
+			ids <- request.ID
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+	seen := make(map[uuid.UUID]bool, n)
+	for id := range ids {
+		if seen[id] {
+			t.Fatalf("duplicate request id %s", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("admitted requests = %d, want %d", len(seen), n)
+	}
+	var requests, outbox int
+	if err := observer.QueryRow(ctx, "SELECT count(*) FROM vela.agent_requests WHERE agent_id=$1",
+		a.Agent.ID).Scan(&requests); err != nil || requests != n+1 {
+		t.Fatalf("persisted requests = %d err=%v, want %d", requests, err, n+1)
+	}
+	if err := observer.QueryRow(ctx, `SELECT count(*) FROM vela.outbox o
+JOIN vela.agent_requests r ON r.id=o.aggregate_id WHERE r.agent_id=$1`, a.Agent.ID).Scan(&outbox); err != nil || outbox != n+1 {
+		t.Fatalf("queued outbox rows = %d err=%v, want %d", outbox, err, n+1)
+	}
+}
+
+func TestDisableUsesForUpdateConflictsWithKeyShareAdmission(t *testing.T) {
+	ctx, db, server := newRegistry(t)
+	a := register(t, server.URL, "integration", "keyshare-disable")
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	observer, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close(ctx)
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var locked uuid.UUID
+	if err := tx.QueryRow(ctx, "SELECT id FROM vela.agents WHERE tenant_id=$1 AND id=$2 FOR KEY SHARE",
+		"integration", a.Agent.ID).Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+	disabled := make(chan error, 1)
+	go func() {
+		_, err := db.SetAgentEnabled(ctx, "integration", a.Agent.ID, false)
+		disabled <- err
+	}()
+	eventually(t, 3*time.Second, func() bool {
+		var waiting bool
+		err := observer.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+AND pid<>pg_backend_pid() AND wait_event_type='Lock'
+AND query LIKE '%vela.agents%FOR UPDATE%')`).Scan(&waiting)
+		return err == nil && waiting
+	})
+	select {
+	case err := <-disabled:
+		t.Fatalf("disable bypassed FOR KEY SHARE admission lock: %v", err)
+	default:
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-disabled; err != nil {
+		t.Fatalf("disable after admission commit: %v", err)
+	}
+	if _, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "after-disable", "default", "hello"); !errors.Is(err, store.ErrAgentDisabled) {
+		t.Fatalf("new request after disable commit: %v", err)
+	}
+	var requests int
+	if err := observer.QueryRow(ctx, "SELECT count(*) FROM vela.agent_requests WHERE agent_id=$1",
+		a.Agent.ID).Scan(&requests); err != nil || requests != 0 {
+		t.Fatalf("requests persisted after disable: count=%d err=%v", requests, err)
+	}
+}
+
+func TestConcurrentAgentEnableDisableAndAdmissionNoDeadlock(t *testing.T) {
+	ctx, db, server := newRegistry(t)
+	a := register(t, server.URL, "integration", "toggle-race")
+	const toggles = 8
+	const admissions = 16
+	var wg sync.WaitGroup
+	failures := make(chan error, toggles+admissions)
+	for i := 0; i < toggles; i++ {
+		wg.Add(1)
+		go func(enabled bool) {
+			defer wg.Done()
+			if _, err := db.SetAgentEnabled(ctx, "integration", a.Agent.ID, enabled); err != nil {
+				failures <- err
+			}
+		}(i%2 == 0)
+	}
+	for i := 0; i < admissions; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID,
+				"toggle-race-"+uuid.NewString(), "default", "hello")
+			if err != nil && !errors.Is(err, store.ErrAgentDisabled) {
+				failures <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatalf("concurrent enable/disable/admission: %v", err)
+	}
+	if _, err := db.SetAgentEnabled(ctx, "integration", a.Agent.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.CreateRequest(ctx, "integration", a.Agent.ID, "post-toggle-race", "default", "hello"); !errors.Is(err, store.ErrAgentDisabled) {
+		t.Fatalf("new request after final disable: %v", err)
+	}
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var count int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM vela.agent_requests WHERE agent_id=$1", a.Agent.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count > admissions {
+		t.Fatalf("persisted requests = %d, want <= %d", count, admissions)
 	}
 }
 

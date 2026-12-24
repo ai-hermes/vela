@@ -138,7 +138,7 @@ X-Vela-Signature: v1=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>
 
 在 reconciler 进程内（与投递器、超时扫描同进程）运行：
 
-1. 按 endpoint 逐个领取：先 `SELECT … FROM callback_endpoints … FOR NO KEY UPDATE SKIP LOCKED` 锁 endpoint 行（同一时刻仅一个副本为某 endpoint 领取；`FOR NO KEY UPDATE` 避免与提交/结算出站写持有的 `FOR KEY SHARE` 外键锁冲突），候选查询同时排除已达并发上限的 endpoint（in-flight 计数 `< cap`）以免占满候选名额导致后续 endpoint 饥饿，事务内读 in-flight（`status='delivering' AND lease_until > now()` 的行数），
+1. 按 endpoint 逐个领取：先 `SELECT … FROM callback_endpoints … FOR NO KEY UPDATE SKIP LOCKED` 锁 endpoint 行（同一时刻仅一个副本为某 endpoint 领取；`FOR NO KEY UPDATE` 避免与提交/结算出站写持有的 `FOR KEY SHARE` 外键锁冲突），候选查询同时排除已达并发上限的 endpoint（in-flight 计数 `< cap`）以免占满候选名额导致后续 endpoint 饥饿，并按各 endpoint 最早到期投递的 `MIN(next_attempt_at)` 排序（同值以 `e.id` 确定性打破平局），使有更早到期工作的 endpoint 优先于新入队 endpoint，避免低 id endpoint 持续抢占有限候选名额；事务内读 in-flight（`status='delivering' AND lease_until > now()` 的行数），
    再领取至多 `cap - in-flight` 条到期行（`next_attempt_at <= now() AND (lease_until IS NULL OR lease_until < now())`，`FOR UPDATE SKIP LOCKED`），
    置 `status='delivering'`、`lease_until = now() + timeout + 30s`；多副本下并发上限全局生效。
 2. 事务外发送；结果单独事务写回，写回只在 `lease_until` 仍为本次值时生效（栅栏，防止过期 lease 覆盖）。

@@ -230,7 +230,7 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	if _, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
+	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
 		return domain.ConfigRevision{}, err
 	}
 	current, err := q.GetConfigRevisionForUpdate(ctx, db.GetConfigRevisionForUpdateParams{
@@ -304,7 +304,7 @@ func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agent
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	if _, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
+	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
 		return domain.ConfigRevision{}, err
 	}
 	current, err := q.GetConfigRevisionForUpdate(ctx, db.GetConfigRevisionForUpdateParams{
@@ -353,7 +353,7 @@ func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agen
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	if _, err := q.GetAgentForUpdate(ctx, db.GetAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
+	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
 		return domain.ConfigRevision{}, err
 	}
 	current, err := q.GetConfigRevisionForUpdate(ctx, db.GetConfigRevisionForUpdateParams{

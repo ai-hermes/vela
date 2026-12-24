@@ -227,7 +227,7 @@ func (d *subagentDispatcher) reserveTreeBudget(rootID uuid.UUID) (int64, time.Ti
 }
 
 func (d *subagentDispatcher) resolveTargetBinding(targetAgentID uuid.UUID) (uuid.UUID, string, error) {
-	targetAgent, err := d.q.GetAgent(d.ctx, db.GetAgentParams{TenantID: d.parent.TenantID, ID: targetAgentID})
+	targetAgent, err := d.q.GetAgentForKeyShare(d.ctx, db.GetAgentForKeyShareParams{TenantID: d.parent.TenantID, ID: targetAgentID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.Nil, "", fmt.Errorf("%w: target agent %s was deleted", domain.ErrSubagentTargetUnavailable, targetAgentID)
