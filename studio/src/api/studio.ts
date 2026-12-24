@@ -3,7 +3,16 @@
  * 所有数据由后端返回；连接错误由页面显式展示。
  */
 
+import { getCSRFToken } from './client.ts';
+
 const BASE = '/api/studio';
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function csrfHeaders(method: string): Record<string, string> {
+  if (!WRITE_METHODS.has(method.toUpperCase())) return {};
+  const token = getCSRFToken('tenant');
+  return token ? { 'X-CSRF-Token': token } : {};
+}
 
 export type TaskStatus = 'paused' | 'running' | 'success' | 'failed';
 
@@ -111,9 +120,11 @@ export class StudioApiError extends Error {
 }
 
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body !== undefined) headers.set('Content-Type', 'application/json');
+  for (const [key, value] of Object.entries(csrfHeaders(method))) headers.set(key, value);
 
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -176,7 +187,7 @@ async function uploadArtifact(file: File): Promise<{ artifact: ArtifactDto; ref:
   if (file.type) params.set('mediaType', file.type);
   const response = await fetch(`${BASE}/artifacts?${params.toString()}`, {
     method: 'POST',
-    headers: { Accept: 'application/json' },
+    headers: { Accept: 'application/json', ...csrfHeaders('POST') },
     body: file,
     cache: 'no-store',
     credentials: 'include',

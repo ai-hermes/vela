@@ -172,7 +172,7 @@ export interface RuntimeCapabilities {
   features?: {
     cancel?: boolean | 'cooperative' | 'abort' | string;
     approvals?: boolean | 'live' | 'live+decisions' | string;
-    toolCallHistory?: boolean;
+    toolCallHistory?: boolean | string | Record<string, unknown> | null;
     [key: string]: unknown;
   };
 }

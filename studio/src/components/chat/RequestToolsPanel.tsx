@@ -176,7 +176,7 @@ export function SessionToolsSheet({
         if (!isToolHistorySupported(capabilities.capabilities)) {
           setPhase('unsupported');
           setMessage(
-            '当前 Actor 运行时未声明 toolCallHistory 能力（capabilities.features.toolCallHistory 缺失或为 false），无法读取工具历史。',
+            '当前 Actor 运行时未声明 toolCallHistory 能力（capabilities.features.toolCallHistory 缺失、为 false 或未声明支持），无法读取工具历史。',
           );
           return;
         }

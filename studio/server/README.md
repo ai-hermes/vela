@@ -106,7 +106,7 @@ npm run server
 | GET/PATCH/DELETE | `/studio/scheduled/tasks/:id` | 详情（含最近 20 条运行）/ 更新 / 删除 |
 | POST | `/studio/scheduled/tasks/:id/run` | 立即运行：写 run 记录并提交到 Vela |
 | GET | `/studio/scheduled/runs?taskId=&limit=` | 运行记录 |
-| GET | `/studio/artifacts?limit=&cursor=` | 控制面 5.3 产物列表（`{items, nextCursor}`；OIDC 只返回当前用户拥有的产物） |
+| GET | `/studio/artifacts?limit=&cursor=` | 控制面 5.3 产物列表（`{items, nextCursor}`；OIDC 只返回当前用户拥有的产物；**仅包含通过 Studio 上传的产物**，运行时产物按决策 L 暂不接入） |
 | POST | `/studio/artifacts?name=&mediaType=&digest=` | 上传产物：原始字节 body → 控制面 `POST /v1/artifacts` 拿 intent → 对返回的相对上传 URL 发 presigned `PUT`（不带 tenant 凭据/CSRF）；成功 201 `{artifact, ref}` |
 | GET | `/studio/artifacts/:id` | 控制面 5.3 产物详情 `{artifact, ref}`（OIDC 校验归属） |
 | GET/HEAD | `/studio/artifacts/:id/download` | 控制面 `GET /v1/artifacts/:id/download-url` → 对返回的相对下载 URL 发 presigned `GET` 并流式回传（不带 tenant 凭据/CSRF；pending 409 / expired 410） |
@@ -127,6 +127,7 @@ npm run server
 - 默认：读接口公开，**写接口要求 tenant 会话**（401）。`STUDIO_REQUIRE_AUTH=true` 可让读接口也要求会话。
 - **非 OIDC = 单租户**：配置 `VELA_TENANT_ID` 后，会话 tenantId 必须等于该值，否则 403。表结构不含 `tenant_id`（桥接只有一个租户，选定方案是单租户锁定而非分表）。
 - **OIDC = 每用户隔离（Studio 侧）**：控制面仍是共享租户（唯一服务端 key）。BFF 用 `aggregate_ownership` 记每个 OIDC subject 拥有的 `aggregate_id`，所有 `/v1/*` 操作（含请求详情/events/cancel/input/tools/capabilities）先校验归属；`scheduled_tasks` / `skills` / `prompt_templates` 以 `owner_subject` 隔离用户自建数据（`NULL` 为共享本地目录，OIDC 下只读）。
+- **产物范围**：Studio 产物中心只展示/管理通过 Studio 上传的控制面 5.3 产物；运行时产物（runtime artifacts）按决策 L 暂不接入。
 - **产物归属（OIDC）**：控制面 5.3 产物只按 tenant 隔离，因此 Studio 用 `artifact_ownership`（见迁移 `005_artifact_ownership.sql`）记录「控制面 artifact id → OIDC subject」。OIDC 下：列表只返回当前用户映射的 artifact（逐页扫描控制面板并按归属过滤，使用复合游标）；详情/下载/删除先查映射，不属于当前用户或没有映射一律 404（不泄漏存在性，也不让任意用户看到 legacy tenant 产物）。新建产物在 `POST /v1/artifacts` intent 成功后立即登记归属（上传失败留下的 pending 也归属创建者，可删除）；删除成功后释放映射。**既存/历史产物不会自动归属**：未映射的在 OIDC 下不可见（fail closed），需要时由运维显式写入 `artifact_ownership`。非 OIDC 单租户不写该表，保持 tenant 级可见。
 - **非 OIDC 写请求 CSRF**：POST/PUT/PATCH/DELETE 必须带 `X-CSRF-Token`，并与控制面会话的 `csrfToken` 常量时间比较；缺失或不匹配 403。OIDC 模式由 `oidc.assertWrite` 校验。
 - **代理体积上限**：`proxyToVela` 转发 `/api/*` 的请求体上限默认 1 MiB（`VELA_PROXY_MAX_BYTES`），超限 413。

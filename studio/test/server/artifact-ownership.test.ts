@@ -254,6 +254,13 @@ describe('OIDC artifact ownership (control-plane artifacts are tenant-scoped)', 
     assert.equal(await ownsArtifact(db, 'user-1', artifactId), true);
     assert.equal(await ownsArtifact(db, 'user-2', artifactId), false);
 
+    // Presigned PUT/GET must not carry tenant credentials or CSRF.
+    const putCall = calls.find((call) => call.method === 'PUT' && call.path.startsWith('/v1/artifacts/upload/'));
+    assert.ok(putCall);
+    assert.equal(putCall.authorization, '');
+    assert.equal(putCall.cookie, '');
+    assert.equal(putCall.csrf, '');
+
     const list1 = await request('/api/studio/artifacts', { token: 'token-user-1' });
     assert.ok(list1.body.items.some((item: any) => item.id === artifactId));
     assert.ok(!list1.body.items.some((item: any) => item.id === 'legacy-art'));
@@ -263,6 +270,13 @@ describe('OIDC artifact ownership (control-plane artifacts are tenant-scoped)', 
     const download1 = await request(`/api/studio/artifacts/${artifactId}/download`, { token: 'token-user-1' });
     assert.equal(download1.status, 200);
     assert.equal(download1.text, 'user-1 bytes');
+    const downloadCall = calls.find(
+      (call) => call.method === 'GET' && call.path.startsWith('/v1/artifacts/download/'),
+    );
+    assert.ok(downloadCall);
+    assert.equal(downloadCall.authorization, '');
+    assert.equal(downloadCall.cookie, '');
+    assert.equal(downloadCall.csrf, '');
 
     // user-2 不能看到/读取/下载/删除 user-1 的产物
     const list2 = await request('/api/studio/artifacts', { token: 'token-user-2' });

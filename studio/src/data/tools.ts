@@ -1,8 +1,31 @@
 import type { RuntimeCapabilities, ToolCallRecord } from '../api/types.ts';
 
-/** Runtime capabilities declare measured behaviour: absent/false means tool history is unsupported. */
+/**
+ * Runtime capabilities declare measured behaviour: absent/false means tool history is unsupported.
+ * The v1 contract normally uses a boolean (or `"history"` / `"live+history"` channel value); some
+ * consumers also expose an object descriptor (`enabled` / `supported` / `available` / `versions`).
+ * Accept only explicit support — never treat an unknown or empty object as enabled.
+ */
+export function isCapabilityEnabled(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    return value === 'history' || value === 'live+history' || value === 'supported';
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const descriptor = value as Record<string, unknown>;
+  if (typeof descriptor.enabled === 'boolean') return descriptor.enabled;
+  if (typeof descriptor.supported === 'boolean') return descriptor.supported;
+  if (typeof descriptor.available === 'boolean') return descriptor.available;
+  if (Array.isArray(descriptor.versions)) return descriptor.versions.length > 0;
+  if (typeof descriptor.status === 'string') {
+    const status = descriptor.status.toLowerCase();
+    return status === 'enabled' || status === 'supported' || status === 'available';
+  }
+  return false;
+}
+
 export function isToolHistorySupported(capabilities: RuntimeCapabilities | null | undefined): boolean {
-  return capabilities?.features?.toolCallHistory === true;
+  return isCapabilityEnabled(capabilities?.features?.toolCallHistory);
 }
 
 export function toolStatusLabel(status: string): string {

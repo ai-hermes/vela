@@ -67,7 +67,7 @@ k8s 挂载建议：非敏感项放 ConfigMap，密钥/tenant key 放 Secret，�
 | 页面 | 数据来源 | 后端不可用时 |
 | --- | --- | --- |
 | 新对话 / 会话 / 工具记录 | Vela 控制面（`/v1/agents`、`/v1/requests`、SSE、`/v1/requests/:id/tools`） | 登录提示或连接错误 |
-| 产物中心 | Vela 控制面 5.3 presigned artifacts（BFF 代调 intent / presigned PUT / list / download-url / presigned GET / delete） | 空态或连接错误 |
+| 产物中心 | **仅展示通过 Studio 上传的** Vela 控制面 5.3 presigned artifacts（BFF 代调 intent / presigned PUT / list / download-url / presigned GET / delete）；运行时产物按决策 L 暂不接入 | 空态或连接错误 |
 | 定时任务 | 本仓库后端（PostgreSQL） | 空态或连接错误 |
 | 本地技能目录 / 提问模板 | 本仓库后端（PostgreSQL，**本地提示词目录，不会安装到 Agent 运行时**） | 空态或连接错误 |
 
@@ -81,7 +81,7 @@ k8s 挂载建议：非敏感项放 ConfigMap，密钥/tenant key 放 Secret，�
 | `/` | 新对话：Hero + 输入卡（旋转描边）+ 场景胶囊 + 模板区 |
 | `/session/:id` | 会话：思考推理 / 工具调用 / SQL / 表格 / 图表 / Markdown 答案 / 输入卡 / **工具记录**（真实 `/tools` 历史） |
 | `/scheduled` | 定时任务：模板卡 + 任务列表/运行记录 + 卡片/列表视图 + 立即运行 / 暂停 / 删除 |
-| `/artifacts` | 产物中心：真实 5.3 产物上传 / 列表 / 详情 / 下载 / 删除（状态、媒体类型、大小、digest、URI） |
+| `/artifacts` | 产物中心：**仅 Studio 上传的**真实 5.3 产物上传 / 列表 / 详情 / 下载 / 删除（状态、媒体类型、大小、digest、URI）；运行时产物未接入（决策 L） |
 | `/skills` | 本地技能目录：明确标注为 Studio 本地提示词目录（非 Actor 工具/技能）+ 分类/搜索/创建/删除 |
 
 ## 目录
@@ -156,7 +156,7 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 - 未接入 i18n 与前端监控。
 - 控制面侧限制：progress 是快照且不重放（刷新后只剩终态答案）；列表接口只给 200 字 `promptPreview`；admin 接口（租户/API key/aggregate bindings）尚未接入页面。
 - 后端资源隔离方案见上文「安全与租户隔离」：非 OIDC 保持单租户全局；OIDC 按 `owner_subject` 隔离用户自建资源，本地共享技能/模板目录在 OIDC 下只读。
-- **产物限制**：Studio 只代理控制面 5.3 产物的创建/上传/列表/详情/下载/删除；不支持收藏/归档/类型/来源会话等本地扩展字段，也没有把回答包装成产物。旧的 Studio 本地 `artifacts` 表（含历史手工/同步行）不再被 API 或页面读取，数据不会被自动删除，但不是控制面 5.3 产物，不会展示；需要真实产物请重新上传。
+- **产物限制**：Studio 产物中心**只展示通过 Studio 上传的**控制面 5.3 产物（创建/上传/列表/详情/下载/删除）；运行时产物（runtime artifacts）按决策 L 暂不接入，不在本 PR/本版本范围内。不支持收藏/归档/类型/来源会话等本地扩展字段，也没有把回答包装成产物。旧的 Studio 本地 `artifacts` 表（含历史手工/同步行）不再被 API 或页面读取，数据不会被自动删除，但不是控制面 5.3 产物，不会展示；需要真实产物请重新上传。
 - **技能 / 模板定位**：Studio 没有 Actor 技能安装 API，本地技能目录与提问模板只是 Studio PostgreSQL 里的提示词/说明目录，不会注入 Agent 运行时；页面上已明确标注，旧的“安装量/推荐/官方/精选/NEW”假计数与只读假按钮已移除。
 - **工具记录**：依赖控制面 `GET /v1/requests/:id/tools` 与运行时 `capabilities.features.toolCallHistory`；运行时未声明或 Actor 不可用时显示 unsupported/错误态，不伪造空记录。
 

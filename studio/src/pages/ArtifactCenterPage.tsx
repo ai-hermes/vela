@@ -12,6 +12,7 @@ import {
 import { toast } from 'sonner';
 import { cn } from 'cn';
 import type { ArtifactDto } from '@/api/studio';
+import { artifactEmptyTitle, shouldShowArtifactLoadMore } from '@/data/artifacts';
 import { useStudio } from '@/stores/studio';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { DataTable } from '@/components/common/DataTable';
@@ -103,6 +104,7 @@ export function ArtifactCenterPage() {
   }, [studio.artifacts, query]);
 
   const selected = studio.artifacts.find((item) => item.id === selectedId) ?? null;
+  const showLoadMore = shouldShowArtifactLoadMore(studio.artifactsCursor, query);
 
   const select = (id: string) => {
     setSelectedId(id);
@@ -156,7 +158,7 @@ export function ArtifactCenterPage() {
         <PageContainer>
           <PageHeader
             title="产物中心"
-            subtitle="上传、下载和管理 Vela 控制面预签名产物（presigned artifacts）"
+            subtitle="仅展示通过 Studio 上传的 Vela 控制面预签名产物（presigned artifacts）；运行时产物暂未接入（决策 L）"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -229,7 +231,11 @@ export function ArtifactCenterPage() {
 
           {visible.length === 0 ? (
             <EmptyState
-              title={query.trim() ? '没有符合筛选条件的产物' : '还没有产物，上传一个文件开始吧'}
+              title={artifactEmptyTitle({
+                query,
+                nextCursor: studio.artifactsCursor,
+                loadedCount: studio.artifacts.length,
+              })}
               action={
                 remote ? (
                   <Button variant="dark" size="pill" onClick={() => fileRef.current?.click()} disabled={studio.busy || uploading}>
@@ -240,7 +246,6 @@ export function ArtifactCenterPage() {
               }
             />
           ) : (
-            <>
               <DataTable<ArtifactDto>
                 rowId={(row) => row.id}
                 pageSize={10}
@@ -319,19 +324,18 @@ export function ArtifactCenterPage() {
                 ]}
                 data={visible}
               />
-              {studio.artifactsCursor && !query.trim() && (
-                <div className="flex justify-center">
-                  <Button
-                    variant="outline"
-                    size="pill"
-                    onClick={() => void useStudio.getState().loadArtifacts({ limit: 20 }, { append: true })}
-                    disabled={studio.busy}
-                  >
-                    加载更多
-                  </Button>
-                </div>
-              )}
-            </>
+          )}
+          {showLoadMore && (
+            <div className="flex justify-center">
+              <Button
+                variant="outline"
+                size="pill"
+                onClick={() => void useStudio.getState().loadArtifacts({ limit: 20 }, { append: true })}
+                disabled={studio.busy}
+              >
+                加载更多
+              </Button>
+            </div>
           )}
         </PageContainer>
       </div>

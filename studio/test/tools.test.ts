@@ -3,6 +3,7 @@ import { afterEach, test } from 'node:test';
 import { getRequestTools, setCSRFTokens } from '../src/api/client.ts';
 import {
   formatJson,
+  isCapabilityEnabled,
   isToolHistorySupported,
   toolDurationLabel,
   toolHistoryErrorMessage,
@@ -23,6 +24,27 @@ test('tool history capability must be explicitly declared', () => {
   assert.equal(isToolHistorySupported({ features: {} }), false);
   assert.equal(isToolHistorySupported(null), false);
   assert.equal(isToolHistorySupported(undefined), false);
+
+  // Contract channel strings that explicitly carry retained history.
+  assert.equal(isCapabilityEnabled('history'), true);
+  assert.equal(isCapabilityEnabled('live+history'), true);
+  assert.equal(isCapabilityEnabled('live'), false);
+  assert.equal(isCapabilityEnabled('none'), false);
+
+  // Object descriptors: only explicit support counts; empty/unknown objects fail closed.
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { enabled: true } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { enabled: true, versions: ['v1'] } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { supported: true } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { available: true } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { versions: ['v1'] } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { status: 'supported' } } }), true);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { enabled: false } } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { enabled: false, versions: ['v1'] } } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { supported: false } } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { versions: [] } } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: { status: 'disabled' } } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: {} } }), false);
+  assert.equal(isToolHistorySupported({ features: { toolCallHistory: null } }), false);
 });
 
 test('tool output formatting handles v1 text arrays and opaque shapes', () => {

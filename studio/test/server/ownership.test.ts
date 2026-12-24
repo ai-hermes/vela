@@ -341,6 +341,45 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
     assert.equal(toolsCall?.cookie, '');
   });
 
+  test('OIDC scheduled runs list is scoped to the task owner', async () => {
+    const createTask = async (token: string, csrf: string, name: string) => {
+      const created = await request('/api/studio/scheduled/tasks', {
+        method: 'POST',
+        token,
+        csrf,
+        body: JSON.stringify({ name, agentId: 'agent-a', cron: '0 9 * * *', prompt: 'run it' }),
+      });
+      assert.equal(created.status, 201);
+      const taskId = created.body.task.id as string;
+      const run = await request(`/api/studio/scheduled/tasks/${taskId}/run`, {
+        method: 'POST',
+        token,
+        csrf,
+      });
+      assert.equal(run.status, 202);
+      return taskId;
+    };
+
+    const user1Task = await createTask('token-user-1', 'csrf-1', 'user1 scheduled');
+    const user2Task = await createTask('token-user-2', 'csrf-2', 'user2 scheduled');
+
+    const list1 = await request('/api/studio/scheduled/runs', { token: 'token-user-1' });
+    assert.equal(list1.status, 200);
+    assert.ok(list1.body.items.some((item: any) => item.taskId === user1Task));
+    assert.ok(!list1.body.items.some((item: any) => item.taskId === user2Task));
+
+    const list2 = await request('/api/studio/scheduled/runs', { token: 'token-user-2' });
+    assert.equal(list2.status, 200);
+    assert.ok(list2.body.items.some((item: any) => item.taskId === user2Task));
+    assert.ok(!list2.body.items.some((item: any) => item.taskId === user1Task));
+
+    const filtered = await request(`/api/studio/scheduled/runs?taskId=${user1Task}`, {
+      token: 'token-user-2',
+    });
+    assert.equal(filtered.status, 200);
+    assert.deepEqual(filtered.body.items, []);
+  });
+
   test('local skills/templates are scoped per user and shared catalog is read-only', async () => {
     await db.query(
       `INSERT INTO skills (id, name, description, tags, icon, owner_subject)
@@ -438,6 +477,12 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
   });
 
   test('scheduled task runs list is isolated and visible to the task owner', async () => {
+    const before1 = await request('/studio/scheduled/runs', { token: 'token-user-1' });
+    const before2 = await request('/studio/scheduled/runs', { token: 'token-user-2' });
+    assert.equal(before1.status, 200);
+    assert.equal(before2.status, 200);
+    const baseline1 = before1.body.items.length as number;
+    const baseline2 = before2.body.items.length as number;
     const created = await request('/studio/scheduled/tasks', {
       method: 'POST',
       token: 'token-user-1',
@@ -466,11 +511,13 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
 
     const all1 = await request('/studio/scheduled/runs', { token: 'token-user-1' });
     assert.equal(all1.status, 200);
-    assert.equal(all1.body.items.length, 1);
+    assert.equal(all1.body.items.length, baseline1 + 1);
+    assert.ok(all1.body.items.some((item: any) => item.taskId === task.id));
 
     const all2 = await request('/studio/scheduled/runs', { token: 'token-user-2' });
     assert.equal(all2.status, 200);
-    assert.equal(all2.body.items.length, 0);
+    assert.equal(all2.body.items.length, baseline2);
+    assert.ok(!all2.body.items.some((item: any) => item.taskId === task.id));
 
     // 跨用户看不到任务本身，运行记录自然不可见。
     const crossTask = await request(`/studio/scheduled/tasks/${task.id}`, { token: 'token-user-2' });
