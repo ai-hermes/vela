@@ -248,6 +248,10 @@ service's serving certificate via ClusterTrustBundle
 `atenet-token-exchange-ca`, see `docs/reference-samples.md` §6 / Q22-4; restart
 `atenet-egress` after creating/rotating it).
 
+For the full lab end-to-end run (fake upstream, `egressRules` fragments, and a
+`--dry-run`-safe script), see `samples/e2e/README.md` and
+`samples/e2e/run-lab-e2e.sh`.
+
 ## Limitations / non-goals
 
 - In-memory store is only for local single-process runs/tests (explicit

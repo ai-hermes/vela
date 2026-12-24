@@ -295,7 +295,8 @@ the gateway injecting the Actor JWT unless direct clients present valid JWTs.
 
 ## Lab integration (real Actor + egress)
 
-Follow the runbook in `docs/reference-samples.md` §6 and 5.4e when available:
+Follow the runbook in `docs/reference-samples.md` §6 and the 5.4e lab e2e in
+`samples/e2e/` (`README.md`, `run-lab-e2e.sh`, `egress-rules.json`):
 
 1. Deploy this service and its Postgres (or start with `MEMORY_STORE_DRIVER=memory`
    for a smoke test), create the admin token secret, and verify `/healthz` and
