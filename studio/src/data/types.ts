@@ -51,6 +51,8 @@ export type Block =
       type: 'pendingInputs';
       id: string;
       requestId: string;
+      agentId?: string;
+      aggregateId?: string;
       inputs: PendingInput[];
       waiting: boolean;
     };

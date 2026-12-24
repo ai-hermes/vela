@@ -155,8 +155,8 @@ export function ScheduledTaskPage() {
 
   const runNow = async (task: ScheduledTask) => {
     if (!remote) return;
-    await useStudio.getState().runTask(task.id);
-    setTab('runs');
+    const ok = await useStudio.getState().runTask(task.id);
+    if (ok) setTab('runs');
   };
 
   return (

@@ -56,11 +56,23 @@ describe('scheduled run status reconciliation', { skip: DATABASE_URL ? false : '
     );
   };
 
-  const insertRun = async (id: string, taskId: string, over: { status?: string; requestId?: string | null; summary?: string } = {}) => {
+  const insertRun = async (
+    id: string,
+    taskId: string,
+    over: { status?: string; requestId?: string | null; summary?: string; startedAt?: string } = {},
+  ) => {
     await db.query(
       `INSERT INTO scheduled_runs (id, task_id, task_name, started_at, status, summary, request_id)
-       VALUES ($1, $2, $3, now(), $4, $5, $6)`,
-      [id, taskId, `task-${taskId}`, over.status ?? 'queued', over.summary ?? 'submitted', over.requestId ?? null],
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        id,
+        taskId,
+        `task-${taskId}`,
+        over.startedAt ?? new Date().toISOString(),
+        over.status ?? 'queued',
+        over.summary ?? 'submitted',
+        over.requestId ?? null,
+      ],
     );
   };
 
@@ -110,7 +122,7 @@ describe('scheduled run status reconciliation', { skip: DATABASE_URL ? false : '
     const vela = { base: 'http://vela.test', key: 'server-key', fetchImpl };
     const first = await reconcileRunStatuses(vela, db, { limit: 20 });
     assert.equal(first.checked, 4);
-    assert.equal(first.updated, 2);
+    assert.equal(first.updated, 3);
     assert.equal(called.includes('/v1/requests/req-terminal'), false, 'terminal runs must not be polled');
 
     const rows = await db.query<{ id: string; status: string; summary: string; finished_at: Date | string | null }>(
@@ -123,7 +135,9 @@ describe('scheduled run status reconciliation', { skip: DATABASE_URL ? false : '
     assert.equal(byId.get('run-fail')?.status, 'failed');
     assert.match(byId.get('run-fail')?.summary ?? '', /unanswered/);
     assert.match(byId.get('run-fail')?.summary ?? '', /aborted/);
-    assert.equal(byId.get('run-missing')?.status, 'queued');
+    assert.equal(byId.get('run-missing')?.status, 'failed');
+    assert.match(byId.get('run-missing')?.summary ?? '', /404/);
+    assert.ok(byId.get('run-missing')?.finished_at);
     assert.equal(byId.get('run-pending')?.status, 'queued');
     assert.equal(byId.get('run-terminal')?.status, 'success');
     assert.equal(byId.get('run-terminal')?.summary, 'already done');
@@ -134,18 +148,137 @@ describe('scheduled run status reconciliation', { skip: DATABASE_URL ? false : '
     const taskStatus = new Map(tasks.map((row) => [row.id, row.last_run_status]));
     assert.equal(taskStatus.get('t-success'), 'success');
     assert.equal(taskStatus.get('t-fail'), 'failed');
-    assert.equal(taskStatus.get('t-missing'), null);
+    assert.equal(taskStatus.get('t-missing'), 'failed');
     assert.equal(taskStatus.get('t-pending'), null);
 
     const successCallsBefore = called.filter((path) => path === '/v1/requests/req-success').length;
     const second = await reconcileRunStatuses(vela, db, { limit: 20 });
-    assert.equal(second.checked, 2);
+    assert.equal(second.checked, 1);
     assert.equal(second.updated, 0);
     assert.equal(
       called.filter((path) => path === '/v1/requests/req-success').length,
       successCallsBefore,
       'terminal runs are not fetched again',
     );
+  });
+
+  test('reconcile rotates past old waiting runs and processes new queued runs', async () => {
+    await insertTask('t-starvation');
+    await insertRun('run-old-wait', 't-starvation', {
+      requestId: 'req-old-wait',
+      startedAt: '2026-01-01T00:00:00.000Z',
+    });
+    await insertRun('run-new', 't-starvation', {
+      requestId: 'req-new',
+      startedAt: '2026-01-02T00:00:00.000Z',
+    });
+
+    const called: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      called.push(url.pathname);
+      if (url.pathname === '/v1/requests/req-old-wait') {
+        return json(200, { request: { id: 'req-old-wait', status: 'admitted', waiting: true } });
+      }
+      if (url.pathname === '/v1/requests/req-new') {
+        return json(200, { request: { id: 'req-new', status: 'completed', answer: { text: 'fresh' } } });
+      }
+      return json(404, { error: 'request not found' });
+    }) as typeof fetch;
+
+    const vela = { base: 'http://vela.test', key: 'server-key', fetchImpl };
+    const first = await reconcileRunStatuses(vela, db, { limit: 1, taskId: 't-starvation' });
+    assert.equal(first.checked, 1);
+    assert.equal(first.updated, 0);
+    assert.deepEqual(called, ['/v1/requests/req-old-wait']);
+
+    const second = await reconcileRunStatuses(vela, db, { limit: 1, taskId: 't-starvation' });
+    assert.equal(second.checked, 1);
+    assert.equal(second.updated, 1);
+    assert.deepEqual(called.slice(1), ['/v1/requests/req-new']);
+
+    const old = await db.one<{ status: string; reconciled_at: Date | string | null }>(
+      `SELECT status, reconciled_at FROM scheduled_runs WHERE id = 'run-old-wait'`,
+    );
+    assert.equal(old?.status, 'queued');
+    assert.ok(old?.reconciled_at, 'non-terminal attempt must advance reconciled_at');
+    const fresh = await db.one<{ status: string }>(
+      `SELECT status FROM scheduled_runs WHERE id = 'run-new'`,
+    );
+    assert.equal(fresh?.status, 'success');
+  });
+
+  test('reconcile marks an old upstream 404 failed and then rotates to new runs', async () => {
+    await insertTask('t-404-starvation');
+    await insertRun('run-old-404', 't-404-starvation', {
+      requestId: 'req-old-404',
+      startedAt: '2026-01-03T00:00:00.000Z',
+    });
+    await insertRun('run-after-404', 't-404-starvation', {
+      requestId: 'req-after-404',
+      startedAt: '2026-01-04T00:00:00.000Z',
+    });
+
+    const called: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      called.push(url.pathname);
+      if (url.pathname === '/v1/requests/req-old-404') {
+        return json(404, { error: 'request not found' });
+      }
+      if (url.pathname === '/v1/requests/req-after-404') {
+        return json(200, { request: { id: 'req-after-404', status: 'completed', answer: { text: 'ok' } } });
+      }
+      return json(404, { error: 'request not found' });
+    }) as typeof fetch;
+
+    const vela = { base: 'http://vela.test', key: 'server-key', fetchImpl };
+    const first = await reconcileRunStatuses(vela, db, { limit: 1, taskId: 't-404-starvation' });
+    assert.equal(first.checked, 1);
+    assert.equal(first.updated, 1);
+    assert.deepEqual(called, ['/v1/requests/req-old-404']);
+    const old = await db.one<{ status: string; summary: string; finished_at: Date | string | null }>(
+      `SELECT status, summary, finished_at FROM scheduled_runs WHERE id = 'run-old-404'`,
+    );
+    assert.equal(old?.status, 'failed');
+    assert.match(old?.summary ?? '', /404/);
+    assert.ok(old?.finished_at);
+
+    const second = await reconcileRunStatuses(vela, db, { limit: 1, taskId: 't-404-starvation' });
+    assert.equal(second.checked, 1);
+    assert.equal(second.updated, 1);
+    assert.deepEqual(called.slice(1), ['/v1/requests/req-after-404']);
+    const fresh = await db.one<{ status: string }>(
+      `SELECT status FROM scheduled_runs WHERE id = 'run-after-404'`,
+    );
+    assert.equal(fresh?.status, 'success');
+  });
+
+  test('reconcile rotates fairly among old waiting runs with a bounded batch', async () => {
+    await insertTask('t-rotate');
+    await insertRun('run-rot-1', 't-rotate', { requestId: 'req-rot-1', startedAt: '2026-01-05T00:00:00.000Z' });
+    await insertRun('run-rot-2', 't-rotate', { requestId: 'req-rot-2', startedAt: '2026-01-05T00:01:00.000Z' });
+    await insertRun('run-rot-3', 't-rotate', { requestId: 'req-rot-3', startedAt: '2026-01-05T00:02:00.000Z' });
+
+    const called: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      called.push(url.pathname);
+      return json(200, { request: { id: url.pathname.split('/').pop(), status: 'admitted', waiting: true } });
+    }) as typeof fetch;
+
+    const vela = { base: 'http://vela.test', key: 'server-key', fetchImpl };
+    for (let i = 0; i < 4; i += 1) {
+      const result = await reconcileRunStatuses(vela, db, { limit: 1, taskId: 't-rotate' });
+      assert.equal(result.checked, 1);
+      assert.equal(result.updated, 0);
+    }
+    assert.deepEqual(called, [
+      '/v1/requests/req-rot-1',
+      '/v1/requests/req-rot-2',
+      '/v1/requests/req-rot-3',
+      '/v1/requests/req-rot-1',
+    ]);
   });
 
   test('manual run status is refreshed through the BFF runs route', async () => {

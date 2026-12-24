@@ -37,6 +37,10 @@ function makeVelaStub(calls: { method: string; path: string; body?: string }[]):
       return json(202, { request: { id: 'vela-req-1', status: 'queued' }, created: true });
     }
 
+    if (url.pathname === '/v1/requests/vela-req-1' && method === 'GET') {
+      return json(200, { request: { id: 'vela-req-1', status: 'queued' } });
+    }
+
     if (url.pathname === '/v1/requests' && method === 'GET') {
       return json(200, {
         items: [

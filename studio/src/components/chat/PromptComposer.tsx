@@ -19,6 +19,8 @@ interface PromptComposerProps {
   onSubmit: () => void;
   onStop?: () => void;
   streaming?: boolean;
+  /** Runtime capabilities advertise cancel; missing/false hides the stop action (fail closed). */
+  cancelSupported?: boolean;
   variant?: 'home' | 'session';
   mode: string;
   onModeChange: (mode: string) => void;
@@ -45,6 +47,7 @@ export function PromptComposer({
   onSubmit,
   onStop,
   streaming = false,
+  cancelSupported = false,
   variant = 'home',
   mode,
   onModeChange,
@@ -148,7 +151,7 @@ export function PromptComposer({
             </div>
 
             <div className="flex items-center gap-2">
-              {streaming ? (
+              {streaming && cancelSupported ? (
                 <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止生成" title="取消当前请求并停止接收更新">
                   <Square className="size-3 fill-current" />
                 </Button>

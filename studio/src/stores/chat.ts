@@ -1,5 +1,13 @@
 import { create } from 'zustand';
-import { ApiError, cancelRequest, getRequest, listAgents, listRequests, submitRequest } from '../api/client.ts';
+import {
+  ApiError,
+  cancelRequest,
+  getRequest,
+  getRequestCapabilities,
+  listAgents,
+  listRequests,
+  submitRequest,
+} from '../api/client.ts';
 import { streamRequestEvents } from '../api/sse.ts';
 import {
   isTerminalStatus,
@@ -23,6 +31,7 @@ import {
   terminalBlocks,
 } from '../data/vela.ts';
 import type { Agent, AssistantMessage, Block, Message, Session } from '../data/types.ts';
+import { isCancelSupported } from '../data/capabilities.ts';
 import { useAuthStore } from './auth.ts';
 import { useUiStore } from './ui.ts';
 
@@ -46,6 +55,8 @@ interface ChatState {
   streamingSessionId: string | null;
   loadingSessionId: string | null;
   error: string | null;
+  /** requestId → capabilities.features.cancel supported; missing = unknown (fail closed). */
+  requestCancelSupport: Record<string, boolean>;
 
   init: () => Promise<void>;
   setMode: (mode: DataSourceMode) => Promise<void>;
@@ -60,6 +71,8 @@ interface ChatState {
   refreshRequest: (requestId: string) => Promise<void>;
   /** 标记 queued 投递，持续轮询直到终态/等待状态明确 */
   markAwaitingQueuedDelivery: (requestId: string) => void;
+  /** 停止该会话的后台取消状态轮询（切换会话/离开页面时清理） */
+  stopSessionPolling: (sessionId: string) => void;
   /** 仅中止本地流（退出登录/切换数据源等清理用） */
   abort: () => void;
 }
@@ -74,6 +87,28 @@ const pollTimers = new Map<string, ReturnType<typeof setInterval>>();
 const pollInFlight = new Set<string>();
 const loadingSessions = new Set<string>();
 const POLL_INTERVAL_MS = 2000;
+
+/** Bounded backoff for observing the terminal state after an async 202 cancel. */
+export const CANCEL_POLL_DELAYS_MS = [500, 1000, 2000, 4000, 5000];
+const MAX_CANCEL_POLLS = CANCEL_POLL_DELAYS_MS.length + 1;
+
+export function cancelPollDelayMs(attempt: number): number | null {
+  if (!Number.isInteger(attempt) || attempt < 0 || attempt >= CANCEL_POLL_DELAYS_MS.length) {
+    return null;
+  }
+  return CANCEL_POLL_DELAYS_MS[attempt]!;
+}
+
+interface CancelPollEntry {
+  sessionId: string;
+  messageId: string;
+  attempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const cancelPolls = new Map<string, CancelPollEntry>();
+const capabilityControllers = new Map<string, AbortController>();
+const capabilityLoaded = new Set<string>();
 
 function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -133,8 +168,16 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
   };
 
+  const stopCancelPolling = (requestId: string) => {
+    const entry = cancelPolls.get(requestId);
+    if (!entry) return;
+    if (entry.timer !== null) clearTimeout(entry.timer);
+    cancelPolls.delete(requestId);
+  };
+
   const clearPolling = () => {
     for (const requestId of [...pollTimers.keys()]) stopPolling(requestId);
+    for (const requestId of [...cancelPolls.keys()]) stopCancelPolling(requestId);
     awaitingQueuedDelivery.clear();
     pollInFlight.clear();
   };
@@ -149,20 +192,26 @@ export const useChatStore = create<ChatState>((set, get) => {
   };
 
   const applyRequestSnapshot = (requestId: string, request: VelaRequest) => {
+    const terminal = isTerminalStatus(request.status);
     set((state) => ({
       sessions: state.sessions.map((session) => {
         let matched = false;
         const messages = session.messages.map((message) => {
           if (message.role !== 'assistant' || message.requestId !== requestId) return message;
           matched = true;
+          const previous = terminal
+            ? message.blocks.filter(
+                (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
+              )
+            : message.blocks;
           return {
             ...message,
-            blocks: requestSnapshotBlocks(request, message.blocks),
-            status: isTerminalStatus(request.status) ? ('done' as const) : ('streaming' as const),
+            blocks: requestSnapshotBlocks(request, previous),
+            status: terminal ? ('done' as const) : ('streaming' as const),
           };
         });
         if (!matched) return session;
-        if (!isTerminalStatus(request.status)) return { ...session, messages };
+        if (!terminal) return { ...session, messages };
         return {
           ...session,
           messages,
@@ -172,8 +221,12 @@ export const useChatStore = create<ChatState>((set, get) => {
       }),
     }));
 
-    if (isTerminalStatus(request.status)) {
+    if (terminal) {
       awaitingQueuedDelivery.delete(requestId);
+      stopPolling(requestId);
+      stopCancelPolling(requestId);
+    } else if (cancelPolls.has(requestId)) {
+      // The bounded cancel follow-up poll owns the schedule; don't start an unbounded wait poll.
       stopPolling(requestId);
     } else if (
       request.waiting === true ||
@@ -212,13 +265,22 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
   };
 
-  const replaceCancelNotice = (sessionId: string, messageId: string, notice: NoticeBlock) => {
+  const replaceCancelNotice = (
+    sessionId: string,
+    messageId: string,
+    notice: NoticeBlock,
+    options: { status?: AssistantMessage['status'] } = {},
+  ) => {
     set((state) => ({
       sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => {
         const kept = message.blocks.filter(
           (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
         );
-        return { ...message, blocks: [...kept, notice], status: 'done' };
+        return {
+          ...message,
+          blocks: [...kept, notice],
+          ...(options.status ? { status: options.status } : {}),
+        };
       }),
     }));
   };
@@ -233,6 +295,7 @@ export const useChatStore = create<ChatState>((set, get) => {
   };
 
   const finishMessageWithRequest = (sessionId: string, messageId: string, request: VelaRequest) => {
+    stopCancelPolling(request.id);
     set((state) => ({
       sessions: patchSession(state.sessions, sessionId, (session) => ({
         ...session,
@@ -254,6 +317,84 @@ export const useChatStore = create<ChatState>((set, get) => {
     }));
   };
 
+  const loadCancelCapability = (requestId: string) => {
+    if (capabilityLoaded.has(requestId)) return;
+    capabilityLoaded.add(requestId);
+    const controller = new AbortController();
+    capabilityControllers.set(requestId, controller);
+    void getRequestCapabilities(requestId, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        const supported = isCancelSupported(response.capabilities);
+        set((state) => ({
+          requestCancelSupport: { ...state.requestCancelSupport, [requestId]: supported },
+        }));
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        set((state) => ({
+          requestCancelSupport: { ...state.requestCancelSupport, [requestId]: false },
+        }));
+      })
+      .finally(() => {
+        if (capabilityControllers.get(requestId) === controller) {
+          capabilityControllers.delete(requestId);
+        }
+      });
+  };
+
+  const runCancelPoll = async (requestId: string, entry: CancelPollEntry) => {
+    if (cancelPolls.get(requestId) !== entry) return;
+    entry.timer = null;
+    const attemptIndex = entry.attempts;
+    entry.attempts += 1;
+    try {
+      const { request } = await getRequest(requestId);
+      if (cancelPolls.get(requestId) !== entry) return;
+      if (isTerminalStatus(request.status)) {
+        stopCancelPolling(requestId);
+        awaitingQueuedDelivery.delete(requestId);
+        stopPolling(requestId);
+        finishMessageWithRequest(entry.sessionId, entry.messageId, request);
+        return;
+      }
+      applyRequestSnapshot(requestId, request);
+    } catch (error) {
+      if (cancelPolls.get(requestId) !== entry) return;
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+        stopCancelPolling(requestId);
+        return;
+      }
+    }
+    if (cancelPolls.get(requestId) !== entry) return;
+    if (entry.attempts >= MAX_CANCEL_POLLS) {
+      stopCancelPolling(requestId);
+      return;
+    }
+    const delay = cancelPollDelayMs(attemptIndex);
+    if (delay === null) {
+      stopCancelPolling(requestId);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      void runCancelPoll(requestId, entry);
+    }, delay);
+    entry.timer.unref?.();
+  };
+
+  const startCancelPolling = (requestId: string, sessionId: string, messageId: string) => {
+    stopCancelPolling(requestId);
+    const entry: CancelPollEntry = { sessionId, messageId, attempts: 0, timer: null };
+    cancelPolls.set(requestId, entry);
+    void runCancelPoll(requestId, entry);
+  };
+
+  const stopCancelPollingForSession = (sessionId: string) => {
+    for (const [requestId, entry] of [...cancelPolls.entries()]) {
+      if (entry.sessionId === sessionId) stopCancelPolling(requestId);
+    }
+  };
+
   /* ------------------------------ Vela 流式 ------------------------------ */
 
   const streamHandlers = (sessionId: string, messageId: string) => {
@@ -271,7 +412,11 @@ export const useChatStore = create<ChatState>((set, get) => {
     const finish = (request: VelaRequest) => {
       awaitingQueuedDelivery.delete(request.id);
       stopPolling(request.id);
-      applyBlocks(terminalBlocks(request, lastBlocks), 'done');
+      stopCancelPolling(request.id);
+      const previous = lastBlocks.filter(
+        (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
+      );
+      applyBlocks(terminalBlocks(request, previous), 'done');
       set((state) => ({
         sessions: patchSession(state.sessions, sessionId, (session) => ({
           ...session,
@@ -375,6 +520,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const subscription = new AbortController();
     activeStreams.set(requestId, subscription);
     activeTargets.set(requestId, { sessionId, messageId });
+    loadCancelCapability(requestId);
     const streamSignal = AbortSignal.any([signal, subscription.signal]);
     const { applyBlocks, finish, lastBlocks: getLast, setLast } = streamHandlers(sessionId, messageId);
     let terminal = false;
@@ -527,6 +673,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamingSessionId: null,
     loadingSessionId: null,
     error: null,
+    requestCancelSupport: {},
 
     init: async () => {
       await useAuthStore.getState().refreshSession();
@@ -543,11 +690,22 @@ export const useChatStore = create<ChatState>((set, get) => {
     setMode: async () => {
       controller?.abort();
       for (const subscription of activeStreams.values()) subscription.abort();
+      for (const capabilityController of capabilityControllers.values()) capabilityController.abort();
+      capabilityControllers.clear();
+      capabilityLoaded.clear();
       activeTargets.clear();
       cancelAttempted.clear();
       suppressAbortNotice.clear();
       clearPolling();
-      set({ mode: 'vela', ready: false, error: null, agents: [], sessions: [], streamingSessionId: null });
+      set({
+        mode: 'vela',
+        ready: false,
+        error: null,
+        agents: [],
+        sessions: [],
+        streamingSessionId: null,
+        requestCancelSupport: {},
+      });
       try { await loadVela(); }
       catch (error) { set({ ready: true, error: `无法接入 Vela：${errorText(error)}` }); }
     },
@@ -667,6 +825,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     removeSession: (sessionId) => {
+      stopCancelPollingForSession(sessionId);
       set((state) => ({ sessions: state.sessions.filter((session) => session.id !== sessionId) }));
     },
 
@@ -684,10 +843,24 @@ export const useChatStore = create<ChatState>((set, get) => {
         return { requested: false, cancelledRequestIds: [] };
       }
 
-      const attempts = targets.filter((target) => !cancelAttempted.has(target.requestId));
+      const support = get().requestCancelSupport;
+      const supported = targets.filter((target) => support[target.requestId] === true);
+      if (supported.length === 0) {
+        // Capabilities unknown/missing/unsupported: fail closed, never call cancel.
+        return {
+          requested: false,
+          error: '当前运行时未声明 cancel 能力，无法取消请求',
+          cancelledRequestIds: [],
+        };
+      }
+
+      const attempts = supported.filter((target) => !cancelAttempted.has(target.requestId));
+      if (attempts.length === 0) {
+        return { requested: true, pending: true, cancelledRequestIds: [] };
+      }
+
       for (const target of attempts) {
         cancelAttempted.add(target.requestId);
-        suppressAbortNotice.add(target.requestId);
         replaceCancelNotice(target.sessionId, target.messageId, {
           type: 'notice',
           id: 'cancel-pending',
@@ -695,69 +868,90 @@ export const useChatStore = create<ChatState>((set, get) => {
           tone: 'info',
         });
       }
-      for (const target of targets) {
-        activeStreams.get(target.requestId)?.abort();
-      }
-      if (attempts.length === 0) {
-        return { requested: true, pending: true, cancelledRequestIds: [] };
-      }
 
       let firstError: string | undefined;
       let cancelState: CancelState | undefined;
       await Promise.all(
         attempts.map(async (target) => {
+          const stopStream = () => {
+            const stream = activeStreams.get(target.requestId);
+            if (!stream) return;
+            suppressAbortNotice.add(target.requestId);
+            stream.abort();
+          };
           try {
             const response = await cancelRequest(target.requestId, reason);
             if (response.cancel?.state) cancelState = cancelState ?? response.cancel.state;
             const request = response.request;
             if (request && isTerminalStatus(request.status)) {
+              stopStream();
               finishMessageWithRequest(target.sessionId, target.messageId, request);
               awaitingQueuedDelivery.delete(target.requestId);
               stopPolling(target.requestId);
+              stopCancelPolling(target.requestId);
               return;
             }
             if (response.cancel?.state === 'settled') {
+              stopStream();
               let settledRequest: VelaRequest | undefined = request;
-              if (!settledRequest) {
+              if (!settledRequest || !isTerminalStatus(settledRequest.status)) {
                 // 控制面短路的 settled 响应可能只带 cancel；拉一次详情拿到终态结果。
                 settledRequest = await getRequest(target.requestId)
                   .then((detail) => detail.request)
-                  .catch(() => undefined);
+                  .catch(() => settledRequest);
               }
               if (settledRequest && isTerminalStatus(settledRequest.status)) {
                 finishMessageWithRequest(target.sessionId, target.messageId, settledRequest);
               } else if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
-                replaceCancelNotice(target.sessionId, target.messageId, {
-                  type: 'notice',
-                  id: 'cancel-accepted',
-                  text: '请求已处于终态（settled）。',
-                  tone: 'info',
-                });
+                replaceCancelNotice(
+                  target.sessionId,
+                  target.messageId,
+                  {
+                    type: 'notice',
+                    id: 'cancel-accepted',
+                    text: '请求已处于终态（settled）。',
+                    tone: 'info',
+                  },
+                  { status: 'done' },
+                );
               }
               awaitingQueuedDelivery.delete(target.requestId);
               stopPolling(target.requestId);
+              stopCancelPolling(target.requestId);
               return;
             }
+            // 202 accepted (aborted / already_placed): cooperative cancel, observe terminal state.
+            stopStream();
             if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
               const text =
                 response.cancel?.state === 'already_placed'
-                  ? '取消已登记（already_placed），后台正在协作停止；刷新会话可查看最终状态。'
-                  : '已请求取消（aborted），后台正在协作停止；刷新会话可查看最终状态。';
-              replaceCancelNotice(target.sessionId, target.messageId, {
-                type: 'notice',
-                id: 'cancel-accepted',
-                text,
-                tone: 'info',
-              });
+                  ? '取消已登记（already_placed），后台正在协作停止；正在等待最终状态…'
+                  : '已请求取消（aborted），后台正在协作停止；正在等待最终状态…';
+              replaceCancelNotice(
+                target.sessionId,
+                target.messageId,
+                {
+                  type: 'notice',
+                  id: 'cancel-accepted',
+                  text,
+                  tone: 'info',
+                },
+                { status: 'done' },
+              );
             }
+            awaitingQueuedDelivery.delete(target.requestId);
+            stopPolling(target.requestId);
+            startCancelPolling(target.requestId, target.sessionId, target.messageId);
           } catch (error) {
+            // Cancel failed: keep the SSE stream alive and allow retry; never present as done/cancelled.
+            cancelAttempted.delete(target.requestId);
             const message = errorText(error);
             firstError = firstError ?? message;
             if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
               replaceCancelNotice(target.sessionId, target.messageId, {
                 type: 'notice',
                 id: 'cancel-error',
-                text: `取消失败：${message}。已停止接收更新，后台任务可能继续执行；刷新会话可恢复。`,
+                text: `取消失败：${message}。任务仍在继续执行，已保留当前更新连接；可重试或刷新会话。`,
                 tone: 'warning',
               });
             }
@@ -783,11 +977,19 @@ export const useChatStore = create<ChatState>((set, get) => {
       startPolling(requestId);
     },
 
+    stopSessionPolling: (sessionId) => {
+      stopCancelPollingForSession(sessionId);
+    },
+
     abort: () => {
       for (const subscription of activeStreams.values()) subscription.abort();
+      for (const capabilityController of capabilityControllers.values()) capabilityController.abort();
+      capabilityControllers.clear();
+      capabilityLoaded.clear();
       controller?.abort();
       controller = null;
       clearPolling();
+      set({ requestCancelSupport: {} });
     },
   };
 });

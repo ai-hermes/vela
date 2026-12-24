@@ -208,7 +208,8 @@ export function mapVelaRequestToRun(request: VelaRequestStatus): RunStatusUpdate
 /**
  * 轮询控制面请求状态，把 queued 的 scheduled_runs 回写为终态。
  * - 只选择 `status='queued' AND request_id IS NOT NULL` 的 run（有界批次）；
- * - 控制面错误 / 404 / 网络异常逐条吞掉，不影响调度器；
+ * - 按 reconciled_at（最久未检查优先，NULL 最先）轮转，避免旧 waiting/404 占满批次；
+ * - 每次检查（含非终态/错误）都刷新 reconciled_at，404 直接记为 failed；
  * - UPDATE 带 `status='queued'` 条件，避免覆盖已经终态的行；
  * - 只有该 run 是任务最近一次运行时才更新 task.last_run_status。
  */
@@ -240,7 +241,7 @@ export async function reconcileRunStatuses(
     `SELECT scheduled_runs.id, scheduled_runs.task_id, scheduled_runs.request_id, scheduled_runs.started_at
      FROM scheduled_runs ${ownerJoin}
      WHERE ${where.join(' AND ')}
-     ORDER BY scheduled_runs.started_at ASC
+     ORDER BY scheduled_runs.reconciled_at ASC NULLS FIRST, scheduled_runs.started_at ASC
      LIMIT $${params.length}`,
     params,
   );
@@ -248,38 +249,58 @@ export async function reconcileRunStatuses(
   let updated = 0;
   await Promise.all(
     rows.map(async (row) => {
+      let next: RunStatusUpdate | null = null;
       try {
         const result = await velaJson<{ request?: VelaRequestStatus }>(vela, {
           path: `/v1/requests/${encodeURIComponent(row.request_id)}`,
           cookie: options.cookie,
           csrfToken: options.csrfToken,
         });
-        if (!result.ok || !result.data?.request) return;
-        const next = mapVelaRequestToRun(result.data.request);
-        if (!next) return;
-        const changed = await db.transaction(async (client) => {
-          const updatedRow = await client.query(
-            `UPDATE scheduled_runs
-             SET status = $1, summary = $2, finished_at = now()
-             WHERE id = $3 AND status = 'queued'
-             RETURNING id, task_id, started_at`,
-            [next.status, next.summary, row.id],
-          );
-          const applied = (updatedRow.rows[0] ?? null) as
-            | { id: string; task_id: string; started_at: Date | string }
-            | null;
-          if (!applied) return false;
-          await client.query(
-            `UPDATE scheduled_tasks
-             SET last_run_status = $1, updated_at = now()
-             WHERE id = $2 AND (last_run_at IS NULL OR last_run_at <= $3)`,
-            [next.status, applied.task_id, applied.started_at],
-          );
-          return true;
-        });
-        if (changed) updated += 1;
+        if (!result.ok) {
+          if (result.status === 404) {
+            next = {
+              status: 'failed',
+              summary: '失败：控制面未找到请求（404）',
+            };
+          }
+        } else if (result.data?.request) {
+          next = mapVelaRequestToRun(result.data.request);
+        }
       } catch {
-        // 控制面/网络异常不阻塞调度器；下次 tick 或读取时重试。
+        // 控制面/网络异常不阻塞调度器；刷新 reconciled_at 让下一轮轮到其它 run。
+      }
+
+      try {
+        if (next) {
+          const changed = await db.transaction(async (client) => {
+            const updatedRow = await client.query(
+              `UPDATE scheduled_runs
+               SET status = $1, summary = $2, finished_at = now(), reconciled_at = clock_timestamp()
+               WHERE id = $3 AND status = 'queued'
+               RETURNING id, task_id, started_at`,
+              [next!.status, next!.summary, row.id],
+            );
+            const applied = (updatedRow.rows[0] ?? null) as
+              | { id: string; task_id: string; started_at: Date | string }
+              | null;
+            if (!applied) return false;
+            await client.query(
+              `UPDATE scheduled_tasks
+               SET last_run_status = $1, updated_at = now()
+               WHERE id = $2 AND (last_run_at IS NULL OR last_run_at <= $3)`,
+              [next!.status, applied.task_id, applied.started_at],
+            );
+            return true;
+          });
+          if (changed) updated += 1;
+          return;
+        }
+        await db.query(
+          `UPDATE scheduled_runs SET reconciled_at = clock_timestamp() WHERE id = $1 AND status = 'queued'`,
+          [row.id],
+        );
+      } catch {
+        // 数据库瞬时异常不阻塞其它 run；下一轮继续重试。
       }
     }),
   );

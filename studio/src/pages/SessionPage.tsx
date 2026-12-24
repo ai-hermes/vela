@@ -13,6 +13,17 @@ export function SessionPage() {
   const { id } = useParams<{ id: string }>();
   const session = useChatStore((s) => s.sessions.find((item) => item.id === id));
   const streaming = useChatStore((s) => s.streamingSessionId === id);
+  const cancelSupported = useChatStore((s) => {
+    const current = s.sessions.find((item) => item.id === id);
+    if (!current) return false;
+    return current.messages.some(
+      (message) =>
+        message.role === 'assistant' &&
+        message.status === 'streaming' &&
+        message.requestId !== undefined &&
+        s.requestCancelSupport[message.requestId] === true,
+    );
+  });
   const loading = useChatStore((s) => s.loadingSessionId === id);
   const mode = useChatStore((s) => s.mode);
   const loadSession = useChatStore((s) => s.loadSession);
@@ -34,6 +45,14 @@ export function SessionPage() {
     // 首次加载/切换会话时按 aggregateId 拉完整对话；hydrated 后 loadSession 内部会直接返回
     void loadSession(id);
   }, [id, mode, loadSession]);
+
+  // 离开/切换会话时清理该会话的取消状态后台轮询
+  useEffect(() => {
+    if (!id) return;
+    return () => {
+      useChatStore.getState().stopSessionPolling(id);
+    };
+  }, [id]);
 
   // Vela 模式下侧栏历史是后到的：如果进入页面时该会话还没进 store，等它出现后再拉一次
   useEffect(() => {
@@ -166,6 +185,7 @@ export function SessionPage() {
               });
             }}
             streaming={streaming}
+            cancelSupported={cancelSupported}
             mode={promptMode}
             onModeChange={setPromptMode}
           />

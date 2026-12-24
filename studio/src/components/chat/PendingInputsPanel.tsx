@@ -9,6 +9,7 @@ import {
   buildClarificationMessageAction,
   buildToolApproveAction,
   buildToolRejectAction,
+  createCapabilityLoadGuard,
   formatLastRejection,
   isActionablePendingKind,
   isApprovalsDecisionsEnabled,
@@ -16,6 +17,7 @@ import {
   pendingInputCardMode,
   pendingInputKindMeta,
   pendingInputReadOnlyHint,
+  pendingInputsCapabilityIdentity,
   submitPendingInputAction,
   toolApprovalEditorState,
   type IdempotencyKeyState,
@@ -442,30 +444,42 @@ export function PendingInputsBlock({ block }: { block: Extract<Block, { type: 'p
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
   const keyStateRef = useRef<IdempotencyKeyState | null>(null);
+  const capabilityGuardRef = useRef(createCapabilityLoadGuard());
+  const capabilityIdentity = pendingInputsCapabilityIdentity(block);
+  const hasActionableInputs = block.inputs.some((input) => isActionablePendingKind(input.kind));
 
   useEffect(() => {
+    const guard = capabilityGuardRef.current;
     setDecisionsEnabled(false);
     setActionError('');
     setActionNotice('');
     setSubmittingId(null);
     keyStateRef.current = null;
-    if (!block.inputs.some((input) => isActionablePendingKind(input.kind))) return;
+    if (!hasActionableInputs) {
+      guard.invalidate();
+      return;
+    }
     const controller = new AbortController();
+    const token = guard.next(capabilityIdentity);
     void getRequestCapabilities(block.requestId, controller.signal)
       .then((response) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !guard.isCurrent(token)) return;
         setDecisionsEnabled(isApprovalsDecisionsEnabled(response.capabilities));
       })
       .catch(() => {
-        if (!controller.signal.aborted) setDecisionsEnabled(false);
+        if (controller.signal.aborted || !guard.isCurrent(token)) return;
+        setDecisionsEnabled(false);
       });
-    return () => controller.abort();
-  }, [block.requestId]);
+    return () => {
+      controller.abort();
+      guard.invalidate();
+    };
+  }, [block.requestId, capabilityIdentity, hasActionableInputs]);
 
   // 确保等待中的请求进入轮询（SSE 之外的第二条刷新通道）。
   useEffect(() => {
     void useChatStore.getState().refreshRequest(block.requestId).catch(() => undefined);
-  }, [block.requestId]);
+  }, [block.requestId, capabilityIdentity]);
 
   const onAction = async (action: PendingInputAction) => {
     if (submittingId) return;

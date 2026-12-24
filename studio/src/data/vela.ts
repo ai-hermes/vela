@@ -188,6 +188,8 @@ export function pendingInputBlocks(request: VelaRequest): Block[] {
       type: 'pendingInputs',
       id: `pending-inputs-${request.id}`,
       requestId: request.id,
+      agentId: request.agentId,
+      aggregateId: request.aggregateId,
       inputs,
       waiting: request.waiting === true,
     });
@@ -223,6 +225,8 @@ export function pendingBlocks(request: VelaRequest): Block[] {
       type: 'pendingInputs',
       id: `pending-inputs-${request.id}`,
       requestId: request.id,
+      agentId: request.agentId,
+      aggregateId: request.aggregateId,
       inputs,
       waiting: request.waiting === true,
     });
@@ -264,6 +268,8 @@ export function requestSnapshotBlocks(request: VelaRequest, previous: Block[] = 
       type: 'pendingInputs',
       id: `pending-inputs-${request.id}`,
       requestId: request.id,
+      agentId: request.agentId,
+      aggregateId: request.aggregateId,
       inputs,
       waiting: request.waiting === true,
     });

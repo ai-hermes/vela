@@ -90,6 +90,56 @@ export function isApprovalsDecisionsEnabled(
   return capabilities?.features?.approvals === 'live+decisions';
 }
 
+export interface PendingInputsCapabilityIdentitySource {
+  requestId?: string;
+  agentId?: string;
+  aggregateId?: string;
+}
+
+/** Identity that can change which pinned runtime capabilities apply to a pending-input block. */
+export function pendingInputsCapabilityIdentity(
+  block: PendingInputsCapabilityIdentitySource,
+): string {
+  return [block.requestId ?? '', block.agentId ?? '', block.aggregateId ?? ''].join('|');
+}
+
+export interface CapabilityLoadToken {
+  key: string;
+  seq: number;
+}
+
+export interface CapabilityLoadGuard {
+  /** Start a new capability lookup for `key`; only the returned token may apply its result. */
+  next(key: string): CapabilityLoadToken;
+  /** True only for the latest lookup token. */
+  isCurrent(token: CapabilityLoadToken): boolean;
+  /** Invalidate any in-flight lookup (unmount/identity change). */
+  invalidate(): void;
+}
+
+/** Guards async capability lookups against stale/out-of-order responses. */
+export function createCapabilityLoadGuard(): CapabilityLoadGuard {
+  let seq = 0;
+  let activeKey = '';
+  let activeSeq = 0;
+  return {
+    next(key) {
+      seq += 1;
+      activeKey = key;
+      activeSeq = seq;
+      return { key, seq };
+    },
+    isCurrent(token) {
+      return token.seq === activeSeq && token.key === activeKey;
+    },
+    invalidate() {
+      seq += 1;
+      activeKey = '';
+      activeSeq = seq;
+    },
+  };
+}
+
 export function shouldShowWaitingIndicator(
   request: { waiting?: boolean; pendingInputs?: PendingInput[] } | null | undefined,
 ): boolean {

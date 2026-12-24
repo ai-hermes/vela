@@ -6,6 +6,7 @@ import {
   buildClarificationMessageAction,
   buildToolApproveAction,
   buildToolRejectAction,
+  createCapabilityLoadGuard,
   formatLastRejection,
   isActionablePendingKind,
   isApprovalsDecisionsEnabled,
@@ -15,6 +16,7 @@ import {
   pendingInputCardMode,
   pendingInputKindMeta,
   pendingInputReadOnlyHint,
+  pendingInputsCapabilityIdentity,
   submitPendingInputAction,
   toolApprovalEditorState,
 } from '../src/data/pending-inputs.ts';
@@ -225,6 +227,8 @@ test('request mapping renders pendingInputs/waiting and clears them when resolve
   const pending = blocks.find((block) => block.type === 'pendingInputs');
   assert.ok(pending && pending.type === 'pendingInputs');
   assert.equal(pending.requestId, 'r-1');
+  assert.equal(pending.agentId, 'a-1');
+  assert.equal(pending.aggregateId, 'chat-abc');
   assert.equal(pending.inputs.length, 1);
   assert.equal(pending.waiting, true);
 
@@ -253,4 +257,29 @@ test('request mapping renders pendingInputs/waiting and clears them when resolve
   );
   assert.equal(terminal.some((block) => block.type === 'pendingInputs'), false);
   assert.ok(terminal.some((block) => block.type === 'answer'));
+});
+
+test('pending-input capability identity changes with request/agent/session and guards stale loads', () => {
+  const base = { requestId: 'r-1', agentId: 'a-1', aggregateId: 'chat-a' };
+  assert.notEqual(
+    pendingInputsCapabilityIdentity(base),
+    pendingInputsCapabilityIdentity({ ...base, requestId: 'r-2' }),
+  );
+  assert.notEqual(
+    pendingInputsCapabilityIdentity(base),
+    pendingInputsCapabilityIdentity({ ...base, agentId: 'a-2' }),
+  );
+  assert.notEqual(
+    pendingInputsCapabilityIdentity(base),
+    pendingInputsCapabilityIdentity({ ...base, aggregateId: 'chat-b' }),
+  );
+
+  const guard = createCapabilityLoadGuard();
+  const first = guard.next('r-1|a-1|chat-a');
+  assert.equal(guard.isCurrent(first), true);
+  const second = guard.next('r-1|a-2|chat-a');
+  assert.equal(guard.isCurrent(first), false, 'stale response must not apply after identity switch');
+  assert.equal(guard.isCurrent(second), true);
+  guard.invalidate();
+  assert.equal(guard.isCurrent(second), false, 'unmount/cleanup must invalidate in-flight response');
 });

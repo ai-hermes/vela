@@ -7,7 +7,7 @@ import {
   type ScheduledTemplateDto,
   type SkillDto,
   type TemplateDto,
-} from '@/api/studio';
+} from '../api/studio.ts';
 
 interface StudioState {
   /** BFF 是否可用；不可用时显示连接错误 */
@@ -86,6 +86,19 @@ export const useStudio = create<StudioState>((set, get) => {
     }
   };
 
+  const loadScheduledData = async () => {
+    const [templates, tasks, runs] = await Promise.all([
+      studioApi.scheduledTemplates(),
+      studioApi.tasks(),
+      studioApi.runs(),
+    ]);
+    set({
+      scheduledTemplates: templates.items,
+      tasks: tasks.items,
+      runs: runs.items,
+    });
+  };
+
   return {
     available: false,
     probed: false,
@@ -116,19 +129,7 @@ export const useStudio = create<StudioState>((set, get) => {
       return get().available;
     },
 
-    loadScheduled: () =>
-      run(async () => {
-        const [templates, tasks, runs] = await Promise.all([
-          studioApi.scheduledTemplates(),
-          studioApi.tasks(),
-          studioApi.runs(),
-        ]);
-        set({
-          scheduledTemplates: templates.items,
-          tasks: tasks.items,
-          runs: runs.items,
-        });
-      }).then(() => undefined),
+    loadScheduled: () => run(loadScheduledData).then(() => undefined),
 
     loadArtifacts: (params = {}) =>
       run(async () => {
@@ -182,8 +183,19 @@ export const useStudio = create<StudioState>((set, get) => {
 
     runTask: (id) =>
       run(async () => {
-        await studioApi.runTask(id);
-        await get().loadScheduled();
+        // Refresh tasks + runs after runNow completes, whether the trigger succeeded or failed.
+        let primaryError: unknown;
+        try {
+          await studioApi.runTask(id);
+        } catch (error) {
+          primaryError = error;
+        }
+        try {
+          await loadScheduledData();
+        } catch (error) {
+          if (primaryError === undefined) primaryError = error;
+        }
+        if (primaryError !== undefined) throw primaryError;
       }),
 
     patchArtifact: (id, body) =>
