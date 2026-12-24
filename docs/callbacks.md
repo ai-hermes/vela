@@ -138,15 +138,18 @@ X-Vela-Signature: v1=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>
 
 在 reconciler 进程内（与投递器、超时扫描同进程）运行：
 
-1. `SELECT … WHERE status IN ('pending','delivering') AND next_attempt_at <= now() AND (lease_until IS NULL OR lease_until < now()) ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT n`，
-   置 `status='delivering'`、`lease_until = now() + timeout + 30s`；多副本安全。
+1. 按 endpoint 逐个领取：先 `SELECT … FROM callback_endpoints … FOR NO KEY UPDATE SKIP LOCKED` 锁 endpoint 行（同一时刻仅一个副本为某 endpoint 领取；`FOR NO KEY UPDATE` 避免与提交/结算出站写持有的 `FOR KEY SHARE` 外键锁冲突），候选查询同时排除已达并发上限的 endpoint（in-flight 计数 `< cap`）以免占满候选名额导致后续 endpoint 饥饿，事务内读 in-flight（`status='delivering' AND lease_until > now()` 的行数），
+   再领取至多 `cap - in-flight` 条到期行（`next_attempt_at <= now() AND (lease_until IS NULL OR lease_until < now())`，`FOR UPDATE SKIP LOCKED`），
+   置 `status='delivering'`、`lease_until = now() + timeout + 30s`；多副本下并发上限全局生效。
 2. 事务外发送；结果单独事务写回，写回只在 `lease_until` 仍为本次值时生效（栅栏，防止过期 lease 覆盖）。
-3. 每个 endpoint 的并发上限（默认 4，配置项在 batch 5.2b 引入），避免一个慢端点拖垮全部。
+3. 每个 endpoint 的并发上限 `CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY`（默认 4），避免一个慢端点拖垮全部；发送按 endpoint 各自进行，慢端点不阻塞其它 endpoint 的领取与发送。
 
 ### 6.2 退避
 
 失败后 `attempts++`，`next_attempt_at` 依次为 1m、5m、30m、2h、6h、12h（加 ±10% 抖动），总计约 21 小时、
 7 次尝试；第 7 次仍失败即进死信。重试的失败包括：网络/超时、`blocked`、非 2xx、`secret_unavailable`。
+lease 超时（无写回）同样按一次失败计：reclaim 时 `attempts++`、`last_error = timeout`，用尽即进死信，
+不无限重投。
 
 例外：
 

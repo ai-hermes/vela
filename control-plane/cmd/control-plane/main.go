@@ -129,6 +129,17 @@ func main() {
 		}
 		defer provisioner.Close()
 	}
+	var policyKeyRing *policy.KeyRing
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler" {
+		if strings.TrimSpace(cfg.PolicySecretKey) != "" || strings.TrimSpace(cfg.PolicySecretKeyPrevious) != "" {
+			ring, keyErr := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion)
+			if keyErr != nil {
+				logger.Error("invalid policy secret key configuration")
+				os.Exit(2)
+			}
+			policyKeyRing = ring
+		}
+	}
 	var wg sync.WaitGroup
 	run := func(name string, fn func(context.Context) error) {
 		wg.Add(1)
@@ -196,17 +207,13 @@ func main() {
 			MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
 		}
 		run("canceler", canceler.Run)
+		callbackDeliverer := &worker.CallbackDeliverer{
+			Store: db, KeyRing: policyKeyRing, Allowlist: cfg.CallbackAllowlist,
+			Logger: logger, PerEndpointConcurrency: cfg.CallbackPerEndpointConcurrency,
+		}
+		run("callback-deliverer", callbackDeliverer.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		var policyKeyRing *policy.KeyRing
-		if strings.TrimSpace(cfg.PolicySecretKey) != "" || strings.TrimSpace(cfg.PolicySecretKeyPrevious) != "" {
-			ring, keyErr := policy.ParseKeyRing(cfg.PolicySecretKey, cfg.PolicySecretKeyPrevious, cfg.PolicySecretKeyVersion)
-			if keyErr != nil {
-				logger.Error("invalid policy secret key configuration")
-				os.Exit(2)
-			}
-			policyKeyRing = ring
-		}
 		var artifactService *artifacts.Service
 		if cfg.ArtifactKeys != nil {
 			blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)

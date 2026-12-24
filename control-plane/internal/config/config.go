@@ -21,8 +21,9 @@ type Config struct {
 	PolicySecretKeyPrevious string
 	PolicySecretKeyVersion  int
 	PolicyAllowlist         []string
-	// Request callbacks (batch 5.2a).
-	CallbackAllowlist []string
+	// Request callbacks (batch 5.2a/5.2b).
+	CallbackAllowlist              []string
+	CallbackPerEndpointConcurrency int
 
 	ProfilesFile        string
 	BootstrapFile       string
@@ -188,6 +189,10 @@ func Load() (Config, error) {
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error
+	cfg.CallbackPerEndpointConcurrency, err = positiveInt("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", 4)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
 	if err != nil {
 		return Config{}, err
@@ -326,7 +331,7 @@ func Load() (Config, error) {
 	if (cfg.Mode == "all" || cfg.Mode == "api") && len(cfg.AdminToken) < 32 {
 		return Config{}, fmt.Errorf("CONTROL_ADMIN_TOKEN must contain at least 32 characters")
 	}
-	if cfg.Mode == "all" || cfg.Mode == "api" {
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler" {
 		versionRaw := strings.TrimSpace(os.Getenv("CONTROL_POLICY_SECRET_KEY_VERSION"))
 		currentKey := strings.TrimSpace(cfg.PolicySecretKey)
 		previousKey := strings.TrimSpace(cfg.PolicySecretKeyPrevious)

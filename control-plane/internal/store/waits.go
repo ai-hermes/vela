@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/callback"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
@@ -70,6 +71,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	unsupported := make([]domain.OpenedWait, 0)
 	dispatched := make([]domain.SubagentDispatched, 0)
 	rejected := make([]domain.SubagentRejection, 0)
+	callbackWaits := make([]pendingCallbackWait, 0)
 	var inserted int64
 	for _, pending := range observation.PendingInputs {
 		if pending.ID == "" {
@@ -191,13 +193,14 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			}
 			continue
 		}
+		deadlineAt := waitDeadline(pending, now)
 		waitID, insertErr := q.OpenSubmissionWait(ctx, db.OpenSubmissionWaitParams{
 			TenantID: request.TenantID, AgentID: request.AgentID, RequestUUID: observation.RequestID,
 			SubmissionID: observation.SubmissionID, PendingID: pending.ID, Kind: kind,
 			Name:       nullableText(pending.Name),
 			CallID:     nullableText(pending.CallID),
 			Display:    display,
-			DeadlineAt: pgtype.Timestamptz{Time: waitDeadline(pending, now), Valid: true},
+			DeadlineAt: pgtype.Timestamptz{Time: deadlineAt, Valid: true},
 		})
 		if errors.Is(insertErr, pgx.ErrNoRows) {
 			continue
@@ -209,6 +212,15 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		opened = append(opened, domain.OpenedWait{
 			ID: waitID, PendingID: pending.ID, Kind: kind, Name: pending.Name,
 		})
+		if isCallbackWaitKind(kind) {
+			callbackWaits = append(callbackWaits, pendingCallbackWait{
+				waitID: waitID,
+				pending: callback.PendingInputPayload{
+					ID: pending.ID, Kind: kind, Name: pending.Name,
+					Summary: pending.Summary, DeadlineAt: deadlineAt,
+				},
+			})
+		}
 	}
 	issuedAt := pgtype.Timestamptz{Time: observation.IssuedAt, Valid: true}
 	voided, err := q.VoidMissingSubmissionWaits(ctx, db.VoidMissingSubmissionWaitsParams{
@@ -239,6 +251,21 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 		IssuedAt: issuedAt, Touch: waitChanged,
 	}); err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("record request observation: %w", err)
+	}
+	if len(callbackWaits) > 0 {
+		requestRow, lookupErr := q.GetRequestByID(ctx, observation.RequestID)
+		if lookupErr != nil {
+			return domain.ObservationResult{}, fmt.Errorf("load request for callback outbox: %w", lookupErr)
+		}
+		for i := range callbackWaits {
+			item := callbackWaits[i]
+			dedupeKey := fmt.Sprintf("%s:%s:%s", callback.EventWaiting,
+				observation.RequestID.String(), item.waitID.String())
+			if insertErr := insertCallbackDeliveryTx(ctx, q, requestRow,
+				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending); insertErr != nil {
+				return domain.ObservationResult{}, insertErr
+			}
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("commit observation: %w", err)
@@ -396,6 +423,19 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	if rows != 1 {
 		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	requestRow, err := q.GetRequestByID(ctx, input.ID)
+	if err != nil {
+		return fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
+	}
+	callbackEvent := callback.EventCompleted
+	if input.Status == "failed" {
+		callbackEvent = callback.EventFailed
+	}
+	dedupeKey := fmt.Sprintf("%s:%s", callbackEvent, input.ID.String())
+	if err := insertCallbackDeliveryTx(ctx, q, requestRow, callbackEvent, dedupeKey,
+		requestRow.UpdatedAt.Time, false, nil); err != nil {
+		return fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
 		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
@@ -574,6 +614,20 @@ func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bind
 		settled++
 	}
 	return settled, nil
+}
+
+type pendingCallbackWait struct {
+	waitID  uuid.UUID
+	pending callback.PendingInputPayload
+}
+
+func isCallbackWaitKind(kind string) bool {
+	switch kind {
+	case "tool_approval", "clarification", "custom":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeRuntimeState(value string) string {

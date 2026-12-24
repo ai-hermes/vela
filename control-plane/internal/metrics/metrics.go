@@ -43,6 +43,11 @@ type Metrics struct {
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
 
+	CallbackDeliveries       *prometheus.CounterVec
+	CallbackDeliveryDuration prometheus.Histogram
+	CallbackOutboxPending    prometheus.Gauge
+	CallbackDeadTotal        prometheus.Counter
+
 	ArtifactOperations *prometheus.CounterVec
 
 	ProvisionTotal             *prometheus.CounterVec
@@ -122,6 +127,23 @@ func New() *Metrics {
 			Name: "vela_policy_decisions_total",
 			Help: "Total policy decision outcomes by low-cardinality decision.",
 		}, []string{"decision"}),
+		CallbackDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_callback_deliveries_total",
+			Help: "Total callback delivery attempts by event and low-cardinality outcome.",
+		}, []string{"event", "outcome"}),
+		CallbackDeliveryDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "vela_callback_delivery_duration_seconds",
+			Help:    "Callback delivery attempt duration in seconds.",
+			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30},
+		}),
+		CallbackOutboxPending: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_callback_outbox_pending",
+			Help: "Current number of non-terminal callback outbox rows.",
+		}),
+		CallbackDeadTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_callback_dead_total",
+			Help: "Total callback deliveries moved to dead.",
+		}),
 		ArtifactOperations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_artifact_operations_total",
 			Help: "Total artifact API operations by low-cardinality operation and result.",
@@ -189,6 +211,10 @@ func New() *Metrics {
 		m.SubagentBudgetAnomalies,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
+		m.CallbackDeliveries,
+		m.CallbackDeliveryDuration,
+		m.CallbackOutboxPending,
+		m.CallbackDeadTotal,
 		m.ArtifactOperations,
 		m.ProvisionTotal,
 		m.ProvisionDuration,
@@ -237,6 +263,11 @@ func (m *Metrics) initSeries() {
 	}
 	for _, decision := range []string{"allow", "deny", "timeout", "rejected"} {
 		m.PolicyDecisions.WithLabelValues(decision)
+	}
+	for _, event := range []string{"request.completed", "request.failed", "request.waiting"} {
+		for _, outcome := range []string{"delivered", "retry", "dead"} {
+			m.CallbackDeliveries.WithLabelValues(event, outcome)
+		}
 	}
 	for _, operation := range []string{"create", "get", "list", "upload", "download_url", "download", "delete"} {
 		for _, result := range []string{"success", "error", "denied", "expired", "conflict"} {
@@ -384,6 +415,26 @@ func IncPolicyEvaluation(result string) {
 func IncPolicyDecision(decision string) {
 	Default().PolicyDecisions.WithLabelValues(normalizeOneOf(decision, "allow", "deny", "timeout", "rejected")).Inc()
 }
+
+func IncCallbackDelivery(event, outcome string) {
+	Default().CallbackDeliveries.WithLabelValues(
+		normalizeOneOf(event, "request.completed", "request.failed", "request.waiting"),
+		normalizeOneOf(outcome, "delivered", "retry", "dead"),
+	).Inc()
+}
+
+func ObserveCallbackDeliveryDuration(duration time.Duration) {
+	Default().CallbackDeliveryDuration.Observe(duration.Seconds())
+}
+
+func SetCallbackOutboxPending(count int) {
+	if count < 0 {
+		count = 0
+	}
+	Default().CallbackOutboxPending.Set(float64(count))
+}
+
+func IncCallbackDead() { Default().CallbackDeadTotal.Inc() }
 
 func IncArtifactOperation(operation, result string) {
 	Default().ArtifactOperations.WithLabelValues(

@@ -210,8 +210,15 @@ func ValidateEventList(events []string) ([]string, bool) {
 // addresses unless the host/host:port is explicitly allowlisted. Metadata and
 // NAT64/6to4-embedded forbidden addresses are always rejected.
 func NewHTTPClient(allowlist []string) *http.Client {
+	return NewHTTPClientWithTLSConfig(allowlist, nil)
+}
+
+// NewHTTPClientWithTLSConfig builds the same guarded outbound callback client
+// with a custom TLS configuration. Egress guards, allowlist handling and
+// no-proxy behavior are unchanged.
+func NewHTTPClientWithTLSConfig(allowlist []string, tlsConfig *tls.Config) *http.Client {
 	return &http.Client{
-		Transport:     newTransport(allowlist, nil),
+		Transport:     newTransport(allowlist, tlsConfig),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

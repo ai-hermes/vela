@@ -2,14 +2,18 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/callback"
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // ErrCallbackEndpointNotRegistered is returned when a submitted callbackUrl
@@ -141,4 +145,422 @@ func resolveCallbackEndpointTx(ctx context.Context, q *db.Queries, tenantID stri
 		return uuid.NullUUID{}, fmt.Errorf("resolve callback endpoint: %w", err)
 	}
 	return uuid.NullUUID{UUID: id, Valid: true}, nil
+}
+
+// maxCallbackPayloadBytes stays below the callback_deliveries payload CHECK
+// (64 KiB of jsonb text) to leave room for PostgreSQL jsonb formatting.
+const maxCallbackPayloadBytes = 48 << 10
+
+func callbackEventsContain(events []string, event string) bool {
+	for _, candidate := range events {
+		if candidate == event {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCallbackRequestPayload(row db.VelaAgentRequest, waiting bool) callback.RequestPayload {
+	payload := callback.RequestPayload{
+		ID: row.ID.String(), TenantID: row.TenantID, AgentID: row.AgentID.String(),
+		HarnessID: row.HarnessID, RequestID: row.RequestID, AggregateID: row.AggregateID,
+		PromptHash: row.PromptHash, Status: row.Status, Waiting: waiting,
+	}
+	if row.ActorSubmissionID.Valid {
+		value := row.ActorSubmissionID.Int64
+		payload.ActorSubmissionID = &value
+	}
+	if row.LastError.Valid {
+		value := row.LastError.String
+		payload.LastError = &value
+	}
+	if row.ParentRequestID.Valid {
+		value := row.ParentRequestID.UUID.String()
+		payload.ParentRequestID = &value
+	}
+	if row.BudgetTokens.Valid {
+		value := row.BudgetTokens.Int64
+		payload.BudgetTokens = &value
+	}
+	if row.BudgetDeadlineAt.Valid {
+		value := row.BudgetDeadlineAt.Time.UTC()
+		payload.BudgetDeadlineAt = &value
+	}
+	if len(row.Artifacts) > 0 {
+		payload.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
+	}
+	if row.CallbackURL.Valid {
+		value := row.CallbackURL.String
+		payload.CallbackURL = &value
+	}
+	if row.CreatedAt.Valid {
+		payload.CreatedAt = row.CreatedAt.Time.UTC()
+	}
+	if row.UpdatedAt.Valid {
+		payload.UpdatedAt = row.UpdatedAt.Time.UTC()
+	}
+	return payload
+}
+
+// marshalBoundedCallbackPayload serializes the event payload while keeping it
+// within the 64 KiB outbox bound. Prompt, result and raw arguments are never
+// part of the payload; optional metadata is dropped first if it does not fit.
+func marshalBoundedCallbackPayload(payload callback.EventPayload) ([]byte, error) {
+	payload.OccurredAt = payload.OccurredAt.UTC()
+	if payload.PendingInput != nil {
+		payload.PendingInput.DeadlineAt = payload.PendingInput.DeadlineAt.UTC()
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxCallbackPayloadBytes {
+		return raw, nil
+	}
+	payload.Request.Artifacts = nil
+	if raw, err = json.Marshal(payload); err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxCallbackPayloadBytes {
+		return raw, nil
+	}
+	if payload.PendingInput != nil {
+		payload.PendingInput.Name = truncateProtectedText(payload.PendingInput.Name, 256)
+		payload.PendingInput.Summary = truncateProtectedText(payload.PendingInput.Summary, 1024)
+	}
+	if payload.Request.LastError != nil {
+		value := truncateProtectedText(*payload.Request.LastError, 512)
+		payload.Request.LastError = &value
+	}
+	if raw, err = json.Marshal(payload); err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxCallbackPayloadBytes {
+		return raw, nil
+	}
+	// Last resort: keep only the bounded core list-shaped fields.
+	payload.Request = callback.RequestPayload{
+		ID: payload.Request.ID, TenantID: payload.Request.TenantID,
+		AgentID: payload.Request.AgentID, HarnessID: payload.Request.HarnessID,
+		RequestID: payload.Request.RequestID, AggregateID: payload.Request.AggregateID,
+		PromptHash: payload.Request.PromptHash, Status: payload.Request.Status,
+		Waiting:   payload.Request.Waiting,
+		CreatedAt: payload.Request.CreatedAt, UpdatedAt: payload.Request.UpdatedAt,
+	}
+	if raw, err = json.Marshal(payload); err != nil {
+		return nil, err
+	}
+	if len(raw) > maxCallbackPayloadBytes {
+		return nil, fmt.Errorf("callback payload exceeds %d bytes", maxCallbackPayloadBytes)
+	}
+	return raw, nil
+}
+
+// insertCallbackDeliveryTx writes one outbox row inside the triggering state
+// change transaction. It is a no-op for child/subagent requests, requests
+// without a callback endpoint, deleted endpoints and unsubscribed events.
+func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.VelaAgentRequest,
+	event, dedupeKey string, occurredAt time.Time, waiting bool,
+	pending *callback.PendingInputPayload) error {
+	if request.Origin == "subagent" || !request.CallbackEndpointID.Valid {
+		return nil
+	}
+	endpoint, err := q.GetCallbackEndpoint(ctx, db.GetCallbackEndpointParams{
+		TenantID: request.TenantID, ID: request.CallbackEndpointID.UUID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load callback endpoint for outbox: %w", err)
+	}
+	if !callbackEventsContain(endpoint.Events, event) {
+		return nil
+	}
+	if occurredAt.IsZero() {
+		if request.UpdatedAt.Valid {
+			occurredAt = request.UpdatedAt.Time
+		} else {
+			occurredAt = time.Now().UTC()
+		}
+	}
+	deliveryID := uuid.New()
+	payload, err := marshalBoundedCallbackPayload(callback.EventPayload{
+		ID: deliveryID.String(), Event: event, OccurredAt: occurredAt.UTC(), Attempt: 1,
+		Request: buildCallbackRequestPayload(request, waiting), PendingInput: pending,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal callback payload: %w", err)
+	}
+	if err := q.InsertCallbackDelivery(ctx, db.InsertCallbackDeliveryParams{
+		ID: deliveryID, TenantID: request.TenantID,
+		EndpointID: uuid.NullUUID{UUID: endpoint.ID, Valid: true},
+		RequestID:  request.ID, Event: event, DedupeKey: dedupeKey, Payload: payload,
+	}); err != nil {
+		return fmt.Errorf("insert callback delivery: %w", err)
+	}
+	return nil
+}
+
+func callbackDeliveryFromClaimRow(row db.CallbackDeliveryRow) domain.CallbackDelivery {
+	delivery := domain.CallbackDelivery{
+		ID: row.ID, TenantID: row.TenantID, RequestID: row.RequestID,
+		Event: row.Event, DedupeKey: row.DedupeKey,
+		Payload: append([]byte(nil), row.Payload...), Status: row.Status,
+		Attempts: int(row.Attempts),
+	}
+	if row.EndpointID.Valid {
+		value := row.EndpointID.UUID
+		delivery.EndpointID = &value
+	}
+	if row.NextAttemptAt.Valid {
+		delivery.NextAttemptAt = row.NextAttemptAt.Time
+	}
+	if row.LeaseUntil.Valid {
+		value := row.LeaseUntil.Time
+		delivery.LeaseUntil = &value
+	}
+	if row.LastError.Valid {
+		value := row.LastError.String
+		delivery.LastError = &value
+	}
+	if row.LastStatusCode.Valid {
+		value := int(row.LastStatusCode.Int32)
+		delivery.LastStatusCode = &value
+	}
+	if row.CreatedAt.Valid {
+		delivery.CreatedAt = row.CreatedAt.Time
+	}
+	if row.DeliveredAt.Valid {
+		value := row.DeliveredAt.Time
+		delivery.DeliveredAt = &value
+	}
+	if row.DeadAt.Valid {
+		value := row.DeadAt.Time
+		delivery.DeadAt = &value
+	}
+	return delivery
+}
+
+// ClaimDueCallbackDeliveries claims due outbox rows for one delivery worker.
+// Per-endpoint concurrency is enforced globally: endpoint rows are locked with
+// FOR UPDATE SKIP LOCKED so only one replica claims for a given endpoint at a
+// time, and the in-flight (delivering, active lease) count is read from the
+// database before claiming up to perEndpoint - inFlight due rows.
+//
+// Expired-lease delivering rows count their timed-out attempt (attempts++).
+// When that exhausts maxAttempts the row is moved straight to dead and reported
+// via TimedOutDeadEvents instead of being redelivered forever.
+func (s *Store) ClaimDueCallbackDeliveries(ctx context.Context, limit, perEndpoint, maxAttempts int) (domain.CallbackClaimResult, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if perEndpoint <= 0 {
+		perEndpoint = 4
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 7
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.CallbackClaimResult{}, fmt.Errorf("begin claim callback deliveries transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+
+	result := domain.CallbackClaimResult{
+		Deliveries: make([]domain.CallbackDeliveryClaim, 0, limit),
+	}
+
+	// Claim per endpoint. Locking endpoint rows first serializes claimers for
+	// each endpoint across replicas, making the per-endpoint cap a global one.
+	// Endpoints already at cap are filtered out of the candidate set in SQL so
+	// a backlog of full endpoints cannot starve later endpoints; the in-flight
+	// count read below stays the correctness guard for the global cap.
+	endpointIDs, err := q.ListDueCallbackEndpointsForClaim(ctx, db.ListDueCallbackEndpointsForClaimParams{
+		PerEndpointCap: int32(perEndpoint),
+		ClaimLimit:     int32(limit),
+	})
+	if err != nil {
+		return domain.CallbackClaimResult{}, fmt.Errorf("list due callback endpoints: %w", err)
+	}
+	for _, endpointID := range endpointIDs {
+		inFlight, countErr := q.CountInFlightCallbackDeliveries(ctx, db.CountInFlightCallbackDeliveriesParams{
+			EndpointID: endpointID,
+		})
+		if countErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("count in-flight callback deliveries for endpoint %s: %w", endpointID, countErr)
+		}
+		slots := perEndpoint - int(inFlight)
+		if slots <= 0 {
+			continue
+		}
+		if remaining := limit - len(result.Deliveries); slots > remaining {
+			slots = remaining
+		}
+		rows, listErr := q.ListDueCallbackDeliveriesForEndpointForClaim(ctx, db.ListDueCallbackDeliveriesForEndpointForClaimParams{
+			EndpointID: endpointID, ClaimLimit: int32(slots),
+		})
+		if listErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("list due callback deliveries for endpoint %s: %w", endpointID, listErr)
+		}
+		for _, row := range rows {
+			claim, timedOutDead, claimErr := s.claimRow(ctx, q, row, maxAttempts)
+			if claimErr != nil {
+				return domain.CallbackClaimResult{}, claimErr
+			}
+			if claim != nil {
+				result.Deliveries = append(result.Deliveries, *claim)
+			} else if timedOutDead != "" {
+				result.TimedOutDeadEvents = append(result.TimedOutDeadEvents, timedOutDead)
+			}
+		}
+	}
+
+	// Deleted endpoints leave endpoint_id NULL; claim those rows too so they
+	// are immediately moved to dead (endpoint_deleted) rather than leaking.
+	if len(result.Deliveries) < limit {
+		rows, listErr := q.ListDueCallbackDeliveriesWithoutEndpointForClaim(ctx, db.ListDueCallbackDeliveriesWithoutEndpointForClaimParams{
+			ClaimLimit: int32(limit - len(result.Deliveries)),
+		})
+		if listErr != nil {
+			return domain.CallbackClaimResult{}, fmt.Errorf("list due callback deliveries without endpoint: %w", listErr)
+		}
+		for _, row := range rows {
+			claim, timedOutDead, claimErr := s.claimRow(ctx, q, row, maxAttempts)
+			if claimErr != nil {
+				return domain.CallbackClaimResult{}, claimErr
+			}
+			if claim != nil {
+				result.Deliveries = append(result.Deliveries, *claim)
+			} else if timedOutDead != "" {
+				result.TimedOutDeadEvents = append(result.TimedOutDeadEvents, timedOutDead)
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CallbackClaimResult{}, fmt.Errorf("commit claim callback deliveries: %w", err)
+	}
+	return result, nil
+}
+
+// claimRow marks one locked due row as delivering (new claim) or reclaims it
+// after an expired lease. It returns a deliverable claim, or a non-empty
+// timedOutDead event when the lease timeout exhausted attempts and moved the
+// row to dead.
+func (s *Store) claimRow(ctx context.Context, q *db.Queries, row db.CallbackDeliveryRow, maxAttempts int) (*domain.CallbackDeliveryClaim, string, error) {
+	leaseMillis := int64(row.TimeoutMs) + 30_000
+	delivery := callbackDeliveryFromClaimRow(row)
+	if row.Status == "delivering" {
+		reclaimed, err := q.ReclaimExpiredCallbackDelivery(ctx, db.ReclaimExpiredCallbackDeliveryParams{
+			ID: row.ID, LeaseMillis: leaseMillis, MaxAttempts: int32(maxAttempts),
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("reclaim expired callback delivery %s: %w", row.ID, err)
+		}
+		if reclaimed.Status == "dead" {
+			return nil, delivery.Event, nil
+		}
+		delivery.Attempts = int(reclaimed.Attempts)
+		delivery.Status = "delivering"
+		leaseValue := reclaimed.LeaseUntil.Time
+		delivery.LeaseUntil = &leaseValue
+		return &domain.CallbackDeliveryClaim{
+			Delivery: delivery, LeaseUntil: reclaimed.LeaseUntil.Time,
+			TimeoutMS: int(row.TimeoutMs), LeaseExpired: true,
+		}, "", nil
+	}
+	leaseUntil, err := q.ClaimCallbackDelivery(ctx, db.ClaimCallbackDeliveryParams{
+		ID: row.ID, LeaseMillis: leaseMillis,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("claim callback delivery %s: %w", row.ID, err)
+	}
+	delivery.Status = "delivering"
+	delivery.LeaseUntil = &leaseUntil
+	return &domain.CallbackDeliveryClaim{
+		Delivery: delivery, LeaseUntil: leaseUntil, TimeoutMS: int(row.TimeoutMs),
+	}, "", nil
+}
+
+// GetCallbackEndpointForDelivery loads the current endpoint state for a
+// delivery attempt; found=false means the endpoint was deleted.
+func (s *Store) GetCallbackEndpointForDelivery(ctx context.Context, tenantID string, id uuid.UUID) (domain.CallbackEndpoint, bool, error) {
+	row, err := s.queries.GetCallbackEndpoint(ctx, db.GetCallbackEndpointParams{TenantID: tenantID, ID: id})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.CallbackEndpoint{}, false, nil
+	}
+	if err != nil {
+		return domain.CallbackEndpoint{}, false, fmt.Errorf("load callback endpoint for delivery: %w", err)
+	}
+	return callbackEndpointFromDB(row), true, nil
+}
+
+func callbackStatusParam(status *int) pgtype.Int4 {
+	if status == nil || *status <= 0 {
+		return pgtype.Int4{}
+	}
+	return pgtype.Int4{Int32: int32(*status), Valid: true}
+}
+
+// CompleteCallbackDelivery records a 2xx delivery fenced by the claim lease.
+func (s *Store) CompleteCallbackDelivery(ctx context.Context, id uuid.UUID, leaseUntil time.Time, statusCode int) (bool, error) {
+	rows, err := s.queries.CompleteCallbackDelivery(ctx, db.CompleteCallbackDeliveryParams{
+		ID: id, LeaseUntil: leaseUntil, LastStatusCode: callbackStatusParam(&statusCode),
+	})
+	if err != nil {
+		return false, fmt.Errorf("complete callback delivery %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
+// RetryCallbackDelivery schedules a retry after delay, fenced by the lease.
+func (s *Store) RetryCallbackDelivery(ctx context.Context, id uuid.UUID, leaseUntil time.Time,
+	delay time.Duration, lastError string, statusCode *int) (bool, error) {
+	rows, err := s.queries.RetryCallbackDelivery(ctx, db.RetryCallbackDeliveryParams{
+		ID: id, LeaseUntil: leaseUntil, LastError: lastError,
+		DelaySeconds: delay.Seconds(), LastStatusCode: callbackStatusParam(statusCode),
+	})
+	if err != nil {
+		return false, fmt.Errorf("retry callback delivery %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
+// DeadCallbackDelivery marks a delivery dead immediately, fenced by the lease.
+func (s *Store) DeadCallbackDelivery(ctx context.Context, id uuid.UUID, leaseUntil time.Time,
+	lastError string, statusCode *int) (bool, error) {
+	rows, err := s.queries.DeadCallbackDelivery(ctx, db.DeadCallbackDeliveryParams{
+		ID: id, LeaseUntil: leaseUntil, LastError: lastError,
+		LastStatusCode: callbackStatusParam(statusCode),
+	})
+	if err != nil {
+		return false, fmt.Errorf("dead callback delivery %s: %w", id, err)
+	}
+	return rows == 1, nil
+}
+
+// CleanupCallbackDeliveries removes dead rows older than 30 days and delivered
+// rows older than 7 days (docs/callbacks.md §6.3).
+func (s *Store) CleanupCallbackDeliveries(ctx context.Context) (int64, int64, error) {
+	dead, err := s.queries.DeleteExpiredDeadCallbackDeliveries(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("delete expired dead callback deliveries: %w", err)
+	}
+	delivered, err := s.queries.DeleteExpiredDeliveredCallbackDeliveries(ctx)
+	if err != nil {
+		return dead, 0, fmt.Errorf("delete expired delivered callback deliveries: %w", err)
+	}
+	return dead, delivered, nil
+}
+
+// CountPendingCallbackDeliveries returns non-terminal outbox rows for the
+// vela_callback_outbox_pending gauge.
+func (s *Store) CountPendingCallbackDeliveries(ctx context.Context) (int, error) {
+	count, err := s.queries.CountPendingCallbackDeliveries(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("count pending callback deliveries: %w", err)
+	}
+	return int(count), nil
 }
