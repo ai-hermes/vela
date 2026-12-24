@@ -1,6 +1,6 @@
 # Reference Samples（批次 5.4 设计稿）
 
-状态：**设计稿，决策已拍板（Q21，2026-12-24；Q22 修订，2026-12-25），待实现**。本文与两个子设计
+状态：**设计稿，决策已拍板（Q21，2026-12-24；Q22 修订，2026-12-24），待实现**。本文与两个子设计
 （`docs/reference-samples-memory-mcp.md`、`docs/reference-samples-credential-obo-proxy.md`）一起
 定义批次 5.4 的两个参考样例：**Memory MCP** 与 **Credential/OBO Proxy**。
 
