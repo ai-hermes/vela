@@ -22,14 +22,16 @@
 # Options:
 #   --context CTX        kubectl context (default: kind-substrate)
 #   --namespace NS       Kubernetes namespace (default: vela-control-plane)
-#   --deploy NAME        Deployment/pod label app=<NAME> (default: postgres)
+#   --deploy NAME        StatefulSet/pod label app=<NAME> (default: postgres;
+#                        selects the stable pod postgres-0)
 #   --container NAME     Container name in the pod (default: postgres)
 #   --yes                Required for --live
 #   --allow-running      Allow --live even if control-plane workloads are up
 #   -h, --help           Show this help
 #
 # Prerequisites:
-#   kubectl configured for the target context, a running postgres pod with
+#   kubectl configured for the target context, a running postgres-0 pod
+#   (StatefulSet postgres, label app=postgres) with
 #   psql/pg_restore, a custom-format dump from backup-postgres.sh.
 set -euo pipefail
 
@@ -68,7 +70,7 @@ Modes:
 Options:
   --context CTX        kubectl context (default: kind-substrate)
   --namespace NS       Kubernetes namespace (default: vela-control-plane)
-  --deploy NAME        Pod label app=<NAME> (default: postgres)
+  --deploy NAME        Pod label app=<NAME> (default: postgres; selects postgres-0)
   --container NAME     Container name (default: postgres)
   --yes                Required for --live
   --allow-running      Allow --live while control-plane workloads are running

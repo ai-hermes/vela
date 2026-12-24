@@ -7,7 +7,8 @@
 # Options:
 #   --context CTX        kubectl context (default: kind-substrate)
 #   --namespace NS       Kubernetes namespace (default: vela-control-plane)
-#   --deploy NAME        Deployment/pod label app=<NAME> (default: postgres)
+#   --deploy NAME        StatefulSet/pod label app=<NAME> (default: postgres;
+#                        selects the stable pod postgres-0)
 #   --container NAME     Container name in the pod (default: postgres)
 #   --dir DIR            Host backup directory (default: /root/workspace/vela-deploy/backup)
 #   --keep N             Keep the newest N backups, prune older ones (default: 7)
@@ -21,7 +22,8 @@
 # inside the postgres pod, then chmod 600. Old backups beyond --keep are pruned.
 #
 # Prerequisites:
-#   kubectl configured for the target context, a running postgres pod with
+#   kubectl configured for the target context, a running postgres-0 pod
+#   (StatefulSet postgres, label app=postgres) with
 #   pg_dump/pg_restore, and bash/coreutils. Does not modify the live database.
 set -euo pipefail
 
@@ -45,7 +47,8 @@ Usage:
 Options:
   --context CTX        kubectl context (default: kind-substrate)
   --namespace NS       Kubernetes namespace (default: vela-control-plane)
-  --deploy NAME        Deployment/pod label app=<NAME> (default: postgres)
+  --deploy NAME        StatefulSet/pod label app=<NAME> (default: postgres;
+                       selects the stable pod postgres-0)
   --container NAME     Container name in the pod (default: postgres)
   --dir DIR            Host backup directory (default: /root/workspace/vela-deploy/backup)
   --keep N             Keep the newest N backups, prune older ones (default: 7)
