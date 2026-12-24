@@ -88,9 +88,15 @@ const pollInFlight = new Set<string>();
 const loadingSessions = new Set<string>();
 const POLL_INTERVAL_MS = 2000;
 
-/** Bounded backoff for observing the terminal state after an async 202 cancel. */
+/** Bounded fast backoff for observing the terminal state after an async 202 cancel. */
 export const CANCEL_POLL_DELAYS_MS = [500, 1000, 2000, 4000, 5000];
-const MAX_CANCEL_POLLS = CANCEL_POLL_DELAYS_MS.length + 1;
+/**
+ * After the fast cancel window (~12.5s), cooperative cancels may still be running
+ * (e.g. a tool call). Fall back to the regular poll cadence until a terminal
+ * snapshot arrives or polling is cleaned up (terminal / session switch / abort),
+ * rather than abandoning the request in a stale "waiting final state" UI.
+ */
+export const CANCEL_SETTLE_POLL_INTERVAL_MS = POLL_INTERVAL_MS;
 
 export function cancelPollDelayMs(attempt: number): number | null {
   if (!Number.isInteger(attempt) || attempt < 0 || attempt >= CANCEL_POLL_DELAYS_MS.length) {
@@ -193,6 +199,11 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   const applyRequestSnapshot = (requestId: string, request: VelaRequest) => {
     const terminal = isTerminalStatus(request.status);
+    // While an async 202 cancel is being observed, non-terminal snapshots must
+    // keep the "cancel accepted / waiting final state" presentation. Flipping
+    // back to streaming would show a generating state with no live stream and
+    // a stop button whose cancel was already placed.
+    const cancelling = !terminal && cancelPolls.has(requestId);
     set((state) => ({
       sessions: state.sessions.map((session) => {
         let matched = false;
@@ -207,7 +218,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           return {
             ...message,
             blocks: requestSnapshotBlocks(request, previous),
-            status: terminal ? ('done' as const) : ('streaming' as const),
+            status: terminal || cancelling ? ('done' as const) : ('streaming' as const),
           };
         });
         if (!matched) return session;
@@ -226,7 +237,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       stopPolling(requestId);
       stopCancelPolling(requestId);
     } else if (cancelPolls.has(requestId)) {
-      // The bounded cancel follow-up poll owns the schedule; don't start an unbounded wait poll.
+      // The cancel follow-up poll (fast backoff, then regular cadence) owns the schedule.
       stopPolling(requestId);
     } else if (
       request.waiting === true ||
@@ -269,10 +280,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     sessionId: string,
     messageId: string,
     notice: NoticeBlock,
-    options: { status?: AssistantMessage['status'] } = {},
+    options: { status?: AssistantMessage['status']; sessionStatus?: Session['status'] } = {},
   ) => {
-    set((state) => ({
-      sessions: patchAssistant(state.sessions, sessionId, messageId, (message) => {
+    set((state) => {
+      const patched = patchAssistant(state.sessions, sessionId, messageId, (message) => {
         const kept = message.blocks.filter(
           (block) => !(block.type === 'notice' && CANCEL_NOTICE_IDS.has(block.id)),
         );
@@ -281,7 +292,23 @@ export const useChatStore = create<ChatState>((set, get) => {
           blocks: [...kept, notice],
           ...(options.status ? { status: options.status } : {}),
         };
-      }),
+      });
+      return {
+        sessions: options.sessionStatus
+          ? patchSession(patched, sessionId, (session) => ({
+              ...session,
+              status: options.sessionStatus!,
+            }))
+          : patched,
+      };
+    });
+  };
+
+  const markSessionIdle = (sessionId: string) => {
+    set((state) => ({
+      sessions: patchSession(state.sessions, sessionId, (session) =>
+        session.status === 'running' ? { ...session, status: 'idle' } : session,
+      ),
     }));
   };
 
@@ -296,6 +323,7 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   const finishMessageWithRequest = (sessionId: string, messageId: string, request: VelaRequest) => {
     stopCancelPolling(request.id);
+    clearStreaming(sessionId);
     set((state) => ({
       sessions: patchSession(state.sessions, sessionId, (session) => ({
         ...session,
@@ -367,15 +395,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     }
     if (cancelPolls.get(requestId) !== entry) return;
-    if (entry.attempts >= MAX_CANCEL_POLLS) {
-      stopCancelPolling(requestId);
-      return;
-    }
-    const delay = cancelPollDelayMs(attemptIndex);
-    if (delay === null) {
-      stopCancelPolling(requestId);
-      return;
-    }
+    // Fast backoff for the first bounded window, then regular polling cadence.
+    // Keeping the entry alive also keeps applyRequestSnapshot from regressing
+    // the cancelled UI back to streaming until a terminal snapshot lands.
+    const delay = cancelPollDelayMs(attemptIndex) ?? CANCEL_SETTLE_POLL_INTERVAL_MS;
     entry.timer = setTimeout(() => {
       void runCancelPoll(requestId, entry);
     }, delay);
@@ -893,6 +916,7 @@ export const useChatStore = create<ChatState>((set, get) => {
             }
             if (response.cancel?.state === 'settled') {
               stopStream();
+              clearStreaming(target.sessionId);
               let settledRequest: VelaRequest | undefined = request;
               if (!settledRequest || !isTerminalStatus(settledRequest.status)) {
                 // 控制面短路的 settled 响应可能只带 cancel；拉一次详情拿到终态结果。
@@ -912,7 +936,7 @@ export const useChatStore = create<ChatState>((set, get) => {
                     text: '请求已处于终态（settled）。',
                     tone: 'info',
                   },
-                  { status: 'done' },
+                  { status: 'done', sessionStatus: 'idle' },
                 );
               }
               awaitingQueuedDelivery.delete(target.requestId);
@@ -922,6 +946,9 @@ export const useChatStore = create<ChatState>((set, get) => {
             }
             // 202 accepted (aborted / already_placed): cooperative cancel, observe terminal state.
             stopStream();
+            // Drop the local generating/stop-button state immediately; the cancel
+            // poll keeps observing the server until a terminal snapshot arrives.
+            clearStreaming(target.sessionId);
             if (!messageHasTerminalBlock(target.sessionId, target.messageId)) {
               const text =
                 response.cancel?.state === 'already_placed'
@@ -939,6 +966,7 @@ export const useChatStore = create<ChatState>((set, get) => {
                 { status: 'done' },
               );
             }
+            markSessionIdle(target.sessionId);
             awaitingQueuedDelivery.delete(target.requestId);
             stopPolling(target.requestId);
             startCancelPolling(target.requestId, target.sessionId, target.messageId);

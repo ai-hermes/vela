@@ -2,9 +2,18 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import type { AssistantMessage } from '../src/data/types.ts';
 import { isCancelSupported } from '../src/data/capabilities.ts';
-import { cancelPollDelayMs, useChatStore, type StopSessionOutcome } from '../src/stores/chat.ts';
+import {
+  CANCEL_POLL_DELAYS_MS,
+  CANCEL_SETTLE_POLL_INTERVAL_MS,
+  cancelPollDelayMs,
+  useChatStore,
+  type StopSessionOutcome,
+} from '../src/stores/chat.ts';
 
 const originalFetch = globalThis.fetch;
+// Capture real timers before any test installs node:test mock timers.
+const realSetTimeout = globalThis.setTimeout;
+const realSetImmediate = globalThis.setImmediate;
 
 const requestPayload = (status: string, extra: Record<string, unknown> = {}) => ({
   id: 'r-1',
@@ -40,7 +49,13 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 1000): Promise<vo
   const started = Date.now();
   while (!predicate()) {
     if (Date.now() - started > timeoutMs) throw new Error('condition not met in time');
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
+  }
+}
+
+async function flushAsync(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise<void>((resolve) => realSetImmediate(resolve));
   }
 }
 
@@ -128,14 +143,14 @@ async function runStopScenario(
   await useChatStore.getState().sendInSession('chat-a', 'hello');
   await Promise.race([
     sseStarted,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE did not start')), 1000)),
+    new Promise<never>((_, reject) => realSetTimeout(() => reject(new Error('SSE did not start')), 1000)),
   ]);
   await waitUntil(() => typeof useChatStore.getState().requestCancelSupport['r-1'] === 'boolean');
 
   const first = useChatStore.getState().stopSession('chat-a');
   const second = useChatStore.getState().stopSession('chat-a');
   const [outcome] = await Promise.all([first, second]);
-  await new Promise((resolve) => setTimeout(resolve, options.waitAfterStopMs ?? 10));
+  await new Promise((resolve) => realSetTimeout(resolve, options.waitAfterStopMs ?? 10));
 
   const session = useChatStore.getState().sessions.find((item) => item.id === 'chat-a');
   const message = session?.messages.find((item): item is AssistantMessage => item.role === 'assistant');
@@ -196,6 +211,12 @@ test('stopSession calls cancel once, aborts SSE after acceptance and shows accep
   assert.match(notice.text, /已请求取消/);
   assert.equal(message.blocks.some((block) => block.type === 'notice' && block.id === 'cancel-error'), false);
   assert.equal(useChatStore.getState().requestCancelSupport['r-1'], true);
+  // Cancellation accepted (202): locally no longer generating, so stop button is gone
+  // and the session is not stuck in "running".
+  assert.equal(message.status, 'done');
+  assert.notEqual(useChatStore.getState().streamingSessionId, 'chat-a');
+  const session = useChatStore.getState().sessions.find((item) => item.id === 'chat-a');
+  assert.equal(session?.status, 'idle');
 });
 
 test('stopSession fails closed when runtime cancels=false or capabilities are unavailable', async () => {
@@ -381,14 +402,131 @@ test('stopSession polls after 202 accepted until a terminal state updates the se
 });
 
 test('stopSessionPolling cancels pending async cancel polling (session switch/unmount cleanup)', async () => {
-  const state = await runStopScenario({
+  const { state } = await runStopScenario({
     cancelResponse: {
       status: 202,
       body: { request: requestPayload('admitted'), cancel: { state: 'aborted' } },
     },
   });
-  assert.equal(state.state.detailCalls, 1, 'first poll is immediate');
+  assert.equal(state.detailCalls, 1, 'first poll is immediate');
   useChatStore.getState().stopSessionPolling('chat-a');
   await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.equal(state.state.detailCalls, 1, 'no further polls after cleanup');
+  assert.equal(state.detailCalls, 1, 'no further polls after cleanup');
+
+  // Even if polling is cleaned up before a terminal snapshot, the UI stays in a
+  // coherent cancelled state (not streaming, no stop button).
+  const session = useChatStore.getState().sessions.find((item) => item.id === 'chat-a');
+  assert.ok(session);
+  assert.equal(session.status, 'idle');
+  assert.notEqual(useChatStore.getState().streamingSessionId, 'chat-a');
+  const message = session.messages.find((item): item is AssistantMessage => item.role === 'assistant');
+  assert.ok(message);
+  assert.equal(message.status, 'done');
+  assert.ok(
+    message.blocks.some((block) => block.type === 'notice' && block.id === 'cancel-accepted'),
+    'cancelled UI state remains visible',
+  );
+});
+
+test('cooperative cancel beyond the fast poll window never regresses to streaming and applies terminal state', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+
+  const observedStatuses: string[] = [];
+  const observedSessionStatuses: string[] = [];
+  const observedStreamingSessionIds: Array<string | null> = [];
+  let detailCount = 0;
+
+  const inspect = () => {
+    const store = useChatStore.getState();
+    const session = store.sessions.find((item) => item.id === 'chat-a');
+    const message = session?.messages.find(
+      (item): item is AssistantMessage => item.role === 'assistant',
+    );
+    if (message) observedStatuses.push(message.status);
+    if (session) observedSessionStatuses.push(session.status);
+    observedStreamingSessionIds.push(store.streamingSessionId);
+  };
+
+  const { state } = await runStopScenario({
+    cancelResponse: {
+      status: 202,
+      body: { request: requestPayload('admitted'), cancel: { state: 'aborted' } },
+    },
+    requestDetail: () => {
+      detailCount += 1;
+      inspect();
+      if (detailCount === 8) {
+        return {
+          status: 200,
+          body: {
+            request: requestPayload('completed', { answer: { text: '取消后最终完成' } }),
+          },
+        };
+      }
+      return { status: 200, body: { request: requestPayload('admitted') } };
+    },
+    waitAfterStopMs: 0,
+  });
+
+  // Let the immediate post-202 poll settle.
+  await flushAsync();
+  assert.equal(detailCount, 1);
+
+  // 5 fast backoff delays = 12.5s (old window), then two regular fallback ticks.
+  // Terminal snapshot arrives at t=16.5s, beyond the previous ~12.5s cutoff.
+  let logicalElapsedMs = 0;
+  const ticks = [...CANCEL_POLL_DELAYS_MS, CANCEL_SETTLE_POLL_INTERVAL_MS, CANCEL_SETTLE_POLL_INTERVAL_MS];
+  for (const delay of ticks) {
+    t.mock.timers.tick(delay);
+    logicalElapsedMs += delay;
+    await flushAsync();
+
+    const store = useChatStore.getState();
+    const session = store.sessions.find((item) => item.id === 'chat-a');
+    const message = session?.messages.find(
+      (item): item is AssistantMessage => item.role === 'assistant',
+    );
+    assert.ok(message);
+    assert.equal(message.status, 'done', `must not return to streaming at ${logicalElapsedMs}ms`);
+    assert.equal(session?.status, 'idle', `session must not show running at ${logicalElapsedMs}ms`);
+    assert.notEqual(store.streamingSessionId, 'chat-a', 'stop button must not be shown');
+    const cancelSupported = session?.messages.some(
+      (item) =>
+        item.role === 'assistant' &&
+        item.status === 'streaming' &&
+        item.requestId !== undefined &&
+        store.requestCancelSupport[item.requestId] === true,
+    );
+    assert.equal(cancelSupported, false, 'stop action must not be offered during cancel polling');
+  }
+
+  assert.ok(logicalElapsedMs > 12500, 'terminal snapshot must land beyond the old 12.5s window');
+  assert.equal(state.detailCalls, 8);
+  assert.ok(observedStatuses.length >= 8);
+  assert.deepEqual(
+    observedStatuses,
+    observedStatuses.map(() => 'done'),
+    'every non-terminal cancel snapshot must preserve the cancelled (done) presentation',
+  );
+  assert.deepEqual(
+    observedSessionStatuses,
+    observedSessionStatuses.map(() => 'idle'),
+    'session must not regress to running while observing cooperative cancel',
+  );
+  assert.ok(observedStreamingSessionIds.every((id) => id !== 'chat-a'));
+
+  const session = useChatStore.getState().sessions.find((item) => item.id === 'chat-a');
+  assert.ok(session);
+  assert.equal(session.status, 'idle');
+  const message = session.messages.find((item): item is AssistantMessage => item.role === 'assistant');
+  assert.ok(message);
+  assert.equal(message.status, 'done');
+  const answer = message.blocks.find((block) => block.type === 'answer');
+  assert.ok(answer && answer.type === 'answer');
+  assert.equal(answer.markdown, '取消后最终完成');
+  assert.equal(
+    message.blocks.some((block) => block.type === 'notice' && block.id.startsWith('cancel-')),
+    false,
+    'terminal state clears the cancel notice',
+  );
 });
