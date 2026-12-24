@@ -150,6 +150,13 @@ func (s *Store) Close() {
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string) (domain.Request, bool, error) {
+	return s.CreateRequestWithCallbackEndpoint(ctx, tenantID, agentID, requestID, aggregateID, prompt, nil)
+}
+
+// CreateRequestWithCallbackEndpoint admits a request and optionally links it
+// to a registered callback endpoint. Idempotent replay uses the first
+// admission and never compares or overwrites a later callbackUrl.
+func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -177,6 +184,10 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return domain.Request{}, false, err
 	}
+	callbackEndpointID, err := resolveCallbackEndpointTx(ctx, q, tenantID, agentID, callbackURL)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
 	if !agent.Enabled {
 		return domain.Request{}, false, ErrAgentDisabled
 	}
@@ -195,10 +206,14 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 		ID: id, TenantID: tenantID, HarnessID: harnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
-		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
-		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
+		BudgetTokens:       pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt:   pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
+		CallbackEndpointID: callbackEndpointID,
 	})
 	if err != nil {
+		if isCallbackEndpointForeignKeyViolation(err) {
+			return domain.Request{}, false, ErrCallbackEndpointNotRegistered
+		}
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
 	}
 	created := rows == 1
@@ -233,6 +248,12 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 }
 
 func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, agentID, bindingID uuid.UUID, requestID, aggregateID, prompt string) (domain.Request, bool, error) {
+	return s.CreateRequestWithBindingWithCallbackEndpoint(ctx, tenantID, agentID, bindingID, requestID, aggregateID, prompt, nil)
+}
+
+// CreateRequestWithBindingWithCallbackEndpoint is the dedicated-agent variant
+// of CreateRequestWithCallbackEndpoint.
+func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context, tenantID string, agentID, bindingID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -259,6 +280,10 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return domain.Request{}, false, err
 	}
+	callbackEndpointID, err := resolveCallbackEndpointTx(ctx, q, tenantID, agentID, callbackURL)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
 	if !agent.Enabled {
 		return domain.Request{}, false, ErrAgentDisabled
 	}
@@ -282,10 +307,14 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 		ID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
 		RequestID: requestID, AggregateID: aggregateID, Prompt: prompt, PromptHash: hash,
 		AgentID: agentID, BindingID: binding.ID,
-		BudgetTokens:     pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
-		BudgetDeadlineAt: pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
+		BudgetTokens:       pgtype.Int8{Int64: s.subagentLimits.MaxTokens, Valid: true},
+		BudgetDeadlineAt:   pgtype.Timestamptz{Time: dbNow.Add(s.subagentLimits.MaxDuration), Valid: true},
+		CallbackEndpointID: callbackEndpointID,
 	})
 	if err != nil {
+		if isCallbackEndpointForeignKeyViolation(err) {
+			return domain.Request{}, false, ErrCallbackEndpointNotRegistered
+		}
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
 	}
 	created := rows == 1
@@ -562,6 +591,14 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	}
 	if len(row.Artifacts) > 0 {
 		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
+	}
+	if row.CallbackEndpointID.Valid {
+		value := row.CallbackEndpointID.UUID
+		request.CallbackEndpointID = &value
+	}
+	if row.CallbackURL.Valid {
+		value := row.CallbackURL.String
+		request.CallbackURL = &value
 	}
 	return request
 }

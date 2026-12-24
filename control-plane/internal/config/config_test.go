@@ -508,3 +508,17 @@ func TestSubagentConfigDefaultsOverridesAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestCallbackConfigAllowlist(t *testing.T) {
+	t.Setenv("CONTROL_CALLBACK_ALLOWLIST", "")
+	cfg := loadDefaults(t)
+	if cfg.CallbackAllowlist != nil {
+		t.Fatalf("callback defaults = %#v", cfg.CallbackAllowlist)
+	}
+	t.Setenv("CONTROL_CALLBACK_ALLOWLIST", "internal.example.com, 10.0.0.5:8443")
+	cfg = loadDefaults(t)
+	if len(cfg.CallbackAllowlist) != 2 || cfg.CallbackAllowlist[0] != "internal.example.com" ||
+		cfg.CallbackAllowlist[1] != "10.0.0.5:8443" {
+		t.Fatalf("callback overrides = %#v", cfg.CallbackAllowlist)
+	}
+}

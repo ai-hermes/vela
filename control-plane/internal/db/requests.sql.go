@@ -13,7 +13,10 @@ import (
 )
 
 const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
+       callback_endpoint_id,
+       (SELECT e.url FROM vela.callback_endpoints e
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -57,12 +60,17 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.BudgetTokens,
 		&i.BudgetDeadlineAt,
 		&i.Artifacts,
+		&i.CallbackEndpointID,
+		&i.CallbackURL,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
+       callback_endpoint_id,
+       (SELECT e.url FROM vela.callback_endpoints e
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
 `
@@ -112,6 +120,8 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.BudgetTokens,
 		&i.BudgetDeadlineAt,
 		&i.Artifacts,
+		&i.CallbackEndpointID,
+		&i.CallbackURL,
 	)
 	return i, err
 }
@@ -135,7 +145,10 @@ func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (Ge
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
+       callback_endpoint_id,
+       (SELECT e.url FROM vela.callback_endpoints e
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -184,6 +197,8 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.BudgetTokens,
 		&i.BudgetDeadlineAt,
 		&i.Artifacts,
+		&i.CallbackEndpointID,
+		&i.CallbackURL,
 	)
 	return i, err
 }
@@ -191,23 +206,24 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 const insertRequest = `-- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
-     agent_id, binding_id, status, budget_tokens, budget_deadline_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11)
+     agent_id, binding_id, status, budget_tokens, budget_deadline_at, callback_endpoint_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12)
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING
 `
 
 type InsertRequestParams struct {
-	ID               uuid.UUID          `json:"id"`
-	TenantID         string             `json:"tenant_id"`
-	HarnessID        string             `json:"harness_id"`
-	RequestID        string             `json:"request_id"`
-	AggregateID      string             `json:"aggregate_id"`
-	Prompt           string             `json:"prompt"`
-	PromptHash       string             `json:"prompt_hash"`
-	AgentID          uuid.UUID          `json:"agent_id"`
-	BindingID        uuid.UUID          `json:"binding_id"`
-	BudgetTokens     pgtype.Int8        `json:"budget_tokens"`
-	BudgetDeadlineAt pgtype.Timestamptz `json:"budget_deadline_at"`
+	ID                 uuid.UUID          `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	HarnessID          string             `json:"harness_id"`
+	RequestID          string             `json:"request_id"`
+	AggregateID        string             `json:"aggregate_id"`
+	Prompt             string             `json:"prompt"`
+	PromptHash         string             `json:"prompt_hash"`
+	AgentID            uuid.UUID          `json:"agent_id"`
+	BindingID          uuid.UUID          `json:"binding_id"`
+	BudgetTokens       pgtype.Int8        `json:"budget_tokens"`
+	BudgetDeadlineAt   pgtype.Timestamptz `json:"budget_deadline_at"`
+	CallbackEndpointID uuid.NullUUID      `json:"callback_endpoint_id"`
 }
 
 func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error) {
@@ -223,6 +239,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 		arg.BindingID,
 		arg.BudgetTokens,
 		arg.BudgetDeadlineAt,
+		arg.CallbackEndpointID,
 	)
 	if err != nil {
 		return 0, err
@@ -307,7 +324,10 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts
+SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
+       callback_endpoint_id,
+       (SELECT e.url FROM vela.callback_endpoints e
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
 FROM vela.agent_requests
 WHERE tenant_id = $1
   AND agent_id = COALESCE($2::uuid, agent_id)
@@ -384,6 +404,8 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]V
 			&i.BudgetTokens,
 			&i.BudgetDeadlineAt,
 			&i.Artifacts,
+			&i.CallbackEndpointID,
+			&i.CallbackURL,
 		); err != nil {
 			return nil, err
 		}

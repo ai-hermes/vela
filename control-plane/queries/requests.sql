@@ -1,8 +1,8 @@
 -- name: InsertRequest :execrows
 INSERT INTO vela.agent_requests
     (id, tenant_id, harness_id, request_id, aggregate_id, prompt, prompt_hash,
-     agent_id, binding_id, status, budget_tokens, budget_deadline_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11)
+     agent_id, binding_id, status, budget_tokens, budget_deadline_at, callback_endpoint_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, sqlc.narg(callback_endpoint_id))
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING;
 
 -- name: GetRequestByNaturalKey :one

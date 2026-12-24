@@ -235,7 +235,8 @@ func main() {
 			Addr: cfg.ListenAddr,
 			Handler: api.API{
 				Store: db, Health: db, AdminToken: cfg.AdminToken, PolicyKeyRing: policyKeyRing,
-				PolicyAllowlist: cfg.PolicyAllowlist, Prober: resolver, Resolver: resolver,
+				PolicyAllowlist: cfg.PolicyAllowlist, CallbackAllowlist: cfg.CallbackAllowlist,
+				Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
 				Skills: materializer, Artifacts: artifactService,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,

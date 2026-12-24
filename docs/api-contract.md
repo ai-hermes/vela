@@ -131,6 +131,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
 | `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt and not yet delivered to the child runtime (runtime protocol has no child-input artifacts channel and `GET /submissions/:id` does not expose artifacts). |
+| `callbackUrl` | string | **New (additive, batch 5.2a).** Echo of the registered callback endpoint URL linked at admission. Present on submit, detail, list items, and SSE request frames when set; omitted otherwise. Child requests never inherit it; it never contains a signing secret. |
 | `createdAt` / `updatedAt` | timestamp | |
 
 `status` is one of the four values above; there are no other states. Wait
@@ -208,7 +209,7 @@ The Actor's `detail` payload is never exposed; it stays in operator logs.
 | Method / path | Behavior |
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Liveness; readiness pings PostgreSQL. |
-| `POST /v1/agents/:agentId/requests` | Submit. Body `{"requestId","aggregateId","prompt"}` — `requestId` and `aggregateId` are optional. |
+| `POST /v1/agents/:agentId/requests` | Submit. Body `{"requestId","aggregateId","prompt","callbackUrl"}` — `requestId`, `aggregateId`, and `callbackUrl` are optional. |
 | `GET /v1/agents` | `{"agents":[Agent]}`. |
 | `GET /v1/agents/:agentId` | `{"agent":Agent}`. |
 | `GET /v1/requests/:id` | `{"request":Request}` — the only response carrying the full `prompt`. |
@@ -254,6 +255,23 @@ HTTP contract.
   value independently.
 - Stored on `agent_requests.aggregate_id text NOT NULL DEFAULT 'default'` and
   echoed on every Request object (submit, detail, list items, SSE `data`).
+
+### New: request callbackUrl (additive, batch 5.2a)
+
+`POST /v1/agents/:agentId/requests` accepts optional `callbackUrl`:
+
+- It must byte-equal the `url` of an `enabled` callback endpoint registered for
+  the same tenant whose `agentId` is empty (all agents) or equals `:agentId`.
+  There is no prefix, trimming, or URL normalization; otherwise the response is
+  `400 {"error":"callback endpoint not registered"}` and no request is created.
+- The request stores `agent_requests.callback_endpoint_id` (nullable FK). The
+  request object echoes the endpoint URL as optional `callbackUrl` on submit,
+  detail, list items, and SSE frames.
+- Idempotent replay for `(tenantId, agentId, requestId)` uses the first
+  admission: a later `callbackUrl` is not compared or overwritten.
+- Child (`origin = "subagent"`) requests never inherit `callbackUrl`.
+- Deleting the endpoint clears the request's endpoint reference (FK
+  `ON DELETE SET NULL`); existing request identity/status is unchanged.
 
 ### New: request lists
 
@@ -748,6 +766,41 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
+
+### New: callback endpoints (admin + tenant read-only, batch 5.2a)
+
+Registered request callback endpoints (full design in `docs/callbacks.md`).
+Admin API (`/admin/v1/tenants/:tenantId/callback-endpoints`; admin token or
+admin cookie, cookie writes require `X-CSRF-Token`):
+
+| Method / path | Behavior |
+| --- | --- |
+| `POST /admin/v1/tenants/:tenantId/callback-endpoints` | Create endpoint; `201 {"endpoint":CallbackEndpoint}`. Body `{agentId?, url, enabled?, events?, timeoutMs?, secret}`. `url` must be https (≤2048 bytes, no userinfo/fragment), unique per tenant; `events` is a non-empty subset of `["request.completed","request.failed","request.waiting"]` (default all); `timeoutMs` 1000..30000 (default 10000); `secret` required 1..512 bytes. Duplicate `(tenant,url)` → `409`; unknown/cross-tenant tenant or agent → `404`. Without encryption key: `503 {"error":"secret encryption unavailable"}`. |
+| `GET /admin/v1/tenants/:tenantId/callback-endpoints` | `{"endpoints":[CallbackEndpoint]}` (secrets redacted). |
+| `GET /admin/v1/tenants/:tenantId/callback-endpoints/:id` | `{"endpoint":CallbackEndpoint}`; unknown/cross-tenant `404`. |
+| `PATCH /admin/v1/tenants/:tenantId/callback-endpoints/:id` | Partial update of `enabled`, `events`, `timeoutMs`, `agentId`, and/or `secret` replacement; URL is immutable (supplying `url` is rejected `400`). Omit `secret` to preserve; non-empty string replaces with current key version; `secret:null`/empty rejected `400`; `200 {"endpoint":CallbackEndpoint}`. |
+| `DELETE /admin/v1/tenants/:tenantId/callback-endpoints/:id` | `204`; request references are cleared (`ON DELETE SET NULL`). |
+| `POST /admin/v1/tenants/:tenantId/callback-endpoints/:id/test` | Sends a signed `callback.test` event (not persisted in the outbox) with `X-Vela-Event`, `X-Vela-Delivery-Id`, `X-Vela-Endpoint-Id`, `X-Vela-Timestamp`, and `X-Vela-Signature` via the guarded https-only, dial-time IP-filtered, no-redirect/no-proxy client and `CONTROL_CALLBACK_ALLOWLIST`; `200 {"ok":bool,"statusCode"?,"error"?}` with only safe low-cardinality fields (`timeout|network|blocked|http_status|secret_unavailable|invalid_url`). |
+
+`CallbackEndpoint` response:
+`{id, tenantId, agentId?, url, enabled, events, timeoutMs, hasSecret, createdAt, updatedAt}`.
+Plaintext secrets, ciphertext, and key versions are never returned or logged.
+Signing secret encryption reuses the Policy Hook key ring
+(`CONTROL_POLICY_SECRET_KEY[_PREVIOUS/_VERSION]`), so `/test` on an existing
+endpoint with an unavailable key returns `200 {"ok":false,"error":"secret_unavailable"}`.
+`CONTROL_CALLBACK_ALLOWLIST` is a comma-separated host / host:port allowlist for
+internal callback destinations; metadata/NAT64/6to4-embedded forbidden
+addresses are always blocked.
+
+Tenant read-only API:
+
+```
+GET /v1/callback-endpoints → {"endpoints":[CallbackEndpoint]}
+```
+
+Tenant key or tenant session only (admin credentials rejected `401`); lists
+this tenant's endpoints, including disabled ones with `enabled:false`, and
+never exposes secrets or ciphertext.
 
 ### New: policy hooks (admin only)
 

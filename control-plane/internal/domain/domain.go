@@ -46,6 +46,10 @@ type Request struct {
 	BudgetTokens     *int64          `json:"-"`
 	BudgetDeadlineAt *time.Time      `json:"-"`
 	Artifacts        json.RawMessage `json:"-"`
+	// Callback reference/echo stay internal; the Request API exposes the
+	// callback endpoint URL as optional callbackUrl.
+	CallbackEndpointID *uuid.UUID `json:"-"`
+	CallbackURL        *string    `json:"-"`
 	// Waiting/PendingInputs are populated by the API from request_waits for
 	// tenant-visible wait state; they are not stored on agent_requests.
 	Waiting       bool               `json:"-"`
