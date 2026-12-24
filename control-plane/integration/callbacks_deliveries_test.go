@@ -318,6 +318,34 @@ func TestCallbackDeliveriesListIsolationRedriveRaceAndAudit(t *testing.T) {
 	if status != http.StatusConflict || !strings.Contains(string(raw), "callback endpoint is deleted") {
 		t.Fatalf("deleted endpoint redrive status=%d raw=%s", status, raw)
 	}
+	// No endpoint filter must still list dead rows whose endpoint was deleted
+	// (endpoint_id NULL) with endpointId null, for both tenant and admin lists.
+	for _, path := range []string{
+		"/v1/callback-deliveries",
+		"/admin/v1/tenants/integration/callback-deliveries",
+	} {
+		token := testAPIToken
+		if strings.HasPrefix(path, "/admin/") {
+			token = adminToken
+		}
+		status, raw = fetchList(path, token)
+		if status != http.StatusOK {
+			t.Fatalf("deleted endpoint list %s status=%d raw=%s", path, status, raw)
+		}
+		found := false
+		for _, item := range decodeList(raw).Items {
+			if item["id"] != dDeadDeleted.String() {
+				continue
+			}
+			found = true
+			if item["endpointId"] != nil || item["status"] != "dead" || item["lastError"] != "http_status" {
+				t.Fatalf("deleted endpoint item from %s = %v", path, item)
+			}
+		}
+		if !found {
+			t.Fatalf("deleted endpoint dead delivery missing from %s: %s", path, raw)
+		}
+	}
 
 	// Admin redrive + admin cookie CSRF.
 	secondEndpoint := createStoreCallbackEndpoint(t, ctx, db, ring, receiver.server.URL, secret, 2000, nil)
@@ -380,6 +408,37 @@ func TestCallbackDeliveriesListIsolationRedriveRaceAndAudit(t *testing.T) {
 	}
 	if !sawSuccess {
 		t.Fatalf("missing successful callback.redrive audit: %s", logs)
+	}
+	type auditIdentity struct {
+		actor string
+		kind  string
+	}
+	successAudits := map[string]auditIdentity{}
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, `"audit_event":"callback.redrive"`) {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["audit_result"] != "success" {
+			continue
+		}
+		deliveryID, _ := entry["delivery_id"].(string)
+		actor, _ := entry["actor"].(string)
+		kind, _ := entry["actor_kind"].(string)
+		successAudits[deliveryID] = auditIdentity{actor: actor, kind: kind}
+	}
+	adminBearer := successAudits[dAdmin.String()]
+	adminCookieAudit := successAudits[dAdminCookie.String()]
+	if adminBearer.kind != "admin" || adminCookieAudit.kind != "admin" ||
+		adminBearer.actor == "" || adminBearer.actor != adminCookieAudit.actor {
+		t.Fatalf("admin audit identities differ: bearer=%+v cookie=%+v", adminBearer, adminCookieAudit)
+	}
+	if tenantCookieAudit := successAudits[dDead1.String()]; tenantCookieAudit.kind != "tenant" ||
+		!strings.HasPrefix(tenantCookieAudit.actor, "session:") {
+		t.Fatalf("tenant cookie audit identity = %+v", tenantCookieAudit)
 	}
 	if strings.Contains(logs, callbackTestPayloadSentinel) {
 		t.Fatalf("logs leaked callback payload sentinel: %s", logs)

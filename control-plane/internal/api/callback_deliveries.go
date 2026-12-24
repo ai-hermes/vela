@@ -138,6 +138,18 @@ func (a API) listAdminCallbackDeliveries(c *gin.Context) {
 }
 
 func callbackDeliveryActor(c *gin.Context, tenantID string, isAdmin bool) string {
+	if isAdmin {
+		// Admin bearer and cookie sessions for the same admin token share the
+		// credential-derived principal, so prefer it over the session id to
+		// keep one stable audit identity across both auth modes.
+		if principal := c.GetString(ctxPrincipal); principal != "" {
+			return principal
+		}
+		if resolved := c.GetString(ctxResolvedBy); resolved != "" {
+			return "session:" + resolved
+		}
+		return "admin"
+	}
 	if resolved := c.GetString(ctxResolvedBy); resolved != "" {
 		if c.GetString(ctxAuthMode) == authModeCookie {
 			return "session:" + resolved
@@ -147,16 +159,18 @@ func callbackDeliveryActor(c *gin.Context, tenantID string, isAdmin bool) string
 	if principal := c.GetString(ctxPrincipal); principal != "" {
 		return principal
 	}
-	if isAdmin {
-		return "admin"
-	}
 	return "tenant:" + tenantID
 }
 
 func (a API) auditCallbackRedrive(c *gin.Context, result, tenantID string, isAdmin bool,
 	deliveryID, requestID uuid.UUID, extra ...any) {
+	actorKind := "tenant"
+	if isAdmin {
+		actorKind = "admin"
+	}
 	attrs := []any{
 		"tenant_id", tenantID,
+		"actor_kind", actorKind,
 		"actor", callbackDeliveryActor(c, tenantID, isAdmin),
 		"delivery_id", deliveryID.String(),
 	}

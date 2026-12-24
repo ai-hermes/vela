@@ -204,10 +204,10 @@ SELECT id, endpoint_id, request_id, event, status, attempts, last_error,
        last_status_code, created_at, delivered_at, dead_at
 FROM vela.callback_deliveries
 WHERE tenant_id = sqlc.arg(tenant_id)
-  AND status = COALESCE(sqlc.narg(status), status)
-  AND request_id = COALESCE(sqlc.narg(request_id), request_id)
-  AND endpoint_id = COALESCE(sqlc.narg(endpoint_id), endpoint_id)
-  AND event = COALESCE(sqlc.narg(event), event)
+  AND (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status)::text)
+  AND (sqlc.narg(request_id)::uuid IS NULL OR request_id = sqlc.narg(request_id)::uuid)
+  AND (sqlc.narg(endpoint_id)::uuid IS NULL OR endpoint_id = sqlc.narg(endpoint_id)::uuid)
+  AND (sqlc.narg(event)::text IS NULL OR event = sqlc.narg(event)::text)
   AND (created_at, id) < (
       COALESCE(sqlc.narg(cursor_created_at)::timestamptz, 'infinity'::timestamptz),
       COALESCE(sqlc.narg(cursor_id)::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)

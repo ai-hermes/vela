@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -426,5 +427,179 @@ func TestCallbackDeliveryRedriveStatesAuditAndAdmin(t *testing.T) {
 	}
 	if !strings.Contains(text, `"audit_event":"callback.redrive"`) || !strings.Contains(text, `"actor":"tenant:tenant-a"`) {
 		t.Fatalf("missing callback.redrive audit: %s", text)
+	}
+}
+
+type callbackDeliverySessionStore struct {
+	tenantToken string
+	tenant      domain.ConsoleSession
+	adminToken  string
+	admin       domain.ConsoleSession
+}
+
+func (callbackDeliverySessionStore) AuthenticateCredential(context.Context, string) (domain.TenantCredential, error) {
+	return domain.TenantCredential{}, pgx.ErrNoRows
+}
+
+func (callbackDeliverySessionStore) CreateConsoleSession(context.Context, domain.ConsoleSessionInput) (domain.NewConsoleSession, error) {
+	return domain.NewConsoleSession{}, nil
+}
+
+func (s callbackDeliverySessionStore) GetTenantSession(_ context.Context, token string) (domain.ConsoleSession, error) {
+	if token != "" && token == s.tenantToken {
+		return s.tenant, nil
+	}
+	return domain.ConsoleSession{}, pgx.ErrNoRows
+}
+
+func (s callbackDeliverySessionStore) GetAdminSession(_ context.Context, token, credentialHash string) (domain.ConsoleSession, error) {
+	if token != "" && token == s.adminToken && credentialHash == s.admin.CredentialHash {
+		return s.admin, nil
+	}
+	return domain.ConsoleSession{}, pgx.ErrNoRows
+}
+
+func (callbackDeliverySessionStore) RevokeConsoleSession(context.Context, uuid.UUID) error {
+	return nil
+}
+func (callbackDeliverySessionStore) CleanupConsoleSessions(context.Context) error { return nil }
+
+func callbackDeliveryRequest(t *testing.T, method, url string, headers map[string]string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	return res.StatusCode, raw
+}
+
+func TestCallbackDeliveryRedriveAuditIdentities(t *testing.T) {
+	base := newCallbackAPIStore()
+	st := &callbackDeliveryAPIStore{
+		callbackAPIStore: base,
+		deliveries:       map[uuid.UUID]callbackDeliveryAPIRecord{},
+	}
+	endpointID := uuid.New()
+	st.mu.Lock()
+	st.endpoints[endpointID] = domain.CallbackEndpoint{ID: endpointID, TenantID: "tenant-a", Enabled: true}
+	st.mu.Unlock()
+	adminToken := strings.Repeat("z", 32)
+	adminSessionID := uuid.New()
+	tenantSessionID := uuid.New()
+	sessions := callbackDeliverySessionStore{
+		tenantToken: "tenant-cookie",
+		tenant: domain.ConsoleSession{
+			ID: tenantSessionID, CSRFToken: "tenant-csrf", Kind: "tenant", TenantID: "tenant-a",
+		},
+		adminToken: "admin-cookie",
+		admin: domain.ConsoleSession{
+			ID: adminSessionID, CSRFToken: "admin-csrf", Kind: "admin",
+			CredentialHash: hashCredential(adminToken),
+		},
+	}
+	var logs bytes.Buffer
+	server := httptest.NewServer(API{
+		Store: st, Sessions: sessions, AdminToken: adminToken,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Metrics: metrics.New(),
+	}.Router())
+	t.Cleanup(server.Close)
+
+	requestID := uuid.New()
+	baseTime := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	tenantKeyDead := st.addDelivery("tenant-a", "dead", "request.failed", requestID, &endpointID, baseTime)
+	tenantCookieDead := st.addDelivery("tenant-a", "dead", "request.failed", requestID, &endpointID, baseTime.Add(time.Second))
+	adminBearerDead := st.addDelivery("tenant-a", "dead", "request.failed", requestID, &endpointID, baseTime.Add(2*time.Second))
+	adminCookieDead := st.addDelivery("tenant-a", "dead", "request.failed", requestID, &endpointID, baseTime.Add(3*time.Second))
+
+	cases := []struct {
+		name      string
+		path      string
+		summary   domain.CallbackDeliverySummary
+		headers   map[string]string
+		wantActor string
+		wantKind  string
+	}{
+		{
+			name:      "tenant_key",
+			path:      "/v1/callback-deliveries/" + tenantKeyDead.ID.String() + "/redrive",
+			summary:   tenantKeyDead,
+			headers:   map[string]string{"Authorization": "Bearer tenant-key-a"},
+			wantActor: "tenant:tenant-a",
+			wantKind:  "tenant",
+		},
+		{
+			name:    "tenant_cookie",
+			path:    "/v1/callback-deliveries/" + tenantCookieDead.ID.String() + "/redrive",
+			summary: tenantCookieDead,
+			headers: map[string]string{
+				"Cookie": tenantSessionCookie + "=tenant-cookie", "X-CSRF-Token": "tenant-csrf",
+			},
+			wantActor: "session:" + tenantSessionID.String(),
+			wantKind:  "tenant",
+		},
+		{
+			name:      "admin_bearer",
+			path:      "/admin/v1/tenants/tenant-a/callback-deliveries/" + adminBearerDead.ID.String() + "/redrive",
+			summary:   adminBearerDead,
+			headers:   map[string]string{"Authorization": "Bearer " + adminToken},
+			wantActor: adminTokenPrincipal(adminToken),
+			wantKind:  "admin",
+		},
+		{
+			name:    "admin_cookie",
+			path:    "/admin/v1/tenants/tenant-a/callback-deliveries/" + adminCookieDead.ID.String() + "/redrive",
+			summary: adminCookieDead,
+			headers: map[string]string{
+				"Cookie": adminSessionCookie + "=admin-cookie", "X-CSRF-Token": "admin-csrf",
+			},
+			wantActor: adminTokenPrincipal(adminToken),
+			wantKind:  "admin",
+		},
+	}
+	expected := make(map[string][2]string, len(cases))
+	for _, tc := range cases {
+		status, raw := callbackDeliveryRequest(t, http.MethodPost, server.URL+tc.path, tc.headers)
+		if status != http.StatusOK {
+			t.Fatalf("%s redrive status=%d raw=%s", tc.name, status, raw)
+		}
+		expected[tc.summary.ID.String()] = [2]string{tc.wantActor, tc.wantKind}
+	}
+
+	seen := map[string]bool{}
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if !strings.Contains(line, `"audit_event":"callback.redrive"`) {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["audit_result"] != "success" {
+			continue
+		}
+		deliveryID, _ := entry["delivery_id"].(string)
+		want, ok := expected[deliveryID]
+		if !ok {
+			t.Fatalf("unexpected success audit delivery_id %q: %s", deliveryID, line)
+		}
+		if entry["actor"] != want[0] || entry["actor_kind"] != want[1] {
+			t.Fatalf("audit for %s = actor %v kind %v, want %q/%q: %s",
+				deliveryID, entry["actor"], entry["actor_kind"], want[0], want[1], line)
+		}
+		seen[deliveryID] = true
+	}
+	for id := range expected {
+		if !seen[id] {
+			t.Fatalf("missing success audit for delivery %s", id)
+		}
 	}
 }

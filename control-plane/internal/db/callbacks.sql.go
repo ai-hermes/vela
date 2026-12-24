@@ -571,10 +571,10 @@ const listCallbackDeliveries = `-- name: ListCallbackDeliveries :many
 SELECT ` + callbackDeliverySummaryColumns + `
 FROM vela.callback_deliveries
 WHERE tenant_id = $1
-  AND status = COALESCE($2::text, status)
-  AND request_id = COALESCE($3::uuid, request_id)
-  AND endpoint_id = COALESCE($4::uuid, endpoint_id)
-  AND event = COALESCE($5::text, event)
+  AND ($2::text IS NULL OR status = $2::text)
+  AND ($3::uuid IS NULL OR request_id = $3::uuid)
+  AND ($4::uuid IS NULL OR endpoint_id = $4::uuid)
+  AND ($5::text IS NULL OR event = $5::text)
   AND (created_at, id) < (
       COALESCE($6::timestamptz, 'infinity'::timestamptz),
       COALESCE($7::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
