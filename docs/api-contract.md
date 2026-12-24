@@ -767,6 +767,38 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
 
+### New: admin actor-binding lookup (batch 5.4b)
+
+Admin-only, read-only reverse lookup used by external sample services (Memory
+MCP, OBO proxy; see `docs/reference-samples.md` §3). Maps an Actor JWT's
+gateway-injected identity coordinates back to a tenant/agent:
+
+```
+GET /admin/v1/actor-bindings/lookup?atespace=<label>&name=<actor-name>&uid=<uuid>
+  → 200 {"tenantId","agentId","isolation","aggregateId"?,"generation"?}
+```
+
+- Requires the admin token or admin session (admin bearer recommended for
+  services); tenant credentials and unauthenticated requests are `401`. Subject
+  to the existing admin rate-limit bucket.
+- All three query parameters are required: `atespace` is a DNS-1123 label
+  (`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`), `name` is the actor name (≤200
+  bytes, trimmed), `uid` is the actor UID as a UUID. Missing/invalid →
+  `400 {"error":"..."}`.
+- The lookup matches `actor_bindings` by `(atespace, actor_name, actor_uid)`.
+  A uid mismatch or no matching binding → `404 {"error":"actor binding not
+  found"}` (the sample service maps this to `401`; the control plane never
+  reveals whether an actor name exists).
+- `isolation` is the agent's domain isolation policy: `shared` or `dedicated`.
+- For a `shared` binding `aggregateId` and `generation` are omitted. For a
+  `dedicated` binding both are present: `aggregateId` is the binding's
+  aggregate, and `generation` is its aggregate generation (present when the
+  binding is the active binding of that aggregate).
+- Read-only: it never mutates bindings, requests, or aggregate state.
+- The response is minimal and never includes `credentialRef`, `harnessId`,
+  `clusterId`, or any other cluster/credential detail, so cross-tenant leakage
+  is limited to the caller's own already-authenticated coordinates.
+
 ### New: callback endpoints (admin + tenant read-only, batch 5.2a)
 
 Registered request callback endpoints (full design in `docs/callbacks.md`).
