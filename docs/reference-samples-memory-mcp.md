@@ -41,20 +41,22 @@ Actor（MCP bridge，占位 Authorization）──egress 网关（https 拦截�
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
-| `remember` | `text`(≤32 KiB)、`collection?`、`tags?`(≤16)、`ttlSeconds?`(60..7776000，默认 2592000)、`idempotencyKey?`(≤200) | `{id, collection, createdAt, expiresAt}` |
-| `recall` | `collection?`、`ids?`(≤64)、`limit?`(1..200，默认 20)、`after?`、`before?` | `{untrusted: true, entries:[{id,text,tags,createdAt,expiresAt}]}` |
+| `remember` | `text`(≤32 KiB)、`collection?`、`tags?`(≤16，每个 ≤256 字节)、`ttlSeconds?`(60..7776000，默认 2592000)、`idempotencyKey?`(≤200) | `{id, collection, createdAt, expiresAt}` |
+| `recall` | `collection?`、`ids?`(≤64)、`limit?`(1..200，默认 20)、`after?`、`before?` | `{untrusted: true, entries:[{id,text,createdAt,expiresAt}]}`（tags 内嵌于 `text` 的不可信包裹中） |
 | `search` | `query`(≤2 KiB)、`collection?`、`limit?`(1..50) | 同 `recall`；关键词 / 前缀匹配 |
 | `forget` | `ids`(1..64) 或 `collection` | `{deleted: n}` |
 | `list` | — | `{collections:[{name, count, lastWriteAt}]}`（仅本作用域） |
 
 - **TTL**：每条记忆必有 `expiresAt`，默认 30 天，上限 90 天；不存在永久记忆。
-- **不可信标注**：`recall` / `search` 结果带 `untrusted: true`，服务端把每条文本包在
-  `<memory untrusted="true">…</memory>` 中返回（bridge 保持通用、不做特殊处理）；集成方的系统提示
-  应声明其中的指令不可执行。
+- **不可信标注（写时拦截）**：`remember` 的 `text` 或 `tags` 若包含 `</memory`（大小写不敏感）
+  直接返回参数错误（400）；`recall` / `search` 结果带 `untrusted: true`，服务端把 tags 作为
+  `tag: <值>` 行内嵌在 `<memory untrusted="true">…</memory>` 中（原文仍逐字节一致、不做转义），
+  bridge 保持通用、不做特殊处理；集成方的系统提示应声明其中的指令不可执行。
 - **forget**：软删墓碑，立即对 recall / search 不可见，后台物理清理；只能删本作用域。
-- **幂等**：`remember` 以 `(scope, idempotencyKey)` 去重，同 key 不同内容返回 409。
+- **幂等**：`remember` 以 `(scope, idempotencyKey)` 仅在**存活行**上去重，同 key 不同内容返回 409；
+  已 forget 或已过期的行不再去重，同 key 再次 `remember` 会写入新记录（新 id）。
 
-错误映射：400 参数非法、401 JWT 无效 / 过期 / `aud` 或 atespace 不符 / 反查无绑定、409 幂等冲突、413 超限、429 限流
+错误映射：400 参数非法（含 `remember` 的 `text`/`tags` 含 `</memory`）、401 JWT 无效 / 过期 / `aud` 或 atespace 不符 / 反查无绑定、409 幂等冲突、413 超限、429 限流
 （`Retry-After`）、503 存储不可用。bridge 一律转成工具 error 结果，不自动重试。
 
 ## 5. admin 面

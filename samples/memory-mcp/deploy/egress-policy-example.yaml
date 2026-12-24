@@ -1,0 +1,22 @@
+# Illustrative egress rule fragment for docs/reference-samples.md §5 / 5.4a.
+# Field names follow the Substrate ateapi proto (`https` rule with
+# effects.replaceHeaders / actorJwt). Confirm against the final control-plane
+# profile schema before applying to a cluster: egressRules are cluster-wide and
+# changing them can trigger Actor suspend -> update -> resume drift.
+#
+# The gateway replaces the Actor's placeholder `Authorization: Bearer vela-placeholder`
+# header with a short-lived Actor JWT (aud=vela-memory) only for this hostname.
+egressRules:
+  - https:
+      hostnames:
+        - memory-mcp.vela-runtime.svc.cluster.local
+      ports:
+        - 443
+      effects:
+        replaceHeaders:
+          - header: Authorization
+            prefix: "Bearer "
+            actorJwt:
+              audiences:
+                - vela-memory
+              expirationSeconds: 300
