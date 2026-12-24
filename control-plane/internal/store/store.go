@@ -211,6 +211,9 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 		CallbackEndpointID: callbackEndpointID,
 	})
 	if err != nil {
+		if isCallbackEndpointForeignKeyViolation(err) {
+			return domain.Request{}, false, ErrCallbackEndpointNotRegistered
+		}
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
 	}
 	created := rows == 1
@@ -309,6 +312,9 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 		CallbackEndpointID: callbackEndpointID,
 	})
 	if err != nil {
+		if isCallbackEndpointForeignKeyViolation(err) {
+			return domain.Request{}, false, ErrCallbackEndpointNotRegistered
+		}
 		return domain.Request{}, false, fmt.Errorf("insert request: %w", err)
 	}
 	created := rows == 1

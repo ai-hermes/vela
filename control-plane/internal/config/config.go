@@ -22,8 +22,7 @@ type Config struct {
 	PolicySecretKeyVersion  int
 	PolicyAllowlist         []string
 	// Request callbacks (batch 5.2a).
-	CallbackAllowlist              []string
-	CallbackPerEndpointConcurrency int
+	CallbackAllowlist []string
 
 	ProfilesFile        string
 	BootstrapFile       string
@@ -242,10 +241,6 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.WaitTimeoutBatch, err = positiveInt("CONTROL_WAIT_TIMEOUT_BATCH", 50)
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.CallbackPerEndpointConcurrency, err = positiveInt("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", 4)
 	if err != nil {
 		return Config{}, err
 	}

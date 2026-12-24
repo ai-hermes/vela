@@ -790,8 +790,7 @@ Signing secret encryption reuses the Policy Hook key ring
 endpoint with an unavailable key returns `200 {"ok":false,"error":"secret_unavailable"}`.
 `CONTROL_CALLBACK_ALLOWLIST` is a comma-separated host / host:port allowlist for
 internal callback destinations; metadata/NAT64/6to4-embedded forbidden
-addresses are always blocked. `CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY`
-(default 4) is parsed for the delivery worker (batch 5.2b).
+addresses are always blocked.
 
 Tenant read-only API:
 

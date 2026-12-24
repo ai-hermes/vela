@@ -149,6 +149,7 @@ WHERE tenant_id = $1
   AND enabled
   AND (agent_id IS NULL OR agent_id = $3)
 LIMIT 1
+FOR KEY SHARE
 `
 
 type ResolveCallbackEndpointForRequestParams struct {

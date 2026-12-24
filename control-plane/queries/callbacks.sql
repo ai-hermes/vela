@@ -40,10 +40,14 @@ DELETE FROM vela.callback_endpoints
 WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(endpoint_id);
 
 -- name: ResolveCallbackEndpointForRequest :one
+-- FOR KEY SHARE keeps the endpoint from being deleted between resolution and
+-- request insert; a concurrent delete waits and then clears the reference via
+-- ON DELETE SET NULL.
 SELECT id
 FROM vela.callback_endpoints
 WHERE tenant_id = sqlc.arg(tenant_id)
   AND url = sqlc.arg(endpoint_url)
   AND enabled
   AND (agent_id IS NULL OR agent_id = sqlc.narg(agent_id))
-LIMIT 1;
+LIMIT 1
+FOR KEY SHARE;

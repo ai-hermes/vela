@@ -509,24 +509,16 @@ func TestSubagentConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 }
 
-func TestCallbackConfigAllowlistAndConcurrency(t *testing.T) {
+func TestCallbackConfigAllowlist(t *testing.T) {
 	t.Setenv("CONTROL_CALLBACK_ALLOWLIST", "")
-	t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", "")
 	cfg := loadDefaults(t)
-	if cfg.CallbackAllowlist != nil || cfg.CallbackPerEndpointConcurrency != 4 {
-		t.Fatalf("callback defaults = %#v / %d", cfg.CallbackAllowlist, cfg.CallbackPerEndpointConcurrency)
+	if cfg.CallbackAllowlist != nil {
+		t.Fatalf("callback defaults = %#v", cfg.CallbackAllowlist)
 	}
 	t.Setenv("CONTROL_CALLBACK_ALLOWLIST", "internal.example.com, 10.0.0.5:8443")
-	t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", "7")
 	cfg = loadDefaults(t)
 	if len(cfg.CallbackAllowlist) != 2 || cfg.CallbackAllowlist[0] != "internal.example.com" ||
-		cfg.CallbackAllowlist[1] != "10.0.0.5:8443" || cfg.CallbackPerEndpointConcurrency != 7 {
-		t.Fatalf("callback overrides = %#v / %d", cfg.CallbackAllowlist, cfg.CallbackPerEndpointConcurrency)
-	}
-	for _, invalid := range []string{"0", "-1", "abc"} {
-		t.Setenv("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", invalid)
-		if _, err := Load(); err == nil {
-			t.Fatalf("invalid callback concurrency %q accepted", invalid)
-		}
+		cfg.CallbackAllowlist[1] != "10.0.0.5:8443" {
+		t.Fatalf("callback overrides = %#v", cfg.CallbackAllowlist)
 	}
 }

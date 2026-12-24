@@ -141,7 +141,7 @@ X-Vela-Signature: v1=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>
 1. `SELECT … WHERE status IN ('pending','delivering') AND next_attempt_at <= now() AND (lease_until IS NULL OR lease_until < now()) ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT n`，
    置 `status='delivering'`、`lease_until = now() + timeout + 30s`；多副本安全。
 2. 事务外发送；结果单独事务写回，写回只在 `lease_until` 仍为本次值时生效（栅栏，防止过期 lease 覆盖）。
-3. 每个 endpoint 的并发上限 `CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY`（默认 4），避免一个慢端点拖垮全部。
+3. 每个 endpoint 的并发上限（默认 4，配置项在 batch 5.2b 引入），避免一个慢端点拖垮全部。
 
 ### 6.2 退避
 

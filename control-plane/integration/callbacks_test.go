@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,32 @@ func createCallbackEndpointHTTP(t *testing.T, baseURL, tenantID string, body map
 	t.Helper()
 	return policyJSONRequest(t, http.MethodPost,
 		baseURL+"/admin/v1/tenants/"+tenantID+"/callback-endpoints", adminToken, body, nil)
+}
+
+func callbackRaceRequest(ctx context.Context, method, url, token string, body []byte) (int, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	if err != nil {
+		return 0, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	if _, err := io.Copy(io.Discard, res.Body); err != nil {
+		return 0, err
+	}
+	return res.StatusCode, nil
 }
 
 func callbackEndpointID(t *testing.T, raw []byte) uuid.UUID {
@@ -412,6 +439,137 @@ func (p *pgtypeUUID) Scan(src any) error {
 		return nil
 	default:
 		return pgx.ErrNoRows
+	}
+}
+
+func TestCallbackEndpointDeleteDuringSubmitDoesNotSurface503(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	stub := newPolicyHookStub(t)
+	var logBuffer bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuffer, nil))
+	server := newCallbackIntegrationServer(t, db, logger, stub.server.Client(), ring, nil)
+	base := server.URL
+	agent := register(t, base, "integration", "callback-race-agent")
+	const endpointURL = "https://hooks.example.com/race"
+	status, raw := createCallbackEndpointHTTP(t, base, "integration", map[string]any{
+		"url": endpointURL, "secret": "race-secret",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create race endpoint status=%d raw=%s", status, raw)
+	}
+	endpointID := callbackEndpointID(t, raw)
+
+	// Hold the binding row so the submit transaction blocks inside InsertRequest
+	// after it has resolved (and, under the fix, key-share locked) the endpoint.
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var bindingID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM vela.actor_bindings
+		WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id IS NULL FOR UPDATE`,
+		"integration", agent.Agent.ID).Scan(&bindingID); err != nil {
+		t.Fatal(err)
+	}
+	var testPID int
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&testPID); err != nil {
+		t.Fatal(err)
+	}
+	submitBody, err := json.Marshal(map[string]any{
+		"requestId": "race-submit", "prompt": "hello", "callbackUrl": endpointURL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type raceResult struct {
+		status int
+		err    error
+	}
+	submitCh := make(chan raceResult, 1)
+	go func() {
+		status, err := callbackRaceRequest(ctx, http.MethodPost,
+			base+"/v1/agents/"+agent.Agent.ID.String()+"/requests", testAPIToken, submitBody)
+		submitCh <- raceResult{status: status, err: err}
+	}()
+
+	// Wait until submit is blocked on request insert by this transaction's
+	// binding lock; by then it has already resolved the callback endpoint.
+	waitingForSubmit := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case res := <-submitCh:
+			t.Fatalf("submit finished early status=%d err=%v", res.status, res.err)
+		default:
+		}
+		var waiting int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE application_name = 'vela-control-plane'
+			  AND wait_event_type = 'Lock'
+			  AND $1 = ANY(pg_blocking_pids(pid))`, testPID).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			waitingForSubmit = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !waitingForSubmit {
+		t.Fatal("submit did not block on request insert")
+	}
+
+	deleteCh := make(chan raceResult, 1)
+	go func() {
+		status, err := callbackRaceRequest(ctx, http.MethodDelete,
+			base+"/admin/v1/tenants/integration/callback-endpoints/"+endpointID.String(),
+			adminToken, nil)
+		deleteCh <- raceResult{status: status, err: err}
+	}()
+
+	// Give the delete a chance to run while submit is still blocked. With the
+	// FOR KEY SHARE lock it waits; without it the delete commits first and the
+	// request insert races the FK.
+	var deleteResult raceResult
+	deleteDone := false
+	deleteTimer := time.NewTimer(200 * time.Millisecond)
+	select {
+	case deleteResult = <-deleteCh:
+		deleteDone = true
+	case <-deleteTimer.C:
+	}
+	deleteTimer.Stop()
+
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	submitResult := <-submitCh
+	if !deleteDone {
+		deleteResult = <-deleteCh
+	}
+	if submitResult.err != nil {
+		t.Fatalf("submit request error: %v", submitResult.err)
+	}
+	if deleteResult.err != nil {
+		t.Fatalf("delete request error: %v", deleteResult.err)
+	}
+	if submitResult.status != http.StatusAccepted && submitResult.status != http.StatusBadRequest {
+		t.Fatalf("concurrent submit status=%d, want 202 or 400", submitResult.status)
+	}
+	if deleteResult.status != http.StatusNoContent {
+		t.Fatalf("concurrent delete status=%d, want 204", deleteResult.status)
+	}
+	if submitResult.status == http.StatusAccepted {
+		var endpointRef pgtypeUUID
+		if err := conn.QueryRow(ctx, `SELECT callback_endpoint_id FROM vela.agent_requests
+			WHERE tenant_id = $1 AND request_id = $2`, "integration", "race-submit").Scan(&endpointRef); err != nil {
+			t.Fatal(err)
+		}
+		if endpointRef.Valid {
+			t.Fatalf("request callback_endpoint_id = %s after endpoint delete, want null", endpointRef.UUID)
+		}
 	}
 }
 

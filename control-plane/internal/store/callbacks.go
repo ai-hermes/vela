@@ -9,6 +9,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ErrCallbackEndpointNotRegistered is returned when a submitted callbackUrl
@@ -114,6 +115,18 @@ func (s *Store) ResolveCallbackEndpointForRequest(ctx context.Context, tenantID 
 	return id, nil
 }
 
+// isCallbackEndpointForeignKeyViolation identifies the request -> endpoint FK.
+// The resolving SELECT takes FOR KEY SHARE so a concurrent endpoint delete
+// waits instead of racing this insert; this mapping is a defensive fallback to
+// the documented 4xx instead of surfacing 503.
+func isCallbackEndpointForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503" &&
+		pgErr.ConstraintName == "agent_requests_callback_endpoint_id_fkey"
+}
+
+// resolveCallbackEndpointTx resolves and key-share-locks the endpoint inside
+// the submit transaction so a concurrent delete waits for the request insert.
 func resolveCallbackEndpointTx(ctx context.Context, q *db.Queries, tenantID string, agentID uuid.UUID, rawURL *string) (uuid.NullUUID, error) {
 	if rawURL == nil {
 		return uuid.NullUUID{}, nil
