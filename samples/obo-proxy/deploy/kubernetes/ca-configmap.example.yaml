@@ -1,0 +1,14 @@
+# Private CA bundle for the OIDC issuer and control-plane lookup clients.
+# Populate with real PEM certificates (or create the ConfigMap with
+# `kubectl create configmap obo-proxy-ca --from-file=issuer-ca.crt=... \
+#   --from-file=control-plane-ca.crt=...`). These CAs are added to the system
+# roots; they do not replace public root CAs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obo-proxy-ca
+data:
+  issuer-ca.crt: |
+    # replace with the PEM CA bundle for the OIDC issuer
+  control-plane-ca.crt: |
+    # replace with the PEM CA bundle for the control plane

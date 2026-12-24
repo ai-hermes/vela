@@ -4,11 +4,15 @@ kind: ConfigMap
 metadata:
   name: obo-proxy-config
 data:
-  OBO_HTTP_ADDR: ":8080"
+  OBO_HTTP_ADDR: ":8443"
+  OBO_TLS_CERT_FILE: "/etc/obo-proxy/tls/tls.crt"
+  OBO_TLS_KEY_FILE: "/etc/obo-proxy/tls/tls.key"
   OBO_ISSUER: "https://idp.ate-system.svc"
+  OBO_ISSUER_CA_FILE: "/etc/obo-proxy/ca/issuer-ca.crt"
   OBO_EXPECTED_AUDIENCE: "vela-obo"
   OBO_ATESPACE_ALLOWLIST: "vela-runtime"
   OBO_CONTROL_PLANE_URL: "https://control-plane.<domain>"
+  OBO_CONTROL_PLANE_CA_FILE: "/etc/obo-proxy/ca/control-plane-ca.crt"
   OBO_SSRF_ALLOWLIST: ""
   OBO_UPSTREAM_TIMEOUT: "5s"
   OBO_LOOKUP_CACHE_TTL: "60s"
@@ -16,3 +20,4 @@ data:
   OBO_RATE_LIMIT_PER_SECOND: "10"
   OBO_RATE_LIMIT_BURST: "10"
   OBO_AUTO_MIGRATE: "true"
+  OBO_ALLOW_MEMORY_STORE: "false"

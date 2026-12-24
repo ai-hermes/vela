@@ -51,6 +51,28 @@ func TestHTTPFetcherSuccess(t *testing.T) {
 	}
 }
 
+func TestHTTPFetcherMissingOrInvalidExpiresIn(t *testing.T) {
+	for _, body := range []string{
+		`{"access_token":"upstream-token","token_type":"Bearer"}`,
+		`{"access_token":"upstream-token","token_type":"Bearer","expires_in":0}`,
+		`{"access_token":"upstream-token","token_type":"Bearer","expires_in":-5}`,
+	} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(body))
+		}))
+		f := NewHTTPFetcher(server.Client(), 0)
+		up, err := f.FetchAccessToken(context.Background(), Endpoint{URL: server.URL}, nil)
+		server.Close()
+		if err != nil {
+			t.Fatalf("FetchAccessToken(%s): %v", body, err)
+		}
+		if up.AccessToken != "upstream-token" || up.ExpiresIn != 0 {
+			t.Fatalf("body=%s up=%+v, want ExpiresIn=0 (no fabricated 3600s TTL)", body, up)
+		}
+	}
+}
+
 func TestHTTPFetcherNon200(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

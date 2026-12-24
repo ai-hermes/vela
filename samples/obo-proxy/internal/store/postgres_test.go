@@ -31,6 +31,11 @@ func TestPostgresStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { sub.Close() })
+		// Each subtest shares the disposable database; reset sample tables so
+		// provider/audit assertions start from a clean state.
+		if _, err := sub.pool.Exec(ctx, `TRUNCATE obo.providers, obo.audit_events`); err != nil {
+			t.Fatalf("truncate: %v", err)
+		}
 		return sub
 	})
 }

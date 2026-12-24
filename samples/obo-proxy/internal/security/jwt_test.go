@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -20,8 +19,13 @@ import (
 
 type fakeIssuer struct {
 	srv *httptest.Server
-	mu  sync.Mutex
-	pub string // JWKS JSON currently served
+
+	mu          sync.Mutex
+	pub         string // JWKS JSON currently served
+	fail        bool
+	discoveries int
+	jwksFetches int
+	blockJWKS   <-chan struct{}
 }
 
 func newFakeIssuer(t *testing.T, initial string) *fakeIssuer {
@@ -29,14 +33,33 @@ func newFakeIssuer(t *testing.T, initial string) *fakeIssuer {
 	f := &fakeIssuer{pub: initial}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.discoveries++
+		fail := f.fail
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "issuer unavailable", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"issuer":%q,"jwks_uri":%q}`, "http://"+r.Host, "http://"+r.Host+"/jwks")
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		defer f.mu.Unlock()
+		f.jwksFetches++
+		pub := f.pub
+		fail := f.fail
+		block := f.blockJWKS
+		f.mu.Unlock()
+		if block != nil {
+			<-block
+		}
+		if fail {
+			http.Error(w, "jwks unavailable", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(f.pub))
+		w.Write([]byte(pub))
 	})
 	f.srv = httptest.NewServer(mux)
 	return f
@@ -48,6 +71,24 @@ func (f *fakeIssuer) setJWKS(j string) {
 	f.pub = j
 }
 
+func (f *fakeIssuer) setFail(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = v
+}
+
+func (f *fakeIssuer) setBlock(ch <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockJWKS = ch
+}
+
+func (f *fakeIssuer) counts() (discoveries, jwksFetches int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.discoveries, f.jwksFetches
+}
+
 func (f *fakeIssuer) url() string { return f.srv.URL }
 
 type jwksEntry struct {
@@ -55,8 +96,6 @@ type jwksEntry struct {
 	Kty string `json:"kty"`
 	Alg string `json:"alg,omitempty"`
 	Use string `json:"use,omitempty"`
-	N   string `json:"n,omitempty"`
-	E   string `json:"e,omitempty"`
 	X   string `json:"x,omitempty"`
 	Y   string `json:"y,omitempty"`
 	Crv string `json:"crv,omitempty"`
@@ -85,35 +124,9 @@ func ecKey(t *testing.T) (*ecdsa.PrivateKey, jwksEntry) {
 	return k, e
 }
 
-func rsaKey(t *testing.T) (*rsa.PrivateKey, jwksEntry) {
-	t.Helper()
-	k, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := jwksEntry{
-		Kid: "rsa1",
-		Kty: "RSA",
-		N:   b64url(k.PublicKey.N.Bytes()),
-		E:   b64url([]byte{0x01, 0x00, 0x01}),
-	}
-	return k, e
-}
-
 func signES(t *testing.T, key *ecdsa.PrivateKey, kid string, claims jwt.MapClaims) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
-	tok.Header["kid"] = kid
-	s, err := tok.SignedString(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func signRS(t *testing.T, key *rsa.PrivateKey, kid string, claims jwt.MapClaims) string {
-	t.Helper()
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	tok.Header["kid"] = kid
 	s, err := tok.SignedString(key)
 	if err != nil {
@@ -157,17 +170,6 @@ func TestVerifyES256Valid(t *testing.T) {
 	}
 	if actor.Atespace != "vela-runtime" || actor.Name != "alice" || actor.UID != "uid-alice" {
 		t.Fatalf("actor = %+v", actor)
-	}
-}
-
-func TestVerifyRS256Valid(t *testing.T) {
-	key, entry := rsaKey(t)
-	iss := newFakeIssuer(t, jwksJSON(entry))
-	defer iss.srv.Close()
-	v := mustVerifier(t, iss.url())
-
-	if _, err := v.Verify(context.Background(), signRS(t, key, "rsa1", baseClaims(iss.url()))); err != nil {
-		t.Fatalf("Verify: %v", err)
 	}
 }
 
@@ -295,9 +297,148 @@ func TestVerifyKeyRotationRefresh(t *testing.T) {
 	// refresh-on-unknown-kid and then verify.
 	iss.setJWKS(jwksJSON(e1, e2))
 	claims := baseClaims(iss.url())
-	// use actorName unique to avoid any staleness confusion
 	if _, err := v.Verify(context.Background(), signES(t, key2, "ec2", claims)); err != nil {
 		t.Fatalf("Verify after rotation: %v", err)
+	}
+}
+
+func TestVerifyUnknownKidRefreshStormBounded(t *testing.T) {
+	key, entry := ecKey(t)
+	iss := newFakeIssuer(t, jwksJSON(entry))
+	defer iss.srv.Close()
+	v := mustVerifier(t, iss.url())
+
+	if _, err := v.Verify(context.Background(), signES(t, key, "ec1", baseClaims(iss.url()))); err != nil {
+		t.Fatalf("initial Verify: %v", err)
+	}
+	initialD, initialJ := iss.counts()
+	if initialD != 1 || initialJ != 1 {
+		t.Fatalf("initial fetches = %d/%d, want 1/1", initialD, initialJ)
+	}
+
+	// A storm of unknown-kid tokens (concurrent and sequential) must trigger
+	// at most one throttled discovery/JWKS refresh.
+	badToken := signES(t, key, "attacker-kid", baseClaims(iss.url()))
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := v.Verify(context.Background(), badToken); err == nil {
+				t.Error("unknown kid verified unexpectedly")
+			}
+		}()
+	}
+	wg.Wait()
+	for i := 0; i < 20; i++ {
+		if _, err := v.Verify(context.Background(), badToken); err == nil {
+			t.Fatal("unknown kid verified unexpectedly")
+		}
+	}
+	d, j := iss.counts()
+	if d != initialD+1 || j != initialJ+1 {
+		t.Fatalf("fetches after storm = %d/%d, want %d/%d (bounded refresh)", d, j, initialD+1, initialJ+1)
+	}
+}
+
+func TestVerifyConcurrentNotBlockedBySlowRefresh(t *testing.T) {
+	key, entry := ecKey(t)
+	iss := newFakeIssuer(t, jwksJSON(entry))
+	defer iss.srv.Close()
+	v := mustVerifier(t, iss.url())
+
+	validToken := signES(t, key, "ec1", baseClaims(iss.url()))
+	if _, err := v.Verify(context.Background(), validToken); err != nil {
+		t.Fatalf("initial Verify: %v", err)
+	}
+	gate := make(chan struct{})
+	iss.setBlock(gate)
+	unblock := sync.OnceFunc(func() { close(gate) })
+	defer unblock()
+
+	unknownDone := make(chan struct{})
+	go func() {
+		defer close(unknownDone)
+		_, _ = v.Verify(context.Background(), signES(t, key, "new-kid", baseClaims(iss.url())))
+	}()
+
+	// Wait until the unknown-kid refresh is blocked in the JWKS handler.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, j := iss.counts()
+		if j >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("refresh did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.Verify(context.Background(), validToken)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("valid Verify during slow refresh: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("valid Verify was blocked by slow JWKS refresh")
+	}
+	unblock()
+	select {
+	case <-unknownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unknown-kid Verify did not finish after unblock")
+	}
+}
+
+func TestVerifyFailedRefreshBackoffKeepsOldKeys(t *testing.T) {
+	key, entry := ecKey(t)
+	iss := newFakeIssuer(t, jwksJSON(entry))
+	defer iss.srv.Close()
+	v := mustVerifier(t, iss.url())
+
+	validToken := signES(t, key, "ec1", baseClaims(iss.url()))
+	if _, err := v.Verify(context.Background(), validToken); err != nil {
+		t.Fatalf("initial Verify: %v", err)
+	}
+	iss.setFail(true)
+	// Expire the TTL so the next call attempts a refresh (and fails).
+	v.jwks.mu.Lock()
+	v.jwks.fetched = time.Now().Add(-2 * time.Minute)
+	v.jwks.mu.Unlock()
+
+	if _, err := v.Verify(context.Background(), validToken); err != nil {
+		t.Fatalf("Verify with failed refresh should use old keys: %v", err)
+	}
+	d, j := iss.counts()
+	if d != 2 || j != 1 {
+		t.Fatalf("fetches after failed refresh = %d/%d, want 2/1", d, j)
+	}
+	// Repeated verification must not retry during failure backoff.
+	for i := 0; i < 10; i++ {
+		if _, err := v.Verify(context.Background(), validToken); err != nil {
+			t.Fatalf("Verify during backoff: %v", err)
+		}
+	}
+	d2, j2 := iss.counts()
+	if d2 != d || j2 != j {
+		t.Fatalf("backoff did not suppress refreshes: %d/%d -> %d/%d", d, j, d2, j2)
+	}
+	// Unknown kid during backoff also must not trigger a fetch storm.
+	bad := signES(t, key, "other-kid", baseClaims(iss.url()))
+	for i := 0; i < 5; i++ {
+		if _, err := v.Verify(context.Background(), bad); err == nil {
+			t.Fatal("unknown kid verified during failed refresh")
+		}
+	}
+	d3, j3 := iss.counts()
+	if d3 != d2 || j3 != j2 {
+		t.Fatalf("unknown-kid refresh ignored backoff: %d/%d -> %d/%d", d2, j2, d3, j3)
 	}
 }
 

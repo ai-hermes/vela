@@ -7,14 +7,23 @@ import (
 	"time"
 )
 
-// AccessTokenCache caches upstream access tokens by (provider, scopes). Entry
-// validity is shorter than the upstream lifetime by a configurable safety
-// margin so a token is never handed out at (or past) its actual expiry.
+// AccessTokenCache caches upstream access tokens by (tenant, provider id,
+// provider version, scopes). Entry validity is shorter than the upstream
+// lifetime by a configurable safety margin so a token is never handed out at
+// (or past) its actual expiry. The provider version (derived from persisted
+// provider state) keeps entries correct across replicas and after mutations;
+// Invalidate additionally clears all entries for a provider on the local pod.
 type AccessTokenCache struct {
 	margin time.Duration
 
 	mu        sync.Mutex
-	providers map[string]map[string]entry
+	providers map[string]map[cacheKey]entry
+}
+
+type cacheKey struct {
+	tenant  string
+	version string
+	scopes  string
 }
 
 type entry struct {
@@ -30,7 +39,7 @@ func NewAccessTokenCache(margin time.Duration) *AccessTokenCache {
 	if margin < 0 {
 		margin = 0
 	}
-	return &AccessTokenCache{margin: margin, providers: make(map[string]map[string]entry)}
+	return &AccessTokenCache{margin: margin, providers: make(map[string]map[cacheKey]entry)}
 }
 
 func scopeKey(scopes []string) string {
@@ -40,19 +49,20 @@ func scopeKey(scopes []string) string {
 }
 
 // Get returns a cached token if one is present and still valid.
-func (c *AccessTokenCache) Get(provider string, scopes []string) (accessToken string, expiresIn int, ok bool) {
+func (c *AccessTokenCache) Get(tenant, provider, version string, scopes []string) (accessToken string, expiresIn int, ok bool) {
+	key := cacheKey{tenant: tenant, version: version, scopes: scopeKey(scopes)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	scopesByKey, found := c.providers[provider]
 	if !found {
 		return "", 0, false
 	}
-	e, found := scopesByKey[scopeKey(scopes)]
+	e, found := scopesByKey[key]
 	if !found {
 		return "", 0, false
 	}
 	if time.Now().After(e.validUntil) {
-		delete(scopesByKey, scopeKey(scopes))
+		delete(scopesByKey, key)
 		return "", 0, false
 	}
 	remaining := e.expiresIn - int(time.Since(e.issuedAt).Seconds())
@@ -62,24 +72,27 @@ func (c *AccessTokenCache) Get(provider string, scopes []string) (accessToken st
 	return e.accessToken, remaining, true
 }
 
-// Set stores a token for (provider, scopes).
-func (c *AccessTokenCache) Set(provider string, scopes []string, accessToken string, expiresIn int) {
+// Set stores a token for (tenant, provider, version, scopes). Tokens with an
+// unknown/non-positive expires_in, or whose TTL is entirely consumed by the
+// safety margin, are not cached.
+func (c *AccessTokenCache) Set(tenant, provider, version string, scopes []string, accessToken string, expiresIn int) {
 	if expiresIn <= 0 {
-		expiresIn = 3600
+		return
 	}
 	ttl := time.Duration(expiresIn)*time.Second - c.margin
 	if ttl <= 0 {
-		ttl = time.Second
+		return
 	}
+	key := cacheKey{tenant: tenant, version: version, scopes: scopeKey(scopes)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m, ok := c.providers[provider]
 	if !ok {
-		m = make(map[string]entry)
+		m = make(map[cacheKey]entry)
 		c.providers[provider] = m
 	}
 	now := time.Now()
-	m[scopeKey(scopes)] = entry{
+	m[key] = entry{
 		accessToken: accessToken,
 		expiresIn:   expiresIn,
 		issuedAt:    now,

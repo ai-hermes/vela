@@ -22,6 +22,7 @@ func baseCfg(t *testing.T) map[string]string {
 		"OBO_CONTROL_PLANE_TOKEN": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"OBO_ADMIN_TOKEN":         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		"OBO_SECRET_KEY":          base64.StdEncoding.EncodeToString(key),
+		"OBO_DATABASE_URL":        "postgres://obo:secret@postgres:5432/obo?sslmode=require",
 	}
 }
 
@@ -51,6 +52,12 @@ func TestLoadValidDefaults(t *testing.T) {
 	if cfg.AutoMigrate != true {
 		t.Errorf("AutoMigrate = %v", cfg.AutoMigrate)
 	}
+	if cfg.AllowMemoryStore {
+		t.Errorf("AllowMemoryStore = true by default")
+	}
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
+		t.Errorf("TLS files unexpectedly set: %q/%q", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
 }
 
 func TestLoadLoopbackControlPlaneAllowed(t *testing.T) {
@@ -77,6 +84,61 @@ func TestLoadPreviousKeyVersionDefaulting(t *testing.T) {
 	m["OBO_SECRET_KEY_VERSION"] = "1"
 	if _, err := load(envMap(m)); err == nil {
 		t.Fatal("version 1 with previous key accepted, want error")
+	}
+}
+
+func TestLoadMemoryStoreRequiresExplicitOptIn(t *testing.T) {
+	m := baseCfg(t)
+	delete(m, "OBO_DATABASE_URL")
+	if _, err := load(envMap(m)); err == nil {
+		t.Fatal("missing OBO_DATABASE_URL accepted without OBO_ALLOW_MEMORY_STORE")
+	}
+	m["OBO_ALLOW_MEMORY_STORE"] = "true"
+	cfg, err := load(envMap(m))
+	if err != nil {
+		t.Fatalf("explicit memory mode rejected: %v", err)
+	}
+	if !cfg.AllowMemoryStore || cfg.DatabaseURL != "" {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	// Memory mode may start without a key ring (provider writes fail closed).
+	delete(m, "OBO_SECRET_KEY")
+	if _, err := load(envMap(m)); err != nil {
+		t.Fatalf("memory mode without secret key rejected: %v", err)
+	}
+}
+
+func TestLoadDatabaseRequiresSecretKey(t *testing.T) {
+	m := baseCfg(t)
+	delete(m, "OBO_SECRET_KEY")
+	if _, err := load(envMap(m)); err == nil {
+		t.Fatal("database mode without OBO_SECRET_KEY accepted, want error")
+	}
+}
+
+func TestLoadTLSFilesPairAndCAFiles(t *testing.T) {
+	m := baseCfg(t)
+	m["OBO_TLS_CERT_FILE"] = "/etc/obo-proxy/tls/tls.crt"
+	if _, err := load(envMap(m)); err == nil {
+		t.Fatal("cert without key accepted")
+	}
+	delete(m, "OBO_TLS_CERT_FILE")
+	m["OBO_TLS_KEY_FILE"] = "/etc/obo-proxy/tls/tls.key"
+	if _, err := load(envMap(m)); err == nil {
+		t.Fatal("key without cert accepted")
+	}
+	m["OBO_TLS_CERT_FILE"] = "/etc/obo-proxy/tls/tls.crt"
+	m["OBO_ISSUER_CA_FILE"] = "/etc/obo-proxy/ca/issuer-ca.crt"
+	m["OBO_CONTROL_PLANE_CA_FILE"] = "/etc/obo-proxy/ca/control-plane-ca.crt"
+	cfg, err := load(envMap(m))
+	if err != nil {
+		t.Fatalf("load TLS/CA config: %v", err)
+	}
+	if cfg.TLSCertFile != m["OBO_TLS_CERT_FILE"] || cfg.TLSKeyFile != m["OBO_TLS_KEY_FILE"] {
+		t.Fatalf("TLS files = %q/%q", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
+	if cfg.IssuerCAFile != m["OBO_ISSUER_CA_FILE"] || cfg.ControlPlaneCAFile != m["OBO_CONTROL_PLANE_CA_FILE"] {
+		t.Fatalf("CA files = %q/%q", cfg.IssuerCAFile, cfg.ControlPlaneCAFile)
 	}
 }
 

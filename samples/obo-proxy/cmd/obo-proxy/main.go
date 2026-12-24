@@ -5,10 +5,10 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -54,7 +54,9 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	// Storage: Postgres when OBO_DATABASE_URL is set, otherwise in-memory.
+	// Storage: Postgres when OBO_DATABASE_URL is set, otherwise in-memory
+	// (only allowed when OBO_ALLOW_MEMORY_STORE=true for local single-process
+	// runs/tests; multi-replica deployments require Postgres).
 	var st store.Store
 	if cfg.DatabaseURL != "" {
 		st, err = store.NewPostgres(context.Background(), cfg.DatabaseURL, cfg.AutoMigrate)
@@ -64,17 +66,24 @@ func run(logger *slog.Logger) error {
 		logger.Info("using postgres store")
 	} else {
 		st = store.NewMemory(10000)
-		logger.Warn("using in-memory store (not for production)")
+		logger.Warn("using in-memory store (local single-process only; not for production)")
 	}
 
-	trusted := trustedClient(cfg.UpstreamTimeout)
+	issuerClient, err := security.NewTrustedClient(cfg.UpstreamTimeout, cfg.IssuerCAFile)
+	if err != nil {
+		return fmt.Errorf("issuer CA: %w", err)
+	}
+	controlPlaneClient, err := security.NewTrustedClient(cfg.UpstreamTimeout, cfg.ControlPlaneCAFile)
+	if err != nil {
+		return fmt.Errorf("control plane CA: %w", err)
+	}
 
 	// Identity: OIDC discovery + JWKS verification of the Actor JWT.
-	jwks := security.NewJWKSFetcher(trusted, cfg.IssuerURL, 5*time.Minute, 1<<20)
+	jwks := security.NewJWKSFetcher(issuerClient, cfg.IssuerURL, 5*time.Minute, 1<<20)
 	verifier := security.NewVerifier(jwks, cfg.ExpectedAudience, cfg.AtespaceAllowlist)
 
 	// Control-plane admin actor-bindings lookup, cached <= 60s.
-	cpLookup := lookup.NewClient(cfg.ControlPlaneURL, cfg.ControlPlaneToken, trusted)
+	cpLookup := lookup.NewClient(cfg.ControlPlaneURL, cfg.ControlPlaneToken, controlPlaneClient)
 	cachedLookup := lookup.NewCachedLookuper(cpLookup, cfg.LookupCacheTTL)
 
 	// Upstream IdP client credentials with an SSRF-safe client.
@@ -106,9 +115,14 @@ func run(logger *slog.Logger) error {
 		Logger:     logger,
 	})
 
+	tlsCfg, err := loadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		return fmt.Errorf("tls: %w", err)
+	}
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -117,8 +131,14 @@ func run(logger *slog.Logger) error {
 	}
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ListenAndServe() }()
-	logger.Info("obo-proxy listening", "addr", cfg.HTTPAddr)
+	go func() {
+		if tlsCfg != nil {
+			errCh <- srv.ListenAndServeTLS("", "")
+			return
+		}
+		errCh <- srv.ListenAndServe()
+	}()
+	logger.Info("obo-proxy listening", "addr", cfg.HTTPAddr, "tls", tlsCfg != nil)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -140,24 +160,24 @@ func run(logger *slog.Logger) error {
 	return nil
 }
 
-// trustedClient is used for operator-configured endpoints (issuer discovery,
-// control plane). Unlike the SSRF client it does not block private IPs (the
-// Issuer and control plane are internal hosts by design), but it still
-// disables proxy env, refuses redirects and bounds timeouts.
-func trustedClient(timeout time.Duration) *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 nil,
-			DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   timeout,
-			MaxIdleConns:          16,
-			IdleConnTimeout:       30 * time.Second,
-			ExpectContinueTimeout: time.Second,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Timeout:       timeout,
+// loadTLSConfig validates and preloads the serving certificate when TLS is
+// configured. It requires both cert and key or neither and fails startup on
+// unreadable/invalid key pairs.
+func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
 	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("OBO_TLS_CERT_FILE and OBO_TLS_KEY_FILE must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load key pair: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
 }
 
 // readiness reports whether the backing store is reachable (Postgres only;

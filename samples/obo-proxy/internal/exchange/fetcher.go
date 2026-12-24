@@ -80,8 +80,8 @@ func (f *HTTPFetcher) FetchAccessToken(ctx context.Context, ep Endpoint, scopes 
 	if out.AccessToken == "" {
 		return UpstreamToken{}, ErrUpstreamFailure
 	}
-	if out.ExpiresIn <= 0 {
-		out.ExpiresIn = 3600
+	if out.ExpiresIn < 0 {
+		out.ExpiresIn = 0
 	}
 	if out.TokenType == "" {
 		out.TokenType = "Bearer"

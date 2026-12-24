@@ -50,21 +50,36 @@ Substrate 的 token exchange 不带客户端认证（ate.dev 指南明确不支�
 
 1. 校验 `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`、
    `subject_token_type=urn:ietf:params:oauth:token-type:jwt`。
-2. 按总览 §3 验 Actor JWT（`aud=vela-obo`、atespace allowlist）并反查得到 `(tenant, agent)`。
+2. 按总览 §3 验 Actor JWT（仅接受 ES256 签名，`aud=vela-obo`、atespace allowlist）并反查得到
+   `(tenant, agent)`；反查无绑定返回 `401 invalid_token`。
 3. 解析 `audience=provider:<id>`；该 provider 必须登记给此 tenant，且若限定了 `agents` 则 agent
    必须在列。否则返回 `400 invalid_target`，不暴露其它租户的 provider 是否存在。
-4. 用 provider 的 client credentials 取上游 token（按 `(provider, scopes)` 内存缓存，≤ 上游 TTL），
-   返回 `{access_token, issued_token_type, token_type: "Bearer", expires_in}`。
+4. 用 provider 的 client credentials 取上游 token（按 `(tenant, provider id, provider version, scopes)`
+   内存缓存，≤ 上游 TTL；`expires_in` 缺失/≤0 时不缓存），返回
+   `{access_token, issued_token_type, token_type: "Bearer", expires_in}`。provider version 由持久化
+   状态指纹得出，PATCH/DELETE 后所有副本立即失效；in-flight 拉取会重新校验状态，丢弃过期结果。
 
-错误：`400 invalid_request / invalid_target`、`401 invalid_token`（JWT 无效 / 反查无绑定）、429 限流、
-`502`（上游 IdP 失败）、503 存储或控制面不可用。
+错误响应（RFC 8693 §2.2.2）：
+
+| 结果 | HTTP | `error` |
+| --- | --- | --- |
+| 成功 | 200 | — |
+| 缺少/不支持的 grant_type、subject_token_type、audience；无效 `subject_token` JWT | 400 | `invalid_request`（带 `error_description`） |
+| 未登记/跨租户 provider、agent 不允许、audience 或 requested_token_type 不支持 | 400 | `invalid_target` |
+| 反查无 Actor 绑定 | 401 | `invalid_token` |
+| 限流 | 429 | `temporarily_unavailable` |
+| 上游 IdP 失败 | 502 | `temporarily_unavailable` |
+| 存储、控制面或密钥环不可用 | 503 | `temporarily_unavailable` |
+
+注：无效 `subject_token` JWT 按 RFC 8693 §2.2.2 映射为 `400 invalid_request`（带
+`error_description`），不再返回 `401 invalid_token`。
 
 ## 4. admin 面
 
 | 端点 | 行为 |
 | --- | --- |
 | `POST /admin/v1/providers` | `{id, tenant, tokenEndpoint, clientId, clientSecret, scopes[], agents[]?}`；secret 加密落库，响应只回 `hasSecret` |
-| `PATCH /admin/v1/providers/:id` | 轮换 secret、调整 scope / agents |
+| `PATCH /admin/v1/providers/:id` | 轮换 secret、调整 scope / agents；更新 provider version 并清空 token 缓存 |
 | `DELETE /admin/v1/providers/:id` | 立即失效并清空 token 缓存 |
 | `GET /admin/v1/audit?tenant=` | 审计摘要 |
 
@@ -73,17 +88,22 @@ provider 只管「谁能拿 token」；「能到哪个主机」由 profile `http
 ## 5. 安全
 
 1. **凭证不出代理**：client secret AES-256-GCM 落库（密钥环 current + previous，思路同
-   `docs/policy-hooks.md` 的 `CONTROL_POLICY_SECRET_KEY`）；access token 只在内存与网关请求头中，
+   `docs/policy-hooks.md` 的 `CONTROL_POLICY_SECRET_KEY`），AAD 绑定 `(tenant, provider id)`，防止
+   密文在 provider 行间复制后跨租户/跨 provider 解密；access token 只在内存与网关请求头中，
    不落库、不进日志。
 2. **全集群规则**：`https` 规则作用于该 profile 下所有 Actor；未登记 provider 的租户拿不到 token，
    网关返回 403，上游收不到请求（5.4a PoC 已验证 fail-closed）。
 3. **confused deputy**：subject 来自网关签发的 Actor JWT，provider 来自 egress 规则，模型都无法
    选择；同租户内按 `agents` 收窄。
-4. **SSRF**：Actor 只能到 egress 规则列出的上游主机；obo-proxy 只出站到登记的 `tokenEndpoint`，
-   建连时做 IP 校验、不跟随重定向、不读代理环境变量（`netguard` 基线）。
+4. **SSRF / TLS**：Actor 只能到 egress 规则列出的上游主机；obo-proxy 只出站到登记的 `tokenEndpoint`，
+   建连时做 IP 校验、不跟随重定向、不读代理环境变量（`netguard` 基线）。`/token` 通过
+   `OBO_TLS_CERT_FILE`/`OBO_TLS_KEY_FILE` 启用 HTTPS（部署清单暴露 443）；OIDC issuer 与控制面
+   反查客户端支持 `OBO_ISSUER_CA_FILE`/`OBO_CONTROL_PLANE_CA_FILE` 追加私有 CA；网关回源信任
+   私有 CA 见总览 §6 Q22-4（ClusterTrustBundle `atenet-token-exchange-ca`）。
 5. **审批**：调用上游走 Agent 已有的 HTTP 能力（bash / fetch），没有专门工具名；需要审批的集成方应
    把对应工具列进 `VELA_APPROVAL_TOOLS`，或通过 Policy Hook 收紧。
-6. **审计 / 限流**：每次换 token 记 tenant / agent / provider / 结果，不落 token；每
+6. **审计 / 限流**：每次换 token 记 tenant / agent / provider / 结果，不落 token；未登记/未找到的
+   provider 在指标与审计中折叠为有界值 `unknown`（仅已登记 provider id 作为标签）；每
    `(tenant, provider)` token bucket；指标 `obo_exchanges_total{provider,result}`。
 
 ## 6. 验收（实验室，真 Actor + 假上游 OAuth）

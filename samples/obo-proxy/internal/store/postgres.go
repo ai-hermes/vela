@@ -62,7 +62,7 @@ func (p *Postgres) Create(ctx context.Context, pr *Provider) error {
 			(id, tenant, token_endpoint, client_id, secret_ciphertext, secret_key_version, scopes, agents)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		pr.ID, pr.Tenant, pr.TokenEndpoint, pr.ClientID, pr.SecretCipher, pr.SecretVersion,
-		pr.Scopes, pr.Agents)
+		nonNilStrings(pr.Scopes), nonNilStrings(pr.Agents))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrConflict
@@ -127,13 +127,14 @@ func (p *Postgres) Update(ctx context.Context, id string, mutate func(*Provider)
 		return nil, err
 	}
 	if changed {
-		if _, err := tx.Exec(ctx, `
+		if err := tx.QueryRow(ctx, `
 			UPDATE obo.providers
 			SET token_endpoint=$2, client_id=$3, secret_ciphertext=$4, secret_key_version=$5,
 			    scopes=$6, agents=$7, updated_at=now()
-			WHERE id=$1`,
+			WHERE id=$1
+			RETURNING updated_at`,
 			pr.ID, pr.TokenEndpoint, pr.ClientID, pr.SecretCipher, pr.SecretVersion,
-			pr.Scopes, pr.Agents); err != nil {
+			nonNilStrings(pr.Scopes), nonNilStrings(pr.Agents)).Scan(&pr.UpdatedAt); err != nil {
 			return nil, err
 		}
 	}
@@ -204,6 +205,13 @@ func (p *Postgres) AuditSummary(ctx context.Context, tenant string) ([]AuditSumm
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
 func (p *Postgres) Close() error { p.pool.Close(); return nil }
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
 
 func isUniqueViolation(err error) bool {
 	var pgErr interface{ SQLState() string }

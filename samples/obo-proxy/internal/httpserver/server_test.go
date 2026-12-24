@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,9 +21,12 @@ import (
 	"github.com/ai-hermes/vela/samples/obo-proxy/internal/store"
 )
 
-type testVerifier struct{}
+type testVerifier struct{ err error }
 
-func (testVerifier) Verify(context.Context, string) (security.Actor, error) {
+func (v testVerifier) Verify(context.Context, string) (security.Actor, error) {
+	if v.err != nil {
+		return security.Actor{}, v.err
+	}
 	return security.Actor{Atespace: "vela-runtime", Name: "alice", UID: "uid-1"}, nil
 }
 
@@ -54,13 +58,16 @@ type env struct {
 	store   *store.Memory
 	keyring *security.KeyRing
 	fetch   *captureFetcher
+	svc     *exchange.Service
 	handler http.Handler
 	admin   string
 }
 
 const testAdminToken = "admin-token-0123456789-0123456789"
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWithVerifier(t, testVerifier{}) }
+
+func newEnvWithVerifier(t *testing.T, verifier exchange.Verifier) *env {
 	t.Helper()
 	key, _ := security.ParseKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 	ring, err := security.NewKeyRing(map[int][]byte{1: key}, 1)
@@ -73,9 +80,9 @@ func newEnv(t *testing.T) *env {
 		fetch:   &captureFetcher{},
 		admin:   testAdminToken,
 	}
-	svc := exchange.New(exchange.Deps{
+	e.svc = exchange.New(exchange.Deps{
 		Store:    e.store,
-		Verifier: testVerifier{},
+		Verifier: verifier,
 		Lookuper: testLookuper{},
 		Decrypt:  ring,
 		Fetcher:  e.fetch,
@@ -84,7 +91,7 @@ func newEnv(t *testing.T) *env {
 		Audit:    func(ctx context.Context, entry store.AuditEntry) error { return e.store.RecordAudit(ctx, entry) },
 	})
 	e.handler = New(Deps{
-		Exchange:   svc,
+		Exchange:   e.svc,
 		Store:      e.store,
 		KeyRing:    ring,
 		AdminToken: testAdminToken,
@@ -177,6 +184,19 @@ func TestTokenWrongGrantType(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "invalid_request") {
 		t.Fatalf("body = %s", rec.Body.String())
+	}
+}
+
+func TestTokenInvalidJWTIsInvalidRequest(t *testing.T) {
+	e := newEnvWithVerifier(t, testVerifier{err: errors.New("bad signature")})
+	rec := e.tokenForm(nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	decodeBody(t, rec, &body)
+	if body["error"] != "invalid_request" || body["error_description"] == "" {
+		t.Fatalf("body = %v, want invalid_request with error_description", body)
 	}
 }
 
@@ -296,6 +316,47 @@ func TestAdminPatchRotatesSecret(t *testing.T) {
 	}
 }
 
+func TestAdminCopiedCiphertextFailsForOtherProvider(t *testing.T) {
+	e := newEnv(t)
+	e.createProvider("p1", "tenant-a", "secret-p1")
+	e.createProvider("p2", "tenant-a", "secret-p2")
+	p1, err := e.store.Get(context.Background(), "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Update(context.Background(), "p2", func(p *store.Provider) (bool, error) {
+		p.SecretCipher = append([]byte(nil), p1.SecretCipher...)
+		p.SecretVersion = p1.SecretVersion
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Invalidate("p2")
+	rec := e.tokenForm(map[string]string{"audience": "provider:p2"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 for copied ciphertext; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminNilKeyRingReturns503(t *testing.T) {
+	e := newEnv(t)
+	handler := New(Deps{
+		Exchange:   e.svc,
+		Store:      e.store,
+		KeyRing:    nil,
+		AdminToken: testAdminToken,
+	})
+	body := bytes.NewBufferString(`{"id":"p1","tenant":"tenant-a","tokenEndpoint":"https://idp.example.com/token","clientId":"c","clientSecret":"s","scopes":["read"]}`)
+	r := httptest.NewRequest(http.MethodPost, "/admin/v1/providers", body)
+	r.Header.Set("Authorization", "Bearer "+testAdminToken)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body=%s", w.Code, w.Body.String())
+	}
+}
+
 func TestAdminDeleteInvalidates(t *testing.T) {
 	e := newEnv(t)
 	e.createProvider("p1", "tenant-a", "secret-p1")
@@ -356,16 +417,29 @@ func TestAdminAuditSummary(t *testing.T) {
 	}
 	decodeBody(t, rec, &out)
 	// Two exchanges were recorded: one success for p1, one invalid_target for
-	// the attempted (unknown) provider "missing".
+	// an unknown provider. The caller-supplied id must be collapsed to the
+	// bounded "unknown" label rather than creating arbitrary audit cardinality.
 	var total int64
 	var successes, invalidTargets int64
 	for _, sum := range out.Providers {
+		if sum.Provider == "missing" {
+			t.Fatalf("caller-supplied provider id leaked into audit: %+v", out.Providers)
+		}
 		total += sum.Total
 		successes += sum.Results["success"]
 		invalidTargets += sum.Results["invalid_target"]
 	}
 	if total != 2 || successes != 1 || invalidTargets != 1 {
 		t.Fatalf("audit summary: total=%d success=%d invalid_target=%d (%+v)", total, successes, invalidTargets, out.Providers)
+	}
+	foundUnknown := false
+	for _, sum := range out.Providers {
+		if sum.Provider == "unknown" && sum.Results["invalid_target"] == 1 {
+			foundUnknown = true
+		}
+	}
+	if !foundUnknown {
+		t.Fatalf("audit summary missing bounded unknown invalid_target entry: %+v", out.Providers)
 	}
 	// Audit output must never contain a secret or raw token.
 	if strings.Contains(rec.Body.String(), "secret-p1") || strings.Contains(rec.Body.String(), "tok-") {

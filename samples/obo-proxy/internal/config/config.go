@@ -18,10 +18,14 @@ import (
 // Config is the fully validated runtime configuration.
 type Config struct {
 	HTTPAddr           string
+	TLSCertFile        string
+	TLSKeyFile         string
 	IssuerURL          string
+	IssuerCAFile       string
 	ExpectedAudience   string
 	AtespaceAllowlist  []string
 	ControlPlaneURL    string
+	ControlPlaneCAFile string
 	ControlPlaneToken  string
 	AdminToken         string
 	SecretKey          []byte
@@ -35,6 +39,7 @@ type Config struct {
 	RateLimitBurst     int
 	DatabaseURL        string
 	AutoMigrate        bool
+	AllowMemoryStore   bool
 }
 
 // Load reads configuration from the process environment.
@@ -43,9 +48,13 @@ func Load() (Config, error) { return load(os.Getenv) }
 func load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		HTTPAddr:           stringEnv(getenv, "OBO_HTTP_ADDR", ":8080"),
+		TLSCertFile:        getenv("OBO_TLS_CERT_FILE"),
+		TLSKeyFile:         getenv("OBO_TLS_KEY_FILE"),
 		IssuerURL:          getenv("OBO_ISSUER"),
+		IssuerCAFile:       getenv("OBO_ISSUER_CA_FILE"),
 		ExpectedAudience:   stringEnv(getenv, "OBO_EXPECTED_AUDIENCE", "vela-obo"),
 		ControlPlaneURL:    getenv("OBO_CONTROL_PLANE_URL"),
+		ControlPlaneCAFile: getenv("OBO_CONTROL_PLANE_CA_FILE"),
 		ControlPlaneToken:  getenv("OBO_CONTROL_PLANE_TOKEN"),
 		AdminToken:         getenv("OBO_ADMIN_TOKEN"),
 		SecretKeyVersion:   1,
@@ -61,6 +70,9 @@ func load(getenv func(string) string) (Config, error) {
 	cfg.AtespaceAllowlist = splitCSV(getenv("OBO_ATESPACE_ALLOWLIST"), "vela-runtime")
 	if cfg.ExpectedAudience == "" {
 		return cfg, errors.New("OBO_EXPECTED_AUDIENCE must not be empty")
+	}
+	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+		return cfg, errors.New("OBO_TLS_CERT_FILE and OBO_TLS_KEY_FILE must be set together")
 	}
 
 	if err = validateIssuer(cfg.IssuerURL); err != nil {
@@ -139,6 +151,13 @@ func load(getenv func(string) string) (Config, error) {
 
 	cfg.DatabaseURL = getenv("OBO_DATABASE_URL")
 	cfg.AutoMigrate = boolEnv(getenv, "OBO_AUTO_MIGRATE", true)
+	cfg.AllowMemoryStore = boolEnv(getenv, "OBO_ALLOW_MEMORY_STORE", false)
+	if cfg.DatabaseURL == "" && !cfg.AllowMemoryStore {
+		return cfg, errors.New("OBO_DATABASE_URL is required unless OBO_ALLOW_MEMORY_STORE=true (local single-process/tests only)")
+	}
+	if cfg.DatabaseURL != "" && len(cfg.SecretKey) == 0 {
+		return cfg, errors.New("OBO_SECRET_KEY is required when OBO_DATABASE_URL is set")
+	}
 	return cfg, nil
 }
 

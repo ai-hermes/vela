@@ -24,13 +24,30 @@ spec:
           image: ghcr.io/ai-hermes/vela/obo-proxy:latest
           imagePullPolicy: IfNotPresent
           ports:
-            - name: http
-              containerPort: 8080
+            - name: https
+              containerPort: 8443
           envFrom:
             - configMapRef:
                 name: obo-proxy-config
             - secretRef:
                 name: obo-proxy-secrets
+          env:
+            # Required in the deployment: the in-memory store is only for
+            # local single-process runs/tests and breaks multi-replica admin
+            # mutations/invalidation.
+            - name: OBO_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: obo-proxy-secrets
+                  key: OBO_DATABASE_URL
+                  optional: false
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/obo-proxy/tls
+              readOnly: true
+            - name: ca
+              mountPath: /etc/obo-proxy/ca
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -46,12 +63,22 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: https
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: https
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 10
+      volumes:
+        - name: tls
+          secret:
+            secretName: obo-proxy-tls
+            defaultMode: 0400
+        - name: ca
+          configMap:
+            name: obo-proxy-ca

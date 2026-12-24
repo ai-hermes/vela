@@ -28,6 +28,7 @@ jobs:
       python_sdk: ${{ steps.scope.outputs.python_sdk }}
       langgraph: ${{ steps.scope.outputs.langgraph }}
       samples_memory_mcp: ${{ steps.scope.outputs.samples_memory_mcp }}
+      samples_obo_proxy: ${{ steps.scope.outputs.samples_obo_proxy }}
       images: ${{ steps.scope.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,9 @@ jobs:
             samples_memory_mcp:
               - 'samples/memory-mcp/**'
               - '!**/*.md'
+            samples_obo_proxy:
+              - 'samples/obo-proxy/**'
+              - '!**/*.md'
 
       # Manual runs and edits to this workflow run every job.
       - name: Resolve job scope
@@ -74,6 +78,7 @@ jobs:
           PYTHON_SDK: ${{ steps.filter.outputs.python_sdk }}
           TCK: ${{ steps.filter.outputs.tck }}
           SAMPLES_MEMORY_MCP: ${{ steps.filter.outputs.samples_memory_mcp == 'true' }}
+          SAMPLES_OBO_PROXY: ${{ steps.filter.outputs.samples_obo_proxy == 'true' }}
         run: |
           set -euo pipefail
           modules=()
@@ -103,6 +108,11 @@ jobs:
             echo "samples_memory_mcp=true" >> "$GITHUB_OUTPUT"
           else
             echo "samples_memory_mcp=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$FORCE" = true ] || [ "$SAMPLES_OBO_PROXY" = true ]; then
+            echo "samples_obo_proxy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "samples_obo_proxy=false" >> "$GITHUB_OUTPUT"
           fi
           images=$(jq -cn '$ARGS.positional' --args ${modules[@]+"${modules[@]}"})
           echo "images=$images" >> "$GITHUB_OUTPUT"
@@ -383,6 +393,47 @@ jobs:
         run: go vet ./...
 
       - name: Test (race + PostgreSQL store)
+        run: go test -race -count=1 ./...
+
+  samples-obo-proxy:
+    name: samples/obo-proxy (vet, race tests + PostgreSQL)
+    needs: changes
+    if: needs.changes.outputs.samples_obo_proxy == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: samples/obo-proxy
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: vela
+          POSTGRES_PASSWORD: local-vela-only
+          POSTGRES_DB: vela
+        ports:
+          - 55442:5432
+        options: >-
+          --health-cmd "pg_isready -U vela -d vela"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      OBO_TEST_POSTGRES_URL: postgresql://vela:local-vela-only@127.0.0.1:55442/vela
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache-dependency-path: samples/obo-proxy/go.sum
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race + PostgreSQL store tests)
         run: go test -race -count=1 ./...
 
   images:

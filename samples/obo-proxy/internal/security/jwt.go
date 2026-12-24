@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,6 +35,12 @@ var (
 	ErrBadActorClaim     = errors.New("invalid actor.ate.dev claim")
 )
 
+const (
+	defaultUnknownKidRefresh = 5 * time.Second
+	defaultFailureBackoff    = time.Second
+	maxFailureBackoff        = 30 * time.Second
+)
+
 // Verifier validates bearer JWTs produced by the Substrate egress gateway.
 type Verifier struct {
 	audience string
@@ -44,16 +49,33 @@ type Verifier struct {
 }
 
 // JWKSFetcher performs OIDC discovery and caches the signing keys, refreshing on
-// a TTL or when an unknown kid is received.
+// a TTL, on an unknown kid (throttled), or when explicitly requested. Network
+// I/O happens outside the lock and concurrent refreshes are collapsed; failures
+// use a bounded backoff while keeping previously fetched keys usable.
 type JWKSFetcher struct {
 	client    *http.Client
 	issuer    string
 	ttl       time.Duration
 	bodyLimit int64
 
-	mu      sync.Mutex
-	keys    map[string]any // kid -> *ecdsa.PublicKey | *rsa.PublicKey
-	fetched time.Time
+	minUnknownKidRefresh time.Duration
+	failureBackoffBase   time.Duration
+	failureBackoffMax    time.Duration
+
+	mu                    sync.Mutex
+	keys                  map[string]any // kid -> *ecdsa.PublicKey
+	fetched               time.Time
+	lastUnknownKidRefresh time.Time
+	backoffUntil          time.Time
+	backoffNext           time.Duration
+	lastErr               error
+	inflight              *jwksRefreshCall
+}
+
+type jwksRefreshCall struct {
+	done chan struct{}
+	keys map[string]any
+	err  error
 }
 
 // NewJWKSFetcher builds a fetcher for issuer. client is expected to be the
@@ -67,10 +89,13 @@ func NewJWKSFetcher(client *http.Client, issuer string, ttl time.Duration, bodyL
 		ttl = 5 * time.Minute
 	}
 	return &JWKSFetcher{
-		client:    client,
-		issuer:    strings.TrimRight(issuer, "/"),
-		ttl:       ttl,
-		bodyLimit: bodyLimit,
+		client:               client,
+		issuer:               strings.TrimRight(issuer, "/"),
+		ttl:                  ttl,
+		bodyLimit:            bodyLimit,
+		minUnknownKidRefresh: defaultUnknownKidRefresh,
+		failureBackoffBase:   defaultFailureBackoff,
+		failureBackoffMax:    maxFailureBackoff,
 	}
 }
 
@@ -87,8 +112,8 @@ func NewVerifier(fetcher *JWKSFetcher, audience string, atespaceAllowlist []stri
 }
 
 // Verify parses and validates the token, returning the verified Actor identity.
-// It rejects everything but ES256/RS256 signatures and enforces iss/exp/nbf/
-// aud/sub/atespace before returning.
+// It accepts only ES256 signatures and enforces iss/exp/nbf/aud/sub/atespace
+// before returning.
 func (v *Verifier) Verify(ctx context.Context, tokenStr string) (Actor, error) {
 	keys, err := v.jwks.Keys(ctx)
 	if err != nil {
@@ -96,8 +121,8 @@ func (v *Verifier) Verify(ctx context.Context, tokenStr string) (Actor, error) {
 	}
 	tok, err := parseToken(tokenStr, keys)
 	if err != nil {
-		// A missing kid may simply mean the IdP rotated keys; refresh once and
-		// retry before giving up.
+		// A missing kid may simply mean the IdP rotated keys; refresh once
+		// (throttled) and retry before giving up.
 		var mke *missingKeyError
 		if errors.As(err, &mke) {
 			if keys2, rerr := v.jwks.RefreshKeys(ctx); rerr == nil {
@@ -125,7 +150,7 @@ func parseToken(tokenStr string, keys map[string]any) (*jwt.Token, error) {
 		return key, nil
 	}
 	return jwt.ParseWithClaims(tokenStr, jwt.MapClaims{}, keyFunc,
-		jwt.WithValidMethods([]string{"ES256", "RS256"}),
+		jwt.WithValidMethods([]string{"ES256"}),
 		jwt.WithExpirationRequired(),
 	)
 }
@@ -185,31 +210,102 @@ func (v *Verifier) extract(claims jwt.MapClaims) (Actor, error) {
 }
 
 // Keys returns the currently cached key set, fetching if empty or stale.
+// Existing keys remain usable during a refresh or refresh failure; a concurrent
+// refresh never blocks requests that can be served from cached keys.
 func (f *JWKSFetcher) Keys(ctx context.Context) (map[string]any, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.keys) == 0 || time.Since(f.fetched) > f.ttl {
-		if err := f.refreshLocked(ctx); err != nil {
-			if len(f.keys) == 0 {
-				return nil, err
-			}
-			return cloneKeys(f.keys), nil // stale keys are still usable
-		}
+	now := time.Now()
+	keys := cloneKeys(f.keys)
+	hasKeys := len(f.keys) > 0
+	stale := !hasKeys || now.Sub(f.fetched) > f.ttl
+	if !stale {
+		f.mu.Unlock()
+		return keys, nil
 	}
-	return cloneKeys(f.keys), nil
+	if now.Before(f.backoffUntil) {
+		if hasKeys {
+			f.mu.Unlock()
+			return keys, nil
+		}
+		err := f.lastErr
+		f.mu.Unlock()
+		if err == nil {
+			err = errors.New("JWKS unavailable")
+		}
+		return nil, err
+	}
+	if f.inflight != nil && hasKeys {
+		// Serve stale keys while another goroutine refreshes.
+		f.mu.Unlock()
+		return keys, nil
+	}
+	f.mu.Unlock()
+
+	_, err := f.refreshShared(ctx)
+
+	f.mu.Lock()
+	keys = cloneKeys(f.keys)
+	hasKeys = len(f.keys) > 0
+	f.mu.Unlock()
+	if err != nil {
+		if hasKeys {
+			return keys, nil
+		}
+		return nil, err
+	}
+	if !hasKeys {
+		return nil, errors.New("JWKS contained no usable keys")
+	}
+	return keys, nil
 }
 
-// RefreshKeys forces a re-fetch of the keys and returns the result.
+// RefreshKeys attempts a throttled refresh (used on unknown kid) and returns
+// the available keys. Unknown-kid refreshes are rate limited and failure
+// backoff is respected so an attacker cannot trigger a discovery/JWKS storm.
 func (f *JWKSFetcher) RefreshKeys(ctx context.Context) (map[string]any, error) {
+	now := time.Now()
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.refreshLocked(ctx); err != nil {
-		if len(f.keys) == 0 {
-			return nil, err
+	if now.Before(f.backoffUntil) {
+		keys := cloneKeys(f.keys)
+		hasKeys := len(f.keys) > 0
+		err := f.lastErr
+		f.mu.Unlock()
+		if hasKeys {
+			return keys, nil
 		}
-		return cloneKeys(f.keys), nil
+		if err == nil {
+			err = errors.New("JWKS unavailable")
+		}
+		return nil, err
 	}
-	return cloneKeys(f.keys), nil
+	if !f.lastUnknownKidRefresh.IsZero() && now.Sub(f.lastUnknownKidRefresh) < f.minUnknownKidRefresh {
+		keys := cloneKeys(f.keys)
+		hasKeys := len(f.keys) > 0
+		f.mu.Unlock()
+		if hasKeys {
+			return keys, nil
+		}
+		return nil, errors.New("JWKS refresh throttled")
+	}
+	f.lastUnknownKidRefresh = now
+	f.mu.Unlock()
+
+	_, err := f.refreshShared(ctx)
+
+	f.mu.Lock()
+	keys := cloneKeys(f.keys)
+	hasKeys := len(f.keys) > 0
+	f.mu.Unlock()
+	if err != nil {
+		if hasKeys {
+			return keys, nil
+		}
+		return nil, err
+	}
+	if !hasKeys {
+		return nil, errors.New("JWKS contained no usable keys")
+	}
+	return keys, nil
 }
 
 func cloneKeys(m map[string]any) map[string]any {
@@ -220,21 +316,73 @@ func cloneKeys(m map[string]any) map[string]any {
 	return out
 }
 
-func (f *JWKSFetcher) refreshLocked(ctx context.Context) error {
+// refreshShared collapses concurrent refreshes into one network fetch. The
+// mutex is never held during discovery/JWKS I/O.
+func (f *JWKSFetcher) refreshShared(ctx context.Context) (map[string]any, error) {
+	f.mu.Lock()
+	if call := f.inflight; call != nil {
+		done := call.done
+		f.mu.Unlock()
+		select {
+		case <-done:
+			return call.keys, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &jwksRefreshCall{done: make(chan struct{})}
+	f.inflight = call
+	f.mu.Unlock()
+
+	keys, err := f.doRefresh(ctx)
+
+	f.mu.Lock()
+	now := time.Now()
+	if err == nil {
+		f.keys = keys
+		f.fetched = now
+		f.backoffUntil = time.Time{}
+		f.backoffNext = 0
+		f.lastErr = nil
+	} else {
+		f.lastErr = err
+		if f.failureBackoffBase <= 0 {
+			f.failureBackoffBase = defaultFailureBackoff
+		}
+		if f.failureBackoffMax <= 0 {
+			f.failureBackoffMax = maxFailureBackoff
+		}
+		if f.backoffNext <= 0 {
+			f.backoffNext = f.failureBackoffBase
+		} else {
+			f.backoffNext *= 2
+			if f.backoffNext > f.failureBackoffMax {
+				f.backoffNext = f.failureBackoffMax
+			}
+		}
+		f.backoffUntil = now.Add(f.backoffNext)
+	}
+	call.keys = keys
+	call.err = err
+	f.inflight = nil
+	close(call.done)
+	f.mu.Unlock()
+	return keys, err
+}
+
+func (f *JWKSFetcher) doRefresh(ctx context.Context) (map[string]any, error) {
 	jwksURI, err := f.discover(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keys, err := f.fetchKeys(ctx, jwksURI)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(keys) == 0 {
-		return fmt.Errorf("JWKS contained no usable keys")
+		return nil, fmt.Errorf("JWKS contained no usable keys")
 	}
-	f.keys = keys
-	f.fetched = time.Now()
-	return nil
+	return keys, nil
 }
 
 func (f *JWKSFetcher) discover(ctx context.Context) (string, error) {
@@ -307,40 +455,23 @@ type jwksKey struct {
 }
 
 func (k jwksKey) publicKey() (any, error) {
-	switch k.Kty {
-	case "RSA":
-		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
-		if err != nil {
-			return nil, err
-		}
-		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
-		if err != nil {
-			return nil, err
-		}
-		n := new(big.Int).SetBytes(nBytes)
-		e := new(big.Int).SetBytes(eBytes)
-		if !e.IsInt64() {
-			return nil, fmt.Errorf("RSA exponent too large")
-		}
-		return &rsa.PublicKey{N: n, E: int(e.Int64())}, nil
-	case "EC":
-		if k.Crv != "P-256" {
-			return nil, fmt.Errorf("unsupported EC curve %q", k.Crv)
-		}
-		xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
-		if err != nil {
-			return nil, err
-		}
-		yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
-		if err != nil {
-			return nil, err
-		}
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(xBytes),
-			Y:     new(big.Int).SetBytes(yBytes),
-		}, nil
-	default:
+	if k.Kty != "EC" {
 		return nil, fmt.Errorf("unsupported key type %q", k.Kty)
 	}
+	if k.Crv != "P-256" {
+		return nil, fmt.Errorf("unsupported EC curve %q", k.Crv)
+	}
+	xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+	if err != nil {
+		return nil, err
+	}
+	yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
+	if err != nil {
+		return nil, err
+	}
+	return &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
+	}, nil
 }

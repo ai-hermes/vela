@@ -61,7 +61,7 @@ func (s *server) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "secret encryption unavailable"})
 		return
 	}
-	version, ciphertext, err := s.deps.KeyRing.Encrypt([]byte(req.ClientSecret))
+	version, ciphertext, err := s.deps.KeyRing.Encrypt([]byte(req.ClientSecret), security.ProviderAAD(req.Tenant, req.ID))
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "secret encryption unavailable"})
 		return
@@ -113,7 +113,8 @@ func (s *server) handlePatchProvider(w http.ResponseWriter, r *http.Request) {
 			if s.deps.KeyRing == nil {
 				return false, errors.New("secret encryption unavailable")
 			}
-			version, ciphertext, err := s.deps.KeyRing.Encrypt([]byte(*req.ClientSecret))
+			version, ciphertext, err := s.deps.KeyRing.Encrypt(
+				[]byte(*req.ClientSecret), security.ProviderAAD(p.Tenant, p.ID))
 			if err != nil {
 				return false, errors.New("secret encryption unavailable")
 			}

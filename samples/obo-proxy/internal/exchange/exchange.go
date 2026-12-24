@@ -3,9 +3,13 @@ package exchange
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ai-hermes/vela/samples/obo-proxy/internal/lookup"
@@ -31,6 +35,7 @@ const (
 	grantTypeTokenExchange = "urn:ietf:params:oauth:grant-type:token-exchange"
 	subjectTokenTypeJWT    = "urn:ietf:params:oauth:token-type:jwt"
 	accessTokenTypeURN     = "urn:ietf:params:oauth:token-type:access_token"
+	unknownProviderLabel   = "unknown"
 )
 
 // ExchangeError is the RFC 8693 error carried on the HTTP response body.
@@ -61,9 +66,9 @@ type Lookuper interface {
 	Lookup(ctx context.Context, atespace, name, uid string) (*lookup.Binding, error)
 }
 
-// Decrypter opens an encrypted provider client secret.
+// Decrypter opens an encrypted provider client secret bound to its AAD.
 type Decrypter interface {
-	Decrypt(version int, ciphertext []byte) ([]byte, error)
+	Decrypt(version int, ciphertext, aad []byte) ([]byte, error)
 }
 
 // Endpoint is a single upstream IdP token endpoint.
@@ -108,18 +113,45 @@ type Deps struct {
 // Service orchestrates the token exchange.
 type Service struct {
 	deps Deps
+
+	genMu       sync.Mutex
+	generations map[string]uint64
 }
 
 // New builds an exchange service.
 func New(deps Deps) *Service {
-	return &Service{deps: deps}
+	return &Service{deps: deps, generations: make(map[string]uint64)}
 }
 
-// Invalidate removes cached tokens for a provider after admin mutation.
+// Invalidate removes cached tokens for a provider after admin mutation and
+// bumps its in-process generation so in-flight fetches started earlier cannot
+// write stale results back into the cache.
 func (s *Service) Invalidate(provider string) {
+	s.genMu.Lock()
+	s.generations[provider]++
+	s.genMu.Unlock()
 	if s.deps.Cache != nil {
 		s.deps.Cache.Invalidate(provider)
 	}
+}
+
+func (s *Service) generation(provider string) uint64 {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	return s.generations[provider]
+}
+
+// cacheSetIfGeneration stores a token only if no invalidation happened since
+// gen was captured. Holding genMu serializes this check with Invalidate's
+// generation bump, closing the race between validation and Set.
+func (s *Service) cacheSetIfGeneration(gen uint64, tenant, provider, version string, scopes []string, token string, expiresIn int) bool {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.generations[provider] != gen {
+		return false
+	}
+	s.deps.Cache.Set(tenant, provider, version, scopes, token, expiresIn)
+	return true
 }
 
 func newErr(status int, code, desc string, result Result) *ExchangeError {
@@ -129,14 +161,15 @@ func newErr(status int, code, desc string, result Result) *ExchangeError {
 // Exchange runs the RFC 8693 flow. It never trusts model input for identity:
 // tenant/agent come exclusively from the verified JWT + control-plane lookup.
 func (s *Service) Exchange(ctx context.Context, form url.Values) (*TokenResponse, *ExchangeError) {
-	tenant, agent, providerID := "", "", ""
+	tenant, agent := "", ""
+	providerLabel := unknownProviderLabel
 	emit := func(r Result) {
 		if s.deps.Observe != nil {
-			s.deps.Observe(providerID, string(r))
+			s.deps.Observe(providerLabel, string(r))
 		}
 		if s.deps.Audit != nil {
 			_ = s.deps.Audit(ctx, store.AuditEntry{
-				Tenant: tenant, Provider: providerID, Agent: agent, Result: string(r), At: time.Now(),
+				Tenant: tenant, Provider: providerLabel, Agent: agent, Result: string(r), At: time.Now(),
 			})
 		}
 	}
@@ -157,8 +190,8 @@ func (s *Service) Exchange(ctx context.Context, form url.Values) (*TokenResponse
 
 	actor, err := s.deps.Verifier.Verify(ctx, subjectToken)
 	if err != nil {
-		emit(ResultInvalidToken)
-		return nil, newErr(401, "invalid_token", "subject_token rejected", ResultInvalidToken)
+		emit(ResultInvalidRequest)
+		return nil, newErr(400, "invalid_request", "subject_token is invalid", ResultInvalidRequest)
 	}
 
 	binding, err := s.deps.Lookuper.Lookup(ctx, actor.Atespace, actor.Name, actor.UID)
@@ -172,28 +205,30 @@ func (s *Service) Exchange(ctx context.Context, form url.Values) (*TokenResponse
 	}
 	tenant, agent = binding.TenantID, binding.AgentID
 
-	providerID, perr := parseAudience(form["audience"])
+	audienceID, perr := parseAudience(form["audience"])
 	if perr != nil {
 		emit(perr.Result)
 		return nil, perr
 	}
 
-	prov, err := s.deps.Store.GetByTenant(ctx, tenant, providerID)
+	prov, err := s.deps.Store.GetByTenant(ctx, tenant, audienceID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			// Do not reveal whether the provider exists for another tenant.
+			// Do not reveal whether the provider exists for another tenant, and
+			// never use the caller-supplied id as a metrics/audit label.
 			emit(ResultInvalidTarget)
 			return nil, newErr(400, "invalid_target", "provider is not registered for this tenant", ResultInvalidTarget)
 		}
 		emit(ResultStorageError)
 		return nil, newErr(503, "temporarily_unavailable", "storage unavailable", ResultStorageError)
 	}
+	providerLabel = prov.ID
 	if len(prov.Agents) > 0 && !containsString(prov.Agents, agent) {
 		emit(ResultInvalidTarget)
 		return nil, newErr(400, "invalid_target", "agent is not allowed to use this provider", ResultInvalidTarget)
 	}
 
-	if !s.deps.Limiter.Allow(tenant, providerID) {
+	if !s.deps.Limiter.Allow(tenant, prov.ID) {
 		emit(ResultRateLimited)
 		return nil, newErr(429, "temporarily_unavailable", "rate limit exceeded", ResultRateLimited)
 	}
@@ -203,34 +238,121 @@ func (s *Service) Exchange(ctx context.Context, form url.Values) (*TokenResponse
 		return nil, perr
 	}
 
-	if accessToken, expiresIn, ok := s.deps.Cache.Get(providerID, prov.Scopes); ok {
+	// Fetch and cache with a re-validation loop: if the provider changes while
+	// the upstream fetch is in flight, the stale result is discarded and the
+	// request retries once against the current provider state.
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		gen := s.generation(prov.ID)
+		version := providerVersion(prov)
+		if accessToken, expiresIn, ok := s.deps.Cache.Get(tenant, prov.ID, version, prov.Scopes); ok {
+			emit(ResultSuccess)
+			return &TokenResponse{
+				AccessToken: accessToken, IssuedTokenType: accessTokenTypeURN,
+				TokenType: "Bearer", ExpiresIn: expiresIn,
+			}, nil
+		}
+
+		secret, err := s.deps.Decrypt.Decrypt(
+			prov.SecretVersion, prov.SecretCipher, security.ProviderAAD(prov.Tenant, prov.ID))
+		if err != nil {
+			emit(ResultStorageError)
+			return nil, newErr(503, "temporarily_unavailable", "secret encryption key unavailable", ResultStorageError)
+		}
+
+		up, err := s.deps.Fetcher.FetchAccessToken(ctx, Endpoint{
+			URL: prov.TokenEndpoint, ClientID: prov.ClientID, ClientSecret: string(secret),
+		}, prov.Scopes)
+		if err != nil {
+			emit(ResultUpstreamFailure)
+			return nil, newErr(502, "temporarily_unavailable", "upstream token endpoint failure", ResultUpstreamFailure)
+		}
+
+		current, gerr := s.deps.Store.GetByTenant(ctx, tenant, prov.ID)
+		if gerr != nil {
+			if errors.Is(gerr, store.ErrNotFound) {
+				emit(ResultInvalidTarget)
+				return nil, newErr(400, "invalid_target", "provider is not registered for this tenant", ResultInvalidTarget)
+			}
+			emit(ResultStorageError)
+			return nil, newErr(503, "temporarily_unavailable", "storage unavailable", ResultStorageError)
+		}
+		if s.generation(prov.ID) != gen || providerVersion(current) != version {
+			// The provider was mutated/deleted while the fetch was in flight;
+			// discard the stale token and retry with current credentials.
+			if attempt+1 < maxAttempts {
+				prov = current
+				if len(prov.Agents) > 0 && !containsString(prov.Agents, agent) {
+					emit(ResultInvalidTarget)
+					return nil, newErr(400, "invalid_target", "agent is not allowed to use this provider", ResultInvalidTarget)
+				}
+				continue
+			}
+			emit(ResultInvalidTarget)
+			return nil, newErr(400, "invalid_target", "provider changed during token exchange", ResultInvalidTarget)
+		}
+
+		if !s.cacheSetIfGeneration(gen, tenant, prov.ID, version, prov.Scopes, up.AccessToken, up.ExpiresIn) {
+			// Invalidation raced between re-validation and Set; discard and
+			// retry against current state if possible.
+			if attempt+1 < maxAttempts {
+				refreshed, rerr := s.deps.Store.GetByTenant(ctx, tenant, prov.ID)
+				if rerr != nil {
+					if errors.Is(rerr, store.ErrNotFound) {
+						emit(ResultInvalidTarget)
+						return nil, newErr(400, "invalid_target", "provider is not registered for this tenant", ResultInvalidTarget)
+					}
+					emit(ResultStorageError)
+					return nil, newErr(503, "temporarily_unavailable", "storage unavailable", ResultStorageError)
+				}
+				prov = refreshed
+				if len(prov.Agents) > 0 && !containsString(prov.Agents, agent) {
+					emit(ResultInvalidTarget)
+					return nil, newErr(400, "invalid_target", "agent is not allowed to use this provider", ResultInvalidTarget)
+				}
+				continue
+			}
+			emit(ResultInvalidTarget)
+			return nil, newErr(400, "invalid_target", "provider changed during token exchange", ResultInvalidTarget)
+		}
 		emit(ResultSuccess)
 		return &TokenResponse{
-			AccessToken: accessToken, IssuedTokenType: accessTokenTypeURN,
-			TokenType: "Bearer", ExpiresIn: expiresIn,
+			AccessToken: up.AccessToken, IssuedTokenType: accessTokenTypeURN,
+			TokenType: "Bearer", ExpiresIn: up.ExpiresIn,
 		}, nil
 	}
+	emit(ResultInvalidTarget)
+	return nil, newErr(400, "invalid_target", "provider changed during token exchange", ResultInvalidTarget)
+}
 
-	secret, err := s.deps.Decrypt.Decrypt(prov.SecretVersion, prov.SecretCipher)
-	if err != nil {
-		emit(ResultStorageError)
-		return nil, newErr(503, "temporarily_unavailable", "secret encryption key unavailable", ResultStorageError)
+// providerVersion fingerprints the persisted provider state relevant to token
+// issuance. Including it in cache keys makes PATCH/DELETE/re-create visible to
+// every replica without a shared token cache.
+func providerVersion(p *store.Provider) string {
+	h := sha256.New()
+	writeField := func(s string) {
+		h.Write([]byte(strconv.Itoa(len(s))))
+		h.Write([]byte{':'})
+		h.Write([]byte(s))
 	}
-
-	up, err := s.deps.Fetcher.FetchAccessToken(ctx, Endpoint{
-		URL: prov.TokenEndpoint, ClientID: prov.ClientID, ClientSecret: string(secret),
-	}, prov.Scopes)
-	if err != nil {
-		emit(ResultUpstreamFailure)
-		return nil, newErr(502, "temporarily_unavailable", "upstream token endpoint failure", ResultUpstreamFailure)
+	writeField(p.Tenant)
+	writeField(p.ID)
+	writeField(p.TokenEndpoint)
+	writeField(p.ClientID)
+	writeField(p.CreatedAt.UTC().Format(time.RFC3339Nano))
+	writeField(p.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	writeField(strconv.Itoa(p.SecretVersion))
+	h.Write([]byte(strconv.Itoa(len(p.SecretCipher))))
+	h.Write([]byte{':'})
+	h.Write(p.SecretCipher)
+	for _, s := range p.Scopes {
+		writeField(s)
 	}
-
-	s.deps.Cache.Set(providerID, prov.Scopes, up.AccessToken, up.ExpiresIn)
-	emit(ResultSuccess)
-	return &TokenResponse{
-		AccessToken: up.AccessToken, IssuedTokenType: accessTokenTypeURN,
-		TokenType: "Bearer", ExpiresIn: up.ExpiresIn,
-	}, nil
+	h.Write([]byte{0})
+	for _, s := range p.Agents {
+		writeField(s)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func parseAudience(audiences []string) (string, *ExchangeError) {
