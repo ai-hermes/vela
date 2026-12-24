@@ -239,23 +239,27 @@ shared `runtime-1` EgressPolicy**. You must choose a path (the script defaults
 ### Path A — shared (`--path shared`, primary)
 
 Update `runtime-1`'s Substrate EgressPolicy in place (created from
-`runtime/deploy/substrate/egress-policy.json`), keeping the original two
-`tlsPassthrough` rules **plus** the two sample `https` rules. The script fetches
-the live policy (for its `metadata.uid`/`metadata.version`), dedups, and runs:
+`runtime/deploy/substrate/egress-policy.json`), keeping every **existing** live
+rule (the two `tlsPassthrough` rules plus any unrelated `https` rules) and
+appending the two sample `https` rules. Any live rule whose `https` hostname
+matches a sample hostname is removed first (dedup), then the sample rules are
+appended, so repeated runs are idempotent. The script fetches the live policy
+(for its `metadata.uid`/`metadata.version`), merges, and runs:
 
 ```sh
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \
   get egress-policy runtime-1 -a vela-runtime -o json
-# -> merge tlsPassthrough + sample https rules into one JSON manifest, then:
+# -> merge live rules (minus sample https) + sample https rules into one JSON manifest, then:
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \
   update egress-policy runtime-1 -a vela-runtime -f <merged-manifest.json>
 ```
 
 `kubectl-ate update egress-policy` requires `metadata.uid`/`metadata.version`
 preconditions (the `-o json` get output provides them). No control-plane restart
-is needed for the shared path. **Rollback** restores the original
-`tlsPassthrough`-only policy (script `--rollback`, or the same `update` with the
-reference `egress-policy.json` rules).
+is needed for the shared path. **Rollback** removes only the sample `https`
+rules (by hostname), preserving any unrelated live rules, and repoints
+`runtime-1` back to its original template (`--rollback`, or the same `update`
+with the live-minus-sample rules).
 
 ### Path B — dedicated (`--path dedicated`)
 
@@ -310,16 +314,28 @@ The script's `runtime-template-env` step (requires `--apply --confirm-drift`)
 clones the live template **by reading** `kubectl-ate get actor-template
 <src> -a vela-runtime -o json` (so real image/env/digest are preserved), renames
 it to `runtime-mcp` (immutable templates cannot be updated), injects/replaces
-`VELA_MCP_SERVERS` (and optional `VELA_APPROVAL_TOOLS`), clears the
-server-managed metadata fields, and `create actor-template -f` (idempotent).
+`VELA_MCP_SERVERS` (and optional `VELA_APPROVAL_TOOLS`), strips the
+server-managed fields (`.status`, `.metadata.uid`/`version`/`resourceVersion`/
+`creationTimestamp`/`generation`/`managedFields`, etc.), and
+`create actor-template -f` (idempotent). The source template is auto-detected
+(`--src-template NAME` overrides):
+
+- **shared**: `runtime-1`'s current template (`kubectl-ate get actor runtime-1`).
+- **dedicated**: `profiles.json.adapterTemplates["pi-durable"]` (falling back to
+  the legacy `substrate.actorTemplate`), because the old `runtime` default does
+  not exist on the lab.
+
 Then per `--path`:
 
 - **shared**: detect `runtime-1`'s current template, `suspend actor runtime-1`,
   `update actor runtime-1 --template runtime-mcp`, `resume actor runtime-1`
-  (never delete/recreate; the Actor UID is pinned).
+  (never delete/recreate; the Actor UID is pinned). The pre-change template name
+  is written to `--evidence-file` as `original_template`.
 - **dedicated**: set `profiles.json.adapterTemplates["pi-durable"] = runtime-mcp`
   and `rollout restart` control-plane `api`/`dispatcher`/`reconciler`; dedicated
-  Actors provisioned afterwards use the new template.
+  Actors provisioned afterwards use the new template. The pre-change
+  `adapterTemplates["pi-durable"]` (and `actorTemplate`) values are written to
+  `--evidence-file` for rollback.
 
 **Approval-gated MCP tools**: to exercise `tool_approval` for an MCP tool, add
 it to `VELA_APPROVAL_TOOLS` (comma-separated tool names) in the same template,
@@ -372,17 +388,17 @@ samples/e2e/run-lab-e2e.sh --apply --confirm-drift --path shared \
 Options: `--context`, `--steps <csv|all>`, `--skip <csv>`, `--base-url`,
 `--path shared|dedicated`, `--apply`, `--confirm-drift`, `--rollback`,
 `--cleanup`, `--tenant`, `--agent-id`, `--src-template`, `--new-template`,
-`--sample-ca-pem`, `--evidence-file`, `--model-provider`, `--model-id`,
-`--timeout`, `--dry-run`, `--self-test`.
+`--sample-ca-pem`, `--evidence-file`, `--ca-poll-timeout`, `--model-provider`,
+`--model-id`, `--timeout`, `--dry-run`, `--self-test`.
 
-**Exit codes** (PASS=0, FAIL=1, MANUAL/SKIP=4, nothing-asserted=5):
+**Exit codes** (PASS=0, FAIL=1, incomplete=4, nothing-asserted=5):
 
 | Code | Meaning |
 | --- | --- |
 | 0 | every selected step PASSed |
 | 1 | one or more steps FAILed (a hard assertion did not hold) |
-| 4 | no hard failure, but a **core acceptance** step was MANUAL/SKIP under `--apply` — the lab run is **not accepted** |
-| 5 | SKIP-only run (e.g. dry-run plan with no `--apply`) |
+| 4 | no hard failure, but the run is incomplete: a **core acceptance** step was MANUAL/SKIP under `--apply`, or some selected steps were SKIP/MANUAL |
+| 5 | all selected steps skipped (no checks ran — e.g. a dry-run plan with no `--apply`) |
 
 A `--apply` run that leaves any of
 `memory-actor-request` / `memory-suspend` / `memory-isolation` /
@@ -436,10 +452,15 @@ issues the CTB create/delete/re-create commands and asserts the toggle via a
 real Actor `bash` probe (`curl -sk -o /dev/null -w '%{http_code}'
 https://memory-mcp.vela-runtime.svc.cluster.local/healthz`): `200` with the CA
 present, `503` after deleting it (no envoy restart), `200` again after re-adding
-it. The assertion reads the `bash` tool output from tool history — deterministic,
-not model prose. (ConfigMap `watched_directory` itself still requires the **one
-time** `atenet-egress` restart to take effect; subsequent CA add/remove
-hot-reloads without restart.)
+it. Because kubelet projected-volume sync + envoy `watched_directory` hot reload
+take up to ~1 minute, the step **polls** the probe repeatedly within
+`--ca-poll-timeout` (default 100s) until the expected signal is observed, rather
+than issuing a single immediate probe. If any step fails after the CTB is
+deleted, the script re-applies the sample CA CTB before returning so memory-mcp
+is never left unreachable. The assertion reads the `bash` tool output from tool
+history — deterministic, not model prose. (ConfigMap `watched_directory` itself
+still requires the **one time** `atenet-egress` restart to take effect;
+subsequent CA add/remove hot-reloads without restart.)
 
 ## 12. Cleanup / rollback
 
@@ -448,28 +469,41 @@ obo-proxy / fake-upstream / samples-postgres workloads, Services, ConfigMaps,
 sample CA CTB) and revokes the temporary tenant key. It never deletes
 `runtime-1`, the control plane, or the shared `tlsPassthrough` egress rules.
 
-`--rollback` restores the egress/template drift for the selected `--path`:
+`--rollback` restores the egress/template drift for the selected `--path` (it is
+idempotent and only removes **sample** rules — unrelated live rules are
+preserved):
 
 ```sh
-# shared: restore runtime-1 EgressPolicy to the two tlsPassthrough rules
-#         (reads live .metadata.uid/.version, keeps only .tlsPassthrough rules):
-samples/e2e/run-lab-e2e.sh --rollback --path shared
+# shared: remove the sample https rules from runtime-1 EgressPolicy (keeping all
+#         other rules) and repoint runtime-1 back to its original template
+#         (suspend -> update --template <orig> -> resume; the original template
+#         is read from --evidence-file, or passed via --src-template):
+samples/e2e/run-lab-e2e.sh --rollback --path shared \
+  --evidence-file /tmp/lab-evidence.json
 
-# dedicated: remove the sample https rules from profiles.json + restart
-samples/e2e/run-lab-e2e.sh --rollback --path dedicated
+# dedicated: remove the sample https rules from profiles.json, restore
+#            adapterTemplates["pi-durable"] (and actorTemplate when recorded),
+#            and restart the control plane:
+samples/e2e/run-lab-e2e.sh --rollback --path dedicated \
+  --evidence-file /tmp/lab-evidence.json
 ```
+
+If `--evidence-file` is missing or carried no original-template record,
+`--rollback` skips the template restore with a clear warning (leaving the actor
+as-is) but still restores the egress rules; pass `--src-template <orig>` to
+restore an explicit original.
 
 Manual equivalents:
 
 ```sh
-# shared — rewrite the EgressPolicy to tlsPassthrough rules only (or update the
-# actor back to its previous template if you repointed it):
+# shared — remove only the sample https rules (by hostname), keep everything else,
+# then repoint the actor back to its previous template:
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \
   get egress-policy runtime-1 -a vela-runtime -o json   # capture uid/version
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \
   update egress-policy runtime-1 -a vela-runtime -f - <<'EOF'
 {"metadata":{"atespace":"vela-runtime","name":"default","uid":"<uid>","version":<version>},
- "rules":[ <two tlsPassthrough rules from runtime/deploy/substrate/egress-policy.json> ]}
+ "rules":[ <all live rules except the sample memory-mcp / fake-upstream https rules> ]}
 EOF
 
 # remove sample CTBs / deployments / secrets

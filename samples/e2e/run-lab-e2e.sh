@@ -22,9 +22,9 @@
 # Exit status
 #   0 = every selected step PASSed
 #   1 = one or more selected steps FAILed (or a usage/tool error)
-#   4 = no hard failure, but at least one core acceptance check was MANUAL/SKIP
-#       under `--apply` (the lab run is NOT accepted until verified)
-#   5 = SKIP-only run with no assertions attempted
+#   4 = no hard failure, but the run is incomplete (a core acceptance check was
+#       MANUAL/SKIP under `--apply`, or some selected steps were SKIP/MANUAL)
+#   5 = SKIP-only run with no assertions attempted (all selected steps skipped)
 #
 # Each step returns 0 (PASS), 1 (FAIL), 4 (MANUAL/needs operator), or 5 (SKIP,
 # gated out by missing flags/prerequisites). Core acceptance steps are the ones
@@ -77,6 +77,11 @@ VELA_APPROVAL_TOOLS="${VELA_APPROVAL_TOOLS:-}"
 SAMPLE_CA_PEM_FILE="${SAMPLE_CA_PEM_FILE:-}"
 SAMPLE_CA_CTB="${SAMPLE_CA_CTB:-vela.dev:egress-upstream:sample-ca}"
 EVIDENCE_FILE="${EVIDENCE_FILE:-}"
+# CA hot-reload convergence: how long to keep probing for the expected HTTP
+# signal after a CTB add/remove before declaring the check failed. kubelet
+# projected-volume sync + envoy hot reload can take ~1 minute.
+CA_POLL_TIMEOUT="${CA_POLL_TIMEOUT:-100}"
+CA_POLL_INTERVAL="${CA_POLL_INTERVAL:-5}"
 
 DRY_RUN=0
 SELF_TEST=0
@@ -113,6 +118,14 @@ mark_skip()   { STEP_RESULTS["$1"]="SKIP"; }
 mark_manual() { STEP_RESULTS["$1"]="MANUAL"; }
 
 record_evidence() { EVIDENCE["$1"]="${2:-}"; }
+
+# read_evidence KEY: read a previously written evidence value from --evidence-file
+# (used by --rollback to recover the original template name recorded by --apply).
+read_evidence() {
+  local key="$1"
+  if [[ -z "$EVIDENCE_FILE" || ! -r "$EVIDENCE_FILE" ]]; then return 0; fi
+  jq -r --arg k "$key" '.evidence[$k] // empty' "$EVIDENCE_FILE" 2>/dev/null
+}
 
 require_tools() {
   local t missing=()
@@ -470,6 +483,31 @@ assert_actor_http_status() {
   return 1
 }
 
+# probe_ca_until SIGNAL LABEL: submit CA probes (real Actor bash curl of
+# MEMORY_HOST /healthz) and poll the tool result until SIGNAL (e.g. 503 or 200)
+# appears, or CA_POLL_TIMEOUT expires. kubelet projected-volume sync + envoy
+# hot reload are not instant, so a single immediate probe is unreliable.
+# Prints the last probe request id on success.
+probe_ca_until() {
+  local signal="$1" label="$2"
+  local deadline attempt id
+  deadline=$((SECONDS + CA_POLL_TIMEOUT))
+  attempt=0
+  while ((SECONDS < deadline)); do
+    attempt=$((attempt + 1))
+    id="$(submit_ca_probe "ca-${label}-${attempt}-$(date +%s)")" || { detail "CA probe submit failed (attempt $attempt); retrying"; sleep "$CA_POLL_INTERVAL"; continue; }
+    if assert_actor_http_status "$id" "$signal"; then
+      record_evidence "ca_probe_${label}" "$id"
+      printf '%s' "$id"
+      return 0
+    fi
+    detail "CA probe attempt $attempt did not yet observe HTTP $signal; sleeping ${CA_POLL_INTERVAL}s"
+    sleep "$CA_POLL_INTERVAL"
+  done
+  err "CA probe did not observe HTTP $signal within ${CA_POLL_TIMEOUT}s (last request $id)"
+  return 1
+}
+
 # --- script usage -------------------------------------------------------------
 usage() {
   cat <<EOF
@@ -494,15 +532,20 @@ Options:
                          + control-plane restart + dedicated Agent
   --apply                allow idempotent sample-scoped mutations
   --confirm-drift        additionally allow cluster-wide / drift-inducing steps
-  --rollback             restore shared runtime-1 egress/template (2 tlsPassthrough
-                         rules) and/or remove appended profile rules (dedicated)
+  --rollback             remove sample https rules (keep all other live rules) and
+                         restore runtime-1 to its original template (shared) or
+                         restore profiles.json adapterTemplates/egressRules (dedicated)
   --cleanup              delete sample-scoped resources created by this script
   --tenant ID            tenant id (default: $TENANT_ID)
   --agent-id UUID        agent id for real-Actor requests (env AGENT_ID)
-  --src-template NAME    source ActorTemplate to clone for the MCP template
+  --src-template NAME    source ActorTemplate to clone into the MCP template;
+                         on --rollback, the original template to restore when not
+                         available from --evidence-file (dedicated default is
+                         read from profiles.json adapterTemplates[pi-durable])
   --new-template NAME    new immutable template name (default: $NEW_TEMPLATE)
   --sample-ca-pem PATH   PEM file for the sample CA ClusterTrustBundle (ca-hot-reload)
   --evidence-file PATH   write a JSON summary of evidence (request ids, counters)
+  --ca-poll-timeout SEC  CA hot-reload convergence timeout (default: $CA_POLL_TIMEOUT)
   --timeout DURATION     rollout/request timeout (default: $TIMEOUT)
   -h, --help             show this help
 
@@ -522,12 +565,14 @@ Steps (default all):
   obo-health           obo-proxy deploy/health/ready/admin provider
   obo-exchange         token exchange -> upstream receives exchanged token only
   obo-restrictions     unregistered provider / agent restrict / delete (deterministic)
-  ca-hot-reload        remove/re-add private CA CTB -> 200/503 toggle, no restart
+  ca-hot-reload        remove/re-add private CA CTB -> 200/503 toggle (polled),
+                       no restart
   aggregate-context    X-Vela-Aggregate + approval-gated MCP (deterministic)
   cleanup              remove sample-scoped resources (--cleanup)
 
 Exit status: 0 all selected steps PASSed; 1 a step FAILed; 4 a core acceptance
-check was MANUAL/SKIP under --apply (lab run not accepted); 5 all checks skipped.
+check was MANUAL/SKIP under --apply, or some selected steps were SKIP/MANUAL
+(lab run incomplete); 5 all selected steps skipped (no checks ran).
 EOF
 }
 
@@ -682,34 +727,52 @@ step_samples_apply() {
   return 0
 }
 
-# shared path: read runtime-1 egress policy, keep tlsPassthrough rules + sample
-# https rules, write back with metadata preconditions via kubectl-ate update.
+# shared_egress_target LIVE_JSON MODE: build the runtime-1 EgressPolicy object.
+# MODE=apply appends the sample https rules; MODE=rollback only removes rules
+# whose http hostname matches a sample hostname. Both start from ALL live rules
+# so unrelated tlsPassthrough / https rules are preserved (mirrors the dedicated
+# profile path).
+shared_egress_target() {
+  local live="$1" mode="$2"
+  if [[ "$mode" == "apply" ]]; then
+    jq -n --argjson live "$live" --slurpfile sample "$EGRESS_RULES_FILE" \
+      '{metadata: ($live.metadata | {atespace, name, uid, version}),
+        rules: ([ $live.rules[] | select((.https // null) == null
+            or (.https.hostnames[0] as $h
+                | ([ $sample[0][].https.hostnames[0] ] | index($h) | not))) ] + $sample[0])}'
+  else
+    jq -n --argjson live "$live" --slurpfile sample "$EGRESS_RULES_FILE" \
+      '{metadata: ($live.metadata | {atespace, name, uid, version}),
+        rules: [ $live.rules[] | select((.https // null) == null
+            or (.https.hostnames[0] as $h
+                | ([ $sample[0][].https.hostnames[0] ] | index($h) | not))) ]}'
+  fi
+}
+
+# shared path: read runtime-1 egress policy, remove sample-https rules then
+# append the sample https rules (unrelated live rules preserved); write back
+# with metadata preconditions via kubectl-ate update.
 shared_egress_apply() {
-  local live uid version target probe_tmp
-  require_ate || return 1
+  local live uid version target probe_tmp live_rules target_rules
   if ((DRY_RUN)); then
     log "  [dry-run] kubectl-ate get egress-policy runtime-1 -a $RUNTIME_NS -o json"
-    log "  [dry-run] merge tlsPassthrough rules + sample https rules; kubectl-ate update egress-policy runtime-1 -a $RUNTIME_NS -f <merged>"
+    log "  [dry-run] merge live rules (minus sample https rules) + sample https rules; kubectl-ate update egress-policy runtime-1 -a $RUNTIME_NS -f <merged>"
     return 0
   fi
+  require_ate || return 1
   live="$(ate get egress-policy runtime-1 -a "$RUNTIME_NS" -o json)" || { err "cannot read runtime-1 egress policy"; return 1; }
   uid="$(jq -r '.metadata.uid // empty' <<<"$live")"
   version="$(jq -r '.metadata.version // empty' <<<"$live")"
   [[ -n "$uid" && -n "$version" ]] || { err "runtime-1 egress policy lacks uid/version"; return 1; }
-  # Detect whether the sample https rules are already present (idempotent).
-  local sample_hosts
-  sample_hosts="$(jq -r '.https.hostnames[]' "$EGRESS_RULES_FILE" 2>/dev/null | sort)"
-  local live_hosts
-  live_hosts="$(jq -r '.[]?.https?.hostnames[]' <<<"$live" 2>/dev/null | sort || true)"
-  if [[ "$live_hosts" == "$sample_hosts" && -n "$sample_hosts" ]]; then
+  target="$(shared_egress_target "$live" apply)" || { err "jq merge of egress rules failed"; return 1; }
+  jq empty <<<"$target" >/dev/null || { err "merged egress policy invalid"; return 1; }
+  # Idempotency: skip the update when the merged rules already match live rules.
+  live_rules="$(jq -c '.rules' <<<"$live")"
+  target_rules="$(jq -c '.rules' <<<"$target")"
+  if jq -n --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
     detail "runtime-1 egress policy already carries the sample https rules; nothing to do"
     return 0
   fi
-  target="$(jq -n --argjson live "$live" --slurpfile sample "$EGRESS_RULES_FILE" \
-    '{metadata: ($live.metadata | {atespace, name, uid, version}),
-      rules: ([ $live.rules[] | select(.tlsPassthrough != null) ] + [ $sample[0][] | select(.https != null) ])}')" \
-    || { err "jq merge of egress rules failed"; return 1; }
-  jq empty <<<"$target" >/dev/null || { err "merged egress policy invalid"; return 1; }
   probe_tmp="$(mktemp)"
   printf '%s' "$target" > "$probe_tmp"
   if ((DRY_RUN)); then log "  [dry-run] write merged egress policy to $probe_tmp then kubectl-ate update"; rm -f "$probe_tmp"; return 0; fi
@@ -717,7 +780,7 @@ shared_egress_apply() {
     || { err "kubectl-ate update egress-policy runtime-1 failed"; rm -f "$probe_tmp"; return 1; }
   rm -f "$probe_tmp"
   record_evidence "shared_egress_updated" "true"
-  detail "runtime-1 EgressPolicy updated: original tlsPassthrough + sample https rules"
+  detail "runtime-1 EgressPolicy updated: live rules (minus sample) + sample https rules"
   return 0
 }
 
@@ -736,7 +799,9 @@ dedicated_profiles_apply() {
   merged="$(jq -S --argjson frag "$frag" \
     '.substrate.egressRules = (
         (.substrate.egressRules // [])
-        | map(select((.https // null) == null or ([ $frag[].https.hostnames[0] ] | index(.https.hostnames[0]) | not)))
+        | map(select((.https // null) == null
+            or (.https.hostnames[0] as $h
+                | ([ $frag[].https.hostnames[0] ] | index($h) | not))))
         + $frag
       )' <<<"$profiles")" || { err "jq merge failed"; return 1; }
   jq empty <<<"$merged" >/dev/null || { err "merged profiles.json invalid"; return 1; }
@@ -783,6 +848,17 @@ detect_src_template() {
   printf '%s' "$templ"
 }
 
+# detect the ActorTemplate used for pi-durable dedicated Actors, from the live
+# profile adapterTemplates (falling back to the legacy actorTemplate field).
+detect_pi_durable_template() {
+  local profiles templ
+  profiles="$(kctl -n "$CONTROL_NS" get cm control-plane-routing -o jsonpath='{.data.profiles\.json}')" \
+    || { err "cannot read control-plane-routing/profiles.json"; return 1; }
+  templ="$(jq -r '.substrate.adapterTemplates["pi-durable"] // .substrate.actorTemplate // empty' <<<"$profiles")"
+  [[ -n "$templ" && "$templ" != "null" ]] || { err "cannot determine pi-durable source template; set --src-template"; return 1; }
+  printf '%s' "$templ"
+}
+
 # create an immutable MCP template cloned from SRC_TEMPLATE with VELA_MCP_SERVERS
 # (and optional VELA_APPROVAL_TOOLS) injected. Prints the new template name.
 create_mcp_template() {
@@ -795,11 +871,19 @@ create_mcp_template() {
   fi
   mcp_json="$(jq -cn --arg url "https://$MEMORY_HOST/mcp" '[{name:"memory",url:$url}]')"
   cur="$(ate get actor-template "$src" -a "$RUNTIME_NS" -o json)" || { err "cannot read source template $src"; return 1; }
-  # Build the env entry list: drop any existing MCP env, re-add fresh.
+  # Clone + rename, drop all server-managed metadata/status so the create does
+  # not submit uid/version/resourceVersion/status/etc. (immutable templates are
+  # created fresh under the new name).
   newjson="$(jq -c --arg name "$new_name" --argjson mcp "$mcp_json" \
     --arg approval "${VELA_APPROVAL_TOOLS:-}" \
     '.metadata.name = $name
-     | del(.metadata.uid, .metadata.version, .metadata.createTime, .metadata.updateTime, .metadata.deleteTime)
+     | del(.status)
+     | del(.metadata.uid, .metadata.version, .metadata.resourceVersion,
+           .metadata.creationTimestamp, .metadata.createTime, .metadata.updateTime,
+           .metadata.deleteTime, .metadata.generation, .metadata.managedFields,
+           .metadata.selfLink, .metadata.deletionTimestamp,
+           .metadata.deletionGracePeriodSeconds, .metadata.ownerReferences,
+           .metadata.finalizers)
      | .containers[].env = ([ .containers[].env[] | select(.name != "VELA_MCP_SERVERS" and .name != "VELA_APPROVAL_TOOLS") ]
          + [ {name:"VELA_MCP_SERVERS", value: ($mcp | tostring)} ]
          + (if $approval != "" then [ {name:"VELA_APPROVAL_TOOLS", value: $approval} ] else [] end))' \
@@ -831,19 +915,24 @@ shared_template_repoint() {
   ate update actor runtime-1 -a "$RUNTIME_NS" --template "$newt" || { err "update actor runtime-1 --template $newt failed"; return 1; }
   ate resume actor runtime-1 -a "$RUNTIME_NS" || { err "resume runtime-1 failed"; return 1; }
   detail "runtime-1 repointed to $newt (suspend->update->resume); Actor UID preserved"
+  record_evidence "original_template" "$src"
   record_evidence "template" "$newt"
 }
 
 dedicated_adapter_templates() {
-  local newt src
-  src="${SRC_TEMPLATE:-runtime}"
-  newt="$(create_mcp_template "$src" "$NEW_TEMPLATE")" || return 1
-  if [[ $APPLY -eq 0 || $CONFIRM_DRIFT -eq 0 ]]; then
-    detail "dedicated adapter template requires --apply --confirm-drift to patch profiles.json"
-    return 5
+  local newt src profiles orig_pi orig_actor merged tmp_profiles tmp_patch
+  if ((DRY_RUN)); then
+    log "  [dry-run] read profiles.json adapterTemplates[pi-durable] -> clone MCP template -> patch adapterTemplates + restart control-plane"
+    return 0
   fi
-  local profiles merged tmp_profiles tmp_patch
+  src="${SRC_TEMPLATE:-$(detect_pi_durable_template)}" || return 1
+  [[ -n "$src" && "$src" != "null" ]] || { err "cannot determine pi-durable source template; set --src-template"; return 1; }
+  newt="$(create_mcp_template "$src" "$NEW_TEMPLATE")" || return 1
   profiles="$(kctl -n "$CONTROL_NS" get cm control-plane-routing -o jsonpath='{.data.profiles\.json}')" || return 1
+  orig_pi="$(jq -r '.substrate.adapterTemplates["pi-durable"] // empty' <<<"$profiles")"
+  orig_actor="$(jq -r '.substrate.actorTemplate // empty' <<<"$profiles")"
+  record_evidence "original_pi_durable_template" "$orig_pi"
+  record_evidence "original_actor_template" "$orig_actor"
   merged="$(jq --arg t "$newt" '.substrate.adapterTemplates["pi-durable"] = $t' <<<"$profiles")" || { err "jq adapterTemplates patch failed"; return 1; }
   tmp_profiles="$(mktemp)"; tmp_patch="$(mktemp)"
   printf '%s' "$merged" > "$tmp_profiles"
@@ -863,6 +952,13 @@ step_runtime_template_env() {
   if [[ $APPLY -eq 0 || $CONFIRM_DRIFT -eq 0 ]]; then
     detail "runtime template env requires --apply --confirm-drift"
     return 5
+  fi
+  if ((DRY_RUN)); then
+    case "$EGRESS_PATH" in
+      shared) log "  [dry-run] clone runtime-1 template -> suspend/update/resume runtime-1" ;;
+      dedicated) log "  [dry-run] clone pi-durable template (from profiles.json) -> patch adapterTemplates + restart control-plane" ;;
+    esac
+    return 0
   fi
   require_ate || return 1
   case "$EGRESS_PATH" in
@@ -1007,19 +1103,24 @@ step_memory_fail_closed() {
   require_request_context || return $?
   if [[ $APPLY -eq 0 ]]; then err "--apply required to scale memory-mcp for this probe"; return 5; fi
   if ((DRY_RUN)); then log "  [dry-run] scale memory-mcp to 0, submit recall, assert tool error, restore"; return 0; fi
-  local orig agg resp id final status tools
+  local agg resp id final status tools
+  # orig/restore_done must be visible to the EXIT trap, so do not mark them local.
   orig="$(kctl_ns get deploy memory-mcp -o jsonpath='{.spec.replicas}' 2>/dev/null || echo 2)"
-  # Restore on any exit path.
-  local restore_done=0
+  restore_done=0
+  # Restore on any exit path (EXIT so it also runs when errexit aborts the step).
   restore_deploy() {
     if [[ $restore_done -eq 0 ]]; then
       kctl_ns scale deploy memory-mcp --replicas="$orig" >/dev/null 2>&1 || true
-      kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" >/dev/null 2>&1 || true
+      # Always wait ready so a later step never observes memory-mcp at 0 replicas.
+      if ! kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" >/dev/null 2>&1; then
+        warn "memory-mcp did not become ready within $TIMEOUT after restore (check manually)"
+      else
+        info "memory-mcp restored to $orig replicas"
+      fi
       restore_done=1
-      info "memory-mcp restored to $orig replicas"
     fi
   }
-  trap restore_deploy RETURN
+  trap restore_deploy EXIT
   kctl_ns scale deploy memory-mcp --replicas=0 || { err "scale down failed"; return 1; }
   kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" >/dev/null 2>&1 || detail "memory-mcp scaling down (may still be terminating)"
   agg="mcp-fail-$(date +%s)"
@@ -1034,7 +1135,7 @@ step_memory_fail_closed() {
     || { err "no MCP tool error observed while memory-mcp was down (fail-closed violated?)"; restore_deploy; return 1; }
   detail "MCP tool call errored (isError/status=error) as expected"
   restore_deploy
-  trap - RETURN
+  trap - EXIT
   kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" || { err "memory-mcp did not become ready after restore"; return 1; }
   record_evidence "fail_closed_request" "$id"
   pass "memory fail-closed verified (tool error, terminal request, then restored)"
@@ -1093,10 +1194,14 @@ obo_delete_provider() {
   sample_admin="$(kctl_ns get secret obo-proxy-secrets -o jsonpath='{.data.OBO_ADMIN_TOKEN}' 2>/dev/null | base64 -d 2>/dev/null || true)"
   [[ -n "$sample_admin" ]] || { err "obo-proxy-secrets missing"; return 1; }
   curl_sample "$RUNTIME_NS" obo-proxy /admin/v1/providers/docs -X DELETE \
-    -H "Authorization: Bearer $sample_admin" >/dev/null || true
+    -H "Authorization: Bearer $sample_admin" >/dev/null || { err "delete provider request failed"; return 1; }
   code="$CURL_HTTP_CODE"
   record_evidence "obo_delete_status" "$code"
-  return 0
+  # 200/204 => deleted; 404 => already absent (idempotent).
+  case "$code" in
+    200|204|404) return 0 ;;
+    *) err "delete provider unexpected HTTP $code"; return 1 ;;
+  esac
 }
 
 step_obo_exchange() {
@@ -1139,13 +1244,15 @@ step_obo_exchange() {
 
 step_obo_restrictions() {
   require_request_context || return $?
-  local base_me agg id tools status
-  # 1. unregistered provider / delete path: ensure docs is absent, probe -> upstream untouched.
-  obo_delete_provider >/dev/null 2>&1 || true
-  # Re-register with a bogus agent restriction to exercise the "agent not allowed" path.
-  local reg
-  reg="$(obo_register_provider '["agent-that-is-not-us"]')" || true
-  jq -e '.provider.hasSecret == true' <<<"$reg" >/dev/null 2>&1 || true
+  local base_me agg id tools status reg
+  # 1. Agent-restriction round: clear any previous docs provider, register with
+  #    a restriction that excludes this agent, then probe. Registration must
+  #    succeed (hard assert); if it fails the round must not degrade silently.
+  obo_delete_provider >/dev/null 2>&1 || { err "failed to clear docs provider before restriction test"; return 1; }
+  reg="$(obo_register_provider '["agent-that-is-not-us"]')" || { err "agent-restricted provider registration request failed"; return 1; }
+  jq -e '.provider.hasSecret == true' <<<"$reg" >/dev/null \
+    || { err "agent-restricted provider registration did not return hasSecret=true: $reg"; return 1; }
+  detail "provider docs registered with agents [agent-that-is-not-us]"
   status="$(upstream_status)" || { err "cannot read fake-upstream /status"; return 1; }
   base_me="$(jq -r '.counters.me // 0' <<<"$status")"
   agg="obo-restrict-$(date +%s)"
@@ -1158,13 +1265,17 @@ step_obo_restrictions() {
   else
     err "agent-restricted provider still reached the upstream (invalid_target not enforced)"; return 1
   fi
-  # 2. delete provider -> same guarantee.
-  obo_delete_provider >/dev/null 2>&1 || true
+  # 2. Delete-provider round: the bash tool MUST have run for the counter check
+  #    to be meaningful; assert it so a model that never executed curl cannot
+  #    produce a false PASS.
+  obo_delete_provider >/dev/null 2>&1 || { err "delete docs provider failed (status ${CURL_HTTP_CODE:-?})"; return 1; }
   status="$(upstream_status)" || { err "cannot re-read fake-upstream /status"; return 1; }
   base_me="$(jq -r '.counters.me // 0' <<<"$status")"
   agg="obo-delete-$(date +%s)"
   id="$(submit_upstream_probe "$agg")" || return 1
   tools="$(request_tools "$id")" || { err "cannot fetch tools for $id"; return 1; }
+  jq -e --arg t bash '[.[] | select(.name == $t)] | length > 0' <<<"$tools" >/dev/null \
+    || { err "Actor did not call bash after provider delete (request $id)"; return 1; }
   if (( $(upstream_me_counter) == base_me )); then
     detail "deleted provider: upstream me counter unchanged ($base_me) as expected"
   else
@@ -1184,9 +1295,12 @@ step_ca_hot_reload() {
     return 5
   fi
   require_tools || return 1
-  local agg1 agg2 agg3 pem_block ctmf id
+  local pem_block
   pem_block="$(sed 's/^/    /' "$SAMPLE_CA_PEM_FILE")"
+  # ctmf / ca_removed are deliberately not `local`: the EXIT trap must see them
+  # when it fires after the step subshell returns/aborts.
   ctmf="$(mktemp)"
+  ca_removed=0
   cat > "$ctmf" <<EOF
 apiVersion: certificates.k8s.io/v1beta1
 kind: ClusterTrustBundle
@@ -1199,25 +1313,38 @@ spec:
   trustBundle: |
 $pem_block
 EOF
-  if ((DRY_RUN)); then log "  [dry-run] apply/delete/apply $SAMPLE_CA_CTB + actor probes"; rm -f "$ctmf"; return 0; fi
-  # 1. Ensure CA present, probe -> 200 reachable.
+  # Failure safety: after removing the CTB, any later failure re-applies it so
+  # memory-mcp is never left unreachable on an error path.
+  ca_restore() {
+    if (( ca_removed )); then
+      if kctl apply -f "$ctmf" >/dev/null 2>&1; then
+        detail "sample CA CTB re-applied (failure-safety restore)"
+        ca_removed=0
+      else
+        warn "could not re-apply sample CA CTB on the failure path; re-apply from $ctmf"
+      fi
+    fi
+  }
+  trap ca_restore EXIT
+  # 1. Ensure CA present, poll until the gateway sees it (200 reachable).
   kctl apply -f "$ctmf" || { err "apply sample CA CTB failed"; rm -f "$ctmf"; return 1; }
-  agg1="ca-on-$(date +%s)"
-  id="$(submit_ca_probe "$agg1")" || { rm -f "$ctmf"; return 1; }
-  assert_actor_http_status "$id" "200" || { err "CA present but upstream not reachable (200 expected)"; rm -f "$ctmf"; return 1; }
+  ca_removed=0
+  detail "CA present: polling for HTTP 200 (projected-volume sync + envoy hot reload can take ~1m)"
+  probe_ca_until "200" "on" >/dev/null || { err "CA present but upstream never reached 200 within ${CA_POLL_TIMEOUT}s"; return 1; }
   detail "CA present: actor probe observed HTTP 200"
-  # 2. Remove CA, probe -> 503, no restart.
-  kctl delete clustertrustbundle "$SAMPLE_CA_CTB" --ignore-not-found=true || { err "delete CA CTB failed"; rm -f "$ctmf"; return 1; }
-  agg2="ca-off-$(date +%s)"
-  id="$(submit_ca_probe "$agg2")" || { rm -f "$ctmf"; return 1; }
-  assert_actor_http_status "$id" "503" || { err "CA removed but upstream still reachable (503 expected)"; rm -f "$ctmf"; return 1; }
+  # 2. Remove CA, poll until envoy fails closed (503), with no restart.
+  kctl delete clustertrustbundle "$SAMPLE_CA_CTB" --ignore-not-found=true || { err "delete CA CTB failed"; return 1; }
+  ca_removed=1
+  detail "CA removed: polling for HTTP 503 (no envoy restart)"
+  probe_ca_until "503" "off" >/dev/null || { err "CA removed but upstream never reached 503 within ${CA_POLL_TIMEOUT}s"; return 1; }
   detail "CA removed: actor probe observed HTTP 503 (no envoy restart)"
-  # 3. Re-add CA, probe -> 200 again, no restart.
-  kctl apply -f "$ctmf" || { err "re-apply CA CTB failed"; rm -f "$ctmf"; return 1; }
-  agg3="ca-on2-$(date +%s)"
-  id="$(submit_ca_probe "$agg3")" || { rm -f "$ctmf"; return 1; }
-  assert_actor_http_status "$id" "200" || { err "CA re-added but upstream not reachable again"; rm -f "$ctmf"; return 1; }
+  # 3. Re-add CA, poll until reachable again (200), with no restart.
+  kctl apply -f "$ctmf" || { err "re-apply CA CTB failed"; return 1; }
+  ca_removed=0
+  detail "CA re-added: polling for HTTP 200 again"
+  probe_ca_until "200" "on2" >/dev/null || { err "CA re-added but upstream never reached 200 again within ${CA_POLL_TIMEOUT}s"; return 1; }
   detail "CA re-added: actor probe observed HTTP 200 (hot reload, no restart)"
+  trap - EXIT
   rm -f "$ctmf"
   record_evidence "ca_hot_reload" "200/503/200 toggle verified"
   record_evidence "ca_ctl" "$SAMPLE_CA_CTB"
@@ -1282,38 +1409,117 @@ step_cleanup() {
 }
 
 # --- rollback -----------------------------------------------------------------
+
+# resolve the original template name for rollback: --evidence-file first, then
+# --src-template override, else empty (callers degrade gracefully).
+resolve_original_template() {
+  local orig
+  orig="$(read_evidence original_template)"
+  if [[ -z "$orig" || "$orig" == "null" ]]; then orig="${SRC_TEMPLATE:-}"; fi
+  printf '%s' "$orig"
+}
+
+# shared: repoint runtime-1 back to its original template (suspend -> update
+# --template -> resume). The original template is never deleted. Idempotent.
+shared_template_rollback() {
+  local orig cur
+  orig="$(resolve_original_template)"
+  cur="$(detect_src_template 2>/dev/null || true)"
+  if [[ -z "$orig" || "$orig" == "null" ]]; then
+    if [[ -n "$cur" && "$cur" != "$NEW_TEMPLATE" ]]; then
+      detail "runtime-1 already on template '$cur' (no original recorded); no template restore needed"
+      return 0
+    fi
+    warn "no original template recorded (use --evidence-file from the apply run, or --src-template); leaving runtime-1 on '${cur:-unknown}'"
+    return 0
+  fi
+  if [[ -n "$cur" && "$cur" == "$orig" ]]; then
+    detail "runtime-1 already on original template '$orig' (idempotent)"
+    return 0
+  fi
+  detail "repointing runtime-1 back to original template '$orig' (suspend -> update -> resume)"
+  ate suspend actor runtime-1 -a "$RUNTIME_NS" || { err "suspend runtime-1 failed"; return 1; }
+  ate update actor runtime-1 -a "$RUNTIME_NS" --template "$orig" || { err "update actor --template $orig failed"; return 1; }
+  ate resume actor runtime-1 -a "$RUNTIME_NS" || { err "resume runtime-1 failed"; return 1; }
+  detail "runtime-1 restored to template '$orig' (original template not deleted)"
+}
+
+# dedicated: remove sample https egress rules from profiles.json and restore
+# adapterTemplates["pi-durable"] (and actorTemplate when recorded), then restart
+# the control plane. Idempotent: skips the patch when profiles.json is unchanged.
+dedicated_rollback() {
+  local profiles orig_pi orig_actor merged tmp_profiles tmp_patch frag before after
+  profiles="$(kctl -n "$CONTROL_NS" get cm control-plane-routing -o jsonpath='{.data.profiles\.json}')" || return 1
+  orig_pi="$(read_evidence original_pi_durable_template)"
+  [[ -z "$orig_pi" || "$orig_pi" == "null" ]] && orig_pi="${SRC_TEMPLATE:-}"
+  orig_actor="$(read_evidence original_actor_template)"
+  frag="$(<"$EGRESS_RULES_FILE")"
+  if [[ -n "$orig_pi" && "$orig_pi" != "null" ]]; then
+    merged="$(jq -S --argjson frag "$frag" --arg pi "$orig_pi" \
+      '.substrate.egressRules = ((.substrate.egressRules // []) | map(select((.https // null) == null
+          or (.https.hostnames[0] as $h
+              | ([ $frag[].https.hostnames[0] ] | index($h) | not)))))
+       | .substrate.adapterTemplates["pi-durable"] = $pi' <<<"$profiles")" || return 1
+  else
+    warn "no original pi-durable template recorded; restoring egress rules only (adapters left as-is)"
+    merged="$(jq -S --argjson frag "$frag" \
+      '.substrate.egressRules = ((.substrate.egressRules // []) | map(select((.https // null) == null
+          or (.https.hostnames[0] as $h
+              | ([ $frag[].https.hostnames[0] ] | index($h) | not)))))' <<<"$profiles")" || return 1
+  fi
+  if [[ -n "$orig_actor" && "$orig_actor" != "null" ]]; then
+    merged="$(jq -S --arg a "$orig_actor" '.substrate.actorTemplate = $a' <<<"$merged")" || return 1
+  fi
+  # Idempotency: skip the patch + restart when nothing changed.
+  before="$(jq -S -c '.' <<<"$profiles")"
+  after="$(jq -S -c '.' <<<"$merged")"
+  if jq -n --argjson a "$before" --argjson b "$after" '$a == $b' >/dev/null; then
+    info "profiles.json already matches rollback state (idempotent); nothing to do"
+    return 0
+  fi
+  tmp_profiles="$(mktemp)"; tmp_patch="$(mktemp)"
+  printf '%s' "$merged" > "$tmp_profiles"
+  jq -n --rawfile doc "$tmp_profiles" '{data: {"profiles.json": $doc}}' > "$tmp_patch" || { rm -f "$tmp_profiles" "$tmp_patch"; return 1; }
+  kctl -n "$CONTROL_NS" patch cm control-plane-routing --type=merge --patch-file="$tmp_patch" || { rm -f "$tmp_profiles" "$tmp_patch"; return 1; }
+  rm -f "$tmp_profiles" "$tmp_patch"
+  kctl -n "$CONTROL_NS" rollout restart deploy/control-plane-api deploy/control-plane-dispatcher deploy/control-plane-reconciler || return 1
+  info "profiles.json restored (sample egress rules removed, adapterTemplates.pi-durable restored); control-plane restarting"
+}
+
 do_rollback() {
   if ((DRY_RUN)); then
-    log "  [dry-run] rollback path=$EGRESS_PATH (shared: restore runtime-1 tlsPassthrough rules; dedicated: remove sample https profile rules + restart)"
+    case "$EGRESS_PATH" in
+      shared)
+        log "  [dry-run] rollback shared: remove sample https rules from runtime-1 EgressPolicy (keep all other rules) + repoint runtime-1 back to original template" ;;
+      dedicated)
+        log "  [dry-run] rollback dedicated: remove sample https rules from profiles.json + restore adapterTemplates[pi-durable]/actorTemplate + restart control-plane" ;;
+    esac
     return 0
   fi
   require_tools || return 1
   case "$EGRESS_PATH" in
     shared)
       require_ate || return 1
-      local live target tmpf uid version
+      local live target tmpf uid version live_rules target_rules
       live="$(ate get egress-policy runtime-1 -a "$RUNTIME_NS" -o json)" || { err "cannot read runtime-1 egress policy"; return 1; }
       uid="$(jq -r '.metadata.uid // empty' <<<"$live")"
       version="$(jq -r '.metadata.version // empty' <<<"$live")"
-      target="$(jq -n --argjson live "$live" '{metadata: ($live.metadata | {atespace, name, uid, version}), rules: [ $live.rules[] | select(.tlsPassthrough != null) ]}')" || return 1
-      tmpf="$(mktemp)"; printf '%s' "$target" > "$tmpf"
-      ate update egress-policy runtime-1 -a "$RUNTIME_NS" -f "$tmpf" || { rm -f "$tmpf"; return 1; }
-      rm -f "$tmpf"
-      info "runtime-1 egress policy restored to tlsPassthrough rules only"
+      [[ -n "$uid" && -n "$version" ]] || { err "runtime-1 egress policy lacks uid/version"; return 1; }
+      target="$(shared_egress_target "$live" rollback)" || { err "jq rollback merge failed"; return 1; }
+      live_rules="$(jq -c '.rules' <<<"$live")"
+      target_rules="$(jq -c '.rules' <<<"$target")"
+      if jq -n --argjson a "$live_rules" --argjson b "$target_rules" '$a == $b' >/dev/null; then
+        info "runtime-1 egress policy already has no sample https rules (idempotent)"
+      else
+        tmpf="$(mktemp)"; printf '%s' "$target" > "$tmpf"
+        ate update egress-policy runtime-1 -a "$RUNTIME_NS" -f "$tmpf" || { rm -f "$tmpf"; return 1; }
+        rm -f "$tmpf"
+        info "runtime-1 egress policy restored (sample https rules removed, all other rules kept)"
+      fi
+      shared_template_rollback || return 1
       ;;
     dedicated)
-      if ((DRY_RUN)); then log "  [dry-run] remove sample https rules from profiles.json + restart"; return 0; fi
-      local profiles merged tmp_profiles tmp_patch frag
-      profiles="$(kctl -n "$CONTROL_NS" get cm control-plane-routing -o jsonpath='{.data.profiles\.json}')" || return 1
-      frag="$(<"$EGRESS_RULES_FILE")"
-      merged="$(jq -S --argjson frag "$frag" '.substrate.egressRules = ((.substrate.egressRules // []) | map(select((.https // null) == null or ([ $frag[].https.hostnames[0] ] | index(.https.hostnames[0]) | not))))' <<<"$profiles")" || return 1
-      tmp_profiles="$(mktemp)"; tmp_patch="$(mktemp)"
-      printf '%s' "$merged" > "$tmp_profiles"
-      jq -n --rawfile doc "$tmp_profiles" '{data: {"profiles.json": $doc}}' > "$tmp_patch" || { rm -f "$tmp_profiles" "$tmp_patch"; return 1; }
-      kctl -n "$CONTROL_NS" patch cm control-plane-routing --type=merge --patch-file="$tmp_patch" || { rm -f "$tmp_profiles" "$tmp_patch"; return 1; }
-      rm -f "$tmp_profiles" "$tmp_patch"
-      kctl -n "$CONTROL_NS" rollout restart deploy/control-plane-api deploy/control-plane-dispatcher deploy/control-plane-reconciler || return 1
-      info "sample https rules removed from profiles.json; control-plane restarting"
+      dedicated_rollback || return 1
       ;;
     *) err "unknown --path $EGRESS_PATH"; return 1 ;;
   esac
@@ -1394,6 +1600,7 @@ while (($#)); do
     --new-template) NEW_TEMPLATE="$2"; shift 2 ;;
     --sample-ca-pem) SAMPLE_CA_PEM_FILE="$2"; shift 2 ;;
     --evidence-file) EVIDENCE_FILE="$2"; shift 2 ;;
+    --ca-poll-timeout) CA_POLL_TIMEOUT="$2"; shift 2 ;;
     --model-provider) MODEL_PROVIDER="$2"; shift 2 ;;
     --model-id) MODEL_ID="$2"; shift 2 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
@@ -1495,6 +1702,20 @@ main() {
     exit 1
   fi
 
+  # Count selected-step outcomes (steps explicitly --skip'ed have no result and
+  # are not counted as selected work).
+  local selected_total=0 passed_count=0 skipped_count=0 res
+  for name in "${STEP_NAMES[@]}"; do
+    [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
+    if ! step_in_selection "$name"; then continue; fi
+    selected_total=$((selected_total + 1))
+    res="${STEP_RESULTS[$name]}"
+    case "$res" in
+      PASS) passed_count=$((passed_count + 1)) ;;
+      SKIP) skipped_count=$((skipped_count + 1)) ;;
+    esac
+  done
+
   # Under --apply, a core acceptance check that is MANUAL/SKIP means the lab run
   # is not yet accepted.
   if ((APPLY)); then
@@ -1513,8 +1734,21 @@ main() {
     fi
   fi
 
-  info "all selected steps passed (SKIP/MANUAL steps, if any, need operator follow-up)"
-  exit 0
+  # Exit 5: no checks ran (all selected steps skipped, or nothing selected).
+  if (( selected_total == 0 || skipped_count == selected_total )); then
+    info "no checks were run (all selected steps skipped); nothing asserted"
+    exit 5
+  fi
+
+  # Exit 0 only when everything selected PASSed.
+  if (( passed_count == selected_total )); then
+    info "all selected steps passed"
+    exit 0
+  fi
+
+  # Otherwise some selected step was MANUAL (no hard failure): incomplete.
+  err "not all selected steps passed (manual follow-up required)"
+  exit 4
 }
 
 main "$@"
