@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One-shot, idempotent deployment for the Vela lab stack:
-#   preflight -> migration Job -> control-plane -> console -> gateway/TLS -> monitoring
+#   preflight -> postgres/redis StatefulSets + migration Job -> control-plane
+#   -> console -> gateway/TLS -> monitoring
 #
 # Safety properties:
 #   - Never creates/overwrites the operational Secrets `control-plane-secrets`,
@@ -64,7 +65,8 @@ Options (CLI overrides environment, environment overrides defaults):
                                 (default: ${TLS_CERT_DIR}; env TLS_CERT_DIR)
   --no-self-signed-tls          if Secret vela-tls is missing and DIR has no
                                 cert/key, fail instead of generating a self-signed cert
-  --skip-control-plane          skip control-plane base apply, migration Job and rollouts
+  --skip-control-plane          skip control-plane base apply (incl. postgres/redis
+                                StatefulSets), migration Job and app rollouts
                                 (also allows omitting --control-plane-image)
   --skip-migrate                skip the migration Job (still rolls control-plane)
   --skip-console                skip console deployment
@@ -80,8 +82,12 @@ Deployment order:
   1. Preflight: kubectl/context reachable; namespace, required Secrets
      (control-plane-secrets, pg-tls) and ConfigMap control-plane-routing exist.
   2. Control-plane base resources from control-plane.yaml (everything except
-     ConfigMap control-plane-routing, Secrets, and the four app Deployments).
-  3. Migration Job from migrate.yaml (control-plane-migrate-v11), image replaced
+     ConfigMap control-plane-routing, Secrets, and the four app Deployments),
+     including the postgres and redis StatefulSets and their volumeClaimTemplates.
+     Waits for statefulset/postgres and statefulset/redis rollouts before
+     migration. Refuses to apply over legacy postgres/redis Deployments (or
+     orphan postgres-data/redis-data PVCs) until migrated per the README.
+  3. Migration Job from migrate.yaml (control-plane-migrate-v12), image replaced
      with --control-plane-image; waits for completion and prints logs.
   4. Control-plane app Deployments (api/relay/dispatcher/reconciler) with
      --control-plane-image, then waits for rollout.
@@ -176,7 +182,7 @@ if (( RUN_CONTROL_PLANE == 1 )) && [[ -z "$CONTROL_PLANE_IMAGE" ]]; then
   die "--control-plane-image (or env CONTROL_PLANE_IMAGE) is required unless --skip-control-plane is given"
 fi
 
-# Resolve the migration Job name from the manifest (fallback to the v11 name).
+# Resolve the migration Job name from the manifest (fallback to the v12 name).
 JOB_NAME="$(awk '
   /^kind:[[:space:]]*Job[[:space:]]*$/ { in_job=1; next }
   in_job && /^[[:space:]]+name:[[:space:]]*/ {
@@ -185,7 +191,7 @@ JOB_NAME="$(awk '
     exit
   }
 ' "$MIGRATE_MANIFEST" 2>/dev/null || true)"
-[[ -n "$JOB_NAME" ]] || JOB_NAME="control-plane-migrate-v11"
+[[ -n "$JOB_NAME" ]] || JOB_NAME="control-plane-migrate-v12"
 
 require_manifest() {
   local f="$1"
@@ -208,8 +214,9 @@ kn() { kubectl --context "$CONTEXT" -n "$NAMESPACE" "$@"; }
 # Render a repository manifest with safe filtering and image overrides.
 # Usage: render_manifest <file> <base|apps|migrate|all> [image]
 #   base    - control-plane.yaml minus Secrets, ConfigMap control-plane-routing
-#             and the four control-plane app Deployments (keeps postgres/redis,
-#             control-plane-config, Services, PVCs, ServiceAccounts, NetworkPolicies)
+#             and the four control-plane app Deployments (keeps postgres/redis
+#             StatefulSets + volumeClaimTemplates, control-plane-config,
+#             Services, ServiceAccounts, NetworkPolicies)
 #   apps    - only control-plane-{api,relay,dispatcher,reconciler} Deployments,
 #             with all image lines replaced by [image]
 #   migrate - all docs (Job image replaced by [image], NetworkPolicies kept)
@@ -296,6 +303,7 @@ preflight() {
     if (( RUN_CONTROL_PLANE == 1 )); then
       echo "[dry-run] would check namespace ${NAMESPACE}, Secrets ${NAMESPACE}/{control-plane-secrets,pg-tls}, ConfigMap ${NAMESPACE}/control-plane-routing"
       echo "[dry-run] would NOT create or overwrite those Secrets/ConfigMap"
+      echo "[dry-run] would refuse legacy postgres/redis Deployments or orphan postgres-data/redis-data PVCs; migrate per control-plane/deploy/kubernetes/README.md"
     elif (( RUN_CONSOLE == 1 || RUN_GATEWAY == 1 )); then
       echo "[dry-run] would check namespace ${NAMESPACE} exists"
     fi
@@ -317,6 +325,22 @@ preflight() {
     done
     kn get configmap control-plane-routing >/dev/null 2>&1 \
       || die "ConfigMap '${NAMESPACE}/control-plane-routing' not found; initialize routing profiles/bootstrap first (see control-plane/deploy/kubernetes/README.md). The script will not overwrite existing control-plane-routing data."
+    # Legacy Deployments share the app=postgres/redis labels with the new
+    # StatefulSets and their standalone PVCs are not referenced by the new
+    # volumeClaimTemplates. Refuse instead of creating duplicate pods or
+    # silently starting from empty StatefulSet PVCs (data-postgres-0/redis-0).
+    local legacy
+    for legacy in postgres redis; do
+      if kn get deployment "$legacy" >/dev/null 2>&1; then
+        die "legacy Deployment '${NAMESPACE}/${legacy}' still exists; remove it and migrate to StatefulSet ${legacy} (pod ${legacy}-0, PVC data-${legacy}-0) per control-plane/deploy/kubernetes/README.md before running deploy-all.sh"
+      fi
+    done
+    if kn get pvc postgres-data >/dev/null 2>&1 && ! kn get statefulset postgres >/dev/null 2>&1; then
+      die "legacy PVC '${NAMESPACE}/postgres-data' exists without StatefulSet postgres; migrate/backup-restore to data-postgres-0 per control-plane/deploy/kubernetes/README.md before running deploy-all.sh"
+    fi
+    if kn get pvc redis-data >/dev/null 2>&1 && ! kn get statefulset redis >/dev/null 2>&1; then
+      die "legacy PVC '${NAMESPACE}/redis-data' exists without StatefulSet redis; migrate/backup-restore to data-redis-0 per control-plane/deploy/kubernetes/README.md before running deploy-all.sh"
+    fi
   fi
   log "preflight: ok"
 }
@@ -324,18 +348,18 @@ preflight() {
 control_plane_base() {
   log "control-plane: applying base resources from control-plane.yaml (routing ConfigMap, Secrets and app Deployments excluded)"
   if (( DRY_RUN == 1 )); then
-    echo "[dry-run] would run: render control-plane.yaml base | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
+    echo "[dry-run] would run: render control-plane.yaml base (incl. StatefulSets postgres/redis + volumeClaimTemplates) | kubectl --context ${CONTEXT} -n ${NAMESPACE} apply -f -"
     echo "[dry-run] would preserve existing ConfigMap ${NAMESPACE}/control-plane-routing and all Secrets"
     if (( RUN_MIGRATE == 1 )); then
-      echo "[dry-run] would wait for deployment/postgres and deployment/redis rollout before migration"
+      echo "[dry-run] would wait for statefulset/postgres and statefulset/redis rollout before migration"
     fi
     return 0
   fi
   render_manifest "$CONTROL_PLANE_MANIFEST" base "" | kn apply -f -
   if (( RUN_MIGRATE == 1 )); then
-    log "control-plane: waiting for postgres and redis before migration"
-    kn rollout status deployment/postgres --timeout="$TIMEOUT"
-    kn rollout status deployment/redis --timeout="$TIMEOUT"
+    log "control-plane: waiting for statefulset/postgres and statefulset/redis before migration"
+    kn rollout status statefulset/postgres --timeout="$TIMEOUT"
+    kn rollout status statefulset/redis --timeout="$TIMEOUT"
   fi
 }
 
@@ -488,6 +512,15 @@ print_summary() {
     imgs="$(kn get deployment "$dep" -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.image}{" "}{end}' 2>/dev/null || true)"
     printf '  %-32s %s\n' "$dep" "$imgs"
   done < <(kn get deployments -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+
+  echo
+  log "current statefulsets/images:"
+  local sts
+  while IFS= read -r sts; do
+    [[ -n "$sts" ]] || continue
+    imgs="$(kn get statefulset "$sts" -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.image}{" "}{end}' 2>/dev/null || true)"
+    printf '  %-32s %s\n' "$sts" "$imgs"
+  done < <(kn get statefulsets -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
 
   echo
   log "pods (${NAMESPACE} and vela-monitoring):"

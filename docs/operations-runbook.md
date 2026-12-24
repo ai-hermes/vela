@@ -10,7 +10,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `control-plane/deploy/kubernetes/control-plane.yaml` | 控制面（含收紧后的 9090 NetworkPolicy） |
+| `control-plane/deploy/kubernetes/control-plane.yaml` | 控制面（含 postgres/redis StatefulSet 与收紧后的 9090 NetworkPolicy） |
 | `control-plane/deploy/kubernetes/gateway.yaml` | nginx TLS 网关（无 Ingress Controller 时使用） |
 | `control-plane/deploy/kubernetes/ingress.yaml` | 可选 Ingress（有 ingress-nginx 时使用） |
 | `control-plane/deploy/kubernetes/monitoring.yaml` | 专用 Prometheus + 告警规则 + `vela-monitoring` |
@@ -133,11 +133,15 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 1. **Secret 前置**：`control-plane-secrets`、`pg-tls` 已存在（见
    `control-plane/deploy/kubernetes/README.md`）；生成本地 registry 镜像
    （见 §1.1）。
-2. **Control plane**：apply `control-plane.yaml`，执行迁移 Job
+2. **Control plane**：apply `control-plane.yaml`，等待
+   `statefulset/postgres`、`statefulset/redis` 就绪（稳定 Pod `postgres-0`/
+   `redis-0`，PVC 由 `volumeClaimTemplates` 生成 `data-postgres-0`/
+   `data-redis-0`），再执行迁移 Job
    `control-plane/deploy/kubernetes/migrate.yaml`（schema **v21**；manifest 中
-   Job 名当前仍为 `control-plane-migrate-v12`），确认 `postgres`、`redis`、
-   `control-plane-*` 就绪。迁移前需 runtime 侧已就绪且 `runtime-1` 为
-   `ACTOR_STATE_RUNNING`（见 §0，否则报 `actor health returned 404`）。
+   Job 名当前仍为 `control-plane-migrate-v12`），确认 `control-plane-*` 就绪。
+   迁移前需 runtime 侧已就绪且 `runtime-1` 为 `ACTOR_STATE_RUNNING`（见 §0，
+   否则报 `actor health returned 404`）。旧版 `Deployment postgres|redis` +
+   独立 PVC `postgres-data`/`redis-data` 的迁移见 §1.3。
 3. **Console**：apply console 清单（Deployment/Service console + 其
    NetworkPolicy + 镜像，由 console 分支/主 agent 提供），确认
    `kubectl -n vela-control-plane get svc console` 存在且 `console` pod
@@ -231,12 +235,17 @@ control-plane/deploy/scripts/deploy-all.sh \
 1. **Preflight**：检查 `kubectl`、context 可达、namespace；如部署 control-plane，
    检查 Secret `control-plane-secrets`、`pg-tls` 和 ConfigMap
    `control-plane-routing` 存在（缺失直接报错并提示按
-   `control-plane/deploy/kubernetes/README.md` 初始化）。
+   `control-plane/deploy/kubernetes/README.md` 初始化）；若仍存在旧版
+   `deployment/postgres|redis` 或没有对应 StatefulSet 的旧 PVC
+   `postgres-data`/`redis-data`，直接拒绝并提示按 §1.3/README 迁移，避免与
+   StatefulSet 重复调度或从空 PVC 启动。
 2. **Control-plane base**：apply `control-plane.yaml` 中安全的基础资源（Namespace、
-   ServiceAccount、PVC、postgres/redis、`control-plane-config`、Service、
-   NetworkPolicy）；**过滤掉 `control-plane-routing` ConfigMap、所有 Secret 以及
-   control-plane 应用 Deployment**，不会覆盖线上 routing profiles/bootstrap，也不会
-   触碰 `control-plane-secrets`/`pg-tls`。
+   ServiceAccount、StatefulSet `postgres`/`redis` 及其 `volumeClaimTemplates`、
+   `control-plane-config`、Service、NetworkPolicy），并等待
+   `statefulset/postgres`、`statefulset/redis` rollout 后再迁移；**过滤掉
+   `control-plane-routing` ConfigMap、所有 Secret 以及 control-plane 应用
+   Deployment**，不会覆盖线上 routing profiles/bootstrap，也不会触碰
+   `control-plane-secrets`/`pg-tls`。
 3. **Migration Job**：删除旧 Job 后从 `migrate.yaml` 渲染（镜像替换为
    `--control-plane-image`）并 apply `control-plane-migrate-v12`（当前 manifest
    中的 Job 名，schema v21），等待完成并打印日志；失败/超时会带日志尾部并
@@ -249,7 +258,7 @@ control-plane/deploy/scripts/deploy-all.sh \
    `gateway.yaml`（替换 gateway 镜像），等待 rollout。
 7. **Monitoring**：渲染并 apply `monitoring.yaml`（包含 `vela-monitoring` namespace；
    替换 Prometheus 镜像），等待 `deployment/prometheus` rollout。
-8. 打印 rollout 状态/当前镜像/pod 列表与下一步验证提示。
+8. 打印 rollout 状态/当前镜像（Deployment 与 StatefulSet）/pod 列表与下一步验证提示。
 
 Makefile（同样可从任意目录用 `-f control-plane/deploy/Makefile` 调用，
 建议 `cd control-plane/deploy` 后直接 `make <target>`）：
@@ -279,6 +288,53 @@ make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
 > （metrics/rate limit 等 env 来自模板）。不要直接对线上集群整文件
 > `kubectl apply -f control-plane.yaml`，否则会用模板 profiles/bootstrap 覆盖线上
 > routing 数据；如需修改 Profiles/bootstrap 请单独编辑/apply `control-plane-routing`。
+
+### 1.3 PostgreSQL / Redis StatefulSet 拓扑与旧 Deployment 迁移
+
+`control-plane.yaml` 中 PostgreSQL 与 Redis 为单副本 StatefulSet：
+
+| 工作负载 | Pod | 自动生成的 PVC | 大小/访问模式 | Service |
+| --- | --- | --- | --- | --- |
+| `statefulset/postgres` | `postgres-0` | `data-postgres-0` | 5Gi RWO | `svc/postgres:5432`（不变） |
+| `statefulset/redis` | `redis-0` | `data-redis-0` | 2Gi RWO | `svc/redis:6379`（不变） |
+
+- Service 名称/端口/selector 与 NetworkPolicy 的 `app: postgres`/`app: redis`
+  选择器均未变，应用连接串无需修改。
+- `updateStrategy: RollingUpdate`：单副本 RWO 下控制器会先终止旧 Pod 再创建
+  新 Pod（不会同时起两个写同一卷的 Pod），因此替换期间有短暂不可用；PVC
+  `data-postgres-0`/`data-redis-0` 保留并重新挂载，数据不丢失。升级镜像前先按
+  §4.1 备份 PostgreSQL；`serviceName`、`selector`、`podManagementPolicy`、
+  `volumeClaimTemplates` 为 StatefulSet 不可变字段，若需修改需
+  `kubectl delete statefulset <name> --cascade=orphan` 后重新 apply（保留 PVC），
+  详见 `control-plane/deploy/kubernetes/README.md`。
+- 验证命令：
+
+  ```bash
+  kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
+  kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/postgres
+  kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/redis
+  ```
+
+旧 lab 安装使用 `Deployment postgres|redis` + 独立 PVC `postgres-data`/
+`redis-data`。StatefulSet 的 `volumeClaimTemplates` 不能引用已有 PVC（新 Pod
+会创建空的 `data-postgres-0`/`data-redis-0`），且旧 Deployment 与新 StatefulSet
+selector 标签相同，不能并存。迁移步骤（详细命令见
+`control-plane/deploy/kubernetes/README.md` 对应章节）：
+
+1. `backup-postgres.sh` 备份并用 `restore-postgres.sh --drill` 校验；Redis 如需
+   保留 AOF/streams，先从旧 `redis-data` 卷复制 `/data`（否则空卷重建后由 PG
+   outbox 重新投递）。
+2. 将四个 control-plane Deployment 缩容到 0 并等待 Pod 退出。
+3. 删除旧 `deployment/postgres|redis` 以及（备份校验通过后）旧 PVC
+   `postgres-data`/`redis-data`；删除前确认存储类回收策略，必要时先导出数据。
+4. 运行 `deploy-all.sh` 创建 StatefulSet 并通过迁移 Job；随后再次缩容应用，
+   用 `restore-postgres.sh --live <dump> --yes` 恢复备份（脚本按
+   `app=postgres` 选中稳定 Pod `postgres-0`），恢复应用副本数并按需重跑迁移。
+5. 验证 `statefulset,pvc,pod` 及 `vela.schema_migrations` 版本。
+
+> 新装环境无需迁移：首次启动时 StatefulSet 会自动创建 `data-postgres-0` /
+> `data-redis-0`。`deploy-all.sh` 的 preflight 会拒绝未迁移的旧 Deployment/
+> 独立 PVC，防止静默从空卷启动。
 
 ---
 
@@ -581,8 +637,9 @@ control-plane/deploy/scripts/backup-postgres.sh
 - 文件权限 `600`（`umask 077`），输出路径、字节数、人类可读大小、sha256。
 - 保留最近 `--keep`（默认 7）份 `vela-*.dump`，按文件名 UTC 时间戳排序后
   清理更旧的备份。
-- 前置条件：kubectl 可访问目标 context、postgres pod Running、pod 内有
-  `pg_dump`/`pg_restore`；不修改线上数据库。
+- 前置条件：kubectl 可访问目标 context、postgres pod Running（StatefulSet
+  稳定 Pod `postgres-0`，脚本通过 `app=postgres` label 选中，无需修改参数）、
+  pod 内有 `pg_dump`/`pg_restore`；不修改线上数据库。
 
 建议在服务器用 cron/systemd timer 定期执行（示例，按实际路径调整）：
 
@@ -620,7 +677,7 @@ control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
 时刻相符（或可解释）；再次查询确认无残留临时库：
 
 ```bash
-kubectl --context kind-substrate -n vela-control-plane exec -c postgres deploy/postgres -- \
+kubectl --context kind-substrate -n vela-control-plane exec -c postgres pod/postgres-0 -- \
   psql -U vela -d postgres -Atc \
   "SELECT datname FROM pg_database WHERE datname LIKE 'vela_restore%';"
 # 期望输出为空
@@ -657,7 +714,7 @@ kubectl --context kind-substrate -n vela-control-plane exec -c postgres deploy/p
   库重命名为 `vela`。若第二次重命名失败会尝试把旧库改回 `vela`。
 - 旧库保留不自动删除：验证新库正常后手工删除：
   ```bash
-  kubectl --context kind-substrate -n vela-control-plane exec -c postgres deploy/postgres -- \
+  kubectl --context kind-substrate -n vela-control-plane exec -c postgres pod/postgres-0 -- \
     psql -U vela -d postgres -c 'DROP DATABASE "vela_pre_restore_<时间戳>";'
   ```
 - 恢复后按脚本提示把 4 个 Deployment 恢复到原副本数（lab：api=2、relay=1、

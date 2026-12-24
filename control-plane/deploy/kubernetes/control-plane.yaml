@@ -11,24 +11,19 @@ metadata:
   name: vela-control-plane
   namespace: vela-control-plane
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: postgres-data
-  namespace: vela-control-plane
-spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests:
-      storage: 5Gi
----
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: postgres
   namespace: vela-control-plane
 spec:
+  serviceName: postgres
   replicas: 1
+  # Single-replica RWO: RollingUpdate replaces postgres-0 in place (the old pod
+  # terminates before the new one starts, so expect brief downtime) and reuses
+  # the existing data-postgres-0 PVC created by volumeClaimTemplates.
+  updateStrategy:
+    type: RollingUpdate
   selector:
     matchLabels:
       app: postgres
@@ -107,9 +102,16 @@ spec:
             defaultMode: 384
         - name: tls
           emptyDir: {}
-        - name: data
-          persistentVolumeClaim:
-            claimName: postgres-data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app: postgres
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi
 ---
 apiVersion: v1
 kind: Service
@@ -124,24 +126,19 @@ spec:
       port: 5432
       targetPort: postgres
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: redis-data
-  namespace: vela-control-plane
-spec:
-  accessModes: [ReadWriteOnce]
-  resources:
-    requests:
-      storage: 2Gi
----
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: redis
   namespace: vela-control-plane
 spec:
+  serviceName: redis
   replicas: 1
+  # Single-replica RWO: RollingUpdate replaces redis-0 in place (brief
+  # downtime; old pod exits before the new one starts) and reuses
+  # data-redis-0.
+  updateStrategy:
+    type: RollingUpdate
   selector:
     matchLabels:
       app: redis
@@ -175,10 +172,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: redis-data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app: redis
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
 ---
 apiVersion: v1
 kind: Service

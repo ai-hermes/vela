@@ -100,7 +100,134 @@ Full host/kind/Substrate/registry commands are in
 - `control-plane-relay`: 1 replica, PostgreSQL outbox → Redis
 - `control-plane-dispatcher`: 2 replicas in one Redis consumer group
 - `control-plane-reconciler`: 1 replica, per-binding Actor results → PG
-- `postgres` and `redis`: 1 replica each, dedicated PVCs
+- `postgres` and `redis`: 1 replica each as `StatefulSet`s (`serviceName`
+  `postgres`/`redis`, stable pods `postgres-0`/`redis-0`) with
+  `volumeClaimTemplates` (`data`, 5Gi/2Gi RWO → PVCs `data-postgres-0`/
+  `data-redis-0`). The `postgres`/`redis` Services, selectors and
+  NetworkPolicies are unchanged.
+
+## PostgreSQL/Redis StatefulSets and legacy migration
+
+`control-plane.yaml` declares `StatefulSet postgres` and `StatefulSet redis`
+with `replicas: 1`, `serviceName` matching their Service, and
+`volumeClaimTemplates` named `data`:
+
+| Workload | Pod | PVC (generated) | Size / access |
+| --- | --- | --- | --- |
+| `StatefulSet/postgres` | `postgres-0` | `data-postgres-0` | 5Gi RWO |
+| `StatefulSet/redis` | `redis-0` | `data-redis-0` | 2Gi RWO |
+
+Verify topology and data claims:
+
+```bash
+kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
+# rollout status (both should be "successfully rolled out")
+kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/postgres
+kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/redis
+```
+
+Update semantics: both StatefulSets use `updateStrategy: RollingUpdate`.
+Because there is a single replica with an RWO volume, the controller terminates
+`postgres-0`/`redis-0` before recreating it with the updated pod template (no
+surge of a second writer); expect brief downtime during pod replacement and
+plan upgrades/backups accordingly. The PVCs `data-postgres-0`/`data-redis-0`
+are retained and reattached unchanged across pod restarts/rollouts, so data is
+preserved; do not delete the PVCs to "reset" a workload unless you intend to
+lose data. Always take a PostgreSQL backup (`backup-postgres.sh`) before
+upgrading images or modifying the StatefulSets.
+
+Immutable StatefulSet fields: `serviceName`, `selector`, `podManagementPolicy`
+and `volumeClaimTemplates` cannot be patched after creation. To change the pod
+template fields that Kubernetes rejects in-place, delete the StatefulSet with
+`--cascade=orphan`, re-apply the manifest, then delete the old pod so it is
+recreated by the new StatefulSet while keeping the same PVC:
+
+```bash
+kubectl --context kind-substrate -n vela-control-plane delete statefulset postgres --cascade=orphan
+kubectl --context kind-substrate -n vela-control-plane apply -f control-plane/deploy/kubernetes/control-plane.yaml
+kubectl --context kind-substrate -n vela-control-plane delete pod postgres-0
+```
+
+(Do not use the wholesale `apply -f control-plane.yaml` on a live cluster
+without preserving `control-plane-routing`; use `deploy-all.sh` or apply only
+the StatefulSet document.) To change `volumeClaimTemplates`, delete the
+StatefulSet with `--cascade=orphan`, keep the existing PVC if its size/spec is
+still desired, delete and re-apply the StatefulSet only after backing up data,
+or create a new StatefulSet/claim and migrate the data.
+
+### Migrating a lab install from legacy Deployments/PVCs
+
+Older lab manifests created `Deployment postgres` + standalone
+`PersistentVolumeClaim postgres-data` and `Deployment redis` + standalone
+`PersistentVolumeClaim redis-data`. They must not coexist with the new
+StatefulSets:
+
+- The StatefulSets select the same `app: postgres` / `app: redis` labels, so
+  applying the new manifest beside the old Deployments would run two pods
+  selecting the same Service/label set.
+- StatefulSet `volumeClaimTemplates` cannot reference an existing PVC by name.
+  The new pods would bind newly created, empty `data-postgres-0`/
+  `data-redis-0` PVCs instead of the old `postgres-data`/`redis-data` volumes.
+- `deploy-all.sh` preflight fails if legacy `deployment/postgres|redis` still
+  exist, or if legacy `postgres-data`/`redis-data` PVCs remain without their
+  StatefulSet; it never deletes volumes automatically.
+
+One-time migration (PostgreSQL backup/restore; reversible via dump):
+
+1. Take and validate a fresh PostgreSQL backup, and optionally preserve Redis:
+   ```bash
+   control-plane/deploy/scripts/backup-postgres.sh
+   DUMP=$(ls -1t /root/workspace/vela-deploy/backup/vela-*.dump | head -1)
+   control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
+   ```
+   Redis stores transient streams/AOF state; if you need to preserve it, copy
+   `/data` off the old `redis-data` PVC (for example with a temporary helper
+   pod mounting the old PVC, or `kubectl cp` from the old pod if `tar` exists)
+   before deleting the PVC, and copy it into `data-redis-0` afterwards;
+   otherwise the new empty Redis volume is recreated and the PostgreSQL outbox
+   relay re-propagates pending work.
+2. Stop control-plane writers and wait for their pods to terminate:
+   ```bash
+   kubectl --context kind-substrate -n vela-control-plane scale deployment \
+     control-plane-api control-plane-relay control-plane-dispatcher control-plane-reconciler --replicas=0
+   kubectl --context kind-substrate -n vela-control-plane wait --for=delete pod \
+     -l app=vela-control-plane --timeout=120s
+   ```
+3. Delete the legacy Deployments. Delete the old standalone PVCs only after the
+   backup/drill succeeded (they are not reused by the StatefulSet; keeping them
+   blocks `deploy-all.sh` preflight):
+   ```bash
+   kubectl --context kind-substrate -n vela-control-plane delete deployment postgres redis
+   kubectl --context kind-substrate -n vela-control-plane delete pvc postgres-data redis-data
+   ```
+   If you want to keep the old PVs for forensics, verify the storage class
+   `reclaimPolicy` and copy data out first; deleting the old PVC may delete the
+   underlying local-path volume.
+4. Deploy the new topology and restore the dump:
+   ```bash
+   control-plane/deploy/scripts/deploy-all.sh --control-plane-image <image>
+   # Wait for statefulset/postgres + statefulset/redis (deploy-all.sh does this
+   # before the migration Job). Then stop writers again and restore the dump:
+   kubectl --context kind-substrate -n vela-control-plane scale deployment \
+     control-plane-api control-plane-relay control-plane-dispatcher control-plane-reconciler --replicas=0
+   kubectl --context kind-substrate -n vela-control-plane wait --for=delete pod \
+     -l app=vela-control-plane --timeout=120s
+   control-plane/deploy/scripts/restore-postgres.sh --live "$DUMP" --yes
+   # Scale the four app Deployments back to their lab replicas (api=2, relay=1,
+   # dispatcher=2, reconciler=1); run the migration Job again if the dump
+   # schema is older than the binary expects.
+   ```
+   `backup-postgres.sh`/`restore-postgres.sh` select the postgres pod by
+   `app=postgres`, so they work unchanged with the stable pod name `postgres-0`.
+5. Verify data and stable identity:
+   ```bash
+   kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
+   kubectl --context kind-substrate -n vela-control-plane exec pod/postgres-0 -c postgres -- \
+     psql -U vela -d vela -Atc 'SELECT max(version) FROM vela.schema_migrations;'
+   ```
+
+Fresh installs need no migration: the StatefulSets create
+`data-postgres-0`/`data-redis-0` automatically on first start.
 
 Control-plane components use a non-root, read-only-root image. They **do not
 migrate on startup**: the schema must already be at the version the binary
@@ -296,7 +423,8 @@ initialized cluster (it would overwrite live routing data).
    this Actor; if it is absent migration fails with
    `actor health returned 404`.
 2. Provision namespace `vela-control-plane` (label
-   `ate.dev/api-access: "true"`), dedicated PG/Redis, `pg-tls` (separate
+   `ate.dev/api-access: "true"`), StatefulSets `postgres`/`redis` (`postgres-0`/
+   `redis-0`, PVCs `data-postgres-0`/`data-redis-0`), `pg-tls` (separate
    namespace-scoped cert), Secrets `control-plane-secrets` (`pg-password`,
    `database-url`, `actor-token`, `admin-token`), and ConfigMap
    `control-plane-routing` (`profiles.json` + `bootstrap.json`, created
@@ -595,11 +723,15 @@ Deployment order:
    control-plane, requires Secrets `control-plane-secrets` and `pg-tls` and
    ConfigMap `control-plane-routing` (fail with instructions if missing).
 2. **Control-plane base**: applies the safe parts of `control-plane.yaml`
-   (Namespace, ServiceAccount, PVCs, postgres/redis, `control-plane-config`,
-   Services, NetworkPolicies). The script filters out ConfigMap
-   `control-plane-routing`, every `Secret`, and the four control-plane app
-   Deployments before apply. Existing `control-plane-config` is applied from the
-   repo template (metrics/rate-limit env).
+   (Namespace, ServiceAccount, `StatefulSet/postgres` + `StatefulSet/redis` with
+   their `volumeClaimTemplates`, `control-plane-config`, Services,
+   NetworkPolicies), then waits for `statefulset/postgres` and
+   `statefulset/redis` rollouts before migration. The script filters out
+   ConfigMap `control-plane-routing`, every `Secret`, and the four control-plane
+   app Deployments before apply. Existing `control-plane-config` is applied from
+   the repo template (metrics/rate-limit env). Preflight refuses legacy
+   `deployment/postgres|redis` or orphan `postgres-data`/`redis-data` PVCs
+   (see the StatefulSet migration section above).
 3. **Migration Job** (`migrate.yaml`, currently named
    `control-plane-migrate-v12`; schema v21): old Job is deleted, the manifest
    is rendered with `--control-plane-image`, applied, and waited on with logs
@@ -618,7 +750,8 @@ Deployment order:
 7. **Monitoring** (`monitoring.yaml`): applies the dedicated `vela-monitoring`
    stack (manifest includes its own namespace) with `--prometheus-image`, waits
    for `deployment/prometheus`.
-8. Prints rollout summary, current images, pods and next verification steps.
+8. Prints rollout summary, current images (Deployments and StatefulSets), pods
+   and next verification steps.
 
 There is no HPA in the lab manifests: control-plane replica counts are fixed
 (api=2, relay=1, dispatcher=2, reconciler=1), rollouts are awaited with
@@ -632,8 +765,21 @@ Safety invariants:
 - `control-plane-secrets` and `pg-tls` are never created or modified by the
   script (preflight only checks they exist).
 - `vela-tls` is reused if present; it is created only when missing.
+- Legacy PostgreSQL/Redis Deployments or orphan standalone PVCs cause preflight
+  to fail with migration instructions instead of starting from empty
+  StatefulSet claims.
 - `--dry-run` does not call kubectl or modify the cluster.
 - All steps are idempotent; re-running with the same images is safe.
+- StatefulSet upgrades keep `data-postgres-0`/`data-redis-0`; with one replica
+  each, pod replacement causes brief PostgreSQL/Redis downtime.
+
+Verification after a deploy:
+
+```bash
+kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
+kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/postgres
+kubectl --context kind-substrate -n vela-control-plane rollout status statefulset/redis
+```
 
 Makefile wrapper (`control-plane/deploy/Makefile`, works from any directory
 with `-f control-plane/deploy/Makefile`):
@@ -665,8 +811,8 @@ manually for registry blob GC):
 | --- | --- |
 | `deploy-all.sh` | One-shot idempotent deployment (preflight → migration → control-plane → console → gateway/TLS → monitoring; `--dry-run`, skip flags, image/context overrides) |
 | `gen-self-signed-cert.sh` | Generate `tls.crt`/`tls.key` + print `vela-tls` Secret apply command (OUT_DIR defaults to `/root/workspace/vela-deploy/secrets/tls`) |
-| `backup-postgres.sh` | `pg_dump -Fc` from the postgres pod to `/root/workspace/vela-deploy/backup/vela-<UTC>.dump` (binary-safe, `pg_restore --list` validated, chmod 600, `--keep 7` retention, `--dry-run`) |
-| `restore-postgres.sh` | `--drill <dump>` restores into a temp DB, runs schema/agents/requests sanity checks and drops it (never touches live `vela`); `--live <dump> --yes` is gated and staggers via a staging DB with old DB preserved as `vela_pre_restore_*` |
+| `backup-postgres.sh` | `pg_dump -Fc` from the `postgres-0` StatefulSet pod (selected by label `app=postgres`) to `/root/workspace/vela-deploy/backup/vela-<UTC>.dump` (binary-safe, `pg_restore --list` validated, chmod 600, `--keep 7` retention, `--dry-run`) |
+| `restore-postgres.sh` | `--drill <dump>` restores into a temp DB, runs schema/agents/requests sanity checks and drops it (never touches live `vela`); `--live <dump> --yes` is gated and staggers via a staging DB with old DB preserved as `vela_pre_restore_*`; selects `postgres-0` by label `app=postgres` |
 | `gc-registry.sh` | Registry tag cleanup on `http://localhost:5001` for `vela/vela-control-plane` & `vela/vela-runtime`; default dry-run, requires `--keep <repo:tag>` or `--keep-latest`, `--apply` to delete manifests; prints manual blob GC commands |
 | `rotate-admin-token.sh` | Generate 64-char hex admin token; default dry-run prints length/SHA-256 fingerprint only; `--apply` patches Secret `control-plane-secrets` `admin-token`, restarts `deployment/control-plane-api`, optional `--print`/`--verify` |
 
