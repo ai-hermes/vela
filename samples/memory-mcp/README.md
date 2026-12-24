@@ -165,7 +165,7 @@ See `.env.example`. All configuration is env-based (Q21-6).
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `MEMORY_LISTEN_ADDR` | `:8080` | HTTP listen address (use `:443` when serving TLS). |
+| `MEMORY_LISTEN_ADDR` | `:8080` | Listen address. For TLS, use an unprivileged port such as `:8443` (the Kubernetes manifest uses `:8443`; the Service maps port 443 → targetPort `https`). `:443` only works when the process has permission to bind privileged ports. |
 | `MEMORY_TLS_CERT` | _empty_ | Optional path to a PEM TLS certificate file; must be set together with `MEMORY_TLS_KEY`. |
 | `MEMORY_TLS_KEY` | _empty_ | Optional path to the PEM private key file; must be set together with `MEMORY_TLS_CERT`. When both are set the service serves HTTPS; when both are empty it serves plaintext HTTP. A missing pair or invalid cert/key fails startup. |
 | `MEMORY_OIDC_ISSUER` | required | OIDC issuer URL used for discovery/JWKS and exact `iss` check. |
@@ -272,9 +272,11 @@ design; the probe is logged and skipped for them). Use a disposable database.
   `control-plane-admin-token`, `database-url` (for example via
   `kubectl -n vela-runtime create secret generic memory-mcp-secrets --from-literal=...`),
   and a `memory-mcp-tls` TLS secret (`kubectl -n vela-runtime create secret tls
-  memory-mcp-tls --cert=tls.crt --key=tls.key`). The container serves HTTPS on
-  port 443 (needs `NET_BIND_SERVICE`, included in the manifest) with the cert/key
-  mounted read-only at `/etc/memory-mcp/tls`.
+  memory-mcp-tls --cert=tls.crt --key=tls.key`). The non-root container listens
+  for HTTPS on unprivileged port `8443` (no `NET_BIND_SERVICE` capability needed;
+  works on containerd 1.x and 2.x); the Service exposes port `443` with
+  `targetPort: https` (container port 8443), and the NetworkPolicy allows Pod
+  port 8443. The cert/key are mounted read-only at `/etc/memory-mcp/tls`.
 - `deploy/egress-policy-example.yaml` is an illustrative Substrate `https` egress
   rule fragment using `replaceHeaders` + `actorJwt` with `audiences:
   [vela-memory]`. Confirm field names against the final control-plane profile
@@ -284,8 +286,9 @@ design; the probe is logged and skipped for them). Use a disposable database.
 The service expects to be reached through the egress gateway (TLS interception /
 gateway CA / `replaceHeaders`), so the Actor only ever sends
 `Authorization: Bearer vela-placeholder`. The gateway terminates TLS in front of
-the Actor and re-originates HTTPS to this service at `:443` (see the
-`https` egress rule and the Q22-4 upstream-CA note for private CAs). Plaintext
+the Actor and re-originates HTTPS to this service's Service port `:443` (mapped
+to the container's `:8443`; see the `https` egress rule and the Q22-4
+upstream-CA note for private CAs). Plaintext
 HTTP local dev (no `MEMORY_TLS_CERT`/`MEMORY_TLS_KEY`) is for local smoke runs
 only; a deployed service serves TLS. Do not expose the service to Actors without
 the gateway injecting the Actor JWT unless direct clients present valid JWTs.

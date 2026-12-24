@@ -14,7 +14,7 @@ metadata:
   name: memory-mcp-config
   namespace: vela-runtime
 data:
-  MEMORY_LISTEN_ADDR: ":443"
+  MEMORY_LISTEN_ADDR: ":8443"
   # Paths to the files mounted from the memory-mcp-tls Secret (see Deployment).
   MEMORY_TLS_CERT: "/etc/memory-mcp/tls/tls.crt"
   MEMORY_TLS_KEY: "/etc/memory-mcp/tls/tls.key"
@@ -88,7 +88,7 @@ spec:
                   key: database-url
           ports:
             - name: https
-              containerPort: 443
+              containerPort: 8443
           volumeMounts:
             - name: tls
               mountPath: /etc/memory-mcp/tls
@@ -123,8 +123,6 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              # Binding :443 as a non-root user requires NET_BIND_SERVICE.
-              add: ["NET_BIND_SERVICE"]
       volumes:
         # TLS serving certificate/key (paths set via MEMORY_TLS_CERT/KEY in the
         # ConfigMap). Create: kubectl -n vela-runtime create secret tls
@@ -144,6 +142,8 @@ spec:
   selector:
     app.kubernetes.io/name: memory-mcp
   ports:
+    # Service stays on 443; the non-root container listens on 8443 so no
+    # NET_BIND_SERVICE capability or unprivileged-port sysctl is required.
     - name: https
       port: 443
       targetPort: https
@@ -170,4 +170,4 @@ spec:
               kubernetes.io/metadata.name: vela-control-plane
       ports:
         - protocol: TCP
-          port: 443
+          port: 8443

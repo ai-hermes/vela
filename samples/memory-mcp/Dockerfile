@@ -10,5 +10,5 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/memory-
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/memory-mcp /memory-mcp
 USER nonroot:nonroot
-EXPOSE 443
+EXPOSE 8443
 ENTRYPOINT ["/memory-mcp"]
