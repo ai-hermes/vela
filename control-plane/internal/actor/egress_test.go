@@ -165,6 +165,51 @@ func TestValidateEgressRulesRejectsMalformed(t *testing.T) {
 			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.AdditionalParameters = []FormEntry{{Key: "audience", Value: "x"}}
 			return []EgressRule{rule}
 		}(), "reserved"},
+		{"tokenExchange IP literal url", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.TokenUrl = "https://10.0.0.1/token"
+			return []EgressRule{rule}
+		}(), "tokenUrl"},
+		{"tokenExchange IPv6 literal url", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.TokenUrl = "https://[2001:db8::1]/token"
+			return []EgressRule{rule}
+		}(), "tokenUrl"},
+		{"actorJwt duplicate audiences", func() []EgressRule {
+			rule := validHttpsActorJwtRule()
+			rule.Https.Effects.ReplaceHeaders[0].ActorJwt.Audiences = []string{"vela-memory", "vela-memory"}
+			return []EgressRule{rule}
+		}(), "duplicate audience"},
+		{"tokenExchange duplicate audiences", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.Audiences = []string{"provider:docs", "provider:docs"}
+			return []EgressRule{rule}
+		}(), "duplicate audience"},
+		{"tokenExchange duplicate resource", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.Resources = []string{"urn:example:r", "urn:example:r"}
+			return []EgressRule{rule}
+		}(), "duplicate resource"},
+		{"tokenExchange duplicate scope", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.Scopes = []string{"read", "read"}
+			return []EgressRule{rule}
+		}(), "duplicate scope"},
+		{"additionalParameters empty key", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.AdditionalParameters = []FormEntry{{Key: "", Value: "v"}}
+			return []EgressRule{rule}
+		}(), "key is empty"},
+		{"additionalParameters empty value", func() []EgressRule {
+			rule := validHttpsTokenExchangeRule()
+			rule.Https.Effects.ReplaceHeaders[0].TokenExchange.AdditionalParameters = []FormEntry{{Key: "tenant", Value: ""}}
+			return []EgressRule{rule}
+		}(), "value is empty"},
+		{"https prefix control character", func() []EgressRule {
+			rule := validHttpsActorJwtRule()
+			rule.Https.Effects.ReplaceHeaders[0].Prefix = "Bearer \x01"
+			return []EgressRule{rule}
+		}(), "prefix"},
 		{"tlsPassthrough empty hostnames", []EgressRule{{TlsPassthrough: &TlsPassthroughRule{Ports: EgressPorts{Numbers: []int32{443}}}}}, "hostnames"},
 		{"tlsPassthrough empty ports", []EgressRule{{TlsPassthrough: &TlsPassthroughRule{Hostnames: []string{"a.example.com"}}}}, "ports.numbers"},
 	}

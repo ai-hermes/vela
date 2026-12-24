@@ -9,11 +9,13 @@ background see `docs/reference-samples.md` §6 (Q22-4).
 They are re-applied the same way after every Substrate upgrade, because
 `ate-setup deploy` may overwrite the Deployment and ConfigMaps.
 
-> The Deployment/container/ConfigMap names below (`atenet-egress`, the `envoy`
-> container, `sds-egress-upstream-validation`) were re-verified by the 5.4a PoC
-> on Substrate v1.1.0 via `kubectl-ate`/`kubectl`. Confirm them against your
-> install before applying (`kubectl -n ate-system get deploy,configmap`); the
-> patch commands are idempotent but must target the real resource names.
+> Resource names below were confirmed against Substrate v1.1.0 on vela-01:
+> the Deployment is `atenet-egress` (with an `envoy` container); the upstream
+> validation SDS config is the **key `sds-egress-upstream-validation.yaml`
+> inside ConfigMap `atenet-egress`** (mounted into the envoy container under
+> `/etc/envoy`), not a standalone ConfigMap. Confirm them against your install
+> before applying (`kubectl -n ate-system get deploy,configmap`); the patch
+> commands are idempotent but must target the real resource names.
 
 ## 0. Prerequisites
 
@@ -34,100 +36,97 @@ file. Create one ClusterTrustBundle per source, all with
 deleting a labelled ClusterTrustBundle — envoy's file SDS hot-reloads without a
 restart.
 
+The lab cluster only enables `certificates.k8s.io/v1beta1`, and `trustBundle`
+is literal PEM text (not base64). Because `signerName` is set, each object name
+must start with the signer name's `/` replaced by `:` plus a trailing `:`
+(e.g. `vela.dev:egress-upstream:...`).
+
 Generate the system-roots bundle from the Debian node's CA bundle (or another
-trusted `ca-certificates.crt`, e.g. extracted from the envoy image):
+trusted `ca-certificates.crt`) and apply it as an inline PEM block:
 
 ```bash
-SYSTEM_ROOTS=$(awk 'BEGIN {n=0} /BEGIN CERTIFICATE/ {n=1} n {print} /END CERTIFICATE/ {n=0}' \
-  /etc/ssl/certs/ca-certificates.crt | base64 -w0)
+sed 's/^/    /' /etc/ssl/certs/ca-certificates.crt > /tmp/system-roots.pem
 kubectl --context kind-substrate apply -f - <<EOF
-apiVersion: certificates.k8s.io/v1alpha1
+apiVersion: certificates.k8s.io/v1beta1
 kind: ClusterTrustBundle
 metadata:
-  name: atenet-egress-upstream-system-roots
+  name: vela.dev:egress-upstream:system-roots
+  labels:
+    vela.dev/egress-upstream: "true"
 spec:
   signerName: vela.dev/egress-upstream
-  trustBundle: ${SYSTEM_ROOTS}
+  trustBundle: |
+$(cat /tmp/system-roots.pem)
 EOF
-kubectl --context kind-substrate label clustertrustbundle \
-  atenet-egress-upstream-system-roots vela.dev/egress-upstream=true --overwrite
 ```
 
 For each private CA (PEM, one or more certificates):
 
 ```bash
+sed 's/^/    /' sample-service-ca.pem > /tmp/sample-ca.pem
 kubectl --context kind-substrate apply -f - <<EOF
-apiVersion: certificates.k8s.io/v1alpha1
+apiVersion: certificates.k8s.io/v1beta1
 kind: ClusterTrustBundle
 metadata:
-  name: atenet-egress-upstream-sample-ca
+  name: vela.dev:egress-upstream:sample-ca
   labels:
     vela.dev/egress-upstream: "true"
 spec:
   signerName: vela.dev/egress-upstream
-  trustBundle: $(base64 -w0 < sample-service-ca.pem)
+  trustBundle: |
+$(cat /tmp/sample-ca.pem)
 EOF
 ```
 
-Reference copies of both objects, with clearly-marked placeholders, are in
-[`cluster-trust-bundles.yaml`](./cluster-trust-bundles.yaml).
+Reference copies of all objects, with clearly-marked placeholders, are in
+[`cluster-trust-bundles.yaml`](./cluster-trust-bundles.yaml). You may instead
+edit that file (replace each placeholder with the raw PEM block, indented under
+the existing `trustBundle: |`) and run
+`kubectl --context kind-substrate apply -f cluster-trust-bundles.yaml`.
 
 ## 2. Project the merged bundle into the envoy container
 
 Add a projected volume to `atenet-egress` that merges every labelled bundle
-into a single PEM file, and mount it into the `envoy` container:
+into a single PEM file, and mount it into the `envoy` container. Apply the
+strategic-merge fragment in [`patch-atenet-egress.yaml`](./patch-atenet-egress.yaml)
+with `kubectl patch` (a fragment must not be applied with `kubectl apply`):
 
 ```bash
 kubectl --context kind-substrate -n ate-system patch deployment atenet-egress \
-  --type=strategic -p "$(cat <<'EOF'
-spec:
-  template:
-    spec:
-      containers:
-      - name: envoy
-        volumeMounts:
-        - name: egress-upstream-ca
-          mountPath: /run/egress-upstream-ca
-          readOnly: true
-      volumes:
-      - name: egress-upstream-ca
-        projected:
-          defaultMode: 0444
-          sources:
-          - clusterTrustBundle:
-              signerName: vela.dev/egress-upstream
-              labelSelector:
-                matchLabels:
-                  vela.dev/egress-upstream: "true"
-              path: ca-bundle.crt
-EOF
-)"
+  --type=strategic \
+  --patch-file=runtime/deploy/substrate/egress-upstream-ca/patch-atenet-egress.yaml
 ```
 
-The merged file is `/run/egress-upstream-ca/ca-bundle.crt`. See
-[`patch-atenet-egress.yaml`](./patch-atenet-egress.yaml) for the same patch as
-a file.
+(Or inline the same patch with `--patch "$(cat <<'EOF' ... EOF)"` as shown in
+the file's header.) The merged file is
+`/run/egress-upstream-ca/ca-bundle.crt`.
 
 ## 3. Point the upstream-validation SDS at the merged file
 
-Set `trusted_ca` in the `sds-egress-upstream-validation.yaml` ConfigMap key to
-the projected path. ConfigMap data is an opaque string, so edit the whole
-document (merge patch replaces the key):
+The SDS config lives in the **`sds-egress-upstream-validation.yaml` key of
+ConfigMap `atenet-egress`** (mounted at `/etc/envoy`). Edit that single key and
+write it back with a merge patch containing only that key, so the other keys
+and their values (e.g. `envoy.yaml`) are preserved:
 
 ```bash
-kubectl --context kind-substrate -n ate-system get configmap \
-  sds-egress-upstream-validation -o jsonpath='{.data.sds-egress-upstream-validation\.yaml}' \
+kubectl --context kind-substrate -n ate-system get cm atenet-egress \
+  -o jsonpath='{.data.sds-egress-upstream-validation\.yaml}' \
   > /tmp/sds-egress-upstream-validation.yaml
-# In /tmp/sds-egress-upstream-validation.yaml set, for the upstream trust source:
+# In /tmp/sds-egress-upstream-validation.yaml set, for the upstream trust
+# source:
 #     trusted_ca:
 #       filename: /run/egress-upstream-ca/ca-bundle.crt
 # (or the equivalent path field for the CA source in your Substrate version).
-kubectl --context kind-substrate -n ate-system create configmap \
-  sds-egress-upstream-validation \
-  --from-file=sds-egress-upstream-validation.yaml=/tmp/sds-egress-upstream-validation.yaml \
-  --dry-run=client -o yaml | \
-  kubectl --context kind-substrate -n ate-system apply -f -
+jq -n --rawfile doc /tmp/sds-egress-upstream-validation.yaml \
+  '{data: {"sds-egress-upstream-validation.yaml": $doc}}' \
+  > /tmp/sds-merge-patch.json
+kubectl --context kind-substrate -n ate-system patch configmap atenet-egress \
+  --type=merge --patch-file=/tmp/sds-merge-patch.json
 ```
+
+If `jq` is unavailable, build the same merge patch by hand (only the
+`data.sds-egress-upstream-validation.yaml` key) and pass it to
+`kubectl patch configmap atenet-egress --type=merge --patch-file=...`.
 
 Verify with:
 
@@ -137,36 +136,44 @@ kubectl --context kind-substrate -n ate-system rollout status deployment/atenet-
 
 ## 4. Token-endpoint CA (private-CA obo-proxy)
 
-If the obo-proxy token exchange endpoint presents a private CA, Substrate
-reserves the optional volume `atenet-token-exchange-ca`. Project it by name
-(the ext-proc sidecar reads it once at startup):
+If the obo-proxy token exchange endpoint presents a private CA, Substrate's
+`atenet-egress` Deployment already mounts the optional
+`clusterTrustBundle` projection named `atenet-token-exchange-ca` (path
+`ca.crt`). **No extra volume or patch is needed** — just create (or later
+rotate) that one named ClusterTrustBundle, then restart `atenet-egress` so the
+ext-proc sidecar re-reads it at startup. Because the bundle is selected by
+exact name (not `signerName`), it must **not** set `spec.signerName`:
 
 ```bash
+sed 's/^/    /' obo-proxy-ca.pem > /tmp/obo-proxy-ca.pem
 kubectl --context kind-substrate apply -f - <<EOF
-apiVersion: certificates.k8s.io/v1alpha1
+apiVersion: certificates.k8s.io/v1beta1
 kind: ClusterTrustBundle
 metadata:
   name: atenet-token-exchange-ca
 spec:
-  signerName: vela.dev/token-exchange
-  trustBundle: $(base64 -w0 < obo-proxy-ca.pem)
+  trustBundle: |
+$(cat /tmp/obo-proxy-ca.pem)
 EOF
+
+kubectl --context kind-substrate -n ate-system rollout restart deployment/atenet-egress
+kubectl --context kind-substrate -n ate-system rollout status deployment/atenet-egress
 ```
 
-Create or rotate this bundle before the `atenet-egress` Deployment is applied,
-then restart `atenet-egress` so ext-proc re-reads it at startup:
+Restart `atenet-egress` again after every rotate of this bundle.
+
+## 5. Reapplying after a Substrate upgrade
+
+`ate-setup deploy` may recreate the `atenet-egress` Deployment and its
+ConfigMaps. After every Substrate upgrade, re-run steps 2 and 3 (the
+ClusterTrustBundles from steps 1 and 4 are cluster-scoped and persist, so they
+do not need re-creation unless the upgrade removed them), then restart
+`atenet-egress`:
 
 ```bash
 kubectl --context kind-substrate -n ate-system rollout restart deployment/atenet-egress
 kubectl --context kind-substrate -n ate-system rollout status deployment/atenet-egress
 ```
-
-## 5. Reapplying after a Substrate upgrade
-
-`ate-setup deploy` may recreate the `atenet-egress` Deployment and its
-ConfigMaps. After every Substrate upgrade, re-run steps 2–4 (the
-ClusterTrustBundles from step 1 persist and do not need re-creation unless the
-upgrade removed them).
 
 ## Verification
 

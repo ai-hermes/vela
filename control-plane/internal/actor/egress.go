@@ -3,6 +3,7 @@ package actor
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -142,7 +143,7 @@ func validateCredentialHeader(header CredentialHeader) error {
 	if !validHTTPHeaderName(header.Header) {
 		return fmt.Errorf("invalid header name %q", header.Header)
 	}
-	if strings.ContainsAny(header.Prefix, "\r\n\x00") {
+	if !validHTTPHeaderValue(header.Prefix) {
 		return errors.New("prefix contains invalid characters")
 	}
 	switch {
@@ -164,6 +165,7 @@ func validateActorJwtSource(source *ActorJwtSource) error {
 	if len(source.Audiences) > 16 {
 		return errors.New("too many audiences (max 16)")
 	}
+	seen := make(map[string]bool, len(source.Audiences))
 	for i, audience := range source.Audiences {
 		if audience == "" {
 			return fmt.Errorf("audiences[%d] is empty", i)
@@ -171,6 +173,10 @@ func validateActorJwtSource(source *ActorJwtSource) error {
 		if len(audience) > 512 {
 			return fmt.Errorf("audiences[%d] is too long (max 512)", i)
 		}
+		if seen[audience] {
+			return fmt.Errorf("duplicate audience %q", audience)
+		}
+		seen[audience] = true
 	}
 	if source.ExpirationSeconds < 300 || source.ExpirationSeconds > 3600 {
 		return fmt.Errorf("expirationSeconds must be between 300 and 3600, got %d", source.ExpirationSeconds)
@@ -191,6 +197,7 @@ func validateTokenExchange(exchange *TokenExchangeSource) error {
 	if len(exchange.Audiences) > 16 {
 		return errors.New("too many audiences (max 16)")
 	}
+	seenAudiences := make(map[string]bool, len(exchange.Audiences))
 	for i, audience := range exchange.Audiences {
 		if audience == "" {
 			return fmt.Errorf("audiences[%d] is empty", i)
@@ -198,22 +205,36 @@ func validateTokenExchange(exchange *TokenExchangeSource) error {
 		if len(audience) > 512 {
 			return fmt.Errorf("audiences[%d] is too long (max 512)", i)
 		}
+		if seenAudiences[audience] {
+			return fmt.Errorf("duplicate audience %q", audience)
+		}
+		seenAudiences[audience] = true
 	}
 	if len(exchange.Resources) > 16 {
 		return errors.New("too many resources (max 16)")
 	}
+	seenResources := make(map[string]bool, len(exchange.Resources))
 	for i, resource := range exchange.Resources {
 		if !validAbsoluteURI(resource) {
 			return fmt.Errorf("resources[%d] %q is not an absolute URI without a fragment", i, resource)
 		}
+		if seenResources[resource] {
+			return fmt.Errorf("duplicate resource %q", resource)
+		}
+		seenResources[resource] = true
 	}
 	if len(exchange.Scopes) > 16 {
 		return errors.New("too many scopes (max 16)")
 	}
+	seenScopes := make(map[string]bool, len(exchange.Scopes))
 	for i, scope := range exchange.Scopes {
 		if !validScopeToken(scope) {
 			return fmt.Errorf("scopes[%d] %q contains invalid characters", i, scope)
 		}
+		if seenScopes[scope] {
+			return fmt.Errorf("duplicate scope %q", scope)
+		}
+		seenScopes[scope] = true
 	}
 	if len(exchange.RequestedTokenType) > 512 {
 		return errors.New("requestedTokenType is too long (max 512)")
@@ -222,8 +243,14 @@ func validateTokenExchange(exchange *TokenExchangeSource) error {
 		return errors.New("too many additionalParameters (max 16)")
 	}
 	for i, param := range exchange.AdditionalParameters {
-		if param.Key == "" || len(param.Key) > 128 {
-			return fmt.Errorf("additionalParameters[%d] has an invalid key", i)
+		if param.Key == "" {
+			return fmt.Errorf("additionalParameters[%d] key is empty", i)
+		}
+		if len(param.Key) > 128 {
+			return fmt.Errorf("additionalParameters[%d] key is too long (max 128)", i)
+		}
+		if param.Value == "" {
+			return fmt.Errorf("additionalParameters[%d] value is empty", i)
 		}
 		if len(param.Value) > 2048 {
 			return fmt.Errorf("additionalParameters[%d] value is too long (max 2048)", i)
@@ -242,6 +269,15 @@ func validTokenURL(raw string) bool {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Hostname() == "" ||
 		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	// The proto requires a DNS hostname: reject IP literals and any host that
+	// is not a valid RFC 1034/1123 name. URL hosts are case-insensitive, so
+	// lowercase before matching.
+	if net.ParseIP(parsed.Hostname()) != nil {
+		return false
+	}
+	if !exactHostname.MatchString(strings.ToLower(parsed.Hostname())) {
 		return false
 	}
 	return true
@@ -271,6 +307,17 @@ func validScopeToken(scope string) bool {
 		case c >= 0x23 && c <= 0x5B:
 		case c >= 0x5D && c <= 0x7E:
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHTTPHeaderValue rejects bytes that are invalid in an HTTP header field
+// value (RFC 7230): control characters below 0x20 and DEL (0x7f).
+func validHTTPHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c < 0x20 || c == 0x7f {
 			return false
 		}
 	}

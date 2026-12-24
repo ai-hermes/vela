@@ -4,12 +4,16 @@
 # `vela.dev/egress-upstream=true` with signerName `vela.dev/egress-upstream`
 # into a single PEM file, and mounts it into the envoy container. Apply with:
 #
-#   kubectl --context kind-substrate -n ate-system apply -f \
-#     runtime/deploy/substrate/egress-upstream-ca/patch-atenet-egress.yaml
+#   kubectl --context kind-substrate -n ate-system patch deployment atenet-egress \
+#     --type=strategic \
+#     --patch-file=runtime/deploy/substrate/egress-upstream-ca/patch-atenet-egress.yaml
 #
-# `kubectl apply` performs a three-way strategic-merge by field ownership, so
-# re-applying is idempotent. Verify the container is actually named `envoy` in
-# your Substrate release before applying (see README.md).
+# This file is a strategic-merge *fragment* (no selector, image, or the other
+# containers/volumes), so it MUST be applied with `kubectl patch --type
+# strategic`, never `kubectl apply` (apply can prune the containers/volumes
+# absent from the fragment on later three-way merges). Re-patching is
+# idempotent. Verify the container is actually named `envoy` in your Substrate
+# release before applying (see README.md).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
