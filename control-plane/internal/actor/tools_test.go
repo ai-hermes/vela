@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,6 +91,7 @@ func TestClientToolCallsMapsUnavailable(t *testing.T) {
 		{"server_error", http.StatusInternalServerError, `{"error":"boom"}`},
 		{"bad_gateway", http.StatusBadGateway, `{}`},
 		{"invalid_json", http.StatusOK, `not-json`},
+		{"trailing_value", http.StatusOK, `{"tools":[]} null`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -194,5 +196,94 @@ func TestClientReadyWithoutWakePreservesHarnessConflict(t *testing.T) {
 
 	if err := client.ReadyWithoutWake(context.Background()); !errors.Is(err, ErrHarnessConflict) {
 		t.Fatalf("error = %v, want ErrHarnessConflict", err)
+	}
+}
+
+func nearMaxToolCallRecord(t *testing.T) json.RawMessage {
+	t.Helper()
+	record := ToolCallRecord{
+		CallID: "call-000", Name: "read_file", Kind: "model", Status: "done",
+		Arguments: json.RawMessage(`{"path":"` + strings.Repeat("a", 8150) + `"}`),
+		Output:    json.RawMessage(`[{"type":"text","text":"` + strings.Repeat("b", 24500) + `"}]`),
+		Details:   json.RawMessage(`{"note":"` + strings.Repeat("c", 24500) + `"}`),
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := string(raw[:len(raw)-1]) + `,"structuredOutput":{"value":"`
+	suffix := `"}}`
+	padding := (64 << 10) - len(prefix) - len(suffix)
+	if padding < 0 || padding > 8<<10 {
+		t.Fatalf("structured output padding = %d, want a valid non-negative budget", padding)
+	}
+	recordBytes := json.RawMessage(prefix + strings.Repeat("d", padding) + suffix)
+	if len(recordBytes) != 64<<10 {
+		t.Fatalf("record bytes = %d, want %d", len(recordBytes), 64<<10)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(recordBytes, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for field, budget := range map[string]int{
+		"arguments": 8 << 10, "output": 24 << 10, "details": 24 << 10, "structuredOutput": 8 << 10,
+	} {
+		if len(fields[field]) > budget {
+			t.Fatalf("%s bytes = %d, want <= %d", field, len(fields[field]), budget)
+		}
+	}
+	return recordBytes
+}
+
+func TestClientToolCallsAcceptsNearMaximumValidPage(t *testing.T) {
+	record := string(nearMaxToolCallRecord(t))
+	var body strings.Builder
+	body.WriteString(`{"tools":[`)
+	for index := 0; index < 200; index++ {
+		if index > 0 {
+			body.WriteByte(',')
+		}
+		body.WriteString(strings.Replace(record, "call-000", fmt.Sprintf("call-%03d", index), 1))
+	}
+	body.WriteString(`],"nextCursor":null}`)
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body.String()))
+	})
+
+	page, err := client.ToolCalls(context.Background(), 7, 200, "")
+	if err != nil {
+		t.Fatalf("valid maximum page rejected: %v", err)
+	}
+	if len(page.Tools) != 200 || page.Tools[199].CallID != "call-199" {
+		t.Fatalf("page records = %d, last call = %q", len(page.Tools), page.Tools[len(page.Tools)-1].CallID)
+	}
+}
+
+func TestClientToolCallsRejectsPageOverLimitSpecificBudget(t *testing.T) {
+	body := `{"tools":[` + string(nearMaxToolCallRecord(t)) + `],"nextCursor":null}` +
+		strings.Repeat(" ", 64<<10)
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	})
+
+	_, err := client.ToolCalls(context.Background(), 7, 1, "")
+	if !errors.Is(err, ErrToolHistoryUnavailable) || !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("oversized page error = %v, want unavailable response-too-large", err)
+	}
+}
+
+func TestClientToolCallsRejectsInvalidLimitBeforeRequest(t *testing.T) {
+	requests := 0
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	for _, limit := range []int{0, -1, 201} {
+		if _, err := client.ToolCalls(context.Background(), 7, limit, ""); !errors.Is(err, ErrToolHistoryUnavailable) {
+			t.Fatalf("limit %d error = %v, want ErrToolHistoryUnavailable", limit, err)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("invalid limits sent %d runtime requests", requests)
 	}
 }

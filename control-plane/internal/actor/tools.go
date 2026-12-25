@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+)
+
+const (
+	maxToolCallPageLimit         = 200
+	maxToolCallRecordBytes       = 64 << 10
+	maxToolCallPageEnvelopeBytes = 64 << 10
 )
 
 // ErrToolHistoryNotFound means the Actor answered, but does not know the
@@ -78,6 +83,9 @@ type ToolCallRecord struct {
 // mapped to ErrToolHistoryUnavailable so callers can return 503 without
 // inspecting status codes.
 func (c *Client) ToolCalls(ctx context.Context, submissionID int64, limit int, cursor string) (ToolCallPage, error) {
+	if limit < 1 || limit > maxToolCallPageLimit {
+		return ToolCallPage{}, fmt.Errorf("%w: limit must be between 1 and %d", ErrToolHistoryUnavailable, maxToolCallPageLimit)
+	}
 	query := url.Values{}
 	query.Set("limit", strconv.Itoa(limit))
 	if cursor != "" {
@@ -100,8 +108,16 @@ func (c *Client) ToolCalls(ctx context.Context, submissionID int64, limit int, c
 	if response.StatusCode/100 != 2 {
 		return ToolCallPage{}, fmt.Errorf("%w: actor tools returned %d", ErrToolHistoryUnavailable, response.StatusCode)
 	}
+	// Each valid record may occupy 64 KiB. Budget for the requested page plus
+	// bounded JSON envelope and cursor overhead instead of the smaller default
+	// used by single-submission responses.
+	pageBytes := int64(limit)*maxToolCallRecordBytes + maxToolCallPageEnvelopeBytes
+	raw, err := readResponseBody(response.Body, pageBytes)
+	if err != nil {
+		return ToolCallPage{}, fmt.Errorf("%w: read tool history: %w", ErrToolHistoryUnavailable, err)
+	}
 	var page ToolCallPage
-	if err := json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&page); err != nil {
+	if err := json.Unmarshal(raw, &page); err != nil {
 		return ToolCallPage{}, fmt.Errorf("%w: decode tool history: %v", ErrToolHistoryUnavailable, err)
 	}
 	return page, nil
