@@ -45,6 +45,7 @@ class RecordingSSLContext:
 class HandlerTimeoutTests(unittest.TestCase):
     def test_tls_handshake_timeout_is_applied_before_wrap(self) -> None:
         request, peer = socket.socketpair()
+        self.addCleanup(request.close)
         self.addCleanup(peer.close)
         ctx = RecordingSSLContext()
 
@@ -52,15 +53,16 @@ class HandlerTimeoutTests(unittest.TestCase):
             patch.object(proxy, "TLS_HANDSHAKE_TIMEOUT", 0.03),
             patch.object(proxy.ssl, "SSLContext", return_value=ctx),
         ):
-            proxy.Handler(request, ("127.0.0.1", 0), None).handle()
+            proxy.Handler(request, ("127.0.0.1", 0), None)
 
         self.assertEqual(ctx.handshake_timeout, 0.03)
-        request.close()
 
     def test_recv_timeout_bounds_idle_connections(self) -> None:
         request, client_peer = socket.socketpair()
-        upstream, upstream_peer = socket.socketpair()
+        self.addCleanup(request.close)
         self.addCleanup(client_peer.close)
+        upstream, upstream_peer = socket.socketpair()
+        self.addCleanup(upstream.close)
         self.addCleanup(upstream_peer.close)
         tls = RecordingSocket(request)
         upstream_sock = RecordingSocket(upstream)
@@ -81,7 +83,7 @@ class HandlerTimeoutTests(unittest.TestCase):
             patch.object(proxy.ssl, "SSLContext", return_value=ctx),
             patch.object(proxy.socket, "create_connection", side_effect=fake_create_connection),
         ):
-            proxy.Handler(request, ("127.0.0.1", 0), None).handle()
+            proxy.Handler(request, ("127.0.0.1", 0), None)
         elapsed = time.monotonic() - started
 
         self.assertEqual(ctx.handshake_timeout, 0.03)
