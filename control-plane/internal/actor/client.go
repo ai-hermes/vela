@@ -433,8 +433,15 @@ type Health struct {
 // plane negotiates on. harness is the frozen adapter label ("pi-durable" or
 // "openai-agents").
 type Capabilities struct {
-	ProtocolVersion string `json:"protocolVersion"`
-	Harness         string `json:"harness"`
+	ProtocolVersion string               `json:"protocolVersion"`
+	Harness         string               `json:"harness"`
+	Features        CapabilitiesFeatures `json:"features"`
+}
+
+// CapabilitiesFeatures is the optional v2 feature set. Absent fields decode
+// to false, which is the protocol's "unsupported" value.
+type CapabilitiesFeatures struct {
+	Artifacts bool `json:"artifacts"`
 }
 
 // Capabilities reads the Actor's static /capabilities document. It never wakes
