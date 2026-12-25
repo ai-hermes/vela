@@ -164,11 +164,16 @@ CREATE INDEX artifacts_agent_expiry
   二者不可混用。
 - 下载、metadata、删除沿用 `/v1/artifacts/:id`、`/download-url`、`DELETE`；列表
   `GET /v1/artifacts` 增加可选过滤 `source=agent|upload` 与 `requestId=<uuid>`。
-- 过期后 `GET /v1/artifacts/:id` 与下载返回 `410 {"error":"artifact has expired"}`（与 5.3 一致）。
+  `GET /v1/requests/:id` 的实时 `producedArtifacts` 与 Agent artifact 列表在维护任务把行转为
+  `deleting`/`deleted` 之前，就排除 `expiresAt` 已过的导入行。
+- 过期后 `GET /v1/artifacts/:id` 与下载返回 `410 {"error":"artifact has expired"}`（与 5.3 一致），
+  即使维护任务已把该行转为 `deleting`/`deleted` 也保持 410。TTL 之前完成的租户 `DELETE` 保持
+  deleted 行的 404 语义。
 - 终态 SSE `event: request` 帧携带 `producedArtifacts`；回调 `request.completed` 载荷同样携带。
   二者使用结算事务内固化的快照（`vela.request_produced_artifacts`），后续 artifact 删除或过期不会
-  改写已入 outbox 或已重放的事件数据。`GET /v1/requests/:id` 的 `producedArtifacts` 仍按实时行
-  可见性返回（排除 `deleting`/`deleted`）。回调载荷受 48 KiB 编码上限约束（数据库列上限 64 KiB），
+  改写已入 outbox 或已重放的事件数据。结算时已经过期的导入行不进入快照、父结果、回调或 SSE；
+  结算后才过期的行保留在不可变快照中。`GET /v1/requests/:id` 的 `producedArtifacts` 仍按实时行
+  可见性返回（排除 `deleting`/`deleted` 与 `expiresAt` 已过的行）。回调载荷受 48 KiB 编码上限约束（数据库列上限 64 KiB），
   超限时按既有策略丢弃可选的 `producedArtifacts`（快照仍保留供 SSE 重放）。
 
 ## 7. 子调用

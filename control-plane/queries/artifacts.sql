@@ -49,6 +49,7 @@ SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
 FROM vela.artifacts
 WHERE tenant_id = $1
   AND state NOT IN ('deleting', 'deleted')
+  AND (source <> 'agent' OR expires_at IS NULL OR expires_at > clock_timestamp())
   AND ($2::text = '' OR source = $2::text)
   AND ($3::uuid IS NULL OR request_id = $3::uuid)
   AND (created_at, id) < (
@@ -65,6 +66,7 @@ SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
 FROM vela.artifacts
 WHERE tenant_id = $1 AND request_id = $2 AND source = 'agent'
   AND state NOT IN ('deleting', 'deleted')
+  AND (expires_at IS NULL OR expires_at > clock_timestamp())
 ORDER BY created_at ASC, id ASC;
 
 -- name: ExpirePendingArtifacts :execrows

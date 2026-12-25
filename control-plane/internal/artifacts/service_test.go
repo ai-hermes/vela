@@ -28,10 +28,14 @@ type fakeArtifactStore struct {
 	failAfterFinalize    error
 	failAfterUpdate      error
 	failCompensateLock   error
+	now                  func() time.Time
 }
 
 func newFakeArtifactStore() *fakeArtifactStore {
-	return &fakeArtifactStore{items: make(map[uuid.UUID]domain.Artifact)}
+	return &fakeArtifactStore{
+		items: make(map[uuid.UUID]domain.Artifact),
+		now:   func() time.Time { return time.Now() },
+	}
 }
 
 func (s *fakeArtifactStore) CreateArtifact(_ context.Context, artifact domain.Artifact) (domain.Artifact, error) {
@@ -53,6 +57,10 @@ func (s *fakeArtifactStore) ListArtifacts(_ context.Context, tenantID string, fi
 	for i := len(s.order) - 1; i >= 0; i-- {
 		artifact := s.items[s.order[i]]
 		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
+			continue
+		}
+		if artifact.Source == domain.ArtifactSourceAgent && artifact.ExpiresAt != nil &&
+			!s.now().Before(*artifact.ExpiresAt) {
 			continue
 		}
 		if filter.Source != "" && artifact.Source != filter.Source {
@@ -146,7 +154,8 @@ func (s *fakeArtifactStore) ListRequestArtifacts(_ context.Context, tenantID str
 		artifact := s.items[id]
 		if artifact.TenantID == tenantID && artifact.Source == domain.ArtifactSourceAgent &&
 			artifact.RequestID != nil && *artifact.RequestID == requestID &&
-			artifact.State != domain.ArtifactStateDeleting && artifact.State != domain.ArtifactStateDeleted {
+			artifact.State != domain.ArtifactStateDeleting && artifact.State != domain.ArtifactStateDeleted &&
+			(artifact.ExpiresAt == nil || s.now().Before(*artifact.ExpiresAt)) {
 			result = append(result, artifact)
 		}
 	}
@@ -335,6 +344,7 @@ func newTestService(t *testing.T, now func() time.Time) (*Service, *fakeArtifact
 		now = func() time.Time { return time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) }
 	}
 	store := newFakeArtifactStore()
+	store.now = now
 	blobs := NewMemoryBlobStore()
 	return &Service{
 		Store: store, Blobs: blobs, Keys: ring,
@@ -879,6 +889,7 @@ func newAgentImportService(t *testing.T, ttl time.Duration) (*Service, *fakeArti
 	store := newFakeArtifactStore()
 	blobs := NewMemoryBlobStore()
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
 	service := &Service{
 		Store: store, Blobs: blobs, MaxBytes: 1024, Now: func() time.Time { return now },
 		AgentArtifactTTL: ttl,

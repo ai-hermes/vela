@@ -4,6 +4,7 @@ import { getArtifactDownloadURL } from '../api/client';
 import type { ProducedArtifact } from '../api/types';
 import {
   artifactDisplayName,
+  artifactExpired,
   formatArtifactSize,
   isArtifactDownloadable,
   resolveArtifactDownloadURL,
@@ -53,6 +54,7 @@ export function ProducedArtifactsPanel({ artifacts }: { artifacts: ProducedArtif
         <ul className="divide-y rounded-md border">
           {artifacts.map((item) => {
             const name = artifactDisplayName(item);
+            const expired = artifactExpired(item);
             return (
               <li
                 key={item.artifact.id}
@@ -67,8 +69,8 @@ export function ProducedArtifactsPanel({ artifacts }: { artifacts: ProducedArtif
                       <span className="rounded bg-muted px-1.5 py-0.5">{item.artifact.mediaType}</span>
                     )}
                     <span>{formatArtifactSize(item.artifact.size)}</span>
-                    <Badge variant={item.artifact.state === 'uploaded' ? 'secondary' : 'outline'}>
-                      {item.artifact.state}
+                    <Badge variant={item.artifact.state === 'uploaded' && !expired ? 'secondary' : 'outline'}>
+                      {expired ? '已过期' : item.artifact.state}
                     </Badge>
                     {item.artifact.expiresAt && (
                       <span>过期时间：{formatTimestamp(item.artifact.expiresAt)}</span>
@@ -80,7 +82,7 @@ export function ProducedArtifactsPanel({ artifacts }: { artifacts: ProducedArtif
                   size="sm"
                   variant="outline"
                   onClick={() => void onDownload(item)}
-                  disabled={!isArtifactDownloadable(item) || downloadingId !== null}
+                  disabled={expired || !isArtifactDownloadable(item) || downloadingId !== null}
                 >
                   {downloadingId === item.artifact.id ? (
                     <Loader2 className="h-4 w-4 animate-spin" />

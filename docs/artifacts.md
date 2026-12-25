@@ -231,9 +231,10 @@ reject pending/expired artifacts.
 - `GET /v1/artifacts` uses the shared keyset pagination convention:
   `limit=1..100` (default 20), opaque `cursor`, response
   `{"items":[{"artifact":Artifact,"ref":ArtifactRef}],"nextCursor":string|null}`;
-  newest first; deleted/deleting artifacts excluded. Optional `source` is
-  `agent` or `upload`; optional `requestId` is a UUID and selects that request's
-  imports. Invalid filter values →
+  newest first; deleted/deleting artifacts excluded. Agent imports whose
+  control-plane `expiresAt` has passed are also excluded, even before maintenance
+  moves them to `deleting`. Optional `source` is `agent` or `upload`; optional
+  `requestId` is a UUID and selects that request's imports. Invalid filter values →
   `400 {"error":"invalid query"}`.
 - `DELETE /v1/artifacts/:id` marks the row `deleting` (safe state, tracked),
   removes the stored object, then finalizes the row `deleted` with `deletedAt`.
@@ -258,10 +259,13 @@ expired ─────────delete────────▶ deleting �
 
 Agent imports whose control-plane `expiresAt` has passed return
 `410 {"error":"artifact has expired"}` from metadata and download endpoints.
-Bounded maintenance moves due imported rows to `deleting` and reuses the same
-object-delete retry path as tenant deletion. `CONTROL_AGENT_ARTIFACT_TTL`
-defaults to `720h`; zero disables expiry. This cleanup never targets runtime
-private artifact storage.
+The 410 remains authoritative after bounded maintenance moves the row to
+`deleting` or `deleted`. A tenant `DELETE` that completes before the TTL keeps
+the deleted-row `404` semantics; deletion requested at or after the TTL answers
+410 because expiry is already authoritative. Bounded maintenance moves due
+imported rows to `deleting` and reuses the same object-delete retry path as
+tenant deletion. `CONTROL_AGENT_ARTIFACT_TTL` defaults to `720h`; zero disables
+expiry. This cleanup never targets runtime private artifact storage.
 
 Expiry is driven by the service clock (one injected clock threaded through
 signing, service checks and store writes; tests inject it). Metadata reads do

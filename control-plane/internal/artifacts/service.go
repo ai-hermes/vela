@@ -587,12 +587,31 @@ func (s *Service) getWithExpiry(ctx context.Context, tenantID string, id uuid.UU
 		artifact = expired
 	}
 	// Agent imports are removed by maintenance, but reads must already answer
-	// 410 once their control-plane TTL has passed (agent-artifacts.md §6).
-	if artifact.Source == "agent" && artifact.State == domain.ArtifactStateUploaded &&
-		artifact.ExpiresAt != nil && !now.Before(*artifact.ExpiresAt) {
+	// 410 once their control-plane TTL has passed (agent-artifacts.md §6),
+	// including rows the TTL sweeper has already moved to deleting/deleted.
+	if agentArtifactExpired(artifact, now) {
 		return domain.Artifact{}, domain.ErrArtifactExpired
 	}
 	return artifact, nil
+}
+
+// agentArtifactExpired reports whether an Agent import has passed its
+// control-plane TTL. A tenant DELETE that completed before the TTL keeps the
+// deleted-row 404 semantics. TTL cleanup, and deletion requested at or after
+// the TTL, answer 410 because expiry is already authoritative.
+func agentArtifactExpired(artifact domain.Artifact, now time.Time) bool {
+	if artifact.Source != domain.ArtifactSourceAgent || artifact.ExpiresAt == nil ||
+		now.Before(*artifact.ExpiresAt) {
+		return false
+	}
+	switch artifact.State {
+	case domain.ArtifactStateDeleted:
+		return artifact.DeletedAt == nil || !artifact.DeletedAt.Before(*artifact.ExpiresAt)
+	case domain.ArtifactStateDeleting:
+		return !artifact.UpdatedAt.Before(*artifact.ExpiresAt)
+	default:
+		return true
+	}
 }
 
 // Get returns tenant-scoped artifact metadata. Deleted/deleting artifacts are

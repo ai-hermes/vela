@@ -705,8 +705,8 @@ semantics or runtime-private file retention.
 | Method / path | Auth | Behavior |
 | --- | --- | --- |
 | `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create pending artifact + `{artifact, ref}` + presigned upload URL (`201`) |
-| `GET /v1/artifacts?limit=&cursor=&source=&requestId=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`); optional `source=agent\|upload` and `requestId=<uuid>` filters; invalid values `400 invalid query` |
-| `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted) |
+| `GET /v1/artifacts?limit=&cursor=&source=&requestId=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`); optional `source=agent\|upload` and `requestId=<uuid>` filters; Agent imports whose `expiresAt` has passed are excluded before maintenance; invalid values `400 invalid query` |
+| `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted; `410` for an Agent import past its TTL, including after TTL cleanup) |
 | `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | `deleting` state + object removal + finalize `deleted` (`204`, idempotent) |
 | `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue presigned download URL (`200`) |
 | `PUT /v1/artifacts/upload/:token` | HMAC token | Presigned upload (one-shot, bounded, digest/size verified), returns `{artifact, ref}` |
@@ -757,8 +757,12 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   `deleting`/`deleted`; deleted metadata rows are retained.
 - Agent imports expire after `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`; zero
   disables expiry). Metadata and download endpoints return `410` once the
-  control-plane deadline passes. Bounded maintenance reuses the existing
-  `deleting` retry path and never deletes runtime-private files.
+  control-plane deadline passes, including after bounded maintenance has moved
+  the row to `deleting` or `deleted`. A tenant `DELETE` completed before the TTL
+  keeps the deleted-row `404` semantics. Live request detail and Agent artifact
+  lists exclude already-expired rows before maintenance transitions them.
+  Bounded maintenance reuses the existing `deleting` retry path and never
+  deletes runtime-private files.
 - Expiry uses one injected service clock threaded through signing, service
   checks and store writes. Reads do not run tenant-wide UPDATEs: `GET`/download
   lazily expire only the specific due artifact, list expires only due pending

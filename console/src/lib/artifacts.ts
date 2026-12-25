@@ -40,7 +40,14 @@ export function artifactDisplayName(item: ProducedArtifact): string {
   return item.artifact.name || item.ref.name || item.artifact.id;
 }
 
-/** A snapshot item is downloadable only while its settlement-time state is uploaded. */
-export function isArtifactDownloadable(item: ProducedArtifact): boolean {
-  return item.artifact.state === 'uploaded';
+/** A snapshot item is expired once its known control-plane TTL is past. */
+export function artifactExpired(item: ProducedArtifact, now = Date.now()): boolean {
+  if (!item.artifact.expiresAt) return false;
+  const expiresAt = Date.parse(item.artifact.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt <= now;
+}
+
+/** A snapshot item is downloadable only while uploaded and not past its TTL. */
+export function isArtifactDownloadable(item: ProducedArtifact, now = Date.now()): boolean {
+  return item.artifact.state === 'uploaded' && !artifactExpired(item, now);
 }

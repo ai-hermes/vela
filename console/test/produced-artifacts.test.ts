@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { ProducedArtifact } from '../src/api/types.ts';
 import {
   artifactDisplayName,
+  artifactExpired,
   formatArtifactSize,
   isArtifactDownloadable,
   resolveArtifactDownloadURL,
@@ -56,8 +57,25 @@ test('artifactDisplayName prefers artifact name, then ref name, then id', () => 
   assert.equal(artifactDisplayName(produced()), 'art-1');
 });
 
-test('isArtifactDownloadable only accepts uploaded snapshots', () => {
-  assert.equal(isArtifactDownloadable(produced()), true);
-  assert.equal(isArtifactDownloadable(produced({ state: 'deleting' })), false);
-  assert.equal(isArtifactDownloadable(produced({ state: 'deleted' })), false);
+test('isArtifactDownloadable only accepts uploaded, unexpired snapshots', () => {
+  const now = Date.parse('2026-12-26T00:00:00Z');
+  assert.equal(isArtifactDownloadable(produced(), now), true);
+  assert.equal(isArtifactDownloadable(produced({ state: 'deleting' }), now), false);
+  assert.equal(isArtifactDownloadable(produced({ state: 'deleted' }), now), false);
+  assert.equal(
+    isArtifactDownloadable(produced({ expiresAt: '2026-12-25T00:00:00Z' }), now),
+    false,
+  );
+  assert.equal(
+    isArtifactDownloadable(produced({ expiresAt: '2026-12-27T00:00:00Z' }), now),
+    true,
+  );
+});
+
+test('artifactExpired uses the known TTL without mutating the snapshot', () => {
+  const now = Date.parse('2026-12-26T00:00:00Z');
+  const expired = produced({ expiresAt: '2026-12-25T00:00:00Z' });
+  assert.equal(artifactExpired(expired, now), true);
+  assert.equal(expired.artifact.expiresAt, '2026-12-25T00:00:00Z');
+  assert.equal(artifactExpired(produced(), now), false);
 });
