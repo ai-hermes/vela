@@ -153,6 +153,23 @@ func main() {
 			}
 		}()
 	}
+	var artifactService *artifacts.Service
+	if (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler") && cfg.ArtifactKeys != nil {
+		blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
+		if storeErr != nil {
+			logger.Error("invalid artifact storage configuration")
+			os.Exit(2)
+		}
+		artifactService = &artifacts.Service{
+			Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
+			MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL,
+			AgentArtifactTTL: cfg.AgentArtifactTTL, Logger: logger,
+		}
+		run("artifact-maintenance", func(ctx context.Context) error {
+			artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
+			return nil
+		})
+	}
 	if cfg.MetricsEnabled && cfg.MetricsListenAddr != "" {
 		metricsServer := &http.Server{
 			Addr:              cfg.MetricsListenAddr,
@@ -185,7 +202,8 @@ func main() {
 		// D2b appends the tool-call snapshot step and D3c appends artifact import.
 		harvestSteps := []worker.HarvestStep{}
 		harvestSteps = append(harvestSteps,
-			worker.NewToolSnapshotStep(db, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes))
+			worker.NewToolSnapshotStep(db, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes),
+			worker.NewArtifactImportStep(artifactService, cfg.ArtifactMaxBytes))
 		db.SetHarvestStepNames(worker.HarvestStepNames(harvestSteps))
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
@@ -230,22 +248,6 @@ func main() {
 		run("callback-deliverer", callbackDeliverer.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		var artifactService *artifacts.Service
-		if cfg.ArtifactKeys != nil {
-			blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
-			if storeErr != nil {
-				logger.Error("invalid artifact storage configuration")
-				os.Exit(2)
-			}
-			artifactService = &artifacts.Service{
-				Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
-				MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL, Logger: logger,
-			}
-			run("artifact-maintenance", func(context.Context) error {
-				artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
-				return nil
-			})
-		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
 		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)

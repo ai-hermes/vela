@@ -141,6 +141,7 @@ type Config struct {
 	ArtifactDir                       string
 	ArtifactMaxBytes                  int64
 	ArtifactURLTTL                    time.Duration
+	AgentArtifactTTL                  time.Duration
 }
 
 func Load() (Config, error) {
@@ -254,6 +255,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ArtifactURLTTL, err = positiveDuration("CONTROL_ARTIFACT_URL_TTL", artifacts.DefaultURLTTL)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AgentArtifactTTL, err = durationAllowZero("CONTROL_AGENT_ARTIFACT_TTL", artifacts.DefaultAgentArtifactTTL)
 	if err != nil {
 		return Config{}, err
 	}
