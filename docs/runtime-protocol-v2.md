@@ -537,6 +537,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   模型自由文本（如 final output 文本里的 JSON）在任何阶段都不得被当作 Artifact 引用。批次 5.3 控制面
   presigned artifact 端点已可用（`docs/artifacts.md`），但按本决策 runtime `GET` 仍不返回
   `artifacts`、不声明 `features.artifacts`。
+  **待修订**：Q25（`docs/agent-artifacts.md` §4）已定来源语义为「仅本 submission 经 `publish_artifact`
+  发布的文件」，本条随 D3a 实现 PR 修订；修订合入前现行规则不变。
 - 控制面 artifact API 分离 metadata 与仅含本节五个字段的 `ref`（序列化 ≤2 KiB），客户端只应把
   `ref` 传入 `/input`/`call_agent`；`pending`/`expired` 状态的 ref 在上传完成（`uploaded`）前不得传入
   `/input`，该约束是**客户端指引**：runtime 仅按形状与上限校验、无法验证 artifact 状态，控制面下载
