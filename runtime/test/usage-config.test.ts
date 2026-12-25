@@ -192,10 +192,11 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       cancel: "cooperative",
       suspend: true,
       durableResume: true,
+      artifacts: true,
       runUsage: "final",
       configRevision: "echo",
     });
-    assert.equal("artifacts" in oaCaps.features, false);
+    assert.equal(oaCaps.features.artifacts, true);
     assert.equal(oaCaps.features.handoff ?? false, false);
     assert.equal(oaCaps.features.agentIdentity ?? false, false);
   } finally {

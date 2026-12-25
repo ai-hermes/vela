@@ -134,6 +134,26 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
       } else if (req.method === "GET" && /^\/submissions\/\d+$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         respond(200, await adapter.status(id));
+      } else if (req.method === "GET"
+        && /^\/submissions\/[1-9]\d*\/artifacts\/[A-Za-z0-9_-]{1,64}\/content$/.test(path)) {
+        await ensureOpen();
+        const match = /^\/submissions\/([1-9]\d*)\/artifacts\/([A-Za-z0-9_-]{1,64})\/content$/.exec(path);
+        const id = Number(match![1]);
+        const artifactId = match![2]!;
+        const content = await adapter.artifactContent(id, artifactId);
+        if (content === undefined) throw new AdapterHttpError(404, "Unknown artifact");
+        res.writeHead(200, {
+          "content-type": content.mediaType,
+          "content-length": String(content.size),
+          "x-content-type-options": "nosniff",
+          "digest": content.digest,
+          "repr-digest": content.digest,
+          "cache-control": "no-store",
+        });
+        streaming = true;
+        content.stream.once("error", () => res.destroy());
+        res.once("close", () => content.stream.destroy());
+        content.stream.pipe(res);
       } else if (req.method === "GET" && /^\/submissions\/\d+\/stream$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         const feed = await adapter.progress(id);
