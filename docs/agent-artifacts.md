@@ -1,6 +1,6 @@
 # Agent 产出文件（D3 设计）
 
-状态：**决策已拍板（Q25，2026-12-26）；D3a 已实现（`pi-durable`），D3b/D3c 待实现**。
+状态：**决策已拍板（Q25，2026-12-26）；D3a/D3b 已实现（三个内置 adapter），D3c 待实现**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
@@ -73,6 +73,9 @@ sequenceDiagram
   `vela.artifacts`，按 submission id 键控；openai-agents：`store.ts`；LangGraph：checkpoint 外的 adapter
   存储），crash 恢复与 replay 不产生重复记录。
 - `artifactId` 由 runtime 生成，submission 内唯一，`[A-Za-z0-9_-]{1,64}`。
+- D3b 的 OpenAI Agents 与 Python LangGraph 使用相同的 submission + tool call 身份去重。OpenAI 把记录
+  保存在 `SessionStore` 的 artifact metadata 中，LangGraph 保存在 `StateStore` 的 `artifacts` namespace，
+  两者均不写入框架 run checkpoint。进程重启后的内容读取与 replay 不重复由各自 TCK 组 8 覆盖。
 
 ## 4. runtime 协议（v2，additive）
 
@@ -100,7 +103,7 @@ sequenceDiagram
 - `404`：submission 或 `artifactId` 未知。文件只能按 `artifactId` 读取，不接受路径。
 - 私有文件的生命周期与 submission 记录绑定（Q25 规范耦合）：submission 记录被 runtime 清理时，必须一并
   删除该 submission 的私有文件（与 `/tools` 历史的保留期一致）。当前 runtime 没有 submission 记录清理
-  路径，因此 D3a 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
+  路径，因此 D3a/D3b 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
   （adapter 通过幂等的 submission 级清理接口完成）。
   控制面 D3c 的 artifact TTL 只作用于导入控制面存储后的副本，不删除 runtime 私有文件（§5.3）。
 

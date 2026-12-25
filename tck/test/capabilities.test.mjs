@@ -70,8 +70,7 @@ async function runGroup9(t, adapter) {
             `default-off runtime must not declare ${key}`,
           );
         }
-        // D3a `artifacts` is independent of durable pending: pi-durable measures it, while
-        // openai-agents leaves it absent until D3b. A declared `true` is covered by group 8.
+        // D3b `artifacts` is independent of durable pending and measured by all built-in adapters.
         assert.ok(
           capabilities.features.artifacts === undefined
           || capabilities.features.artifacts === true

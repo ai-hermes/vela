@@ -76,7 +76,7 @@ the adapter owns harness state and all harness work.
 | `capabilities()` | Static; must not open the harness or perform I/O. Return `build_capabilities(...)` so every required v1 feature key is present |
 | `open()` / `close()` / `health()` / `ready()` | Lifecycle; `health().state` is `"ready"` for HTTP 200 on `/health`/`/readyz`, `"sleeping"` after `prepare_sleep`, `"closed"` before open. `close()` is idempotent |
 | `submit(SubmitRequest)` | Durable admission; returns `SubmissionAdmission(submissionId, requestId, created)` immediately without waiting for the run. Any duplicate `requestId` returns the existing submission (`created=False`) regardless of prompt/aggregate/config; the first admission's config wins and is never compared, overridden or answered 409 (v2 §7.3 / decision J) |
-| `status(submission_id)` | Returns `SubmissionRecord` or `None` (envelope maps `None` to 404 `{"error":"submission not found"}`). Terminal status is `done`/`unanswered`; non-terminal status exposes `state` (`running`/`waiting`/`interrupted`) and unresolved `pendingInputs` when applicable. Terminal views omit `state`/`pendingInputs`; `artifacts` is never exposed on `GET` (decision L) |
+| `status(submission_id)` | Returns `SubmissionRecord` or `None` (envelope maps `None` to 404 `{"error":"submission not found"}`). Terminal status is `done`/`unanswered`; non-terminal status exposes `state` (`running`/`waiting`/`interrupted`) and unresolved `pendingInputs` when applicable. Terminal views omit `state`/`pendingInputs`; optional `artifacts[]` is exposed only by adapters that also advertise `features.artifacts:true` |
 | `progress(submission_id, emit, stop)` | Resolve unknown id by raising `AdapterNotFoundError` **before** emitting. Call `emit(ProgressSnapshot)` for each full snapshot (monotonic `seq`), return on terminal or when `stop` is set. The envelope encodes `event: progress` SSE, sends `: keepalive` comments while idle, and closes cleanly on terminal |
 | `tool_calls(submission_id, limit, cursor)` | Retained history page `{"tools": [...], "nextCursor": ...}`. Unknown id raises `AdapterNotFoundError`; invalid cursor raises `HttpError(400, "invalid cursor")`. Use `paginate_tool_records` (ordered by `startedAt`; missing `startedAt` sorts last in write order; cursor carries a write-order tie-breaker so duplicate `(startedAt, callId)` keys never skip/repeat) |
 | `prepare_sleep()` | Raise `AdapterBusyError` (409) while a run is executing; return successfully when idle or all in-flight runs are `interrupted` waiting on pending inputs (v2 §4.7); set health to `sleeping` |
@@ -142,7 +142,8 @@ pending/approval via `VELA_DURABLE_PENDING=1`.
 | v1 capabilities vocabulary | `build_capabilities` always emits all required v1 keys; unimplemented features are honest `false`/`"none"` |
 | `POST /submissions` validation | `requestId` non-blank ≤200 UTF-16 code units (matching the TS envelope), `prompt` non-blank, `aggregateId` DNS-1123 label (default `default`), optional `config` §7.3; unknown top-level fields ignored; 64 KiB body cap (413); `202 {submissionId, requestId, created}` (`created` is an additive field) |
 | `POST /submissions` idempotency | Duplicate `requestId` always returns the existing submission (`created:false`) regardless of prompt/aggregate/config; first admission's config wins and is never compared/overridden (v2 §7.3 / decision J; never 409) |
-| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; never exposes top-level `artifacts` (decision L); submission ids above JS safe-integer range answer 400 `Invalid submission ID` |
+| `GET /submissions/:id` | Terminal status/answer/reason/usage/config; non-terminal `state` + unresolved `pendingInputs`; includes `artifacts[]` only when the adapter advertises `features.artifacts:true`; submission ids above JS safe-integer range answer 400 `Invalid submission ID` |
+| `GET /submissions/:id/artifacts/:artifactId/content` | Available only with `features.artifacts:true`; returns original private bytes with measured size/digest headers and `nosniff`; unknown submission/artifact answers 404 |
 | `GET /submissions/:id/stream` | SSE `event: progress` snapshots with monotonic `seq`, `state`, `thinking`, `text`, `tools`, `updatedAt`, optional `pendingInputs`; keepalive comments; clean close on terminal; terminal replay frame; JSON 404 before headers |
 | `GET /submissions/:id/tools` | `limit` default 50, integer 1..200 (400 otherwise); opaque cursor validated (400 invalid); stable keyset pagination ordered by `startedAt` (missing sorts last by write order; cursor includes write-order tie-breaker for duplicate `(startedAt, callId)`); records bounded to v1 budgets (64 KiB total; arguments 8 KiB, output 24 KiB, details 24 KiB, structuredOutput 8 KiB, usage 4 KiB; diagnostics ≤64 entries, each ≤2048; error ≤512 chars) with `truncated`/`originalBytes`; `{"tools":[],"nextCursor":null}` empty page |
 | `POST /submissions/:id/cancel` | Strict body: empty/`{}` or `{"reason": str ≤200 chars}`, unknown fields 400; 501 when unsupported; 404 unknown; terminal `200 settled`; in-flight `202 aborted`; terminal view `unanswered` + `reason:"aborted"` |
@@ -150,7 +151,7 @@ pending/approval via `VELA_DURABLE_PENDING=1`.
 | `POST /prepare-sleep` / `POST /wake` | 409 while a run is executing; 200 sleeping/wake ready; interrupted pending runs may sleep and wake with identical pending inputs; submit/input while sleeping answer 409 (`wake` first) |
 | Durable restart (`FileStateStore`) | `close()` never finalizes pending/interrupted (or active scripted) runs; `open()` restores non-terminal submissions, pending entries, receipts, bounded tool history, next submission id and persisted scripted run cursors. After restart `GET` shows identical `pendingInputs`/`state:"interrupted"`, `/wake` works and `/input` resumes to `done`. `MemoryStateStore` keeps `durableResume:false` |
 | v2 capabilities | `cancel:"cooperative"`, `runUsage:"final"`, `configRevision:"echo"`, `suspend:true` in reference; `durableResume:true` only with a non-memory durable store; optional `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`, `inputInjection:"followUp"` only with `enable_pending=True`; default example server / default adapter omit all pending keys plus `artifacts`, `handoff`, `agentIdentity` |
-| Not implemented (honest gaps) | `GET /submissions/:id/tools/:callId/output` (reserved v2; `toolCallFullOutput:"none"`), `configRevision:"verify"`, live usage (`live+final`), `features.artifacts`/GET artifacts (decision L), handoff/agent identity records, nested tool calls, `inputInjection` steer/busy-merge semantics, parallel pending inputs in the reference adapter, cross-process file locking |
+| Not implemented (honest gaps) | `GET /submissions/:id/tools/:callId/output` (reserved v2; `toolCallFullOutput:"none"`), `configRevision:"verify"`, live usage (`live+final`), artifact publishing in the deterministic reference adapter, handoff/agent identity records, nested tool calls, `inputInjection` steer/busy-merge semantics, parallel pending inputs in the reference adapter, cross-process file locking |
 
 Reference adapter default capabilities:
 
@@ -228,17 +229,31 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
   `prepare-sleep`/restart/`wake` preserves the exact `pendingInputs` and `/input` resumes across
   process restart. Early decisions arriving before `GraphInterrupt` handling trigger an immediate
   resume instead of getting stuck.
+- `publish_artifact` copies a regular workspace file into `VELA_ARTIFACT_DIR` (default
+  `.vela-artifacts` beside the workspace), measuring bytes and SHA-256 while copying. The tool is always
+  available and `features.artifacts:true` is measured independently of durable pending. Per-file and
+  per-submission limits use `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES`.
+- Publication metadata lives in the `StateStore` `artifacts` namespace outside LangGraph checkpoints.
+  Stable `submissionId + callId` invocation IDs make replay idempotent and duplicate names independent.
+  `GET` includes only refs published by that submission. Child-result refs and model free text are not aggregated.
+- `GET /submissions/:id/artifacts/:artifactId/content` streams private bytes with the measured
+  `Content-Type`, `Content-Length`, `Digest`, `Repr-Digest` and `X-Content-Type-Options: nosniff`.
+  `cleanup_artifacts(submission_id)` removes metadata and private bytes idempotently. No submission-record
+  deletion route or runtime TTL is added; future record cleanup must call this seam first.
+- With `MemoryStateStore`, artifact metadata is process-local even though copied bytes are on disk.
+  Crash recovery and restart replay require `VELA_STATE_DIR` with `FileStateStore`, which also sets
+  `durableResume:true`.
 - `VELA_DURABLE_PENDING=1` declares `approvals:"live+decisions"`, `subagentCalls:true`,
-  `eventWaits:true`; default-off omits them. `inputInjection`, `artifacts`, `handoff`,
+  `eventWaits:true`; default-off omits them. `inputInjection`, `handoff`,
   `agentIdentity`, nested tools, live usage and `configRevision:"verify"` are honestly not declared.
-- Spawned LangGraph TCK (2026-12-22 review fixes, pins above): `tests 42`, `pass 39`, `fail 0`,
+- Spawned LangGraph TCK (2026-12-26 D3b validation, pins above): `tests 45`, `pass 42`, `fail 0`,
   `skipped 3` (group 8 verify branch, group 7 handoff/agentIdentity honest absence, group 6
   inputInjection honest absence; all other groups 1/2/3/4/5/8/9 and group 6 rejection subtest pass,
   including group 5 cross-process suspend/wake). The TCK spawns LangGraph with a temp file
   `VELA_STATE_DIR`/workspace and mock model env, sets `VELA_DURABLE_PENDING=1` for groups 3/4/5/6/8
   and `VELA_APPROVAL_TOOLS=bash` for groups 3/5 (groups 1/2/9 run default-off). `durableResume` is
   `true` only with `VELA_STATE_DIR`; without it the adapter uses `MemoryStateStore` and reports
-  `false`. Python unittest: 83 tests with the pinned venv; without LangGraph deps, 65 pass / 18
+  `false`. Python unittest: 91 tests with the pinned venv; without LangGraph deps, 70 pass / 21
   skip.
 
 ```sh
@@ -293,8 +308,8 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 ```
 
 Observed result (with the TCK-injected env above; group 5 suspend/wake runs under
-`VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`): `tests 42`,
-`pass 39`, `fail 0`, `skipped 3` (capability-gated: group 8 `config verify`, group 7
+`VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`): `tests 45`,
+`pass 42`, `fail 0`, `skipped 3` (capability-gated: group 8 `config verify`, group 7
 handoff/agentIdentity, group 6 message input top-level).
 
 ## Protocol notes / ambiguities (no wire changes)

@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 import unittest
+import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -446,17 +448,26 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.mock.close()
         self.temp.cleanup()
 
-    def make_adapter(self, *, pending: bool = False, approvals: str = "", store=None):
+    def make_adapter(
+        self,
+        *,
+        pending: bool = False,
+        approvals: str = "",
+        store=None,
+        artifact_env=None,
+    ):
+        env = {
+            "VELA_LLM_BASE_URL": self.mock.base_url,
+            "VELA_LLM_MODEL": "mock-model",
+            "VELA_LLM_API_KEY": "test-key",
+            "VELA_WORKSPACE_ROOT": str(self.workspace),
+            "VELA_STATE_DIR": str(self.state_dir),
+            "VELA_DURABLE_PENDING": "1" if pending else "0",
+            "VELA_APPROVAL_TOOLS": approvals,
+        }
+        env.update(artifact_env or {})
         config = LangGraphConfig.from_env(
-            {
-                "VELA_LLM_BASE_URL": self.mock.base_url,
-                "VELA_LLM_MODEL": "mock-model",
-                "VELA_LLM_API_KEY": "test-key",
-                "VELA_WORKSPACE_ROOT": str(self.workspace),
-                "VELA_STATE_DIR": str(self.state_dir),
-                "VELA_DURABLE_PENDING": "1" if pending else "0",
-                "VELA_APPROVAL_TOOLS": approvals,
-            }
+            env
         )
         adapter = LangGraphAdapter(config=config, store=store)
         adapter.open()
@@ -860,6 +871,183 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertIn("shutdown", (history[0].get("error") or "").lower())
         finally:
             shutdown_adapter.close()
+
+    def test_publish_artifact_content_restart_and_cleanup(self) -> None:
+        source = self.workspace / "report.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"immutable report\n")
+        adapter = self.make_adapter()
+        try:
+            self.mock.set_script(
+                [
+                    {
+                        "toolCalls": [
+                            {
+                                "id": "call_publish",
+                                "name": "publish_artifact",
+                                "arguments": {
+                                    "path": "report.txt",
+                                    "mediaType": "text/plain",
+                                },
+                            }
+                        ]
+                    },
+                    {"text": "published"},
+                ]
+            )
+            admission = adapter.submit(
+                SubmitRequest(requestId="publish-1", prompt="publish report")
+            )
+            done = wait_terminal(adapter, admission.submissionId)
+            self.assertEqual(done.status, "done")
+            self.assertEqual(done.answer, "published")
+            self.assertEqual(len(done.artifacts), 1)
+            ref = done.artifacts[0]
+            self.assertEqual(ref["uri"], f"vela-runtime-artifact:{ref['uri'].split(':')[-1]}")
+            self.assertEqual(ref["name"], "report.txt")
+            self.assertEqual(ref["mediaType"], "text/plain")
+            self.assertEqual(ref["size"], len(b"immutable report\n"))
+            self.assertEqual(
+                ref["digest"],
+                "sha256:" + hashlib.sha256(b"immutable report\n").hexdigest(),
+            )
+            opened = adapter.artifact_content(admission.submissionId, ref["uri"].split(":")[-1])
+            self.assertIsNotNone(opened)
+            assert opened is not None
+            with opened.stream:
+                self.assertEqual(opened.stream.read(), b"immutable report\n")
+            source.write_bytes(b"changed after publish")
+        finally:
+            adapter.close()
+
+        reopened = self.make_adapter(store=FileStateStore(self.state_dir))
+        server = None
+        try:
+            restored = reopened.status(admission.submissionId)
+            self.assertEqual(restored.artifacts, done.artifacts)
+            artifact_id = ref["uri"].split(":")[-1]
+            private_file = self.root / ".vela-artifacts" / str(admission.submissionId) / artifact_id
+            self.assertTrue(private_file.is_file())
+            server = RuntimeServer(
+                reopened,
+                token="artifact-test-token-123",
+                open_on_start=False,
+            )
+            server.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            path = f"/submissions/{admission.submissionId}/artifacts/{artifact_id}/content"
+            connection.request("GET", path, headers={"Authorization": "Bearer artifact-test-token-123"})
+            response = connection.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(body, b"immutable report\n")
+            self.assertEqual(response.getheader("Content-Type"), "text/plain")
+            self.assertEqual(response.getheader("Content-Length"), str(ref["size"]))
+            self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(response.getheader("Digest"), ref["digest"])
+            self.assertEqual(response.getheader("Repr-Digest"), ref["digest"])
+            connection.request(
+                "GET",
+                f"/submissions/999/artifacts/{artifact_id}/content",
+                headers={"Authorization": "Bearer artifact-test-token-123"},
+            )
+            self.assertEqual(connection.getresponse().status, 404)
+            connection.close()
+            reopened.cleanup_artifacts(admission.submissionId)
+            reopened.cleanup_artifacts(admission.submissionId)
+            self.assertEqual(reopened.status(admission.submissionId).artifacts, [])
+            self.assertIsNone(reopened.artifact_content(admission.submissionId, artifact_id))
+            self.assertFalse(private_file.exists())
+        finally:
+            if server is not None:
+                server.stop()
+            reopened.close()
+
+    def test_publish_artifact_replay_and_duplicate_names(self) -> None:
+        source = self.workspace / "same-name.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("first", encoding="utf-8")
+        adapter = self.make_adapter()
+        try:
+            run = _Run(77, "publish twice")
+            arguments = {"path": "same-name.txt"}
+            first = adapter._publish_artifact(run, "call_replay", arguments)
+            self.assertFalse(first.is_error, first.error)
+            # Simulate a crash after the metadata commit but before tool history is retained.
+            for _ in range(2):
+                adapter._record_tool_result(
+                    run,
+                    call_id="call_replay",
+                    name="publish_artifact",
+                    arguments=arguments,
+                    status="done",
+                    is_error=False,
+                    error=None,
+                    output_text=first.output,
+                    started_at=1,
+                    deduplicate=True,
+                )
+            replay = adapter._publish_artifact(run, "call_replay", arguments)
+            self.assertEqual(replay.output, first.output)
+            self.assertFalse(replay.is_error)
+            records = adapter._artifact_publisher.refs(77)
+            self.assertEqual(len(records), 1)
+            tools = adapter._store.get("tools", "77")
+            self.assertEqual(len(tools), 1)
+            source.write_text("second", encoding="utf-8")
+            duplicate = adapter._publish_artifact(run, "call_duplicate_name", arguments)
+            self.assertFalse(duplicate.is_error, duplicate.error)
+            self.assertNotEqual(duplicate.output, first.output)
+            self.assertEqual(len(adapter._artifact_publisher.refs(77)), 2)
+            adapter.cleanup_artifacts(77)
+            self.assertEqual(adapter._artifact_publisher.refs(77), [])
+        finally:
+            adapter.close()
+
+    def test_publish_artifact_defensive_validation_and_limits(self) -> None:
+        adapter = self.make_adapter(
+            artifact_env={
+                "VELA_ARTIFACT_MAX_BYTES": "8",
+                "VELA_ARTIFACT_MAX_TOTAL_BYTES": "12",
+            }
+        )
+        try:
+            publisher = adapter._artifact_publisher
+            assert publisher is not None
+            outside = self.root / "outside.txt"
+            outside.write_text("outside", encoding="utf-8")
+            link = self.workspace / "outside-link.txt"
+            link.symlink_to(outside)
+            (self.workspace / "directory").mkdir()
+            os.mkfifo(self.workspace / "pipe")
+            (self.workspace / "too-large.txt").write_bytes(b"123456789")
+            invalid_calls = [
+                ("escape", {"path": "../outside.txt"}),
+                ("absolute", {"path": str(outside)}),
+                ("symlink", {"path": "outside-link.txt"}),
+                ("directory", {"path": "directory"}),
+                ("fifo", {"path": "pipe"}),
+                ("empty", {"path": ""}),
+                ("unknown", {"path": "too-large.txt", "extra": True}),
+                ("media", {"path": "too-large.txt", "mediaType": "text/plain; charset=utf-8"}),
+                ("name", {"path": "too-large.txt", "name": "nested/name.txt"}),
+                ("file-limit", {"path": "too-large.txt"}),
+            ]
+            for label, arguments in invalid_calls:
+                result = publisher.publish(88, f"call_{label}", arguments)
+                self.assertTrue(result.is_error, label)
+            self.assertEqual(publisher.refs(88), [])
+
+            (self.workspace / "first.bin").write_bytes(b"1234567")
+            (self.workspace / "second.bin").write_bytes(b"123456")
+            first = publisher.publish(88, "call_first", {"path": "first.bin"})
+            self.assertFalse(first.is_error, first.error)
+            second = publisher.publish(88, "call_second", {"path": "second.bin"})
+            self.assertTrue(second.is_error)
+            self.assertIn("artifact_total_too_large", second.error or "")
+            self.assertEqual(len(publisher.refs(88)), 1)
+        finally:
+            adapter.close()
 
     def test_prepare_sleep_releases_lock_while_waiting(self) -> None:
         adapter = self.make_adapter(pending=True, approvals="bash")

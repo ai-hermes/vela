@@ -59,7 +59,7 @@ neither capability and the group verifies the honest absence and skips. Group 8 
 targets with `VELA_DURABLE_PENDING=1` and small `VELA_ARTIFACT_MAX_BYTES` /
 `VELA_ARTIFACT_MAX_TOTAL_BYTES` limits so the D3a over-limit cases stay fast. Default-off pending
 capability honesty remains covered by groups 1/2/9; `features.artifacts` is independent of durable
-pending and is covered by group 8 (pi-durable declares it after D3a, openai-agents does not until D3b).
+pending and is covered by group 8 for all three built-in adapters after D3b.
 
 None of the three adapters (`pi-durable`, `openai-agents`, `langgraph`) exposes a spec-defined tool
 that produces a `clarification` pending, so group 6 covers clarification only as validation
@@ -143,7 +143,7 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/t
 ```
 
 Observed result (2026-12-22 review fixes, Python 3.14.5 / Node 24.10.0, pinned deps above):
-`tests 42`, `pass 39`, `fail 0`, `skipped 3` — skips are capability-gated and honest: group 8
+`tests 45`, `pass 42`, `fail 0`, `skipped 3` — skips are capability-gated and honest: group 8
 `config verify mismatch` (`configRevision:"echo"`), group 7 handoff/agentIdentity (adapter declares
 neither), group 6 message input top-level (adapter declares no `inputInjection`; its rejection
 subtest passes). Groups 1/2/3/4/5/8/9 and group 6's rejection subtest all execute and pass,
@@ -152,10 +152,10 @@ including group 5 cross-process `prepare-sleep` → restart → `/wake` → iden
 under `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`**; groups
 3/4/6/8 also run with `VELA_DURABLE_PENDING=1`, while groups 1/2/9 run default-off. Measured
 LangGraph capabilities: default v1 + `cancel:"cooperative"` + `suspend:true` +
-`runUsage:"final"` + `configRevision:"echo"`; `durableResume:true` only with `VELA_STATE_DIR`
+`runUsage:"final"` + `configRevision:"echo"` + `artifacts:true`; `durableResume:true` only with `VELA_STATE_DIR`
 (file store; `false` for in-memory); with `VELA_DURABLE_PENDING=1` adds
 `approvals:"live+decisions"`, `subagentCalls:true`, `eventWaits:true`; never declares
-`inputInjection`/`artifacts`/`handoff`/`agentIdentity`.
+`inputInjection`/`handoff`/`agentIdentity`.
 
 ## CI
 
