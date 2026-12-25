@@ -561,6 +561,9 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 | Q20 | callbackUrl（2026-12-23，批次 5.2） | 详见 `docs/callbacks.md` §9：admin 登记 endpoint，请求以 `callbackUrl` 逐字节引用；事件为 `request.completed`/`request.failed`/`request.waiting`（仅可人工处理的 pending）；outbox 与状态变化同事务写入，至少一次、无顺序保证；签名复用 Policy Hook 出站 HMAC，出站复用 `netguard`；约 21h/7 次退避后进死信，租户 API/Console/admin 均可查看与重投。不涉及 runtime 协议。 |
 | Q21 | 参考样例 Memory MCP / Credential-OBO Proxy（2026-12-24，批次 5.4） | 详见 `docs/reference-samples.md` §8：控制面按 Actor 签发样例令牌并以文件挂载写入每 Actor Secret（runtime 不调控制面）；允许 profile `egressRules` 追加样例服务 SNI，接受全集群漂移；runtime 增加通用 MCP bridge 扩展点，不新增能力位；OBO 只做租户级 client credentials，删除 exchange 模式，token 不出代理；样例阶段用 env 配置，v2 §7.3 物化后续对齐；Memory 支持 forget + admin purge，默认 TTL 30 天，recall 结果标注不可信 |
 | Q22 | 5.4 身份方案修订（2026-12-24，批次 5.4） | 详见 `docs/reference-samples.md` §3、§8：Q21-1 不可行（Substrate Volume 无 Secret 类型、Actor 不能单独注入文件），改为 Substrate egress 网关 `https` 规则注入 Actor JWT，样例服务 OIDC 验签 + atespace allowlist；控制面新增 admin 只读 `actor-bindings/lookup` 由样例服务反查 tenant/agent/aggregate（runtime 仍不调控制面）；OBO 改为 RFC 8693 token exchange 端点，网关 `tokenExchange` 注入上游 token；`EgressRule` 增量支持 `https` + `effects.replaceHeaders`，runtime 模板挂 trustBundle 并设 `NODE_EXTRA_CA_CERTS`；Q22-4：5.4a PoC 发现网关回源只信任系统根证书，改为修改 Substrate 部署，用 ClusterTrustBundle 合并系统根证书与私有 CA 作为回源 `trusted_ca` |
+| Q23 | 租户配额（2026-12-26，D1） | 详见 `docs/tenant-quotas.md` §10：并发 / 每分钟请求数 / 每日 token（UTC 自然日）三个维度，推荐默认值 + 按租户覆盖，超限 `429` + `quota` 字段；并发不计等待中请求；token 超限只拦新请求；子调用计入，超限以 `error code:"quota_exceeded"` 注回父 Agent |
+| Q24 | 请求收尾与工具调用快照（2026-12-26，D2） | 详见 `docs/request-harvest.md` §8：终态后先收尾（有总时限）再结算与发回调；请求结束时与 dedicated Actor 休眠前保存 `/tools` 快照，与请求同生命周期；`GET /v1/requests/:id/tools` 不再唤醒 Actor |
+| Q25 | Agent 产出文件（2026-12-26，D3） | 详见 `docs/agent-artifacts.md` §11：adapter 提供 `publish_artifact`，runtime `GET` 只暴露本 submission 发布的文件并提供读取端点（解除 v2 决策 L 的暂缓），控制面收尾时导入 5.3 存储，默认保留 30 天可配置 |
 
 ### 10.2 需随实现落地的规范修订（单独 PR，先于 4.3/4.4）
 
