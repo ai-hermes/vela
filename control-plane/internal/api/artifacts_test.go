@@ -61,13 +61,19 @@ func (s *artifactAPIStore) GetArtifact(_ context.Context, tenantID string, id uu
 	return artifact, nil
 }
 
-func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	result := []domain.Artifact{}
 	for i := len(s.order) - 1; i >= 0; i-- {
 		artifact := s.items[s.order[i]]
 		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
+			continue
+		}
+		if filter.Source != "" && artifact.Source != filter.Source {
+			continue
+		}
+		if filter.RequestID != nil && (artifact.RequestID == nil || *artifact.RequestID != *filter.RequestID) {
 			continue
 		}
 		if cursorTime != nil && cursorID != nil {

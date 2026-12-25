@@ -36,7 +36,7 @@ var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 type Store interface {
 	CreateArtifact(context.Context, domain.Artifact) (domain.Artifact, error)
 	GetArtifact(context.Context, string, uuid.UUID) (domain.Artifact, error)
-	ListArtifacts(context.Context, string, *time.Time, *uuid.UUID, int) ([]domain.Artifact, error)
+	ListArtifacts(context.Context, string, domain.ArtifactFilter, *time.Time, *uuid.UUID, int) ([]domain.Artifact, error)
 	ExpireArtifact(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, error)
 	ExpirePendingArtifacts(context.Context, time.Time, int) (int, error)
 	CompleteArtifactUpload(context.Context, string, uuid.UUID, int64, string, time.Time, func() error) (domain.Artifact, error)
@@ -437,11 +437,11 @@ func (s *Service) Get(ctx context.Context, tenantID string, id uuid.UUID) (domai
 	return artifact, nil
 }
 
-func (s *Service) List(ctx context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+func (s *Service) List(ctx context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	if !s.Available() {
 		return nil, ErrSigningUnavailable
 	}
-	artifacts, err := s.Store.ListArtifacts(ctx, tenantID, cursorTime, cursorID, limit)
+	artifacts, err := s.Store.ListArtifacts(ctx, tenantID, filter, cursorTime, cursorID, limit)
 	if err != nil {
 		return nil, err
 	}

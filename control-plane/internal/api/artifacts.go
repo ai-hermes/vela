@@ -189,7 +189,7 @@ func (a API) listArtifacts(c *gin.Context) {
 		}
 		cursorTime, cursorID = &createdAt, &id
 	}
-	artifactsList, err := service.List(c.Request.Context(), tenant(c), cursorTime, cursorID, limit+1)
+	artifactsList, err := service.List(c.Request.Context(), tenant(c), domain.ArtifactFilter{}, cursorTime, cursorID, limit+1)
 	if err != nil {
 		a.writeArtifactReadError(c, err)
 		return

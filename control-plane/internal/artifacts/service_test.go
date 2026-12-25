@@ -48,11 +48,17 @@ func (s *fakeArtifactStore) GetArtifact(_ context.Context, tenantID string, id u
 	return artifact, nil
 }
 
-func (s *fakeArtifactStore) ListArtifacts(_ context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+func (s *fakeArtifactStore) ListArtifacts(_ context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	var result []domain.Artifact
 	for i := len(s.order) - 1; i >= 0; i-- {
 		artifact := s.items[s.order[i]]
 		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
+			continue
+		}
+		if filter.Source != "" && artifact.Source != filter.Source {
+			continue
+		}
+		if filter.RequestID != nil && (artifact.RequestID == nil || *artifact.RequestID != *filter.RequestID) {
 			continue
 		}
 		if cursorTime != nil && cursorID != nil {
@@ -494,7 +500,7 @@ func TestExpiryIsTargetedAndUsesInjectedClock(t *testing.T) {
 	}
 
 	// List lazily expires only due rows on the page and leaves fresh rows alone.
-	items, err := service.List(ctx, "tenant-a", nil, nil, 10)
+	items, err := service.List(ctx, "tenant-a", domain.ArtifactFilter{}, nil, nil, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
