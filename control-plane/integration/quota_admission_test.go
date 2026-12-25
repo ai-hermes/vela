@@ -16,9 +16,11 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/api"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func openQuotaStore(t *testing.T, ctx context.Context, limits domain.TenantQuotaLimits) *store.Store {
@@ -159,6 +161,8 @@ func TestTenantQuotaConcurrentAdmissionAcrossReplicas(t *testing.T) {
 		replicas[i] = openQuotaStore(t, ctx, domain.TenantQuotaLimits{MaxConcurrent: 4})
 	}
 	const submissions = 24
+	rejectionMetric := metrics.Default().TenantQuotaRejections.WithLabelValues("concurrent", "tenant")
+	rejectionsBefore := testutil.ToFloat64(rejectionMetric)
 	errs := make(chan error, submissions)
 	var wg sync.WaitGroup
 	for i := range submissions {
@@ -182,6 +186,9 @@ func TestTenantQuotaConcurrentAdmissionAcrossReplicas(t *testing.T) {
 	}
 	if created != 4 {
 		t.Fatalf("created %d requests across replicas, want 4", created)
+	}
+	if got := testutil.ToFloat64(rejectionMetric); got != rejectionsBefore+submissions-4 {
+		t.Fatalf("tenant quota rejection metric = %v, want %v", got, rejectionsBefore+submissions-4)
 	}
 }
 

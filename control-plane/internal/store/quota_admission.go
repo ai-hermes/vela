@@ -9,6 +9,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -106,6 +107,9 @@ func admitTenantRequestTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantI
 	rejection, err := checkTenantQuotaTx(ctx, q, tenantID, defaults)
 	if err != nil {
 		return nil, nil, err
+	}
+	if rejection != nil {
+		metrics.IncTenantQuotaRejection(rejection.Quota, "tenant")
 	}
 	return nil, rejection, nil
 }

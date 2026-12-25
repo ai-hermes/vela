@@ -26,8 +26,9 @@ type Metrics struct {
 	HTTPRequests        *prometheus.CounterVec
 	HTTPRequestDuration *prometheus.HistogramVec
 
-	RequestsSubmitted *prometheus.CounterVec
-	RequestsTerminal  *prometheus.CounterVec
+	RequestsSubmitted     *prometheus.CounterVec
+	RequestsTerminal      *prometheus.CounterVec
+	TenantQuotaRejections *prometheus.CounterVec
 
 	DispatchAttempts prometheus.Counter
 	DispatchFailures *prometheus.CounterVec
@@ -87,6 +88,10 @@ func New() *Metrics {
 			Name: "vela_requests_terminal_total",
 			Help: "Total requests marked terminal by the reconciler.",
 		}, []string{"status"}),
+		TenantQuotaRejections: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_tenant_quota_rejections_total",
+			Help: "Total tenant quota rejections by dimension and admission origin.",
+		}, []string{"quota", "origin"}),
 		DispatchAttempts: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "vela_dispatch_attempts_total",
 			Help: "Total dispatcher attempts to submit queued requests.",
@@ -201,6 +206,7 @@ func New() *Metrics {
 		m.HTTPRequestDuration,
 		m.RequestsSubmitted,
 		m.RequestsTerminal,
+		m.TenantQuotaRejections,
 		m.DispatchAttempts,
 		m.DispatchFailures,
 		m.DispatchDeferred,
@@ -244,6 +250,11 @@ func (m *Metrics) initSeries() {
 	}
 	for _, status := range []string{"completed", "failed"} {
 		m.RequestsTerminal.WithLabelValues(status)
+	}
+	for _, quota := range []string{"concurrent", "rpm", "daily_tokens"} {
+		for _, origin := range []string{"tenant", "subagent"} {
+			m.TenantQuotaRejections.WithLabelValues(quota, origin)
+		}
 	}
 	for _, reason := range []string{"resolve", "ready", "admission", "resume", "other"} {
 		m.DispatchFailures.WithLabelValues(reason)
@@ -377,6 +388,13 @@ func IncRequestSubmitted(isolationPolicy string) {
 
 func IncRequestTerminal(status string) {
 	Default().RequestsTerminal.WithLabelValues(normalizeOneOf(status, "completed", "failed")).Inc()
+}
+
+func IncTenantQuotaRejection(quota, origin string) {
+	Default().TenantQuotaRejections.WithLabelValues(
+		normalizeOneOf(quota, "concurrent", "rpm", "daily_tokens"),
+		normalizeOneOf(origin, "tenant", "subagent"),
+	).Inc()
 }
 
 func IncDispatchAttempt() { Default().DispatchAttempts.Inc() }

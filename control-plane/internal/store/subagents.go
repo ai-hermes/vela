@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -85,6 +86,7 @@ func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenan
 			return domain.SubagentDispatched{}, nil, err
 		}
 		if rejection != nil {
+			metrics.IncTenantQuotaRejection(rejection.Quota, "subagent")
 			return d.reject(domain.SubagentCodeQuotaExceeded, rejection.Error())
 		}
 	}

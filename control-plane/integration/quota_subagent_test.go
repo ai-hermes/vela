@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestTenantQuotaWaitingRequestReleasesConcurrencySlot(t *testing.T) {
@@ -172,6 +174,8 @@ func TestSubagentQuotaFollowsTargetResolutionAndReleasesParentSlot(t *testing.T)
 
 	// The active child now owns the only slot. A sibling is rejected, while
 	// alias and dedicated-target handling still run before quota evaluation.
+	rejectionMetric := metrics.Default().TenantQuotaRejections.WithLabelValues("concurrent", "subagent")
+	rejectionsBefore := testutil.ToFloat64(rejectionMetric)
 	observed := observePending(t, ctx, quotaDB, conn, parent.ID, 1701,
 		subagentPending("quota-shared", "shared", "shared child"),
 		subagentPending("quota-sibling", "shared", "blocked sibling"),
@@ -179,6 +183,9 @@ func TestSubagentQuotaFollowsTargetResolutionAndReleasesParentSlot(t *testing.T)
 		subagentPending("quota-dedicated", "dedicated", "unavailable dedicated target"))
 	if len(observed.Dispatched) != 0 || len(observed.Rejected) != 2 {
 		t.Fatalf("mixed subagent observation = %+v", observed)
+	}
+	if got := testutil.ToFloat64(rejectionMetric); got != rejectionsBefore+1 {
+		t.Fatalf("subagent quota rejection metric = %v, want %v", got, rejectionsBefore+1)
 	}
 	sibling := loadSubagentWaitByPending(t, ctx, conn, parent.ID, "quota-sibling")
 	if code := waitErrorCode(t, sibling); code != "quota_exceeded" {
