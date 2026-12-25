@@ -464,6 +464,7 @@ class SubmissionRecord:
     config: dict[str, str] | None = None
     requestId: str | None = None
     aggregateId: str | None = None
+    artifacts: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -486,8 +487,8 @@ class SubmissionRecord:
             out["requestId"] = self.requestId
         if self.aggregateId is not None:
             out["aggregateId"] = self.aggregateId
-        # Decision L: GET never exposes top-level artifacts.
-        out.pop("artifacts", None)
+        if self.artifacts is not None:
+            out["artifacts"] = self.artifacts
         return out
 
 

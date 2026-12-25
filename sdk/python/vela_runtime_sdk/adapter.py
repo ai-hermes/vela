@@ -17,7 +17,7 @@ from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from .errors import AdapterUnsupportedError
 from .protocol import (
@@ -62,6 +62,16 @@ class SubmissionAdmission:
             "requestId": self.requestId,
             "created": self.created,
         }
+
+
+@dataclass
+class ArtifactContent:
+    """Private bytes opened by an adapter for the v2 §7.2.3 content route."""
+
+    media_type: str
+    size: int
+    digest: str
+    stream: BinaryIO
 
 
 class HarnessAdapter(ABC):
@@ -164,5 +174,26 @@ class HarnessAdapter(ABC):
         ``kind:"message"`` must be rejected when capabilities do not advertise
         ``inputInjection``.
         """
+
+        raise AdapterUnsupportedError("not supported")
+
+    def supports_artifact_content(self) -> bool:
+        return type(self).artifact_content is not HarnessAdapter.artifact_content
+
+    def artifact_content(
+        self,
+        submission_id: int,
+        artifact_id: str,
+    ) -> ArtifactContent | None:
+        """Open one artifact published by the requested submission.
+
+        The adapter must validate the submission-scoped metadata and close the
+        stream if it cannot return an :class:`ArtifactContent`.
+        """
+
+        raise AdapterUnsupportedError("not supported")
+
+    def cleanup_artifacts(self, submission_id: int) -> None:
+        """Idempotently delete artifact metadata/bytes before submission cleanup."""
 
         raise AdapterUnsupportedError("not supported")
