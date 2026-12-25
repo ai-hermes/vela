@@ -1,0 +1,98 @@
+# Lab-only HTTPS front for the plain-HTTP control-plane Service, required by
+# obo-proxy (which only accepts an https OBO_CONTROL_PLANE_URL outside
+# loopback). Create the script ConfigMap and TLS Secret before applying:
+#
+#   kubectl --context kind-substrate -n vela-runtime \
+#     create configmap cp-tls-proxy --from-file=proxy.py=samples/e2e/cp-tls-proxy/proxy.py
+#   kubectl --context kind-substrate -n vela-runtime \
+#     create secret tls cp-tls-proxy-tls --cert=tls.crt --key=tls.key
+#
+# The serving cert SAN must include control-plane-tls.vela-runtime.svc and be
+# signed by the CA placed in obo-proxy-ca/control-plane-ca.crt (the sample CA in
+# the lab). See samples/e2e/README.md §2/§4.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cp-tls-proxy
+  namespace: vela-runtime
+  labels:
+    app: cp-tls-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cp-tls-proxy
+  template:
+    metadata:
+      labels:
+        app: cp-tls-proxy
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: localhost:5001/vendor/python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/app/proxy.py"]
+          ports:
+            - name: https
+              containerPort: 8443
+          volumeMounts:
+            - name: script
+              mountPath: /app
+              readOnly: true
+            - name: tls
+              mountPath: /etc/cp-tls-proxy/tls
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 1
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      volumes:
+        - name: script
+          configMap:
+            name: cp-tls-proxy
+        - name: tls
+          secret:
+            secretName: cp-tls-proxy-tls
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: control-plane-tls
+  namespace: vela-runtime
+  labels:
+    app: cp-tls-proxy
+spec:
+  selector:
+    app: cp-tls-proxy
+  ports:
+    - name: https
+      port: 443
+      targetPort: https

@@ -20,6 +20,8 @@ procedure, the `egressRules` fragments, a fake upstream fixture and a `--dry-run
 | `run-lab-e2e.sh` | Idempotent, `--dry-run`-safe lab runner with per-step PASS/FAIL/SKIP/MANUAL summary. |
 | `fake-upstream/fake-upstream.py` | Stdlib-only fake OAuth IdP (`POST /token`) + upstream API (`GET /v1/me`) used to verify OBO token exchange. |
 | `fake-upstream/deploy.yaml` | Deployment + Service for the fake upstream (TLS on 443 → container 8443). |
+| `cp-tls-proxy/proxy.py` | Stdlib-only TLS termination proxy for the lab's plain-HTTP control-plane Service (required by obo-proxy's HTTPS control-plane URL). |
+| `cp-tls-proxy/deploy.yaml` | Deployment + Service (`control-plane-tls:443`) for the lab TLS proxy; script creates the `cp-tls-proxy` ConfigMap from `proxy.py`. |
 
 ## Prerequisites
 
@@ -28,7 +30,7 @@ Follow `runtime/deploy/substrate/README.md` and
 (`vela-01`, context `kind-substrate`) must have:
 
 - Substrate v1.1.0 with `runtime-1` `ACTOR_STATE_RUNNING` and a running control
-  plane (schema **v21**, `control-plane-api` ready).
+  plane (schema **v23**, `control-plane-api` ready; includes the admin actor-binding lookup API).
 - The Q22-4 egress upstream CA patch (`runtime/deploy/substrate/egress-upstream-ca/`):
   `egress-upstream-ca` projected volume on `atenet-egress`, `watched_directory`
   set in the `sds-egress-upstream-validation.yaml` ConfigMap key, the
@@ -91,13 +93,16 @@ The samples serve TLS with **private CAs** so the Q22-4 gateway behavior is
 observable end-to-end.
 
 1. Create one private CA and issue serving certs whose SANs match the Service
-   DNS names. Example for the three services (all in `vela-runtime`):
+   DNS names. Example for the sample services (all in `vela-runtime`), plus
+   `control-plane-tls.vela-runtime.svc` for the lab TLS termination proxy used
+   by obo-proxy:
 
    ```sh
    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
      -keyout sample-ca.key -out sample-ca.pem -days 365 \
      -subj "/CN=vela-e2e-sample-ca"
-   # For each SAN list (memory-mcp / obo-proxy / fake-upstream .vela-runtime.svc.cluster.local)
+   # For each SAN list (memory-mcp / obo-proxy / fake-upstream .vela-runtime.svc.cluster.local,
+   # plus control-plane-tls.vela-runtime.svc / .cluster.local for cp-tls-proxy)
    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
      -keyout tls.key -out tls.csr -subj "/CN=<svc>.vela-runtime.svc.cluster.local"
    openssl x509 -req -in tls.csr -days 365 -CA sample-ca.pem -CAkey sample-ca.key -CAcreateserial \
@@ -170,6 +175,8 @@ operator steps).
      --cert=tls.crt --key=tls.key
    kubectl --context kind-substrate -n vela-runtime create secret tls fake-upstream-tls \
      --cert=tls.crt --key=tls.key
+   kubectl --context kind-substrate -n vela-runtime create secret tls cp-tls-proxy-tls \
+     --cert=tls.crt --key=tls.key
    ```
 
 ## 3. Samples Postgres
@@ -216,19 +223,32 @@ ConfigMap that references it.
 its `OBO_CONTROL_PLANE_URL: "https://control-plane.<domain>"` placeholder must be
 customized before applying (an uncustomized example would make obo-proxy fail to
 reach the control-plane lookup). obo-proxy requires an `https` control-plane
-URL (plain `http` is accepted only for loopback); use an in-cluster HTTPS
-endpoint (with the corresponding CA mounted as
-`OBO_CONTROL_PLANE_CA_FILE`) rather than the plain-HTTP internal URL used by
-memory-mcp. Create the `obo-proxy-ca` ConfigMap
-(`deploy/kubernetes/ca-configmap.example.yaml`) with the OIDC issuer and
-control-plane CA PEMs if they are private CAs. If the upstream token endpoint
-also uses a private CA, include that CA in the trust store visible to the
-obo-proxy process (e.g. set `SSL_CERT_FILE` to a bundle containing it; the
-token client uses the process system roots while still rejecting private IPs
-unless `OBO_SSRF_ALLOWLIST` names the host). The `run-lab-e2e.sh`
-`samples-apply` step refuses to apply the example file while it still contains
-`<domain>`; pass a customized file via `OBO_CONFIGMAP=/path/to/configmap.yaml`
-or pre-create `obo-proxy-config` out of band.
+URL (plain `http` is accepted only for loopback). The lab control-plane Service
+is plain HTTP, so the repo ships a lab-only TLS front,
+`samples/e2e/cp-tls-proxy/` (`proxy.py` + `deploy.yaml`, Service
+`control-plane-tls.vela-runtime.svc:443` → control-plane `:8080`). Create its
+`cp-tls-proxy` ConfigMap and `cp-tls-proxy-tls` Secret, then set:
+
+```text
+OBO_CONTROL_PLANE_URL: "https://control-plane-tls.vela-runtime.svc"
+OBO_CONTROL_PLANE_CA_FILE: "/etc/obo-proxy/ca/control-plane-ca.crt"
+```
+
+Create the `obo-proxy-ca` ConfigMap with both `issuer-ca.crt` (the IdP
+servicedns CA from §2.3) and `control-plane-ca.crt` (the CA that signed the
+control-plane-tls serving cert — the sample CA in the lab; see
+`deploy/kubernetes/ca-configmap.example.yaml`). If the cluster already exposes
+an HTTPS control-plane endpoint, point `OBO_CONTROL_PLANE_URL` at it and omit
+`cp-tls-proxy`. The `run-lab-e2e.sh` `samples-apply` step creates the
+`cp-tls-proxy` ConfigMap from `proxy.py`, applies
+`samples/e2e/cp-tls-proxy/deploy.yaml` and waits for its rollout (it refuses to
+apply `OBO_CONFIGMAP` while it still contains `<domain>`; pass a customized
+file via `OBO_CONFIGMAP=/path/to/configmap.yaml` or pre-create
+`obo-proxy-config` out of band). If the upstream token endpoint also uses a
+private CA, include that CA in the trust store visible to the obo-proxy
+process (e.g. set `SSL_CERT_FILE` to a bundle containing it; the token client
+uses the process system roots while still rejecting private IPs unless
+`OBO_SSRF_ALLOWLIST` names the host).
 
 ## 5. Egress rules — two explicit paths (shared vs dedicated)
 
@@ -351,8 +371,9 @@ Then per `--path`:
 
 - **shared**: detect `runtime-1`'s current template, `suspend actor runtime-1`,
   `update actor runtime-1 --template runtime-mcp`, `resume actor runtime-1`
-  (never delete/recreate; the Actor UID is pinned). The pre-change template name
-  is written to `--evidence-file` as `original_template`.
+  (never delete/recreate; the Actor UID is pinned). The baseline template name
+  (preserved across re-runs; see §12) is written to `--evidence-file` as
+  `original_template`.
 - **dedicated**: set `profiles.json.adapterTemplates["pi-durable"] = runtime-mcp`
   and `rollout restart` control-plane `api`/`dispatcher`/`reconciler`; dedicated
   Actors provisioned afterwards use the new template. The pre-change
@@ -428,14 +449,14 @@ for Envoy's SDS file watcher after the projected CA bundle changes), and
 | --- | --- |
 | 0 | every selected step PASSed |
 | 1 | one or more steps FAILed (a hard assertion did not hold) |
-| 4 | no hard failure, but the run is incomplete: a **core acceptance** step was MANUAL/SKIP under `--apply`, or some selected steps were SKIP/MANUAL |
+| 4 | no hard failure, but the run is incomplete: a **core acceptance** step was MANUAL/SKIP, or was explicitly skipped with `--skip`, under `--apply`; or some selected steps were SKIP/MANUAL |
 | 5 | all selected steps skipped (no checks ran — e.g. a dry-run plan with no `--apply`) |
 
 A `--apply` run that leaves any of
 `memory-actor-request` / `memory-suspend` / `memory-isolation` /
 `memory-fail-closed` / `obo-exchange` / `obo-restrictions` / `ca-hot-reload` /
-`aggregate-context` MANUAL/SKIP exits `4` — it must never exit 0 with these
-unverified. Core checks use deterministic evidence (tool history, memory-mcp
+`aggregate-context` MANUAL/SKIP **or explicitly skipped via `--skip`** exits
+`4` — it must never exit 0 with these unverified. Core checks use deterministic evidence (tool history, memory-mcp
 admin `usage`, fake-upstream `/status` counters, actor probe HTTP status), not
 model prose. The script never deletes `runtime-1` / control-plane resources.
 Use `--evidence-file` to write a JSON summary (request ids, `/status` counters,
@@ -502,8 +523,8 @@ subsequent CA add/remove hot-reloads without restart.)
 ## 12. Cleanup / rollback
 
 `--cleanup` deletes only sample-scoped resources it knows about (memory-mcp /
-obo-proxy / fake-upstream / samples-postgres workloads, Services, ConfigMaps,
-sample CA CTB) and revokes the temporary tenant key. It never deletes
+obo-proxy / fake-upstream / samples-postgres / cp-tls-proxy workloads,
+Services, ConfigMaps, sample CA CTB) and revokes the temporary tenant key. It never deletes
 `runtime-1`, the control plane, or the shared `tlsPassthrough` egress rules.
 
 `--rollback` restores the egress/template drift for the selected `--path` (it is
@@ -525,10 +546,16 @@ samples/e2e/run-lab-e2e.sh --rollback --path dedicated \
   --evidence-file /tmp/lab-evidence.json
 ```
 
-If `--evidence-file` is missing or carried no original-template record,
-`--rollback` skips the template restore with a clear warning (leaving the actor
-as-is) but still restores the egress rules; pass `--src-template <orig>` to
-restore an explicit original.
+Evidence is **merged** across runs (existing keys are preserved and updated
+keys overwrite), and `original_template` is resolved safely across re-runs:
+the script keeps a previously recorded non-MCP template, ignores values that
+are MCP templates (templates carrying `VELA_MCP_SERVERS`), and otherwise falls
+back to the live control-plane profile `substrate.actorTemplate` (then
+`--src-template`). Thus re-running `--apply` while `runtime-1` is already on an
+MCP template does not lose the baseline (`runtime-v20` in the lab). If no
+baseline can be determined at all, `--rollback` skips the template restore with
+a clear warning (leaving the actor as-is) but still restores the egress rules;
+pass `--src-template <orig>` to restore an explicit original.
 
 Manual equivalents:
 

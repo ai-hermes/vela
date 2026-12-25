@@ -39,6 +39,8 @@ EGRESS_RULES_FILE="${EGRESS_RULES_FILE:-$SCRIPT_DIR/egress-rules.json}"
 EGRESS_POLICY_REFERENCE="$REPO_ROOT/runtime/deploy/substrate/egress-policy.json"
 FAKE_UPSTREAM_PY="$SCRIPT_DIR/fake-upstream/fake-upstream.py"
 FAKE_UPSTREAM_MANIFEST="$SCRIPT_DIR/fake-upstream/deploy.yaml"
+CP_TLS_PROXY_PY="$SCRIPT_DIR/cp-tls-proxy/proxy.py"
+CP_TLS_PROXY_MANIFEST="$SCRIPT_DIR/cp-tls-proxy/deploy.yaml"
 MEMORY_MANIFEST="$REPO_ROOT/samples/memory-mcp/deploy/kubernetes.yaml"
 OBO_CONFIGMAP="${OBO_CONFIGMAP:-$REPO_ROOT/samples/obo-proxy/deploy/kubernetes/configmap.example.yaml}"
 OBO_DEPLOYMENT="$REPO_ROOT/samples/obo-proxy/deploy/kubernetes/deployment.yaml"
@@ -63,6 +65,7 @@ UPSTREAM_HOST="${UPSTREAM_HOST:-fake-upstream.vela-runtime.svc.cluster.local}"
 MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0}"
 OBO_IMAGE="${OBO_IMAGE:-ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0}"
 UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-localhost:5001/vendor/python:3.12-alpine}"
+CP_TLS_PROXY_IMAGE="${CP_TLS_PROXY_IMAGE:-}"
 PG_IMAGE="${PG_IMAGE:-localhost:5001/vendor/postgres:18-alpine}"
 ATE_TOKEN_FILE="${ATE_TOKEN_FILE:-/root/.ate/token}"
 AGENT_ID="${AGENT_ID:-}"
@@ -780,6 +783,15 @@ step_samples_apply() {
   fi
   apply_rendered "$OBO_DEPLOYMENT" "ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0" "$OBO_IMAGE" || return 1
   if ((DRY_RUN)); then kctl_ns apply -f "$OBO_SERVICE"; else kctl_ns apply -f "$OBO_SERVICE" || return 1; fi
+  # obo-proxy requires an https control-plane URL; in the lab the control-plane
+  # Service is plain HTTP, so deploy the stdlib TLS termination proxy.
+  if ((DRY_RUN)); then
+    kctl_ns create configmap cp-tls-proxy --from-file=proxy.py="$CP_TLS_PROXY_PY"
+  else
+    kctl_ns create configmap cp-tls-proxy --from-file=proxy.py="$CP_TLS_PROXY_PY" \
+      --dry-run=client -o yaml | kctl_ns apply -f - || return 1
+  fi
+  apply_rendered "$CP_TLS_PROXY_MANIFEST" "localhost:5001/vendor/python:3.12-alpine" "$CP_TLS_PROXY_IMAGE" || return 1
   if ((DRY_RUN)); then
     kctl_ns create configmap fake-upstream-script --from-file=fake-upstream.py="$FAKE_UPSTREAM_PY"
   else
@@ -789,17 +801,21 @@ step_samples_apply() {
   apply_rendered "$FAKE_UPSTREAM_MANIFEST" "localhost:5001/vendor/python:3.12-alpine" "$UPSTREAM_IMAGE" || return 1
   if ((!DRY_RUN)); then
     local s
-    for s in samples-postgres-secret memory-mcp-secrets memory-mcp-tls obo-proxy-secrets obo-proxy-tls fake-upstream-tls; do
+    for s in samples-postgres-secret memory-mcp-secrets memory-mcp-tls obo-proxy-secrets obo-proxy-tls fake-upstream-tls cp-tls-proxy-tls; do
       if kctl_ns get secret "$s" >/dev/null 2>&1; then detail "secret $s present"; else warn "secret $s MISSING (create manually; never commit values)"; fi
+    done
+    for c in memory-mcp-ca obo-proxy-ca; do
+      if kctl_ns get configmap "$c" >/dev/null 2>&1; then detail "configmap $c present"; else warn "configmap $c MISSING (create per samples/e2e/README.md §2/§4)"; fi
     done
   fi
   if ((DRY_RUN)); then
-    detail "would rollout status deploy/samples-postgres|memory-mcp|obo-proxy|fake-upstream"
+    detail "would rollout status deploy/samples-postgres|memory-mcp|obo-proxy|cp-tls-proxy|fake-upstream"
     return 0
   fi
   kctl_ns rollout status deploy/samples-postgres --timeout="$TIMEOUT" || return 1
   kctl_ns rollout status deploy/memory-mcp --timeout="$TIMEOUT" || return 1
   kctl_ns rollout status deploy/obo-proxy --timeout="$TIMEOUT" || return 1
+  kctl_ns rollout status deploy/cp-tls-proxy --timeout="$TIMEOUT" || return 1
   kctl_ns rollout status deploy/fake-upstream --timeout="$TIMEOUT" || return 1
   return 0
 }
@@ -936,6 +952,51 @@ detect_pi_durable_template() {
   printf '%s' "$templ"
 }
 
+# is_mcp_template NAME: true when the ActorTemplate exists and carries the
+# MCP bridge env (i.e. it is a template created by this script, not the
+# pre-MCP baseline that --rollback should restore).
+is_mcp_template() {
+  local name="$1" tpl
+  [[ -n "$name" && "$name" != "null" ]] || return 1
+  tpl="$(ate get actor-template "$name" -a "$RUNTIME_NS" -o json 2>/dev/null)" || return 1
+  jq -e 'any(.containers[]?.env[]?; .name == "VELA_MCP_SERVERS")' <<<"$tpl" >/dev/null 2>&1
+}
+
+# profile_actor_template: the baseline actorTemplate from the live control-plane
+# routing profile (runtime-v20 in the lab). Used as a fallback when the Actor
+# has already been repointed to an MCP template and evidence is missing/stale.
+profile_actor_template() {
+  local profiles
+  profiles="$(kctl -n "$CONTROL_NS" get cm control-plane-routing -o jsonpath='{.data.profiles\.json}' 2>/dev/null)" || return 0
+  jq -r '.substrate.actorTemplate // empty' <<<"$profiles" 2>/dev/null || true
+}
+
+# resolve_shared_original_template: return the baseline (non-MCP) template that
+# --rollback must restore. Never overwrite a previously recorded original with
+# the current MCP template on a re-run: prefer existing evidence, then the
+# current Actor template if it is not an MCP template, then the profile baseline.
+resolve_shared_original_template() {
+  local ev cur prof
+  ev="$(read_evidence original_template)"
+  if [[ -n "$ev" && "$ev" != "null" ]] && ! is_mcp_template "$ev"; then
+    printf '%s' "$ev"
+    return 0
+  fi
+  cur="$(detect_src_template 2>/dev/null || true)"
+  if [[ -n "$cur" && "$cur" != "null" ]] && ! is_mcp_template "$cur"; then
+    printf '%s' "$cur"
+    return 0
+  fi
+  prof="$(profile_actor_template)"
+  if [[ -n "$prof" && "$prof" != "null" ]]; then
+    printf '%s' "$prof"
+    return 0
+  fi
+  if [[ -n "$cur" && "$cur" != "null" ]]; then
+    printf '%s' "$cur"
+  fi
+}
+
 # create an immutable MCP template cloned from SRC_TEMPLATE with VELA_MCP_SERVERS
 # (and optional VELA_APPROVAL_TOOLS) injected. Prints the new template name.
 create_mcp_template() {
@@ -982,18 +1043,20 @@ create_mcp_template() {
 }
 
 shared_template_repoint() {
-  local src newt
+  local src newt orig
   if ((DRY_RUN)); then
     log "  [dry-run] detect runtime-1 template -> clone MCP template -> suspend/update/resume runtime-1"
     return 0
   fi
   src="${SRC_TEMPLATE:-$(detect_src_template)}" || return 1
+  orig="$(resolve_shared_original_template)" || orig=""
+  [[ -n "$orig" ]] || orig="$src"
   newt="$(create_mcp_template "$src" "$NEW_TEMPLATE")" || return 1
   ate suspend actor runtime-1 -a "$RUNTIME_NS" || { err "suspend runtime-1 failed"; return 1; }
   ate update actor runtime-1 -a "$RUNTIME_NS" --template "$newt" || { err "update actor runtime-1 --template $newt failed"; return 1; }
   ate resume actor runtime-1 -a "$RUNTIME_NS" || { err "resume runtime-1 failed"; return 1; }
   detail "runtime-1 repointed to $newt (suspend->update->resume); Actor UID preserved"
-  record_evidence "original_template" "$src"
+  record_evidence "original_template" "$orig"
   record_evidence "template" "$newt"
 }
 
@@ -1501,9 +1564,9 @@ step_cleanup() {
     return 5
   fi
   warn "deleting sample-scoped resources (never control-plane/runtime-1)"
-  kctl_ns delete deploy memory-mcp obo-proxy fake-upstream samples-postgres --ignore-not-found=true || true
-  kctl_ns delete svc memory-mcp obo-proxy fake-upstream samples-postgres --ignore-not-found=true || true
-  kctl_ns delete cm memory-mcp-config obo-proxy-config fake-upstream-script obo-proxy-ca --ignore-not-found=true || true
+  kctl_ns delete deploy memory-mcp obo-proxy fake-upstream samples-postgres cp-tls-proxy --ignore-not-found=true || true
+  kctl_ns delete svc memory-mcp obo-proxy fake-upstream samples-postgres control-plane-tls --ignore-not-found=true || true
+  kctl_ns delete cm memory-mcp-config obo-proxy-config fake-upstream-script obo-proxy-ca cp-tls-proxy --ignore-not-found=true || true
   kctl_ns delete clustertrustbundle "$SAMPLE_CA_CTB" --ignore-not-found=true || true
   revoke_tenant_key
   return 0
@@ -1514,8 +1577,19 @@ step_cleanup() {
 # resolve the original template name for rollback: --evidence-file first, then
 # --src-template override, else empty (callers degrade gracefully).
 resolve_original_template() {
-  local orig
+  local orig prof
   orig="$(read_evidence original_template)"
+  if [[ -n "$orig" && "$orig" != "null" ]] && is_mcp_template "$orig"; then
+    detail "recorded original template '$orig' is an MCP template; ignoring it"
+    orig=""
+  fi
+  if [[ -z "$orig" || "$orig" == "null" ]]; then
+    prof="$(profile_actor_template)"
+    if [[ -n "$prof" && "$prof" != "null" ]]; then
+      detail "using control-plane profile actorTemplate '$prof' as the baseline"
+      orig="$prof"
+    fi
+  fi
   if [[ -z "$orig" || "$orig" == "null" ]]; then orig="${SRC_TEMPLATE:-}"; fi
   printf '%s' "$orig"
 }
@@ -1646,12 +1720,14 @@ step_self_test() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -m py_compile "$FAKE_UPSTREAM_PY" || { err "fake-upstream.py failed to compile"; rc=1; }
     detail "fake-upstream.py compiles"
+    python3 -m py_compile "$CP_TLS_PROXY_PY" || { err "cp-tls-proxy/proxy.py failed to compile"; rc=1; }
+    detail "cp-tls-proxy/proxy.py compiles"
   else
     warn "python3 missing; skipping fake-upstream compile"
   fi
   # YAML sanity for manifests when a YAML parser is available.
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$POSTGRES_MANIFEST" "$FAKE_UPSTREAM_MANIFEST" "$MEMORY_MANIFEST" "$OBO_DEPLOYMENT" "$OBO_CONFIGMAP" "$OBO_SERVICE" <<'PY'
+    python3 - "$POSTGRES_MANIFEST" "$FAKE_UPSTREAM_MANIFEST" "$MEMORY_MANIFEST" "$OBO_DEPLOYMENT" "$OBO_CONFIGMAP" "$OBO_SERVICE" "$CP_TLS_PROXY_MANIFEST" <<'PY'
 import sys
 try:
     import yaml
@@ -1719,16 +1795,22 @@ done
 # --- summary + exit code ------------------------------------------------------
 write_evidence() {
   if [[ -z "$EVIDENCE_FILE" ]]; then return 0; fi
-  local out
+  local out new_ev prev tmp
+  new_ev="{}"
   if [[ -s "${EVIDENCE_LOG:-}" ]]; then
-    out="$(jq -s --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
-      '{run: $run, context: $ctx, tenant: $tenant,
-        evidence: (reduce .[] as $e ({}; .[$e.key] = $e.value))}' "$EVIDENCE_LOG")"
-  else
-    out="$(jq -n --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
-      '{run: $run, context: $ctx, tenant: $tenant, evidence: {}}')"
+    new_ev="$(jq -s 'reduce .[] as $e ({}; .[$e.key] = $e.value)' "$EVIDENCE_LOG")"
   fi
-  printf '%s\n' "$out" > "$EVIDENCE_FILE"
+  # Preserve previously recorded evidence (notably original_template from the
+  # first apply run) across re-runs instead of replacing the whole file.
+  prev="{}"
+  if [[ -s "$EVIDENCE_FILE" ]] && jq -e '.evidence | type == "object"' "$EVIDENCE_FILE" >/dev/null 2>&1; then
+    prev="$(jq -c '.evidence' "$EVIDENCE_FILE")"
+  fi
+  out="$(jq -n --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
+    --argjson prev "$prev" --argjson new "$new_ev" \
+    '{run: $run, context: $ctx, tenant: $tenant, evidence: ($prev + $new)}')"
+  tmp="$(mktemp "${EVIDENCE_FILE}.tmp.XXXXXX" 2>/dev/null || mktemp)"
+  printf '%s\n' "$out" > "$tmp" && mv "$tmp" "$EVIDENCE_FILE"
   log "evidence written to $EVIDENCE_FILE"
 }
 
@@ -1829,8 +1911,8 @@ main() {
     for name in "${CORE_STEPS[@]}"; do
       if ! step_in_selection "$name"; then continue; fi
       res="${STEP_RESULTS[$name]:-}"
-      if [[ "$res" == "MANUAL" || "$res" == "SKIP" ]]; then
-        err "core acceptance check '$name' is $res under --apply (not accepted)"
+      if [[ -z "$res" || "$res" == "MANUAL" || "$res" == "SKIP" ]]; then
+        err "core acceptance check '$name' is ${res:-SKIPPED via --skip} under --apply (not accepted)"
         unverified=1
       fi
     done
