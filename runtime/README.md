@@ -487,14 +487,21 @@ real side effects and must be validated against a real model before they are tru
   `inputInjection:"steer+followUp"`; `openai-agents` declares the same pending fields
   (`approvals`, `subagentCalls`, `eventWaits`) but **omits `inputInjection`** because message
   injection is not supported (its `/input` answers `400` for `kind:"message"` while the switch is
-  on). Neither adapter declares `features.artifacts`, and `GET /submissions/:id` never exposes
-  `artifacts` (decision L: `GET` exposure deferred; model free text is never parsed as refs).
+  on). Artifact refs passed through `/input`/`call_agent` are validated but never aggregated into
+  `GET` (model free text is never parsed as refs).
   Off/default (`0`/`false`/`no`/`off`, empty/unset): `call_agent` / `wait_for_event` are not
   registered, tools listed in `VELA_APPROVAL_TOOLS` fail closed with an `approval_required` error
   result, `/input` is not exposed (`501`), and `/capabilities` omits those pending fields (keeping
   `cancel:"cooperative"`, `suspend:true`, `durableResume:true`, `runUsage:"final"`,
   `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
   silently enabling or disabling pending behaviour.
+- `VELA_ARTIFACT_DIR`: root of the runtime-private artifact store used by the `pi-durable`
+  `publish_artifact` tool (D3a). Defaults to `.vela-artifacts` beside the workspace root, on the
+  same volume so published bytes survive Actor sleep. The directory must be outside the workspace
+  root and must not contain it; point it at a durable volume in production.
+- `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES`: per-file (default 64 MiB) and
+  per-submission (default 256 MiB) caps for published artifacts. A publish over either limit
+  returns a tool error and never interrupts the run.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
   approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`
   approve/reject/error; with it off/default they fail closed and never execute.

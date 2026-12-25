@@ -1,6 +1,6 @@
 # Agent 产出文件（D3 设计）
 
-状态：**设计稿，决策已拍板（Q25，2026-12-26），待实现**。
+状态：**决策已拍板（Q25，2026-12-26）；D3a 已实现（`pi-durable`），D3b/D3c 待实现**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
@@ -69,8 +69,9 @@ sequenceDiagram
   每个 submission ≤ 64 个（v2 §7.2 列表上限）、合计 ≤ `VELA_ARTIFACT_MAX_TOTAL_BYTES`（默认 256 MiB）。
   超限时工具返回错误，不中断运行。
 - 同一 submission 内重复发布同一 `name` 产生两个独立产出，不覆盖。
-- 发布记录（`artifactId`、元数据、私有文件位置）随 adapter 的持久状态保存（pi：pending 状态存储；
-  openai-agents：`store.ts`；LangGraph：checkpoint 外的 adapter 存储），crash 恢复与 replay 不产生重复记录。
+- 发布记录（`artifactId`、元数据、私有文件位置）随 adapter 的持久状态保存（pi：session 持久文档
+  `vela.artifacts`，按 submission id 键控；openai-agents：`store.ts`；LangGraph：checkpoint 外的 adapter
+  存储），crash 恢复与 replay 不产生重复记录。
 - `artifactId` 由 runtime 生成，submission 内唯一，`[A-Za-z0-9_-]{1,64}`。
 
 ## 4. runtime 协议（v2，additive）
