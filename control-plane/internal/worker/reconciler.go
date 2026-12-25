@@ -300,6 +300,13 @@ func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request doma
 // settles it, so a terminal observation is never applied twice.
 func (r *Reconciler) stage(ctx context.Context, logger *slog.Logger, request domain.Request, input domain.SettleRequestInput) {
 	if err := r.Store.StageRequestSettlement(ctx, input, r.harvestTimeout()); err != nil {
+		if errors.Is(err, domain.ErrAggregateNotActive) {
+			// The suspend fence won after the terminal runtime read. Keep the
+			// submission admitted and poll it again after the Actor resumes.
+			logger.Info("deferred terminal harvest while aggregate is inactive",
+				"request_id", request.ID, "error", err)
+			return
+		}
 		if errors.Is(err, domain.ErrHarvestPending) {
 			logger.Info("request harvest already staged", "request_id", request.ID)
 			return

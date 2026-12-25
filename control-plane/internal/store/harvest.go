@@ -56,6 +56,12 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("lock aggregate for request %s settlement staging: %w", input.ID, err)
 			}
+			if err == nil && aggregate.ActiveBindingID.Valid && aggregate.ActiveBindingID.UUID == route.BindingID {
+				if aggregate.State == "suspending" || aggregate.State == "suspended" {
+					return fmt.Errorf("%w: request %s cannot stage harvest while aggregate %s is %s",
+						domain.ErrAggregateNotActive, input.ID, route.AggregateID, aggregate.State)
+				}
+			}
 			if err == nil && aggregate.State == "active" && aggregate.ActiveBindingID.Valid &&
 				aggregate.ActiveBindingID.UUID == route.BindingID {
 				// Invalidate a suspend candidate that observed the old activity

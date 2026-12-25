@@ -441,10 +441,18 @@ func (s *Store) SettleCancelUnconfirmed(ctx context.Context, id uuid.UUID, claim
 		request.CancelAcceptedAt.Valid || request.CancelClaimGen != claimGen {
 		return false, nil
 	}
+	_, pending, err := pendingSettlementTx(ctx, q, id)
+	if err != nil {
+		return false, fmt.Errorf("load staged cancel unconfirmed %s: %w", id, err)
+	}
+	if pending {
+		// The harvest worker owns the authoritative runtime terminal payload.
+		// Q7 is applied by settleRequestTx when that worker settles the input.
+		return false, nil
+	}
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancel_unconfirmed"}`)
-	if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
-		ID: id, Status: "failed", Result: result, LastError: lastError,
-	}, nil, false); err != nil {
+	input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
+	if err := s.settleRequestTx(ctx, q, input, nil, false); err != nil {
 		return false, fmt.Errorf("settle cancel unconfirmed %s: %w", id, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

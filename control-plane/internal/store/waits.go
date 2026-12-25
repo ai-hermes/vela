@@ -380,6 +380,16 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
+		locked, err := q.LockHarvestClaim(ctx, input.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("settle request %s: request not found", input.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("lock harvest for request %s: %w", input.ID, err)
+		}
+		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
+			return domain.ErrHarvestPending
+		}
 		if err := s.settleRequestTx(ctx, q, input, nil, false); err != nil {
 			return err
 		}
@@ -629,6 +639,29 @@ func (s *Store) chargeObservedRootUsage(ctx context.Context, q *db.Queries, requ
 	return nil
 }
 
+// pendingSettlementTx locks the request and returns its staged terminal input.
+// Forced binding closure uses it to preserve the runtime's authoritative result
+// while recording harvest as unavailable. Other direct paths must leave a
+// pending request to the harvest worker. Q7 is applied by its terminal
+// transition after harvest.
+func pendingSettlementTx(ctx context.Context, q *db.Queries, id uuid.UUID) (domain.SettleRequestInput, bool, error) {
+	locked, err := q.LockHarvestClaim(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("request %s not found", id)
+	}
+	if err != nil {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("lock harvest for request %s: %w", id, err)
+	}
+	if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" {
+		return domain.SettleRequestInput{}, false, nil
+	}
+	var input domain.SettleRequestInput
+	if err := json.Unmarshal(locked.PendingSettlement, &input); err != nil {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("decode pending settlement for request %s: %w", id, err)
+	}
+	return input, true, nil
+}
+
 func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
@@ -636,9 +669,17 @@ func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bind
 	}
 	var settled int64
 	for _, id := range ids {
-		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
-			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}, nil, false); err != nil {
+		input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
+		staged, pending, err := pendingSettlementTx(ctx, q, id)
+		if err != nil {
+			return settled, fmt.Errorf("load staged binding %s request %s: %w", bindingID, id, err)
+		}
+		var harvest json.RawMessage
+		if pending {
+			input = staged
+			harvest = s.unavailableHarvest()
+		}
+		if err := s.settleRequestTx(ctx, q, input, harvest, false); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++
