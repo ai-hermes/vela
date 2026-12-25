@@ -4,6 +4,7 @@ import {
   normalizeCallAgentArguments,
   renderResultOutputText,
   validateArtifacts,
+  validatePublishedArtifacts,
   validateResultInputArtifacts,
 } from "../src/artifacts.js";
 import { ARTIFACT_REF_MAX_BYTES, ARTIFACTS_MAX_ITEMS } from "../src/protocol.js";
@@ -87,6 +88,28 @@ test("result input artifacts remain strictly validated", () => {
     validateResultInputArtifacts({ output: "x", artifacts: [{ uri: "s3://b/x", extra: true }] }).error ?? "",
     /Unknown payload\.artifacts\[0\] field: extra/,
   );
+});
+
+test("published artifact refs require measured size/digest and the runtime uri scheme", () => {
+  const good = [{
+    uri: "vela-runtime-artifact:art_abc",
+    name: "report.txt",
+    mediaType: "text/plain",
+    size: 12,
+    digest: `sha256:${"a".repeat(64)}`,
+  }];
+  assert.deepEqual(validatePublishedArtifacts(good), { artifacts: good });
+  assert.deepEqual(validatePublishedArtifacts([]), { artifacts: [] });
+
+  const bad: Array<[unknown, RegExp]> = [
+    [[{ uri: "vela-runtime-artifact:art_abc" }], /size must be/],
+    [[{ uri: "vela-runtime-artifact:art_abc", size: 1, digest: "sha256:abc" }], /digest must be/],
+    [[{ uri: "s3://bucket/report.pdf", size: 1, digest: `sha256:${"a".repeat(64)}` }], /uri must use/],
+    [[{ uri: "vela-runtime-artifact:../x", size: 1, digest: `sha256:${"a".repeat(64)}` }], /uri must use/],
+  ];
+  for (const [value, pattern] of bad) {
+    assert.match(validatePublishedArtifacts(value).error ?? "", pattern);
+  }
 });
 
 test("call_agent artifacts are normalized and extra item fields are dropped", () => {
