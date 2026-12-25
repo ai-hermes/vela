@@ -118,11 +118,13 @@ func main() {
 		provisioner = &provision.Provisioner{
 			Store: db, Ate: ateClient, Prober: resolver, Resolver: resolver, Profiles: profiles, Logger: logger,
 			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
-			PrepareTimeout:        cfg.SuspendPrepareTimeout,
-			MaxAggregatesPerAgent: cfg.MaxAggregatesPerAgent,
-			RetryBase:             cfg.FailedRetryBase,
-			RetryMax:              cfg.FailedRetryMax,
-			DefaultAteAddr:        cfg.AteAPIAddr,
+			PrepareTimeout:         cfg.SuspendPrepareTimeout,
+			MaxAggregatesPerAgent:  cfg.MaxAggregatesPerAgent,
+			RetryBase:              cfg.FailedRetryBase,
+			RetryMax:               cfg.FailedRetryMax,
+			ToolSnapshotMaxRecords: cfg.ToolSnapshotMaxRecords,
+			ToolSnapshotMaxBytes:   cfg.ToolSnapshotMaxBytes,
+			DefaultAteAddr:         cfg.AteAPIAddr,
 			NewAte: func(addr string) (provision.AteAPI, error) {
 				return ateapi.NewClient(addr, cfg.AteAPIServerName, routerTLS)
 			},
@@ -180,9 +182,10 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
-		// D2a ships an empty harvest pipeline. D2b appends the tool-call
-		// snapshot step and D3c appends artifact import.
+		// D2b appends the tool-call snapshot step and D3c appends artifact import.
 		harvestSteps := []worker.HarvestStep{}
+		harvestSteps = append(harvestSteps,
+			worker.NewToolSnapshotStep(db, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes))
 		db.SetHarvestStepNames(worker.HarvestStepNames(harvestSteps))
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
