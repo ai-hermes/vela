@@ -39,6 +39,12 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 取消、Actor 丢失等由控制面直接判定失败的路径：若 Actor 仍可达则同样走收尾，否则跳过收尾直接结算，
 收尾结果记为 `unavailable`。
 
+终态观测与休眠竞争时，休眠可能先取得 aggregate 栅栏。此时 `pending_settlement` 尚未写入，后续休眠轮询又不会
+读取缓存为 `interrupted` 的请求，因此控制面不得丢弃已观测的终态，也不得为此唤醒 Actor 或等待外部恢复。
+休眠已胜出时，在相同的 aggregate → request 锁顺序下直接以该终态输入结算，并将每个收尾步骤记为
+`unavailable`；已有 pending 收尾仍由其 worker 完成，较晚的重复观测不得再次结算或写入回调。Q7 的
+`wait_delivery_failed` 覆盖仍在同一结算事务内生效，回调也在该事务内写入。
+
 ### 2.2 与休眠、回收的关系
 
 收尾期间请求仍是 `admitted` 且 `runtime_state` 不是 `interrupted`，现有空闲谓词（`control-plane-waits.md`

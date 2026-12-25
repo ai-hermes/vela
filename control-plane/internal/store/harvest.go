@@ -12,9 +12,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// StageRequestSettlement records a terminal runtime observation without
-// settling the request (request-harvest.md §2.1). The request stays admitted
-// and non-idle until the harvest worker runs every step and settles it.
+// StageRequestSettlement records a terminal runtime observation for harvest
+// (request-harvest.md §2.1). An active aggregate keeps the request admitted
+// and non-idle until the worker finishes every step. If suspension won before
+// staging, the request is settled directly with unavailable harvest: cached
+// interrupted requests are not polled while inactive, and the terminal
+// observation must not wait for an external resume or wake the Actor.
 // A pending harvest is never restaged: a stale observation cannot extend the
 // deadline or clear another worker's lease.
 func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleRequestInput, timeout time.Duration) error {
@@ -46,6 +49,7 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 		if err != nil {
 			return fmt.Errorf("load request %s for settlement staging: %w", input.ID, err)
 		}
+		suspendWon := false
 		// Aggregate reset and loss settlement lock the aggregate before its
 		// requests. Stage in the same order so a suspend claim and the pending
 		// transition serialize without a reverse lock order.
@@ -56,11 +60,9 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("lock aggregate for request %s settlement staging: %w", input.ID, err)
 			}
-			if err == nil && aggregate.ActiveBindingID.Valid && aggregate.ActiveBindingID.UUID == route.BindingID {
-				if aggregate.State == "suspending" || aggregate.State == "suspended" {
-					return fmt.Errorf("%w: request %s cannot stage harvest while aggregate %s is %s",
-						domain.ErrAggregateNotActive, input.ID, route.AggregateID, aggregate.State)
-				}
+			if err == nil && aggregate.ActiveBindingID.Valid && aggregate.ActiveBindingID.UUID == route.BindingID &&
+				(aggregate.State == "suspending" || aggregate.State == "suspended") {
+				suspendWon = true
 			}
 			if err == nil && aggregate.State == "active" && aggregate.ActiveBindingID.Valid &&
 				aggregate.ActiveBindingID.UUID == route.BindingID {
@@ -82,8 +84,35 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 		if err != nil {
 			return fmt.Errorf("lock request %s for settlement staging: %w", input.ID, err)
 		}
+		if suspendWon && (request.Status == "completed" || request.Status == "failed") {
+			// A repeated stale observation after the direct terminal
+			// transition must not add another callback or replace its input.
+			return nil
+		}
 		if request.Status != "admitted" {
 			return fmt.Errorf("request %s cannot stage settlement from status %s", input.ID, request.Status)
+		}
+		if suspendWon {
+			locked, err := q.LockHarvestClaim(ctx, input.ID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("stage request %s: request not found", input.ID)
+			}
+			if err != nil {
+				return fmt.Errorf("lock harvest for request %s after suspension won: %w", input.ID, err)
+			}
+			if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
+				return domain.ErrHarvestPending
+			}
+			// D1c integration point: capture the quota result returned by
+			// settleRequestTx here and publish it only after this transaction
+			// commits. Unlike the active staging hook below, this is terminal.
+			if err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
+				return fmt.Errorf("settle request %s after suspension won: %w", input.ID, err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return fmt.Errorf("commit direct settlement for request %s: %w", input.ID, err)
+			}
+			return nil
 		}
 		rows, err := q.StageRequestSettlement(ctx, db.StageRequestSettlementParams{
 			ID: input.ID, PendingSettlement: pending, TimeoutMicros: micros,

@@ -182,6 +182,7 @@ type stubSubmission struct {
 	state     string
 	pending   []map[string]any
 	inputs    []actor.InputRequest
+	usage     json.RawMessage
 }
 
 type stubRequestBehavior struct {
@@ -191,6 +192,7 @@ type stubRequestBehavior struct {
 	afterStatus string
 	afterState  string
 	afterCancel string
+	usage       json.RawMessage
 }
 
 type phase2ActorStub struct {
@@ -362,6 +364,7 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if behavior, ok := s.behaviors[input.RequestID]; ok {
 			submission.status = behavior.status
 			submission.state = behavior.state
+			submission.usage = behavior.usage
 			for _, pending := range behavior.pending {
 				copied := make(map[string]any, len(pending))
 				for k, v := range pending {
@@ -394,6 +397,9 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if submission.status == "done" {
 			body["answerEntry"] = map[string]any{"model": []any{}}
+			if len(submission.usage) > 0 {
+				body["usage"] = submission.usage
+			}
 		}
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(body)

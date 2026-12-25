@@ -295,18 +295,12 @@ func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request doma
 	}
 }
 
-// stage records a terminal runtime observation for the harvest worker. The
-// request stays admitted and is excluded from reconciliation until the worker
-// settles it, so a terminal observation is never applied twice.
+// stage records a terminal runtime observation for the harvest worker. An
+// active aggregate keeps the request admitted until the worker settles it.
+// If suspension already won, the store instead settles directly with
+// unavailable harvest so the observation cannot stall behind inactive polling.
 func (r *Reconciler) stage(ctx context.Context, logger *slog.Logger, request domain.Request, input domain.SettleRequestInput) {
 	if err := r.Store.StageRequestSettlement(ctx, input, r.harvestTimeout()); err != nil {
-		if errors.Is(err, domain.ErrAggregateNotActive) {
-			// The suspend fence won after the terminal runtime read. Keep the
-			// submission admitted and poll it again after the Actor resumes.
-			logger.Info("deferred terminal harvest while aggregate is inactive",
-				"request_id", request.ID, "error", err)
-			return
-		}
 		if errors.Is(err, domain.ErrHarvestPending) {
 			logger.Info("request harvest already staged", "request_id", request.ID)
 			return
