@@ -122,6 +122,66 @@ func (s *artifactAPIStore) ExpirePendingArtifacts(_ context.Context, now time.Ti
 	return changed, nil
 }
 
+func (s *artifactAPIStore) MarkDueAgentArtifactsDeleting(_ context.Context, now time.Time, limit int) ([]domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var due []domain.Artifact
+	for id, artifact := range s.items {
+		if artifact.Source != "agent" || artifact.State != domain.ArtifactStateUploaded ||
+			artifact.ExpiresAt == nil || now.Before(*artifact.ExpiresAt) {
+			continue
+		}
+		artifact.State = domain.ArtifactStateDeleting
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+		due = append(due, artifact)
+		if limit > 0 && len(due) >= limit {
+			break
+		}
+	}
+	return due, nil
+}
+
+func (s *artifactAPIStore) GetAgentArtifact(_ context.Context, requestID uuid.UUID, runtimeID string) (domain.Artifact, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, artifact := range s.items {
+		if artifact.Source == "agent" && artifact.RequestID != nil &&
+			*artifact.RequestID == requestID && artifact.RuntimeArtifactID == runtimeID {
+			return artifact, true, nil
+		}
+	}
+	return domain.Artifact{}, false, nil
+}
+
+func (s *artifactAPIStore) CreateAgentArtifact(_ context.Context, artifact domain.Artifact, finalize func() error) (domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.items {
+		if existing.Source == "agent" && existing.RequestID != nil && artifact.RequestID != nil &&
+			*existing.RequestID == *artifact.RequestID && existing.RuntimeArtifactID == artifact.RuntimeArtifactID {
+			return domain.Artifact{}, domain.ErrArtifactAlreadyImported
+		}
+	}
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			return domain.Artifact{}, err
+		}
+	}
+	s.items[artifact.ID] = artifact
+	s.order = append(s.order, artifact.ID)
+	return artifact, nil
+}
+
+func (s *artifactAPIStore) CompensateFailedAgentImport(_ context.Context, _ string, id uuid.UUID, _ string, _ func() error) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[id]; ok {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID string, id uuid.UUID,
 	actualSize int64, actualDigest string, now time.Time, finalize func() error) (domain.Artifact, error) {
 	s.mu.Lock()

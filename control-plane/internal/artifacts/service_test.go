@@ -112,6 +112,73 @@ func (s *fakeArtifactStore) ExpirePendingArtifacts(_ context.Context, now time.T
 	return changed, nil
 }
 
+func (s *fakeArtifactStore) MarkDueAgentArtifactsDeleting(_ context.Context, now time.Time, limit int) ([]domain.Artifact, error) {
+	var due []domain.Artifact
+	for id, artifact := range s.items {
+		if artifact.Source != "agent" || artifact.State != domain.ArtifactStateUploaded ||
+			artifact.ExpiresAt == nil || now.Before(*artifact.ExpiresAt) {
+			continue
+		}
+		artifact.State = domain.ArtifactStateDeleting
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+		due = append(due, artifact)
+		if limit > 0 && len(due) >= limit {
+			break
+		}
+	}
+	return due, nil
+}
+
+func (s *fakeArtifactStore) GetAgentArtifact(_ context.Context, requestID uuid.UUID, runtimeID string) (domain.Artifact, bool, error) {
+	for _, artifact := range s.items {
+		if artifact.Source == "agent" && artifact.RequestID != nil &&
+			*artifact.RequestID == requestID && artifact.RuntimeArtifactID == runtimeID {
+			return artifact, true, nil
+		}
+	}
+	return domain.Artifact{}, false, nil
+}
+
+func (s *fakeArtifactStore) CreateAgentArtifact(_ context.Context, artifact domain.Artifact, finalize func() error) (domain.Artifact, error) {
+	for _, existing := range s.items {
+		if existing.Source == "agent" && existing.RequestID != nil && artifact.RequestID != nil &&
+			*existing.RequestID == *artifact.RequestID && existing.RuntimeArtifactID == artifact.RuntimeArtifactID {
+			return domain.Artifact{}, domain.ErrArtifactAlreadyImported
+		}
+	}
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			return domain.Artifact{}, err
+		}
+	}
+	if s.failAfterFinalize != nil {
+		err := s.failAfterFinalize
+		s.failAfterFinalize = nil
+		return domain.Artifact{}, err
+	}
+	s.items[artifact.ID] = artifact
+	s.order = append(s.order, artifact.ID)
+	if s.failAfterUpdate != nil {
+		err := s.failAfterUpdate
+		s.failAfterUpdate = nil
+		return domain.Artifact{}, err
+	}
+	return artifact, nil
+}
+
+func (s *fakeArtifactStore) CompensateFailedAgentImport(_ context.Context, _ string, id uuid.UUID, _ string, remove func() error) (bool, error) {
+	if _, ok := s.items[id]; ok {
+		return false, nil
+	}
+	if remove != nil {
+		if err := remove(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func (s *fakeArtifactStore) CompensateFailedUploadCommit(ctx context.Context, tenantID string, id uuid.UUID,
 	storageKey string, remove func() error) (bool, error) {
 	artifact, ok := s.items[id]
@@ -792,4 +859,185 @@ func (s *combinedBlobStore) Delete(ctx context.Context, key string) error {
 		return ErrStorageUnavailable
 	}
 	return s.cleanerBlobStore.MemoryBlobStore.Delete(ctx, key)
+}
+
+func newAgentImportService(t *testing.T, ttl time.Duration) (*Service, *fakeArtifactStore, *MemoryBlobStore, *time.Time) {
+	t.Helper()
+	store := newFakeArtifactStore()
+	blobs := NewMemoryBlobStore()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	service := &Service{
+		Store: store, Blobs: blobs, MaxBytes: 1024, Now: func() time.Time { return now },
+		AgentArtifactTTL: ttl,
+	}
+	return service, store, blobs, &now
+}
+
+func TestImportAgentArtifactPersistsUploadedRowAndTTL(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, now := newAgentImportService(t, DefaultAgentArtifactTTL)
+	requestID := uuid.New()
+	payload := []byte("agent report")
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: requestID, RuntimeArtifactID: "art_01",
+		Name: "report.txt", MediaType: "text/plain", Size: int64(len(payload)),
+		Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artifact.Source != "agent" || artifact.State != domain.ArtifactStateUploaded ||
+		artifact.RequestID == nil || *artifact.RequestID != requestID ||
+		artifact.RuntimeArtifactID != "art_01" || artifact.ExpiresAt == nil {
+		t.Fatalf("artifact = %+v", artifact)
+	}
+	if want := now.Add(DefaultAgentArtifactTTL); !artifact.ExpiresAt.Equal(want) {
+		t.Fatalf("expiresAt = %s, want %s", artifact.ExpiresAt, want)
+	}
+	if artifact.CreatedBy != "request:"+requestID.String() || artifact.UploadedAt == nil {
+		t.Fatalf("import audit fields = %+v", artifact)
+	}
+	blobs.mu.Lock()
+	stored := append([]byte(nil), blobs.objects[artifact.StorageKey]...)
+	blobs.mu.Unlock()
+	if string(stored) != string(payload) {
+		t.Fatalf("stored blob = %q, want %q", stored, payload)
+	}
+	if store.items[artifact.ID].Source != "agent" {
+		t.Fatalf("stored row = %+v", store.items[artifact.ID])
+	}
+}
+
+func TestImportAgentArtifactFallsBackMetadataAndSupportsNoExpiry(t *testing.T) {
+	ctx := context.Background()
+	service, _, _, _ := newAgentImportService(t, 0)
+	payload := []byte("x")
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_02",
+		Name: "bad\x00name", MediaType: "not-a-type", Size: int64(len(payload)),
+		Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artifact.Name != "" || artifact.MediaType != "" || artifact.ExpiresAt != nil {
+		t.Fatalf("metadata fallback/expiry = %+v", artifact)
+	}
+}
+
+func TestImportAgentArtifactRejectsSizeAndDigestMismatch(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	payload := []byte("hello")
+	cases := []struct {
+		name   string
+		size   int64
+		digest string
+	}{
+		{name: "size", size: int64(len(payload)) + 1, digest: "sha256:" + sha256String(payload)},
+		{name: "digest", size: int64(len(payload)), digest: "sha256:" + strings.Repeat("0", 64)},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+				TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_" + test.name,
+				Size: test.size, Digest: test.digest, Content: bytes.NewReader(payload),
+			})
+			if !errors.Is(err, domain.ErrArtifactSizeMismatch) && !errors.Is(err, domain.ErrArtifactDigestMismatch) {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+	if len(store.items) != 0 {
+		t.Fatalf("mismatched imports left rows: %+v", store.items)
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if len(blobs.objects) != 0 {
+		t.Fatalf("mismatched imports left blobs: %v", blobs.objects)
+	}
+}
+
+func TestImportAgentArtifactIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	requestID := uuid.New()
+	first := []byte("first")
+	second := []byte("second")
+	input := AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: requestID, RuntimeArtifactID: "art_same",
+		Size: int64(len(first)), Digest: "sha256:" + sha256String(first), Content: bytes.NewReader(first),
+	}
+	original, err := service.ImportAgentArtifact(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Size = int64(len(second))
+	input.Digest = "sha256:" + sha256String(second)
+	input.Content = bytes.NewReader(second)
+	replayed, err := service.ImportAgentArtifact(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.ID != original.ID {
+		t.Fatalf("replay created a new row: %s != %s", replayed.ID, original.ID)
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("rows = %d, want 1", len(store.items))
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if string(blobs.objects[original.StorageKey]) != string(first) {
+		t.Fatal("replay replaced the original blob")
+	}
+}
+
+func TestImportAgentArtifactCompensatesFailedCommit(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	store.failAfterFinalize = errors.New("injected commit failure")
+	payload := []byte("report")
+	_, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_commit",
+		Size: int64(len(payload)), Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err == nil {
+		t.Fatal("expected commit failure")
+	}
+	if len(store.items) != 0 {
+		t.Fatalf("failed commit left rows: %+v", store.items)
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if len(blobs.objects) != 0 {
+		t.Fatalf("failed commit left blobs: %v", blobs.objects)
+	}
+}
+
+func TestAgentArtifactExpiryAndMaintenanceCleanup(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, now := newAgentImportService(t, time.Hour)
+	payload := []byte("expiring")
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_ttl",
+		Size: int64(len(payload)), Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * time.Hour)
+	if _, err := service.getWithExpiry(ctx, "tenant-a", artifact.ID, service.now()); !errors.Is(err, domain.ErrArtifactExpired) {
+		t.Fatalf("expired get error = %v", err)
+	}
+	if err := service.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.items[artifact.ID].State != domain.ArtifactStateDeleted {
+		t.Fatalf("state after cleanup = %s", store.items[artifact.ID].State)
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if _, ok := blobs.objects[artifact.StorageKey]; ok {
+		t.Fatal("cleanup left the blob")
+	}
 }
