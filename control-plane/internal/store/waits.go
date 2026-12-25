@@ -262,7 +262,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			dedupeKey := fmt.Sprintf("%s:%s:%s", callback.EventWaiting,
 				observation.RequestID.String(), item.waitID.String())
 			if insertErr := insertCallbackDeliveryTx(ctx, q, requestRow,
-				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending); insertErr != nil {
+				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending, nil); insertErr != nil {
 				return domain.ObservationResult{}, insertErr
 			}
 		}
@@ -423,6 +423,10 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	if input.Status == "completed" && request.Status != "admitted" {
 		return fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
 	}
+	// Keep the terminal result that produced the imports for publication
+	// ordering, before a wait_delivery_failed transition replaces it with a
+	// synthetic failure result.
+	producedResult := input.Result
 	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
 		input.Status = "failed"
 		input.Result = json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`)
@@ -464,6 +468,27 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 			return fmt.Errorf("record harvest timeout for request %s: %w", input.ID, err)
 		}
 	}
+	importedRows, err := q.ListRequestArtifacts(ctx, db.ListRequestArtifactsParams{
+		TenantID: request.TenantID, RequestID: input.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("list produced artifacts for request %s: %w", input.ID, err)
+	}
+	imported := make([]domain.Artifact, 0, len(importedRows))
+	for _, row := range importedRows {
+		imported = append(imported, artifactFromDB(row))
+	}
+	producedArtifacts := domain.OrderProducedArtifacts(producedResult, imported)
+	var producedSnapshot json.RawMessage
+	if len(producedArtifacts) > 0 {
+		producedSnapshot, err = json.Marshal(domain.ProducedArtifactsFor(producedArtifacts))
+		if err != nil {
+			return fmt.Errorf("encode produced artifacts for request %s: %w", input.ID, err)
+		}
+		if err := setRequestProducedArtifactsTx(ctx, q, input.ID, request.TenantID, producedSnapshot); err != nil {
+			return err
+		}
+	}
 	requestRow, err := q.GetRequestByID(ctx, input.ID)
 	if err != nil {
 		return fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
@@ -474,7 +499,7 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	dedupeKey := fmt.Sprintf("%s:%s", callbackEvent, input.ID.String())
 	if err := insertCallbackDeliveryTx(ctx, q, requestRow, callbackEvent, dedupeKey,
-		requestRow.UpdatedAt.Time, false, nil); err != nil {
+		requestRow.UpdatedAt.Time, false, nil, producedSnapshotForCallback(callbackEvent, producedSnapshot)); err != nil {
 		return fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
@@ -487,7 +512,7 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
-		kind, payload, err := parentWaitResolution(input, request)
+		kind, payload, err := parentWaitResolution(input, request, producedArtifacts)
 		if err != nil {
 			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
 		}
@@ -900,7 +925,8 @@ func touchRequestForWait(ctx context.Context, q *db.Queries, id uuid.UUID) error
 	return nil
 }
 
-func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow) (string, []byte, error) {
+func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow,
+	produced []domain.Artifact) (string, []byte, error) {
 	if input.Status == "completed" {
 		payload := map[string]json.RawMessage{"output": json.RawMessage("null")}
 		var document struct {
@@ -912,9 +938,8 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 					} `json:"content"`
 				} `json:"model"`
 			} `json:"answerEntry"`
-			Answer    json.RawMessage `json:"answer"`
-			Usage     json.RawMessage `json:"usage"`
-			Artifacts json.RawMessage `json:"artifacts"`
+			Answer json.RawMessage `json:"answer"`
+			Usage  json.RawMessage `json:"usage"`
 		}
 		if err := json.Unmarshal(input.Result, &document); err == nil {
 			if document.AnswerEntry != nil {
@@ -941,11 +966,19 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 			if !isJSONNull(document.Usage) {
 				payload["usage"] = document.Usage
 			}
-			// Artifacts are optional: drop invalid/oversized/unknown
-			// references instead of failing settlement (and retrying forever).
-			if artifacts := domain.SanitizeResultArtifacts(document.Artifacts); len(artifacts) > 0 {
-				payload["artifacts"] = artifacts
+		}
+		// D3d: only successfully imported control-plane refs are injected.
+		// Raw result artifacts stay runtime-local and are never forwarded.
+		if len(produced) > 0 {
+			refs := make([]domain.ArtifactRef, 0, len(produced))
+			for _, artifact := range produced {
+				refs = append(refs, artifact.Ref())
 			}
+			raw, err := json.Marshal(refs)
+			if err != nil {
+				return "", nil, err
+			}
+			payload["artifacts"] = raw
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {

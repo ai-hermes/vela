@@ -1,7 +1,7 @@
 # Agent 产出文件（D3 设计）
 
 状态：**Q25 已拍板；D3a/D3b 已实现 runtime 生产与读取，D3c 已实现控制面导入、
-TTL、`producedArtifacts` 与列表过滤；D3d（子调用注回、回调/SSE、Console）待实现**。
+TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回，回调/SSE 与 Console 待实现**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
@@ -170,7 +170,9 @@ CREATE INDEX artifacts_agent_expiry
 
 子请求结算时，若有导入成功的产出，注回父 wait 的 `result.artifacts` = 这些产出的控制面 `ref`（最多 64 条，
 按发布顺序），替代 Q19 目前「结果 artifacts 总是省略」的状态。父 Agent 可把这些 ref 原样放入下一次
-`call_agent` 的 `arguments.artifacts`。导入失败的产出不注回。
+`call_agent` 的 `arguments.artifacts`。导入失败的产出不注回。只注入 `source='agent'` 且结算时
+`state='uploaded'` 的导入行；子请求的输入 `artifacts` 与 runtime 本地 `vela-runtime-artifact:` 引用都
+不会出现在父结果里。子请求 `failed` 时沿用 Q19 的 `error {code, message}` 形状，不注入 artifacts。
 
 ## 8. TCK
 

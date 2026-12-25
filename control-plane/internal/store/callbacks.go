@@ -269,7 +269,7 @@ func marshalBoundedCallbackPayload(payload callback.EventPayload) ([]byte, error
 // without a callback endpoint, deleted endpoints and unsubscribed events.
 func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.VelaAgentRequest,
 	event, dedupeKey string, occurredAt time.Time, waiting bool,
-	pending *callback.PendingInputPayload) error {
+	pending *callback.PendingInputPayload, producedArtifacts json.RawMessage) error {
 	if request.Origin == "subagent" || !request.CallbackEndpointID.Valid {
 		return nil
 	}
@@ -293,9 +293,11 @@ func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.Vel
 		}
 	}
 	deliveryID := uuid.New()
+	requestPayload := buildCallbackRequestPayload(request, waiting)
+	requestPayload.ProducedArtifacts = producedArtifacts
 	payload, err := marshalBoundedCallbackPayload(callback.EventPayload{
 		ID: deliveryID.String(), Event: event, OccurredAt: occurredAt.UTC(), Attempt: 1,
-		Request: buildCallbackRequestPayload(request, waiting), PendingInput: pending,
+		Request: requestPayload, PendingInput: pending,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal callback payload: %w", err)
@@ -308,6 +310,16 @@ func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.Vel
 		return fmt.Errorf("insert callback delivery: %w", err)
 	}
 	return nil
+}
+
+// producedSnapshotForCallback keeps the settlement-time snapshot on the
+// request.completed event only. Failed/waiting events keep their existing
+// payload shape (docs/agent-artifacts.md §6).
+func producedSnapshotForCallback(event string, produced json.RawMessage) json.RawMessage {
+	if event != callback.EventCompleted {
+		return nil
+	}
+	return produced
 }
 
 func callbackDeliveryFromClaimRow(row db.CallbackDeliveryRow) domain.CallbackDelivery {
