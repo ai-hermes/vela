@@ -41,44 +41,6 @@ type requestResponse struct {
 	UpdatedAt         time.Time              `json:"updatedAt"`
 }
 
-// orderProducedArtifacts returns imported rows in runtime publication order.
-// The terminal GET's artifacts[] is the ordered source; any row that is not
-// referenced there (for example after a sanitized result) keeps store order at
-// the end.
-func orderProducedArtifacts(result json.RawMessage, imported []domain.Artifact) []domain.Artifact {
-	if len(imported) == 0 {
-		return nil
-	}
-	var envelope struct {
-		Artifacts []domain.ArtifactRef `json:"artifacts"`
-	}
-	if len(result) == 0 || json.Unmarshal(result, &envelope) != nil || len(envelope.Artifacts) == 0 {
-		return imported
-	}
-	byID := make(map[string]domain.Artifact, len(imported))
-	for _, artifact := range imported {
-		byID[artifact.RuntimeArtifactID] = artifact
-	}
-	ordered := make([]domain.Artifact, 0, len(imported))
-	for _, ref := range envelope.Artifacts {
-		if !strings.HasPrefix(ref.URI, "vela-runtime-artifact:") {
-			continue
-		}
-		id := strings.TrimPrefix(ref.URI, "vela-runtime-artifact:")
-		if artifact, ok := byID[id]; ok {
-			ordered = append(ordered, artifact)
-			delete(byID, id)
-		}
-	}
-	for _, artifact := range imported {
-		if _, ok := byID[artifact.RuntimeArtifactID]; ok {
-			ordered = append(ordered, artifact)
-			delete(byID, artifact.RuntimeArtifactID)
-		}
-	}
-	return ordered
-}
-
 type answerResponse struct {
 	Text     string `json:"text"`
 	Provider string `json:"provider,omitempty"`

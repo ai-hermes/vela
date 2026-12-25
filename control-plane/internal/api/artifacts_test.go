@@ -764,6 +764,7 @@ func TestRequestDetailProducedArtifactsUsesPublicationOrder(t *testing.T) {
 	requestID := uuid.New()
 	first := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_first", []byte("first"))
 	second := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_second", []byte("second"))
+	extraneous := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_extraneous", []byte("extraneous"))
 	result, err := json.Marshal(map[string]any{
 		"status": "done",
 		"artifacts": []domain.ArtifactRef{
@@ -796,6 +797,9 @@ func TestRequestDetailProducedArtifactsUsesPublicationOrder(t *testing.T) {
 		t.Fatalf("produced artifacts=%+v", response.Request.ProducedArtifacts)
 	}
 	for _, item := range response.Request.ProducedArtifacts {
+		if item.Artifact.ID == extraneous.ID {
+			t.Fatalf("extraneous imported row appended to detail: %+v", item)
+		}
 		if item.Artifact.Source != domain.ArtifactSourceAgent || item.Artifact.RequestID == nil ||
 			*item.Artifact.RequestID != requestID || !strings.HasPrefix(item.Ref.URI, "vela-artifact://") {
 			t.Fatalf("produced artifact=%+v", item)

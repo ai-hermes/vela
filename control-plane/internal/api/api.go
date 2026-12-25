@@ -557,7 +557,7 @@ func (a API) get(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
 			return
 		}
-		imported = orderProducedArtifacts(request.Result, imported)
+		imported = domain.OrderProducedArtifacts(request.Result, imported)
 		response.ProducedArtifacts = make([]artifactView, 0, len(imported))
 		for _, artifact := range imported {
 			response.ProducedArtifacts = append(response.ProducedArtifacts, artifactViewFor(artifact))
