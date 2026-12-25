@@ -1,8 +1,8 @@
 # Agent 产出文件（D3 设计）
 
 状态：**Q25 已拍板；D3a/D3b 已实现 runtime 生产与读取，D3c 已实现控制面导入、
-TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回与回调/SSE 结算快照，
-Console 展示/下载待实现**。
+TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回、回调/SSE 结算快照与
+Console 展示/下载**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
