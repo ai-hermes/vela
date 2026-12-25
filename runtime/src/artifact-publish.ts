@@ -299,3 +299,35 @@ export async function publishArtifact(
     }],
   };
 }
+
+/**
+ * The `vela.artifacts` extension: one replay-safe `publish_artifact` tool. Installed before the
+ * tool-audit extension so publishes appear in retained tool history like every other tool.
+ */
+export function createArtifactPublishExtension(): Extension {
+  const store = new ArtifactStore();
+  const limits = artifactLimits();
+  return defineExtension({
+    name: "vela.artifacts",
+    tools: [defineTool({
+      name: PUBLISH_ARTIFACT_TOOL_NAME,
+      description:
+        "Publish a file from the conversation workspace as a downloadable artifact. The file is "
+        + "copied, so later workspace changes do not affect the published bytes. Returns "
+        + "{artifactId, name, mediaType, size, digest}.",
+      parameters: PUBLISH_ARTIFACT_PARAMETERS as unknown as object,
+      replay: "safe",
+      execute: async (args: unknown, api: ToolExecutionApi, context: Context) => {
+        try {
+          return await publishArtifact(store, limits, api, args, context);
+        } catch (error) {
+          if (error instanceof ArtifactPublishError) return errorResult(error.code, error.message);
+          if (error instanceof WorkspaceBoundaryError) {
+            return errorResult("path_outside_workspace", error.message);
+          }
+          throw error;
+        }
+      },
+    } as unknown as ToolRegistration)],
+  });
+}

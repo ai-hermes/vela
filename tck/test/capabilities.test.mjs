@@ -64,12 +64,19 @@ async function runGroup9(t, adapter) {
       );
       if (!runtime.external) {
         // This group runs the default-off runtime: pending capabilities must be absent/false.
-        for (const key of ["approvals", "subagentCalls", "eventWaits", "inputInjection", "artifacts", "handoff", "agentIdentity"]) {
+        for (const key of ["approvals", "subagentCalls", "eventWaits", "inputInjection", "handoff", "agentIdentity"]) {
           assert.ok(
             capabilities.features[key] === undefined || capabilities.features[key] === false,
             `default-off runtime must not declare ${key}`,
           );
         }
+        // D3a `artifacts` is independent of durable pending: pi-durable measures it, while
+        // openai-agents leaves it absent until D3b. A declared `true` is covered by group 8.
+        assert.ok(
+          capabilities.features.artifacts === undefined
+          || capabilities.features.artifacts === true
+          || capabilities.features.artifacts === false,
+        );
       }
     });
 

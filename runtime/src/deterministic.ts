@@ -8,6 +8,7 @@ import { createModels, createProvider, type MutableModels } from "@earendil-work
 import { createRegistry, defineExtension, defineTool, type Registry } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { installConfiguredProviders } from "./llm.js";
+import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { createToolAuditExtension } from "./tool-audit.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 
@@ -107,9 +108,10 @@ export function createDeterministicModels(hold: Hold, event: EventSink): Mutable
 }
 
 /**
- * The deterministic registry. It contains exactly one tool, `echo`: a pure, replay-safe helper that
- * returns `length=<code points>`. It exists for tests and local demos and must never appear in the
- * production registry.
+ * The deterministic registry. It contains `echo`, a pure replay-safe helper that returns
+ * `length=<code points>`, plus the shared `publish_artifact` tool so the declared
+ * `features.artifacts` capability stays measured even for the deterministic model. `echo` exists
+ * for tests and local demos and must never appear in the production registry.
  */
 export function createDeterministicRegistry(hold: Hold, event: EventSink): Registry {
   const registry = createRegistry();
@@ -127,7 +129,11 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink): Regis
       },
     })],
   })));
-  // The audit extension adds wraps, not tools: the deterministic registry still exposes `echo` only.
+  // Keep the deterministic demo honest about `features.artifacts`: the publish tool exists even
+  // though the deterministic model never calls it.
+  registry.install(canonicalizeExtensionToolSchemas(createArtifactPublishExtension()));
+  // The audit extension adds wraps, not tools: the registry still exposes `echo` and
+  // `publish_artifact` only.
   registry.install(createToolAuditExtension());
   return registry;
 }

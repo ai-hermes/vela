@@ -6,6 +6,7 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createBashTool, createEditTool, createReadTool, createWriteTool, type BashExecution, type ReadToolOptions } from "@earendil-works/pi-durable/tools";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
+import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
 import { createPendingExtension } from "./pending.js";
@@ -168,6 +169,10 @@ export async function createProductionRegistry(options: ProductionRegistryOption
   if (options.mcp && mcpToolNames.length > 0) {
     install(options.mcp.extension);
   }
+
+  // Agent artifact publishing (D3a §3). Installed before the audit extension so publishes are
+  // retained in tool history, and before pending so its wraps stay outermost.
+  install(createArtifactPublishExtension());
 
   // Installed after the audit extension: its hooks see tool calls without wrapping the audit.
   install(createPendingExtension({

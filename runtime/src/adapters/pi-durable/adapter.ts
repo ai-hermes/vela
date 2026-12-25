@@ -18,11 +18,13 @@ import {
   parseMcpTimeoutMs,
 } from "../../mcp.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
+import { ArtifactStore } from "../../artifact-store.js";
 import {
   AdapterBusyError,
   AdapterNotFoundError,
   HttpError,
   type AdapterCancelResult,
+  type AdapterArtifactContent,
   type AdapterFactoryOptions,
   type AdapterHealth,
   type AdapterSubmission,
@@ -85,7 +87,10 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   }
 
   capabilities(): ProtocolCapabilities {
-    return buildCapabilities(PROTOCOL_HARNESS, { durablePending: this.input !== undefined });
+    return buildCapabilities(PROTOCOL_HARNESS, {
+      durablePending: this.input !== undefined,
+      artifacts: true,
+    });
   }
 
   async open(): Promise<AdapterHealth> {
@@ -172,6 +177,29 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   ): Promise<ToolCallPage> {
     try {
       return await this.runtime.listToolCalls(submissionId, options.limit, options.cursor);
+    } catch (error) { translate(error); }
+  }
+
+  /** v2 §4.2: stream one artifact published by this submission, or undefined when unknown. */
+  async artifactContent(
+    submissionId: number,
+    artifactId: string,
+  ): Promise<AdapterArtifactContent | undefined> {
+    try {
+      const record = await this.runtime.artifactContent(submissionId, artifactId);
+      if (!record) return undefined;
+      const opened = await new ArtifactStore().open(record.file);
+      if (!opened) return undefined;
+      if (opened.size !== record.size) {
+        opened.stream.destroy();
+        throw new HttpError(503, "Artifact content is unavailable");
+      }
+      return {
+        mediaType: record.mediaType,
+        size: record.size,
+        digest: record.digest,
+        stream: opened.stream,
+      };
     } catch (error) { translate(error); }
   }
 
