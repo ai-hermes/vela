@@ -37,7 +37,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns), store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger))
+	db, err := store.Open(ctx, cfg.DatabaseURL,
+		store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()),
+		store.WithTenantQuotaDefaults(cfg.TenantQuotaLimits()),
+		store.WithLogger(logger))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)

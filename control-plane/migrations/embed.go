@@ -36,6 +36,7 @@ var FileNames = []string{
 	"021_subagent_budget.sql",
 	"022_callback_endpoints.sql",
 	"023_callback_endpoint_due_idx.sql",
+	"024_tenant_quotas.sql",
 }
 
-const Version = 23
+const Version = 24
