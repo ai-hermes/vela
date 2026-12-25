@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -63,6 +64,13 @@ func (r *artifactRuntime) ArtifactContent(_ context.Context, _ int64, id string)
 		MediaType: content.mediaType, Size: content.size, Digest: content.digest,
 		Body: io.NopCloser(bytes.NewReader(content.body)),
 	}, nil
+}
+
+func newArtifactRuntime(content map[string]artifactContent) *artifactRuntime {
+	return &artifactRuntime{
+		capabilities: actor.Capabilities{Features: actor.CapabilitiesFeatures{Artifacts: true}},
+		content:      content,
+	}
 }
 
 type fakeAgentImporter struct {
@@ -124,10 +132,10 @@ func importRequest(t *testing.T, refs []domain.ArtifactRef, runtime actor.Runtim
 func TestArtifactImportStepImportsInPublicationOrder(t *testing.T) {
 	first := []byte("first")
 	second := []byte("second")
-	runtime := &artifactRuntime{content: map[string]artifactContent{
+	runtime := newArtifactRuntime(map[string]artifactContent{
 		"art_1": {size: int64(len(first)), body: first},
 		"art_2": {size: int64(len(second)), body: second},
-	}}
+	})
 	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
 	step := NewArtifactImportStep(importer, 1024)
 	result, err := step.Harvest(context.Background(), importRequest(t,
@@ -143,6 +151,30 @@ func TestArtifactImportStepImportsInPublicationOrder(t *testing.T) {
 	}
 	if runtime.readyCalls != 1 {
 		t.Fatalf("ready calls = %d, want 1", runtime.readyCalls)
+	}
+	if runtime.noWakeCalls != 0 {
+		t.Fatalf("non-waking health calls = %d, want 0 for present refs", runtime.noWakeCalls)
+	}
+}
+
+func TestArtifactImportStepBoundsRuntimeRefList(t *testing.T) {
+	payload := []byte("payload")
+	refs := make([]domain.ArtifactRef, 65)
+	existing := make(map[string]bool, 65)
+	for i := range refs {
+		id := fmt.Sprintf("art_%02d", i)
+		refs[i] = artifactRef(id, payload)
+		existing[id] = true
+	}
+	runtime := newArtifactRuntime(nil)
+	importer := &fakeAgentImporter{available: true, existing: existing}
+	step := NewArtifactImportStep(importer, 1024)
+	result, err := step.Harvest(context.Background(), importRequest(t, refs, runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "partial" || len(runtime.contentCalls) != 0 || len(importer.imported) != 0 {
+		t.Fatalf("oversized list result=%q content=%v imports=%v", result, runtime.contentCalls, importer.imported)
 	}
 }
 
@@ -166,7 +198,16 @@ func TestArtifactImportStepAbsentRefsChecksCapabilityWithoutWaking(t *testing.T)
 	if runtime.readyCalls != 0 || runtime.noWakeCalls != 1 {
 		t.Fatalf("ready=%d noWake=%d, want 0/1", runtime.readyCalls, runtime.noWakeCalls)
 	}
+	request.Settlement.Result = json.RawMessage(`{"status":"done","artifacts":[]}`)
+	result, err = step.Harvest(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "none" || runtime.noWakeCalls != 2 || runtime.readyCalls != 0 {
+		t.Fatalf("empty refs result=%q ready=%d noWake=%d", result, runtime.readyCalls, runtime.noWakeCalls)
+	}
 
+	request.Settlement.Result = raw
 	runtime = &artifactRuntime{}
 	request.Runtime = func(context.Context) (actor.Runtime, error) { return runtime, nil }
 	result, err = step.Harvest(context.Background(), request)
@@ -181,9 +222,9 @@ func TestArtifactImportStepAbsentRefsChecksCapabilityWithoutWaking(t *testing.T)
 func TestArtifactImportStepSkipsExistingAndRecordsPartial(t *testing.T) {
 	first := []byte("first")
 	second := []byte("second")
-	runtime := &artifactRuntime{content: map[string]artifactContent{
+	runtime := newArtifactRuntime(map[string]artifactContent{
 		"art_2": {size: int64(len(second)), body: second},
-	}}
+	})
 	importer := &fakeAgentImporter{
 		available: true,
 		existing:  map[string]bool{"art_1": true},
@@ -209,10 +250,10 @@ func TestArtifactImportStepSkipsExistingAndRecordsPartial(t *testing.T) {
 func TestArtifactImportStepTimeoutKeepsImportsAndFailsRemainder(t *testing.T) {
 	first := []byte("first")
 	second := []byte("second")
-	runtime := &artifactRuntime{content: map[string]artifactContent{
+	runtime := newArtifactRuntime(map[string]artifactContent{
 		"art_1": {size: int64(len(first)), body: first},
 		"art_2": {size: int64(len(second)), body: second},
-	}}
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
@@ -243,7 +284,7 @@ func TestArtifactImportStepRejectsInvalidRefs(t *testing.T) {
 	badSize.Size = &zero
 	badDigest := artifactRef("art_3", payload)
 	badDigest.Digest = "md5:abc"
-	runtime := &artifactRuntime{}
+	runtime := newArtifactRuntime(nil)
 	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
 	step := NewArtifactImportStep(importer, 1024)
 	result, err := step.Harvest(context.Background(), importRequest(t,
@@ -256,6 +297,24 @@ func TestArtifactImportStepRejectsInvalidRefs(t *testing.T) {
 	}
 	if len(runtime.contentCalls) != 0 || len(importer.imported) != 0 {
 		t.Fatalf("invalid refs reached content/import: %v %v", runtime.contentCalls, importer.imported)
+	}
+}
+
+func TestArtifactImportStepPresentRefsRequireCapability(t *testing.T) {
+	payload := []byte("payload")
+	runtime := &artifactRuntime{content: map[string]artifactContent{
+		"art_1": {size: int64(len(payload)), body: payload},
+	}}
+	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
+	step := NewArtifactImportStep(importer, 1024)
+	result, err := step.Harvest(context.Background(), importRequest(t,
+		[]domain.ArtifactRef{artifactRef("art_1", payload)}, runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "unavailable" || len(runtime.contentCalls) != 0 || len(importer.imported) != 0 {
+		t.Fatalf("unsupported present refs result=%q content=%v imports=%v",
+			result, runtime.contentCalls, importer.imported)
 	}
 }
 

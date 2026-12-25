@@ -60,7 +60,7 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 	if err != nil {
 		return "unavailable", fmt.Errorf("decode published artifacts: %w", err)
 	}
-	if !present {
+	if !present || len(refs) == 0 {
 		if request.Request.ActorSubmissionID == nil {
 			return "none", nil
 		}
@@ -73,8 +73,10 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 		}
 		return "none", nil
 	}
-	if len(refs) == 0 {
-		return "none", nil
+	failed := 0
+	if len(refs) > 64 {
+		failed = len(refs) - 64
+		refs = refs[:64]
 	}
 	if s == nil || s.Importer == nil || !s.Importer.ImportAvailable() {
 		return "unavailable", errors.New("agent artifact import is not configured")
@@ -95,11 +97,18 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 	if err := runtime.Ready(ctx); err != nil {
 		return "unavailable", err
 	}
+	supported, err := artifactCapabilities(ctx, runtime)
+	if err != nil {
+		return "unavailable", err
+	}
+	if !supported {
+		return "unavailable", nil
+	}
 	source, ok := runtime.(actor.ArtifactContentRuntime)
 	if !ok {
 		return "unavailable", errors.New("actor runtime does not expose artifact content")
 	}
-	imported, failed := 0, 0
+	imported := 0
 	seen := make(map[string]bool, len(refs))
 	for index, ref := range refs {
 		if ctx.Err() != nil {
@@ -175,6 +184,10 @@ func (s *ArtifactImportStep) supportsArtifacts(ctx context.Context, request Harv
 	if err := nonWaking.ReadyWithoutWake(ctx); err != nil {
 		return false, err
 	}
+	return artifactCapabilities(ctx, runtime)
+}
+
+func artifactCapabilities(ctx context.Context, runtime actor.Runtime) (bool, error) {
 	provider, ok := runtime.(capabilitiesRuntime)
 	if !ok {
 		return false, errors.New("actor runtime does not expose capabilities")
