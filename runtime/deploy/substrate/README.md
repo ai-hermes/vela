@@ -141,7 +141,7 @@ Substrate are installed.
 
    ```bash
    # Optional: render canonical postgres:18-alpine@sha256:... under your mirror
-   IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+   IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container \
      python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
      kubectl --context kind-substrate -n vela-runtime apply -f -
    kubectl --context kind-substrate -n vela-runtime rollout status deploy/pg-direct-tls

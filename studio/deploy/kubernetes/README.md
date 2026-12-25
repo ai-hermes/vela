@@ -29,7 +29,7 @@ Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yam
    render with a registry/prefix before applying (or set the image after apply):
 
    ```bash
-   IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+   IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container \
      python3 scripts/image_refs.py studio/deploy/kubernetes/studio.yaml > /tmp/studio.rendered.yaml
    kubectl --context kind-substrate apply -f /tmp/studio.rendered.yaml
    # or override Studio with a full explicit ref:

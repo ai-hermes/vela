@@ -6,12 +6,12 @@ The repository manifests reference canonical upstream/ghcr image names, e.g.
 `ghcr.io/ai-hermes/vela-control-plane@sha256:...`. Deployments can mirror all
 images under a registry + optional prefix:
 
-    IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ \
+    IMAGE_REGISTRY=registry.example.com/ \
     IMAGE_PREFIX=/container \
       python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml
 
 rewrites `postgres:18-alpine@...` to
-`ai-insight-cr-cn-beijing.cr.volces.com/container/postgres:18-alpine@...`.
+`registry.example.com/container/postgres:18-alpine@...`.
 
 Rules:
   * canonical Docker Hub refs (no registry component) are prefixed;
@@ -74,7 +74,7 @@ def rewrite_manifest(text: str, registry: str = "", prefix: str = "") -> str:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--registry", default=os.environ.get("IMAGE_REGISTRY", ""),
-                    help="image registry, e.g. ai-insight-cr-cn-beijing.cr.volces.com/ (env IMAGE_REGISTRY)")
+                    help="image registry, e.g. registry.example.com/ (env IMAGE_REGISTRY)")
     ap.add_argument("--prefix", default=os.environ.get("IMAGE_PREFIX", ""),
                     help="optional repository prefix, e.g. /container (env IMAGE_PREFIX)")
     ap.add_argument("--ref", help="rewrite a single image reference and print it")

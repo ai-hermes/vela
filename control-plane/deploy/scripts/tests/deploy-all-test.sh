@@ -125,23 +125,23 @@ grep -q 'image: nginx:1.27-alpine' "$DEPLOY_DIR/kubernetes/gateway.yaml" \
 grep -q 'image: prometheus:v3.15.1@sha256:d445d180' "$DEPLOY_DIR/kubernetes/monitoring.yaml" \
   || fail "monitoring.yaml prometheus image is not canonical"
 
-rewritten="$(python3 "$IMAGE_HELPER" --registry ai-insight-cr-cn-beijing.cr.volces.com/ --prefix /container \
+rewritten="$(python3 "$IMAGE_HELPER" --registry registry.example.com/ --prefix /container \
   --ref 'postgres:18-alpine@sha256:abc')"
-[[ "$rewritten" == "ai-insight-cr-cn-beijing.cr.volces.com/container/postgres:18-alpine@sha256:abc" ]] \
+[[ "$rewritten" == "registry.example.com/container/postgres:18-alpine@sha256:abc" ]] \
   || fail "canonical image rewrite = $rewritten"
-rewritten="$(python3 "$IMAGE_HELPER" --registry ai-insight-cr-cn-beijing.cr.volces.com/ --prefix /container \
+rewritten="$(python3 "$IMAGE_HELPER" --registry registry.example.com/ --prefix /container \
   --ref 'ghcr.io/ai-hermes/vela-control-plane@sha256:abc')"
-[[ "$rewritten" == "ai-insight-cr-cn-beijing.cr.volces.com/container/vela-control-plane@sha256:abc" ]] \
+[[ "$rewritten" == "registry.example.com/container/vela-control-plane@sha256:abc" ]] \
   || fail "ghcr image rewrite = $rewritten"
-rewritten="$(python3 "$IMAGE_HELPER" --registry ai-insight-cr-cn-beijing.cr.volces.com/ --prefix /container \
+rewritten="$(python3 "$IMAGE_HELPER" --registry registry.example.com/ --prefix /container \
   --ref 'localhost:5001/vela/vela-control-plane:test')"
 [[ "$rewritten" == "localhost:5001/vela/vela-control-plane:test" ]] \
   || fail "explicit registry image should be left unchanged: $rewritten"
-rewritten_manifest="$(python3 "$IMAGE_HELPER" --registry ai-insight-cr-cn-beijing.cr.volces.com/ --prefix /container \
+rewritten_manifest="$(python3 "$IMAGE_HELPER" --registry registry.example.com/ --prefix /container \
   "$DEPLOY_DIR/kubernetes/control-plane.yaml")"
-grep -q 'image: ai-insight-cr-cn-beijing.cr.volces.com/container/postgres:18-alpine@sha256:b6a16ed0' <<<"$rewritten_manifest" \
+grep -q 'image: registry.example.com/container/postgres:18-alpine@sha256:b6a16ed0' <<<"$rewritten_manifest" \
   || fail "manifest postgres rewrite missing"
-grep -q 'image: ai-insight-cr-cn-beijing.cr.volces.com/container/redis:7-alpine@sha256:ca0acbb1' <<<"$rewritten_manifest" \
+grep -q 'image: registry.example.com/container/redis:7-alpine@sha256:ca0acbb1' <<<"$rewritten_manifest" \
   || fail "manifest redis rewrite missing"
 pass "image refs are canonical and registry/prefix rewriting works"
 
@@ -149,15 +149,15 @@ pass "image refs are canonical and registry/prefix rewriting works"
 set +e
 out="$(PATH="$TMPDIR/bin:$PATH" bash "$DEPLOY_ALL" --dry-run \
   --context kind-substrate --namespace vela-control-plane \
-  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ --image-prefix /container 2>&1)"
+  --image-registry registry.example.com/ --image-prefix /container 2>&1)"
 rc=$?
 set -e
 [[ $rc -eq 0 ]] || { echo "$out" >&2; fail "deploy-all.sh --dry-run with registry/prefix exited ${rc}"; }
 [[ ! -s "$FAKE_KUBECTL_LOG" ]] || { cat "$FAKE_KUBECTL_LOG" >&2; fail "dry-run with registry/prefix invoked kubectl"; }
-grep -q 'ai-insight-cr-cn-beijing.cr.volces.com/container/vela-control-plane@sha256:' <<<"$out" \
+grep -q 'registry.example.com/container/vela-control-plane@sha256:' <<<"$out" \
   || { echo "$out" >&2; fail "dry-run did not prefix control-plane default image"; }
-grep -q 'ai-insight-cr-cn-beijing.cr.volces.com/container/nginx:1.27-alpine' <<<"$out" \
+grep -q 'registry.example.com/container/nginx:1.27-alpine' <<<"$out" \
   || { echo "$out" >&2; fail "dry-run did not prefix gateway default image"; }
-grep -q 'ai-insight-cr-cn-beijing.cr.volces.com/container/prometheus:v3.15.1@sha256:' <<<"$out" \
+grep -q 'registry.example.com/container/prometheus:v3.15.1@sha256:' <<<"$out" \
   || { echo "$out" >&2; fail "dry-run did not prefix prometheus default image"; }
 pass "deploy-all --dry-run rewrites default images with registry/prefix"

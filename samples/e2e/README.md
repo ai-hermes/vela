@@ -77,7 +77,7 @@ skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
 Then run the script with the same registry/prefix (no manifest edits needed):
 
 ```sh
-IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container \
   samples/e2e/run-lab-e2e.sh --apply --confirm-drift --path shared ...
 ```
 

@@ -56,7 +56,7 @@ Options (CLI overrides environment, environment overrides defaults):
   --context CTX                 kubectl context (default: ${CONTEXT}; env KUBE_CONTEXT)
   --namespace NS                namespace (default: ${NAMESPACE}; env VELA_NAMESPACE)
   --image-registry REG          image registry to prepend to canonical image
-                                refs, e.g. ai-insight-cr-cn-beijing.cr.volces.com/
+                                refs, e.g. registry.example.com/
                                 (default: ${IMAGE_REGISTRY:-<none>}; env IMAGE_REGISTRY)
   --image-prefix PREFIX         optional path prefix under the registry, e.g.
                                 /container (default: ${IMAGE_PREFIX:-<none>}; env IMAGE_PREFIX)
@@ -109,8 +109,8 @@ Image mirroring:
   - Repository manifests use canonical upstream/ghcr refs (postgres:18-alpine,
     redis:7-alpine, nginx:1.27-alpine, prometheus:v3.15.1, python:3.12-alpine,
     ghcr.io/ai-hermes/vela-*). --image-registry/--image-prefix rewrite those
-    canonical refs, e.g. registry ai-insight-cr-cn-beijing.cr.volces.com/ +
-    prefix /container -> ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>.
+    canonical refs, e.g. registry registry.example.com/ +
+    prefix /container -> registry.example.com/container/<repo>.
     Explicit refs that already contain another registry (or the target registry)
     are left unchanged.
 

@@ -177,8 +177,8 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
   - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}`（CI 默认）
 - 部署时可用 `--image-registry` / `--image-prefix`（env `IMAGE_REGISTRY` /
   `IMAGE_PREFIX`）统一改写：例如 registry
-  `ai-insight-cr-cn-beijing.cr.volces.com/` + prefix `/container` 会生成
-  `ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>`。规则：无 registry
+  `registry.example.com/` + prefix `/container` 会生成
+  `registry.example.com/container/<repo>`。规则：无 registry
   的第三方引用加前缀；`ghcr.io/ai-hermes/<rest>` 改写为
   `<registry>/<prefix>/<rest>`；已带其他 registry（或目标 registry）的显式引用
   原样保留，因此 `--control-plane-image` 等可传完整镜像引用。
@@ -191,7 +191,7 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
   推送 `sha-*`/分支/`latest` tag。
 - 手工 `kubectl apply` 的 manifest（runtime/Studio/samples）可用同一规则渲染：
   ```bash
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container \
     python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
     kubectl --context kind-substrate -n vela-runtime apply -f -
   ```
@@ -208,13 +208,13 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 # 查看用法 / 仅打印计划（不访问、不修改集群）
 control-plane/deploy/scripts/deploy-all.sh --help
 control-plane/deploy/scripts/deploy-all.sh --dry-run \
-  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-registry registry.example.com/ \
   --image-prefix /container
 
 # 全量幂等部署（preflight → migrate → control-plane → console → gateway/TLS → monitoring）
 control-plane/deploy/scripts/deploy-all.sh \
   --context kind-substrate --namespace vela-control-plane \
-  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-registry registry.example.com/ \
   --image-prefix /container \
   --timeout 180s
 ```
@@ -224,7 +224,7 @@ control-plane/deploy/scripts/deploy-all.sh \
 - `--context`（默认 `kind-substrate`，env `KUBE_CONTEXT`）、`--namespace`
   （默认 `vela-control-plane`，env `VELA_NAMESPACE`）。
 - `--image-registry`（env `IMAGE_REGISTRY`，例如
-  `ai-insight-cr-cn-beijing.cr.volces.com/`）、`--image-prefix`（env
+  `registry.example.com/`）、`--image-prefix`（env
   `IMAGE_PREFIX`，例如 `/container`）：把 manifest 中的规范第三方/ghcr 镜像
   改写为该仓库/前缀。
 - `--control-plane-image`（env `CONTROL_PLANE_IMAGE`）：默认取
@@ -281,9 +281,9 @@ make -f control-plane/deploy/Makefile help
 
 # 全量部署（deploy-all.sh 的参数透传）
 make -f control-plane/deploy/Makefile deploy \
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container
 make -f control-plane/deploy/Makefile deploy-control-plane \
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container
 make -f control-plane/deploy/Makefile deploy-console
 make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
 

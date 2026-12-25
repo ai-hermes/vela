@@ -3,7 +3,7 @@
 # Works from any directory:
 #   make -f control-plane/deploy/Makefile help
 #   make -f control-plane/deploy/Makefile deploy \
-#     IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+#     IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container
 #
 # All variables can be overridden on the command line or via the environment.
 

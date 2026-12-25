@@ -633,7 +633,7 @@ Options:
 
 Environment:
   IMAGE_REGISTRY / IMAGE_PREFIX  rewrite canonical/ghcr sample image refs
-                                 (e.g. registry ai-insight-cr-cn-beijing.cr.volces.com/,
+                                 (e.g. registry registry.example.com/,
                                  prefix /container); explicit full refs win
   MEMORY_IMAGE / OBO_IMAGE / UPSTREAM_IMAGE / CP_TLS_PROXY_IMAGE / PG_IMAGE
                                  explicit full image overrides

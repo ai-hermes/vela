@@ -84,8 +84,8 @@ Full host/kind/Substrate/registry commands are in
   `ghcr.io/ai-hermes/vela-*`). Use `deploy-all.sh` with `--image-registry` and
   `--image-prefix` (or env `IMAGE_REGISTRY`/`IMAGE_PREFIX`) to rewrite those
   refs to your own mirror, e.g. registry
-  `ai-insight-cr-cn-beijing.cr.volces.com/` + prefix `/container` produces
-  `ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>`. Explicit full
+  `registry.example.com/` + prefix `/container` produces
+  `registry.example.com/container/<repo>`. Explicit full
   image refs that already contain a registry are left unchanged. The runtime
   image is used in ActorTemplates/migration Job; Studio is deployed separately
   per `studio/deploy/kubernetes/README.md`. For manual manifest applies, use
@@ -709,7 +709,7 @@ control-plane/deploy/scripts/deploy-all.sh --help
 # Plan only: prints planned steps/commands, never contacts or changes the cluster.
 # Canonical images in manifests are rewritten under your registry + prefix.
 control-plane/deploy/scripts/deploy-all.sh --dry-run \
-  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-registry registry.example.com/ \
   --image-prefix /container
 
 # Full deploy (control-plane/console default to the manifest images, rewritten
@@ -717,7 +717,7 @@ control-plane/deploy/scripts/deploy-all.sh --dry-run \
 # a full explicit ref)
 control-plane/deploy/scripts/deploy-all.sh \
   --context kind-substrate --namespace vela-control-plane \
-  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-registry registry.example.com/ \
   --image-prefix /container \
   --timeout 180s
 ```
@@ -792,9 +792,9 @@ with `-f control-plane/deploy/Makefile`):
 ```bash
 make -f control-plane/deploy/Makefile help
 make -f control-plane/deploy/Makefile deploy \
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container
 make -f control-plane/deploy/Makefile deploy-control-plane \
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container
 make -f control-plane/deploy/Makefile deploy-console
 make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
 make -f control-plane/deploy/Makefile deploy EXTRA_ARGS=--dry-run
@@ -840,12 +840,12 @@ GC + blob GC, and failure playbook).
   - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}` (CI defaults)
 - Mirror/rewrite them to your own registry with `deploy-all.sh
   --image-registry <registry>/ --image-prefix <prefix>` (env `IMAGE_REGISTRY` /
-  `IMAGE_PREFIX`), e.g. `ai-insight-cr-cn-beijing.cr.volces.com/` +
-  `/container` -> `ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>`.
+  `IMAGE_PREFIX`), e.g. `registry.example.com/` +
+  `/container` -> `registry.example.com/container/<repo>`.
   For manual `kubectl apply` manifests (runtime/Studio/samples), render with
   the same rules:
   ```bash
-  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+  IMAGE_REGISTRY=registry.example.com/ IMAGE_PREFIX=/container \
     python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
     kubectl --context kind-substrate -n vela-runtime apply -f -
   ```
