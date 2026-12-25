@@ -54,9 +54,10 @@ type Client struct {
 	expected *domain.Binding
 	// expectedHarness is the Agent's normalized harnessAdapter. When set,
 	// Ready verifies /capabilities.harness before the Actor may be used.
-	expectedHarness string
-	harnessMu       sync.Mutex
-	harnessVerified bool
+	expectedHarness  string
+	harnessMu        sync.Mutex
+	harnessVerified  bool
+	identityVerified bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -132,34 +133,15 @@ func (c *Client) Ready(ctx context.Context) error {
 			c.Close()
 			return err
 		}
-		b := c.expected
-		if health.Identity.Atespace != b.Atespace || health.Identity.Name != b.ActorName ||
-			health.Identity.UID != b.ActorUID || health.HarnessID != b.HarnessID {
-			// Do not repeatedly reuse a tunnel which reported another identity.
-			// The immutable binding remains authoritative; reconnecting is not
-			// permission to follow the unexpected Actor.
+		if err := c.validatePinnedHealth(health, true); err != nil {
 			c.Close()
-			return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
-				b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
-				health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+			return err
 		}
+		c.harnessMu.Lock()
+		c.identityVerified = true
+		c.harnessMu.Unlock()
 		if c.expectedHarness != "" {
-			c.harnessMu.Lock()
-			verified := c.harnessVerified
-			c.harnessMu.Unlock()
-			if !verified {
-				capabilities, err := c.Capabilities(ctx)
-				if err != nil {
-					return err
-				}
-				if capabilities.Harness != c.expectedHarness {
-					c.Close()
-					return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
-				}
-				c.harnessMu.Lock()
-				c.harnessVerified = true
-				c.harnessMu.Unlock()
-			}
+			return c.verifyHarness(ctx)
 		}
 		return nil
 	}
@@ -177,6 +159,79 @@ func (c *Client) Ready(ctx context.Context) error {
 		return fmt.Errorf("actor ready returned %d", response.StatusCode)
 	}
 	drainBody(response.Body)
+	return nil
+}
+
+// ReadyWithoutWake observes authenticated health without requesting /readyz.
+// Older runtimes may reuse only identity already verified on this pinned
+// client, and fail closed when no such verification exists.
+func (c *Client) ReadyWithoutWake(ctx context.Context) error {
+	var health Health
+	if err := c.readHealth(ctx, "/health?controlPlane=1", &health); err != nil {
+		return err
+	}
+	if health.State != "ready" || health.HarnessID == "" {
+		return errors.New("actor is not ready without wake")
+	}
+	identityObserved := health.Identity.Atespace != "" || health.Identity.Name != "" || health.Identity.UID != ""
+	if err := c.validatePinnedHealth(health, identityObserved); err != nil {
+		c.Close()
+		return err
+	}
+	if c.expected != nil {
+		c.harnessMu.Lock()
+		if identityObserved {
+			c.identityVerified = true
+		}
+		verified := c.identityVerified
+		c.harnessMu.Unlock()
+		if !verified {
+			c.Close()
+			return errors.New("actor health omitted identity and no pinned identity verification is cached")
+		}
+	}
+	if c.expectedHarness != "" {
+		return c.verifyHarness(ctx)
+	}
+	return nil
+}
+
+func (c *Client) validatePinnedHealth(health Health, identityRequired bool) error {
+	if c.expected == nil {
+		return nil
+	}
+	b := c.expected
+	identityMatches := !identityRequired || (health.Identity.Atespace == b.Atespace &&
+		health.Identity.Name == b.ActorName && health.Identity.UID == b.ActorUID)
+	if health.HarnessID != b.HarnessID || !identityMatches {
+		// Do not repeatedly reuse a tunnel which reported another identity.
+		// The immutable binding remains authoritative; reconnecting is not
+		// permission to follow the unexpected Actor.
+		return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
+			b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
+			health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+	}
+	return nil
+}
+
+func (c *Client) verifyHarness(ctx context.Context) error {
+	c.harnessMu.Lock()
+	verified := c.harnessVerified
+	c.harnessMu.Unlock()
+	if verified {
+		return nil
+	}
+	capabilities, err := c.Capabilities(ctx)
+	if err != nil {
+		return err
+	}
+	if capabilities.Harness != c.expectedHarness {
+		c.Close()
+		return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
+	}
+	c.harnessMu.Lock()
+	c.harnessVerified = true
+	c.harnessMu.Unlock()
 	return nil
 }
 
@@ -468,6 +523,7 @@ func (c *Client) readHealth(ctx context.Context, path string, output *Health) er
 func (c *Client) Close() {
 	c.harnessMu.Lock()
 	c.harnessVerified = false
+	c.identityVerified = false
 	c.harnessMu.Unlock()
 	c.http.CloseIdleConnections()
 }

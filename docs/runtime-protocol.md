@@ -179,6 +179,15 @@ bounded; they are the same channel the retained record's `details`/`diagnostics`
 - A consumer must ignore fields it does not know, must tolerate a feature being `false`/`"none"`,
   and must treat `truncated`/missing optional fields as unavailable rather than as an error.
 
+### Authenticated health observation
+
+The Substrate runtime envelope supports `GET /health?controlPlane=1`. It returns the ordinary
+authenticated health document plus `identity: {atespace, name, uid}` read from mounted Actor
+metadata. It only observes state and never opens or activates the harness. The default `/health`
+response is unchanged. A control plane using this observation for a pinned binding must verify the
+identity when present and fail closed when an older runtime omits it without a previously
+verified identity on the same pinned connection.
+
 ## Future adapter extension point
 
 `features` and `ToolCallRecord` are harness-neutral. A third-party harness (for example an OpenAI

@@ -29,6 +29,9 @@ type fakeToolStore struct {
 	snapshotErr       error
 	toolCalls         []actor.ToolCallRecord
 	recordsGeneration int64
+	aggregateView     *domain.AggregateBinding
+	touch             func() (bool, error)
+	touchErr          error
 }
 
 func (s fakeToolStore) Authenticate(context.Context, string) (string, error) {
@@ -50,6 +53,9 @@ func (s fakeToolStore) GetAgent(context.Context, string, uuid.UUID) (domain.Agen
 }
 
 func (s fakeToolStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
+	if s.aggregateView != nil {
+		return *s.aggregateView, nil
+	}
 	return s.aggregate, nil
 }
 
@@ -78,6 +84,19 @@ func (s fakeToolStore) ListRequestToolCalls(_ context.Context, _ uuid.UUID, gene
 	return s.toolCalls[after:end], nil
 }
 
+func (s fakeToolStore) TouchAggregateActivity(context.Context, string, uuid.UUID, string, uuid.UUID) (bool, error) {
+	if s.touch != nil {
+		return s.touch()
+	}
+	if s.touchErr != nil {
+		return false, s.touchErr
+	}
+	if s.aggregateView != nil {
+		return s.aggregateView.State == "active", nil
+	}
+	return s.aggregate.State == "active", nil
+}
+
 type fakeToolRuntime struct {
 	page     actor.ToolCallPage
 	err      error
@@ -87,9 +106,19 @@ type fakeToolRuntime struct {
 	submissionID int64
 	limit        int
 	cursor       string
+	readyCalls   int
+	noWakeCalls  int
 }
 
-func (r *fakeToolRuntime) Ready(context.Context) error { return r.readyErr }
+func (r *fakeToolRuntime) Ready(context.Context) error {
+	r.readyCalls++
+	return r.readyErr
+}
+
+func (r *fakeToolRuntime) ReadyWithoutWake(context.Context) error {
+	r.noWakeCalls++
+	return r.readyErr
+}
 
 func (r *fakeToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
@@ -103,6 +132,17 @@ func (r *fakeToolRuntime) ToolCalls(_ context.Context, id int64, limit int, curs
 	r.called = true
 	r.submissionID, r.limit, r.cursor = id, limit, cursor
 	return r.page, r.err
+}
+
+// wakingOnlyToolRuntime models an older optional tool-history implementation.
+// It must not be used by the no-wake API path, even though Ready is available.
+type wakingOnlyToolRuntime struct {
+	actor.Runtime
+	actor.ToolCallRuntime
+}
+
+func newWakingOnlyToolRuntime(runtime *fakeToolRuntime) wakingOnlyToolRuntime {
+	return wakingOnlyToolRuntime{Runtime: runtime, ToolCallRuntime: runtime}
 }
 
 // plainToolRuntime is a valid actor.Runtime without the optional tool-history
@@ -275,6 +315,9 @@ func TestRequestToolsSuccessPassthrough(t *testing.T) {
 	if !runtime.called || runtime.submissionID != 41 || runtime.limit != 1 || runtime.cursor != "in-cursor" {
 		t.Fatalf("runtime call = called:%v id:%d limit:%d cursor:%q", runtime.called, runtime.submissionID, runtime.limit, runtime.cursor)
 	}
+	if runtime.readyCalls != 0 || runtime.noWakeCalls != 1 {
+		t.Fatalf("readiness calls = waking:%d non-waking:%d", runtime.readyCalls, runtime.noWakeCalls)
+	}
 }
 
 func TestRequestToolsLimitValidation(t *testing.T) {
@@ -356,6 +399,7 @@ func TestRequestToolsUnavailable(t *testing.T) {
 		{"resolve_error", fakeToolResolver{err: errors.New("route failed")}},
 		{"ready_error", fakeToolResolver{runtime: &fakeToolRuntime{readyErr: errors.New("not ready")}}},
 		{"runtime_without_tools", fakeToolResolver{runtime: plainToolRuntime{}}},
+		{"runtime_without_non_waking_ready", fakeToolResolver{runtime: newWakingOnlyToolRuntime(&fakeToolRuntime{})}},
 		{"runtime_not_found", fakeToolResolver{runtime: &fakeToolRuntime{err: actor.ErrToolHistoryNotFound}}},
 		{"runtime_transport_error", fakeToolResolver{runtime: &fakeToolRuntime{err: errors.New("connection refused")}}},
 	}

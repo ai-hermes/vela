@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 )
 
 func newToolCallClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
@@ -103,5 +105,94 @@ func TestClientToolCallsMapsUnavailable(t *testing.T) {
 				t.Fatalf("unavailable error must not be NotFound: %v", err)
 			}
 		})
+	}
+}
+
+func TestClientReadyWithoutWakeUsesHealthAndVerifiedIdentityCache(t *testing.T) {
+	var paths []string
+	healthCalls := 0
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/health":
+			if r.URL.Query().Get("controlPlane") != "1" {
+				t.Errorf("health query = %q, want controlPlane=1", r.URL.RawQuery)
+			}
+			healthCalls++
+			health := map[string]any{"state": "ready", "harnessId": "test:space/runtime"}
+			if healthCalls == 1 {
+				health["identity"] = map[string]string{"atespace": "space", "name": "runtime", "uid": "uid-1"}
+			}
+			_ = json.NewEncoder(w).Encode(health)
+		case "/capabilities":
+			_, _ = w.Write([]byte(`{"protocolVersion":"2","harness":"pi-durable"}`))
+		case "/readyz":
+			t.Error("non-waking readiness requested /readyz")
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client.expected = &domain.Binding{
+		Atespace: "space", ActorName: "runtime", ActorUID: "uid-1", HarnessID: "test:space/runtime",
+	}
+	client.expectedHarness = "pi-durable"
+
+	if err := client.ReadyWithoutWake(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The second health response omits identity, as an older runtime does.
+	// The identity verified on this pinned client remains usable, and the
+	// harness capability check remains cached.
+	if err := client.ReadyWithoutWake(context.Background()); err != nil {
+		t.Fatalf("cached identity fallback failed: %v", err)
+	}
+	if strings.Join(paths, ",") != "/health,/capabilities,/health" {
+		t.Fatalf("runtime paths = %v", paths)
+	}
+}
+
+func TestClientReadyWithoutWakeFailsClosedWithoutIdentity(t *testing.T) {
+	paths := 0
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, r *http.Request) {
+		paths++
+		if r.URL.Path != "/health" {
+			t.Errorf("unexpected path %s before identity verification", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"state":"ready","harnessId":"test:space/runtime"}`))
+	})
+	client.expected = &domain.Binding{
+		Atespace: "space", ActorName: "runtime", ActorUID: "uid-1", HarnessID: "test:space/runtime",
+	}
+
+	if err := client.ReadyWithoutWake(context.Background()); err == nil {
+		t.Fatal("non-waking readiness accepted an unverified omitted identity")
+	}
+	if paths != 1 {
+		t.Fatalf("runtime requests = %d, want health only", paths)
+	}
+}
+
+func TestClientReadyWithoutWakePreservesHarnessConflict(t *testing.T) {
+	client, _ := newToolCallClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"state":"ready","harnessId":"test:space/runtime","identity":{"atespace":"space","name":"runtime","uid":"uid-1"}}`))
+		case "/capabilities":
+			_, _ = w.Write([]byte(`{"protocolVersion":"2","harness":"openai-agents"}`))
+		case "/readyz":
+			t.Error("non-waking readiness requested /readyz")
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client.expected = &domain.Binding{
+		Atespace: "space", ActorName: "runtime", ActorUID: "uid-1", HarnessID: "test:space/runtime",
+	}
+	client.expectedHarness = "pi-durable"
+
+	if err := client.ReadyWithoutWake(context.Background()); !errors.Is(err, ErrHarnessConflict) {
+		t.Fatalf("error = %v, want ErrHarnessConflict", err)
 	}
 }

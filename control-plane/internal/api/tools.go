@@ -9,6 +9,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const (
@@ -17,6 +18,10 @@ const (
 )
 
 var errToolHistoryBindingMismatch = errors.New("request is pinned to an inactive binding")
+
+type toolHistoryActivityStore interface {
+	TouchAggregateActivity(context.Context, string, uuid.UUID, string, uuid.UUID) (bool, error)
+}
 
 // toolHistoryResponse is the additive v1 response shape. Source tells the
 // client whether the page came from the live Actor or from a control-plane
@@ -74,21 +79,6 @@ func (a API) getRequestTools(c *gin.Context) {
 		a.serveSnapshotTools(c, request, cursor, limit, true)
 		return
 	}
-	// Harvest keeps the request admitted and the Actor awake, so it is served
-	// live even though the terminal transition has not committed yet.
-	if request.Status == "admitted" {
-		harvestState, stateErr := a.Store.GetRequestHarvestState(c.Request.Context(), request.ID)
-		if stateErr != nil {
-			a.logger().Warn("read harvest state for tool history",
-				"request_id", request.ID, "error", stateErr)
-			a.writeToolUnavailable(c)
-			return
-		}
-		if harvestState == "pending" {
-			a.serveLiveTools(c, request, cursor, limit)
-			return
-		}
-	}
 	shared, state, err := a.toolHistoryAggregateState(c.Request.Context(), request)
 	if err != nil {
 		if !errors.Is(err, errToolHistoryBindingMismatch) {
@@ -99,7 +89,7 @@ func (a API) getRequestTools(c *gin.Context) {
 		return
 	}
 	if shared || state == "active" {
-		a.serveLiveTools(c, request, cursor, limit)
+		a.serveLiveTools(c, request, cursor, limit, shared)
 		return
 	}
 	if state == "suspending" || state == "suspended" {
@@ -135,7 +125,7 @@ func (a API) toolHistoryAggregateState(ctx context.Context, request domain.Reque
 	return false, aggregate.State, nil
 }
 
-func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int) {
+func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int, shared bool) {
 	if cursor.Source != "" && cursor.Source != toolCursorLive {
 		a.writeToolCursorError(c)
 		return
@@ -155,10 +145,19 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 		a.writeToolUnavailable(c)
 		return
 	}
-	// Ready performs the pinned identity/harness health check. This branch is
-	// reached only while the aggregate is active/shared or harvest is pending,
-	// so the Actor is already awake; no resume path is invoked.
-	if err := runtime.Ready(c.Request.Context()); err != nil {
+	if !shared {
+		if !a.fenceLiveToolHistory(c, request, cursor, limit) {
+			return
+		}
+	}
+	toolRuntime, ok := runtime.(actor.NonWakingToolCallRuntime)
+	if !ok {
+		a.logger().Warn("actor runtime does not expose non-waking tool history",
+			"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
+		a.writeToolUnavailable(c)
+		return
+	}
+	if err := toolRuntime.ReadyWithoutWake(c.Request.Context()); err != nil {
 		if errors.Is(err, actor.ErrHarnessConflict) {
 			a.logger().Warn("actor harness mismatch for tool history",
 				"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
@@ -167,13 +166,6 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 		}
 		a.logger().Warn("actor not ready for tool history",
 			"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
-		a.writeToolUnavailable(c)
-		return
-	}
-	toolRuntime, ok := runtime.(actor.ToolCallRuntime)
-	if !ok {
-		a.logger().Warn("actor runtime does not expose tool history",
-			"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
 		a.writeToolUnavailable(c)
 		return
 	}
@@ -206,6 +198,44 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 	c.JSON(http.StatusOK, toolHistoryResponse{
 		Tools: tools, NextCursor: next, Source: toolCursorLive,
 	})
+}
+
+// fenceLiveToolHistory invalidates older idle suspend candidates. If suspension
+// won the race, no Actor request is sent and the suspend snapshot path applies.
+func (a API) fenceLiveToolHistory(c *gin.Context, request domain.Request, cursor toolCursor, limit int) bool {
+	fenceStore, ok := a.Store.(toolHistoryActivityStore)
+	if !ok {
+		a.logger().Warn("tool history store cannot fence aggregate suspension",
+			"request_id", request.ID)
+		a.writeToolUnavailable(c)
+		return false
+	}
+	touched, err := fenceStore.TouchAggregateActivity(
+		c.Request.Context(), request.TenantID, request.AgentID, request.AggregateID, request.BindingID)
+	if err != nil {
+		a.logger().Warn("touch aggregate for tool history",
+			"request_id", request.ID, "error", err)
+		a.writeToolUnavailable(c)
+		return false
+	}
+	if touched {
+		return true
+	}
+	_, state, err := a.toolHistoryAggregateState(c.Request.Context(), request)
+	if err != nil {
+		if !errors.Is(err, errToolHistoryBindingMismatch) {
+			a.logger().Warn("recheck aggregate for tool history",
+				"request_id", request.ID, "error", err)
+		}
+		a.writeToolUnavailable(c)
+		return false
+	}
+	if state == "suspending" || state == "suspended" {
+		a.serveSnapshotTools(c, request, cursor, limit, false)
+		return false
+	}
+	a.writeToolUnavailable(c)
+	return false
 }
 
 func (a API) serveSnapshotTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int, terminal bool) {

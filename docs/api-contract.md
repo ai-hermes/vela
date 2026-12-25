@@ -341,10 +341,14 @@ request is live.
   `ok`. A stale or missing suspend snapshot returns the same `503`; the Actor
   is not resumed.
 - A non-terminal request on an active aggregate (or any shared Agent) is
-  proxied to the live runtime. Readiness is a health and harness check; if the
-  aggregate is not `active`, the control plane does not call `ResumeAggregate`.
-  A request whose harvest is pending is also proxied live because its Actor is
-  still awake.
+  proxied to the live runtime. Readiness uses the non-waking authenticated
+  health observation and preserves pinned Actor identity and harness checks.
+  Before a dedicated live read, the control plane refreshes aggregate activity
+  to invalidate any older suspend candidate. If suspension still wins that
+  race, no runtime request is sent and the suspend snapshot or `503` path above
+  applies; a live cursor from before that transition returns `400`. The
+  control plane never calls `ResumeAggregate` on this endpoint. A request whose
+  harvest is pending follows these same aggregate-state rules.
 - If the live Actor is unavailable, not ready, does not implement tool history,
   or reports it no longer knows the submission (lost/rebuilt/retired), the
   response is `503 {"error":"tool history is unavailable"}` — never `500`.

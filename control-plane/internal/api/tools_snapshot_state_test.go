@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -85,7 +86,7 @@ func TestRequestToolsHarvestPendingServesLive(t *testing.T) {
 		State: domain.ToolSnapshotStateOK, RecordCount: 1, Generation: 11,
 	}, []actor.ToolCallRecord{{CallID: "call-suspend"}})
 	store.harvestState = "pending"
-	store.aggregate = domain.AggregateBinding{State: "suspended", BindingID: &bindingID}
+	store.aggregate = domain.AggregateBinding{State: "active", BindingID: &bindingID}
 	runtime := &fakeToolRuntime{page: actor.ToolCallPage{
 		Tools: []actor.ToolCallRecord{{CallID: "call-live"}},
 	}}
@@ -101,6 +102,30 @@ func TestRequestToolsHarvestPendingServesLive(t *testing.T) {
 	}
 	if !runtime.called {
 		t.Fatal("harvest-pending request must be served live")
+	}
+}
+
+func TestRequestToolsHarvestPendingSuspendedDoesNotServeLive(t *testing.T) {
+	request := dedicatedToolRequest("admitted")
+	bindingID := request.BindingID
+	store := snapshotToolStore(request, domain.ToolSnapshot{
+		RequestID: request.ID, Kind: domain.ToolSnapshotSuspend,
+		State: domain.ToolSnapshotStateOK, RecordCount: 1, Generation: 11,
+	}, []actor.ToolCallRecord{{CallID: "call-suspend"}})
+	store.harvestState = "pending"
+	store.aggregate = domain.AggregateBinding{State: "suspended", BindingID: &bindingID}
+	runtime := &fakeToolRuntime{}
+	server := newToolServer(t, store, fakeToolResolver{runtime: runtime}, nil, "")
+
+	res := doToolRequest(t, server, request, "", bearerTenant)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	if body := readToolHistory(t, res); body.Source != toolCursorSnapshot {
+		t.Fatalf("body = %#v, want suspend snapshot", body)
+	}
+	if runtime.called || runtime.readyCalls != 0 || runtime.noWakeCalls != 0 {
+		t.Fatal("suspended harvest-pending request reached the Actor")
 	}
 }
 
@@ -141,6 +166,47 @@ func TestRequestToolsActiveDedicatedRejectsInactiveBinding(t *testing.T) {
 	}
 	if runtime.called {
 		t.Fatal("request pinned to an inactive binding must not reach the Actor")
+	}
+}
+
+func TestRequestToolsSuspendRaceUsesSnapshotOrRejectsLiveCursor(t *testing.T) {
+	for _, withCursor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cursor_%v", withCursor), func(t *testing.T) {
+			request := dedicatedToolRequest("admitted")
+			bindingID := request.BindingID
+			state := domain.AggregateBinding{State: "active", BindingID: &bindingID}
+			store := snapshotToolStore(request, domain.ToolSnapshot{
+				RequestID: request.ID, Kind: domain.ToolSnapshotSuspend,
+				State: domain.ToolSnapshotStateOK, RecordCount: 1, Generation: 31,
+			}, []actor.ToolCallRecord{{CallID: "call-after-race"}})
+			store.aggregateView = &state
+			store.touch = func() (bool, error) {
+				state.State = "suspended"
+				return false, nil
+			}
+			runtime := &fakeToolRuntime{}
+			server := newToolServer(t, store, fakeToolResolver{runtime: runtime}, nil, "")
+			query := ""
+			wantStatus := http.StatusOK
+			if withCursor {
+				cursor := encodeCursorForTest(t, toolCursor{Source: toolCursorLive, Runtime: "old-live-page"})
+				query = "?cursor=" + cursor
+				wantStatus = http.StatusBadRequest
+			}
+
+			res := doToolRequest(t, server, request, query, bearerTenant)
+			if res.StatusCode != wantStatus {
+				t.Fatalf("status = %d, want %d", res.StatusCode, wantStatus)
+			}
+			if !withCursor {
+				if body := readToolHistory(t, res); body.Source != toolCursorSnapshot {
+					t.Fatalf("body = %#v, want snapshot after suspension", body)
+				}
+			}
+			if runtime.called || runtime.readyCalls != 0 || runtime.noWakeCalls != 0 {
+				t.Fatal("suspend race reached the Actor runtime")
+			}
+		})
 	}
 }
 

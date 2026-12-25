@@ -30,6 +30,13 @@ type ToolCallRuntime interface {
 	ToolCalls(context.Context, int64, int, string) (ToolCallPage, error)
 }
 
+// NonWakingToolCallRuntime serves retained history after readiness that never
+// requests /readyz. Callers must not fall back to the waking Ready method.
+type NonWakingToolCallRuntime interface {
+	ToolCallRuntime
+	ReadyWithoutWake(context.Context) error
+}
+
 // ToolCallPage is one page of tool-call history exactly as the runtime
 // returned it. nextCursor is opaque: the control plane forwards it unchanged
 // and never parses or constructs it.
