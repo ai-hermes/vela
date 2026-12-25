@@ -117,7 +117,7 @@ spec:
           # Same vendor image/digest as the control-plane PostgreSQL. No TLS:
           # this is a namespace-local lab database, reached only over the
           # cluster network by the `studio` pod.
-          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          image: postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
           imagePullPolicy: Always
           env:
             - name: POSTGRES_USER
@@ -195,8 +195,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: studio
-          # Placeholder: the main agent / CI replaces this with the ghcr
-          # digest or the server-local mirror (localhost:5001/vela/vela-studio).
+          # Placeholder: CI/operator replaces this with the ghcr digest or
+          # renders the manifest with scripts/image_refs.py using
+          # IMAGE_REGISTRY/IMAGE_PREFIX.
           image: ghcr.io/ai-hermes/vela-studio:main
           imagePullPolicy: Always
           envFrom:

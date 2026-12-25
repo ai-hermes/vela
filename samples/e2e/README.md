@@ -49,43 +49,43 @@ Follow `runtime/deploy/substrate/README.md` and
 
 ## 1. Build and mirror the sample images
 
-Each sample has its own `Dockerfile`; build and mirror into
-`localhost:5001` (or override `MEMORY_IMAGE` / `OBO_IMAGE` / `UPSTREAM_IMAGE`).
+Each sample has its own `Dockerfile`; manifests reference canonical images
+(`ghcr.io/ai-hermes/vela-samples/{memory-mcp,obo-proxy}:0.1.0`,
+`python:3.12-alpine`, `postgres:18-alpine`). Configure your own mirror with
+`IMAGE_REGISTRY` + `IMAGE_PREFIX` (the script rewrites canonical/ghcr refs via
+`scripts/image_refs.py`), or pass full explicit refs through `MEMORY_IMAGE` /
+`OBO_IMAGE` / `UPSTREAM_IMAGE` / `CP_TLS_PROXY_IMAGE` / `PG_IMAGE`:
 
 ```sh
+# Example: build and push into your registry under /container
 docker build -t memory-mcp:lab samples/memory-mcp
-# Build obo-proxy under the same vela-samples account/tag convention as memory-mcp:
 docker build -t obo-proxy:lab samples/obo-proxy
-# tag + push into localhost:5001, or mirror from ghcr with skopeo:
+# docker tag memory-mcp:lab <registry>/<prefix>/vela-samples/memory-mcp:0.1.0
+# docker push ...
+# Or mirror from ghcr / Docker Hub with skopeo:
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0 \
-  docker://localhost:5001/vela-samples/memory-mcp:0.1.0
-skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
-  docker://ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0 \
-  docker://localhost:5001/vela-samples/obo-proxy:0.1.0
+  docker://<registry>/<prefix>/vela-samples/memory-mcp:0.1.0
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/python:3.12-alpine \
-  docker://localhost:5001/vendor/python:3.12-alpine
+  docker://<registry>/<prefix>/python:3.12-alpine
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/postgres:18-alpine \
-  docker://localhost:5001/vendor/postgres:18-alpine
+  docker://<registry>/<prefix>/postgres:18-alpine
 ```
 
-Both sample images share the `ghcr.io/ai-hermes/vela-samples/{memory-mcp,obo-proxy}:...`
-account/tag convention (`0.1.0`). To build+push the single-arch images into the
-lab's local registry mirror (no ghcr auth):
+Then run the script with the same registry/prefix (no manifest edits needed):
 
 ```sh
-# from the repo root
-skopeo copy --dest-tls-verify=false \
-  docker://ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0 \
-  docker://localhost:5001/vela-samples/obo-proxy:0.1.0
-# or, after `docker build`: docker tag obo-proxy:lab localhost:5001/vela-samples/obo-proxy:0.1.0 && docker push localhost:5001/vela-samples/obo-proxy:0.1.0
+IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container \
+  samples/e2e/run-lab-e2e.sh --apply --confirm-drift --path shared ...
 ```
 
-Set `MEMORY_IMAGE`, `OBO_IMAGE`, `UPSTREAM_IMAGE`, `PG_IMAGE` to the local refs
-before running the script (the sample manifests default to `ghcr.io` /
-`localhost:5001/vendor/...`; override via env or patch the manifests).
+`scripts/image_refs.py` rewrites `ghcr.io/ai-hermes/<rest>` to
+`<registry>/<prefix>/<rest>` and canonical third-party refs to
+`<registry>/<prefix>/<image>`; explicit refs with their own registry are kept
+as-is. Without `IMAGE_REGISTRY`/`IMAGE_PREFIX`, manifests use the canonical
+third-party/ghcr references directly.
 
 ## 2. Certificates, CAs and ClusterTrustBundles
 

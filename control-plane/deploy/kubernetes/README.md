@@ -77,22 +77,19 @@ Full host/kind/Substrate/registry commands are in
   WorkerPool NetworkPolicy depends on the same enforcement.
 - `PodCertificateRequest`, `ClusterTrustBundle` and
   `ClusterTrustBundleProjection` enabled.
-- **Lab images**: Vela images (`vela-control-plane`, `vela-console`,
-  `vela-runtime`, `vela-studio`) are mirrored into the local registry
-  (`localhost:5001/vela/vela-control-plane:<tag>`,
-  `localhost:5001/vela/vela-console:<tag>`,
-  `localhost:5001/vela/vela-runtime:<tag>`,
-  `localhost:5001/vela/vela-studio:<tag>`). Control-plane/console refs are
-  passed to `deploy-all.sh` (`--control-plane-image`, `--console-image`); the
-  runtime ref is used in ActorTemplates and the runtime migration Job; Studio
-  is deployed separately per `studio/deploy/kubernetes/README.md`.
-  Offline/vendor images keep their manifest digests: `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
-  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`,
-  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
-  `localhost:5001/vendor/nginx:1.27-alpine`,
-  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
-  Repository manifests still carry ghcr digest defaults; lab deploys pass the
-  mirrored image refs through `deploy-all.sh` rather than editing manifests.
+- **Images and optional mirror prefix**: repository manifests reference
+  canonical upstream/ghcr images (`postgres:18-alpine@sha256:...`,
+  `redis:7-alpine@sha256:...`, `nginx:1.27-alpine`,
+  `prometheus:v3.15.1@sha256:...`, `python:3.12-alpine`, and
+  `ghcr.io/ai-hermes/vela-*`). Use `deploy-all.sh` with `--image-registry` and
+  `--image-prefix` (or env `IMAGE_REGISTRY`/`IMAGE_PREFIX`) to rewrite those
+  refs to your own mirror, e.g. registry
+  `registry.example.com` + prefix `/container` produces
+  `registry.example.com/container/<repo>`. Explicit full
+  image refs that already contain a registry are left unchanged. The runtime
+  image is used in ActorTemplates/migration Job; Studio is deployed separately
+  per `studio/deploy/kubernetes/README.md`. For manual manifest applies, use
+  `scripts/image_refs.py` (see "Image preparation" below).
 
 ## Workloads
 
@@ -613,7 +610,7 @@ console branch / main agent):
 - Console NetworkPolicy allows ingress on the pod port `8080` only from pods
   labeled `app: gateway` in the same namespace (the Service stays on port `80`).
 - Gateway Deployment `gateway` (pod label `app: gateway`, Service
-  `gateway:443 -> 8443`, image `localhost:5001/vendor/nginx:1.27-alpine`)
+  `gateway:443 -> 8443`, image `nginx:1.27-alpine` by default)
   proxies everything to `http://console.vela-control-plane.svc.cluster.local:80`
   and sets `X-Forwarded-Proto: https`; its `allow-gateway` egress
   NetworkPolicy allows the console Pod port `8080`.
@@ -672,9 +669,9 @@ NetworkPolicies):
 - ConfigMap `vela-alert-rules`: 14 rules (capacity/quota/provisioning failures
   and latency, actor lost, suspend/resume/egress/delete/reset failures,
   dispatch failures/deferred, HTTP 5xx ratio, target down).
-- Deployment `prometheus` uses the server's existing vendor image
-  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
-  (same digest as `otel-system`'s vendor Prometheus), runs as non-root uid
+- Deployment `prometheus` uses the canonical image
+  `prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
+  (rewritten by `--image-registry`/`--image-prefix`), runs as non-root uid
   65534 with `fsGroup: 65534`, read-only rootfs, `/prometheus` on PVC
   `prometheus-data` (5Gi, default local-path storage class) and `/tmp` emptyDir.
 - Service `prometheus:9090` (ClusterIP) and NetworkPolicies: `default-deny`,
@@ -709,18 +706,19 @@ cluster in a safe, idempotent order. It can be run from any working directory:
 ```bash
 control-plane/deploy/scripts/deploy-all.sh --help
 
-# Plan only: prints planned steps/commands, never contacts or changes the cluster
+# Plan only: prints planned steps/commands, never contacts or changes the cluster.
+# Canonical images in manifests are rewritten under your registry + prefix.
 control-plane/deploy/scripts/deploy-all.sh --dry-run \
-  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+  --image-registry registry.example.com \
+  --image-prefix /container
 
-# Full deploy
+# Full deploy (control-plane/console default to the manifest images, rewritten
+# with the registry/prefix; pass --control-plane-image/--console-image only for
+# a full explicit ref)
 control-plane/deploy/scripts/deploy-all.sh \
   --context kind-substrate --namespace vela-control-plane \
-  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  --console-image localhost:5001/vela/vela-console:ghcr-<sha> \
-  --gateway-image localhost:5001/vendor/nginx:1.27-alpine \
-  --prometheus-image localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae \
+  --image-registry registry.example.com \
+  --image-prefix /container \
   --timeout 180s
 ```
 
@@ -794,18 +792,19 @@ with `-f control-plane/deploy/Makefile`):
 ```bash
 make -f control-plane/deploy/Makefile help
 make -f control-plane/deploy/Makefile deploy \
-  CP_IMAGE=localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  CONSOLE_IMAGE=localhost:5001/vela/vela-console:ghcr-<sha>
-make -f control-plane/deploy/Makefile deploy-control-plane CP_IMAGE=...
-make -f control-plane/deploy/Makefile deploy-console CONSOLE_IMAGE=...
+  IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container
+make -f control-plane/deploy/Makefile deploy-control-plane \
+  IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container
+make -f control-plane/deploy/Makefile deploy-console
 make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
-make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
+make -f control-plane/deploy/Makefile deploy EXTRA_ARGS=--dry-run
 ```
 
 Other targets: `backup`, `restore-drill`, `rotate-admin-token`,
 `gc-registry` (dry-run by default; `APPLY=1` adds `--apply`). Variables
-(`CONTEXT`, `NAMESPACE`, `CP_IMAGE`, `CONSOLE_IMAGE`, `GATEWAY_IMAGE`,
-`PROM_IMAGE`, `TLS_CERT_DIR`, `TIMEOUT`, `BACKUP_DIR`, `EXTRA_ARGS`) can be
+(`CONTEXT`, `NAMESPACE`, `IMAGE_REGISTRY`, `IMAGE_PREFIX`, `CP_IMAGE`,
+`CONSOLE_IMAGE`, `GATEWAY_IMAGE`, `PROM_IMAGE`, `TLS_CERT_DIR`, `TIMEOUT`,
+`BACKUP_DIR`, `EXTRA_ARGS`) can be
 overridden on the command line or via the environment.
 
 ## Operations scripts (backup, restore, rotation, registry GC)
@@ -831,45 +830,45 @@ GC + blob GC, and failure playbook).
 
 ## Image preparation
 
+- Repository manifests use canonical upstream/ghcr references and keep their
+  pinned digests:
+  - `postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`
+  - `redis:7-alpine@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`
+  - `nginx:1.27-alpine`
+  - `prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
+  - `python:3.12-alpine` (samples)
+  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}` (CI defaults)
+- Mirror/rewrite them to your own registry with `deploy-all.sh
+  --image-registry <registry>/ --image-prefix <prefix>` (env `IMAGE_REGISTRY` /
+  `IMAGE_PREFIX`), e.g. `registry.example.com` +
+  `/container` -> `registry.example.com/container/<repo>`.
+  For manual `kubectl apply` manifests (runtime/Studio/samples), render with
+  the same rules:
+  ```bash
+  IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container \
+    python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
+    kubectl --context kind-substrate -n vela-runtime apply -f -
+  ```
 - Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`,
-  `vela-studio`) are built/pushed by CI to ghcr and mirrored into the lab
-  registry as `localhost:5001/vela/vela-control-plane:<tag>`,
-  `localhost:5001/vela/vela-console:<tag>`,
-  `localhost:5001/vela/vela-runtime:<tag>` and
-  `localhost:5001/vela/vela-studio:<tag>`. Pass control-plane/console refs to
-  `deploy-all.sh` (`--control-plane-image`, `--console-image`); use the runtime
-  ref in ActorTemplates and the runtime migration Job; deploy Studio separately
-  per `studio/deploy/kubernetes/README.md`. The ghcr digest
-  references in the repository manifests are CI defaults; the lab deploys with
-  local refs rather than editing manifests. If mirroring from another host,
-  use `skopeo copy --override-os linux --override-arch amd64
-  --dest-tls-verify=false` through an SSH tunnel to `127.0.0.1:5001`.
-- `gateway.yaml` expects `localhost:5001/vendor/nginx:1.27-alpine` (mirror
-  upstream `nginx:1.27-alpine` into the local registry). `monitoring.yaml`
-  uses the existing vendor Prometheus digest
-  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`.
-- Offline/vendor dependencies keep their manifest digests:
-  `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`,
-  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`,
-  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`.
+  `vela-studio`) are built/pushed by CI to ghcr; pass full refs via
+  `--control-plane-image`/`--console-image` (or `CP_IMAGE`/`CONSOLE_IMAGE`) when
+  using a different tag/digest; `deploy-all.sh` rewrites canonical/ghcr refs
+  with the configured registry/prefix and leaves explicit other-registry refs
+  as-is. Use the runtime ref in ActorTemplates and the runtime migration Job;
+  deploy Studio separately per `studio/deploy/kubernetes/README.md`.
 - Console image is built and pushed by CI (`.github/workflows/ci.yml` OCI
   images matrix entry `console`, Dockerfile `console/Dockerfile`, context
   `console`) to `ghcr.io/<owner>/vela-console`: pull requests only build; `main`
-  and manual runs push `sha-*`, branch, and `latest` tags. Mirror it to
-  `localhost:5001/vela/vela-console:ghcr-<sha>` and pass it through
-  `--console-image`/`CONSOLE_IMAGE`. `console/deploy/kubernetes/console.yaml`
-  keeps `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
-  `deploy-all.sh` overrides it when deploying.
+  and manual runs push `sha-*`, branch, and `latest` tags.
+  `console/deploy/kubernetes/console.yaml` keeps
+  `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
+  `deploy-all.sh` overrides/rewrites it when deploying.
 - Studio image is built and pushed by CI (`.github/workflows/ci.yml` OCI
   images matrix entry `studio`, Dockerfile `studio/Dockerfile`, context
-  `studio`) to `ghcr.io/ai-hermes/vela-studio`: pull requests only build; `main`
-  and manual runs push `sha-*`, branch, and `latest` tags. Mirror it to
-  `localhost:5001/vela/vela-studio:ghcr-<sha>` and deploy it separately per
-  `studio/deploy/kubernetes/README.md`: `kubectl --context kind-substrate -n
-  vela-studio set image deployment/studio
-  studio=localhost:5001/vela/vela-studio:ghcr-<sha>`.
-  `studio/deploy/kubernetes/studio.yaml` keeps
-  `ghcr.io/ai-hermes/vela-studio:main` as the placeholder default.
+  `studio`) to `ghcr.io/ai-hermes/vela-studio`; deploy it separately per
+  `studio/deploy/kubernetes/README.md` (use `scripts/image_refs.py` or
+  `kubectl set image` for your mirror). `studio/deploy/kubernetes/studio.yaml`
+  keeps `ghcr.io/ai-hermes/vela-studio:main` as the placeholder default.
 
 ## Cleanup (manual)
 

@@ -41,7 +41,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: fake-upstream
-          image: localhost:5001/vendor/python:3.12-alpine
+          image: python:3.12-alpine
           imagePullPolicy: IfNotPresent
           command: ["python", "/app/fake-upstream.py", "--port", "8443"]
           env:

@@ -5,9 +5,9 @@
 # control-plane NetworkPolicies allow metrics port 9090 only from this
 # namespace (`kubernetes.io/metadata.name: vela-monitoring`).
 #
-# Image: reuses the vendor Prometheus image already present on the server's
-# local registry (localhost:5001) by digest. The nginx gateway image in
-# gateway.yaml follows the same vendor-mirror convention.
+# Image: canonical upstream prometheus:v3.15.1@sha256:...; render with
+# scripts/image_refs.py or deploy-all.sh --image-registry/--image-prefix to
+# point at your own mirror. The nginx gateway image follows the same rule.
 #
 # Access (lab):
 #   kubectl --context kind-substrate -n vela-monitoring port-forward svc/prometheus 9090:9090
@@ -391,7 +391,7 @@ spec:
         - name: prometheus
           # Vendor Prometheus image already present on the server's local
           # registry (same digest as otel-system's vendor Prometheus).
-          image: localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae
+          image: prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae
           imagePullPolicy: IfNotPresent
           args:
             - --config.file=/etc/prometheus/prometheus.yml

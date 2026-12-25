@@ -39,7 +39,7 @@ spec:
         fsGroup: 999
       initContainers:
         - name: prepare-tls
-          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          image: postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
           imagePullPolicy: Always
           command:
             - sh
@@ -58,7 +58,7 @@ spec:
               mountPath: /tls
       containers:
         - name: postgres
-          image: localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+          image: postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
           imagePullPolicy: Always
           args:
             - -c
@@ -171,7 +171,7 @@ spec:
         fsGroup: 999
       containers:
         - name: redis
-          image: localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2
+          image: redis:7-alpine@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2
           imagePullPolicy: Always
           args: [redis-server, --appendonly, "yes"]
           ports:

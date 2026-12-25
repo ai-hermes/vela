@@ -37,7 +37,7 @@ spec:
     spec:
       initContainers:
       - name: prepare-tls
-        image: localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+        image: postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
         command:
         - sh
         - -ec
@@ -55,7 +55,7 @@ spec:
           mountPath: /tls
       containers:
       - name: postgres
-        image: localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
+        image: postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b
         args:
         - -c
         - ssl=on
