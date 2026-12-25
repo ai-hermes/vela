@@ -13,6 +13,9 @@ const (
 	ArtifactStateExpired  = "expired"
 	ArtifactStateDeleting = "deleting"
 	ArtifactStateDeleted  = "deleted"
+
+	ArtifactSourceUpload = "upload"
+	ArtifactSourceAgent  = "agent"
 )
 
 // Artifact is the tenant-facing metadata for an uploaded or pending object.

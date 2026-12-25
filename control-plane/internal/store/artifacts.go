@@ -193,8 +193,10 @@ func (s *Store) GetAgentArtifact(ctx context.Context, requestID uuid.UUID, runti
 }
 
 // ListRequestArtifacts returns one request's agent imports in import order.
-func (s *Store) ListRequestArtifacts(ctx context.Context, requestID uuid.UUID) ([]domain.Artifact, error) {
-	rows, err := s.queries.ListRequestArtifacts(ctx, requestID)
+func (s *Store) ListRequestArtifacts(ctx context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	rows, err := s.queries.ListRequestArtifacts(ctx, db.ListRequestArtifactsParams{
+		TenantID: tenantID, RequestID: requestID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list request artifacts for request %s: %w", requestID, err)
 	}

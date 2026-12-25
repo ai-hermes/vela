@@ -35,7 +35,7 @@ FROM vela.artifacts
 WHERE tenant_id = $1 AND id = $2
 FOR UPDATE;
 
-- name: GetAgentArtifact :one
+-- name: GetAgentArtifact :one
 SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
        created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at,
        source, request_id, runtime_artifact_id, expires_at
@@ -63,7 +63,7 @@ SELECT id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
        created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at,
        source, request_id, runtime_artifact_id, expires_at
 FROM vela.artifacts
-WHERE request_id = $1 AND source = 'agent'
+WHERE tenant_id = $1 AND request_id = $2 AND source = 'agent'
   AND state NOT IN ('deleting', 'deleted')
 ORDER BY created_at ASC, id ASC;
 

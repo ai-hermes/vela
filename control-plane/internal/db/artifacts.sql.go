@@ -187,13 +187,18 @@ func (q *Queries) ListArtifacts(ctx context.Context, arg ListArtifactsParams) ([
 const listRequestArtifacts = `-- name: ListRequestArtifacts :many
 SELECT ` + artifactColumns + `
 FROM vela.artifacts
-WHERE request_id = $1 AND source = 'agent'
+WHERE tenant_id = $1 AND request_id = $2 AND source = 'agent'
   AND state NOT IN ('deleting', 'deleted')
 ORDER BY created_at ASC, id ASC
 `
 
-func (q *Queries) ListRequestArtifacts(ctx context.Context, requestID uuid.UUID) ([]VelaArtifact, error) {
-	rows, err := q.db.Query(ctx, listRequestArtifacts, requestID)
+type ListRequestArtifactsParams struct {
+	TenantID  string    `json:"tenant_id"`
+	RequestID uuid.UUID `json:"request_id"`
+}
+
+func (q *Queries) ListRequestArtifacts(ctx context.Context, arg ListRequestArtifactsParams) ([]VelaArtifact, error) {
+	rows, err := q.db.Query(ctx, listRequestArtifacts, arg.TenantID, arg.RequestID)
 	if err != nil {
 		return nil, err
 	}

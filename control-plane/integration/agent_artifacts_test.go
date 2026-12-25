@@ -142,7 +142,7 @@ func TestAgentArtifactHarvestImportIdempotencyAndConcurrency(t *testing.T) {
 	if result != "complete" {
 		t.Fatalf("first harvest result = %q", result)
 	}
-	imported, err := db.ListRequestArtifacts(ctx, request.ID)
+	imported, err := db.ListRequestArtifacts(ctx, request.TenantID, request.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestAgentArtifactHarvestImportIdempotencyAndConcurrency(t *testing.T) {
 	if result != "complete" {
 		t.Fatalf("retry result = %q", result)
 	}
-	imported, err = db.ListRequestArtifacts(ctx, request.ID)
+	imported, err = db.ListRequestArtifacts(ctx, request.TenantID, request.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestAgentArtifactHarvestImportIdempotencyAndConcurrency(t *testing.T) {
 			t.Fatalf("concurrent result = %q", value)
 		}
 	}
-	concurrent, err := db.ListRequestArtifacts(ctx, request2.ID)
+	concurrent, err := db.ListRequestArtifacts(ctx, request2.TenantID, request2.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestAgentArtifactHarvestPartialFailureLeavesNoOrphan(t *testing.T) {
 	if result != "partial" {
 		t.Fatalf("result = %q, want partial", result)
 	}
-	imported, err := db.ListRequestArtifacts(ctx, request.ID)
+	imported, err := db.ListRequestArtifacts(ctx, request.TenantID, request.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestAgentArtifactHarvestPartialFailureLeavesNoOrphan(t *testing.T) {
 	if result != "partial" {
 		t.Fatalf("mismatch result = %q", result)
 	}
-	imported, err = db.ListRequestArtifacts(ctx, request2.ID)
+	imported, err = db.ListRequestArtifacts(ctx, request2.TenantID, request2.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,12 +286,24 @@ func TestAgentArtifactTTLAndDeleteRetry(t *testing.T) {
 	if result, err := runAgentArtifactStep(ctx, claim, service, runtime); err != nil || result != "complete" {
 		t.Fatalf("import result = %q err=%v", result, err)
 	}
-	imported, err := db.ListRequestArtifacts(ctx, request.ID)
+	imported, err := db.ListRequestArtifacts(ctx, request.TenantID, request.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(imported) != 1 {
 		t.Fatalf("imports = %d", len(imported))
+	}
+	// Request deletion detaches the import without deleting its bytes or TTL.
+	if _, err := conn.Exec(ctx, `DELETE FROM vela.agent_requests WHERE id=$1`, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	var detached, hasExpiry bool
+	if err := conn.QueryRow(ctx, `SELECT request_id IS NULL, expires_at IS NOT NULL
+		FROM vela.artifacts WHERE id=$1`, imported[0].ID).Scan(&detached, &hasExpiry); err != nil {
+		t.Fatal(err)
+	}
+	if !detached || !hasExpiry {
+		t.Fatalf("artifact after request deletion detached=%v hasExpiry=%v", detached, hasExpiry)
 	}
 	// Move the row past its TTL and let maintenance use the existing deleting
 	// retry path to remove the object and finalize the row.
@@ -332,12 +344,32 @@ func TestAgentArtifactTTLAndDeleteRetry(t *testing.T) {
 
 func TestAgentArtifactSchemaRejectsInvalidShape(t *testing.T) {
 	ctx, _, conn := setupNotifyTest(t)
-	_, err := conn.Exec(ctx, `INSERT INTO vela.artifacts
-		(id, tenant_id, uri, state, storage_key, created_by, upload_expires_at,
-		 source, request_id, runtime_artifact_id, expires_at)
-		VALUES ($1, 'integration', 'vela-artifact://artifacts/integration/invalid', 'uploaded',
-		 'invalid/key', 'request:test', now(), 'agent', NULL, 'art_invalid', now())`, uuid.New())
-	if err == nil {
-		t.Fatal("agent artifact without request_id was accepted")
+	insert := func(source string, requestID any, runtimeID any, expiresAt any) error {
+		id := uuid.New()
+		_, err := conn.Exec(ctx, `INSERT INTO vela.artifacts
+			(id, tenant_id, uri, state, storage_key, created_by, upload_expires_at, uploaded_at,
+			 source, request_id, runtime_artifact_id, expires_at)
+			VALUES ($1, 'integration', $2, 'uploaded', $3, 'request:test', now(), now(),
+				$4, $5, $6, $7)`,
+			id, "vela-artifact://artifacts/integration/"+id.String(), id.String()+"/key",
+			source, requestID, runtimeID, expiresAt)
+		return err
+	}
+	for name, err := range map[string]error{
+		"agent without runtime id": insert("agent", nil, nil, time.Now()),
+		"agent without expiry":     insert("agent", nil, "art_invalid", nil),
+		"upload with request":      insert("upload", uuid.New(), nil, nil),
+	} {
+		if err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	// Request deletion clears request_id while the artifact follows its own TTL.
+	if err := insert("agent", nil, "art_without_request", time.Now()); err != nil {
+		t.Fatalf("agent artifact without request_id was rejected: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM vela.artifacts
+		WHERE tenant_id='integration' AND runtime_artifact_id='art_without_request'`); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -140,6 +140,19 @@ func (s *fakeArtifactStore) GetAgentArtifact(_ context.Context, requestID uuid.U
 	return domain.Artifact{}, false, nil
 }
 
+func (s *fakeArtifactStore) ListRequestArtifacts(_ context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	var result []domain.Artifact
+	for _, id := range s.order {
+		artifact := s.items[id]
+		if artifact.TenantID == tenantID && artifact.Source == domain.ArtifactSourceAgent &&
+			artifact.RequestID != nil && *artifact.RequestID == requestID &&
+			artifact.State != domain.ArtifactStateDeleting && artifact.State != domain.ArtifactStateDeleted {
+			result = append(result, artifact)
+		}
+	}
+	return result, nil
+}
+
 func (s *fakeArtifactStore) CreateAgentArtifact(_ context.Context, artifact domain.Artifact, finalize func() error) (domain.Artifact, error) {
 	for _, existing := range s.items {
 		if existing.Source == "agent" && existing.RequestID != nil && artifact.RequestID != nil &&
@@ -1014,6 +1027,31 @@ func TestImportAgentArtifactCompensatesFailedCommit(t *testing.T) {
 	}
 }
 
+func TestImportAgentArtifactAmbiguousCommitKeepsRowAndBlob(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	store.failAfterUpdate = errors.New("injected ambiguous commit failure")
+	payload := []byte("committed report")
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_ambiguous",
+		Size: int64(len(payload)), Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err == nil {
+		t.Fatal("expected ambiguous commit error")
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("committed rows = %d, want 1", len(store.items))
+	}
+	for _, committed := range store.items {
+		artifact = committed
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if string(blobs.objects[artifact.StorageKey]) != string(payload) {
+		t.Fatal("ambiguous commit deleted or replaced the committed blob")
+	}
+}
+
 func TestAgentArtifactExpiryAndMaintenanceCleanup(t *testing.T) {
 	ctx := context.Background()
 	service, store, blobs, now := newAgentImportService(t, time.Hour)
@@ -1029,6 +1067,18 @@ func TestAgentArtifactExpiryAndMaintenanceCleanup(t *testing.T) {
 	if _, err := service.getWithExpiry(ctx, "tenant-a", artifact.ID, service.now()); !errors.Is(err, domain.ErrArtifactExpired) {
 		t.Fatalf("expired get error = %v", err)
 	}
+	blocked := &failingDeleteBlobStore{MemoryBlobStore: blobs, failures: 1}
+	service.Blobs = blocked
+	if _, err := service.SweepExpiredAgentArtifacts(ctx, 10); !errors.Is(err, ErrStorageUnavailable) {
+		t.Fatalf("sweep with failed blob delete error = %v", err)
+	}
+	if store.items[artifact.ID].State != domain.ArtifactStateDeleting {
+		t.Fatalf("state after failed cleanup = %s", store.items[artifact.ID].State)
+	}
+	if _, _, err := blobs.Open(ctx, artifact.StorageKey); err != nil {
+		t.Fatalf("blob must remain tracked while deleting: %v", err)
+	}
+	service.Blobs = blobs
 	if err := service.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -27,6 +27,9 @@ func TestArtifactConfigDefaultsAndOptionalKey(t *testing.T) {
 	if cfg.ArtifactURLTTL != 15*time.Minute {
 		t.Fatalf("ArtifactURLTTL = %v", cfg.ArtifactURLTTL)
 	}
+	if cfg.AgentArtifactTTL != 720*time.Hour {
+		t.Fatalf("AgentArtifactTTL = %v", cfg.AgentArtifactTTL)
+	}
 	if cfg.ArtifactDir != "/var/lib/vela/artifacts" {
 		t.Fatalf("ArtifactDir = %q", cfg.ArtifactDir)
 	}
@@ -42,9 +45,10 @@ func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
 	t.Setenv("CONTROL_ARTIFACT_MAX_BYTES", "2048")
 	t.Setenv("CONTROL_ARTIFACT_URL_TTL", "2m")
+	t.Setenv("CONTROL_AGENT_ARTIFACT_TTL", "48h")
 	t.Setenv("CONTROL_ARTIFACT_DIR", "/tmp/vela-artifacts-test")
 	cfg := loadDefaults(t)
-	if cfg.ArtifactMaxBytes != 2048 || cfg.ArtifactURLTTL != 2*time.Minute ||
+	if cfg.ArtifactMaxBytes != 2048 || cfg.ArtifactURLTTL != 2*time.Minute || cfg.AgentArtifactTTL != 48*time.Hour ||
 		cfg.ArtifactDir != "/tmp/vela-artifacts-test" || cfg.ArtifactSigningKeyVersion != 1 {
 		t.Fatalf("artifact overrides = %+v", cfg)
 	}
@@ -121,5 +125,15 @@ func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 	t.Setenv("CONTROL_ARTIFACT_URL_TTL", "0s")
 	if _, err := Load(); err == nil {
 		t.Fatal("zero URL TTL accepted")
+	}
+	t.Setenv("CONTROL_ARTIFACT_URL_TTL", "2m")
+	t.Setenv("CONTROL_AGENT_ARTIFACT_TTL", "0")
+	cfg = loadDefaults(t)
+	if cfg.AgentArtifactTTL != 0 {
+		t.Fatalf("zero Agent artifact TTL = %v", cfg.AgentArtifactTTL)
+	}
+	t.Setenv("CONTROL_AGENT_ARTIFACT_TTL", "-1h")
+	if _, err := Load(); err == nil {
+		t.Fatal("negative Agent artifact TTL accepted")
 	}
 }
