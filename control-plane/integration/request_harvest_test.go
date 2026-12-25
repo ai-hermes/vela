@@ -300,3 +300,265 @@ func TestSettleRequestWithHarvestRecordsUnavailableResult(t *testing.T) {
 		t.Fatalf("settled bypass = %s/%s/%s", status, harvestState, harvest)
 	}
 }
+
+func TestStageRequestSettlementFencesAggregateSuspendClaim(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "dedicated-harvest-suspend-race")
+	request := env.createRequest(t, agent, "harvest-suspend-race", "agg-harvest-suspend")
+	env.exec(t, `UPDATE vela.agent_requests
+SET status='admitted', actor_submission_id=42, runtime_state='interrupted'
+WHERE id=$1`, request.ID)
+	env.ageAggregate(t, agent.Agent.ID, request.AggregateID, time.Hour)
+	aggregate := env.aggregateRecord(t, agent.Agent.ID, request.AggregateID)
+	seen := aggregate.LastActivityAt
+	if seen == nil {
+		t.Fatal("aggregate has no activity timestamp")
+	}
+	if aggregate.ActiveBindingID == nil {
+		t.Fatal("aggregate has no active binding")
+	}
+	bindingID := *aggregate.ActiveBindingID
+
+	lockConn, err := pgx.Connect(env.ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockConn.Close(context.Background()) }()
+	tx, err := lockConn.Begin(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(env.ctx) }()
+	if _, err := tx.Exec(env.ctx, `SELECT active_binding_id FROM vela.aggregate_bindings
+WHERE tenant_id='integration' AND agent_id=$1 AND aggregate_id=$2 FOR UPDATE`,
+		agent.Agent.ID, request.AggregateID); err != nil {
+		t.Fatal(err)
+	}
+
+	stageDone := make(chan error, 1)
+	go func() {
+		stageDone <- env.db.StageRequestSettlement(env.ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+		}, time.Minute)
+	}()
+	eventually(t, 5*time.Second, func() bool {
+		select {
+		case err := <-stageDone:
+			t.Fatalf("staging returned while aggregate was locked: %v", err)
+		default:
+		}
+		var blocked int
+		err := lockConn.QueryRow(env.ctx, `SELECT count(*) FROM pg_stat_activity
+WHERE datname=current_database() AND wait_event_type='Lock'`).Scan(&blocked)
+		return err == nil && blocked > 0
+	})
+
+	// Staging is blocked on the aggregate and must not already own the request.
+	probeConn, err := pgx.Connect(env.ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probeConn.Close(context.Background()) }()
+	var lockedID uuid.UUID
+	if err := probeConn.QueryRow(env.ctx, `SELECT id FROM vela.agent_requests
+WHERE id=$1 FOR UPDATE NOWAIT`, request.ID).Scan(&lockedID); err != nil {
+		t.Fatalf("staging locked the request before the aggregate: %v", err)
+	}
+	if err := tx.Commit(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stageDone; err != nil {
+		t.Fatal(err)
+	}
+
+	// The old candidate cannot suspend while harvest is pending.
+	claimed, err := env.db.ClaimAggregateSuspending(env.ctx, "integration", agent.Agent.ID,
+		request.AggregateID, bindingID, "stale-suspend", time.Minute, seen)
+	if err != nil || claimed {
+		t.Fatalf("stale suspend claim while pending = %v err=%v", claimed, err)
+	}
+	var status, harvestState string
+	var runtimeState *string
+	if err := probeConn.QueryRow(env.ctx, `SELECT status, harvest_state, runtime_state
+FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&status, &harvestState, &runtimeState); err != nil {
+		t.Fatal(err)
+	}
+	if status != "admitted" || harvestState != "pending" || runtimeState != nil {
+		t.Fatalf("staged request = %s/%s/runtime=%v", status, harvestState, runtimeState)
+	}
+
+	// Even after harvest settles and the pending idle blocker disappears, the
+	// observed activity timestamp remains stale.
+	claims, err := env.db.ClaimPendingHarvests(env.ctx, "suspend-race-worker", time.Minute, 8)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claims = %d err=%v", len(claims), err)
+	}
+	if ok, err := env.db.CompleteHarvest(env.ctx, claims[0], json.RawMessage(`{}`), false); err != nil || !ok {
+		t.Fatalf("complete harvest ok=%v err=%v", ok, err)
+	}
+	claimed, err = env.db.ClaimAggregateSuspending(env.ctx, "integration", agent.Agent.ID,
+		request.AggregateID, bindingID, "stale-suspend", time.Minute, seen)
+	if err != nil || claimed {
+		t.Fatalf("stale suspend claim after settlement = %v err=%v", claimed, err)
+	}
+	current := env.aggregateRecord(t, agent.Agent.ID, request.AggregateID)
+	if current.State != "active" || current.LastActivityAt == nil || !current.LastActivityAt.After(*seen) {
+		t.Fatalf("staging did not fence the observed aggregate activity: %+v", current)
+	}
+}
+
+func assertForcedHarvestSettlement(t *testing.T, ctx context.Context, db *store.Store,
+	conn *pgx.Conn, id uuid.UUID, reason string, wantCallbacks int) {
+	t.Helper()
+	request, err := db.GetRequestByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.Status != "failed" {
+		t.Fatalf("request %s status = %s, want failed", id, request.Status)
+	}
+	var result struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(request.Result, &result); err != nil {
+		t.Fatalf("decode result for request %s: %v", id, err)
+	}
+	if result.Reason != reason {
+		t.Fatalf("request %s result = %s, want reason %q", id, request.Result, reason)
+	}
+	var harvest []byte
+	var pending, lease bool
+	var harvestState string
+	var callbacks int
+	if err := conn.QueryRow(ctx, `SELECT harvest_state, harvest,
+	pending_settlement IS NOT NULL, harvest_lease_owner IS NOT NULL OR harvest_lease_expires_at IS NOT NULL
+	FROM vela.agent_requests WHERE id=$1`, id).Scan(
+		&harvestState, &harvest, &pending, &lease); err != nil {
+		t.Fatal(err)
+	}
+	if harvestState != "done" || pending || lease {
+		t.Fatalf("request %s harvest state/pending/lease = %s/%v/%v", id, harvestState, pending, lease)
+	}
+	if compactJSON(t, harvest) != `{"artifacts":"unavailable","toolCalls":"unavailable"}` {
+		t.Fatalf("request %s forced harvest = %s", id, harvest)
+	}
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.callback_deliveries WHERE request_id=$1`, id).Scan(&callbacks); err != nil {
+		t.Fatal(err)
+	}
+	if callbacks != wantCallbacks {
+		t.Fatalf("request %s callback deliveries = %d, want %d", id, callbacks, wantCallbacks)
+	}
+}
+
+func TestPendingHarvestActorLossAndResetRecordUnavailable(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "dedicated-harvest-forced")
+	lost := env.createRequest(t, agent, "harvest-actor-lost", "agg-harvest-lost")
+	reset := env.createRequest(t, agent, "harvest-aggregate-reset", "agg-harvest-reset")
+	for _, id := range []uuid.UUID{lost.ID, reset.ID} {
+		env.exec(t, `UPDATE vela.agent_requests
+SET status='admitted', actor_submission_id=42 WHERE id=$1`, id)
+	}
+	db, err := store.Open(env.ctx, testDatabaseURL,
+		store.WithHarvestStepNames([]string{"toolCalls", "artifacts"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	for _, id := range []uuid.UUID{lost.ID, reset.ID} {
+		if err := db.StageRequestSettlement(env.ctx, domain.SettleRequestInput{
+			ID: id, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claims, err := db.ClaimPendingHarvests(env.ctx, "forced-worker", time.Minute, 8)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("claims = %d err=%v", len(claims), err)
+	}
+	claimByRequest := make(map[uuid.UUID]domain.HarvestClaim, len(claims))
+	for _, claim := range claims {
+		claimByRequest[claim.Request.ID] = claim
+	}
+
+	lostRecord := env.aggregateRecord(t, agent.Agent.ID, lost.AggregateID)
+	if lostRecord.ActiveBindingID == nil {
+		t.Fatal("lost aggregate has no active binding")
+	}
+	if count, err := db.MarkAggregateBindingLost(env.ctx, "integration", agent.Agent.ID,
+		lost.AggregateID, *lostRecord.ActiveBindingID,
+		"actor_not_found", "actor lost", time.Second, time.Minute); err != nil || count != 1 {
+		t.Fatalf("mark aggregate lost count=%d err=%v", count, err)
+	}
+	if _, err := db.ResetAggregateBinding(env.ctx, "integration", agent.Agent.ID, reset.AggregateID); err != nil {
+		t.Fatalf("reset aggregate: %v", err)
+	}
+	conn, err := pgx.Connect(env.ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	assertForcedHarvestSettlement(t, env.ctx, db, conn, lost.ID, "actor_not_found", 0)
+	assertForcedHarvestSettlement(t, env.ctx, db, conn, reset.ID, "aggregate_reset", 0)
+	for _, id := range []uuid.UUID{lost.ID, reset.ID} {
+		if ok, err := db.CompleteHarvest(env.ctx, claimByRequest[id],
+			json.RawMessage(`{"artifacts":"complete","toolCalls":"complete"}`), false); err != nil || ok {
+			t.Fatalf("stale worker completion for %s ok=%v err=%v", id, ok, err)
+		}
+	}
+}
+
+func TestPendingHarvestCancelUnconfirmedRecordsUnavailable(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t,
+		store.WithHarvestStepNames([]string{"toolCalls", "artifacts"}))
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, testPolicyKeyRing(t, 1, 0, 1),
+		"https://hooks.example.com/harvest-cancel", "secret", 1000,
+		[]string{"request.completed", "request.failed"})
+	cancelled := createHarvestRequest(t, ctx, db, conn, "harvest-cancel-unconfirmed", endpoint.URL)
+	deliveryFailed := createHarvestRequest(t, ctx, db, conn, "harvest-cancel-delivery-failed", endpoint.URL)
+	for _, item := range []struct {
+		id     uuid.UUID
+		reason string
+		gen    int64
+	}{
+		{id: cancelled.ID, reason: "tenant", gen: 7},
+		{id: deliveryFailed.ID, reason: "wait_delivery_failed", gen: 8},
+	} {
+		if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET cancel_requested_at=clock_timestamp(), cancel_reason=$2, cancel_claim_gen=$3
+WHERE id=$1`, item.id, item.reason, item.gen); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
+			ID: item.id, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claims, err := db.ClaimPendingHarvests(ctx, "cancel-worker", time.Minute, 8)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("claims = %d err=%v", len(claims), err)
+	}
+	claimByRequest := make(map[uuid.UUID]domain.HarvestClaim, len(claims))
+	for _, claim := range claims {
+		claimByRequest[claim.Request.ID] = claim
+	}
+	for _, item := range []struct {
+		id     uuid.UUID
+		reason string
+		gen    int64
+	}{
+		{id: cancelled.ID, reason: "cancel_unconfirmed", gen: 7},
+		{id: deliveryFailed.ID, reason: "wait_delivery_failed", gen: 8},
+	} {
+		settled, err := db.SettleCancelUnconfirmed(ctx, item.id, item.gen, "cancel_unconfirmed")
+		if err != nil || !settled {
+			t.Fatalf("settle cancel %s settled=%v err=%v", item.id, settled, err)
+		}
+		assertForcedHarvestSettlement(t, ctx, db, conn, item.id, item.reason, 1)
+		if ok, err := db.CompleteHarvest(ctx, claimByRequest[item.id],
+			json.RawMessage(`{"artifacts":"complete","toolCalls":"complete"}`), false); err != nil || ok {
+			t.Fatalf("stale cancel worker completion for %s ok=%v err=%v", item.id, ok, err)
+		}
+	}
+}

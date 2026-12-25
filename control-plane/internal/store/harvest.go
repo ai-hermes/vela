@@ -39,6 +39,36 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
+		route, err := q.GetRequestByID(ctx, input.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("stage request %s: request not found", input.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("load request %s for settlement staging: %w", input.ID, err)
+		}
+		// Aggregate reset and loss settlement lock the aggregate before its
+		// requests. Stage in the same order so a suspend claim and the pending
+		// transition serialize without a reverse lock order.
+		if route.AggregateID != "" {
+			aggregate, err := q.GetAggregateBindingForUpdate(ctx, db.GetAggregateBindingForUpdateParams{
+				TenantID: route.TenantID, AgentID: route.AgentID, AggregateID: route.AggregateID,
+			})
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("lock aggregate for request %s settlement staging: %w", input.ID, err)
+			}
+			if err == nil && aggregate.State == "active" && aggregate.ActiveBindingID.Valid &&
+				aggregate.ActiveBindingID.UUID == route.BindingID {
+				// Invalidate a suspend candidate that observed the old activity
+				// timestamp. The pending row also blocks idle, but this touch
+				// keeps the stale claim fenced after harvest settles.
+				if _, err := q.TouchAggregateActivity(ctx, db.TouchAggregateActivityParams{
+					TenantID: route.TenantID, AgentID: route.AgentID, AggregateID: route.AggregateID,
+					ActiveBindingID: route.BindingID,
+				}); err != nil {
+					return fmt.Errorf("touch aggregate for request %s settlement staging: %w", input.ID, err)
+				}
+			}
+		}
 		request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("stage request %s: request not found", input.ID)

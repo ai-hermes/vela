@@ -123,6 +123,8 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 		h.logger().Error("encode request harvest result", "request_id", claim.Request.ID, "error", err)
 		return
 	}
+	// Settlement must finish even when the step deadline has already expired.
+	// Use the parent context, not the cancelled step context.
 	settled, err := h.Store.CompleteHarvest(ctx, claim, harvest, timedOut)
 	if err != nil {
 		h.logger().Error("complete request harvest", "request_id", claim.Request.ID, "error", err)
@@ -182,6 +184,17 @@ func UnavailableHarvest(steps []HarvestStep) json.RawMessage {
 	}
 	harvest, _ := json.Marshal(result)
 	return harvest
+}
+
+// HarvestStepNames returns the harvest keys in pipeline order. The store uses
+// the same names for terminal paths that bypass the worker and must record
+// every step as unavailable.
+func HarvestStepNames(steps []HarvestStep) []string {
+	names := make([]string, 0, len(steps))
+	for _, step := range steps {
+		names = append(names, step.Name())
+	}
+	return names
 }
 
 func (h *Harvester) interval() time.Duration {

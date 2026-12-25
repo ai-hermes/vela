@@ -355,6 +355,19 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 	return true, nil
 }
 
+func (s *Store) unavailableHarvest() json.RawMessage {
+	result := make(map[string]string, len(s.harvestSteps))
+	for _, step := range s.harvestSteps {
+		result[step] = "unavailable"
+	}
+	harvest, err := json.Marshal(result)
+	if err != nil {
+		// map[string]string with string keys cannot fail to marshal.
+		return json.RawMessage(`{}`)
+	}
+	return harvest
+}
+
 // SettleRequest is the single terminal transition for queued and admitted
 // requests (I6): it settles the request, voids and cleans its waits, resolves
 // the parent wait (if any), and records cancel intent on non-terminal child
@@ -377,12 +390,15 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 	})
 }
 
-// settleRequestTx performs the single terminal transition. A non-nil harvest
-// is stored with the transition; a nil harvest still closes harvest bookkeeping
-// so a directly settled request can never be claimed by the harvest worker.
+// settleRequestTx performs the single terminal transition. A nil harvest means
+// the terminal path could not run harvest, so every configured step is stored
+// as unavailable while harvest bookkeeping is closed.
 func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput, harvest json.RawMessage, harvestTimedOut bool) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
+	}
+	if harvest == nil {
+		harvest = s.unavailableHarvest()
 	}
 	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
 	if errors.Is(err, pgx.ErrNoRows) {

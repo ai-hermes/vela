@@ -183,6 +183,7 @@ func main() {
 		// D2a ships an empty harvest pipeline. D2b appends the tool-call
 		// snapshot step and D3c appends artifact import.
 		harvestSteps := []worker.HarvestStep{}
+		db.SetHarvestStepNames(worker.HarvestStepNames(harvestSteps))
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,

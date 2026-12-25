@@ -23,6 +23,7 @@ type Store struct {
 	queries        *db.Queries
 	hub            *notifyHub
 	subagentLimits domain.SubagentLimits
+	harvestSteps   []string
 	log            *slog.Logger
 
 	listenerConfig *pgx.ConnConfig
@@ -33,6 +34,7 @@ type Store struct {
 type openConfig struct {
 	maxConns       int
 	subagentLimits domain.SubagentLimits
+	harvestSteps   []string
 	logger         *slog.Logger
 }
 
@@ -73,6 +75,22 @@ func WithSubagentLimits(limits domain.SubagentLimits) OpenOption {
 	return func(config *openConfig) {
 		config.subagentLimits = limits
 	}
+}
+
+// WithHarvestStepNames configures the ordered harvest keys used when a forced
+// terminal path cannot run harvest. It mirrors the worker pipeline so direct
+// settlement records the same unavailable outcomes as an unreachable Actor.
+func WithHarvestStepNames(names []string) OpenOption {
+	return func(config *openConfig) {
+		config.harvestSteps = append([]string(nil), names...)
+	}
+}
+
+// SetHarvestStepNames updates the direct-settlement harvest keys. It is for
+// startup wiring where a step needs the opened store; call it before starting
+// request workers or serving traffic.
+func (s *Store) SetHarvestStepNames(names []string) {
+	s.harvestSteps = append([]string(nil), names...)
 }
 
 func normalizeSubagentLimits(limits domain.SubagentLimits) domain.SubagentLimits {
@@ -125,6 +143,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		queries:        db.New(pool),
 		hub:            newNotifyHub(),
 		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
+		harvestSteps:   optionsConfig.harvestSteps,
 		log:            optionsConfig.logger,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,

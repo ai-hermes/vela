@@ -34,7 +34,10 @@ func (s *harvestStoreStub) ClaimPendingHarvests(_ context.Context, owner string,
 	return claims, nil
 }
 
-func (s *harvestStoreStub) CompleteHarvest(_ context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
+func (s *harvestStoreStub) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	var decoded map[string]string
 	if err := json.Unmarshal(harvest, &decoded); err != nil {
 		return false, err
@@ -171,5 +174,17 @@ func TestUnavailableHarvestMarksEveryStep(t *testing.T) {
 	}
 	if raw := UnavailableHarvest(nil); string(raw) != "{}" {
 		t.Fatalf("empty harvest = %s", raw)
+	}
+}
+
+func TestHarvestStepNamesPreservesPipelineOrder(t *testing.T) {
+	names := HarvestStepNames([]HarvestStep{
+		&fakeHarvestStep{name: "toolCalls"}, &fakeHarvestStep{name: "artifacts"},
+	})
+	if len(names) != 2 || names[0] != "toolCalls" || names[1] != "artifacts" {
+		t.Fatalf("harvest step names = %v", names)
+	}
+	if names := HarvestStepNames(nil); len(names) != 0 {
+		t.Fatalf("empty harvest step names = %v", names)
 	}
 }
