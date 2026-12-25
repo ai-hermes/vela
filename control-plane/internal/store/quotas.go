@@ -55,7 +55,16 @@ func (s *Store) tenantQuotaUsage(ctx context.Context, tenantID string) (domain.T
 // UpdateTenantQuota applies a partial override update and returns the
 // resulting quota view.
 func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, patch domain.TenantQuotaPatch, updatedBy string) (domain.TenantQuota, error) {
-	if _, err := s.queries.UpsertTenantQuota(ctx, db.UpsertTenantQuotaParams{
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.TenantQuota{}, fmt.Errorf("begin tenant quota update for %q: %w", tenantID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockTenantQuotaTransitionTx(ctx, tx, tenantID, true); err != nil {
+		return domain.TenantQuota{}, err
+	}
+	q := s.queries.WithTx(tx)
+	row, err := q.UpsertTenantQuota(ctx, db.UpsertTenantQuotaParams{
 		TenantID:           tenantID,
 		MaxConcurrentSet:   patch.MaxConcurrent.Set,
 		MaxConcurrentValue: quotaPatchValue(patch.MaxConcurrent),
@@ -64,10 +73,27 @@ func (s *Store) UpdateTenantQuota(ctx context.Context, tenantID string, patch do
 		DailyTokensSet:     patch.DailyTokens.Set,
 		DailyTokensValue:   quotaPatchValue(patch.DailyTokens),
 		UpdatedBy:          updatedBy,
-	}); err != nil {
+	})
+	if err != nil {
 		return domain.TenantQuota{}, fmt.Errorf("update tenant quota: %w", err)
 	}
-	return s.TenantQuota(ctx, tenantID)
+	overrides := tenantQuotaOverridesFromDB(row)
+	usage, err := q.GetTenantQuotaUsage(ctx, tenantID)
+	if err != nil {
+		return domain.TenantQuota{}, fmt.Errorf("get tenant quota usage: %w", err)
+	}
+	result := domain.TenantQuota{
+		Effective: overrides.Effective(s.quotaDefaults),
+		Overrides: overrides,
+		Usage: domain.TenantQuotaUsage{
+			Concurrent: usage.Concurrent, RPM: usage.RPM,
+			DailyTokens: usage.DailyTokens, Day: usage.Day,
+		},
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.TenantQuota{}, fmt.Errorf("commit tenant quota update for %q: %w", tenantID, err)
+	}
+	return result, nil
 }
 
 func quotaPatchValue(patch domain.TenantQuotaOverridePatch) *int64 {

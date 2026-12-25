@@ -33,11 +33,32 @@ func (e *TenantQuotaExceeded) Error() string {
 	return "tenant quota exceeded: " + e.Quota
 }
 
-// lockTenantQuotaTx serializes admissions for one tenant only when at least
-// one effective dimension is enabled. After a true result, request creation
-// must repeat its natural-key replay lookup before checking quota usage.
+// lockTenantQuotaTransitionTx coordinates admissions with quota configuration
+// changes. Admissions hold the gate shared so unlimited submissions remain
+// concurrent, while override mutations hold it exclusively to wait for all
+// in-flight admissions that may have observed the previous configuration.
+func lockTenantQuotaTransitionTx(ctx context.Context, tx pgx.Tx, tenantID string, exclusive bool) error {
+	query := "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
+	if exclusive {
+		query = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"
+	}
+	if _, err := tx.Exec(ctx, query, "tenant-quota-transition:"+tenantID); err != nil {
+		return fmt.Errorf("lock tenant quota configuration transition for %q: %w", tenantID, err)
+	}
+	return nil
+}
+
+// lockTenantQuotaTx serializes quota checks for one tenant only when at least
+// one effective dimension is enabled. All admissions still hold the shared
+// configuration transition gate until commit, so an admin cannot enable a
+// limit between an unlimited admission's configuration read and its insert.
+// After a true result, request creation must repeat its natural-key replay
+// lookup before checking quota usage.
 func lockTenantQuotaTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
 	defaults domain.TenantQuotaLimits) (bool, error) {
+	if err := lockTenantQuotaTransitionTx(ctx, tx, tenantID, false); err != nil {
+		return false, err
+	}
 	overrides, err := tenantQuotaOverridesAdmissionTx(ctx, q, tenantID)
 	if err != nil {
 		return false, err
