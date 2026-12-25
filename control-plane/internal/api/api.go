@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -791,9 +792,14 @@ func adminPrincipal(c *gin.Context) string {
 	return c.GetString(ctxPrincipal)
 }
 func writeRegistryError(c *gin.Context, err error) bool {
+	var quotaErr *store.TenantQuotaExceeded
 	switch {
 	case err == nil:
 		return true
+	case errors.As(err, &quotaErr):
+		c.Header("Retry-After", strconv.FormatInt(quotaErr.RetryAfter, 10))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "quota exceeded", "quota": quotaErr.Quota})
+		return false
 	case errors.Is(err, pgx.ErrNoRows):
 		c.JSON(http.StatusNotFound, gin.H{"error": "resource not found"})
 	case errors.Is(err, actor.ErrHarnessConflict):

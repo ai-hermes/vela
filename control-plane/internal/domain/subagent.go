@@ -35,6 +35,7 @@ const (
 	SubagentCodeCycle          SubagentCode = "cycle"
 	SubagentCodeDepthExceeded  SubagentCode = "depth_exceeded"
 	SubagentCodeBudgetExceeded SubagentCode = "budget_exceeded"
+	SubagentCodeQuotaExceeded  SubagentCode = "quota_exceeded"
 )
 
 // SubagentCodes lists the finite metric label set for dispatch rejections.
@@ -44,6 +45,7 @@ func SubagentCodes() []string {
 		string(SubagentCodeCycle),
 		string(SubagentCodeDepthExceeded),
 		string(SubagentCodeBudgetExceeded),
+		string(SubagentCodeQuotaExceeded),
 	}
 }
 

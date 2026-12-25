@@ -155,12 +155,14 @@ optional `usage` and sanitized `artifacts` (currently `artifacts` is always omit
 because the frozen runtime `GET` does not expose artifacts per decision L; invalid/oversized artifact entries
 are dropped rather than failing settlement)). Alias/cycle/depth/fanout/budget
 validation failures resolve that same wait as an error using only `forbidden`,
-`cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
+`cycle`, `depth_exceeded`, `budget_exceeded` and `quota_exceeded` (malformed arguments and
 invalid aliases/active revisions map to `forbidden`). Disabled/deleted target
 Agents, missing bindings and unprovisioned dedicated aggregates leave the
 `subagent_call` wait open (without a child) so its deadline applies and later
 observations retry dispatch; they are never mapped to permanent `forbidden`
-responses. Normalized `call_agent` `artifacts` are stored on the
+responses. Tenant quota rejection resolves the wait immediately with
+`quota_exceeded` after the target is resolved and before call-tree budget
+reservation; it creates no child request and is not retried. Normalized `call_agent` `artifacts` are stored on the
 child request and exposed via the additive `artifacts` field; they are not
 injected into the child prompt, and the runtime protocol currently has no
 channel to deliver them to the child Actor. These are not new tenant API
@@ -225,6 +227,32 @@ Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
+
+### New: tenant request quotas (batch D1b)
+
+Before creating a new request on either the shared or dedicated path, the
+control plane checks the tenant's effective `concurrent`, `rpm`, and
+`daily_tokens` limits in that order. A natural-key replay returns the existing
+request without consuming quota, including when new submissions are rejected.
+The replay lookup is repeated after the tenant admission lock is acquired so a
+concurrent idempotent submission cannot be rejected by quota.
+
+Quota rejection creates no request and returns:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 5
+Content-Type: application/json
+
+{"error":"quota exceeded","quota":"concurrent"}
+```
+
+`quota` is `concurrent`, `rpm`, or `daily_tokens`. `Retry-After` is a whole
+number of seconds. It is fixed at `5` for concurrency, the ceiling of the time
+until the oldest request leaves the 60-second RPM window for RPM, and the
+ceiling of the time until the next UTC midnight for daily tokens. Quota
+dimensions with an effective value of `0` are unlimited. See
+`docs/tenant-quotas.md` §4.1 for the usage definitions.
 
 For a `dedicated` Agent, the first request for an `aggregateId` provisions its
 Actor synchronously. If provisioning is unavailable (timeout, capacity,

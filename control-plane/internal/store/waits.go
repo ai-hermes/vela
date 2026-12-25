@@ -40,6 +40,28 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	quotaLocked := false
+	for _, pending := range observation.PendingInputs {
+		if pending.Kind == "subagent_call" {
+			// Resolve the immutable tenant first so observations that may
+			// dispatch acquire quota before locking any request row. Overrun
+			// accounting can lock descendant rows after taking the tree
+			// ledger; a child observation must never hold its row while waiting
+			// for this lock. The resulting order is quota -> request -> tree.
+			preview, err := q.GetRequestByID(ctx, observation.RequestID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ObservationResult{}, nil
+			}
+			if err != nil {
+				return domain.ObservationResult{}, fmt.Errorf("load request tenant for observation: %w", err)
+			}
+			quotaLocked, err = lockTenantQuotaTx(ctx, tx, q, preview.TenantID, s.quotaDefaults)
+			if err != nil {
+				return domain.ObservationResult{}, err
+			}
+			break
+		}
+	}
 	request, err := q.GetRequestForWaitUpdate(ctx, observation.RequestID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ObservationResult{}, nil
@@ -63,6 +85,23 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if observation.UsageTokens > 0 && !request.RootRequestID.Valid && !request.ParentWaitID.Valid {
 		if err := s.chargeObservedRootUsage(ctx, q, request, observation.UsageTokens, s.subagentLimits); err != nil {
 			return domain.ObservationResult{}, err
+		}
+	}
+	// Cache the observed state before dispatching children. In particular, an
+	// interrupted parent no longer occupies a tenant concurrency slot when its
+	// subagent call is admitted. The write is invisible outside this transaction
+	// and does not bump updated_at; wait changes below still do so when needed.
+	runtimeState := normalizeRuntimeState(observation.RuntimeState)
+	runtimeStateParam := pgtype.Text{}
+	if runtimeState != "" {
+		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
+	}
+	if runtimeState != request.RuntimeState.String {
+		if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
+			ID: observation.RequestID, RuntimeState: runtimeStateParam,
+			IssuedAt: pgtype.Timestamptz{Time: observation.IssuedAt, Valid: true}, Touch: false,
+		}); err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("record request runtime state: %w", err)
 		}
 	}
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
@@ -178,7 +217,8 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			// a child request + outbox event are created and wait stays open.
 			// Target unavailability leaves the wait open for a later retry.
 			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
-				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits)
+				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits,
+				s.quotaDefaults, quotaLocked)
 			if dispatchErr != nil {
 				if errors.Is(dispatchErr, domain.ErrSubagentTargetUnavailable) {
 					continue
@@ -235,16 +275,11 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
 	}
-	runtimeState := normalizeRuntimeState(observation.RuntimeState)
 	waitChanged := inserted > 0 || voided > 0 || cleared > 0 ||
 		len(dispatched) > 0 || len(rejected) > 0
 	result := domain.ObservationResult{
 		Applied: true, Opened: opened, Unsupported: unsupported,
 		Dispatched: dispatched, Rejected: rejected,
-	}
-	runtimeStateParam := pgtype.Text{}
-	if runtimeState != "" {
-		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
 	}
 	if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
 		ID: observation.RequestID, RuntimeState: runtimeStateParam,

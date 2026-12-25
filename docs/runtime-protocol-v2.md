@@ -341,6 +341,9 @@ revision 的别名表内，一律 `forbidden`；不设「租户内 Agent 名称 
 控制面职责（**均不属于 runtime 协议面**，列出以界定边界）：
 
 - 按别名表解析 `agent`（同租户），不通过 → `/input kind:"error"`（`code:"forbidden"`）。
+- 目标解析完成后、调用树预算预留前，检查子请求所属租户的并发、每分钟请求数与每日 token 配额；超限时不创建
+  子请求，立即将当前 wait 解决为 `/input kind:"error"`（`code:"quota_exceeded"`，`message` 写明超限维度），父 Agent
+  自行处理。该错误不重试，父请求的其他 pending 不受影响。
 - 以 `parentRequestId` 建立调用树；限制深度、扇出，并检测环（调用链中出现重复 Agent 即拒绝，
   `code:"cycle"`）；把剩余 token / 时长预算向下传递，超额 → `code:"budget_exceeded"`。
 - 子请求终态后，以 `/input kind:"result"`（`output` = 子请求 answer，附 `usage`/`artifacts`）或

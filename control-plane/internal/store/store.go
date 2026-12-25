@@ -191,17 +191,12 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 		return domain.Request{}, false, err
 	}
 	hash := domain.HashPrompt(prompt)
-	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
-		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
-	})
-	if err == nil {
-		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
-			return domain.Request{}, false, ErrPayloadConflict
-		}
-		return requestFromDB(existing), false, tx.Commit(ctx)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID)
+	if err != nil {
 		return domain.Request{}, false, err
+	}
+	if replay != nil {
+		return *replay, false, tx.Commit(ctx)
 	}
 	callbackEndpointID, err := resolveCallbackEndpointTx(ctx, q, tenantID, agentID, callbackURL)
 	if err != nil {
@@ -216,6 +211,16 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 	}
 	harnessID := binding.HarnessID
 
+	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, s.quotaDefaults)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	if replay != nil {
+		return *replay, false, tx.Commit(ctx)
+	}
+	if rejection != nil {
+		return domain.Request{}, false, rejection
+	}
 	id := uuid.New()
 	dbNow, err := q.SelectDBClock(ctx)
 	if err != nil {
@@ -287,17 +292,12 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 		return domain.Request{}, false, err
 	}
 	hash := domain.HashPrompt(prompt)
-	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
-		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
-	})
-	if err == nil {
-		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
-			return domain.Request{}, false, ErrPayloadConflict
-		}
-		return requestFromDB(existing), false, tx.Commit(ctx)
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID)
+	if err != nil {
 		return domain.Request{}, false, err
+	}
+	if replay != nil {
+		return *replay, false, tx.Commit(ctx)
 	}
 	callbackEndpointID, err := resolveCallbackEndpointTx(ctx, q, tenantID, agentID, callbackURL)
 	if err != nil {
@@ -316,6 +316,28 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	}
 	if binding.AggregateID == "" || binding.AggregateID != aggregateID {
 		return domain.Request{}, false, errors.New("binding does not match aggregate")
+	}
+	// Keep aggregate -> tenant-quota lock ordering. The activity write below
+	// must not wait on an aggregate lifecycle transaction while this request
+	// holds the tenant advisory lock.
+	aggregate, err := q.GetAggregateBindingForUpdate(ctx, db.GetAggregateBindingForUpdateParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+	})
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	if !aggregate.ActiveBindingID.Valid || aggregate.ActiveBindingID.UUID != binding.ID {
+		return domain.Request{}, false, errors.New("aggregate binding is not active for this request")
+	}
+	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, s.quotaDefaults)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	if replay != nil {
+		return *replay, false, tx.Commit(ctx)
+	}
+	if rejection != nil {
+		return domain.Request{}, false, rejection
 	}
 	id := uuid.New()
 	dbNow, err := q.SelectDBClock(ctx)
@@ -374,6 +396,24 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 		return domain.Request{}, false, err
 	}
 	return request, created, nil
+}
+
+func requestReplayTx(ctx context.Context, q *db.Queries, tenantID string, agentID uuid.UUID,
+	requestID, promptHash, aggregateID string) (*domain.Request, error) {
+	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
+		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if existing.PromptHash != promptHash || existing.AggregateID != aggregateID {
+		return nil, ErrPayloadConflict
+	}
+	request := requestFromDB(existing)
+	return &request, nil
 }
 
 func (s *Store) GetRequestByNaturalKey(ctx context.Context, tenantID string, agentID uuid.UUID, requestID string) (domain.Request, error) {

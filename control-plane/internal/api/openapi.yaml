@@ -258,6 +258,8 @@ paths:
         and aggregateId returns the existing request with `created:false`; a
         different prompt/aggregateId returns `409`. For a `dedicated` Agent,
         provisioning failures return `503` without creating a request.
+        New requests exceeding an enabled tenant quota return `429` with the
+        rejected dimension; natural-key replays bypass quota admission.
         Cookie-authenticated writes require `X-CSRF-Token`.
       security:
         - bearerAuth: []
@@ -289,7 +291,7 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
         '429':
-          $ref: '#/components/responses/TooManyRequests'
+          $ref: '#/components/responses/RateOrQuotaExceeded'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
     get:
@@ -2818,6 +2820,38 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    RateOrQuotaExceeded:
+      description: Per-process rate limit or tenant request quota exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Whole seconds before retrying
+          required: true
+        X-RateLimit-Limit:
+          schema:
+            type: integer
+          description: Bucket capacity; present only for per-process rate limiting
+        X-RateLimit-Remaining:
+          schema:
+            type: integer
+          description: Tokens remaining; present only for per-process rate limiting
+        X-RateLimit-Reset:
+          schema:
+            type: integer
+          description: Unix reset time; present only for per-process rate limiting
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                enum: [rate limit exceeded, quota exceeded]
+              quota:
+                type: string
+                enum: [concurrent, rpm, daily_tokens]
   schemas:
     Error:
       type: object
