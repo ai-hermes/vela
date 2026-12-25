@@ -838,6 +838,32 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/quota:
+    get:
+      tags: [tenant]
+      summary: Read the authenticated tenant's effective quota and usage
+      description: |
+        Tenant-authenticated (tenant bearer key or `vela_tenant_session`
+        cookie). Returns the effective limits after applying this tenant's
+        overrides to the global defaults, plus a point-in-time usage
+        snapshot. Per-tenant overrides are admin-only and are never returned
+        here.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      responses:
+        '200':
+          description: Effective quota and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantQuotaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/artifacts:
     post:
       tags: [tenant]
@@ -1311,6 +1337,71 @@ paths:
                 $ref: '#/components/schemas/APIKeysResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/quota:
+    get:
+      tags: [admin]
+      summary: Read a tenant's quota overrides, effective limits, and usage
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Quota configuration and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenantQuotaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags: [admin]
+      summary: Partially update a tenant's quota overrides
+      description: |
+        Admin token or admin cookie (cookie writes require `X-CSRF-Token`).
+        Strict JSON: `maxConcurrent`, `rpm`, and `dailyTokens` are each
+        optional. A non-negative integer sets the override; `null` resets
+        that field to the global default; an omitted field is unchanged.
+        Unknown fields and invalid values return `400`. Unknown tenants
+        return `404`. Audits `tenant_quota.update`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantQuotaUpdateRequest'
+      responses:
+        '200':
+          description: Updated quota configuration and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenantQuotaResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '429':
@@ -4214,3 +4305,107 @@ components:
         reason:
           type: string
           maxLength: 1024
+    TenantQuotaLimits:
+      type: object
+      additionalProperties: false
+      required: [maxConcurrent, rpm, dailyTokens]
+      properties:
+        maxConcurrent:
+          type: integer
+          minimum: 0
+          description: Maximum concurrent non-waiting requests; 0 disables the limit.
+        rpm:
+          type: integer
+          minimum: 0
+          description: Maximum requests created per rolling 60-second DB-clock window; 0 disables the limit.
+        dailyTokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum tokens charged per UTC natural day; 0 disables the limit.
+    TenantQuotaOverrides:
+      type: object
+      additionalProperties: false
+      required: [maxConcurrent, rpm, dailyTokens]
+      properties:
+        maxConcurrent:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+          description: Per-tenant override; null uses the global default.
+        rpm:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+          description: Per-tenant override; null uses the global default.
+        dailyTokens:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: Per-tenant override; null uses the global default.
+    TenantQuotaUsage:
+      type: object
+      additionalProperties: false
+      required: [concurrent, rpm, dailyTokens, day]
+      properties:
+        concurrent:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Current non-waiting queued or admitted requests.
+        rpm:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Requests created in the current DB-clock 60-second window.
+        dailyTokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Tokens charged in the current UTC natural day.
+        day:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: UTC natural day of dailyTokens.
+    TenantQuotaResponse:
+      type: object
+      additionalProperties: false
+      required: [effective, usage]
+      properties:
+        effective:
+          $ref: '#/components/schemas/TenantQuotaLimits'
+        usage:
+          $ref: '#/components/schemas/TenantQuotaUsage'
+    AdminTenantQuotaResponse:
+      type: object
+      additionalProperties: false
+      required: [effective, overrides, usage]
+      properties:
+        effective:
+          $ref: '#/components/schemas/TenantQuotaLimits'
+        overrides:
+          $ref: '#/components/schemas/TenantQuotaOverrides'
+        usage:
+          $ref: '#/components/schemas/TenantQuotaUsage'
+    TenantQuotaUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        maxConcurrent:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+        rpm:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+        dailyTokens:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0

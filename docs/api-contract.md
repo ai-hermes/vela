@@ -767,6 +767,44 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
 
+### New: tenant quotas (batch D1a)
+
+Per-tenant request and token quotas (full design in `docs/tenant-quotas.md`).
+Global defaults come from `CONTROL_TENANT_QUOTA_MAX_CONCURRENT` (`16`),
+`CONTROL_TENANT_QUOTA_RPM` (`60`), and `CONTROL_TENANT_QUOTA_DAILY_TOKENS`
+(`10000000`); `0` disables a dimension. Admin API (admin token or admin
+cookie; cookie writes require `X-CSRF-Token`):
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /admin/v1/tenants/:tenantId/quota` | `200 {"effective":TenantQuotaLimits,"overrides":TenantQuotaOverrides,"usage":TenantQuotaUsage}`; unknown tenant `404`. |
+| `PUT /admin/v1/tenants/:tenantId/quota` | Strict JSON partial update. `maxConcurrent`, `rpm`, and `dailyTokens` are each optional. A non-negative integer sets the override; `null` restores the global default; an omitted field is unchanged. `maxConcurrent`/`rpm` must fit a 32-bit integer and `dailyTokens` a 64-bit integer. Unknown fields, negative, fractional, or out-of-range values return `400`; unknown tenant `404`. Success returns `200` with the same shape as `GET` and audits `tenant_quota.update`. |
+
+`effective` is the per-tenant override resolved against the global defaults.
+`overrides` fields are `null` when unset. `usage` is a point-in-time snapshot:
+
+- `concurrent` counts requests with `status IN ('queued','admitted')`, excluding
+  waiting requests (`status='admitted' AND runtime_state='interrupted'`).
+- `rpm` counts requests created in the DB-clock window `[now()-60s, now())`.
+- `dailyTokens` and `day` come from the UTC natural-day token ledger.
+
+```json
+{
+  "effective": { "maxConcurrent": 16, "rpm": 60, "dailyTokens": 10000000 },
+  "overrides": { "maxConcurrent": null, "rpm": 120, "dailyTokens": null },
+  "usage": { "concurrent": 3, "rpm": 7, "dailyTokens": 1520033, "day": "2026-12-26" }
+}
+```
+
+Tenant read-only API:
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /v1/quota` | `200 {"effective":TenantQuotaLimits,"usage":TenantQuotaUsage}` for the authenticated tenant. Never includes `overrides`. |
+
+`GET /v1/quota` requires a tenant key or tenant session cookie. Both shapes
+use the same field names as the admin response.
+
 ### New: admin actor-binding lookup (batch 5.4b)
 
 Admin-only, read-only reverse lookup used by external sample services (Memory

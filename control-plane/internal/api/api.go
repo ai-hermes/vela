@@ -210,6 +210,7 @@ func (a API) engine() *gin.Engine {
 	v1.GET("/callback-endpoints", a.listTenantCallbackEndpoints)
 	v1.GET("/callback-deliveries", a.listTenantCallbackDeliveries)
 	v1.POST("/callback-deliveries/:id/redrive", a.redriveTenantCallbackDelivery)
+	v1.GET("/quota", a.getTenantQuota)
 	// Presigned URLs are authenticated by their HMAC token, not by tenant
 	// bearer/cookie credentials or CSRF; keep them outside the /v1 auth group.
 	router.PUT("/v1/artifacts/upload/:token", a.uploadArtifact)
@@ -222,6 +223,8 @@ func (a API) engine() *gin.Engine {
 	admin.POST("/tenants/:tenantId/api-keys", a.issueKey)
 	admin.GET("/tenants/:tenantId/api-keys", a.listAPIKeys)
 	admin.DELETE("/tenants/:tenantId/api-keys/:keyId", a.revokeKey)
+	admin.GET("/tenants/:tenantId/quota", a.getAdminQuota)
+	admin.PUT("/tenants/:tenantId/quota", a.putAdminQuota)
 	admin.POST("/tenants/:tenantId/agents", a.registerAgent)
 	admin.GET("/tenants/:tenantId/agents", a.listRegisteredAgents)
 	admin.PATCH("/tenants/:tenantId/agents/:agentId", a.setAgentEnabled)
