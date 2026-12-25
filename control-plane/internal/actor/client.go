@@ -54,10 +54,9 @@ type Client struct {
 	expected *domain.Binding
 	// expectedHarness is the Agent's normalized harnessAdapter. When set,
 	// Ready verifies /capabilities.harness before the Actor may be used.
-	expectedHarness  string
-	harnessMu        sync.Mutex
-	harnessVerified  bool
-	identityVerified bool
+	expectedHarness string
+	harnessMu       sync.Mutex
+	harnessVerified bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -133,13 +132,10 @@ func (c *Client) Ready(ctx context.Context) error {
 			c.Close()
 			return err
 		}
-		if err := c.validatePinnedHealth(health, true); err != nil {
+		if err := c.validatePinnedHealth(health); err != nil {
 			c.Close()
 			return err
 		}
-		c.harnessMu.Lock()
-		c.identityVerified = true
-		c.harnessMu.Unlock()
 		if c.expectedHarness != "" {
 			return c.verifyHarness(ctx)
 		}
@@ -163,8 +159,8 @@ func (c *Client) Ready(ctx context.Context) error {
 }
 
 // ReadyWithoutWake observes authenticated health without requesting /readyz.
-// Older runtimes may reuse only identity already verified on this pinned
-// client, and fail closed when no such verification exists.
+// Every pinned response must include complete matching Actor identity. Older
+// runtimes that omit it cannot serve this path and fail closed.
 func (c *Client) ReadyWithoutWake(ctx context.Context) error {
 	var health Health
 	if err := c.readHealth(ctx, "/health?controlPlane=1", &health); err != nil {
@@ -173,22 +169,9 @@ func (c *Client) ReadyWithoutWake(ctx context.Context) error {
 	if health.State != "ready" || health.HarnessID == "" {
 		return errors.New("actor is not ready without wake")
 	}
-	identityObserved := health.Identity.Atespace != "" || health.Identity.Name != "" || health.Identity.UID != ""
-	if err := c.validatePinnedHealth(health, identityObserved); err != nil {
+	if err := c.validatePinnedHealth(health); err != nil {
 		c.Close()
 		return err
-	}
-	if c.expected != nil {
-		c.harnessMu.Lock()
-		if identityObserved {
-			c.identityVerified = true
-		}
-		verified := c.identityVerified
-		c.harnessMu.Unlock()
-		if !verified {
-			c.Close()
-			return errors.New("actor health omitted identity and no pinned identity verification is cached")
-		}
 	}
 	if c.expectedHarness != "" {
 		return c.verifyHarness(ctx)
@@ -196,13 +179,13 @@ func (c *Client) ReadyWithoutWake(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) validatePinnedHealth(health Health, identityRequired bool) error {
+func (c *Client) validatePinnedHealth(health Health) error {
 	if c.expected == nil {
 		return nil
 	}
 	b := c.expected
-	identityMatches := !identityRequired || (health.Identity.Atespace == b.Atespace &&
-		health.Identity.Name == b.ActorName && health.Identity.UID == b.ActorUID)
+	identityMatches := health.Identity.Atespace == b.Atespace &&
+		health.Identity.Name == b.ActorName && health.Identity.UID == b.ActorUID
 	if health.HarnessID != b.HarnessID || !identityMatches {
 		// Do not repeatedly reuse a tunnel which reported another identity.
 		// The immutable binding remains authoritative; reconnecting is not
@@ -523,7 +506,6 @@ func (c *Client) readHealth(ctx context.Context, path string, output *Health) er
 func (c *Client) Close() {
 	c.harnessMu.Lock()
 	c.harnessVerified = false
-	c.identityVerified = false
 	c.harnessMu.Unlock()
 	c.http.CloseIdleConnections()
 }

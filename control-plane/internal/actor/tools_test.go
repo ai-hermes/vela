@@ -110,7 +110,7 @@ func TestClientToolCallsMapsUnavailable(t *testing.T) {
 	}
 }
 
-func TestClientReadyWithoutWakeUsesHealthAndVerifiedIdentityCache(t *testing.T) {
+func TestClientReadyWithoutWakeRequiresIdentityAfterValidation(t *testing.T) {
 	var paths []string
 	healthCalls := 0
 	client, _ := newToolCallClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -143,11 +143,10 @@ func TestClientReadyWithoutWakeUsesHealthAndVerifiedIdentityCache(t *testing.T) 
 	if err := client.ReadyWithoutWake(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// The second health response omits identity, as an older runtime does.
-	// The identity verified on this pinned client remains usable, and the
-	// harness capability check remains cached.
-	if err := client.ReadyWithoutWake(context.Background()); err != nil {
-		t.Fatalf("cached identity fallback failed: %v", err)
+	// A later identity-less response cannot inherit trust from the earlier
+	// validated health response on this pooled client.
+	if err := client.ReadyWithoutWake(context.Background()); err == nil {
+		t.Fatal("non-waking readiness accepted identity-less health after an earlier validation")
 	}
 	if strings.Join(paths, ",") != "/health,/capabilities,/health" {
 		t.Fatalf("runtime paths = %v", paths)

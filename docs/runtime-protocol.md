@@ -184,9 +184,10 @@ bounded; they are the same channel the retained record's `details`/`diagnostics`
 The Substrate runtime envelope supports `GET /health?controlPlane=1`. It returns the ordinary
 authenticated health document plus `identity: {atespace, name, uid}` read from mounted Actor
 metadata. It only observes state and never opens or activates the harness. The default `/health`
-response is unchanged. A control plane using this observation for a pinned binding must verify the
-identity when present and fail closed when an older runtime omits it without a previously
-verified identity on the same pinned connection.
+response is unchanged. A control plane using this observation for a pinned binding must require
+complete matching identity on every response. An older runtime that omits identity cannot serve
+pinned live tool history through this path. The control plane answers `503` for that live read and
+continues to serve any available suspend or final snapshot without waking the Actor.
 
 ## Future adapter extension point
 

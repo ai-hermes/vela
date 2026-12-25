@@ -343,6 +343,9 @@ request is live.
 - A non-terminal request on an active aggregate (or any shared Agent) is
   proxied to the live runtime. Readiness uses the non-waking authenticated
   health observation and preserves pinned Actor identity and harness checks.
+  Every pinned health response must include complete matching Actor identity.
+  An older runtime that omits it returns `503` for live history, while snapshot
+  reads remain available.
   Before a dedicated live read, the control plane refreshes aggregate activity
   to invalidate any older suspend candidate. If suspension still wins that
   race, no runtime request is sent and the suspend snapshot or `503` path above
