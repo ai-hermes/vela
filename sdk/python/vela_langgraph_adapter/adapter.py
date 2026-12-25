@@ -20,7 +20,12 @@ from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
-from vela_runtime_sdk.adapter import AdapterHealth, HarnessAdapter, SubmissionAdmission
+from vela_runtime_sdk.adapter import (
+    ArtifactContent,
+    AdapterHealth,
+    HarnessAdapter,
+    SubmissionAdmission,
+)
 from vela_runtime_sdk.errors import (
     AdapterBusyError,
     AdapterNotFoundError,
@@ -52,7 +57,8 @@ from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
 from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import RunCancelled, RunShutdown, build_agent_graph
-from .tools import cap_tool_output
+from .artifacts import ArtifactPublisher
+from .tools import PUBLISH_ARTIFACT_TOOL_NAME, ToolExecutionResult, cap_tool_output
 
 logger = logging.getLogger("vela_langgraph_adapter")
 
@@ -149,6 +155,7 @@ class LangGraphAdapter(HarnessAdapter):
         self._condition = threading.Condition(self._lock)
         self._runs: dict[int, _Run] = {}
         self._saver: StateStoreCheckpointSaver | None = None
+        self._artifact_publisher: ArtifactPublisher | None = None
         self._last_ts = 0
 
     # ------------------------------------------------------------------
@@ -176,6 +183,7 @@ class LangGraphAdapter(HarnessAdapter):
             "durableResume": self._durable_resume,
             "runUsage": "final",
             "configRevision": "echo",
+            "artifacts": True,
         }
         if self._pending_enabled:
             features["approvals"] = "live+decisions"
@@ -187,6 +195,7 @@ class LangGraphAdapter(HarnessAdapter):
         with self._lock:
             if self._state == "closed":
                 self._config.workspace_root.mkdir(parents=True, exist_ok=True)
+                self._artifact_publisher = ArtifactPublisher(self._config, self._store)
                 self._saver = StateStoreCheckpointSaver(self._store)
                 self._state = "ready"
                 self._restore_nonterminal_locked()
@@ -463,7 +472,36 @@ class LangGraphAdapter(HarnessAdapter):
                 config=record.get("config"),
                 requestId=record.get("requestId"),
                 aggregateId=record.get("aggregateId"),
+                artifacts=self._artifact_publisher.refs(submission_id)
+                if self._artifact_publisher is not None
+                else [],
             )
+
+    def artifact_content(
+        self,
+        submission_id: int,
+        artifact_id: str,
+    ) -> ArtifactContent | None:
+        with self._lock:
+            if self._load_submission_locked(submission_id) is None:
+                return None
+            if self._artifact_publisher is None:
+                return None
+            opened = self._artifact_publisher.content(submission_id, artifact_id)
+            if opened is None:
+                return None
+            record, content = opened
+            return ArtifactContent(
+                media_type=record["mediaType"],
+                size=record["size"],
+                digest=record["digest"],
+                stream=content.stream,
+            )
+
+    def cleanup_artifacts(self, submission_id: int) -> None:
+        with self._lock:
+            if self._artifact_publisher is not None:
+                self._artifact_publisher.cleanup(submission_id)
 
     # ------------------------------------------------------------------
     # Progress
@@ -754,6 +792,42 @@ class LangGraphAdapter(HarnessAdapter):
             }
             self._bump_run_locked(run)
 
+    def _publish_artifact(
+        self,
+        run: _Run,
+        call_id: str,
+        arguments: dict[str, Any],
+    ):
+        with self._lock:
+            records = self._store.get(_TOOLS_NS, str(run.submission_id))
+            if isinstance(records, list):
+                prior = next(
+                    (
+                        record
+                        for record in records
+                        if isinstance(record, dict)
+                        and record.get("callId") == call_id
+                        and record.get("name") == PUBLISH_ARTIFACT_TOOL_NAME
+                        and record.get("status") in ("done", "error")
+                    ),
+                    None,
+                )
+                if prior is not None:
+                    output = "".join(
+                        part.get("text", "")
+                        for part in prior.get("output", [])
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                    return ToolExecutionResult(
+                        output,
+                        bool(prior.get("isError")),
+                        prior.get("error"),
+                    )
+            if self._artifact_publisher is None:
+                raise RuntimeError("artifact publisher is not open")
+            publisher = self._artifact_publisher
+        return publisher.publish(run.submission_id, call_id, arguments)
+
     def _register_pending_calls(
         self,
         run: _Run,
@@ -850,6 +924,7 @@ class LangGraphAdapter(HarnessAdapter):
         parent_call_id: str | None = None,
         truncated: bool = False,
         original_bytes: int | None = None,
+        deduplicate: bool = False,
     ) -> None:
         ended_at = self._now_ms()
         duration = max(0, ended_at - started_at)
@@ -885,6 +960,19 @@ class LangGraphAdapter(HarnessAdapter):
             records = self._store.get(_TOOLS_NS, str(run.submission_id))
             if not isinstance(records, list):
                 records = []
+            if deduplicate:
+                existing = next(
+                    (
+                        record
+                        for record in records
+                        if isinstance(record, dict)
+                        and record.get("callId") == call_id
+                        and record.get("name") == name
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    return
             records.append(bounded.to_dict())
             self._store.put(_TOOLS_NS, str(run.submission_id), records)
             run.tools[call_id] = {

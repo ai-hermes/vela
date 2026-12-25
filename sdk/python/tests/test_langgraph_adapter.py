@@ -217,11 +217,11 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
                 "subagentCalls",
                 "eventWaits",
                 "inputInjection",
-                "artifacts",
                 "handoff",
                 "agentIdentity",
             ):
                 self.assertNotIn(key, features)
+            self.assertTrue(features["artifacts"])
             self.assertFalse(adapter.supports_input())
 
             pending_config = LangGraphConfig.from_env(
