@@ -300,7 +300,11 @@ export class ArtifactStore {
     });
   }
 
-  /** Remove every private file of one submission (the runtime retention cleanup hook). */
+  /**
+   * Remove every private file of one submission. Idempotent and submission-scoped; this is the
+   * lifecycle seam adapters call when a submission record is cleaned up (v2 §7.2.3). The runtime
+   * itself has no production submission-record cleanup caller today.
+   */
   async removeSubmission(submissionId: number): Promise<void> {
     await rm(this.submissionDir(submissionId), { recursive: true, force: true });
   }

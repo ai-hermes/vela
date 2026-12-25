@@ -601,7 +601,11 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   `X-Content-Type-Options: nosniff`，并带 `Digest` / `Repr-Digest`（值与 §7.2.2 的 `digest` 相同，
   即 `sha256:<hex>`）。
 - `404`：submission 或 `artifactId` 未知。文件只能按 `artifactId` 读取，不接受路径。
-- 私有文件在 submission 记录被 runtime 清理时一并删除（与 `/tools` 历史的保留期一致）。
+- 私有文件的生命周期与 submission 记录绑定（Q25 规范耦合）：submission 记录被 runtime 清理时，必须一并
+  删除该 submission 的私有文件（与 `/tools` 历史的保留期一致）。当前 runtime 没有 submission 记录清理
+  路径，因此 D3a 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
+  （adapter 通过幂等的 submission 级清理接口完成）。
+  控制面 D3c 的 artifact TTL 只作用于导入控制面存储后的副本，不删除 runtime 私有文件。
 
 ### 7.3 `config`：配置版本引用
 

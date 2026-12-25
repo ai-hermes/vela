@@ -498,7 +498,12 @@ real side effects and must be validated against a real model before they are tru
 - `VELA_ARTIFACT_DIR`: root of the runtime-private artifact store used by the `pi-durable`
   `publish_artifact` tool (D3a). Defaults to `.vela-artifacts` beside the workspace root, on the
   same volume so published bytes survive Actor sleep. The directory must be outside the workspace
-  root and must not contain it; point it at a durable volume in production.
+  root and must not contain it; point it at a durable volume in production. Published files are
+  kept for the life of the submission record. `ArtifactStore.removeSubmission(submissionId)` is
+  the idempotent submission-scoped deletion seam for adapter cleanup. The runtime itself currently
+  has no production submission-record cleanup caller, so D3a does not delete published files and
+  implements no runtime TTL. A future submission cleanup implementation must call that seam. The
+  control-plane artifact TTL applies only to imported copies.
 - `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES`: per-file (default 64 MiB) and
   per-submission (default 256 MiB) caps for published artifacts. A publish over either limit
   returns a tool error and never interrupts the run.

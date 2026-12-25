@@ -98,7 +98,11 @@ sequenceDiagram
 - `200`：响应体为文件原始字节，`Content-Type` = 发布时的 `mediaType`，`Content-Length` = `size`，
   `X-Content-Type-Options: nosniff`，并带 `Digest`/`Repr-Digest`（sha256）。
 - `404`：submission 或 `artifactId` 未知。文件只能按 `artifactId` 读取，不接受路径。
-- 私有文件在 submission 记录被 runtime 清理时一并删除（与 `/tools` 历史的保留期一致）。
+- 私有文件的生命周期与 submission 记录绑定（Q25 规范耦合）：submission 记录被 runtime 清理时，必须一并
+  删除该 submission 的私有文件（与 `/tools` 历史的保留期一致）。当前 runtime 没有 submission 记录清理
+  路径，因此 D3a 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
+  （adapter 通过幂等的 submission 级清理接口完成）。
+  控制面 D3c 的 artifact TTL 只作用于导入控制面存储后的副本，不删除 runtime 私有文件（§5.3）。
 
 ### 4.3 修订「已拍板 L」
 
@@ -148,6 +152,8 @@ CREATE INDEX artifacts_agent_expiry
 `CONTROL_AGENT_ARTIFACT_TTL` 默认 `720h`（30 天），`0` 表示不过期。既有维护循环增加一步：
 `source='agent' AND state='uploaded' AND expires_at <= now()` → `deleting` → 复用现有删除重试 → `deleted`。
 租户上传的 artifact（`source='upload'`）的生命周期不变。租户也可提前 `DELETE /v1/artifacts/:id`。
+该 TTL 只作用于控制面导入后的 artifact 副本，不删除 runtime 私有文件；runtime 私有文件随 submission
+记录清理（§4.2），当前 runtime 尚无该清理路径。
 
 ## 6. 租户 API（additive）
 
