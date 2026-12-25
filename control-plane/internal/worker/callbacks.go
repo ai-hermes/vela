@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	mathrand "math/rand"
 	"net/http"
@@ -60,6 +61,13 @@ type CallbackDeliveryStore interface {
 	DeadCallbackDelivery(context.Context, uuid.UUID, time.Time, string, *int) (bool, error)
 	CleanupCallbackDeliveries(context.Context) (int64, int64, error)
 	CountPendingCallbackDeliveries(context.Context) (int, error)
+}
+
+// tenantTokenUsageCleaner is implemented by stores that own the tenant token
+// ledger. The hourly callback cleanup loop also prunes that ledger so no new
+// background loop is needed (docs/tenant-quotas.md §3).
+type tenantTokenUsageCleaner interface {
+	CleanupTenantTokenUsage(context.Context) (int64, error)
 }
 
 // CallbackDeliverer delivers signed request callback events from the outbox
@@ -272,7 +280,8 @@ func (d *CallbackDeliverer) refreshPending(ctx context.Context) {
 	metrics.SetCallbackOutboxPending(count)
 }
 
-// CleanupOnce removes expired dead and delivered outbox rows.
+// CleanupOnce removes expired dead and delivered outbox rows, then prunes
+// tenant token ledger days older than 90 days.
 func (d *CallbackDeliverer) CleanupOnce(ctx context.Context) error {
 	dead, delivered, err := d.Store.CleanupCallbackDeliveries(ctx)
 	if err != nil {
@@ -281,6 +290,15 @@ func (d *CallbackDeliverer) CleanupOnce(ctx context.Context) error {
 	if dead > 0 || delivered > 0 {
 		d.logger().Info("cleaned callback deliveries",
 			"dead_removed", dead, "delivered_removed", delivered)
+	}
+	if cleaner, ok := d.Store.(tenantTokenUsageCleaner); ok {
+		removed, err := cleaner.CleanupTenantTokenUsage(ctx)
+		if err != nil {
+			return fmt.Errorf("cleanup tenant token usage: %w", err)
+		}
+		if removed > 0 {
+			d.logger().Info("cleaned tenant token usage", "days_removed", removed)
+		}
 	}
 	return nil
 }

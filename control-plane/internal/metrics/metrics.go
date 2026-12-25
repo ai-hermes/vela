@@ -41,6 +41,8 @@ type Metrics struct {
 	SubagentDispatches      *prometheus.CounterVec
 	SubagentBudgetAnomalies *prometheus.CounterVec
 
+	TenantTokensUsed prometheus.Counter
+
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
 
@@ -124,6 +126,10 @@ func New() *Metrics {
 			Name: "vela_subagent_budget_anomalies_total",
 			Help: "Total subagent call-tree budget ledger anomalies by kind.",
 		}, []string{"kind"}),
+		TenantTokensUsed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_tenant_tokens_used_total",
+			Help: "Total tokens charged to tenant daily quota ledgers.",
+		}),
 		PolicyEvaluations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_policy_evaluations_total",
 			Help: "Total policy hook evaluations by low-cardinality outcome.",
@@ -215,6 +221,7 @@ func New() *Metrics {
 		m.WaitCancels,
 		m.SubagentDispatches,
 		m.SubagentBudgetAnomalies,
+		m.TenantTokensUsed,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
 		m.CallbackDeliveries,
@@ -424,6 +431,15 @@ func IncSubagentBudgetAnomaly(kind string) {
 func IncSubagentDispatch(result string) {
 	Default().SubagentDispatches.WithLabelValues(normalizeOneOf(result,
 		"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "quota_exceeded")).Inc()
+}
+
+// AddTenantTokensUsed records tokens committed to a tenant daily ledger. The
+// caller must invoke it only after the charging transaction commits so a
+// retried or rolled-back transaction never publishes phantom usage.
+func AddTenantTokensUsed(tokens int64) {
+	if tokens > 0 {
+		Default().TenantTokensUsed.Add(float64(tokens))
+	}
 }
 
 func IncPolicyEvaluation(result string) {

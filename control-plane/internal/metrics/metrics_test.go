@@ -40,6 +40,7 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_wait_delivery_total",
 		"vela_wait_timeouts_total",
 		"vela_wait_cancel_total",
+		"vela_tenant_tokens_used_total",
 		"vela_policy_evaluations_total",
 		"vela_policy_decisions_total",
 		"vela_provision_total",
@@ -293,5 +294,20 @@ func TestCallbackMetricsRegisteredAndNormalized(t *testing.T) {
 	}
 	if !foundDuration {
 		t.Fatal("callback delivery duration observation was not recorded")
+	}
+}
+
+func TestTenantTokensUsedCounter(t *testing.T) {
+	m := Default()
+	before := testutil.ToFloat64(m.TenantTokensUsed)
+	AddTenantTokensUsed(150)
+	if got := testutil.ToFloat64(m.TenantTokensUsed); got != before+150 {
+		t.Fatalf("tenant tokens used = %v, want %v", got, before+150)
+	}
+	// A rolled-back or empty charge must never move the counter.
+	AddTenantTokensUsed(0)
+	AddTenantTokensUsed(-25)
+	if got := testutil.ToFloat64(m.TenantTokensUsed); got != before+150 {
+		t.Fatalf("non-positive charge moved tenant tokens used to %v", got)
 	}
 }

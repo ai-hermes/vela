@@ -80,6 +80,15 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
 	}
+	var quotaCharged int64
+	// Tenant quota accounting charges every request's own cumulative usage[]
+	// (root or child). The call-tree budget below is an independent ledger.
+	if observation.UsageTokens > 0 {
+		quotaCharged, err = s.chargeTenantQuotaUsageTx(ctx, q, observation.RequestID, observation.UsageTokens, now)
+		if err != nil {
+			return domain.ObservationResult{}, err
+		}
+	}
 	// Charge root-visible live usage promptly (v2 §7.1) before admitting any
 	// new subagent calls in this observation.
 	if observation.UsageTokens > 0 && !request.RootRequestID.Valid && !request.ParentWaitID.Valid {
@@ -305,6 +314,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("commit observation: %w", err)
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return result, nil
 }
 
@@ -395,14 +405,17 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 // the parent wait (if any), and records cancel intent on non-terminal child
 // requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
-	return retryOnDeadlock(ctx, func() error {
+	var quotaCharged int64
+	err := retryOnDeadlock(ctx, func() error {
+		quotaCharged = 0
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			return fmt.Errorf("begin settle transaction: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
-		if err := s.settleRequestTx(ctx, q, input); err != nil {
+		quotaCharged, err = s.settleRequestTx(ctx, q, input)
+		if err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -410,24 +423,32 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	metrics.AddTenantTokensUsed(quotaCharged)
+	return nil
 }
 
-func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+// settleRequestTx performs the single terminal transition and returns the
+// tenant quota tokens charged in this transaction. The caller must publish
+// that delta only after the transaction commits.
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) (int64, error) {
 	if input.Status != "completed" && input.Status != "failed" {
-		return fmt.Errorf("invalid settle status %q", input.Status)
+		return 0, fmt.Errorf("invalid settle status %q", input.Status)
 	}
 	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("settle request %s: request not found", input.ID)
+		return 0, fmt.Errorf("settle request %s: request not found", input.ID)
 	}
 	if err != nil {
-		return fmt.Errorf("lock request %s for settle: %w", input.ID, err)
+		return 0, fmt.Errorf("lock request %s for settle: %w", input.ID, err)
 	}
 	if request.Status != "queued" && request.Status != "admitted" {
-		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
 	}
 	if input.Status == "completed" && request.Status != "admitted" {
-		return fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
 	}
 	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
 		input.Status = "failed"
@@ -436,7 +457,7 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	if request.ParentWaitID.Valid && request.ParentRequestID.Valid {
 		if _, err := q.GetRequestForWaitUpdate(ctx, request.ParentRequestID.UUID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
+			return 0, fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
 	// Reported usage is accounted for every terminal status (completed,
@@ -454,14 +475,28 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 		ID: input.ID, Status: input.Status, Result: input.Result, LastError: lastError,
 	})
 	if err != nil {
-		return fmt.Errorf("settle request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("settle request %s: %w", input.ID, err)
 	}
 	if rows != 1 {
-		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	// Tenant quota charges the request's own final usage delta. The high-water
+	// mark makes this a no-op when the same usage was already charged by an
+	// observation or by terminal-result staging.
+	var quotaCharged int64
+	if tokenUsage > 0 {
+		observedAt, err := q.SelectDBClock(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("read DB clock for tenant quota settlement: %w", err)
+		}
+		quotaCharged, err = s.chargeTenantQuotaUsageTx(ctx, q, input.ID, tokenUsage, observedAt)
+		if err != nil {
+			return 0, err
+		}
 	}
 	requestRow, err := q.GetRequestByID(ctx, input.ID)
 	if err != nil {
-		return fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
+		return 0, fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
 	}
 	callbackEvent := callback.EventCompleted
 	if input.Status == "failed" {
@@ -470,32 +505,32 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	dedupeKey := fmt.Sprintf("%s:%s", callbackEvent, input.ID.String())
 	if err := insertCallbackDeliveryTx(ctx, q, requestRow, callbackEvent, dedupeKey,
 		requestRow.UpdatedAt.Time, false, nil); err != nil {
-		return fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
-		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("void waits for request %s: %w", input.ID, err)
 	}
 	if _, err := q.RejectRequestWaitReceipts(ctx, input.ID); err != nil {
-		return fmt.Errorf("reject targeted wait receipts for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("reject targeted wait receipts for request %s: %w", input.ID, err)
 	}
 	if _, err := q.RejectRequestMessageInputs(ctx, input.ID); err != nil {
-		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
 		kind, payload, err := parentWaitResolution(input, request)
 		if err != nil {
-			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
+			return 0, fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
 		}
 		resolved, err := q.ResolveParentWait(ctx, db.ResolveParentWaitParams{
 			ID: request.ParentWaitID.UUID, ResolutionKind: kind, Resolution: payload,
 			ResolvedBy: pgtype.Text{String: input.ID.String(), Valid: true},
 		})
 		if err != nil {
-			return fmt.Errorf("resolve parent wait for request %s: %w", input.ID, err)
+			return 0, fmt.Errorf("resolve parent wait for request %s: %w", input.ID, err)
 		}
 		if resolved > 0 && request.ParentRequestID.Valid {
 			if _, err := q.TouchRequestUpdatedAt(ctx, request.ParentRequestID.UUID); err != nil {
-				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
+				return 0, fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
 			}
 		}
 		// Charge the child's reported usage to the shared root ledger and
@@ -506,22 +541,22 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 			reserved = request.BudgetTokens.Int64
 		}
 		if err := s.chargeChildSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, s.subagentLimits); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
 		// Root's own usage shares the same tree budget; its fair-share
 		// reservation is released and any final usage delta is charged.
 		if err := s.chargeRootSubagentTreeUsage(ctx, q, request, tokenUsage); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if _, err := q.CancelChildRequests(ctx, db.CancelChildRequestsParams{
 		ParentRequestID: input.ID,
 		CancelReason:    pgtype.Text{String: "parent_settled", Valid: true},
 	}); err != nil {
-		return fmt.Errorf("cancel child requests of %s: %w", input.ID, err)
+		return 0, fmt.Errorf("cancel child requests of %s: %w", input.ID, err)
 	}
-	return nil
+	return quotaCharged, nil
 }
 
 func (s *Store) chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
@@ -634,21 +669,22 @@ func (s *Store) chargeObservedRootUsage(ctx context.Context, q *db.Queries, requ
 	return nil
 }
 
-func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (settled int64, quotaCharged int64, err error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
-		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
+		return 0, 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
 	}
-	var settled int64
 	for _, id := range ids {
-		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
+		charged, err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}); err != nil {
-			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
+		})
+		if err != nil {
+			return settled, quotaCharged, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++
+		quotaCharged += charged
 	}
-	return settled, nil
+	return settled, quotaCharged, nil
 }
 
 type pendingCallbackWait struct {
