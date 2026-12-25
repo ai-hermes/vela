@@ -136,6 +136,22 @@ type VelaSubagentCallTree struct {
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
+type VelaRequestToolCall struct {
+	RequestID uuid.UUID `json:"request_id"`
+	Ord       int32     `json:"ord"`
+	Record    []byte    `json:"record"`
+}
+
+type VelaRequestToolSnapshot struct {
+	RequestID   uuid.UUID          `json:"request_id"`
+	Kind        string             `json:"kind"`
+	State       string             `json:"state"`
+	RecordCount int32              `json:"record_count"`
+	Truncated   bool               `json:"truncated"`
+	CapturedAt  pgtype.Timestamptz `json:"captured_at"`
+	Generation  pgtype.Int8        `json:"generation"`
+}
+
 type VelaRequestWait struct {
 	ID                  uuid.UUID          `json:"id"`
 	TenantID            string             `json:"tenant_id"`
