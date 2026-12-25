@@ -887,13 +887,25 @@ paths:
       summary: List tenant artifacts
       description: |
         Newest first, excluding deleted artifacts. `limit` is `1..100`
-        (default `20`); `cursor` is opaque from `nextCursor`.
+        (default `20`); `cursor` is opaque from `nextCursor`. Optional
+        `source=agent|upload` and `requestId=<uuid>` filters; invalid values
+        return `400 {"error":"invalid query"}`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [agent, upload]
+        - name: requestId
+          in: query
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: Artifact page
@@ -2795,7 +2807,7 @@ components:
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
     Artifact:
       type: object
-      required: [id, tenantId, uri, state, createdAt, updatedAt, uploadExpiresAt]
+      required: [id, tenantId, uri, state, source, createdAt, updatedAt, uploadExpiresAt]
       properties:
         id:
           type: string
@@ -2819,6 +2831,17 @@ components:
         state:
           type: string
           enum: [pending, uploaded, expired, deleting, deleted]
+        source:
+          type: string
+          enum: [upload, agent]
+        requestId:
+          type: string
+          format: uuid
+          description: Request that produced an Agent import; absent for tenant uploads and after request deletion.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Control-plane TTL deadline for an Agent import; absent for tenant uploads and when TTL is disabled.
         createdAt:
           type: string
           format: date-time
@@ -3004,7 +3027,8 @@ components:
           description: |
             Normalized v2 §7.2 artifact references supplied to a child request
             via `call_agent`. They are stored as request metadata and are not
-            injected into the child prompt or sent to the runtime protocol yet.
+            injected into the child prompt or delivered to the child runtime.
+            These input refs are distinct from `producedArtifacts`.
           items:
             type: object
             required: [uri]
@@ -3021,6 +3045,14 @@ components:
                 format: int64
               digest:
                 type: string
+        producedArtifacts:
+          type: array
+          description: |
+            Imported Agent outputs in runtime publication order. Present on
+            `GET /v1/requests/{id}` when non-empty; deleting/deleted rows are
+            excluded. Terminal SSE and callback payloads are D3d follow-up work.
+          items:
+            $ref: '#/components/schemas/ArtifactResponse'
         callbackUrl:
           type: string
           description: |

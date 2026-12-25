@@ -130,7 +130,8 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
-| `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt and not yet delivered to the child runtime (runtime protocol has no child-input artifacts channel and `GET /submissions/:id` does not expose artifacts). |
+| `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt or delivered to the child runtime. These input refs are distinct from `producedArtifacts`. |
+| `producedArtifacts` | array | **New (additive, D3c).** Imported outputs in runtime publication order, each `{artifact, ref}` with a control-plane `vela-artifact://` ref. Present on `GET /v1/requests/:id` when non-empty; deleting/deleted rows are excluded. Terminal SSE and callback payloads are reserved for D3d. |
 | `callbackUrl` | string | **New (additive, batch 5.2a).** Echo of the registered callback endpoint URL linked at admission. Present on submit, detail, list items, and SSE request frames when set; omitted otherwise. Child requests never inherit it; it never contains a signing secret. |
 | `harvest` | object | **New (additive).** Terminal-only per-step harvest outcome, for example `{"toolCalls":"complete","artifacts":"none"}`. Present on `GET /v1/requests/:id` and SSE request frames after the request is settled. Harvest failure never changes the terminal status. |
 | `createdAt` / `updatedAt` | timestamp | |
@@ -696,16 +697,15 @@ Additive tenant-scoped artifact API (full protocol, token scheme, storage,
 security and configuration: `docs/artifacts.md`). Tenant bearer key or
 `vela_tenant_session` cookie (admin token/admin session rejected with `401`);
 cookie writes (`POST`/`DELETE`) require `X-CSRF-Token`. Artifacts are scoped to
-the tenant only (no `agentId` binding) and are not automatically attached to
-requests. Runtime Protocol v2 §7.2 decision L remains in force for the runtime
-wire: presigned artifact endpoints are available in the control plane now, but
-runtime `GET /submissions/:id` still does not expose `artifacts` and producers
-do not declare `features.artifacts`.
+the tenant only (no `agentId` binding). Tenant uploads have `source="upload"`.
+D3c harvest imports have `source="agent"` and an optional `requestId` link.
+D3a/D3b own runtime publication and content; D3c does not change runtime wire
+semantics or runtime-private file retention.
 
 | Method / path | Auth | Behavior |
 | --- | --- | --- |
 | `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create pending artifact + `{artifact, ref}` + presigned upload URL (`201`) |
-| `GET /v1/artifacts?limit=&cursor=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`) |
+| `GET /v1/artifacts?limit=&cursor=&source=&requestId=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`); optional `source=agent\|upload` and `requestId=<uuid>` filters; invalid values `400 invalid query` |
 | `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted) |
 | `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | `deleting` state + object removal + finalize `deleted` (`204`, idempotent) |
 | `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue presigned download URL (`200`) |
@@ -728,8 +728,10 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   `name`/`mediaType`/`size`/`digest`, `uri`
   (`vela-artifact://artifacts/<escaped-tenant>/<id>`, stable, no token or
   storage path), `state` (`pending|uploaded|expired|deleting|deleted`),
-  `createdAt`, `updatedAt`, `uploadExpiresAt`, optional
-  `uploadedAt`/`deletedAt`.
+  `source` (`upload|agent`), `createdAt`, `updatedAt`, `uploadExpiresAt`,
+  optional `requestId`/`expiresAt` for Agent imports and optional
+  `uploadedAt`/`deletedAt`. `expiresAt` is absent when Agent import TTL is
+  disabled.
 - `ref` contains **only** the Runtime Protocol v2 §7.2 ArtifactRef fields:
   `{uri, mediaType?, name?, size?, digest?}` (one serialized item ≤2 KiB).
   Clients must pass `ref` (not the full `artifact` object, whose extra fields
@@ -750,11 +752,16 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   deleting the finalized object (or recover the `uploaded` row on an ambiguous
   commit error), so no orphaned bytes remain. Reads/lists hide
   `deleting`/`deleted`; deleted metadata rows are retained.
+- Agent imports expire after `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`; zero
+  disables expiry). Metadata and download endpoints return `410` once the
+  control-plane deadline passes. Bounded maintenance reuses the existing
+  `deleting` retry path and never deletes runtime-private files.
 - Expiry uses one injected service clock threaded through signing, service
   checks and store writes. Reads do not run tenant-wide UPDATEs: `GET`/download
-  lazily expire only the specific due artifact, list expires only due rows on
-  its page, and bounded periodic maintenance sweeps pending expiry and cleans
-  stale `.tmp-*` staging files (age threshold, root containment).
+  lazily expire only the specific due artifact, list expires only due pending
+  rows on its page, and bounded periodic maintenance sweeps pending and due
+  Agent-import expiry and cleans stale `.tmp-*` staging files (age threshold,
+  root containment).
 - Presigned URLs are control-plane-origin-relative and authenticated by an
   HMAC-SHA256 token (`op` `put`/`get`, tenant, artifact UUID, expiry, key
   version) rather than tenant bearer/cookie/CSRF. Tokens are shared-key
@@ -781,6 +788,10 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   positive and less than current); URL TTL via `CONTROL_ARTIFACT_URL_TTL`
   (default `15m`); storage root via `CONTROL_ARTIFACT_DIR` (default
   `/var/lib/vela/artifacts`).
+- Agent-import retention uses `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`,
+  zero disables expiry). Imports validate declared size and SHA-256 while
+  streaming, fall back to safe metadata when name/mediaType is invalid, and
+  are idempotent per `(requestId, runtimeArtifactId)`.
 - `FileStore` is local disk: multiple API replicas require a shared volume
   (e.g. ReadWriteMany PVC) mounted at the same `CONTROL_ARTIFACT_DIR` on every
   replica; separate per-replica local dirs are unsafe because deletion on one
@@ -1221,7 +1232,8 @@ Migration 004 adds the `aggregate_id` column and these indexes.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
     (same object as the detail response, without `prompt`; includes `waiting`
-    and `pendingInputs`). Status/wait snapshots; wait open/resolved/accepted/
+    and `pendingInputs`; D3c `producedArtifacts` remains GET-detail-only until
+    the D3d terminal SSE change). Status/wait snapshots; wait open/resolved/accepted/
     void/`lastRejection` changes bump `updatedAt` and emit a new frame. The
     terminal `completed` / `failed` frame is authoritative for `answer` and
     `failure`.

@@ -1,15 +1,16 @@
 # Presigned Artifacts (v2 batch 5.3)
 
-Status: **implemented** in the control plane (migration `020_artifacts.sql`,
+Status: **implemented** in the control plane (migrations `020_artifacts.sql`,
+`026_agent_artifacts.sql` (provisional number),
 `internal/artifacts`, `internal/store/artifacts.go`, `internal/api/artifacts.go`).
 This document defines tenant-facing artifact metadata, presigned upload/download
 URLs, storage semantics, security properties and configuration.
 
 Scope note: Runtime Protocol v2 §7.2 `artifacts[]` remains reference-only
-transport. Presigned artifact endpoints **are now available** in the control
-plane, but per decision L runtime `GET /submissions/:id` still does **not**
-expose `artifacts`, producers do **not** declare `features.artifacts`, and the
-control plane does not add a runtime GET-artifacts endpoint. API responses
+transport. D3a/D3b adapters declare `features.artifacts` and expose only their
+own submission's published refs and content. D3c imports those files during
+request harvest. The control-plane TTL applies only to imported copies and
+never deletes runtime-private files. API responses
 return metadata (`artifact`) and a separate `ref` object containing **only** the
 §7.2 `ArtifactRef` fields (`uri` required, optional `mediaType`/`name`/`size`/
 `digest`, one serialized item ≤ 2 KiB). Clients pass `ref` (not the full
@@ -30,13 +31,15 @@ are rejected with `401`. Cookie-authenticated writes (`POST`, `DELETE`) require
 `X-CSRF-Token`; `GET` does not. Cross-tenant artifacts behave as unknown
 (`404`).
 
-Artifacts are **tenant-scoped only** (no `agentId` binding). They are not
-automatically attached to requests or dispatched to runtime.
+Artifacts are **tenant-scoped only** (no `agentId` binding). Tenant uploads
+have `source="upload"`. Agent imports have `source="agent"` and an optional
+`requestId` link that is cleared if the request row is deleted. Input refs and
+imported outputs remain separate API fields.
 
 | Method / path | Auth | Behavior |
 | --- | --- | --- |
 | `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create a pending artifact, return metadata + `ref` + presigned upload URL (`201`) |
-| `GET /v1/artifacts?limit=&cursor=` | tenant bearer/cookie | List non-deleted artifacts (each item `{artifact, ref}`), newest first |
+| `GET /v1/artifacts?limit=&cursor=&source=&requestId=` | tenant bearer/cookie | List non-deleted artifacts (each item `{artifact, ref}`), newest first; optional `source=agent\|upload` and `requestId=<uuid>` filters |
 | `GET /v1/artifacts/:id` | tenant bearer/cookie | Return `{artifact, ref}` (`404` when unknown/cross-tenant/deleting/deleted) |
 | `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | Mark `deleting`, remove object, finalize `deleted` (`204`, idempotent) |
 | `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue a short-lived presigned `GET` URL for an uploaded artifact |
@@ -90,6 +93,7 @@ Response `201`:
     "digest": "sha256:...",
     "uri": "vela-artifact://artifacts/acme/<uuid>",
     "state": "pending",
+    "source": "upload",
     "createdAt": "...",
     "updatedAt": "...",
     "uploadExpiresAt": "..."
@@ -108,6 +112,11 @@ Response `201`:
   }
 }
 ```
+
+Agent imports use `state="uploaded"`, `source="agent"`, optional `requestId`
+and optional `expiresAt`. `expiresAt` is absent when
+`CONTROL_AGENT_ARTIFACT_TTL=0`. Invalid imported name/mediaType metadata is
+cleared and receives the same safe download fallback as tenant uploads.
 
 The stable reference `uri` is
 `vela-artifact://artifacts/<url.PathEscape(tenantId)>/<artifact-id>`. It is
@@ -218,7 +227,9 @@ reject pending/expired artifacts.
 - `GET /v1/artifacts` uses the shared keyset pagination convention:
   `limit=1..100` (default 20), opaque `cursor`, response
   `{"items":[{"artifact":Artifact,"ref":ArtifactRef}],"nextCursor":string|null}`;
-  newest first; deleted/deleting artifacts excluded. Invalid query →
+  newest first; deleted/deleting artifacts excluded. Optional `source` is
+  `agent` or `upload`; optional `requestId` is a UUID and selects that request's
+  imports. Invalid filter values →
   `400 {"error":"invalid query"}`.
 - `DELETE /v1/artifacts/:id` marks the row `deleting` (safe state, tracked),
   removes the stored object, then finalizes the row `deleted` with `deletedAt`.
@@ -241,13 +252,21 @@ pending ──upload success──▶ uploaded ──delete──▶ deleting �
 expired ─────────delete────────▶ deleting ──object gone──▶ deleted
 ```
 
+Agent imports whose control-plane `expiresAt` has passed return
+`410 {"error":"artifact has expired"}` from metadata and download endpoints.
+Bounded maintenance moves due imported rows to `deleting` and reuses the same
+object-delete retry path as tenant deletion. `CONTROL_AGENT_ARTIFACT_TTL`
+defaults to `720h`; zero disables expiry. This cleanup never targets runtime
+private artifact storage.
+
 Expiry is driven by the service clock (one injected clock threaded through
 signing, service checks and store writes; tests inject it). Metadata reads do
 **not** run a tenant-wide UPDATE: `GET`/download/download-url lazily expire only
 the specific due artifact; `List` expires only due rows in the returned page;
 a bounded periodic sweep (`ExpirePendingArtifacts` with limit) and bounded
-`deleting` reconciliation run in startup/periodic maintenance. Maintenance also
-removes stale `.tmp-*` staging files (age threshold, root containment, symlinks
+`deleting` reconciliation and due Agent-import cleanup run in
+startup/periodic maintenance. Maintenance also removes stale `.tmp-*` staging
+files (age threshold, root containment, symlinks
 never followed). Object deletion retries via the `deleting` state. Deleted
 objects are removed synchronously on the normal path.
 
@@ -274,6 +293,7 @@ Configuration:
 | `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` | `1` (or `2` when previous key is set) | Positive key version stamped into newly signed tokens. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION` | `current-1` when previous key is set | Optional explicit previous key version for non-contiguous rotation mappings. Requires `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS`; must be a positive integer strictly less than the current version (otherwise startup fails with a clear mapping error). |
 | `CONTROL_ARTIFACT_MAX_BYTES` | `67108864` (64 MiB) | Maximum object/declared size; positive integer. Oversize uploads return `413`. |
+| `CONTROL_AGENT_ARTIFACT_TTL` | `720h` (30 days) | Lifetime of imported Agent output; zero disables expiry. Does not affect runtime-private files or tenant uploads. |
 | `CONTROL_ARTIFACT_URL_TTL` | `15m` | Upload/download presigned URL lifetime; positive duration. |
 | `CONTROL_ARTIFACT_DIR` | `/var/lib/vela/artifacts` | Filesystem blob-store root (only when signing key is configured). |
 
@@ -320,6 +340,14 @@ Current implementations: `FileStore` (filesystem, `CONTROL_ARTIFACT_DIR`) and
 `MemoryBlobStore` (tests). The interface is deliberately S3-compatible for a
 future backend; this batch performs no outbound fetch/upload, no proxy
 inheritance and no SSRF surface.
+
+Agent import streams runtime content into `Stage`, verifies declared size and
+SHA-256, and inserts the uploaded metadata row with the staged blob finalization
+inside one database transaction. The unique `(request_id, runtime_artifact_id)`
+key makes retries and concurrent imports idempotent. A failed insert/finalize/
+commit aborts staging or compensates a finalized blob only when its own metadata
+row is absent. An ambiguous commit that is later observed to have committed
+keeps both the row and blob. Failed size/digest validation leaves neither.
 
 **Multi-replica requirement (filesystem backend):** `FileStore` is local disk.
 Deploying multiple API replicas requires a shared volume mounted at the same
@@ -391,12 +419,13 @@ tokens appear in labels.
 ## 6. Compatibility
 
 - Additive only: no existing `/v1`, `/admin/v1`, `/auth`, runtime wire or v1/v2
-  semantics change. Runtime Protocol decision L status note is updated only to
-  state that presigned artifact endpoints are available in the control plane;
-  runtime `GET` does not expose `artifacts` and `features.artifacts` remains
-  undeclared.
+  semantics change. D3a/D3b own runtime publication and content; D3c adds only
+  control-plane import, retention and tenant API fields.
 - API responses separate `artifact` metadata from `ref`; only `ref` (§7.2
   fields, ≤ 2 KiB) is intended for `/input` `artifacts[]`. Pending and expired
   refs are reserved until state `uploaded`; this is client guidance only
   (runtime validates shape/bounds, not state; control-plane downloads reject
-  pending/expired). The control plane does not persist refs onto requests.
+  pending/expired).
+- `GET /v1/requests/:id` adds `producedArtifacts` in runtime publication order
+  with `{artifact, ref}` items. It is separate from input `artifacts`. Terminal
+  SSE and callback payloads remain D3d follow-up work.
