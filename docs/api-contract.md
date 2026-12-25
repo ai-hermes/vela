@@ -303,25 +303,51 @@ GET /v1/requests/:id/tools?limit=<n>&cursor=<opaque>
 ```
 
 ```json
-{ "tools": [ /* ToolCallRecord, in runtime order */ ], "nextCursor": "<opaque>" }
+{
+  "tools": [ /* ToolCallRecord, in runtime order */ ],
+  "nextCursor": "<opaque>",
+  "source": "live",
+  "truncated": false
+}
 ```
 
 Additive, tenant-authenticated (`Authorization: Bearer <tenant key>` or the
 `vela_tenant_session` cookie; the admin token and admin session are rejected
-with `401`). The control plane proxies Runtime Protocol v1
-`GET /submissions/:id/tools` for the request's pinned Actor.
+with `401`). The control plane never wakes a suspended Actor to serve this
+endpoint. It reads a control-plane snapshot when one is authoritative and
+proxies Runtime Protocol v1 `GET /submissions/:id/tools` only while the
+request is live.
 
 - `limit` is `1..200`, default `50`. Invalid `limit` returns
   `400 {"error":"invalid limit"}`.
-- `cursor` is opaque and forwarded to the runtime unchanged; clients must not
-  parse or construct it. `nextCursor` is returned unchanged and is `null` on
+- `cursor` is opaque; clients must not parse or construct it. The control
+  plane encodes the page source (`live` or `snapshot`) and, for snapshots, the
+  snapshot generation and next ordinal. A cursor issued for another source or
+  an older snapshot generation returns `400 {"error":"invalid cursor"}`; the
+  client restarts from the first page. Snapshot pagination is stable within
+  one generation (no repeated or skipped records). `nextCursor` is `null` on
   the last page.
 - Unknown or cross-tenant request returns `404 {"error":"request not found"}`.
 - A request that has not been dispatched yet (no `actorSubmissionId`) returns
-  `200 {"tools":[],"nextCursor":null}`: there is nothing to ask the Actor.
-- If the Actor is unavailable, not ready, does not implement tool history, or
-  the runtime reports it no longer knows the submission (lost/rebuilt/retired),
-  the response is `503 {"error":"tool history is unavailable"}` — never `500`.
+  `200 {"tools":[],"nextCursor":null,"source":"live","truncated":false}`:
+  there is nothing to ask the Actor.
+- A terminal request (`completed` / `failed`) is served from its `final`
+  snapshot. If no final snapshot exists, including requests that terminalized
+  before snapshots were introduced or whose final capture was unavailable, the
+  response is `503 {"error":"tool history is unavailable"}`. This path never
+  wakes the Actor.
+- A non-terminal dedicated request whose aggregate is `suspending` or
+  `suspended` is served from its `suspend` snapshot when that snapshot is
+  `ok`. A stale or missing suspend snapshot returns the same `503`; the Actor
+  is not resumed.
+- A non-terminal request on an active aggregate (or any shared Agent) is
+  proxied to the live runtime. Readiness is a health and harness check; if the
+  aggregate is not `active`, the control plane does not call `ResumeAggregate`.
+  A request whose harvest is pending is also proxied live because its Actor is
+  still awake.
+- If the live Actor is unavailable, not ready, does not implement tool history,
+  or reports it no longer knows the submission (lost/rebuilt/retired), the
+  response is `503 {"error":"tool history is unavailable"}` — never `500`.
   The runtime's `404` is one such case: from the tenant's point of view the
   request exists, only its history is unreachable.
 - If the Actor reports a `/capabilities.harness` different from the Agent's
@@ -334,7 +360,9 @@ with `401`). The control plane proxies Runtime Protocol v1
   `endedAt`, `durationMs`, `truncated`, `originalBytes`, `adapter`. Which
   optional fields are present is decided by the runtime capabilities; the
   control plane does not interpret them.
-- This endpoint reads no control-plane table and adds no migration.
+- `source` is `snapshot` for snapshot pages and `live` for live or empty
+  pages. `truncated` is `true` when the snapshot stopped at
+  `CONTROL_TOOL_SNAPSHOT_MAX_RECORDS` or `CONTROL_TOOL_SNAPSHOT_MAX_BYTES`.
 
 ### New: request cancel (Runtime Protocol v2 §3)
 

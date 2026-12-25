@@ -450,6 +450,10 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   终态输入结算，并把所有收尾步骤记为 `unavailable`；这样无需唤醒 Actor 或等待外部恢复，也不会因休眠期间
   不轮询 `interrupted` 请求而永久丢失终态。已有 pending 收尾仍由 worker 结算；重复的陈旧观测不重复写入
   回调。Q7 覆盖由同一结算事务应用。
+- **休眠前工具快照**（`request-harvest.md` §3.1）：dedicated aggregate 进入 `suspending`
+  并持有 fence lease 后、调用 `prepare-sleep` 前，控制面为该 binding 上所有 `admitted`
+  请求各拍一份 `suspend` 工具调用快照。快照失败只把该请求的快照标记为 `stale`，不阻止
+  休眠；之后读取 `GET /v1/requests/:id/tools` 返回 `503`，不会唤醒 Actor。
 - **空闲判定**（替换 `ListIdleActive` 的 NOT EXISTS）：
 
   ```sql
