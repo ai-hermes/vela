@@ -87,9 +87,11 @@ wrong cluster) and `--rollout-timeout` (kebab-case; camelCase is rejected).
 no traffic, so the control plane cannot reach any Actor. The value is the
 control plane's Pod identity (namespace `vela-control-plane`, ServiceAccount
 `vela-control-plane`). On a host without Docker Hub access, mirror the
-third-party images the install references into the local registry and point
-the manifests at it; the Vela manifests already use the `offline/` and
-`vendor/` mirrors described below.
+third-party images the install references into your own registry and render the
+manifests with a registry/prefix (e.g. `IMAGE_REGISTRY=... IMAGE_PREFIX=/container
+python3 scripts/image_refs.py <manifest>`). Repository manifests use canonical
+upstream/ghcr image references (`postgres:18-alpine@sha256:...`,
+`ghcr.io/ai-hermes/vela-*`) rather than hardcoded mirror prefixes.
 
 ### `kubectl-ate` context and token
 
@@ -138,7 +140,10 @@ Substrate are installed.
    the repo):
 
    ```bash
-   kubectl --context kind-substrate -n vela-runtime apply -f runtime/deploy/substrate/postgres.yaml
+   # Optional: render canonical postgres:18-alpine@sha256:... under your mirror
+   IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+     python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
+     kubectl --context kind-substrate -n vela-runtime apply -f -
    kubectl --context kind-substrate -n vela-runtime rollout status deploy/pg-direct-tls
    ```
 
@@ -153,7 +158,7 @@ Substrate are installed.
    ```
 
 4. Apply the ActorTemplate(s). Replace the image/env placeholders using the
-   mirrored runtime image (`localhost:5001/vela/vela-runtime:<tag>`), direct
+   runtime image from your registry (e.g. `<registry>/<prefix>/vela-runtime:<tag>`), direct
    TLS runtime DB URL and CA (`VELA_PG_CA_PEM` with the upstream image, or the
    derived image + `VELA_PG_CA_FILE`). Template names must match
    `profiles.json`'s `actorTemplate`/`adapterTemplates` (the example file is
@@ -230,8 +235,9 @@ Notes:
   PostgreSQL before `/readyz` can never come up.
 - The Actor template's `resources.limits` uses the v1.1.0 fields
   `cpuMillicores` and `memoryBytes`; the older `cpu`/`memory` strings are gone.
-- Use the mirrored runtime image (`localhost:5001/vela/vela-runtime:<tag>`,
-  or a local registry digest) in the ActorTemplate and migration Job. The
+- Use the runtime image from your registry (e.g.
+  `<IMAGE_REGISTRY>/<IMAGE_PREFIX>/vela-runtime:<tag>` or an explicit digest) in
+  the ActorTemplate and migration Job. The
   upstream CI image does not carry the PostgreSQL CA. You can use it directly
   and put the CA in the template env as `VELA_PG_CA_PEM` (multi-line text or
   `\n`-escaped), so no derived image is needed; alternatively `Dockerfile`

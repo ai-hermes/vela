@@ -28,10 +28,12 @@ GEN_CERT_SCRIPT="$SCRIPT_DIR/gen-self-signed-cert.sh"
 
 CONTEXT="${KUBE_CONTEXT:-kind-substrate}"
 NAMESPACE="${VELA_NAMESPACE:-vela-control-plane}"
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-}"
+IMAGE_PREFIX="${IMAGE_PREFIX:-}"
 CONTROL_PLANE_IMAGE="${CONTROL_PLANE_IMAGE:-}"
 CONSOLE_IMAGE="${CONSOLE_IMAGE:-ghcr.io/ai-hermes/vela-console:main}"
-GATEWAY_IMAGE="${GATEWAY_IMAGE:-localhost:5001/vendor/nginx:1.27-alpine}"
-PROMETHEUS_IMAGE="${PROMETHEUS_IMAGE:-localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae}"
+GATEWAY_IMAGE="${GATEWAY_IMAGE:-nginx:1.27-alpine}"
+PROMETHEUS_IMAGE="${PROMETHEUS_IMAGE:-prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae}"
 TLS_CERT_DIR="${TLS_CERT_DIR:-/root/workspace/vela-deploy/secrets/tls}"
 TIMEOUT="${DEPLOY_TIMEOUT:-180s}"
 
@@ -53,8 +55,13 @@ Usage:
 Options (CLI overrides environment, environment overrides defaults):
   --context CTX                 kubectl context (default: ${CONTEXT}; env KUBE_CONTEXT)
   --namespace NS                namespace (default: ${NAMESPACE}; env VELA_NAMESPACE)
-  --control-plane-image IMAGE   control-plane image (required unless
-                                --skip-control-plane; env CONTROL_PLANE_IMAGE)
+  --image-registry REG          image registry to prepend to canonical image
+                                refs, e.g. ai-insight-cr-cn-beijing.cr.volces.com/
+                                (default: ${IMAGE_REGISTRY:-<none>}; env IMAGE_REGISTRY)
+  --image-prefix PREFIX         optional path prefix under the registry, e.g.
+                                /container (default: ${IMAGE_PREFIX:-<none>}; env IMAGE_PREFIX)
+  --control-plane-image IMAGE   control-plane image (default: control-plane.yaml
+                                app image, rewritten by registry/prefix; env CONTROL_PLANE_IMAGE)
   --console-image IMAGE         console image (default: ${CONSOLE_IMAGE};
                                 env CONSOLE_IMAGE)
   --gateway-image IMAGE         gateway nginx image (default: ${GATEWAY_IMAGE};
@@ -98,6 +105,15 @@ Deployment order:
   7. Monitoring: apply monitoring.yaml with --prometheus-image (its own
      vela-monitoring namespace) and wait for deployment/prometheus.
 
+Image mirroring:
+  - Repository manifests use canonical upstream/ghcr refs (postgres:18-alpine,
+    redis:7-alpine, nginx:1.27-alpine, prometheus:v3.15.1, python:3.12-alpine,
+    ghcr.io/ai-hermes/vela-*). --image-registry/--image-prefix rewrite those
+    canonical refs, e.g. registry ai-insight-cr-cn-beijing.cr.volces.com/ +
+    prefix /container -> ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>.
+    Explicit refs that already contain another registry (or the target registry)
+    are left unchanged.
+
 Notes:
   - Existing control-plane-routing profiles/bootstrap and all Secrets are
     preserved; the script filters them out of the manifests before apply.
@@ -123,6 +139,12 @@ while [[ $# -gt 0 ]]; do
     --namespace)
       require_value "$1" "${2:-}"; NAMESPACE="$2"; shift 2 ;;
     --namespace=*) NAMESPACE="${1#*=}"; shift ;;
+    --image-registry)
+      require_value "$1" "${2:-}"; IMAGE_REGISTRY="$2"; shift 2 ;;
+    --image-registry=*) IMAGE_REGISTRY="${1#*=}"; shift ;;
+    --image-prefix)
+      require_value "$1" "${2:-}"; IMAGE_PREFIX="$2"; shift 2 ;;
+    --image-prefix=*) IMAGE_PREFIX="${1#*=}"; shift ;;
     --control-plane-image)
       require_value "$1" "${2:-}"; CONTROL_PLANE_IMAGE="$2"; shift 2 ;;
     --control-plane-image=*) CONTROL_PLANE_IMAGE="${1#*=}"; shift ;;
@@ -156,6 +178,10 @@ done
 
 [[ -n "$CONTEXT" ]] || die "--context must not be empty"
 [[ -n "$NAMESPACE" ]] || die "--namespace must not be empty"
+command -v python3 >/dev/null 2>&1 || die "python3 not found in PATH (required for manifest/image rendering)"
+IMAGE_REGISTRY="${IMAGE_REGISTRY%/}"
+IMAGE_PREFIX="${IMAGE_PREFIX#/}"
+IMAGE_PREFIX="${IMAGE_PREFIX%/}"
 
 # Parse timeout (integer seconds, <N>s, or <N>m) into TIMEOUT_SECS.
 parse_timeout_secs() {
@@ -178,10 +204,6 @@ RUN_CONSOLE=$((1 - SKIP_CONSOLE))
 RUN_GATEWAY=$((1 - SKIP_GATEWAY))
 RUN_MONITORING=$((1 - SKIP_MONITORING))
 
-if (( RUN_CONTROL_PLANE == 1 )) && [[ -z "$CONTROL_PLANE_IMAGE" ]]; then
-  die "--control-plane-image (or env CONTROL_PLANE_IMAGE) is required unless --skip-control-plane is given"
-fi
-
 # Resolve the migration Job name from the manifest (fallback to the v12 name).
 JOB_NAME="$(awk '
   /^kind:[[:space:]]*Job[[:space:]]*$/ { in_job=1; next }
@@ -197,9 +219,27 @@ require_manifest() {
   local f="$1"
   [[ -f "$f" ]] || die "manifest not found: $f"
 }
+rewrite_image_ref() {
+  python3 "$REPO_ROOT/scripts/image_refs.py" --registry "$IMAGE_REGISTRY" --prefix "$IMAGE_PREFIX" --ref "$1"
+}
+default_control_plane_image() {
+  python3 - "$CONTROL_PLANE_MANIFEST" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+for m in re.finditer(r"(?m)^\s*image:\s*(\S+)\s*$", text):
+    if "vela-control-plane" in m.group(1):
+        print(m.group(1))
+        break
+else:
+    print("ghcr.io/ai-hermes/vela-control-plane:main")
+PY
+}
 if (( RUN_CONTROL_PLANE == 1 )); then
   require_manifest "$CONTROL_PLANE_MANIFEST"
   (( RUN_MIGRATE == 1 )) && require_manifest "$MIGRATE_MANIFEST"
+  [[ -n "$CONTROL_PLANE_IMAGE" ]] || CONTROL_PLANE_IMAGE="$(default_control_plane_image)"
 fi
 (( RUN_CONSOLE == 1 )) && require_manifest "$CONSOLE_MANIFEST"
 if (( RUN_GATEWAY == 1 )); then
@@ -207,6 +247,11 @@ if (( RUN_GATEWAY == 1 )); then
   [[ -x "$GEN_CERT_SCRIPT" ]] || [[ -f "$GEN_CERT_SCRIPT" ]] || die "certificate script not found: $GEN_CERT_SCRIPT"
 fi
 (( RUN_MONITORING == 1 )) && require_manifest "$MONITORING_MANIFEST"
+
+CONTROL_PLANE_IMAGE="$(rewrite_image_ref "$CONTROL_PLANE_IMAGE")"
+CONSOLE_IMAGE="$(rewrite_image_ref "$CONSOLE_IMAGE")"
+GATEWAY_IMAGE="$(rewrite_image_ref "$GATEWAY_IMAGE")"
+PROMETHEUS_IMAGE="$(rewrite_image_ref "$PROMETHEUS_IMAGE")"
 
 k() { kubectl --context "$CONTEXT" "$@"; }
 kn() { kubectl --context "$CONTEXT" -n "$NAMESPACE" "$@"; }
@@ -223,12 +268,16 @@ kn() { kubectl --context "$CONTEXT" -n "$NAMESPACE" "$@"; }
 #   all     - all docs except Secrets and ConfigMap control-plane-routing;
 #             image lines replaced by [image] when given
 render_manifest() {
-  local file="$1" mode="$2" image="${3:-}"
-  python3 - "$file" "$mode" "$image" <<'PY'
+  local file="$1" mode="$2" image="${3:-}" registry="${4:-}" prefix="${5:-}"
+  python3 - "$file" "$mode" "$image" "$registry" "$prefix" "$REPO_ROOT" <<'PY'
+import os
 import re
 import sys
 
-path, mode, image = sys.argv[1], sys.argv[2], sys.argv[3]
+path, mode, image, registry, prefix, repo_root = sys.argv[1:7]
+sys.path.insert(0, os.path.join(repo_root, "scripts"))
+from image_refs import rewrite_ref
+
 with open(path, "r", encoding="utf-8") as fh:
     text = fh.read()
 
@@ -239,6 +288,7 @@ APP_DEPLOYS = {
     "control-plane-dispatcher",
     "control-plane-reconciler",
 }
+IMAGE_RE = re.compile(r"(?m)^([ \t]*image:\s*)(\S+)([ \t]*)$")
 
 
 def kind(doc):
@@ -253,7 +303,16 @@ def meta_name(doc):
     return m.group(1) if m else ""
 
 
+def rewrite_images(doc):
+    return IMAGE_RE.sub(
+        lambda m: m.group(1) + rewrite_ref(m.group(2), registry, prefix) + m.group(3),
+        doc,
+    )
+
+
 def replace_images(doc):
+    if not image:
+        return rewrite_images(doc)
     return re.sub(
         r"(?m)^([ \t]*image:\s*).*$",
         lambda m: m.group(1) + image,
@@ -280,14 +339,14 @@ for raw in docs:
     if mode == "base":
         if k == "Deployment" and name in APP_DEPLOYS:
             continue
-        out.append(doc)
+        out.append(rewrite_images(doc))
     elif mode == "apps":
         if k == "Deployment" and name in APP_DEPLOYS:
             out.append(replace_images(doc))
     elif mode == "migrate":
         out.append(replace_images(doc))
     elif mode == "all":
-        out.append(replace_images(doc) if image else doc)
+        out.append(replace_images(doc))
     else:
         raise SystemExit(f"unknown render mode: {mode}")
 
@@ -355,7 +414,7 @@ control_plane_base() {
     fi
     return 0
   fi
-  render_manifest "$CONTROL_PLANE_MANIFEST" base "" | kn apply -f -
+  render_manifest "$CONTROL_PLANE_MANIFEST" base "" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | kn apply -f -
   if (( RUN_MIGRATE == 1 )); then
     log "control-plane: waiting for statefulset/postgres and statefulset/redis before migration"
     kn rollout status statefulset/postgres --timeout="$TIMEOUT"
@@ -398,7 +457,7 @@ run_migration() {
     return 0
   fi
   kn delete job "$JOB_NAME" --ignore-not-found >/dev/null
-  render_manifest "$MIGRATE_MANIFEST" migrate "$CONTROL_PLANE_IMAGE" | kn apply -f -
+  render_manifest "$MIGRATE_MANIFEST" migrate "$CONTROL_PLANE_IMAGE" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | kn apply -f -
   wait_for_job "$JOB_NAME"
   log "migration: Job ${JOB_NAME} completed; logs (tail):"
   kn logs "job/${JOB_NAME}" --tail=50 2>/dev/null || true
@@ -416,7 +475,7 @@ control_plane_rollout() {
     echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/<api,relay,dispatcher,reconciler> --timeout=${TIMEOUT}"
     return 0
   fi
-  render_manifest "$CONTROL_PLANE_MANIFEST" apps "$CONTROL_PLANE_IMAGE" | kn apply -f -
+  render_manifest "$CONTROL_PLANE_MANIFEST" apps "$CONTROL_PLANE_IMAGE" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | kn apply -f -
   for container in api relay dispatcher reconciler; do
     dep="control-plane-${container}"
     kn set image "deployment/${dep}" "${container}=${CONTROL_PLANE_IMAGE}" >/dev/null
@@ -436,7 +495,7 @@ deploy_console() {
     echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/console --timeout=${TIMEOUT}"
     return 0
   fi
-  render_manifest "$CONSOLE_MANIFEST" all "$CONSOLE_IMAGE" | kn apply -f -
+  render_manifest "$CONSOLE_MANIFEST" all "$CONSOLE_IMAGE" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | kn apply -f -
   kn set image deployment/console "console=${CONSOLE_IMAGE}" >/dev/null
   kn rollout status deployment/console --timeout="$TIMEOUT"
 }
@@ -472,7 +531,7 @@ deploy_gateway() {
     [[ -f "$cert" && -f "$key" ]] || die "TLS certificate/key not found: ${cert} / ${key}"
     kn create secret tls vela-tls --cert="$cert" --key="$key" --dry-run=client -o yaml | kn apply -f -
   fi
-  render_manifest "$GATEWAY_MANIFEST" all "$GATEWAY_IMAGE" | kn apply -f -
+  render_manifest "$GATEWAY_MANIFEST" all "$GATEWAY_IMAGE" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | kn apply -f -
   kn rollout status deployment/gateway --timeout="$TIMEOUT"
 }
 
@@ -483,7 +542,7 @@ deploy_monitoring() {
     echo "[dry-run] would run: kubectl --context ${CONTEXT} -n vela-monitoring rollout status deployment/prometheus --timeout=${TIMEOUT}"
     return 0
   fi
-  render_manifest "$MONITORING_MANIFEST" all "$PROMETHEUS_IMAGE" | k apply -f -
+  render_manifest "$MONITORING_MANIFEST" all "$PROMETHEUS_IMAGE" "$IMAGE_REGISTRY" "$IMAGE_PREFIX" | k apply -f -
   k -n vela-monitoring rollout status deployment/prometheus --timeout="$TIMEOUT"
 }
 
@@ -492,6 +551,8 @@ print_summary() {
   log "deployment summary"
   printf '  context:        %s\n' "$CONTEXT"
   printf '  namespace:      %s\n' "$NAMESPACE"
+  printf '  image registry: %s\n' "${IMAGE_REGISTRY:-<default>}"
+  printf '  image prefix:   %s\n' "${IMAGE_PREFIX:-<none>}"
   printf '  control-plane:  %s\n' "$( ((RUN_CONTROL_PLANE)) && echo "$CONTROL_PLANE_IMAGE" || echo skipped )"
   printf '  migration job:  %s\n' "$( ((RUN_MIGRATE)) && echo "$JOB_NAME" || echo skipped )"
   printf '  console:        %s\n' "$( ((RUN_CONSOLE)) && echo "$CONSOLE_IMAGE" || echo skipped )"
@@ -539,7 +600,7 @@ EOF
 }
 
 main() {
-  log "Vela deploy-all: context=${CONTEXT} namespace=${NAMESPACE} dry-run=${DRY_RUN}"
+  log "Vela deploy-all: context=${CONTEXT} namespace=${NAMESPACE} image_registry=${IMAGE_REGISTRY:-<default>} image_prefix=${IMAGE_PREFIX:-<none>} dry-run=${DRY_RUN}"
   preflight
   if (( RUN_CONTROL_PLANE == 1 )); then
     control_plane_base

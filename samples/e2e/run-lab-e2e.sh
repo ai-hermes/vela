@@ -62,11 +62,13 @@ MODEL_ID="${MODEL_ID:-deepseek-v4.1-flash}"
 TIMEOUT="${E2E_TIMEOUT:-120s}"
 MEMORY_HOST="${MEMORY_HOST:-memory-mcp.vela-runtime.svc.cluster.local}"
 UPSTREAM_HOST="${UPSTREAM_HOST:-fake-upstream.vela-runtime.svc.cluster.local}"
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-}"
+IMAGE_PREFIX="${IMAGE_PREFIX:-}"
 MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0}"
 OBO_IMAGE="${OBO_IMAGE:-ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0}"
-UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-localhost:5001/vendor/python:3.12-alpine}"
-CP_TLS_PROXY_IMAGE="${CP_TLS_PROXY_IMAGE:-}"
-PG_IMAGE="${PG_IMAGE:-localhost:5001/vendor/postgres:18-alpine}"
+UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-python:3.12-alpine}"
+CP_TLS_PROXY_IMAGE="${CP_TLS_PROXY_IMAGE:-python:3.12-alpine}"
+PG_IMAGE="${PG_IMAGE:-postgres:18-alpine}"
 ATE_TOKEN_FILE="${ATE_TOKEN_FILE:-/root/.ate/token}"
 AGENT_ID="${AGENT_ID:-}"
 # Primary acceptance path: shared (default) updates runtime-1 in place;
@@ -629,10 +631,17 @@ Options:
   --timeout DURATION     rollout/request timeout (default: $TIMEOUT)
   -h, --help             show this help
 
+Environment:
+  IMAGE_REGISTRY / IMAGE_PREFIX  rewrite canonical/ghcr sample image refs
+                                 (e.g. registry ai-insight-cr-cn-beijing.cr.volces.com/,
+                                 prefix /container); explicit full refs win
+  MEMORY_IMAGE / OBO_IMAGE / UPSTREAM_IMAGE / CP_TLS_PROXY_IMAGE / PG_IMAGE
+                                 explicit full image overrides
+
 Steps (default all):
   preflight            tool/context/namespace/health + Q22-4 patch prerequisites
   substrate-egress-ca  verify (and with --confirm-drift install) Q22-4 CA patch
-  samples-apply        apply memory-mcp/obo-proxy/fake-upstream/postgres manifests
+  samples-apply        apply memory-mcp/obo-proxy/cp-tls-proxy/fake-upstream/postgres manifests
   egress-rules         shared: update runtime-1 EgressPolicy; dedicated: append
                        profile egressRules + control-plane restart
   runtime-template-env create immutable MCP template + repoint Actor/(adapter)
@@ -760,6 +769,19 @@ step_substrate_egress_ca() {
   return 0
 }
 
+# resolve_runtime_images rewrites canonical/ghcr sample image defaults with
+# IMAGE_REGISTRY / IMAGE_PREFIX (same rules as scripts/image_refs.py).
+resolve_runtime_images() {
+  if [[ -z "$IMAGE_REGISTRY" && -z "$IMAGE_PREFIX" ]]; then return 0; fi
+  local helper="$REPO_ROOT/scripts/image_refs.py"
+  [[ -f "$helper" ]] || { err "missing image ref helper: $helper"; return 1; }
+  local var ref
+  for var in MEMORY_IMAGE OBO_IMAGE UPSTREAM_IMAGE CP_TLS_PROXY_IMAGE PG_IMAGE; do
+    ref="${!var}"
+    printf -v "$var" '%s' "$(python3 "$helper" --registry "$IMAGE_REGISTRY" --prefix "$IMAGE_PREFIX" --ref "$ref")" || return 1
+  done
+}
+
 step_samples_apply() {
   if [[ $APPLY -eq 0 ]]; then
     detail "--apply not set; skipping sample manifest mutations"
@@ -767,7 +789,7 @@ step_samples_apply() {
     return 5
   fi
   detail "applying sample manifests (idempotent; Secrets/TLS must already exist)"
-  apply_rendered "$POSTGRES_MANIFEST" "localhost:5001/vendor/postgres:18-alpine" "$PG_IMAGE" || return 1
+  apply_rendered "$POSTGRES_MANIFEST" "postgres:18-alpine" "$PG_IMAGE" || return 1
   apply_rendered "$MEMORY_MANIFEST" "ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0" "$MEMORY_IMAGE" || return 1
   # The obo-proxy configmap.example.yaml carries a `control-plane.<domain>`
   # placeholder; applying it verbatim would make obo-proxy fail to reach the
@@ -791,14 +813,14 @@ step_samples_apply() {
     kctl_ns create configmap cp-tls-proxy --from-file=proxy.py="$CP_TLS_PROXY_PY" \
       --dry-run=client -o yaml | kctl_ns apply -f - || return 1
   fi
-  apply_rendered "$CP_TLS_PROXY_MANIFEST" "localhost:5001/vendor/python:3.12-alpine" "$CP_TLS_PROXY_IMAGE" || return 1
+  apply_rendered "$CP_TLS_PROXY_MANIFEST" "python:3.12-alpine" "$CP_TLS_PROXY_IMAGE" || return 1
   if ((DRY_RUN)); then
     kctl_ns create configmap fake-upstream-script --from-file=fake-upstream.py="$FAKE_UPSTREAM_PY"
   else
     kctl_ns create configmap fake-upstream-script --from-file=fake-upstream.py="$FAKE_UPSTREAM_PY" \
       --dry-run=client -o yaml | kctl_ns apply -f - || return 1
   fi
-  apply_rendered "$FAKE_UPSTREAM_MANIFEST" "localhost:5001/vendor/python:3.12-alpine" "$UPSTREAM_IMAGE" || return 1
+  apply_rendered "$FAKE_UPSTREAM_MANIFEST" "python:3.12-alpine" "$UPSTREAM_IMAGE" || return 1
   if ((!DRY_RUN)); then
     local s
     for s in samples-postgres-secret memory-mcp-secrets memory-mcp-tls obo-proxy-secrets obo-proxy-tls fake-upstream-tls cp-tls-proxy-tls; do
@@ -1713,6 +1735,10 @@ step_self_test() {
     || { err "egress-rules.json must be two https rules"; rc=1; }
   jq -e '[.[].https.hostnames[]] | any(. | contains("*")) | not' "$EGRESS_RULES_FILE" >/dev/null \
     || { err "egress rules must not contain wildcards"; rc=1; }
+  # Manifests must not carry legacy local mirror prefixes.
+  if grep -nE 'localhost:5001/(offline|vendor)' "$POSTGRES_MANIFEST" "$FAKE_UPSTREAM_MANIFEST" "$MEMORY_MANIFEST" "$CP_TLS_PROXY_MANIFEST" >/dev/null 2>&1; then
+    err "legacy offline/vendor image prefix found in sample manifests"; rc=1
+  fi
   # Reference egress policy must be exactly two tlsPassthrough rules.
   jq -e '.rules | length == 2 and all(.[]; .tlsPassthrough != null)' "$EGRESS_POLICY_REFERENCE" >/dev/null \
     || { err "egress-policy.json must be two tlsPassthrough rules"; rc=1; }
@@ -1825,6 +1851,7 @@ main() {
     step_self_test; exit $?
   fi
   require_tools || { err "missing tools"; exit 1; }
+  resolve_runtime_images || { err "failed to resolve image refs"; exit 1; }
   if [[ "$EGRESS_PATH" != "shared" && "$EGRESS_PATH" != "dedicated" ]]; then
     err "--path must be shared or dedicated"; exit 2
   fi

@@ -92,9 +92,10 @@
   重启后 kind 集群不会自动恢复：需按同样配置重建集群 + CNI + registry 接线、
   必要时重新预置 `/var/lib/ate/sandbox-asset-cache`、恢复本地 secrets，并按顺序
   重新部署 Substrate/runtime/control-plane（仓库中没有自动恢复脚本）。
-- **镜像与 rollout**：Vela 镜像 mirror 为 `localhost:5001/vela/vela-control-plane:...`、
-  `vela-console`、`vela-runtime`、`vela-studio`；offline/vendor 镜像及 manifest digest
-  见 §1.1，Studio 按 `studio/deploy/kubernetes/README.md` 单独部署。
+- **镜像与 rollout**：仓库 manifest 使用上游/ghcr 规范镜像引用，部署时通过
+  `--image-registry`/`--image-prefix`（env `IMAGE_REGISTRY`/`IMAGE_PREFIX`）统一
+  改写到你自己的镜像仓库/前缀（见 §1.1）；Studio 按
+  `studio/deploy/kubernetes/README.md` 单独部署。
   无 HPA：控制面副本数固定（api=2、relay=1、dispatcher=2、reconciler=1），
   以 `rollout status` 等待滚动，API 有 `/healthz`/`/readyz` 探针；WorkerPool
   容量按需手工扩 `replicas`。详细步骤见
@@ -165,37 +166,38 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 以上顺序已由 `control-plane/deploy/scripts/deploy-all.sh` 一键串联（幂等），
 生产/lab 部署优先使用脚本，详见 §1.2。
 
-### 1.1 镜像准备（主 agent / 服务器本地 registry `localhost:5001`）
+### 1.1 镜像准备（第三方规范镜像 + 可配置 registry/前缀）
 
-- Vela 镜像由 CI 构建推 ghcr 后 mirror 到本地 registry：
-  `localhost:5001/vela/vela-control-plane:<tag>`、
-  `localhost:5001/vela/vela-console:<tag>`、
-  `localhost:5001/vela/vela-runtime:<tag>`、
-  `localhost:5001/vela/vela-studio:<tag>`；control-plane/console 通过
-  `deploy-all.sh` 的 `--control-plane-image` / `--console-image` 传入，
-  runtime 镜像用于 ActorTemplate 与 runtime 迁移 Job，Studio 按
-  `studio/deploy/kubernetes/README.md` 单独部署。仓库 manifest 里的 ghcr
-  digest 是 CI 默认值，lab 不直接改 manifest，而是传本地引用。若从其他主机
-  mirror，可在 SSH 隧道到 `127.0.0.1:5001` 后用
+- 仓库 manifest 直接使用上游/ghcr 规范镜像引用，保留精确 digest：
+  - `postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`
+  - `redis:7-alpine@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`
+  - `nginx:1.27-alpine`
+  - `prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
+  - `python:3.12-alpine`（samples）
+  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}`（CI 默认）
+- 部署时可用 `--image-registry` / `--image-prefix`（env `IMAGE_REGISTRY` /
+  `IMAGE_PREFIX`）统一改写：例如 registry
+  `ai-insight-cr-cn-beijing.cr.volces.com/` + prefix `/container` 会生成
+  `ai-insight-cr-cn-beijing.cr.volces.com/container/<repo>`。规则：无 registry
+  的第三方引用加前缀；`ghcr.io/ai-hermes/<rest>` 改写为
+  `<registry>/<prefix>/<rest>`；已带其他 registry（或目标 registry）的显式引用
+  原样保留，因此 `--control-plane-image` 等可传完整镜像引用。
+- Vela 镜像由 CI 构建推 ghcr；如需固定 tag/digest，可通过
+  `--control-plane-image` / `--console-image`（或 `CP_IMAGE`/`CONSOLE_IMAGE`）
+  传入完整引用；runtime 镜像用于 ActorTemplate 与 runtime 迁移 Job；Studio 按
+  `studio/deploy/kubernetes/README.md` 单独部署。若从其他主机 mirror，可用
   `skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false`。
-  console 镜像由 `.github/workflows/ci.yml` 的 OCI images matrix `console`
-  构建，推送 `sha-*`/分支/`latest` tag；Studio 镜像由同一 matrix 的 `studio`
-  条目构建并推 `ghcr.io/ai-hermes/vela-studio`，mirror 为
-  `localhost:5001/vela/vela-studio:ghcr-<sha>` 后按
-  `studio/deploy/kubernetes/README.md` 设置 `deployment/studio` 镜像。
-- `gateway.yaml` 使用 `localhost:5001/vendor/nginx:1.27-alpine`
-  （`imagePullPolicy: IfNotPresent`）。将 Docker Hub 的 `nginx:1.27-alpine`
-  镜像到服务器 registry 并打此 tag。
-- `monitoring.yaml` 直接复用服务器已有 vendor Prometheus digest：
-  `localhost:5001/vendor/prometheus@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
-  （与 `otel-system` vendor Prometheus 相同）。
-- offline/vendor 依赖保留 manifest 中的精确 digest：
-  `localhost:5001/offline/postgres@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`、
-  `localhost:5001/offline/redis@sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2`、
-  `localhost:5001/vendor/postgres:18-alpine@sha256:b6a16ed0eb96e2c362811f7eeb951eac8b459e7b40be4149ea5444aa7c65569b`。
-- `deploy-all.sh` 通过 `--control-plane-image` / `--console-image` /
-  `--gateway-image` / `--prometheus-image`（或同名/对应环境变量）接收镜像引用，
-  不硬编码 ghcr digest；默认 gateway/prometheus 使用上述本地 registry 镜像。
+  console/studio 镜像由 `.github/workflows/ci.yml` 的 OCI images matrix 构建，
+  推送 `sha-*`/分支/`latest` tag。
+- 手工 `kubectl apply` 的 manifest（runtime/Studio/samples）可用同一规则渲染：
+  ```bash
+  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+    python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
+    kubectl --context kind-substrate -n vela-runtime apply -f -
+  ```
+- `deploy-all.sh` 通过 `--image-registry`/`--image-prefix` 改写 manifest 中的
+  规范镜像；也支持 `--control-plane-image` / `--console-image` /
+  `--gateway-image` / `--prometheus-image`（或同名环境变量）传完整显式引用。
 
 ### 1.2 一键部署脚本与 Makefile
 
@@ -206,14 +208,14 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 # 查看用法 / 仅打印计划（不访问、不修改集群）
 control-plane/deploy/scripts/deploy-all.sh --help
 control-plane/deploy/scripts/deploy-all.sh --dry-run \
-  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  --console-image localhost:5001/vela/vela-console:ghcr-<sha>
+  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-prefix /container
 
 # 全量幂等部署（preflight → migrate → control-plane → console → gateway/TLS → monitoring）
 control-plane/deploy/scripts/deploy-all.sh \
   --context kind-substrate --namespace vela-control-plane \
-  --control-plane-image localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  --console-image localhost:5001/vela/vela-console:ghcr-<sha> \
+  --image-registry ai-insight-cr-cn-beijing.cr.volces.com/ \
+  --image-prefix /container \
   --timeout 180s
 ```
 
@@ -221,11 +223,17 @@ control-plane/deploy/scripts/deploy-all.sh \
 
 - `--context`（默认 `kind-substrate`，env `KUBE_CONTEXT`）、`--namespace`
   （默认 `vela-control-plane`，env `VELA_NAMESPACE`）。
-- `--control-plane-image`（env `CONTROL_PLANE_IMAGE`）：未指定 `--skip-control-plane`
-  时必填；`--skip-control-plane` 同时跳过迁移 Job 和 control-plane 四个 Deployment。
+- `--image-registry`（env `IMAGE_REGISTRY`，例如
+  `ai-insight-cr-cn-beijing.cr.volces.com/`）、`--image-prefix`（env
+  `IMAGE_PREFIX`，例如 `/container`）：把 manifest 中的规范第三方/ghcr 镜像
+  改写为该仓库/前缀。
+- `--control-plane-image`（env `CONTROL_PLANE_IMAGE`）：默认取
+  `control-plane.yaml` 中的 control-plane 镜像并按 registry/prefix 改写；
+  `--skip-control-plane` 同时跳过迁移 Job 和 control-plane 四个 Deployment。
 - `--console-image`（env `CONSOLE_IMAGE`，默认 `ghcr.io/ai-hermes/vela-console:main`）、
-  `--gateway-image`（env `GATEWAY_IMAGE`，默认 `localhost:5001/vendor/nginx:1.27-alpine`）、
-  `--prometheus-image`（env `PROMETHEUS_IMAGE`，默认本地 vendor Prometheus digest）。
+  `--gateway-image`（env `GATEWAY_IMAGE`，默认 `nginx:1.27-alpine`）、
+  `--prometheus-image`（env `PROMETHEUS_IMAGE`，默认
+  `prometheus:v3.15.1@sha256:d445d180...`）。
 - `--skip-control-plane`、`--skip-migrate`、`--skip-console`、`--skip-gateway`、
   `--skip-monitoring`：按组件跳过（可重复幂等重跑单个组件）。
 - `--tls-cert-dir`（默认 `/root/workspace/vela-deploy/secrets/tls`）、
@@ -271,16 +279,16 @@ Makefile（同样可从任意目录用 `-f control-plane/deploy/Makefile` 调用
 ```bash
 make -f control-plane/deploy/Makefile help
 
-# 全量部署（deploy-all.sh 的参数透传；CP_IMAGE 仅 deploy/deploy-control-plane 必需）
+# 全量部署（deploy-all.sh 的参数透传）
 make -f control-plane/deploy/Makefile deploy \
-  CP_IMAGE=localhost:5001/vela/vela-control-plane:ghcr-<sha> \
-  CONSOLE_IMAGE=localhost:5001/vela/vela-console:ghcr-<sha>
-make -f control-plane/deploy/Makefile deploy-control-plane CP_IMAGE=...
-make -f control-plane/deploy/Makefile deploy-console CONSOLE_IMAGE=...
+  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+make -f control-plane/deploy/Makefile deploy-control-plane \
+  IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container
+make -f control-plane/deploy/Makefile deploy-console
 make -f control-plane/deploy/Makefile deploy-ops   # gateway/TLS + monitoring
 
 # 先预演（额外参数透传）
-make -f control-plane/deploy/Makefile deploy CP_IMAGE=... EXTRA_ARGS=--dry-run
+make -f control-plane/deploy/Makefile deploy EXTRA_ARGS=--dry-run
 ```
 
 其它常用目标（详见 `make -f control-plane/deploy/Makefile help`）：

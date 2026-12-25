@@ -22,15 +22,19 @@ Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yam
 
 1. **Image.** CI builds/pushes `ghcr.io/ai-hermes/vela-studio` from the `studio`
    entry in the `images` matrix (`.github/workflows/ci.yml`): pull requests only
-   build, `main`/manual runs push `sha-*`, branch, and `latest` tags. Either
-   mirror it into the server-local registry
-   (`localhost:5001/vela/vela-studio:ghcr-<sha>`) or pin the `ghcr.io` digest.
-   `studio.yaml` ships the placeholder `ghcr.io/ai-hermes/vela-studio:main`
-   with `imagePullPolicy: Always`; replace it before/after apply:
+   build, `main`/manual runs push `sha-*`, branch, and `latest` tags.
+   `studio.yaml` ships canonical images: `postgres:18-alpine@sha256:...` for
+   Studio's PostgreSQL and the placeholder `ghcr.io/ai-hermes/vela-studio:main`
+   with `imagePullPolicy: Always` for Studio. Mirror them to your registry and
+   render with a registry/prefix before applying (or set the image after apply):
 
    ```bash
+   IMAGE_REGISTRY=ai-insight-cr-cn-beijing.cr.volces.com/ IMAGE_PREFIX=/container \
+     python3 scripts/image_refs.py studio/deploy/kubernetes/studio.yaml > /tmp/studio.rendered.yaml
+   kubectl --context kind-substrate apply -f /tmp/studio.rendered.yaml
+   # or override Studio with a full explicit ref:
    kubectl --context kind-substrate -n vela-studio set image deployment/studio \
-     studio=localhost:5001/vela/vela-studio:ghcr-<sha>
+     studio=<registry>/<prefix>/vela-studio:<tag>
    ```
 
 2. **Apply `studio.yaml`.** It includes the `vela-studio` Namespace and the
@@ -65,7 +69,7 @@ Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yam
 5. **Apply / rollout.**
 
    ```bash
-   kubectl --context kind-substrate apply -f studio/deploy/kubernetes/studio.yaml
+   kubectl --context kind-substrate apply -f /tmp/studio.rendered.yaml   # or studio.yaml if no mirror
    kubectl --context kind-substrate -n vela-studio rollout status deployment/studio-postgres
    kubectl --context kind-substrate -n vela-studio rollout status deployment/studio
    ```

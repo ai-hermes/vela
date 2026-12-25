@@ -156,7 +156,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: nginx
-          image: localhost:5001/vendor/nginx:1.27-alpine
+          image: nginx:1.27-alpine
           imagePullPolicy: IfNotPresent
           # Override ENTRYPOINT: the image's /docker-entrypoint.d scripts expect
           # a writable rootfs and root privileges. Run nginx directly instead.
