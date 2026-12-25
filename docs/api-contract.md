@@ -732,6 +732,9 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   optional `requestId`/`expiresAt` for Agent imports and optional
   `uploadedAt`/`deletedAt`. `expiresAt` is absent when Agent import TTL is
   disabled.
+- Agent imports may contain zero bytes. They must carry the verified empty
+  SHA-256 digest and remain readable through metadata and download endpoints.
+  This does not change the nonempty rule for tenant upload intents or uploads.
 - `ref` contains **only** the Runtime Protocol v2 §7.2 ArtifactRef fields:
   `{uri, mediaType?, name?, size?, digest?}` (one serialized item ≤2 KiB).
   Clients must pass `ref` (not the full `artifact` object, whose extra fields

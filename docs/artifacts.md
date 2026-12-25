@@ -1,7 +1,7 @@
 # Presigned Artifacts (v2 batch 5.3)
 
 Status: **implemented** in the control plane (migrations `020_artifacts.sql`,
-`026_agent_artifacts.sql` (provisional number),
+`026_agent_artifacts.sql` and `027_agent_artifact_empty.sql` (provisional numbers),
 `internal/artifacts`, `internal/store/artifacts.go`, `internal/api/artifacts.go`).
 This document defines tenant-facing artifact metadata, presigned upload/download
 URLs, storage semantics, security properties and configuration.
@@ -117,6 +117,10 @@ Agent imports use `state="uploaded"`, `source="agent"`, optional `requestId`
 and optional `expiresAt`. `expiresAt` is absent when
 `CONTROL_AGENT_ARTIFACT_TTL=0`. Invalid imported name/mediaType metadata is
 cleared and receives the same safe download fallback as tenant uploads.
+Zero-byte Agent imports are valid when the Actor body is empty and the declared
+digest is the SHA-256 of empty content,
+`sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+Tenant upload intents and presigned uploads continue to reject empty objects.
 
 The stable reference `uri` is
 `vela-artifact://artifacts/<url.PathEscape(tenantId)>/<artifact-id>`. It is
@@ -332,6 +336,8 @@ Object bytes go through `internal/artifacts.BlobStore`:
 
 - `Stage(ctx, key, reader, maxBytes)` — bounded streaming write to temporary
   storage, computes SHA-256, rejects empty/oversize, cleans up on failure.
+- Optional `StageEmpty(ctx, key, reader)` — Agent-only zero-byte staging that
+  rejects any body byte and computes the empty-content SHA-256.
 - `Commit()` / `Abort()` — atomic finalize or discard.
 - `Open(ctx, key)` / `Delete(ctx, key)` — read/delete by opaque key.
 - Optional `StaleTempCleaner` (`CleanupStaleTemps`) for local staging cleanup.
@@ -341,7 +347,7 @@ Current implementations: `FileStore` (filesystem, `CONTROL_ARTIFACT_DIR`) and
 future backend; this batch performs no outbound fetch/upload, no proxy
 inheritance and no SSRF surface.
 
-Agent import streams runtime content into `Stage`, verifies declared size and
+Agent import streams runtime content into `Stage` or `StageEmpty`, verifies declared size and
 SHA-256, and inserts the uploaded metadata row with the staged blob finalization
 inside one database transaction. The unique `(request_id, runtime_artifact_id)`
 key makes retries and concurrent imports idempotent. A failed insert/finalize/

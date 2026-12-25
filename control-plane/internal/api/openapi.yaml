@@ -2799,8 +2799,8 @@ components:
         size:
           type: integer
           format: int64
-          minimum: 1
-          description: Declared size while pending; actual verified size once uploaded.
+          minimum: 0
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant upload intents require at least one byte.
         digest:
           type: string
           maxLength: 255
@@ -2821,7 +2821,7 @@ components:
         size:
           type: integer
           format: int64
-          description: Declared size while pending; actual verified size once uploaded.
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant uploads remain nonempty.
         digest:
           type: string
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.

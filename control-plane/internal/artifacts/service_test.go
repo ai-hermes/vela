@@ -921,6 +921,56 @@ func TestImportAgentArtifactPersistsUploadedRowAndTTL(t *testing.T) {
 	}
 }
 
+func TestImportAgentArtifactEmpty(t *testing.T) {
+	ctx := context.Background()
+	const emptyDigest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_empty",
+		Name: "empty.txt", MediaType: "text/plain", Size: 0, Digest: emptyDigest,
+		Content: bytes.NewReader(nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if artifact.Size == nil || *artifact.Size != 0 || artifact.Digest != emptyDigest || artifact.ExpiresAt == nil {
+		t.Fatalf("empty artifact = %+v", artifact)
+	}
+	reader, size, err := blobs.Open(ctx, artifact.StorageKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil || size != 0 || len(body) != 0 {
+		t.Fatalf("empty blob size=%d body=%q err=%v", size, body, err)
+	}
+
+	wrongDigest := emptyDigest[:len(emptyDigest)-1] + "0"
+	_, err = service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_wrong_digest",
+		Size: 0, Digest: wrongDigest, Content: bytes.NewReader(nil),
+	})
+	if !errors.Is(err, domain.ErrArtifactDigestMismatch) {
+		t.Fatalf("wrong empty digest error = %v", err)
+	}
+	_, err = service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_not_empty",
+		Size: 0, Digest: emptyDigest, Content: bytes.NewReader([]byte("x")),
+	})
+	if !errors.Is(err, domain.ErrArtifactSizeMismatch) {
+		t.Fatalf("nonempty body error = %v", err)
+	}
+	if len(store.items) != 1 {
+		t.Fatalf("rows after rejected empty imports = %d, want 1", len(store.items))
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if len(blobs.objects) != 1 {
+		t.Fatalf("blobs after rejected empty imports = %d, want 1", len(blobs.objects))
+	}
+}
+
 func TestImportAgentArtifactFallsBackMetadataAndSupportsNoExpiry(t *testing.T) {
 	ctx := context.Background()
 	service, _, _, _ := newAgentImportService(t, 0)

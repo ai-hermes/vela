@@ -342,6 +342,90 @@ func TestAgentArtifactTTLAndDeleteRetry(t *testing.T) {
 	}
 }
 
+func TestAgentArtifactEmptyImportAndRetry(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	request := createHarvestRequest(t, ctx, db, conn, "agent-artifacts-empty", "")
+	runtime := &harvestArtifactRuntime{content: map[string][]byte{"art_empty": {}}}
+	root := t.TempDir()
+	service, _ := newAgentArtifactService(t, db, root, time.Hour)
+	claim := stageAgentArtifactHarvest(t, ctx, db, request,
+		[]domain.ArtifactRef{agentArtifactRef("art_empty", nil)})
+	if result, err := runAgentArtifactStep(ctx, claim, service, runtime); err != nil || result != "complete" {
+		t.Fatalf("empty import result = %q err=%v", result, err)
+	}
+	imported, err := db.ListRequestArtifacts(ctx, request.TenantID, request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imported) != 1 || imported[0].Size == nil || *imported[0].Size != 0 ||
+		imported[0].Digest != agentArtifactDigest(nil) || imported[0].ExpiresAt == nil {
+		t.Fatalf("empty imports = %+v", imported)
+	}
+	reader, size, err := service.Blobs.Open(ctx, imported[0].StorageKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil || size != 0 || len(body) != 0 {
+		t.Fatalf("empty blob size=%d body=%q err=%v", size, body, err)
+	}
+	if result, err := runAgentArtifactStep(ctx, claim, service, runtime); err != nil || result != "complete" {
+		t.Fatalf("empty retry result = %q err=%v", result, err)
+	}
+	if count := countBlobFiles(t, root); count != 1 {
+		t.Fatalf("empty retry blob files = %d, want 1", count)
+	}
+
+	badRef := agentArtifactRef("art_bad", nil)
+	badRef.Digest = agentArtifactDigest([]byte("not empty"))
+	requestBad := createHarvestRequest(t, ctx, db, conn, "agent-artifacts-empty-bad-digest", "")
+	runtime.content["art_bad"] = nil
+	claimBad := stageAgentArtifactHarvest(t, ctx, db, requestBad, []domain.ArtifactRef{badRef})
+	if result, err := runAgentArtifactStep(ctx, claimBad, service, runtime); err != nil || result != "partial" {
+		t.Fatalf("bad empty digest result = %q err=%v", result, err)
+	}
+	rejected, err := db.ListRequestArtifacts(ctx, requestBad.TenantID, requestBad.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rejected) != 0 || countBlobFiles(t, root) != 1 {
+		t.Fatalf("bad empty digest left rows/blobs: %d/%d", len(rejected), countBlobFiles(t, root))
+	}
+
+	requestConcurrent := createHarvestRequest(t, ctx, db, conn, "agent-artifacts-empty-concurrent", "")
+	claimConcurrent := stageAgentArtifactHarvest(t, ctx, db, requestConcurrent,
+		[]domain.ArtifactRef{agentArtifactRef("art_empty", nil)})
+	var wg sync.WaitGroup
+	results := make(chan string, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			value, err := runAgentArtifactStep(ctx, claimConcurrent, service, runtime)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			results <- value
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for value := range results {
+		if value != "complete" {
+			t.Fatalf("concurrent empty import result = %q", value)
+		}
+	}
+	concurrent, err := db.ListRequestArtifacts(ctx, requestConcurrent.TenantID, requestConcurrent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(concurrent) != 1 || countBlobFiles(t, root) != 2 {
+		t.Fatalf("concurrent empty imports rows/blobs = %d/%d", len(concurrent), countBlobFiles(t, root))
+	}
+}
+
 func TestAgentArtifactSchemaRejectsInvalidShape(t *testing.T) {
 	ctx, _, conn := setupNotifyTest(t)
 	insert := func(source string, requestID any, runtimeID any, expiresAt any) error {
@@ -371,5 +455,32 @@ func TestAgentArtifactSchemaRejectsInvalidShape(t *testing.T) {
 	if _, err := conn.Exec(ctx, `DELETE FROM vela.artifacts
 		WHERE tenant_id='integration' AND runtime_artifact_id='art_without_request'`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAgentArtifactEmptySizeMigration(t *testing.T) {
+	ctx, _, conn := setupNotifyTest(t)
+	insert := func(source string) error {
+		id := uuid.New()
+		var runtimeID any
+		var expiresAt any
+		if source == domain.ArtifactSourceAgent {
+			runtimeID = "art_empty"
+			expiresAt = time.Now().Add(time.Hour)
+		}
+		_, err := conn.Exec(ctx, `INSERT INTO vela.artifacts
+			(id, tenant_id, size, digest, uri, state, storage_key, created_by, upload_expires_at, uploaded_at,
+			 source, request_id, runtime_artifact_id, expires_at)
+			VALUES ($1, 'integration', 0, $2, $3, 'uploaded', $4, 'request:test', now(), now(),
+			 $5, NULL, $6, $7)`,
+			id, agentArtifactDigest(nil), "vela-artifact://artifacts/integration/"+id.String(), id.String()+"/key",
+			source, runtimeID, expiresAt)
+		return err
+	}
+	if err := insert("agent"); err != nil {
+		t.Fatalf("Agent zero-byte row rejected: %v", err)
+	}
+	if err := insert("upload"); err == nil {
+		t.Fatal("tenant upload zero-byte row accepted")
 	}
 }

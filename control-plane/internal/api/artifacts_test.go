@@ -855,6 +855,47 @@ func TestAgentArtifactExpiryReturnsGone(t *testing.T) {
 	}
 }
 
+func TestAgentArtifactEmptyMetadataAndDownload(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	env.service.AgentArtifactTTL = time.Hour
+	artifact := importArtifactForAPITest(t, env, "tenant-a", uuid.New(), "art_empty", []byte{})
+	res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("metadata status=%d body=%s", res.StatusCode, raw)
+	}
+	var metadata artifactView
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Artifact.Size == nil || *metadata.Artifact.Size != 0 || metadata.Ref.Size == nil || *metadata.Ref.Size != 0 ||
+		metadata.Artifact.Digest != "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("empty metadata = %s", raw)
+	}
+
+	res, raw = artifactHTTP(t, http.MethodGet,
+		env.server.URL+"/v1/artifacts/"+artifact.ID.String()+"/download-url", nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download-url status=%d body=%s", res.StatusCode, raw)
+	}
+	var intent struct {
+		Download struct {
+			URL string `json:"url"`
+		} `json:"download"`
+	}
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+intent.Download.URL, nil, nil)
+	if res.StatusCode != http.StatusOK || res.ContentLength != 0 || len(raw) != 0 {
+		t.Fatalf("empty download status=%d length=%d body=%q", res.StatusCode, res.ContentLength, raw)
+	}
+	*env.now = env.now.Add(2 * time.Hour)
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusGone {
+		t.Fatalf("empty artifact TTL status=%d body=%s", res.StatusCode, raw)
+	}
+}
+
 func findAuditLine(logs string, event, result string) string {
 	for _, line := range strings.Split(logs, "\n") {
 		if strings.Contains(line, `"audit_event":"`+event+`"`) &&

@@ -39,6 +39,7 @@ var FileNames = []string{
 	"024_request_harvest.sql",
 	"025_tool_snapshots.sql",
 	"026_agent_artifacts.sql",
+	"027_agent_artifact_empty.sql",
 }
 
-const Version = 26
+const Version = 27

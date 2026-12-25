@@ -112,7 +112,7 @@ v2 §7.2 的「`GET` 暴露暂缓」改为指向本节：`GET` 只暴露本 subm
 对终态 `GET` 返回的每个 runtime 产出（最多 64 个），按顺序：
 
 1. 跳过已导入的（唯一键 `(request_id, runtime_artifact_id)`，收尾重试幂等）；
-2. 流式读取 §4.2，写入 `blobstore.Stage`；超过声明 `size`、超过 `CONTROL_ARTIFACT_MAX_BYTES`、实际 sha256
+2. 流式读取 §4.2，写入 `blobstore.Stage`（零字节文件使用 `StageEmpty`）；超过声明 `size`、超过 `CONTROL_ARTIFACT_MAX_BYTES`、实际 sha256
    与 `digest` 不符则丢弃，记为失败项；读取走独立的流式客户端，不受 `CONTROL_ACTOR_RESPONSE_MAX_BYTES`
    （8 MiB，JSON 响应上限）约束；
 3. 写 `artifacts` 行：`state='uploaded'`、`source='agent'`、`request_id`、`runtime_artifact_id`、
@@ -123,6 +123,10 @@ v2 §7.2 的「`GET` 暴露暂缓」改为指向本节：`GET` 只暴露本 subm
 导入受收尾总时限（`CONTROL_HARVEST_TIMEOUT`）约束；不足以导入全部文件时，已导入的保留，其余记为失败项。
 收尾结果 `harvest.artifacts` ∈ `none`（无产出）| `complete` | `partial` | `unavailable`（runtime 不支持
 或不可达）。
+
+D3a/D3b 允许发布零字节普通文件，Q25 对 `size` 只规定上界。Agent 导入必须接受 `size=0`，确认 Actor 内容为空，
+并验证 `digest` 为空内容的 SHA-256 `sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`。
+该例外仅适用于 `source='agent'`，租户上传继续拒绝空对象。
 
 ### 5.2 迁移（026，编号随合入顺序顺延）
 
@@ -142,6 +146,9 @@ CREATE INDEX artifacts_agent_expiry
 ```
 
 请求行被删除时 `request_id` 置空，产出按自身 TTL 继续存在。
+
+兼容性迁移 027 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变，
+迁移 026 与 027 的编号均可随合入顺序顺延。
 
 ### 5.3 留存（Q25-2）
 

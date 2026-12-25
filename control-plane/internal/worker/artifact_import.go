@@ -116,7 +116,7 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 			break
 		}
 		id, ok := runtimeArtifactID(ref.URI)
-		if !ok || ref.Size == nil || *ref.Size <= 0 || *ref.Size > s.maxBytes() || !agentDigestPattern.MatchString(ref.Digest) {
+		if !ok || ref.Size == nil || *ref.Size < 0 || *ref.Size > s.maxBytes() || !agentDigestPattern.MatchString(ref.Digest) {
 			failed++
 			continue
 		}

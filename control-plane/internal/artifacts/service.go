@@ -356,7 +356,7 @@ func (s *Service) ImportAgentArtifact(ctx context.Context, input AgentArtifactIm
 	if !agentArtifactIDPattern.MatchString(input.RuntimeArtifactID) {
 		return domain.Artifact{}, &InputError{Message: "invalid runtime artifact id"}
 	}
-	if input.Size <= 0 || input.Size > s.maxBytes() {
+	if input.Size < 0 || input.Size > s.maxBytes() {
 		return domain.Artifact{}, &InputError{Message: "invalid artifact size"}
 	}
 	if !sha256DigestPattern.MatchString(input.Digest) {
@@ -373,8 +373,21 @@ func (s *Service) ImportAgentArtifact(ctx context.Context, input AgentArtifactIm
 	now := s.now()
 	id := uuid.New()
 	storageKey := StorageKey(input.TenantID, id)
-	staged, err := s.Blobs.Stage(ctx, storageKey, input.Content, s.maxBytes())
+	var staged StagedBlob
+	var err error
+	if input.Size == 0 {
+		emptyStager, ok := s.Blobs.(EmptyBlobStager)
+		if !ok {
+			return domain.Artifact{}, ErrStorageUnavailable
+		}
+		staged, err = emptyStager.StageEmpty(ctx, storageKey, input.Content)
+	} else {
+		staged, err = s.Blobs.Stage(ctx, storageKey, input.Content, s.maxBytes())
+	}
 	if err != nil {
+		if errors.Is(err, ErrBlobNotEmpty) {
+			return domain.Artifact{}, domain.ErrArtifactSizeMismatch
+		}
 		if errors.Is(err, ErrBlobEmpty) {
 			return domain.Artifact{}, domain.ErrArtifactEmpty
 		}

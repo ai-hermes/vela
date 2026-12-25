@@ -157,6 +157,20 @@ func TestArtifactImportStepImportsInPublicationOrder(t *testing.T) {
 	}
 }
 
+func TestArtifactImportStepImportsZeroByteArtifact(t *testing.T) {
+	runtime := newArtifactRuntime(map[string]artifactContent{"art_empty": {size: 0}})
+	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
+	step := NewArtifactImportStep(importer, 1024)
+	result, err := step.Harvest(context.Background(), importRequest(t,
+		[]domain.ArtifactRef{artifactRef("art_empty", nil)}, runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "complete" || len(importer.imported) != 1 || importer.imported[0] != "art_empty" {
+		t.Fatalf("empty import result=%q imports=%v", result, importer.imported)
+	}
+}
+
 func TestArtifactImportStepBoundsRuntimeRefList(t *testing.T) {
 	payload := []byte("payload")
 	refs := make([]domain.ArtifactRef, 65)
@@ -280,8 +294,8 @@ func TestArtifactImportStepRejectsInvalidRefs(t *testing.T) {
 	badURI := artifactRef("art_1", payload)
 	badURI.URI = "https://example.test/art_1"
 	badSize := artifactRef("art_2", payload)
-	zero := int64(0)
-	badSize.Size = &zero
+	negative := int64(-1)
+	badSize.Size = &negative
 	badDigest := artifactRef("art_3", payload)
 	badDigest.Digest = "md5:abc"
 	runtime := newArtifactRuntime(nil)
