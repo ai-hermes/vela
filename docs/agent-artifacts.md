@@ -1,7 +1,8 @@
 # Agent 产出文件（D3 设计）
 
 状态：**Q25 已拍板；D3a/D3b 已实现 runtime 生产与读取，D3c 已实现控制面导入、
-TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回，回调/SSE 与 Console 待实现**。
+TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回与回调/SSE 结算快照，
+Console 展示/下载待实现**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
@@ -164,7 +165,11 @@ CREATE INDEX artifacts_agent_expiry
 - 下载、metadata、删除沿用 `/v1/artifacts/:id`、`/download-url`、`DELETE`；列表
   `GET /v1/artifacts` 增加可选过滤 `source=agent|upload` 与 `requestId=<uuid>`。
 - 过期后 `GET /v1/artifacts/:id` 与下载返回 `410 {"error":"artifact has expired"}`（与 5.3 一致）。
-- SSE 终态事件携带 `producedArtifacts`；回调 `request.completed` 载荷同样携带（以结算时快照为准）。
+- 终态 SSE `event: request` 帧携带 `producedArtifacts`；回调 `request.completed` 载荷同样携带。
+  二者使用结算事务内固化的快照（`vela.request_produced_artifacts`），后续 artifact 删除或过期不会
+  改写已入 outbox 或已重放的事件数据。`GET /v1/requests/:id` 的 `producedArtifacts` 仍按实时行
+  可见性返回（排除 `deleting`/`deleted`）。回调载荷受 48 KiB 编码上限约束（数据库列上限 64 KiB），
+  超限时按既有策略丢弃可选的 `producedArtifacts`（快照仍保留供 SSE 重放）。
 
 ## 7. 子调用
 

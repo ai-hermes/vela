@@ -594,6 +594,13 @@ func (a API) events(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
 		return
 	}
+	response := presentRequestOptions(request, false, true)
+	if terminal(request.Status) {
+		if err := a.attachProducedArtifacts(c.Request.Context(), request, &response); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+			return
+		}
+	}
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "streaming is unavailable"})
@@ -621,7 +628,7 @@ func (a API) events(c *gin.Context) {
 
 	version := requestVersion(request)
 	if version != c.GetHeader("Last-Event-ID") {
-		if err := stream.writeRequest(version, request); err != nil {
+		if err := stream.writeRequest(version, response); err != nil {
 			return
 		}
 	}
@@ -665,16 +672,25 @@ func (a API) events(c *gin.Context) {
 			}
 			return false
 		}
+		nextResponse := presentRequestOptions(next, false, true)
 		if terminal(next.Status) {
+			if err := a.attachProducedArtifacts(c.Request.Context(), next, &nextResponse); err != nil {
+				// Retry the terminal frame on the next tick; never emit an
+				// incomplete terminal snapshot.
+				if a.Logger != nil {
+					a.Logger.Warn("refresh SSE produced artifacts", "request_id", id, "error", err)
+				}
+				return false
+			}
 			// Stop progress before publishing the terminal frame so no
 			// progress snapshot can follow it, then close the stream.
 			relay.stop()
-			if err := stream.writeRequest(nextVersion, next); err != nil {
+			if err := stream.writeRequest(nextVersion, nextResponse); err != nil {
 				return true
 			}
 			return true
 		}
-		if err := stream.writeRequest(nextVersion, next); err != nil {
+		if err := stream.writeRequest(nextVersion, nextResponse); err != nil {
 			return true
 		}
 		version = nextVersion

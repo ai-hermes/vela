@@ -131,7 +131,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
 | `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt or delivered to the child runtime. These input refs are distinct from `producedArtifacts`. |
-| `producedArtifacts` | array | **New (additive, D3c).** Imported outputs in runtime publication order, each `{artifact, ref}` with a control-plane `vela-artifact://` ref. Present on `GET /v1/requests/:id` when non-empty; deleting/deleted rows are excluded. Terminal SSE and callback payloads are reserved for D3d. |
+| `producedArtifacts` | array | **New (additive, D3c/D3d).** Imported outputs in runtime publication order, each `{artifact, ref}` with a control-plane `vela-artifact://` ref. Present on `GET /v1/requests/:id` when non-empty; deleting/deleted rows are excluded. Terminal SSE `event: request` frames and `request.completed` callback payloads carry the settlement-time snapshot, which stays stable after later artifact deletion or expiry. |
 | `callbackUrl` | string | **New (additive, batch 5.2a).** Echo of the registered callback endpoint URL linked at admission. Present on submit, detail, list items, and SSE request frames when set; omitted otherwise. Child requests never inherit it; it never contains a signing secret. |
 | `harvest` | object | **New (additive).** Terminal-only per-step harvest outcome, for example `{"toolCalls":"complete","artifacts":"none"}`. Present on `GET /v1/requests/:id` and SSE request frames after the request is settled. Harvest failure never changes the terminal status. |
 | `createdAt` / `updatedAt` | timestamp | |
@@ -153,9 +153,9 @@ reserved allocation (`budgetTokens`) and inherited `budgetDeadlineAt`. The
 parent request reports `waiting:true` and its `pendingInputs[]` item carries
 `childRequestId` until the child settles and the control plane injects the
 child answer/error back into the parent runtime (`result` includes `output`,
-optional `usage` and sanitized `artifacts` (currently `artifacts` is always omitted
-because the frozen runtime `GET` does not expose artifacts per decision L; invalid/oversized artifact entries
-are dropped rather than failing settlement)). Alias/cycle/depth/fanout/budget
+optional `usage` and `artifacts`, where `artifacts` contains only control-plane
+refs of the child request's successfully imported outputs in publication order.
+Raw runtime result artifacts are never forwarded). Alias/cycle/depth/fanout/budget
 validation failures resolve that same wait as an error using only `forbidden`,
 `cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
 invalid aliases/active revisions map to `forbidden`). Disabled/deleted target
@@ -874,6 +874,14 @@ endpoint with an unavailable key returns `200 {"ok":false,"error":"secret_unavai
 internal callback destinations; metadata/NAT64/6to4-embedded forbidden
 addresses are always blocked.
 
+`request.completed` callback payloads carry the settlement-time
+`producedArtifacts` snapshot in `request.producedArtifacts`, using the same
+`{artifact, ref}` shape as the request object. `request.failed` and
+`request.waiting` keep their existing payload shape. An oversized payload drops
+optional `producedArtifacts` to stay within the 48 KiB encoding bound (the
+database column limit is 64 KiB); the durable snapshot remains available to
+terminal SSE replay.
+
 Tenant read-only API:
 
 ```
@@ -1235,8 +1243,8 @@ Migration 004 adds the `aggregate_id` column and these indexes.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
     (same object as the detail response, without `prompt`; includes `waiting`
-    and `pendingInputs`; D3c `producedArtifacts` remains GET-detail-only until
-    the D3d terminal SSE change). Status/wait snapshots; wait open/resolved/accepted/
+    and `pendingInputs`; terminal frames also include the settlement-time
+    `producedArtifacts` snapshot). Status/wait snapshots; wait open/resolved/accepted/
     void/`lastRejection` changes bump `updatedAt` and emit a new frame. The
     terminal `completed` / `failed` frame is authoritative for `answer` and
     `failure`.

@@ -3050,7 +3050,10 @@ components:
           description: |
             Imported Agent outputs in runtime publication order. Present on
             `GET /v1/requests/{id}` when non-empty; deleting/deleted rows are
-            excluded. Terminal SSE and callback payloads are D3d follow-up work.
+            excluded. Terminal SSE `event: request` frames and
+            `request.completed` callback payloads carry the settlement-time
+            snapshot, which stays stable after later artifact deletion or
+            expiry.
           items:
             $ref: '#/components/schemas/ArtifactResponse'
         callbackUrl:

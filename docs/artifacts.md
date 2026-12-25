@@ -434,4 +434,6 @@ tokens appear in labels.
   pending/expired).
 - `GET /v1/requests/:id` adds `producedArtifacts` in runtime publication order
   with `{artifact, ref}` items. It is separate from input `artifacts`. Terminal
-  SSE and callback payloads remain D3d follow-up work.
+  SSE frames and `request.completed` callback payloads carry the
+  settlement-time snapshot stored in `vela.request_produced_artifacts`; GET
+  detail keeps live row visibility and excludes deleting/deleted artifacts.

@@ -246,6 +246,17 @@ func marshalBoundedCallbackPayload(payload callback.EventPayload) ([]byte, error
 	if len(raw) <= maxCallbackPayloadBytes {
 		return raw, nil
 	}
+	// D3d: the settlement-time producedArtifacts snapshot is optional event
+	// metadata. Drop it before the core-only fallback so an oversized artifact
+	// set cannot block the terminal callback; the snapshot itself stays durable
+	// for SSE replay.
+	payload.Request.ProducedArtifacts = nil
+	if raw, err = json.Marshal(payload); err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxCallbackPayloadBytes {
+		return raw, nil
+	}
 	// Last resort: keep only the bounded core list-shaped fields.
 	payload.Request = callback.RequestPayload{
 		ID: payload.Request.ID, TenantID: payload.Request.TenantID,
