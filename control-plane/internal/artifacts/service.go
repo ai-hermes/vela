@@ -44,6 +44,7 @@ type Store interface {
 	ExpirePendingArtifacts(context.Context, time.Time, int) (int, error)
 	MarkDueAgentArtifactsDeleting(context.Context, time.Time, int) ([]domain.Artifact, error)
 	GetAgentArtifact(context.Context, uuid.UUID, string) (domain.Artifact, bool, error)
+	ListRequestArtifacts(context.Context, string, uuid.UUID) ([]domain.Artifact, error)
 	CreateAgentArtifact(context.Context, domain.Artifact, func() error) (domain.Artifact, error)
 	CompensateFailedAgentImport(context.Context, string, uuid.UUID, string, func() error) (bool, error)
 	CompleteArtifactUpload(context.Context, string, uuid.UUID, int64, string, time.Time, func() error) (domain.Artifact, error)
@@ -332,6 +333,16 @@ func (s *Service) AgentArtifactImported(ctx context.Context, requestID uuid.UUID
 	}
 	_, imported, err := s.Store.GetAgentArtifact(ctx, requestID, runtimeArtifactID)
 	return imported, err
+}
+
+// ListRequestArtifacts returns one request's agent imports. Ordering by the
+// terminal runtime result is applied by the API presenter, because the
+// artifact rows themselves do not carry a publication ordinal.
+func (s *Service) ListRequestArtifacts(ctx context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	if s == nil || s.Store == nil {
+		return nil, ErrStorageUnavailable
+	}
+	return s.Store.ListRequestArtifacts(ctx, tenantID, requestID)
 }
 
 // ImportAgentArtifact stages the streamed bytes, verifies the declared size and

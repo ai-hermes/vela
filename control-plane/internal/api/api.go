@@ -550,7 +550,20 @@ func (a API) get(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"request": presentRequestOptions(request, true, true)})
+	response := presentRequestOptions(request, true, true)
+	if a.Artifacts != nil {
+		imported, err := a.Artifacts.ListRequestArtifacts(c.Request.Context(), request.TenantID, request.ID)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request could not be loaded"})
+			return
+		}
+		imported = orderProducedArtifacts(request.Result, imported)
+		response.ProducedArtifacts = make([]artifactView, 0, len(imported))
+		for _, artifact := range imported {
+			response.ProducedArtifacts = append(response.ProducedArtifacts, artifactViewFor(artifact))
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"request": response})
 }
 
 func (a API) events(c *gin.Context) {

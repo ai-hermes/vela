@@ -189,7 +189,23 @@ func (a API) listArtifacts(c *gin.Context) {
 		}
 		cursorTime, cursorID = &createdAt, &id
 	}
-	artifactsList, err := service.List(c.Request.Context(), tenant(c), domain.ArtifactFilter{}, cursorTime, cursorID, limit+1)
+	filter := domain.ArtifactFilter{}
+	if raw, present := c.GetQuery("source"); present {
+		if raw != domain.ArtifactSourceAgent && raw != domain.ArtifactSourceUpload {
+			invalidQuery(c)
+			return
+		}
+		filter.Source = raw
+	}
+	if raw, present := c.GetQuery("requestId"); present {
+		requestID, err := uuid.Parse(raw)
+		if err != nil {
+			invalidQuery(c)
+			return
+		}
+		filter.RequestID = &requestID
+	}
+	artifactsList, err := service.List(c.Request.Context(), tenant(c), filter, cursorTime, cursorID, limit+1)
 	if err != nil {
 		a.writeArtifactReadError(c, err)
 		return
