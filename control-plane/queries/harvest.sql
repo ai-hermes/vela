@@ -36,10 +36,10 @@ FROM due
 WHERE r.id = due.id
 RETURNING r.id, r.tenant_id, r.agent_id, r.binding_id, r.aggregate_id, r.harness_id,
           r.request_id, r.actor_submission_id, r.status, r.pending_settlement,
-          r.harvest_deadline_at, r.harvest_lease_owner;
+          r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at;
 
 -- name: LockHarvestClaim :one
-SELECT harvest_state, harvest_lease_owner, pending_settlement
+SELECT harvest_state, harvest_lease_owner, harvest_lease_expires_at, pending_settlement
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE;
@@ -51,4 +51,12 @@ SET harvest_state = 'done',
     pending_settlement = NULL,
     harvest_lease_owner = NULL,
     harvest_lease_expires_at = NULL
+WHERE id = $1;
+
+-- name: SetHarvestTimeoutDiagnostic :execrows
+UPDATE vela.agent_requests
+SET last_error = CASE
+        WHEN last_error IS NULL THEN 'request harvest timed out'
+        ELSE last_error || '; request harvest timed out'
+    END
 WHERE id = $1;

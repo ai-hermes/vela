@@ -57,22 +57,23 @@ FROM due
 WHERE r.id = due.id
 RETURNING r.id, r.tenant_id, r.agent_id, r.binding_id, r.aggregate_id, r.harness_id,
           r.request_id, r.actor_submission_id, r.status, r.pending_settlement,
-          r.harvest_deadline_at, r.harvest_lease_owner
+          r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at
 `
 
 type HarvestClaimRow struct {
-	ID                uuid.UUID
-	TenantID          string
-	AgentID           uuid.UUID
-	BindingID         uuid.UUID
-	AggregateID       string
-	HarnessID         string
-	RequestID         string
-	ActorSubmissionID pgtype.Int8
-	Status            string
-	PendingSettlement []byte
-	HarvestDeadlineAt pgtype.Timestamptz
-	HarvestLeaseOwner pgtype.Text
+	ID                    uuid.UUID
+	TenantID              string
+	AgentID               uuid.UUID
+	BindingID             uuid.UUID
+	AggregateID           string
+	HarnessID             string
+	RequestID             string
+	ActorSubmissionID     pgtype.Int8
+	Status                string
+	PendingSettlement     []byte
+	HarvestDeadlineAt     pgtype.Timestamptz
+	HarvestLeaseOwner     pgtype.Text
+	HarvestLeaseExpiresAt pgtype.Timestamptz
 }
 
 func (q *Queries) ClaimPendingHarvests(ctx context.Context, owner string, leaseMicros int64, limit int32) ([]HarvestClaimRow, error) {
@@ -87,7 +88,7 @@ func (q *Queries) ClaimPendingHarvests(ctx context.Context, owner string, leaseM
 		if err := rows.Scan(
 			&i.ID, &i.TenantID, &i.AgentID, &i.BindingID, &i.AggregateID, &i.HarnessID,
 			&i.RequestID, &i.ActorSubmissionID, &i.Status, &i.PendingSettlement,
-			&i.HarvestDeadlineAt, &i.HarvestLeaseOwner,
+			&i.HarvestDeadlineAt, &i.HarvestLeaseOwner, &i.HarvestLeaseExpiresAt,
 		); err != nil {
 			return nil, err
 		}
@@ -100,22 +101,23 @@ func (q *Queries) ClaimPendingHarvests(ctx context.Context, owner string, leaseM
 }
 
 const lockHarvestClaim = `-- name: LockHarvestClaim :one
-SELECT harvest_state, harvest_lease_owner, pending_settlement
+SELECT harvest_state, harvest_lease_owner, harvest_lease_expires_at, pending_settlement
 FROM vela.agent_requests
 WHERE id = $1
 FOR UPDATE
 `
 
 type LockHarvestClaimRow struct {
-	HarvestState      pgtype.Text
-	HarvestLeaseOwner pgtype.Text
-	PendingSettlement []byte
+	HarvestState          pgtype.Text
+	HarvestLeaseOwner     pgtype.Text
+	HarvestLeaseExpiresAt pgtype.Timestamptz
+	PendingSettlement     []byte
 }
 
 func (q *Queries) LockHarvestClaim(ctx context.Context, id uuid.UUID) (LockHarvestClaimRow, error) {
 	row := q.db.QueryRow(ctx, lockHarvestClaim, id)
 	var i LockHarvestClaimRow
-	err := row.Scan(&i.HarvestState, &i.HarvestLeaseOwner, &i.PendingSettlement)
+	err := row.Scan(&i.HarvestState, &i.HarvestLeaseOwner, &i.HarvestLeaseExpiresAt, &i.PendingSettlement)
 	return i, err
 }
 
@@ -136,6 +138,23 @@ type SetRequestHarvestParams struct {
 
 func (q *Queries) SetRequestHarvest(ctx context.Context, arg SetRequestHarvestParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setRequestHarvest, arg.ID, arg.Harvest)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setHarvestTimeoutDiagnostic = `-- name: SetHarvestTimeoutDiagnostic :execrows
+UPDATE vela.agent_requests
+SET last_error = CASE
+        WHEN last_error IS NULL THEN 'request harvest timed out'
+        ELSE last_error || '; request harvest timed out'
+    END
+WHERE id = $1
+`
+
+func (q *Queries) SetHarvestTimeoutDiagnostic(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, setHarvestTimeoutDiagnostic, id)
 	if err != nil {
 		return 0, err
 	}

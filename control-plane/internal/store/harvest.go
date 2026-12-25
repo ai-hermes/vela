@@ -110,6 +110,9 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease ti
 		if row.HarvestDeadlineAt.Valid {
 			claim.DeadlineAt = row.HarvestDeadlineAt.Time
 		}
+		if row.HarvestLeaseExpiresAt.Valid {
+			claim.LeaseExpiresAt = row.HarvestLeaseExpiresAt.Time
+		}
 		claims = append(claims, claim)
 	}
 	return claims, nil
@@ -120,7 +123,7 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease ti
 // It is fenced by harvest_state and lease owner, so a worker whose lease
 // expired cannot settle over the new owner. The callback outbox row is written
 // by settleRequestTx after every step, preserving callback ordering (Q24-3).
-func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage) (bool, error) {
+func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
 	settled := false
 	err := retryOnDeadlock(ctx, func() error {
 		settled = false
@@ -138,14 +141,16 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 			return fmt.Errorf("lock harvest for request %s: %w", claim.Request.ID, err)
 		}
 		if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" ||
-			locked.HarvestLeaseOwner.String != claim.LeaseOwner {
+			locked.HarvestLeaseOwner.String != claim.LeaseOwner ||
+			!locked.HarvestLeaseExpiresAt.Valid ||
+			!locked.HarvestLeaseExpiresAt.Time.Equal(claim.LeaseExpiresAt) {
 			return nil
 		}
 		var input domain.SettleRequestInput
 		if err := json.Unmarshal(locked.PendingSettlement, &input); err != nil {
 			return fmt.Errorf("decode pending settlement for request %s: %w", claim.Request.ID, err)
 		}
-		if err := s.settleRequestTx(ctx, q, input, harvest); err != nil {
+		if err := s.settleRequestTx(ctx, q, input, harvest, timedOut); err != nil {
 			return err
 		}
 		settled = true
@@ -178,7 +183,7 @@ func (s *Store) SettleRequestWithHarvest(ctx context.Context, input domain.Settl
 		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
 			return domain.ErrHarvestPending
 		}
-		if err := s.settleRequestTx(ctx, q, input, harvest); err != nil {
+		if err := s.settleRequestTx(ctx, q, input, harvest, false); err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {

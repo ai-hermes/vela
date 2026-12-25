@@ -126,7 +126,7 @@ func TestRequestHarvestSettlesAfterStepsAndBeforeCallback(t *testing.T) {
 		t.Fatalf("second worker claimed a held lease: %+v", second)
 	}
 
-	ok, err := db.CompleteHarvest(ctx, claims[0], json.RawMessage(`{"toolCalls":"complete"}`))
+	ok, err := db.CompleteHarvest(ctx, claims[0], json.RawMessage(`{"toolCalls":"complete"}`), false)
 	if err != nil || !ok {
 		t.Fatalf("complete harvest ok=%v err=%v", ok, err)
 	}
@@ -149,7 +149,7 @@ func TestRequestHarvestSettlesAfterStepsAndBeforeCallback(t *testing.T) {
 	}
 }
 
-func TestCompleteHarvestFencesLeaseOwnerAndRecoversExpiredLease(t *testing.T) {
+func TestCompleteHarvestFencesReclaimedLeaseWithSameOwner(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	request := createHarvestRequest(t, ctx, db, conn, "harvest-lease", "")
 	if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
@@ -157,38 +157,82 @@ func TestCompleteHarvestFencesLeaseOwnerAndRecoversExpiredLease(t *testing.T) {
 	}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	claims, err := db.ClaimPendingHarvests(ctx, "worker-a", 30*time.Second, 8)
+	claims, err := db.ClaimPendingHarvests(ctx, "same-owner", 30*time.Second, 8)
 	if err != nil || len(claims) != 1 {
 		t.Fatalf("claims = %d err=%v", len(claims), err)
 	}
-	forged := claims[0]
-	forged.LeaseOwner = "worker-b"
-	ok, err := db.CompleteHarvest(ctx, forged, json.RawMessage(`{"toolCalls":"complete"}`))
-	if err != nil || ok {
-		t.Fatalf("forged completion ok=%v err=%v", ok, err)
-	}
-	var status string
-	if err := conn.QueryRow(ctx, `SELECT status FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&status); err != nil {
-		t.Fatal(err)
-	}
-	if status != "admitted" {
-		t.Fatalf("forged completion settled request: %s", status)
+	if claims[0].LeaseExpiresAt.IsZero() {
+		t.Fatal("claim did not return the lease expiry")
 	}
 	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
 		SET harvest_lease_expires_at = clock_timestamp() - interval '1 second'
 		WHERE id=$1`, request.ID); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := db.ClaimPendingHarvests(ctx, "worker-b", 30*time.Second, 8)
-	if err != nil || len(recovered) != 1 {
-		t.Fatalf("recovered claims = %d err=%v", len(recovered), err)
+	reclaimed, err := db.ClaimPendingHarvests(ctx, "same-owner", 30*time.Second, 8)
+	if err != nil || len(reclaimed) != 1 {
+		t.Fatalf("reclaimed claims = %d err=%v", len(reclaimed), err)
 	}
-	if recovered[0].LeaseOwner != "worker-b" {
-		t.Fatalf("recovered owner = %q", recovered[0].LeaseOwner)
+	if reclaimed[0].LeaseOwner != "same-owner" ||
+		!reclaimed[0].LeaseExpiresAt.After(claims[0].LeaseExpiresAt) {
+		t.Fatalf("reclaimed lease = %+v, old = %+v", reclaimed[0], claims[0])
 	}
-	ok, err = db.CompleteHarvest(ctx, recovered[0], json.RawMessage(`{"toolCalls":"unavailable"}`))
+	// A stale claim from before the reclaim has the same owner string but a
+	// different lease expiry; it must not settle over the new owner.
+	ok, err := db.CompleteHarvest(ctx, claims[0], json.RawMessage(`{"toolCalls":"complete"}`), false)
+	if err != nil || ok {
+		t.Fatalf("stale same-owner completion ok=%v err=%v", ok, err)
+	}
+	var status string
+	if err := conn.QueryRow(ctx, `SELECT status FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "admitted" {
+		t.Fatalf("stale completion settled request: %s", status)
+	}
+	ok, err = db.CompleteHarvest(ctx, reclaimed[0], json.RawMessage(`{"toolCalls":"unavailable"}`), false)
 	if err != nil || !ok {
-		t.Fatalf("recovered completion ok=%v err=%v", ok, err)
+		t.Fatalf("reclaimed completion ok=%v err=%v", ok, err)
+	}
+}
+
+func TestHarvestTimeoutAppendsLastErrorDiagnostic(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	completed := createHarvestRequest(t, ctx, db, conn, "harvest-timeout-completed", "")
+	if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
+		ID: completed.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+	}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	failed := createHarvestRequest(t, ctx, db, conn, "harvest-timeout-failed", "")
+	if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
+		ID: failed.ID, Status: "failed", Result: json.RawMessage(`{"status":"failed"}`),
+		LastError: "actor submission failed",
+	}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := db.ClaimPendingHarvests(ctx, "timeout-worker", time.Minute, 8)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("claims = %d err=%v", len(claims), err)
+	}
+	for _, claim := range claims {
+		ok, err := db.CompleteHarvest(ctx, claim, json.RawMessage(`{}`), true)
+		if err != nil || !ok {
+			t.Fatalf("complete %s ok=%v err=%v", claim.Request.ID, ok, err)
+		}
+	}
+	var completedError, failedError *string
+	if err := conn.QueryRow(ctx, `SELECT last_error FROM vela.agent_requests WHERE id=$1`, completed.ID).Scan(&completedError); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT last_error FROM vela.agent_requests WHERE id=$1`, failed.ID).Scan(&failedError); err != nil {
+		t.Fatal(err)
+	}
+	if completedError == nil || *completedError != "request harvest timed out" {
+		t.Fatalf("completed lastError = %v", completedError)
+	}
+	if failedError == nil || *failedError != "actor submission failed; request harvest timed out" {
+		t.Fatalf("failed lastError = %v, want the runtime reason preserved", failedError)
 	}
 }
 

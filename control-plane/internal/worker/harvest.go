@@ -43,7 +43,7 @@ type HarvestRequest struct {
 // HarvestStore is the persistence contract for the harvest worker.
 type HarvestStore interface {
 	ClaimPendingHarvests(context.Context, string, time.Duration, int) ([]domain.HarvestClaim, error)
-	CompleteHarvest(context.Context, domain.HarvestClaim, json.RawMessage) (bool, error)
+	CompleteHarvest(context.Context, domain.HarvestClaim, json.RawMessage, bool) (bool, error)
 }
 
 // Harvester claims staged requests, runs the configured steps in order, and
@@ -106,11 +106,13 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 	stepCtx, cancel := h.stepContext(ctx, claim)
 	defer cancel()
 	result := make(map[string]string, len(h.Steps))
+	timedOut := !claim.DeadlineAt.IsZero() && !time.Now().Before(claim.DeadlineAt)
 	for _, step := range h.Steps {
 		value := "unavailable"
 		if stepCtx.Err() == nil {
 			value = h.runStep(stepCtx, step, claim)
 		}
+		timedOut = timedOut || errors.Is(stepCtx.Err(), context.DeadlineExceeded)
 		result[step.Name()] = value
 		metrics.IncRequestHarvest(step.Name(), value)
 	}
@@ -121,7 +123,7 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 		h.logger().Error("encode request harvest result", "request_id", claim.Request.ID, "error", err)
 		return
 	}
-	settled, err := h.Store.CompleteHarvest(ctx, claim, harvest)
+	settled, err := h.Store.CompleteHarvest(ctx, claim, harvest, timedOut)
 	if err != nil {
 		h.logger().Error("complete request harvest", "request_id", claim.Request.ID, "error", err)
 		return

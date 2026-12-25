@@ -20,8 +20,9 @@ type harvestStoreStub struct {
 }
 
 type completedHarvest struct {
-	claim   domain.HarvestClaim
-	harvest map[string]string
+	claim    domain.HarvestClaim
+	harvest  map[string]string
+	timedOut bool
 }
 
 func (s *harvestStoreStub) ClaimPendingHarvests(_ context.Context, owner string, _ time.Duration, _ int) ([]domain.HarvestClaim, error) {
@@ -33,12 +34,12 @@ func (s *harvestStoreStub) ClaimPendingHarvests(_ context.Context, owner string,
 	return claims, nil
 }
 
-func (s *harvestStoreStub) CompleteHarvest(_ context.Context, claim domain.HarvestClaim, harvest json.RawMessage) (bool, error) {
+func (s *harvestStoreStub) CompleteHarvest(_ context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
 	var decoded map[string]string
 	if err := json.Unmarshal(harvest, &decoded); err != nil {
 		return false, err
 	}
-	s.completed = append(s.completed, completedHarvest{claim: claim, harvest: decoded})
+	s.completed = append(s.completed, completedHarvest{claim: claim, harvest: decoded, timedOut: timedOut})
 	return s.completeOK, nil
 }
 
@@ -102,6 +103,9 @@ func TestHarvesterRunsStepsInOrderAndStoresResults(t *testing.T) {
 	if got.claim.LeaseOwner != "harvester" {
 		t.Fatalf("lease owner = %q", got.claim.LeaseOwner)
 	}
+	if got.timedOut {
+		t.Fatal("fresh deadline reported a timeout")
+	}
 }
 
 func TestHarvesterDeadlineSkipsRemainingSteps(t *testing.T) {
@@ -119,6 +123,9 @@ func TestHarvesterDeadlineSkipsRemainingSteps(t *testing.T) {
 	if got := store.completed[0].harvest; got["toolCalls"] != "unavailable" || got["artifacts"] != "unavailable" {
 		t.Fatalf("harvest = %v", got)
 	}
+	if !store.completed[0].timedOut {
+		t.Fatal("expired deadline was not reported as a timeout")
+	}
 }
 
 func TestHarvesterDeadlineCancelsSlowStepAndSkipsTheRest(t *testing.T) {
@@ -135,6 +142,9 @@ func TestHarvesterDeadlineCancelsSlowStepAndSkipsTheRest(t *testing.T) {
 	}
 	if got := store.completed[0].harvest; got["toolCalls"] != "unavailable" || got["artifacts"] != "unavailable" {
 		t.Fatalf("harvest = %v", got)
+	}
+	if !store.completed[0].timedOut {
+		t.Fatal("deadline exceeded during a step was not reported as a timeout")
 	}
 }
 

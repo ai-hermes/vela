@@ -77,6 +77,9 @@ type HarvestClaim struct {
 	Settlement SettleRequestInput
 	DeadlineAt time.Time
 	LeaseOwner string
+	// LeaseExpiresAt fences completion against a reclaimed lease, including a
+	// reclaim by a worker configured with the same owner string.
+	LeaseExpiresAt time.Time
 }
 
 // ErrHarvestPending reports that another worker owns the staged settlement.

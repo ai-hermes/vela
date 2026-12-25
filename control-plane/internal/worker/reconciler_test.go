@@ -81,7 +81,7 @@ func (s *reconcileStoreStub) ClaimPendingHarvests(_ context.Context, owner strin
 	return claims, nil
 }
 
-func (s *reconcileStoreStub) CompleteHarvest(_ context.Context, _ domain.HarvestClaim, _ json.RawMessage) (bool, error) {
+func (s *reconcileStoreStub) CompleteHarvest(_ context.Context, _ domain.HarvestClaim, _ json.RawMessage, _ bool) (bool, error) {
 	return true, nil
 }
 
