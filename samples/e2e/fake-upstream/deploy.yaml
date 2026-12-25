@@ -1,0 +1,114 @@
+# Fake upstream (OAuth IdP + API) for the 5.4e obo-proxy lab e2e.
+#
+# Install in vela-runtime (same namespace as the other samples) so the egress
+# rule hostname `fake-upstream.vela-runtime.svc.cluster.local` resolves. Create
+# the script ConfigMap and the TLS secret BEFORE applying this manifest (see
+# samples/e2e/README.md §"Fake upstream"):
+#
+#   kubectl --context kind-substrate -n vela-runtime \
+#     create configmap fake-upstream-script --from-file=fake-upstream.py
+#   kubectl --context kind-substrate -n vela-runtime \
+#     create secret tls fake-upstream-tls --cert=tls.crt --key=tls.key
+#
+# The container runs the stdlib script (no third-party deps) on unprivileged
+# port 8443; the Service maps 443 -> 8443. The serving cert must be signed by
+# (or present in) the private CA published as the egress upstream CA
+# ClusterTrustBundle (vela.dev/egress-upstream), otherwise the gateway returns
+# 503 on CA verification failure - exactly what the CA hot-reload check probes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-upstream
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: fake-upstream
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fake-upstream
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fake-upstream
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fake-upstream
+          image: localhost:5001/vendor/python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/fake-upstream.py", "--port", "8443"]
+          env:
+            - name: FAKE_CLIENT_ID
+              value: fake-client
+            - name: FAKE_CLIENT_SECRET
+              value: fake-client-secret
+            # Short TTL: the gateway caches token-exchange results for the
+            # issued token's lifetime; the restriction-matrix probe waits for
+            # this cache to expire before asserting invalid_target/untouched.
+            - name: FAKE_TOKEN_TTL
+              value: "5"
+            - name: FAKE_TLS_CERT_FILE
+              value: /etc/fake-upstream/tls/tls.crt
+            - name: FAKE_TLS_KEY_FILE
+              value: /etc/fake-upstream/tls/tls.key
+          ports:
+            - name: https
+              containerPort: 8443
+          volumeMounts:
+            - name: script
+              mountPath: /app
+              readOnly: true
+            - name: tls
+              mountPath: /etc/fake-upstream/tls
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: script
+          configMap:
+            name: fake-upstream-script
+            defaultMode: 0444
+        - name: tls
+          secret:
+            secretName: fake-upstream-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-upstream
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: fake-upstream
+spec:
+  selector:
+    app.kubernetes.io/name: fake-upstream
+  ports:
+    - name: https
+      port: 443
+      targetPort: https

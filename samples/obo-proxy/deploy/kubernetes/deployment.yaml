@@ -17,11 +17,12 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: obo-proxy
-          image: ghcr.io/ai-hermes/vela/obo-proxy:latest
+          image: ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: https
@@ -78,7 +79,7 @@ spec:
         - name: tls
           secret:
             secretName: obo-proxy-tls
-            defaultMode: 0400
+            defaultMode: 0440
         - name: ca
           configMap:
             name: obo-proxy-ca

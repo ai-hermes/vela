@@ -1,0 +1,100 @@
+# Shared samples Postgres for the 5.4 reference samples (Memory MCP uses schema
+# `memory_mcp`, obo-proxy uses schema `obo`). Both services point their DSN at
+# this single database `samples`. Create the password Secret first (never commit
+# values):
+#
+#   kubectl --context kind-substrate -n vela-runtime create secret generic \
+#     samples-postgres-secret \
+#     --from-literal=POSTGRES_USER=vela \
+#     --from-literal=POSTGRES_PASSWORD='<pw>' \
+#     --from-literal=POSTGRES_DB=samples
+#
+# Server TLS is disabled here (lab-local, in-cluster DSN with sslmode=disable);
+# for a production-style deployment reuse the runtime `pg-tls` pattern from
+# runtime/deploy/substrate/postgres.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: samples-postgres
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: samples-postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: samples-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: samples-postgres
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: localhost:5001/vendor/postgres:18-alpine
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: samples-postgres-secret
+          ports:
+            - name: postgres
+              containerPort: 5432
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vela", "-d", "samples"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "vela", "-d", "samples"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: samples-postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: samples-postgres
+  namespace: vela-runtime
+  labels:
+    app.kubernetes.io/name: samples-postgres
+spec:
+  selector:
+    app.kubernetes.io/name: samples-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: samples-postgres-data
+  namespace: vela-runtime
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi

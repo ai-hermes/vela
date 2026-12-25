@@ -118,6 +118,9 @@ ate.dev egress credential injection 指南）：
 
 另外实测：`kubectl-ate proxy actor` 在实验室因 router 证书校验失败不可用，PoC 改为让 Actor 自行发起探测。
 
+实验跑法与 `egressRules` 片段、幂等脚本、假 OBO 上游与 runbook 见
+`samples/e2e/`（`README.md`、`run-lab-e2e.sh`、`egress-rules.json`）。
+
 ## 7. 实现拆分（每个 PR ≤ 500 行）
 
 | 子项 | 内容 |

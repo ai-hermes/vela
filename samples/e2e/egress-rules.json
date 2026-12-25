@@ -1,0 +1,43 @@
+[
+  {
+    "https": {
+      "hostnames": ["memory-mcp.vela-runtime.svc.cluster.local"],
+      "ports": { "numbers": [443] },
+      "effects": {
+        "replaceHeaders": [
+          {
+            "header": "Authorization",
+            "prefix": "Bearer ",
+            "actorJwt": {
+              "audiences": ["vela-memory"],
+              "expirationSeconds": 300
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "https": {
+      "hostnames": ["fake-upstream.vela-runtime.svc.cluster.local"],
+      "ports": { "numbers": [443] },
+      "effects": {
+        "replaceHeaders": [
+          {
+            "header": "Authorization",
+            "prefix": "Bearer ",
+            "tokenExchange": {
+              "tokenUrl": "https://obo-proxy.vela-runtime.svc.cluster.local/token",
+              "subjectActorJwt": {
+                "audiences": ["vela-obo"],
+                "expirationSeconds": 600
+              },
+              "audiences": ["provider:docs"],
+              "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token"
+            }
+          }
+        ]
+      }
+    }
+  }
+]
