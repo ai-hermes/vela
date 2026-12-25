@@ -120,6 +120,7 @@ type VelaAgentRequest struct {
 	Artifacts             []byte                  `json:"artifacts"`
 	CallbackEndpointID    uuid.NullUUID           `json:"callback_endpoint_id"`
 	CallbackURL           pgtype.Text             `json:"-"`
+	Harvest               []byte                  `json:"harvest"`
 }
 
 type VelaSubagentCallTree struct {

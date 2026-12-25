@@ -57,6 +57,10 @@ type Request struct {
 	// RuntimeState is the last applied runtime GET state (v2 §4.1), used by
 	// R1/R2 idle/reconcile decisions. Empty means unknown.
 	RuntimeState string `json:"-"`
+	// Harvest is the additive terminal-only result of request harvest
+	// (request-harvest.md §2.3), for example {"toolCalls":"complete"}. It is
+	// written in the settlement transaction, after every harvest step ran.
+	Harvest json.RawMessage `json:"-"`
 	// IssuedAt is the DB clock time captured with this request's reconciler
 	// candidate batch; it orders runtime observations (I4). Not persisted.
 	IssuedAt time.Time `json:"-"`

@@ -594,6 +594,9 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	if len(row.Artifacts) > 0 {
 		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
 	}
+	if len(row.Harvest) > 0 {
+		request.Harvest = append(json.RawMessage(nil), row.Harvest...)
+	}
 	if row.CallbackEndpointID.Valid {
 		value := row.CallbackEndpointID.UUID
 		request.CallbackEndpointID = &value

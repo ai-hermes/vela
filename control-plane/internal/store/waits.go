@@ -367,7 +367,7 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
-		if err := s.settleRequestTx(ctx, q, input); err != nil {
+		if err := s.settleRequestTx(ctx, q, input, nil); err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -377,7 +377,10 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 	})
 }
 
-func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+// settleRequestTx performs the single terminal transition. A non-nil harvest
+// is stored with the transition; a nil harvest still closes harvest bookkeeping
+// so a directly settled request can never be claimed by the harvest worker.
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput, harvest json.RawMessage) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
 	}
@@ -423,6 +426,9 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	if rows != 1 {
 		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	if _, err := q.SetRequestHarvest(ctx, db.SetRequestHarvestParams{ID: input.ID, Harvest: harvest}); err != nil {
+		return fmt.Errorf("close harvest for request %s: %w", input.ID, err)
 	}
 	requestRow, err := q.GetRequestByID(ctx, input.ID)
 	if err != nil {
@@ -608,7 +614,7 @@ func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bind
 	for _, id := range ids {
 		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}); err != nil {
+		}, nil); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++

@@ -1,0 +1,189 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/jackc/pgx/v5"
+)
+
+// StageRequestSettlement records a terminal runtime observation without
+// settling the request (request-harvest.md §2.1). The request stays admitted
+// and non-idle until the harvest worker runs every step and settles it.
+// A pending harvest is never restaged: a stale observation cannot extend the
+// deadline or clear another worker's lease.
+func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleRequestInput, timeout time.Duration) error {
+	if input.Status != "completed" && input.Status != "failed" {
+		return fmt.Errorf("invalid settle status %q", input.Status)
+	}
+	if timeout <= 0 {
+		return errors.New("harvest timeout must be positive")
+	}
+	pending, err := json.Marshal(input)
+	if err != nil {
+		return fmt.Errorf("encode pending settlement for request %s: %w", input.ID, err)
+	}
+	micros := timeout.Microseconds()
+	if micros <= 0 {
+		micros = 1
+	}
+	return retryOnDeadlock(ctx, func() error {
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin stage settlement transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("stage request %s: request not found", input.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("lock request %s for settlement staging: %w", input.ID, err)
+		}
+		if request.Status != "admitted" {
+			return fmt.Errorf("request %s cannot stage settlement from status %s", input.ID, request.Status)
+		}
+		rows, err := q.StageRequestSettlement(ctx, db.StageRequestSettlementParams{
+			ID: input.ID, PendingSettlement: pending, TimeoutMicros: micros,
+		})
+		if err != nil {
+			return fmt.Errorf("stage request %s settlement: %w", input.ID, err)
+		}
+		if rows != 1 {
+			locked, lockErr := q.LockHarvestClaim(ctx, input.ID)
+			if lockErr == nil && locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
+				return domain.ErrHarvestPending
+			}
+			return fmt.Errorf("request %s cannot stage settlement from status %s", input.ID, request.Status)
+		}
+		// D1c (tenant quotas) integration point: post terminal usage here,
+		// after the pending row exists and before this transaction commits,
+		// using the staging transaction's DB clock. The complete staged input
+		// (including Result) is available in `input` and in pending_settlement;
+		// do not settle the request in this hook.
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit stage request %s: %w", input.ID, err)
+		}
+		return nil
+	})
+}
+
+// ClaimPendingHarvests claims staged requests whose lease is free or expired.
+// FOR UPDATE SKIP LOCKED keeps replicas from harvesting the same request.
+func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease time.Duration, limit int) ([]domain.HarvestClaim, error) {
+	micros, err := leaseMicros(lease)
+	if err != nil {
+		return nil, err
+	}
+	if owner == "" {
+		owner = "harvester"
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	rows, err := s.queries.ClaimPendingHarvests(ctx, owner, micros, int32(limit))
+	if err != nil {
+		return nil, fmt.Errorf("claim pending harvests: %w", err)
+	}
+	claims := make([]domain.HarvestClaim, 0, len(rows))
+	for _, row := range rows {
+		var settlement domain.SettleRequestInput
+		if err := json.Unmarshal(row.PendingSettlement, &settlement); err != nil {
+			return nil, fmt.Errorf("decode pending settlement for request %s: %w", row.ID, err)
+		}
+		request := domain.Request{
+			ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID,
+			BindingID: row.BindingID, AggregateID: row.AggregateID,
+			HarnessID: row.HarnessID, RequestID: row.RequestID, Status: row.Status,
+		}
+		if row.ActorSubmissionID.Valid {
+			submissionID := row.ActorSubmissionID.Int64
+			request.ActorSubmissionID = &submissionID
+		}
+		claim := domain.HarvestClaim{Request: request, Settlement: settlement, LeaseOwner: owner}
+		if row.HarvestDeadlineAt.Valid {
+			claim.DeadlineAt = row.HarvestDeadlineAt.Time
+		}
+		claims = append(claims, claim)
+	}
+	return claims, nil
+}
+
+// CompleteHarvest settles a claimed request with its staged input and stores
+// the harvest result in the same transaction (request-harvest.md §2.1.3).
+// It is fenced by harvest_state and lease owner, so a worker whose lease
+// expired cannot settle over the new owner. The callback outbox row is written
+// by settleRequestTx after every step, preserving callback ordering (Q24-3).
+func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage) (bool, error) {
+	settled := false
+	err := retryOnDeadlock(ctx, func() error {
+		settled = false
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin harvest completion transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		locked, err := q.LockHarvestClaim(ctx, claim.Request.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lock harvest for request %s: %w", claim.Request.ID, err)
+		}
+		if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" ||
+			locked.HarvestLeaseOwner.String != claim.LeaseOwner {
+			return nil
+		}
+		var input domain.SettleRequestInput
+		if err := json.Unmarshal(locked.PendingSettlement, &input); err != nil {
+			return fmt.Errorf("decode pending settlement for request %s: %w", claim.Request.ID, err)
+		}
+		if err := s.settleRequestTx(ctx, q, input, harvest); err != nil {
+			return err
+		}
+		settled = true
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit harvest for request %s: %w", claim.Request.ID, err)
+		}
+		return nil
+	})
+	return settled, err
+}
+
+// SettleRequestWithHarvest settles a request that must bypass harvest (lost
+// Actor, unreachable runtime). It refuses to clear a live harvest lease: if a
+// worker already staged the request, that worker owns the terminal transition.
+func (s *Store) SettleRequestWithHarvest(ctx context.Context, input domain.SettleRequestInput, harvest json.RawMessage) error {
+	return retryOnDeadlock(ctx, func() error {
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin settle transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		locked, err := q.LockHarvestClaim(ctx, input.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("settle request %s: request not found", input.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("lock request %s for settle: %w", input.ID, err)
+		}
+		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
+			return domain.ErrHarvestPending
+		}
+		if err := s.settleRequestTx(ctx, q, input, harvest); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit settle request %s: %w", input.ID, err)
+		}
+		return nil
+	})
+}
