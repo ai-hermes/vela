@@ -1,6 +1,6 @@
 # Runtime adapter：OpenAI Agents SDK → Runtime Protocol v1
 
-状态：**Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity（显式 `VELA_HANDOFF_DEMO=1` 开启；默认单 agent 不声明） + §7.2 artifacts 校验/透传 + durable pending（默认关闭；显式开启后能力翻转并通过 TCK 组 3–5，组 8 artifacts 校验/透传子用例实际执行）已实现**
+状态：**Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity（显式 `VELA_HANDOFF_DEMO=1`） + §7.2 artifact 发布/内容端点（D3b） + durable pending 已实现**
 （`@openai/agents@0.24.0`；Phase 2 见 `feat/openai-adapter-phase2`，Phase 1 spike 见
 `spike/openai-agents-adapter`；v2 cancel 见 `docs/runtime-protocol-v2.md` §3 / PR #57，
 usage/config 见 §7 / PR #62，durable pending 见 `docs/runtime-durable-pending.md` §3 / §0.11）。
@@ -125,9 +125,9 @@ agent name（决策 E，不加 harness 前缀），`handoffFrom` 为来源 agent
 `/capabilities` 追加 `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，
 `input` 方法暴露，approval 门与 `call_agent` / `wait_for_event` 注册；TCK 组 3–5
 在这种模式下通过，组 8 的 artifacts 校验/透传子用例实际执行，组 6 按 `inputInjection` absent 校验其诚实拒绝。
-§7.2 artifacts 只做校验与透传（`/input kind:"result"` 严格校验未知字段并把引用交给模型；
-`call_agent` 参数宽容校验、丢弃额外条目字段；不持久化、不解析模型自由文本）；按已拍板 L，
-`features.artifacts` **始终不声明**，`GET /submissions/:id` 永不返回 `artifacts`。`inputInjection` **始终不声明（absent）**：SDK 0.24.0 的 `RunState.addInput` 只为「已恢复
+§7.2 的 `/input kind:"result"` 与 `call_agent` 引用继续只做校验/透传，子结果引用不聚合，模型自由文本不解析。
+D3b 另提供始终可用的 `publish_artifact`，声明 `features.artifacts:true`，`GET` 仅暴露本 submission
+显式发布的文件，并通过 §7.2.3 content 端点读取。`inputInjection` **始终不声明（absent）**：SDK 0.24.0 的 `RunState.addInput` 只为「已恢复
 的 RunState 在下一次模型调用前」暂存输入，不能在流式 busy run 中安全 steer，也没有 pi-durable
 式的 durable 排队队列；本 adapter 不伪造该能力，`kind:"message"` 在开启时返回 `400`
 （`message input is not supported`）。关闭/默认（`0|false|no|off`、空串/未设置或
@@ -137,9 +137,26 @@ agent name（决策 E，不加 harness 前缀），`handoffFrom` 为来源 agent
 
 `thinking` 声明为 `"live"` 仅表示 adapter 会透传 reasoning 流；是否有内容取决于模型。`suspend` 为 `true` 表示「空闲时才允许 park」（有 in-flight run 返回 409），不是「任意时刻可挂起」。`durableResume` 为 `true`：可以从 `RunState` checkpoint 恢复未完成的 run，但仅限有 checkpoint 的 turn/tool 边界，恢复失败则安全降级（见 §0.4），且工具副作用为 at-least-once。
 
+### 0.5.1 Artifact 发布（D3b，v2 §7.2）
+
+`publish_artifact` 始终注册，不依赖 durable pending。路径复用既有 workspace boundary，只接受 workspace 内的相对路径与普通文件。
+发布时由 D3a 的 `ArtifactStore` 流式复制到 `VELA_ARTIFACT_DIR`（默认 workspace 同级 `.vela-artifacts`），
+同时计算实际 `size` 与 `sha256`，源文件后续修改不影响内容。单文件、submission 总字节与 64 条限制均在复制前/中检查。
+
+Artifact metadata 保存在 `<conversation>/artifacts/<submissionId>.json`，与 `RunState` checkpoint 分离，避免终态 run 写入覆盖发布记录。
+稳定 artifact ID 由 `submissionId + toolCallId` 派生，replay 先查 retained tool result，再查 invocation metadata。
+因此复制后、metadata 提交前崩溃的重放会覆盖同一私有目标，metadata 提交后、tool history 提交前崩溃的重放返回原结果，均不增加重复记录。
+崩溃遗留的 `.tmp-*` 文件在下次提交或 replay 时清理。
+
+`GET /submissions/:id` 始终返回 `artifacts[]`，但只包含当前 submission 的发布记录。子调用经 `/input kind:"result"` 注回的引用不聚合。
+共享 runtime envelope 与 standalone server 均提供 §7.2.3 content 路由，返回测得的 media type、size、digest 与 `nosniff`。
+`cleanupArtifacts(submissionId)` 是幂等的 adapter 生命周期 seam，先删 metadata 再删当前 submission 的私有文件。当前 runtime 没有 submission-record 删除调用方或 TTL，未新增 HTTP 删除路由；未来删除 submission record 前必须调用该 seam。
+
+新增工具会改变 OpenAI Agents checkpoint 的工具集合。`publish_artifact` 不计入兼容用的 config digest payload，但恢复时仍完整比较 `toolNames`，因此旧 checkpoint 会按既有安全规则返回 `config_drift`，不会静默忽略工具集合变化。
+
 ### 0.6 完成 / 未完成 / 待验证
 
-**已完成（Phase 1 + Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity + §7.2 artifacts 校验/透传，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）、config 持久化回显与 §7.2 artifacts（仅在 durable pending 开启时生效的校验/透传：`/input kind:"result"` 严格校验并把引用交给模型，`call_agent` 宽容校验并丢弃额外条目字段；按决策 L，不声明 `features.artifacts`、`GET` 永不返回 `artifacts`、不持久化聚合、不解析模型自由文本；仅引用）。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑；当前 42 个用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
+**已完成（Phase 1 + Phase 2 + v2 cancel/usage/config + §5 handoff/agentIdentity + §7.2 artifacts，实测）**：`createOpenAIHarnessAdapter` 工厂；env→Provider 映射与校验；本地 `FileSession`（Phase 2 改为 adapter 自管历史，见 §0.4）；`read`/`write`/`edit`/`bash`（语义对齐 pi）；工具历史 + 分页；progress SSE；submit/status；`prepareSleep`/`wake`；capabilities；自包含 HTTP server + `VELA_API_TOKEN` 鉴权 + 409/501 映射。Phase 2 追加：存储抽象（`SessionStore`/`WorkspaceStore` + `StorageBackend`，见 §0.9）；写入 fsync + 原子 rename + per-path 锁；截断 JSONL 自愈、完整损坏行报错；跨进程重启读回 session/submissions/tools；`RunState` checkpoint + `wake` 恢复未完成 run + 安全降级；replay guard 去重；崩溃重放幂等；v2 cancel（协作式 `AbortController`，终态 `unanswered` + `reason:"aborted"`，关停/close 走 `shutdown`）；v2 final usage[]（旧 usage 对象读时归一化）、config 持久化回显与 §7.2 artifacts（D3b：`publish_artifact`、私有存储、本 submission 的 `GET artifacts[]` 与 content 端点；durable pending 开启时另做 `/input`/`call_agent` 引用校验与透传，子结果不聚合、模型自由文本不解析）。本地测试位于 `runtime/test/openai-agents-*.test.ts`（mock Chat Completions，无外网即可跑，含 D3b artifact 专项用例），v2 cancel 另有 `runtime/test/cancel.test.ts`。
 
 **已完成补充（handoff/agentIdentity，显式开关下实测）**：`VELA_HANDOFF_DEMO=1` 时启用固定 `vela → research → reviewer` 演示拓扑与 `handoff.ts`；`RunHandoffCallItem`/`RunHandoffOutputItem` → `kind:"handoff"` 记录（`agent`/`handoffFrom`/`parentCallId` 链、≤512 字 `instructionsSummary`）；目标 agent 的非嵌套工具记录与 progress `tools[]` 带 `agent` 且 `parentCallId:null`（决策 M）；`/tools` 分页与重启持久化；handoff 输出 checkpoint 边界与 durable pending 恢复；TCK 组 7 在 `VELA_HANDOFF_DEMO=1` 下通过。默认关闭时不声明这两项能力且只构造配置的单 agent。
 
@@ -272,7 +289,7 @@ stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-dur
 （`VELA_DURABLE_PENDING=1|true|yes|on` 或 `OpenAIAdapterOptions.durablePending: true`）才启用
 single-checkpoint pending 行为、暴露 `input`，并声明 `approvals:"live+decisions"` /
 `subagentCalls:true` / `eventWaits:true`（TCK 组 3–5 与组 8 artifacts 校验/透传子用例在
-此模式下通过；§7.2 artifacts 校验/透传随此开关生效，但不单独声明 `features.artifacts`）；
+此模式下通过；§7.2 引用校验/透传随此开关生效，`features.artifacts:true` 则独立于该开关）；
 `suspend:true` / `cancel:"cooperative"` / `runUsage:"final"` /
 `configRevision:"echo"` 始终不变。关闭/默认（`0|false|no|off`、空串/未设置或
 `durablePending: false`）保持之前的 v1 行为（只写 legacy `runs/<id>.state.json`，`open()` 不做
@@ -558,7 +575,7 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 | `handoff` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 演示拓扑 `vela → research → reviewer`；SDK handoff call/output → `kind:"handoff"` 记录 + handoff `parentCallId` 链 + 目标 `agent`；普通工具 `parentCallId:null`；live progress 与 `/tools` 均暴露；TCK 组 7 在开关开启态覆盖 |
 | `agentIdentity` | 显式 `VELA_HANDOFF_DEMO=1` 时 `"live+history"`；默认缺失 | 工具记录、handoff 记录与 progress `tools[]` 均带 `agent`（`id`/`name`/`handoffFrom`/≤512 字 `instructionsSummary`）；重启后保留；TCK 组 7 在开关开启态覆盖 |
 | `runUsage` | `"final"` | 终态 `GET /submissions/:id` 返回本 submission 按 model 聚合的 `usage[]`；未知可选字段省略 |
-| `artifacts` | 始终缺失（决策 L 暂缓） | 不声明能力位，`GET /submissions/:id` 永不返回 `artifacts`；仅在 `VELA_DURABLE_PENDING=1` 时做 §7.2 校验与透传：`/input kind:"result"` 严格校验（列表 ≤64、单条序列化 ≤2 KiB、uri 必填、未知字段 400）并把引用交给模型，`call_agent` 参数按 §4.5 schema 宽容校验（额外条目字段丢弃，不导致工具失败）；不持久化聚合，不解析模型自由文本 |
+| `artifacts` | `true`（D3b） | 始终注册 `publish_artifact`；文件复制到 runtime 私有目录并计算 size/sha256；`GET` 只返回本 submission 显式发布的引用，§7.2.3 返回原始字节与 Digest/Repr-Digest。`/input`/`call_agent` 子结果引用不聚合，模型自由文本不解析 |
 | `configRevision` | `"echo"` | `POST /submissions` 的 `config` 引用持久化并在 `GET /submissions/:id` 回显，不校验 digest |
 | `approvals` | 开启时 `"live+decisions"`；关闭时缺失 | 仅当显式开启 `VELA_DURABLE_PENDING=1|true|yes|on`（或 `durablePending: true`）；默认关闭时省略 |
 | `subagentCalls` | 开启时 `true`；关闭时缺失 | 同上；`call_agent` 工具仅开启时注册 |
@@ -567,8 +584,8 @@ lease/`prepare-sleep`/镜像部署，且 Substrate 已有 per-Actor 进程边界
 **仅显式开启时声明（TCK 组 3–5 通过）**：`approvals:"live+decisions"` / `subagentCalls:true` /
 `eventWaits:true`；默认关闭或显式关闭 `VELA_DURABLE_PENDING` 时省略。**仅显式开启
 `VELA_HANDOFF_DEMO=1` 时声明（TCK 组 7 在该模式下通过）**：`handoff:"live+history"`、
-`agentIdentity:"live+history"`；默认单 agent 时省略。**总是缺失**（不声明）：
-`artifacts`（决策 L 暂缓；组 8 artifacts 校验/透传子用例实际执行但不断言能力位）、
+`agentIdentity:"live+history"`；默认单 agent 时省略。`features.artifacts:true` 由 D3b 的发布、GET 与
+content 路径实测支撑。**总是缺失**（不声明）：
 `inputInjection`（SDK 0.24.0 无原生命中排队语义，`RunState.addInput` 仅适用于恢复态；未实现即
 不声明，TCK 组 6 验证其诚实降级与 `400`/`501` 拒绝）、hosted tool 内部细节、嵌套调用、
 mid-model-call 的确定性 checkpoint、exactly-once 副作用。
