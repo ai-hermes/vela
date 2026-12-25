@@ -11,6 +11,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
+	"github.com/ai-hermes/vela/control-plane/internal/toolsnapshot"
 )
 
 type Config struct {
@@ -44,6 +45,9 @@ type Config struct {
 	// Request harvest (request-harvest.md §2.4).
 	HarvestTimeout     time.Duration
 	HarvestConcurrency int
+	// Tool-call snapshot limits (request-harvest.md §3.3).
+	ToolSnapshotMaxRecords int
+	ToolSnapshotMaxBytes   int64
 	// Projected Pod identity credential bundle presented to the Substrate
 	// router, and the Service DNS trust bundle that signs its serving
 	// certificate. Both rotate; the client re-reads them per handshake.
@@ -234,6 +238,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.HarvestConcurrency, err = positiveInt("CONTROL_HARVEST_CONCURRENCY", 8)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ToolSnapshotMaxRecords, err = positiveInt("CONTROL_TOOL_SNAPSHOT_MAX_RECORDS", toolsnapshot.DefaultMaxRecords)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ToolSnapshotMaxBytes, err = positiveInt64("CONTROL_TOOL_SNAPSHOT_MAX_BYTES", toolsnapshot.DefaultMaxBytes)
 	if err != nil {
 		return Config{}, err
 	}
