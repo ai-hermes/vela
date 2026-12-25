@@ -119,6 +119,11 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
 export interface BuildCapabilitiesOptions {
   /** Set true only for an adapter running with durable pending enabled (TCK groups 3–6). */
   durablePending?: boolean;
+  /**
+   * v2 §4.1–4.3 / `docs/agent-artifacts.md` §4: the adapter implements `publish_artifact`, the
+   * `GET` artifacts list and the content endpoint. Declaring it without all three is a lie.
+   */
+  artifacts?: boolean;
 }
 
 export function buildCapabilities(
@@ -134,6 +139,10 @@ export function buildCapabilities(
     features.subagentCalls = true;
     features.eventWaits = true;
     features.inputInjection = "steer+followUp";
+  }
+  if (options.artifacts === true) {
+    // D3a: measured `publish_artifact` + `GET` artifacts + content route (§4.1–4.3).
+    features.artifacts = true;
   }
   return {
     protocolVersion: PROTOCOL_VERSION,

@@ -9,6 +9,7 @@ import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTi
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
 import { createPendingExtension } from "./pending.js";
+import { normalizeToolPathInput } from "./tool-path.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { assertWithinWorkspace } from "./workspace-boundary.js";
 
@@ -30,17 +31,6 @@ export const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 export function hardenBashExecution(execution: BashExecution): void {
   execution.env = sanitizedShellEnv();
   execution.inheritEnv = false;
-}
-
-/**
- * pi-durable's `normalizeToolPath`: unicode spaces collapse to a plain space and a leading `@` is
- * stripped. The boundary check must see the same path the tool will, or `@/etc/passwd` would be
- * checked as `<cwd>/@/etc/passwd` and then read as `/etc/passwd` by the base tool.
- */
-const TOOL_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-function normalizeToolPathInput(path: string): string {
-  const normalized = path.replace(TOOL_UNICODE_SPACES, " ");
-  return normalized.startsWith("@") ? normalized.slice(1) : normalized;
 }
 
 /**

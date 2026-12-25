@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  ArtifactPublishError,
+  ArtifactStore,
+  inferMediaType,
+  validateArtifactName,
+  validateMediaType,
+} from "../src/artifact-store.js";
+
+function digest(bytes: Buffer): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+test("publish copies bytes, hashes the copy and stores it read-only", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-store-"));
+  try {
+    const workspace = join(root, "workspace");
+    const artifacts = join(root, "artifacts");
+    await mkdir(workspace, { recursive: true });
+    const source = join(workspace, "report.txt");
+    const bytes = Buffer.from("hello artifact\n", "utf8");
+    await writeFile(source, bytes);
+
+    const store = new ArtifactStore(artifacts);
+    const published = await store.publish({
+      submissionId: 7,
+      artifactId: "art_abc",
+      sourcePath: source,
+      maxBytes: 1024,
+    });
+    assert.equal(published.size, bytes.length);
+    assert.equal(published.digest, digest(bytes));
+    assert.equal(published.file, "7/art_abc");
+    assert.deepEqual(await readFile(join(artifacts, "7", "art_abc")), bytes);
+
+    const opened = await store.open(published.file);
+    assert.ok(opened);
+    assert.equal(opened.size, bytes.length);
+    const chunks: Buffer[] = [];
+    for await (const chunk of opened.stream) chunks.push(Buffer.from(chunk));
+    assert.deepEqual(Buffer.concat(chunks), bytes);
+
+    // A later workspace change never reaches the private copy.
+    await writeFile(source, "changed");
+    assert.deepEqual(await readFile(join(artifacts, "7", "art_abc")), bytes);
+
+    await store.removeSubmission(7);
+    assert.deepEqual(await readdir(artifacts), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("publish enforces the byte limit and leaves no file behind", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-limit-"));
+  try {
+    const source = join(root, "big.bin");
+    await writeFile(source, Buffer.alloc(64, 1));
+    const store = new ArtifactStore(join(root, "artifacts"));
+    await assert.rejects(
+      store.publish({ submissionId: 1, artifactId: "art_big", sourcePath: source, maxBytes: 32 }),
+      (error: unknown) => error instanceof ArtifactPublishError
+        && error.code === "artifact_too_large",
+    );
+    assert.deepEqual(await readdir(join(store.root, "1")), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("publish rejects directories and open rejects malformed locations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-shape-"));
+  try {
+    const dir = join(root, "dir");
+    await mkdir(dir);
+    const store = new ArtifactStore(join(root, "artifacts"));
+    await assert.rejects(
+      store.publish({ submissionId: 1, artifactId: "art_dir", sourcePath: dir, maxBytes: 10 }),
+      (error: unknown) => error instanceof ArtifactPublishError
+        && error.code === "not_a_regular_file",
+    );
+    await assert.rejects(store.open("../outside"), /invalid private artifact location/);
+    assert.equal(await store.open("1/art_missing"), undefined);
+    await assert.rejects(
+      store.publish({ submissionId: 1, artifactId: "bad/id", sourcePath: dir, maxBytes: 10 }),
+      /artifact id must match/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("media type inference and metadata validation are defensive", () => {
+  assert.equal(inferMediaType("report.txt"), "text/plain");
+  assert.equal(inferMediaType("a.b.PDF"), "application/pdf");
+  assert.equal(inferMediaType("noext"), "application/octet-stream");
+  assert.equal(inferMediaType("trailing."), "application/octet-stream");
+
+  assert.equal(validateArtifactName("report.pdf"), "report.pdf");
+  for (const bad of ["", "a/b", "a\u0000b", "x".repeat(256)]) {
+    assert.throws(() => validateArtifactName(bad), /artifact name/);
+  }
+  assert.equal(validateMediaType("application/pdf"), "application/pdf");
+  for (const bad of ["", "text", "text/plain; charset=utf-8", "a/b\r\nx: y", "a/b c"]) {
+    assert.throws(() => validateMediaType(bad), /mediaType/);
+  }
+});
