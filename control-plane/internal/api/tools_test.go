@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -18,8 +19,16 @@ import (
 
 type fakeToolStore struct {
 	RequestStore
-	request domain.Request
-	getErr  error
+	request           domain.Request
+	getErr            error
+	agent             domain.Agent
+	aggregate         domain.AggregateBinding
+	harvestState      string
+	snapshot          domain.ToolSnapshot
+	snapshotExists    bool
+	snapshotErr       error
+	toolCalls         []actor.ToolCallRecord
+	recordsGeneration int64
 }
 
 func (s fakeToolStore) Authenticate(context.Context, string) (string, error) {
@@ -34,6 +43,39 @@ func (s fakeToolStore) GetRequest(_ context.Context, tenantID string, id uuid.UU
 		return domain.Request{}, pgx.ErrNoRows
 	}
 	return s.request, nil
+}
+
+func (s fakeToolStore) GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error) {
+	return s.agent, nil
+}
+
+func (s fakeToolStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
+	return s.aggregate, nil
+}
+
+func (s fakeToolStore) GetRequestHarvestState(context.Context, uuid.UUID) (string, error) {
+	return s.harvestState, nil
+}
+
+func (s fakeToolStore) GetRequestToolSnapshot(context.Context, uuid.UUID) (domain.ToolSnapshot, bool, error) {
+	if s.snapshotErr != nil {
+		return domain.ToolSnapshot{}, false, s.snapshotErr
+	}
+	return s.snapshot, s.snapshotExists, nil
+}
+
+func (s fakeToolStore) ListRequestToolCalls(_ context.Context, _ uuid.UUID, generation int64, after, limit int) ([]actor.ToolCallRecord, error) {
+	if s.recordsGeneration != 0 && s.recordsGeneration != generation {
+		return nil, nil
+	}
+	if after >= len(s.toolCalls) {
+		return nil, nil
+	}
+	end := after + limit
+	if end > len(s.toolCalls) {
+		end = len(s.toolCalls)
+	}
+	return s.toolCalls[after:end], nil
 }
 
 type fakeToolRuntime struct {
@@ -191,13 +233,19 @@ func TestRequestToolsSuccessPassthrough(t *testing.T) {
 	}}
 	server := newToolServer(t, fakeToolStore{request: request}, fakeToolResolver{runtime: runtime}, nil, "")
 
-	res := doToolRequest(t, server, request, "?limit=1&cursor=in-cursor", bearerTenant)
+	wrapped, err := encodeToolCursor(toolCursor{Source: toolCursorLive, Runtime: "in-cursor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := doToolRequest(t, server, request, "?limit=1&cursor="+url.QueryEscape(wrapped), bearerTenant)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	var body struct {
 		Tools      []actor.ToolCallRecord `json:"tools"`
 		NextCursor *string                `json:"nextCursor"`
+		Source     string                 `json:"source"`
+		Truncated  bool                   `json:"truncated"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		t.Fatal(err)
@@ -211,8 +259,18 @@ func TestRequestToolsSuccessPassthrough(t *testing.T) {
 	if string(body.Tools[0].Output) != `[{"type":"text","text":"contents"}]` {
 		t.Fatalf("output not forwarded verbatim: %s", body.Tools[0].Output)
 	}
-	if body.NextCursor == nil || *body.NextCursor != next {
-		t.Fatalf("nextCursor = %v, want %q", body.NextCursor, next)
+	if body.NextCursor == nil {
+		t.Fatal("nextCursor = nil, want wrapped runtime cursor")
+	}
+	pageCursor, err := decodeToolCursor(*body.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageCursor.Source != toolCursorLive || pageCursor.Runtime != next {
+		t.Fatalf("nextCursor = %#v, want live runtime cursor %q", pageCursor, next)
+	}
+	if body.Source != toolCursorLive || body.Truncated {
+		t.Fatalf("source=%q truncated=%v, want live and not truncated", body.Source, body.Truncated)
 	}
 	if !runtime.called || runtime.submissionID != 41 || runtime.limit != 1 || runtime.cursor != "in-cursor" {
 		t.Fatalf("runtime call = called:%v id:%d limit:%d cursor:%q", runtime.called, runtime.submissionID, runtime.limit, runtime.cursor)
@@ -284,7 +342,7 @@ func TestRequestToolsNotDispatched(t *testing.T) {
 		t.Fatalf("status = %d, want 200", res.StatusCode)
 	}
 	raw, _ := readAll(t, res)
-	if raw != `{"nextCursor":null,"tools":[]}` {
+	if raw != `{"tools":[],"nextCursor":null,"source":"live","truncated":false}` {
 		t.Fatalf("body = %s", raw)
 	}
 }
@@ -342,7 +400,7 @@ func TestRequestToolsEmptyRuntimePageIsArray(t *testing.T) {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	raw, _ := readAll(t, res)
-	if raw != `{"nextCursor":null,"tools":[]}` {
+	if raw != `{"tools":[],"nextCursor":null,"source":"live","truncated":false}` {
 		t.Fatalf("body = %s", raw)
 	}
 }

@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/gin-gonic/gin"
 )
 
@@ -14,10 +16,23 @@ const (
 	maxToolLimit     = 200
 )
 
-// getRequestTools proxies one page of the runtime's tool-call history for a
-// request (Runtime Protocol v1). The control plane owns only the request
-// lookup, auth, and limit validation; cursor and records are forwarded
-// verbatim. This endpoint reads no database table and adds no migration.
+var errToolHistoryBindingMismatch = errors.New("request is pinned to an inactive binding")
+
+// toolHistoryResponse is the additive v1 response shape. Source tells the
+// client whether the page came from the live Actor or from a control-plane
+// snapshot; Truncated reports whether the snapshot itself was cut short.
+type toolHistoryResponse struct {
+	Tools      []actor.ToolCallRecord `json:"tools"`
+	NextCursor *string                `json:"nextCursor"`
+	Source     string                 `json:"source"`
+	Truncated  bool                   `json:"truncated"`
+}
+
+// getRequestTools serves tool-call history without ever waking a suspended
+// Actor. Terminal requests read the final snapshot; suspending/suspended
+// requests read the suspend snapshot; active/shared and harvest-pending
+// requests proxy the live runtime. A cursor that was issued for another
+// source or an older snapshot generation is rejected with 400.
 func (a API) getRequestTools(c *gin.Context) {
 	id, ok := requestUUID(c)
 	if !ok {
@@ -32,7 +47,11 @@ func (a API) getRequestTools(c *gin.Context) {
 		}
 		limit = value
 	}
-	cursor := c.Query("cursor")
+	cursor, err := decodeToolCursor(c.Query("cursor"))
+	if err != nil {
+		a.writeToolCursorError(c)
+		return
+	}
 
 	request, err := a.Store.GetRequest(c.Request.Context(), tenant(c), id)
 	if !writeRequestError(c, err) {
@@ -41,23 +60,104 @@ func (a API) getRequestTools(c *gin.Context) {
 	// The request exists but has not been dispatched to an Actor yet: there is
 	// no submission to ask, which is an empty page rather than an error.
 	if request.ActorSubmissionID == nil {
-		c.JSON(http.StatusOK, gin.H{"tools": []actor.ToolCallRecord{}, "nextCursor": nil})
+		if cursor.Source != "" {
+			a.writeToolCursorError(c)
+			return
+		}
+		c.JSON(http.StatusOK, toolHistoryResponse{
+			Tools: []actor.ToolCallRecord{}, Source: toolCursorLive,
+		})
 		return
 	}
+	terminal := request.Status == "completed" || request.Status == "failed"
+	if terminal {
+		a.serveSnapshotTools(c, request, cursor, limit, true)
+		return
+	}
+	// Harvest keeps the request admitted and the Actor awake, so it is served
+	// live even though the terminal transition has not committed yet.
+	if request.Status == "admitted" {
+		harvestState, stateErr := a.Store.GetRequestHarvestState(c.Request.Context(), request.ID)
+		if stateErr != nil {
+			a.logger().Warn("read harvest state for tool history",
+				"request_id", request.ID, "error", stateErr)
+			a.writeToolUnavailable(c)
+			return
+		}
+		if harvestState == "pending" {
+			a.serveLiveTools(c, request, cursor, limit)
+			return
+		}
+	}
+	shared, state, err := a.toolHistoryAggregateState(c.Request.Context(), request)
+	if err != nil {
+		if !errors.Is(err, errToolHistoryBindingMismatch) {
+			a.logger().Warn("resolve aggregate for tool history",
+				"request_id", request.ID, "error", err)
+		}
+		a.writeToolUnavailable(c)
+		return
+	}
+	if shared || state == "active" {
+		a.serveLiveTools(c, request, cursor, limit)
+		return
+	}
+	if state == "suspending" || state == "suspended" {
+		a.serveSnapshotTools(c, request, cursor, limit, false)
+		return
+	}
+	a.writeToolUnavailable(c)
+}
+
+// toolHistoryAggregateState reports whether the request belongs to a shared
+// Agent and, for dedicated Agents, the current aggregate state. A dedicated
+// request whose pinned binding is no longer the active binding cannot be
+// forwarded safely.
+func (a API) toolHistoryAggregateState(ctx context.Context, request domain.Request) (bool, string, error) {
+	agent, err := a.Store.GetAgent(ctx, request.TenantID, request.AgentID)
+	if err != nil {
+		return false, "", err
+	}
+	if agent.IsolationPolicy != "dedicated" {
+		return true, "", nil
+	}
+	if request.AggregateID == "" {
+		return false, "", errors.New("dedicated request has no aggregate id")
+	}
+	aggregate, err := a.Store.GetAggregateBindingView(ctx, request.TenantID, request.AgentID, request.AggregateID)
+	if err != nil {
+		return false, "", err
+	}
+	if aggregate.State == "active" &&
+		(aggregate.BindingID == nil || *aggregate.BindingID != request.BindingID) {
+		return false, "", errToolHistoryBindingMismatch
+	}
+	return false, aggregate.State, nil
+}
+
+func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int) {
+	if cursor.Source != "" && cursor.Source != toolCursorLive {
+		a.writeToolCursorError(c)
+		return
+	}
+	runtimeCursor := ""
+	if cursor.Source == toolCursorLive {
+		runtimeCursor = cursor.Runtime
+	}
 	if a.Resolver == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+		a.writeToolUnavailable(c)
 		return
 	}
 	runtime, err := a.Resolver.Resolve(c.Request.Context(), request)
 	if err != nil {
 		a.logger().Warn("resolve actor for tool history",
 			"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+		a.writeToolUnavailable(c)
 		return
 	}
-	// Ready wakes/verifies the Actor through the pinned binding, matching the
-	// router semantics used elsewhere; a failed wakeup is unavailable, not an
-	// internal error.
+	// Ready performs the pinned identity/harness health check. This branch is
+	// reached only while the aggregate is active/shared or harvest is pending,
+	// so the Actor is already awake; no resume path is invoked.
 	if err := runtime.Ready(c.Request.Context()); err != nil {
 		if errors.Is(err, actor.ErrHarnessConflict) {
 			a.logger().Warn("actor harness mismatch for tool history",
@@ -67,21 +167,18 @@ func (a API) getRequestTools(c *gin.Context) {
 		}
 		a.logger().Warn("actor not ready for tool history",
 			"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+		a.writeToolUnavailable(c)
 		return
 	}
 	toolRuntime, ok := runtime.(actor.ToolCallRuntime)
 	if !ok {
 		a.logger().Warn("actor runtime does not expose tool history",
 			"request_id", request.ID, "submission_id", *request.ActorSubmissionID)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+		a.writeToolUnavailable(c)
 		return
 	}
-	page, err := toolRuntime.ToolCalls(c.Request.Context(), *request.ActorSubmissionID, limit, cursor)
+	page, err := toolRuntime.ToolCalls(c.Request.Context(), *request.ActorSubmissionID, limit, runtimeCursor)
 	if err != nil {
-		// A runtime 404 means the Actor no longer knows this submission
-		// (lost/retired/rebuilt). The tenant request still exists, so this is
-		// unavailable history rather than a 404 on the request itself.
 		if errors.Is(err, actor.ErrToolHistoryNotFound) {
 			a.logger().Warn("actor does not know submission for tool history",
 				"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
@@ -89,12 +186,99 @@ func (a API) getRequestTools(c *gin.Context) {
 			a.logger().Warn("tool history call failed",
 				"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
 		}
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+		a.writeToolUnavailable(c)
 		return
+	}
+	var next *string
+	if page.NextCursor != nil && *page.NextCursor != "" {
+		wrapped, err := encodeToolCursor(toolCursor{Source: toolCursorLive, Runtime: *page.NextCursor})
+		if err != nil {
+			a.logger().Error("encode tool history cursor", "request_id", request.ID, "error", err)
+			a.writeToolUnavailable(c)
+			return
+		}
+		next = &wrapped
 	}
 	tools := page.Tools
 	if tools == nil {
 		tools = []actor.ToolCallRecord{}
 	}
-	c.JSON(http.StatusOK, gin.H{"tools": tools, "nextCursor": page.NextCursor})
+	c.JSON(http.StatusOK, toolHistoryResponse{
+		Tools: tools, NextCursor: next, Source: toolCursorLive,
+	})
+}
+
+func (a API) serveSnapshotTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int, terminal bool) {
+	snapshot, exists, err := a.Store.GetRequestToolSnapshot(c.Request.Context(), request.ID)
+	if err != nil {
+		a.logger().Warn("read tool snapshot", "request_id", request.ID, "error", err)
+		a.writeToolUnavailable(c)
+		return
+	}
+	if !exists || snapshot.State != domain.ToolSnapshotStateOK {
+		a.writeToolUnavailable(c)
+		return
+	}
+	// A final snapshot is authoritative for any request that has one. A
+	// terminal request with only a suspend snapshot (or none) is historical
+	// and unavailable; it must not wake the Actor.
+	if snapshot.Kind != domain.ToolSnapshotFinal {
+		if terminal || snapshot.Kind != domain.ToolSnapshotSuspend {
+			a.writeToolUnavailable(c)
+			return
+		}
+	}
+	next := 0
+	if cursor.Source != "" {
+		if cursor.Source != toolCursorSnapshot || cursor.Generation != snapshot.Generation {
+			a.writeToolCursorError(c)
+			return
+		}
+		next = cursor.Next
+		if next > snapshot.RecordCount {
+			a.writeToolCursorError(c)
+			return
+		}
+	}
+	// The generation predicate keeps this page on the metadata row read
+	// above even if a suspend snapshot is replaced before the record query.
+	records, err := a.Store.ListRequestToolCalls(c.Request.Context(), request.ID, snapshot.Generation, next, limit+1)
+	if err != nil {
+		a.logger().Warn("read tool snapshot records", "request_id", request.ID, "error", err)
+		a.writeToolUnavailable(c)
+		return
+	}
+	if len(records) == 0 && next < snapshot.RecordCount {
+		// The generation disappeared between the metadata and record reads.
+		a.writeToolCursorError(c)
+		return
+	}
+	var nextCursor *string
+	if len(records) > limit {
+		records = records[:limit]
+		wrapped, err := encodeToolCursor(toolCursor{
+			Source: toolCursorSnapshot, Generation: snapshot.Generation, Next: next + limit,
+		})
+		if err != nil {
+			a.logger().Error("encode tool snapshot cursor", "request_id", request.ID, "error", err)
+			a.writeToolUnavailable(c)
+			return
+		}
+		nextCursor = &wrapped
+	}
+	if records == nil {
+		records = []actor.ToolCallRecord{}
+	}
+	c.JSON(http.StatusOK, toolHistoryResponse{
+		Tools: records, NextCursor: nextCursor,
+		Source: toolCursorSnapshot, Truncated: snapshot.Truncated,
+	})
+}
+
+func (a API) writeToolUnavailable(c *gin.Context) {
+	c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tool history is unavailable"})
+}
+
+func (a API) writeToolCursorError(c *gin.Context) {
+	c.JSON(http.StatusBadRequest, gin.H{"error": "invalid cursor"})
 }
