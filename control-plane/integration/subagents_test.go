@@ -769,6 +769,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	runCtx, stopReconciler := context.WithCancel(ctx)
 	defer stopReconciler()
 	go func() { _ = reconciler.Run(runCtx) }()
+	go (&worker.Harvester{Store: db, Resolver: fixedResolver{runtime}, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
 	eventually(t, 3*time.Second, func() bool {
 		current, err := db.GetRequestByID(ctx, parent.ID)
 		return err == nil && current.Status == "completed"

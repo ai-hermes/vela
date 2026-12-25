@@ -180,6 +180,9 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
+		// D2a ships an empty harvest pipeline. D2b appends the tool-call
+		// snapshot step and D3c appends artifact import.
+		harvestSteps := []worker.HarvestStep{}
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,
@@ -188,8 +191,17 @@ func main() {
 			PrepareTimeout:       cfg.SuspendPrepareTimeout,
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
-		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
+		reconciler := &worker.Reconciler{
+			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,
+			HarvestTimeout: cfg.HarvestTimeout, HarvestSteps: harvestSteps,
+		}
 		run("reconciler", reconciler.Run)
+		harvester := &worker.Harvester{
+			Store: db, Resolver: resolver, Steps: harvestSteps,
+			Interval: cfg.ReconcileInterval, Concurrency: cfg.HarvestConcurrency,
+			Timeout: cfg.HarvestTimeout, Owner: cfg.ConsumerName, Logger: logger,
+		}
+		run("request-harvester", harvester.Run)
 		handlers := worker.NewResolutionHandlers(db, resolver, provisioner, logger)
 		deliverer := &worker.WaitDeliverer{
 			Store: db, Handlers: handlers, Logger: logger,

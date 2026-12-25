@@ -41,6 +41,9 @@ type Config struct {
 	DispatchMaxAttempts int
 	DispatchRetryBase   time.Duration
 	DispatchRetryMax    time.Duration
+	// Request harvest (request-harvest.md §2.4).
+	HarvestTimeout     time.Duration
+	HarvestConcurrency int
 	// Projected Pod identity credential bundle presented to the Substrate
 	// router, and the Service DNS trust bundle that signs its serving
 	// certificate. Both rotate; the client re-reads them per handshake.
@@ -155,6 +158,7 @@ func Load() (Config, error) {
 		ReconcileInterval:          duration("CONTROL_RECONCILE_INTERVAL", time.Second),
 		PendingMinIdle:             duration("CONTROL_PENDING_MIN_IDLE", 15*time.Second),
 		ActorRequestTimeout:        duration("CONTROL_ACTOR_TIMEOUT", 12*time.Second),
+		HarvestTimeout:             duration("CONTROL_HARVEST_TIMEOUT", 120*time.Second),
 		DispatchMaxAttempts:        5,
 		DispatchRetryBase:          duration("CONTROL_DISPATCH_RETRY_BASE", 2*time.Second),
 		DispatchRetryMax:           duration("CONTROL_DISPATCH_RETRY_MAX", time.Minute),
@@ -226,6 +230,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.DatabaseMaxConns, err = positiveInt("CONTROL_DB_MAX_CONNS", 16)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.HarvestConcurrency, err = positiveInt("CONTROL_HARVEST_CONCURRENCY", 8)
 	if err != nil {
 		return Config{}, err
 	}
