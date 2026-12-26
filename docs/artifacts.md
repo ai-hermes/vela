@@ -163,7 +163,9 @@ reject pending/expired artifacts.
   and returns the `uploaded` artifact instead of deleting the object. If the
   compensating delete itself fails, the error is returned, the row remains
   `pending` (still tracking its `storage_key`) and a retry atomically replaces
-  the final path; delete also removes it. No final object is left untracked.
+  the final path; delete also removes it. Ordinary failures leave the object
+  tracked. A process crash after finalize but before commit or compensation can
+  leave an unreferenced final blob, as described in §3.
 - One-shot: only one concurrent upload can transition the artifact; the winner
   returns `200 {"artifact":{...},"ref":{...}}`, other concurrent/replayed
   attempts return `409` (or `401` if the token itself expired).
@@ -224,10 +226,11 @@ reject pending/expired artifacts.
   removes the stored object, then finalizes the row `deleted` with `deletedAt`.
   It is idempotent (`204` if already deleting/deleted); unknown/cross-tenant is
   `404`. If object removal fails, the row remains `deleting` and periodic
-  maintenance retries deletion, so bytes are never orphaned; the row is not
+  maintenance retries deletion, so failed deletes keep bytes tracked; the row is not
   reported as `deleted` until the object is gone (or confirmed absent). Failed
-  upload commits compensate/delete the finalized object (see §1.2), so no
-  orphan blob remains on that path either. Deleted metadata rows are retained
+  upload commits compensate/delete the finalized object (see §1.2). Ordinary
+  failures leave no untracked blob, while the process-crash window in §1.2
+  still applies. Deleted metadata rows are retained
   for auditability and excluded from reads/lists; an optional future GC may
   purge them.
 
