@@ -31,13 +31,26 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
    的输入），并置 `harvest_state='pending'`、`harvest_deadline_at = now() + CONTROL_HARVEST_TIMEOUT`。
    请求仍是 `admitted`；
 2. 收尾 worker 以租约认领 `harvest_state='pending'` 的请求（`FOR UPDATE SKIP LOCKED`，
-   `harvest_lease_owner/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
+   `harvest_lease_owner/harvest_claim_token/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
 3. 全部步骤结束（成功、部分失败或超过 `harvest_deadline_at`）后，以 `pending_settlement` 调用
    `SettleRequest`，同一事务写入 `harvest_state='done'` 与收尾结果（§2.3）。回调 outbox
    （`request.completed`/`request.failed`）照旧在结算事务内写入，因此**回调一定在收尾之后**（Q24-3）。
 
 取消、Actor 丢失等由控制面直接判定失败的路径：若 Actor 仍可达则同样走收尾，否则跳过收尾直接结算，
 收尾结果记为 `unavailable`。
+
+认领时若 `pending_settlement` 无法解码，或其 `id` 与请求不符、`status` 不是 `completed`/`failed`，
+worker 不执行收尾步骤，而是在新事务中重新锁定该行并校验仍持有同一租约（`harvest_state='pending'`、
+`harvest_claim_token`、owner 与到期时间均未变），随后直接结算为 `failed`：
+`result = {"status":"actor_failed","reason":"harvest_corrupt"}`、`lastError = "harvest_corrupt"`，
+每个收尾步骤记为 `unavailable`（Q7 `wait_delivery_failed` 覆盖仍优先），回调与父 wait 回传照常在该结算事务内完成。租约已变化时不做任何事；
+结算本身失败时保留租约作为退避，到期后由下一次认领重试，避免损坏行在 `LIMIT` 认领下饿死正常行。
+
+终态观测与休眠竞争时，休眠可能先取得 aggregate 栅栏。此时 `pending_settlement` 尚未写入，后续休眠轮询又不会
+读取缓存为 `interrupted` 的请求，因此控制面不得丢弃已观测的终态，也不得为此唤醒 Actor 或等待外部恢复。
+休眠已胜出时，在相同的 aggregate → request 锁顺序下直接以该终态输入结算，并将每个收尾步骤记为
+`unavailable`；已有 pending 收尾仍由其 worker 完成，较晚的重复观测不得再次结算或写入回调。Q7 的
+`wait_delivery_failed` 覆盖仍在同一结算事务内生效，回调也在该事务内写入。
 
 ### 2.2 与休眠、回收的关系
 
@@ -70,7 +83,7 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 ### 2.5 迁移（025，编号随合入顺序顺延）
 
 `agent_requests` 增列 `pending_settlement jsonb NULL`、`harvest_state text NULL CHECK (… IN ('pending','done'))`、
-`harvest_deadline_at`、`harvest_lease_owner`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
+`harvest_deadline_at`、`harvest_lease_owner`、`harvest_claim_token`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
 `WHERE harvest_state='pending'`。注意迁移 014 对「观测缓存写入」有不触发 `updated_at` 的触发器白名单：
 `harvest_*` 租约列的写入应同样不刷新 `updated_at`（避免 SSE 抖动），`harvest` 与结算一起写，照常刷新。
 

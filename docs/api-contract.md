@@ -132,6 +132,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
 | `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt and not yet delivered to the child runtime (runtime protocol has no child-input artifacts channel and `GET /submissions/:id` does not expose artifacts). |
 | `callbackUrl` | string | **New (additive, batch 5.2a).** Echo of the registered callback endpoint URL linked at admission. Present on submit, detail, list items, and SSE request frames when set; omitted otherwise. Child requests never inherit it; it never contains a signing secret. |
+| `harvest` | object | **New (additive).** Terminal-only per-step harvest outcome, for example `{"toolCalls":"complete","artifacts":"none"}`. Present on `GET /v1/requests/:id` and SSE request frames after the request is settled. Harvest failure never changes the terminal status. |
 | `createdAt` / `updatedAt` | timestamp | |
 
 `status` is one of the four values above; there are no other states. Wait

@@ -3028,6 +3028,15 @@ components:
             linked endpoint's URL). Present on submit, detail, list items, and
             SSE request frames when set; omitted when no endpoint is linked.
             Never contains a signing secret.
+        harvest:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Terminal-only per-step harvest outcome, for example
+            `{"toolCalls":"complete","artifacts":"none"}`. Present on request
+            detail and SSE request frames after settlement. Harvest failure
+            never changes the terminal status.
         createdAt:
           type: string
           format: date-time
