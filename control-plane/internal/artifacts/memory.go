@@ -41,7 +41,15 @@ func (b *memoryStagedBlob) Commit() error {
 }
 
 func (s *MemoryBlobStore) Stage(ctx context.Context, key string, reader io.Reader, maxBytes int64) (StagedBlob, error) {
-	if s == nil || maxBytes <= 0 || !validStorageKey(key) {
+	return s.stage(ctx, key, reader, maxBytes, false)
+}
+
+func (s *MemoryBlobStore) StageEmpty(ctx context.Context, key string, reader io.Reader) (StagedBlob, error) {
+	return s.stage(ctx, key, reader, 0, true)
+}
+
+func (s *MemoryBlobStore) stage(ctx context.Context, key string, reader io.Reader, maxBytes int64, allowEmpty bool) (StagedBlob, error) {
+	if s == nil || (!allowEmpty && maxBytes <= 0) || !validStorageKey(key) {
 		return nil, ErrStorageUnavailable
 	}
 	hasher := newSHA256()
@@ -51,13 +59,17 @@ func (s *MemoryBlobStore) Stage(ctx context.Context, key string, reader io.Reade
 	if err != nil {
 		return nil, err
 	}
+	if allowEmpty && written > 0 {
+		return nil, ErrBlobNotEmpty
+	}
 	if written > maxBytes {
 		return nil, ErrBlobTooLarge
 	}
-	if written == 0 {
+	if !allowEmpty && written == 0 {
 		return nil, ErrBlobEmpty
 	}
-	return &memoryStagedBlob{store: s, key: key, data: buffer.Bytes(), sha: digestHex(hasher.Sum(nil))}, nil
+	data := append([]byte{}, buffer.Bytes()...)
+	return &memoryStagedBlob{store: s, key: key, data: data, sha: digestHex(hasher.Sum(nil))}, nil
 }
 
 func (s *MemoryBlobStore) Open(ctx context.Context, key string) (io.ReadCloser, int64, error) {

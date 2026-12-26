@@ -385,16 +385,16 @@ paths:
   /v1/requests/{id}/tools:
     get:
       tags: [tenant]
-      summary: Tool-call history for a request (transparent runtime proxy)
+      summary: Tool-call history for a request (snapshot or live runtime)
       description: |
-        Tenant-authenticated proxy of Runtime Protocol v1
-        `GET /submissions/{id}/tools`. The control plane validates `limit`,
-        resolves the request's pinned Actor, and forwards `cursor`/records
-        unchanged; it does not interpret the cursor or the records. Fields
-        present on each record are decided by the runtime capabilities. When
-        the request has not been dispatched yet the page is empty. If the
-        Actor is unavailable, not ready, does not implement tool history, or
-        no longer knows the submission, the response is `503`.
+        Tenant-authenticated tool-call history. The control plane never wakes
+        a suspended Actor. Terminal requests read the final snapshot;
+        suspending/suspended requests read the suspend snapshot; active/shared
+        and harvest-pending requests proxy Runtime Protocol v1
+        `GET /submissions/{id}/tools`. `cursor` is opaque and encodes its
+        source and snapshot generation. A cursor from another source or an
+        older snapshot generation returns `400`. If the request has not been
+        dispatched yet the page is empty. Unavailable history returns `503`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -887,13 +887,25 @@ paths:
       summary: List tenant artifacts
       description: |
         Newest first, excluding deleted artifacts. `limit` is `1..100`
-        (default `20`); `cursor` is opaque from `nextCursor`.
+        (default `20`); `cursor` is opaque from `nextCursor`. Optional
+        `source=agent|upload` and `requestId=<uuid>` filters; invalid values
+        return `400 {"error":"invalid query"}`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [agent, upload]
+        - name: requestId
+          in: query
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: Artifact page
@@ -2787,15 +2799,15 @@ components:
         size:
           type: integer
           format: int64
-          minimum: 1
-          description: Declared size while pending; actual verified size once uploaded.
+          minimum: 0
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant upload intents require at least one byte.
         digest:
           type: string
           maxLength: 255
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
     Artifact:
       type: object
-      required: [id, tenantId, uri, state, createdAt, updatedAt, uploadExpiresAt]
+      required: [id, tenantId, uri, state, source, createdAt, updatedAt, uploadExpiresAt]
       properties:
         id:
           type: string
@@ -2809,7 +2821,7 @@ components:
         size:
           type: integer
           format: int64
-          description: Declared size while pending; actual verified size once uploaded.
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant uploads remain nonempty.
         digest:
           type: string
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
@@ -2819,6 +2831,17 @@ components:
         state:
           type: string
           enum: [pending, uploaded, expired, deleting, deleted]
+        source:
+          type: string
+          enum: [upload, agent]
+        requestId:
+          type: string
+          format: uuid
+          description: Request that produced an Agent import; absent for tenant uploads and after request deletion.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Control-plane TTL deadline for an Agent import; absent for tenant uploads and when TTL is disabled.
         createdAt:
           type: string
           format: date-time
@@ -3004,7 +3027,8 @@ components:
           description: |
             Normalized v2 §7.2 artifact references supplied to a child request
             via `call_agent`. They are stored as request metadata and are not
-            injected into the child prompt or sent to the runtime protocol yet.
+            injected into the child prompt or delivered to the child runtime.
+            These input refs are distinct from `producedArtifacts`.
           items:
             type: object
             required: [uri]
@@ -3021,6 +3045,17 @@ components:
                 format: int64
               digest:
                 type: string
+        producedArtifacts:
+          type: array
+          description: |
+            Imported Agent outputs in runtime publication order. Present on
+            `GET /v1/requests/{id}` when non-empty; deleting/deleted rows are
+            excluded. Terminal SSE `event: request` frames and
+            `request.completed` callback payloads carry the settlement-time
+            snapshot, which stays stable after later artifact deletion or
+            expiry.
+          items:
+            $ref: '#/components/schemas/ArtifactResponse'
         callbackUrl:
           type: string
           description: |
@@ -3028,6 +3063,15 @@ components:
             linked endpoint's URL). Present on submit, detail, list items, and
             SSE request frames when set; omitted when no endpoint is linked.
             Never contains a signing secret.
+        harvest:
+          type: object
+          additionalProperties:
+            type: string
+          description: |
+            Terminal-only per-step harvest outcome, for example
+            `{"toolCalls":"complete","artifacts":"none"}`. Present on request
+            detail and SSE request frames after settlement. Harvest failure
+            never changes the terminal status.
         createdAt:
           type: string
           format: date-time
@@ -3630,7 +3674,7 @@ components:
           nullable: true
     ToolHistoryResponse:
       type: object
-      required: [tools, nextCursor]
+      required: [tools, nextCursor, source, truncated]
       properties:
         tools:
           type: array
@@ -3640,8 +3684,16 @@ components:
           type: string
           nullable: true
           description: |
-            Opaque cursor for the next page, forwarded unchanged from the
-            runtime; `null` on the last page.
+            Opaque cursor for the next page; `null` on the last page. The
+            control plane encodes the page source and, for snapshots, the
+            snapshot generation and next ordinal.
+        source:
+          type: string
+          enum: [live, snapshot]
+          description: Whether the page came from the live Actor or a snapshot.
+        truncated:
+          type: boolean
+          description: True when the snapshot stopped at a configured limit.
     ToolCallRecord:
       type: object
       description: |

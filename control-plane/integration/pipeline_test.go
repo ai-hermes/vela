@@ -56,6 +56,7 @@ func TestEndToEndPipelineAndIdempotency(t *testing.T) {
 	go (&worker.Relay{Store: db, Stream: redisStream, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
 	go (&worker.Dispatcher{Store: db, Stream: redisStream, Resolver: fixedResolver{actorClient}, MinIdle: 100 * time.Millisecond, Logger: logger}).Run(runCtx)
 	go (&worker.Reconciler{Store: db, Resolver: fixedResolver{actorClient}, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
+	go (&worker.Harvester{Store: db, Resolver: fixedResolver{actorClient}, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
 
 	server := httptest.NewServer(api.API{
 		Store: db, Health: db, EventPollInterval: 10 * time.Millisecond,

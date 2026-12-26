@@ -16,7 +16,8 @@ const getRequestByID = `-- name: GetRequestByID :one
 SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
        callback_endpoint_id,
        (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url,
+       harvest
 FROM vela.agent_requests
 WHERE id = $1
 `
@@ -62,6 +63,7 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRe
 		&i.Artifacts,
 		&i.CallbackEndpointID,
 		&i.CallbackURL,
+		&i.Harvest,
 	)
 	return i, err
 }
@@ -148,7 +150,8 @@ const getRequestForTenant = `-- name: GetRequestForTenant :one
 SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
        callback_endpoint_id,
        (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
+        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url,
+       harvest
 FROM vela.agent_requests
 WHERE tenant_id = $1 AND id = $2
 `
@@ -199,6 +202,7 @@ func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTena
 		&i.Artifacts,
 		&i.CallbackEndpointID,
 		&i.CallbackURL,
+		&i.Harvest,
 	)
 	return i, err
 }
@@ -252,6 +256,7 @@ WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
 SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, batch.issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > $1::uuid
+  AND r.harvest_state IS DISTINCT FROM 'pending'
 ORDER BY r.id
 LIMIT $2
 `

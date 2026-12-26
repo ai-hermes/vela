@@ -86,6 +86,37 @@ func TestFileStoreStageOpenDeleteAndBounds(t *testing.T) {
 	}
 }
 
+func TestFileStoreStageEmpty(t *testing.T) {
+	store, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	key := StorageKey("tenant-a", uuid.New())
+	staged, err := store.StageEmpty(ctx, key, bytes.NewReader(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Size() != 0 || staged.SHA256() != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("empty stage size=%d sha=%q", staged.Size(), staged.SHA256())
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	reader, size, err := store.Open(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil || size != 0 || len(body) != 0 {
+		t.Fatalf("empty open size=%d body=%q err=%v", size, body, err)
+	}
+	if _, err := store.StageEmpty(ctx, StorageKey("tenant-a", uuid.New()), strings.NewReader("x")); !errors.Is(err, ErrBlobNotEmpty) {
+		t.Fatalf("nonempty stage error = %v", err)
+	}
+}
+
 func TestFileStoreRejectsTraversalAndSymlinks(t *testing.T) {
 	root := t.TempDir()
 	store, err := NewFileStore(root)

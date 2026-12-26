@@ -153,7 +153,8 @@ func TestRegistryTenantIsolationAndDynamicPipeline(t *testing.T) {
 	stop := runWorkers(ctx,
 		(&worker.Relay{Store: db, Stream: redisStream, Interval: 10 * time.Millisecond, Logger: logger}).Run,
 		(&worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, MinIdle: 100 * time.Millisecond, Logger: logger}).Run,
-		(&worker.Reconciler{Store: db, Resolver: resolver, Interval: 10 * time.Millisecond, Logger: logger}).Run)
+		(&worker.Reconciler{Store: db, Resolver: resolver, Interval: 10 * time.Millisecond, Logger: logger}).Run,
+		(&worker.Harvester{Store: db, Resolver: resolver, Interval: 10 * time.Millisecond, Logger: logger}).Run)
 	defer stop()
 	for _, test := range []struct {
 		agent domain.RegisteredAgent

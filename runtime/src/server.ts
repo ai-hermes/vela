@@ -351,7 +351,8 @@ const SSE_HEADERS = {
 
 const server = createServer(async (req, res) => {
   try {
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const path = url.pathname;
     let result: unknown;
     let status = 200;
     if (actorMode && req.method === "GET" && path === "/readyz") {
@@ -360,7 +361,11 @@ const server = createServer(async (req, res) => {
       if (!authorized(req)) throw new HttpError(401, "Unauthorized");
       if (req.method === "GET" && path === "/health") {
         const current = health();
-        result = current;
+        // Control-plane history reads need pinned Actor identity without the
+        // activation side effect of /readyz. The default response is unchanged.
+        result = actorMode && url.searchParams.get("controlPlane") === "1"
+          ? { ...current, identity: actorIdentity() }
+          : current;
         status = current.state === "ready" ? 200 : 503;
       } else if (req.method === "GET" && path === "/capabilities") {
         // Static: served without opening a harness, so a control plane can negotiate before waking one.
