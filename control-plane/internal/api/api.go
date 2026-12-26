@@ -59,6 +59,10 @@ type Provisioner interface {
 	ResumeAggregate(context.Context, string, uuid.UUID, string) error
 }
 
+type tenantQuotaPrecheckStore interface {
+	PrecheckTenantQuota(context.Context, string) (*store.TenantQuotaExceeded, error)
+}
+
 type Prober interface {
 	Probe(context.Context, domain.Registration) (domain.Binding, error)
 }
@@ -481,6 +485,17 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		c.Header("Retry-After", "5")
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "dedicated actor provisioning is unavailable"})
 		return
+	}
+	if quotaStore, ok := a.Store.(tenantQuotaPrecheckStore); ok {
+		rejection, err := quotaStore.PrecheckTenantQuota(ctx, tenant(c))
+		if !writeRegistryError(c, err) {
+			return
+		}
+		if rejection != nil {
+			a.metrics().TenantQuotaRejections.WithLabelValues(rejection.Quota, "tenant").Inc()
+			writeRegistryError(c, rejection)
+			return
+		}
 	}
 	timeout := a.ProvisionTimeout
 	if timeout <= 0 {
