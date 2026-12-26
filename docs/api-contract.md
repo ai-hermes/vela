@@ -323,8 +323,9 @@ request is live.
 - `cursor` is opaque; clients must not parse or construct it. The control
   plane encodes the page source (`live` or `snapshot`) and, for snapshots, the
   snapshot generation and next ordinal. A cursor issued for another source or
-  an older snapshot generation returns `400 {"error":"invalid cursor"}`; the
-  client restarts from the first page. Snapshot pagination is stable within
+  an older snapshot generation, or a suspend snapshot from an earlier suspend
+  claim returns `400 {"error":"invalid cursor"}`; the client restarts from the
+  first page. Snapshot pagination is stable within
   one generation (no repeated or skipped records). `nextCursor` is `null` on
   the last page.
 - Unknown or cross-tenant request returns `404 {"error":"request not found"}`.
@@ -338,8 +339,13 @@ request is live.
   wakes the Actor.
 - A non-terminal dedicated request whose aggregate is `suspending` or
   `suspended` is served from its `suspend` snapshot when that snapshot is
-  `ok`. A stale or missing suspend snapshot returns the same `503`; the Actor
-  is not resumed.
+  `ok` and was captured during or after the aggregate's most recent successful
+  suspend claim. An older snapshot, a stale snapshot, or a missing suspend
+  snapshot returns the same `503` on a fresh read; the Actor is not resumed.
+  The claim timestamp and snapshot are read together, so this fence also holds
+  when the newer capture and stale-marker writes both fail. A cursor from an
+  older cycle returns `400`. `final` snapshots are not affected by later
+  suspend claims.
 - A non-terminal request on an active aggregate (or any shared Agent) is
   proxied to the live runtime. Readiness uses the non-waking authenticated
   health observation and preserves pinned Actor identity and harness checks.
