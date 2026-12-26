@@ -17,12 +17,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func setupNotifyTest(t *testing.T) (context.Context, *store.Store, *pgx.Conn) {
+func setupNotifyTest(t *testing.T, options ...store.OpenOption) (context.Context, *store.Store, *pgx.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	resetInfrastructure(t, ctx)
-	db, err := store.Open(ctx, testDatabaseURL)
+	db, err := store.Open(ctx, testDatabaseURL, options...)
 	if err != nil {
 		t.Fatal(err)
 	}

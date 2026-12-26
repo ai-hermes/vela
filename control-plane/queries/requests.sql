@@ -58,6 +58,7 @@ WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
 SELECT r.*, batch.issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > sqlc.arg(after_id)::uuid
+  AND r.harvest_state IS DISTINCT FROM 'pending'
 ORDER BY r.id
 LIMIT sqlc.arg(batch_limit);
 

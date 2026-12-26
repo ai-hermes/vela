@@ -34,6 +34,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
 import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
+import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -500,6 +501,10 @@ export function RequestDetailPage() {
                   {request.lastError && <div className="break-words">lastError：{request.lastError}</div>}
                 </div>
               </div>
+            )}
+
+            {request.producedArtifacts && request.producedArtifacts.length > 0 && (
+              <ProducedArtifactsPanel artifacts={request.producedArtifacts} />
             )}
 
             {request.result !== undefined && (
