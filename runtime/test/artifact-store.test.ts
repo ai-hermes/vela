@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -90,6 +91,52 @@ test("publish rejects directories and open rejects malformed locations", async (
       store.publish({ submissionId: 1, artifactId: "bad/id", sourcePath: dir, maxBytes: 10 }),
       /artifact id must match/,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("publish rejects a FIFO without blocking", { timeout: 5000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-fifo-"));
+  try {
+    const fifo = join(root, "out.pdf");
+    execFileSync("mkfifo", [fifo]);
+    const store = new ArtifactStore(join(root, "artifacts"));
+    await assert.rejects(
+      store.publish({ submissionId: 1, artifactId: "art_fifo", sourcePath: fifo, maxBytes: 1024 }),
+      (error: unknown) => error instanceof ArtifactPublishError
+        && error.code === "not_a_regular_file",
+    );
+    assert.deepEqual(await readdir(join(store.root, "1")), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("publish removes stale temporary files and keeps concurrent copies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-temp-"));
+  try {
+    const source = join(root, "report.txt");
+    await writeFile(source, "report");
+    const store = new ArtifactStore(join(root, "artifacts"));
+    const staleDir = join(store.root, "9");
+    await mkdir(staleDir, { recursive: true });
+    await writeFile(join(staleDir, ".tmp-art_stale-deadbeef"), "stale");
+    const published = await store.publish({
+      submissionId: 9,
+      artifactId: "art_new",
+      sourcePath: source,
+      maxBytes: 1024,
+    });
+    assert.equal(published.file, "9/art_new");
+    assert.deepEqual((await readdir(staleDir)).sort(), ["art_new"]);
+
+    const [first, second] = await Promise.all([
+      store.publish({ submissionId: 10, artifactId: "art_a", sourcePath: source, maxBytes: 1024 }),
+      store.publish({ submissionId: 10, artifactId: "art_b", sourcePath: source, maxBytes: 1024 }),
+    ]);
+    assert.deepEqual([first.file, second.file].sort(), ["10/art_a", "10/art_b"]);
+    assert.deepEqual((await readdir(join(store.root, "10"))).sort(), ["art_a", "art_b"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
