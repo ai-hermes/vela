@@ -65,6 +65,8 @@ sequenceDiagram
   等价的现有边界检查）。只接受普通文件；符号链接解析后仍须在 workspace 内。
 - 发布时把文件**复制**到 runtime 私有目录（不在 workspace 内，模型工具不可写，与 workspace 位于同一持久卷，
   随 Actor 休眠保留），同时计算 `size` 与 `sha256`。之后 workspace 中的原文件被修改或删除不影响已发布的内容。
+  默认目录是 workspace 根的同级 `.vela-artifacts`；只有当 workspace 根是持久卷的子目录时，它才在同一卷上。
+  若持久卷直接挂载在 workspace 根，必须显式设置 `VELA_ARTIFACT_DIR` 到该卷上、workspace 根之外的目录。
 - 限制：单文件 ≤ `VELA_ARTIFACT_MAX_BYTES`（默认 64 MiB，与控制面 `CONTROL_ARTIFACT_MAX_BYTES` 默认值一致）；
   每个 submission ≤ 64 个（v2 §7.2 列表上限）、合计 ≤ `VELA_ARTIFACT_MAX_TOTAL_BYTES`（默认 256 MiB）。
   超限时工具返回错误，不中断运行。
