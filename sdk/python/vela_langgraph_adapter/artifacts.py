@@ -148,9 +148,7 @@ class ArtifactPublisher:
                 )
             if "name" in arguments and not isinstance(arguments["name"], str):
                 return ToolExecutionResult("", True, "invalid_name: name must be a string")
-            if arguments.get("mediaType") is not None and not isinstance(
-                arguments.get("mediaType"), str
-            ):
+            if "mediaType" in arguments and not isinstance(arguments["mediaType"], str):
                 return ToolExecutionResult("", True, "invalid_media_type: mediaType must be a string")
             if len(records) >= ARTIFACTS_MAX_ITEMS:
                 return ToolExecutionResult(
@@ -175,7 +173,7 @@ class ArtifactPublisher:
                     arguments["name"] if "name" in arguments else workspace.target.name
                 )
                 media_type = validate_media_type(
-                    arguments.get("mediaType") or infer_media_type(name)
+                    arguments["mediaType"] if "mediaType" in arguments else infer_media_type(name)
                 )
             except (ArtifactStorageError, ValueError, OSError) as error:
                 message = str(error)
