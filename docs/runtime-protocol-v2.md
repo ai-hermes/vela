@@ -572,6 +572,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   只接受普通文件。越界、目录、非普通文件返回工具错误，不中断运行。
 - 发布时把文件**复制**到 runtime 私有目录（不在 workspace 内，与 workspace 同一持久卷，随 Actor
   休眠保留），复制过程中计算 `size` 与 `sha256`；此后 workspace 原文件被修改或删除不影响已发布内容。
+  默认目录为 workspace 根的同级 `.vela-artifacts`；若持久卷直接挂载在 workspace 根，需显式设置
+  `VELA_ARTIFACT_DIR` 到该卷上、workspace 根之外的目录。
 - 限制：单文件 ≤ `VELA_ARTIFACT_MAX_BYTES`（默认 64 MiB）；每个 submission ≤64 个、合计
   ≤ `VELA_ARTIFACT_MAX_TOTAL_BYTES`（默认 256 MiB）。超限返回工具错误，不中断运行。
 - 同一 submission 内重复发布同一 `name` 产生两个独立产出，不覆盖。

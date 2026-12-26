@@ -15,10 +15,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import {
-  readdir,
   chmod,
   mkdir,
   open,
+  readdir,
   rename,
   rm,
   unlink,
@@ -37,6 +37,12 @@ export const DEFAULT_ARTIFACT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 export const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ARTIFACT_FILE_PATTERN = /^[1-9]\d*\/[A-Za-z0-9_-]{1,64}$/;
 const COPY_CHUNK_BYTES = 64 * 1024;
+/**
+ * Temp paths currently owned by an in-process publish. Stale-temp cleanup skips these so a
+ * concurrent publish never removes another copy in flight. The artifact root is per-runtime, so
+ * this process-local set is sufficient for the documented deployment model.
+ */
+const activeTempPaths = new Set<string>();
 
 /** A publish failure that is reported to the model as a tool error, never a crashed run. */
 export class ArtifactPublishError extends Error {
@@ -211,10 +217,19 @@ export class ArtifactStore {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const finalPath = join(dir, options.artifactId);
     const tempPath = join(dir, `.tmp-${options.artifactId}-${randomBytes(6).toString("hex")}`);
-    const source = await open(options.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    activeTempPaths.add(tempPath);
+    let source: FileHandle | undefined;
     let destination: FileHandle | undefined;
     let renamed = false;
     try {
+      await this.removeStaleTemporaryFiles(dir);
+      // O_NONBLOCK keeps a FIFO or device open from waiting for a writer. The descriptor fstat
+      // below rejects every non-regular input before any bytes are read.
+      source = await open(
+        options.sourcePath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      // Check the opened descriptor, not the path, so the type verdict covers the file being read.
       const info = await source.stat();
       if (!info.isFile()) {
         throw new ArtifactPublishError("not_a_regular_file", "artifact path must name a regular file");
@@ -261,8 +276,29 @@ export class ArtifactStore {
       if (renamed) await unlink(finalPath).catch(() => undefined);
       throw error;
     } finally {
-      await source.close().catch(() => undefined);
+      activeTempPaths.delete(tempPath);
+      await source?.close().catch(() => undefined);
     }
+  }
+
+  /** Remove crash-leftover `.tmp-*` files in one submission, skipping in-flight copies. */
+  private async removeStaleTemporaryFiles(dir: string): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    await Promise.all(entries
+      .filter((name) => name.startsWith(".tmp-"))
+      .map(async (name) => {
+        const path = join(dir, name);
+        if (activeTempPaths.has(path)) return;
+        await unlink(path).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        });
+      }));
   }
 
   /** Open a stored artifact by its private relative location; `undefined` when it is gone. */

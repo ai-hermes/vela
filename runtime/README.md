@@ -497,13 +497,16 @@ real side effects and must be validated against a real model before they are tru
   `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
   silently enabling or disabling pending behaviour.
 - `VELA_ARTIFACT_DIR`: root of the runtime-private artifact store used by the `pi-durable` and
-  `openai-agents` `publish_artifact` tools (D3a/D3b). Defaults to `.vela-artifacts` beside the workspace root, on the
-  same volume so published bytes survive Actor sleep. The directory must be outside the workspace
-  root and must not contain it; point it at a durable volume in production. Published files are
-  kept for the life of the submission record. `ArtifactStore.removeSubmission(submissionId)` is
+  `openai-agents` `publish_artifact` tools (D3a/D3b). Defaults to `.vela-artifacts` beside the
+  workspace root. That sibling is on the same volume only when the workspace root is a subdirectory
+  of the persistent volume. If the persistent volume is mounted at the workspace root itself, the
+  default is outside that volume and may be lost on Actor sleep; set `VELA_ARTIFACT_DIR` to a
+  durable directory on the same volume, outside the workspace root. The directory must be outside
+  the workspace root and must not contain it; point it at a durable volume in production. Published
+  files are kept for the life of the submission record. `ArtifactStore.removeSubmission(submissionId)` is
   the idempotent submission-scoped deletion seam for adapter cleanup. The runtime itself currently
   has no production submission-record cleanup caller, so D3a/D3b do not delete published files and
-  implements no runtime TTL. A future submission cleanup implementation must call that seam. The
+  implement no runtime TTL. A future submission cleanup implementation must call that seam. The
   control-plane artifact TTL applies only to imported copies.
 - `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES`: per-file (default 64 MiB) and
   per-submission (default 256 MiB) caps for published artifacts. A publish over either limit
