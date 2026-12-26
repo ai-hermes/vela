@@ -15,7 +15,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import {
-  readdir,
   chmod,
   mkdir,
   open,
