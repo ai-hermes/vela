@@ -345,6 +345,21 @@ func (s *Service) ListRequestArtifacts(ctx context.Context, tenantID string, req
 	return s.Store.ListRequestArtifacts(ctx, tenantID, requestID)
 }
 
+func boundAgentArtifactRef(artifact domain.Artifact) (domain.Artifact, error) {
+	if err := ValidateArtifactRef(RefFor(artifact)); err == nil {
+		return artifact, nil
+	}
+	artifact.Name = ""
+	if err := ValidateArtifactRef(RefFor(artifact)); err == nil {
+		return artifact, nil
+	}
+	artifact.MediaType = ""
+	if err := ValidateArtifactRef(RefFor(artifact)); err != nil {
+		return domain.Artifact{}, err
+	}
+	return artifact, nil
+}
+
 // ImportAgentArtifact stages the streamed bytes, verifies the declared size and
 // digest, then inserts the uploaded agent row and finalizes the blob in one
 // transaction. A retry or concurrent import of the same request/runtime pair
@@ -382,10 +397,13 @@ func (s *Service) ImportAgentArtifact(ctx context.Context, input AgentArtifactIm
 		}
 		staged, err = emptyStager.StageEmpty(ctx, storageKey, input.Content)
 	} else {
-		staged, err = s.Blobs.Stage(ctx, storageKey, input.Content, s.maxBytes())
+		staged, err = s.Blobs.Stage(ctx, storageKey, input.Content, input.Size)
 	}
 	if err != nil {
 		if errors.Is(err, ErrBlobNotEmpty) {
+			return domain.Artifact{}, domain.ErrArtifactSizeMismatch
+		}
+		if errors.Is(err, ErrBlobTooLarge) {
 			return domain.Artifact{}, domain.ErrArtifactSizeMismatch
 		}
 		if errors.Is(err, ErrBlobEmpty) {
@@ -413,6 +431,10 @@ func (s *Service) ImportAgentArtifact(ctx context.Context, input AgentArtifactIm
 		RequestID: &input.RequestID, RuntimeArtifactID: input.RuntimeArtifactID,
 		ExpiresAt: expiresAt, CreatedBy: "request:" + input.RequestID.String(),
 		CreatedAt: now, UpdatedAt: now, UploadExpiresAt: now, UploadedAt: &now,
+	}
+	artifact, err = boundAgentArtifactRef(artifact)
+	if err != nil {
+		return domain.Artifact{}, err
 	}
 	created, err := s.Store.CreateAgentArtifact(ctx, artifact, staged.Commit)
 	if err != nil {
