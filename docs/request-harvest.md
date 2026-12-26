@@ -31,7 +31,7 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
    的输入），并置 `harvest_state='pending'`、`harvest_deadline_at = now() + CONTROL_HARVEST_TIMEOUT`。
    请求仍是 `admitted`；
 2. 收尾 worker 以租约认领 `harvest_state='pending'` 的请求（`FOR UPDATE SKIP LOCKED`，
-   `harvest_lease_owner/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
+   `harvest_lease_owner/harvest_claim_token/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
 3. 全部步骤结束（成功、部分失败或超过 `harvest_deadline_at`）后，以 `pending_settlement` 调用
    `SettleRequest`，同一事务写入 `harvest_state='done'` 与收尾结果（§2.3）。回调 outbox
    （`request.completed`/`request.failed`）照旧在结算事务内写入，因此**回调一定在收尾之后**（Q24-3）。
@@ -76,7 +76,7 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 ### 2.5 迁移（025，编号随合入顺序顺延）
 
 `agent_requests` 增列 `pending_settlement jsonb NULL`、`harvest_state text NULL CHECK (… IN ('pending','done'))`、
-`harvest_deadline_at`、`harvest_lease_owner`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
+`harvest_deadline_at`、`harvest_lease_owner`、`harvest_claim_token`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
 `WHERE harvest_state='pending'`。注意迁移 014 对「观测缓存写入」有不触发 `updated_at` 的触发器白名单：
 `harvest_*` 租约列的写入应同样不刷新 `updated_at`（避免 SSE 抖动），`harvest` 与结算一起写，照常刷新。
 
