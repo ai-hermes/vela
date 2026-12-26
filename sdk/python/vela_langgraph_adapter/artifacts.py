@@ -146,7 +146,7 @@ class ArtifactPublisher:
                     True,
                     "invalid_path: path must be relative to the workspace root",
                 )
-            if arguments.get("name") is not None and not isinstance(arguments.get("name"), str):
+            if "name" in arguments and not isinstance(arguments["name"], str):
                 return ToolExecutionResult("", True, "invalid_name: name must be a string")
             if arguments.get("mediaType") is not None and not isinstance(
                 arguments.get("mediaType"), str
@@ -172,7 +172,7 @@ class ArtifactPublisher:
             try:
                 workspace = _resolve_workspace_path(self._config.workspace_root, raw_path)
                 name = validate_artifact_name(
-                    arguments.get("name") or workspace.target.name
+                    arguments["name"] if "name" in arguments else workspace.target.name
                 )
                 media_type = validate_media_type(
                     arguments.get("mediaType") or infer_media_type(name)
