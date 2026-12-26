@@ -211,17 +211,21 @@ commits compensate by deleting the finalized object; startup/periodic
 maintenance also sweeps pending expiry and stale `.tmp-*` staging files.
 Downloads use an allow-listed `Content-Type` (fallback
 `application/octet-stream`) with `Content-Disposition: attachment` and
-`X-Content-Type-Options: nosniff`. **`FileStore` is local disk**: multiple API
-replicas require a shared volume (e.g. ReadWriteMany PVC) mounted at the same
-`CONTROL_ARTIFACT_DIR` on every replica; separate per-replica local dirs are
-unsafe and leave untracked files on peer replicas. Runtime Protocol decision L
+`X-Content-Type-Options: nosniff`. **`FileStore` is local disk**. Every `api`,
+`reconciler`, and `all` process that imports, serves, deletes, or maintains
+artifacts must mount the same shared volume (e.g. ReadWriteMany PVC) at the same
+`CONTROL_ARTIFACT_DIR`. This includes split API/reconciler deployments. Separate
+local directories are unsafe and leave untracked files on peer processes. The
+reconciler runs Agent imports and artifact maintenance without a signing key. If
+it cannot open the artifact store, it logs one startup warning and continues with
+Agent imports unavailable. Runtime Protocol decision L
 remains in force for the runtime wire (runtime GET does not expose artifacts
 and `features.artifacts` stays undeclared) even though the control-plane
 presigned endpoints are now available.
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `CONTROL_ARTIFACT_SIGNING_KEY` | unset | Optional 32-byte HMAC signing key (base64 or 64 hex). Absent: API starts, all artifact endpoints fail closed `503`. Malformed configured key fails startup. |
+| `CONTROL_ARTIFACT_SIGNING_KEY` | unset | Optional 32-byte HMAC signing key (base64 or 64 hex) for API presigned endpoints. Absent: API starts with artifact endpoints fail-closed `503`; reconciler imports and maintenance still work. Malformed configured key fails startup. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` | unset | Optional previous key for rotation verification; requires current key and a valid previous version (default `current-1`, requiring current ≥ 2). Keep through the URL TTL. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION` | `current-1` when previous key set | Optional explicit previous key version for non-contiguous rotation; must be positive and less than current. Invalid mappings fail startup. |
 | `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` | `1` (`2` when previous set) | Positive key version stamped into new tokens |
