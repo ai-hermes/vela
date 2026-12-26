@@ -750,7 +750,8 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   `deleted`; if object deletion fails the row stays `deleting` and
   startup/periodic maintenance retries it. Upload commit failures compensate by
   deleting the finalized object (or recover the `uploaded` row on an ambiguous
-  commit error), so no orphaned bytes remain. Reads/lists hide
+  commit error). Ordinary failures leave no untracked blob. The process-crash
+  window in the upload rules still applies. Reads/lists hide
   `deleting`/`deleted`; deleted metadata rows are retained.
 - Agent imports expire after `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`; zero
   disables expiry). Metadata and download endpoints return `410` once the
