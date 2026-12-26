@@ -496,10 +496,13 @@ real side effects and must be validated against a real model before they are tru
   `configRevision:"echo"`). Unrecognized values (for example a typo) fail startup instead of
   silently enabling or disabling pending behaviour.
 - `VELA_ARTIFACT_DIR`: root of the runtime-private artifact store used by the `pi-durable`
-  `publish_artifact` tool (D3a). Defaults to `.vela-artifacts` beside the workspace root, on the
-  same volume so published bytes survive Actor sleep. The directory must be outside the workspace
-  root and must not contain it; point it at a durable volume in production. Published files are
-  kept for the life of the submission record. `ArtifactStore.removeSubmission(submissionId)` is
+  `publish_artifact` tool (D3a). Defaults to `.vela-artifacts` beside the workspace root. That
+  sibling is on the same volume only when the workspace root is a subdirectory of the persistent
+  volume. If the persistent volume is mounted at the workspace root itself, the default is outside
+  that volume and may be lost on Actor sleep; set `VELA_ARTIFACT_DIR` to a durable directory on the
+  same volume, outside the workspace root. The directory must not contain the workspace root; point
+  it at a durable volume in production. Published files are kept for the life of the submission
+  record. `ArtifactStore.removeSubmission(submissionId)` is
   the idempotent submission-scoped deletion seam for adapter cleanup. The runtime itself currently
   has no production submission-record cleanup caller, so D3a does not delete published files and
   implements no runtime TTL. A future submission cleanup implementation must call that seam. The

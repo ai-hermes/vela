@@ -129,8 +129,12 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
     parameters: PARAMETERS as any,
     strict: false,
     async execute(input: unknown, _context: unknown, details: unknown) {
-      const callId = (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId
-        ?? `${PUBLISH_ARTIFACT_TOOL_NAME}:local`;
+      // @openai/agents 0.24.0 supplies a required FunctionCallItem.callId here. A direct or
+      // custom invocation without that identity cannot participate in safe replay deduplication.
+      const callId = (details as { toolCall?: { callId?: unknown } } | undefined)?.toolCall?.callId;
+      if (typeof callId !== "string" || callId === "") {
+        return "invalid_tool_call_id: publish_artifact requires the SDK tool call ID";
+      }
       const prior = options.replay?.get(callId);
       if (prior !== undefined && (prior.status === "done" || prior.status === "error")) {
         return outputText(prior.output);
