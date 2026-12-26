@@ -1,3 +1,5 @@
+import type { ProducedArtifact } from '@/api/types';
+
 /** Server-backed view models used by Studio. */
 
 export interface Agent {
@@ -44,7 +46,8 @@ export type Block =
       }[];
     }
   | { type: 'failure'; id: string; kind: string; reason?: string; lastError?: string }
-  | { type: 'notice'; id: string; text: string; tone: 'info' | 'warning' };
+  | { type: 'notice'; id: string; text: string; tone: 'info' | 'warning' }
+  | { type: 'artifacts'; id: string; requestId: string; items: ProducedArtifact[] };
 
 export interface UserMessage {
   id: string;

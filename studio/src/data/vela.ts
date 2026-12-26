@@ -1,4 +1,5 @@
 import type {
+  ProducedArtifact,
   ProgressSnapshot,
   ProgressTool,
   RequestStatus,
@@ -37,6 +38,36 @@ export function formatTimestamp(iso: string | undefined): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(
     date.getMinutes(),
   )}`;
+}
+
+export function artifactDisplayName(item: ProducedArtifact): string {
+  return item.artifact.name || item.ref.name || item.artifact.id;
+}
+
+export function artifactExpired(item: ProducedArtifact, now = Date.now()): boolean {
+  const expiresAt = Date.parse(item.artifact.expiresAt ?? '');
+  return Number.isFinite(expiresAt) && expiresAt <= now;
+}
+
+export function isArtifactDownloadable(item: ProducedArtifact, now = Date.now()): boolean {
+  return item.artifact.state === 'uploaded' && !artifactExpired(item, now);
+}
+
+export function artifactStateLabel(item: ProducedArtifact, now = Date.now()): string {
+  return artifactExpired(item, now) ? '已过期' : item.artifact.state;
+}
+
+export function formatArtifactSize(size: number | undefined): string {
+  if (size === undefined || !Number.isFinite(size) || size < 0) return '—';
+  if (size < 1024) return `${size} B`;
+  let value = size / 1024;
+  let unit = 'KiB';
+  for (const next of ['MiB', 'GiB', 'TiB']) {
+    if (value < 1024) break;
+    value /= 1024;
+    unit = next;
+  }
+  return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${unit}`;
 }
 
 export function agentFromVela(agent: VelaAgent, index = 0): Agent {
@@ -126,6 +157,9 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
   const blocks: Block[] = kept.map((block) =>
     block.type === 'reasoning' ? { ...block, done: true } : block,
   );
+  const artifactBlocks: Block[] = request.producedArtifacts?.length
+    ? [{ type: 'artifacts', id: 'artifacts', requestId: request.id, items: request.producedArtifacts }]
+    : [];
 
   if (request.status === 'failed') {
     blocks.push({
@@ -135,6 +169,7 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
       reason: request.failure?.reason,
       lastError: request.lastError,
     });
+    blocks.push(...artifactBlocks);
     return blocks;
   }
 
@@ -152,6 +187,7 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
         text: `由 ${request.answer.provider ?? '未知提供方'} / ${request.answer.model ?? '未知模型'} 生成。`,
       });
     }
+    blocks.push(...artifactBlocks);
     return blocks;
   }
 
@@ -161,6 +197,7 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
     text: '请求已完成，但没有可展示的回答（可能是纯工具调用）。',
     tone: 'info',
   });
+  blocks.push(...artifactBlocks);
   return blocks;
 }
 
@@ -181,6 +218,33 @@ export function pendingBlocks(request: VelaRequest): Block[] {
 
 export function isTerminal(request: VelaRequest): boolean {
   return request.status === 'completed' || request.status === 'failed';
+}
+
+/**
+ * Request lists omit producedArtifacts but keep the runtime `result.artifacts` refs.
+ * Only terminal turns with those refs can have imports, so hydrate just those.
+ */
+export async function hydrateProducedArtifacts(
+  items: VelaRequest[], fetchDetail: (id: string) => Promise<VelaRequest>, concurrency = 4,
+): Promise<VelaRequest[]> {
+  const hydrated = [...items];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      const item = items[index];
+      const refs = (item.result as { artifacts?: unknown } | undefined)?.artifacts;
+      if (item.producedArtifacts !== undefined || !isTerminal(item) || !Array.isArray(refs) || refs.length === 0) continue;
+      try {
+        const detail = await fetchDetail(item.id);
+        hydrated[index] = { ...item, producedArtifacts: detail.producedArtifacts ?? [] };
+      } catch {
+        // Keep the conversation readable when one detail request fails.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  return hydrated;
 }
 
 /** 单个请求 → 一轮对话（user + assistant） */

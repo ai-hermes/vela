@@ -31,6 +31,24 @@ export interface Failure {
   reason?: string;
 }
 
+/** Tenant-scoped artifact metadata (docs/artifacts.md §1). */
+export interface Artifact {
+  id: string;
+  name?: string;
+  mediaType?: string;
+  size?: number;
+  uri: string;
+  state: string;
+  expiresAt?: string;
+  [key: string]: unknown;
+}
+
+/** One `{artifact, ref}` item in a request's `producedArtifacts` list. */
+export interface ProducedArtifact {
+  artifact: Artifact;
+  ref: { uri: string; name?: string; [key: string]: unknown };
+}
+
 export interface VelaRequest {
   id: string;
   tenantId: string;
@@ -49,6 +67,8 @@ export interface VelaRequest {
   failure?: Failure;
   result?: unknown;
   lastError?: string;
+  /** Imported Agent outputs in publication order; present on terminal request detail/SSE. */
+  producedArtifacts?: ProducedArtifact[];
   createdAt: string;
   updatedAt: string;
 }
@@ -60,6 +80,11 @@ export interface RequestResponse {
 export interface RequestListResponse {
   items: VelaRequest[];
   nextCursor: string | null;
+}
+
+export interface TenantQuotaResponse {
+  effective: { maxConcurrent: number; rpm: number; dailyTokens: number };
+  usage: { concurrent: number; rpm: number; dailyTokens: number; day: string };
 }
 
 export interface SubmitRequestInput {

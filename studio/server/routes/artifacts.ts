@@ -11,9 +11,10 @@ import {
   sendJson,
   sendNoContent,
 } from '../http.ts';
-import { velaJson } from '../vela.ts';
+import { relayVelaDownload, velaJson } from '../vela.ts';
 import { assertOwned, iso, type RouteContext } from '../route-context.ts';
 import { ownedAggregateIds } from '../ownership.ts';
+import { ownedRequest } from './vela-v1.ts';
 
 interface ArtifactRow {
   id: string;
@@ -38,6 +39,40 @@ interface VelaRequestItem {
   promptPreview: string;
   status: string;
   answer?: { text: string };
+}
+
+async function downloadProducedArtifact(
+  ctx: RouteContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  rest: string[],
+): Promise<void> {
+  const [, rawRequestId, rawArtifactId, action] = rest;
+  if (action !== 'download' || !rawRequestId || !rawArtifactId) throw new HttpError(404, 'not found');
+  if ((req.method ?? 'GET').toUpperCase() !== 'GET') throw new HttpError(405, 'method not allowed');
+
+  const requestId = idParam(rawRequestId);
+  const artifactId = idParam(rawArtifactId);
+  const request = (await ownedRequest(ctx, requestId)).request;
+  const item = request.producedArtifacts?.find((entry) => entry?.artifact?.id === artifactId);
+  if (!item) throw new HttpError(404, 'not found');
+  if (item.artifact.state !== 'uploaded') throw new HttpError(409, 'artifact is not uploaded');
+
+  const intent = await velaJson<{ download?: { url?: string } }>(ctx.vela, {
+    path: `/v1/artifacts/${encodeURIComponent(artifactId)}/download-url`,
+    ...(ctx.ownerSubject ? { authMode: 'key' as const } : { cookie: ctx.cookie }),
+  });
+  if (!intent.ok) {
+    throw new HttpError(
+      intent.status >= 400 && intent.status < 500 ? intent.status : 502,
+      intent.error ?? 'artifact download failed',
+    );
+  }
+  const path = intent.data?.download?.url;
+  if (typeof path !== 'string' || !/^\/v1\/artifacts\/download\/[A-Za-z0-9._-]+$/.test(path) || path.includes('..')) {
+    throw new HttpError(502, 'invalid artifact download URL');
+  }
+  await relayVelaDownload(ctx.vela, res, path);
 }
 
 const KINDS = ['table', 'chart', 'report', 'file'] as const;
@@ -67,6 +102,11 @@ export async function artifactRoutes(
   url: URL,
   rest: string[],
 ): Promise<void> {
+  if (rest[0] === 'produced') {
+    await downloadProducedArtifact(ctx, req, res, rest);
+    return;
+  }
+
   const [rawId, action] = rest;
 
   /* ---- 集合 ---- */
