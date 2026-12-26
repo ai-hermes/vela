@@ -35,14 +35,23 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(2)
 	}
+	// Build the pipeline before Open so every deployment mode configures the
+	// same direct-settlement names before any request worker starts. Steps
+	// that need the opened store should receive it through a lazy dependency.
+	toolSnapshotStep := worker.NewToolSnapshotStep(nil, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes)
+	artifactImportStep := worker.NewArtifactImportStep(nil, cfg.ArtifactMaxBytes)
+	harvestSteps := []worker.HarvestStep{toolSnapshotStep, artifactImportStep}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns), store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger))
+	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger),
+		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
 	}
 	defer db.Close()
+	toolSnapshotStep.Store = db
 	var resolver *actor.Resolver
 	var profiles map[string]actor.Profile
 	var routerTLS *actor.RouterTLS
@@ -161,6 +170,7 @@ func main() {
 		}
 		logger.Warn("artifact storage unavailable; artifact endpoints, Agent imports, and maintenance disabled")
 	}
+	artifactImportStep.Importer = artifactService
 	if artifactService != nil {
 		artifactService.Logger = logger
 		run("artifact-maintenance", func(ctx context.Context) error {
@@ -197,12 +207,6 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
-		// D2b appends the tool-call snapshot step and D3c appends artifact import.
-		harvestSteps := []worker.HarvestStep{}
-		harvestSteps = append(harvestSteps,
-			worker.NewToolSnapshotStep(db, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes),
-			worker.NewArtifactImportStep(artifactService, cfg.ArtifactMaxBytes))
-		db.SetHarvestStepNames(worker.HarvestStepNames(harvestSteps))
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,
