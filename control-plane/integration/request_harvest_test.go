@@ -288,12 +288,13 @@ SET harvest_deadline_at = clock_timestamp() - interval '1 hour' WHERE id=$1`, re
 	}
 }
 
-func TestClaimPendingHarvestsIsolatesCorruptRows(t *testing.T) {
+func TestClaimPendingHarvestsQuarantinesCorruptRowsUnderSingleClaimLimit(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	valid := createHarvestRequest(t, ctx, db, conn, "harvest-valid-row", "")
+	secondValid := createHarvestRequest(t, ctx, db, conn, "harvest-second-valid-row", "")
 	malformed := createHarvestRequest(t, ctx, db, conn, "harvest-malformed-row", "")
 	invalid := createHarvestRequest(t, ctx, db, conn, "harvest-invalid-row", "")
-	for _, id := range []uuid.UUID{valid.ID, malformed.ID, invalid.ID} {
+	for _, id := range []uuid.UUID{valid.ID, secondValid.ID, malformed.ID, invalid.ID} {
 		if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
 			ID: id, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
 		}, time.Minute); err != nil {
@@ -309,30 +310,113 @@ SET pending_settlement=$2::jsonb WHERE id=$1`, invalid.ID,
 		`{"id":"`+valid.ID.String()+`","status":"queued"}`); err != nil {
 		t.Fatal(err)
 	}
-
-	claims, err := db.ClaimPendingHarvests(ctx, "isolation-worker", 30*time.Second, 8)
-	if err != nil {
+	// Keep both corrupt rows ahead of every valid row in the claim order.
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET harvest_deadline_at = clock_timestamp() - interval '2 hours' WHERE id=$1`, malformed.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(claims) != 1 || claims[0].Request.ID != valid.ID ||
-		claims[0].Settlement.ID != valid.ID || claims[0].LeaseOwner != "isolation-worker" {
-		t.Fatalf("valid claim = %+v, want only %s", claims, valid.ID)
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET harvest_deadline_at = clock_timestamp() - interval '1 hour' WHERE id=$1`, invalid.ID); err != nil {
+		t.Fatal(err)
 	}
-	for _, id := range []uuid.UUID{malformed.ID, invalid.ID} {
-		var owner, expires *string
-		if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner::text, harvest_lease_expires_at::text
-FROM vela.agent_requests WHERE id=$1`, id).Scan(&owner, &expires); err != nil {
+
+	type lease struct {
+		owner  string
+		expiry time.Time
+		token  uuid.UUID
+	}
+	readLease := func(id uuid.UUID) lease {
+		t.Helper()
+		var got lease
+		if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner, harvest_lease_expires_at,
+harvest_claim_token FROM vela.agent_requests WHERE id=$1`, id).Scan(&got.owner, &got.expiry, &got.token); err != nil {
 			t.Fatal(err)
 		}
-		if owner != nil || expires != nil {
-			t.Fatalf("invalid request %s retained lease owner/expiry = %v/%v", id, owner, expires)
+		if got.owner == "" || got.token == uuid.Nil {
+			t.Fatalf("request %s has no fenced quarantine lease: %+v", id, got)
+		}
+		return got
+	}
+	claimOne := func() []domain.HarvestClaim {
+		t.Helper()
+		claims, err := db.ClaimPendingHarvests(ctx, "isolation-worker", 30*time.Second, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(claims) > 1 {
+			t.Fatalf("single-claim poll returned %+v", claims)
+		}
+		return claims
+	}
+
+	// Each corrupt row consumes one claim and then remains leased. The next
+	// poll must progress instead of selecting and releasing the same row.
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("malformed row claim = %+v, want quarantine only", claims)
+	}
+	malformedBefore := readLease(malformed.ID)
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("invalid row claim = %+v, want quarantine only", claims)
+	}
+	invalidBefore := readLease(invalid.ID)
+
+	first := claimOne()
+	if len(first) != 1 || first[0].Request.ID != valid.ID {
+		t.Fatalf("first valid claim = %+v, want %s", first, valid.ID)
+	}
+	second := claimOne()
+	if len(second) != 1 || second[0].Request.ID != secondValid.ID {
+		t.Fatalf("second valid claim = %+v, want %s", second, secondValid.ID)
+	}
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("claims while all rows are leased = %+v", claims)
+	}
+
+	// Expiry permits a fenced recheck of each corrupt row. The replacement
+	// token must not reuse the old quarantine claim, and valid leases stay held.
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET harvest_lease_expires_at = clock_timestamp() - interval '1 second'
+WHERE id IN ($1::uuid, $2::uuid)`, malformed.ID, invalid.ID); err != nil {
+		t.Fatal(err)
+	}
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("expired malformed row claim = %+v", claims)
+	}
+	malformedAfter := readLease(malformed.ID)
+	if malformedAfter.token == malformedBefore.token {
+		t.Fatal("corrupt-row recheck reused the old claim token")
+	}
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("expired invalid row claim = %+v", claims)
+	}
+	invalidAfter := readLease(invalid.ID)
+	if invalidAfter.token == invalidBefore.token {
+		t.Fatal("invalid-row recheck reused the old claim token")
+	}
+	if claims := claimOne(); len(claims) != 0 {
+		t.Fatalf("claims after corrupt-row rechecks = %+v", claims)
+	}
+
+	// Valid rows remain completable and reclaimable with their exact leases.
+	for _, claim := range append(first, second...) {
+		released, err := db.ReleaseHarvestClaim(ctx, claim)
+		if err != nil || !released {
+			t.Fatalf("release valid request %s released=%v err=%v", claim.Request.ID, released, err)
 		}
 	}
-	// The valid lease is still held. Invalid rows can be reclaimed and skipped
-	// again without becoming a batch-wide error or blocking the valid row.
-	claims, err = db.ClaimPendingHarvests(ctx, "next-worker", 30*time.Second, 8)
-	if err != nil || len(claims) != 0 {
-		t.Fatalf("second claims = %+v err=%v, want none while valid lease is held", claims, err)
+	gotValid := make(map[uuid.UUID]bool, 2)
+	for range 2 {
+		claims := claimOne()
+		if len(claims) != 1 {
+			t.Fatalf("valid reclaim after quarantine = %+v", claims)
+		}
+		gotValid[claims[0].Request.ID] = true
+	}
+	if !gotValid[valid.ID] || !gotValid[secondValid.ID] {
+		t.Fatalf("reclaimed valid requests = %v, want %s and %s", gotValid, valid.ID, secondValid.ID)
+	}
+	for _, id := range []uuid.UUID{malformed.ID, invalid.ID} {
+		readLease(id)
 	}
 }
 
