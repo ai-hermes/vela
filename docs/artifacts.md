@@ -176,7 +176,9 @@ reject pending/expired artifacts.
   and returns the `uploaded` artifact instead of deleting the object. If the
   compensating delete itself fails, the error is returned, the row remains
   `pending` (still tracking its `storage_key`) and a retry atomically replaces
-  the final path; delete also removes it. No final object is left untracked.
+  the final path; delete also removes it. Ordinary failures leave the object
+  tracked. A process crash after finalize but before commit or compensation can
+  leave an unreferenced final blob, as described in §3.
 - One-shot: only one concurrent upload can transition the artifact; the winner
   returns `200 {"artifact":{...},"ref":{...}}`, other concurrent/replayed
   attempts return `409` (or `401` if the token itself expired).
@@ -239,10 +241,11 @@ reject pending/expired artifacts.
   removes the stored object, then finalizes the row `deleted` with `deletedAt`.
   It is idempotent (`204` if already deleting/deleted); unknown/cross-tenant is
   `404`. If object removal fails, the row remains `deleting` and periodic
-  maintenance retries deletion, so bytes are never orphaned; the row is not
+  maintenance retries deletion, so failed deletes keep bytes tracked; the row is not
   reported as `deleted` until the object is gone (or confirmed absent). Failed
-  upload commits compensate/delete the finalized object (see §1.2), so no
-  orphan blob remains on that path either. Deleted metadata rows are retained
+  upload commits compensate/delete the finalized object (see §1.2). Ordinary
+  failures leave no untracked blob, while the process-crash window in §1.2
+  still applies. Deleted metadata rows are retained
   for auditability and excluded from reads/lists; an optional future GC may
   purge them.
 
@@ -347,6 +350,13 @@ Current implementations: `FileStore` (filesystem, `CONTROL_ARTIFACT_DIR`) and
 future backend; this batch performs no outbound fetch/upload, no proxy
 inheritance and no SSRF surface.
 
+Agent imports bound staging at the declared size plus one byte, so chunked
+oversize bodies fail with a size mismatch without writing up to the global
+maximum. After digest verification, each imported `ref` must serialize to at
+most 2 KiB. If valid Agent-controlled metadata makes the ref larger, the control
+plane clears `name` first and then `mediaType` only if still needed. The file,
+digest, TTL, and download remain available with the safe metadata fallback.
+
 Agent import streams runtime content into `Stage` or `StageEmpty`, verifies declared size and
 SHA-256, and inserts the uploaded metadata row with the staged blob finalization
 inside one database transaction. The unique `(request_id, runtime_artifact_id)`
@@ -355,16 +365,23 @@ commit aborts staging or compensates a finalized blob only when its own metadata
 row is absent. An ambiguous commit that is later observed to have committed
 keeps both the row and blob. Failed size/digest validation leaves neither.
 
-**Multi-replica requirement (filesystem backend):** `FileStore` is local disk.
-Deploying multiple API replicas requires a shared volume mounted at the same
-`CONTROL_ARTIFACT_DIR` on every replica (for example a ReadWriteMany PVC or
-shared network filesystem), so upload finalize, download, delete and maintenance
-see one object namespace. With separate per-replica local directories, object
-deletion on one replica treats a missing local file as success
-(`ErrBlobNotFound` is idempotent success) and marks the row `deleted` while
-untracked bytes remain on another replica; there is no cross-replica GC for
-that case. Run a single replica with local disk, or use a shared volume (a
-future S3-compatible backend is the intended shared object store).
+**Multi-replica and split-mode requirement (filesystem backend):** `FileStore`
+is local disk. Every `api`, `reconciler`, and `all` process that imports,
+serves, deletes, or maintains artifacts must mount the same shared volume at
+the same `CONTROL_ARTIFACT_DIR` path (for example a ReadWriteMany PVC or shared
+network filesystem). This applies to separate API and reconciler deployments as
+well as multiple replicas. The reconciler performs Agent imports and can run
+artifact maintenance without `CONTROL_ARTIFACT_SIGNING_KEY`. The API needs that
+key only for presigned artifact endpoints. If the reconciler cannot open its
+artifact store, it logs one startup warning, records Agent imports as
+`unavailable`, and continues its other duties.
+
+With separate per-process local directories, object deletion on one process
+treats a missing local file as success (`ErrBlobNotFound` is idempotent success)
+and marks the row `deleted` while untracked bytes remain on another process.
+There is no cross-replica GC for that case. Run one process with local disk, or
+use a shared volume (a future S3-compatible backend is the intended shared
+object store).
 
 `FileStore` security properties:
 
@@ -378,6 +395,12 @@ future S3-compatible backend is the intended shared object store).
   threshold, verifying root containment and never following symlinks.
 - All storage errors returned to the API/audit are generic; local filesystem
   paths are never included in responses, audit logs or metrics.
+- Agent import finalizes a blob before committing its metadata transaction.
+  Ordinary commit failures run compensation and remove that blob. A process
+  crash after finalize but before the commit or compensation can leave one
+  unreferenced final blob. Stale-temp cleanup does not remove final blobs, and
+  this crash window is documented rather than handled by a broad GC. Any future
+  cleanup must reconcile final objects against artifact rows before deletion.
 
 ## 4. Audit and metrics
 

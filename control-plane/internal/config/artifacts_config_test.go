@@ -38,6 +38,24 @@ func TestArtifactConfigDefaultsAndOptionalKey(t *testing.T) {
 	}
 }
 
+func TestArtifactConfigImportModesDoNotRequireSigningKey(t *testing.T) {
+	loadDefaults(t)
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_VERSION", "")
+	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION", "")
+	for _, mode := range []string{"all", "api", "reconciler"} {
+		t.Setenv("CONTROL_MODE", mode)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("mode %q: %v", mode, err)
+		}
+		if cfg.ArtifactKeys != nil || cfg.ArtifactDir == "" {
+			t.Fatalf("mode %q artifact config = %+v", mode, cfg)
+		}
+	}
+}
+
 func TestArtifactConfigOverridesRotationAndValidation(t *testing.T) {
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY", artifactKey(1))
 	t.Setenv("CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS", "")
