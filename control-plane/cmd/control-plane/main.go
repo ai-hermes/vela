@@ -41,9 +41,12 @@ func main() {
 	toolSnapshotStep, artifactImportStep, harvestSteps := newHarvestSteps(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
-		store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger),
-		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)))
+	db, err := store.Open(ctx, cfg.DatabaseURL,
+		store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()),
+		store.WithTenantQuotaDefaults(cfg.TenantQuotaLimits()),
+		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)),
+		store.WithLogger(logger))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)

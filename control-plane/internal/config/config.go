@@ -88,6 +88,11 @@ type Config struct {
 	SubagentMaxCalls    int
 	SubagentMaxDuration time.Duration
 	SubagentMaxTokens   int64
+	// Tenant quota defaults (docs/tenant-quotas.md §3). Zero disables the
+	// dimension; per-tenant overrides are stored in vela.tenant_quotas.
+	TenantQuotaMaxConcurrent int
+	TenantQuotaRPM           int
+	TenantQuotaDailyTokens   int64
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
@@ -449,6 +454,15 @@ func Load() (Config, error) {
 	if cfg.SubagentMaxTokens, err = positiveInt64("CONTROL_SUBAGENT_MAX_TOKENS", subagentDefaults.MaxTokens); err != nil {
 		return Config{}, err
 	}
+	if cfg.TenantQuotaMaxConcurrent, err = nonNegativeInt("CONTROL_TENANT_QUOTA_MAX_CONCURRENT", domain.DefaultTenantQuotaMaxConcurrent); err != nil {
+		return Config{}, err
+	}
+	if cfg.TenantQuotaRPM, err = nonNegativeInt("CONTROL_TENANT_QUOTA_RPM", domain.DefaultTenantQuotaRPM); err != nil {
+		return Config{}, err
+	}
+	if cfg.TenantQuotaDailyTokens, err = nonNegativeInt64("CONTROL_TENANT_QUOTA_DAILY_TOKENS", domain.DefaultTenantQuotaDailyTokens); err != nil {
+		return Config{}, err
+	}
 	if cfg.ProfilesFile == "" && (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "") {
 		return Config{}, fmt.Errorf("CONTROL_ACTOR_PROFILES_FILE is required")
 	}
@@ -613,6 +627,18 @@ func positiveInt64(name string, fallback int64) (int64, error) {
 	return parsed, nil
 }
 
+func nonNegativeInt64(name string, fallback int64) (int64, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return parsed, nil
+}
+
 // SubagentLimits returns the validated subagent call-tree limits for
 // injection into the store/worker paths (no transaction-time env reads).
 func (c Config) SubagentLimits() domain.SubagentLimits {
@@ -622,6 +648,16 @@ func (c Config) SubagentLimits() domain.SubagentLimits {
 		MaxCalls:    c.SubagentMaxCalls,
 		MaxDuration: c.SubagentMaxDuration,
 		MaxTokens:   c.SubagentMaxTokens,
+	}
+}
+
+// TenantQuotaLimits returns the validated global tenant-quota defaults for
+// injection into the store (no transaction-time env reads).
+func (c Config) TenantQuotaLimits() domain.TenantQuotaLimits {
+	return domain.TenantQuotaLimits{
+		MaxConcurrent: c.TenantQuotaMaxConcurrent,
+		RPM:           c.TenantQuotaRPM,
+		DailyTokens:   c.TenantQuotaDailyTokens,
 	}
 }
 

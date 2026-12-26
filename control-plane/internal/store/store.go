@@ -24,6 +24,7 @@ type Store struct {
 	queries        *db.Queries
 	hub            *notifyHub
 	subagentLimits domain.SubagentLimits
+	quotaDefaults  domain.TenantQuotaLimits
 	harvestSteps   []string
 	harvestMu      sync.RWMutex
 	log            *slog.Logger
@@ -36,6 +37,7 @@ type Store struct {
 type openConfig struct {
 	maxConns       int
 	subagentLimits domain.SubagentLimits
+	quotaDefaults  domain.TenantQuotaLimits
 	harvestSteps   []string
 	logger         *slog.Logger
 }
@@ -79,6 +81,15 @@ func WithSubagentLimits(limits domain.SubagentLimits) OpenOption {
 	}
 }
 
+// WithTenantQuotaDefaults injects the startup-validated global tenant-quota
+// defaults. The store never re-reads CONTROL_TENANT_QUOTA_* environment
+// variables in a transaction path.
+func WithTenantQuotaDefaults(limits domain.TenantQuotaLimits) OpenOption {
+	return func(config *openConfig) {
+		config.quotaDefaults = limits
+	}
+}
+
 // WithHarvestStepNames configures the ordered harvest keys used when a forced
 // terminal path cannot run harvest. It mirrors the worker pipeline so direct
 // settlement records the same unavailable outcomes as an unreachable Actor.
@@ -119,7 +130,12 @@ func normalizeSubagentLimits(limits domain.SubagentLimits) domain.SubagentLimits
 }
 
 func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Store, error) {
-	optionsConfig := openConfig{maxConns: 16, subagentLimits: domain.DefaultSubagentLimits(), logger: slog.Default()}
+	optionsConfig := openConfig{
+		maxConns:       16,
+		subagentLimits: domain.DefaultSubagentLimits(),
+		quotaDefaults:  domain.DefaultTenantQuotaLimits(),
+		logger:         slog.Default(),
+	}
 	for _, option := range options {
 		option(&optionsConfig)
 	}
@@ -148,6 +164,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		queries:        db.New(pool),
 		hub:            newNotifyHub(),
 		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
+		quotaDefaults:  optionsConfig.quotaDefaults,
 		harvestSteps:   optionsConfig.harvestSteps,
 		log:            optionsConfig.logger,
 		listenerConfig: listenerConfig,
