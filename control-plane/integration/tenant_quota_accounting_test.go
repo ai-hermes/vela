@@ -5,9 +5,11 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/callback"
 	dbquery "github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -190,5 +192,103 @@ func TestTenantTokenUsageCleanupKeepsNinetyDays(t *testing.T) {
 	}
 	if used, ok := tenantTokenUsage(t, ctx, conn, "integration", today); !ok || used != 33 {
 		t.Fatalf("current ledger row = %d present=%v, want 33", used, ok)
+	}
+}
+
+func TestTenantTokenUsageSettlementKeepsReportedUsageUnderQ7Failure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, conn := openQuotaAccountingStore(t, ctx)
+	now := dbClock(t, ctx, conn)
+	today := now.UTC().Truncate(24 * time.Hour)
+	endpoint := createStoreCallbackEndpoint(t, ctx, db, testPolicyKeyRing(t, 1, 0, 1),
+		"https://hooks.example.com/quota-q7", "Q7_SECRET", 2000, nil)
+	// The runtime reports 18 tokens on a terminal that arrives after a wait
+	// delivery failure cancelled the request (Q7).
+	terminal := json.RawMessage(`{"status":"done","usage":[{"model":"m","inputTokens":12,"outputTokens":6}]}`)
+
+	markWaitDeliveryFailed := func(request domain.Request) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+			SET cancel_requested_at=clock_timestamp(), cancel_reason='wait_delivery_failed',
+			    callback_endpoint_id=$2 WHERE id=$1`, request.ID, endpoint.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settle := func(request domain.Request) {
+		t.Helper()
+		if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+			ID: request.ID, Status: "completed", Result: terminal,
+		}); err != nil {
+			t.Fatalf("settle request %s: %v", request.ID, err)
+		}
+	}
+	// Q7 still owns the externally visible terminal: status, reason, stored
+	// result and callback payload all describe wait_delivery_failed.
+	assertQ7FailureVisible := func(request domain.Request) {
+		t.Helper()
+		current, err := db.GetRequestByID(ctx, request.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var visible struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(current.Result, &visible); err != nil ||
+			current.Status != "failed" || current.LastError == nil || *current.LastError != "wait_delivery_failed" ||
+			visible.Status != "actor_failed" || visible.Reason != "wait_delivery_failed" {
+			t.Fatalf("Q7 terminal = status:%s lastError:%v result:%s", current.Status, current.LastError, current.Result)
+		}
+		rows := listCallbackDeliveryRows(t, ctx, conn, request.ID)
+		if len(rows) != 1 || rows[0].Event != callback.EventFailed {
+			t.Fatalf("Q7 callback rows = %+v, want one %s", rows, callback.EventFailed)
+		}
+		var payload callback.EventPayload
+		if err := json.Unmarshal(rows[0].Payload, &payload); err != nil {
+			t.Fatalf("decode Q7 callback payload: %v", err)
+		}
+		if payload.Event != callback.EventFailed || payload.Request.Status != "failed" ||
+			payload.Request.LastError == nil || *payload.Request.LastError != "wait_delivery_failed" ||
+			strings.Contains(string(rows[0].Payload), `"inputTokens"`) {
+			t.Fatalf("Q7 callback payload = %s", rows[0].Payload)
+		}
+	}
+
+	// The first terminal observation is charged in full.
+	first := createAdmittedRequest(t, ctx, db, conn, "quota-q7-first", 9201)
+	markWaitDeliveryFailed(first)
+	settle(first)
+	if used, _ := tenantTokenUsage(t, ctx, conn, "integration", today); used != 18 {
+		t.Fatalf("ledger after Q7 settlement = %d, want 18", used)
+	}
+	assertQ7FailureVisible(first)
+
+	// Usage already charged by an observation is not charged again: only the
+	// delta between the last observation and the reported terminal is added.
+	second := createAdmittedRequest(t, ctx, db, conn, "quota-q7-delta", 9202)
+	observeQuotaUsage(t, ctx, db, second, 9202, now.Add(time.Second), 5)
+	markWaitDeliveryFailed(second)
+	settle(second)
+	if used, _ := tenantTokenUsage(t, ctx, conn, "integration", today); used != 36 {
+		t.Fatalf("ledger after Q7 delta settlement = %d, want 36", used)
+	}
+	var charged int64
+	if err := conn.QueryRow(ctx, `SELECT quota_charged_tokens FROM vela.agent_requests WHERE id=$1`, second.ID).Scan(&charged); err != nil {
+		t.Fatal(err)
+	}
+	if charged != 18 {
+		t.Fatalf("quota_charged_tokens = %d, want 18", charged)
+	}
+	assertQ7FailureVisible(second)
+
+	// Replaying the terminal is rejected before accounting and leaves the
+	// ledger unchanged.
+	replay := domain.SettleRequestInput{ID: first.ID, Status: "completed", Result: terminal}
+	if err := db.SettleRequest(ctx, replay); err == nil {
+		t.Fatal("repeated settlement of a Q7 terminal unexpectedly succeeded")
+	}
+	if used, _ := tenantTokenUsage(t, ctx, conn, "integration", today); used != 36 {
+		t.Fatalf("ledger after repeated Q7 settlement = %d, want 36", used)
 	}
 }

@@ -533,6 +533,16 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	if input.Status == "completed" && request.Status != "admitted" {
 		return 0, fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
 	}
+	// Reported usage is accounted for every terminal status (completed,
+	// failed, cancelled) when the runtime result carries a usage[] array;
+	// unavailable usage contributes zero. The total is read before the Q7
+	// wait_delivery_failed payload replaces the externally visible result, so
+	// tenant quota still charges the usage the runtime reported. A completed
+	// child result is never replaced by budget_exceeded: budget is enforced
+	// by dispatch admission, deadline cancellation, root reservation and
+	// overrun sibling cancellation, while overrun is recorded on the shared
+	// tree ledger.
+	tokenUsage := domain.TokenUsage(input.Result)
 	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
 		input.Status = "failed"
 		input.Result = json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`)
@@ -543,13 +553,6 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 			return 0, fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
-	// Reported usage is accounted for every terminal status (completed,
-	// failed, cancelled) when the runtime result carries a usage[] array;
-	// unavailable usage contributes zero. A completed child result is never
-	// replaced by budget_exceeded: budget is enforced by dispatch admission,
-	// deadline cancellation, root reservation and overrun sibling
-	// cancellation, while overrun is recorded on the shared tree ledger.
-	tokenUsage := domain.TokenUsage(input.Result)
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
 		lastError = pgtype.Text{String: input.LastError, Valid: true}
