@@ -128,7 +128,7 @@ D3a/D3b 允许发布零字节普通文件，Q25 对 `size` 只规定上界。Age
 并验证 `digest` 为空内容的 SHA-256 `sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`。
 该例外仅适用于 `source='agent'`，租户上传继续拒绝空对象。
 
-### 5.2 迁移（026，编号随合入顺序顺延）
+### 5.2 迁移（027，编号随合入顺序顺延）
 
 ```sql
 ALTER TABLE vela.artifacts
@@ -147,8 +147,8 @@ CREATE INDEX artifacts_agent_expiry
 
 请求行被删除时 `request_id` 置空，产出按自身 TTL 继续存在。
 
-兼容性迁移 027 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变，
-迁移 026 与 027 的编号均可随合入顺序顺延。
+兼容性迁移 028 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变，
+迁移 027 与 028 的编号均可随合入顺序顺延。
 
 ### 5.3 留存（Q25-2）
 
@@ -193,7 +193,7 @@ group 8（保留字段）增加用例，以 `features.artifacts` 门控：
 | --- | --- |
 | D3a | v2 §7.2 修订 + runtime 共用部分（私有存储、`GET` 暴露、§4.2 端点）+ `pi-durable` 工具 + TCK |
 | D3b | `openai-agents` 与 Python LangGraph 的 `publish_artifact` |
-| D3c | 迁移 026、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
+| D3c | 迁移 027/028、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
 | D3d | 子调用结果注回、回调 / SSE 载荷、Console 请求详情展示与下载 |
 
 ## 11. 决策（Q25，2026-12-26 人工拍板）
