@@ -20,6 +20,8 @@ import (
 type reconcileStoreStub struct {
 	requests  []domain.Request
 	mu        sync.Mutex
+	staged    []domain.SettleRequestInput
+	bypassed  []domain.SettleRequestInput
 	completed []uuid.UUID
 	failed    []failedRecord
 	observed  []domain.RequestObservation
@@ -30,6 +32,7 @@ type failedRecord struct {
 	id      uuid.UUID
 	result  json.RawMessage
 	message string
+	harvest json.RawMessage
 }
 
 func (s *reconcileStoreStub) ListAdmitted(_ context.Context, after uuid.UUID, limit int) ([]domain.Request, error) {
@@ -47,14 +50,55 @@ func (s *reconcileStoreStub) ObserveRequest(_ context.Context, observation domai
 	s.observed = append(s.observed, observation)
 	return domain.ObservationResult{Applied: true, Opened: append([]domain.OpenedWait(nil), s.opened...)}, nil
 }
-func (s *reconcileStoreStub) SettleRequest(_ context.Context, input domain.SettleRequestInput) error {
+func (s *reconcileStoreStub) StageRequestSettlement(_ context.Context, input domain.SettleRequestInput, _ time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.staged = append(s.staged, input)
+	s.settle(input, nil)
+	return nil
+}
+func (s *reconcileStoreStub) SettleRequestWithHarvest(_ context.Context, input domain.SettleRequestInput, harvest json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bypassed = append(s.bypassed, input)
+	s.settle(input, harvest)
+	return nil
+}
+
+// ClaimPendingHarvests hands staged inputs to a test Harvester. The stub
+// already recorded the terminal transition when staging, so completion only
+// needs to report success.
+func (s *reconcileStoreStub) ClaimPendingHarvests(_ context.Context, owner string, _ time.Duration, limit int) ([]domain.HarvestClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := len(s.staged)
+	if limit > 0 && count > limit {
+		count = limit
+	}
+	claims := make([]domain.HarvestClaim, 0, count)
+	for _, input := range s.staged[:count] {
+		claims = append(claims, domain.HarvestClaim{
+			Request: domain.Request{ID: input.ID}, Settlement: input, LeaseOwner: owner,
+		})
+	}
+	s.staged = s.staged[count:]
+	return claims, nil
+}
+
+func (s *reconcileStoreStub) CompleteHarvest(_ context.Context, _ domain.HarvestClaim, _ json.RawMessage, _ bool) (bool, error) {
+	return true, nil
+}
+
+func (s *reconcileStoreStub) ReleaseHarvestClaim(context.Context, domain.HarvestClaim) (bool, error) {
+	return true, nil
+}
+
+func (s *reconcileStoreStub) settle(input domain.SettleRequestInput, harvest json.RawMessage) {
 	if input.Status == "completed" {
 		s.completed = append(s.completed, input.ID)
-		return nil
+		return
 	}
-	s.failed = append(s.failed, failedRecord{id: input.ID, result: input.Result, message: input.LastError})
+	s.failed = append(s.failed, failedRecord{id: input.ID, result: input.Result, message: input.LastError, harvest: harvest})
 	// Mirror a durable store: a failed request is no longer admitted and must
 	// not be listed for reconciliation again.
 	kept := s.requests[:0]
@@ -64,7 +108,6 @@ func (s *reconcileStoreStub) SettleRequest(_ context.Context, input domain.Settl
 		}
 	}
 	s.requests = kept
-	return nil
 }
 
 type fairResolver struct{ bad uuid.UUID }
@@ -165,6 +208,59 @@ func TestReconcilerFailsAdmittedRequestsOnHarnessConflict(t *testing.T) {
 			!strings.Contains(failed.message, "harness") {
 			t.Fatalf("unexpected failure record: result=%s message=%q", failed.result, failed.message)
 		}
+	}
+}
+
+func TestReconcilerStagesTerminalRuntimeStates(t *testing.T) {
+	store := &reconcileStoreStub{}
+	binding := uuid.New()
+	store.requests = admitted(binding, 21, 22, 23)
+	runtime := &scriptedRuntime{answers: map[int64]scriptedAnswer{
+		21: {raw: `{"status":"done"}`, status: "done"},
+		22: {raw: `{"status":"unanswered","reason":"nothing_to_answer"}`, status: "unanswered"},
+		23: {raw: `{"status":"failed","reason":"boom"}`, status: "failed"},
+	}}
+	r := newTestReconciler(store, runtime)
+	r.once(context.Background())
+	if len(store.bypassed) != 0 {
+		t.Fatalf("terminal runtime states bypassed harvest: %v", store.bypassed)
+	}
+	if len(store.staged) != 3 {
+		t.Fatalf("staged settlements = %d, want 3", len(store.staged))
+	}
+	statuses := map[uuid.UUID]string{}
+	for _, input := range store.staged {
+		statuses[input.ID] = input.Status
+	}
+	completed, failed := 0, 0
+	for _, status := range statuses {
+		switch status {
+		case "completed":
+			completed++
+		case "failed":
+			failed++
+		}
+	}
+	if completed != 1 || failed != 2 {
+		t.Fatalf("staged statuses = %d completed, %d failed; want 1 and 2", completed, failed)
+	}
+}
+
+func TestReconcilerDirectFailureRecordsUnavailableHarvest(t *testing.T) {
+	store := &reconcileStoreStub{}
+	binding := uuid.New()
+	store.requests = admitted(binding, 31)
+	r := newTestReconciler(store, harnessConflictRuntime{})
+	r.HarvestSteps = []HarvestStep{&fakeHarvestStep{name: "toolCalls"}}
+	r.once(context.Background())
+	if len(store.staged) != 0 {
+		t.Fatalf("unreachable actor staged harvest: %v", store.staged)
+	}
+	if len(store.failed) != 1 {
+		t.Fatalf("failed requests = %d, want 1", len(store.failed))
+	}
+	if got := string(store.failed[0].harvest); got != `{"toolCalls":"unavailable"}` {
+		t.Fatalf("harvest = %s", got)
 	}
 }
 

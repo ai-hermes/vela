@@ -679,6 +679,7 @@ func TestReconcilerMirrorsPendingInputsAndSettles(t *testing.T) {
 	go (&worker.Reconciler{
 		Store: db, Resolver: fixedResolver{runtime}, Interval: 10 * time.Millisecond, Logger: logger,
 	}).Run(runCtx)
+	go (&worker.Harvester{Store: db, Resolver: fixedResolver{runtime}, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
 	eventually(t, 5*time.Second, func() bool {
 		wait, err := getWaitByPending(t, ctx, conn, request.ID, "pi_1")
 		return err == nil && wait.State == "open" && displayHasArguments(wait.Display)

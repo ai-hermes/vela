@@ -284,9 +284,9 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
    取值见 §10 Q4。走既有 outbox → dispatcher 路径。
 4. wait 写 `child_request_id`，保持 `open`。
 5. **子请求终态**：经 I6 `SettleRequest`，在子请求置 `completed|failed` 的同一事务内对父 wait
-   `open→resolved`：`completed` → `result {output: answer, usage?, artifacts?}`（`artifacts` 按
-   §7.2 逐条校验，丢弃非法/超大/未知字段条目后透传合法子集，合法子集为空则省略该字段；非法
-   artifacts 绝不会让结算事务回滚重试）；`failed` → `error {code: "cancelled"|"failed", message}`。
+   `open→resolved`：`completed` → `result {output: answer, usage?, artifacts?}`（`artifacts` 为子请求
+   已成功导入产出的控制面 ref，按发布顺序最多 64 条，见 `docs/agent-artifacts.md` §7；runtime 本地
+   引用与子请求输入 artifacts 不注入）；`failed` → `error {code: "cancelled"|"failed", message}`。
    所有终态写入方都走它，不只 reconciler。预算超限不把已到达的 `completed` 结果改写为 `error`：
    超额记入共享树账本、立即取消其他活跃子请求，结果照常注回（见 5.2 实现注记）。
 6. **取消级联（持久化意图，不做同步调用链）**：
@@ -364,8 +364,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
     因此控制面无法在模型生成过程中硬截断单个请求；它只能保证派发前预留/派发拒绝、终态与可观测
     增量即时入账、超额后立即取消其他活跃分支并阻止新派发。运行中的子请求仍可能报告超过其预留的
     实际用量，这是协议能力边界，不是账本遗漏。
-    子请求结果里的 `artifacts` 在注回前按 §7.2 逐条校验（≤64 条、单条 ≤2 KiB、未知字段/类型不符/
-    空 `uri` 的条目丢弃）；非法条目被丢弃而不是让结算事务回滚重试，合法子集（可能为空）透传。
+    子请求结果里的 `artifacts` 由 D3d 改为注入已成功导入产出的控制面 ref（最多 64 条、按发布顺序）；
+    runtime 结果中的原始 artifacts 不再透传，非法条目或导入失败不会让结算事务回滚重试。
 - 迁移 `021_subagent_budget.sql`（additive，version 21）：`vela.agent_requests` 新增 `budget_tokens bigint NULL`、`budget_deadline_at timestamptz NULL`、
   `artifacts jsonb NULL`；`budget_tokens >= 0` 约束以 `NOT VALID` 添加后单独 `VALIDATE CONSTRAINT`，
   避免大表 ACCESS EXCLUSIVE 扫描；新增共享树账本表 `vela.subagent_call_trees` 与截止时间扫描部分索引。
@@ -373,7 +373,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
   `created_at` 计算期限（DB 时钟）。
 - `call_agent` `artifacts` 传输：按 §7.2 规范化后的引用（保留 `uri`/`mediaType`/`name`/`size`/`digest`，
   丢弃未知/类型不符的可选字段以不严于 §4.5 schema；单条序列化 ≤2 KiB、≤64 条）写入子请求
-  `artifacts` 列，并通过请求对象 additive 字段 `artifacts`（以及父 wait 的 `result.artifacts`）暴露；
+  `artifacts` 列，并通过请求对象 additive 字段 `artifacts` 暴露（父 wait 的 `result.artifacts` 则是
+  子请求已导入产出的控制面 ref，与输入 artifacts 不同）；
   **不再修改子请求 prompt**（移除自创的 `[vela:artifacts]` 注入块）。限制：当前 runtime 协议
   （§4.5 / §7.2）没有把调用方传入的 artifacts 引用送到子 Actor 的通道，`GET /submissions/:id` 也不
   暴露 artifacts（决策 L），因此控制面只持久化/暴露元数据，子 Agent 暂时无法通过协议收到这些引用；
@@ -440,6 +441,21 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 
 - **观测**：reconciler 对 admitted 请求调用 `GET /submissions/:id`，在既有终态判定前处理
   `state`（v2 §4.1）与 `pendingInputs`（I4 对账），并写 `runtime_state`。
+- **请求收尾**（`request-harvest.md` §2）：reconciler 观测到 runtime 终态（`done` / `unanswered` /
+  `failed`）后不再直接结算，而是把结算输入写入 `agent_requests.pending_settlement`、置
+  `harvest_state='pending'`，并在同一事务清除缓存的 `interrupted` runtime_state。请求保持
+  `admitted`，`ListAdmitted` 排除 `harvest_state='pending'`，因此 reconciler 不会重复轮询或重复
+  收尾。pending 请求满足上述非空闲谓词，不会在收尾中途被休眠或回收。收尾 worker 以租约执行
+  收尾步骤，并在同一事务结算、写入 `harvest` 结果；回调 outbox 也在该结算事务内写入，因此
+  回调一定晚于收尾（Q24-3）。
+  若休眠在暂存提交前先取得 aggregate 栅栏，控制面不再暂存 pending，而是在同一锁顺序下直接以已观测的
+  终态输入结算，并把所有收尾步骤记为 `unavailable`；这样无需唤醒 Actor 或等待外部恢复，也不会因休眠期间
+  不轮询 `interrupted` 请求而永久丢失终态。已有 pending 收尾仍由 worker 结算；重复的陈旧观测不重复写入
+  回调。Q7 覆盖由同一结算事务应用。
+- **休眠前工具快照**（`request-harvest.md` §3.1）：dedicated aggregate 进入 `suspending`
+  并持有 fence lease 后、调用 `prepare-sleep` 前，控制面为该 binding 上所有 `admitted`
+  请求各拍一份 `suspend` 工具调用快照。快照失败只把该请求的快照标记为 `stale`，不阻止
+  休眠；之后读取 `GET /v1/requests/:id/tools` 返回 `503`，不会唤醒 Actor。
 - **空闲判定**（替换 `ListIdleActive` 的 NOT EXISTS）：
 
   ```sql

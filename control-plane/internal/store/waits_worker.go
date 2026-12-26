@@ -336,7 +336,7 @@ func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.Raw
 	row := rows[0]
 	quotaCharged, err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: row.ID, Status: "failed", Result: result, LastError: "request cancelled",
-	})
+	}, nil, false)
 	if err != nil {
 		return domain.SettledCancellation{}, 0, false, fmt.Errorf("settle queued cancelled request %s: %w", row.ID, err)
 	}
@@ -444,10 +444,18 @@ func (s *Store) SettleCancelUnconfirmed(ctx context.Context, id uuid.UUID, claim
 		request.CancelAcceptedAt.Valid || request.CancelClaimGen != claimGen {
 		return false, nil
 	}
+	_, pending, err := pendingSettlementTx(ctx, q, id)
+	if err != nil {
+		return false, fmt.Errorf("load staged cancel unconfirmed %s: %w", id, err)
+	}
+	if pending {
+		// The harvest worker owns the authoritative runtime terminal payload.
+		// Q7 is applied by settleRequestTx when that worker settles the input.
+		return false, nil
+	}
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancel_unconfirmed"}`)
-	quotaCharged, err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
-		ID: id, Status: "failed", Result: result, LastError: lastError,
-	})
+	input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
+	quotaCharged, err := s.settleRequestTx(ctx, q, input, nil, false)
 	if err != nil {
 		return false, fmt.Errorf("settle cancel unconfirmed %s: %w", id, err)
 	}

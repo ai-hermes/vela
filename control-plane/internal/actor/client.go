@@ -132,34 +132,12 @@ func (c *Client) Ready(ctx context.Context) error {
 			c.Close()
 			return err
 		}
-		b := c.expected
-		if health.Identity.Atespace != b.Atespace || health.Identity.Name != b.ActorName ||
-			health.Identity.UID != b.ActorUID || health.HarnessID != b.HarnessID {
-			// Do not repeatedly reuse a tunnel which reported another identity.
-			// The immutable binding remains authoritative; reconnecting is not
-			// permission to follow the unexpected Actor.
+		if err := c.validatePinnedHealth(health); err != nil {
 			c.Close()
-			return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
-				b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
-				health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+			return err
 		}
 		if c.expectedHarness != "" {
-			c.harnessMu.Lock()
-			verified := c.harnessVerified
-			c.harnessMu.Unlock()
-			if !verified {
-				capabilities, err := c.Capabilities(ctx)
-				if err != nil {
-					return err
-				}
-				if capabilities.Harness != c.expectedHarness {
-					c.Close()
-					return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
-				}
-				c.harnessMu.Lock()
-				c.harnessVerified = true
-				c.harnessMu.Unlock()
-			}
+			return c.verifyHarness(ctx)
 		}
 		return nil
 	}
@@ -177,6 +155,66 @@ func (c *Client) Ready(ctx context.Context) error {
 		return fmt.Errorf("actor ready returned %d", response.StatusCode)
 	}
 	drainBody(response.Body)
+	return nil
+}
+
+// ReadyWithoutWake observes authenticated health without requesting /readyz.
+// Every pinned response must include complete matching Actor identity. Older
+// runtimes that omit it cannot serve this path and fail closed.
+func (c *Client) ReadyWithoutWake(ctx context.Context) error {
+	var health Health
+	if err := c.readHealth(ctx, "/health?controlPlane=1", &health); err != nil {
+		return err
+	}
+	if health.State != "ready" || health.HarnessID == "" {
+		return errors.New("actor is not ready without wake")
+	}
+	if err := c.validatePinnedHealth(health); err != nil {
+		c.Close()
+		return err
+	}
+	if c.expectedHarness != "" {
+		return c.verifyHarness(ctx)
+	}
+	return nil
+}
+
+func (c *Client) validatePinnedHealth(health Health) error {
+	if c.expected == nil {
+		return nil
+	}
+	b := c.expected
+	identityMatches := health.Identity.Atespace == b.Atespace &&
+		health.Identity.Name == b.ActorName && health.Identity.UID == b.ActorUID
+	if health.HarnessID != b.HarnessID || !identityMatches {
+		// Do not repeatedly reuse a tunnel which reported another identity.
+		// The immutable binding remains authoritative; reconnecting is not
+		// permission to follow the unexpected Actor.
+		return fmt.Errorf("actor identity does not match pinned binding: expected %q/%q uid=%q harness=%q; observed %q/%q uid=%q harness=%q",
+			b.Atespace, b.ActorName, b.ActorUID, b.HarnessID,
+			health.Identity.Atespace, health.Identity.Name, health.Identity.UID, health.HarnessID)
+	}
+	return nil
+}
+
+func (c *Client) verifyHarness(ctx context.Context) error {
+	c.harnessMu.Lock()
+	verified := c.harnessVerified
+	c.harnessMu.Unlock()
+	if verified {
+		return nil
+	}
+	capabilities, err := c.Capabilities(ctx)
+	if err != nil {
+		return err
+	}
+	if capabilities.Harness != c.expectedHarness {
+		c.Close()
+		return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
+	}
+	c.harnessMu.Lock()
+	c.harnessVerified = true
+	c.harnessMu.Unlock()
 	return nil
 }
 
@@ -395,8 +433,15 @@ type Health struct {
 // plane negotiates on. harness is the frozen adapter label ("pi-durable" or
 // "openai-agents").
 type Capabilities struct {
-	ProtocolVersion string `json:"protocolVersion"`
-	Harness         string `json:"harness"`
+	ProtocolVersion string               `json:"protocolVersion"`
+	Harness         string               `json:"harness"`
+	Features        CapabilitiesFeatures `json:"features"`
+}
+
+// CapabilitiesFeatures is the optional v2 feature set. Absent fields decode
+// to false, which is the protocol's "unsupported" value.
+type CapabilitiesFeatures struct {
+	Artifacts bool `json:"artifacts"`
 }
 
 // Capabilities reads the Actor's static /capabilities document. It never wakes
