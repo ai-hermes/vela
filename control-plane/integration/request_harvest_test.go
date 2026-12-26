@@ -288,7 +288,7 @@ SET harvest_deadline_at = clock_timestamp() - interval '1 hour' WHERE id=$1`, re
 	}
 }
 
-func TestClaimPendingHarvestsQuarantinesCorruptRowsUnderSingleClaimLimit(t *testing.T) {
+func TestClaimPendingHarvestsTerminatesCorruptRowsUnderSingleClaimLimit(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	valid := createHarvestRequest(t, ctx, db, conn, "harvest-valid-row", "")
 	secondValid := createHarvestRequest(t, ctx, db, conn, "harvest-second-valid-row", "")
@@ -320,23 +320,6 @@ SET harvest_deadline_at = clock_timestamp() - interval '1 hour' WHERE id=$1`, in
 		t.Fatal(err)
 	}
 
-	type lease struct {
-		owner  string
-		expiry time.Time
-		token  uuid.UUID
-	}
-	readLease := func(id uuid.UUID) lease {
-		t.Helper()
-		var got lease
-		if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner, harvest_lease_expires_at,
-harvest_claim_token FROM vela.agent_requests WHERE id=$1`, id).Scan(&got.owner, &got.expiry, &got.token); err != nil {
-			t.Fatal(err)
-		}
-		if got.owner == "" || got.token == uuid.Nil {
-			t.Fatalf("request %s has no fenced quarantine lease: %+v", id, got)
-		}
-		return got
-	}
 	claimOne := func() []domain.HarvestClaim {
 		t.Helper()
 		claims, err := db.ClaimPendingHarvests(ctx, "isolation-worker", 30*time.Second, 1)
@@ -349,16 +332,27 @@ harvest_claim_token FROM vela.agent_requests WHERE id=$1`, id).Scan(&got.owner, 
 		return claims
 	}
 
-	// Each corrupt row consumes one claim and then remains leased. The next
-	// poll must progress instead of selecting and releasing the same row.
-	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("malformed row claim = %+v, want quarantine only", claims)
+	// Each corrupt row consumes one claim and is settled failed immediately,
+	// so it cannot permanently occupy tenant concurrency or block suspension.
+	for _, request := range []domain.Request{malformed, invalid} {
+		if claims := claimOne(); len(claims) != 0 {
+			t.Fatalf("corrupt row claim = %+v, want terminal handling only", claims)
+		}
+		got, err := db.GetRequestByID(ctx, request.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "failed" || got.LastError == nil || *got.LastError != "harvest_corrupt" {
+			t.Fatalf("corrupt request %s = status %s lastError %v", request.ID, got.Status, got.LastError)
+		}
+		var harvestState string
+		if err := conn.QueryRow(ctx, `SELECT harvest_state FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&harvestState); err != nil {
+			t.Fatal(err)
+		}
+		if harvestState != "done" {
+			t.Fatalf("corrupt request %s harvest_state = %q, want done", request.ID, harvestState)
+		}
 	}
-	malformedBefore := readLease(malformed.ID)
-	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("invalid row claim = %+v, want quarantine only", claims)
-	}
-	invalidBefore := readLease(invalid.ID)
 
 	first := claimOne()
 	if len(first) != 1 || first[0].Request.ID != valid.ID {
@@ -369,54 +363,7 @@ harvest_claim_token FROM vela.agent_requests WHERE id=$1`, id).Scan(&got.owner, 
 		t.Fatalf("second valid claim = %+v, want %s", second, secondValid.ID)
 	}
 	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("claims while all rows are leased = %+v", claims)
-	}
-
-	// Expiry permits a fenced recheck of each corrupt row. The replacement
-	// token must not reuse the old quarantine claim, and valid leases stay held.
-	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
-SET harvest_lease_expires_at = clock_timestamp() - interval '1 second'
-WHERE id IN ($1::uuid, $2::uuid)`, malformed.ID, invalid.ID); err != nil {
-		t.Fatal(err)
-	}
-	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("expired malformed row claim = %+v", claims)
-	}
-	malformedAfter := readLease(malformed.ID)
-	if malformedAfter.token == malformedBefore.token {
-		t.Fatal("corrupt-row recheck reused the old claim token")
-	}
-	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("expired invalid row claim = %+v", claims)
-	}
-	invalidAfter := readLease(invalid.ID)
-	if invalidAfter.token == invalidBefore.token {
-		t.Fatal("invalid-row recheck reused the old claim token")
-	}
-	if claims := claimOne(); len(claims) != 0 {
-		t.Fatalf("claims after corrupt-row rechecks = %+v", claims)
-	}
-
-	// Valid rows remain completable and reclaimable with their exact leases.
-	for _, claim := range append(first, second...) {
-		released, err := db.ReleaseHarvestClaim(ctx, claim)
-		if err != nil || !released {
-			t.Fatalf("release valid request %s released=%v err=%v", claim.Request.ID, released, err)
-		}
-	}
-	gotValid := make(map[uuid.UUID]bool, 2)
-	for range 2 {
-		claims := claimOne()
-		if len(claims) != 1 {
-			t.Fatalf("valid reclaim after quarantine = %+v", claims)
-		}
-		gotValid[claims[0].Request.ID] = true
-	}
-	if !gotValid[valid.ID] || !gotValid[secondValid.ID] {
-		t.Fatalf("reclaimed valid requests = %v, want %s and %s", gotValid, valid.ID, secondValid.ID)
-	}
-	for _, id := range []uuid.UUID{malformed.ID, invalid.ID} {
-		readLease(id)
+		t.Fatalf("claims while valid rows are leased = %+v", claims)
 	}
 }
 
