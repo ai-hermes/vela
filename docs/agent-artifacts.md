@@ -124,7 +124,7 @@ v2 §7.2 的「`GET` 暴露暂缓」改为指向本节：`GET` 只暴露本 subm
 收尾结果 `harvest.artifacts` ∈ `none`（无产出）| `complete` | `partial` | `unavailable`（runtime 不支持
 或不可达）。
 
-### 5.2 迁移（026，编号随合入顺序顺延）
+### 5.2 迁移（027，编号随合入顺序顺延）
 
 ```sql
 ALTER TABLE vela.artifacts
@@ -186,7 +186,7 @@ group 8（保留字段）增加用例，以 `features.artifacts` 门控：
 | --- | --- |
 | D3a | v2 §7.2 修订 + runtime 共用部分（私有存储、`GET` 暴露、§4.2 端点）+ `pi-durable` 工具 + TCK |
 | D3b | `openai-agents` 与 Python LangGraph 的 `publish_artifact` |
-| D3c | 迁移 026、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
+| D3c | 迁移 027、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
 | D3d | 子调用结果注回、回调 / SSE 载荷、Console 请求详情展示与下载 |
 
 ## 11. 决策（Q25，2026-12-26 人工拍板）
