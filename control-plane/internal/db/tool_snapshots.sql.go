@@ -38,13 +38,29 @@ func (q *Queries) GetRequestHarvestState(ctx context.Context, id uuid.UUID) (pgt
 }
 
 const getRequestToolSnapshot = `-- name: GetRequestToolSnapshot :one
-SELECT request_id, kind, state, record_count, truncated, captured_at, generation FROM vela.request_tool_snapshots
-WHERE request_id = $1
+SELECT s.request_id, s.kind, s.state, s.record_count, s.truncated, s.captured_at, s.generation, ab.suspend_claimed_at
+FROM vela.request_tool_snapshots s
+JOIN vela.agent_requests r ON r.id = s.request_id
+LEFT JOIN vela.aggregate_bindings ab
+    ON ab.tenant_id = r.tenant_id AND ab.agent_id = r.agent_id
+    AND ab.aggregate_id = r.aggregate_id
+WHERE s.request_id = $1
 `
 
-func (q *Queries) GetRequestToolSnapshot(ctx context.Context, requestID uuid.UUID) (VelaRequestToolSnapshot, error) {
+type GetRequestToolSnapshotRow struct {
+	RequestID        uuid.UUID          `json:"request_id"`
+	Kind             string             `json:"kind"`
+	State            string             `json:"state"`
+	RecordCount      int32              `json:"record_count"`
+	Truncated        bool               `json:"truncated"`
+	CapturedAt       pgtype.Timestamptz `json:"captured_at"`
+	Generation       pgtype.Int8        `json:"generation"`
+	SuspendClaimedAt pgtype.Timestamptz `json:"suspend_claimed_at"`
+}
+
+func (q *Queries) GetRequestToolSnapshot(ctx context.Context, requestID uuid.UUID) (GetRequestToolSnapshotRow, error) {
 	row := q.db.QueryRow(ctx, getRequestToolSnapshot, requestID)
-	var i VelaRequestToolSnapshot
+	var i GetRequestToolSnapshotRow
 	err := row.Scan(
 		&i.RequestID,
 		&i.Kind,
@@ -53,6 +69,7 @@ func (q *Queries) GetRequestToolSnapshot(ctx context.Context, requestID uuid.UUI
 		&i.Truncated,
 		&i.CapturedAt,
 		&i.Generation,
+		&i.SuspendClaimedAt,
 	)
 	return i, err
 }
