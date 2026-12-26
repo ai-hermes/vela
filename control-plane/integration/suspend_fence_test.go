@@ -280,6 +280,7 @@ func startPhase2Workers(t *testing.T, env *phase2Env, withReconciler bool) conte
 			Store: env.db, Resolver: env.resolver,
 			Interval: 10 * time.Millisecond, Logger: env.logger,
 		}).Run(runCtx)
+		go (&worker.Harvester{Store: env.db, Resolver: env.resolver, Interval: 10 * time.Millisecond, Logger: env.logger}).Run(runCtx)
 	}
 	return stop
 }
@@ -660,6 +661,7 @@ func reconcilerOnce(t *testing.T, env *phase2Env, r *worker.Reconciler) {
 	ctx, cancel := context.WithCancel(env.ctx)
 	defer cancel()
 	go r.Run(ctx)
+	go (&worker.Harvester{Store: env.db, Resolver: env.resolver, Interval: 10 * time.Millisecond, Logger: env.logger}).Run(ctx)
 	eventually(t, 5*time.Second, func() bool {
 		var admitted int
 		if err := env.execQueryRow(t, `SELECT count(*) FROM vela.agent_requests WHERE status='admitted'`).Scan(&admitted); err != nil {

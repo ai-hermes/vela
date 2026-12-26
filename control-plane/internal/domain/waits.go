@@ -63,11 +63,31 @@ type ObservationResult struct {
 // completed or failed; LastError is ignored for completed. Completed requires
 // an admitted request; failed settles both queued and admitted requests.
 type SettleRequestInput struct {
-	ID        uuid.UUID
-	Status    string
-	Result    json.RawMessage
-	LastError string
+	ID        uuid.UUID       `json:"id"`
+	Status    string          `json:"status"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	LastError string          `json:"lastError,omitempty"`
 }
+
+// HarvestClaim is one staged request claimed by a harvest worker. Settlement
+// is the terminal input staged by the reconciler; DeadlineAt bounds every
+// harvest step for this request.
+type HarvestClaim struct {
+	Request    Request
+	Settlement SettleRequestInput
+	DeadlineAt time.Time
+	LeaseOwner string
+	// LeaseToken uniquely identifies one claim even when a deadline-based
+	// reclaim produces the same owner and expiry as the previous claim.
+	LeaseToken uuid.UUID
+	// LeaseExpiresAt fences completion against a reclaimed lease, including a
+	// reclaim by a worker configured with the same owner string.
+	LeaseExpiresAt time.Time
+}
+
+// ErrHarvestPending reports that another worker owns the staged settlement.
+// Callers must leave the request alone; the harvest worker settles it.
+var ErrHarvestPending = errors.New("request harvest is pending")
 
 // ResolveWaitParams performs the first-writer-wins open -> resolved transition
 // for one wait (I1).

@@ -418,6 +418,8 @@ func TestEventEndpointAuthValidationIsolationMatchingDeliveryAndSSE(t *testing.T
 			Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 		}).Run(runCtx)
 	}()
+	go (&worker.Harvester{Store: db, Resolver: fixedResolver{runtime}, Interval: 10 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}).Run(runCtx)
 	eventually(t, 5*time.Second, func() bool {
 		current, err := db.GetRequestByID(ctx, request1.ID)
 		return err == nil && current.Status == "completed"

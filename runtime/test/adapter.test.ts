@@ -409,3 +409,68 @@ test("spawned server maps name/status-marked adapter errors to 409/404/501", { t
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("actor health observation includes pinned identity without activating the runtime", { timeout: 30000 }, async () => {
+  const metadataDir = mkdtempSync(join(tmpdir(), "vela-actor-health-"));
+  writeFileSync(join(metadataDir, "atespace"), "space");
+  writeFileSync(join(metadataDir, "actor-name"), "runtime");
+  writeFileSync(join(metadataDir, "actor-uid"), "uid-1");
+  const token = "local-test-token-not-for-production";
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    VELA_API_TOKEN: token,
+    VELA_ACTOR_METADATA_DIR: metadataDir,
+    VELA_HARNESS_PREFIX: "test",
+    VELA_HARNESS_ADAPTER: "openai-agents",
+    VELA_OPENAI_ADAPTER_MODULE: join(metadataDir, "adapter.mjs"),
+    VELA_HOST: "127.0.0.1",
+    VELA_PORT: "0",
+  };
+  writeFileSync(childEnv.VELA_OPENAI_ADAPTER_MODULE!, FAKE_ADAPTER_MODULE, "utf8");
+  delete childEnv.VELA_HARNESS_ID;
+  const child = spawn(process.execPath, ["dist/server.js"], {
+    cwd: new URL("..", import.meta.url),
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr!.on("data", (chunk) => { stderr += chunk; });
+  const events: any[] = [];
+  let buffer = "";
+  child.stdout!.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop()!;
+    for (const line of lines) { try { events.push(JSON.parse(line)); } catch { /* ignore */ } }
+  });
+  try {
+    const listening = await eventually(async () => {
+      if (child.exitCode !== null) throw new Error(`Child exited: ${stderr}`);
+      return events.find((event) => event.event === "listening");
+    });
+    const base = `http://127.0.0.1:${listening.address.port}`;
+    const health = async (path: string) => {
+      const response = await fetch(base + path, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(response.status, 503);
+      return response.json() as Promise<any>;
+    };
+    const observed = await health("/health?controlPlane=1");
+    assert.equal(observed.state, "dormant");
+    assert.deepEqual(observed.identity, { atespace: "space", name: "runtime", uid: "uid-1" });
+    const ordinary = await health("/health");
+    assert.equal(ordinary.state, "dormant");
+    assert.equal(Object.hasOwn(ordinary, "identity"), false);
+    // Both observations leave the actor dormant; no /readyz or open occurred.
+    assert.equal((await health("/health?controlPlane=1")).state, "dormant");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    rmSync(metadataDir, { recursive: true, force: true });
+  }
+});

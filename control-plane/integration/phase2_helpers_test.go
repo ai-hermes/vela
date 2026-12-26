@@ -182,6 +182,7 @@ type stubSubmission struct {
 	state     string
 	pending   []map[string]any
 	inputs    []actor.InputRequest
+	usage     json.RawMessage
 }
 
 type stubRequestBehavior struct {
@@ -191,6 +192,7 @@ type stubRequestBehavior struct {
 	afterStatus string
 	afterState  string
 	afterCancel string
+	usage       json.RawMessage
 }
 
 type phase2ActorStub struct {
@@ -202,6 +204,9 @@ type phase2ActorStub struct {
 	prepareCalls  int
 	readyCalls    int
 	submitCalls   int
+	toolCalls     int
+	toolPages     map[int64]actor.ToolCallPage
+	events        []string
 	nextID        int64
 	submissions   map[int64]*stubSubmission
 	behaviors     map[string]stubRequestBehavior
@@ -214,6 +219,7 @@ func newPhase2ActorStub(t *testing.T, atespace, token string) *phase2ActorStub {
 		atespace: atespace, token: token, prepareStatus: http.StatusOK,
 		submissions: make(map[int64]*stubSubmission),
 		behaviors:   make(map[string]stubRequestBehavior),
+		toolPages:   make(map[int64]actor.ToolCallPage),
 	}
 	stub.server = httptest.NewServer(http.HandlerFunc(stub.serveHTTP))
 	t.Cleanup(stub.server.Close)
@@ -271,6 +277,18 @@ func (s *phase2ActorStub) prepareCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.prepareCalls
+}
+
+func (s *phase2ActorStub) setToolPage(submissionID int64, page actor.ToolCallPage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.toolPages[submissionID] = page
+}
+
+func (s *phase2ActorStub) eventLog() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.events...)
 }
 
 func (s *phase2ActorStub) setUID(name, uid string) {
@@ -334,6 +352,7 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && path == "/prepare-sleep":
 		s.mu.Lock()
 		s.prepareCalls++
+		s.events = append(s.events, "prepare-sleep")
 		status := s.prepareStatus
 		s.mu.Unlock()
 		if status == 0 {
@@ -345,6 +364,14 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_, _ = io.WriteString(w, `{"error":"Work remains"}`)
 		}
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/tools"):
+		id := parseSubmissionID(strings.TrimSuffix(strings.TrimPrefix(path, "/submissions/"), "/tools"))
+		s.mu.Lock()
+		s.toolCalls++
+		s.events = append(s.events, "tools")
+		page := s.toolPages[id]
+		s.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(page)
 	case r.Method == http.MethodPost && path == "/submissions":
 		var input struct {
 			RequestID   string `json:"requestId"`
@@ -362,6 +389,7 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if behavior, ok := s.behaviors[input.RequestID]; ok {
 			submission.status = behavior.status
 			submission.state = behavior.state
+			submission.usage = behavior.usage
 			for _, pending := range behavior.pending {
 				copied := make(map[string]any, len(pending))
 				for k, v := range pending {
@@ -394,6 +422,9 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if submission.status == "done" {
 			body["answerEntry"] = map[string]any{"model": []any{}}
+			if len(submission.usage) > 0 {
+				body["usage"] = submission.usage
+			}
 		}
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(body)

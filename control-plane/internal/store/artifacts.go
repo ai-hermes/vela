@@ -16,7 +16,7 @@ import (
 func artifactFromDB(row db.VelaArtifact) domain.Artifact {
 	artifact := domain.Artifact{
 		ID: row.ID, TenantID: row.TenantID, URI: row.Uri,
-		State: row.State, StorageKey: row.StorageKey, CreatedBy: row.CreatedBy,
+		State: row.State, Source: row.Source, StorageKey: row.StorageKey, CreatedBy: row.CreatedBy,
 	}
 	if row.Name.Valid {
 		artifact.Name = row.Name.String
@@ -47,6 +47,17 @@ func artifactFromDB(row db.VelaArtifact) domain.Artifact {
 	if row.DeletedAt.Valid {
 		value := row.DeletedAt.Time
 		artifact.DeletedAt = &value
+	}
+	if row.RequestID.Valid {
+		value := row.RequestID.UUID
+		artifact.RequestID = &value
+	}
+	if row.RuntimeArtifactID.Valid {
+		artifact.RuntimeArtifactID = row.RuntimeArtifactID.String
+	}
+	if row.ExpiresAt.Valid && row.ExpiresAt.InfinityModifier == pgtype.Finite {
+		value := row.ExpiresAt.Time
+		artifact.ExpiresAt = &value
 	}
 	return artifact
 }
@@ -86,6 +97,136 @@ func (s *Store) CreateArtifact(ctx context.Context, artifact domain.Artifact) (d
 	return artifactFromDB(row), nil
 }
 
+// CreateAgentArtifact inserts an already-uploaded agent import and finalizes
+// its staged blob in the same transaction. The unique (request_id,
+// runtime_artifact_id) index makes a concurrent or retried import lose with
+// ErrArtifactAlreadyImported; the caller then aborts its staged blob.
+func (s *Store) CreateAgentArtifact(ctx context.Context, artifact domain.Artifact,
+	finalize func() error) (domain.Artifact, error) {
+	if artifact.Source != "agent" || artifact.RequestID == nil || artifact.RuntimeArtifactID == "" ||
+		artifact.Size == nil || artifact.Digest == "" {
+		return domain.Artifact{}, fmt.Errorf("invalid agent artifact import for request %s", artifact.RequestID)
+	}
+	expiresAt := pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true}
+	if artifact.ExpiresAt != nil {
+		expiresAt = artifactTimestamp(*artifact.ExpiresAt)
+	}
+	params := db.InsertAgentArtifactParams{
+		ID: artifact.ID, TenantID: artifact.TenantID, Uri: artifact.URI,
+		StorageKey: artifact.StorageKey, CreatedBy: artifact.CreatedBy,
+		CreatedAt: artifactTimestamp(artifact.CreatedAt), UpdatedAt: artifactTimestamp(artifact.UpdatedAt),
+		UploadExpiresAt: artifactTimestamp(artifact.UploadExpiresAt),
+		RequestID:       *artifact.RequestID, RuntimeArtifactID: artifact.RuntimeArtifactID,
+		ExpiresAt: expiresAt,
+	}
+	if artifact.Name != "" {
+		params.Name = pgtype.Text{String: artifact.Name, Valid: true}
+	}
+	if artifact.MediaType != "" {
+		params.MediaType = pgtype.Text{String: artifact.MediaType, Valid: true}
+	}
+	if artifact.Size != nil {
+		params.Size = pgtype.Int8{Int64: *artifact.Size, Valid: true}
+	}
+	if artifact.Digest != "" {
+		params.Digest = pgtype.Text{String: artifact.Digest, Valid: true}
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.Artifact{}, artifactError("begin agent import transaction", artifact.ID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.queries.WithTx(tx)
+	row, err := q.InsertAgentArtifact(ctx, params)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return domain.Artifact{}, domain.ErrArtifactAlreadyImported
+		}
+		return domain.Artifact{}, artifactError("create agent import", artifact.ID, err)
+	}
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			return domain.Artifact{}, artifactError("finalize agent import object", artifact.ID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Artifact{}, artifactError("commit agent import", artifact.ID, err)
+	}
+	return artifactFromDB(row), nil
+}
+
+// CompensateFailedAgentImport removes a finalized blob only when its own
+// metadata row did not commit. Checking the artifact id (rather than the
+// request/runtime uniqueness key) keeps a concurrent importer's row and blob
+// intact.
+func (s *Store) CompensateFailedAgentImport(ctx context.Context, tenantID string,
+	artifactID uuid.UUID, storageKey string, remove func() error) (bool, error) {
+	_, err := s.queries.GetArtifact(ctx, db.GetArtifactParams{TenantID: tenantID, ID: artifactID})
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, artifactError("check agent import compensation", artifactID, err)
+	}
+	if storageKey != "" && remove != nil {
+		if err := remove(); err != nil {
+			return false, fmt.Errorf("remove agent import object %s: %w", artifactID, err)
+		}
+	}
+	return true, nil
+}
+
+// GetAgentArtifact reports whether a request/runtime artifact pair was already
+// imported. Any state counts as imported; retries never resurrect a row the
+// tenant later deleted.
+func (s *Store) GetAgentArtifact(ctx context.Context, requestID uuid.UUID, runtimeArtifactID string) (domain.Artifact, bool, error) {
+	row, err := s.queries.GetAgentArtifact(ctx, db.GetAgentArtifactParams{
+		RequestID: requestID, RuntimeArtifactID: runtimeArtifactID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Artifact{}, false, nil
+	}
+	if err != nil {
+		return domain.Artifact{}, false, artifactError("get agent import", requestID, err)
+	}
+	return artifactFromDB(row), true, nil
+}
+
+// ListRequestArtifacts returns one request's agent imports in import order.
+func (s *Store) ListRequestArtifacts(ctx context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	rows, err := s.queries.ListRequestArtifacts(ctx, db.ListRequestArtifactsParams{
+		TenantID: tenantID, RequestID: requestID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list request artifacts for request %s: %w", requestID, err)
+	}
+	artifacts := make([]domain.Artifact, 0, len(rows))
+	for _, row := range rows {
+		artifacts = append(artifacts, artifactFromDB(row))
+	}
+	return artifacts, nil
+}
+
+// MarkDueAgentArtifactsDeleting claims a bounded batch of expired agent
+// imports for the existing deleting retry path. SKIP LOCKED keeps replicas
+// from deleting the same object twice.
+func (s *Store) MarkDueAgentArtifactsDeleting(ctx context.Context, now time.Time, limit int) ([]domain.Artifact, error) {
+	if limit <= 0 {
+		return []domain.Artifact{}, nil
+	}
+	rows, err := s.queries.MarkDueAgentArtifactsDeleting(ctx, db.MarkDueAgentArtifactsDeletingParams{
+		Now: artifactTimestamp(now), Limit: int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mark due agent artifacts deleting: %w", err)
+	}
+	artifacts := make([]domain.Artifact, 0, len(rows))
+	for _, row := range rows {
+		artifacts = append(artifacts, artifactFromDB(row))
+	}
+	return artifacts, nil
+}
+
 func (s *Store) GetArtifact(ctx context.Context, tenantID string, id uuid.UUID) (domain.Artifact, error) {
 	row, err := s.queries.GetArtifact(ctx, db.GetArtifactParams{TenantID: tenantID, ID: id})
 	if err != nil {
@@ -97,8 +238,13 @@ func (s *Store) GetArtifact(ctx context.Context, tenantID string, id uuid.UUID) 
 	return artifactFromDB(row), nil
 }
 
-func (s *Store) ListArtifacts(ctx context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
-	params := db.ListArtifactsParams{TenantID: tenantID, LimitCount: int32(limit)}
+func (s *Store) ListArtifacts(ctx context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+	params := db.ListArtifactsParams{
+		TenantID: tenantID, Source: filter.Source, LimitCount: int32(limit),
+	}
+	if filter.RequestID != nil {
+		params.RequestID = uuid.NullUUID{UUID: *filter.RequestID, Valid: true}
+	}
 	if cursorTime != nil {
 		params.CursorCreatedAt = artifactTimestamp(*cursorTime)
 	}
