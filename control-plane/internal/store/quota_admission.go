@@ -84,8 +84,17 @@ func tenantQuotaOverridesAdmissionTx(ctx context.Context, q *db.Queries, tenantI
 	return tenantQuotaOverridesFromDB(row), nil
 }
 
-// checkTenantQuotaTx runs under the tenant advisory lock and evaluates the
-// dimensions in contract order: concurrent, rpm, daily_tokens.
+// PrecheckTenantQuota rejects clearly exhausted tenants without taking any
+// advisory locks. It is used before dedicated Actor provisioning. Transactional
+// admission remains authoritative because usage or configuration can change
+// after this check.
+func (s *Store) PrecheckTenantQuota(ctx context.Context, tenantID string) (*TenantQuotaExceeded, error) {
+	return checkTenantQuotaTx(ctx, s.queries, tenantID, s.quotaDefaults)
+}
+
+// checkTenantQuotaTx evaluates the dimensions in contract order. Authoritative
+// admission calls it under the tenant advisory lock. The nonlocking dedicated
+// provisioning precheck uses the same configuration and usage queries.
 func checkTenantQuotaTx(ctx context.Context, q *db.Queries, tenantID string,
 	defaults domain.TenantQuotaLimits) (*TenantQuotaExceeded, error) {
 	overrides, err := tenantQuotaOverridesAdmissionTx(ctx, q, tenantID)

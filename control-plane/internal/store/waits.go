@@ -25,12 +25,60 @@ const (
 	maxWaitDisplayBytes = 16 << 10
 )
 
+// subagentDispatchPossible mirrors the wait conditions under which the
+// observation loop can attempt child dispatch. It deliberately uses the
+// nonlocking wait lookup so routine observations do not acquire tenant quota
+// locks. The caller rechecks under the request row lock and retries if a
+// concurrent observation made a wait dispatchable after this pre-read.
+func subagentDispatchPossible(ctx context.Context, q *db.Queries, tenantID string, requestID uuid.UUID,
+	pendingInputs []domain.PendingInput, now time.Time) (bool, error) {
+	seen := make(map[string]struct{}, len(pendingInputs))
+	for _, pending := range pendingInputs {
+		if pending.Kind != "subagent_call" || pending.ID == "" {
+			continue
+		}
+		if _, duplicate := seen[pending.ID]; duplicate {
+			continue
+		}
+		seen[pending.ID] = struct{}{}
+		wait, err := q.LookupSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
+			TenantID: tenantID, RequestUUID: requestID, PendingID: nullableText(pending.ID),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("pre-read subagent wait %s: %w", pending.ID, err)
+		}
+		if wait.State == "open" && !wait.ChildRequestID.Valid &&
+			(!wait.DeadlineAt.Valid || wait.DeadlineAt.Time.After(now)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ObserveRequest applies one GET /submissions/:id observation. IssuedAt is
 // the DB clock time captured when the reconciler loaded its candidate batch;
 // only observations newer than runtime_observed_at are applied (I4). Missing
 // pending ids may only void/clear waits created before IssuedAt, so a newer
 // observation's wait cannot be removed by an older empty observation.
 func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
+	for {
+		result, err := s.observeRequestOnce(ctx, observation)
+		if errors.Is(err, errRetryObservationForQuotaLock) {
+			// A concurrent observation changed a wait from non-dispatchable
+			// to dispatchable after the nonlocking pre-read. Restart so quota
+			// is acquired before this transaction locks the request row.
+			continue
+		}
+		return result, err
+	}
+}
+
+var errRetryObservationForQuotaLock = errors.New("retry observation to acquire tenant quota before request lock")
+
+func (s *Store) observeRequestOnce(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
 	if observation.IssuedAt.IsZero() {
 		return domain.ObservationResult{}, errors.New("observation issued_at is required")
 	}
@@ -40,26 +88,48 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	quotaLocked := false
+	hasSubagentCall := false
 	for _, pending := range observation.PendingInputs {
 		if pending.Kind == "subagent_call" {
-			// Resolve the immutable tenant first so observations that may
-			// dispatch acquire quota before locking any request row. Overrun
-			// accounting can lock descendant rows after taking the tree
-			// ledger; a child observation must never hold its row while waiting
-			// for this lock. The resulting order is quota -> request -> tree.
-			preview, err := q.GetRequestByID(ctx, observation.RequestID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return domain.ObservationResult{}, nil
-			}
+			hasSubagentCall = true
+			break
+		}
+	}
+	quotaLocked, quotaReady := false, false
+	var now time.Time
+	if hasSubagentCall {
+		// Resolve the immutable tenant and check for actual dispatch work
+		// without locking rows. Observations with existing children, resolved
+		// waits, or stale state must not serialize tenant submissions.
+		preview, err := q.GetRequestByID(ctx, observation.RequestID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ObservationResult{}, nil
+		}
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("load request tenant for observation: %w", err)
+		}
+		if preview.RuntimeObservedAt.Valid && !observation.IssuedAt.After(preview.RuntimeObservedAt.Time) {
+			return domain.ObservationResult{}, nil
+		}
+		if preview.Status == "admitted" && preview.ActorSubmissionID.Valid &&
+			preview.ActorSubmissionID.Int64 == observation.SubmissionID && !preview.CancelRequestedAt.Valid {
+			now, err = q.SelectDBClock(ctx)
 			if err != nil {
-				return domain.ObservationResult{}, fmt.Errorf("load request tenant for observation: %w", err)
+				return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation pre-read: %w", err)
 			}
-			quotaLocked, err = lockTenantQuotaTx(ctx, tx, q, preview.TenantID, s.quotaDefaults)
+			dispatchPossible, err := subagentDispatchPossible(ctx, q, preview.TenantID, observation.RequestID, observation.PendingInputs, now)
 			if err != nil {
 				return domain.ObservationResult{}, err
 			}
-			break
+			if dispatchPossible {
+				quotaReady = true
+				// Observations that may dispatch still use the authoritative
+				// quota -> request -> tree order, including live usage charges.
+				quotaLocked, err = lockTenantQuotaTx(ctx, tx, q, preview.TenantID, s.quotaDefaults)
+				if err != nil {
+					return domain.ObservationResult{}, err
+				}
+			}
 		}
 	}
 	request, err := q.GetRequestForWaitUpdate(ctx, observation.RequestID)
@@ -76,9 +146,22 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if request.RuntimeObservedAt.Valid && !observation.IssuedAt.After(request.RuntimeObservedAt.Time) {
 		return domain.ObservationResult{}, nil
 	}
-	now, err := q.SelectDBClock(ctx)
-	if err != nil {
-		return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+	if now.IsZero() {
+		now, err = q.SelectDBClock(ctx)
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+		}
+	}
+	if hasSubagentCall && !quotaReady {
+		dispatchPossible, err := subagentDispatchPossible(ctx, q, request.TenantID, observation.RequestID, observation.PendingInputs, now)
+		if err != nil {
+			return domain.ObservationResult{}, err
+		}
+		if dispatchPossible {
+			// The pre-read raced with another observation. Returning rolls back
+			// the request row lock before the outer retry acquires quota.
+			return domain.ObservationResult{}, errRetryObservationForQuotaLock
+		}
 	}
 	var quotaCharged int64
 	// Tenant quota accounting charges every request's own cumulative usage[]
