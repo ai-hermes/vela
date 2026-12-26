@@ -77,6 +77,9 @@ type HarvestClaim struct {
 	Settlement SettleRequestInput
 	DeadlineAt time.Time
 	LeaseOwner string
+	// LeaseToken uniquely identifies one claim even when a deadline-based
+	// reclaim produces the same owner and expiry as the previous claim.
+	LeaseToken uuid.UUID
 	// LeaseExpiresAt fences completion against a reclaimed lease, including a
 	// reclaim by a worker configured with the same owner string.
 	LeaseExpiresAt time.Time
