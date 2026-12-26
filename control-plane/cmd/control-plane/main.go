@@ -35,9 +35,15 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(2)
 	}
+	// Build the pipeline before Open so every deployment mode configures the
+	// same direct-settlement names before any request worker starts. Steps
+	// that need the opened store should receive it through a lazy dependency.
+	harvestSteps := []worker.HarvestStep{}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns), store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger))
+	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger),
+		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
@@ -180,10 +186,6 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
-		// D2a ships an empty harvest pipeline. D2b appends the tool-call
-		// snapshot step and D3c appends artifact import.
-		harvestSteps := []worker.HarvestStep{}
-		db.SetHarvestStepNames(worker.HarvestStepNames(harvestSteps))
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,
