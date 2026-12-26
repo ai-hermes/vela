@@ -38,9 +38,7 @@ func main() {
 	// Build the pipeline before Open so every deployment mode configures the
 	// same direct-settlement names before any request worker starts. Steps
 	// that need the opened store should receive it through a lazy dependency.
-	toolSnapshotStep := worker.NewToolSnapshotStep(nil, cfg.ToolSnapshotMaxRecords, cfg.ToolSnapshotMaxBytes)
-	artifactImportStep := worker.NewArtifactImportStep(nil, cfg.ArtifactMaxBytes)
-	harvestSteps := []worker.HarvestStep{toolSnapshotStep, artifactImportStep}
+	toolSnapshotStep, artifactImportStep, harvestSteps := newHarvestSteps(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
