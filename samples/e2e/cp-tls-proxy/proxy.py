@@ -19,7 +19,9 @@ KEY = "/etc/cp-tls-proxy/tls/tls.key"
 TARGET = ("control-plane.vela-control-plane.svc.cluster.local", 8080)
 CONNECT_TIMEOUT = 10.0
 TLS_HANDSHAKE_TIMEOUT = 10.0
-RECV_TIMEOUT = 30.0
+# Let the OBO client retire idle pooled connections before the proxy closes them.
+# Go's default HTTP transport uses a 90-second idle connection timeout.
+RECV_TIMEOUT = 120.0
 
 
 class Handler(socketserver.BaseRequestHandler):
