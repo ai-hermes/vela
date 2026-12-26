@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { KeyRound, ShieldCheck } from 'lucide-react';
-import { ApiError } from '@/api/client';
+import { ApiError, getTenantQuota } from '@/api/client';
+import type { TenantQuotaResponse } from '@/api/types';
 import { useAuthStore } from '@/stores/auth';
 import { useChatStore } from '@/stores/chat';
 import { Button } from '@/components/ui/button';
@@ -18,6 +19,56 @@ import { Input } from '@/components/ui/input';
 interface AccountDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+}
+
+function QuotaRow({ label, used, limit }: { label: string; used: number; limit: number }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-baseline justify-between gap-2 text-xs leading-[18px]">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-medium text-foreground">{used.toLocaleString('zh-CN')}
+          <span className="font-normal text-muted-foreground"> / {limit > 0 ? limit.toLocaleString('zh-CN') : '不限'}</span></span>
+      </div>
+      <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+        <div className="h-full rounded-full bg-primary" style={{ width: `${limit > 0 ? Math.min(100, (used / limit) * 100) : 0}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function TenantQuotaSummary() {
+  const [quota, setQuota] = useState<TenantQuotaResponse | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    getTenantQuota()
+      .then((response) => active && setQuota(response))
+      .catch((loadError: unknown) =>
+        active && setError(loadError instanceof Error ? loadError.message : String(loadError)),
+      );
+    return () => { active = false; };
+  }, []);
+
+  if (error) {
+    return <div className="text-xs leading-[18px] text-destructive">租户配额加载失败：{error}</div>;
+  }
+  if (!quota) {
+    return <div className="text-xs leading-[18px] text-muted-foreground">正在加载租户配额…</div>;
+  }
+  return (
+    <div className="rounded-lg border border-border p-3">
+      <div className="text-[13px] font-medium text-foreground">租户配额与用量</div>
+      <div className="mt-2 flex flex-col gap-2.5">
+        <QuotaRow label="并发请求" used={quota.usage.concurrent} limit={quota.effective.maxConcurrent} />
+        <QuotaRow label="每分钟请求" used={quota.usage.rpm} limit={quota.effective.rpm} />
+        <QuotaRow label="每日 token" used={quota.usage.dailyTokens} limit={quota.effective.dailyTokens} />
+      </div>
+      <div className="mt-2 text-[11px] leading-4 text-muted-foreground">
+        用量按 UTC 自然日 {quota.usage.day} 结算
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -145,6 +196,7 @@ export function AccountDialog({ open, onOpenChange }: AccountDialogProps) {
                 </div>
               </Field>
             )}
+            {open && tenantSession && <TenantQuotaSummary />}
           </section>
 
           {/* Admin */}

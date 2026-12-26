@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  artifactDisplayName,
+  artifactStateLabel,
+  formatArtifactSize,
   groupSessions,
+  hydrateProducedArtifacts,
+  isArtifactDownloadable,
   mergeTools,
   pendingBlocks,
   newAggregateId,
@@ -11,7 +16,7 @@ import {
   sessionStatus,
   terminalBlocks,
 } from '../src/data/vela.ts';
-import type { ProgressSnapshot, VelaRequest } from '../src/api/types.ts';
+import type { ProducedArtifact, ProgressSnapshot, VelaRequest } from '../src/api/types.ts';
 
 const baseRequest = (over: Partial<VelaRequest> = {}): VelaRequest => ({
   id: 'r-1',
@@ -37,6 +42,13 @@ const progress: ProgressSnapshot = {
   text: '结论如下：',
   tools: [{ callId: 'call-1', name: 'run_sql', status: 'running', output: 'SELECT 1' }],
   updatedAt: '2026-01-06T13:03:30.000Z',
+};
+
+const producedArtifact: ProducedArtifact = {
+  artifact: { id: 'art-1', tenantId: 'vela', name: 'report.txt', mediaType: 'text/plain', size: 14,
+    uri: 'vela-artifact://artifacts/vela/art-1', state: 'uploaded', source: 'agent',
+    createdAt: '2026-01-06T13:03:00.000Z', updatedAt: '2026-01-06T13:03:00.000Z' },
+  ref: { uri: 'vela-artifact://artifacts/vela/art-1', name: 'report.txt', size: 14 },
 };
 
 test('newAggregateId is a DNS-1123 label', () => {
@@ -90,6 +102,51 @@ test('terminal failure produces a failure block', () => {
   assert.equal(blocks.length, 1);
   assert.ok(blocks[0].type === 'failure');
   assert.equal(blocks[0].lastError, 'boom');
+});
+
+test('terminal request maps producedArtifacts to a downloadable artifacts block', () => {
+  const blocks = terminalBlocks(baseRequest({ producedArtifacts: [producedArtifact] }), []);
+  const block = blocks.find((item) => item.type === 'artifacts');
+  assert.ok(block?.type === 'artifacts');
+  assert.equal(block.requestId, 'r-1');
+  assert.equal(block.items[0].artifact.id, 'art-1');
+  assert.equal(artifactDisplayName(block.items[0]), 'report.txt');
+  assert.equal(formatArtifactSize(block.items[0].artifact.size), '14 B');
+  assert.equal(isArtifactDownloadable(block.items[0]), true);
+  const expired = { ...producedArtifact, artifact: { ...producedArtifact.artifact, expiresAt: '2020-01-01T00:00:00.000Z' } };
+  assert.equal(isArtifactDownloadable(expired), false);
+  assert.equal(artifactStateLabel(expired), '已过期');
+});
+
+test('request history keeps produced artifacts on the assistant turn', () => {
+  const session = sessionFromRequests('chat-abc', [baseRequest({ producedArtifacts: [producedArtifact] })]);
+  const assistant = session?.messages.find((message) => message.role === 'assistant');
+  assert.ok(assistant?.role === 'assistant');
+  assert.ok(assistant.blocks.some((block) => block.type === 'artifacts'));
+});
+
+test('history hydration fetches only artifact candidates with bounded concurrency', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const fetched: string[] = [];
+  const hint = { result: { artifacts: [{ uri: 'vela-runtime-artifact:art-1' }] } };
+  const items = ['r-1', 'r-2', 'r-3', 'r-4'].map((id) => baseRequest({ id, ...hint })).concat([
+    baseRequest({ id: 'r-5', status: 'admitted' }),
+    baseRequest({ id: 'r-6', producedArtifacts: [producedArtifact] }),
+    baseRequest({ id: 'r-7' }),
+  ]);
+  const hydrated = await hydrateProducedArtifacts(items, async (id) => {
+    fetched.push(id);
+    active += 1; maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active -= 1;
+    return baseRequest({ id, producedArtifacts: [producedArtifact] });
+  });
+  assert.equal(maxActive, 4);
+  assert.deepEqual(fetched.sort(), ['r-1', 'r-2', 'r-3', 'r-4']);
+  assert.equal(hydrated.filter((item) => item.producedArtifacts?.length).length, 5);
+  assert.equal(hydrated[4].producedArtifacts, undefined);
+  assert.equal(hydrated[6].producedArtifacts, undefined);
 });
 
 test('completed without answer yields an empty-state notice', () => {

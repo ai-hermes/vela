@@ -3,7 +3,7 @@ import { HttpError, idParam, pick, readJson, requireString, sendJson } from '../
 import { claimAggregate, newAggregateId, ownedAggregateIds, ownsAggregate } from '../ownership.ts';
 import { assertAggregateId } from '../route-context.ts';
 import type { Db } from '../db.ts';
-import { velaKeyJson, velaStream, type VelaCallResult, type VelaContext } from '../vela.ts';
+import { velaJson, velaKeyJson, velaStream, type VelaCallResult, type VelaContext } from '../vela.ts';
 
 /**
  * OIDC 模式下的 Vela `/v1/*` BFF 路由。
@@ -24,11 +24,12 @@ export interface VelaV1Context {
 const REQUEST_FIELDS = ['prompt', 'aggregateId', 'requestId'] as const;
 
 interface VelaRequestDetail {
-  request?: {
+  request: {
     id: string;
     aggregateId: string;
     agentId: string;
     status: string;
+    producedArtifacts?: Array<{ artifact: { id: string; state: string }; ref: { uri: string } }>;
     [key: string]: unknown;
   };
 }
@@ -146,19 +147,20 @@ function strictlyOlder(item: RequestKeyset, marker: RequestKeyset): boolean {
 }
 
 /** 拉取请求详情，并校验其 aggregateId 归属。不归属或不存在都返回 404（不泄漏存在性）。 */
-async function ownedRequest(
-  ctx: VelaV1Context,
+export async function ownedRequest(
+  ctx: { db: Db; vela: VelaContext; ownerSubject?: string; cookie?: string },
   requestId: string,
 ): Promise<VelaRequestDetail> {
-  const detail = await velaKeyJson<VelaRequestDetail>(ctx.vela, {
+  const detail = await velaJson<VelaRequestDetail>(ctx.vela, {
     path: `/v1/requests/${encodeURIComponent(requestId)}`,
+    ...(ctx.ownerSubject ? { authMode: 'key' as const } : { cookie: ctx.cookie }),
   });
   if (!detail.ok) {
     // 跨租户/不存在统一 404；控制面其它错误（限流/5xx）按 502 透出，不泄漏归属。
     throw new HttpError(detail.status === 404 ? 404 : 502, detail.status === 404 ? 'not found' : (detail.error ?? 'vela request failed'));
   }
   const aggregateId = detail.data?.request?.aggregateId;
-  if (!aggregateId || !(await ownsAggregate(ctx.db, ctx.ownerSubject, aggregateId))) {
+  if (!aggregateId || (ctx.ownerSubject && !(await ownsAggregate(ctx.db, ctx.ownerSubject, aggregateId)))) {
     throw new HttpError(404, 'not found');
   }
   return detail.data!;
@@ -190,6 +192,14 @@ export async function velaV1Routes(
 ): Promise<boolean> {
   const method = (req.method ?? 'GET').toUpperCase();
   const [resource, rawId, action] = rest;
+
+  /* ---- 租户配额（只读；服务端 key 调用，不暴露 overrides） ---- */
+  if (resource === 'quota' && !rawId) {
+    if (method !== 'GET') throw new HttpError(405, 'method not allowed');
+    const result = await velaKeyJson<Record<string, unknown>>(ctx.vela, { path: '/v1/quota' });
+    if (!result.ok) throw new HttpError(result.status === 404 ? 404 : 502, result.error ?? 'vela quota failed');
+    sendJson(res, 200, result.data ?? {}); return true;
+  }
 
   /* ---- agents（租户级共享目录，不含用户数据） ---- */
   if (resource === 'agents' && !rawId) {
