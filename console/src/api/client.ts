@@ -24,6 +24,8 @@ import type {
   SubmitRequestInputBody,
   SubmitRequestInputResponse,
   SubmitRequestResponse,
+  TenantQuotaPatch,
+  TenantQuotaResponse,
   TenantsResponse,
   TenantLoginResponse,
   ToolCallListQuery,
@@ -367,6 +369,23 @@ export function revokeKey(tenantId: string, keyId: string): Promise<void> {
       method: 'DELETE',
       auth: 'admin',
     },
+  );
+}
+
+export function getTenantQuota(tenantId: string): Promise<TenantQuotaResponse> {
+  return apiFetch<TenantQuotaResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/quota`,
+    { auth: 'admin' },
+  );
+}
+
+export function updateTenantQuota(
+  tenantId: string,
+  patch: TenantQuotaPatch,
+): Promise<TenantQuotaResponse> {
+  return apiFetch<TenantQuotaResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/quota`,
+    { method: 'PUT', auth: 'admin', body: patch },
   );
 }
 

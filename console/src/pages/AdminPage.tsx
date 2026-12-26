@@ -24,6 +24,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../co
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { Select } from '../components/ui/select';
+import { TenantQuotaPanel } from '../components/TenantQuotaPanel';
 import {
   Table,
   TableBody,
@@ -496,7 +497,7 @@ export function AdminPage() {
                     <TableCell>
                       <Button size="sm" variant="outline" onClick={() => selectTenant(tenant.id)}>
                         <KeyRound className="h-3.5 w-3.5" />
-                        查看 API keys
+                        查看租户
                       </Button>
                     </TableCell>
                   </TableRow>
@@ -638,6 +639,8 @@ export function AdminPage() {
           )}
         </CardContent>
       </Card>
+
+      {selectedTenantId && <TenantQuotaPanel tenantId={selectedTenantId} />}
 
       {selectedTenantId && (
         <Card>

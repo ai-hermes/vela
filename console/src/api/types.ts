@@ -400,6 +400,41 @@ export interface TenantsResponse {
   tenants: Tenant[];
 }
 
+/** Effective quota values; 0 disables that dimension. */
+export interface TenantQuotaLimits {
+  maxConcurrent: number;
+  rpm: number;
+  dailyTokens: number;
+}
+
+/** Per-tenant overrides; null means "use the global default". */
+export interface TenantQuotaOverrides {
+  maxConcurrent: number | null;
+  rpm: number | null;
+  dailyTokens: number | null;
+}
+
+/** Point-in-time usage snapshot (dailyTokens is for the UTC day in `day`). */
+export interface TenantQuotaUsage {
+  concurrent: number;
+  rpm: number;
+  dailyTokens: number;
+  day: string;
+}
+
+export interface TenantQuotaResponse {
+  effective: TenantQuotaLimits;
+  overrides: TenantQuotaOverrides;
+  usage: TenantQuotaUsage;
+}
+
+/** Partial override update; omitted fields stay unchanged and null resets one. */
+export interface TenantQuotaPatch {
+  maxConcurrent?: number | null;
+  rpm?: number | null;
+  dailyTokens?: number | null;
+}
+
 export interface APIKey {
   id: string;
   tenantId: string;
