@@ -222,7 +222,7 @@ export function getRequest(id: string): Promise<RequestResponse> {
 /**
  * Issue a short-lived presigned download URL for one uploaded artifact. The
  * control plane returns an origin-relative path; resolve it against the
- * console's `/api` proxy before navigating to it.
+ * console's `/api` proxy before downloading it.
  */
 export function getArtifactDownloadURL(id: string): Promise<ArtifactDownloadIntentResponse> {
   return apiFetch<ArtifactDownloadIntentResponse>(
