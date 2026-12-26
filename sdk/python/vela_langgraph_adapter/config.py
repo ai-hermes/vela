@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from vela_runtime_sdk.artifacts import (
+    DEFAULT_ARTIFACT_MAX_BYTES,
+    DEFAULT_ARTIFACT_MAX_TOTAL_BYTES,
+    byte_limit,
+)
+
 HARNESS_LABEL = "langgraph"
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -47,6 +53,9 @@ class LangGraphConfig:
     approval_tools: frozenset[str]
     durable_pending: bool
     request_timeout_seconds: float = 120.0
+    artifact_dir: Path | None = None
+    artifact_max_bytes: int = DEFAULT_ARTIFACT_MAX_BYTES
+    artifact_max_total_bytes: int = DEFAULT_ARTIFACT_MAX_TOTAL_BYTES
 
     @classmethod
     def from_env(
@@ -68,6 +77,21 @@ class LangGraphConfig:
             raise ValueError("VELA_LLM_BASE_URL is required")
         if not model:
             raise ValueError("VELA_LLM_MODEL is required")
+        artifact_max_bytes = byte_limit(
+            "VELA_ARTIFACT_MAX_BYTES",
+            source.get("VELA_ARTIFACT_MAX_BYTES"),
+            DEFAULT_ARTIFACT_MAX_BYTES,
+        )
+        artifact_max_total_bytes = byte_limit(
+            "VELA_ARTIFACT_MAX_TOTAL_BYTES",
+            source.get("VELA_ARTIFACT_MAX_TOTAL_BYTES"),
+            DEFAULT_ARTIFACT_MAX_TOTAL_BYTES,
+        )
+        if artifact_max_total_bytes < artifact_max_bytes:
+            raise ValueError(
+                "VELA_ARTIFACT_MAX_TOTAL_BYTES must be at least VELA_ARTIFACT_MAX_BYTES"
+            )
+        raw_artifact_dir = source.get("VELA_ARTIFACT_DIR")
         return cls(
             harness_label=HARNESS_LABEL,
             harness_id=resolved_harness_id,
@@ -81,4 +105,11 @@ class LangGraphConfig:
                 source.get("VELA_DURABLE_PENDING"),
                 name="VELA_DURABLE_PENDING",
             ),
+            artifact_dir=(
+                Path(raw_artifact_dir).expanduser()
+                if raw_artifact_dir and raw_artifact_dir.strip()
+                else None
+            ),
+            artifact_max_bytes=artifact_max_bytes,
+            artifact_max_total_bytes=artifact_max_total_bytes,
         )

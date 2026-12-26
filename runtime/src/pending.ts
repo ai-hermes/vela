@@ -187,7 +187,10 @@ function errorResult(code: string, message: string): ToolExecutionResult {
   };
 }
 
-function ownerFromLive(live: Readonly<{ run?: { inputs?: readonly number[] } }> | undefined): number | null {
+/** The submission that owns the current run (its first input), or null while no run is live. */
+export function ownerFromLive(
+  live: Readonly<{ run?: { inputs?: readonly number[] } }> | undefined,
+): number | null {
   const inputs = live?.run?.inputs;
   if (!Array.isArray(inputs) || inputs.length === 0) return null;
   const first = Number(inputs[0]);

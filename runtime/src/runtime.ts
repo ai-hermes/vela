@@ -58,6 +58,12 @@ import {
   messageInputId,
 } from "./pending.js";
 import { validateResultInputArtifacts } from "./artifacts.js";
+import {
+  findPublishedArtifact,
+  listPublishedArtifacts,
+  publishedArtifactRef,
+  type StoredArtifact,
+} from "./artifact-publish.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import {
   boundDiagnostics,
@@ -987,6 +993,8 @@ export class AgentRuntime {
         ...record,
         ...(config === undefined ? {} : { config }),
       };
+      // D3a §4.1: only artifacts this submission published itself (never child-result refs).
+      out.artifacts = (await listPublishedArtifacts(h, id, ctx)).map(publishedArtifactRef);
       if (record.status === "done" || record.status === "unanswered") {
         // Terminal submissions never expose pending or state; release the derived-pending cache entry.
         invalidatePendingInputs(h, id);
@@ -1038,6 +1046,16 @@ export class AgentRuntime {
         }
       }
       return out;
+    });
+  }
+
+  /** D3a §4.2: resolve one stored artifact record of a known submission, or undefined. */
+  artifactContent(id: number, artifactId: string): Promise<StoredArtifact | undefined> {
+    return this.serial(async () => {
+      const h = this.ready();
+      const sub = await h.submission(id as SubmissionId, ctx);
+      if (!sub) return undefined;
+      return findPublishedArtifact(h, id, artifactId, ctx);
     });
   }
 

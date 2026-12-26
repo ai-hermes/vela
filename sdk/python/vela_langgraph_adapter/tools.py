@@ -682,6 +682,22 @@ LOCAL_TOOL_DEFINITIONS = [
     ),
 ]
 
+PUBLISH_ARTIFACT_TOOL_NAME = "publish_artifact"
+PUBLISH_ARTIFACT_DEFINITION = _function_tool(
+    PUBLISH_ARTIFACT_TOOL_NAME,
+    "Publish a workspace file as an immutable artifact. Later source changes do not change it.",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "name": {"type": "string", "minLength": 1, "maxLength": 1024},
+            "mediaType": {"type": "string", "minLength": 1, "maxLength": 255},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+)
+
 # Fixed §4.5 schema: control plane parses this shape, adapters must not relax it.
 CALL_AGENT_DEFINITION = _function_tool(
     "call_agent",
@@ -735,7 +751,7 @@ WAIT_FOR_EVENT_DEFINITION = _function_tool(
 
 
 def build_tool_definitions(durable_pending: bool) -> list[dict[str, Any]]:
-    tools = list(LOCAL_TOOL_DEFINITIONS)
+    tools = [*LOCAL_TOOL_DEFINITIONS, PUBLISH_ARTIFACT_DEFINITION]
     if durable_pending:
         tools.append(CALL_AGENT_DEFINITION)
         tools.append(WAIT_FOR_EVENT_DEFINITION)

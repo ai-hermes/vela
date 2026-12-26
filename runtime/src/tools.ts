@@ -6,9 +6,11 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createBashTool, createEditTool, createReadTool, createWriteTool, type BashExecution, type ReadToolOptions } from "@earendil-works/pi-durable/tools";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
+import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
 import { createPendingExtension } from "./pending.js";
+import { normalizeToolPathInput } from "./tool-path.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { assertWithinWorkspace } from "./workspace-boundary.js";
 
@@ -30,17 +32,6 @@ export const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 export function hardenBashExecution(execution: BashExecution): void {
   execution.env = sanitizedShellEnv();
   execution.inheritEnv = false;
-}
-
-/**
- * pi-durable's `normalizeToolPath`: unicode spaces collapse to a plain space and a leading `@` is
- * stripped. The boundary check must see the same path the tool will, or `@/etc/passwd` would be
- * checked as `<cwd>/@/etc/passwd` and then read as `/etc/passwd` by the base tool.
- */
-const TOOL_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-function normalizeToolPathInput(path: string): string {
-  const normalized = path.replace(TOOL_UNICODE_SPACES, " ");
-  return normalized.startsWith("@") ? normalized.slice(1) : normalized;
 }
 
 /**
@@ -178,6 +169,10 @@ export async function createProductionRegistry(options: ProductionRegistryOption
   if (options.mcp && mcpToolNames.length > 0) {
     install(options.mcp.extension);
   }
+
+  // Agent artifact publishing (D3a §3). Installed before the audit extension so publishes are
+  // retained in tool history, and before pending so its wraps stay outermost.
+  install(createArtifactPublishExtension());
 
   // Installed after the audit extension: its hooks see tool calls without wrapping the audit.
   install(createPendingExtension({

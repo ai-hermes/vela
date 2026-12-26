@@ -46,6 +46,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     durableResume: true,
     runUsage: "final",
     configRevision: "echo",
+    artifacts: true,
   });
   assert.equal("handoff" in caps.features, false);
   assert.equal("agentIdentity" in caps.features, false);
@@ -67,7 +68,7 @@ test("capabilities declare pending features only when durable pending is enabled
   assert.equal(enabled.capabilities().features.approvals, "live+decisions");
   assert.equal(enabled.capabilities().features.subagentCalls, true);
   assert.equal(enabled.capabilities().features.eventWaits, true);
-  assert.equal("artifacts" in enabled.capabilities().features, false);
+  assert.equal(enabled.capabilities().features.artifacts, true);
   assert.equal("inputInjection" in enabled.capabilities().features, false);
   assert.equal(enabled.capabilities().features.suspend, true);
 
@@ -84,7 +85,7 @@ test("capabilities declare pending features only when durable pending is enabled
   assert.equal("subagentCalls" in features, false);
   assert.equal("eventWaits" in features, false);
   assert.equal("inputInjection" in features, false);
-  assert.equal("artifacts" in features, false);
+  assert.equal(features.artifacts, true);
 
   assert.throws(
     () => createOpenAIHarnessAdapter({

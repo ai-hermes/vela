@@ -26,9 +26,18 @@
 
 import { mkdir, open, readFile, rename, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import {
+  ARTIFACT_ID_PATTERN,
+  validateArtifactName,
+  validateMediaType,
+} from "../../artifact-store.js";
 import type { RunUsage, ToolCallRecord } from "../../protocol.js";
 import type { RunCheckpoint } from "./pending.js";
-import type { SessionStore as SessionStorePort, WorkspaceStore as WorkspaceStorePort } from "./storage.js";
+import type {
+  SessionStore as SessionStorePort,
+  StoredArtifact,
+  WorkspaceStore as WorkspaceStorePort,
+} from "./storage.js";
 import type { SubmissionRecord } from "./types.js";
 
 /** Per-path async mutex. `run` serializes overlapping calls for the same key. */
@@ -276,6 +285,7 @@ export class FileSessionStore implements SessionStorePort {
   readonly submissionsFile: string;
   readonly toolsFile: string;
   readonly runsDir: string;
+  readonly artifactsDir: string;
 
   constructor(
     readonly workspaceRoot: string,
@@ -287,6 +297,7 @@ export class FileSessionStore implements SessionStorePort {
     this.submissionsFile = join(this.stateDir, "submissions.json");
     this.toolsFile = join(this.stateDir, "tools.jsonl");
     this.runsDir = join(this.stateDir, "runs");
+    this.artifactsDir = join(this.stateDir, "artifacts");
   }
 
   /** The agent's working directory for this conversation. */
@@ -353,6 +364,54 @@ export class FileSessionStore implements SessionStorePort {
   async readToolRecords(submissionId: number): Promise<ToolCallRecord[]> {
     const { records } = await readJsonlTolerant<StoredToolCall>(this.toolsFile, { heal: true });
     return records.filter((entry) => entry.submissionId === submissionId).map((entry) => entry.record);
+  }
+
+  private artifactFile(submissionId: number): string {
+    return join(this.artifactsDir, `${submissionId}.json`);
+  }
+
+  async readArtifacts(submissionId: number): Promise<StoredArtifact[]> {
+    const stored = await readJsonFile<unknown>(this.artifactFile(submissionId));
+    if (!Array.isArray(stored)) return [];
+    return stored.filter((value): value is StoredArtifact => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+      const item = value as Record<string, unknown>;
+      if (typeof item.artifactId !== "string" || !ARTIFACT_ID_PATTERN.test(item.artifactId)
+        || typeof item.invocationKey !== "string" || typeof item.size !== "number"
+        || !Number.isSafeInteger(item.size) || item.size < 0
+        || typeof item.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(item.digest)
+        || typeof item.file !== "string" || item.file !== `${submissionId}/${item.artifactId}`
+        || !item.invocationKey.startsWith(`${submissionId}:`)
+        || typeof item.createdAt !== "number"
+        || !Number.isSafeInteger(item.createdAt) || item.createdAt < 0) return false;
+      try {
+        validateArtifactName(item.name);
+        validateMediaType(item.mediaType);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  async appendArtifact(submissionId: number, artifact: StoredArtifact): Promise<StoredArtifact> {
+    await this.ensure();
+    return this.lock.run(this.artifactFile(submissionId), async () => {
+      const records = await this.readArtifacts(submissionId);
+      const replay = records.find((entry) => entry.invocationKey === artifact.invocationKey);
+      if (replay !== undefined) return replay;
+      if (records.some((entry) => entry.artifactId === artifact.artifactId)) {
+        throw new Error(`artifact id collision for submission ${submissionId}`);
+      }
+      await writeJsonFile(this.artifactFile(submissionId), [...records, artifact]);
+      return artifact;
+    });
+  }
+
+  async deleteArtifacts(submissionId: number): Promise<void> {
+    await unlink(this.artifactFile(submissionId)).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
   }
 
   private checkpointFile(submissionId: number): string {

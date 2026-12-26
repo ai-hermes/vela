@@ -42,6 +42,7 @@
  */
 
 import type { PoolConfig } from "pg";
+import type { Readable } from "node:stream";
 import type {
   CancelRequest,
   CancelState,
@@ -69,6 +70,18 @@ export type AdapterSubmission = {
   answer?: unknown;
   reason?: string;
 } & SubmissionV2Fields & { [key: string]: unknown };
+
+/**
+ * Streaming content of one published artifact (v2 §4.2 / `docs/agent-artifacts.md` §4.2). The
+ * stream is consumed by the envelope and closed with the response.
+ */
+export type AdapterArtifactContent = {
+  mediaType: string;
+  size: number;
+  /** `sha256:<64 lowercase hex>`, the same value carried on the §7.2 reference. */
+  digest: string;
+  stream: Readable;
+};
 
 /** Result of {@link HarnessAdapter.cancel}; `settled` means the submission was already terminal. */
 export type AdapterCancelResult = { state: CancelState };
@@ -134,6 +147,21 @@ export interface HarnessAdapter {
    * {@link HttpError} `400`/`409` for kind mismatch / idempotency conflicts.
    */
   input?(submissionId: number, request: InputRequest): Promise<AdapterInputResult>;
+
+  /**
+   * v2 §4.2 `GET /submissions/:id/artifacts/:artifactId/content`: stream one artifact published
+   * by this submission, or `undefined` when the submission or artifact id is unknown. Requires
+   * `features.artifacts`.
+   */
+  artifactContent?(
+    submissionId: number,
+    artifactId: string,
+  ): Promise<AdapterArtifactContent | undefined>;
+  /**
+   * Retention hook for private artifact bytes/metadata. Idempotent and called before the adapter's
+   * submission record is removed. No HTTP deletion route is defined.
+   */
+  cleanupArtifacts?(submissionId: number): Promise<void>;
 }
 
 /** A neutral, status-carrying error the envelope renders as `{ error }` with `status`. */
@@ -255,7 +283,7 @@ const REQUIRED_ADAPTER_METHODS = [
 ] as const;
 
 /** v2 optional methods: may be absent, but when present must be functions. */
-const OPTIONAL_ADAPTER_METHODS = ["cancel", "input"] as const;
+const OPTIONAL_ADAPTER_METHODS = ["cancel", "input", "artifactContent"] as const;
 
 /**
  * Runtime (not compile-time) validation of an adapter returned by a dynamically imported factory.

@@ -208,7 +208,7 @@ def _classify_tool_call(
             "arguments": arguments,
             "summary": f"approve {name}",
         }
-    if name in ("bash", "read", "write", "edit"):
+    if name in ("bash", "read", "write", "edit", "publish_artifact"):
         return {**base, "action": "direct"}
     return {**base, "action": "error", "error": f"Validation failed: unknown tool {name}"}
 
@@ -303,12 +303,15 @@ def build_agent_graph(
             result = None
             try:
                 adapter._ensure_running(run)
-                result = execute_local_tool_result(
-                    name,
-                    arguments,
-                    config.workspace_root,
-                    cancel_event=run.cancel_event,
-                )
+                if name == "publish_artifact":
+                    result = adapter._publish_artifact(run, call_id, arguments)
+                else:
+                    result = execute_local_tool_result(
+                        name,
+                        arguments,
+                        config.workspace_root,
+                        cancel_event=run.cancel_event,
+                    )
                 adapter._ensure_running(run)
             except (RunCancelled, RunShutdown) as stop:
                 if isinstance(stop, RunShutdown):
@@ -356,6 +359,7 @@ def build_agent_graph(
                 started_at=started_at,
                 truncated=result.truncated,
                 original_bytes=result.original_bytes,
+                deduplicate=name == "publish_artifact",
             )
             return _tool_message(call_id, name, content)
 

@@ -61,6 +61,7 @@ import {
   type ToolCallPage,
   type ToolCallRecord,
 } from "../../protocol.js";
+import { ArtifactStore, artifactLimits, artifactRoot } from "../../artifact-store.js";
 import {
   normalizeCallAgentArguments,
   validateResultInputArtifacts,
@@ -110,10 +111,17 @@ import {
 import { createNeutralTools } from "./pending-tools.js";
 import { createLocalTools, LOCAL_TOOL_NAMES } from "./tools.js";
 import {
+  createArtifactPublishTool,
+  PUBLISH_ARTIFACT_TOOL_NAME,
+  publishedArtifactContent,
+  publishedArtifactRefs,
+} from "./artifacts.js";
+import {
   OPENAI_HARNESS,
   type AdapterHealth,
   type CapturedToolCall,
   type OpenAIAdapterOptions,
+  type OpenAIArtifactContent,
   type OpenAIHarnessAdapter,
   type ProgressFeed,
   type ProgressListeners,
@@ -245,6 +253,7 @@ function toolNamesForConfig(config: ResolvedConfig): string[] {
   const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   return [
     ...LOCAL_TOOL_NAMES,
+    PUBLISH_ARTIFACT_TOOL_NAME,
     ...topology.agents.flatMap((spec) => spec.handoffs.map((target) => `transfer_to_${target}`)),
     ...(config.durablePending ? [CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME] : []),
   ];
@@ -267,7 +276,9 @@ export function computeConfigDigest(config: ResolvedConfig): string {
           })),
         }
       : {}),
-    toolNames: toolNamesForConfig(config),
+    // Keep the default digest compatible with pre-D3b checkpoints. Resume still compares the
+    // complete tool list explicitly, so a checkpoint missing publish_artifact ends config_drift.
+    toolNames: toolNamesForConfig(config).filter((name) => name !== PUBLISH_ARTIFACT_TOOL_NAME),
     model: config.model,
     api: config.api,
     baseURL: config.baseURL,
@@ -597,6 +608,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   let provider: OpenAIProvider | undefined;
   let model: Awaited<ReturnType<OpenAIProvider["getModel"]>> | undefined;
   let runner: Runner | undefined;
+  let artifactStore: ArtifactStore | undefined;
+  let artifactLimitsConfig: ReturnType<typeof artifactLimits> | undefined;
   let lastPersistenceError: PersistenceError | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
@@ -691,6 +704,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       config = resolveConfig(options, env);
       applyTracingPolicy();
       storage = buildStorage(config);
+      artifactStore = new ArtifactStore(artifactRoot(config.workspaceRoot, env));
+      artifactLimitsConfig = artifactLimits(env);
       workspace = storage.workspaceStore();
       await workspace.resolveConversation(DEFAULT_AGGREGATE_ID, DEFAULT_AGGREGATE_ID).catch(() => undefined);
       provider = new OpenAIProvider({
@@ -919,6 +934,17 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       }
       return base;
     });
+    tools.push(createArtifactPublishTool({
+      cwd: store.cwd,
+      submissionId: run.submission.submissionId,
+      sessionStore: store,
+      artifactStore: artifactStore!,
+      limits: artifactLimitsConfig!,
+      sink,
+      lock: <T>(fn: () => Promise<T>) => withSubmissionLock(run.submission.submissionId, fn),
+      ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
+      now,
+    }));
     if (cfg.durablePending) {
       tools.push(
         ...createNeutralTools({
@@ -2349,6 +2375,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             : {}),
           runUsage: "final",
           configRevision: "echo",
+          artifacts: true,
           ...(pendingEnabled
             ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }
             : {}),
@@ -2565,8 +2592,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
       const statusRecord: SubmissionStatus = { ...record };
-      // Decision L: GET never exposes top-level artifacts (also strips any legacy stored field).
-      delete (statusRecord as unknown as Record<string, unknown>).artifacts;
+      statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (isTerminalStatus(record.status)) return statusRecord;
       let unresolved: ReturnType<typeof unresolvedPending> = [];
       if (durablePendingActive()) {
@@ -2593,6 +2619,26 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         statusRecord.state = "waiting";
       }
       return statusRecord;
+    },
+
+    async artifactContent(
+      submissionId: number,
+      artifactId: string,
+    ): Promise<OpenAIArtifactContent | undefined> {
+      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+      if (conversationId === undefined) return undefined;
+      const store = conversationStore(conversationId);
+      if (await store.findBySubmissionId(submissionId) === undefined) return undefined;
+      return publishedArtifactContent(store, artifactStore!, submissionId, artifactId);
+    },
+
+    async cleanupArtifacts(submissionId: number): Promise<void> {
+      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+      if (conversationId === undefined) return;
+      await withSubmissionLock(submissionId, async () => {
+        await conversationStore(conversationId).deleteArtifacts(submissionId);
+        await artifactStore!.removeSubmission(submissionId);
+      });
     },
 
     async progress(submissionId: number): Promise<ProgressFeed> {

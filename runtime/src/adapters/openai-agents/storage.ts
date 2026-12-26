@@ -24,6 +24,18 @@ import type { ToolCallRecord } from "../../protocol.js";
 import type { RunCheckpoint } from "./pending.js";
 import type { SubmissionRecord } from "./types.js";
 
+/** Private durable metadata for one OpenAI Agents `publish_artifact` invocation. */
+export interface StoredArtifact {
+  artifactId: string;
+  invocationKey: string;
+  name: string;
+  mediaType: string;
+  size: number;
+  digest: string;
+  file: string;
+  createdAt: number;
+}
+
 /** Human-readable description of what was being persisted when a write failed. */
 export interface PersistenceError {
   /** A stable operation name, e.g. `appendToolRecord` or `writeRunState`. */
@@ -70,6 +82,15 @@ export interface SessionStore {
   appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
+  /** Published artifacts of one submission, in publish order, outside the run checkpoint. */
+  readArtifacts(submissionId: number): Promise<StoredArtifact[]>;
+  /**
+   * Atomically deduplicate and append one artifact. The caller holds the submission lock and
+   * removes copied bytes if this operation fails.
+   */
+  appendArtifact(submissionId: number, artifact: StoredArtifact): Promise<StoredArtifact>;
+  /** Delete artifact metadata before the retention caller removes the submission record. */
+  deleteArtifacts(submissionId: number): Promise<void>;
   /** Persist the single durable checkpoint (RunState + pending + receipts) atomically. */
   writeCheckpoint(submissionId: number, checkpoint: RunCheckpoint): Promise<void>;
   /** Read the checkpoint for one submission, or `undefined` when none exists. */
