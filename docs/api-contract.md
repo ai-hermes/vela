@@ -767,7 +767,8 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
 - Upload: bounded by `CONTROL_ARTIFACT_MAX_BYTES` (`413` oversize), empty → `400`,
   declared size/digest mismatch → `400`, already uploaded/replay → `409`,
   expired → `410`; atomic temp-file staging + finalize; one-shot; failed commit
-  compensates by deleting the finalized object and allows retry (no orphan).
+  compensates by deleting the finalized object and allows retry. A process crash
+  between finalize and commit or compensation has a documented orphan-blob window.
 - Download: sanitized allow-listed `Content-Type` (active types such as
   `text/html`/`image/svg+xml` fall back to `application/octet-stream`),
   `Content-Length`, safe `Content-Disposition: attachment`,
@@ -775,17 +776,20 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   not supported; `HEAD` same headers without body.
 - Signing key `CONTROL_ARTIFACT_SIGNING_KEY` is optional: absent → API starts
   but all `/v1/artifacts*` endpoints return `503`; malformed configured key
-  fails startup. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
+  fails startup. Reconciler Agent import and artifact maintenance do not require
+  this signing key. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
   `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` (plus optional
   `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION`, default `current-1`, must be
   positive and less than current); URL TTL via `CONTROL_ARTIFACT_URL_TTL`
   (default `15m`); storage root via `CONTROL_ARTIFACT_DIR` (default
   `/var/lib/vela/artifacts`).
-- `FileStore` is local disk: multiple API replicas require a shared volume
-  (e.g. ReadWriteMany PVC) mounted at the same `CONTROL_ARTIFACT_DIR` on every
-  replica; separate per-replica local dirs are unsafe because deletion on one
-  replica cannot see/remove bytes on another and treats a missing local file as
-  success, leaving untracked files.
+- `FileStore` is local disk. Every `api`, `reconciler`, and `all` process that
+  imports, serves, deletes, or maintains artifacts must mount the same shared
+  volume (e.g. ReadWriteMany PVC) at the same `CONTROL_ARTIFACT_DIR`. This
+  includes split API/reconciler deployments. Separate local directories are
+  unsafe because deletion on one process cannot see bytes on another and treats
+  a missing local file as success. A reconciler without a usable artifact store
+  logs one startup warning and continues with Agent imports unavailable.
 - Audit events `artifact.create|upload|download_url|download|delete` contain
   safe identifiers only (never tokens/URLs/storage keys/object bytes/names).
   Failed upload/download audit events keep verified token `tenant_id` and
