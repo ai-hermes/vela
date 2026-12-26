@@ -162,3 +162,36 @@ test("OpenAI artifact replay reuses committed metadata and removes crash tempora
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("OpenAI publish rejects missing tool call identity before replay", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-artifact-call-id-"));
+  const workspaceRoot = join(root, "workspace");
+  const cwd = join(workspaceRoot, "default");
+  await mkdir(cwd, { recursive: true });
+  await writeFile(join(cwd, "source.txt"), "must not be copied", "utf8");
+  const store = new FileSessionStore(workspaceRoot, join(root, "state"), "default");
+  const captured: CapturedToolCall[] = [];
+  const publisher = createArtifactPublishTool({
+    cwd,
+    submissionId: 1,
+    sessionStore: store,
+    artifactStore: new ArtifactStore(join(root, "private")),
+    limits: { maxBytes: 1024, maxTotalBytes: 2048 },
+    sink: { settle: (call) => void captured.push(call) },
+    lock: <T>(fn: () => Promise<T>) => fn(),
+  });
+  try {
+    for (const details of [undefined, { toolCall: { callId: "" } }, { toolCall: { callId: 7 } }]) {
+      const output = await publisher.invoke(
+        {} as never,
+        JSON.stringify({ path: "source.txt" }),
+        details as never,
+      );
+      assert.equal(output, "invalid_tool_call_id: publish_artifact requires the SDK tool call ID");
+    }
+    assert.deepEqual(await store.readArtifacts(1), []);
+    assert.deepEqual(captured, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
