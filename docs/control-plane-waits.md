@@ -439,6 +439,17 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
 
 - **观测**：reconciler 对 admitted 请求调用 `GET /submissions/:id`，在既有终态判定前处理
   `state`（v2 §4.1）与 `pendingInputs`（I4 对账），并写 `runtime_state`。
+- **请求收尾**（`request-harvest.md` §2）：reconciler 观测到 runtime 终态（`done` / `unanswered` /
+  `failed`）后不再直接结算，而是把结算输入写入 `agent_requests.pending_settlement`、置
+  `harvest_state='pending'`，并在同一事务清除缓存的 `interrupted` runtime_state。请求保持
+  `admitted`，`ListAdmitted` 排除 `harvest_state='pending'`，因此 reconciler 不会重复轮询或重复
+  收尾。pending 请求满足上述非空闲谓词，不会在收尾中途被休眠或回收。收尾 worker 以租约执行
+  收尾步骤，并在同一事务结算、写入 `harvest` 结果；回调 outbox 也在该结算事务内写入，因此
+  回调一定晚于收尾（Q24-3）。
+  若休眠在暂存提交前先取得 aggregate 栅栏，控制面不再暂存 pending，而是在同一锁顺序下直接以已观测的
+  终态输入结算，并把所有收尾步骤记为 `unavailable`；这样无需唤醒 Actor 或等待外部恢复，也不会因休眠期间
+  不轮询 `interrupted` 请求而永久丢失终态。已有 pending 收尾仍由 worker 结算；重复的陈旧观测不重复写入
+  回调。Q7 覆盖由同一结算事务应用。
 - **空闲判定**（替换 `ListIdleActive` 的 NOT EXISTS）：
 
   ```sql

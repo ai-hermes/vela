@@ -355,6 +355,22 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 	return true, nil
 }
 
+func (s *Store) unavailableHarvest() json.RawMessage {
+	s.harvestMu.RLock()
+	steps := append([]string(nil), s.harvestSteps...)
+	s.harvestMu.RUnlock()
+	result := make(map[string]string, len(steps))
+	for _, step := range steps {
+		result[step] = "unavailable"
+	}
+	harvest, err := json.Marshal(result)
+	if err != nil {
+		// map[string]string with string keys cannot fail to marshal.
+		return json.RawMessage(`{}`)
+	}
+	return harvest
+}
+
 // SettleRequest is the single terminal transition for queued and admitted
 // requests (I6): it settles the request, voids and cleans its waits, resolves
 // the parent wait (if any), and records cancel intent on non-terminal child
@@ -367,7 +383,17 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
-		if err := s.settleRequestTx(ctx, q, input); err != nil {
+		locked, err := q.LockHarvestClaim(ctx, input.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("settle request %s: request not found", input.ID)
+		}
+		if err != nil {
+			return fmt.Errorf("lock harvest for request %s: %w", input.ID, err)
+		}
+		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
+			return domain.ErrHarvestPending
+		}
+		if err := s.settleRequestTx(ctx, q, input, nil, false); err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -377,9 +403,15 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 	})
 }
 
-func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput) error {
+// settleRequestTx performs the single terminal transition. A nil harvest means
+// the terminal path could not run harvest, so every configured step is stored
+// as unavailable while harvest bookkeeping is closed.
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput, harvest json.RawMessage, harvestTimedOut bool) error {
 	if input.Status != "completed" && input.Status != "failed" {
 		return fmt.Errorf("invalid settle status %q", input.Status)
+	}
+	if harvest == nil {
+		harvest = s.unavailableHarvest()
 	}
 	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -423,6 +455,17 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	if rows != 1 {
 		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	if _, err := q.SetRequestHarvest(ctx, db.SetRequestHarvestParams{ID: input.ID, Harvest: harvest}); err != nil {
+		return fmt.Errorf("close harvest for request %s: %w", input.ID, err)
+	}
+	if harvestTimedOut {
+		// Q24 §5: a harvest timeout is a diagnostic, never a terminal signal.
+		// Write it before the callback payload is built so the callback sees the
+		// same lastError as the request API.
+		if _, err := q.SetHarvestTimeoutDiagnostic(ctx, input.ID); err != nil {
+			return fmt.Errorf("record harvest timeout for request %s: %w", input.ID, err)
+		}
 	}
 	requestRow, err := q.GetRequestByID(ctx, input.ID)
 	if err != nil {
@@ -599,6 +642,29 @@ func (s *Store) chargeObservedRootUsage(ctx context.Context, q *db.Queries, requ
 	return nil
 }
 
+// pendingSettlementTx locks the request and returns its staged terminal input.
+// Forced binding closure uses it to preserve the runtime's authoritative result
+// while recording harvest as unavailable. Other direct paths must leave a
+// pending request to the harvest worker. Q7 is applied by its terminal
+// transition after harvest.
+func pendingSettlementTx(ctx context.Context, q *db.Queries, id uuid.UUID) (domain.SettleRequestInput, bool, error) {
+	locked, err := q.LockHarvestClaim(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("request %s not found", id)
+	}
+	if err != nil {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("lock harvest for request %s: %w", id, err)
+	}
+	if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" {
+		return domain.SettleRequestInput{}, false, nil
+	}
+	var input domain.SettleRequestInput
+	if err := json.Unmarshal(locked.PendingSettlement, &input); err != nil {
+		return domain.SettleRequestInput{}, false, fmt.Errorf("decode pending settlement for request %s: %w", id, err)
+	}
+	return input, true, nil
+}
+
 func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
@@ -606,9 +672,17 @@ func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bind
 	}
 	var settled int64
 	for _, id := range ids {
-		if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
-			ID: id, Status: "failed", Result: result, LastError: lastError,
-		}); err != nil {
+		input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
+		staged, pending, err := pendingSettlementTx(ctx, q, id)
+		if err != nil {
+			return settled, fmt.Errorf("load staged binding %s request %s: %w", bindingID, id, err)
+		}
+		var harvest json.RawMessage
+		if pending {
+			input = staged
+			harvest = s.unavailableHarvest()
+		}
+		if err := s.settleRequestTx(ctx, q, input, harvest, false); err != nil {
 			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++

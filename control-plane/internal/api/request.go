@@ -35,6 +35,7 @@ type requestResponse struct {
 	BudgetDeadlineAt  *time.Time             `json:"budgetDeadlineAt,omitempty"`
 	Artifacts         json.RawMessage        `json:"artifacts,omitempty"`
 	CallbackURL       *string                `json:"callbackUrl,omitempty"`
+	Harvest           json.RawMessage        `json:"harvest,omitempty"`
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
 }
@@ -121,6 +122,9 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 	if includePrompt {
 		prompt := request.Prompt
 		response.Prompt = &prompt
+	}
+	if request.Status == "completed" || request.Status == "failed" {
+		response.Harvest = request.Harvest
 	}
 	var parsed actorResult
 	if len(request.Result) > 0 {

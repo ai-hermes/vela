@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -23,6 +24,8 @@ type Store struct {
 	queries        *db.Queries
 	hub            *notifyHub
 	subagentLimits domain.SubagentLimits
+	harvestSteps   []string
+	harvestMu      sync.RWMutex
 	log            *slog.Logger
 
 	listenerConfig *pgx.ConnConfig
@@ -33,6 +36,7 @@ type Store struct {
 type openConfig struct {
 	maxConns       int
 	subagentLimits domain.SubagentLimits
+	harvestSteps   []string
 	logger         *slog.Logger
 }
 
@@ -73,6 +77,25 @@ func WithSubagentLimits(limits domain.SubagentLimits) OpenOption {
 	return func(config *openConfig) {
 		config.subagentLimits = limits
 	}
+}
+
+// WithHarvestStepNames configures the ordered harvest keys used when a forced
+// terminal path cannot run harvest. It mirrors the worker pipeline so direct
+// settlement records the same unavailable outcomes as an unreachable Actor.
+func WithHarvestStepNames(names []string) OpenOption {
+	return func(config *openConfig) {
+		config.harvestSteps = append([]string(nil), names...)
+	}
+}
+
+// SetHarvestStepNames updates the direct-settlement harvest keys. Startup
+// wiring should prefer WithHarvestStepNames so the names are fixed before
+// Open starts its listener. The lock keeps late test or construction-time
+// configuration safe if an integrator cannot use the Open option.
+func (s *Store) SetHarvestStepNames(names []string) {
+	s.harvestMu.Lock()
+	defer s.harvestMu.Unlock()
+	s.harvestSteps = append([]string(nil), names...)
 }
 
 func normalizeSubagentLimits(limits domain.SubagentLimits) domain.SubagentLimits {
@@ -125,6 +148,7 @@ func Open(ctx context.Context, databaseURL string, options ...OpenOption) (*Stor
 		queries:        db.New(pool),
 		hub:            newNotifyHub(),
 		subagentLimits: normalizeSubagentLimits(optionsConfig.subagentLimits),
+		harvestSteps:   optionsConfig.harvestSteps,
 		log:            optionsConfig.logger,
 		listenerConfig: listenerConfig,
 		listenerCancel: listenerCancel,
@@ -593,6 +617,9 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	}
 	if len(row.Artifacts) > 0 {
 		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
+	}
+	if len(row.Harvest) > 0 {
+		request.Harvest = append(json.RawMessage(nil), row.Harvest...)
 	}
 	if row.CallbackEndpointID.Valid {
 		value := row.CallbackEndpointID.UUID

@@ -35,9 +35,15 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(2)
 	}
+	// Build the pipeline before Open so every deployment mode configures the
+	// same direct-settlement names before any request worker starts. Steps
+	// that need the opened store should receive it through a lazy dependency.
+	harvestSteps := []worker.HarvestStep{}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns), store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger))
+	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger),
+		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
@@ -188,8 +194,17 @@ func main() {
 			PrepareTimeout:       cfg.SuspendPrepareTimeout,
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
-		reconciler := &worker.Reconciler{Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger}
+		reconciler := &worker.Reconciler{
+			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,
+			HarvestTimeout: cfg.HarvestTimeout, HarvestSteps: harvestSteps,
+		}
 		run("reconciler", reconciler.Run)
+		harvester := &worker.Harvester{
+			Store: db, Resolver: resolver, Steps: harvestSteps,
+			Interval: cfg.ReconcileInterval, Concurrency: cfg.HarvestConcurrency,
+			Timeout: cfg.HarvestTimeout, Owner: cfg.ConsumerName, Logger: logger,
+		}
+		run("request-harvester", harvester.Run)
 		handlers := worker.NewResolutionHandlers(db, resolver, provisioner, logger)
 		deliverer := &worker.WaitDeliverer{
 			Store: db, Handlers: handlers, Logger: logger,

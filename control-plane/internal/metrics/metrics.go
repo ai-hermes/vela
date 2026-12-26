@@ -26,8 +26,10 @@ type Metrics struct {
 	HTTPRequests        *prometheus.CounterVec
 	HTTPRequestDuration *prometheus.HistogramVec
 
-	RequestsSubmitted *prometheus.CounterVec
-	RequestsTerminal  *prometheus.CounterVec
+	RequestsSubmitted      *prometheus.CounterVec
+	RequestsTerminal       *prometheus.CounterVec
+	RequestHarvest         *prometheus.CounterVec
+	RequestHarvestDuration prometheus.Histogram
 
 	DispatchAttempts prometheus.Counter
 	DispatchFailures *prometheus.CounterVec
@@ -87,6 +89,15 @@ func New() *Metrics {
 			Name: "vela_requests_terminal_total",
 			Help: "Total requests marked terminal by the reconciler.",
 		}, []string{"status"}),
+		RequestHarvest: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_request_harvest_total",
+			Help: "Total request harvest step outcomes by step and low-cardinality result.",
+		}, []string{"step", "result"}),
+		RequestHarvestDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "vela_request_harvest_duration_seconds",
+			Help:    "End-to-end request harvest duration in seconds.",
+			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120},
+		}),
 		DispatchAttempts: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "vela_dispatch_attempts_total",
 			Help: "Total dispatcher attempts to submit queued requests.",
@@ -201,6 +212,8 @@ func New() *Metrics {
 		m.HTTPRequestDuration,
 		m.RequestsSubmitted,
 		m.RequestsTerminal,
+		m.RequestHarvest,
+		m.RequestHarvestDuration,
 		m.DispatchAttempts,
 		m.DispatchFailures,
 		m.DispatchDeferred,
@@ -377,6 +390,15 @@ func IncRequestSubmitted(isolationPolicy string) {
 
 func IncRequestTerminal(status string) {
 	Default().RequestsTerminal.WithLabelValues(normalizeOneOf(status, "completed", "failed")).Inc()
+}
+
+func IncRequestHarvest(step, result string) {
+	Default().RequestHarvest.WithLabelValues(step, normalizeOneOf(result,
+		"complete", "truncated", "unavailable", "none", "partial")).Inc()
+}
+
+func ObserveRequestHarvestDuration(seconds float64) {
+	Default().RequestHarvestDuration.Observe(seconds)
 }
 
 func IncDispatchAttempt() { Default().DispatchAttempts.Inc() }
