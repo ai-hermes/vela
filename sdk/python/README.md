@@ -253,7 +253,7 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
   `VELA_STATE_DIR`/workspace and mock model env, sets `VELA_DURABLE_PENDING=1` for groups 3/4/5/6/8
   and `VELA_APPROVAL_TOOLS=bash` for groups 3/5 (groups 1/2/9 run default-off). `durableResume` is
   `true` only with `VELA_STATE_DIR`; without it the adapter uses `MemoryStateStore` and reports
-  `false`. Python unittest: 91 tests with the pinned venv; without LangGraph deps, 70 pass / 21
+  `false`. Python unittest: 92 tests with the pinned venv; without LangGraph deps, 70 pass / 22
   skip.
 
 ```sh

@@ -206,8 +206,8 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 
 实测结果（2026-12-22 评审修复后，Python 3.14.5 + Node 24.10.0，pins 如上）：
 
-- Python 单元测试（安装可选依赖的 venv）：`Ran 91 tests ... OK`；未安装可选依赖时同一套
-  `Ran 91 tests ... OK (skipped=21)`（21 个 LangGraph 用例 `skipUnless` 跳过，其余 70 个 SDK 用例通过）。
+- Python 单元测试（安装可选依赖的 venv）：`Ran 92 tests ... OK`；未安装可选依赖时同一套
+  `Ran 92 tests ... OK (skipped=22)`（22 个 LangGraph 用例 `skipUnless` 跳过，其余 70 个 SDK 用例通过）。
 - LangGraph 全量 TCK：`tests 45`，`pass 42`，`fail 0`，`skipped 3`。**该 42 pass 配置由 TCK 为
   LangGraph 子进程注入以下环境**（`tck/lib/runtime-process.mjs`）：临时 `VELA_STATE_DIR` /
   `VELA_WORKSPACE_ROOT`、mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY`、
