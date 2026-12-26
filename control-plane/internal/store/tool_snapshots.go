@@ -164,7 +164,7 @@ func (s *Store) GetRequestHarvestState(ctx context.Context, requestID uuid.UUID)
 	return state.String, nil
 }
 
-func toolSnapshotFromDB(row db.VelaRequestToolSnapshot) domain.ToolSnapshot {
+func toolSnapshotFromDB(row db.GetRequestToolSnapshotRow) domain.ToolSnapshot {
 	snapshot := domain.ToolSnapshot{
 		RequestID: row.RequestID, Kind: row.Kind, State: row.State,
 		RecordCount: int(row.RecordCount), Truncated: row.Truncated,
@@ -174,6 +174,10 @@ func toolSnapshotFromDB(row db.VelaRequestToolSnapshot) domain.ToolSnapshot {
 	}
 	if row.Generation.Valid {
 		snapshot.Generation = row.Generation.Int64
+	}
+	if row.SuspendClaimedAt.Valid {
+		claimedAt := row.SuspendClaimedAt.Time
+		snapshot.SuspendClaimedAt = &claimedAt
 	}
 	return snapshot
 }
