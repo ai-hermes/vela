@@ -17,6 +17,11 @@ import threading
 CERT = "/etc/cp-tls-proxy/tls/tls.crt"
 KEY = "/etc/cp-tls-proxy/tls/tls.key"
 TARGET = ("control-plane.vela-control-plane.svc.cluster.local", 8080)
+CONNECT_TIMEOUT = 10.0
+TLS_HANDSHAKE_TIMEOUT = 10.0
+# Let the OBO client retire idle pooled connections before the proxy closes them.
+# Go's default HTTP transport uses a 90-second idle connection timeout.
+RECV_TIMEOUT = 120.0
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -24,11 +29,14 @@ class Handler(socketserver.BaseRequestHandler):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(CERT, KEY)
         try:
+            self.request.settimeout(TLS_HANDSHAKE_TIMEOUT)
             tls = ctx.wrap_socket(self.request, server_side=True)
+            tls.settimeout(RECV_TIMEOUT)
         except Exception:
             return
         try:
-            upstream = socket.create_connection(TARGET, timeout=10)
+            upstream = socket.create_connection(TARGET, timeout=CONNECT_TIMEOUT)
+            upstream.settimeout(RECV_TIMEOUT)
         except Exception:
             tls.close()
             return

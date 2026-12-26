@@ -528,7 +528,8 @@ func TestVerifyThrottledUnknownKidRefreshIsInfrastructureError(t *testing.T) {
 	iss := newFakeIssuer(t, jwksJSON(entry))
 	defer iss.srv.Close()
 	v := mustVerifier(t, iss.url())
-	if _, err := v.Verify(context.Background(), signES(t, key, "ec1", baseClaims(iss.url()))); err != nil {
+	valid := signES(t, key, "ec1", baseClaims(iss.url()))
+	if _, err := v.Verify(context.Background(), valid); err != nil {
 		t.Fatalf("initial Verify: %v", err)
 	}
 	bad := signES(t, key, "missing-kid", baseClaims(iss.url()))
@@ -536,10 +537,20 @@ func TestVerifyThrottledUnknownKidRefreshIsInfrastructureError(t *testing.T) {
 	if _, err := v.Verify(context.Background(), bad); err == nil || errors.Is(err, ErrJWKSUnavailable) {
 		t.Fatalf("first unknown kid error = %v, want token validation error", err)
 	}
-	// A second unknown kid within the throttle window is an issuer/JWKS error,
-	// not a client token error.
+	discoveries, fetches := iss.counts()
+	// A refresh prevented by the throttle window is an issuer/JWKS error even
+	// though the previously fetched key remains cached.
 	if _, err := v.Verify(context.Background(), bad); !errors.Is(err, ErrJWKSUnavailable) {
 		t.Fatalf("throttled unknown kid error = %v, want ErrJWKSUnavailable", err)
+	}
+	// Cached known keys remain usable while the unknown-kid refresh is throttled.
+	if _, err := v.Verify(context.Background(), valid); err != nil {
+		t.Fatalf("known key after throttled refresh: %v", err)
+	}
+	afterDiscoveries, afterFetches := iss.counts()
+	if afterDiscoveries != discoveries || afterFetches != fetches {
+		t.Fatalf("throttled verification fetched JWKS: %d/%d -> %d/%d",
+			discoveries, fetches, afterDiscoveries, afterFetches)
 	}
 }
 
