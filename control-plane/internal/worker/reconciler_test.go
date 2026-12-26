@@ -68,20 +68,28 @@ func (s *reconcileStoreStub) SettleRequestWithHarvest(_ context.Context, input d
 // ClaimPendingHarvests hands staged inputs to a test Harvester. The stub
 // already recorded the terminal transition when staging, so completion only
 // needs to report success.
-func (s *reconcileStoreStub) ClaimPendingHarvests(_ context.Context, owner string, _ time.Duration, _ int) ([]domain.HarvestClaim, error) {
+func (s *reconcileStoreStub) ClaimPendingHarvests(_ context.Context, owner string, _ time.Duration, limit int) ([]domain.HarvestClaim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	claims := make([]domain.HarvestClaim, 0, len(s.staged))
-	for _, input := range s.staged {
+	count := len(s.staged)
+	if limit > 0 && count > limit {
+		count = limit
+	}
+	claims := make([]domain.HarvestClaim, 0, count)
+	for _, input := range s.staged[:count] {
 		claims = append(claims, domain.HarvestClaim{
 			Request: domain.Request{ID: input.ID}, Settlement: input, LeaseOwner: owner,
 		})
 	}
-	s.staged = nil
+	s.staged = s.staged[count:]
 	return claims, nil
 }
 
 func (s *reconcileStoreStub) CompleteHarvest(_ context.Context, _ domain.HarvestClaim, _ json.RawMessage, _ bool) (bool, error) {
+	return true, nil
+}
+
+func (s *reconcileStoreStub) ReleaseHarvestClaim(context.Context, domain.HarvestClaim) (bool, error) {
 	return true, nil
 }
 
