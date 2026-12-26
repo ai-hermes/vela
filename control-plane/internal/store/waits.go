@@ -978,7 +978,12 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 			if err != nil {
 				return "", nil, err
 			}
-			payload["artifacts"] = raw
+			// Imports validate refs today, but historical rows may predate
+			// that check. Keep the parent payload forwardable without
+			// changing the immutable settlement snapshot.
+			if sanitized := domain.SanitizeResultArtifacts(raw); len(sanitized) > 0 {
+				payload["artifacts"] = sanitized
+			}
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
