@@ -6,6 +6,8 @@ import {
   formatArtifactSize,
   isArtifactDownloadable,
   resolveArtifactDownloadURL,
+  triggerArtifactDownload,
+  type ArtifactDownloadAnchor,
 } from '../src/lib/artifacts.ts';
 
 function produced(overrides: Partial<ProducedArtifact['artifact']> = {}): ProducedArtifact {
@@ -54,6 +56,63 @@ test('artifactDisplayName prefers artifact name, then ref name, then id', () => 
   withRefName.ref.name = 'ref-name.txt';
   assert.equal(artifactDisplayName(withRefName), 'ref-name.txt');
   assert.equal(artifactDisplayName(produced()), 'art-1');
+});
+
+type FakeDownloadAnchor = ArtifactDownloadAnchor & { clicked: boolean; removed: boolean };
+
+function fakeDownloadAnchor(): FakeDownloadAnchor {
+  return {
+    href: '',
+    download: '',
+    rel: '',
+    clicked: false,
+    removed: false,
+    click() {
+      this.clicked = true;
+    },
+    remove() {
+      this.removed = true;
+    },
+  };
+}
+
+test('triggerArtifactDownload uses a temporary same-origin anchor with safe rel', () => {
+  let anchor: FakeDownloadAnchor | undefined;
+  triggerArtifactDownload('/v1/artifacts/download/token-123', 'report.pdf', () => {
+    anchor = fakeDownloadAnchor();
+    return anchor;
+  });
+
+  assert.equal(anchor?.href, '/api/v1/artifacts/download/token-123');
+  assert.equal(anchor?.download, 'report.pdf');
+  assert.equal(anchor?.rel, 'noopener noreferrer');
+  assert.equal(anchor?.clicked, true);
+  assert.equal(anchor?.removed, true);
+});
+
+test('triggerArtifactDownload rejects invalid links before creating an anchor', () => {
+  let created = false;
+  assert.throws(
+    () =>
+      triggerArtifactDownload('https://evil.example/v1/artifacts/download/token', 'report.pdf', () => {
+        created = true;
+        return fakeDownloadAnchor();
+      }),
+    /invalid/,
+  );
+  assert.equal(created, false);
+});
+
+test('triggerArtifactDownload propagates click failures after cleanup', () => {
+  const anchor = fakeDownloadAnchor();
+  anchor.click = () => {
+    throw new Error('download blocked');
+  };
+  assert.throws(
+    () => triggerArtifactDownload('/v1/artifacts/download/token-123', 'report.pdf', () => anchor),
+    /download blocked/,
+  );
+  assert.equal(anchor.removed, true);
 });
 
 test('isArtifactDownloadable only accepts uploaded snapshots', () => {

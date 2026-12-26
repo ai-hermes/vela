@@ -35,6 +35,45 @@ export function resolveArtifactDownloadURL(url: string): string {
   return `/api${url}`;
 }
 
+export interface ArtifactDownloadAnchor {
+  href: string;
+  download: string;
+  rel: string;
+  click(): void;
+  remove(): void;
+}
+
+export type ArtifactDownloadAnchorFactory = () => ArtifactDownloadAnchor;
+
+function createDownloadAnchor(): ArtifactDownloadAnchor {
+  const anchor = document.createElement('a');
+  anchor.hidden = true;
+  document.body.appendChild(anchor);
+  return anchor;
+}
+
+/**
+ * Download through a temporary same-origin anchor. The presigned path is
+ * validated before any DOM action, and no browsing context is opened, so an
+ * async intent lookup cannot lose user activation or expose an opener.
+ */
+export function triggerArtifactDownload(
+  url: string,
+  filename: string,
+  createAnchor: ArtifactDownloadAnchorFactory = createDownloadAnchor,
+): void {
+  const href = resolveArtifactDownloadURL(url);
+  const anchor = createAnchor();
+  anchor.href = href;
+  anchor.download = filename || 'artifact';
+  anchor.rel = 'noopener noreferrer';
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+  }
+}
+
 /** Display name for a produced artifact, preferring stored metadata. */
 export function artifactDisplayName(item: ProducedArtifact): string {
   return item.artifact.name || item.ref.name || item.artifact.id;

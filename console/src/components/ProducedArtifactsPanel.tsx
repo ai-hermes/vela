@@ -6,7 +6,7 @@ import {
   artifactDisplayName,
   formatArtifactSize,
   isArtifactDownloadable,
-  resolveArtifactDownloadURL,
+  triggerArtifactDownload,
 } from '../lib/artifacts';
 import { errorMessage, formatTimestamp } from '../lib/utils';
 import { Badge } from './ui/badge';
@@ -23,8 +23,7 @@ export function ProducedArtifactsPanel({ artifacts }: { artifacts: ProducedArtif
     setDownloadError('');
     try {
       const intent = await getArtifactDownloadURL(item.artifact.id);
-      const url = resolveArtifactDownloadURL(intent.download.url);
-      window.open(url, '_blank', 'noopener,noreferrer');
+      triggerArtifactDownload(intent.download.url, artifactDisplayName(item));
     } catch (error) {
       setDownloadError(errorMessage(error));
     } finally {
