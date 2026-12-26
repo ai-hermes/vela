@@ -18,7 +18,8 @@ import (
 type ReconcileStore interface {
 	ListAdmitted(context.Context, uuid.UUID, int) ([]domain.Request, error)
 	ObserveRequest(context.Context, domain.RequestObservation) (domain.ObservationResult, error)
-	SettleRequest(context.Context, domain.SettleRequestInput) error
+	StageRequestSettlement(context.Context, domain.SettleRequestInput, time.Duration) error
+	SettleRequestWithHarvest(context.Context, domain.SettleRequestInput, json.RawMessage) error
 }
 
 // Lifecycle runs the dedicated-actor phase 2 maintenance tasks. Each method
@@ -52,6 +53,11 @@ type Reconciler struct {
 	Lifecycle Lifecycle
 	Interval  time.Duration
 	Logger    *slog.Logger
+	// HarvestTimeout bounds all harvest steps for one request.
+	HarvestTimeout time.Duration
+	// HarvestSteps mirrors the harvester pipeline. Direct failure paths use it
+	// to record every step as unavailable when the Actor cannot be reached.
+	HarvestSteps []HarvestStep
 	// NotFoundLimit overrides defaultNotFoundLimit when positive.
 	NotFoundLimit int
 
@@ -250,20 +256,20 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 		r.forget(request.ID)
 		switch status {
 		case "done":
-			if err := r.Store.SettleRequest(ctx, domain.SettleRequestInput{
+			r.stage(ctx, logger, request, domain.SettleRequestInput{
 				ID: request.ID, Status: "completed", Result: result,
-			}); err != nil {
-				logger.Error("mark request completed", "request_id", request.ID, "error", err)
-			} else {
-				metrics.IncRequestTerminal("completed")
-			}
+			})
 		case "unanswered":
 			// Terminal in the Actor: this submission can never receive an answer.
 			sanitized, message := unanswered(result)
 			logger.Warn("actor submission is unanswered", "request_id", request.ID, "reason", message)
-			r.fail(ctx, logger, request, sanitized, message)
+			r.stage(ctx, logger, request, domain.SettleRequestInput{
+				ID: request.ID, Status: "failed", Result: sanitized, LastError: message,
+			})
 		case "failed":
-			r.fail(ctx, logger, request, result, "actor submission failed")
+			r.stage(ctx, logger, request, domain.SettleRequestInput{
+				ID: request.ID, Status: "failed", Result: result, LastError: "actor submission failed",
+			})
 		default:
 			// Non-terminal (queued/placed/interrupted/etc.): mirror pendingInputs
 			// and runtime state before deciding to keep waiting.
@@ -273,13 +279,41 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 }
 
 func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request domain.Request, result json.RawMessage, message string) {
-	if err := r.Store.SettleRequest(ctx, domain.SettleRequestInput{
+	if err := r.Store.SettleRequestWithHarvest(ctx, domain.SettleRequestInput{
 		ID: request.ID, Status: "failed", Result: result, LastError: message,
-	}); err != nil {
+	}, UnavailableHarvest(r.HarvestSteps)); err != nil {
+		if errors.Is(err, domain.ErrHarvestPending) {
+			// A harvest worker owns this request; it will settle after the
+			// steps finish or the deadline passes.
+			logger.Info("request harvest already owns terminal transition",
+				"request_id", request.ID)
+			return
+		}
 		logger.Error("mark request failed", "request_id", request.ID, "error", err)
 	} else {
 		metrics.IncRequestTerminal("failed")
 	}
+}
+
+// stage records a terminal runtime observation for the harvest worker. An
+// active aggregate keeps the request admitted until the worker settles it.
+// If suspension already won, the store instead settles directly with
+// unavailable harvest so the observation cannot stall behind inactive polling.
+func (r *Reconciler) stage(ctx context.Context, logger *slog.Logger, request domain.Request, input domain.SettleRequestInput) {
+	if err := r.Store.StageRequestSettlement(ctx, input, r.harvestTimeout()); err != nil {
+		if errors.Is(err, domain.ErrHarvestPending) {
+			logger.Info("request harvest already staged", "request_id", request.ID)
+			return
+		}
+		logger.Error("stage request settlement", "request_id", request.ID, "error", err)
+	}
+}
+
+func (r *Reconciler) harvestTimeout() time.Duration {
+	if r.HarvestTimeout <= 0 {
+		return 120 * time.Second
+	}
+	return r.HarvestTimeout
 }
 
 func (r *Reconciler) observe(ctx context.Context, logger *slog.Logger, request domain.Request, raw json.RawMessage) {

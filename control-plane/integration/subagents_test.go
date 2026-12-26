@@ -769,6 +769,7 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	runCtx, stopReconciler := context.WithCancel(ctx)
 	defer stopReconciler()
 	go func() { _ = reconciler.Run(runCtx) }()
+	go (&worker.Harvester{Store: db, Resolver: fixedResolver{runtime}, Interval: 10 * time.Millisecond, Logger: logger}).Run(runCtx)
 	eventually(t, 3*time.Second, func() bool {
 		current, err := db.GetRequestByID(ctx, parent.ID)
 		return err == nil && current.Status == "completed"
@@ -1408,7 +1409,7 @@ func TestSubagentTreeBudgetArtifactsAndDeadline(t *testing.T) {
 	}
 	if err := json.Unmarshal(overParentWait.Resolution, &overPayload); err != nil ||
 		overPayload.Output != "too much" || len(overPayload.Usage) == 0 ||
-		!strings.Contains(string(overPayload.Artifacts), "s3://bucket/out.txt") {
+		len(overPayload.Artifacts) != 0 {
 		t.Fatalf("over-budget payload = %s err=%v", overParentWait.Resolution, err)
 	}
 	_, overUsed, overReserved, _ := loadSubagentTree(t, ctx, conn, overParent.ID)
@@ -1671,7 +1672,7 @@ func TestSubagentUnrelatedUniqueViolationIsNotRetriedAsRequestIDCollision(t *tes
 	}
 }
 
-func TestSubagentInvalidResultArtifactsSettleWithoutRollback(t *testing.T) {
+func TestSubagentRawResultArtifactsNeverReachParent(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)
 	agentA := register(t, server.URL, "integration", "subagent-invalid-art-a")
@@ -1711,8 +1712,7 @@ func TestSubagentInvalidResultArtifactsSettleWithoutRollback(t *testing.T) {
 	if err := json.Unmarshal(parentWait.Resolution, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Output != "ok" || len(payload.Usage) == 0 || len(payload.Artifacts) != 1 ||
-		payload.Artifacts[0].URI != "s3://bucket/valid.txt" {
+	if payload.Output != "ok" || len(payload.Usage) == 0 || len(payload.Artifacts) != 0 {
 		t.Fatalf("parent result payload = %s", parentWait.Resolution)
 	}
 

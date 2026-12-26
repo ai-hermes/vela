@@ -5,6 +5,7 @@ import type {
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
+  ArtifactDownloadIntentResponse,
   CallbackDeliveryListQuery,
   CallbackDeliveryListResponse,
   CallbackDeliveryResponse,
@@ -218,6 +219,18 @@ export function submitRequest(
 
 export function getRequest(id: string): Promise<RequestResponse> {
   return apiFetch<RequestResponse>(`/v1/requests/${encodeURIComponent(id)}`, { auth: 'tenant' });
+}
+
+/**
+ * Issue a short-lived presigned download URL for one uploaded artifact. The
+ * control plane returns an origin-relative path; resolve it against the
+ * console's `/api` proxy before downloading it.
+ */
+export function getArtifactDownloadURL(id: string): Promise<ArtifactDownloadIntentResponse> {
+  return apiFetch<ArtifactDownloadIntentResponse>(
+    `/v1/artifacts/${encodeURIComponent(id)}/download-url`,
+    { auth: 'tenant' },
+  );
 }
 
 /**

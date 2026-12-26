@@ -11,7 +11,8 @@ import (
 )
 
 const artifactColumns = `id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
-       created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at`
+       created_by, created_at, updated_at, upload_expires_at, uploaded_at, deleted_at,
+       source, request_id, runtime_artifact_id, expires_at`
 
 const insertArtifact = `-- name: InsertArtifact :one
 INSERT INTO vela.artifacts
@@ -42,7 +43,8 @@ func scanArtifact(row interface{ Scan(...any) error }) (VelaArtifact, error) {
 	err := row.Scan(
 		&i.ID, &i.TenantID, &i.Name, &i.MediaType, &i.Size, &i.Digest, &i.Uri,
 		&i.State, &i.StorageKey, &i.CreatedBy, &i.CreatedAt, &i.UpdatedAt,
-		&i.UploadExpiresAt, &i.UploadedAt, &i.DeletedAt,
+		&i.UploadExpiresAt, &i.UploadedAt, &i.DeletedAt, &i.Source, &i.RequestID,
+		&i.RuntimeArtifactID, &i.ExpiresAt,
 	)
 	return i, err
 }
@@ -51,6 +53,43 @@ func (q *Queries) InsertArtifact(ctx context.Context, arg InsertArtifactParams) 
 	row := q.db.QueryRow(ctx, insertArtifact,
 		arg.ID, arg.TenantID, arg.Name, arg.MediaType, arg.Size, arg.Digest, arg.Uri,
 		arg.State, arg.StorageKey, arg.CreatedBy, arg.CreatedAt, arg.UpdatedAt, arg.UploadExpiresAt,
+	)
+	return scanArtifact(row)
+}
+
+const insertAgentArtifact = `-- name: InsertAgentArtifact :one
+INSERT INTO vela.artifacts
+    (id, tenant_id, name, media_type, size, digest, uri, state, storage_key,
+     created_by, created_at, updated_at, upload_expires_at, uploaded_at,
+     source, request_id, runtime_artifact_id, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'uploaded', $8, $9, $10, $11, $12, $10,
+        'agent', $13, $14, $15)
+RETURNING ` + artifactColumns + `
+`
+
+type InsertAgentArtifactParams struct {
+	ID                uuid.UUID          `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	Name              pgtype.Text        `json:"name"`
+	MediaType         pgtype.Text        `json:"media_type"`
+	Size              pgtype.Int8        `json:"size"`
+	Digest            pgtype.Text        `json:"digest"`
+	Uri               string             `json:"uri"`
+	StorageKey        string             `json:"storage_key"`
+	CreatedBy         string             `json:"created_by"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	UploadExpiresAt   pgtype.Timestamptz `json:"upload_expires_at"`
+	RequestID         uuid.UUID          `json:"request_id"`
+	RuntimeArtifactID string             `json:"runtime_artifact_id"`
+	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
+}
+
+func (q *Queries) InsertAgentArtifact(ctx context.Context, arg InsertAgentArtifactParams) (VelaArtifact, error) {
+	row := q.db.QueryRow(ctx, insertAgentArtifact,
+		arg.ID, arg.TenantID, arg.Name, arg.MediaType, arg.Size, arg.Digest, arg.Uri,
+		arg.StorageKey, arg.CreatedBy, arg.CreatedAt, arg.UpdatedAt, arg.UploadExpiresAt,
+		arg.RequestID, arg.RuntimeArtifactID, arg.ExpiresAt,
 	)
 	return scanArtifact(row)
 }
@@ -83,21 +122,42 @@ func (q *Queries) GetArtifactForUpdate(ctx context.Context, arg GetArtifactParam
 	return scanArtifact(row)
 }
 
+const getAgentArtifact = `-- name: GetAgentArtifact :one
+SELECT ` + artifactColumns + `
+FROM vela.artifacts
+WHERE request_id = $1 AND runtime_artifact_id = $2 AND source = 'agent'
+`
+
+type GetAgentArtifactParams struct {
+	RequestID         uuid.UUID `json:"request_id"`
+	RuntimeArtifactID string    `json:"runtime_artifact_id"`
+}
+
+func (q *Queries) GetAgentArtifact(ctx context.Context, arg GetAgentArtifactParams) (VelaArtifact, error) {
+	row := q.db.QueryRow(ctx, getAgentArtifact, arg.RequestID, arg.RuntimeArtifactID)
+	return scanArtifact(row)
+}
+
 const listArtifacts = `-- name: ListArtifacts :many
 SELECT ` + artifactColumns + `
 FROM vela.artifacts
 WHERE tenant_id = $1
   AND state NOT IN ('deleting', 'deleted')
+  AND (source <> 'agent' OR expires_at IS NULL OR expires_at > clock_timestamp())
+  AND ($2::text = '' OR source = $2::text)
+  AND ($3::uuid IS NULL OR request_id = $3::uuid)
   AND (created_at, id) < (
-      COALESCE($2::timestamptz, 'infinity'::timestamptz),
-      COALESCE($3::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+      COALESCE($4::timestamptz, 'infinity'::timestamptz),
+      COALESCE($5::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
   )
 ORDER BY created_at DESC, id DESC
-LIMIT $4::int
+LIMIT $6::int
 `
 
 type ListArtifactsParams struct {
 	TenantID        string             `json:"tenant_id"`
+	Source          string             `json:"source"`
+	RequestID       uuid.NullUUID      `json:"request_id"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
 	CursorID        uuid.NullUUID      `json:"cursor_id"`
 	LimitCount      int32              `json:"limit_count"`
@@ -105,8 +165,42 @@ type ListArtifactsParams struct {
 
 func (q *Queries) ListArtifacts(ctx context.Context, arg ListArtifactsParams) ([]VelaArtifact, error) {
 	rows, err := q.db.Query(ctx, listArtifacts,
-		arg.TenantID, arg.CursorCreatedAt, arg.CursorID, arg.LimitCount,
+		arg.TenantID, arg.Source, arg.RequestID, arg.CursorCreatedAt, arg.CursorID, arg.LimitCount,
 	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaArtifact{}
+	for rows.Next() {
+		item, err := scanArtifact(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestArtifacts = `-- name: ListRequestArtifacts :many
+SELECT ` + artifactColumns + `
+FROM vela.artifacts
+WHERE tenant_id = $1 AND request_id = $2 AND source = 'agent'
+  AND state NOT IN ('deleting', 'deleted')
+  AND (expires_at IS NULL OR expires_at > clock_timestamp())
+ORDER BY created_at ASC, id ASC
+`
+
+type ListRequestArtifactsParams struct {
+	TenantID  string    `json:"tenant_id"`
+	RequestID uuid.UUID `json:"request_id"`
+}
+
+func (q *Queries) ListRequestArtifacts(ctx context.Context, arg ListRequestArtifactsParams) ([]VelaArtifact, error) {
+	rows, err := q.db.Query(ctx, listRequestArtifacts, arg.TenantID, arg.RequestID)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +337,53 @@ LIMIT $1::int;
 
 func (q *Queries) ListDeletingArtifacts(ctx context.Context, limit int32) ([]VelaArtifact, error) {
 	rows, err := q.db.Query(ctx, listDeletingArtifacts, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []VelaArtifact{}
+	for rows.Next() {
+		item, err := scanArtifact(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markDueAgentArtifactsDeleting = `-- name: MarkDueAgentArtifactsDeleting :many
+WITH due AS (
+    SELECT id
+    FROM vela.artifacts
+    WHERE source = 'agent'
+      AND state = 'uploaded'
+      AND expires_at <= $1
+    ORDER BY expires_at, id
+    LIMIT $2::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE vela.artifacts AS artifact
+SET state = 'deleting', updated_at = $1
+FROM due
+WHERE artifact.id = due.id
+RETURNING artifact.id, artifact.tenant_id, artifact.name, artifact.media_type,
+          artifact.size, artifact.digest, artifact.uri, artifact.state, artifact.storage_key,
+          artifact.created_by, artifact.created_at, artifact.updated_at, artifact.upload_expires_at,
+          artifact.uploaded_at, artifact.deleted_at, artifact.source, artifact.request_id,
+          artifact.runtime_artifact_id, artifact.expires_at
+`
+
+type MarkDueAgentArtifactsDeletingParams struct {
+	Now   pgtype.Timestamptz `json:"now"`
+	Limit int32              `json:"limit"`
+}
+
+func (q *Queries) MarkDueAgentArtifactsDeleting(ctx context.Context, arg MarkDueAgentArtifactsDeletingParams) ([]VelaArtifact, error) {
+	rows, err := q.db.Query(ctx, markDueAgentArtifactsDeleting, arg.Now, arg.Limit)
 	if err != nil {
 		return nil, err
 	}

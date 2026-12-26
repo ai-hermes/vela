@@ -27,8 +27,8 @@ type httpFlusher interface {
 	Flush()
 }
 
-func (s *sseStream) writeRequest(id string, request domain.Request) error {
-	data, err := json.Marshal(presentRequestOptions(request, false, true))
+func (s *sseStream) writeRequest(id string, response requestResponse) error {
+	data, err := json.Marshal(response)
 	if err != nil {
 		return err
 	}
