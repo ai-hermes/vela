@@ -13,6 +13,7 @@ ALTER TABLE vela.agent_requests
     ADD COLUMN harvest_deadline_at  timestamptz NULL,
     ADD COLUMN harvest_lease_owner  text NULL,
     ADD COLUMN harvest_lease_expires_at timestamptz NULL,
+    ADD COLUMN harvest_claim_token  uuid NULL,
     ADD COLUMN harvest              jsonb NULL;
 
 -- Only pending rows need scanning; settled requests keep their harvest result
@@ -31,12 +32,12 @@ BEGIN
        AND (to_jsonb(NEW) - 'runtime_state' - 'runtime_observed_at' - 'observed_seq'
             - 'budget_tokens' - 'budget_deadline_at' - 'artifacts'
             - 'pending_settlement' - 'harvest_state' - 'harvest_deadline_at'
-            - 'harvest_lease_owner' - 'harvest_lease_expires_at')
+            - 'harvest_lease_owner' - 'harvest_lease_expires_at' - 'harvest_claim_token')
            IS NOT DISTINCT FROM
            (to_jsonb(OLD) - 'runtime_state' - 'runtime_observed_at' - 'observed_seq'
             - 'budget_tokens' - 'budget_deadline_at' - 'artifacts'
             - 'pending_settlement' - 'harvest_state' - 'harvest_deadline_at'
-            - 'harvest_lease_owner' - 'harvest_lease_expires_at') THEN
+            - 'harvest_lease_owner' - 'harvest_lease_expires_at' - 'harvest_claim_token') THEN
         RETURN NEW;
     END IF;
     PERFORM pg_notify('vela_requests', NEW.id::text);
