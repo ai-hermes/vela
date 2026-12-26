@@ -10,6 +10,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
 )
 
 type artifactWiringStore struct {
@@ -68,5 +69,26 @@ func TestArtifactWiringModeAndStorageBounds(t *testing.T) {
 	_, err := newArtifactService(config.Config{Mode: "reconciler", ArtifactDir: path}, artifactWiringStore{})
 	if err == nil {
 		t.Fatal("invalid artifact storage root accepted")
+	}
+}
+
+func TestHarvestWiringUsesLazyStepsInOrder(t *testing.T) {
+	cfg := config.Config{
+		ToolSnapshotMaxRecords: 12, ToolSnapshotMaxBytes: 2048, ArtifactMaxBytes: 4096,
+	}
+	toolSnapshotStep, artifactImportStep, steps := newHarvestSteps(cfg)
+	if toolSnapshotStep.Store != nil || artifactImportStep.Importer != nil {
+		t.Fatal("harvest dependencies must be injected after store and artifact service construction")
+	}
+	if toolSnapshotStep.MaxRecords != cfg.ToolSnapshotMaxRecords || toolSnapshotStep.MaxBytes != cfg.ToolSnapshotMaxBytes ||
+		artifactImportStep.MaxBytes != cfg.ArtifactMaxBytes {
+		t.Fatal("harvest step limits not wired")
+	}
+	if len(steps) != 2 || steps[0] != toolSnapshotStep || steps[1] != artifactImportStep {
+		t.Fatalf("unexpected shared harvest steps: %#v", steps)
+	}
+	if names := worker.HarvestStepNames(steps); len(names) != 2 ||
+		names[0] != "toolCalls" || names[1] != "artifacts" {
+		t.Fatalf("harvest step names = %v", names)
 	}
 }

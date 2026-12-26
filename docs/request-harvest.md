@@ -31,7 +31,7 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
    的输入），并置 `harvest_state='pending'`、`harvest_deadline_at = now() + CONTROL_HARVEST_TIMEOUT`。
    请求仍是 `admitted`；
 2. 收尾 worker 以租约认领 `harvest_state='pending'` 的请求（`FOR UPDATE SKIP LOCKED`，
-   `harvest_lease_owner/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
+   `harvest_lease_owner/harvest_claim_token/harvest_lease_expires_at`，崩溃后租约到期由其他副本接手），按顺序执行收尾步骤；
 3. 全部步骤结束（成功、部分失败或超过 `harvest_deadline_at`）后，以 `pending_settlement` 调用
    `SettleRequest`，同一事务写入 `harvest_state='done'` 与收尾结果（§2.3）。回调 outbox
    （`request.completed`/`request.failed`）照旧在结算事务内写入，因此**回调一定在收尾之后**（Q24-3）。
@@ -76,7 +76,7 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 ### 2.5 迁移（025，编号随合入顺序顺延）
 
 `agent_requests` 增列 `pending_settlement jsonb NULL`、`harvest_state text NULL CHECK (… IN ('pending','done'))`、
-`harvest_deadline_at`、`harvest_lease_owner`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
+`harvest_deadline_at`、`harvest_lease_owner`、`harvest_claim_token`、`harvest_lease_expires_at`、`harvest jsonb NULL`，以及部分索引
 `WHERE harvest_state='pending'`。注意迁移 014 对「观测缓存写入」有不触发 `updated_at` 的触发器白名单：
 `harvest_*` 租约列的写入应同样不刷新 `updated_at`（避免 SSE 抖动），`harvest` 与结算一起写，照常刷新。
 
@@ -91,6 +91,10 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 
 休眠前快照失败（runtime 报错或超时）**不阻止休眠**，该请求的快照标记为 `stale`；之后读取时返回 `503`，
 仍不唤醒 Actor（§4）。shared Agent 不休眠，不拍 `suspend` 快照。
+
+`ClaimAggregateSuspending` 在进入 `suspending` 的同一条语句中记录 `aggregate_bindings.suspend_claimed_at`。
+读取 `suspend` 快照时，只有 `captured_at` 不早于最近一次成功 claim 的快照才可作为当前历史；旧快照的首次读取返回
+`503`，旧游标返回 `400`。该判断不依赖新快照或 `stale` 标记成功写入，`final` 快照不受后续 claim 影响。
 
 ### 3.2 读取方式
 
@@ -139,7 +143,7 @@ wait 展示快照，不适用于本表，此处明确区分。
 2. 存在 `final` 快照 → 从快照分页返回；
 3. 非终态，aggregate 为 `active`（或 shared Agent）→ 转发 runtime（与现在相同），但改用**不唤醒**的就绪检查：
    只做健康检查与 harness 校验（不一致仍返回 `409`），aggregate 不是 `active` 时不调用 `ResumeAggregate`；
-4. 非终态，aggregate 为 `suspending`/`suspended` → 有 `ok` 的 `suspend` 快照则从快照返回，否则
+4. 非终态，aggregate 为 `suspending`/`suspended` → 有 `ok` 且不早于最近一次 suspending claim 的 `suspend` 快照则从快照返回，否则
    `503 {"error":"tool history is unavailable"}`（与现有错误体一致）；
 5. 收尾进行中（`harvest_state='pending'`）→ 转发 runtime（Actor 必然醒着），失败则 `503`。
 

@@ -245,7 +245,11 @@ func (a API) serveSnapshotTools(c *gin.Context, request domain.Request, cursor t
 		a.writeToolUnavailable(c)
 		return
 	}
-	if !exists || snapshot.State != domain.ToolSnapshotStateOK {
+	if !exists {
+		if !terminal && cursor.Source != "" {
+			a.writeToolCursorError(c)
+			return
+		}
 		a.writeToolUnavailable(c)
 		return
 	}
@@ -258,12 +262,37 @@ func (a API) serveSnapshotTools(c *gin.Context, request domain.Request, cursor t
 			return
 		}
 	}
-	next := 0
-	if cursor.Source != "" {
-		if cursor.Source != toolCursorSnapshot || cursor.Generation != snapshot.Generation {
+	// Validate a suspend cursor before applying stale-state or freshness
+	// fallbacks. Replacement by either a new generation or a stale marker is
+	// a pagination transition and must invalidate the old cursor.
+	if cursor.Source != "" &&
+		(cursor.Source != toolCursorSnapshot || cursor.Generation != snapshot.Generation) {
+		a.writeToolCursorError(c)
+		return
+	}
+	if snapshot.State != domain.ToolSnapshotStateOK {
+		if snapshot.Kind == domain.ToolSnapshotSuspend && cursor.Source != "" {
 			a.writeToolCursorError(c)
 			return
 		}
+		a.writeToolUnavailable(c)
+		return
+	}
+	// The claim timestamp and snapshot are read in one SQL statement. A claim
+	// committed before that read therefore fences every older suspend page,
+	// even if the new capture and its stale marker both failed. Final history
+	// remains authoritative and is not tied to a suspend cycle.
+	if snapshot.Kind == domain.ToolSnapshotSuspend && snapshot.SuspendClaimedAt != nil &&
+		snapshot.CapturedAt.Before(*snapshot.SuspendClaimedAt) {
+		if cursor.Source != "" {
+			a.writeToolCursorError(c)
+			return
+		}
+		a.writeToolUnavailable(c)
+		return
+	}
+	next := 0
+	if cursor.Source != "" {
 		next = cursor.Next
 		if next > snapshot.RecordCount {
 			a.writeToolCursorError(c)
