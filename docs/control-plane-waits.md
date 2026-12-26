@@ -301,7 +301,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
       只有失败计入 `cancel_attempts`，退避重试，超过 `CONTROL_CANCEL_MAX_ATTEMPTS` 后
       `SettleRequest(failed, cancel_unconfirmed)`。当请求 `cancel_reason='wait_delivery_failed'` 时，
       最终 `SettleRequest` 结果统一为 `failed` + reason `wait_delivery_failed`（Q7），不暴露运行时
-      原因或 `cancel_unconfirmed`；显式租户/内部取消原因保持既有结果。
+      原因或 `cancel_unconfirmed`；租户配额与共享调用树预算仍按 runtime 终态中原始 `usage` 计费，
+      再替换对外结果，避免投递失败抹掉已经发生的消耗；显式租户/内部取消原因保持既有结果。
    - 子请求进入终态又经 `SettleRequest` 给孙请求写意图，递归。
    - 租户对 `queued` 子请求调 `POST /v1/requests/:id/cancel` 目前返回 `409`（`api-contract.md` §7）；
      内部取消不走这个端点，因此不受影响。

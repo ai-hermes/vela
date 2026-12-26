@@ -132,7 +132,7 @@ func TestTenantTokenUsageUTCDayBoundary(t *testing.T) {
 	queries := dbquery.New(conn)
 
 	// The ledger write converts the caller-supplied DB clock to a UTC date.
-	// Terminal-result staging passes its staging clock through this path, so
+	// Settlement accounting passes its observation clock through this path, so
 	// a harvest lease that finishes after midnight cannot shift the day.
 	beforeMidnight := time.Date(2026, 12, 26, 23, 59, 59, 999_000_000, time.UTC)
 	afterMidnight := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
@@ -257,10 +257,23 @@ func TestTenantTokenUsageSettlementKeepsReportedUsageUnderQ7Failure(t *testing.T
 
 	// The first terminal observation is charged in full.
 	first := createAdmittedRequest(t, ctx, db, conn, "quota-q7-first", 9201)
+	if _, err := conn.Exec(ctx, `INSERT INTO vela.subagent_call_trees
+		(root_request_id, tenant_id, limit_tokens, deadline_at)
+		VALUES ($1, $2, 10, clock_timestamp() + interval '10 minutes')`, first.ID, first.TenantID); err != nil {
+		t.Fatal(err)
+	}
 	markWaitDeliveryFailed(first)
 	settle(first)
 	if used, _ := tenantTokenUsage(t, ctx, conn, "integration", today); used != 18 {
 		t.Fatalf("ledger after Q7 settlement = %d, want 18", used)
+	}
+	var treeUsed, rootCharged int64
+	if err := conn.QueryRow(ctx, `SELECT used_tokens, root_charged_tokens
+		FROM vela.subagent_call_trees WHERE root_request_id=$1`, first.ID).Scan(&treeUsed, &rootCharged); err != nil {
+		t.Fatal(err)
+	}
+	if treeUsed != 18 || rootCharged != 18 {
+		t.Fatalf("call-tree usage after Q7 settlement = used %d root charged %d, want 18/18", treeUsed, rootCharged)
 	}
 	assertQ7FailureVisible(first)
 
