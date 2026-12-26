@@ -8,9 +8,88 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { createArtifactPublishTool } from "../src/adapters/openai-agents/artifacts.js";
-import { FileSessionStore } from "../src/adapters/openai-agents/store.js";
+import type { RunCheckpoint } from "../src/adapters/openai-agents/pending.js";
+import { FileSessionStore, FileWorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import type { CapturedToolCall } from "../src/adapters/openai-agents/types.js";
+import type { ToolCallRecord } from "../src/protocol.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
+
+test("OpenAI startup retention removes expired terminal bytes only, or is disabled", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-retention-"));
+  const mock = await createMockModelServer(() => ({ text: "unused" }));
+  try {
+    for (const days of ["7", "0"]) {
+      const workspaceRoot = join(root, days, "workspace"), stateRoot = join(root, days, "state");
+      const artifacts = new ArtifactStore(join(root, days, "private"));
+      const workspace = new FileWorkspaceStore(join(stateRoot, "openai-agents"));
+      const session = new FileSessionStore(workspaceRoot, stateRoot, "default");
+      await session.ensure();
+      const source = join(root, "source.txt");
+      await writeFile(source, "published");
+      const at = Date.now();
+      const cases = ["done", "error", "unanswered", "running", "interrupted", "done"] as const;
+      for (const [index, status] of cases.entries()) {
+        const id = await workspace.allocateSubmission("default");
+        await session.upsertSubmission({ submissionId: id, requestId: `req-${id}`, conversationId: "default",
+          aggregateId: "default", prompt: "test", type: "input", status, answer: null, error: null,
+          model: "m", api: "chat_completions", createdAt: 1, updatedAt: index === 5 ? at : at - 8 * 86400000 });
+        const published = await artifacts.publish({ submissionId: id, artifactId: "art_test", sourcePath: source, maxBytes: 100 });
+        await session.appendArtifact(id, { ...published, artifactId: "art_test", invocationKey: `${id}:call-${id}`,
+          name: "source.txt", mediaType: "text/plain", createdAt: 1 });
+        const checkpoint: RunCheckpoint = {
+          version: 1, phase: "closed", submissionId: id, agentName: "m",
+          toolNames: ["publish_artifact"], configDigest: "sha256:test", runState: `state-${id}`,
+          pending: [], receipts: {},
+        };
+        await session.writeCheckpoint(id, checkpoint);
+        const toolRecord: ToolCallRecord = {
+          callId: `call-${id}`, name: "publish_artifact", kind: "model", parentCallId: null,
+          status: "done", isError: false, error: null, arguments: { path: "source.txt" },
+          output: [{ type: "text", text: "published" }], diagnostics: [],
+          startedAt: 1, endedAt: 2, durationMs: 1, truncated: false,
+        };
+        await session.appendToolRecord(id, toolRecord);
+        // Keep one expired submission non-empty to prove cleaning preserves unexpected files.
+        if (index === 1) await writeFile(join(artifacts.root, String(id), "unpublished"), "keep");
+      }
+      const adapter = createOpenAIHarnessAdapter({ baseURL: mock.url, apiKey: "k", model: "m",
+        api: "chat_completions", workspaceRoot, stateRoot,
+        env: { VELA_ARTIFACT_DIR: artifacts.root, VELA_ARTIFACT_RETENTION_DAYS: days } });
+      try {
+        await adapter.open();
+        for (const [index] of cases.entries()) {
+          const id = index + 1, content = await artifacts.open(`${id}/art_test`);
+          assert.equal(content === undefined, days === "7" && index < 3);
+          content?.stream.destroy();
+          assert.equal((await session.readArtifacts(id)).length, 1);
+          assert.equal((await session.readCheckpoint(id))?.runState, `state-${id}`);
+          assert.equal((await session.readToolRecords(id)).length, 1);
+          if (index === 1) {
+            assert.equal(await readFile(join(artifacts.root, String(id), "unpublished"), "utf8"), "keep");
+          } else if (days === "7" && index < 3) {
+            await assert.rejects(
+              readdir(join(artifacts.root, String(id))),
+              (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+            );
+          }
+          const status = await adapter.status(id);
+          assert.equal(status.artifacts?.length, 1);
+          const history = await adapter.toolCalls(id, 50);
+          assert.equal(history.tools.length, 1);
+        }
+        assert.equal(await adapter.artifactContent(1, "art_test") === undefined, days === "7");
+        assert.equal((await adapter.submit("req-1", "test")).submissionId, 1);
+        await adapter.close();
+        await adapter.open();
+        assert.equal((await adapter.status(1)).artifacts?.length, 1);
+        const restarted = await adapter.artifactContent(1, "art_test");
+        assert.equal(restarted === undefined, days === "7");
+        restarted?.stream.destroy();
+      } finally { await adapter.close(); }
+    }
+    assert.equal(mock.calls.length, 0);
+  } finally { await mock.close(); await rm(root, { recursive: true, force: true }); }
+});
 
 async function waitForDone(adapter: ReturnType<typeof createOpenAIHarnessAdapter>, id: number) {
   const deadline = Date.now() + 15000;
@@ -89,7 +168,11 @@ test("OpenAI publish, immutable content, GET refs and retention cleanup", async 
     await reopened.cleanupArtifacts(submissionId);
     await reopened.cleanupArtifacts(submissionId);
     assert.equal(await reopened.artifactContent(submissionId, artifactId), undefined);
-    assert.deepEqual(await readdir(artifactRoot), []);
+    assert.deepEqual((await reopened.status(submissionId)).artifacts, done.artifacts);
+    await assert.rejects(
+      readdir(join(artifactRoot, String(submissionId))),
+      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+    );
     await reopened.close();
   } finally {
     await mock.close();

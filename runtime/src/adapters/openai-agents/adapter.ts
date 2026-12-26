@@ -62,6 +62,7 @@ import {
   type ToolCallRecord,
 } from "../../protocol.js";
 import { ArtifactStore, artifactLimits, artifactRoot } from "../../artifact-store.js";
+import { artifactExpired, artifactRetentionDays, scheduleArtifactRetention } from "../../artifact-retention.js";
 import {
   normalizeCallAgentArguments,
   validateResultInputArtifacts,
@@ -610,6 +611,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   let runner: Runner | undefined;
   let artifactStore: ArtifactStore | undefined;
   let artifactLimitsConfig: ReturnType<typeof artifactLimits> | undefined;
+  const retentionDays = artifactRetentionDays(env);
+  let stopArtifactRetention: (() => void) | undefined;
   let lastPersistenceError: PersistenceError | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
@@ -716,6 +719,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       model = await provider.getModel(config.model);
       runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
       state = "ready";
+      await sweepArtifacts().catch((error) => console.error("Artifact retention failed", error));
+      if (retentionDays > 0) {
+        stopArtifactRetention = scheduleArtifactRetention(
+          () => serial(sweepArtifacts), (error) => console.error("Artifact retention failed", error),
+        );
+      }
       return health();
     } catch (error) {
       state = "failed";
@@ -741,6 +750,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     });
 
   async function dispose(): Promise<void> {
+    stopArtifactRetention?.();
+    stopArtifactRetention = undefined;
     const current = provider;
     provider = undefined;
     model = undefined;
@@ -759,6 +770,33 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       throw new AdapterHttpError(503, state === "failed" ? "Adapter failed to open" : "Adapter is not ready");
     }
     return workspace;
+  }
+
+  async function cleanupArtifacts(submissionId: number): Promise<void> {
+    const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+    if (conversationId === undefined) return;
+    await withSubmissionLock(submissionId, async () => {
+      for (const artifact of await conversationStore(conversationId).readArtifacts(submissionId)) {
+        await artifactStore!.remove(submissionId, artifact.artifactId);
+      }
+    });
+  }
+
+  async function sweepArtifacts(): Promise<void> {
+    if (retentionDays === 0) return;
+    const at = now();
+    for (const submissionId of await artifactStore!.submissionIds()) {
+      try {
+        const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+        if (conversationId === undefined) continue;
+        const record = await conversationStore(conversationId).findBySubmissionId(submissionId);
+        if (record && artifactExpired(record.status, record.updatedAt, at, retentionDays)) {
+          await cleanupArtifacts(submissionId);
+        }
+      } catch (error) {
+        console.error(`Artifact retention failed for submission ${submissionId}`, error);
+      }
+    }
   }
 
   function readyConfig(): ResolvedConfig {
@@ -2632,14 +2670,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       return publishedArtifactContent(store, artifactStore!, submissionId, artifactId);
     },
 
-    async cleanupArtifacts(submissionId: number): Promise<void> {
-      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
-      if (conversationId === undefined) return;
-      await withSubmissionLock(submissionId, async () => {
-        await conversationStore(conversationId).deleteArtifacts(submissionId);
-        await artifactStore!.removeSubmission(submissionId);
-      });
-    },
+    cleanupArtifacts,
 
     async progress(submissionId: number): Promise<ProgressFeed> {
       const run = live.get(submissionId);

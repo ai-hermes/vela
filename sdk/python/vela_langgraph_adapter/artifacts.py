@@ -110,6 +110,10 @@ class ArtifactPublisher:
                 for record in self._records(submission_id)
             ]
 
+    def candidate_submission_ids(self) -> list[int]:
+        with self._lock:
+            return self._store_path.submission_ids()
+
     def publish(
         self,
         submission_id: int,
@@ -292,11 +296,11 @@ class ArtifactPublisher:
             return record, opened
 
     def cleanup(self, submission_id: int) -> None:
-        """Remove metadata before bytes so an interrupted cleanup can be retried."""
+        """Remove only published local files; keep metadata for GET and replay."""
 
         with self._lock:
-            self._store.delete(ARTIFACTS_NAMESPACE, str(submission_id))
-            self._store_path.remove_submission(submission_id)
+            for record in self._records(submission_id):
+                self._store_path.remove(submission_id, record["artifactId"])
 
     def _remove_temporary_files_quietly(self, submission_id: int) -> None:
         try:

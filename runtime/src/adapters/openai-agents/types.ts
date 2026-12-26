@@ -230,7 +230,7 @@ export interface OpenAIHarnessAdapter {
   progress(submissionId: number): Promise<ProgressFeed>;
   toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage>;
   artifactContent(submissionId: number, artifactId: string): Promise<OpenAIArtifactContent | undefined>;
-  /** Idempotent retention hook; call before removing the submission record. */
+  /** Idempotent local-file cleanup; published metadata and submission history remain. */
   cleanupArtifacts(submissionId: number): Promise<void>;
   prepareSleep(): Promise<AdapterHealth>;
   wake(): Promise<AdapterHealth>;

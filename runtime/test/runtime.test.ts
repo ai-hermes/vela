@@ -9,13 +9,19 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after } from "node:test";
 import { Pool } from "pg";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import {
+  LiveDoc, ROOT_CONVERSATION_ID, type ConversationId,
+} from "@earendil-works/pi-durable";
 import {
   applyPgMigrations, createPgSchema, fromPgPool, createPostgresStoragePool,
   PostgresStorageLeaseLostError, PostgresStorageLocked,
 } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
 import { AgentRuntime } from "../src/runtime.js";
+import { ArtifactStore } from "../src/artifact-store.js";
+import { ArtifactDoc } from "../src/artifact-publish.js";
+import type { Harness } from "@earendil-works/pi-durable";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 
 // Hardcoded isolated Compose endpoint. Neither DATABASE_URL nor VELA_DATABASE_URL
 // can redirect this suite to an existing business database.
@@ -24,6 +30,183 @@ const schema = `vela_test_${randomUUID().replaceAll("-", "")}`;
 const token = "local-test-token-not-for-production";
 const workspaceRoot = mkdtempSync(join(tmpdir(), "vela-runtime-workspaces-"));
 const children = new Set<ChildProcess>();
+
+const ARTIFACT_RETENTION_DAY_MS = 24 * 60 * 60 * 1000;
+
+async function publishRetentionArtifact(
+  store: ArtifactStore,
+  h: Harness,
+  submissionId: number,
+  source: string,
+  unpublished = false,
+) {
+  const published = await store.publish({
+    submissionId, artifactId: "art_test", sourcePath: source, maxBytes: 100,
+  });
+  await h.commit(async (tx) => {
+    const doc = await tx.doc(ArtifactDoc, String(submissionId), null);
+    doc.artifacts = [{ ...published, artifactId: "art_test", invocationKey: `test-${submissionId}`,
+      name: "source.txt", mediaType: "text/plain", createdAt: Date.now() }];
+  }, ctx);
+  if (unpublished) await writeFile(join(store.root, String(submissionId), "unpublished"), "keep");
+  return {
+    uri: "vela-runtime-artifact:art_test",
+    name: "source.txt",
+    mediaType: "text/plain",
+    size: published.size,
+    digest: published.digest,
+  };
+}
+
+test("pi-durable retention removes expired terminal files only and preserves durable history", async () => {
+  const names = [...MODEL_ENV, "VELA_WORKSPACE_ROOT", "VELA_ARTIFACT_DIR", "VELA_ARTIFACT_RETENTION_DAYS"];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const root = mkdtempSync(join(tmpdir(), "vela-pi-retention-"));
+  try {
+    for (const name of MODEL_ENV) delete process.env[name];
+    process.env.VELA_WORKSPACE_ROOT = workspaceRoot;
+    for (const days of [7, 0] as const) {
+      const artifactDir = join(root, `artifacts-${days}`);
+      process.env.VELA_ARTIFACT_DIR = artifactDir;
+      process.env.VELA_ARTIFACT_RETENTION_DAYS = String(days);
+      const store = new ArtifactStore(artifactDir);
+      const source = join(root, `source-${days}.txt`);
+      await writeFile(source, "published");
+
+      const first = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+        harnessId: `retention-${days}`, artifactRetentionDays: days });
+      try {
+        await first.open();
+        const done = await first.submit("done", "hello");
+        const doneBefore = await eventually(async () => {
+          const record = await first.query(done.submissionId);
+          return record.status === "done" ? record : undefined;
+        });
+        const doneHistory = await first.listToolCalls(done.submissionId, 50, undefined);
+        assert.ok(doneHistory.tools.length > 0);
+        const h = (first as unknown as { harness: Harness }).harness;
+        const doneRef = await publishRetentionArtifact(store, h, done.submissionId, source);
+        await first.close();
+
+        const runtime = new AgentRuntime({
+          connection: { connectionString: LOCAL_DATABASE }, schema,
+          harnessId: `retention-${days}`, hold: "model", artifactRetentionDays: days,
+        });
+        try {
+          // Startup observes the legacy terminal publication without changing it yet.
+          await runtime.open();
+          const runtimeHarness = (runtime as unknown as { harness: Harness }).harness;
+          const doneAtStartup = await store.open(`${done.submissionId}/art_test`);
+          assert.ok(doneAtStartup);
+          doneAtStartup.stream.destroy();
+
+          const unanswered = await runtime.submit("unanswered", "hello");
+          assert.notEqual(await runtime.cancel(unanswered.submissionId), "settled");
+          const unansweredBefore = await runtime.query(unanswered.submissionId);
+          assert.equal(unansweredBefore.status, "unanswered");
+          const unansweredRef = await publishRetentionArtifact(
+            store, runtimeHarness, unanswered.submissionId, source, true,
+          );
+
+          const active = await runtime.submit("active", "hello");
+          const activeRef = await publishRetentionArtifact(store, runtimeHarness, active.submissionId, source);
+          const conversationId = Number((await runtime.query(active.submissionId)).conversationId) as ConversationId;
+          // The held model attempt is stable. Wait for its durable generation marker
+          // before snapshotting so normal scheduler progress cannot race the sweep assertions.
+          const liveBefore = await eventually(async () => {
+            const live = await runtimeHarness.snapshot(LiveDoc, conversationId, ctx);
+            return live?.generation && live.run?.inputs.some((id) => id === active.submissionId)
+              ? live : undefined;
+          });
+          const activeBefore = await runtime.query(active.submissionId);
+          assert.deepEqual(activeBefore.artifacts, [activeRef]);
+
+          // Capture one terminal time now; future legacy observations use the sweep's clock.
+          const observationCutoff = Date.now();
+          await runtime.cleanupExpiredArtifacts(observationCutoff);
+
+          const young = await runtime.submit("young", "hello");
+          assert.notEqual(await runtime.cancel(young.submissionId), "settled");
+          const youngBefore = await runtime.query(young.submissionId);
+          assert.equal(youngBefore.status, "unanswered");
+          const youngRef = await publishRetentionArtifact(store, runtimeHarness, young.submissionId, source);
+
+          const future = observationCutoff + 8 * ARTIFACT_RETENTION_DAY_MS;
+          await runtime.cleanupExpiredArtifacts(future);
+          await runtime.cleanupExpiredArtifacts(future);
+
+          const expectArtifact = async (submissionId: number, expected: boolean) => {
+            const content = await store.open(`${submissionId}/art_test`);
+            assert.equal(content !== undefined, expected, `submission ${submissionId}`);
+            content?.stream.destroy();
+          };
+          await expectArtifact(done.submissionId, days === 0);
+          await expectArtifact(unanswered.submissionId, days === 0);
+          await expectArtifact(young.submissionId, true);
+          await expectArtifact(active.submissionId, true);
+          if (days === 7) {
+            await assert.rejects(
+              readdir(join(store.root, String(done.submissionId))),
+              (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+            );
+            assert.equal(
+              await readFile(join(store.root, String(unanswered.submissionId), "unpublished"), "utf8"),
+              "keep",
+            );
+            assert.equal(
+              (await store.submissionIds()).includes(done.submissionId),
+              false,
+            );
+          }
+
+          const doneAfter = await runtime.query(done.submissionId);
+          const { artifacts: doneArtifactsAfter, ...doneStateAfter } = doneAfter;
+          const { artifacts: _doneArtifactsBefore, ...doneStateBefore } = doneBefore;
+          assert.deepEqual(doneStateAfter, doneStateBefore);
+          assert.deepEqual(doneArtifactsAfter, [doneRef]);
+          assert.deepEqual(
+            await runtime.listToolCalls(done.submissionId, 50, undefined),
+            doneHistory,
+          );
+          const unansweredAfter = await runtime.query(unanswered.submissionId);
+          const { artifacts: unansweredArtifactsAfter, ...unansweredStateAfter } = unansweredAfter;
+          const { artifacts: _unansweredArtifactsBefore, ...unansweredStateBefore } = unansweredBefore;
+          assert.deepEqual(unansweredStateAfter, unansweredStateBefore);
+          assert.deepEqual(unansweredArtifactsAfter, [unansweredRef]);
+          const youngAfter = await runtime.query(young.submissionId);
+          const { artifacts: youngArtifactsAfter, ...youngStateAfter } = youngAfter;
+          const { artifacts: _youngArtifactsBefore, ...youngStateBefore } = youngBefore;
+          assert.deepEqual(youngStateAfter, youngStateBefore);
+          assert.deepEqual(youngArtifactsAfter, [youngRef]);
+          assert.deepEqual(await runtime.query(active.submissionId), activeBefore);
+          assert.deepEqual(
+            await runtimeHarness.snapshot(LiveDoc, conversationId, ctx),
+            liveBefore,
+          );
+          assert.equal((await runtime.submit("done", "hello")).submissionId, done.submissionId);
+
+          await runtime.cancel(active.submissionId);
+          await runtime.close();
+          await runtime.open();
+          // Query neither resets the persisted observation nor loses the public metadata.
+          assert.deepEqual((await runtime.query(young.submissionId)).artifacts, [youngRef]);
+          assert.deepEqual((await runtime.query(done.submissionId)).artifacts, [doneRef]);
+          await runtime.cleanupExpiredArtifacts(future + 7 * ARTIFACT_RETENTION_DAY_MS - 1);
+          await expectArtifact(young.submissionId, true);
+          await runtime.cleanupExpiredArtifacts(future + 7 * ARTIFACT_RETENTION_DAY_MS);
+          await expectArtifact(young.submissionId, days === 0);
+          await expectArtifact(done.submissionId, days === 0);
+          assert.deepEqual((await runtime.query(young.submissionId)).artifacts, [youngRef]);
+        } finally { await runtime.close(); }
+      } finally { await first.close(); }
+    }
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000): Promise<T> {
   const end = Date.now() + timeout;

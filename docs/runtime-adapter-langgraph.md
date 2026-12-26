@@ -98,8 +98,11 @@ Metadata 保存在 `StateStore` 的 `artifacts` namespace，不写入 LangGraph 
 
 `GET /submissions/:id` 只返回当前 submission 的发布记录，子调用结果引用不聚合。SDK envelope 在
 `features.artifacts:true` 时提供 §7.2.3 content 路由，并返回实测 size/digest 与 `nosniff`。
-`cleanup_artifacts(submission_id)` 是幂等的直接 adapter seam，当前没有 production submission-record 清理调用方或 runtime TTL。
-未来删除 submission record 前必须先调用该 seam。`MemoryStateStore` 下 metadata 仅存在于当前进程，
+`cleanup_artifacts(submission_id)` 幂等删除已发布记录的私有文件并保留 metadata；空目录会删除，
+意外/未发布文件保留。E1 自动保留期按终态 `updatedAt` 起算，默认 7 天，
+`VELA_ARTIFACT_RETENTION_DAYS=0` 禁用；启动与每小时清理不调用控制面，并保留 checkpoint、
+submission、工具历史和 workspace 文件。已清理内容的 content 路由返回 `404`，`GET` 仍返回原
+`artifacts[]`。`MemoryStateStore` 下 metadata 仅存在于当前进程，
 跨进程恢复与 replay 验证使用 `VELA_STATE_DIR` + `FileStateStore`。
 
 ## 3. 挂起 / 持久化 / 重启

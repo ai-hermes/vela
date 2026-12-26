@@ -103,6 +103,26 @@ class ArtifactStoreTests(unittest.TestCase):
         with kept.stream:
             self.assertEqual(kept.stream.read(), b"kept")
 
+    def test_remove_prunes_only_empty_submission_directories(self) -> None:
+        for submission_id in (11, 12):
+            source = self.workspace / f"{submission_id}.bin"
+            source.write_bytes(b"published")
+            with source.open("rb") as handle:
+                self.store.publish(
+                    handle.fileno(),
+                    submission_id=submission_id,
+                    artifact_id=f"art_{submission_id}",
+                    max_bytes=32,
+                )
+        (self.store.root / "12" / "unpublished").write_bytes(b"keep")
+        self.assertEqual(self.store.submission_ids(), [11, 12])
+        self.store.remove(11, "art_11")
+        self.store.remove(11, "art_11")
+        self.assertFalse((self.store.root / "11").exists())
+        self.store.remove(12, "art_12")
+        self.assertEqual((self.store.root / "12" / "unpublished").read_bytes(), b"keep")
+        self.assertEqual(self.store.submission_ids(), [12])
+
     def test_private_root_must_not_overlap_workspace(self) -> None:
         self.assertEqual(
             artifact_root(self.workspace),
