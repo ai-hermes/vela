@@ -280,27 +280,28 @@ func (d *CallbackDeliverer) refreshPending(ctx context.Context) {
 	metrics.SetCallbackOutboxPending(count)
 }
 
-// CleanupOnce removes expired dead and delivered outbox rows, then prunes
-// tenant token ledger days older than 90 days.
+// CleanupOnce removes expired dead and delivered outbox rows and prunes
+// tenant token ledger days older than 90 days. Each cleanup runs regardless
+// of the other's outcome, and their errors are joined so a callback failure
+// can neither skip the ledger pruning nor hide its error.
 func (d *CallbackDeliverer) CleanupOnce(ctx context.Context) error {
-	dead, delivered, err := d.Store.CleanupCallbackDeliveries(ctx)
-	if err != nil {
-		return err
-	}
-	if dead > 0 || delivered > 0 {
+	dead, delivered, callbackErr := d.Store.CleanupCallbackDeliveries(ctx)
+	if callbackErr != nil {
+		callbackErr = fmt.Errorf("cleanup callback deliveries: %w", callbackErr)
+	} else if dead > 0 || delivered > 0 {
 		d.logger().Info("cleaned callback deliveries",
 			"dead_removed", dead, "delivered_removed", delivered)
 	}
+	var ledgerErr error
 	if cleaner, ok := d.Store.(tenantTokenUsageCleaner); ok {
 		removed, err := cleaner.CleanupTenantTokenUsage(ctx)
 		if err != nil {
-			return fmt.Errorf("cleanup tenant token usage: %w", err)
-		}
-		if removed > 0 {
+			ledgerErr = fmt.Errorf("cleanup tenant token usage: %w", err)
+		} else if removed > 0 {
 			d.logger().Info("cleaned tenant token usage", "days_removed", removed)
 		}
 	}
-	return nil
+	return errors.Join(callbackErr, ledgerErr)
 }
 
 func (d *CallbackDeliverer) process(ctx context.Context, claim domain.CallbackDeliveryClaim) {

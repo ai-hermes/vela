@@ -17,9 +17,9 @@ import (
 // must publish it to metrics only after the transaction commits so a retried
 // or rolled-back transaction never reports phantom usage.
 //
-// observedAt is the DB clock timestamp whose UTC natural day receives the
-// tokens. Terminal-result staging must pass the staging DB clock so a lease
-// that finishes after midnight cannot move the charge to the next day.
+// observedAt is the DB clock read inside the charging transaction. Its UTC
+// natural day receives the tokens, so an observation made after midnight is
+// charged to the new day and never moves an earlier charge.
 func (s *Store) chargeTenantQuotaUsageTx(ctx context.Context, q *db.Queries,
 	requestID uuid.UUID, totalTokens int64, observedAt time.Time) (int64, error) {
 	if totalTokens <= 0 {

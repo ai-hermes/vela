@@ -481,8 +481,8 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
 	}
 	// Tenant quota charges the request's own final usage delta. The high-water
-	// mark makes this a no-op when the same usage was already charged by an
-	// observation or by terminal-result staging.
+	// mark makes this a no-op when the same cumulative usage was already
+	// charged by an observation, so a repeated settlement never double-counts.
 	var quotaCharged int64
 	if tokenUsage > 0 {
 		observedAt, err := q.SelectDBClock(ctx)
