@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func compactJSON(t *testing.T, raw []byte) string {
@@ -186,12 +188,12 @@ func TestCompleteHarvestFencesReclaimedLeaseWithSameOwner(t *testing.T) {
 	if err != nil || len(reclaimed) != 1 {
 		t.Fatalf("reclaimed claims = %d err=%v", len(reclaimed), err)
 	}
-	if reclaimed[0].LeaseOwner != "same-owner" ||
-		!reclaimed[0].LeaseExpiresAt.After(claims[0].LeaseExpiresAt) {
+	if reclaimed[0].LeaseOwner != "same-owner" || reclaimed[0].LeaseToken == uuid.Nil ||
+		reclaimed[0].LeaseToken == claims[0].LeaseToken {
 		t.Fatalf("reclaimed lease = %+v, old = %+v", reclaimed[0], claims[0])
 	}
-	// A stale claim from before the reclaim has the same owner string but a
-	// different lease expiry; it must not settle over the new owner.
+	// A stale claim has the same owner and may even have the same expiry, but
+	// its old claim token must not settle over the new owner.
 	ok, err := db.CompleteHarvest(ctx, claims[0], json.RawMessage(`{"toolCalls":"complete"}`), false)
 	if err != nil || ok {
 		t.Fatalf("stale same-owner completion ok=%v err=%v", ok, err)
@@ -206,6 +208,131 @@ func TestCompleteHarvestFencesReclaimedLeaseWithSameOwner(t *testing.T) {
 	ok, err = db.CompleteHarvest(ctx, reclaimed[0], json.RawMessage(`{"toolCalls":"unavailable"}`), false)
 	if err != nil || !ok {
 		t.Fatalf("reclaimed completion ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPendingHarvestLeaseTracksDeadlineAndReleaseFence(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	request := createHarvestRequest(t, ctx, db, conn, "harvest-lease-deadline", "")
+	if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+	}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := db.ClaimPendingHarvests(ctx, "lease-owner", 30*time.Second, 8)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claims = %d err=%v", len(claims), err)
+	}
+	claim := claims[0]
+	if !claim.LeaseExpiresAt.After(claim.DeadlineAt.Add(29*time.Second)) ||
+		claim.LeaseExpiresAt.After(claim.DeadlineAt.Add(31*time.Second)) {
+		t.Fatalf("fresh lease expiry %v, deadline %v, want deadline + 30s", claim.LeaseExpiresAt, claim.DeadlineAt)
+	}
+	stale := claim
+	stale.LeaseExpiresAt = stale.LeaseExpiresAt.Add(time.Second)
+	released, err := db.ReleaseHarvestClaim(ctx, stale)
+	if err != nil || released {
+		t.Fatalf("release with wrong expiry released=%v err=%v", released, err)
+	}
+	var owner string
+	if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner FROM vela.agent_requests WHERE id=$1`,
+		request.ID).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if owner != "lease-owner" {
+		t.Fatalf("stale release changed lease owner to %q", owner)
+	}
+
+	released, err = db.ReleaseHarvestClaim(ctx, claim)
+	if err != nil || !released {
+		t.Fatalf("early current lease release released=%v err=%v", released, err)
+	}
+	reclaimed, err := db.ClaimPendingHarvests(ctx, "lease-owner", 30*time.Second, 8)
+	if err != nil || len(reclaimed) != 1 {
+		t.Fatalf("reclaimed = %d err=%v", len(reclaimed), err)
+	}
+	if reclaimed[0].LeaseToken == uuid.Nil || reclaimed[0].LeaseToken == claim.LeaseToken {
+		t.Fatalf("early reclaim token = %s, old = %s", reclaimed[0].LeaseToken, claim.LeaseToken)
+	}
+	released, err = db.ReleaseHarvestClaim(ctx, claim)
+	if err != nil || released {
+		t.Fatalf("stale owner release after reclaim released=%v err=%v", released, err)
+	}
+	released, err = db.ReleaseHarvestClaim(ctx, reclaimed[0])
+	if err != nil || !released {
+		t.Fatalf("current lease release released=%v err=%v", released, err)
+	}
+	var leaseOwner, leaseExpires *string
+	if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner::text, harvest_lease_expires_at::text
+FROM vela.agent_requests WHERE id=$1`, request.ID).Scan(&leaseOwner, &leaseExpires); err != nil {
+		t.Fatal(err)
+	}
+	if leaseOwner != nil || leaseExpires != nil {
+		t.Fatalf("released lease owner/expiry = %v/%v", leaseOwner, leaseExpires)
+	}
+
+	// An already expired deadline needs only the recovery grace period. It
+	// must not inherit the original full harvest timeout as lease duration.
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET harvest_deadline_at = clock_timestamp() - interval '1 hour' WHERE id=$1`, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	claims, err = db.ClaimPendingHarvests(ctx, "expired-owner", 30*time.Second, 8)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("expired claims = %d err=%v", len(claims), err)
+	}
+	if claims[0].LeaseExpiresAt.Before(before.Add(29*time.Second)) ||
+		claims[0].LeaseExpiresAt.After(time.Now().Add(31*time.Second)) {
+		t.Fatalf("expired deadline lease expiry = %v, want about 30s", claims[0].LeaseExpiresAt)
+	}
+}
+
+func TestClaimPendingHarvestsIsolatesCorruptRows(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	valid := createHarvestRequest(t, ctx, db, conn, "harvest-valid-row", "")
+	malformed := createHarvestRequest(t, ctx, db, conn, "harvest-malformed-row", "")
+	invalid := createHarvestRequest(t, ctx, db, conn, "harvest-invalid-row", "")
+	for _, id := range []uuid.UUID{valid.ID, malformed.ID, invalid.ID} {
+		if err := db.StageRequestSettlement(ctx, domain.SettleRequestInput{
+			ID: id, Status: "completed", Result: json.RawMessage(`{"status":"done"}`),
+		}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET pending_settlement='[]'::jsonb WHERE id=$1`, malformed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests
+SET pending_settlement=$2::jsonb WHERE id=$1`, invalid.ID,
+		`{"id":"`+valid.ID.String()+`","status":"queued"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	claims, err := db.ClaimPendingHarvests(ctx, "isolation-worker", 30*time.Second, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claims) != 1 || claims[0].Request.ID != valid.ID ||
+		claims[0].Settlement.ID != valid.ID || claims[0].LeaseOwner != "isolation-worker" {
+		t.Fatalf("valid claim = %+v, want only %s", claims, valid.ID)
+	}
+	for _, id := range []uuid.UUID{malformed.ID, invalid.ID} {
+		var owner, expires *string
+		if err := conn.QueryRow(ctx, `SELECT harvest_lease_owner::text, harvest_lease_expires_at::text
+FROM vela.agent_requests WHERE id=$1`, id).Scan(&owner, &expires); err != nil {
+			t.Fatal(err)
+		}
+		if owner != nil || expires != nil {
+			t.Fatalf("invalid request %s retained lease owner/expiry = %v/%v", id, owner, expires)
+		}
+	}
+	// The valid lease is still held. Invalid rows can be reclaimed and skipped
+	// again without becoming a batch-wide error or blocking the valid row.
+	claims, err = db.ClaimPendingHarvests(ctx, "next-worker", 30*time.Second, 8)
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("second claims = %+v err=%v, want none while valid lease is held", claims, err)
 	}
 }
 
@@ -521,6 +648,8 @@ WHERE id IN ($1::uuid, $3::uuid)`, requests[0].ID, endpoint.ID, requests[1].ID)
 					ID: request.ID, Status: "completed", Result: result,
 				}, time.Minute)
 			}
+			beforeCompleted := testutil.ToFloat64(metrics.Default().RequestsTerminal.WithLabelValues("completed"))
+			beforeFailed := testutil.ToFloat64(metrics.Default().RequestsTerminal.WithLabelValues("failed"))
 			if err := stage(requests[0], observed[requests[0].ID]); err != nil {
 				t.Fatalf("stage completed observation while %s: %v", state, err)
 			}
@@ -538,6 +667,12 @@ WHERE id IN ($1::uuid, $3::uuid)`, requests[0].ID, endpoint.ID, requests[1].ID)
 				string(observed[requests[0].ID]), unavailable, "", 1)
 			assertHarvestSettlement(t, env.ctx, db, conn, requests[1].ID, "failed",
 				`{"reason":"wait_delivery_failed","status":"actor_failed"}`, unavailable, "wait_delivery_failed", 1)
+			if got := testutil.ToFloat64(metrics.Default().RequestsTerminal.WithLabelValues("completed")); got != beforeCompleted+1 {
+				t.Fatalf("suspend-wins completed terminal metric = %v, want %v", got, beforeCompleted+1)
+			}
+			if got := testutil.ToFloat64(metrics.Default().RequestsTerminal.WithLabelValues("failed")); got != beforeFailed+1 {
+				t.Fatalf("suspend-wins Q7 failed terminal metric = %v, want %v", got, beforeFailed+1)
+			}
 			if settled, err := db.SettleCancelUnconfirmed(env.ctx, requests[1].ID, 8, "cancel_unconfirmed"); err != nil || settled {
 				t.Fatalf("cancel worker repeated suspend-won settlement: settled=%v err=%v", settled, err)
 			}
@@ -551,6 +686,9 @@ WHERE id IN ($1::uuid, $3::uuid)`, requests[0].ID, endpoint.ID, requests[1].ID)
 			}
 			assertHarvestSettlement(t, env.ctx, db, conn, requests[0].ID, "completed",
 				string(observed[requests[0].ID]), unavailable, "", 1)
+			if got := testutil.ToFloat64(metrics.Default().RequestsTerminal.WithLabelValues("completed")); got != beforeCompleted+1 {
+				t.Fatalf("stale staging repeated terminal metric: %v, want %v", got, beforeCompleted+1)
+			}
 			claims, err := db.ClaimPendingHarvests(env.ctx, "no-pending-worker", time.Minute, 8)
 			if err != nil || len(claims) != 0 {
 				t.Fatalf("suspend-won settlement left pending claims=%+v err=%v", claims, err)
