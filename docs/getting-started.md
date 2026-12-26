@@ -229,6 +229,33 @@ Browsers log in with `POST /auth/tenant/login {"apiKey":"..."}`, which sets an
 The API sends no CORS headers, so serve the frontend from the same origin as the
 API (for example behind the same gateway). Never ship a tenant key to a browser.
 
+### 5.6 Request webhooks
+
+Ask the tenant administrator to register an HTTPS callback endpoint. Pass its
+exact URL as `callbackUrl` when submitting a request. The control plane sends
+signed notifications for subscribed events (`request.completed`,
+`request.failed`, `request.waiting`). Delivery is at least once. Verify the
+signature, deduplicate by `X-Vela-Delivery-Id`, and fetch
+`GET /v1/requests/<id>` for the current state. See [callback setup and
+delivery](callbacks.md).
+
+### 5.7 Tenant quotas
+
+Call `GET /v1/quota` with tenant credentials to see the effective limits and
+current usage for concurrent requests, requests per minute, and daily tokens
+(UTC). A submission that exceeds a quota returns `429` with `Retry-After`.
+Administrators can override individual limits per tenant. See
+[tenant quotas](tenant-quotas.md).
+
+### 5.8 Agent-produced files
+
+On supported runtimes, an Agent can explicitly publish a file with
+`publish_artifact`. The control plane imports it into configured artifact
+storage. Read `producedArtifacts` on the completed request, then call
+`GET /v1/artifacts/<artifactId>/download-url` with tenant credentials to get a
+short-lived download URL. See [artifacts](artifacts.md) for configuration,
+uploads, and retention.
+
 ## 6. Current limits to design around
 
 1. **Agent behaviour is not configurable through the API.** Prompt, model and
@@ -237,12 +264,8 @@ API (for example behind the same gateway). Never ship a tenant key to a browser.
 2. **No end-user layer inside a tenant.** Vela does not know your users. Your
    backend authenticates them, maps them to `aggregateId`, and enforces
    permissions. Tenant keys have no scopes.
-3. **Text in, text out.** Requests carry a `prompt` string and results an
-   `answer.text`. Files need artifacts ([`artifacts.md`](artifacts.md)), which
-   need object storage configured on the control plane.
-4. **No completion callbacks yet.** Keep an SSE connection or poll; webhook
-   callbacks are designed in batch 5.2 but not implemented.
-5. **Adding an Agent needs an operator.** Creating Actors and egress policies
+3. **Prompts and answers are text fields.** Use the artifact API for files.
+4. **Adding an Agent needs an operator.** Creating Actors and egress policies
    uses `kubectl-ate`; there is no self-service path.
 
 ## 7. Verify a deployment
