@@ -38,9 +38,10 @@ var FileNames = []string{
 	"023_callback_endpoint_due_idx.sql",
 	"024_request_harvest.sql",
 	"025_tool_snapshots.sql",
-	"026_agent_artifacts.sql",
-	"027_agent_artifact_empty.sql",
-	"028_request_produced_artifacts.sql",
+	"026_suspend_claim_freshness.sql",
+	"027_agent_artifacts.sql",
+	"028_agent_artifact_empty.sql",
+	"029_request_produced_artifacts.sql",
 }
 
-const Version = 28
+const Version = 29

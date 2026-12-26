@@ -1,6 +1,11 @@
 -- name: GetRequestToolSnapshot :one
-SELECT * FROM vela.request_tool_snapshots
-WHERE request_id = $1;
+SELECT s.*, ab.suspend_claimed_at
+FROM vela.request_tool_snapshots s
+JOIN vela.agent_requests r ON r.id = s.request_id
+LEFT JOIN vela.aggregate_bindings ab
+    ON ab.tenant_id = r.tenant_id AND ab.agent_id = r.agent_id
+    AND ab.aggregate_id = r.aggregate_id
+WHERE s.request_id = $1;
 
 -- name: ListRequestToolCalls :many
 SELECT c.record FROM vela.request_tool_calls c
