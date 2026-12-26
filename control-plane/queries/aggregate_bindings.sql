@@ -221,6 +221,7 @@ UPDATE vela.aggregate_bindings ab
 SET state = 'suspending',
     lease_owner = $4,
     lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+    suspend_claimed_at = clock_timestamp(),
     updated_at = clock_timestamp()
 WHERE ab.tenant_id = $1 AND ab.agent_id = $2 AND ab.aggregate_id = $3
   AND ab.state = 'active'
