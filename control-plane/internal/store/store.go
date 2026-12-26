@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -24,6 +25,7 @@ type Store struct {
 	hub            *notifyHub
 	subagentLimits domain.SubagentLimits
 	harvestSteps   []string
+	harvestMu      sync.RWMutex
 	log            *slog.Logger
 
 	listenerConfig *pgx.ConnConfig
@@ -86,10 +88,13 @@ func WithHarvestStepNames(names []string) OpenOption {
 	}
 }
 
-// SetHarvestStepNames updates the direct-settlement harvest keys. It is for
-// startup wiring where a step needs the opened store; call it before starting
-// request workers or serving traffic.
+// SetHarvestStepNames updates the direct-settlement harvest keys. Startup
+// wiring should prefer WithHarvestStepNames so the names are fixed before
+// Open starts its listener. The lock keeps late test or construction-time
+// configuration safe if an integrator cannot use the Open option.
 func (s *Store) SetHarvestStepNames(names []string) {
+	s.harvestMu.Lock()
+	defer s.harvestMu.Unlock()
 	s.harvestSteps = append([]string(nil), names...)
 }
 
