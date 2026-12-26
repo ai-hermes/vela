@@ -9,7 +9,9 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // StageRequestSettlement records a terminal runtime observation for harvest
@@ -109,9 +111,14 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 			if err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
 				return fmt.Errorf("settle request %s after suspension won: %w", input.ID, err)
 			}
+			settled, err := q.GetRequestByID(ctx, input.ID)
+			if err != nil {
+				return fmt.Errorf("load direct settlement status for request %s: %w", input.ID, err)
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return fmt.Errorf("commit direct settlement for request %s: %w", input.ID, err)
 			}
+			metrics.IncRequestTerminal(settled.Status)
 			return nil
 		}
 		rows, err := q.StageRequestSettlement(ctx, db.StageRequestSettlementParams{
@@ -140,9 +147,11 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 }
 
 // ClaimPendingHarvests claims staged requests whose lease is free or expired.
+// Each lease lasts until that request's harvest deadline plus grace, so a
+// crashed worker cannot delay recovery beyond the Q24 step deadline for long.
 // FOR UPDATE SKIP LOCKED keeps replicas from harvesting the same request.
-func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease time.Duration, limit int) ([]domain.HarvestClaim, error) {
-	micros, err := leaseMicros(lease)
+func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, grace time.Duration, limit int) ([]domain.HarvestClaim, error) {
+	micros, err := leaseMicros(grace)
 	if err != nil {
 		return nil, err
 	}
@@ -158,10 +167,6 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease ti
 	}
 	claims := make([]domain.HarvestClaim, 0, len(rows))
 	for _, row := range rows {
-		var settlement domain.SettleRequestInput
-		if err := json.Unmarshal(row.PendingSettlement, &settlement); err != nil {
-			return nil, fmt.Errorf("decode pending settlement for request %s: %w", row.ID, err)
-		}
 		request := domain.Request{
 			ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID,
 			BindingID: row.BindingID, AggregateID: row.AggregateID,
@@ -171,22 +176,63 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, lease ti
 			submissionID := row.ActorSubmissionID.Int64
 			request.ActorSubmissionID = &submissionID
 		}
-		claim := domain.HarvestClaim{Request: request, Settlement: settlement, LeaseOwner: owner}
+		claim := domain.HarvestClaim{Request: request, LeaseOwner: owner}
 		if row.HarvestDeadlineAt.Valid {
 			claim.DeadlineAt = row.HarvestDeadlineAt.Time
 		}
 		if row.HarvestLeaseExpiresAt.Valid {
 			claim.LeaseExpiresAt = row.HarvestLeaseExpiresAt.Time
 		}
+		claim.LeaseToken = row.HarvestClaimToken
+		var settlement domain.SettleRequestInput
+		if err := json.Unmarshal(row.PendingSettlement, &settlement); err != nil {
+			s.quarantineHarvestClaim(claim, fmt.Errorf("decode pending settlement: %w", err))
+			continue
+		}
+		if settlement.ID != row.ID || (settlement.Status != "completed" && settlement.Status != "failed") {
+			s.quarantineHarvestClaim(claim, fmt.Errorf(
+				"invalid pending settlement identity or status: id=%s status=%q", settlement.ID, settlement.Status))
+			continue
+		}
+		claim.Settlement = settlement
 		claims = append(claims, claim)
 	}
 	return claims, nil
 }
 
+func (s *Store) quarantineHarvestClaim(claim domain.HarvestClaim, cause error) {
+	// Keep the existing fenced lease as quarantine backoff. Immediate release
+	// would make the oldest corrupt row due again and starve valid rows when
+	// each production worker slot claims with LIMIT 1.
+	s.logger().Error("quarantine invalid pending harvest until lease expires",
+		"request_id", claim.Request.ID, "lease_expires_at", claim.LeaseExpiresAt, "error", cause)
+}
+
+// ReleaseHarvestClaim makes a pending request immediately reclaimable after a
+// worker error. The owner, claim token, and exact claimed expiry fence stale
+// workers from clearing a lease that another worker has already reclaimed.
+func (s *Store) ReleaseHarvestClaim(ctx context.Context, claim domain.HarvestClaim) (bool, error) {
+	released := false
+	err := retryOnDeadlock(ctx, func() error {
+		released = false
+		rows, err := s.queries.ReleaseHarvestClaim(ctx, db.ReleaseHarvestClaimParams{
+			ID: claim.Request.ID, HarvestLeaseOwner: claim.LeaseOwner,
+			HarvestLeaseExpiresAt: pgtype.Timestamptz{Time: claim.LeaseExpiresAt, Valid: true},
+			HarvestClaimToken:     claim.LeaseToken,
+		})
+		if err != nil {
+			return fmt.Errorf("release harvest claim for request %s: %w", claim.Request.ID, err)
+		}
+		released = rows == 1
+		return nil
+	})
+	return released, err
+}
+
 // CompleteHarvest settles a claimed request with its staged input and stores
 // the harvest result in the same transaction (request-harvest.md §2.1.3).
-// It is fenced by harvest_state and lease owner, so a worker whose lease
-// expired cannot settle over the new owner. The callback outbox row is written
+// It is fenced by harvest state, lease owner, claim token, and expiry, so a
+// worker whose lease expired cannot settle over the new owner. The callback row is written
 // by settleRequestTx after every step, preserving callback ordering (Q24-3).
 func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
 	settled := false
@@ -206,6 +252,7 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 			return fmt.Errorf("lock harvest for request %s: %w", claim.Request.ID, err)
 		}
 		if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" ||
+			!locked.HarvestClaimToken.Valid || locked.HarvestClaimToken.Bytes != claim.LeaseToken ||
 			locked.HarvestLeaseOwner.String != claim.LeaseOwner ||
 			!locked.HarvestLeaseExpiresAt.Valid ||
 			!locked.HarvestLeaseExpiresAt.Time.Equal(claim.LeaseExpiresAt) {
@@ -218,10 +265,10 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 		if err := s.settleRequestTx(ctx, q, input, harvest, timedOut); err != nil {
 			return err
 		}
-		settled = true
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit harvest for request %s: %w", claim.Request.ID, err)
 		}
+		settled = true
 		return nil
 	})
 	return settled, err
