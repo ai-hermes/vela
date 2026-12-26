@@ -30,4 +30,8 @@ type ToolSnapshot struct {
 	Truncated   bool
 	Generation  int64
 	CapturedAt  time.Time
+	// SuspendClaimedAt is the aggregate's most recent successful suspend
+	// claim when the snapshot is read. It is a read-time freshness fence and
+	// is not persisted on the snapshot row.
+	SuspendClaimedAt *time.Time
 }
