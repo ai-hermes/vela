@@ -171,6 +171,42 @@ func TestArtifactImportStepImportsZeroByteArtifact(t *testing.T) {
 	}
 }
 
+func TestArtifactImportStepAlreadyImportedDoesNotResolveRuntime(t *testing.T) {
+	payload := []byte("already imported")
+	importer := &fakeAgentImporter{available: true, existing: map[string]bool{"art_1": true}}
+	step := NewArtifactImportStep(importer, 1024)
+	request := importRequest(t, []domain.ArtifactRef{artifactRef("art_1", payload)}, newArtifactRuntime(nil))
+	request.Runtime = nil
+	result, err := step.Harvest(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "complete" || len(importer.imported) != 0 {
+		t.Fatalf("already-imported result=%q imports=%v", result, importer.imported)
+	}
+}
+
+func TestArtifactImportStepCanceledBeforeImportRemainsPartial(t *testing.T) {
+	payload := []byte("pending")
+	importer := &fakeAgentImporter{available: true, existing: map[string]bool{}}
+	step := NewArtifactImportStep(importer, 1024)
+	request := importRequest(t, []domain.ArtifactRef{artifactRef("art_1", payload)}, newArtifactRuntime(nil))
+	resolverCalls := 0
+	request.Runtime = func(context.Context) (actor.Runtime, error) {
+		resolverCalls++
+		return nil, errors.New("runtime must not be resolved")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result, err := step.Harvest(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != "partial" || resolverCalls != 0 || len(importer.imported) != 0 {
+		t.Fatalf("canceled result=%q resolver=%d imports=%v", result, resolverCalls, importer.imported)
+	}
+}
+
 func TestArtifactImportStepBoundsRuntimeRefList(t *testing.T) {
 	payload := []byte("payload")
 	refs := make([]domain.ArtifactRef, 65)
