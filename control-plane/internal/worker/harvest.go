@@ -44,6 +44,7 @@ type HarvestRequest struct {
 type HarvestStore interface {
 	ClaimPendingHarvests(context.Context, string, time.Duration, int) ([]domain.HarvestClaim, error)
 	CompleteHarvest(context.Context, domain.HarvestClaim, json.RawMessage, bool) (bool, error)
+	ReleaseHarvestClaim(context.Context, domain.HarvestClaim) (bool, error)
 }
 
 // Harvester claims staged requests, runs the configured steps in order, and
@@ -56,8 +57,9 @@ type Harvester struct {
 	Interval    time.Duration
 	Concurrency int
 	Timeout     time.Duration
-	// Lease must exceed the worst-case step duration. It defaults to twice
-	// Timeout so a slow request is not reclaimed while it is still running.
+	// Lease is the grace period added to each request's remaining harvest
+	// deadline. It covers database settlement after the step deadline and
+	// defaults to 30 seconds.
 	Lease  time.Duration
 	Owner  string
 	Logger *slog.Logger
@@ -68,12 +70,25 @@ func (h *Harvester) Run(ctx context.Context) error {
 	if h.Store == nil {
 		return nil
 	}
+	var wg sync.WaitGroup
+	for slot := 0; slot < h.concurrency(); slot++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.runSlot(ctx)
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+func (h *Harvester) runSlot(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-timer.C:
 			h.once(ctx)
 			timer.Reset(h.interval())
@@ -82,23 +97,15 @@ func (h *Harvester) Run(ctx context.Context) error {
 }
 
 func (h *Harvester) once(ctx context.Context) {
-	claims, err := h.Store.ClaimPendingHarvests(ctx, h.owner(), h.lease(), h.concurrency())
+	claims, err := h.Store.ClaimPendingHarvests(ctx, h.owner(), h.lease(), 1)
 	if err != nil {
 		h.logger().Error("claim pending request harvests", "error", err)
 		return
 	}
-	if len(claims) == 0 {
+	if len(claims) != 1 {
 		return
 	}
-	var wg sync.WaitGroup
-	for _, claim := range claims {
-		wg.Add(1)
-		go func(claim domain.HarvestClaim) {
-			defer wg.Done()
-			h.harvest(ctx, claim)
-		}(claim)
-	}
-	wg.Wait()
+	h.harvest(ctx, claims[0])
 }
 
 func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
@@ -106,13 +113,16 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 	stepCtx, cancel := h.stepContext(ctx, claim)
 	defer cancel()
 	result := make(map[string]string, len(h.Steps))
-	timedOut := !claim.DeadlineAt.IsZero() && !time.Now().Before(claim.DeadlineAt)
+	timedOut := false
 	for _, step := range h.Steps {
 		value := "unavailable"
 		if stepCtx.Err() == nil {
-			value = h.runStep(stepCtx, step, claim)
+			var stepTimedOut bool
+			value, stepTimedOut = h.runStep(stepCtx, step, claim)
+			timedOut = timedOut || stepTimedOut
+		} else {
+			timedOut = timedOut || errors.Is(stepCtx.Err(), context.DeadlineExceeded)
 		}
-		timedOut = timedOut || errors.Is(stepCtx.Err(), context.DeadlineExceeded)
 		result[step.Name()] = value
 		metrics.IncRequestHarvest(step.Name(), value)
 	}
@@ -125,9 +135,12 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 	}
 	// Settlement must finish even when the step deadline has already expired.
 	// Use the parent context, not the cancelled step context.
-	settled, err := h.Store.CompleteHarvest(ctx, claim, harvest, timedOut)
+	settled, err := h.completeHarvest(ctx, claim, harvest, timedOut)
 	if err != nil {
 		h.logger().Error("complete request harvest", "request_id", claim.Request.ID, "error", err)
+		if ctx.Err() == nil {
+			h.releaseHarvestClaim(ctx, claim)
+		}
 		return
 	}
 	if !settled {
@@ -137,7 +150,40 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 	metrics.IncRequestTerminal(claim.Settlement.Status)
 }
 
-func (h *Harvester) runStep(ctx context.Context, step HarvestStep, claim domain.HarvestClaim) string {
+func (h *Harvester) completeHarvest(ctx context.Context, claim domain.HarvestClaim,
+	harvest json.RawMessage, timedOut bool) (bool, error) {
+	var settled bool
+	var err error
+	for attempt := 1; attempt <= maxHarvestCompletionAttempts; attempt++ {
+		settled, err = h.Store.CompleteHarvest(ctx, claim, harvest, timedOut)
+		if err == nil || ctx.Err() != nil || attempt == maxHarvestCompletionAttempts {
+			return settled, err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * harvestCompletionRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return settled, err
+}
+
+func (h *Harvester) releaseHarvestClaim(ctx context.Context, claim domain.HarvestClaim) {
+	released, err := h.Store.ReleaseHarvestClaim(ctx, claim)
+	if err != nil {
+		h.logger().Error("release request harvest after error",
+			"request_id", claim.Request.ID, "error", err)
+		return
+	}
+	if !released {
+		h.logger().Warn("request harvest lease changed before error release",
+			"request_id", claim.Request.ID, "owner", claim.LeaseOwner)
+	}
+}
+
+func (h *Harvester) runStep(ctx context.Context, step HarvestStep, claim domain.HarvestClaim) (string, bool) {
 	value, err := step.Harvest(ctx, HarvestRequest{
 		Request:    claim.Request,
 		Settlement: claim.Settlement,
@@ -152,23 +198,28 @@ func (h *Harvester) runStep(ctx context.Context, step HarvestStep, claim domain.
 	if err != nil {
 		h.logger().Warn("request harvest step failed",
 			"request_id", claim.Request.ID, "step", step.Name(), "error", err)
-		return "unavailable"
+		timedOut := errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(ctx.Err(), context.DeadlineExceeded)
+		return "unavailable", timedOut
 	}
 	if value == "" {
-		return "unavailable"
+		return "unavailable", false
 	}
-	return value
+	return value, false
 }
 
 var errHarvestResolverUnavailable = errors.New("harvest runtime resolver is not configured")
+
+const (
+	maxHarvestCompletionAttempts = 3
+	harvestCompletionRetryDelay  = 5 * time.Millisecond
+)
 
 func (h *Harvester) stepContext(ctx context.Context, claim domain.HarvestClaim) (context.Context, context.CancelFunc) {
 	if !claim.DeadlineAt.IsZero() {
 		remaining := time.Until(claim.DeadlineAt)
 		if remaining <= 0 {
-			cancelled, cancel := context.WithCancel(ctx)
-			cancel()
-			return cancelled, cancel
+			return context.WithTimeout(ctx, 0)
 		}
 		return context.WithTimeout(ctx, remaining)
 	}
@@ -220,10 +271,12 @@ func (h *Harvester) timeout() time.Duration {
 
 func (h *Harvester) lease() time.Duration {
 	if h.Lease <= 0 {
-		return 2 * h.timeout()
+		return defaultHarvestLeaseGrace
 	}
 	return h.Lease
 }
+
+const defaultHarvestLeaseGrace = 30 * time.Second
 
 func (h *Harvester) owner() string {
 	if h.Owner == "" {
