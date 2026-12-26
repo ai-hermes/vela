@@ -133,10 +133,7 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
       // custom invocation without that identity cannot participate in safe replay deduplication.
       const callId = (details as { toolCall?: { callId?: unknown } } | undefined)?.toolCall?.callId;
       if (typeof callId !== "string" || callId === "") {
-        throw new ArtifactPublishError(
-          "invalid_tool_call_id",
-          "publish_artifact requires the SDK tool call ID",
-        );
+        return "invalid_tool_call_id: publish_artifact requires the SDK tool call ID";
       }
       const prior = options.replay?.get(callId);
       if (prior !== undefined && (prior.status === "done" || prior.status === "error")) {
