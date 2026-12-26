@@ -148,6 +148,11 @@ Artifact metadata 保存在 `<conversation>/artifacts/<submissionId>.json`，与
 因此复制后、metadata 提交前崩溃的重放会覆盖同一私有目标，metadata 提交后、tool history 提交前崩溃的重放返回原结果，均不增加重复记录。
 崩溃遗留的 `.tmp-*` 文件在下次提交或 replay 时清理。
 
+固定的 `@openai/agents@0.24.0` 将 `FunctionCallItem.callId` 定义为必填字符串，并在执行工具时通过
+`details.toolCall` 传入。直接调用、自定义 runner 或其他 SDK 版本若未提供非空 call ID，工具会在 replay 查询或
+文件复制前以 `invalid_tool_call_id` 明确拒绝，不会退回到共享 invocation key。这是有意的兼容边界，调用方必须
+提供稳定的 per-call ID 才能安全使用 `publish_artifact`。
+
 `GET /submissions/:id` 始终返回 `artifacts[]`，但只包含当前 submission 的发布记录。子调用经 `/input kind:"result"` 注回的引用不聚合。
 共享 runtime envelope 与 standalone server 均提供 §7.2.3 content 路由，返回测得的 media type、size、digest 与 `nosniff`。
 `cleanupArtifacts(submissionId)` 是幂等的 adapter 生命周期 seam，先删 metadata 再删当前 submission 的私有文件。当前 runtime 没有 submission-record 删除调用方或 TTL，未新增 HTTP 删除路由；未来删除 submission record 前必须调用该 seam。
