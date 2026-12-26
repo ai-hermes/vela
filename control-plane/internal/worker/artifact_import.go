@@ -81,35 +81,9 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 	if s == nil || s.Importer == nil || !s.Importer.ImportAvailable() {
 		return "unavailable", errors.New("agent artifact import is not configured")
 	}
-	if request.Request.ActorSubmissionID == nil {
-		return "unavailable", errors.New("request has no actor submission")
-	}
-	if request.Runtime == nil {
-		return "unavailable", errors.New("harvest runtime resolver is not configured")
-	}
-	runtime, err := request.Runtime(ctx)
-	if err != nil {
-		return "unavailable", err
-	}
-	// The request is still admitted and non-idle during harvest, so the Actor
-	// is awake. Ready verifies the pinned identity and harness before content
-	// is read; absent refs never take this path.
-	if err := runtime.Ready(ctx); err != nil {
-		return "unavailable", err
-	}
-	supported, err := artifactCapabilities(ctx, runtime)
-	if err != nil {
-		return "unavailable", err
-	}
-	if !supported {
-		return "unavailable", nil
-	}
-	source, ok := runtime.(actor.ArtifactContentRuntime)
-	if !ok {
-		return "unavailable", errors.New("actor runtime does not expose artifact content")
-	}
 	imported := 0
 	seen := make(map[string]bool, len(refs))
+	pending := make([]int, 0, len(refs))
 	for index, ref := range refs {
 		if ctx.Err() != nil {
 			failed += len(refs) - index
@@ -135,6 +109,52 @@ func (s *ArtifactImportStep) Harvest(ctx context.Context, request HarvestRequest
 			imported++
 			continue
 		}
+		pending = append(pending, index)
+	}
+	if ctx.Err() != nil {
+		failed += len(pending)
+		pending = nil
+	}
+	if len(pending) == 0 {
+		if failed > 0 || imported == 0 {
+			return "partial", nil
+		}
+		return "complete", nil
+	}
+	if request.Request.ActorSubmissionID == nil {
+		return "unavailable", errors.New("request has no actor submission")
+	}
+	if request.Runtime == nil {
+		return "unavailable", errors.New("harvest runtime resolver is not configured")
+	}
+	runtime, err := request.Runtime(ctx)
+	if err != nil {
+		return "unavailable", err
+	}
+	// The request is still admitted and non-idle during harvest, so the Actor
+	// is awake. Ready verifies the pinned identity and harness before content
+	// is read; absent and already-imported refs never take this path.
+	if err := runtime.Ready(ctx); err != nil {
+		return "unavailable", err
+	}
+	supported, err := artifactCapabilities(ctx, runtime)
+	if err != nil {
+		return "unavailable", err
+	}
+	if !supported {
+		return "unavailable", nil
+	}
+	source, ok := runtime.(actor.ArtifactContentRuntime)
+	if !ok {
+		return "unavailable", errors.New("actor runtime does not expose artifact content")
+	}
+	for position, index := range pending {
+		if ctx.Err() != nil {
+			failed += len(pending) - position
+			break
+		}
+		ref := refs[index]
+		id, _ := runtimeArtifactID(ref.URI)
 		content, err := source.ArtifactContent(ctx, *request.Request.ActorSubmissionID, id)
 		if err != nil {
 			failed++
