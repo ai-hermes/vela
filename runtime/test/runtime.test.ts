@@ -110,10 +110,16 @@ test("pi-durable retention removes expired terminal files only and preserves dur
 
           const active = await runtime.submit("active", "hello");
           const activeRef = await publishRetentionArtifact(store, runtimeHarness, active.submissionId, source);
+          const conversationId = Number((await runtime.query(active.submissionId)).conversationId) as ConversationId;
+          // The held model attempt is stable. Wait for its durable generation marker
+          // before snapshotting so normal scheduler progress cannot race the sweep assertions.
+          const liveBefore = await eventually(async () => {
+            const live = await runtimeHarness.snapshot(LiveDoc, conversationId, ctx);
+            return live?.generation && live.run?.inputs.some((id) => id === active.submissionId)
+              ? live : undefined;
+          });
           const activeBefore = await runtime.query(active.submissionId);
           assert.deepEqual(activeBefore.artifacts, [activeRef]);
-          const conversationId = Number(activeBefore.conversationId) as ConversationId;
-          const liveBefore = await runtimeHarness.snapshot(LiveDoc, conversationId, ctx);
 
           // Capture one terminal time now; future legacy observations use the sweep's clock.
           const observationCutoff = Date.now();
