@@ -148,8 +148,9 @@ CREATE INDEX artifacts_agent_expiry
 
 请求行被删除时 `request_id` 置空，产出按自身 TTL 继续存在。
 
-兼容性迁移 028 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变，
-迁移 027 与 028 的编号均可随合入顺序顺延。
+兼容性迁移 028 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变。
+迁移 029 创建 `request_produced_artifacts` 结算快照表，使回调、SSE 与请求详情在产物过期或删除后仍保持
+同一份终态 metadata。迁移 027、028 与 029 的编号均可随合入顺序顺延。
 
 ### 5.3 留存（Q25-2）
 
