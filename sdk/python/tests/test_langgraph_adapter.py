@@ -1004,7 +1004,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         finally:
             adapter.close()
 
-    def test_publish_artifact_empty_name_is_rejected_and_default_is_preserved(self) -> None:
+    def test_publish_artifact_explicit_empty_metadata_is_rejected_and_defaults_are_preserved(self) -> None:
         source = self.workspace / "report.txt"
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("report", encoding="utf-8")
@@ -1020,6 +1020,14 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 )
                 self.assertTrue(result.is_error)
                 self.assertIn("invalid_name", result.error or "")
+            for index, media_type in enumerate(("", None)):
+                result = publisher.publish(
+                    89,
+                    f"call_invalid_media_type_{index}",
+                    {"path": "report.txt", "mediaType": media_type},
+                )
+                self.assertTrue(result.is_error)
+                self.assertIn("invalid_media_type", result.error or "")
             self.assertEqual(publisher.refs(89), [])
 
             published = publisher.publish(89, "call_default_name", {"path": "report.txt"})
