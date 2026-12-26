@@ -39,6 +39,13 @@ reconciler 观测到 runtime 终态（`done` / `unanswered` / `failed`）时，�
 取消、Actor 丢失等由控制面直接判定失败的路径：若 Actor 仍可达则同样走收尾，否则跳过收尾直接结算，
 收尾结果记为 `unavailable`。
 
+认领时若 `pending_settlement` 无法解码，或其 `id` 与请求不符、`status` 不是 `completed`/`failed`，
+worker 不执行收尾步骤，而是在新事务中重新锁定该行并校验仍持有同一租约（`harvest_state='pending'`、
+`harvest_claim_token`、owner 与到期时间均未变），随后直接结算为 `failed`：
+`result = {"status":"actor_failed","reason":"harvest_corrupt"}`、`lastError = "harvest_corrupt"`，
+每个收尾步骤记为 `unavailable`（Q7 `wait_delivery_failed` 覆盖仍优先），回调与父 wait 回传照常在该结算事务内完成。租约已变化时不做任何事；
+结算本身失败时保留租约作为退避，到期后由下一次认领重试，避免损坏行在 `LIMIT` 认领下饿死正常行。
+
 终态观测与休眠竞争时，休眠可能先取得 aggregate 栅栏。此时 `pending_settlement` 尚未写入，后续休眠轮询又不会
 读取缓存为 `interrupted` 的请求，因此控制面不得丢弃已观测的终态，也不得为此唤醒 Actor 或等待外部恢复。
 休眠已胜出时，在相同的 aggregate → request 锁顺序下直接以该终态输入结算，并将每个收尾步骤记为
