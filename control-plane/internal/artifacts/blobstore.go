@@ -13,6 +13,7 @@ import (
 var (
 	ErrBlobTooLarge       = errors.New("artifact exceeds maximum size")
 	ErrBlobEmpty          = errors.New("artifact is empty")
+	ErrBlobNotEmpty       = errors.New("artifact object is not empty")
 	ErrBlobNotFound       = errors.New("artifact object not found")
 	ErrStorageUnavailable = errors.New("artifact storage is unavailable")
 )
@@ -33,6 +34,12 @@ type BlobStore interface {
 	Stage(ctx context.Context, key string, reader io.Reader, maxBytes int64) (StagedBlob, error)
 	Open(ctx context.Context, key string) (io.ReadCloser, int64, error)
 	Delete(ctx context.Context, key string) error
+}
+
+// EmptyBlobStager supports zero-byte Agent imports without changing the
+// nonempty contract of tenant uploads. The reader must contain no bytes.
+type EmptyBlobStager interface {
+	StageEmpty(ctx context.Context, key string, reader io.Reader) (StagedBlob, error)
 }
 
 // StaleTempCleaner is implemented by blob stores that stage uploads in local

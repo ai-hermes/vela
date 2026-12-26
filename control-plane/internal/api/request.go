@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -34,10 +36,41 @@ type requestResponse struct {
 	BudgetTokens      *int64                 `json:"budgetTokens,omitempty"`
 	BudgetDeadlineAt  *time.Time             `json:"budgetDeadlineAt,omitempty"`
 	Artifacts         json.RawMessage        `json:"artifacts,omitempty"`
+	ProducedArtifacts []artifactView         `json:"producedArtifacts,omitempty"`
 	CallbackURL       *string                `json:"callbackUrl,omitempty"`
 	Harvest           json.RawMessage        `json:"harvest,omitempty"`
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
+}
+
+type requestProducedArtifactsStore interface {
+	GetRequestProducedArtifacts(context.Context, string, uuid.UUID) (json.RawMessage, error)
+}
+
+// attachProducedArtifacts adds the durable settlement-time snapshot to
+// terminal SSE request frames. GET detail keeps live artifact visibility;
+// terminal event data must survive later artifact deletion or expiry.
+func (a API) attachProducedArtifacts(ctx context.Context, request domain.Request, response *requestResponse) error {
+	if !terminal(request.Status) {
+		return nil
+	}
+	store, ok := a.Store.(requestProducedArtifactsStore)
+	if !ok {
+		return nil
+	}
+	raw, err := store.GetRequestProducedArtifacts(ctx, request.TenantID, request.ID)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var items []artifactView
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return fmt.Errorf("decode produced artifacts for request %s: %w", request.ID, err)
+	}
+	response.ProducedArtifacts = items
+	return nil
 }
 
 type answerResponse struct {

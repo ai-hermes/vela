@@ -475,6 +475,14 @@ AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%FOR KEY SH
 
 func TestAgentAdmissionForKeyShareAllowsConcurrentSubmissions(t *testing.T) {
 	ctx, db, server := newRegistry(t)
+	// This lock regression intentionally creates more than the default
+	// concurrent quota. Quota admission has its own focused coverage.
+	zero := int64(0)
+	if _, err := db.UpdateTenantQuota(ctx, "integration", domain.TenantQuotaPatch{
+		MaxConcurrent: domain.TenantQuotaOverridePatch{Set: true, Value: &zero},
+	}, "test"); err != nil {
+		t.Fatal(err)
+	}
 	a := register(t, server.URL, "integration", "keyshare-concurrent")
 	conn, err := pgx.Connect(ctx, testDatabaseURL)
 	if err != nil {

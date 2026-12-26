@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -42,7 +43,7 @@ type subagentDispatcher struct {
 // attempts cannot leak reservations.
 func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
 	parentRequestID, waitID uuid.UUID, pending domain.PendingInput, now time.Time,
-	limits domain.SubagentLimits) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
+	limits domain.SubagentLimits, quotaDefaults domain.TenantQuotaLimits, quotaLocked bool) (domain.SubagentDispatched, *domain.SubagentRejection, error) {
 	parent, err := q.GetSubagentParentContext(ctx, db.GetSubagentParentContextParams{
 		ID: parentRequestID, TenantID: tenantID,
 	})
@@ -75,6 +76,19 @@ func dispatchSubagentWaitTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenan
 	bindingID, harnessID, err := d.resolveTargetBinding(targetAgentID)
 	if err != nil {
 		return domain.SubagentDispatched{}, nil, err
+	}
+	// Check quota after shared/dedicated target resolution and before taking
+	// the call-tree root lock or reserving any budget. Unlike an unavailable
+	// target, this rejection is final for the current wait.
+	if quotaLocked {
+		rejection, err := checkTenantQuotaTx(ctx, q, tenantID, quotaDefaults)
+		if err != nil {
+			return domain.SubagentDispatched{}, nil, err
+		}
+		if rejection != nil {
+			metrics.IncTenantQuotaRejection(rejection.Quota, "subagent")
+			return d.reject(domain.SubagentCodeQuotaExceeded, rejection.Error())
+		}
 	}
 	budgetTokens, deadline, rejected, err := d.reserveTreeBudget(rootID)
 	if err != nil || rejected != nil {

@@ -33,12 +33,14 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_http_request_duration_seconds",
 		"vela_requests_submitted_total",
 		"vela_requests_terminal_total",
+		"vela_tenant_quota_rejections_total",
 		"vela_dispatch_attempts_total",
 		"vela_dispatch_failures_total",
 		"vela_dispatch_deferred_total",
 		"vela_wait_delivery_total",
 		"vela_wait_timeouts_total",
 		"vela_wait_cancel_total",
+		"vela_tenant_tokens_used_total",
 		"vela_policy_evaluations_total",
 		"vela_policy_decisions_total",
 		"vela_provision_total",
@@ -98,6 +100,29 @@ func TestGinMiddlewareNormalizesRoutes(t *testing.T) {
 	}
 	if !strings.Contains(body, `route="unmatched"`) {
 		t.Fatal("unmatched route label missing")
+	}
+}
+
+func TestTenantQuotaRejectionMetric(t *testing.T) {
+	m := New()
+	for _, quota := range []string{"concurrent", "rpm", "daily_tokens"} {
+		for _, origin := range []string{"tenant", "subagent"} {
+			if got := testutil.ToFloat64(m.TenantQuotaRejections.WithLabelValues(quota, origin)); got != 0 {
+				t.Fatalf("initial quota rejection series %s/%s = %v, want 0", quota, origin, got)
+			}
+		}
+	}
+
+	def := Default()
+	beforeTenant := testutil.ToFloat64(def.TenantQuotaRejections.WithLabelValues("concurrent", "tenant"))
+	IncTenantQuotaRejection("concurrent", "tenant")
+	if got := testutil.ToFloat64(def.TenantQuotaRejections.WithLabelValues("concurrent", "tenant")); got != beforeTenant+1 {
+		t.Fatalf("tenant quota rejection counter = %v, want %v", got, beforeTenant+1)
+	}
+	beforeSubagent := testutil.ToFloat64(def.TenantQuotaRejections.WithLabelValues("daily_tokens", "subagent"))
+	IncTenantQuotaRejection("daily_tokens", "subagent")
+	if got := testutil.ToFloat64(def.TenantQuotaRejections.WithLabelValues("daily_tokens", "subagent")); got != beforeSubagent+1 {
+		t.Fatalf("subagent quota rejection counter = %v, want %v", got, beforeSubagent+1)
 	}
 }
 
@@ -269,5 +294,20 @@ func TestCallbackMetricsRegisteredAndNormalized(t *testing.T) {
 	}
 	if !foundDuration {
 		t.Fatal("callback delivery duration observation was not recorded")
+	}
+}
+
+func TestTenantTokensUsedCounter(t *testing.T) {
+	m := Default()
+	before := testutil.ToFloat64(m.TenantTokensUsed)
+	AddTenantTokensUsed(150)
+	if got := testutil.ToFloat64(m.TenantTokensUsed); got != before+150 {
+		t.Fatalf("tenant tokens used = %v, want %v", got, before+150)
+	}
+	// A rolled-back or empty charge must never move the counter.
+	AddTenantTokensUsed(0)
+	AddTenantTokensUsed(-25)
+	if got := testutil.ToFloat64(m.TenantTokensUsed); got != before+150 {
+		t.Fatalf("non-positive charge moved tenant tokens used to %v", got)
 	}
 }

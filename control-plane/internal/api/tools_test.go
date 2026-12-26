@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -18,8 +19,19 @@ import (
 
 type fakeToolStore struct {
 	RequestStore
-	request domain.Request
-	getErr  error
+	request           domain.Request
+	getErr            error
+	agent             domain.Agent
+	aggregate         domain.AggregateBinding
+	harvestState      string
+	snapshot          domain.ToolSnapshot
+	snapshotExists    bool
+	snapshotErr       error
+	toolCalls         []actor.ToolCallRecord
+	recordsGeneration int64
+	aggregateView     *domain.AggregateBinding
+	touch             func() (bool, error)
+	touchErr          error
 }
 
 func (s fakeToolStore) Authenticate(context.Context, string) (string, error) {
@@ -36,6 +48,55 @@ func (s fakeToolStore) GetRequest(_ context.Context, tenantID string, id uuid.UU
 	return s.request, nil
 }
 
+func (s fakeToolStore) GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error) {
+	return s.agent, nil
+}
+
+func (s fakeToolStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
+	if s.aggregateView != nil {
+		return *s.aggregateView, nil
+	}
+	return s.aggregate, nil
+}
+
+func (s fakeToolStore) GetRequestHarvestState(context.Context, uuid.UUID) (string, error) {
+	return s.harvestState, nil
+}
+
+func (s fakeToolStore) GetRequestToolSnapshot(context.Context, uuid.UUID) (domain.ToolSnapshot, bool, error) {
+	if s.snapshotErr != nil {
+		return domain.ToolSnapshot{}, false, s.snapshotErr
+	}
+	return s.snapshot, s.snapshotExists, nil
+}
+
+func (s fakeToolStore) ListRequestToolCalls(_ context.Context, _ uuid.UUID, generation int64, after, limit int) ([]actor.ToolCallRecord, error) {
+	if s.recordsGeneration != 0 && s.recordsGeneration != generation {
+		return nil, nil
+	}
+	if after >= len(s.toolCalls) {
+		return nil, nil
+	}
+	end := after + limit
+	if end > len(s.toolCalls) {
+		end = len(s.toolCalls)
+	}
+	return s.toolCalls[after:end], nil
+}
+
+func (s fakeToolStore) TouchAggregateActivity(context.Context, string, uuid.UUID, string, uuid.UUID) (bool, error) {
+	if s.touch != nil {
+		return s.touch()
+	}
+	if s.touchErr != nil {
+		return false, s.touchErr
+	}
+	if s.aggregateView != nil {
+		return s.aggregateView.State == "active", nil
+	}
+	return s.aggregate.State == "active", nil
+}
+
 type fakeToolRuntime struct {
 	page     actor.ToolCallPage
 	err      error
@@ -45,9 +106,19 @@ type fakeToolRuntime struct {
 	submissionID int64
 	limit        int
 	cursor       string
+	readyCalls   int
+	noWakeCalls  int
 }
 
-func (r *fakeToolRuntime) Ready(context.Context) error { return r.readyErr }
+func (r *fakeToolRuntime) Ready(context.Context) error {
+	r.readyCalls++
+	return r.readyErr
+}
+
+func (r *fakeToolRuntime) ReadyWithoutWake(context.Context) error {
+	r.noWakeCalls++
+	return r.readyErr
+}
 
 func (r *fakeToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
@@ -61,6 +132,17 @@ func (r *fakeToolRuntime) ToolCalls(_ context.Context, id int64, limit int, curs
 	r.called = true
 	r.submissionID, r.limit, r.cursor = id, limit, cursor
 	return r.page, r.err
+}
+
+// wakingOnlyToolRuntime models an older optional tool-history implementation.
+// It must not be used by the no-wake API path, even though Ready is available.
+type wakingOnlyToolRuntime struct {
+	actor.Runtime
+	actor.ToolCallRuntime
+}
+
+func newWakingOnlyToolRuntime(runtime *fakeToolRuntime) wakingOnlyToolRuntime {
+	return wakingOnlyToolRuntime{Runtime: runtime, ToolCallRuntime: runtime}
 }
 
 // plainToolRuntime is a valid actor.Runtime without the optional tool-history
@@ -191,13 +273,19 @@ func TestRequestToolsSuccessPassthrough(t *testing.T) {
 	}}
 	server := newToolServer(t, fakeToolStore{request: request}, fakeToolResolver{runtime: runtime}, nil, "")
 
-	res := doToolRequest(t, server, request, "?limit=1&cursor=in-cursor", bearerTenant)
+	wrapped, err := encodeToolCursor(toolCursor{Source: toolCursorLive, Runtime: "in-cursor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := doToolRequest(t, server, request, "?limit=1&cursor="+url.QueryEscape(wrapped), bearerTenant)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	var body struct {
 		Tools      []actor.ToolCallRecord `json:"tools"`
 		NextCursor *string                `json:"nextCursor"`
+		Source     string                 `json:"source"`
+		Truncated  bool                   `json:"truncated"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		t.Fatal(err)
@@ -211,11 +299,24 @@ func TestRequestToolsSuccessPassthrough(t *testing.T) {
 	if string(body.Tools[0].Output) != `[{"type":"text","text":"contents"}]` {
 		t.Fatalf("output not forwarded verbatim: %s", body.Tools[0].Output)
 	}
-	if body.NextCursor == nil || *body.NextCursor != next {
-		t.Fatalf("nextCursor = %v, want %q", body.NextCursor, next)
+	if body.NextCursor == nil {
+		t.Fatal("nextCursor = nil, want wrapped runtime cursor")
+	}
+	pageCursor, err := decodeToolCursor(*body.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pageCursor.Source != toolCursorLive || pageCursor.Runtime != next {
+		t.Fatalf("nextCursor = %#v, want live runtime cursor %q", pageCursor, next)
+	}
+	if body.Source != toolCursorLive || body.Truncated {
+		t.Fatalf("source=%q truncated=%v, want live and not truncated", body.Source, body.Truncated)
 	}
 	if !runtime.called || runtime.submissionID != 41 || runtime.limit != 1 || runtime.cursor != "in-cursor" {
 		t.Fatalf("runtime call = called:%v id:%d limit:%d cursor:%q", runtime.called, runtime.submissionID, runtime.limit, runtime.cursor)
+	}
+	if runtime.readyCalls != 0 || runtime.noWakeCalls != 1 {
+		t.Fatalf("readiness calls = waking:%d non-waking:%d", runtime.readyCalls, runtime.noWakeCalls)
 	}
 }
 
@@ -284,7 +385,7 @@ func TestRequestToolsNotDispatched(t *testing.T) {
 		t.Fatalf("status = %d, want 200", res.StatusCode)
 	}
 	raw, _ := readAll(t, res)
-	if raw != `{"nextCursor":null,"tools":[]}` {
+	if raw != `{"tools":[],"nextCursor":null,"source":"live","truncated":false}` {
 		t.Fatalf("body = %s", raw)
 	}
 }
@@ -298,6 +399,7 @@ func TestRequestToolsUnavailable(t *testing.T) {
 		{"resolve_error", fakeToolResolver{err: errors.New("route failed")}},
 		{"ready_error", fakeToolResolver{runtime: &fakeToolRuntime{readyErr: errors.New("not ready")}}},
 		{"runtime_without_tools", fakeToolResolver{runtime: plainToolRuntime{}}},
+		{"runtime_without_non_waking_ready", fakeToolResolver{runtime: newWakingOnlyToolRuntime(&fakeToolRuntime{})}},
 		{"runtime_not_found", fakeToolResolver{runtime: &fakeToolRuntime{err: actor.ErrToolHistoryNotFound}}},
 		{"runtime_transport_error", fakeToolResolver{runtime: &fakeToolRuntime{err: errors.New("connection refused")}}},
 	}
@@ -342,7 +444,7 @@ func TestRequestToolsEmptyRuntimePageIsArray(t *testing.T) {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	raw, _ := readAll(t, res)
-	if raw != `{"nextCursor":null,"tools":[]}` {
+	if raw != `{"tools":[],"nextCursor":null,"source":"live","truncated":false}` {
 		t.Fatalf("body = %s", raw)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -305,40 +306,42 @@ func (s *Store) SettleQueuedCancellations(ctx context.Context, limit int) ([]dom
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancelled"}`)
 	settled := make([]domain.SettledCancellation, 0, limit)
 	for len(settled) < limit {
-		item, done, err := s.settleOneQueuedCancellation(ctx, result)
+		item, quotaCharged, done, err := s.settleOneQueuedCancellation(ctx, result)
 		if err != nil {
 			return nil, err
 		}
 		if !done {
 			break
 		}
+		metrics.AddTenantTokensUsed(quotaCharged)
 		settled = append(settled, item)
 	}
 	return settled, nil
 }
 
-func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.RawMessage) (domain.SettledCancellation, bool, error) {
+func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.RawMessage) (domain.SettledCancellation, int64, bool, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return domain.SettledCancellation{}, false, fmt.Errorf("begin queued cancellation transaction: %w", err)
+		return domain.SettledCancellation{}, 0, false, fmt.Errorf("begin queued cancellation transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
 	rows, err := q.DueQueuedCancellations(ctx, 1)
 	if err != nil {
-		return domain.SettledCancellation{}, false, fmt.Errorf("list queued cancellations: %w", err)
+		return domain.SettledCancellation{}, 0, false, fmt.Errorf("list queued cancellations: %w", err)
 	}
 	if len(rows) == 0 {
-		return domain.SettledCancellation{}, false, nil
+		return domain.SettledCancellation{}, 0, false, nil
 	}
 	row := rows[0]
-	if err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
+	quotaCharged, err := s.settleRequestTx(ctx, q, domain.SettleRequestInput{
 		ID: row.ID, Status: "failed", Result: result, LastError: "request cancelled",
-	}, nil, false); err != nil {
-		return domain.SettledCancellation{}, false, fmt.Errorf("settle queued cancelled request %s: %w", row.ID, err)
+	}, nil, false)
+	if err != nil {
+		return domain.SettledCancellation{}, 0, false, fmt.Errorf("settle queued cancelled request %s: %w", row.ID, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return domain.SettledCancellation{}, false, fmt.Errorf("commit queued cancellation %s: %w", row.ID, err)
+		return domain.SettledCancellation{}, 0, false, fmt.Errorf("commit queued cancellation %s: %w", row.ID, err)
 	}
 	item := domain.SettledCancellation{ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID}
 	if row.ActorSubmissionID.Valid {
@@ -349,7 +352,7 @@ func (s *Store) settleOneQueuedCancellation(ctx context.Context, result json.Raw
 		value := row.CancelReason.String
 		item.CancelReason = &value
 	}
-	return item, true, nil
+	return item, quotaCharged, true, nil
 }
 
 // ClaimCancelCandidates claims admitted requests with cancel intent that are
@@ -452,11 +455,13 @@ func (s *Store) SettleCancelUnconfirmed(ctx context.Context, id uuid.UUID, claim
 	}
 	result := json.RawMessage(`{"status":"actor_failed","reason":"cancel_unconfirmed"}`)
 	input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
-	if err := s.settleRequestTx(ctx, q, input, nil, false); err != nil {
+	quotaCharged, err := s.settleRequestTx(ctx, q, input, nil, false)
+	if err != nil {
 		return false, fmt.Errorf("settle cancel unconfirmed %s: %w", id, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("commit cancel unconfirmed %s: %w", id, err)
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return true, nil
 }

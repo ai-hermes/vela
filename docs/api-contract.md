@@ -130,7 +130,8 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
-| `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt and not yet delivered to the child runtime (runtime protocol has no child-input artifacts channel and `GET /submissions/:id` does not expose artifacts). |
+| `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt or delivered to the child runtime. These input refs are distinct from `producedArtifacts`. |
+| `producedArtifacts` | array | **New (additive, D3c/D3d).** Imported outputs in runtime publication order, each `{artifact, ref}` with a control-plane `vela-artifact://` ref. Present on `GET /v1/requests/:id` when non-empty; deleting/deleted rows are excluded. Terminal SSE `event: request` frames and `request.completed` callback payloads carry the settlement-time snapshot, which stays stable after later artifact deletion or expiry. |
 | `callbackUrl` | string | **New (additive, batch 5.2a).** Echo of the registered callback endpoint URL linked at admission. Present on submit, detail, list items, and SSE request frames when set; omitted otherwise. Child requests never inherit it; it never contains a signing secret. |
 | `harvest` | object | **New (additive).** Terminal-only per-step harvest outcome, for example `{"toolCalls":"complete","artifacts":"none"}`. Present on `GET /v1/requests/:id` and SSE request frames after the request is settled. Harvest failure never changes the terminal status. |
 | `createdAt` / `updatedAt` | timestamp | |
@@ -152,16 +153,18 @@ reserved allocation (`budgetTokens`) and inherited `budgetDeadlineAt`. The
 parent request reports `waiting:true` and its `pendingInputs[]` item carries
 `childRequestId` until the child settles and the control plane injects the
 child answer/error back into the parent runtime (`result` includes `output`,
-optional `usage` and sanitized `artifacts` (currently `artifacts` is always omitted
-because the frozen runtime `GET` does not expose artifacts per decision L; invalid/oversized artifact entries
-are dropped rather than failing settlement)). Alias/cycle/depth/fanout/budget
+optional `usage` and `artifacts`, where `artifacts` contains only control-plane
+refs of the child request's successfully imported outputs in publication order.
+Raw runtime result artifacts are never forwarded). Alias/cycle/depth/fanout/budget
 validation failures resolve that same wait as an error using only `forbidden`,
-`cycle`, `depth_exceeded` and `budget_exceeded` (malformed arguments and
+`cycle`, `depth_exceeded`, `budget_exceeded` and `quota_exceeded` (malformed arguments and
 invalid aliases/active revisions map to `forbidden`). Disabled/deleted target
 Agents, missing bindings and unprovisioned dedicated aggregates leave the
 `subagent_call` wait open (without a child) so its deadline applies and later
 observations retry dispatch; they are never mapped to permanent `forbidden`
-responses. Normalized `call_agent` `artifacts` are stored on the
+responses. Tenant quota rejection resolves the wait immediately with
+`quota_exceeded` after the target is resolved and before call-tree budget
+reservation; it creates no child request and is not retried. Normalized `call_agent` `artifacts` are stored on the
 child request and exposed via the additive `artifacts` field; they are not
 injected into the child prompt, and the runtime protocol currently has no
 channel to deliver them to the child Actor. These are not new tenant API
@@ -226,6 +229,32 @@ Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
+
+### New: tenant request quotas (batch D1b)
+
+Before creating a new request on either the shared or dedicated path, the
+control plane checks the tenant's effective `concurrent`, `rpm`, and
+`daily_tokens` limits in that order. A natural-key replay returns the existing
+request without consuming quota, including when new submissions are rejected.
+The replay lookup is repeated after the tenant admission lock is acquired so a
+concurrent idempotent submission cannot be rejected by quota.
+
+Quota rejection creates no request and returns:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 5
+Content-Type: application/json
+
+{"error":"quota exceeded","quota":"concurrent"}
+```
+
+`quota` is `concurrent`, `rpm`, or `daily_tokens`. `Retry-After` is a whole
+number of seconds. It is fixed at `5` for concurrency, the ceiling of the time
+until the oldest request leaves the 60-second RPM window for RPM, and the
+ceiling of the time until the next UTC midnight for daily tokens. Quota
+dimensions with an effective value of `0` are unlimited. See
+`docs/tenant-quotas.md` §4.1 for the usage definitions.
 
 For a `dedicated` Agent, the first request for an `aggregateId` provisions its
 Actor synchronously. If provisioning is unavailable (timeout, capacity,
@@ -303,25 +332,64 @@ GET /v1/requests/:id/tools?limit=<n>&cursor=<opaque>
 ```
 
 ```json
-{ "tools": [ /* ToolCallRecord, in runtime order */ ], "nextCursor": "<opaque>" }
+{
+  "tools": [ /* ToolCallRecord, in runtime order */ ],
+  "nextCursor": "<opaque>",
+  "source": "live",
+  "truncated": false
+}
 ```
 
 Additive, tenant-authenticated (`Authorization: Bearer <tenant key>` or the
 `vela_tenant_session` cookie; the admin token and admin session are rejected
-with `401`). The control plane proxies Runtime Protocol v1
-`GET /submissions/:id/tools` for the request's pinned Actor.
+with `401`). The control plane never wakes a suspended Actor to serve this
+endpoint. It reads a control-plane snapshot when one is authoritative and
+proxies Runtime Protocol v1 `GET /submissions/:id/tools` only while the
+request is live.
 
 - `limit` is `1..200`, default `50`. Invalid `limit` returns
   `400 {"error":"invalid limit"}`.
-- `cursor` is opaque and forwarded to the runtime unchanged; clients must not
-  parse or construct it. `nextCursor` is returned unchanged and is `null` on
+- `cursor` is opaque; clients must not parse or construct it. The control
+  plane encodes the page source (`live` or `snapshot`) and, for snapshots, the
+  snapshot generation and next ordinal. A cursor issued for another source or
+  an older snapshot generation, or a suspend snapshot from an earlier suspend
+  claim returns `400 {"error":"invalid cursor"}`; the client restarts from the
+  first page. Snapshot pagination is stable within
+  one generation (no repeated or skipped records). `nextCursor` is `null` on
   the last page.
 - Unknown or cross-tenant request returns `404 {"error":"request not found"}`.
 - A request that has not been dispatched yet (no `actorSubmissionId`) returns
-  `200 {"tools":[],"nextCursor":null}`: there is nothing to ask the Actor.
-- If the Actor is unavailable, not ready, does not implement tool history, or
-  the runtime reports it no longer knows the submission (lost/rebuilt/retired),
-  the response is `503 {"error":"tool history is unavailable"}` — never `500`.
+  `200 {"tools":[],"nextCursor":null,"source":"live","truncated":false}`:
+  there is nothing to ask the Actor.
+- A terminal request (`completed` / `failed`) is served from its `final`
+  snapshot. If no final snapshot exists, including requests that terminalized
+  before snapshots were introduced or whose final capture was unavailable, the
+  response is `503 {"error":"tool history is unavailable"}`. This path never
+  wakes the Actor.
+- A non-terminal dedicated request whose aggregate is `suspending` or
+  `suspended` is served from its `suspend` snapshot when that snapshot is
+  `ok` and was captured during or after the aggregate's most recent successful
+  suspend claim. An older snapshot, a stale snapshot, or a missing suspend
+  snapshot returns the same `503` on a fresh read; the Actor is not resumed.
+  The claim timestamp and snapshot are read together, so this fence also holds
+  when the newer capture and stale-marker writes both fail. A cursor from an
+  older cycle returns `400`. `final` snapshots are not affected by later
+  suspend claims.
+- A non-terminal request on an active aggregate (or any shared Agent) is
+  proxied to the live runtime. Readiness uses the non-waking authenticated
+  health observation and preserves pinned Actor identity and harness checks.
+  Every pinned health response must include complete matching Actor identity.
+  An older runtime that omits it returns `503` for live history, while snapshot
+  reads remain available.
+  Before a dedicated live read, the control plane refreshes aggregate activity
+  to invalidate any older suspend candidate. If suspension still wins that
+  race, no runtime request is sent and the suspend snapshot or `503` path above
+  applies; a live cursor from before that transition returns `400`. The
+  control plane never calls `ResumeAggregate` on this endpoint. A request whose
+  harvest is pending follows these same aggregate-state rules.
+- If the live Actor is unavailable, not ready, does not implement tool history,
+  or reports it no longer knows the submission (lost/rebuilt/retired), the
+  response is `503 {"error":"tool history is unavailable"}` — never `500`.
   The runtime's `404` is one such case: from the tenant's point of view the
   request exists, only its history is unreachable.
 - If the Actor reports a `/capabilities.harness` different from the Agent's
@@ -334,7 +402,9 @@ with `401`). The control plane proxies Runtime Protocol v1
   `endedAt`, `durationMs`, `truncated`, `originalBytes`, `adapter`. Which
   optional fields are present is decided by the runtime capabilities; the
   control plane does not interpret them.
-- This endpoint reads no control-plane table and adds no migration.
+- `source` is `snapshot` for snapshot pages and `live` for live or empty
+  pages. `truncated` is `true` when the snapshot stopped at
+  `CONTROL_TOOL_SNAPSHOT_MAX_RECORDS` or `CONTROL_TOOL_SNAPSHOT_MAX_BYTES`.
 
 ### New: request cancel (Runtime Protocol v2 §3)
 
@@ -661,17 +731,16 @@ Additive tenant-scoped artifact API (full protocol, token scheme, storage,
 security and configuration: `docs/artifacts.md`). Tenant bearer key or
 `vela_tenant_session` cookie (admin token/admin session rejected with `401`);
 cookie writes (`POST`/`DELETE`) require `X-CSRF-Token`. Artifacts are scoped to
-the tenant only (no `agentId` binding) and are not automatically attached to
-requests. Runtime Protocol v2 §7.2 decision L remains in force for the runtime
-wire: presigned artifact endpoints are available in the control plane now, but
-runtime `GET /submissions/:id` still does not expose `artifacts` and producers
-do not declare `features.artifacts`.
+the tenant only (no `agentId` binding). Tenant uploads have `source="upload"`.
+D3c harvest imports have `source="agent"` and an optional `requestId` link.
+D3a/D3b own runtime publication and content; D3c does not change runtime wire
+semantics or runtime-private file retention.
 
 | Method / path | Auth | Behavior |
 | --- | --- | --- |
 | `POST /v1/artifacts` | tenant bearer/cookie + CSRF | Create pending artifact + `{artifact, ref}` + presigned upload URL (`201`) |
-| `GET /v1/artifacts?limit=&cursor=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`) |
-| `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted) |
+| `GET /v1/artifacts?limit=&cursor=&source=&requestId=` | tenant bearer/cookie | List non-deleted artifacts (`{"items":[{"artifact":...,"ref":...}],"nextCursor":...}`); optional `source=agent\|upload` and `requestId=<uuid>` filters; Agent imports whose `expiresAt` has passed are excluded before maintenance; invalid values `400 invalid query` |
+| `GET /v1/artifacts/:id` | tenant bearer/cookie | `{artifact, ref}` metadata (`404` unknown/cross-tenant/deleting/deleted; `410` for an Agent import past its TTL, including after TTL cleanup) |
 | `DELETE /v1/artifacts/:id` | tenant bearer/cookie + CSRF | `deleting` state + object removal + finalize `deleted` (`204`, idempotent) |
 | `GET /v1/artifacts/:id/download-url` | tenant bearer/cookie | Issue presigned download URL (`200`) |
 | `PUT /v1/artifacts/upload/:token` | HMAC token | Presigned upload (one-shot, bounded, digest/size verified), returns `{artifact, ref}` |
@@ -693,8 +762,13 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   `name`/`mediaType`/`size`/`digest`, `uri`
   (`vela-artifact://artifacts/<escaped-tenant>/<id>`, stable, no token or
   storage path), `state` (`pending|uploaded|expired|deleting|deleted`),
-  `createdAt`, `updatedAt`, `uploadExpiresAt`, optional
-  `uploadedAt`/`deletedAt`.
+  `source` (`upload|agent`), `createdAt`, `updatedAt`, `uploadExpiresAt`,
+  optional `requestId`/`expiresAt` for Agent imports and optional
+  `uploadedAt`/`deletedAt`. `expiresAt` is absent when Agent import TTL is
+  disabled.
+- Agent imports may contain zero bytes. They must carry the verified empty
+  SHA-256 digest and remain readable through metadata and download endpoints.
+  This does not change the nonempty rule for tenant upload intents or uploads.
 - `ref` contains **only** the Runtime Protocol v2 §7.2 ArtifactRef fields:
   `{uri, mediaType?, name?, size?, digest?}` (one serialized item ≤2 KiB).
   Clients must pass `ref` (not the full `artifact` object, whose extra fields
@@ -713,13 +787,23 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   `deleted`; if object deletion fails the row stays `deleting` and
   startup/periodic maintenance retries it. Upload commit failures compensate by
   deleting the finalized object (or recover the `uploaded` row on an ambiguous
-  commit error), so no orphaned bytes remain. Reads/lists hide
+  commit error). Ordinary failures leave no untracked blob. The process-crash
+  window in the upload rules still applies. Reads/lists hide
   `deleting`/`deleted`; deleted metadata rows are retained.
+- Agent imports expire after `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`; zero
+  disables expiry). Metadata and download endpoints return `410` once the
+  control-plane deadline passes, including after bounded maintenance has moved
+  the row to `deleting` or `deleted`. A tenant `DELETE` completed before the TTL
+  keeps the deleted-row `404` semantics. Live request detail and Agent artifact
+  lists exclude already-expired rows before maintenance transitions them.
+  Bounded maintenance reuses the existing `deleting` retry path and never
+  deletes runtime-private files.
 - Expiry uses one injected service clock threaded through signing, service
   checks and store writes. Reads do not run tenant-wide UPDATEs: `GET`/download
-  lazily expire only the specific due artifact, list expires only due rows on
-  its page, and bounded periodic maintenance sweeps pending expiry and cleans
-  stale `.tmp-*` staging files (age threshold, root containment).
+  lazily expire only the specific due artifact, list expires only due pending
+  rows on its page, and bounded periodic maintenance sweeps pending and due
+  Agent-import expiry and cleans stale `.tmp-*` staging files (age threshold,
+  root containment).
 - Presigned URLs are control-plane-origin-relative and authenticated by an
   HMAC-SHA256 token (`op` `put`/`get`, tenant, artifact UUID, expiry, key
   version) rather than tenant bearer/cookie/CSRF. Tokens are shared-key
@@ -732,7 +816,8 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
 - Upload: bounded by `CONTROL_ARTIFACT_MAX_BYTES` (`413` oversize), empty → `400`,
   declared size/digest mismatch → `400`, already uploaded/replay → `409`,
   expired → `410`; atomic temp-file staging + finalize; one-shot; failed commit
-  compensates by deleting the finalized object and allows retry (no orphan).
+  compensates by deleting the finalized object and allows retry. A process crash
+  between finalize and commit or compensation has a documented orphan-blob window.
 - Download: sanitized allow-listed `Content-Type` (active types such as
   `text/html`/`image/svg+xml` fall back to `application/octet-stream`),
   `Content-Length`, safe `Content-Disposition: attachment`,
@@ -740,17 +825,24 @@ Create body is strict JSON (unknown fields `400`); all fields optional:
   not supported; `HEAD` same headers without body.
 - Signing key `CONTROL_ARTIFACT_SIGNING_KEY` is optional: absent → API starts
   but all `/v1/artifacts*` endpoints return `503`; malformed configured key
-  fails startup. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
+  fails startup. Reconciler Agent import and artifact maintenance do not require
+  this signing key. Rotation via `CONTROL_ARTIFACT_SIGNING_KEY_VERSION` /
   `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS` (plus optional
   `CONTROL_ARTIFACT_SIGNING_KEY_PREVIOUS_VERSION`, default `current-1`, must be
   positive and less than current); URL TTL via `CONTROL_ARTIFACT_URL_TTL`
   (default `15m`); storage root via `CONTROL_ARTIFACT_DIR` (default
   `/var/lib/vela/artifacts`).
-- `FileStore` is local disk: multiple API replicas require a shared volume
-  (e.g. ReadWriteMany PVC) mounted at the same `CONTROL_ARTIFACT_DIR` on every
-  replica; separate per-replica local dirs are unsafe because deletion on one
-  replica cannot see/remove bytes on another and treats a missing local file as
-  success, leaving untracked files.
+- Agent-import retention uses `CONTROL_AGENT_ARTIFACT_TTL` (default `720h`,
+  zero disables expiry). Imports validate declared size and SHA-256 while
+  streaming, fall back to safe metadata when name/mediaType is invalid, and
+  are idempotent per `(requestId, runtimeArtifactId)`.
+- `FileStore` is local disk. Every `api`, `reconciler`, and `all` process that
+  imports, serves, deletes, or maintains artifacts must mount the same shared
+  volume (e.g. ReadWriteMany PVC) at the same `CONTROL_ARTIFACT_DIR`. This
+  includes split API/reconciler deployments. Separate local directories are
+  unsafe because deletion on one process cannot see bytes on another and treats
+  a missing local file as success. A reconciler without a usable artifact store
+  logs one startup warning and continues with Agent imports unavailable.
 - Audit events `artifact.create|upload|download_url|download|delete` contain
   safe identifiers only (never tokens/URLs/storage keys/object bytes/names).
   Failed upload/download audit events keep verified token `tenant_id` and
@@ -767,6 +859,44 @@ GET /admin/v1/tenants/:tenantId/api-keys       → {"keys":[{"id","tenantId","cr
 
 Tenant and key counts are small, so these are unpaginated. A key's plaintext
 value is never returned after issuance.
+
+### New: tenant quotas (batch D1a)
+
+Per-tenant request and token quotas (full design in `docs/tenant-quotas.md`).
+Global defaults come from `CONTROL_TENANT_QUOTA_MAX_CONCURRENT` (`16`),
+`CONTROL_TENANT_QUOTA_RPM` (`60`), and `CONTROL_TENANT_QUOTA_DAILY_TOKENS`
+(`10000000`); `0` disables a dimension. Admin API (admin token or admin
+cookie; cookie writes require `X-CSRF-Token`):
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /admin/v1/tenants/:tenantId/quota` | `200 {"effective":TenantQuotaLimits,"overrides":TenantQuotaOverrides,"usage":TenantQuotaUsage}`; unknown tenant `404`. |
+| `PUT /admin/v1/tenants/:tenantId/quota` | Strict JSON partial update. `maxConcurrent`, `rpm`, and `dailyTokens` are each optional. A non-negative integer sets the override; `null` restores the global default; an omitted field is unchanged. `maxConcurrent`/`rpm` must fit a 32-bit integer and `dailyTokens` a 64-bit integer. Unknown fields, negative, fractional, or out-of-range values return `400`; unknown tenant `404`. Success returns `200` with the same shape as `GET` and audits `tenant_quota.update`. |
+
+`effective` is the per-tenant override resolved against the global defaults.
+`overrides` fields are `null` when unset. `usage` is a point-in-time snapshot:
+
+- `concurrent` counts requests with `status IN ('queued','admitted')`, excluding
+  waiting requests (`status='admitted' AND runtime_state='interrupted'`).
+- `rpm` counts requests created in the DB-clock window `[now()-60s, now())`.
+- `dailyTokens` and `day` come from the UTC natural-day token ledger.
+
+```json
+{
+  "effective": { "maxConcurrent": 16, "rpm": 60, "dailyTokens": 10000000 },
+  "overrides": { "maxConcurrent": null, "rpm": 120, "dailyTokens": null },
+  "usage": { "concurrent": 3, "rpm": 7, "dailyTokens": 1520033, "day": "2026-12-26" }
+}
+```
+
+Tenant read-only API:
+
+| Method / path | Behavior |
+| --- | --- |
+| `GET /v1/quota` | `200 {"effective":TenantQuotaLimits,"usage":TenantQuotaUsage}` for the authenticated tenant. Never includes `overrides`. |
+
+`GET /v1/quota` requires a tenant key or tenant session cookie. Both shapes
+use the same field names as the admin response.
 
 ### New: admin actor-binding lookup (batch 5.4b)
 
@@ -824,6 +954,14 @@ endpoint with an unavailable key returns `200 {"ok":false,"error":"secret_unavai
 `CONTROL_CALLBACK_ALLOWLIST` is a comma-separated host / host:port allowlist for
 internal callback destinations; metadata/NAT64/6to4-embedded forbidden
 addresses are always blocked.
+
+`request.completed` callback payloads carry the settlement-time
+`producedArtifacts` snapshot in `request.producedArtifacts`, using the same
+`{artifact, ref}` shape as the request object. `request.failed` and
+`request.waiting` keep their existing payload shape. An oversized payload drops
+optional `producedArtifacts` to stay within the 48 KiB encoding bound (the
+database column limit is 64 KiB); the durable snapshot remains available to
+terminal SSE replay.
 
 Tenant read-only API:
 
@@ -1186,7 +1324,8 @@ Migration 004 adds the `aggregate_id` column and these indexes.
 - Two event types share the stream:
   - `event: request`, `id: <updatedAt-unixnano>-<status>`, `data: <Request JSON>`
     (same object as the detail response, without `prompt`; includes `waiting`
-    and `pendingInputs`). Status/wait snapshots; wait open/resolved/accepted/
+    and `pendingInputs`; terminal frames also include the settlement-time
+    `producedArtifacts` snapshot). Status/wait snapshots; wait open/resolved/accepted/
     void/`lastRejection` changes bump `updatedAt` and emit a new frame. The
     terminal `completed` / `failed` frame is authoritative for `answer` and
     `failure`.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -389,11 +390,14 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
+	var quotaCharged int64
 	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
-		if _, err := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
-			failureResult("actor_replaced"), "aggregate actor replaced"); err != nil {
-			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", err)
+		_, charged, settleErr := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+			failureResult("actor_replaced"), "aggregate actor replaced")
+		if settleErr != nil {
+			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", settleErr)
 		}
+		quotaCharged = charged
 	}
 	if err := q.SetAggregateBindingActive(ctx, db.SetAggregateBindingActiveParams{
 		TenantID: binding.TenantID, AgentID: binding.AgentID, AggregateID: aggregateID,
@@ -405,6 +409,7 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, err
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return binding.ID, nil
 }
 
@@ -545,13 +550,14 @@ func (s *Store) FailBindingRequests(ctx context.Context, bindingID uuid.UUID, re
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
-	settled, err := s.settleBindingRequestsTx(ctx, q, bindingID, result, lastError)
+	settled, quotaCharged, err := s.settleBindingRequestsTx(ctx, q, bindingID, result, lastError)
 	if err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit fail binding requests: %w", err)
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return settled, nil
 }
 
@@ -669,11 +675,14 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	newGeneration := generation + 1
 	newName := domain.DedicatedActorNameForGeneration(
 		agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, newGeneration)
+	var quotaCharged int64
 	if row.ActiveBindingID.Valid {
-		if _, err := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
-			failureResult("aggregate_reset"), "aggregate reset"); err != nil {
-			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", err)
+		_, charged, settleErr := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
+			failureResult("aggregate_reset"), "aggregate reset")
+		if settleErr != nil {
+			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", settleErr)
 		}
+		quotaCharged = charged
 	}
 	updated, err := q.ResetAggregateBinding(ctx, db.ResetAggregateBindingParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
@@ -685,6 +694,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	if err := tx.Commit(ctx); err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return aggregateBindingRecordFromDB(updated), nil
 }
 
@@ -712,13 +722,15 @@ func (s *Store) MarkAggregateBindingLost(ctx context.Context, tenantID string, a
 	if rows == 0 {
 		return 0, nil
 	}
-	if _, err := s.settleBindingRequestsTx(ctx, q, bindingID,
-		failureResult(resultReason), message); err != nil {
-		return 0, fmt.Errorf("fail lost binding requests: %w", err)
+	_, quotaCharged, settleErr := s.settleBindingRequestsTx(ctx, q, bindingID,
+		failureResult(resultReason), message)
+	if settleErr != nil {
+		return 0, fmt.Errorf("fail lost binding requests: %w", settleErr)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return rows, nil
 }
 
