@@ -60,7 +60,9 @@ func TestReconcilerMetricsCountTerminalStates(t *testing.T) {
 	newTestReconciler(store, runtime).reconcileGroup(context.Background(), requests)
 	// Terminal transitions belong to the harvest worker: it settles the staged
 	// requests after every harvest step has run.
-	(&Harvester{Store: store}).once(context.Background())
+	harvester := &Harvester{Store: store}
+	harvester.once(context.Background())
+	harvester.once(context.Background())
 	if got := testutil.ToFloat64(m.RequestsTerminal.WithLabelValues("completed")); got != beforeCompleted+1 {
 		t.Fatalf("completed terminal counter = %v, want %v", got, beforeCompleted+1)
 	}

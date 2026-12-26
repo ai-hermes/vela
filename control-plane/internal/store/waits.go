@@ -356,8 +356,11 @@ func lockWaitRequestColumn(ctx context.Context, q *db.Queries, waitID uuid.UUID)
 }
 
 func (s *Store) unavailableHarvest() json.RawMessage {
-	result := make(map[string]string, len(s.harvestSteps))
-	for _, step := range s.harvestSteps {
+	s.harvestMu.RLock()
+	steps := append([]string(nil), s.harvestSteps...)
+	s.harvestMu.RUnlock()
+	result := make(map[string]string, len(steps))
+	for _, step := range steps {
 		result[step] = "unavailable"
 	}
 	harvest, err := json.Marshal(result)
