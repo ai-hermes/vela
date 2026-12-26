@@ -43,6 +43,7 @@ func startPhase2Pipeline(t *testing.T, env *phase2Env, withLifecycle bool) conte
 		Store: env.db, Resolver: env.resolver, Lifecycle: lifecycle,
 		Interval: 10 * time.Millisecond, Logger: env.logger,
 	}).Run(runCtx)
+	go (&worker.Harvester{Store: env.db, Resolver: env.resolver, Interval: 10 * time.Millisecond, Logger: env.logger}).Run(runCtx)
 	return stop
 }
 

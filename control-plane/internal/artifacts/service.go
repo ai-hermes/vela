@@ -26,6 +26,9 @@ const (
 	DefaultMaintenanceBatch          = 100
 	DefaultMaintenanceInterval       = time.Minute
 	DefaultStaleTempAge              = time.Hour
+	// DefaultAgentArtifactTTL keeps imported Agent output for 30 days
+	// (agent-artifacts.md §5.3). Zero disables expiry.
+	DefaultAgentArtifactTTL = 720 * time.Hour
 )
 
 var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -36,9 +39,14 @@ var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 type Store interface {
 	CreateArtifact(context.Context, domain.Artifact) (domain.Artifact, error)
 	GetArtifact(context.Context, string, uuid.UUID) (domain.Artifact, error)
-	ListArtifacts(context.Context, string, *time.Time, *uuid.UUID, int) ([]domain.Artifact, error)
+	ListArtifacts(context.Context, string, domain.ArtifactFilter, *time.Time, *uuid.UUID, int) ([]domain.Artifact, error)
 	ExpireArtifact(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, error)
 	ExpirePendingArtifacts(context.Context, time.Time, int) (int, error)
+	MarkDueAgentArtifactsDeleting(context.Context, time.Time, int) ([]domain.Artifact, error)
+	GetAgentArtifact(context.Context, uuid.UUID, string) (domain.Artifact, bool, error)
+	ListRequestArtifacts(context.Context, string, uuid.UUID) ([]domain.Artifact, error)
+	CreateAgentArtifact(context.Context, domain.Artifact, func() error) (domain.Artifact, error)
+	CompensateFailedAgentImport(context.Context, string, uuid.UUID, string, func() error) (bool, error)
 	CompleteArtifactUpload(context.Context, string, uuid.UUID, int64, string, time.Time, func() error) (domain.Artifact, error)
 	CompensateFailedUploadCommit(context.Context, string, uuid.UUID, string, func() error) (bool, error)
 	MarkArtifactDeleting(context.Context, string, uuid.UUID, time.Time) (domain.Artifact, bool, error)
@@ -57,6 +65,7 @@ type Service struct {
 	Logger           *slog.Logger
 	TempMaxAge       time.Duration
 	MaintenanceBatch int
+	AgentArtifactTTL time.Duration
 }
 
 // OperationError attaches verified token scope to an artifact operation error
@@ -197,28 +206,14 @@ func validateCreateInput(input CreateInput, maxBytes int64) (validatedCreateInpu
 	var out validatedCreateInput
 	if input.Name != nil {
 		value := *input.Name
-		if !utf8.ValidString(value) || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 255 {
+		if !validArtifactName(value) {
 			return out, &InputError{Message: "invalid name"}
-		}
-		for _, r := range value {
-			if r < 0x20 || r == 0x7f {
-				return out, &InputError{Message: "invalid name"}
-			}
 		}
 		out.Name = value
 	}
 	if input.MediaType != nil {
 		value := *input.MediaType
-		if value == "" || len(value) > 255 || strings.TrimSpace(value) != value {
-			return out, &InputError{Message: "invalid mediaType"}
-		}
-		for i := 0; i < len(value); i++ {
-			if value[i] < 0x20 || value[i] > 0x7e {
-				return out, &InputError{Message: "invalid mediaType"}
-			}
-		}
-		slash := strings.IndexByte(value, '/')
-		if slash <= 0 || slash == len(value)-1 {
+		if !validArtifactMediaType(value) {
 			return out, &InputError{Message: "invalid mediaType"}
 		}
 		out.MediaType = value
@@ -238,6 +233,31 @@ func validateCreateInput(input CreateInput, maxBytes int64) (validatedCreateInpu
 		out.Digest = value
 	}
 	return out, nil
+}
+
+func validArtifactName(value string) bool {
+	if !utf8.ValidString(value) || strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 255 {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validArtifactMediaType(value string) bool {
+	if value == "" || len(value) > 255 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] > 0x7e {
+			return false
+		}
+	}
+	slash := strings.IndexByte(value, '/')
+	return slash > 0 && slash < len(value)-1
 }
 
 // CreateUploadIntent persists a pending artifact and signs a short-lived PUT
@@ -272,6 +292,177 @@ func (s *Service) CreateUploadIntent(ctx context.Context, tenantID, createdBy st
 		return ArtifactIntent{}, err
 	}
 	return ArtifactIntent{Artifact: created, URL: "/v1/artifacts/upload/" + token, ExpiresAt: expiresAt}, nil
+}
+
+var agentArtifactIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// AgentArtifactImportInput is one runtime-published artifact streamed into the
+// control-plane blob store during request harvest. Content is read once and
+// must match the declared size and digest.
+type AgentArtifactImportInput struct {
+	TenantID          string
+	RequestID         uuid.UUID
+	RuntimeArtifactID string
+	Name              string
+	MediaType         string
+	Size              int64
+	Digest            string
+	Content           io.Reader
+}
+
+// ImportAvailable reports whether agent imports have both metadata and blob
+// storage. Signing keys are not required for the internal import path.
+func (s *Service) ImportAvailable() bool {
+	return s != nil && s.Store != nil && s.Blobs != nil
+}
+
+func (s *Service) agentArtifactTTL() time.Duration {
+	// Zero explicitly disables expiry (agent-artifacts.md §5.3). Production
+	// wiring sets the configured default, DefaultAgentArtifactTTL.
+	if s == nil {
+		return DefaultAgentArtifactTTL
+	}
+	return s.AgentArtifactTTL
+}
+
+// AgentArtifactImported reports whether a request/runtime pair already has an
+// import row. Any state counts, so a retry never resurrects a deleted artifact.
+func (s *Service) AgentArtifactImported(ctx context.Context, requestID uuid.UUID, runtimeArtifactID string) (bool, error) {
+	if s == nil || s.Store == nil {
+		return false, ErrStorageUnavailable
+	}
+	_, imported, err := s.Store.GetAgentArtifact(ctx, requestID, runtimeArtifactID)
+	return imported, err
+}
+
+// ListRequestArtifacts returns one request's agent imports. Ordering by the
+// terminal runtime result is applied by the API presenter, because the
+// artifact rows themselves do not carry a publication ordinal.
+func (s *Service) ListRequestArtifacts(ctx context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	if s == nil || s.Store == nil {
+		return nil, ErrStorageUnavailable
+	}
+	return s.Store.ListRequestArtifacts(ctx, tenantID, requestID)
+}
+
+func boundAgentArtifactRef(artifact domain.Artifact) (domain.Artifact, error) {
+	if err := ValidateArtifactRef(RefFor(artifact)); err == nil {
+		return artifact, nil
+	}
+	artifact.Name = ""
+	if err := ValidateArtifactRef(RefFor(artifact)); err == nil {
+		return artifact, nil
+	}
+	artifact.MediaType = ""
+	if err := ValidateArtifactRef(RefFor(artifact)); err != nil {
+		return domain.Artifact{}, err
+	}
+	return artifact, nil
+}
+
+// ImportAgentArtifact stages the streamed bytes, verifies the declared size and
+// digest, then inserts the uploaded agent row and finalizes the blob in one
+// transaction. A retry or concurrent import of the same request/runtime pair
+// aborts its staged blob and returns the existing row.
+func (s *Service) ImportAgentArtifact(ctx context.Context, input AgentArtifactImportInput) (domain.Artifact, error) {
+	if !s.ImportAvailable() {
+		return domain.Artifact{}, ErrStorageUnavailable
+	}
+	if !agentArtifactIDPattern.MatchString(input.RuntimeArtifactID) {
+		return domain.Artifact{}, &InputError{Message: "invalid runtime artifact id"}
+	}
+	if input.Size < 0 || input.Size > s.maxBytes() {
+		return domain.Artifact{}, &InputError{Message: "invalid artifact size"}
+	}
+	if !sha256DigestPattern.MatchString(input.Digest) {
+		return domain.Artifact{}, &InputError{Message: "invalid artifact digest"}
+	}
+	name := input.Name
+	if !validArtifactName(name) {
+		name = ""
+	}
+	mediaType := input.MediaType
+	if !validArtifactMediaType(mediaType) {
+		mediaType = ""
+	}
+	now := s.now()
+	id := uuid.New()
+	storageKey := StorageKey(input.TenantID, id)
+	var staged StagedBlob
+	var err error
+	if input.Size == 0 {
+		emptyStager, ok := s.Blobs.(EmptyBlobStager)
+		if !ok {
+			return domain.Artifact{}, ErrStorageUnavailable
+		}
+		staged, err = emptyStager.StageEmpty(ctx, storageKey, input.Content)
+	} else {
+		staged, err = s.Blobs.Stage(ctx, storageKey, input.Content, input.Size)
+	}
+	if err != nil {
+		if errors.Is(err, ErrBlobNotEmpty) {
+			return domain.Artifact{}, domain.ErrArtifactSizeMismatch
+		}
+		if errors.Is(err, ErrBlobTooLarge) {
+			return domain.Artifact{}, domain.ErrArtifactSizeMismatch
+		}
+		if errors.Is(err, ErrBlobEmpty) {
+			return domain.Artifact{}, domain.ErrArtifactEmpty
+		}
+		return domain.Artifact{}, err
+	}
+	defer func() { _ = staged.Abort() }()
+	actualDigest := "sha256:" + staged.SHA256()
+	if staged.Size() != input.Size {
+		return domain.Artifact{}, domain.ErrArtifactSizeMismatch
+	}
+	if actualDigest != input.Digest {
+		return domain.Artifact{}, domain.ErrArtifactDigestMismatch
+	}
+	var expiresAt *time.Time
+	if ttl := s.agentArtifactTTL(); ttl > 0 {
+		deadline := now.Add(ttl).UTC()
+		expiresAt = &deadline
+	}
+	artifact := domain.Artifact{
+		ID: id, TenantID: input.TenantID, Name: name, MediaType: mediaType,
+		Size: &input.Size, Digest: actualDigest, URI: ArtifactURI(input.TenantID, id),
+		Source: "agent", State: domain.ArtifactStateUploaded, StorageKey: storageKey,
+		RequestID: &input.RequestID, RuntimeArtifactID: input.RuntimeArtifactID,
+		ExpiresAt: expiresAt, CreatedBy: "request:" + input.RequestID.String(),
+		CreatedAt: now, UpdatedAt: now, UploadExpiresAt: now, UploadedAt: &now,
+	}
+	artifact, err = boundAgentArtifactRef(artifact)
+	if err != nil {
+		return domain.Artifact{}, err
+	}
+	created, err := s.Store.CreateAgentArtifact(ctx, artifact, staged.Commit)
+	if err != nil {
+		if errors.Is(err, domain.ErrArtifactAlreadyImported) {
+			_ = staged.Abort()
+			existing, _, getErr := s.Store.GetAgentArtifact(ctx, input.RequestID, input.RuntimeArtifactID)
+			if getErr != nil {
+				return domain.Artifact{}, getErr
+			}
+			return existing, nil
+		}
+		// The blob may have reached its final path before the metadata commit
+		// failed. Remove it only when this artifact's row is absent.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_, cleanupErr := s.Store.CompensateFailedAgentImport(cleanupCtx, input.TenantID, id, storageKey, func() error {
+			if deleteErr := s.Blobs.Delete(cleanupCtx, storageKey); deleteErr != nil && !errors.Is(deleteErr, ErrBlobNotFound) {
+				return deleteErr
+			}
+			return nil
+		})
+		cancel()
+		if cleanupErr != nil && s.Logger != nil {
+			s.Logger.Warn("agent artifact import compensation failed",
+				"artifact_id", id.String(), "error", cleanupErr)
+		}
+		return domain.Artifact{}, err
+	}
+	return created, nil
 }
 
 // Upload validates the presigned token and streams the body to staged
@@ -417,7 +608,32 @@ func (s *Service) getWithExpiry(ctx context.Context, tenantID string, id uuid.UU
 		}
 		artifact = expired
 	}
+	// Agent imports are removed by maintenance, but reads must already answer
+	// 410 once their control-plane TTL has passed (agent-artifacts.md §6),
+	// including rows the TTL sweeper has already moved to deleting/deleted.
+	if agentArtifactExpired(artifact, now) {
+		return domain.Artifact{}, domain.ErrArtifactExpired
+	}
 	return artifact, nil
+}
+
+// agentArtifactExpired reports whether an Agent import has passed its
+// control-plane TTL. A tenant DELETE that completed before the TTL keeps the
+// deleted-row 404 semantics. TTL cleanup, and deletion requested at or after
+// the TTL, answer 410 because expiry is already authoritative.
+func agentArtifactExpired(artifact domain.Artifact, now time.Time) bool {
+	if artifact.Source != domain.ArtifactSourceAgent || artifact.ExpiresAt == nil ||
+		now.Before(*artifact.ExpiresAt) {
+		return false
+	}
+	switch artifact.State {
+	case domain.ArtifactStateDeleted:
+		return artifact.DeletedAt == nil || !artifact.DeletedAt.Before(*artifact.ExpiresAt)
+	case domain.ArtifactStateDeleting:
+		return !artifact.UpdatedAt.Before(*artifact.ExpiresAt)
+	default:
+		return true
+	}
 }
 
 // Get returns tenant-scoped artifact metadata. Deleted/deleting artifacts are
@@ -437,11 +653,11 @@ func (s *Service) Get(ctx context.Context, tenantID string, id uuid.UUID) (domai
 	return artifact, nil
 }
 
-func (s *Service) List(ctx context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+func (s *Service) List(ctx context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	if !s.Available() {
 		return nil, ErrSigningUnavailable
 	}
-	artifacts, err := s.Store.ListArtifacts(ctx, tenantID, cursorTime, cursorID, limit)
+	artifacts, err := s.Store.ListArtifacts(ctx, tenantID, filter, cursorTime, cursorID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -588,6 +804,30 @@ func (s *Service) SweepExpired(ctx context.Context, limit int) (int, error) {
 	return affected, nil
 }
 
+// SweepExpiredAgentArtifacts moves due agent imports to deleting and removes
+// their bytes through the existing delete/finalize path. A failed object
+// delete leaves the row deleting so ReconcileDeleting retries it.
+func (s *Service) SweepExpiredAgentArtifacts(ctx context.Context, limit int) (int, error) {
+	if s == nil || s.Store == nil || s.Blobs == nil {
+		return 0, nil
+	}
+	items, err := s.Store.MarkDueAgentArtifactsDeleting(ctx, s.now(), limit)
+	if err != nil {
+		return 0, fmt.Errorf("sweep expired agent artifacts: %w", err)
+	}
+	now := s.now()
+	deleted := 0
+	var errs []error
+	for _, artifact := range items {
+		if _, err := s.deleteBlobAndFinalize(ctx, artifact, now); err != nil {
+			errs = append(errs, fmt.Errorf("delete expired agent artifact %s: %w", artifact.ID, err))
+			continue
+		}
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
+}
+
 func (s *Service) ReconcileDeleting(ctx context.Context, limit int) error {
 	items, err := s.Store.ListDeletingArtifacts(ctx, limit)
 	if err != nil {
@@ -615,6 +855,9 @@ func (s *Service) Maintain(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	if _, err := s.SweepExpired(ctx, s.maintenanceBatch()); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := s.SweepExpiredAgentArtifacts(ctx, s.maintenanceBatch()); err != nil {
 		errs = append(errs, err)
 	}
 	if err := s.ReconcileDeleting(ctx, s.maintenanceBatch()); err != nil {

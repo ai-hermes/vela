@@ -41,6 +41,7 @@ type VelaAggregateBinding struct {
 	EgressTemplateHash pgtype.Text        `json:"egress_template_hash"`
 	SuspendedAt        pgtype.Timestamptz `json:"suspended_at"`
 	Generation         int32              `json:"generation"`
+	SuspendClaimedAt   pgtype.Timestamptz `json:"suspend_claimed_at"`
 }
 
 type VelaAgent struct {
@@ -120,6 +121,7 @@ type VelaAgentRequest struct {
 	Artifacts             []byte                  `json:"artifacts"`
 	CallbackEndpointID    uuid.NullUUID           `json:"callback_endpoint_id"`
 	CallbackURL           pgtype.Text             `json:"-"`
+	Harvest               []byte                  `json:"harvest"`
 }
 
 type VelaSubagentCallTree struct {
@@ -133,6 +135,22 @@ type VelaSubagentCallTree struct {
 	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type VelaRequestToolCall struct {
+	RequestID uuid.UUID `json:"request_id"`
+	Ord       int32     `json:"ord"`
+	Record    []byte    `json:"record"`
+}
+
+type VelaRequestToolSnapshot struct {
+	RequestID   uuid.UUID          `json:"request_id"`
+	Kind        string             `json:"kind"`
+	State       string             `json:"state"`
+	RecordCount int32              `json:"record_count"`
+	Truncated   bool               `json:"truncated"`
+	CapturedAt  pgtype.Timestamptz `json:"captured_at"`
+	Generation  pgtype.Int8        `json:"generation"`
 }
 
 type VelaRequestWait struct {
@@ -221,21 +239,25 @@ type VelaPolicyHook struct {
 }
 
 type VelaArtifact struct {
-	ID              uuid.UUID          `json:"id"`
-	TenantID        string             `json:"tenant_id"`
-	Name            pgtype.Text        `json:"name"`
-	MediaType       pgtype.Text        `json:"media_type"`
-	Size            pgtype.Int8        `json:"size"`
-	Digest          pgtype.Text        `json:"digest"`
-	Uri             string             `json:"uri"`
-	State           string             `json:"state"`
-	StorageKey      string             `json:"storage_key"`
-	CreatedBy       string             `json:"created_by"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	UploadExpiresAt pgtype.Timestamptz `json:"upload_expires_at"`
-	UploadedAt      pgtype.Timestamptz `json:"uploaded_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	ID                uuid.UUID          `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	Name              pgtype.Text        `json:"name"`
+	MediaType         pgtype.Text        `json:"media_type"`
+	Size              pgtype.Int8        `json:"size"`
+	Digest            pgtype.Text        `json:"digest"`
+	Uri               string             `json:"uri"`
+	State             string             `json:"state"`
+	StorageKey        string             `json:"storage_key"`
+	CreatedBy         string             `json:"created_by"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	UploadExpiresAt   pgtype.Timestamptz `json:"upload_expires_at"`
+	UploadedAt        pgtype.Timestamptz `json:"uploaded_at"`
+	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
+	Source            string             `json:"source"`
+	RequestID         uuid.NullUUID      `json:"request_id"`
+	RuntimeArtifactID pgtype.Text        `json:"runtime_artifact_id"`
+	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
 }
 
 type VelaOutbox struct {
