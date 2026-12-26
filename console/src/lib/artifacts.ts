@@ -1,3 +1,4 @@
+import { API_BASE } from '../api/client.ts';
 import type { ProducedArtifact } from '../api/types.ts';
 
 const DOWNLOAD_PATH_PREFIX = '/v1/artifacts/download/';
@@ -32,7 +33,7 @@ export function resolveArtifactDownloadURL(url: string): string {
   ) {
     throw new Error('artifact download URL is invalid');
   }
-  return `/api${url}`;
+  return `${API_BASE}${url}`;
 }
 
 export interface ArtifactDownloadAnchor {
@@ -52,25 +53,50 @@ function createDownloadAnchor(): ArtifactDownloadAnchor {
   return anchor;
 }
 
-/**
- * Download through a temporary same-origin anchor. The presigned path is
- * validated before any DOM action, and no browsing context is opened, so an
- * async intent lookup cannot lose user activation or expose an opener.
- */
-export function triggerArtifactDownload(
+function downloadFilename(disposition: string | null, fallback: string): string {
+  // The artifact endpoint sends an RFC 5987 UTF-8 name and a quoted ASCII fallback.
+  const encoded = disposition?.match(/;\s*filename\*=UTF-8''([^;]+)/i)?.[1];
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      // Use the ASCII filename if the extended value is malformed.
+    }
+  }
+  return disposition?.match(/;\s*filename="([^"]+)"/i)?.[1] || fallback || 'artifact';
+}
+
+/** Save only after the presigned GET and its body have both completed successfully. */
+export async function triggerArtifactDownload(
   url: string,
   filename: string,
   createAnchor: ArtifactDownloadAnchorFactory = createDownloadAnchor,
-): void {
-  const href = resolveArtifactDownloadURL(url);
-  const anchor = createAnchor();
-  anchor.href = href;
-  anchor.download = filename || 'artifact';
-  anchor.rel = 'noopener noreferrer';
+): Promise<void> {
+  const response = await fetch(resolveArtifactDownloadURL(url), { cache: 'no-store' });
+  if (!response.ok) {
+    const payload: unknown = await response.json().catch(() => null);
+    const message =
+      payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string'
+        ? payload.error
+        : '';
+    throw new Error(message ? `HTTP ${response.status}（${message}）` : `HTTP ${response.status}`);
+  }
+
+  const name = downloadFilename(response.headers.get('Content-Disposition'), filename);
+  const href = URL.createObjectURL(await response.blob());
   try {
-    anchor.click();
+    const anchor = createAnchor();
+    try {
+      anchor.href = href;
+      anchor.download = name;
+      anchor.rel = 'noopener noreferrer';
+      anchor.click();
+    } finally {
+      anchor.remove();
+    }
   } finally {
-    anchor.remove();
+    // Give the browser time to start reading the blob after the click.
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
   }
 }
 

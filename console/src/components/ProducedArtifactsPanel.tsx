@@ -23,7 +23,7 @@ export function ProducedArtifactsPanel({ artifacts }: { artifacts: ProducedArtif
     setDownloadError('');
     try {
       const intent = await getArtifactDownloadURL(item.artifact.id);
-      triggerArtifactDownload(intent.download.url, artifactDisplayName(item));
+      await triggerArtifactDownload(intent.download.url, artifactDisplayName(item));
     } catch (error) {
       setDownloadError(errorMessage(error));
     } finally {
