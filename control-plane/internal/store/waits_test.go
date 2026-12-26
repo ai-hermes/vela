@@ -154,3 +154,37 @@ func TestParentWaitResolutionInjectsImportedArtifacts(t *testing.T) {
 		t.Fatalf("failed child carried artifacts: %s", raw)
 	}
 }
+
+func TestParentWaitResolutionDropsOversizedImportedRefs(t *testing.T) {
+	request := db.GetRequestForWaitUpdateRow{}
+	produced := []domain.Artifact{
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/valid", Name: "valid.txt",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_valid",
+		},
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/oversized",
+			Name: strings.Repeat("a", domain.MaxArtifactRefBytes), MediaType: "text/plain",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_oversized",
+		},
+	}
+
+	kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
+		Status: "completed", Result: json.RawMessage(`{"status":"done","answer":"with refs"}`),
+	}, request, produced)
+	if err != nil || kind != "result" {
+		t.Fatalf("kind=%q err=%v", kind, err)
+	}
+	var payload struct {
+		Artifacts []domain.ArtifactRef `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Artifacts) != 1 || payload.Artifacts[0].URI != produced[0].URI {
+		t.Fatalf("oversized imported ref was not dropped: %s", raw)
+	}
+	if produced[1].Name == "" {
+		t.Fatal("settlement snapshot item was mutated")
+	}
+}
