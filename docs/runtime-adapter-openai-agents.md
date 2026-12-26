@@ -155,7 +155,11 @@ Artifact metadata 保存在 `<conversation>/artifacts/<submissionId>.json`，与
 
 `GET /submissions/:id` 始终返回 `artifacts[]`，但只包含当前 submission 的发布记录。子调用经 `/input kind:"result"` 注回的引用不聚合。
 共享 runtime envelope 与 standalone server 均提供 §7.2.3 content 路由，返回测得的 media type、size、digest 与 `nosniff`。
-`cleanupArtifacts(submissionId)` 是幂等的 adapter 生命周期 seam，先删 metadata 再删当前 submission 的私有文件。当前 runtime 没有 submission-record 删除调用方或 TTL，未新增 HTTP 删除路由；未来删除 submission record 前必须调用该 seam。
+`cleanupArtifacts(submissionId)` 幂等删除当前 submission 已发布记录的私有文件并保留 metadata；
+空目录会一并删除，意外/未发布文件不会被触碰。E1 自动保留期按终态 `updatedAt` 起算，默认 7 天，
+`VELA_ARTIFACT_RETENTION_DAYS=0` 禁用；启动与每小时清理均不调用控制面，也不删除 submission、
+RunState checkpoint、工具历史或 workspace 文件。已清理文件的 content 路由返回 `404`，`GET`
+继续返回原 `artifacts[]`。未新增 HTTP 删除路由。
 
 新增工具会改变 OpenAI Agents checkpoint 的工具集合。`publish_artifact` 不计入兼容用的 config digest payload，但恢复时仍完整比较 `toolNames`，因此旧 checkpoint 会按既有安全规则返回 `config_drift`，不会静默忽略工具集合变化。
 

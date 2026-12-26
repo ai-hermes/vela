@@ -8,6 +8,7 @@ the copy but before the metadata commit.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -151,6 +152,23 @@ class ArtifactStore:
             raise ArtifactStorageError("invalid_submission: submission id must be a positive integer")
         return self.root / str(submission_id)
 
+    def submission_ids(self) -> list[int]:
+        """Existing positive-integer submission directories, in numeric order."""
+
+        try:
+            with os.scandir(self.root) as iterator:
+                entries = list(iterator)
+        except FileNotFoundError:
+            return []
+        ids: list[int] = []
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if re.fullmatch(r"[1-9][0-9]*", entry.name) is None:
+                continue
+            ids.append(int(entry.name))
+        return sorted(ids)
+
     def publish(
         self,
         source_fd: int,
@@ -251,10 +269,17 @@ class ArtifactStore:
     def remove(self, submission_id: int, artifact_id: str) -> None:
         if ARTIFACT_ID_PATTERN.fullmatch(artifact_id) is None:
             return
+        directory = self._submission_dir(submission_id)
         try:
-            (self._submission_dir(submission_id) / artifact_id).unlink()
+            (directory / artifact_id).unlink()
         except FileNotFoundError:
             pass
+        # Remove only an empty directory. Unexpected/unpublished files keep it in place.
+        try:
+            directory.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
     def remove_temporary_files(self, submission_id: int) -> None:
         directory = self._submission_dir(submission_id)

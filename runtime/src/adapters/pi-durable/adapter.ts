@@ -19,6 +19,7 @@ import {
 } from "../../mcp.js";
 import { AgentRuntime, HttpError as RuntimeHttpError, type ProgressFeed } from "../../runtime.js";
 import { ArtifactStore } from "../../artifact-store.js";
+import { artifactRetentionDays } from "../../artifact-retention.js";
 import {
   AdapterBusyError,
   AdapterNotFoundError,
@@ -65,6 +66,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     this.harnessId = options.harnessId;
     const durablePending = parseDurablePending(env.VELA_DURABLE_PENDING);
     const mcpServers = parseMcpServersConfig(env);
+    const retentionDays = artifactRetentionDays(env);
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
       schema: schemaName(),
@@ -77,6 +79,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       // Timeout is only meaningful (and only validated) when MCP is configured.
       mcpTimeoutMs: mcpServers === undefined ? undefined : parseMcpTimeoutMs(env),
       event: (event) => console.log(JSON.stringify({ event })),
+      artifactRetentionDays: retentionDays,
     });
     if (durablePending) {
       this.input = async (submissionId, request) => {

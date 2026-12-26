@@ -11,6 +11,7 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,6 +31,7 @@ if HAVE_LANGGRAPH:
         sanitized_env,
     )
     from vela_langgraph_adapter.adapter import _Run, _safe_error_detail
+    from vela_langgraph_adapter.artifacts import ArtifactPublisher
     from vela_langgraph_adapter.checkpoint import (
         MAX_CHECKPOINTS_PER_THREAD,
         StateStoreCheckpointSaver,
@@ -268,6 +270,32 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY", env)
         for key in env:
             self.assertFalse(key.startswith("VELA_"))
+
+    def test_config_artifact_retention_days(self) -> None:
+        base = {
+            "VELA_LLM_BASE_URL": "http://127.0.0.1:1/v1",
+            "VELA_LLM_MODEL": "mock-model",
+        }
+        self.assertEqual(LangGraphConfig.from_env(base).artifact_retention_days, 7)
+        self.assertEqual(
+            LangGraphConfig.from_env(
+                {**base, "VELA_ARTIFACT_RETENTION_DAYS": "0"}
+            ).artifact_retention_days,
+            0,
+        )
+        self.assertEqual(
+            LangGraphConfig.from_env(
+                {**base, "VELA_ARTIFACT_RETENTION_DAYS": " 2 "}
+            ).artifact_retention_days,
+            2,
+        )
+        for raw in ("-1", "+7", "1e2", "0x10", "1.5", "١", "garbage"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                ValueError, "VELA_ARTIFACT_RETENTION_DAYS"
+            ):
+                LangGraphConfig.from_env(
+                    {**base, "VELA_ARTIFACT_RETENTION_DAYS": raw}
+                )
 
     def test_bash_timeout_normalization_and_fractional_floor(self) -> None:
         self.assertEqual(normalize_bash_timeout(None), 120)
@@ -955,13 +983,154 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             connection.close()
             reopened.cleanup_artifacts(admission.submissionId)
             reopened.cleanup_artifacts(admission.submissionId)
-            self.assertEqual(reopened.status(admission.submissionId).artifacts, [])
+            self.assertEqual(reopened.status(admission.submissionId).artifacts, done.artifacts)
             self.assertIsNone(reopened.artifact_content(admission.submissionId, artifact_id))
             self.assertFalse(private_file.exists())
         finally:
             if server is not None:
                 server.stop()
             reopened.close()
+
+    def test_artifact_retention_terminal_age_disabled_and_restart(self) -> None:
+        source = self.workspace / "retention.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("published", encoding="utf-8")
+        for days in ("7", "0"):
+            with self.subTest(days=days):
+                store = FileStateStore(self.state_dir / days)
+                artifact_dir = self.root / f".artifacts-{days}"
+                adapter = self.make_adapter(
+                    store=store,
+                    artifact_env={
+                        "VELA_ARTIFACT_DIR": str(artifact_dir),
+                        "VELA_ARTIFACT_RETENTION_DAYS": days,
+                    },
+                )
+                cases = ("done", "unanswered", "done", "running", "interrupted")
+                at = int(time.time() * 1000)
+                refs = {}
+                records = {}
+                try:
+                    for index, status in enumerate(cases, 1):
+                        result = adapter._artifact_publisher.publish(index, f"call-{index}", {"path": "retention.txt"})
+                        self.assertFalse(result.is_error, result.error)
+                        refs[index] = adapter._artifact_publisher.refs(index)
+                        record = {
+                            "submissionId": index, "status": status, "prompt": "test",
+                            "updatedAt": at if index == 3 else at - 8 * 86400000,
+                        }
+                        records[index] = record
+                        store.put("submissions", str(index), record)
+                        store.save_checkpoint(index, {"history": "keep"})
+                        store.put("tools", str(index), [{"callId": f"call-{index}"}])
+                    # Keep one expired submission non-empty to prove cleaning preserves unexpected files.
+                    (artifact_dir / "1" / "unpublished").write_bytes(b"keep")
+                    adapter.cleanup_expired_artifacts(at)
+                    adapter.cleanup_expired_artifacts(at)
+                    for index, status in enumerate(cases, 1):
+                        artifact_id = refs[index][0]["uri"].split(":")[-1]
+                        private_file = artifact_dir / str(index) / artifact_id
+                        content = adapter.artifact_content(index, artifact_id)
+                        try:
+                            self.assertEqual(content is None, days == "7" and index <= 2)
+                        finally:
+                            if content is not None:
+                                content.stream.close()
+                        current = adapter.status(index)
+                        self.assertIsNotNone(current)
+                        assert current is not None
+                        self.assertEqual(current.status, status)
+                        self.assertEqual(current.artifacts, refs[index])
+                        self.assertEqual(store.get("submissions", str(index)), records[index])
+                        self.assertEqual(store.load_checkpoint(index), {"history": "keep"})
+                        self.assertEqual(store.get("tools", str(index)), [{"callId": f"call-{index}"}])
+                        self.assertEqual(source.read_text(encoding="utf-8"), "published")
+                        if days == "7" and index == 2:
+                            self.assertFalse(private_file.parent.exists())
+                        elif days == "7" and index == 1:
+                            self.assertFalse(private_file.exists())
+                            self.assertEqual((private_file.parent / "unpublished").read_bytes(), b"keep")
+                    # Restore only terminal fixtures; active graph recovery is covered separately.
+                    for index in (4, 5):
+                        store.delete("submissions", str(index))
+                    adapter.close()
+                    adapter.open()
+                    for index in (1, 2, 3):
+                        artifact_id = refs[index][0]["uri"].split(":")[-1]
+                        current = adapter.status(index)
+                        self.assertIsNotNone(current)
+                        assert current is not None
+                        self.assertEqual(current.artifacts, refs[index])
+                        content = adapter.artifact_content(index, artifact_id)
+                        try:
+                            self.assertEqual(content is None, days == "7" and index <= 2)
+                        finally:
+                            if content is not None:
+                                content.stream.close()
+                        self.assertEqual(store.get("submissions", str(index)), records[index])
+                    self.assertEqual(
+                        (artifact_dir / "1" / "unpublished").read_bytes(),
+                        b"keep",
+                    )
+                finally:
+                    adapter.close()
+
+    def test_artifact_retention_scan_and_candidate_failures_are_isolated(self) -> None:
+        with patch.object(
+            ArtifactPublisher,
+            "candidate_submission_ids",
+            side_effect=OSError("scan failed"),
+        ):
+            adapter = self.make_adapter(
+                artifact_env={"VELA_ARTIFACT_RETENTION_DAYS": "7"}
+            )
+            try:
+                self.assertEqual(adapter.health().state, "ready")
+                adapter.cleanup_expired_artifacts()
+            finally:
+                adapter.close()
+
+        source = self.workspace / "candidate.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("published", encoding="utf-8")
+        adapter = self.make_adapter(artifact_env={"VELA_ARTIFACT_RETENTION_DAYS": "7"})
+        try:
+            at = int(time.time() * 1000)
+            refs = {}
+            for index in (1, 2):
+                result = adapter._artifact_publisher.publish(
+                    index, f"call-{index}", {"path": "candidate.txt"}
+                )
+                self.assertFalse(result.is_error, result.error)
+                refs[index] = adapter._artifact_publisher.refs(index)
+                adapter._store.put(
+                    "submissions",
+                    str(index),
+                    {
+                        "submissionId": index,
+                        "status": "done",
+                        "updatedAt": at - 8 * 86400000,
+                    },
+                )
+            original_load = adapter._load_submission_locked
+
+            def load(submission_id: int):
+                if submission_id == 1:
+                    raise OSError("lookup failed")
+                return original_load(submission_id)
+
+            with patch.object(adapter, "_load_submission_locked", side_effect=load):
+                adapter.cleanup_expired_artifacts(at)
+            first = adapter.artifact_content(1, refs[1][0]["uri"].split(":")[-1])
+            second = adapter.artifact_content(2, refs[2][0]["uri"].split(":")[-1])
+            try:
+                self.assertIsNotNone(first)
+                self.assertIsNone(second)
+            finally:
+                if first is not None:
+                    first.stream.close()
+        finally:
+            adapter.close()
 
     def test_publish_artifact_replay_and_duplicate_names(self) -> None:
         source = self.workspace / "same-name.txt"
@@ -999,8 +1168,9 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             self.assertFalse(duplicate.is_error, duplicate.error)
             self.assertNotEqual(duplicate.output, first.output)
             self.assertEqual(len(adapter._artifact_publisher.refs(77)), 2)
+            refs = adapter._artifact_publisher.refs(77)
             adapter.cleanup_artifacts(77)
-            self.assertEqual(adapter._artifact_publisher.refs(77), [])
+            self.assertEqual(adapter._artifact_publisher.refs(77), refs)
         finally:
             adapter.close()
 

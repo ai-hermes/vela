@@ -157,6 +157,8 @@ class LangGraphAdapter(HarnessAdapter):
         self._saver: StateStoreCheckpointSaver | None = None
         self._artifact_publisher: ArtifactPublisher | None = None
         self._last_ts = 0
+        self._retention_stop = threading.Event()
+        self._retention_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle / capabilities
@@ -199,12 +201,26 @@ class LangGraphAdapter(HarnessAdapter):
                 self._saver = StateStoreCheckpointSaver(self._store)
                 self._state = "ready"
                 self._restore_nonterminal_locked()
+                self.cleanup_expired_artifacts()
+                if self._config.artifact_retention_days > 0:
+                    self._retention_stop = threading.Event()
+                    self._retention_thread = threading.Thread(
+                        target=self._artifact_retention_loop,
+                        args=(self._retention_stop,),
+                        daemon=True,
+                    )
+                    self._retention_thread.start()
             return self._health_locked()
 
     def close(self) -> None:
         threads: list[threading.Thread] = []
         with self._lock:
+            self._retention_stop.set()
+            retention_thread = self._retention_thread
+            self._retention_thread = None
             self._state = "closed"
+            if retention_thread is not None and retention_thread is not threading.current_thread():
+                threads.append(retention_thread)
             for run in list(self._runs.values()):
                 if run.ended:
                     continue
@@ -502,6 +518,36 @@ class LangGraphAdapter(HarnessAdapter):
         with self._lock:
             if self._artifact_publisher is not None:
                 self._artifact_publisher.cleanup(submission_id)
+
+    def cleanup_expired_artifacts(self, now: int | None = None) -> None:
+        with self._lock:
+            days = self._config.artifact_retention_days
+            publisher = self._artifact_publisher
+            if days == 0 or publisher is None:
+                return
+            at = int(time.time() * 1000) if now is None else now
+            try:
+                candidates = publisher.candidate_submission_ids()
+            except Exception as error:
+                logger.error("Artifact retention scan failed: %s", error)
+                return
+            for submission_id in candidates:
+                try:
+                    record = self._load_submission_locked(submission_id)
+                    if not isinstance(record, dict) or record.get("status") not in TERMINAL_STATUSES:
+                        continue
+                    terminal_at = record.get("updatedAt")
+                    if type(terminal_at) is int and terminal_at >= 0 and at - terminal_at >= days * 86400000:
+                        self.cleanup_artifacts(submission_id)
+                except Exception as error:
+                    logger.error("Artifact retention failed for submission %s: %s", submission_id, error)
+
+    def _artifact_retention_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(3600):
+            try:
+                self.cleanup_expired_artifacts()
+            except Exception as error:
+                logger.error("Artifact retention sweep failed: %s", error)
 
     # ------------------------------------------------------------------
     # Progress

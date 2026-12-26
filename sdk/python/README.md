@@ -238,8 +238,11 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
   `GET` includes only refs published by that submission. Child-result refs and model free text are not aggregated.
 - `GET /submissions/:id/artifacts/:artifactId/content` streams private bytes with the measured
   `Content-Type`, `Content-Length`, `Digest`, `Repr-Digest` and `X-Content-Type-Options: nosniff`.
-  `cleanup_artifacts(submission_id)` removes metadata and private bytes idempotently. No submission-record
-  deletion route or runtime TTL is added; future record cleanup must call this seam first.
+  E1 automatically removes locally published files of terminal submissions after 7 days by default
+  (`VELA_ARTIFACT_RETENTION_DAYS`, non-negative integer days, `0` disables) at startup and hourly.
+  `cleanup_artifacts(submission_id)` idempotently removes those files while retaining metadata,
+  checkpoints, submission records and tool history. `GET` keeps the published refs and content
+  answers `404` after cleanup; no control-plane call or HTTP deletion route is involved.
 - With `MemoryStateStore`, artifact metadata is process-local even though copied bytes are on disk.
   Crash recovery and restart replay require `VELA_STATE_DIR` with `FileStateStore`, which also sets
   `durableResume:true`.

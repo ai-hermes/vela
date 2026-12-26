@@ -598,7 +598,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - 形状与上限沿用本节；`uri` 使用 runtime 本地 scheme `vela-runtime-artifact:<artifactId>`，只在该
   runtime 内有意义；`size` 与 `digest` 必填。
 - **只含本 submission 发布的产出**（Q25-1）：经 `/input kind:"result"` 注回的子结果 ref 不汇总进来。
-- 运行中发布后即可出现，终态后保持不变。
+- 运行中发布后即可出现，终态后保持不变；§7.2.4 清理内容后仍保留全部已发布引用与元数据，
+  `GET /submissions/:id` 仍为 `200`，不删除引用或改变 submission 状态、答案。
 
 #### 7.2.3 `GET /submissions/:id/artifacts/:artifactId/content`
 
@@ -606,12 +607,26 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - `200`：响应体为文件原始字节，`Content-Type` = 发布时的 `mediaType`，`Content-Length` = `size`，
   `X-Content-Type-Options: nosniff`，并带 `Digest` / `Repr-Digest`（值与 §7.2.2 的 `digest` 相同，
   即 `sha256:<hex>`）。
-- `404`：submission 或 `artifactId` 未知。文件只能按 `artifactId` 读取，不接受路径。
-- 私有文件的生命周期与 submission 记录绑定（Q25 规范耦合）：submission 记录被 runtime 清理时，必须一并
-  删除该 submission 的私有文件（与 `/tools` 历史的保留期一致）。当前 runtime 没有 submission 记录清理
-  路径，因此 D3a/D3b 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
-  （adapter 通过幂等的 submission 级清理接口完成）。
-  控制面 D3c 的 artifact TTL 只作用于导入控制面存储后的副本，不删除 runtime 私有文件。
+- `404`：submission 或 `artifactId` 未知，或本地文件已按 §7.2.4 清理；已发布元数据仍可从 `GET`
+  读取。文件只能按 `artifactId` 读取，不接受路径。
+
+#### 7.2.4 Runtime 本地产物保留期（E1）
+
+- 三个内置 adapter 自动清理**已终态 submission 自身发布的本地文件**。默认从进入终态
+  （`done` / `error` / `unanswered`，按 adapter 的既有状态集合）起保留 7 天；
+  `VELA_ARTIFACT_RETENTION_DAYS` 可配置非负整数天，`0` 禁用。不从发布时间、文件 mtime 或 admission
+  时间起算；非终态（含 interrupted/pending）与未到期 submission 不清理。清理完全在 runtime 本地
+  执行，不请求控制面。
+- 启动/重新打开时扫描，运行中每小时扫描一次；到期不保证即时删除。清理幂等且尽力执行，
+  失败记录日志、后续扫描或重启重试；部分删除不改变元数据，已经打开的下载不强制中止。
+- 只删除持久发布记录指向的私有文件；不删除 workspace 源文件、未发布文件、外部 URI 内容或控制面
+  导入副本。checkpoint、submission、工具/会话历史及 artifact 元数据均保留，§7.2.2/§7.2.3
+  分别返回原引用和内容 `404`。终态时间持久保存，重启或重复 submit 不重置保留期。pi-durable 的
+  submission 不含完成时间，使用独立持久文档保存首次确认终态的观察时间（GET 或扫描），因此可能
+  比实际终态晚开始计时；升级前的产物同样适用，最终可清理，不改既有 submission 存储或 wire 格式。
+- 重复 `requestId` admission 仍返回原 submission，publish replay 仍复用原 artifactId/元数据，
+  不重新发布已清理内容。清理不改变非终态恢复、`/input`/cancel 幂等语义；终态不因重试或重启复活。
+  控制面 D3c 的 artifact TTL 独立作用于导入控制面存储后的副本。
 
 ### 7.3 `config`：配置版本引用
 

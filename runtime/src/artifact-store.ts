@@ -21,6 +21,7 @@ import {
   readdir,
   rename,
   rm,
+  rmdir,
   unlink,
   type FileHandle,
 } from "node:fs/promises";
@@ -189,6 +190,16 @@ export class ArtifactStore {
     this.root = resolve(root);
   }
 
+  /** Candidate submissions only; durable metadata decides which files may be removed. */
+  async submissionIds(): Promise<number[]> {
+    const entries = await readdir(this.root, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    return entries.filter((entry) => entry.isDirectory() && /^[1-9]\d*$/.test(entry.name))
+      .map((entry) => Number(entry.name)).filter(Number.isSafeInteger).sort((a, b) => a - b);
+  }
+
   private submissionDir(submissionId: number): string {
     if (!Number.isSafeInteger(submissionId) || submissionId <= 0) {
       throw new ArtifactPublishError("invalid_submission", "submission id must be a positive integer");
@@ -332,11 +343,17 @@ export class ArtifactStore {
     }
   }
 
-  /** Remove one artifact; used to undo a copy whose metadata commit failed. */
+  /** Remove one published artifact and prune its submission directory when empty. */
   async remove(submissionId: number, artifactId: string): Promise<void> {
     if (!ARTIFACT_ID_PATTERN.test(artifactId)) return;
-    await unlink(join(this.submissionDir(submissionId), artifactId)).catch((error) => {
+    const dir = this.submissionDir(submissionId);
+    await unlink(join(dir, artifactId)).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
+    // Remove only an empty directory. Unexpected/unpublished files keep it in place.
+    await rmdir(dir).catch((error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
     });
   }
 
