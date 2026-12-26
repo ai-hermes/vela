@@ -186,11 +186,11 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, grace ti
 		claim.LeaseToken = row.HarvestClaimToken
 		var settlement domain.SettleRequestInput
 		if err := json.Unmarshal(row.PendingSettlement, &settlement); err != nil {
-			s.discardHarvestClaim(ctx, claim, fmt.Errorf("decode pending settlement: %w", err))
+			s.quarantineHarvestClaim(claim, fmt.Errorf("decode pending settlement: %w", err))
 			continue
 		}
 		if settlement.ID != row.ID || (settlement.Status != "completed" && settlement.Status != "failed") {
-			s.discardHarvestClaim(ctx, claim, fmt.Errorf(
+			s.quarantineHarvestClaim(claim, fmt.Errorf(
 				"invalid pending settlement identity or status: id=%s status=%q", settlement.ID, settlement.Status))
 			continue
 		}
@@ -200,15 +200,12 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, grace ti
 	return claims, nil
 }
 
-func (s *Store) discardHarvestClaim(ctx context.Context, claim domain.HarvestClaim, cause error) {
-	s.logger().Error("skip invalid pending harvest",
-		"request_id", claim.Request.ID, "error", cause)
-	released, err := s.ReleaseHarvestClaim(ctx, claim)
-	if err != nil {
-		s.logger().Error("release invalid pending harvest", "request_id", claim.Request.ID, "error", err)
-	} else if !released {
-		s.logger().Warn("invalid pending harvest lease changed before release", "request_id", claim.Request.ID)
-	}
+func (s *Store) quarantineHarvestClaim(claim domain.HarvestClaim, cause error) {
+	// Keep the existing fenced lease as quarantine backoff. Immediate release
+	// would make the oldest corrupt row due again and starve valid rows when
+	// each production worker slot claims with LIMIT 1.
+	s.logger().Error("quarantine invalid pending harvest until lease expires",
+		"request_id", claim.Request.ID, "lease_expires_at", claim.LeaseExpiresAt, "error", cause)
 }
 
 // ReleaseHarvestClaim makes a pending request immediately reclaimable after a
