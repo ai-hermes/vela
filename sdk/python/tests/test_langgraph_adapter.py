@@ -1004,6 +1004,33 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         finally:
             adapter.close()
 
+    def test_publish_artifact_empty_name_is_rejected_and_default_is_preserved(self) -> None:
+        source = self.workspace / "report.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("report", encoding="utf-8")
+        adapter = self.make_adapter()
+        try:
+            publisher = adapter._artifact_publisher
+            assert publisher is not None
+            for index, name in enumerate(("", None)):
+                result = publisher.publish(
+                    89,
+                    f"call_invalid_name_{index}",
+                    {"path": "report.txt", "name": name},
+                )
+                self.assertTrue(result.is_error)
+                self.assertIn("invalid_name", result.error or "")
+            self.assertEqual(publisher.refs(89), [])
+
+            published = publisher.publish(89, "call_default_name", {"path": "report.txt"})
+            self.assertFalse(published.is_error, published.error)
+            refs = publisher.refs(89)
+            self.assertEqual(len(refs), 1)
+            self.assertEqual(refs[0]["name"], "report.txt")
+            adapter.cleanup_artifacts(89)
+        finally:
+            adapter.close()
+
     def test_publish_artifact_defensive_validation_and_limits(self) -> None:
         adapter = self.make_adapter(
             artifact_env={

@@ -94,6 +94,7 @@ workspace 源文件的修改或删除不影响已发布内容。
 Metadata 保存在 `StateStore` 的 `artifacts` namespace，不写入 LangGraph checkpoint。`submissionId + callId`
 生成稳定 invocation key 与 artifact ID，重放不会增加 metadata 或 tool history 记录。复制使用临时文件和原子 rename，
 崩溃遗留的临时文件会在后续提交或 replay 时清理。重复 `name` 使用不同 tool call 时仍生成独立 artifact。
+`name` 省略时仍默认使用源文件 basename；显式空字符串或 `null` 返回 `invalid_name`，不会静默回退到默认值。
 
 `GET /submissions/:id` 只返回当前 submission 的发布记录，子调用结果引用不聚合。SDK envelope 在
 `features.artifacts:true` 时提供 §7.2.3 content 路由，并返回实测 size/digest 与 `nosniff`。
