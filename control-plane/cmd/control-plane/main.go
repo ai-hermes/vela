@@ -153,18 +153,16 @@ func main() {
 			}
 		}()
 	}
-	var artifactService *artifacts.Service
-	if (cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler") && cfg.ArtifactKeys != nil {
-		blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
-		if storeErr != nil {
+	artifactService, artifactStoreErr := newArtifactService(cfg, db)
+	if artifactStoreErr != nil {
+		if cfg.ArtifactKeys != nil {
 			logger.Error("invalid artifact storage configuration")
 			os.Exit(2)
 		}
-		artifactService = &artifacts.Service{
-			Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
-			MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL,
-			AgentArtifactTTL: cfg.AgentArtifactTTL, Logger: logger,
-		}
+		logger.Warn("artifact storage unavailable; artifact endpoints, Agent imports, and maintenance disabled")
+	}
+	if artifactService != nil {
+		artifactService.Logger = logger
 		run("artifact-maintenance", func(ctx context.Context) error {
 			artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
 			return nil
