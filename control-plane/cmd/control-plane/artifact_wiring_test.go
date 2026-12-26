@@ -1,16 +1,31 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 )
 
 type artifactWiringStore struct {
 	artifacts.Store
+}
+
+func (artifactWiringStore) ExpirePendingArtifacts(context.Context, time.Time, int) (int, error) {
+	return 0, nil
+}
+
+func (artifactWiringStore) MarkDueAgentArtifactsDeleting(context.Context, time.Time, int) ([]domain.Artifact, error) {
+	return nil, nil
+}
+
+func (artifactWiringStore) ListDeletingArtifacts(context.Context, int) ([]domain.Artifact, error) {
+	return nil, nil
 }
 
 func TestArtifactWiringSupportsImportWithoutSigningKey(t *testing.T) {
@@ -30,6 +45,9 @@ func TestArtifactWiringSupportsImportWithoutSigningKey(t *testing.T) {
 			if service.MaxBytes != cfg.ArtifactMaxBytes || service.URLTTL != cfg.ArtifactURLTTL ||
 				service.AgentArtifactTTL != cfg.AgentArtifactTTL {
 				t.Fatalf("artifact limits not wired: %+v", service)
+			}
+			if err := service.Maintain(context.Background()); err != nil {
+				t.Fatalf("maintenance without signing key: %v", err)
 			}
 		})
 	}
