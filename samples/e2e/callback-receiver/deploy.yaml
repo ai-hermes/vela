@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: callback-receiver
+  namespace: vela-runtime
+  labels: {app: callback-receiver}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: callback-receiver}
+  template:
+    metadata:
+      labels: {app: callback-receiver}
+    spec:
+      containers:
+        - name: receiver
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: [python3, /app/receiver.py]
+          env:
+            - {name: PORT, value: "8443"}
+            - {name: CALLBACK_SECRET_FILE, value: /etc/callback/secret}
+            - {name: TLS_CERT_FILE, value: /etc/callback-tls/tls.crt}
+            - {name: TLS_KEY_FILE, value: /etc/callback-tls/tls.key}
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - {name: script, mountPath: /app, readOnly: true}
+            - {name: secret, mountPath: /etc/callback, readOnly: true}
+            - {name: tls, mountPath: /etc/callback-tls, readOnly: true}
+      volumes:
+        - name: script
+          configMap: {name: callback-receiver-script}
+        - name: secret
+          secret: {secretName: callback-receiver-secret}
+        - name: tls
+          secret: {secretName: callback-receiver-tls}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: callback-receiver
+  namespace: vela-runtime
+spec:
+  selector: {app: callback-receiver}
+  ports:
+    - {name: https, port: 443, targetPort: 8443}
