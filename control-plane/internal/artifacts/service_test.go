@@ -988,6 +988,112 @@ func TestImportAgentArtifactFallsBackMetadataAndSupportsNoExpiry(t *testing.T) {
 	}
 }
 
+func TestImportAgentArtifactBoundsSerializedRefAndForwarding(t *testing.T) {
+	ctx := context.Background()
+	service, _, _, _ := newAgentImportService(t, time.Hour)
+	payload := []byte("x")
+	mediaType := strings.Repeat(">", 127) + "/" + strings.Repeat(">", 127)
+	artifact, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_large_ref",
+		Name: strings.Repeat("<", 255), MediaType: mediaType,
+		Size: int64(len(payload)), Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(RefFor(artifact))
+	if err != nil || len(raw) > MaxArtifactRefBytes {
+		t.Fatalf("imported ref bytes=%d err=%v", len(raw), err)
+	}
+	if artifact.Name != "" || artifact.MediaType != mediaType {
+		t.Fatalf("oversize metadata fallback = name=%q mediaType=%q", artifact.Name, artifact.MediaType)
+	}
+	forwarded, err := json.Marshal([]domain.ArtifactRef{RefFor(artifact)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ValidateResultArtifacts(forwarded); err != nil {
+		t.Fatalf("imported ref cannot be forwarded: %v", err)
+	}
+}
+
+func TestImportAgentArtifactAllowsExactRefLimit(t *testing.T) {
+	ctx := context.Background()
+	service, _, _, _ := newAgentImportService(t, time.Hour)
+	payload := []byte("x")
+	input := AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_exact_ref",
+		Name: "boundary.txt", MediaType: "text/plain",
+		Size: int64(len(payload)), Digest: "sha256:" + sha256String(payload), Content: bytes.NewReader(payload),
+	}
+	artifact, err := service.ImportAgentArtifact(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(RefFor(artifact))
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := MaxArtifactRefBytes - len(raw)
+	if padding < 0 {
+		t.Fatalf("baseline ref bytes=%d", len(raw))
+	}
+	input.TenantID += strings.Repeat("x", padding)
+	input.RuntimeArtifactID = "art_exact_ref_padded"
+	input.Content = bytes.NewReader(payload)
+	artifact, err = service.ImportAgentArtifact(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(RefFor(artifact))
+	if err != nil || len(raw) != MaxArtifactRefBytes {
+		t.Fatalf("boundary ref bytes=%d want=%d err=%v", len(raw), MaxArtifactRefBytes, err)
+	}
+	forwarded, err := json.Marshal([]domain.ArtifactRef{RefFor(artifact)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ValidateResultArtifacts(forwarded); err != nil {
+		t.Fatalf("exact-limit ref cannot be forwarded: %v", err)
+	}
+}
+
+type readCountingArtifactReader struct {
+	io.Reader
+	read int64
+}
+
+func (r *readCountingArtifactReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.read += int64(n)
+	return n, err
+}
+
+func TestImportAgentArtifactBoundsWriteAtDeclaredSize(t *testing.T) {
+	ctx := context.Background()
+	service, store, blobs, _ := newAgentImportService(t, time.Hour)
+	payload := []byte("x")
+	reader := &readCountingArtifactReader{Reader: strings.NewReader(strings.Repeat("x", 4096))}
+	_, err := service.ImportAgentArtifact(ctx, AgentArtifactImportInput{
+		TenantID: "tenant-a", RequestID: uuid.New(), RuntimeArtifactID: "art_chunked_oversize",
+		Size: 1, Digest: "sha256:" + sha256String(payload), Content: reader,
+	})
+	if !errors.Is(err, domain.ErrArtifactSizeMismatch) {
+		t.Fatalf("chunked oversize error = %v", err)
+	}
+	if reader.read != 2 {
+		t.Fatalf("bytes read=%d, want declared size plus one", reader.read)
+	}
+	if len(store.items) != 0 {
+		t.Fatalf("oversize import left rows: %+v", store.items)
+	}
+	blobs.mu.Lock()
+	defer blobs.mu.Unlock()
+	if len(blobs.objects) != 0 {
+		t.Fatalf("oversize import left blobs: %v", blobs.objects)
+	}
+}
+
 func TestImportAgentArtifactRejectsSizeAndDigestMismatch(t *testing.T) {
 	ctx := context.Background()
 	service, store, blobs, _ := newAgentImportService(t, time.Hour)
