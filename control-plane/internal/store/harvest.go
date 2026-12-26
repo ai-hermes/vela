@@ -186,11 +186,11 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, grace ti
 		claim.LeaseToken = row.HarvestClaimToken
 		var settlement domain.SettleRequestInput
 		if err := json.Unmarshal(row.PendingSettlement, &settlement); err != nil {
-			s.quarantineHarvestClaim(claim, fmt.Errorf("decode pending settlement: %w", err))
+			s.failCorruptHarvestClaim(ctx, claim, fmt.Errorf("decode pending settlement: %w", err))
 			continue
 		}
 		if settlement.ID != row.ID || (settlement.Status != "completed" && settlement.Status != "failed") {
-			s.quarantineHarvestClaim(claim, fmt.Errorf(
+			s.failCorruptHarvestClaim(ctx, claim, fmt.Errorf(
 				"invalid pending settlement identity or status: id=%s status=%q", settlement.ID, settlement.Status))
 			continue
 		}
@@ -200,12 +200,57 @@ func (s *Store) ClaimPendingHarvests(ctx context.Context, owner string, grace ti
 	return claims, nil
 }
 
-func (s *Store) quarantineHarvestClaim(claim domain.HarvestClaim, cause error) {
-	// Keep the existing fenced lease as quarantine backoff. Immediate release
-	// would make the oldest corrupt row due again and starve valid rows when
-	// each production worker slot claims with LIMIT 1.
-	s.logger().Error("quarantine invalid pending harvest until lease expires",
-		"request_id", claim.Request.ID, "lease_expires_at", claim.LeaseExpiresAt, "error", cause)
+func (s *Store) failCorruptHarvestClaim(ctx context.Context, claim domain.HarvestClaim, cause error) {
+	settled := false
+	err := retryOnDeadlock(ctx, func() error {
+		settled = false
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin corrupt harvest settlement transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		q := s.queries.WithTx(tx)
+		locked, err := q.LockHarvestClaim(ctx, claim.Request.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lock corrupt harvest for request %s: %w", claim.Request.ID, err)
+		}
+		if !locked.HarvestState.Valid || locked.HarvestState.String != "pending" ||
+			!locked.HarvestClaimToken.Valid || locked.HarvestClaimToken.Bytes != claim.LeaseToken ||
+			locked.HarvestLeaseOwner.String != claim.LeaseOwner ||
+			!locked.HarvestLeaseExpiresAt.Valid ||
+			!locked.HarvestLeaseExpiresAt.Time.Equal(claim.LeaseExpiresAt) {
+			return nil
+		}
+		input := domain.SettleRequestInput{
+			ID: claim.Request.ID, Status: "failed",
+			Result:    json.RawMessage(`{"status":"actor_failed","reason":"harvest_corrupt"}`),
+			LastError: "harvest_corrupt",
+		}
+		if err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
+			return fmt.Errorf("settle corrupt harvest for request %s: %w", claim.Request.ID, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit corrupt harvest for request %s: %w", claim.Request.ID, err)
+		}
+		settled = true
+		return nil
+	})
+	if err != nil {
+		// Keep the fenced lease as retry backoff. Releasing immediately would let
+		// the oldest corrupt row starve valid work under LIMIT 1.
+		s.logger().Error("failed to terminate corrupt pending harvest",
+			"request_id", claim.Request.ID, "lease_expires_at", claim.LeaseExpiresAt,
+			"cause", cause, "error", err)
+		return
+	}
+	if settled {
+		metrics.IncRequestTerminal("failed")
+		s.logger().Error("terminated corrupt pending harvest",
+			"request_id", claim.Request.ID, "reason", "harvest_corrupt", "error", cause)
+	}
 }
 
 // ReleaseHarvestClaim makes a pending request immediately reclaimable after a
