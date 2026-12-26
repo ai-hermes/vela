@@ -164,11 +164,11 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
     assert.deepEqual(piCaps, {
       protocolVersion: "2",
       harness: "pi-durable",
-      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative" },
+      features: { ...CAPABILITIES_FEATURES, cancel: "cooperative", artifacts: true },
     });
     assert.equal(piCaps.features.runUsage, "final");
     assert.equal(piCaps.features.configRevision, "echo");
-    assert.equal("artifacts" in piCaps.features, false);
+    assert.equal(piCaps.features.artifacts, true);
     assert.equal(piCaps.features.handoff ?? false, false);
     assert.equal(piCaps.features.agentIdentity ?? false, false);
 
@@ -192,10 +192,11 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       cancel: "cooperative",
       suspend: true,
       durableResume: true,
+      artifacts: true,
       runUsage: "final",
       configRevision: "echo",
     });
-    assert.equal("artifacts" in oaCaps.features, false);
+    assert.equal(oaCaps.features.artifacts, true);
     assert.equal(oaCaps.features.handoff ?? false, false);
     assert.equal(oaCaps.features.agentIdentity ?? false, false);
   } finally {

@@ -12,6 +12,7 @@
  * v1) and must not be redefined here.
  */
 
+import type { Readable } from "node:stream";
 import type {
   AgentIdentity,
   CancelRequest,
@@ -132,6 +133,14 @@ export interface SubmitResult {
   requestId: string;
 }
 
+/** Streamed content of one artifact published by this submission (v2 §7.2.3). */
+export interface OpenAIArtifactContent {
+  mediaType: string;
+  size: number;
+  digest: string;
+  stream: Readable;
+}
+
 export type SubmissionState = "running" | "done" | "error" | "interrupted" | "unanswered";
 
 /** One admitted submission. Persisted in `submissions.json`. */
@@ -156,6 +165,7 @@ export interface SubmissionRecord {
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
 export type SubmissionStatus = SubmissionRecord & {
   pendingInputs?: PendingInput[];
+  artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
   state?: SubmissionRunState;
 };
@@ -219,6 +229,9 @@ export interface OpenAIHarnessAdapter {
   status(submissionId: number): Promise<SubmissionStatus>;
   progress(submissionId: number): Promise<ProgressFeed>;
   toolCalls(submissionId: number, limit: number, cursor?: string): Promise<ToolCallPage>;
+  artifactContent(submissionId: number, artifactId: string): Promise<OpenAIArtifactContent | undefined>;
+  /** Idempotent retention hook; call before removing the submission record. */
+  cleanupArtifacts(submissionId: number): Promise<void>;
   prepareSleep(): Promise<AdapterHealth>;
   wake(): Promise<AdapterHealth>;
 }

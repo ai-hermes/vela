@@ -24,6 +24,7 @@ type RequestPayload struct {
 	BudgetTokens      *int64          `json:"budgetTokens,omitempty"`
 	BudgetDeadlineAt  *time.Time      `json:"budgetDeadlineAt,omitempty"`
 	Artifacts         json.RawMessage `json:"artifacts,omitempty"`
+	ProducedArtifacts json.RawMessage `json:"producedArtifacts,omitempty"`
 	CallbackURL       *string         `json:"callbackUrl,omitempty"`
 	CreatedAt         time.Time       `json:"createdAt"`
 	UpdatedAt         time.Time       `json:"updatedAt"`

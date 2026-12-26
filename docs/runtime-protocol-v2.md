@@ -1,6 +1,6 @@
 # Runtime Protocol v2（已冻结）
 
-状态：**v2 已冻结（2026-12-22）** — 批次 1 + 2 + 4（4.1/4.2/4.4a′/4.4b/4.9/4.10）+ 4.11（artifacts 校验/透传）+ 4.6 LangGraph（Python）adapter 已实现并满足冻结条件；控制面批次 5.3 presigned artifact 端点已可用（`docs/artifacts.md`），按决策 L runtime `GET artifacts` 暴露与 `features.artifacts` 声明仍暂缓。wire 形状已定型，冻结后只允许 additive 变更（规则同 §2）。
+状态：**v2 已冻结（2026-12-22）** — 批次 1 + 2 + 4（4.1/4.2/4.4a′/4.4b/4.9/4.10）+ 4.11（artifacts 校验/透传）+ 4.6 LangGraph（Python）adapter 已实现并满足冻结条件；控制面批次 5.3 presigned artifact 端点已可用（`docs/artifacts.md`）。D3a 已按 Q25 修订 §7.2：`pi-durable` 声明 `features.artifacts:true`，`GET` 暴露本 submission 经 `publish_artifact` 发布的产出并提供 §7.2.3 content 端点；D3b 已在 `openai-agents` 与 Python LangGraph 补齐同名工具、GET 引用与 content 端点。wire 形状已定型，冻结后只允许 additive 变更（规则同 §2）。
 
 - **当前实现进度（2026-12-22，批次 1 + 2 + 4 + 4.10 handoff + 4.11 artifacts）**：
   - **已落地**：
@@ -15,9 +15,19 @@
     - 批次 4.11：§7.2 `artifacts[]` 参考校验与透传（共享 validator：列表 ≤64、单条序列化 UTF-8
       ≤2 KiB、`uri` 必填；`/input kind:"result"` 严格校验未知字段 400 并经 pi-durable signal /
       openai neutral tool 把引用交给模型，不持久化顶层 `artifacts`；`call_agent` 参数按 §4.5 固定
-      schema 宽容校验，额外字段丢弃规范化，不做持久化聚合；不解析模型 final output 文本）。按已拍板 L，
-      `GET /submissions/:id` 暂不暴露 `artifacts`，两内置 adapter 均不声明 `features.artifacts`；
-      §10.3 TCK 用例组 8 在开启态实际执行 artifacts 校验/透传子用例。
+      schema 宽容校验，额外字段丢弃规范化，不做持久化聚合；不解析模型 final output 文本）。该批次
+      当时按决策 L 不暴露 `GET artifacts`；此暂缓已由 Q25/D3a 修订（见下一条）。
+    - **D3a（2026-12-26，Q25）**：`pi-durable` 提供 `publish_artifact`（§7.2.1），把 workspace 文件复制到
+      runtime 私有目录（`VELA_ARTIFACT_DIR`，默认 workspace 根的同级 `.vela-artifacts`），计算
+      `size`/`sha256`，发布记录随 pi durable 状态持久化并按稳定工具调用身份去重；声明
+      `features.artifacts:true`，`GET /submissions/:id` 只暴露本 submission 发布的产出（§7.2.2），新增
+      `GET /submissions/:id/artifacts/:artifactId/content`（§7.2.3）；TCK 组 8 覆盖发布、内容、越界/目录/
+      超限拒绝、源文件修改后内容不变与重启不重复。
+    - **D3b（2026-12-26）**：`openai-agents` 与 Python LangGraph 均提供 `publish_artifact`，声明
+      `features.artifacts:true`，仅暴露本 submission 的发布记录并提供 §7.2.3 content。OpenAI metadata 位于
+      `SessionStore` 的 conversation artifact 文件，LangGraph metadata 位于 `StateStore` 的 `artifacts` namespace，
+      均独立于框架 checkpoint。稳定 `submissionId + callId` 身份覆盖 crash/replay 去重，三个内置 adapter 的
+      TCK 组 8 发布、拒绝、内容与重启用例均实际执行。
     - 批次 4.10：§5 一等 handoff / agent identity（按决策 M，内置 adapter 默认单 agent、不声明；
       `openai-agents` 仅在显式 `VELA_HANDOFF_DEMO=1` 时启用固定演示拓扑 `vela → research → reviewer`
       并声明 `handoff:"live+history"`、`agentIdentity:"live+history"`：SDK `RunHandoffCallItem`/
@@ -33,18 +43,17 @@
       一致并经 `Command(resume=...)` 完成；`/input` 支持 approve（含改参）/reject/result/error 与幂等
       收据；默认关闭 pending 能力，开启 `VELA_DURABLE_PENDING=1` 后声明
       `approvals:"live+decisions"`、`subagentCalls:true`、`eventWaits:true`，不声明
-      `inputInjection`/`artifacts`/`handoff`/`agentIdentity`。adapter 的实现与工具细节见
-      `docs/runtime-adapter-langgraph.md`。TCK 实测 42 tests / 39 pass / 3 capability-gated skip /
+      `inputInjection`/`handoff`/`agentIdentity`。D3b 另声明 `features.artifacts:true`。adapter 的实现与工具细节见
+      `docs/runtime-adapter-langgraph.md`。TCK 实测 45 tests / 42 pass / 3 capability-gated skip /
       0 fail（含用例组 5 跨进程休眠唤醒；验证环境见 §10.3）。
-  - **待实现**：`"verify"` / live usage、§7.2 `GET artifacts` 暴露（决策 L 暂缓，随 Artifact
-    端点定义；控制面 presigned 上传/下载端点已在批次 5.3 提供，见 `docs/artifacts.md`）。
+  - **待实现**：`"verify"` / live usage、控制面收尾导入与 `producedArtifacts`（D3c）。
     §4 挂起/恢复、`POST /submissions/:id/input` 与 message 注入已实现（批次 4：4.1/4.2/4.4a′/4.4b/4.9 完成），但 durable pending
     默认仍关闭，相关能力仅在 `VELA_DURABLE_PENDING=1` 时声明。
 - **冻结条件（已满足，2026-12-22）**：(1) `pi-durable` 与 `openai-agents` 通过 v2 协议 TCK（§10.3）中各自声明能力对应的全部
   用例；(2) 第一个非 TS 的外部 adapter（LangGraph，Python）通过同一 TCK，含挂起态休眠/唤醒用例。
   两个内置 adapter 始终声明 v1 + `cancel:"cooperative"` + `runUsage:"final"` + `configRevision:"echo"`，
   并在 `VELA_DURABLE_PENDING=1` 时追加 `approvals`/`subagentCalls`/`eventWaits`（`pi-durable` 另加
-  `inputInjection`）；不声明 `features.artifacts`。`openai-agents` 另仅在显式 `VELA_HANDOFF_DEMO=1`
+  `inputInjection`）；三个内置 adapter 均声明 `features.artifacts:true`（D3a/D3b）。`openai-agents` 另仅在显式 `VELA_HANDOFF_DEMO=1`
   时声明 `handoff:"live+history"` 与 `agentIdentity:"live+history"`（默认单 agent 省略）；`pi-durable`
   因无框架内 handoff/agent 身份来源而不声明这两项（缺席/false，不伪造）。对应 TCK 用例组
   1/2/3/4/5/6/7/8/9 已通过（组 7 对开启开关的 `openai-agents` 实际执行、对 `pi-durable` 校验诚实缺席
@@ -52,8 +61,8 @@
   v1 + `cancel:"cooperative"` + `suspend:true` + `runUsage:"final"` + `configRevision:"echo"`；
   `durableResume` 仅在设置 `VELA_STATE_DIR`（文件 store）时为 `true`，未设置（内存 store）时为 `false`；
   `VELA_DURABLE_PENDING=1` 时追加 `approvals:"live+decisions"` / `subagentCalls:true` / `eventWaits:true`；
-  不声明 `inputInjection`/`artifacts`/`handoff`/`agentIdentity`。LangGraph 全量 TCK 实测 42 tests /
-  39 pass / 3 capability-gated skip / 0 fail（含用例组 5 跨进程休眠/唤醒；该配置由 TCK 注入临时
+  不声明 `inputInjection`/`handoff`/`agentIdentity`，并声明 `features.artifacts:true`。LangGraph 全量 TCK 实测 45 tests /
+  42 pass / 3 capability-gated skip / 0 fail（含用例组 5 跨进程休眠/唤醒；该配置由 TCK 注入临时
   `VELA_STATE_DIR`，组 3/4/5/6/8 设 `VELA_DURABLE_PENDING=1`，组 3/5 另加 `VELA_APPROVAL_TOOLS=bash`），
   冻结条件满足。
 - **已拍板的架构决策**（本文据此撰写）：
@@ -72,14 +81,15 @@
 生产者现状：`pi-durable`（默认）与 `openai-agents` 两个内置 adapter 已实现 v2 cancel 与 §7.1/§7.3
 （`runUsage:"final"`、`configRevision:"echo"`），以及 §7.2 artifacts 校验/透传（`/input kind:"result"`
 与 `call_agent`，随挂起类能力生效，不单独声明能力位）；挂起/恢复能力仅在 `VELA_DURABLE_PENDING=1`
-时声明（默认关闭）；按决策 L，`GET` 不返回 `artifacts` 且不声明 `features.artifacts`；§5 handoff /
+时声明（默认关闭）。D3a/D3b 后三个内置 adapter 均提供 `publish_artifact` 并声明
+`features.artifacts:true`，`GET` 只返回本 submission 发布的产出且提供 §7.2.3 content 端点。§5 handoff /
 agentIdentity 由 `openai-agents` 在显式 `VELA_HANDOFF_DEMO=1` 下实测声明（`live+history`，默认单
 agent 省略），`pi-durable` 诚实缺席（`false`/缺省）。第三个（非 TS）adapter `langgraph`（Python，
 `docs/runtime-adapter-langgraph.md`）已实现并通过 TCK：默认声明 v1 + `cancel:"cooperative"` +
 `suspend:true` + `runUsage:"final"` + `configRevision:"echo"`，`durableResume` 在设置 `VELA_STATE_DIR`
 （文件 store）时为 `true`、未设置时为 `false`；开启 `VELA_DURABLE_PENDING=1` 后声明
 `approvals:"live+decisions"` / `subagentCalls:true` / `eventWaits:true`；不声明
-`inputInjection` / `artifacts` / `handoff` / `agentIdentity`。
+`inputInjection` / `handoff` / `agentIdentity`，声明 `features.artifacts:true`。
 协议中立层是 `runtime/src/harness/adapter.ts`
 （`HarnessAdapter` seam）与 `runtime/src/protocol.ts`（wire 形状），HTTP 信封是
 `runtime/src/server.ts`。v2 实现都落在「seam 增可选方法 + envelope 增路由 + capabilities 增可选字段」
@@ -341,6 +351,9 @@ revision 的别名表内，一律 `forbidden`；不设「租户内 Agent 名称 
 控制面职责（**均不属于 runtime 协议面**，列出以界定边界）：
 
 - 按别名表解析 `agent`（同租户），不通过 → `/input kind:"error"`（`code:"forbidden"`）。
+- 目标解析完成后、调用树预算预留前，检查子请求所属租户的并发、每分钟请求数与每日 token 配额；超限时不创建
+  子请求，立即将当前 wait 解决为 `/input kind:"error"`（`code:"quota_exceeded"`，`message` 写明超限维度），父 Agent
+  自行处理。该错误不重试，父请求的其他 pending 不受影响。
 - 以 `parentRequestId` 建立调用树；限制深度、扇出，并检测环（调用链中出现重复 Agent 即拒绝，
   `code:"cycle"`）；把剩余 token / 时长预算向下传递，超额 → `code:"budget_exceeded"`。
 - 子请求终态后，以 `/input kind:"result"`（`output` = 子请求 answer，附 `usage`/`artifacts`）或
@@ -529,24 +542,76 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - 协议不规定 `uri` scheme；Presigned 上传/下载端点由控制面提供（批次 5.3，`docs/artifacts.md`），
   runtime 只校验形状与上限并透传，不调用控制面。
 - 消费方不得假设 `uri` 可被直接访问（可能需要经控制面换取短期 URL）。
-- `features.artifacts`：`false` | `true`。声明 `true` 表示 `GET /submissions/:id` 会暴露本 submission
-  的 `artifacts`。
-- **`GET` 暴露暂缓（已拍板 L）**：`GET` 上 `artifacts` 的来源语义（仅自身产出，还是汇总经
-  `/input kind:"result"` 注回的子结果引用）与 §7.1 `usage` 的调用树汇总方式相关，随 Artifact 上传 /
-  下载端点一并定义。在此之前 runtime **不得**在 `GET` 返回 `artifacts`，也不声明 `features.artifacts`；
-  模型自由文本（如 final output 文本里的 JSON）在任何阶段都不得被当作 Artifact 引用。批次 5.3 控制面
-  presigned artifact 端点已可用（`docs/artifacts.md`），但按本决策 runtime `GET` 仍不返回
-  `artifacts`、不声明 `features.artifacts`。
-  **待修订**：Q25（`docs/agent-artifacts.md` §4）已定来源语义为「仅本 submission 经 `publish_artifact`
-  发布的文件」，本条随 D3a 实现 PR 修订；修订合入前现行规则不变。
+- `features.artifacts`：`false` | `true`。声明 `true` 表示 runtime **同时**实现：
+  1. `publish_artifact` 工具（§7.2.1）；
+  2. `GET /submissions/:id` 暴露**仅本 submission 经 `publish_artifact` 发布**的产出（§7.2.2）；
+  3. `GET /submissions/:id/artifacts/:artifactId/content`（§7.2.3）。
+  经 `/input kind:"result"` 注回的子结果 ref 不汇总进 `GET` 的 `artifacts`；模型自由文本（如 final
+  output 文本里的 JSON）在任何阶段都不得被当作 Artifact 引用。
 - 控制面 artifact API 分离 metadata 与仅含本节五个字段的 `ref`（序列化 ≤2 KiB），客户端只应把
   `ref` 传入 `/input`/`call_agent`；`pending`/`expired` 状态的 ref 在上传完成（`uploaded`）前不得传入
   `/input`，该约束是**客户端指引**：runtime 仅按形状与上限校验、无法验证 artifact 状态，控制面下载
   端点则拒绝 pending/expired。
-- **当前阶段只做校验与透传**：`/input kind:"result"` 的 `payload.artifacts` 与 `call_agent` 的
+- **透传 ref 的校验**：`/input kind:"result"` 的 `payload.artifacts` 与 `call_agent` 的
   `arguments.artifacts` 按本节形状与上限校验（随 `subagentCalls` / `eventWaits` 能力生效，不单独声明
   能力位），通过后交给模型，不做持久化聚合。`call_agent` 的校验不得比 §4.5 固定 schema 更严：schema
   未禁止的条目字段不得导致工具调用失败（可丢弃）；`/input` 请求体维持既有严格校验（未知字段 `400`）。
+
+#### 7.2.1 `publish_artifact`（adapter 工具约定）
+
+内置 adapter（`pi-durable`、`openai-agents`、Python LangGraph）均提供同名工具（D3a/D3b）。参数与返回：
+
+```jsonc
+// 参数
+{ "path": "reports/q4.pdf",          // 必填，相对 workspace 根
+  "name": "q4.pdf",                  // 可选，默认 basename；≤255 UTF-8 字节，不含 / 与控制字符
+  "mediaType": "application/pdf" }   // 可选，默认按扩展名推断，失败为 application/octet-stream
+// 返回
+{ "artifactId": "art_01J…", "name": "q4.pdf", "mediaType": "application/pdf",
+  "size": 182044, "digest": "sha256:…" }
+```
+
+- 路径经既有 workspace boundary（`guardPath` / 等价检查）解析，符号链接解析后仍须在 workspace 内；
+  只接受普通文件。越界、目录、非普通文件返回工具错误，不中断运行。
+- 发布时把文件**复制**到 runtime 私有目录（不在 workspace 内，与 workspace 同一持久卷，随 Actor
+  休眠保留），复制过程中计算 `size` 与 `sha256`；此后 workspace 原文件被修改或删除不影响已发布内容。
+  默认目录为 workspace 根的同级 `.vela-artifacts`；若持久卷直接挂载在 workspace 根，需显式设置
+  `VELA_ARTIFACT_DIR` 到该卷上、workspace 根之外的目录。
+- 限制：单文件 ≤ `VELA_ARTIFACT_MAX_BYTES`（默认 64 MiB）；每个 submission ≤64 个、合计
+  ≤ `VELA_ARTIFACT_MAX_TOTAL_BYTES`（默认 256 MiB）。超限返回工具错误，不中断运行。
+- 同一 submission 内重复发布同一 `name` 产生两个独立产出，不覆盖。
+- 发布记录（`artifactId`、元数据、私有文件位置）随 adapter 的持久状态保存；crash 恢复与 replay
+  依据稳定的工具调用身份去重，不产生重复记录。
+- `artifactId` 由 runtime 生成，submission 内唯一，`[A-Za-z0-9_-]{1,64}`。
+
+#### 7.2.2 `GET /submissions/:id` 的 `artifacts`
+
+声明 `features.artifacts: true` 的 runtime 在 `GET` 返回本 submission 已发布的产出，按发布顺序：
+
+```jsonc
+"artifacts": [
+  { "uri": "vela-runtime-artifact:art_01J…", "name": "q4.pdf",
+    "mediaType": "application/pdf", "size": 182044, "digest": "sha256:…" }
+]
+```
+
+- 形状与上限沿用本节；`uri` 使用 runtime 本地 scheme `vela-runtime-artifact:<artifactId>`，只在该
+  runtime 内有意义；`size` 与 `digest` 必填。
+- **只含本 submission 发布的产出**（Q25-1）：经 `/input kind:"result"` 注回的子结果 ref 不汇总进来。
+- 运行中发布后即可出现，终态后保持不变。
+
+#### 7.2.3 `GET /submissions/:id/artifacts/:artifactId/content`
+
+- 认证与其他 runtime 端点相同；仅在 `features.artifacts: true` 时存在。
+- `200`：响应体为文件原始字节，`Content-Type` = 发布时的 `mediaType`，`Content-Length` = `size`，
+  `X-Content-Type-Options: nosniff`，并带 `Digest` / `Repr-Digest`（值与 §7.2.2 的 `digest` 相同，
+  即 `sha256:<hex>`）。
+- `404`：submission 或 `artifactId` 未知。文件只能按 `artifactId` 读取，不接受路径。
+- 私有文件的生命周期与 submission 记录绑定（Q25 规范耦合）：submission 记录被 runtime 清理时，必须一并
+  删除该 submission 的私有文件（与 `/tools` 历史的保留期一致）。当前 runtime 没有 submission 记录清理
+  路径，因此 D3a/D3b 不删除这些文件，也不实现 runtime TTL；实现 submission 清理时必须同时删除其 blob
+  （adapter 通过幂等的 submission 级清理接口完成）。
+  控制面 D3c 的 artifact TTL 只作用于导入控制面存储后的副本，不删除 runtime 私有文件。
 
 ### 7.3 `config`：配置版本引用
 
@@ -578,13 +643,14 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 | `handoff` | `"history"`（子 conversation 可作来源） | `"live+history"`（`RunHandoffCall/Output`） | `false`（缺省；单 agent） | 只展示普通工具 |
 | `agentIdentity` | `"history"` | `"live+history"` | `false`（缺省；单 agent） | 不显示 agent 列/图 |
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
-| `artifacts` | `false`（决策 L 暂缓：不声明能力位，`GET` 不返回；仅做 `/input`/`call_agent` 校验与透传） | `false`（同左） | `false`（同左；未声明） | 不展示产物 |
+| `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
 - **诚实声明原则**：capabilities 的取值等于当前**实测**行为，不等于路线图。未实现/未验证的能力
   （如 pi-durable 的 approvals、SDK 的 interrupted-run resume）在就绪前一律 `false`。§7.2
-  `features.artifacts` 按决策 L 暂缓（三个 adapter 均不声明，`GET` 不返回 `artifacts`）；
+  `features.artifacts` 仅在 adapter 同时实现 `publish_artifact`、`GET` 本 submission 产出与 §7.2.3
+  content 时声明；D3a/D3b 后三个内置 adapter 均为 `true`。
   `/input` result 与 `call_agent` 的 artifacts 校验/透传随挂起类能力（`VELA_DURABLE_PENDING=1`）生效，
   不单独声明能力位。`openai-agents` 的 `handoff`/`agentIdentity` 仅在显式 `VELA_HANDOFF_DEMO=1`
   时声明（TCK 组 7 在该模式下覆盖）；默认单 agent 省略；`pi-durable` 未实现即不声明（缺席/false），
@@ -620,7 +686,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - `handoff`：新增，`false` | `"live"` | `"history"` | `"live+history"`。
 - `agentIdentity`：新增，`false` | `"live"` | `"history"` | `"live+history"`。
 - `runUsage`：新增，`false` | `"final"` | `"live+final"`。
-- `artifacts`：新增，`false` | `true`（按决策 L 暂缓，当前两内置 adapter 均不声明；`GET` 不返回该字段）。
+- `artifacts`：新增，`false` | `true`（三个内置 adapter 在 D3a/D3b 后均声明 `true` 并实现 §7.2.1–7.2.3）。
 - `configRevision`：新增，`false` | `"echo"` | `"verify"`。
 - `suspend`：key 不变，v2 下含义扩展——同时声明任一挂起类能力时必须支持挂起态休眠（§4.7）。
 - 其余既有 key（`toolCall*`、`thinking`、`images`、`usage`、`durableResume`）取值与语义不变。
@@ -658,10 +724,10 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - **openai-agents adapter**：`cancel` → `run.abort.abort()`；挂起类能力 → 基于 `interruptions` +
   `state.approve/reject` + `RunState` 持久化（需先验证 interrupted-run resume 与跨休眠恢复）；
   `handoff` → `RunHandoffCall/Output` + `agent` 字段（已落地，见 §5 现状）；`agent.asTool` 阶段后续。
-- **`runUsage` / `config` / `artifacts`**：三个 adapter 均已落地 `"final"` / `"echo"`；§7.2 artifacts 仅在
-  挂起类能力开启时做 `/input kind:"result"` 严格校验/透传与 `call_agent` 宽容校验/规范化（不声明
-  `features.artifacts`，`GET` 不暴露 `artifacts`，不解析模型自由文本；按决策 L，`GET` 暴露与
-  `"verify"` 仍待后续阶段；控制面 Artifact 上传/下载端点已在批次 5.3 提供（`docs/artifacts.md`））。
+- **`runUsage` / `config` / `artifacts`**：三个 adapter 均已落地 `"final"` / `"echo"`；D3a/D3b 后三个 adapter 均提供
+  `publish_artifact`、本 submission 的 `GET artifacts[]` 与 §7.2.3 content，并声明 `features.artifacts:true`。
+  挂起类能力开启时仍对 `/input`/`call_agent` 引用做校验/透传，子结果不聚合，模型自由文本不解析。
+  `configRevision:"verify"` 与控制面收尾导入仍待后续阶段（控制面上传/下载端点见批次 5.3）。
 
 ### 10.2 control-plane / Console / Studio
 
@@ -670,8 +736,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - control-plane artifact API（批次 5.3，`docs/artifacts.md`）：`POST/GET /v1/artifacts`、
   `GET/DELETE /v1/artifacts/:id`、`GET /v1/artifacts/:id/download-url` 与 token 鉴权的
   `PUT /v1/artifacts/upload/:token`、`GET|HEAD /v1/artifacts/download/:token`；响应返回 metadata
-  与仅含 §7.2 字段的 `ref`（≤2 KiB），删除经 `deleting` 状态可重试/GC。按决策 L，不改变 runtime
-  `GET` 不暴露 `artifacts` 与 `features.artifacts` 不声明。
+  与仅含 §7.2 字段的 `ref`（≤2 KiB），删除经 `deleting` 状态可重试/GC。Q25/D3a/D3b 已修订 runtime
+  侧暴露规则，控制面收尾导入与 `producedArtifacts` 留给 D3c。
 - control-plane 挂起编排（**协议外**，单独设计文档）：一个通用的「等待外部事件」状态机，统一承载
   `subagent_call` 子请求派发（调用树、白名单、深度/扇出/预算、环检测、取消级联）、`event` 路由、
   pending 超时，以及「wake → `/input`」投递。`AgentConfigRevision` 的 `pending_approval` 与 Policy
@@ -692,12 +758,13 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
   `handoffFrom`/handoff `parentCallId` 链、普通工具 `parentCallId:null`、live progress、分页、重启
   持久化、摘要 ≤512 且非全文），`pi-durable`/`langgraph` 校验两项能力诚实缺席后跳过；组 9 默认关闭态
   校验两项能力缺席。组 8 的 artifacts 子用例在 `VELA_DURABLE_PENDING=1` 下校验
-  `/input`/`call_agent` 透传、严格/宽容校验与 `GET` 不暴露 `artifacts`、`features.artifacts` 缺席。
+  `/input`/`call_agent` 透传与校验；`features.artifacts` 门控的 D3a/D3b `publish_artifact` 子用例对
+  三个内置 adapter 均实际执行（发布、`GET`/§7.2.3 内容、越界/目录/超限拒绝、源文件修改后内容不变、重启不重复）。
 - **挂起态休眠验证环境（组 5）**：TCK 为组 3/4/5/6/8 的子进程注入 `VELA_DURABLE_PENDING=1`，组 3/5
   另加 `VELA_APPROVAL_TOOLS=bash`，LangGraph 子进程另注入临时文件 `VELA_STATE_DIR`、workspace、
   mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY` 与唯一
   `VELA_HARNESS_ID`/`VELA_API_TOKEN`；组 1/2/9 默认关闭 pending 能力。LangGraph 全量 TCK 实测
-  `tests 42` / `pass 39` / `fail 0` / `skipped 3`，该 39 pass 即包含组 5 在
+  `tests 45` / `pass 42` / `fail 0` / `skipped 3`，该 42 pass 即包含组 5 在
   `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + 文件 `VELA_STATE_DIR` 下的跨进程休眠/唤醒；
   3 个 skip 为能力诚实缺席（组 8 `verify`、组 7 handoff/agentIdentity、组 6 `inputInjection`）。
 - **CI**：内置 TS adapter 由 `runtime` job 的 TCK 步骤覆盖；LangGraph（Python）由独立
@@ -747,8 +814,8 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
 | --- | --- | --- | --- |
 | **1 TCK 骨架 + cancel** | TCK 框架、mock 模型、用例 1/2/9；cancel 端点、seam 可选方法、两 adapter cooperative、control-plane 代理 | 两 adapter 通过用例 1、2、9 | **完成（2026-12-21）**：TCK 骨架 + 用例 1/2/9、runtime cancel、control-plane cancel 代理 + Console（`features.cancel` 门控）均已合入 |
 | **2 挂起 / 恢复** | durable pending 登记、`/input`、`prepare-sleep` 规则调整、pi-durable park+signal 桥、SDK interruptions 消费 | 用例 3、4、5、6 通过；fail-closed 成立 | **完成（PR #66–#74）**：durable pending 登记、`/input`（approval/subagent/event/result/error/message）、`prepare-sleep`/`wake`、pi-durable park+signal 桥与 SDK interruptions 消费均已合入，TCK 用例 3/4/5/6 在 `VELA_DURABLE_PENDING=1` 下通过；开关默认仍关闭，能力仅开启时声明 |
-| **3 预留字段 + handoff** | `runUsage`、`config` 回显、`handoff`/`agent` | 用例 7、8 通过 | **基本完成（2026-12-22）**：§7.1 `usage[]`（final）、§7.3 `config` 回显、§7.2 `artifacts[]`（仅 `/input kind:"result"` 严格校验/透传与 `call_agent` 宽容校验/规范化；按决策 L，`GET` 暴露暂缓且不声明 `features.artifacts`，不做聚合）与 §5 `handoff`/`agentIdentity`（决策 M：默认单 agent；`openai-agents` 仅显式 `VELA_HANDOFF_DEMO=1` 时声明并实测 `live+history`；`pi-durable` 诚实缺席）已合入，TCK 用例 7、8 通过（组 7 在开关开启态对 `openai-agents` 实际执行、对 `pi-durable` 跳过；组 8 artifacts 子用例在 `VELA_DURABLE_PENDING=1` 下实际执行）；`"verify"`、`GET artifacts` 待后续阶段（决策 L 暂缓） |
-| **4 RC 冻结** | LangGraph（Python）adapter 通过其声明能力的全部用例，含用例 5 | 满足冻结条件后 `状态` 改为「v2 已冻结」 | **完成（2026-12-22）**：LangGraph（Python）adapter 通过全量 TCK（42 tests / 39 pass / 3 capability-gated skip / 0 fail），含用例组 5 跨进程休眠/唤醒；两个内置 adapter 既有用例保持通过，冻结条件满足，`状态` 改为「v2 已冻结」 |
+| **3 预留字段 + handoff** | `runUsage`、`config` 回显、`handoff`/`agent` | 用例 7、8 通过 | **基本完成（2026-12-22）**：§7.1 `usage[]`（final）、§7.3 `config` 回显、§7.2 `artifacts[]`（D3a/D3b 已完成 `publish_artifact`、本 submission 的 `GET` 暴露与 §7.2.3 content，三个内置 adapter 均声明 `features.artifacts:true`）与 §5 `handoff`/`agentIdentity`（决策 M：默认单 agent；`openai-agents` 仅显式 `VELA_HANDOFF_DEMO=1` 时声明并实测 `live+history`；`pi-durable` 诚实缺席）已合入，TCK 用例 7、8 通过（组 7 在开关开启态对 `openai-agents` 实际执行、对 `pi-durable` 跳过；组 8 artifacts 子用例在 `VELA_DURABLE_PENDING=1` 下实际执行）；`"verify"` 与控制面导入待后续阶段 |
+| **4 RC 冻结** | LangGraph（Python）adapter 通过其声明能力的全部用例，含用例 5 | 满足冻结条件后 `状态` 改为「v2 已冻结」 | **完成（2026-12-22）**：LangGraph（Python）adapter 通过全量 TCK（45 tests / 42 pass / 3 capability-gated skip / 0 fail），含用例组 5 跨进程休眠/唤醒；两个内置 adapter 既有用例保持通过，冻结条件满足，`状态` 改为「v2 已冻结」 |
 
 批次 2 额外完成（不属于上表阶段）：Actor 唤醒时 `/capabilities.harness` 与注册 adapter 一致性校验，harness mismatch 作为永久错误（dispatcher/reconciler/tools fail-closed）。
 
@@ -801,10 +868,11 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
 - **K `GET` 的 `state` 与观测顺序（2026-12-22）**：`GET /submissions/:id` 对非终态 submission 增加
   可选 `state`（声明挂起类能力时必须返回，§4.1），供控制面判定休眠；不暴露 `seq`（只在单条流内
   单调），控制面以自身时钟为观测排序（`docs/control-plane-waits.md` I4）。
-- **L §7.2 `GET artifacts` 暂缓（2026-12-22）**：`GET` 上 `artifacts` 的来源语义随 Artifact 端点
-  定义；此前不返回、不声明 `features.artifacts`，只对 `/input` result 与 `call_agent` 做校验与透传；
-  模型自由文本不得被当作 Artifact 引用。批次 5.3 控制面 presigned artifact 端点已可用
-  （`docs/artifacts.md`），但按本决策 runtime 仍不返回 `artifacts`、不声明 `features.artifacts`。
+- **L §7.2 `GET artifacts` 暂缓（2026-12-22，已由 Q25/D3a/D3b 修订）**：`GET` 上 `artifacts` 的来源语义
+  随 Artifact 端点定义；此前不返回、不声明 `features.artifacts`，只对 `/input` result 与 `call_agent`
+  做校验与透传；模型自由文本不得被当作 Artifact 引用。Q25 定为「仅本 submission 经
+  `publish_artifact` 发布的文件」，D3a 已在 `pi-durable` 实现 §7.2.1–7.2.3 并声明
+  `features.artifacts:true`；D3b 已补齐 `openai-agents`/LangGraph，控制面导入随 D3c。
 - **M handoff 的来源与 `parentCallId`（2026-12-22）**：内置 adapter 默认单 agent、不声明
   `handoff`/`agentIdentity`；演示/TCK 用的多 agent 拓扑只在显式开关下启用并声明能力（同
   `VELA_DURABLE_PENDING` 模式）。handoff 后的普通工具 `parentCallId` 保持 v1 语义（非嵌套为 `null`），

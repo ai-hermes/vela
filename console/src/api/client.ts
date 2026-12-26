@@ -5,6 +5,7 @@ import type {
   AgentListResponse,
   AgentResponse,
   APIKeysResponse,
+  ArtifactDownloadIntentResponse,
   CallbackDeliveryListQuery,
   CallbackDeliveryListResponse,
   CallbackDeliveryResponse,
@@ -23,6 +24,8 @@ import type {
   SubmitRequestInputBody,
   SubmitRequestInputResponse,
   SubmitRequestResponse,
+  TenantQuotaPatch,
+  TenantQuotaResponse,
   TenantsResponse,
   TenantLoginResponse,
   ToolCallListQuery,
@@ -219,6 +222,18 @@ export function getRequest(id: string): Promise<RequestResponse> {
 }
 
 /**
+ * Issue a short-lived presigned download URL for one uploaded artifact. The
+ * control plane returns an origin-relative path; resolve it against the
+ * console's `/api` proxy before downloading it.
+ */
+export function getArtifactDownloadURL(id: string): Promise<ArtifactDownloadIntentResponse> {
+  return apiFetch<ArtifactDownloadIntentResponse>(
+    `/v1/artifacts/${encodeURIComponent(id)}/download-url`,
+    { auth: 'tenant' },
+  );
+}
+
+/**
  * Cooperatively cancel an admitted request (Runtime Protocol v2 §3). The
  * server returns the current request plus the runtime's neutral cancel state;
  * the terminal failed/unanswered state is observed asynchronously by refreshing
@@ -354,6 +369,23 @@ export function revokeKey(tenantId: string, keyId: string): Promise<void> {
       method: 'DELETE',
       auth: 'admin',
     },
+  );
+}
+
+export function getTenantQuota(tenantId: string): Promise<TenantQuotaResponse> {
+  return apiFetch<TenantQuotaResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/quota`,
+    { auth: 'admin' },
+  );
+}
+
+export function updateTenantQuota(
+  tenantId: string,
+  patch: TenantQuotaPatch,
+): Promise<TenantQuotaResponse> {
+  return apiFetch<TenantQuotaResponse>(
+    `/admin/v1/tenants/${encodeURIComponent(tenantId)}/quota`,
+    { method: 'PUT', auth: 'admin', body: patch },
   );
 }
 

@@ -30,7 +30,15 @@ import {
 } from "../lib/flow.mjs";
 
 const SUBTEST_OPTIONS = { timeout: 35000 };
-const NON_HANDOFF_TOOLS = new Set(["read", "write", "edit", "bash", "call_agent", "wait_for_event"]);
+const NON_HANDOFF_TOOLS = new Set([
+  "read",
+  "write",
+  "edit",
+  "bash",
+  "call_agent",
+  "wait_for_event",
+  "publish_artifact",
+]);
 
 /** Handoff tools are identified by the offered set, not by a framework-specific name prefix. */
 function offeredHandoffTools(names, exclude = "") {

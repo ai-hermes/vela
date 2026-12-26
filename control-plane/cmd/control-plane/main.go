@@ -38,17 +38,21 @@ func main() {
 	// Build the pipeline before Open so every deployment mode configures the
 	// same direct-settlement names before any request worker starts. Steps
 	// that need the opened store should receive it through a lazy dependency.
-	harvestSteps := []worker.HarvestStep{}
+	toolSnapshotStep, artifactImportStep, harvestSteps := newHarvestSteps(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	db, err := store.Open(ctx, cfg.DatabaseURL, store.WithMaxConns(cfg.DatabaseMaxConns),
-		store.WithSubagentLimits(cfg.SubagentLimits()), store.WithLogger(logger),
-		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)))
+	db, err := store.Open(ctx, cfg.DatabaseURL,
+		store.WithMaxConns(cfg.DatabaseMaxConns),
+		store.WithSubagentLimits(cfg.SubagentLimits()),
+		store.WithTenantQuotaDefaults(cfg.TenantQuotaLimits()),
+		store.WithHarvestStepNames(worker.HarvestStepNames(harvestSteps)),
+		store.WithLogger(logger))
 	if err != nil {
 		logger.Error("open store", "error", err)
 		os.Exit(1)
 	}
 	defer db.Close()
+	toolSnapshotStep.Store = db
 	var resolver *actor.Resolver
 	var profiles map[string]actor.Profile
 	var routerTLS *actor.RouterTLS
@@ -124,11 +128,13 @@ func main() {
 		provisioner = &provision.Provisioner{
 			Store: db, Ate: ateClient, Prober: resolver, Resolver: resolver, Profiles: profiles, Logger: logger,
 			Lease: cfg.ProvisionLease, WaitPoll: cfg.ProvisionWaitPoll,
-			PrepareTimeout:        cfg.SuspendPrepareTimeout,
-			MaxAggregatesPerAgent: cfg.MaxAggregatesPerAgent,
-			RetryBase:             cfg.FailedRetryBase,
-			RetryMax:              cfg.FailedRetryMax,
-			DefaultAteAddr:        cfg.AteAPIAddr,
+			PrepareTimeout:         cfg.SuspendPrepareTimeout,
+			MaxAggregatesPerAgent:  cfg.MaxAggregatesPerAgent,
+			RetryBase:              cfg.FailedRetryBase,
+			RetryMax:               cfg.FailedRetryMax,
+			ToolSnapshotMaxRecords: cfg.ToolSnapshotMaxRecords,
+			ToolSnapshotMaxBytes:   cfg.ToolSnapshotMaxBytes,
+			DefaultAteAddr:         cfg.AteAPIAddr,
 			NewAte: func(addr string) (provision.AteAPI, error) {
 				return ateapi.NewClient(addr, cfg.AteAPIServerName, routerTLS)
 			},
@@ -156,6 +162,22 @@ func main() {
 				stop()
 			}
 		}()
+	}
+	artifactService, artifactStoreErr := newArtifactService(cfg, db)
+	if artifactStoreErr != nil {
+		if cfg.ArtifactKeys != nil {
+			logger.Error("invalid artifact storage configuration")
+			os.Exit(2)
+		}
+		logger.Warn("artifact storage unavailable; artifact endpoints, Agent imports, and maintenance disabled")
+	}
+	artifactImportStep.Importer = artifactService
+	if artifactService != nil {
+		artifactService.Logger = logger
+		run("artifact-maintenance", func(ctx context.Context) error {
+			artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
+			return nil
+		})
 	}
 	if cfg.MetricsEnabled && cfg.MetricsListenAddr != "" {
 		metricsServer := &http.Server{
@@ -229,22 +251,6 @@ func main() {
 		run("callback-deliverer", callbackDeliverer.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		var artifactService *artifacts.Service
-		if cfg.ArtifactKeys != nil {
-			blobStore, storeErr := artifacts.NewFileStore(cfg.ArtifactDir)
-			if storeErr != nil {
-				logger.Error("invalid artifact storage configuration")
-				os.Exit(2)
-			}
-			artifactService = &artifacts.Service{
-				Store: db, Blobs: blobStore, Keys: cfg.ArtifactKeys,
-				MaxBytes: cfg.ArtifactMaxBytes, URLTTL: cfg.ArtifactURLTTL, Logger: logger,
-			}
-			run("artifact-maintenance", func(context.Context) error {
-				artifactService.RunMaintenance(ctx, artifacts.DefaultMaintenanceInterval)
-				return nil
-			})
-		}
 		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
 		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)

@@ -12,6 +12,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   AdapterUnsupportedError,
   HttpError,
@@ -32,7 +33,7 @@ import {
   type InputRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
-import { validateArtifacts } from "./artifacts.js";
+import { validateArtifacts, validatePublishedArtifacts } from "./artifacts.js";
 import { workspaceRoot } from "./config.js";
 
 const token = process.env.VELA_API_TOKEN;
@@ -351,7 +352,8 @@ const SSE_HEADERS = {
 
 const server = createServer(async (req, res) => {
   try {
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const path = url.pathname;
     let result: unknown;
     let status = 200;
     if (actorMode && req.method === "GET" && path === "/readyz") {
@@ -360,7 +362,11 @@ const server = createServer(async (req, res) => {
       if (!authorized(req)) throw new HttpError(401, "Unauthorized");
       if (req.method === "GET" && path === "/health") {
         const current = health();
-        result = current;
+        // Control-plane history reads need pinned Actor identity without the
+        // activation side effect of /readyz. The default response is unchanged.
+        result = actorMode && url.searchParams.get("controlPlane") === "1"
+          ? { ...current, identity: actorIdentity() }
+          : current;
         status = current.state === "ready" ? 200 : 503;
       } else if (req.method === "GET" && path === "/capabilities") {
         // Static: served without opening a harness, so a control plane can negotiate before waking one.
@@ -448,13 +454,49 @@ const server = createServer(async (req, res) => {
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
         const record = await readyAdapter().status(id);
         if (!record) throw new HttpError(404, "Unknown submission");
-        // Decision L: GET must never expose top-level artifacts, regardless of stored legacy data.
-        if (typeof record === "object" && record !== null && Object.hasOwn(record, "artifacts")) {
+        const artifactsEnabled = readyAdapter().capabilities().features.artifacts === true;
+        // Undeclared producers must never expose top-level artifacts, even if legacy data has it.
+        if (!artifactsEnabled && typeof record === "object" && record !== null
+          && Object.hasOwn(record, "artifacts")) {
           const { artifacts: _omit, ...rest } = record as unknown as Record<string, unknown>;
           result = rest;
+        } else if (artifactsEnabled && record.artifacts !== undefined) {
+          // D3a §4.1: keep only well-formed published refs (measured size/digest, local scheme).
+          const checked = validatePublishedArtifacts(record.artifacts);
+          if (checked.error !== undefined) {
+            console.error(JSON.stringify({ event: "invalid-published-artifacts", error: checked.error }));
+            const { artifacts: _omit, ...rest } = record as unknown as Record<string, unknown>;
+            result = rest;
+          } else {
+            result = { ...record, artifacts: checked.artifacts };
+          }
         } else {
           result = record;
         }
+      } else if (req.method === "GET"
+        && /^\/submissions\/[1-9]\d*\/artifacts\/[A-Za-z0-9_-]{1,64}\/content$/.test(path)) {
+        const contentMatch = /^\/submissions\/([1-9]\d*)\/artifacts\/([A-Za-z0-9_-]{1,64})\/content$/.exec(path);
+        const id = Number(contentMatch![1]);
+        const artifactId = contentMatch![2]!;
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        const adapter = readyAdapter();
+        // The endpoint exists only for a producer that declares and implements artifacts (§4.2).
+        if (adapter.capabilities().features.artifacts !== true
+          || typeof adapter.artifactContent !== "function") {
+          throw new HttpError(404, "Not found");
+        }
+        const content = await adapter.artifactContent(id, artifactId);
+        if (!content) throw new HttpError(404, "Unknown artifact");
+        res.writeHead(200, {
+          "content-type": content.mediaType,
+          "content-length": String(content.size),
+          "x-content-type-options": "nosniff",
+          "digest": content.digest,
+          "repr-digest": content.digest,
+          "cache-control": "no-store",
+        });
+        await pipeline(content.stream, res);
+        return;
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/stream$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");

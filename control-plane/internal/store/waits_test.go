@@ -7,17 +7,17 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
 )
 
 func TestParentWaitResolutionResultPayloadShapes(t *testing.T) {
 	request := db.GetRequestForWaitUpdateRow{}
 	usage := `[{"model":"m","inputTokens":1,"outputTokens":2}]`
 	tests := []struct {
-		name          string
-		result        string
-		wantOutput    string
-		wantUsage     bool
-		wantArtifacts bool
+		name       string
+		result     string
+		wantOutput string
+		wantUsage  bool
 	}{
 		{
 			name: "pi durable answerEntry text",
@@ -39,20 +39,12 @@ func TestParentWaitResolutionResultPayloadShapes(t *testing.T) {
 			wantOutput: `null`,
 			wantUsage:  false,
 		},
-		{
-			name: "child result carries artifacts",
-			result: `{"status":"done","answer":"with ref","artifacts":[{"uri":"s3://bucket/out.txt","name":"out.txt","size":3}],` +
-				`"usage":` + usage + `}`,
-			wantOutput:    `"with ref"`,
-			wantUsage:     true,
-			wantArtifacts: true,
-		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
 				Status: "completed", Result: json.RawMessage(test.result),
-			}, request)
+			}, request, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,22 +65,26 @@ func TestParentWaitResolutionResultPayloadShapes(t *testing.T) {
 			if test.wantUsage != (len(payload.Usage) > 0) {
 				t.Fatalf("usage presence = %v, want %v", len(payload.Usage) > 0, test.wantUsage)
 			}
-			if test.wantArtifacts != (len(payload.Artifacts) > 0) {
-				t.Fatalf("artifacts presence = %v, want %v", len(payload.Artifacts) > 0, test.wantArtifacts)
+			if len(payload.Artifacts) != 0 {
+				t.Fatalf("raw result artifacts leaked into parent resolution: %s", raw)
 			}
 		})
 	}
 }
 
-func TestParentWaitResolutionDropsInvalidArtifacts(t *testing.T) {
+func TestParentWaitResolutionIgnoresRawResultArtifacts(t *testing.T) {
 	request := db.GetRequestForWaitUpdateRow{}
 	tooMany := `[` + strings.TrimSuffix(strings.Repeat(`{"uri":"s3://b/k"},`, domain.MaxCallAgentArtifacts+1), ",") + `]`
 	large := `[{"uri":"s3://bucket/` + strings.Repeat("a", domain.MaxArtifactRefBytes) + `"}]`
-	for _, artifacts := range []string{large, `[{"uri":""}]`, `[{"uri":"s3://b/k","unknown":true}]`, `{}`} {
+	for _, artifacts := range []string{
+		`[{"uri":"vela-runtime-artifact:art_local","name":"local.txt","size":3}]`,
+		`[{"uri":"s3://bucket/valid.txt","name":"valid.txt","size":3}]`,
+		large, tooMany, `[{"uri":""}]`, `[{"uri":"s3://b/k","unknown":true}]`, `{}`,
+	} {
 		result := `{"status":"done","answer":"x","artifacts":` + artifacts + `}`
 		kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
 			Status: "completed", Result: json.RawMessage(result),
-		}, request)
+		}, request, nil)
 		if err != nil {
 			t.Fatalf("artifacts %q failed settlement: %v", artifacts, err)
 		}
@@ -106,47 +102,89 @@ func TestParentWaitResolutionDropsInvalidArtifacts(t *testing.T) {
 			t.Fatalf("output = %q, want x", payload.Output)
 		}
 		if len(payload.Artifacts) != 0 {
-			t.Fatalf("invalid artifacts %q leaked into result: %s", artifacts, payload.Artifacts)
+			t.Fatalf("raw artifacts %q leaked into result: %s", artifacts, payload.Artifacts)
 		}
 	}
+}
 
-	// An over-long list is capped to the §7.2 maximum of 64 valid entries.
+func TestParentWaitResolutionInjectsImportedArtifacts(t *testing.T) {
+	request := db.GetRequestForWaitUpdateRow{}
+	produced := []domain.Artifact{
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/first", Name: "first.txt",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_first",
+		},
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/second", Name: "second.txt",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_second",
+		},
+	}
 	kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
-		Status: "completed",
-		Result: json.RawMessage(`{"status":"done","answer":"many","artifacts":` + tooMany + `}`),
-	}, request)
+		Status: "completed", Result: json.RawMessage(`{"status":"done","answer":"with refs"}`),
+	}, request, produced)
 	if err != nil || kind != "result" {
-		t.Fatalf("too-many artifacts kind=%q err=%v", kind, err)
-	}
-	var manyPayload struct {
-		Artifacts []struct {
-			URI string `json:"uri"`
-		} `json:"artifacts"`
-	}
-	if err := json.Unmarshal(raw, &manyPayload); err != nil || len(manyPayload.Artifacts) != domain.MaxCallAgentArtifacts {
-		t.Fatalf("too-many payload artifacts=%d err=%v", len(manyPayload.Artifacts), err)
-	}
-
-	// Mixed valid and invalid entries keep only the valid subset.
-	mixed := `[{"uri":"s3://bucket/ok.txt","name":"ok.txt","size":3},{"uri":""},` +
-		`{"uri":"s3://bucket/bad","unknown":true},` + large[1:len(large)-1] + `]`
-	kind, raw, err = parentWaitResolution(domain.SettleRequestInput{
-		Status: "completed",
-		Result: json.RawMessage(`{"status":"done","answer":"mixed","usage":[{"model":"m","inputTokens":1,"outputTokens":2}],"artifacts":` + mixed + `}`),
-	}, request)
-	if err != nil || kind != "result" {
-		t.Fatalf("mixed artifacts kind=%q err=%v", kind, err)
+		t.Fatalf("kind=%q err=%v", kind, err)
 	}
 	var payload struct {
-		Output    string `json:"output"`
-		Artifacts []struct {
-			URI string `json:"uri"`
-		} `json:"artifacts"`
+		Output    string               `json:"output"`
+		Artifacts []domain.ArtifactRef `json:"artifacts"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Output != "mixed" || len(payload.Artifacts) != 1 || payload.Artifacts[0].URI != "s3://bucket/ok.txt" {
-		t.Fatalf("mixed payload = %s", raw)
+	if payload.Output != "with refs" || len(payload.Artifacts) != 2 ||
+		payload.Artifacts[0].URI != produced[0].URI || payload.Artifacts[1].URI != produced[1].URI {
+		t.Fatalf("produced artifacts payload = %s", raw)
+	}
+	if strings.Contains(string(raw), "vela-runtime-artifact:") {
+		t.Fatalf("runtime-local ref leaked into parent resolution: %s", raw)
+	}
+
+	kind, raw, err = parentWaitResolution(domain.SettleRequestInput{
+		Status: "failed", LastError: "boom",
+	}, request, produced)
+	if err != nil || kind != "error" {
+		t.Fatalf("failed kind=%q err=%v", kind, err)
+	}
+	var failure map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &failure); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := failure["artifacts"]; ok {
+		t.Fatalf("failed child carried artifacts: %s", raw)
+	}
+}
+
+func TestParentWaitResolutionDropsOversizedImportedRefs(t *testing.T) {
+	request := db.GetRequestForWaitUpdateRow{}
+	produced := []domain.Artifact{
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/valid", Name: "valid.txt",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_valid",
+		},
+		{
+			ID: uuid.New(), URI: "vela-artifact://artifacts/tenant-a/oversized",
+			Name: strings.Repeat("a", domain.MaxArtifactRefBytes), MediaType: "text/plain",
+			State: domain.ArtifactStateUploaded, RuntimeArtifactID: "art_oversized",
+		},
+	}
+
+	kind, raw, err := parentWaitResolution(domain.SettleRequestInput{
+		Status: "completed", Result: json.RawMessage(`{"status":"done","answer":"with refs"}`),
+	}, request, produced)
+	if err != nil || kind != "result" {
+		t.Fatalf("kind=%q err=%v", kind, err)
+	}
+	var payload struct {
+		Artifacts []domain.ArtifactRef `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Artifacts) != 1 || payload.Artifacts[0].URI != produced[0].URI {
+		t.Fatalf("oversized imported ref was not dropped: %s", raw)
+	}
+	if produced[1].Name == "" {
+		t.Fatal("settlement snapshot item was mutated")
 	}
 }

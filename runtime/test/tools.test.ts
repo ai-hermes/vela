@@ -24,9 +24,9 @@ test("production registry installs the full pi tool set and no text_length", asy
   assert.equal(TOOL_SEARCH_TOOL_NAME, "tool_search");
 });
 
-test("deterministic registry installs only echo and none of the production coding tools", () => {
+test("deterministic registry installs echo and publish_artifact but no production coding tools", () => {
   const registry = createDeterministicRegistry(undefined, () => {});
-  assert.deepEqual(toolNames(registry), ["echo"]);
+  assert.deepEqual(toolNames(registry), ["echo", "publish_artifact"]);
   for (const forbidden of ["read", "write", "edit", "bash", CODEMODE_TOOL_NAME, TOOL_SEARCH_TOOL_NAME, "text_length"]) {
     assert.equal(toolNames(registry).includes(forbidden), false, `deterministic registry must not install ${forbidden}`);
   }

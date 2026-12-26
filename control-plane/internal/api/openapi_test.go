@@ -58,6 +58,8 @@ func TestOpenAPIEndpointAndDocument(t *testing.T) {
 		"CallbackEndpoint", "CallbackEndpointCreate", "CallbackEndpointUpdate", "CallbackEndpointResponse",
 		"CallbackEndpointsResponse", "CallbackEndpointTestResponse",
 		"CallbackDelivery", "CallbackDeliveryListResponse", "CallbackDeliveryResponse",
+		"TenantQuotaLimits", "TenantQuotaOverrides", "TenantQuotaUsage",
+		"TenantQuotaResponse", "AdminTenantQuotaResponse", "TenantQuotaUpdateRequest",
 		"Artifact", "ArtifactRef", "ArtifactCreate", "ArtifactUploadIntent", "ArtifactDownloadIntent",
 		"ArtifactResponse", "ArtifactUploadResponse", "ArtifactDownloadResponse", "ArtifactListResponse",
 	} {
@@ -127,6 +129,13 @@ func TestOpenAPICoversRouterRoutes(t *testing.T) {
 		"/v1/artifacts/{id}/download-url": {"get"},
 		"/v1/artifacts/upload/{token}":    {"put"},
 		"/v1/artifacts/download/{token}":  {"get", "head"},
+	}
+	// Added separately so the long path keys above keep their gofmt alignment.
+	for path, methods := range map[string][]string{
+		"/v1/quota":                          {"get"},
+		"/admin/v1/tenants/{tenantId}/quota": {"get", "put"},
+	} {
+		required[path] = methods
 	}
 	for path, methods := range required {
 		item, ok := spec.Paths[path]

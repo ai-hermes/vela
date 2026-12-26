@@ -1,6 +1,8 @@
 # Agent 产出文件（D3 设计）
 
-状态：**设计稿，决策已拍板（Q25，2026-12-26），待实现**。
+状态：**Q25 已拍板；D3a/D3b 已实现 runtime 生产与读取，D3c 已实现控制面导入、
+TTL、`producedArtifacts` 与列表过滤；D3d 已实现子调用注回、回调/SSE 结算快照与
+Console 展示/下载**。
 
 本文定义 Agent 在运行中显式发布文件，以及控制面在请求收尾时把文件导入 5.3 artifact 存储
 （`docs/artifacts.md`）、通过租户 API 提供下载的完整链路。本文同时解除 v2 §7.2「已拍板 L」对
@@ -111,7 +113,7 @@ v2 §7.2 的「`GET` 暴露暂缓」改为指向本节：`GET` 只暴露本 subm
 对终态 `GET` 返回的每个 runtime 产出（最多 64 个），按顺序：
 
 1. 跳过已导入的（唯一键 `(request_id, runtime_artifact_id)`，收尾重试幂等）；
-2. 流式读取 §4.2，写入 `blobstore.Stage`；超过声明 `size`、超过 `CONTROL_ARTIFACT_MAX_BYTES`、实际 sha256
+2. 流式读取 §4.2，写入 `blobstore.Stage`（零字节文件使用 `StageEmpty`）；超过声明 `size`、超过 `CONTROL_ARTIFACT_MAX_BYTES`、实际 sha256
    与 `digest` 不符则丢弃，记为失败项；读取走独立的流式客户端，不受 `CONTROL_ACTOR_RESPONSE_MAX_BYTES`
    （8 MiB，JSON 响应上限）约束；
 3. 写 `artifacts` 行：`state='uploaded'`、`source='agent'`、`request_id`、`runtime_artifact_id`、
@@ -123,7 +125,11 @@ v2 §7.2 的「`GET` 暴露暂缓」改为指向本节：`GET` 只暴露本 subm
 收尾结果 `harvest.artifacts` ∈ `none`（无产出）| `complete` | `partial` | `unavailable`（runtime 不支持
 或不可达）。
 
-### 5.2 迁移（026，编号随合入顺序顺延）
+D3a/D3b 允许发布零字节普通文件，Q25 对 `size` 只规定上界。Agent 导入必须接受 `size=0`，确认 Actor 内容为空，
+并验证 `digest` 为空内容的 SHA-256 `sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`。
+该例外仅适用于 `source='agent'`，租户上传继续拒绝空对象。
+
+### 5.2 迁移（027，编号随合入顺序顺延）
 
 ```sql
 ALTER TABLE vela.artifacts
@@ -142,6 +148,10 @@ CREATE INDEX artifacts_agent_expiry
 
 请求行被删除时 `request_id` 置空，产出按自身 TTL 继续存在。
 
+兼容性迁移 028 放宽 `size` 约束，仅允许 `source='agent' AND size=0`。租户上传的非空约束保持不变。
+迁移 029 创建 `request_produced_artifacts` 结算快照表，使回调、SSE 与请求详情在产物过期或删除后仍保持
+同一份终态 metadata。迁移 027、028 与 029 的编号均可随合入顺序顺延。
+
 ### 5.3 留存（Q25-2）
 
 `CONTROL_AGENT_ARTIFACT_TTL` 默认 `720h`（30 天），`0` 表示不过期。既有维护循环增加一步：
@@ -155,14 +165,26 @@ CREATE INDEX artifacts_agent_expiry
   二者不可混用。
 - 下载、metadata、删除沿用 `/v1/artifacts/:id`、`/download-url`、`DELETE`；列表
   `GET /v1/artifacts` 增加可选过滤 `source=agent|upload` 与 `requestId=<uuid>`。
-- 过期后 `GET /v1/artifacts/:id` 与下载返回 `410 {"error":"artifact has expired"}`（与 5.3 一致）。
-- SSE 终态事件携带 `producedArtifacts`；回调 `request.completed` 载荷同样携带（以结算时快照为准）。
+  `GET /v1/requests/:id` 的实时 `producedArtifacts` 与 Agent artifact 列表在维护任务把行转为
+  `deleting`/`deleted` 之前，就排除 `expiresAt` 已过的导入行。
+- 过期后 `GET /v1/artifacts/:id` 与下载返回 `410 {"error":"artifact has expired"}`（与 5.3 一致），
+  即使维护任务已把该行转为 `deleting`/`deleted` 也保持 410。TTL 之前完成的租户 `DELETE` 保持
+  deleted 行的 404 语义。
+- 终态 SSE `event: request` 帧携带 `producedArtifacts`；回调 `request.completed` 载荷同样携带。
+  二者使用结算事务内固化的快照（`vela.request_produced_artifacts`），后续 artifact 删除或过期不会
+  改写已入 outbox 或已重放的事件数据。结算时已经过期的导入行不进入快照、父结果、回调或 SSE；
+  结算后才过期的行保留在不可变快照中。`GET /v1/requests/:id` 的 `producedArtifacts` 仍按实时行
+  可见性返回（排除 `deleting`/`deleted` 与 `expiresAt` 已过的行）。回调载荷受 48 KiB 编码上限约束（数据库列上限 64 KiB），
+  超限时按既有策略丢弃可选的 `producedArtifacts`（快照仍保留供 SSE 重放）。快照表由迁移
+  `029_request_produced_artifacts.sql` 创建。
 
 ## 7. 子调用
 
 子请求结算时，若有导入成功的产出，注回父 wait 的 `result.artifacts` = 这些产出的控制面 `ref`（最多 64 条，
 按发布顺序），替代 Q19 目前「结果 artifacts 总是省略」的状态。父 Agent 可把这些 ref 原样放入下一次
-`call_agent` 的 `arguments.artifacts`。导入失败的产出不注回。
+`call_agent` 的 `arguments.artifacts`。导入失败的产出不注回。只注入 `source='agent'` 且结算时
+`state='uploaded'` 的导入行；子请求的输入 `artifacts` 与 runtime 本地 `vela-runtime-artifact:` 引用都
+不会出现在父结果里。子请求 `failed` 时沿用 Q19 的 `error {code, message}` 形状，不注入 artifacts。
 
 ## 8. TCK
 
@@ -185,7 +207,7 @@ group 8（保留字段）增加用例，以 `features.artifacts` 门控：
 | --- | --- |
 | D3a | v2 §7.2 修订 + runtime 共用部分（私有存储、`GET` 暴露、§4.2 端点）+ `pi-durable` 工具 + TCK |
 | D3b | `openai-agents` 与 Python LangGraph 的 `publish_artifact` |
-| D3c | 迁移 026、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
+| D3c | 迁移 027/028、收尾导入步骤、TTL 清理、`producedArtifacts`、列表过滤（依赖 D2a 收尾框架） |
 | D3d | 子调用结果注回、回调 / SSE 载荷、Console 请求详情展示与下载 |
 
 ## 11. 决策（Q25，2026-12-26 人工拍板）

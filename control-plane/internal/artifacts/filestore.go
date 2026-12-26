@@ -122,7 +122,15 @@ func (b *fileStagedBlob) Abort() error {
 }
 
 func (s *FileStore) Stage(ctx context.Context, key string, reader io.Reader, maxBytes int64) (StagedBlob, error) {
-	if s == nil || maxBytes <= 0 {
+	return s.stage(ctx, key, reader, maxBytes, false)
+}
+
+func (s *FileStore) StageEmpty(ctx context.Context, key string, reader io.Reader) (StagedBlob, error) {
+	return s.stage(ctx, key, reader, 0, true)
+}
+
+func (s *FileStore) stage(ctx context.Context, key string, reader io.Reader, maxBytes int64, allowEmpty bool) (StagedBlob, error) {
+	if s == nil || (!allowEmpty && maxBytes <= 0) {
 		return nil, ErrStorageUnavailable
 	}
 	finalPath, err := s.resolve(key)
@@ -155,11 +163,15 @@ func (s *FileStore) Stage(ctx context.Context, key string, reader io.Reader, max
 		}
 		return nil, ErrStorageUnavailable
 	}
+	if allowEmpty && written > 0 {
+		cleanup()
+		return nil, ErrBlobNotEmpty
+	}
 	if written > maxBytes {
 		cleanup()
 		return nil, ErrBlobTooLarge
 	}
-	if written == 0 {
+	if !allowEmpty && written == 0 {
 		cleanup()
 		return nil, ErrBlobEmpty
 	}

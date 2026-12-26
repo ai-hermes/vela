@@ -157,6 +157,11 @@ export interface HarnessAdapter {
     submissionId: number,
     artifactId: string,
   ): Promise<AdapterArtifactContent | undefined>;
+  /**
+   * Retention hook for private artifact bytes/metadata. Idempotent and called before the adapter's
+   * submission record is removed. No HTTP deletion route is defined.
+   */
+  cleanupArtifacts?(submissionId: number): Promise<void>;
 }
 
 /** A neutral, status-carrying error the envelope renders as `{ error }` with `status`. */

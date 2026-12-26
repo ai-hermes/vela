@@ -699,7 +699,7 @@ test("VELA_DURABLE_PENDING off: park tools are absent and approval tools fail cl
     assert.equal("subagentCalls" in caps.features, false);
     assert.equal("eventWaits" in caps.features, false);
     assert.equal("inputInjection" in caps.features, false);
-    assert.equal("artifacts" in caps.features, false);
+    assert.equal(caps.features.artifacts, true);
     assert.deepEqual(await actor.api("/submissions/1/input", {
       idempotencyKey: "off-message", kind: "message", payload: { text: "hi" },
     }, 501), { error: "not supported" });
@@ -1193,7 +1193,7 @@ test("message input: receipt and createdSubmissionId survive process restart and
   }
 });
 
-test("artifacts: result passthrough, call_agent normalization and GET omission", { timeout: 60000 }, async () => {
+test("artifacts: result passthrough, call_agent normalization and GET exposure rules", { timeout: 60000 }, async () => {
   const marker = randomUUID().slice(0, 8);
   const inputArtifacts = [{
     uri: `s3://bucket/${marker}/input.txt`,
@@ -1247,7 +1247,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
   const actor = await launch(`artifacts-${marker}`, mock.url);
   try {
     const caps = await actor.api("/capabilities");
-    assert.equal("artifacts" in caps.features, false);
+    assert.equal(caps.features.artifacts, true);
 
     const submitted = await actor.api("/submissions", {
       requestId: `artifacts-${marker}`,
@@ -1261,7 +1261,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
       prompt: `make ${marker}`,
       artifacts: normalizedInputArtifacts,
     });
-    assert.equal("artifacts" in pendingRecord, false);
+    assert.deepEqual(pendingRecord.artifacts, [], "GET lists only published artifacts");
 
     const invalidPayloads = [
       ["too-many", Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` }))],
@@ -1303,7 +1303,8 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     const done = await actor.waitDone(submitted.submissionId);
     assert.equal(done.status, "done");
     assert.match(allText(done), new RegExp(`artifacts-seen-${marker}`));
-    assert.equal("artifacts" in done, false, "GET must never expose artifacts");
+    assert.deepEqual(done.artifacts, [], "child-result refs must not be aggregated into GET artifacts");
+    assert.equal(JSON.stringify(done.artifacts).includes(resultArtifacts[0]!.uri), false);
     const resumedMessages = allText(mock.calls[1]?.body?.messages);
     assert.match(resumedMessages, new RegExp(outputMarker));
     assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
@@ -1319,7 +1320,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     }, 202);
     const badDone = await actor.waitDone(bad.submissionId);
     assert.equal("pendingInputs" in badDone, false);
-    assert.equal("artifacts" in badDone, false);
+    assert.deepEqual(badDone.artifacts, []);
     assert.match(allText(badDone), new RegExp(`bad-artifacts-seen-${marker}`));
 
     // Model free text (including JSON that looks like artifact refs) is never treated as artifacts.
@@ -1329,7 +1330,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     }, 202);
     const freeDone = await actor.waitDone(free.submissionId);
     assert.equal(freeDone.status, "done");
-    assert.equal("artifacts" in freeDone, false);
+    assert.deepEqual(freeDone.artifacts, []);
     assert.ok(allText(freeDone).includes(freeTextArtifact));
   } finally {
     await actor.stop();
