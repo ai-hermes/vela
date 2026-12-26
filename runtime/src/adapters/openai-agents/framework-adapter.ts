@@ -13,6 +13,7 @@
  * — for `HttpError` — its `status`, instead of importing the seam's error classes.
  */
 
+import type { Readable } from "node:stream";
 import type {
   CancelRequest,
   CancelState,
@@ -36,6 +37,7 @@ import {
   type OpenAIAdapterOptions,
   type ProgressFeed,
   type SubmissionRecord,
+  type SubmissionStatus,
 } from "./types.js";
 
 /** Neutral harness health; mirrors the seam's `AdapterHealth` (`epoch` is unused by this adapter). */
@@ -48,6 +50,13 @@ export interface FrameworkAdapterHealth {
 
 /** Neutral submission status; mirrors the seam's `AdapterSubmissionStatus`. */
 export type FrameworkSubmissionStatus = "queued" | "placed" | "done" | "unanswered";
+
+export interface FrameworkArtifactContent {
+  mediaType: string;
+  size: number;
+  digest: string;
+  stream: Readable;
+}
 
 /** Neutral submission view; mirrors the seam's `AdapterSubmission` (opaque `answer`/extra fields). */
 export interface FrameworkSubmission {
@@ -79,6 +88,11 @@ export interface FrameworkCompatibleAdapter {
   status(submissionId: number): Promise<FrameworkSubmission | undefined>;
   progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
   toolCalls(submissionId: number, options: { limit: number; cursor?: string }): Promise<ToolCallPage>;
+  artifactContent(
+    submissionId: number,
+    artifactId: string,
+  ): Promise<FrameworkArtifactContent | undefined>;
+  cleanupArtifacts(submissionId: number): Promise<void>;
   prepareSleep(): Promise<void>;
   wake(): Promise<void>;
   input?(submissionId: number, request: InputRequest): Promise<{ inputId: string }>;
@@ -117,11 +131,12 @@ function translate(error: unknown): never {
  * `unanswered` with the error text as `reason`.
  */
 export function frameworkSubmissionView(
-  record: SubmissionRecord,
+  record: SubmissionStatus,
   durablePending = false,
 ): FrameworkSubmission {
   const config = record.config === undefined ? {} : { config: record.config };
   const usage = record.usage === undefined ? {} : { usage: record.usage };
+  const artifacts = record.artifacts === undefined ? {} : { artifacts: record.artifacts };
   const pendingInputs = (record as SubmissionRecord & { pendingInputs?: PendingInput[] }).pendingInputs;
   const pending = pendingInputs === undefined || pendingInputs.length === 0 ? {} : { pendingInputs };
   const recordState = (record as SubmissionRecord & { state?: "running" | "waiting" | "interrupted" }).state;
@@ -140,6 +155,7 @@ export function frameworkSubmissionView(
         ],
       },
       ...config,
+      ...artifacts,
       ...usage,
     };
   }
@@ -148,6 +164,7 @@ export function frameworkSubmissionView(
       submissionId: record.submissionId,
       status: "placed",
       ...config,
+      ...artifacts,
       ...state,
       ...pending,
     };
@@ -157,6 +174,7 @@ export function frameworkSubmissionView(
     status: "unanswered",
     ...(record.error === null ? {} : { reason: record.error }),
     ...config,
+    ...artifacts,
     ...usage,
   };
 }
@@ -261,6 +279,22 @@ export function createOpenAIHarnessAdapter(
         signal.addEventListener("abort", abort, { once: true });
         feed.start({ onSnapshot: emit, onEnd: finish });
       });
+    },
+
+    async artifactContent(submissionId: number, artifactId: string) {
+      try {
+        return await spike.artifactContent(submissionId, artifactId);
+      } catch (error) {
+        translate(error);
+      }
+    },
+
+    async cleanupArtifacts(submissionId: number): Promise<void> {
+      try {
+        await spike.cleanupArtifacts(submissionId);
+      } catch (error) {
+        translate(error);
+      }
     },
 
     async toolCalls(

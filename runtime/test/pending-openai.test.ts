@@ -1457,7 +1457,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in defaultAdapter.capabilities().features, false);
   assert.equal("eventWaits" in defaultAdapter.capabilities().features, false);
   assert.equal("inputInjection" in defaultAdapter.capabilities().features, false);
-  assert.equal("artifacts" in defaultAdapter.capabilities().features, false);
+  assert.equal(defaultAdapter.capabilities().features.artifacts, true);
 
   const enabledAdapter = createOpenAIHarnessAdapter({
     baseURL: "http://127.0.0.1:1/v1",
@@ -1469,7 +1469,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal(enabledAdapter.capabilities().features.approvals, "live+decisions");
   assert.equal(enabledAdapter.capabilities().features.subagentCalls, true);
   assert.equal(enabledAdapter.capabilities().features.eventWaits, true);
-  assert.equal("artifacts" in enabledAdapter.capabilities().features, false);
+  assert.equal(enabledAdapter.capabilities().features.artifacts, true);
   assert.equal("inputInjection" in enabledAdapter.capabilities().features, false);
 
   const disabledAdapter = createOpenAIHarnessAdapter({
@@ -1484,7 +1484,7 @@ test("durable pending defaults off; explicit enable flips capabilities and opt-o
   assert.equal("subagentCalls" in disabledAdapter.capabilities().features, false);
   assert.equal("eventWaits" in disabledAdapter.capabilities().features, false);
   assert.equal("inputInjection" in disabledAdapter.capabilities().features, false);
-  assert.equal("artifacts" in disabledAdapter.capabilities().features, false);
+  assert.equal(disabledAdapter.capabilities().features.artifacts, true);
   assert.throws(
     () => createOpenAIHarnessAdapter({
       baseURL: "http://127.0.0.1:1/v1",
@@ -1754,7 +1754,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
   }
 });
 
-test("artifacts: result passthrough, call_agent normalization and GET omission", async () => {
+test("artifacts: result passthrough, call_agent normalization and published-only GET refs", async () => {
   const marker = `oa-art-${Date.now()}`;
   const inputArtifacts = [{
     uri: `s3://bucket/${marker}/input.txt`,
@@ -1818,7 +1818,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: [] }),
   );
   try {
-    assert.equal("artifacts" in adapter.capabilities().features, false);
+    assert.equal(adapter.capabilities().features.artifacts, true);
     await adapter.open();
     const { submissionId } = await adapter.submit(`artifacts-${marker}`, "produce artifacts");
     const pending = await waitPending(adapter, submissionId);
@@ -1829,7 +1829,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
       prompt: `make ${marker}`,
       artifacts: normalizedInputArtifacts,
     });
-    assert.equal("artifacts" in pending, false);
+    assert.deepEqual(pending.artifacts, []);
 
     const invalidPayloads: Array<[string, unknown]> = [
       ["too-many", Array.from({ length: 65 }, (_, index) => ({ uri: `s3://bucket/${index}` }))],
@@ -1854,7 +1854,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
       );
     }
     const stillPending = await adapter.status(submissionId);
-    assert.equal("artifacts" in stillPending, false);
+    assert.deepEqual(stillPending.artifacts, []);
     assert.deepEqual(stillPending.pendingInputs?.map((item) => item.id), [target.id]);
 
     const body = {
@@ -1870,7 +1870,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     const done = await waitTerminal(adapter, submissionId);
     assert.equal(done.status, "done");
     assert.equal(done.answer, `artifacts-seen-${marker}`);
-    assert.equal("artifacts" in done, false, "GET must never expose artifacts");
+    assert.deepEqual(done.artifacts, [], "only published artifacts appear on GET");
     const resumedMessages = JSON.stringify(mock.calls[1]?.body?.messages ?? []);
     assert.match(resumedMessages, new RegExp(outputMarker));
     assert.match(resumedMessages, new RegExp(resultArtifacts[0]!.uri));
@@ -1885,7 +1885,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     assert.equal(badDone.status, "done");
     assert.equal(badDone.answer, `bad-artifacts-seen-${marker}`);
     assert.equal("pendingInputs" in badDone, false);
-    assert.equal("artifacts" in badDone, false);
+    assert.deepEqual(badDone.artifacts, []);
     const badTools = await adapter.toolCalls(bad.submissionId, 50);
     const badRecord = badTools.tools.find((entry) => entry.callId === `call_bad_${marker}`);
     assert.ok(badRecord);
@@ -1896,7 +1896,7 @@ test("artifacts: result passthrough, call_agent normalization and GET omission",
     const free = await adapter.submit(`free-text-${marker}`, "emit free text");
     const freeDone = await waitTerminal(adapter, free.submissionId);
     assert.equal(freeDone.status, "done");
-    assert.equal("artifacts" in freeDone, false);
+    assert.deepEqual(freeDone.artifacts, []);
     assert.ok((freeDone.answer ?? "").includes(freeTextArtifact));
   } finally {
     await adapter.close();

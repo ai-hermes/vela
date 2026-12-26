@@ -258,6 +258,8 @@ paths:
         and aggregateId returns the existing request with `created:false`; a
         different prompt/aggregateId returns `409`. For a `dedicated` Agent,
         provisioning failures return `503` without creating a request.
+        New requests exceeding an enabled tenant quota return `429` with the
+        rejected dimension; natural-key replays bypass quota admission.
         Cookie-authenticated writes require `X-CSRF-Token`.
       security:
         - bearerAuth: []
@@ -289,7 +291,7 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
         '429':
-          $ref: '#/components/responses/TooManyRequests'
+          $ref: '#/components/responses/RateOrQuotaExceeded'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
     get:
@@ -385,16 +387,16 @@ paths:
   /v1/requests/{id}/tools:
     get:
       tags: [tenant]
-      summary: Tool-call history for a request (transparent runtime proxy)
+      summary: Tool-call history for a request (snapshot or live runtime)
       description: |
-        Tenant-authenticated proxy of Runtime Protocol v1
-        `GET /submissions/{id}/tools`. The control plane validates `limit`,
-        resolves the request's pinned Actor, and forwards `cursor`/records
-        unchanged; it does not interpret the cursor or the records. Fields
-        present on each record are decided by the runtime capabilities. When
-        the request has not been dispatched yet the page is empty. If the
-        Actor is unavailable, not ready, does not implement tool history, or
-        no longer knows the submission, the response is `503`.
+        Tenant-authenticated tool-call history. The control plane never wakes
+        a suspended Actor. Terminal requests read the final snapshot;
+        suspending/suspended requests read the suspend snapshot; active/shared
+        and harvest-pending requests proxy Runtime Protocol v1
+        `GET /submissions/{id}/tools`. `cursor` is opaque and encodes its
+        source and snapshot generation. A cursor from another source or an
+        older snapshot generation returns `400`. If the request has not been
+        dispatched yet the page is empty. Unavailable history returns `503`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
@@ -838,6 +840,32 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/quota:
+    get:
+      tags: [tenant]
+      summary: Read the authenticated tenant's effective quota and usage
+      description: |
+        Tenant-authenticated (tenant bearer key or `vela_tenant_session`
+        cookie). Returns the effective limits after applying this tenant's
+        overrides to the global defaults, plus a point-in-time usage
+        snapshot. Per-tenant overrides are admin-only and are never returned
+        here.
+      security:
+        - bearerAuth: []
+        - tenantCookieAuth: []
+      responses:
+        '200':
+          description: Effective quota and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantQuotaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/artifacts:
     post:
       tags: [tenant]
@@ -887,13 +915,25 @@ paths:
       summary: List tenant artifacts
       description: |
         Newest first, excluding deleted artifacts. `limit` is `1..100`
-        (default `20`); `cursor` is opaque from `nextCursor`.
+        (default `20`); `cursor` is opaque from `nextCursor`. Optional
+        `source=agent|upload` and `requestId=<uuid>` filters; invalid values
+        return `400 {"error":"invalid query"}`.
       security:
         - bearerAuth: []
         - tenantCookieAuth: []
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
+        - name: source
+          in: query
+          schema:
+            type: string
+            enum: [agent, upload]
+        - name: requestId
+          in: query
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: Artifact page
@@ -1311,6 +1351,71 @@ paths:
                 $ref: '#/components/schemas/APIKeysResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/quota:
+    get:
+      tags: [admin]
+      summary: Read a tenant's quota overrides, effective limits, and usage
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Quota configuration and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenantQuotaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags: [admin]
+      summary: Partially update a tenant's quota overrides
+      description: |
+        Admin token or admin cookie (cookie writes require `X-CSRF-Token`).
+        Strict JSON: `maxConcurrent`, `rpm`, and `dailyTokens` are each
+        optional. A non-negative integer sets the override; `null` resets
+        that field to the global default; an omitted field is unchanged.
+        Unknown fields and invalid values return `400`. Unknown tenants
+        return `404`. Audits `tenant_quota.update`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantQuotaUpdateRequest'
+      responses:
+        '200':
+          description: Updated quota configuration and current usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenantQuotaResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '429':
@@ -2727,6 +2832,38 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    RateOrQuotaExceeded:
+      description: Per-process rate limit or tenant request quota exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Whole seconds before retrying
+          required: true
+        X-RateLimit-Limit:
+          schema:
+            type: integer
+          description: Bucket capacity; present only for per-process rate limiting
+        X-RateLimit-Remaining:
+          schema:
+            type: integer
+          description: Tokens remaining; present only for per-process rate limiting
+        X-RateLimit-Reset:
+          schema:
+            type: integer
+          description: Unix reset time; present only for per-process rate limiting
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                enum: [rate limit exceeded, quota exceeded]
+              quota:
+                type: string
+                enum: [concurrent, rpm, daily_tokens]
   schemas:
     Error:
       type: object
@@ -2787,15 +2924,15 @@ components:
         size:
           type: integer
           format: int64
-          minimum: 1
-          description: Declared size while pending; actual verified size once uploaded.
+          minimum: 0
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant upload intents require at least one byte.
         digest:
           type: string
           maxLength: 255
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
     Artifact:
       type: object
-      required: [id, tenantId, uri, state, createdAt, updatedAt, uploadExpiresAt]
+      required: [id, tenantId, uri, state, source, createdAt, updatedAt, uploadExpiresAt]
       properties:
         id:
           type: string
@@ -2809,7 +2946,7 @@ components:
         size:
           type: integer
           format: int64
-          description: Declared size while pending; actual verified size once uploaded.
+          description: Declared size while pending; actual verified size once uploaded. Agent imports may be zero bytes. Tenant uploads remain nonempty.
         digest:
           type: string
           description: Declared `sha256:<hex>` while pending; verified `sha256:<hex>` once uploaded.
@@ -2819,6 +2956,17 @@ components:
         state:
           type: string
           enum: [pending, uploaded, expired, deleting, deleted]
+        source:
+          type: string
+          enum: [upload, agent]
+        requestId:
+          type: string
+          format: uuid
+          description: Request that produced an Agent import; absent for tenant uploads and after request deletion.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Control-plane TTL deadline for an Agent import; absent for tenant uploads and when TTL is disabled.
         createdAt:
           type: string
           format: date-time
@@ -3004,7 +3152,8 @@ components:
           description: |
             Normalized v2 §7.2 artifact references supplied to a child request
             via `call_agent`. They are stored as request metadata and are not
-            injected into the child prompt or sent to the runtime protocol yet.
+            injected into the child prompt or delivered to the child runtime.
+            These input refs are distinct from `producedArtifacts`.
           items:
             type: object
             required: [uri]
@@ -3021,6 +3170,17 @@ components:
                 format: int64
               digest:
                 type: string
+        producedArtifacts:
+          type: array
+          description: |
+            Imported Agent outputs in runtime publication order. Present on
+            `GET /v1/requests/{id}` when non-empty; deleting/deleted rows are
+            excluded. Terminal SSE `event: request` frames and
+            `request.completed` callback payloads carry the settlement-time
+            snapshot, which stays stable after later artifact deletion or
+            expiry.
+          items:
+            $ref: '#/components/schemas/ArtifactResponse'
         callbackUrl:
           type: string
           description: |
@@ -3639,7 +3799,7 @@ components:
           nullable: true
     ToolHistoryResponse:
       type: object
-      required: [tools, nextCursor]
+      required: [tools, nextCursor, source, truncated]
       properties:
         tools:
           type: array
@@ -3649,8 +3809,16 @@ components:
           type: string
           nullable: true
           description: |
-            Opaque cursor for the next page, forwarded unchanged from the
-            runtime; `null` on the last page.
+            Opaque cursor for the next page; `null` on the last page. The
+            control plane encodes the page source and, for snapshots, the
+            snapshot generation and next ordinal.
+        source:
+          type: string
+          enum: [live, snapshot]
+          description: Whether the page came from the live Actor or a snapshot.
+        truncated:
+          type: boolean
+          description: True when the snapshot stopped at a configured limit.
     ToolCallRecord:
       type: object
       description: |
@@ -4223,3 +4391,107 @@ components:
         reason:
           type: string
           maxLength: 1024
+    TenantQuotaLimits:
+      type: object
+      additionalProperties: false
+      required: [maxConcurrent, rpm, dailyTokens]
+      properties:
+        maxConcurrent:
+          type: integer
+          minimum: 0
+          description: Maximum concurrent non-waiting requests; 0 disables the limit.
+        rpm:
+          type: integer
+          minimum: 0
+          description: Maximum requests created per rolling 60-second DB-clock window; 0 disables the limit.
+        dailyTokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Maximum tokens charged per UTC natural day; 0 disables the limit.
+    TenantQuotaOverrides:
+      type: object
+      additionalProperties: false
+      required: [maxConcurrent, rpm, dailyTokens]
+      properties:
+        maxConcurrent:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+          description: Per-tenant override; null uses the global default.
+        rpm:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+          description: Per-tenant override; null uses the global default.
+        dailyTokens:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: Per-tenant override; null uses the global default.
+    TenantQuotaUsage:
+      type: object
+      additionalProperties: false
+      required: [concurrent, rpm, dailyTokens, day]
+      properties:
+        concurrent:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Current non-waiting queued or admitted requests.
+        rpm:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Requests created in the current DB-clock 60-second window.
+        dailyTokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Tokens charged in the current UTC natural day.
+        day:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          description: UTC natural day of dailyTokens.
+    TenantQuotaResponse:
+      type: object
+      additionalProperties: false
+      required: [effective, usage]
+      properties:
+        effective:
+          $ref: '#/components/schemas/TenantQuotaLimits'
+        usage:
+          $ref: '#/components/schemas/TenantQuotaUsage'
+    AdminTenantQuotaResponse:
+      type: object
+      additionalProperties: false
+      required: [effective, overrides, usage]
+      properties:
+        effective:
+          $ref: '#/components/schemas/TenantQuotaLimits'
+        overrides:
+          $ref: '#/components/schemas/TenantQuotaOverrides'
+        usage:
+          $ref: '#/components/schemas/TenantQuotaUsage'
+    TenantQuotaUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        maxConcurrent:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+        rpm:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 2147483647
+        dailyTokens:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0

@@ -25,12 +25,60 @@ const (
 	maxWaitDisplayBytes = 16 << 10
 )
 
+// subagentDispatchPossible mirrors the wait conditions under which the
+// observation loop can attempt child dispatch. It deliberately uses the
+// nonlocking wait lookup so routine observations do not acquire tenant quota
+// locks. The caller rechecks under the request row lock and retries if a
+// concurrent observation made a wait dispatchable after this pre-read.
+func subagentDispatchPossible(ctx context.Context, q *db.Queries, tenantID string, requestID uuid.UUID,
+	pendingInputs []domain.PendingInput, now time.Time) (bool, error) {
+	seen := make(map[string]struct{}, len(pendingInputs))
+	for _, pending := range pendingInputs {
+		if pending.Kind != "subagent_call" || pending.ID == "" {
+			continue
+		}
+		if _, duplicate := seen[pending.ID]; duplicate {
+			continue
+		}
+		seen[pending.ID] = struct{}{}
+		wait, err := q.LookupSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
+			TenantID: tenantID, RequestUUID: requestID, PendingID: nullableText(pending.ID),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("pre-read subagent wait %s: %w", pending.ID, err)
+		}
+		if wait.State == "open" && !wait.ChildRequestID.Valid &&
+			(!wait.DeadlineAt.Valid || wait.DeadlineAt.Time.After(now)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ObserveRequest applies one GET /submissions/:id observation. IssuedAt is
 // the DB clock time captured when the reconciler loaded its candidate batch;
 // only observations newer than runtime_observed_at are applied (I4). Missing
 // pending ids may only void/clear waits created before IssuedAt, so a newer
 // observation's wait cannot be removed by an older empty observation.
 func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
+	for {
+		result, err := s.observeRequestOnce(ctx, observation)
+		if errors.Is(err, errRetryObservationForQuotaLock) {
+			// A concurrent observation changed a wait from non-dispatchable
+			// to dispatchable after the nonlocking pre-read. Restart so quota
+			// is acquired before this transaction locks the request row.
+			continue
+		}
+		return result, err
+	}
+}
+
+var errRetryObservationForQuotaLock = errors.New("retry observation to acquire tenant quota before request lock")
+
+func (s *Store) observeRequestOnce(ctx context.Context, observation domain.RequestObservation) (domain.ObservationResult, error) {
 	if observation.IssuedAt.IsZero() {
 		return domain.ObservationResult{}, errors.New("observation issued_at is required")
 	}
@@ -40,6 +88,50 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.queries.WithTx(tx)
+	hasSubagentCall := false
+	for _, pending := range observation.PendingInputs {
+		if pending.Kind == "subagent_call" {
+			hasSubagentCall = true
+			break
+		}
+	}
+	quotaLocked, quotaReady := false, false
+	var now time.Time
+	if hasSubagentCall {
+		// Resolve the immutable tenant and check for actual dispatch work
+		// without locking rows. Observations with existing children, resolved
+		// waits, or stale state must not serialize tenant submissions.
+		preview, err := q.GetRequestByID(ctx, observation.RequestID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ObservationResult{}, nil
+		}
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("load request tenant for observation: %w", err)
+		}
+		if preview.RuntimeObservedAt.Valid && !observation.IssuedAt.After(preview.RuntimeObservedAt.Time) {
+			return domain.ObservationResult{}, nil
+		}
+		if preview.Status == "admitted" && preview.ActorSubmissionID.Valid &&
+			preview.ActorSubmissionID.Int64 == observation.SubmissionID && !preview.CancelRequestedAt.Valid {
+			now, err = q.SelectDBClock(ctx)
+			if err != nil {
+				return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation pre-read: %w", err)
+			}
+			dispatchPossible, err := subagentDispatchPossible(ctx, q, preview.TenantID, observation.RequestID, observation.PendingInputs, now)
+			if err != nil {
+				return domain.ObservationResult{}, err
+			}
+			if dispatchPossible {
+				quotaReady = true
+				// Observations that may dispatch still use the authoritative
+				// quota -> request -> tree order, including live usage charges.
+				quotaLocked, err = lockTenantQuotaTx(ctx, tx, q, preview.TenantID, s.quotaDefaults)
+				if err != nil {
+					return domain.ObservationResult{}, err
+				}
+			}
+		}
+	}
 	request, err := q.GetRequestForWaitUpdate(ctx, observation.RequestID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ObservationResult{}, nil
@@ -54,15 +146,54 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if request.RuntimeObservedAt.Valid && !observation.IssuedAt.After(request.RuntimeObservedAt.Time) {
 		return domain.ObservationResult{}, nil
 	}
-	now, err := q.SelectDBClock(ctx)
-	if err != nil {
-		return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+	if now.IsZero() {
+		now, err = q.SelectDBClock(ctx)
+		if err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("read DB clock for observation: %w", err)
+		}
+	}
+	if hasSubagentCall && !quotaReady {
+		dispatchPossible, err := subagentDispatchPossible(ctx, q, request.TenantID, observation.RequestID, observation.PendingInputs, now)
+		if err != nil {
+			return domain.ObservationResult{}, err
+		}
+		if dispatchPossible {
+			// The pre-read raced with another observation. Returning rolls back
+			// the request row lock before the outer retry acquires quota.
+			return domain.ObservationResult{}, errRetryObservationForQuotaLock
+		}
+	}
+	var quotaCharged int64
+	// Tenant quota accounting charges every request's own cumulative usage[]
+	// (root or child). The call-tree budget below is an independent ledger.
+	if observation.UsageTokens > 0 {
+		quotaCharged, err = s.chargeTenantQuotaUsageTx(ctx, q, observation.RequestID, observation.UsageTokens, now)
+		if err != nil {
+			return domain.ObservationResult{}, err
+		}
 	}
 	// Charge root-visible live usage promptly (v2 §7.1) before admitting any
 	// new subagent calls in this observation.
 	if observation.UsageTokens > 0 && !request.RootRequestID.Valid && !request.ParentWaitID.Valid {
 		if err := s.chargeObservedRootUsage(ctx, q, request, observation.UsageTokens, s.subagentLimits); err != nil {
 			return domain.ObservationResult{}, err
+		}
+	}
+	// Cache the observed state before dispatching children. In particular, an
+	// interrupted parent no longer occupies a tenant concurrency slot when its
+	// subagent call is admitted. The write is invisible outside this transaction
+	// and does not bump updated_at; wait changes below still do so when needed.
+	runtimeState := normalizeRuntimeState(observation.RuntimeState)
+	runtimeStateParam := pgtype.Text{}
+	if runtimeState != "" {
+		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
+	}
+	if runtimeState != request.RuntimeState.String {
+		if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
+			ID: observation.RequestID, RuntimeState: runtimeStateParam,
+			IssuedAt: pgtype.Timestamptz{Time: observation.IssuedAt, Valid: true}, Touch: false,
+		}); err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("record request runtime state: %w", err)
 		}
 	}
 	pendingIDs := make([]string, 0, len(observation.PendingInputs))
@@ -178,7 +309,8 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			// a child request + outbox event are created and wait stays open.
 			// Target unavailability leaves the wait open for a later retry.
 			dispatch, rejection, dispatchErr := dispatchSubagentWaitTx(
-				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits)
+				ctx, tx, q, request.TenantID, observation.RequestID, waitID, pending, now, s.subagentLimits,
+				s.quotaDefaults, quotaLocked)
 			if dispatchErr != nil {
 				if errors.Is(dispatchErr, domain.ErrSubagentTargetUnavailable) {
 					continue
@@ -235,16 +367,11 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("clear missing submission waits: %w", err)
 	}
-	runtimeState := normalizeRuntimeState(observation.RuntimeState)
 	waitChanged := inserted > 0 || voided > 0 || cleared > 0 ||
 		len(dispatched) > 0 || len(rejected) > 0
 	result := domain.ObservationResult{
 		Applied: true, Opened: opened, Unsupported: unsupported,
 		Dispatched: dispatched, Rejected: rejected,
-	}
-	runtimeStateParam := pgtype.Text{}
-	if runtimeState != "" {
-		runtimeStateParam = pgtype.Text{String: runtimeState, Valid: true}
 	}
 	if _, err := q.UpdateRequestObservation(ctx, db.UpdateRequestObservationParams{
 		ID: observation.RequestID, RuntimeState: runtimeStateParam,
@@ -262,7 +389,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 			dedupeKey := fmt.Sprintf("%s:%s:%s", callback.EventWaiting,
 				observation.RequestID.String(), item.waitID.String())
 			if insertErr := insertCallbackDeliveryTx(ctx, q, requestRow,
-				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending); insertErr != nil {
+				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending, nil); insertErr != nil {
 				return domain.ObservationResult{}, insertErr
 			}
 		}
@@ -270,6 +397,7 @@ func (s *Store) ObserveRequest(ctx context.Context, observation domain.RequestOb
 	if err := tx.Commit(ctx); err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("commit observation: %w", err)
 	}
+	metrics.AddTenantTokensUsed(quotaCharged)
 	return result, nil
 }
 
@@ -376,7 +504,9 @@ func (s *Store) unavailableHarvest() json.RawMessage {
 // the parent wait (if any), and records cancel intent on non-terminal child
 // requests.
 func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInput) error {
-	return retryOnDeadlock(ctx, func() error {
+	var quotaCharged int64
+	err := retryOnDeadlock(ctx, func() error {
+		quotaCharged = 0
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			return fmt.Errorf("begin settle transaction: %w", err)
@@ -393,7 +523,8 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
 			return domain.ErrHarvestPending
 		}
-		if err := s.settleRequestTx(ctx, q, input, nil, false); err != nil {
+		quotaCharged, err = s.settleRequestTx(ctx, q, input, nil, false)
+		if err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -401,31 +532,43 @@ func (s *Store) SettleRequest(ctx context.Context, input domain.SettleRequestInp
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	metrics.AddTenantTokensUsed(quotaCharged)
+	return nil
 }
 
-// settleRequestTx performs the single terminal transition. A nil harvest means
-// the terminal path could not run harvest, so every configured step is stored
-// as unavailable while harvest bookkeeping is closed.
-func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput, harvest json.RawMessage, harvestTimedOut bool) error {
+// settleRequestTx performs the single terminal transition and returns the
+// tenant quota tokens charged in this transaction. A nil harvest means the
+// terminal path could not run harvest, so every configured step is stored as
+// unavailable while harvest bookkeeping is closed. The caller must publish
+// the quota delta only after the transaction commits.
+func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain.SettleRequestInput, harvest json.RawMessage, harvestTimedOut bool) (int64, error) {
 	if input.Status != "completed" && input.Status != "failed" {
-		return fmt.Errorf("invalid settle status %q", input.Status)
+		return 0, fmt.Errorf("invalid settle status %q", input.Status)
 	}
 	if harvest == nil {
 		harvest = s.unavailableHarvest()
 	}
 	request, err := q.GetRequestForWaitUpdate(ctx, input.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("settle request %s: request not found", input.ID)
+		return 0, fmt.Errorf("settle request %s: request not found", input.ID)
 	}
 	if err != nil {
-		return fmt.Errorf("lock request %s for settle: %w", input.ID, err)
+		return 0, fmt.Errorf("lock request %s for settle: %w", input.ID, err)
 	}
 	if request.Status != "queued" && request.Status != "admitted" {
-		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
 	}
 	if input.Status == "completed" && request.Status != "admitted" {
-		return fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot complete from status %s", input.ID, request.Status)
 	}
+	// Keep the terminal result that produced usage and imports before a Q7
+	// wait_delivery_failed transition replaces it with a synthetic failure.
+	// Actual usage is still charged to tenant quota and the shared call tree.
+	producedResult := input.Result
+	tokenUsage := domain.TokenUsage(input.Result)
 	if request.CancelReason.Valid && request.CancelReason.String == "wait_delivery_failed" {
 		input.Status = "failed"
 		input.Result = json.RawMessage(`{"status":"actor_failed","reason":"wait_delivery_failed"}`)
@@ -433,16 +576,9 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	if request.ParentWaitID.Valid && request.ParentRequestID.Valid {
 		if _, err := q.GetRequestForWaitUpdate(ctx, request.ParentRequestID.UUID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
+			return 0, fmt.Errorf("lock parent request %s for settle: %w", request.ParentRequestID.UUID, err)
 		}
 	}
-	// Reported usage is accounted for every terminal status (completed,
-	// failed, cancelled) when the runtime result carries a usage[] array;
-	// unavailable usage contributes zero. A completed child result is never
-	// replaced by budget_exceeded: budget is enforced by dispatch admission,
-	// deadline cancellation, root reservation and overrun sibling
-	// cancellation, while overrun is recorded on the shared tree ledger.
-	tokenUsage := domain.TokenUsage(input.Result)
 	var lastError pgtype.Text
 	if input.Status == "failed" && input.LastError != "" {
 		lastError = pgtype.Text{String: input.LastError, Valid: true}
@@ -451,25 +587,60 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 		ID: input.ID, Status: input.Status, Result: input.Result, LastError: lastError,
 	})
 	if err != nil {
-		return fmt.Errorf("settle request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("settle request %s: %w", input.ID, err)
 	}
 	if rows != 1 {
-		return fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
+	}
+	// Tenant quota charges the request's own final usage delta. The high-water
+	// mark makes this a no-op when the same cumulative usage was already
+	// charged by an observation, so a repeated settlement never double-counts.
+	var quotaCharged int64
+	if tokenUsage > 0 {
+		observedAt, err := q.SelectDBClock(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("read DB clock for tenant quota settlement: %w", err)
+		}
+		quotaCharged, err = s.chargeTenantQuotaUsageTx(ctx, q, input.ID, tokenUsage, observedAt)
+		if err != nil {
+			return 0, err
+		}
 	}
 	if _, err := q.SetRequestHarvest(ctx, db.SetRequestHarvestParams{ID: input.ID, Harvest: harvest}); err != nil {
-		return fmt.Errorf("close harvest for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("close harvest for request %s: %w", input.ID, err)
 	}
 	if harvestTimedOut {
 		// Q24 §5: a harvest timeout is a diagnostic, never a terminal signal.
 		// Write it before the callback payload is built so the callback sees the
 		// same lastError as the request API.
 		if _, err := q.SetHarvestTimeoutDiagnostic(ctx, input.ID); err != nil {
-			return fmt.Errorf("record harvest timeout for request %s: %w", input.ID, err)
+			return 0, fmt.Errorf("record harvest timeout for request %s: %w", input.ID, err)
+		}
+	}
+	importedRows, err := q.ListRequestArtifacts(ctx, db.ListRequestArtifactsParams{
+		TenantID: request.TenantID, RequestID: input.ID,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("list produced artifacts for request %s: %w", input.ID, err)
+	}
+	imported := make([]domain.Artifact, 0, len(importedRows))
+	for _, row := range importedRows {
+		imported = append(imported, artifactFromDB(row))
+	}
+	producedArtifacts := domain.OrderProducedArtifacts(producedResult, imported)
+	var producedSnapshot json.RawMessage
+	if len(producedArtifacts) > 0 {
+		producedSnapshot, err = json.Marshal(domain.ProducedArtifactsFor(producedArtifacts))
+		if err != nil {
+			return 0, fmt.Errorf("encode produced artifacts for request %s: %w", input.ID, err)
+		}
+		if err := setRequestProducedArtifactsTx(ctx, q, input.ID, request.TenantID, producedSnapshot); err != nil {
+			return 0, err
 		}
 	}
 	requestRow, err := q.GetRequestByID(ctx, input.ID)
 	if err != nil {
-		return fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
+		return 0, fmt.Errorf("load settled request %s for callback outbox: %w", input.ID, err)
 	}
 	callbackEvent := callback.EventCompleted
 	if input.Status == "failed" {
@@ -477,33 +648,33 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	dedupeKey := fmt.Sprintf("%s:%s", callbackEvent, input.ID.String())
 	if err := insertCallbackDeliveryTx(ctx, q, requestRow, callbackEvent, dedupeKey,
-		requestRow.UpdatedAt.Time, false, nil); err != nil {
-		return fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
+		requestRow.UpdatedAt.Time, false, nil, producedSnapshotForCallback(callbackEvent, producedSnapshot)); err != nil {
+		return 0, fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {
-		return fmt.Errorf("void waits for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("void waits for request %s: %w", input.ID, err)
 	}
 	if _, err := q.RejectRequestWaitReceipts(ctx, input.ID); err != nil {
-		return fmt.Errorf("reject targeted wait receipts for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("reject targeted wait receipts for request %s: %w", input.ID, err)
 	}
 	if _, err := q.RejectRequestMessageInputs(ctx, input.ID); err != nil {
-		return fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
+		return 0, fmt.Errorf("reject queued message inputs for request %s: %w", input.ID, err)
 	}
 	if request.ParentWaitID.Valid {
-		kind, payload, err := parentWaitResolution(input, request)
+		kind, payload, err := parentWaitResolution(input, request, producedArtifacts)
 		if err != nil {
-			return fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
+			return 0, fmt.Errorf("build parent wait resolution for request %s: %w", input.ID, err)
 		}
 		resolved, err := q.ResolveParentWait(ctx, db.ResolveParentWaitParams{
 			ID: request.ParentWaitID.UUID, ResolutionKind: kind, Resolution: payload,
 			ResolvedBy: pgtype.Text{String: input.ID.String(), Valid: true},
 		})
 		if err != nil {
-			return fmt.Errorf("resolve parent wait for request %s: %w", input.ID, err)
+			return 0, fmt.Errorf("resolve parent wait for request %s: %w", input.ID, err)
 		}
 		if resolved > 0 && request.ParentRequestID.Valid {
 			if _, err := q.TouchRequestUpdatedAt(ctx, request.ParentRequestID.UUID); err != nil {
-				return fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
+				return 0, fmt.Errorf("touch parent request %s: %w", request.ParentRequestID.UUID, err)
 			}
 		}
 		// Charge the child's reported usage to the shared root ledger and
@@ -514,22 +685,22 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 			reserved = request.BudgetTokens.Int64
 		}
 		if err := s.chargeChildSubagentTreeUsage(ctx, q, request, reserved, tokenUsage, s.subagentLimits); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
 		// Root's own usage shares the same tree budget; its fair-share
 		// reservation is released and any final usage delta is charged.
 		if err := s.chargeRootSubagentTreeUsage(ctx, q, request, tokenUsage); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if _, err := q.CancelChildRequests(ctx, db.CancelChildRequestsParams{
 		ParentRequestID: input.ID,
 		CancelReason:    pgtype.Text{String: "parent_settled", Valid: true},
 	}); err != nil {
-		return fmt.Errorf("cancel child requests of %s: %w", input.ID, err)
+		return 0, fmt.Errorf("cancel child requests of %s: %w", input.ID, err)
 	}
-	return nil
+	return quotaCharged, nil
 }
 
 func (s *Store) chargeChildSubagentTreeUsage(ctx context.Context, q *db.Queries, request db.GetRequestForWaitUpdateRow,
@@ -665,29 +836,30 @@ func pendingSettlementTx(ctx context.Context, q *db.Queries, id uuid.UUID) (doma
 	return input, true, nil
 }
 
-func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (int64, error) {
+func (s *Store) settleBindingRequestsTx(ctx context.Context, q *db.Queries, bindingID uuid.UUID, result json.RawMessage, lastError string) (settled int64, quotaCharged int64, err error) {
 	ids, err := q.ListBindingInFlightRequestIDs(ctx, bindingID)
 	if err != nil {
-		return 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
+		return 0, 0, fmt.Errorf("list in-flight requests for binding %s: %w", bindingID, err)
 	}
-	var settled int64
 	for _, id := range ids {
 		input := domain.SettleRequestInput{ID: id, Status: "failed", Result: result, LastError: lastError}
 		staged, pending, err := pendingSettlementTx(ctx, q, id)
 		if err != nil {
-			return settled, fmt.Errorf("load staged binding %s request %s: %w", bindingID, id, err)
+			return settled, quotaCharged, fmt.Errorf("load staged binding %s request %s: %w", bindingID, id, err)
 		}
 		var harvest json.RawMessage
 		if pending {
 			input = staged
 			harvest = s.unavailableHarvest()
 		}
-		if err := s.settleRequestTx(ctx, q, input, harvest, false); err != nil {
-			return settled, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
+		charged, err := s.settleRequestTx(ctx, q, input, harvest, false)
+		if err != nil {
+			return settled, quotaCharged, fmt.Errorf("settle binding %s request %s: %w", bindingID, id, err)
 		}
 		settled++
+		quotaCharged += charged
 	}
-	return settled, nil
+	return settled, quotaCharged, nil
 }
 
 type pendingCallbackWait struct {
@@ -903,7 +1075,8 @@ func touchRequestForWait(ctx context.Context, q *db.Queries, id uuid.UUID) error
 	return nil
 }
 
-func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow) (string, []byte, error) {
+func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequestForWaitUpdateRow,
+	produced []domain.Artifact) (string, []byte, error) {
 	if input.Status == "completed" {
 		payload := map[string]json.RawMessage{"output": json.RawMessage("null")}
 		var document struct {
@@ -915,9 +1088,8 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 					} `json:"content"`
 				} `json:"model"`
 			} `json:"answerEntry"`
-			Answer    json.RawMessage `json:"answer"`
-			Usage     json.RawMessage `json:"usage"`
-			Artifacts json.RawMessage `json:"artifacts"`
+			Answer json.RawMessage `json:"answer"`
+			Usage  json.RawMessage `json:"usage"`
 		}
 		if err := json.Unmarshal(input.Result, &document); err == nil {
 			if document.AnswerEntry != nil {
@@ -944,10 +1116,23 @@ func parentWaitResolution(input domain.SettleRequestInput, request db.GetRequest
 			if !isJSONNull(document.Usage) {
 				payload["usage"] = document.Usage
 			}
-			// Artifacts are optional: drop invalid/oversized/unknown
-			// references instead of failing settlement (and retrying forever).
-			if artifacts := domain.SanitizeResultArtifacts(document.Artifacts); len(artifacts) > 0 {
-				payload["artifacts"] = artifacts
+		}
+		// D3d: only successfully imported control-plane refs are injected.
+		// Raw result artifacts stay runtime-local and are never forwarded.
+		if len(produced) > 0 {
+			refs := make([]domain.ArtifactRef, 0, len(produced))
+			for _, artifact := range produced {
+				refs = append(refs, artifact.Ref())
+			}
+			raw, err := json.Marshal(refs)
+			if err != nil {
+				return "", nil, err
+			}
+			// Imports validate refs today, but historical rows may predate
+			// that check. Keep the parent payload forwardable without
+			// changing the immutable settlement snapshot.
+			if sanitized := domain.SanitizeResultArtifacts(raw); len(sanitized) > 0 {
+				payload["artifacts"] = sanitized
 			}
 		}
 		raw, err := json.Marshal(payload)

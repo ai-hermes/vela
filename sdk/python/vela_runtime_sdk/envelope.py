@@ -21,6 +21,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -51,6 +52,9 @@ from .protocol import (
 logger = logging.getLogger("vela_runtime_sdk.envelope")
 
 _SUBMISSION_PATH = re.compile(r"^/submissions/([1-9]\d*)(?:/(stream|tools|cancel|input))?$")
+_ARTIFACT_CONTENT_PATH = re.compile(
+    r"^/submissions/([1-9]\d*)/artifacts/([A-Za-z0-9_-]{1,64})/content$"
+)
 _MAX_SAFE_INTEGER = 2**53 - 1
 
 
@@ -302,6 +306,30 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> No
         pass
 
 
+def _send_artifact_content(handler: BaseHTTPRequestHandler, content: Any) -> None:
+    """Stream private bytes with the measured v2 §7.2.3 metadata."""
+
+    if getattr(handler, "_headers_sent", False):
+        content.stream.close()
+        return
+    handler.send_response(200)
+    handler.send_header("Content-Type", content.media_type)
+    handler.send_header("Content-Length", str(content.size))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Digest", content.digest)
+    handler.send_header("Repr-Digest", content.digest)
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler._headers_sent = True  # type: ignore[attr-defined]
+    try:
+        shutil.copyfileobj(content.stream, handler.wfile, length=64 * 1024)
+        handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        handler.close_connection = True
+    finally:
+        content.stream.close()
+
+
 def _start_sse(handler: BaseHTTPRequestHandler) -> None:
     if getattr(handler, "_headers_sent", False):
         return
@@ -433,6 +461,24 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             result = capabilities.to_dict() if hasattr(capabilities, "to_dict") else capabilities
             _send_json(handler, 200, result)
             return
+        artifact_content_route = _ARTIFACT_CONTENT_PATH.fullmatch(path)
+        if method == "GET" and artifact_content_route is not None:
+            if adapter.capabilities().features.get("artifacts") is not True:
+                # An undeclared adapter does not expose the §7.2.3 route.
+                raise AdapterNotFoundError("artifact not found")
+            if not adapter.supports_artifact_content():
+                raise AdapterUnsupportedError("not supported")
+            submission_id = int(artifact_content_route.group(1))
+            if submission_id > _MAX_SAFE_INTEGER:
+                raise HttpError(400, "Invalid submission ID")
+            content = adapter.artifact_content(
+                submission_id,
+                artifact_content_route.group(2),
+            )
+            if content is None:
+                raise AdapterNotFoundError("artifact not found")
+            _send_artifact_content(handler, content)
+            return
         if method == "POST" and path == "/submissions":
             raw = _read_raw_body(handler, SUBMIT_BODY_MAX_BYTES, "64 KiB")
             try:
@@ -463,7 +509,8 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                     raise AdapterNotFoundError("submission not found")
                 result = record.to_dict() if hasattr(record, "to_dict") else dict(record)
                 if isinstance(result, dict):
-                    result.pop("artifacts", None)
+                    if adapter.capabilities().features.get("artifacts") is not True:
+                        result.pop("artifacts", None)
                 _send_json(handler, 200, result)
                 return
             if method == "GET" and action == "stream":

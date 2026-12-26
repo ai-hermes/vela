@@ -96,6 +96,54 @@ export interface Failure {
   reason?: string;
 }
 
+/** Tenant-scoped artifact metadata (docs/artifacts.md §1). */
+export interface Artifact {
+  id: string;
+  tenantId: string;
+  name?: string;
+  mediaType?: string;
+  size?: number;
+  digest?: string;
+  /** Stable opaque `vela-artifact://` reference; not directly fetchable. */
+  uri: string;
+  state: string;
+  source: string;
+  requestId?: string;
+  expiresAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  uploadExpiresAt: string;
+  uploadedAt?: string;
+  deletedAt?: string;
+}
+
+/** Runtime Protocol v2 §7.2 artifact reference. */
+export interface ArtifactRef {
+  uri: string;
+  mediaType?: string;
+  name?: string;
+  size?: number;
+  digest?: string;
+}
+
+/** One `{artifact, ref}` item in a request's `producedArtifacts` list. */
+export interface ProducedArtifact {
+  artifact: Artifact;
+  ref: ArtifactRef;
+}
+
+/** `GET /v1/artifacts/:id/download-url` response. */
+export interface ArtifactDownloadIntentResponse {
+  artifact: Artifact;
+  ref: ArtifactRef;
+  download: {
+    /** Control-plane-origin-relative presigned path, e.g. `/v1/artifacts/download/<token>`. */
+    url: string;
+    method: string;
+    expiresAt: string;
+  };
+}
+
 /** Known pendingInputs kinds; unknown values from newer runtimes degrade to read-only. */
 export type PendingInputKind =
   | 'tool_approval'
@@ -168,6 +216,8 @@ export interface Request {
   pendingInputs?: PendingInput[];
   /** Additive: parent request for a request spawned by a `subagent_call` wait. */
   parentRequestId?: string | null;
+  /** Additive (D3c/D3d): imported outputs in runtime publication order; detail/terminal SSE only. */
+  producedArtifacts?: ProducedArtifact[];
   createdAt: string;
   updatedAt: string;
 }
@@ -348,6 +398,41 @@ export interface Tenant {
 
 export interface TenantsResponse {
   tenants: Tenant[];
+}
+
+/** Effective quota values; 0 disables that dimension. */
+export interface TenantQuotaLimits {
+  maxConcurrent: number;
+  rpm: number;
+  dailyTokens: number;
+}
+
+/** Per-tenant overrides; null means "use the global default". */
+export interface TenantQuotaOverrides {
+  maxConcurrent: number | null;
+  rpm: number | null;
+  dailyTokens: number | null;
+}
+
+/** Point-in-time usage snapshot (dailyTokens is for the UTC day in `day`). */
+export interface TenantQuotaUsage {
+  concurrent: number;
+  rpm: number;
+  dailyTokens: number;
+  day: string;
+}
+
+export interface TenantQuotaResponse {
+  effective: TenantQuotaLimits;
+  overrides: TenantQuotaOverrides;
+  usage: TenantQuotaUsage;
+}
+
+/** Partial override update; omitted fields stay unchanged and null resets one. */
+export interface TenantQuotaPatch {
+  maxConcurrent?: number | null;
+  rpm?: number | null;
+  dailyTokens?: number | null;
 }
 
 export interface APIKey {

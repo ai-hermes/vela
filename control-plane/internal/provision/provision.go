@@ -19,6 +19,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/toolsnapshot"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -84,6 +85,10 @@ type Provisioner struct {
 	// ate-api suspend RPCs during manual/admin suspension. Zero uses defaults.
 	PrepareTimeout   time.Duration
 	OperationTimeout time.Duration
+	// ToolSnapshotMaxRecords and ToolSnapshotMaxBytes bound suspend
+	// snapshots. Zero uses the request-harvest.md §3.3 defaults.
+	ToolSnapshotMaxRecords int
+	ToolSnapshotMaxBytes   int64
 
 	MaxAggregatesPerAgent int
 	RetryBase             time.Duration
@@ -1038,6 +1043,23 @@ type suspendBindingStore interface {
 	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
 }
 
+// suspendSnapshotStore is the optional snapshot persistence used while an
+// aggregate is in the suspending fence. It is separate from
+// suspendBindingStore so existing lifecycle fakes remain valid.
+type suspendSnapshotStore interface {
+	ListAdmittedRequestsForBinding(context.Context, uuid.UUID) ([]domain.Request, error)
+	ReplaceRequestToolSnapshot(context.Context, uuid.UUID, string, string, []actor.ToolCallRecord, bool) (bool, error)
+	MarkRequestToolSnapshotStale(context.Context, uuid.UUID) (bool, error)
+}
+
+// suspendSnapshotSource is the awake Actor client used for suspend
+// snapshots. Ready validates the pinned identity and harness before any
+// history is read.
+type suspendSnapshotSource interface {
+	Ready(context.Context) error
+	ToolCalls(context.Context, int64, int, string) (actor.ToolCallPage, error)
+}
+
 var errSuspendClaimMiss = errors.New("aggregate suspend fence missed")
 
 // suspendActiveBinding performs the shared actor-side half of suspension:
@@ -1112,6 +1134,14 @@ func (p *Provisioner) suspendActiveBinding(
 	if prepareTimeout <= 0 {
 		prepareTimeout = p.prepareTimeout()
 	}
+	// The aggregate is in the suspending fence and the Actor is still awake.
+	// Capture snapshots before prepare-sleep; a failed capture is recorded as
+	// stale and never blocks suspension (request-harvest.md §3.1).
+	if snapshots, ok := bindings.(suspendSnapshotStore); ok {
+		snapshotCtx, cancelSnapshots := context.WithTimeout(ctx, prepareTimeout)
+		p.captureSuspendSnapshots(snapshotCtx, snapshots, binding.ID, client)
+		cancelSnapshots()
+	}
 	prepareCtx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	prepareErr := client.PrepareSleep(prepareCtx)
 	cancel()
@@ -1152,6 +1182,109 @@ func (p *Provisioner) suspendActiveBinding(
 		return binding, 0, fmt.Errorf("mark aggregate binding suspended: %w", err)
 	}
 	return binding, rows, nil
+}
+
+// captureSuspendSnapshots reads tool history for every admitted request on
+// the binding while the Actor is awake. It runs only after the aggregate has
+// entered the suspending fence. A failed capture is recorded as stale and
+// never blocks suspension.
+func (p *Provisioner) captureSuspendSnapshots(ctx context.Context, snapshots suspendSnapshotStore, bindingID uuid.UUID, client suspendSnapshotSource) {
+	// Stale markers must outlive an expired capture, but sharing one bounded
+	// context keeps a database outage from delaying suspension once per request.
+	var staleCtx context.Context
+	var cancelStale context.CancelFunc
+	defer func() {
+		if cancelStale != nil {
+			cancelStale()
+		}
+	}()
+	staleContext := func() context.Context {
+		if staleCtx == nil {
+			staleCtx, cancelStale = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		}
+		return staleCtx
+	}
+	if err := client.Ready(ctx); err != nil {
+		p.logger().Warn("suspend tool snapshot readiness check failed",
+			"binding_id", bindingID, "error", err)
+		p.markAllSuspendSnapshotsStale(staleContext(), snapshots, bindingID)
+		return
+	}
+	requests, err := snapshots.ListAdmittedRequestsForBinding(ctx, bindingID)
+	if err != nil {
+		p.logger().Warn("list admitted requests for suspend tool snapshots",
+			"binding_id", bindingID, "error", err)
+		p.markAllSuspendSnapshotsStale(staleContext(), snapshots, bindingID)
+		return
+	}
+	for _, request := range requests {
+		if request.ActorSubmissionID == nil {
+			continue
+		}
+		captured, err := toolsnapshot.Capture(ctx, client, *request.ActorSubmissionID,
+			p.toolSnapshotMaxRecords(), p.toolSnapshotMaxBytes())
+		if err != nil {
+			p.logger().Warn("capture suspend tool snapshot",
+				"request_id", request.ID, "binding_id", bindingID, "error", err)
+			p.markSuspendSnapshotStale(staleContext(), snapshots, request.ID)
+			metrics.IncToolSnapshot(domain.ToolSnapshotSuspend, "stale")
+			continue
+		}
+		if _, err := snapshots.ReplaceRequestToolSnapshot(ctx, request.ID, domain.ToolSnapshotSuspend,
+			domain.ToolSnapshotStateOK, captured.Records, captured.Truncated); err != nil {
+			p.logger().Warn("store suspend tool snapshot",
+				"request_id", request.ID, "binding_id", bindingID, "error", err)
+			// A failed replacement can leave an older suspend row behind.
+			// Mark it stale so that history is not served as current.
+			p.markSuspendSnapshotStale(staleContext(), snapshots, request.ID)
+			metrics.IncToolSnapshot(domain.ToolSnapshotSuspend, "failed")
+			continue
+		}
+		result := "ok"
+		if captured.Truncated {
+			result = "truncated"
+		}
+		metrics.IncToolSnapshot(domain.ToolSnapshotSuspend, result)
+	}
+}
+
+func (p *Provisioner) markAllSuspendSnapshotsStale(ctx context.Context, snapshots suspendSnapshotStore, bindingID uuid.UUID) {
+	requests, err := snapshots.ListAdmittedRequestsForBinding(ctx, bindingID)
+	if err != nil {
+		p.logger().Warn("list admitted requests for stale suspend tool snapshots",
+			"binding_id", bindingID, "error", err)
+		return
+	}
+	for _, request := range requests {
+		if request.ActorSubmissionID == nil {
+			continue
+		}
+		p.markSuspendSnapshotStale(ctx, snapshots, request.ID)
+		metrics.IncToolSnapshot(domain.ToolSnapshotSuspend, "stale")
+	}
+}
+
+// markSuspendSnapshotStale persists the marker with the shared bounded stale
+// context so later reads answer 503 instead of serving an older snapshot.
+func (p *Provisioner) markSuspendSnapshotStale(ctx context.Context, snapshots suspendSnapshotStore, requestID uuid.UUID) {
+	if _, err := snapshots.MarkRequestToolSnapshotStale(ctx, requestID); err != nil {
+		p.logger().Warn("mark stale suspend tool snapshot",
+			"request_id", requestID, "error", err)
+	}
+}
+
+func (p *Provisioner) toolSnapshotMaxRecords() int {
+	if p.ToolSnapshotMaxRecords > 0 {
+		return p.ToolSnapshotMaxRecords
+	}
+	return toolsnapshot.DefaultMaxRecords
+}
+
+func (p *Provisioner) toolSnapshotMaxBytes() int64 {
+	if p.ToolSnapshotMaxBytes > 0 {
+		return p.ToolSnapshotMaxBytes
+	}
+	return toolsnapshot.DefaultMaxBytes
 }
 
 func (p *Provisioner) recordAdminSuspend(record domain.AggregateBindingRecord, bindingID *uuid.UUID, outcome, result string, err error, extra ...any) {

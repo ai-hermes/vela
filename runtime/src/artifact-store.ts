@@ -65,11 +65,11 @@ function byteLimit(name: string, raw: string | undefined, fallback: number): num
 }
 
 /** Validated publish limits from the environment. */
-export function artifactLimits(): { maxBytes: number; maxTotalBytes: number } {
-  const maxBytes = byteLimit("VELA_ARTIFACT_MAX_BYTES", process.env.VELA_ARTIFACT_MAX_BYTES, DEFAULT_ARTIFACT_MAX_BYTES);
+export function artifactLimits(env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxTotalBytes: number } {
+  const maxBytes = byteLimit("VELA_ARTIFACT_MAX_BYTES", env.VELA_ARTIFACT_MAX_BYTES, DEFAULT_ARTIFACT_MAX_BYTES);
   const maxTotalBytes = byteLimit(
     "VELA_ARTIFACT_MAX_TOTAL_BYTES",
-    process.env.VELA_ARTIFACT_MAX_TOTAL_BYTES,
+    env.VELA_ARTIFACT_MAX_TOTAL_BYTES,
     DEFAULT_ARTIFACT_MAX_TOTAL_BYTES,
   );
   if (maxTotalBytes < maxBytes) {
@@ -83,11 +83,14 @@ export function artifactLimits(): { maxBytes: number; maxTotalBytes: number } {
  * it lives on the same volume without being reachable through the conversation workspace. The two
  * trees must not overlap in either direction.
  */
-export function artifactRoot(): string {
-  const workspace = resolve(workspaceRoot());
-  const configured = process.env.VELA_ARTIFACT_DIR?.trim();
-  const root = resolve(configured || join(dirname(workspace), ".vela-artifacts"));
-  if (isWithinWorkspace(workspace, root) || isWithinWorkspace(root, workspace)) {
+export function artifactRoot(
+  workspace = workspaceRoot(),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const workspacePath = resolve(workspace);
+  const configured = env.VELA_ARTIFACT_DIR?.trim();
+  const root = resolve(configured || join(dirname(workspacePath), ".vela-artifacts"));
+  if (isWithinWorkspace(workspacePath, root) || isWithinWorkspace(root, workspacePath)) {
     throw new Error(
       "VELA_ARTIFACT_DIR must be a directory outside the conversation workspace root (and must not contain it)",
     );
@@ -337,7 +340,27 @@ export class ArtifactStore {
     });
   }
 
-  /** Remove every private file of one submission (the runtime retention cleanup hook). */
+  /** Remove crash-left copy temporaries. Call with the submission's publish lock held. */
+  async removeTemporaryFiles(submissionId: number): Promise<void> {
+    const dir = this.submissionDir(submissionId);
+    const entries = await readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.startsWith(".tmp-")) {
+        await unlink(join(dir, entry.name)).catch((error: unknown) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        });
+      }
+    }
+  }
+
+  /**
+   * Remove every private file of one submission. Idempotent and submission-scoped; this is the
+   * lifecycle seam adapters call when a submission record is cleaned up (v2 §7.2.3). The runtime
+   * itself has no production submission-record cleanup caller today.
+   */
   async removeSubmission(submissionId: number): Promise<void> {
     await rm(this.submissionDir(submissionId), { recursive: true, force: true });
   }

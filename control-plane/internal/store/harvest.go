@@ -37,7 +37,9 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 	if micros <= 0 {
 		micros = 1
 	}
-	return retryOnDeadlock(ctx, func() error {
+	var quotaCharged int64
+	err = retryOnDeadlock(ctx, func() error {
+		quotaCharged = 0
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			return fmt.Errorf("begin stage settlement transaction: %w", err)
@@ -108,7 +110,8 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 			// D1c integration point: capture the quota result returned by
 			// settleRequestTx here and publish it only after this transaction
 			// commits. Unlike the active staging hook below, this is terminal.
-			if err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
+			quotaCharged, err = s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false)
+			if err != nil {
 				return fmt.Errorf("settle request %s after suspension won: %w", input.ID, err)
 			}
 			settled, err := q.GetRequestByID(ctx, input.ID)
@@ -144,6 +147,11 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	metrics.AddTenantTokensUsed(quotaCharged)
+	return nil
 }
 
 // ClaimPendingHarvests claims staged requests whose lease is free or expired.
@@ -229,7 +237,7 @@ func (s *Store) failCorruptHarvestClaim(ctx context.Context, claim domain.Harves
 			Result:    json.RawMessage(`{"status":"actor_failed","reason":"harvest_corrupt"}`),
 			LastError: "harvest_corrupt",
 		}
-		if err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
+		if _, err := s.settleRequestTx(ctx, q, input, s.unavailableHarvest(), false); err != nil {
 			return fmt.Errorf("settle corrupt harvest for request %s: %w", claim.Request.ID, err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -281,8 +289,10 @@ func (s *Store) ReleaseHarvestClaim(ctx context.Context, claim domain.HarvestCla
 // by settleRequestTx after every step, preserving callback ordering (Q24-3).
 func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, harvest json.RawMessage, timedOut bool) (bool, error) {
 	settled := false
+	var quotaCharged int64
 	err := retryOnDeadlock(ctx, func() error {
 		settled = false
+		quotaCharged = 0
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			return fmt.Errorf("begin harvest completion transaction: %w", err)
@@ -307,7 +317,8 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 		if err := json.Unmarshal(locked.PendingSettlement, &input); err != nil {
 			return fmt.Errorf("decode pending settlement for request %s: %w", claim.Request.ID, err)
 		}
-		if err := s.settleRequestTx(ctx, q, input, harvest, timedOut); err != nil {
+		quotaCharged, err = s.settleRequestTx(ctx, q, input, harvest, timedOut)
+		if err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -316,6 +327,9 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 		settled = true
 		return nil
 	})
+	if err == nil && settled {
+		metrics.AddTenantTokensUsed(quotaCharged)
+	}
 	return settled, err
 }
 
@@ -323,7 +337,9 @@ func (s *Store) CompleteHarvest(ctx context.Context, claim domain.HarvestClaim, 
 // Actor, unreachable runtime). It refuses to clear a live harvest lease: if a
 // worker already staged the request, that worker owns the terminal transition.
 func (s *Store) SettleRequestWithHarvest(ctx context.Context, input domain.SettleRequestInput, harvest json.RawMessage) error {
-	return retryOnDeadlock(ctx, func() error {
+	var quotaCharged int64
+	err := retryOnDeadlock(ctx, func() error {
+		quotaCharged = 0
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 		if err != nil {
 			return fmt.Errorf("begin settle transaction: %w", err)
@@ -340,7 +356,8 @@ func (s *Store) SettleRequestWithHarvest(ctx context.Context, input domain.Settl
 		if locked.HarvestState.Valid && locked.HarvestState.String == "pending" {
 			return domain.ErrHarvestPending
 		}
-		if err := s.settleRequestTx(ctx, q, input, harvest, false); err != nil {
+		quotaCharged, err = s.settleRequestTx(ctx, q, input, harvest, false)
+		if err != nil {
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -348,4 +365,9 @@ func (s *Store) SettleRequestWithHarvest(ctx context.Context, input domain.Settl
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	metrics.AddTenantTokensUsed(quotaCharged)
+	return nil
 }

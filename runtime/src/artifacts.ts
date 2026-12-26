@@ -5,9 +5,11 @@
  * `mediaType`/`name`/`size`/`digest`. One serialized item is bounded to `ARTIFACT_REF_MAX_BYTES`
  * UTF-8 bytes and a list to `ARTIFACTS_MAX_ITEMS` entries.
  *
- * Per decision L, `GET /submissions/:id` never exposes `artifacts` and producers do not declare
- * `features.artifacts`; the runtime only validates and passes refs through `/input kind:"result"`
- * and `call_agent` arguments. Model free text is never parsed as artifact refs.
+ * Per decision L as revised by Q25 (`docs/agent-artifacts.md` §4), a producer may declare
+ * `features.artifacts` only when `GET /submissions/:id` lists the artifacts that submission itself
+ * published through `publish_artifact` and serves their bytes on the §4.2 content route. Refs
+ * passed through `/input kind:"result"` and `call_agent` are validated here too, but they are
+ * never aggregated into that published list, and model free text is never parsed as refs.
  */
 
 import {
@@ -104,6 +106,34 @@ export function validateArtifacts(
 export function validateResultInputArtifacts(payload: unknown): ArtifactValidationResult {
   if (!isPlainObject(payload) || !Object.hasOwn(payload, "artifacts")) return {};
   return validateArtifacts(payload.artifacts, "payload.artifacts");
+}
+
+const PUBLISHED_URI_PATTERN = /^vela-runtime-artifact:[A-Za-z0-9_-]{1,64}$/;
+const SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * Validate the artifacts a runtime exposes on `GET /submissions/:id` (D3a §4.1). Unlike a passed
+ * through reference, a published runtime artifact always carries the measured `size` and
+ * `digest`, and its `uri` uses the runtime-local scheme that the content endpoint resolves.
+ */
+export function validatePublishedArtifacts(value: unknown): ArtifactValidationResult {
+  const checked = validateArtifacts(value, "artifacts");
+  if (checked.error !== undefined) return checked;
+  const artifacts = checked.artifacts ?? [];
+  for (let index = 0; index < artifacts.length; index += 1) {
+    const ref = artifacts[index]!;
+    const path = `artifacts[${index}]`;
+    if (ref.size === undefined || !Number.isSafeInteger(ref.size) || ref.size < 0) {
+      return { error: `${path}.size must be a non-negative integer` };
+    }
+    if (ref.digest === undefined || !SHA256_DIGEST_PATTERN.test(ref.digest)) {
+      return { error: `${path}.digest must be sha256:<64 lowercase hex>` };
+    }
+    if (!PUBLISHED_URI_PATTERN.test(ref.uri)) {
+      return { error: `${path}.uri must use the vela-runtime-artifact scheme` };
+    }
+  }
+  return { artifacts };
 }
 
 export interface CallAgentArgumentsResult {

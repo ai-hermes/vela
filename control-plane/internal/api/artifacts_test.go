@@ -22,14 +22,17 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type artifactAPIStore struct {
 	RequestStore
-	mu    sync.Mutex
-	items map[uuid.UUID]domain.Artifact
-	order []uuid.UUID
-	now   func() time.Time
+	mu      sync.Mutex
+	items   map[uuid.UUID]domain.Artifact
+	order   []uuid.UUID
+	now     func() time.Time
+	request domain.Request
+	listErr error
 }
 
 func (s *artifactAPIStore) Authenticate(_ context.Context, token string) (string, error) {
@@ -46,6 +49,9 @@ func (s *artifactAPIStore) Authenticate(_ context.Context, token string) (string
 func (s *artifactAPIStore) CreateArtifact(_ context.Context, artifact domain.Artifact) (domain.Artifact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if artifact.Source == "" {
+		artifact.Source = domain.ArtifactSourceUpload
+	}
 	s.items[artifact.ID] = artifact
 	s.order = append(s.order, artifact.ID)
 	return artifact, nil
@@ -61,13 +67,19 @@ func (s *artifactAPIStore) GetArtifact(_ context.Context, tenantID string, id uu
 	return artifact, nil
 }
 
-func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
+func (s *artifactAPIStore) ListArtifacts(_ context.Context, tenantID string, filter domain.ArtifactFilter, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]domain.Artifact, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	result := []domain.Artifact{}
 	for i := len(s.order) - 1; i >= 0; i-- {
 		artifact := s.items[s.order[i]]
 		if artifact.TenantID != tenantID || artifact.State == domain.ArtifactStateDeleted || artifact.State == domain.ArtifactStateDeleting {
+			continue
+		}
+		if filter.Source != "" && artifact.Source != filter.Source {
+			continue
+		}
+		if filter.RequestID != nil && (artifact.RequestID == nil || *artifact.RequestID != *filter.RequestID) {
 			continue
 		}
 		if cursorTime != nil && cursorID != nil {
@@ -114,6 +126,93 @@ func (s *artifactAPIStore) ExpirePendingArtifacts(_ context.Context, now time.Ti
 		}
 	}
 	return changed, nil
+}
+
+func (s *artifactAPIStore) MarkDueAgentArtifactsDeleting(_ context.Context, now time.Time, limit int) ([]domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var due []domain.Artifact
+	for id, artifact := range s.items {
+		if artifact.Source != "agent" || artifact.State != domain.ArtifactStateUploaded ||
+			artifact.ExpiresAt == nil || now.Before(*artifact.ExpiresAt) {
+			continue
+		}
+		artifact.State = domain.ArtifactStateDeleting
+		artifact.UpdatedAt = now
+		s.items[id] = artifact
+		due = append(due, artifact)
+		if limit > 0 && len(due) >= limit {
+			break
+		}
+	}
+	return due, nil
+}
+
+func (s *artifactAPIStore) GetAgentArtifact(_ context.Context, requestID uuid.UUID, runtimeID string) (domain.Artifact, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, artifact := range s.items {
+		if artifact.Source == "agent" && artifact.RequestID != nil &&
+			*artifact.RequestID == requestID && artifact.RuntimeArtifactID == runtimeID {
+			return artifact, true, nil
+		}
+	}
+	return domain.Artifact{}, false, nil
+}
+
+func (s *artifactAPIStore) ListRequestArtifacts(_ context.Context, tenantID string, requestID uuid.UUID) ([]domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	var result []domain.Artifact
+	for _, id := range s.order {
+		artifact := s.items[id]
+		if artifact.TenantID == tenantID && artifact.Source == domain.ArtifactSourceAgent &&
+			artifact.RequestID != nil && *artifact.RequestID == requestID &&
+			artifact.State != domain.ArtifactStateDeleting && artifact.State != domain.ArtifactStateDeleted {
+			result = append(result, artifact)
+		}
+	}
+	return result, nil
+}
+
+func (s *artifactAPIStore) GetRequest(_ context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.request.ID != id || s.request.TenantID != tenantID {
+		return domain.Request{}, pgx.ErrNoRows
+	}
+	return s.request, nil
+}
+
+func (s *artifactAPIStore) CreateAgentArtifact(_ context.Context, artifact domain.Artifact, finalize func() error) (domain.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.items {
+		if existing.Source == "agent" && existing.RequestID != nil && artifact.RequestID != nil &&
+			*existing.RequestID == *artifact.RequestID && existing.RuntimeArtifactID == artifact.RuntimeArtifactID {
+			return domain.Artifact{}, domain.ErrArtifactAlreadyImported
+		}
+	}
+	if finalize != nil {
+		if err := finalize(); err != nil {
+			return domain.Artifact{}, err
+		}
+	}
+	s.items[artifact.ID] = artifact
+	s.order = append(s.order, artifact.ID)
+	return artifact, nil
+}
+
+func (s *artifactAPIStore) CompensateFailedAgentImport(_ context.Context, _ string, id uuid.UUID, _ string, _ func() error) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[id]; ok {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *artifactAPIStore) CompleteArtifactUpload(_ context.Context, tenantID string, id uuid.UUID,
@@ -576,6 +675,228 @@ func TestArtifactListPagination(t *testing.T) {
 		if res.StatusCode != http.StatusBadRequest {
 			t.Fatalf("invalid query %s status=%d", query, res.StatusCode)
 		}
+	}
+}
+
+func TestArtifactListSourceAndRequestFilters(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	upload, err := env.service.CreateUploadIntent(context.Background(), "tenant-a", "tenant:key", artifacts.CreateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestID := uuid.New()
+	otherRequestID := uuid.New()
+	payload := []byte("agent output")
+	agent := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_filter", payload)
+	other := importArtifactForAPITest(t, env, "tenant-a", otherRequestID, "art_other", payload)
+	otherTenant := importArtifactForAPITest(t, env, "tenant-b", requestID, "art_other_tenant", payload)
+
+	tests := []struct {
+		name  string
+		query string
+		ids   []uuid.UUID
+	}{
+		{name: "agent request", query: "source=agent&requestId=" + requestID.String(), ids: []uuid.UUID{agent.ID}},
+		{name: "request only", query: "requestId=" + otherRequestID.String(), ids: []uuid.UUID{other.ID}},
+		{name: "uploads", query: "source=upload", ids: []uuid.UUID{upload.Artifact.ID}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts?"+test.query, nil, authTenant("a"))
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%s", res.StatusCode, raw)
+			}
+			var page struct {
+				Items []artifactView `json:"items"`
+			}
+			if err := json.Unmarshal(raw, &page); err != nil {
+				t.Fatal(err)
+			}
+			if len(page.Items) != len(test.ids) {
+				t.Fatalf("items=%s want ids=%v", raw, test.ids)
+			}
+			for i, id := range test.ids {
+				if page.Items[i].Artifact.ID != id {
+					t.Fatalf("item %d id=%s want %s", i, page.Items[i].Artifact.ID, id)
+				}
+			}
+		})
+	}
+
+	res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts", nil, authTenant("b"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("tenant-isolated list status=%d body=%s", res.StatusCode, raw)
+	}
+	var tenantBPage struct {
+		Items []artifactView `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &tenantBPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(tenantBPage.Items) != 1 || tenantBPage.Items[0].Artifact.ID != otherTenant.ID {
+		t.Fatalf("tenant-isolated items=%s", raw)
+	}
+	for _, query := range []string{"source=invalid", "source=", "requestId=invalid"} {
+		res, _ = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts?"+query, nil, authTenant("a"))
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("query %q status=%d", query, res.StatusCode)
+		}
+	}
+}
+
+func importArtifactForAPITest(t *testing.T, env *artifactAPITestEnv, tenantID string, requestID uuid.UUID,
+	runtimeID string, payload []byte) domain.Artifact {
+	t.Helper()
+	digest := sha256.Sum256(payload)
+	artifact, err := env.service.ImportAgentArtifact(context.Background(), artifacts.AgentArtifactImportInput{
+		TenantID: tenantID, RequestID: requestID, RuntimeArtifactID: runtimeID,
+		Name: "report.txt", MediaType: "text/plain", Size: int64(len(payload)),
+		Digest: "sha256:" + hex.EncodeToString(digest[:]), Content: bytes.NewReader(payload),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return artifact
+}
+
+func TestRequestDetailProducedArtifactsUsesPublicationOrder(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	requestID := uuid.New()
+	first := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_first", []byte("first"))
+	second := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_second", []byte("second"))
+	extraneous := importArtifactForAPITest(t, env, "tenant-a", requestID, "art_extraneous", []byte("extraneous"))
+	result, err := json.Marshal(map[string]any{
+		"status": "done",
+		"artifacts": []domain.ArtifactRef{
+			{URI: "vela-runtime-artifact:art_second"},
+			{URI: "vela-runtime-artifact:art_first"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := json.RawMessage(`[{"uri":"vela-artifact://artifacts/tenant-a/input"}]`)
+	env.store.request = domain.Request{
+		ID: requestID, TenantID: "tenant-a", Status: "completed", Result: result, Artifacts: input,
+		CreatedAt: *env.now, UpdatedAt: *env.now,
+	}
+
+	res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/requests/"+requestID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.StatusCode, raw)
+	}
+	var response struct {
+		Request requestResponse `json:"request"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Request.ProducedArtifacts) != 2 ||
+		response.Request.ProducedArtifacts[0].Artifact.ID != second.ID ||
+		response.Request.ProducedArtifacts[1].Artifact.ID != first.ID {
+		t.Fatalf("produced artifacts=%+v", response.Request.ProducedArtifacts)
+	}
+	for _, item := range response.Request.ProducedArtifacts {
+		if item.Artifact.ID == extraneous.ID {
+			t.Fatalf("extraneous imported row appended to detail: %+v", item)
+		}
+		if item.Artifact.Source != domain.ArtifactSourceAgent || item.Artifact.RequestID == nil ||
+			*item.Artifact.RequestID != requestID || !strings.HasPrefix(item.Ref.URI, "vela-artifact://") {
+			t.Fatalf("produced artifact=%+v", item)
+		}
+		var metadata map[string]any
+		artifactJSON, err := json.Marshal(item.Artifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(artifactJSON, &metadata); err != nil {
+			t.Fatal(err)
+		}
+		if _, exposed := metadata["runtimeArtifactId"]; exposed {
+			t.Fatalf("runtime artifact id leaked into artifact metadata: %s", artifactJSON)
+		}
+	}
+	if string(response.Request.Artifacts) != string(input) {
+		t.Fatalf("input artifacts changed: %s", response.Request.Artifacts)
+	}
+
+	env.store.mu.Lock()
+	deleting := env.store.items[first.ID]
+	deleting.State = domain.ArtifactStateDeleting
+	env.store.items[first.ID] = deleting
+	env.store.mu.Unlock()
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/requests/"+requestID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK || strings.Contains(string(raw), first.ID.String()) {
+		t.Fatalf("deleting artifact remained visible: status=%d body=%s", res.StatusCode, raw)
+	}
+	res, _ = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/requests/"+requestID.String(), nil, authTenant("b"))
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-tenant request status=%d", res.StatusCode)
+	}
+
+	env.store.mu.Lock()
+	env.store.listErr = errors.New("artifact read failed")
+	env.store.mu.Unlock()
+	res, _ = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/requests/"+requestID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("artifact read failure status=%d", res.StatusCode)
+	}
+}
+
+func TestAgentArtifactExpiryReturnsGone(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	env.service.AgentArtifactTTL = time.Hour
+	artifact := importArtifactForAPITest(t, env, "tenant-a", uuid.New(), "art_expiry", []byte("expiring"))
+	*env.now = env.now.Add(2 * time.Hour)
+	for _, path := range []string{
+		"/v1/artifacts/" + artifact.ID.String(),
+		"/v1/artifacts/" + artifact.ID.String() + "/download-url",
+	} {
+		res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+path, nil, authTenant("a"))
+		if res.StatusCode != http.StatusGone || !strings.Contains(string(raw), "artifact has expired") {
+			t.Fatalf("path %s status=%d body=%s", path, res.StatusCode, raw)
+		}
+	}
+}
+
+func TestAgentArtifactEmptyMetadataAndDownload(t *testing.T) {
+	env := newArtifactAPITestEnv(t)
+	env.service.AgentArtifactTTL = time.Hour
+	artifact := importArtifactForAPITest(t, env, "tenant-a", uuid.New(), "art_empty", []byte{})
+	res, raw := artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("metadata status=%d body=%s", res.StatusCode, raw)
+	}
+	var metadata artifactView
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Artifact.Size == nil || *metadata.Artifact.Size != 0 || metadata.Ref.Size == nil || *metadata.Ref.Size != 0 ||
+		metadata.Artifact.Digest != "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("empty metadata = %s", raw)
+	}
+
+	res, raw = artifactHTTP(t, http.MethodGet,
+		env.server.URL+"/v1/artifacts/"+artifact.ID.String()+"/download-url", nil, authTenant("a"))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download-url status=%d body=%s", res.StatusCode, raw)
+	}
+	var intent struct {
+		Download struct {
+			URL string `json:"url"`
+		} `json:"download"`
+	}
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		t.Fatal(err)
+	}
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+intent.Download.URL, nil, nil)
+	if res.StatusCode != http.StatusOK || res.ContentLength != 0 || len(raw) != 0 {
+		t.Fatalf("empty download status=%d length=%d body=%q", res.StatusCode, res.ContentLength, raw)
+	}
+	*env.now = env.now.Add(2 * time.Hour)
+	res, raw = artifactHTTP(t, http.MethodGet, env.server.URL+"/v1/artifacts/"+artifact.ID.String(), nil, authTenant("a"))
+	if res.StatusCode != http.StatusGone {
+		t.Fatalf("empty artifact TTL status=%d body=%s", res.StatusCode, raw)
 	}
 }
 

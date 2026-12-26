@@ -509,6 +509,51 @@ func TestSubagentConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 }
 
+func TestTenantQuotaConfigDefaultsOverridesAndValidation(t *testing.T) {
+	for _, name := range []string{
+		"CONTROL_TENANT_QUOTA_MAX_CONCURRENT", "CONTROL_TENANT_QUOTA_RPM",
+		"CONTROL_TENANT_QUOTA_DAILY_TOKENS",
+	} {
+		t.Setenv(name, "")
+	}
+	cfg := loadDefaults(t)
+	if cfg.TenantQuotaMaxConcurrent != 16 || cfg.TenantQuotaRPM != 60 ||
+		cfg.TenantQuotaDailyTokens != 10_000_000 {
+		t.Fatalf("tenant quota defaults = %d/%d/%d",
+			cfg.TenantQuotaMaxConcurrent, cfg.TenantQuotaRPM, cfg.TenantQuotaDailyTokens)
+	}
+	if limits := cfg.TenantQuotaLimits(); limits.MaxConcurrent != 16 || limits.RPM != 60 || limits.DailyTokens != 10_000_000 {
+		t.Fatalf("TenantQuotaLimits = %+v", limits)
+	}
+	t.Setenv("CONTROL_TENANT_QUOTA_MAX_CONCURRENT", "0")
+	t.Setenv("CONTROL_TENANT_QUOTA_RPM", "7")
+	t.Setenv("CONTROL_TENANT_QUOTA_DAILY_TOKENS", "123456789")
+	cfg = loadDefaults(t)
+	if cfg.TenantQuotaMaxConcurrent != 0 || cfg.TenantQuotaRPM != 7 ||
+		cfg.TenantQuotaDailyTokens != 123456789 {
+		t.Fatalf("tenant quota overrides = %d/%d/%d",
+			cfg.TenantQuotaMaxConcurrent, cfg.TenantQuotaRPM, cfg.TenantQuotaDailyTokens)
+	}
+	for _, invalid := range []struct {
+		name  string
+		value string
+	}{
+		{"CONTROL_TENANT_QUOTA_MAX_CONCURRENT", "-1"},
+		{"CONTROL_TENANT_QUOTA_MAX_CONCURRENT", "1.5"},
+		{"CONTROL_TENANT_QUOTA_MAX_CONCURRENT", "x"},
+		{"CONTROL_TENANT_QUOTA_RPM", "-1"},
+		{"CONTROL_TENANT_QUOTA_RPM", "x"},
+		{"CONTROL_TENANT_QUOTA_DAILY_TOKENS", "-1"},
+		{"CONTROL_TENANT_QUOTA_DAILY_TOKENS", "x"},
+	} {
+		t.Setenv(invalid.name, invalid.value)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%s=%q accepted", invalid.name, invalid.value)
+		}
+		t.Setenv(invalid.name, "")
+	}
+}
+
 func TestCallbackConfigAllowlist(t *testing.T) {
 	t.Setenv("CONTROL_CALLBACK_ALLOWLIST", "")
 	cfg := loadDefaults(t)

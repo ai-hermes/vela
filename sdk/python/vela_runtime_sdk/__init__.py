@@ -10,6 +10,7 @@ The package is standard-library only. It exposes:
 """
 
 from .adapter import (
+    ArtifactContent,
     AdapterHealth,
     CancelResult,
     HarnessAdapter,
@@ -51,6 +52,7 @@ __all__ = [
     "AdapterHealth",
     "AdapterNotFoundError",
     "AdapterUnsupportedError",
+    "ArtifactContent",
     "AgentIdentity",
     "ArtifactRef",
     "CancelRequest",

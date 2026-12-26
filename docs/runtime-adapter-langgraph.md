@@ -1,6 +1,6 @@
 # Runtime adapter：LangGraph（Python）→ Runtime Protocol v1/v2
 
-状态：**已实现并通过 v2 TCK（含挂起态休眠/唤醒用例组 5）**（2026-12-22，含评审修复）。
+状态：**已实现并通过 v2 TCK（含挂起态休眠/唤醒用例组 5 与 D3b artifact 发布用例）**（2026-12-26）。
 
 实现位于 `sdk/python/vela_langgraph_adapter/`，入口 `sdk/python/examples/langgraph_server.py`；
 复用 `sdk/python/vela_runtime_sdk/` 的 HTTP/SSE envelope（`RuntimeServer`）与 `HarnessAdapter` seam，
@@ -29,6 +29,8 @@ OpenAI-compatible Chat Completions server，无外网）。
 | `VELA_LLM_BASE_URL` / `VELA_LLM_API_KEY` / `VELA_LLM_MODEL` | OpenAI-compatible Chat Completions 端点（`base_url` 如 `http://127.0.0.1:PORT/v1`） |
 | `VELA_APPROVAL_TOOLS` | 逗号分隔的需审批本地工具（如 `bash,write`）；仅 `VELA_DURABLE_PENDING=1` 时可挂起审批，关闭时 fail-closed |
 | `VELA_DURABLE_PENDING` | 默认关闭；`1|true|yes|on` 开启 pending/approval 能力与 `/input`；`0|false|no|off` 保持关闭；未识别值报错 |
+| `VELA_ARTIFACT_DIR` | 私有 artifact 根目录，默认 workspace 同级 `.vela-artifacts`，不得与 workspace 重叠 |
+| `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES` | 单文件与单 submission 总字节上限，默认 64 MiB / 256 MiB |
 
 启动后 stdout 打印一行 JSON：
 
@@ -45,7 +47,7 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   （执行本地工具或经 `interrupt()` 挂起）。条件边：有 `tool_calls` → `tools`，否则终态。
 - **状态**：`messages`（`add_messages`）、`answer`、`usage`（按 model 聚合 `inputTokens`/`outputTokens`/
   `requests`，终态 `GET` 的 §7.1 `usage[]`）。
-- **本地工具**：`bash`、`read`、`write`、`edit`。
+- **本地工具**：`bash`、`read`、`write`、`edit`、`publish_artifact`。
   - `read`/`write`/`edit` 解析路径（含符号链接）后必须位于 `VELA_WORKSPACE_ROOT` 内；`write`/`edit`
     通过 `dirfd` 逐级 `O_NOFOLLOW` 打开父目录与目标文件（`edit` 在同一只读/写 fd 上原地改写），
     拒绝符号链接逃逸与检查后的替换竞态；本地工具参数按 schema 严格校验未知字段（`edit` 只接受
@@ -82,6 +84,24 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 - **progress**：全量快照（`state`/`text`/`thinking:""`/`tools`/`pendingInputs`/`seq`/`updatedAt`），
   状态变化时递增 `seq` 并通知 SSE；终态/重连按 envelope 约定关流或回放。
 
+### 2.1 Artifact 发布（D3b，v2 §7.2）
+
+`publish_artifact` 始终注册，独立于 `VELA_DURABLE_PENDING`。路径复用 `_resolve_workspace_path` 与现有
+`dirfd + O_NOFOLLOW` 边界检查，只接受 workspace 内的相对路径和普通文件。发布通过流式复制写入
+`VELA_ARTIFACT_DIR` 下的 `<submissionId>/<artifactId>`，同时计算实际字节数与 SHA-256。复制完成后，
+workspace 源文件的修改或删除不影响已发布内容。
+
+Metadata 保存在 `StateStore` 的 `artifacts` namespace，不写入 LangGraph checkpoint。`submissionId + callId`
+生成稳定 invocation key 与 artifact ID，重放不会增加 metadata 或 tool history 记录。复制使用临时文件和原子 rename，
+崩溃遗留的临时文件会在后续提交或 replay 时清理。重复 `name` 使用不同 tool call 时仍生成独立 artifact。
+`name` 省略时仍默认使用源文件 basename；显式空字符串或 `null` 返回 `invalid_name`，不会静默回退到默认值。
+
+`GET /submissions/:id` 只返回当前 submission 的发布记录，子调用结果引用不聚合。SDK envelope 在
+`features.artifacts:true` 时提供 §7.2.3 content 路由，并返回实测 size/digest 与 `nosniff`。
+`cleanup_artifacts(submission_id)` 是幂等的直接 adapter seam，当前没有 production submission-record 清理调用方或 runtime TTL。
+未来删除 submission record 前必须先调用该 seam。`MemoryStateStore` 下 metadata 仅存在于当前进程，
+跨进程恢复与 replay 验证使用 `VELA_STATE_DIR` + `FileStateStore`。
+
 ## 3. 挂起 / 持久化 / 重启
 
 - **checkpointer**：`StateStoreCheckpointSaver`（继承 LangGraph `InMemorySaver`）在每次
@@ -95,7 +115,7 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
   `pending[]`（`id:"pi_<callId>"`、`kind`、`callId`、`name`、`arguments`、`summary`、`createdAt`、
   `expiresAt:null`、`decision`）与 `/input` 收据 `receipts{idempotencyKey}`。
 - **`GET /submissions/:id`**：非终态返回 `state` 与权威未解决 `pendingInputs[]`；终态不返回
-  `state`/`pendingInputs`。`GET` 永不暴露 `artifacts`（决策 L）。
+  `state`/`pendingInputs`。D3b 后 `GET` 始终返回 `artifacts[]`，且只含本 submission 显式发布的文件。
 - **`/input`**：校验顺序为收据（同 key 同 digest 原样 202，同 key 不同 digest 409）→ `message`
   终态拒绝（409）→ 目标存在（404）→ kind 匹配（400）→ 已解决/已关闭（409）。支持
   `approve`/`reject`/`result`/`error`；`message`/`custom` 未声明/未实现。本 adapter 不声明
@@ -148,7 +168,8 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
     "suspend": true,
     "durableResume": true,
     "runUsage": "final",
-    "configRevision": "echo"
+    "configRevision": "echo",
+    "artifacts": true
   }
 }
 ```
@@ -163,7 +184,7 @@ TCK 通过该行发现临时端口，并用 `SIGTERM` 优雅停止（`RuntimeSer
 }
 ```
 
-**不声明**（诚实缺席）：`inputInjection`、`artifacts`、`handoff`、`agentIdentity`；`nestedToolCalls:false`、
+**不声明**（诚实缺席）：`inputInjection`、`handoff`、`agentIdentity`；`nestedToolCalls:false`、
 `thinking:false`、`images:false`、`toolCallFullOutput:"none"`、`configRevision:"echo"`（无 `"verify"`）、
 `runUsage:"final"`（无 live usage）。`durableResume` 仅在设置 `VELA_STATE_DIR`（非内存 store）时为
 `true`；未设置 `VELA_STATE_DIR` 时为 `false`。
@@ -185,9 +206,9 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 
 实测结果（2026-12-22 评审修复后，Python 3.14.5 + Node 24.10.0，pins 如上）：
 
-- Python 单元测试（安装可选依赖的 venv）：`Ran 83 tests ... OK`；未安装可选依赖时同一套
-  `Ran 83 tests ... OK (skipped=18)`（18 个 LangGraph 用例 `skipUnless` 跳过，其余 65 个 SDK 用例通过）。
-- LangGraph 全量 TCK：`tests 42`，`pass 39`，`fail 0`，`skipped 3`。**该 39 pass 配置由 TCK 为
+- Python 单元测试（安装可选依赖的 venv）：`Ran 92 tests ... OK`；未安装可选依赖时同一套
+  `Ran 92 tests ... OK (skipped=22)`（22 个 LangGraph 用例 `skipUnless` 跳过，其余 70 个 SDK 用例通过）。
+- LangGraph 全量 TCK：`tests 45`，`pass 42`，`fail 0`，`skipped 3`。**该 42 pass 配置由 TCK 为
   LangGraph 子进程注入以下环境**（`tck/lib/runtime-process.mjs`）：临时 `VELA_STATE_DIR` /
   `VELA_WORKSPACE_ROOT`、mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY`、
   唯一 `VELA_HARNESS_ID`/`VELA_API_TOKEN`、`VELA_HOST=127.0.0.1`、`VELA_PORT=0`；其中组
@@ -210,7 +231,7 @@ TCK_ADAPTERS=langgraph TCK_PYTHON=python3 \
 - **未实现/不声明**：`inputInjection`（不伪造 busy steer/followUp 队列语义；未声明时 envelope 仅对
   **无 target** 的 `kind:"message"` 返回 501，**带 target** 的 message 进入 adapter 做 target/kind
   校验后返回 404/400/409，与冻结的 TS envelope 行为对齐；adapter 直接调用也按同样顺序拒绝
-  message）、`artifacts`/`handoff`/`agentIdentity`、nested
+  message）、`handoff`/`agentIdentity`、nested
   `agent.asTool`、live usage、`configRevision:"verify"`、`toolCallFullOutput` 下载端点、thinking 流。
 - **clarification 限制**：三个 adapter（pi-durable / openai-agents / langgraph）均不提供会生成
   `clarification` pending 的协议工具；组 6 只做 validation-only 覆盖（见 `tck/README.md`）。

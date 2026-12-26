@@ -50,8 +50,17 @@ test("publish copies bytes, hashes the copy and stores it read-only", async () =
     await writeFile(source, "changed");
     assert.deepEqual(await readFile(join(artifacts, "7", "art_abc")), bytes);
 
+    // Submission cleanup is idempotent and scoped to one submission.
+    await store.publish({
+      submissionId: 8,
+      artifactId: "art_other",
+      sourcePath: source,
+      maxBytes: 1024,
+    });
     await store.removeSubmission(7);
-    assert.deepEqual(await readdir(artifacts), []);
+    await store.removeSubmission(7);
+    assert.deepEqual(await readdir(artifacts), ["8"]);
+    assert.deepEqual(await readdir(join(artifacts, "8")), ["art_other"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

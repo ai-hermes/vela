@@ -28,8 +28,10 @@ type Metrics struct {
 
 	RequestsSubmitted      *prometheus.CounterVec
 	RequestsTerminal       *prometheus.CounterVec
+	TenantQuotaRejections  *prometheus.CounterVec
 	RequestHarvest         *prometheus.CounterVec
 	RequestHarvestDuration prometheus.Histogram
+	ToolSnapshots          *prometheus.CounterVec
 
 	DispatchAttempts prometheus.Counter
 	DispatchFailures *prometheus.CounterVec
@@ -41,6 +43,8 @@ type Metrics struct {
 
 	SubagentDispatches      *prometheus.CounterVec
 	SubagentBudgetAnomalies *prometheus.CounterVec
+
+	TenantTokensUsed prometheus.Counter
 
 	PolicyEvaluations *prometheus.CounterVec
 	PolicyDecisions   *prometheus.CounterVec
@@ -89,6 +93,10 @@ func New() *Metrics {
 			Name: "vela_requests_terminal_total",
 			Help: "Total requests marked terminal by the reconciler.",
 		}, []string{"status"}),
+		TenantQuotaRejections: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_tenant_quota_rejections_total",
+			Help: "Total tenant quota rejections by dimension and admission origin.",
+		}, []string{"quota", "origin"}),
 		RequestHarvest: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_request_harvest_total",
 			Help: "Total request harvest step outcomes by step and low-cardinality result.",
@@ -98,6 +106,10 @@ func New() *Metrics {
 			Help:    "End-to-end request harvest duration in seconds.",
 			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120},
 		}),
+		ToolSnapshots: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_tool_snapshot_total",
+			Help: "Total tool-call snapshot captures by kind and low-cardinality result.",
+		}, []string{"kind", "result"}),
 		DispatchAttempts: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "vela_dispatch_attempts_total",
 			Help: "Total dispatcher attempts to submit queued requests.",
@@ -130,6 +142,10 @@ func New() *Metrics {
 			Name: "vela_subagent_budget_anomalies_total",
 			Help: "Total subagent call-tree budget ledger anomalies by kind.",
 		}, []string{"kind"}),
+		TenantTokensUsed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_tenant_tokens_used_total",
+			Help: "Total tokens charged to tenant daily quota ledgers.",
+		}),
 		PolicyEvaluations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_policy_evaluations_total",
 			Help: "Total policy hook evaluations by low-cardinality outcome.",
@@ -212,8 +228,10 @@ func New() *Metrics {
 		m.HTTPRequestDuration,
 		m.RequestsSubmitted,
 		m.RequestsTerminal,
+		m.TenantQuotaRejections,
 		m.RequestHarvest,
 		m.RequestHarvestDuration,
+		m.ToolSnapshots,
 		m.DispatchAttempts,
 		m.DispatchFailures,
 		m.DispatchDeferred,
@@ -222,6 +240,7 @@ func New() *Metrics {
 		m.WaitCancels,
 		m.SubagentDispatches,
 		m.SubagentBudgetAnomalies,
+		m.TenantTokensUsed,
 		m.PolicyEvaluations,
 		m.PolicyDecisions,
 		m.CallbackDeliveries,
@@ -258,6 +277,11 @@ func (m *Metrics) initSeries() {
 	for _, status := range []string{"completed", "failed"} {
 		m.RequestsTerminal.WithLabelValues(status)
 	}
+	for _, quota := range []string{"concurrent", "rpm", "daily_tokens"} {
+		for _, origin := range []string{"tenant", "subagent"} {
+			m.TenantQuotaRejections.WithLabelValues(quota, origin)
+		}
+	}
 	for _, reason := range []string{"resolve", "ready", "admission", "resume", "other"} {
 		m.DispatchFailures.WithLabelValues(reason)
 		m.DispatchDeferred.WithLabelValues(reason)
@@ -268,7 +292,7 @@ func (m *Metrics) initSeries() {
 	for _, result := range []string{"cancelled", "accepted", "retry", "unconfirmed"} {
 		m.WaitCancels.WithLabelValues(result)
 	}
-	for _, result := range []string{"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded"} {
+	for _, result := range []string{"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "quota_exceeded"} {
 		m.SubagentDispatches.WithLabelValues(result)
 	}
 	for _, result := range []string{"allow", "deny", "pending", "error", "timeout"} {
@@ -392,6 +416,13 @@ func IncRequestTerminal(status string) {
 	Default().RequestsTerminal.WithLabelValues(normalizeOneOf(status, "completed", "failed")).Inc()
 }
 
+func IncTenantQuotaRejection(quota, origin string) {
+	Default().TenantQuotaRejections.WithLabelValues(
+		normalizeOneOf(quota, "concurrent", "rpm", "daily_tokens"),
+		normalizeOneOf(origin, "tenant", "subagent"),
+	).Inc()
+}
+
 func IncRequestHarvest(step, result string) {
 	Default().RequestHarvest.WithLabelValues(step, normalizeOneOf(result,
 		"complete", "truncated", "unavailable", "none", "partial")).Inc()
@@ -399,6 +430,13 @@ func IncRequestHarvest(step, result string) {
 
 func ObserveRequestHarvestDuration(seconds float64) {
 	Default().RequestHarvestDuration.Observe(seconds)
+}
+
+func IncToolSnapshot(kind, result string) {
+	Default().ToolSnapshots.WithLabelValues(
+		normalizeOneOf(kind, "suspend", "final"),
+		normalizeOneOf(result, "ok", "truncated", "stale", "unavailable", "failed"),
+	).Inc()
 }
 
 func IncDispatchAttempt() { Default().DispatchAttempts.Inc() }
@@ -427,7 +465,16 @@ func IncSubagentBudgetAnomaly(kind string) {
 
 func IncSubagentDispatch(result string) {
 	Default().SubagentDispatches.WithLabelValues(normalizeOneOf(result,
-		"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded")).Inc()
+		"created", "forbidden", "cycle", "depth_exceeded", "budget_exceeded", "quota_exceeded")).Inc()
+}
+
+// AddTenantTokensUsed records tokens committed to a tenant daily ledger. The
+// caller must invoke it only after the charging transaction commits so a
+// retried or rolled-back transaction never publishes phantom usage.
+func AddTenantTokensUsed(tokens int64) {
+	if tokens > 0 {
+		Default().TenantTokensUsed.Add(float64(tokens))
+	}
 }
 
 func IncPolicyEvaluation(result string) {
