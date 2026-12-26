@@ -1,8 +1,9 @@
 # Presigned Artifacts (v2 batch 5.3)
 
 Status: **implemented** in the control plane (migrations `020_artifacts.sql`,
-`026_agent_artifacts.sql` and `027_agent_artifact_empty.sql` (provisional numbers),
-`internal/artifacts`, `internal/store/artifacts.go`, `internal/api/artifacts.go`).
+`027_agent_artifacts.sql`, `028_agent_artifact_empty.sql` and
+`029_request_produced_artifacts.sql`, `internal/artifacts`,
+`internal/store/artifacts.go`, `internal/api/artifacts.go`).
 This document defines tenant-facing artifact metadata, presigned upload/download
 URLs, storage semantics, security properties and configuration.
 
