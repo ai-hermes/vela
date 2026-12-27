@@ -245,7 +245,14 @@ export class ArtifactStore {
       if (!info.isFile()) {
         throw new ArtifactPublishError("not_a_regular_file", "artifact path must name a regular file");
       }
-      destination = await open(tempPath, "wx", 0o600);
+      try {
+        destination = await open(tempPath, "wx", 0o600);
+      } catch (error) {
+        // A retention sweep can prune the directory before this copy opens its temp file.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        destination = await open(tempPath, "wx", 0o600);
+      }
       const hash = createHash("sha256");
       const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
       let position = 0;
@@ -343,15 +350,18 @@ export class ArtifactStore {
     }
   }
 
-  /** Remove one published artifact and prune its submission directory when empty. */
+  /** Remove one artifact without disturbing concurrent publishers in the directory. */
   async remove(submissionId: number, artifactId: string): Promise<void> {
     if (!ARTIFACT_ID_PATTERN.test(artifactId)) return;
     const dir = this.submissionDir(submissionId);
     await unlink(join(dir, artifactId)).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     });
-    // Remove only an empty directory. Unexpected/unpublished files keep it in place.
-    await rmdir(dir).catch((error) => {
+  }
+
+  /** Retention only: unexpected or unpublished files keep the directory in place. */
+  async pruneEmptySubmissionDir(submissionId: number): Promise<void> {
+    await rmdir(this.submissionDir(submissionId)).catch((error) => {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
     });

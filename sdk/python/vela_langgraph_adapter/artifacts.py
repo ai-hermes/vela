@@ -111,8 +111,7 @@ class ArtifactPublisher:
             ]
 
     def candidate_submission_ids(self) -> list[int]:
-        with self._lock:
-            return self._store_path.submission_ids()
+        return self._store_path.submission_ids()
 
     def publish(
         self,

@@ -51,20 +51,25 @@ export async function artifactTerminalObservedAt(
   ).terminalAt, context);
 }
 
-/** Best-effort hourly sweeps, without overlapping work. Startup is awaited by the adapter. */
+/** Best-effort sweep on startup and hourly, without overlapping work. */
 export function scheduleArtifactRetention(
-  sweep: () => Promise<void>,
+  sweep: (signal: AbortSignal) => Promise<void>,
   report: (error: unknown) => void,
 ): () => void {
+  const stop = new AbortController();
   let running = false;
   const run = async () => {
-    if (running) return;
+    if (running || stop.signal.aborted) return;
     running = true;
-    try { await sweep(); }
-    catch (error) { report(error); }
+    try { await sweep(stop.signal); }
+    catch (error) { if (!stop.signal.aborted) report(error); }
     finally { running = false; }
   };
   const timer = setInterval(() => { void run(); }, SWEEP_INTERVAL_MS);
   timer.unref();
-  return () => clearInterval(timer);
+  void run();
+  return () => {
+    stop.abort();
+    clearInterval(timer);
+  };
 }

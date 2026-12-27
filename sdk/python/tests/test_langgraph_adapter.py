@@ -1007,7 +1007,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     },
                 )
                 cases = ("done", "unanswered", "done", "running", "interrupted")
-                at = int(time.time() * 1000)
+                # Only the explicit sweep should see these fixtures as expired.
+                at = int(time.time() * 1000) + 8 * 86400000
                 refs = {}
                 records = {}
                 try:
@@ -1075,6 +1076,43 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 finally:
                     adapter.close()
 
+    def test_artifact_retention_worker_follows_adapter_lifecycle(self) -> None:
+        first_scan = threading.Event()
+        release = threading.Event()
+
+        def scan() -> list[int]:
+            first_scan.set()
+            release.wait(timeout=5)
+            return []
+
+        with patch.object(ArtifactPublisher, "candidate_submission_ids", side_effect=scan) as scans:
+            adapter = self.make_adapter(artifact_env={"VELA_ARTIFACT_RETENTION_DAYS": "7"})
+            try:
+                self.assertTrue(first_scan.wait(timeout=5))
+                first = adapter._retention_thread
+                assert first is not None
+                self.assertEqual(adapter.open().state, "ready")
+                self.assertIs(adapter._retention_thread, first)
+                self.assertEqual(scans.call_count, 1)
+                adapter.prepare_sleep()
+                self.assertTrue(adapter._retention_stop.is_set())
+                self.assertIsNone(adapter._retention_thread)
+                release.set()
+                first.join(timeout=5)
+                self.assertFalse(first.is_alive())
+
+                adapter.wake()
+                second = adapter._retention_thread
+                assert second is not None
+                self.assertIsNot(first, second)
+                adapter.close()
+                self.assertTrue(adapter._retention_stop.is_set())
+                self.assertIsNone(adapter._retention_thread)
+                self.assertFalse(second.is_alive())
+            finally:
+                release.set()
+                adapter.close()
+
     def test_artifact_retention_scan_and_candidate_failures_are_isolated(self) -> None:
         with patch.object(
             ArtifactPublisher,
@@ -1095,7 +1133,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         source.write_text("published", encoding="utf-8")
         adapter = self.make_adapter(artifact_env={"VELA_ARTIFACT_RETENTION_DAYS": "7"})
         try:
-            at = int(time.time() * 1000)
+            at = int(time.time() * 1000) + 8 * 86400000
             refs = {}
             for index in (1, 2):
                 result = adapter._artifact_publisher.publish(

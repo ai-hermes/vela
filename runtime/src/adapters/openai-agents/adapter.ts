@@ -719,12 +719,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       model = await provider.getModel(config.model);
       runner = new Runner({ tracingDisabled: true, traceIncludeSensitiveData: false });
       state = "ready";
-      await sweepArtifacts().catch((error) => console.error("Artifact retention failed", error));
-      if (retentionDays > 0) {
-        stopArtifactRetention = scheduleArtifactRetention(
-          () => serial(sweepArtifacts), (error) => console.error("Artifact retention failed", error),
-        );
-      }
       return health();
     } catch (error) {
       state = "failed";
@@ -746,6 +740,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           reportPersistence("recover", error);
         }
       }
+      startArtifactRetention();
       return health();
     });
 
@@ -776,23 +771,51 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
     if (conversationId === undefined) return;
     await withSubmissionLock(submissionId, async () => {
-      for (const artifact of await conversationStore(conversationId).readArtifacts(submissionId)) {
-        await artifactStore!.remove(submissionId, artifact.artifactId);
-      }
+      await removeArtifactFiles(artifactStore!, conversationStore(conversationId), submissionId);
     });
   }
 
-  async function sweepArtifacts(): Promise<void> {
-    if (retentionDays === 0) return;
+  async function removeArtifactFiles(
+    files: ArtifactStore, session: SessionStore, submissionId: number, signal?: AbortSignal,
+  ): Promise<void> {
+    for (const artifact of await session.readArtifacts(submissionId)) {
+      if (signal?.aborted) return;
+      await files.remove(submissionId, artifact.artifactId);
+    }
+  }
+
+  function startArtifactRetention(): void {
+    if (retentionDays === 0 || stopArtifactRetention) return;
+    const files = artifactStore!;
+    const index = readyWorkspace();
+    stopArtifactRetention = scheduleArtifactRetention(
+      (signal) => sweepArtifacts(files, index, signal),
+      (error) => console.error("Artifact retention failed", error),
+    );
+  }
+
+  async function sweepArtifacts(files: ArtifactStore, index: WorkspaceStore, signal: AbortSignal): Promise<void> {
     const at = now();
-    for (const submissionId of await artifactStore!.submissionIds()) {
+    for (const submissionId of await files.submissionIds()) {
+      if (signal.aborted) return;
       try {
-        const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
-        if (conversationId === undefined) continue;
-        const record = await conversationStore(conversationId).findBySubmissionId(submissionId);
-        if (record && artifactExpired(record.status, record.updatedAt, at, retentionDays)) {
-          await cleanupArtifacts(submissionId);
-        }
+        await withSubmissionLock(submissionId, async () => {
+          if (signal.aborted) return;
+          const conversationId = await index.conversationOfSubmission(submissionId);
+          if (conversationId === undefined || signal.aborted) return;
+          const session = conversationStore(conversationId);
+          const record = await session.findBySubmissionId(submissionId);
+          if (!record || signal.aborted) return;
+          const run = live.get(submissionId);
+          const legacyDegraded = !durablePendingActive() && record.status === "interrupted"
+            && (!run || run.ended)
+            && (record.error === WAKE_NO_STATE_REASON || record.error?.startsWith(WAKE_RESTORE_FAILED_PREFIX));
+          const status = legacyDegraded ? "unanswered" : record.status;
+          if (artifactExpired(status, record.updatedAt, at, retentionDays)) {
+            await removeArtifactFiles(files, session, submissionId, signal);
+            if (!signal.aborted) await files.pruneEmptySubmissionDir(submissionId);
+          }
+        });
       } catch (error) {
         console.error(`Artifact retention failed for submission ${submissionId}`, error);
       }
@@ -2765,6 +2788,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         await openInternal();
         if (durablePendingActive()) await recoverFromDisk();
         else await resumeUnfinishedLegacy();
+        startArtifactRetention();
         return health();
       });
     },

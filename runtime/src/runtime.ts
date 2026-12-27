@@ -831,16 +831,20 @@ export class AgentRuntime {
         // operator selection also migrates an existing durable conversation.
         await this.ensureConversationModel(root, selection);
         this.state = "ready";
-        await this.sweepArtifacts(h).catch((error) => console.error("Artifact retention failed", error));
-        if (this.retentionDays > 0) {
-          this.stopArtifactRetention = scheduleArtifactRetention(
-            () => this.cleanupExpiredArtifacts(), (error) => console.error("Artifact retention failed", error),
-          );
-        }
         void h.closed.then(() => {
-          if (this.harness === h && this.state === "ready") this.state = "failed";
+          if (this.harness === h && this.state === "ready") {
+            this.state = "failed";
+            this.stopArtifactRetention?.();
+            this.stopArtifactRetention = undefined;
+          }
         });
         h.resume();
+        if (this.retentionDays > 0) {
+          this.stopArtifactRetention = scheduleArtifactRetention(
+            (signal) => this.sweepArtifacts(h, Date.now(), signal),
+            (error) => console.error("Artifact retention failed", error),
+          );
+        }
         return this.health();
       } catch (error) {
         this.state = "failed";
@@ -1077,24 +1081,30 @@ export class AgentRuntime {
     });
   }
 
-  cleanupExpiredArtifacts(now = Date.now()): Promise<void> {
-    return this.serial(() => this.sweepArtifacts(this.ready(), now));
+  async cleanupExpiredArtifacts(now = Date.now()): Promise<void> {
+    const h = await this.serial(async () => this.ready());
+    await this.sweepArtifacts(h, now);
   }
 
-  private async sweepArtifacts(h: Harness, now = Date.now()): Promise<void> {
+  private async sweepArtifacts(h: Harness, now: number, signal?: AbortSignal): Promise<void> {
     if (this.retentionDays === 0) return;
     const store = new ArtifactStore();
     for (const id of await store.submissionIds()) {
+      if (signal?.aborted || this.harness !== h || this.state !== "ready") return;
       try {
-        const sub = await h.submission(id as SubmissionId, ctx);
-        if (!sub) continue;
-        const record = await sub.status(ctx);
-        if (record.status !== "done" && record.status !== "unanswered") continue;
-        const terminalAt = await artifactTerminalObservedAt(h, id, now, ctx);
-        if (!artifactExpired(record.status, terminalAt, now, this.retentionDays)) continue;
-        for (const artifact of await listPublishedArtifacts(h, id, ctx)) {
-          await store.remove(id, artifact.artifactId);
-        }
+        await this.serial(async () => {
+          if (signal?.aborted || this.harness !== h || this.state !== "ready") return;
+          const sub = await h.submission(id as SubmissionId, ctx);
+          if (!sub) return;
+          const record = await sub.status(ctx);
+          if (record.status !== "done" && record.status !== "unanswered") return;
+          const terminalAt = await artifactTerminalObservedAt(h, id, now, ctx);
+          if (!artifactExpired(record.status, terminalAt, now, this.retentionDays)) return;
+          for (const artifact of await listPublishedArtifacts(h, id, ctx)) {
+            await store.remove(id, artifact.artifactId);
+          }
+          await store.pruneEmptySubmissionDir(id);
+        });
       } catch (error) {
         console.error(`Artifact retention failed for submission ${id}`, error);
       }

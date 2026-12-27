@@ -615,15 +615,18 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - 三个内置 adapter 自动清理**已终态 submission 自身发布的本地文件**。默认从进入终态
   （`done` / `error` / `unanswered`，按 adapter 的既有状态集合）起保留 7 天；
   `VELA_ARTIFACT_RETENTION_DAYS` 可配置非负整数天，`0` 禁用。不从发布时间、文件 mtime 或 admission
-  时间起算；非终态（含 interrupted/pending）与未到期 submission 不清理。清理完全在 runtime 本地
-  执行，不请求控制面。
-- 启动/重新打开时扫描，运行中每小时扫描一次；到期不保证即时删除。清理幂等且尽力执行，
+  时间起算；仍可恢复或等待输入的 submission 与未到期 submission 不清理。OpenAI Agents 在
+  `VELA_DURABLE_PENDING` 关闭时，永久降级为 `interrupted` 且没有 live run 的 submission 从降级时起算。
+  清理完全在 runtime 本地执行，不请求控制面。
+- 启动/重新打开并恢复后异步扫描，运行中每小时扫描一次，休眠或关闭时停止；到期不保证即时删除。清理幂等且尽力执行，
   失败记录日志、后续扫描或重启重试；部分删除不改变元数据，已经打开的下载不强制中止。
 - 只删除持久发布记录指向的私有文件；不删除 workspace 源文件、未发布文件、外部 URI 内容或控制面
   导入副本。checkpoint、submission、工具/会话历史及 artifact 元数据均保留，§7.2.2/§7.2.3
   分别返回原引用和内容 `404`。终态时间持久保存，重启或重复 submit 不重置保留期。pi-durable 的
   submission 不含完成时间，使用独立持久文档保存首次确认终态的观察时间（GET 或扫描），因此可能
   比实际终态晚开始计时；升级前的产物同样适用，最终可清理，不改既有 submission 存储或 wire 格式。
+  Python LangGraph 要在重启后清理此前发布的文件，必须通过 `VELA_STATE_DIR` 启用 `FileStateStore`，
+  以保留清理所需的 submission 与发布记录。
 - 重复 `requestId` admission 仍返回原 submission，publish replay 仍复用原 artifactId/元数据，
   不重新发布已清理内容。清理不改变非终态恢复、`/input`/cancel 幂等语义；终态不因重试或重启复活。
   控制面 D3c 的 artifact TTL 独立作用于导入控制面存储后的副本。

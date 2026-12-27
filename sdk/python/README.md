@@ -244,8 +244,8 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
   checkpoints, submission records and tool history. `GET` keeps the published refs and content
   answers `404` after cleanup; no control-plane call or HTTP deletion route is involved.
 - With `MemoryStateStore`, artifact metadata is process-local even though copied bytes are on disk.
-  Crash recovery and restart replay require `VELA_STATE_DIR` with `FileStateStore`, which also sets
-  `durableResume:true`.
+  Set `VELA_STATE_DIR` to enable `FileStateStore` so retention can clean up files published before
+  a restart. `FileStateStore` also enables crash recovery and restart replay (`durableResume:true`).
 - `VELA_DURABLE_PENDING=1` declares `approvals:"live+decisions"`, `subagentCalls:true`,
   `eventWaits:true`; default-off omits them. `inputInjection`, `handoff`,
   `agentIdentity`, nested tools, live usage and `configRevision:"verify"` are honestly not declared.

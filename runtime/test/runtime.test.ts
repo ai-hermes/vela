@@ -18,6 +18,7 @@ import {
 } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
 import { AgentRuntime } from "../src/runtime.js";
+import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapter.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -59,11 +60,12 @@ async function publishRetentionArtifact(
 }
 
 test("pi-durable retention removes expired terminal files only and preserves durable history", async () => {
-  const names = [...MODEL_ENV, "VELA_WORKSPACE_ROOT", "VELA_ARTIFACT_DIR", "VELA_ARTIFACT_RETENTION_DAYS"];
+  const names = [...MODEL_ENV, "VELA_SCHEMA", "VELA_WORKSPACE_ROOT", "VELA_ARTIFACT_DIR", "VELA_ARTIFACT_RETENTION_DAYS"];
   const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
   const root = mkdtempSync(join(tmpdir(), "vela-pi-retention-"));
   try {
     for (const name of MODEL_ENV) delete process.env[name];
+    process.env.VELA_SCHEMA = schema;
     process.env.VELA_WORKSPACE_ROOT = workspaceRoot;
     for (const days of [7, 0] as const) {
       const artifactDir = join(root, `artifacts-${days}`);
@@ -88,10 +90,11 @@ test("pi-durable retention removes expired terminal files only and preserves dur
         const doneRef = await publishRetentionArtifact(store, h, done.submissionId, source);
         await first.close();
 
-        const runtime = new AgentRuntime({
-          connection: { connectionString: LOCAL_DATABASE }, schema,
-          harnessId: `retention-${days}`, hold: "model", artifactRetentionDays: days,
+        const adapter = createPiDurableHarnessAdapter({
+          connection: { connectionString: LOCAL_DATABASE },
+          harnessId: `retention-${days}`, env: { ...process.env, VELA_TEST_HOLD: "model" },
         });
+        const runtime = (adapter as unknown as { runtime: AgentRuntime }).runtime;
         try {
           // Startup observes the legacy terminal publication without changing it yet.
           await runtime.open();
@@ -144,6 +147,9 @@ test("pi-durable retention removes expired terminal files only and preserves dur
           await expectArtifact(unanswered.submissionId, days === 0);
           await expectArtifact(young.submissionId, true);
           await expectArtifact(active.submissionId, true);
+          const content = await adapter.artifactContent(done.submissionId, "art_test");
+          assert.equal(content === undefined, days === 7);
+          content?.stream.destroy();
           if (days === 7) {
             await assert.rejects(
               readdir(join(store.root, String(done.submissionId))),
@@ -205,6 +211,33 @@ test("pi-durable retention removes expired terminal files only and preserves dur
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pi-durable retains one hourly sweep across open and stops it on sleep or close", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const scan = t.mock.method(ArtifactStore.prototype, "submissionIds", async () => []);
+  const runtime = new AgentRuntime({
+    connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId: "retention-lifecycle", artifactRetentionDays: 7,
+  });
+  const hour = 60 * 60 * 1000;
+  try {
+    await runtime.open();
+    await runtime.open();
+    assert.equal(scan.mock.callCount(), 1);
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 2);
+    assert.equal((await runtime.prepareSleep()).state, "sleeping");
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 2);
+    await runtime.open();
+    assert.equal(scan.mock.callCount(), 3);
+    await runtime.close();
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 3);
+  } finally {
+    await runtime.close();
   }
 });
 
