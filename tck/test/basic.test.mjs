@@ -19,6 +19,7 @@ import {
 
 const SUBTEST_OPTIONS = { timeout: 25000 };
 const UNKNOWN_ID = 999999999;
+const EXTERNAL_TEXT_PROMPT = "Reply with exactly: ok";
 
 function unique(prefix) {
   return `${prefix}-${randomUUID()}`;
@@ -56,34 +57,38 @@ async function runGroup1(t, adapter) {
       }
     });
 
-    await sub("submit idempotency", async () => {
+    await sub("required: duplicate requestId reuses the same submissionId", async () => {
       const requestId = unique("idem");
-      const prompt = "tck idempotency prompt";
+      const prompt = runtime.external ? EXTERNAL_TEXT_PROMPT : "tck idempotency prompt";
+      const payload = { requestId, prompt };
       const expected = unique("idem-answer");
       mock.setScript([{ text: expected }]);
       const callsBefore = mock.calls.length;
-      const responses = await Promise.all(
-        Array.from({ length: 4 }, () => client.submit({ requestId, prompt })),
-      );
-      for (const response of responses) {
+      function admittedId(response) {
         assert.equal(response.status, 202, response.text);
         assert.equal(response.body?.requestId, requestId);
         assert.ok(
           Number.isSafeInteger(response.body?.submissionId) && response.body.submissionId > 0,
           `submissionId must be a positive integer: ${response.text}`,
         );
+        return response.body.submissionId;
       }
-      const ids = new Set(responses.map((response) => response.body.submissionId));
-      assert.equal(ids.size, 1, "duplicate requestId must return the same submissionId");
-      const [submissionId] = ids;
+
+      const responses = await Promise.all(Array.from({ length: 4 }, () => client.submit(payload)));
+      const [submissionId, ...duplicates] = responses.map(admittedId);
+      for (const duplicate of duplicates) {
+        assert.equal(duplicate, submissionId, "concurrent duplicate must return the same submissionId");
+      }
       const record = await client.waitForTerminal(submissionId);
       assert.equal(record.status, "done");
       assertAnswer(record, expected, "idempotent submit");
+      const replay = await client.submit(payload);
+      assert.equal(admittedId(replay), submissionId, "terminal replay must return the same submissionId");
       if (!runtime.external) {
         assert.equal(
           mock.calls.length - callsBefore,
           1,
-          "duplicate admission must not start another model call",
+          "the spawned single-turn script must make exactly one observed mock model call",
         );
       }
     });
@@ -92,7 +97,10 @@ async function runGroup1(t, adapter) {
       const requestId = unique("status");
       const expected = unique("answer");
       mock.setScript([{ text: expected, delayMs: 50 }]);
-      const submitted = await client.submit({ requestId, prompt: "tck status prompt" });
+      const submitted = await client.submit({
+        requestId,
+        prompt: runtime.external ? EXTERNAL_TEXT_PROMPT : "tck status prompt",
+      });
       assert.equal(submitted.status, 202, submitted.text);
       const id = submitted.body?.submissionId;
       assert.ok(Number.isSafeInteger(id) && id > 0, submitted.text);
@@ -122,7 +130,10 @@ async function runGroup1(t, adapter) {
       const requestId = unique("sse");
       const expected = unique("sse-answer");
       mock.setScript([{ text: expected, delayMs: 250 }]);
-      const submitted = await client.submit({ requestId, prompt: "tck sse prompt" });
+      const submitted = await client.submit({
+        requestId,
+        prompt: runtime.external ? EXTERNAL_TEXT_PROMPT : "tck sse prompt",
+      });
       assert.equal(submitted.status, 202, submitted.text);
       const id = submitted.body?.submissionId;
       assert.ok(Number.isSafeInteger(id) && id > 0, submitted.text);
@@ -179,7 +190,7 @@ async function runGroup1(t, adapter) {
       if (runtime.external) {
         const extSubmitted = await client.submit({
           requestId: unique("tools-ext"),
-          prompt: "Reply with exactly: ok",
+          prompt: EXTERNAL_TEXT_PROMPT,
         });
         assert.equal(extSubmitted.status, 202, extSubmitted.text);
         const extId = extSubmitted.body?.submissionId;

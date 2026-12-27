@@ -71,7 +71,11 @@ async function runGroup4(t, adapter) {
       t.skip("adapter does not advertise subagentCalls or eventWaits");
       return;
     }
-    if (!runtime.external && (!subagentEnabled || !eventEnabled)) {
+    if (runtime.external) {
+      t.skip("subagent and event scenarios require the TCK scripted mock model to trigger pending tool calls");
+      return;
+    }
+    if (!subagentEnabled || !eventEnabled) {
       const names = await offeredToolNames(client, mock);
       if (!subagentEnabled) assert.equal(names.includes("call_agent"), false);
       if (!eventEnabled) assert.equal(names.includes("wait_for_event"), false);

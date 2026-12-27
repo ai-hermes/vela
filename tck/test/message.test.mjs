@@ -9,9 +9,8 @@
  * - When absent/false: asserts the capability is honest and message injection fails cleanly
  *   (400/501) instead of silently succeeding.
  *
- * None of the adapters generate a `clarification` pending (no spec-defined tool does), so
- * clarification resolution is covered by runtime/SDK unit validation; this black-box group verifies
- * unknown-target 404 and non-clarification-target 400 semantics.
+ * The bundled adapter cases verify unknown-target 404 and non-clarification-target 400.
+ * clarification.test.mjs drives resolution through the SDK envelope with a scripted fixture.
  */
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";

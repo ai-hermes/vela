@@ -26,6 +26,7 @@ export const DEFAULT_DATABASE_URL = "postgresql://vela:local-vela-only@127.0.0.1
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const RUNTIME_DIR = join(REPO_ROOT, "runtime");
 const LANGGRAPH_SERVER = join(REPO_ROOT, "sdk/python/examples/langgraph_server.py");
+const CLARIFICATION_SERVER = join(REPO_ROOT, "tck/fixtures/clarification_server.py");
 const START_TIMEOUT_MS = 30000;
 
 /**
@@ -120,12 +121,9 @@ function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl,
     env.VELA_SCHEMA = schema;
     env.VELA_PG_DIRECT_TLS = "0";
     env.VELA_LLM_API = "openai-completions";
-  } else if (adapter === "langgraph") {
-    env.VELA_STATE_DIR = stateDir;
-    env.PYTHONDONTWRITEBYTECODE = "1";
   } else {
     env.VELA_STATE_DIR = stateDir;
-    env.VELA_LLM_API = "chat_completions";
+    if (adapter === "openai-agents") env.VELA_LLM_API = "chat_completions";
   }
   for (const [key, value] of Object.entries(overrides ?? {})) {
     if (value === undefined) delete env[key];
@@ -218,6 +216,15 @@ export async function startRuntime(adapter, options = {}) {
   if (!SPAWNABLE_ADAPTERS.includes(adapter)) {
     throw new Error(`unknown adapter ${JSON.stringify(adapter)}; expected ${SPAWNABLE_ADAPTERS.join(" or ")}`);
   }
+  const pythonServer = adapter === "langgraph" ? LANGGRAPH_SERVER : undefined;
+  return startSpawnedRuntime(adapter, options, pythonServer);
+}
+
+export function startClarificationRuntime() {
+  return startSpawnedRuntime("tck-clarification", {}, CLARIFICATION_SERVER);
+}
+
+async function startSpawnedRuntime(adapter, options, pythonServer) {
   const id = randomUUID().slice(0, 8);
   const tempRoot = await mkdtemp(join(tmpdir(), `vela-tck-${adapter}-`));
   const workspaceRoot = join(tempRoot, "workspace");
@@ -264,9 +271,9 @@ export async function startRuntime(adapter, options = {}) {
     let listeningTimer;
     let child;
     try {
-      if (adapter === "langgraph") {
+      if (pythonServer) {
         const python = process.env.TCK_PYTHON?.trim() || process.env.PYTHON?.trim() || "python3";
-        child = spawn(python, [LANGGRAPH_SERVER], {
+        child = spawn(python, ["-B", pythonServer], {
           cwd: REPO_ROOT,
           env,
           stdio: ["ignore", "pipe", "pipe"],
