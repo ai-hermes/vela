@@ -178,13 +178,32 @@ curl -X POST $BASE/v1/requests/<id>/input -H "$TENANT" -d '{
 
 浏览器通过 `POST /auth/tenant/login {"apiKey":"..."}` 登录。服务端会设置 `HttpOnly` cookie 并返回 `csrfToken`，写操作需要带 `X-CSRF-Token`。API 不返回 CORS 头，所以前端要和 API 部署在同一个源下（比如放在同一个网关后面）。不要把 tenant key 下发到浏览器。
 
+### 5.6 请求 Webhook 回调
+
+请租户管理员先登记 HTTPS 回调端点。提交请求时，将登记的 URL 原样填入 `callbackUrl`。
+控制面会为订阅的事件（`request.completed`、`request.failed`、`request.waiting`）发送签名通知。
+回调至少投递一次。接收方应验证签名，按 `X-Vela-Delivery-Id` 去重，并通过
+`GET /v1/requests/<id>` 获取当前状态。配置和投递细节见[请求回调](callbacks.md)。
+
+### 5.7 租户配额
+
+用租户凭据调用 `GET /v1/quota`，查看并发请求数、每分钟请求数和每日 token 数（UTC）的生效上限与当前用量。
+提交请求超额时返回 `429`，并附带 `Retry-After` 响应头。管理员可以按租户覆盖各项上限。
+详见[租户配额](tenant-quotas.md)。
+
+### 5.8 Agent 产出文件
+
+在支持的 runtime 上，Agent 可以通过 `publish_artifact` 显式发布文件。控制面将文件导入已配置的产出文件存储。
+从已完成请求的 `producedArtifacts` 读取文件信息，再用租户凭据调用
+`GET /v1/artifacts/<artifactId>/download-url` 获取短期下载地址。
+存储配置、上传和保留期详见[产出文件](artifacts.md)。
+
 ## 6. 当前限制（设计上层时需要绕开）
 
 1. **Agent 行为不能通过 API 配置。** 提示词、模型、工具都来自 ActorTemplate，配置版本目前还不会下发到 Actor。每一种 Agent 行为都要准备一个对应的模板。
 2. **租户之下没有用户层。** Vela 不认识你的终端用户。你的后端要负责用户鉴权、把用户映射到 `aggregateId`、控制权限。tenant key 也没有权限范围（scope）的区分。
-3. **输入输出只有文本。** 请求只有 `prompt` 字符串，结果只有 `answer.text`。文件要走 artifacts（见 [`artifacts.md`](artifacts.md)），而 artifacts 需要控制面配置对象存储。
-4. **还没有完成回调。** 目前只能保持 SSE 连接或者轮询。webhook 回调已在批次 5.2 完成设计，尚未实现。
-5. **新增 Agent 需要运维参与。** 创建 Actor 和 egress policy 都要用 `kubectl-ate`，目前没有自助途径。
+3. **提示词和回答是文本字段。** 文件通过 artifact API 传递。
+4. **新增 Agent 需要运维参与。** 创建 Actor 和 egress policy 都要用 `kubectl-ate`，目前没有自助途径。
 
 ## 7. 验证一套部署
 
