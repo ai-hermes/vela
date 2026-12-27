@@ -23,7 +23,6 @@ jobs:
     outputs:
       runtime: ${{ steps.scope.outputs.runtime }}
       console: ${{ steps.scope.outputs.console }}
-      studio: ${{ steps.scope.outputs.studio }}
       control_plane: ${{ steps.scope.outputs.control_plane }}
       python_sdk: ${{ steps.scope.outputs.python_sdk }}
       langgraph: ${{ steps.scope.outputs.langgraph }}
@@ -50,9 +49,6 @@ jobs:
             console:
               - 'console/**'
               - '!**/*.md'
-            studio:
-              - 'studio/**'
-              - '!**/*.md'
             control_plane:
               - 'control-plane/**'
               - '!**/*.md'
@@ -73,7 +69,6 @@ jobs:
           FORCE: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ci == 'true' }}
           RUNTIME: ${{ steps.filter.outputs.runtime == 'true' || steps.filter.outputs.tck == 'true' }}
           CONSOLE: ${{ steps.filter.outputs.console }}
-          STUDIO: ${{ steps.filter.outputs.studio }}
           CONTROL_PLANE: ${{ steps.filter.outputs.control_plane }}
           PYTHON_SDK: ${{ steps.filter.outputs.python_sdk }}
           TCK: ${{ steps.filter.outputs.tck }}
@@ -103,7 +98,6 @@ jobs:
             echo "langgraph=false" >> "$GITHUB_OUTPUT"
           fi
           pick console console "$CONSOLE"
-          pick studio studio "$STUDIO"
           if [ "$FORCE" = true ] || [ "$SAMPLES_MEMORY_MCP" = true ]; then
             echo "samples_memory_mcp=true" >> "$GITHUB_OUTPUT"
           else
@@ -253,51 +247,6 @@ jobs:
         run: npm run typecheck
 
       - name: Test
-        run: npm test
-
-  studio:
-    name: Studio (build, typecheck, test)
-    needs: changes
-    if: needs.changes.outputs.studio == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: studio
-    services:
-      postgres:
-        image: postgres:17-bookworm
-        env:
-          POSTGRES_USER: vela
-          POSTGRES_PASSWORD: local-vela-only
-          POSTGRES_DB: vela
-        ports:
-          - 55441:5432
-        options: >-
-          --health-cmd "pg_isready -U vela -d vela"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-    env:
-      STUDIO_TEST_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55441/vela
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: studio/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
-      - name: Test (PostgreSQL + Vela control-plane stub)
         run: npm test
 
   control-plane:

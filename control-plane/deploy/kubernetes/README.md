@@ -88,8 +88,8 @@ Full host/kind/Substrate/registry commands are in
   `registry.example.com/container/<repo>`. Explicit full
   image refs that already contain a registry are left unchanged. The runtime
   image is used in ActorTemplates/migration Job; Studio is deployed separately
-  per `studio/deploy/kubernetes/README.md`. For manual manifest applies, use
-  `scripts/image_refs.py` (see "Image preparation" below).
+  per the [Studio deployment guide](https://github.com/ai-hermes/vela-apps/blob/main/studio/deploy/kubernetes/README.md).
+  For manual manifest applies, use `scripts/image_refs.py` (see "Image preparation" below).
 
 ## Workloads
 
@@ -837,25 +837,25 @@ GC + blob GC, and failure playbook).
   - `nginx:1.27-alpine`
   - `prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
   - `python:3.12-alpine` (samples)
-  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}` (CI defaults)
+  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime}` (CI defaults)
 - Mirror/rewrite them to your own registry with `deploy-all.sh
   --image-registry <registry>/ --image-prefix <prefix>` (env `IMAGE_REGISTRY` /
   `IMAGE_PREFIX`), e.g. `registry.example.com` +
   `/container` -> `registry.example.com/container/<repo>`.
-  For manual `kubectl apply` manifests (runtime/Studio/samples), render with
+  For manual `kubectl apply` manifests (runtime/samples), render with
   the same rules:
   ```bash
   IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container \
     python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
     kubectl --context kind-substrate -n vela-runtime apply -f -
   ```
-- Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`,
-  `vela-studio`) are built/pushed by CI to ghcr; pass full refs via
+- Vela images (`vela-control-plane`, `vela-console`, `vela-runtime`) are built and pushed
+  by CI to ghcr. Pass full refs via
   `--control-plane-image`/`--console-image` (or `CP_IMAGE`/`CONSOLE_IMAGE`) when
   using a different tag/digest; `deploy-all.sh` rewrites canonical/ghcr refs
   with the configured registry/prefix and leaves explicit other-registry refs
   as-is. Use the runtime ref in ActorTemplates and the runtime migration Job;
-  deploy Studio separately per `studio/deploy/kubernetes/README.md`.
+  deploy Studio separately per the [Studio deployment guide](https://github.com/ai-hermes/vela-apps/blob/main/studio/deploy/kubernetes/README.md).
 - Console image is built and pushed by CI (`.github/workflows/ci.yml` OCI
   images matrix entry `console`, Dockerfile `console/Dockerfile`, context
   `console`) to `ghcr.io/<owner>/vela-console`: pull requests only build; `main`
@@ -863,12 +863,6 @@ GC + blob GC, and failure playbook).
   `console/deploy/kubernetes/console.yaml` keeps
   `ghcr.io/ai-hermes/vela-console:main` as the placeholder default;
   `deploy-all.sh` overrides/rewrites it when deploying.
-- Studio image is built and pushed by CI (`.github/workflows/ci.yml` OCI
-  images matrix entry `studio`, Dockerfile `studio/Dockerfile`, context
-  `studio`) to `ghcr.io/ai-hermes/vela-studio`; deploy it separately per
-  `studio/deploy/kubernetes/README.md` (use `scripts/image_refs.py` or
-  `kubectl set image` for your mirror). `studio/deploy/kubernetes/studio.yaml`
-  keeps `ghcr.io/ai-hermes/vela-studio:main` as the placeholder default.
 
 ## Cleanup (manual)
 
