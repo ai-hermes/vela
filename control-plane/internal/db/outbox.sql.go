@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const claimOutbox = `-- name: ClaimOutbox :many
@@ -90,4 +91,51 @@ WHERE id = $1
 func (q *Queries) MarkOutboxPublished(ctx context.Context, id int64) error {
 	_, err := q.db.Exec(ctx, markOutboxPublished, id)
 	return err
+}
+
+const reenqueueStaleQueued = `-- name: ReenqueueStaleQueued :execrows
+WITH candidates AS (
+    SELECT r.id
+    FROM vela.agent_requests r
+    WHERE r.status = 'queued' AND r.cancel_requested_at IS NULL
+      AND GREATEST(r.created_at, r.dispatch_reenqueued_at)
+          <= statement_timestamp() - $2::interval
+      AND (r.dispatch_next_attempt_at IS NULL OR r.dispatch_next_attempt_at <= statement_timestamp())
+      AND NOT EXISTS (
+          SELECT 1 FROM vela.outbox o
+          WHERE o.aggregate_id = r.id AND o.event_type = $1::text
+            AND o.published_at IS NULL
+      )
+    ORDER BY GREATEST(r.created_at, r.dispatch_reenqueued_at), r.id
+    LIMIT $3::int
+    FOR NO KEY UPDATE OF r SKIP LOCKED
+), repaired AS (
+    UPDATE vela.agent_requests r
+    SET dispatch_reenqueued_at = statement_timestamp()
+    FROM candidates
+    WHERE r.id = candidates.id
+    RETURNING r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash
+)
+INSERT INTO vela.outbox (aggregate_id, event_type, payload)
+SELECT id, $1::text, jsonb_build_object(
+    'requestDbId', id, 'tenantId', tenant_id, 'harnessId', harness_id,
+    'requestId', request_id, 'prompt', prompt, 'promptHash', prompt_hash
+)
+FROM repaired
+`
+
+type ReenqueueStaleQueuedParams struct {
+	QueuedEvent string          `json:"queued_event"`
+	StaleAfter  pgtype.Interval `json:"stale_after"`
+	BatchLimit  int32           `json:"batch_limit"`
+}
+
+// Update the locked request together with the insert so concurrent scans
+// recheck the cooldown on the request row even with an older outbox snapshot.
+func (q *Queries) ReenqueueStaleQueued(ctx context.Context, arg ReenqueueStaleQueuedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reenqueueStaleQueued, arg.QueuedEvent, arg.StaleAfter, arg.BatchLimit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

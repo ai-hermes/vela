@@ -32,12 +32,21 @@ func Open(ctx context.Context, addr, password string, db int, stream, group, con
 		return nil, fmt.Errorf("ping Redis: %w", err)
 	}
 	r := &Redis{client: client, stream: stream, group: group, consumer: consumer}
-	if err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err(); err != nil &&
-		!errors.Is(err, redis.Nil) && !containsBusyGroup(err.Error()) {
+	if err := r.ensureGroup(ctx); err != nil {
 		_ = client.Close()
-		return nil, fmt.Errorf("create Redis consumer group: %w", err)
+		return nil, err
 	}
 	return r, nil
+}
+
+func (r *Redis) ensureGroup(ctx context.Context) error {
+	// The relay may have already recreated the stream. Start at 0 so the
+	// group can read entries published before the group was restored.
+	err := r.client.XGroupCreateMkStream(ctx, r.stream, r.group, "0").Err()
+	if err == nil || redis.HasErrorPrefix(err, "BUSYGROUP") {
+		return nil
+	}
+	return fmt.Errorf("create Redis consumer group: %w", err)
 }
 
 func (r *Redis) Close() error { return r.client.Close() }
@@ -58,6 +67,9 @@ func (r *Redis) Read(ctx context.Context, block time.Duration, count int64) ([]M
 		Group: r.group, Consumer: r.consumer,
 		Streams: []string{r.stream, ">"}, Count: count, Block: block,
 	}).Result()
+	if redis.HasErrorPrefix(err, "NOGROUP") {
+		return nil, r.ensureGroup(ctx)
+	}
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -72,6 +84,9 @@ func (r *Redis) Claim(ctx context.Context, minIdle time.Duration, start string, 
 		Stream: r.stream, Group: r.group, Consumer: r.consumer,
 		MinIdle: minIdle, Start: start, Count: count,
 	}).Result()
+	if redis.HasErrorPrefix(err, "NOGROUP") {
+		return nil, "0-0", r.ensureGroup(ctx)
+	}
 	if errors.Is(err, redis.Nil) {
 		return nil, "0-0", nil
 	}
@@ -97,8 +112,4 @@ func flatten(streams []redis.XStream) []Message {
 		}
 	}
 	return result
-}
-
-func containsBusyGroup(message string) bool {
-	return len(message) >= 9 && message[:9] == "BUSYGROUP"
 }

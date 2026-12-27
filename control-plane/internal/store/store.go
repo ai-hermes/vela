@@ -494,6 +494,18 @@ func (s *Store) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Reques
 	return requestFromDB(row), nil
 }
 
+func (s *Store) ReenqueueStaleQueued(ctx context.Context, staleAfter time.Duration, limit int32) (int64, error) {
+	count, err := s.queries.ReenqueueStaleQueued(ctx, db.ReenqueueStaleQueuedParams{
+		StaleAfter:  pgtype.Interval{Microseconds: staleAfter.Microseconds(), Valid: true},
+		QueuedEvent: domain.RequestQueuedEvent,
+		BatchLimit:  limit,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("re-enqueue stale queued requests: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(context.Context, domain.OutboxEvent) error) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

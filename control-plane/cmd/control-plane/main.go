@@ -208,6 +208,8 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
+		queuedRecovery := &worker.QueuedRecovery{Store: db, Interval: cfg.ReconcileInterval, Logger: logger}
+		run("queued-recovery", queuedRecovery.Run)
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,
