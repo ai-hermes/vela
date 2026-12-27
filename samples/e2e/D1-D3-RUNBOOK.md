@@ -1,117 +1,131 @@
 # D1-D3 lab e2e runbook
 
-Repeatable lab checks for tenant quotas (D1), harvest tool snapshots (D2) and
-agent artifacts (D3). Normative sources: `docs/tenant-quotas.md`,
-`docs/request-harvest.md`, `docs/agent-artifacts.md`, `docs/api-contract.md`.
-Recorded results from `vela-01` are in `D1-D3-EVIDENCE.md`.
-
-Runner: `samples/e2e/run-d1-d3-e2e.sh`. It never mutates the lab without
-`--apply`. The `--self-test` mode is offline, and `--dry-run` prints the plan.
-
-## Coverage
+`samples/e2e/run-d1-d3-e2e.sh` tests tenant quotas, tool snapshots, and agent
+artifacts against a dedicated lab tenant. The contracts are
+[`tenant-quotas.md`](../../docs/tenant-quotas.md),
+[`request-harvest.md`](../../docs/request-harvest.md),
+[`agent-artifacts.md`](../../docs/agent-artifacts.md), and
+[`api-contract.md`](../../docs/api-contract.md). See [lab evidence](D1-D3-EVIDENCE.md).
 
 | Step | Assertion |
 | --- | --- |
-| `quota-429` | With `rpm=1`, the second submit returns `429 {"quota":"rpm"}` with integer `Retry-After` 1..60. Idempotent replay still returns the original request with `created:false`. |
-| `quota-child` | Parent calls `call_agent` while the tenant RPM window is full. The wait resolves as `quota_exceeded` in the parent `call_agent` tool result, and no child request is created. |
-| `quota-ledger` | A completed model request increases the UTC-day ledger by exactly its reported `usage[]` tokens. Tenant and admin views agree. Setting `dailyTokens` to current usage returns `429 {"quota":"daily_tokens"}` with `Retry-After` 1..86400. |
-| `snapshot` | A terminal request serves `GET /tools` with `source:"snapshot"`. After the dedicated aggregate is suspended, the same snapshot is returned and the binding stays `suspended` (no wake). |
-| `callback-receiver` | Deploys an HTTPS receiver, registers a signed endpoint and passes the admin `/test` probe. |
-| `artifacts-pi` / `artifacts-openai` / `artifacts-langgraph` | The model writes a file and calls `publish_artifact`. The request exposes one `producedArtifacts` entry, and the `source=agent` and `requestId` filters work. Download bytes match `size` and SHA-256, with the published media type in `Content-Type`. |
-| `callback-sse` | The `request.completed` callback and terminal SSE frame carry the settlement-time `producedArtifacts` ref. The delivery record is `delivered`. |
-| `artifact-child` | The child publishes an artifact. The parent `call_agent` result contains the child's `vela-artifact://` ref, while the parent's own `producedArtifacts` stays empty. |
+| `quota-429` | A second submit returns concurrent `429` with `Retry-After: 5`, then RPM `429` with `Retry-After` in 1–60. Idempotent replay returns the original request with `created:false`. |
+| `quota-child` | The parent receives `quota_exceeded` with the `rpm` dimension in the `call_agent` error, and no child request is created. |
+| `quota-ledger` | Admin and tenant agree on today's UTC ledger. Its delta equals positive runtime `usage[]`, and the daily limit returns `429` with `Retry-After` within two seconds of the request's UTC-midnight countdown. |
+| `snapshot` | An admitted request waiting for a webhook event serves fresh suspend history. An older snapshot returns `503`. Both reads preserve the Substrate Actor phase, pod assignment and assignment generation. After event delivery, the terminal snapshot still contains the bash marker. |
+| `callback-receiver` | An HTTPS receiver verifies signatures and the registered endpoint passes the admin `/test` probe. |
+| `artifacts-pi` / `artifacts-openai` / `artifacts-langgraph` | One artifact appears in `producedArtifacts` and is queryable by source and request ID. Download size, SHA-256, `Content-Type`, and the run-specific file marker match. LangGraph requires the manual fixture below. |
+| `callback-sse` | The delivered completion callback and terminal SSE frame carry the same produced artifact ref. |
+| `artifact-child` | The parent `call_agent` result contains the child's artifact ref, and the parent's `producedArtifacts` is empty. |
 
 ## Lab prerequisites
 
-1. Control plane and runtime at `268e071` or later, with the `d1-d3-lab`
-   cluster profile and adapter templates for `pi-durable`, `openai-agents`
-   and `langgraph`.
-2. Artifact storage: the same RWX PVC mounted at `CONTROL_ARTIFACT_DIR` in the
-   `api` and `reconciler` processes, plus `CONTROL_ARTIFACT_SIGNING_KEY`.
-   Without these the artifact steps report MANUAL with the observed HTTP code.
-3. Callbacks: `CONTROL_POLICY_SECRET_KEY` for endpoint encryption,
-   `CONTROL_CALLBACK_ALLOWLIST` containing
-   `callback-receiver.vela-runtime.svc.cluster.local`, and the lab CA in the
-   trust store used by both `api` and `reconciler` (for example `SSL_CERT_FILE`
-   pointing at a bundle that includes `.lab-callback/ca.crt`).
-4. Callback TLS material at
-   `/root/workspace/vela-e2-268e071/.lab-callback/{tls.crt,tls.key}` (or
-   pre-create Secret `callback-receiver-tls` in `vela-runtime`). The SAN must
-   be `callback-receiver.vela-runtime.svc.cluster.local`.
-5. One running probe Actor per harness for Agent registration:
-   `e2e-probe-pi`, `e2e-probe-pi-child`, `e2e-probe-openai`, and the shared
-   `e2e-probe-langgraph-artifacts`. Registration probes the Actor and the control
-   plane enforces one Agent per Actor name, so parent and child need distinct pi
-   probes. The runner registers the retained shared fixture
-   `e2e-artifact-langgraph-shared` for the LangGraph artifact case. Dedicated
-   isolation is not required for artifact acceptance.
+- Bash ≥ 4, `kubectl`, `kubectl-ate`, `jq`, `curl`, `openssl`, and Python 3.
+  Set `RUNTIME_COMMIT` to the revision deployed on the lab. The run takes place
+  against `kind-substrate`, cluster profile `d1-d3-lab`, and tenant `vela-e2e`
+  by default. Use a dedicated test tenant and serialize `--apply` runs for it
+  and for the named callback receiver.
+- Use a dedicated lab database for the snapshot test. Set
+  `SNAPSHOT_DB_DEPLOYMENT` to the control-plane PostgreSQL Deployment. The
+  runner moves only its own waiting binding's idle timestamp back one day to
+  trigger automatic suspension and moves only its own suspend snapshot behind
+  that claim to exercise staleness. Automatic idle suspension must be enabled.
+  The SQL runs in the lab PostgreSQL pod using its existing database identity.
+- Artifact storage requires the same writable RWX PVC at `CONTROL_ARTIFACT_DIR`
+  in both API and reconciler and `CONTROL_ARTIFACT_SIGNING_KEY`. Callbacks need
+  `CONTROL_POLICY_SECRET_KEY`, `CONTROL_CALLBACK_ALLOWLIST` that includes
+  `callback-receiver.vela-runtime.svc.cluster.local`, and the lab CA trusted by
+  both API and reconciler. Supply `CALLBACK_TLS_CERT` and `CALLBACK_TLS_KEY` or
+  provision `secret/callback-receiver-tls` ahead of time. Its cert needs the
+  callback service hostname in its SAN.
+- Dedicated registrations need distinct pi-durable probes `e2e-probe-pi` and
+  `e2e-probe-pi-child` and an openai-agents probe `e2e-probe-openai`. Start the
+  probes to register missing Agents, then suspend dedicated probes after
+  registration to free workers. Once registered, they can stay suspended for
+  later runs. Retained Agents use an existing `worker` alias revision when it
+  already points at the fixture child.
+- Dedicated Actor templates and the shared artifact Actor need the lab's
+  baseline PostgreSQL and model gateway egress rules, as listed in
+  [`egress-policy.json`](../../runtime/deploy/substrate/egress-policy.json).
+  Inspect the parsed policy with `kubectl-ate get egress-policy`; an absent
+  policy can still give exit 0. The runner retires dedicated bindings after each step. Allow room for
+  two simultaneous dedicated Actors, the shared LangGraph probe, and the
+  baseline Actor. Each dedicated Agent also needs room for one binding under
+  its configured aggregate cap.
 
-   Every probe needs the two baseline `tlsPassthrough` egress rules from
-   `runtime/deploy/substrate/egress-policy.json`: PostgreSQL at
-   `pg-direct-tls.vela-runtime.svc.cluster.local:5432` and the model gateway at
-   `agentgateway-aii.datarangers-onpremise.volces.com:443`. Check the parsed
-   policy rather than the exit code of `kubectl-ate get egress-policy`, which
-   can print `has no egress policy` and exit 0. A missing model-gateway rule
-   surfaces as an `OpenAIConnectionError` even though `/readyz` succeeds.
+## Manual LangGraph fixture
+
+`artifacts-langgraph` reports `MANUAL` by default. On `vela-01`, use the
+existing lab checkout at `/root/workspace/vela-e2-268e071`. Its
+`sdk/python/.lab-substrate/langgraph_substrate.py` launcher wraps
+`vela_langgraph_adapter` with the Substrate identity from the mounted system
+information. The lab's `d1-d3-langgraph-268e071` template and its artifact
+clone `d1-d3-langgraph-artifacts-268e071` were built for that launcher. The
+artifact clone uses writable `VELA_ARTIFACT_DIR=/var/lib/vela-state/.vela-artifacts`.
+The shared probe `e2e-probe-langgraph-artifacts` must be running for the duration
+of the check and have the baseline egress policy. Enable this check with
+`LANGGRAPH_LAB=1`. Stock `sdk/python/examples/langgraph_server.py` registration
+is tracked in [issue #159](https://github.com/ai-hermes/vela/issues/159).
+
+## Run and restore
+
+1. Record the original WorkerPool count, baseline Actor phase and pod, and the
+   fixture probe phases. If capacity needs changing, scale the pool and wait
+   for `.status.readyReplicas` before starting the run. Leave `runtime-1` running.
 
    ```sh
-   kubectl-ate create egress-policy "$ACTOR" --context kind-substrate \
-     -a vela-runtime -f runtime/deploy/substrate/egress-policy.json
+   kubectl --context kind-substrate -n vela-runtime get workerpool runtime \
+     -o jsonpath='{.spec.replicas}'
+   kubectl --context kind-substrate -n vela-runtime scale workerpool.ate.dev/runtime \
+     --replicas=5
    ```
 
-   For an existing policy, use `kubectl-ate update egress-policy` with its
-   current `metadata.uid` and `metadata.version`, preserving unrelated rules.
-6. WorkerPool capacity: each dedicated aggregate owns one Actor. A full run
-   needs roughly five concurrent fixture Actors plus the shared baseline Actor.
-   Scale `workerpool.ate.dev/runtime` in `vela-runtime` for the run and restore
-   the original replica count afterwards. The runner suspends finished
-   aggregates where straightforward. The e2e tenant and fixed-name Agents are
-   retained for repeat runs.
-7. LangGraph: use the lab-only identity launcher that wraps
-   `sdk/python/vela_langgraph_adapter`. The stock
-   `sdk/python/examples/langgraph_server.py` does not expose the Substrate
-   atespace/name/uid identity required by `actor.Client.Inspect`, so a
-   LangGraph PASS is evidence for the lab launcher plus the adapter. It does
-   not validate the unwrapped example. The shared artifact probe uses immutable
-   clone template `d1-d3-langgraph-artifacts-268e071` with
-   `VELA_ARTIFACT_DIR=/var/lib/vela-state/.vela-artifacts`. The directory must
-   be writable by the container user. `/var/lib/.vela-artifacts` without a
-   writable mount fails with `EACCES`.
+2. Before any control-plane configuration edit, record the API and reconciler
+   Deployment revisions and capture the specific ConfigMap keys or other
+   settings you will change in a private local file. Keep secret references
+   intact. Before changing a fixture Actor's egress policy, save its existing
+   rules or record its absence. Keep unrelated rules in any update.
+3. Run from the repository root or stage the runner and `callback-receiver/`
+   together on the lab host. The TLS environment below is specific to `vela-01`.
 
-## Run
+   ```sh
+   samples/e2e/run-d1-d3-e2e.sh --self-test
+   export RUNTIME_COMMIT=268e071 SNAPSHOT_DB_DEPLOYMENT=postgres LANGGRAPH_LAB=1
+   export CALLBACK_TLS_CERT=/root/workspace/vela-e2-268e071/.lab-callback/tls.crt
+   export CALLBACK_TLS_KEY=/root/workspace/vela-e2-268e071/.lab-callback/tls.key
+   samples/e2e/run-d1-d3-e2e.sh --apply --evidence-file /tmp/d1-d3-evidence.json
+   ```
 
-```sh
-samples/e2e/run-d1-d3-e2e.sh --self-test
-samples/e2e/run-d1-d3-e2e.sh --apply --evidence-file /tmp/d1-d3-evidence.json
-
-# Individual steps can be rerun. Fixture state survives in
-# /tmp/vela-e2e-state-<tenant>.log.
-samples/e2e/run-d1-d3-e2e.sh --apply --steps quota-429,quota-child,quota-ledger
-samples/e2e/run-d1-d3-e2e.sh --apply --steps snapshot
-samples/e2e/run-d1-d3-e2e.sh --apply --steps callback-receiver,artifacts-pi,callback-sse
-samples/e2e/run-d1-d3-e2e.sh --apply --steps artifacts-openai,artifacts-langgraph,artifact-child
-```
-
-`--keep-fixtures` preserves the callback receiver and endpoint for debugging.
-Without it, the EXIT trap restores quota overrides, deletes the callback
-endpoint and receiver, revokes the temporary tenant key and resumes the
-suspended snapshot aggregate. It never deletes the e2e tenant, its Agents, the
-control plane, `runtime-1`, or the WorkerPool.
+   `--steps` takes a comma-separated list. Include `callback-receiver`,
+   `artifacts-pi`, and `callback-sse` together when testing callback and SSE
+   payloads. Requests and bindings are tracked in a private directory unique
+   to each invocation. The runner settles tracked requests as needed, retires
+   the dedicated bindings it used, restores original quota overrides, revokes
+   its temporary tenant key, and removes the endpoint and Kubernetes resources
+   it created, including TLS when it supplied that Secret. `--keep-fixtures`
+   retains the callback endpoint and receiver resources for debugging.
+4. Restore the changed values of any ConfigMap keys and other settings. Delete
+   keys that were originally absent. If you changed a Deployment template and
+   its revision history is untouched by another operator, use
+   `kubectl rollout undo deployment/<name> --to-revision=<original>` for that
+   Deployment. Check rollout status for each affected Deployment. For egress,
+   restore the saved rules using `kubectl-ate update egress-policy` with the
+   current `metadata.uid` and `metadata.version`, or delete the policy if you
+   created it on a fixture Actor that originally lacked one. Return every probe
+   you started to its original phase and scale the WorkerPool back to the
+   captured replica count. Verify the baseline Actor is still running on its
+   original pod and compare live configuration with the baseline.
 
 ## Evidence and exit codes
 
-`--evidence-file` writes request ids, the measured `Retry-After`, the token
-ledger delta, the tested runtime commit and the LangGraph launcher description.
-Tokens, secrets, JWTs and artifact bytes are never written.
+The evidence JSON contains assertion results, request IDs, retry times, ledger
+measurements and Actor state, plus the runner exit code and cleanup result.
+Review it before sharing. Use `--dry-run` to print the plan without mutations.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | every selected step PASSed |
-| 1 | a hard assertion failed |
-| 4 | a core check was MANUAL/SKIP under `--apply` (not accepted) |
-| 5 | no checks ran |
-
-Core checks are `quota-429`, `quota-child`, `quota-ledger`, `snapshot`,
-`callback-receiver`, `artifacts-pi`, `artifacts-openai`, `artifacts-langgraph`,
-`callback-sse` and `artifact-child`. A missing adapter template therefore
-fails acceptance instead of being hidden behind the pi-durable result.
+| 0 | All required checks passed and cleanup succeeded. The default full run reports LangGraph separately as `MANUAL` unless `LANGGRAPH_LAB=1`. |
+| 1 | A hard assertion or cleanup failed. Cleanup failures retain private recovery state and print its path. |
+| 2 | Required invocation settings are missing or invalid. |
+| 4 | A selected required check was `MANUAL` or skipped, or the explicitly selected LangGraph check lacked its manual fixture. |
+| 5 | No checks ran. |
