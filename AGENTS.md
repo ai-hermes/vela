@@ -16,7 +16,7 @@ Guidance for coding agents (and humans) working in this repository.
 ## Source of truth
 
 - **Specs win over code and over your own judgement.** Runtime wire contract: `docs/runtime-protocol.md`
-  (v1, frozen) and `docs/runtime-protocol-v2.md` (v2 RC). Tenant API: `docs/api-contract.md`.
+  (v1, frozen) and `docs/runtime-protocol-v2.md` (v2, frozen December 22, 2026). Tenant API: `docs/api-contract.md`.
 - If a task conflicts with a spec, or the spec is ambiguous, **stop and report the conflict** in your
   PR / reply instead of picking an interpretation.
 - Architecture invariants (do not violate):

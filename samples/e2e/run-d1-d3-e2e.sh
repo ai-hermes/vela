@@ -40,6 +40,7 @@ TIMEOUT="${E2E_TIMEOUT:-300}"
 KEEP_FIXTURES="${KEEP_FIXTURES:-0}"
 EVIDENCE_FILE="${EVIDENCE_FILE:-}"
 RUNTIME_COMMIT="${RUNTIME_COMMIT:-}"
+RUNTIME_EXPECTED_DIGESTS="${RUNTIME_EXPECTED_DIGESTS:-"{}"}"
 LANGGRAPH_LAB="${LANGGRAPH_LAB:-0}"
 SNAPSHOT_DB_DEPLOYMENT="${SNAPSHOT_DB_DEPLOYMENT:-}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vela-d1-d3-$RUN_ID.XXXXXXXX")"
@@ -52,9 +53,11 @@ declare -a STEP_NAMES=()
 declare -A STEP_RESULTS=()
 SUMMARY_OK=1
 REPORT_READY=0
+D3_COVERAGE=""
 EVIDENCE_LOG="$WORK_DIR/evidence"
+IMAGE_EVIDENCE_LOG="$WORK_DIR/runtime-images.jsonl"
 STATE_LOG="$WORK_DIR/state"
-touch "$EVIDENCE_LOG" "$STATE_LOG" "$WORK_DIR/aggregates" "$WORK_DIR/requests" "$WORK_DIR/callback-resources"
+touch "$EVIDENCE_LOG" "$IMAGE_EVIDENCE_LOG" "$STATE_LOG" "$WORK_DIR/aggregates" "$WORK_DIR/requests" "$WORK_DIR/callback-resources"
 HTTP_CODE=""
 HTTP_BODY=""
 HTTP_RETRY_AFTER=""
@@ -88,7 +91,9 @@ Usage: samples/e2e/run-d1-d3-e2e.sh [--apply] [--dry-run] [--self-test]
        [--steps csv|all] [--skip csv] [--base-url URL] [--tenant ID]
        [--context KUBE_CONTEXT] [--evidence-file FILE] [--keep-fixtures]
 
-Apply requires RUNTIME_COMMIT. The snapshot step needs SNAPSHOT_DB_DEPLOYMENT.
+Apply requires RUNTIME_COMMIT (expected revision). Optionally set
+RUNTIME_EXPECTED_DIGESTS to a JSON object mapping harnesses to trusted build digests.
+The snapshot step needs SNAPSHOT_DB_DEPLOYMENT.
 Set LANGGRAPH_LAB=1 to run the optional lab LangGraph fixture.
 Defaults: clusterId=d1-d3-lab, atespace=vela-runtime, tenant=vela-e2e.
 Actor probe names: PI_ACTOR_NAME, OPENAI_ACTOR_NAME, LANGGRAPH_ARTIFACT_ACTOR_NAME.
@@ -470,6 +475,62 @@ actor_worker_state() {
      podUid:(.status.workerAssignment.workerPodUid // null), generation:.status.lastAssignedGeneration}'
 }
 
+runtime_template_image() {
+  local actor="$1" uid="$2" ref template space
+  ref="$(kubectl-ate get actor "$actor" --context "$CONTEXT" -a "$ATESPACE" -o json 2>/dev/null \
+    | jq -ce --arg uid "$uid" '
+      select($uid != "" and .metadata.uid == $uid) | (.actorTemplate // .actor_template)
+      | select(.name and .atespace)')" || return 1
+  template="$(jq -r '.name' <<<"$ref")"
+  space="$(jq -r '.atespace' <<<"$ref")"
+  kubectl-ate get actor-template "$template" --context "$CONTEXT" -a "$space" -o json 2>/dev/null \
+    | jq -er '
+      .containers | if length == 1 then .[0].image else .[] | select(.name == "runtime") | .image end
+      | strings | select(test("^[a-zA-Z0-9._:/-]+@sha256:[0-9a-f]{64}$"))'
+}
+
+runtime_digest_comparison() {
+  if [[ -z "$1" ]]; then
+    printf '%s' "image-unavailable"
+  elif [[ -z "$2" ]]; then
+    printf '%s' "expected-digest-unavailable"
+  elif [[ "$1" == "$2" ]]; then
+    printf '%s' "match"
+  else
+    printf '%s' "mismatch"
+  fi
+}
+
+check_runtime_image() {
+  local harness="$1" agent="$2" agg="$3" request="$4"
+  local binding actor="" uid="" image="" digest="" expected comparison
+  if [[ "$harness" == langgraph ]]; then
+    if admin GET "/admin/v1/tenants/$TENANT_ID/agents" && [[ "$HTTP_CODE" == 200 ]]; then
+      binding="$(jq -c --arg id "$agent" '.agents[] | select(.agent.id == $id) | .binding' <<<"$HTTP_BODY")"
+    fi
+  elif admin GET "$(binding_path "$agent")" && [[ "$HTTP_CODE" == 200 ]]; then
+    binding="$(jq -c --arg agg "$agg" '.aggregateBindings[] | select(.aggregateId == $agg)' <<<"$HTTP_BODY")"
+  fi
+  actor="$(jq -r '.actorName // empty' <<<"${binding:-}")"
+  uid="$(jq -r '.actorUid // empty' <<<"${binding:-}")"
+  expected="$(jq -r --arg h "$harness" '.[$h] // empty' <<<"$RUNTIME_EXPECTED_DIGESTS")" || return 1
+  if [[ -n "$actor" ]] && image="$(runtime_template_image "$actor" "$uid")"; then
+    digest="${image##*@}"
+  fi
+  comparison="$(runtime_digest_comparison "$digest" "$expected")"
+  jq -cn --arg h "$harness" --arg request "$request" --arg revision "$RUNTIME_COMMIT" \
+    --arg image "$image" --arg digest "$digest" --arg expected "$expected" --arg comparison "$comparison" '
+      def optional: if . == "" then null else . end;
+      {harness:$h,requestId:$request,source:"actor-template",expectedRevision:$revision,
+       image:($image|optional),digest:($digest|optional),expectedDigest:($expected|optional),
+       comparison:$comparison}' >> "$IMAGE_EVIDENCE_LOG" || return 1
+  case "$comparison" in
+    match) detail "$harness ActorTemplate digest matches the supplied digest for $RUNTIME_COMMIT" ;;
+    mismatch) err "$harness ActorTemplate digest differs from the supplied digest for $RUNTIME_COMMIT"; return 1 ;;
+    *) warn "$harness runtime revision unverified ($comparison)" ;;
+  esac
+}
+
 step_snapshot() {
   [[ -n "$SNAPSHOT_DB_DEPLOYMENT" ]] || { err "set SNAPSHOT_DB_DEPLOYMENT to the lab PostgreSQL deployment"; return 1; }
   local agent agg="snap-$RUN_ID" id final tools1 tools2 marker="snapshot-$RUN_ID"
@@ -613,6 +674,7 @@ artifact_case() {
   final="$(poll_request "$id")" || return 1
   [[ "$(jq -r '.request.status' <<<"$final")" == "completed" ]] \
     || { err "artifact request $id ended $(jq -r '.request.status' <<<"$final")"; return 1; }
+  check_runtime_image "$harness" "$agent" "$agg" "$id" || return 1
   produced="$(jq -c '.request.producedArtifacts // []' <<<"$final")"
   jq -e 'length == 1' <<<"$produced" >/dev/null \
     || { err "expected 1 producedArtifact, got: $produced"; return 1; }
@@ -737,13 +799,41 @@ step_artifact_child() {
 }
 
 step_self_test() {
-  local rc=0
+  local rc=0 summary name
   info "self-test: offline validation"
   [[ "art-openai-agents-$RUN_ID" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || rc=1
   bash -n "${BASH_SOURCE[0]}" || rc=1
   python3 -m py_compile "$RECEIVER_PY" || rc=1
   rm -rf "$SCRIPT_DIR/callback-receiver/__pycache__"
   python3 "$RECEIVER_PY" --self-test || rc=1
+  [[ "$(runtime_digest_comparison "" "sha256:expected")" == image-unavailable ]] || rc=1
+  [[ "$(runtime_digest_comparison "sha256:actual" "")" == expected-digest-unavailable ]] || rc=1
+  [[ "$(runtime_digest_comparison "sha256:actual" "sha256:actual")" == match ]] || rc=1
+  [[ "$(runtime_digest_comparison "sha256:actual" "sha256:expected")" == mismatch ]] || rc=1
+  (
+    local digest image
+    printf -v digest 'sha256:%064d' 0
+    image="registry.test/vela-runtime@$digest"
+    kubectl-ate() {
+      case "$2/$3" in
+        actor/probe) printf '%s\n' '{"metadata":{"uid":"probe-id"},"actorTemplate":{"name":"test","atespace":"test-space"}}' ;;
+        actor-template/test) jq -cn --arg image "$image" '{containers:[{name:"runtime",image:$image}]}' ;;
+        *) return 1 ;;
+      esac
+    }
+    [[ "$(runtime_template_image probe probe-id)" == "$image" ]] &&
+      ! runtime_template_image probe other-id
+  ) || rc=1
+  summary="$(
+    LANGGRAPH_LAB=0 SELECTED_STEPS=all
+    EVIDENCE_FILE="$WORK_DIR/self-test-evidence.json"
+    for name in "${STEP_NAMES[@]}"; do mark_pass "$name"; done
+    mark_manual artifacts-langgraph
+    summarize_steps 2>&1 && write_evidence 0 PASS &&
+      jq -e '.d3Coverage == "D3 partially verified" and .steps["artifacts-langgraph"] == "MANUAL"
+        and .exitCode == 0 and .source == "runner" and .runtimeImages == []' "$EVIDENCE_FILE" >/dev/null
+  )" || rc=1
+  [[ "$summary" == *"D3 partially verified"* && "$summary" != *"all selected steps passed"* ]] || rc=1
   if python3 -c 'import yaml' 2>/dev/null; then
     python3 - "$RECEIVER_MANIFEST" <<'PY' || rc=1
 import sys, yaml
@@ -784,8 +874,11 @@ run_step() {
 }
 
 CORE_STEPS=(quota-429 quota-child quota-ledger snapshot callback-receiver artifacts-pi
-  artifacts-openai callback-sse artifact-child)
-[[ "$LANGGRAPH_LAB" != 1 ]] || CORE_STEPS+=(artifacts-langgraph)
+  artifacts-openai callback-sse artifact-child artifacts-langgraph)
+
+default_without_langgraph() {
+  [[ "$SELECTED_STEPS" == all && "$LANGGRAPH_LAB" != 1 ]]
+}
 
 write_evidence() {
   [[ -n "$EVIDENCE_FILE" ]] || return 0
@@ -795,9 +888,12 @@ write_evidence() {
   for name in "${STEP_NAMES[@]}"; do
     [[ -z "${STEP_RESULTS[$name]:-}" ]] || printf '%s=%s\n' "$name" "${STEP_RESULTS[$name]}"
   done | jq -Rn --arg run "$RUN_ID" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
-    --arg cluster "$CLUSTER_ID" --arg rc "$RUNTIME_COMMIT" --arg lg "$launcher" \
+    --arg cluster "$CLUSTER_ID" --arg revision "$RUNTIME_COMMIT" --arg lg "$launcher" \
+    --arg d3 "$D3_COVERAGE" --slurpfile images "$IMAGE_EVIDENCE_LOG" \
     --argjson ev "$ev" --argjson exitCode "$1" --arg cleanup "$2" '
-      {run:$run,context:$ctx,tenant:$tenant,clusterId:$cluster,runtimeCommit:$rc,
+      {run:$run,context:$ctx,tenant:$tenant,clusterId:$cluster,expectedRuntimeRevision:$revision,
+       runtimeImages:$images,d3Coverage:(if $d3 == "" then null else $d3 end),
+       source:"runner",cleanupScope:"runner-managed fixtures",
        langgraphLauncher:$lg,exitCode:$exitCode,cleanup:$cleanup,evidence:$ev,
        steps:(reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = $p[1]))}' > "$EVIDENCE_FILE" || return 1
   log "evidence written to $EVIDENCE_FILE"
@@ -875,6 +971,41 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+summarize_steps() {
+  info "--- summary ---"
+  local name res unverified=0 selected=0 passed=0 skipped=0 optional_manual=0
+  for name in "${STEP_NAMES[@]}"; do
+    [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
+    printf '  %-22s %s\n' "$name" "${STEP_RESULTS[$name]}"
+    selected=$((selected + 1))
+    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; MANUAL)
+      if [[ "$name" == artifacts-langgraph ]] && default_without_langgraph; then
+        optional_manual=1
+      fi ;; SKIP) skipped=$((skipped + 1));; esac
+  done
+  REPORT_READY=1
+  if ((SUMMARY_OK == 0)); then err "one or more steps FAILED"; return 1; fi
+  for name in "${CORE_STEPS[@]}"; do
+    step_in_selection "$name" || continue
+    if [[ "$name" == artifacts-langgraph && "$LANGGRAPH_LAB" != 1 ]]; then continue; fi
+    res="${STEP_RESULTS[$name]:-}"
+    [[ "$res" == "PASS" ]] || { err "core check '$name' is ${res:-SKIPPED} (not accepted)"; unverified=1; }
+  done
+  ((unverified)) && { err "lab run NOT accepted"; return 4; }
+  if ((selected == 0 || skipped == selected)); then info "no checks ran"; return 5; fi
+  if ((passed + optional_manual == selected)); then
+    if default_without_langgraph; then
+      D3_COVERAGE="D3 partially verified"
+      warn "$D3_COVERAGE: LangGraph artifact coverage requires LANGGRAPH_LAB=1"
+      info "all required steps passed"
+    else
+      info "all selected steps passed"
+    fi
+    return 0
+  fi
+  err "not all selected steps passed"; return 4
+}
+
 main() {
   if ((SELF_TEST)); then step_self_test; exit $?; fi
   require_tools || exit 1
@@ -883,7 +1014,11 @@ main() {
     info "snapshot, callback-receiver, artifacts-pi/openai/langgraph, callback-sse, artifact-child"
     exit 5
   fi
-  [[ "$RUNTIME_COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || { err "set RUNTIME_COMMIT to the deployed revision"; exit 2; }
+  [[ "$RUNTIME_COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || { err "set RUNTIME_COMMIT to the expected revision"; exit 2; }
+  jq -e 'type == "object" and all(to_entries[];
+    (.key == "pi-durable" or .key == "openai-agents" or .key == "langgraph") and
+    (.value | type == "string" and test("^sha256:[0-9a-f]{64}$")))' <<<"$RUNTIME_EXPECTED_DIGESTS" >/dev/null 2>&1 \
+    || { err "RUNTIME_EXPECTED_DIGESTS must map supported harness names to SHA-256 digests"; exit 2; }
   resolve_admin_token || { err "cannot resolve admin token"; exit 1; }
   ensure_api_access || exit 1
   ensure_tenant || exit 1
@@ -903,28 +1038,7 @@ main() {
   run_step artifacts-langgraph step_artifacts_langgraph
   run_step callback-sse step_callback_sse
   run_step artifact-child step_artifact_child
-  info "--- summary ---"
-  local name res unverified=0 selected=0 passed=0 skipped=0
-  for name in "${STEP_NAMES[@]}"; do
-    [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
-    printf '  %-22s %s\n' "$name" "${STEP_RESULTS[$name]}"
-    selected=$((selected + 1))
-    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; MANUAL)
-      if [[ "$name" == artifacts-langgraph && "$LANGGRAPH_LAB" != 1 && "$SELECTED_STEPS" == all ]]; then
-        passed=$((passed + 1))
-      fi ;; SKIP) skipped=$((skipped + 1));; esac
-  done
-  REPORT_READY=1
-  if ((SUMMARY_OK == 0)); then err "one or more steps FAILED"; exit 1; fi
-  for name in "${CORE_STEPS[@]}"; do
-    step_in_selection "$name" || continue
-    res="${STEP_RESULTS[$name]:-}"
-    [[ "$res" == "PASS" ]] || { err "core check '$name' is ${res:-SKIPPED} (not accepted)"; unverified=1; }
-  done
-  ((unverified)) && { err "lab run NOT accepted"; exit 4; }
-  if ((selected == 0 || skipped == selected)); then info "no checks ran"; exit 5; fi
-  ((passed == selected)) && { info "all selected steps passed"; exit 0; }
-  err "not all selected steps passed"; exit 4
+  summarize_steps
 }
 
 register_step preflight
