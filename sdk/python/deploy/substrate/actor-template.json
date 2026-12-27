@@ -1,0 +1,54 @@
+{
+  "metadata": { "atespace": "vela-runtime", "name": "runtime-langgraph-stock" },
+  "workerSelector": { "matchLabels": { "workload": "vela-runtime" } },
+  "containers": [
+    {
+      "name": "runtime",
+      "image": "<LANGGRAPH_IMAGE>@<LANGGRAPH_IMAGE_DIGEST>",
+      "command": ["/usr/local/bin/python3", "/app/examples/langgraph_server.py"],
+      "env": [
+        { "name": "VELA_API_TOKEN", "value": "<ACTOR_TOKEN>" },
+        { "name": "VELA_ACTOR_METADATA_DIR", "value": "/run/ate" },
+        { "name": "VELA_HARNESS_PREFIX", "value": "substrate-langgraph" },
+        { "name": "VELA_LLM_BASE_URL", "value": "<MODEL_BASE_URL>" },
+        { "name": "VELA_LLM_MODEL", "value": "<MODEL_ID>" },
+        { "name": "VELA_LLM_API_KEY", "value": "<MODEL_API_KEY>" },
+        { "name": "SSL_CERT_FILE", "value": "/run/ate/egress-trust-bundle/trust-bundle.pem" }
+      ],
+      "volumeMounts": [{ "mountPath": "/run/ate", "name": "system-info" }],
+      "wakeupProbe": {
+        "httpGet": { "path": "/readyz", "port": 8787 },
+        "timeoutSeconds": 60
+      }
+    }
+  ],
+  "resources": { "limits": { "cpuMillicores": 1000, "memoryBytes": 536870912 } },
+  "snapshotConfig": {
+    "preferredFidelity": "SNAPSHOT_FIDELITY_MEMORY",
+    "goldenSnapshotConfig": { "mode": "GOLDEN_SNAPSHOT_MODE_DISABLED" }
+  },
+  "volumes": [
+    {
+      "name": "system-info",
+      "systemInfo": {
+        "dataSources": [
+          {
+            "actorMetadata": {
+              "items": [
+                { "field": "ACTOR_METADATA_FIELD_NAME", "path": "actor-name" },
+                { "field": "ACTOR_METADATA_FIELD_ATESPACE", "path": "atespace" },
+                { "field": "ACTOR_METADATA_FIELD_UID", "path": "actor-uid" }
+              ]
+            }
+          },
+          {
+            "trustBundle": {
+              "names": ["egress-mitm.ate.dev", "system-roots.ate.dev"],
+              "path": "egress-trust-bundle/trust-bundle.pem"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

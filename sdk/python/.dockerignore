@@ -1,0 +1,13 @@
+**
+!requirements-langgraph.txt
+!deploy/
+!deploy/substrate/
+!deploy/substrate/Dockerfile
+!deploy/substrate/requirements.lock
+!examples/
+!examples/langgraph_server.py
+!vela_runtime_sdk/
+!vela_runtime_sdk/*.py
+!vela_runtime_sdk/py.typed
+!vela_langgraph_adapter/
+!vela_langgraph_adapter/*.py

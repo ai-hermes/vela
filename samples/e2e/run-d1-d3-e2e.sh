@@ -4,8 +4,8 @@
 #
 # Safety: no cluster mutation without --apply. --dry-run prints the plan;
 # --self-test runs offline checks only. Quota overrides, the callback endpoint
-# and the callback receiver are restored or removed on exit. The e2e tenant and its Agents
-# are fixed-name fixtures and are intentionally retained for repeat runs.
+# and the callback receiver are restored or removed on exit. The e2e tenant and
+# dedicated Agent registrations are retained for repeat runs.
 set -euo pipefail
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -29,7 +29,7 @@ TENANT_ID="${TENANT_ID:-vela-e2e}"
 PI_ACTOR_NAME="${PI_ACTOR_NAME:-e2e-probe-pi}"
 PI_CHILD_ACTOR_NAME="${PI_CHILD_ACTOR_NAME:-e2e-probe-pi-child}"
 OPENAI_ACTOR_NAME="${OPENAI_ACTOR_NAME:-e2e-probe-openai}"
-LANGGRAPH_ARTIFACT_ACTOR_NAME="${LANGGRAPH_ARTIFACT_ACTOR_NAME:-e2e-probe-langgraph-artifacts}"
+LANGGRAPH_ARTIFACT_ACTOR_NAME="${LANGGRAPH_ARTIFACT_ACTOR_NAME:-e2e-probe-langgraph-stock}"
 CALLBACK_HOST="${CALLBACK_HOST:-callback-receiver.vela-runtime.svc.cluster.local}"
 CALLBACK_URL="https://$CALLBACK_HOST/callbacks"
 CALLBACK_TLS_CERT="${CALLBACK_TLS_CERT:-}"
@@ -41,7 +41,6 @@ KEEP_FIXTURES="${KEEP_FIXTURES:-0}"
 EVIDENCE_FILE="${EVIDENCE_FILE:-}"
 RUNTIME_COMMIT="${RUNTIME_COMMIT:-}"
 RUNTIME_EXPECTED_DIGESTS="${RUNTIME_EXPECTED_DIGESTS:-"{}"}"
-LANGGRAPH_LAB="${LANGGRAPH_LAB:-0}"
 SNAPSHOT_DB_DEPLOYMENT="${SNAPSHOT_DB_DEPLOYMENT:-}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vela-d1-d3-$RUN_ID.XXXXXXXX")"
 
@@ -53,7 +52,6 @@ declare -a STEP_NAMES=()
 declare -A STEP_RESULTS=()
 SUMMARY_OK=1
 REPORT_READY=0
-D3_COVERAGE=""
 EVIDENCE_LOG="$WORK_DIR/evidence"
 IMAGE_EVIDENCE_LOG="$WORK_DIR/runtime-images.jsonl"
 STATE_LOG="$WORK_DIR/state"
@@ -94,7 +92,7 @@ Usage: samples/e2e/run-d1-d3-e2e.sh [--apply] [--dry-run] [--self-test]
 Apply requires RUNTIME_COMMIT (expected revision). Optionally set
 RUNTIME_EXPECTED_DIGESTS to a JSON object mapping harnesses to trusted build digests.
 The snapshot step needs SNAPSHOT_DB_DEPLOYMENT.
-Set LANGGRAPH_LAB=1 to run the optional lab LangGraph fixture.
+The LangGraph step uses the stock Actor (see D1-D3-RUNBOOK.md).
 Defaults: clusterId=d1-d3-lab, atespace=vela-runtime, tenant=vela-e2e.
 Actor probe names: PI_ACTOR_NAME, OPENAI_ACTOR_NAME, LANGGRAPH_ARTIFACT_ACTOR_NAME.
 Callback TLS: CALLBACK_TLS_CERT / CALLBACK_TLS_KEY (or pre-create Secret
@@ -192,19 +190,56 @@ ensure_tenant() {
 }
 
 ensure_agent() {
-  local name="$1" harness="$2" policy="$3" actor="$4" id body
+  local name="$1" harness="$2" policy="$3" actor="$4" uid="${5:-}" existing body id
   admin GET "/admin/v1/tenants/$TENANT_ID/agents" || return 1
-  id="$(jq -r --arg n "$name" '.agents[]? | select(.agent.name == $n) | .agent.id' <<<"$HTTP_BODY" | head -1)"
-  [[ -n "$id" && "$id" != "null" ]] && { printf '%s' "$id"; return 0; }
+  expect_http 200 "list Agents" || return 1
+  existing="$(jq -c --arg n "$name" --arg uid "$uid" --arg cluster "$CLUSTER_ID" '
+    first(.agents[] | select(.agent.name == $n or
+      ($uid != "" and .binding.clusterId == $cluster and .binding.actorUid == $uid)))' <<<"$HTTP_BODY")" || return 1
+  if [[ -n "$existing" ]]; then
+    id="$(jq -er '.agent.id' <<<"$existing")" || return 1
+    if [[ "$harness" == langgraph ]]; then
+      langgraph_registration_matches "$actor" "$uid" <<<"$existing" \
+        || { err "existing Agent $name does not match the configured LangGraph fixture"; return 1; }
+      if ! jq -e '.agent.enabled == true' <<<"$existing" >/dev/null; then
+        jq -e --arg name "$name" '.agent.name == $name and .agent.enabled == false' <<<"$existing" >/dev/null \
+          || { err "the LangGraph Actor is bound to a disabled Agent outside this fixture"; return 1; }
+        state_set langgraph_disable_agent "$id"
+        admin PATCH "/admin/v1/tenants/$TENANT_ID/agents/$id" '{"enabled":true}' \
+          && expect_http 200 "enable LangGraph Agent" || return 1
+      fi
+      record_evidence langgraph_registration reused
+    fi
+    printf '%s\n' "$id"
+    return 0
+  fi
   body="$(jq -cn --arg n "$name" --arg h "$harness" --arg p "$policy" --arg a "$actor" \
     --arg c "$CLUSTER_ID" --arg s "$ATESPACE" --arg r "$CREDENTIAL_REF" \
     '{name:$n,actorName:$a,clusterId:$c,atespace:$s,credentialRef:$r,harnessAdapter:$h,isolationPolicy:$p}')"
   admin POST "/admin/v1/tenants/$TENANT_ID/agents" "$body" || return 1
   case "$HTTP_CODE" in
-    201) jq -r '.agent.id' <<<"$HTTP_BODY"; return 0 ;;
+    201)
+      id="$(jq -er '.agent.id' <<<"$HTTP_BODY")" || return 1
+      if [[ "$harness" == langgraph ]]; then
+        state_set langgraph_disable_agent "$id"
+        langgraph_registration_matches "$actor" "$uid" <<<"$HTTP_BODY" \
+          && jq -e '.agent.enabled == true' <<<"$HTTP_BODY" >/dev/null \
+          || { err "LangGraph registration response does not match the configured fixture"; return 1; }
+        record_evidence langgraph_registration 201
+      fi
+      printf '%s\n' "$id"
+      ;;
     503) return 4 ;;
     *) err "register $name: HTTP $HTTP_CODE $(printf '%s' "$HTTP_BODY" | head -c 200)"; return 1 ;;
   esac
+}
+
+langgraph_registration_matches() {
+  jq -e --arg actor "$1" --arg uid "$2" --arg cluster "$CLUSTER_ID" --arg space "$ATESPACE" --arg cred "$CREDENTIAL_REF" '
+    .agent.harnessAdapter == "langgraph" and .agent.isolationPolicy == "shared"
+    and .binding.actorName == $actor and .binding.clusterId == $cluster
+    and .binding.atespace == $space and .binding.credentialRef == $cred
+    and $uid != "" and .binding.actorUid == $uid' >/dev/null
 }
 
 ensure_alias() {
@@ -335,10 +370,8 @@ step_bootstrap() {
   ((APPLY)) || { detail "dry-run: would create tenant/key/agents/alias revision"; return 5; }
   local spec name harness policy actor id rc
   for spec in "parent:pi-durable:dedicated:$PI_ACTOR_NAME" "child:pi-durable:dedicated:$PI_CHILD_ACTOR_NAME" \
-    "artifact-openai:openai-agents:dedicated:$OPENAI_ACTOR_NAME" \
-    "artifact-langgraph-shared:langgraph:shared:$LANGGRAPH_ARTIFACT_ACTOR_NAME"; do
+    "artifact-openai:openai-agents:dedicated:$OPENAI_ACTOR_NAME"; do
     IFS=: read -r name harness policy actor <<<"$spec"
-    [[ "$harness" != langgraph || "$LANGGRAPH_LAB" == 1 ]] || continue
     rc=0; id="$(ensure_agent "e2e-$name" "$harness" "$policy" "$actor")" || rc=$?
     if [[ "$rc" == "4" ]]; then
       detail "MANUAL: $harness probe Actor '$actor' unavailable; $name agent not registered"
@@ -352,7 +385,6 @@ step_bootstrap() {
   [[ -n "$(state_get parent_agent)" && -n "$(state_get child_agent)" ]] \
     || { err "core agents missing"; return 1; }
   state_set artifact-pi_agent "$(state_get parent_agent)"
-  state_set artifact-langgraph_agent "$(state_get artifact-langgraph-shared_agent)"
   ensure_alias "$(state_get parent_agent)" "$(state_get child_agent)" || return 1
   pass "bootstrap (tenant, key, agents, alias)"
 }
@@ -679,6 +711,10 @@ artifact_case() {
   jq -e 'length == 1' <<<"$produced" >/dev/null \
     || { err "expected 1 producedArtifact, got: $produced"; return 1; }
   aid="$(jq -r '.[0].artifact.id' <<<"$produced")"
+  if [[ "$harness" == langgraph ]]; then
+    [[ "$aid" =~ ^[0-9a-fA-F-]{36}$ ]] || { err "invalid LangGraph artifact ID"; return 1; }
+    state_set langgraph_delete_artifact "$aid"
+  fi
   uri="$(jq -r '.[0].ref.uri' <<<"$produced")"
   digest="$(jq -r '.[0].artifact.digest' <<<"$produced")"
   size="$(jq -r '.[0].artifact.size' <<<"$produced")"
@@ -711,6 +747,11 @@ artifact_case() {
   rm -f "$file" "$hdr"
   state_set "${harness}_artifact_request" "$id"
   record_evidence "artifact_${harness}" "$id"
+  if [[ "$harness" == langgraph ]]; then
+    record_evidence langgraph_artifact_id "$aid"
+    record_evidence langgraph_artifact_sha256 "$sha"
+    record_evidence langgraph_artifact_bytes "$size"
+  fi
   detail "$harness artifact $aid downloaded and digest-verified"
 }
 
@@ -727,10 +768,16 @@ step_artifacts_openai() {
   pass "openai-agents artifact publish/import/download"
 }
 step_artifacts_langgraph() {
-  ((APPLY)) || { detail "dry-run: LangGraph publish/import/download"; return 5; }
-  [[ "$LANGGRAPH_LAB" == 1 ]] || { detail "MANUAL: supply the lab-only LangGraph identity launcher and set LANGGRAPH_LAB=1"; return 4; }
-  artifact_case langgraph "$(state_get artifact-langgraph_agent)" || return $?
-  pass "LangGraph artifact publish/import/download (lab identity launcher)"
+  ((APPLY)) || { detail "dry-run: register stock LangGraph Actor and publish/import/download"; return 5; }
+  local actor="$LANGGRAPH_ARTIFACT_ACTOR_NAME" agent uid
+  uid="$(kubectl-ate get actor "$actor" --context "$CONTEXT" -a "$ATESPACE" -o json |
+    jq -er '.metadata.uid | strings | select(length > 0)')" || return 1
+  agent="$(ensure_agent "e2e-langgraph-$uid" langgraph shared "$actor" "$uid")" \
+    || { err "could not register stock LangGraph Actor '$actor'; see D1-D3-RUNBOOK.md"; return 1; }
+  state_set artifact-langgraph_agent "$agent"
+  record_evidence langgraph_agent "$agent"
+  artifact_case langgraph "$agent" || return $?
+  pass "stock LangGraph artifact publish/import/download"
 }
 
 sse_completed() {
@@ -824,16 +871,70 @@ step_self_test() {
     [[ "$(runtime_template_image probe probe-id)" == "$image" ]] &&
       ! runtime_template_image probe other-id
   ) || rc=1
+  (
+    local fixture agent listed_agents='{"agents":[]}' fixture_name=e2e-langgraph-test-uid
+    STATE_LOG="$WORK_DIR/langgraph-self-test-state"
+    EVIDENCE_LOG="$WORK_DIR/langgraph-self-test-evidence"
+    touch "$STATE_LOG" "$EVIDENCE_LOG"
+    fixture="$(jq -cn --arg n "$LANGGRAPH_ARTIFACT_ACTOR_NAME" --arg c "$CLUSTER_ID" \
+      --arg s "$ATESPACE" --arg r "$CREDENTIAL_REF" --arg name "$fixture_name" '
+      {agent:{name:$name,id:"test-id",enabled:true,harnessAdapter:"langgraph",isolationPolicy:"shared"},
+       binding:{actorName:$n,clusterId:$c,atespace:$s,credentialRef:$r,actorUid:"test-uid"}}')"
+    admin() {
+      case "$1" in
+        GET) HTTP_CODE=200; HTTP_BODY="$listed_agents" ;;
+        POST)
+          jq -e --arg actor "$LANGGRAPH_ARTIFACT_ACTOR_NAME" --arg name "$fixture_name" '
+            .name == $name and .actorName == $actor and .harnessAdapter == "langgraph"
+            and .isolationPolicy == "shared"' <<<"$3" >/dev/null || return 1
+          HTTP_CODE=201; HTTP_BODY="$fixture"
+          ;;
+        PATCH)
+          [[ "$2" == "/admin/v1/tenants/$TENANT_ID/agents/test-id" ]] || return 1
+          record_evidence agent_patched "$3"
+          HTTP_CODE=200
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    tenant() {
+      [[ "$1" == DELETE && "$2" == /v1/artifacts/test-artifact ]] || return 1
+      record_evidence artifact_deleted test-artifact
+      HTTP_CODE=204
+    }
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
+      [[ "$agent" == test-id && "$(<"$EVIDENCE_LOG")" == langgraph_registration=201 ]] &&
+      [[ "$(state_get langgraph_disable_agent)" == test-id ]] &&
+      ! langgraph_registration_matches "$LANGGRAPH_ARTIFACT_ACTOR_NAME" wrong-uid <<<"$fixture" || exit 1
+    state_set langgraph_delete_artifact test-artifact
+    cleanup_langgraph &&
+      grep -Fxq 'agent_patched={"enabled":false}' "$EVIDENCE_LOG" &&
+      grep -Fxq 'artifact_deleted=test-artifact' "$EVIDENCE_LOG" || exit 1
+    : > "$STATE_LOG"
+    listed_agents="$(jq -c --arg legacy "$LANGGRAPH_ARTIFACT_ACTOR_NAME" \
+      '{agents:[. | .agent.name = $legacy]}' <<<"$fixture")"
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
+      [[ "$agent" == test-id && -z "$(state_get langgraph_disable_agent)" ]] || exit 1
+    listed_agents="$(jq -c '{agents:[. | .agent.enabled = false]}' <<<"$fixture")"
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
+      [[ "$agent" == test-id && "$(state_get langgraph_disable_agent)" == test-id ]] &&
+      grep -Fxq 'agent_patched={"enabled":true}' "$EVIDENCE_LOG"
+  ) || rc=1
   summary="$(
-    LANGGRAPH_LAB=0 SELECTED_STEPS=all
+    SELECTED_STEPS=all
     EVIDENCE_FILE="$WORK_DIR/self-test-evidence.json"
     for name in "${STEP_NAMES[@]}"; do mark_pass "$name"; done
-    mark_manual artifacts-langgraph
     summarize_steps 2>&1 && write_evidence 0 PASS &&
-      jq -e '.d3Coverage == "D3 partially verified" and .steps["artifacts-langgraph"] == "MANUAL"
-        and .exitCode == 0 and .source == "runner" and .runtimeImages == []' "$EVIDENCE_FILE" >/dev/null
+      jq -e '.steps["artifacts-langgraph"] == "PASS"
+        and .langgraphLauncher == "sdk/python/examples/langgraph_server.py"
+        and .exitCode == 0 and .source == "runner" and .runtimeImages == []' "$EVIDENCE_FILE" >/dev/null ||
+      exit 1
+    mark_manual artifacts-langgraph
+    rc=0
+    summarize_steps 2>&1 || rc=$?
+    [[ "$rc" == 4 ]]
   )" || rc=1
-  [[ "$summary" == *"D3 partially verified"* && "$summary" != *"all selected steps passed"* ]] || rc=1
+  [[ "$summary" == *"core check 'artifacts-langgraph' is MANUAL"* ]] || rc=1
   if python3 -c 'import yaml' 2>/dev/null; then
     python3 - "$RECEIVER_MANIFEST" <<'PY' || rc=1
 import sys, yaml
@@ -876,25 +977,23 @@ run_step() {
 CORE_STEPS=(quota-429 quota-child quota-ledger snapshot callback-receiver artifacts-pi
   artifacts-openai callback-sse artifact-child artifacts-langgraph)
 
-default_without_langgraph() {
-  [[ "$SELECTED_STEPS" == all && "$LANGGRAPH_LAB" != 1 ]]
-}
-
 write_evidence() {
   [[ -n "$EVIDENCE_FILE" ]] || return 0
-  local ev name launcher="manual"
-  [[ "$LANGGRAPH_LAB" != 1 ]] || launcher="lab-only Substrate identity launcher wrapping vela_langgraph_adapter"
+  local ev name launcher=""
+  if [[ "${STEP_RESULTS[artifacts-langgraph]:-}" == PASS ]]; then
+    launcher="sdk/python/examples/langgraph_server.py"
+  fi
   ev="$(jq -Rn 'reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = ($p[1:]|join("=")))' "$EVIDENCE_LOG")" || return 1
   for name in "${STEP_NAMES[@]}"; do
     [[ -z "${STEP_RESULTS[$name]:-}" ]] || printf '%s=%s\n' "$name" "${STEP_RESULTS[$name]}"
   done | jq -Rn --arg run "$RUN_ID" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
     --arg cluster "$CLUSTER_ID" --arg revision "$RUNTIME_COMMIT" --arg lg "$launcher" \
-    --arg d3 "$D3_COVERAGE" --slurpfile images "$IMAGE_EVIDENCE_LOG" \
+    --slurpfile images "$IMAGE_EVIDENCE_LOG" \
     --argjson ev "$ev" --argjson exitCode "$1" --arg cleanup "$2" '
       {run:$run,context:$ctx,tenant:$tenant,clusterId:$cluster,expectedRuntimeRevision:$revision,
-       runtimeImages:$images,d3Coverage:(if $d3 == "" then null else $d3 end),
+       runtimeImages:$images,
        source:"runner",cleanupScope:"runner-managed fixtures",
-       langgraphLauncher:$lg,exitCode:$exitCode,cleanup:$cleanup,evidence:$ev,
+       langgraphLauncher:(if $lg == "" then null else $lg end),exitCode:$exitCode,cleanup:$cleanup,evidence:$ev,
        steps:(reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = $p[1]))}' > "$EVIDENCE_FILE" || return 1
   log "evidence written to $EVIDENCE_FILE"
 }
@@ -938,6 +1037,20 @@ cleanup_aggregates() {
   : > "$WORK_DIR/aggregates"
 }
 
+cleanup_langgraph() {
+  local agent artifact failed=0
+  artifact="$(state_get langgraph_delete_artifact)"
+  if [[ -n "$artifact" ]]; then
+    tenant DELETE "/v1/artifacts/$artifact" && expect_http 204 "delete LangGraph artifact" || failed=1
+  fi
+  agent="$(state_get langgraph_disable_agent)"
+  if [[ -n "$agent" ]]; then
+    admin PATCH "/admin/v1/tenants/$TENANT_ID/agents/$agent" '{"enabled":false}' \
+      && expect_http 200 "disable LangGraph Agent" || failed=1
+  fi
+  return "$failed"
+}
+
 cleanup() {
   local rc=$? failed=0 cb resource cleanup_result=PASS
   trap - EXIT
@@ -946,6 +1059,7 @@ cleanup() {
     restore_quota || failed=1
     cleanup_aggregates || failed=1
     if [[ "$KEEP_FIXTURES" != 1 ]]; then
+      cleanup_langgraph || failed=1
       cb="$(state_get callback_endpoint)"
       if [[ -n "$cb" ]]; then
         admin DELETE "/admin/v1/tenants/$TENANT_ID/callback-endpoints/$cb" && expect_http 204 "delete callback endpoint" || failed=1
@@ -973,34 +1087,24 @@ trap 'exit 143' TERM
 
 summarize_steps() {
   info "--- summary ---"
-  local name res unverified=0 selected=0 passed=0 skipped=0 optional_manual=0
+  local name res unverified=0 selected=0 passed=0 skipped=0
   for name in "${STEP_NAMES[@]}"; do
     [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
     printf '  %-22s %s\n' "$name" "${STEP_RESULTS[$name]}"
     selected=$((selected + 1))
-    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; MANUAL)
-      if [[ "$name" == artifacts-langgraph ]] && default_without_langgraph; then
-        optional_manual=1
-      fi ;; SKIP) skipped=$((skipped + 1));; esac
+    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; SKIP) skipped=$((skipped + 1));; esac
   done
   REPORT_READY=1
   if ((SUMMARY_OK == 0)); then err "one or more steps FAILED"; return 1; fi
   for name in "${CORE_STEPS[@]}"; do
     step_in_selection "$name" || continue
-    if [[ "$name" == artifacts-langgraph && "$LANGGRAPH_LAB" != 1 ]]; then continue; fi
     res="${STEP_RESULTS[$name]:-}"
     [[ "$res" == "PASS" ]] || { err "core check '$name' is ${res:-SKIPPED} (not accepted)"; unverified=1; }
   done
   ((unverified)) && { err "lab run NOT accepted"; return 4; }
   if ((selected == 0 || skipped == selected)); then info "no checks ran"; return 5; fi
-  if ((passed + optional_manual == selected)); then
-    if default_without_langgraph; then
-      D3_COVERAGE="D3 partially verified"
-      warn "$D3_COVERAGE: LangGraph artifact coverage requires LANGGRAPH_LAB=1"
-      info "all required steps passed"
-    else
-      info "all selected steps passed"
-    fi
+  if ((passed == selected)); then
+    info "all selected steps passed"
     return 0
   fi
   err "not all selected steps passed"; return 4
@@ -1026,7 +1130,9 @@ main() {
   info "context=$CONTEXT cluster=$CLUSTER_ID tenant=$TENANT_ID run=$RUN_ID"
   run_step preflight step_preflight
   # Selected checks still need their Agent fixtures in this run.
-  if ! step_in_selection bootstrap && [[ "$SELECTED_STEPS" != preflight ]]; then step_bootstrap || exit 1; fi
+  if ! step_in_selection bootstrap && [[ "$SELECTED_STEPS" != preflight && "$SELECTED_STEPS" != artifacts-langgraph ]]; then
+    step_bootstrap || exit 1
+  fi
   run_step bootstrap step_bootstrap
   run_step quota-429 step_quota_429
   run_step quota-child step_quota_child
