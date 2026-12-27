@@ -50,3 +50,7 @@ cd control-plane
 go test ./...
 docker compose up -d --wait
 ```
+
+## License
+
+Vela is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).
