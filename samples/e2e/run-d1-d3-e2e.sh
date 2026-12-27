@@ -4,8 +4,8 @@
 #
 # Safety: no cluster mutation without --apply. --dry-run prints the plan;
 # --self-test runs offline checks only. Quota overrides, the callback endpoint
-# and the callback receiver are restored or removed on exit. The e2e tenant and its Agents
-# are fixed-name fixtures and are intentionally retained for repeat runs.
+# and the callback receiver are restored or removed on exit. The e2e tenant and
+# dedicated Agent registrations are retained for repeat runs.
 set -euo pipefail
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -190,18 +190,28 @@ ensure_tenant() {
 }
 
 ensure_agent() {
-  local name="$1" harness="$2" policy="$3" actor="$4" existing body
+  local name="$1" harness="$2" policy="$3" actor="$4" uid="${5:-}" existing body id
   admin GET "/admin/v1/tenants/$TENANT_ID/agents" || return 1
   expect_http 200 "list Agents" || return 1
-  existing="$(jq -c --arg n "$name" 'first(.agents[] | select(.agent.name == $n))' <<<"$HTTP_BODY")" || return 1
+  existing="$(jq -c --arg n "$name" --arg uid "$uid" --arg cluster "$CLUSTER_ID" '
+    first(.agents[] | select(.agent.name == $n or
+      ($uid != "" and .binding.clusterId == $cluster and .binding.actorUid == $uid)))' <<<"$HTTP_BODY")" || return 1
   if [[ -n "$existing" ]]; then
+    id="$(jq -er '.agent.id' <<<"$existing")" || return 1
     if [[ "$harness" == langgraph ]]; then
-      langgraph_registration_matches "$actor" <<<"$existing" \
+      langgraph_registration_matches "$actor" "$uid" <<<"$existing" \
         || { err "existing Agent $name does not match the configured LangGraph fixture"; return 1; }
+      if ! jq -e '.agent.enabled == true' <<<"$existing" >/dev/null; then
+        jq -e --arg name "$name" '.agent.name == $name and .agent.enabled == false' <<<"$existing" >/dev/null \
+          || { err "the LangGraph Actor is bound to a disabled Agent outside this fixture"; return 1; }
+        state_set langgraph_disable_agent "$id"
+        admin PATCH "/admin/v1/tenants/$TENANT_ID/agents/$id" '{"enabled":true}' \
+          && expect_http 200 "enable LangGraph Agent" || return 1
+      fi
       record_evidence langgraph_registration reused
     fi
-    jq -er '.agent.id' <<<"$existing"
-    return $?
+    printf '%s\n' "$id"
+    return 0
   fi
   body="$(jq -cn --arg n "$name" --arg h "$harness" --arg p "$policy" --arg a "$actor" \
     --arg c "$CLUSTER_ID" --arg s "$ATESPACE" --arg r "$CREDENTIAL_REF" \
@@ -209,12 +219,15 @@ ensure_agent() {
   admin POST "/admin/v1/tenants/$TENANT_ID/agents" "$body" || return 1
   case "$HTTP_CODE" in
     201)
+      id="$(jq -er '.agent.id' <<<"$HTTP_BODY")" || return 1
       if [[ "$harness" == langgraph ]]; then
-        langgraph_registration_matches "$actor" <<<"$HTTP_BODY" \
+        state_set langgraph_disable_agent "$id"
+        langgraph_registration_matches "$actor" "$uid" <<<"$HTTP_BODY" \
+          && jq -e '.agent.enabled == true' <<<"$HTTP_BODY" >/dev/null \
           || { err "LangGraph registration response does not match the configured fixture"; return 1; }
         record_evidence langgraph_registration 201
       fi
-      jq -er '.agent.id' <<<"$HTTP_BODY"
+      printf '%s\n' "$id"
       ;;
     503) return 4 ;;
     *) err "register $name: HTTP $HTTP_CODE $(printf '%s' "$HTTP_BODY" | head -c 200)"; return 1 ;;
@@ -222,11 +235,11 @@ ensure_agent() {
 }
 
 langgraph_registration_matches() {
-  jq -e --arg actor "$1" --arg cluster "$CLUSTER_ID" --arg space "$ATESPACE" --arg cred "$CREDENTIAL_REF" '
-    .agent.enabled == true and .agent.harnessAdapter == "langgraph" and .agent.isolationPolicy == "shared"
+  jq -e --arg actor "$1" --arg uid "$2" --arg cluster "$CLUSTER_ID" --arg space "$ATESPACE" --arg cred "$CREDENTIAL_REF" '
+    .agent.harnessAdapter == "langgraph" and .agent.isolationPolicy == "shared"
     and .binding.actorName == $actor and .binding.clusterId == $cluster
     and .binding.atespace == $space and .binding.credentialRef == $cred
-    and (.binding.actorUid | strings | length > 0)' >/dev/null
+    and $uid != "" and .binding.actorUid == $uid' >/dev/null
 }
 
 ensure_alias() {
@@ -698,6 +711,10 @@ artifact_case() {
   jq -e 'length == 1' <<<"$produced" >/dev/null \
     || { err "expected 1 producedArtifact, got: $produced"; return 1; }
   aid="$(jq -r '.[0].artifact.id' <<<"$produced")"
+  if [[ "$harness" == langgraph ]]; then
+    [[ "$aid" =~ ^[0-9a-fA-F-]{36}$ ]] || { err "invalid LangGraph artifact ID"; return 1; }
+    state_set langgraph_delete_artifact "$aid"
+  fi
   uri="$(jq -r '.[0].ref.uri' <<<"$produced")"
   digest="$(jq -r '.[0].artifact.digest' <<<"$produced")"
   size="$(jq -r '.[0].artifact.size' <<<"$produced")"
@@ -752,8 +769,10 @@ step_artifacts_openai() {
 }
 step_artifacts_langgraph() {
   ((APPLY)) || { detail "dry-run: register stock LangGraph Actor and publish/import/download"; return 5; }
-  local actor="$LANGGRAPH_ARTIFACT_ACTOR_NAME" agent
-  agent="$(ensure_agent "$actor" langgraph shared "$actor")" \
+  local actor="$LANGGRAPH_ARTIFACT_ACTOR_NAME" agent uid
+  uid="$(kubectl-ate get actor "$actor" --context "$CONTEXT" -a "$ATESPACE" -o json |
+    jq -er '.metadata.uid | strings | select(length > 0)')" || return 1
+  agent="$(ensure_agent "e2e-langgraph-$uid" langgraph shared "$actor" "$uid")" \
     || { err "could not register stock LangGraph Actor '$actor'; see D1-D3-RUNBOOK.md"; return 1; }
   state_set artifact-langgraph_agent "$agent"
   record_evidence langgraph_agent "$agent"
@@ -853,26 +872,53 @@ step_self_test() {
       ! runtime_template_image probe other-id
   ) || rc=1
   (
-    local fixture agent
+    local fixture agent listed_agents='{"agents":[]}' fixture_name=e2e-langgraph-test-uid
+    STATE_LOG="$WORK_DIR/langgraph-self-test-state"
+    EVIDENCE_LOG="$WORK_DIR/langgraph-self-test-evidence"
+    touch "$STATE_LOG" "$EVIDENCE_LOG"
     fixture="$(jq -cn --arg n "$LANGGRAPH_ARTIFACT_ACTOR_NAME" --arg c "$CLUSTER_ID" \
-      --arg s "$ATESPACE" --arg r "$CREDENTIAL_REF" '
-      {agent:{name:$n,id:"test-id",enabled:true,harnessAdapter:"langgraph",isolationPolicy:"shared"},
+      --arg s "$ATESPACE" --arg r "$CREDENTIAL_REF" --arg name "$fixture_name" '
+      {agent:{name:$name,id:"test-id",enabled:true,harnessAdapter:"langgraph",isolationPolicy:"shared"},
        binding:{actorName:$n,clusterId:$c,atespace:$s,credentialRef:$r,actorUid:"test-uid"}}')"
     admin() {
       case "$1" in
-        GET) HTTP_CODE=200; HTTP_BODY='{"agents":[]}' ;;
+        GET) HTTP_CODE=200; HTTP_BODY="$listed_agents" ;;
         POST)
-          jq -e --arg n "$LANGGRAPH_ARTIFACT_ACTOR_NAME" '
-            .name == $n and .actorName == $n and .harnessAdapter == "langgraph"
+          jq -e --arg actor "$LANGGRAPH_ARTIFACT_ACTOR_NAME" --arg name "$fixture_name" '
+            .name == $name and .actorName == $actor and .harnessAdapter == "langgraph"
             and .isolationPolicy == "shared"' <<<"$3" >/dev/null || return 1
           HTTP_CODE=201; HTTP_BODY="$fixture"
+          ;;
+        PATCH)
+          [[ "$2" == "/admin/v1/tenants/$TENANT_ID/agents/test-id" ]] || return 1
+          record_evidence agent_patched "$3"
+          HTTP_CODE=200
           ;;
         *) return 1 ;;
       esac
     }
-    agent="$(ensure_agent "$LANGGRAPH_ARTIFACT_ACTOR_NAME" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME")" &&
+    tenant() {
+      [[ "$1" == DELETE && "$2" == /v1/artifacts/test-artifact ]] || return 1
+      record_evidence artifact_deleted test-artifact
+      HTTP_CODE=204
+    }
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
       [[ "$agent" == test-id && "$(<"$EVIDENCE_LOG")" == langgraph_registration=201 ]] &&
-      ! langgraph_registration_matches legacy-actor <<<"$fixture"
+      [[ "$(state_get langgraph_disable_agent)" == test-id ]] &&
+      ! langgraph_registration_matches "$LANGGRAPH_ARTIFACT_ACTOR_NAME" wrong-uid <<<"$fixture" || exit 1
+    state_set langgraph_delete_artifact test-artifact
+    cleanup_langgraph &&
+      grep -Fxq 'agent_patched={"enabled":false}' "$EVIDENCE_LOG" &&
+      grep -Fxq 'artifact_deleted=test-artifact' "$EVIDENCE_LOG" || exit 1
+    : > "$STATE_LOG"
+    listed_agents="$(jq -c --arg legacy "$LANGGRAPH_ARTIFACT_ACTOR_NAME" \
+      '{agents:[. | .agent.name = $legacy]}' <<<"$fixture")"
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
+      [[ "$agent" == test-id && -z "$(state_get langgraph_disable_agent)" ]] || exit 1
+    listed_agents="$(jq -c '{agents:[. | .agent.enabled = false]}' <<<"$fixture")"
+    agent="$(ensure_agent "$fixture_name" langgraph shared "$LANGGRAPH_ARTIFACT_ACTOR_NAME" test-uid)" &&
+      [[ "$agent" == test-id && "$(state_get langgraph_disable_agent)" == test-id ]] &&
+      grep -Fxq 'agent_patched={"enabled":true}' "$EVIDENCE_LOG"
   ) || rc=1
   summary="$(
     SELECTED_STEPS=all
@@ -991,6 +1037,20 @@ cleanup_aggregates() {
   : > "$WORK_DIR/aggregates"
 }
 
+cleanup_langgraph() {
+  local agent artifact failed=0
+  artifact="$(state_get langgraph_delete_artifact)"
+  if [[ -n "$artifact" ]]; then
+    tenant DELETE "/v1/artifacts/$artifact" && expect_http 204 "delete LangGraph artifact" || failed=1
+  fi
+  agent="$(state_get langgraph_disable_agent)"
+  if [[ -n "$agent" ]]; then
+    admin PATCH "/admin/v1/tenants/$TENANT_ID/agents/$agent" '{"enabled":false}' \
+      && expect_http 200 "disable LangGraph Agent" || failed=1
+  fi
+  return "$failed"
+}
+
 cleanup() {
   local rc=$? failed=0 cb resource cleanup_result=PASS
   trap - EXIT
@@ -999,6 +1059,7 @@ cleanup() {
     restore_quota || failed=1
     cleanup_aggregates || failed=1
     if [[ "$KEEP_FIXTURES" != 1 ]]; then
+      cleanup_langgraph || failed=1
       cb="$(state_get callback_endpoint)"
       if [[ -n "$cb" ]]; then
         admin DELETE "/admin/v1/tenants/$TENANT_ID/callback-endpoints/$cb" && expect_http 204 "delete callback endpoint" || failed=1

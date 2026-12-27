@@ -21,7 +21,16 @@ jq -er '."containerimage.digest"' /tmp/vela-langgraph-build.json
 ```
 
 The image runs `sdk/python/examples/langgraph_server.py` under UID/GID 10001
-and installs the Linux Python 3.12 dependency lock. The image provides writable
+and installs hash-verified Linux Python 3.12 wheels for amd64 and arm64.
+To refresh the lock, resolve `requirements-langgraph.txt` in a clean
+environment on the pinned base image and freeze the resolved versions. For
+each supported architecture, run `pip install --dry-run --ignore-installed
+--no-deps --only-binary=:all: --report report.json -r <pinned-versions>` on
+that image. Attach the SHA-256 hashes from each report's
+`download_info.archive_info.hashes` to the corresponding pins, then build the
+image on both platforms.
+
+The image provides writable
 workspace and artifact directories under `/var/lib/vela`. For file-backed
 checkpoints across process restarts, configure `VELA_STATE_DIR` on storage
 that the Actor can write and that survives those restarts.

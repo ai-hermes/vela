@@ -2,7 +2,7 @@ FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae78
 
 WORKDIR /app
 COPY requirements-langgraph.txt deploy/substrate/requirements.lock /tmp/vela/
-RUN python -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+RUN python -m pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes \
       -r /tmp/vela/requirements.lock -c /tmp/vela/requirements-langgraph.txt \
     && python -m pip check \
     && rm -r /tmp/vela

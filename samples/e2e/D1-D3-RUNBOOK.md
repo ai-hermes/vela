@@ -57,14 +57,18 @@ artifacts against a dedicated lab tenant. The contracts are
 The default run requires `artifacts-langgraph`. Use the
 [stock image and ActorTemplate instructions](../../sdk/python/deploy/substrate/README.md)
 to create a running shared probe with model-only egress and the cluster
-profile's runtime credential. The runner uses `e2e-probe-langgraph-stock`
-as both Actor and Agent name. Set `LANGGRAPH_ARTIFACT_ACTOR_NAME` to use a
-different probe. Keep the probe running through the artifact download.
+profile's runtime credential. The default Actor name is
+`e2e-probe-langgraph-stock`. Set `LANGGRAPH_ARTIFACT_ACTOR_NAME` to use a
+different probe. Keep it running through the artifact download and use a
+separate probe for each concurrent invocation.
 
-For evidence of a fresh registration, use a new probe name. The runner
-registers it with `harnessAdapter: "langgraph"` and records `201` under
-`evidence.langgraph_registration`. It records `reused` for an existing
-Agent with a matching binding.
+For evidence of a fresh registration, provision a new probe Actor. The runner
+registers `e2e-langgraph-<actor-uid>` with `harnessAdapter: "langgraph"` and
+records `201` under `evidence.langgraph_registration`. It records `reused`
+when the Actor has a matching binding, and temporarily re-enables a disabled
+runner fixture for reruns. Cleanup deletes this run's LangGraph artifact and
+disables an Agent it created or re-enabled. Operator-provisioned Actors,
+egress policies, and templates are managed by the operator.
 
 ```sh
 LANGGRAPH_ARTIFACT_ACTOR_NAME="$ACTOR_NAME" RUNTIME_COMMIT="$REVISION" \
@@ -116,7 +120,7 @@ The registration and request history remain in the test tenant.
    the dedicated bindings it used, restores original quota overrides, revokes
    its temporary tenant key, and removes the endpoint and Kubernetes resources
    it created, including TLS when it supplied that Secret. `--keep-fixtures`
-   retains the callback endpoint and receiver resources for debugging.
+   retains the callback fixtures and LangGraph Agent and artifact for debugging.
 4. Restore the changed values of any ConfigMap keys and other settings. Delete
    keys that were originally absent. If you changed a Deployment template and
    its revision history is untouched by another operator, use
