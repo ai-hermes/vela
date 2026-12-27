@@ -1,0 +1,42 @@
+{
+  "run": "20261227-035410-d6a1aaeb",
+  "context": "kind-substrate",
+  "tenant": "vela-e2e",
+  "clusterId": "d1-d3-lab",
+  "runtimeCommit": "268e071",
+  "langgraphLauncher": "lab-only Substrate identity launcher wrapping vela_langgraph_adapter",
+  "exitCode": 0,
+  "cleanup": "PASS",
+  "evidence": {
+    "concurrent_retry_after": "5",
+    "quota_429_retry_after": "60",
+    "quota_child_parent": "12171916-60f5-44fa-bc27-2d89c18cfb5d",
+    "quota_child_dimension": "rpm",
+    "token_ledger_delta": "1277",
+    "token_ledger_day": "2026-12-27",
+    "daily_tokens_retry_after": "72227",
+    "snapshot_actor_state": "{\"phase\":\"ACTOR_STATE_SUSPENDED\",\"pod\":null,\"podUid\":null,\"generation\":1}",
+    "snapshot_stale_http": "503",
+    "snapshot_request": "ec6a1cad-cef8-4f58-ab8a-df078437349f",
+    "artifact_pi-durable": "74f3de33-6761-4bbb-8568-fd8aa7731ccb",
+    "artifact_openai-agents": "3e2c454e-76c5-413a-a10c-f36870805320",
+    "artifact_langgraph": "b915ec4c-5979-45d9-bf9d-6cae7738bd27",
+    "callback_sse_request": "74f3de33-6761-4bbb-8568-fd8aa7731ccb",
+    "artifact_child_parent": "89a0bf19-3cc7-4e7e-b921-e8bf3ed7c9ea",
+    "artifact_child_request": "6dea862e-9dc3-4e47-9fd8-ea9324b1d581"
+  },
+  "steps": {
+    "preflight": "PASS",
+    "bootstrap": "PASS",
+    "quota-429": "PASS",
+    "quota-child": "PASS",
+    "quota-ledger": "PASS",
+    "snapshot": "PASS",
+    "callback-receiver": "PASS",
+    "artifacts-pi": "PASS",
+    "artifacts-openai": "PASS",
+    "artifacts-langgraph": "PASS",
+    "callback-sse": "PASS",
+    "artifact-child": "PASS"
+  }
+}
