@@ -220,6 +220,11 @@ jobs:
       - name: Runtime protocol TCK (LangGraph)
         run: TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
 
+      - name: Build and smoke test the stock LangGraph Actor image
+        run: |
+          docker build -f sdk/python/deploy/substrate/Dockerfile -t vela-langgraph:ci sdk/python
+          bash sdk/python/deploy/substrate/smoke-image.sh vela-langgraph:ci
+
   console:
     name: Console (build, typecheck, test)
     needs: changes
