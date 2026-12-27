@@ -1037,12 +1037,12 @@ Agent registration accepts an optional `isolationPolicy`:
   lazily provisioned on its first request.
 - Any other value returns `400 {"error":"invalid isolationPolicy"}`.
 
-The Agent object in admin responses includes `isolationPolicy` (`"shared"` or
-`"dedicated"`). It is immutable after registration:
+The Agent object includes `isolationPolicy` (`"shared"` or `"dedicated"`) in
+both admin responses and tenant `GET /v1/agents` / `GET /v1/agents/:agentId`
+responses; only admins can set it. It is immutable after registration:
 `PATCH /admin/v1/tenants/:tenantId/agents/:agentId` carrying `isolationPolicy`
 returns `409 {"error":"isolationPolicy is immutable after registration"}`.
-Switching policy requires registering a new Agent. This field is admin-only and
-does not appear in tenant `/v1` responses.
+Switching policy requires registering a new Agent.
 
 ### New: Agent harness adapter (admin only)
 
