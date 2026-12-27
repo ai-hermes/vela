@@ -9,6 +9,7 @@ import type {
   SubmitRequestInput,
   SubmitRequestResponse,
   TenantLoginResponse,
+  TenantQuotaResponse,
 } from './types';
 
 /**
@@ -215,4 +216,31 @@ export function listRequests(query: RequestListQuery = {}): Promise<RequestListR
       cursor: query.cursor,
     },
   });
+}
+
+export function getTenantQuota(): Promise<TenantQuotaResponse> {
+  return apiFetch<TenantQuotaResponse>('/v1/quota', { auth: 'tenant' });
+}
+
+/** Download via the Studio BFF; the tenant credential and presigned URL stay server-side. */
+export async function downloadProducedArtifact(
+  requestId: string,
+  artifactId: string,
+  filename: string,
+): Promise<void> {
+  const response = await fetch(
+    `${API_BASE}/studio/artifacts/produced/${encodeURIComponent(requestId)}/${encodeURIComponent(artifactId)}/download`,
+    { credentials: 'include', cache: 'no-store' },
+  );
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+    throw new ApiError(response.status, typeof payload?.error === 'string' ? payload.error : `HTTP ${response.status}`);
+  }
+
+  const href = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement('a');
+  anchor.href = href;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
 }

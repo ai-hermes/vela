@@ -52,6 +52,10 @@ function makeVelaStub(calls: { method: string; path: string; body?: string }[]):
       });
     }
 
+    if (url.pathname === '/v1/requests/vela-req-done') return json(200, { request: { id: 'vela-req-done', aggregateId: 'agg-1', status: 'completed', producedArtifacts: [{ artifact: { id: 'art-1', state: 'uploaded' }, ref: { uri: 'vela-artifact://x' } }] } });
+    if (url.pathname === '/v1/artifacts/art-1/download-url') return json(200, { download: { url: '/v1/artifacts/download/token-1' } });
+    if (url.pathname === '/v1/artifacts/download/token-1') return new Response('hello artifact', { headers: { 'content-type': 'text/plain' } });
+
     if (url.pathname === '/v1/requests/stream/events') {
       return new Response('event: request\ndata: {"status":"queued"}\n\n', {
         status: 200,
@@ -390,6 +394,13 @@ describe('Vela Studio BFF', { skip: DATABASE_URL ? false : '需要 STUDIO_TEST_D
     const sse = await request('/api/v1/requests/stream/events');
     assert.equal(sse.status, 200);
     assert.match(sse.text, /event: request/);
+  });
+
+  test('non-OIDC produced artifact download uses the tenant cookie', async () => {
+    const response = await request('/studio/artifacts/produced/vela-req-done/art-1/download');
+    assert.equal(response.status, 200);
+    assert.equal(response.text, 'hello artifact');
+    assert.ok(calls.some((call) => call.path === '/v1/artifacts/download/token-1'));
   });
 
   test('proxy enforces an upper bound on request bodies', async () => {

@@ -1,7 +1,15 @@
 import { useState, type ReactNode } from 'react';
-import { Check, ChevronDown, ChevronRight, Info } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Download, Info } from 'lucide-react';
 import { cn } from 'cn';
+import { downloadProducedArtifact } from '@/api/client';
+import type { ProducedArtifact } from '@/api/types';
 import type { Block } from '@/data/types';
+import {
+  artifactDisplayName,
+  formatArtifactSize,
+  artifactStateLabel,
+  isArtifactDownloadable,
+} from '@/data/vela';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -401,6 +409,56 @@ export function NoticeBlock({ block }: { block: Extract<Block, { type: 'notice' 
   );
 }
 
+/** 请求终态携带的 Agent 产出文件。下载经 BFF，短期签名地址不进浏览器。 */
+export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artifacts' }> }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState('');
+
+  const download = async (item: ProducedArtifact) => {
+    if (busy) return;
+    setBusy(item.artifact.id); setError('');
+    try {
+      await downloadProducedArtifact(block.requestId, item.artifact.id, artifactDisplayName(item));
+    } catch (downloadError) {
+      setError(downloadError instanceof Error ? downloadError.message : String(downloadError));
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <div data-block="artifacts" className="rounded-[10px] border border-border bg-card px-4 py-3">
+      <div className="text-sm font-medium text-foreground">产出文件</div>
+      {error && <div role="alert" className="mt-2 text-xs leading-5 text-destructive">下载失败：{error}</div>}
+      <ul className="mt-2 flex flex-col gap-2">
+        {block.items.map((item) => {
+          const name = artifactDisplayName(item);
+          const downloadable = isArtifactDownloadable(item);
+          return (
+            <li key={item.artifact.id} className="flex items-center justify-between gap-3 rounded-lg bg-[var(--fill-1)] px-3 py-2">
+              <div className="min-w-0">
+                <div className="truncate text-[13px] leading-5 font-medium" title={name}>{name}</div>
+                <div className="text-xs leading-[18px] text-muted-foreground">
+                  {item.artifact.mediaType && <span>{item.artifact.mediaType} · </span>}
+                  {formatArtifactSize(item.artifact.size)}
+                  {!downloadable && <span> · {artifactStateLabel(item)}</span>}
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={!downloadable || busy !== null}
+                onClick={() => void download(item)}
+              >
+                <Download className="size-3" />
+                下载
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function DividerWithText({ text }: { text: string }) {
   return (
     <div className="rounded-2xl py-3.5">
@@ -451,6 +509,8 @@ export function BlockRenderer({ block }: { block: Block }) {
       return <FailureBlock block={block} />;
     case 'notice':
       return <NoticeBlock block={block} />;
+    case 'artifacts':
+      return <ArtifactsBlock block={block} />;
     default:
       return null;
   }

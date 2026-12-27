@@ -13,6 +13,7 @@ import {
   mergeTools,
   pendingBlocks,
   groupSessions,
+  hydrateProducedArtifacts,
   newAggregateId,
   newRequestId,
   progressBlocks,
@@ -376,11 +377,12 @@ export const useChatStore = create<ChatState>((set, get) => {
       set({ loadingSessionId: sessionId });
       try {
         const { items } = await listRequests({ aggregateId: sessionId, limit: 100 });
-        const session = sessionFromRequests(sessionId, items);
+        const hydrated = await hydrateProducedArtifacts(items, async (id) => (await getRequest(id)).request);
+        const session = sessionFromRequests(sessionId, hydrated);
         if (session) {
           set((state) => ({ sessions: upsertSession(state.sessions, session) }));
           // 还没结束的请求：续订 SSE，刷新页面也能接着看
-          for (const item of items) {
+          for (const item of hydrated) {
             if (isTerminalStatus(item.status)) continue;
             set({ streamingSessionId: sessionId });
             void followRequest(sessionId, `a-${item.id}`, item.id, new AbortController().signal);

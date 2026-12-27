@@ -163,6 +163,25 @@ export function velaKeyJson<T>(
   return velaJson<T>(ctx, { ...options, authMode: 'key' });
 }
 
+/**
+ * Stream a control-plane-origin-relative artifact download to the browser.
+ * The presigned URL stays server-side; the browser only sees the Studio route.
+ */
+export async function relayVelaDownload(ctx: VelaContext, res: ServerResponse, path: string): Promise<void> {
+  const controller = new AbortController();
+  res.on('close', () => controller.abort());
+  const upstream = await ctx.fetchImpl(`${ctx.base}${path}`, {
+    method: 'GET', redirect: 'manual',
+    headers: { accept: 'application/octet-stream, */*', 'accept-encoding': 'identity' },
+    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]),
+  });
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel();
+    throw new HttpError(502, 'artifact download redirect rejected');
+  }
+  await relayUpstream(res, upstream);
+}
+
 function proxyBodyLimit(ctx: VelaContext): number {
   if (ctx.maxProxyBytes !== undefined && Number.isFinite(ctx.maxProxyBytes) && ctx.maxProxyBytes > 0) {
     return ctx.maxProxyBytes;
