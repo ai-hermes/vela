@@ -215,7 +215,10 @@ class ActorLifecycleTests(EnvelopeTestBase):
         self.assertEqual(self.request("GET", "/capabilities").status, 200)
         self.assertEqual(self.request("GET", "/submissions/1/tools").status, 503)
         self.assertEqual(self.submit("before-activation").status, 503)
-        self.assertEqual(self.request("POST", "/prepare-sleep").status, 503)
+        with mock.patch.object(self.adapter, "prepare_sleep") as prepare_sleep:
+            response = self.request("POST", "/prepare-sleep", body={})
+            self.assertEqual((response.status, response.json()), (200, {"state": "dormant"}))
+            prepare_sleep.assert_not_called()
         self.assertEqual(self.adapter.health().state, "closed")
 
     def test_first_probe_and_sleep_wake(self) -> None:

@@ -600,8 +600,10 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             _send_json(handler, 202, admission.to_dict())
             return
         if method == "POST" and path == "/prepare-sleep":
-            runtime._require_activated()
             _discard_body(handler)
+            if runtime._actor_mode and not runtime._activated:
+                _send_json(handler, 200, runtime._health())
+                return
             adapter.prepare_sleep()
             _send_json(handler, 200, adapter.health().to_dict())
             return
