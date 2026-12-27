@@ -125,28 +125,52 @@ test('request history keeps produced artifacts on the assistant turn', () => {
   assert.ok(assistant.blocks.some((block) => block.type === 'artifacts'));
 });
 
-test('history hydration fetches only artifact candidates with bounded concurrency', async () => {
+test('artifact states use Chinese labels', () => {
+  for (const [state, label] of Object.entries({
+    pending: '待上传',
+    uploaded: '已上传',
+    expired: '已过期',
+    deleting: '删除中',
+    deleted: '已删除',
+    unknown: '未知状态',
+  })) {
+    const item = { ...producedArtifact, artifact: { ...producedArtifact.artifact, state } };
+    assert.equal(artifactStateLabel(item), label);
+  }
+});
+
+test('history hydration fetches missing terminal details with bounded concurrency', async () => {
   let active = 0;
   let maxActive = 0;
   const fetched: string[] = [];
-  const hint = { result: { artifacts: [{ uri: 'vela-runtime-artifact:art-1' }] } };
-  const items = ['r-1', 'r-2', 'r-3', 'r-4'].map((id) => baseRequest({ id, ...hint })).concat([
+  const items = ['r-1', 'r-2', 'r-3', 'r-4'].map((id) => baseRequest({ id })).concat([
     baseRequest({ id: 'r-5', status: 'admitted' }),
     baseRequest({ id: 'r-6', producedArtifacts: [producedArtifact] }),
-    baseRequest({ id: 'r-7' }),
+    baseRequest({ id: 'r-7', status: 'failed', result: { diagnostics: true } }),
+    baseRequest({ id: 'r-8', producedArtifacts: [] }),
   ]);
   const hydrated = await hydrateProducedArtifacts(items, async (id) => {
     fetched.push(id);
-    active += 1; maxActive = Math.max(maxActive, active);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
     await new Promise((resolve) => setTimeout(resolve, 5));
     active -= 1;
+    if (id === 'r-2') throw new Error('detail unavailable');
+    if (id === 'r-3') return baseRequest({ id });
     return baseRequest({ id, producedArtifacts: [producedArtifact] });
   });
   assert.equal(maxActive, 4);
-  assert.deepEqual(fetched.sort(), ['r-1', 'r-2', 'r-3', 'r-4']);
-  assert.equal(hydrated.filter((item) => item.producedArtifacts?.length).length, 5);
-  assert.equal(hydrated[4].producedArtifacts, undefined);
-  assert.equal(hydrated[6].producedArtifacts, undefined);
+  assert.deepEqual(fetched.sort(), ['r-1', 'r-2', 'r-3', 'r-4', 'r-7']);
+  assert.deepEqual(hydrated, [
+    { ...items[0], producedArtifacts: [producedArtifact] },
+    items[1],
+    { ...items[2], producedArtifacts: [] },
+    { ...items[3], producedArtifacts: [producedArtifact] },
+    items[4],
+    items[5],
+    { ...items[6], producedArtifacts: [producedArtifact] },
+    items[7],
+  ]);
 });
 
 test('completed without answer yields an empty-state notice', () => {

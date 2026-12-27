@@ -54,7 +54,15 @@ export function isArtifactDownloadable(item: ProducedArtifact, now = Date.now())
 }
 
 export function artifactStateLabel(item: ProducedArtifact, now = Date.now()): string {
-  return artifactExpired(item, now) ? '已过期' : item.artifact.state;
+  if (artifactExpired(item, now)) return '已过期';
+  switch (item.artifact.state) {
+    case 'pending': return '待上传';
+    case 'uploaded': return '已上传';
+    case 'expired': return '已过期';
+    case 'deleting': return '删除中';
+    case 'deleted': return '已删除';
+    default: return '未知状态';
+  }
 }
 
 export function formatArtifactSize(size: number | undefined): string {
@@ -220,10 +228,7 @@ export function isTerminal(request: VelaRequest): boolean {
   return request.status === 'completed' || request.status === 'failed';
 }
 
-/**
- * Request lists omit producedArtifacts but keep the runtime `result.artifacts` refs.
- * Only terminal turns with those refs can have imports, so hydrate just those.
- */
+/** Read missing artifact metadata from terminal request details with bounded concurrency. */
 export async function hydrateProducedArtifacts(
   items: VelaRequest[], fetchDetail: (id: string) => Promise<VelaRequest>, concurrency = 4,
 ): Promise<VelaRequest[]> {
@@ -233,8 +238,7 @@ export async function hydrateProducedArtifacts(
     while (cursor < items.length) {
       const index = cursor++;
       const item = items[index];
-      const refs = (item.result as { artifacts?: unknown } | undefined)?.artifacts;
-      if (item.producedArtifacts !== undefined || !isTerminal(item) || !Array.isArray(refs) || refs.length === 0) continue;
+      if (item.producedArtifacts !== undefined || !isTerminal(item)) continue;
       try {
         const detail = await fetchDetail(item.id);
         hydrated[index] = { ...item, producedArtifacts: detail.producedArtifacts ?? [] };
