@@ -616,7 +616,9 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   （`done` / `error` / `unanswered`，按 adapter 的既有状态集合）起保留 7 天；
   `VELA_ARTIFACT_RETENTION_DAYS` 可配置非负整数天，`0` 禁用。不从发布时间、文件 mtime 或 admission
   时间起算；仍可恢复或等待输入的 submission 与未到期 submission 不清理。OpenAI Agents 在
-  `VELA_DURABLE_PENDING` 关闭时，永久降级为 `interrupted` 且没有 live run 的 submission 从降级时起算。
+  `VELA_DURABLE_PENDING` 关闭时，没有 live run 的 `interrupted` submission 视为已结束，
+  从记录的 `updatedAt` 起算。启用 durable 模式后，仍为 `interrupted` 的旧记录也会保留，
+  直到进入 `done`、`error` 或 `unanswered`。
   清理完全在 runtime 本地执行，不请求控制面。
 - 启动/重新打开并恢复后异步扫描，运行中每小时扫描一次，休眠或关闭时停止；到期不保证即时删除。清理幂等且尽力执行，
   失败记录日志、后续扫描或重启重试；部分删除不改变元数据，已经打开的下载不强制中止。

@@ -807,10 +807,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const record = await session.findBySubmissionId(submissionId);
           if (!record || signal.aborted) return;
           const run = live.get(submissionId);
-          const legacyDegraded = !durablePendingActive() && record.status === "interrupted"
-            && (!run || run.ended)
-            && (record.error === WAKE_NO_STATE_REASON || record.error?.startsWith(WAKE_RESTORE_FAILED_PREFIX));
-          const status = legacyDegraded ? "unanswered" : record.status;
+          const legacyInterrupted = !durablePendingActive() && record.status === "interrupted"
+            && (!run || run.ended);
+          const status = legacyInterrupted ? "unanswered" : record.status;
           if (artifactExpired(status, record.updatedAt, at, retentionDays)) {
             await removeArtifactFiles(files, session, submissionId, signal);
             if (!signal.aborted) await files.pruneEmptySubmissionDir(submissionId);

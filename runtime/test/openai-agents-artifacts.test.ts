@@ -14,7 +14,7 @@ import type { CapturedToolCall } from "../src/adapters/openai-agents/types.js";
 import type { ToolCallRecord } from "../src/protocol.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
-test("OpenAI startup retention removes expired terminal bytes only, or is disabled", async () => {
+test("OpenAI startup retention expires terminal and legacy interrupted bytes, or is disabled", async () => {
   const root = await mkdtemp(join(tmpdir(), "vela-oa-retention-"));
   const mock = await createMockModelServer(() => ({ text: "unused" }));
   try {
@@ -55,7 +55,7 @@ test("OpenAI startup retention removes expired terminal bytes only, or is disabl
         if (index === 1) await writeFile(join(artifacts.root, String(id), "unpublished"), "keep");
       }
       const adapter = createOpenAIHarnessAdapter({ baseURL: mock.url, apiKey: "k", model: "m",
-        api: "chat_completions", workspaceRoot, stateRoot,
+        api: "chat_completions", workspaceRoot, stateRoot, durablePending: false,
         env: { VELA_ARTIFACT_DIR: artifacts.root, VELA_ARTIFACT_RETENTION_DAYS: days } });
       try {
         await adapter.open();
@@ -66,7 +66,7 @@ test("OpenAI startup retention removes expired terminal bytes only, or is disabl
         }
         for (const [index] of cases.entries()) {
           const id = index + 1, content = await artifacts.open(`${id}/art_test`);
-          const expired = days === "7" && (index < 3 || index === 6);
+          const expired = days === "7" && (index < 3 || cases[index] === "interrupted");
           assert.equal(content === undefined, expired);
           content?.stream.destroy();
           assert.equal((await session.readArtifacts(id)).length, 1);
@@ -86,10 +86,12 @@ test("OpenAI startup retention removes expired terminal bytes only, or is disabl
           assert.equal(history.tools.length, 1);
         }
         assert.equal(await adapter.artifactContent(1, "art_test") === undefined, days === "7");
-        const degraded = await adapter.artifactContent(7, "art_test");
-        assert.equal(degraded === undefined, days === "7");
-        degraded?.stream.destroy();
-        assert.equal((await adapter.status(7)).status, "interrupted");
+        for (const id of [5, 7]) {
+          const interrupted = await adapter.artifactContent(id, "art_test");
+          assert.equal(interrupted === undefined, days === "7");
+          interrupted?.stream.destroy();
+          assert.equal((await adapter.status(id)).status, "interrupted");
+        }
         assert.equal((await adapter.submit("req-1", "test")).submissionId, 1);
         await adapter.close();
         await adapter.open();
