@@ -52,7 +52,8 @@ runtime image and ActorTemplate environment, not by the tenant API.
 
 See [`runtime/README.md`](../runtime/README.md) for the runtime environment
 variables and [`runtime-adapter-openai-agents.md`](runtime-adapter-openai-agents.md) /
-[`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md) for adapters.
+[`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md) for adapters. To run your own agent, see
+[`custom-runtimes.md`](custom-runtimes.md).
 
 Create an Actor from a template and configure its egress policy **before** its
 first resume. The `pi-durable` example below needs PostgreSQL during wakeup and

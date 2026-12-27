@@ -39,7 +39,7 @@ Agent 的行为（模型、工具、系统行为）由 Actor 的 runtime 镜像�
 | `openai-agents` | 模板环境变量 | 你自己的模块（`VELA_OPENAI_ADAPTER_MODULE`） | 自定义 TypeScript Agent |
 | 自定义（如通过 [`sdk/python`](../sdk/python/README.md) 接入 LangGraph） | 你的代码 | 你的代码 | 已有 Python Agent，或需要最大自由度 |
 
-runtime 环境变量见 [`runtime/README.md`](../runtime/README.md)，各 adapter 见 [`runtime-adapter-openai-agents.md`](runtime-adapter-openai-agents.md) 和 [`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md)。
+runtime 环境变量见 [`runtime/README.md`](../runtime/README.md)，各 adapter 见 [`runtime-adapter-openai-agents.md`](runtime-adapter-openai-agents.md) 和 [`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md)。接入自己的 Agent 见 [`custom-runtimes.md`](custom-runtimes.md)。
 
 从模板创建 Actor。每个 Actor 都需要单独的 egress policy（放行 PG 和模型网关），而且必须在**第一次 resume 之前**创建。否则 wakeup probe（`/readyz`）会一直返回 503，Actor 最终进入 `ACTOR_STATE_CRASHED`。
 
