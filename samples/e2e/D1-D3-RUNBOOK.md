@@ -14,7 +14,7 @@ artifacts against a dedicated lab tenant. The contracts are
 | `quota-ledger` | Admin and tenant agree on today's UTC ledger. Its delta equals positive runtime `usage[]`, and the daily limit returns `429` with `Retry-After` within two seconds of the request's UTC-midnight countdown. |
 | `snapshot` | An admitted request waiting for a webhook event serves fresh suspend history. An older snapshot returns `503`. Both reads preserve the Substrate Actor phase, pod assignment and assignment generation. After event delivery, the terminal snapshot still contains the bash marker. |
 | `callback-receiver` | An HTTPS receiver verifies signatures and the registered endpoint passes the admin `/test` probe. |
-| `artifacts-pi` / `artifacts-openai` / `artifacts-langgraph` | One artifact appears in `producedArtifacts` and is queryable by source and request ID. Download size, SHA-256, `Content-Type`, and the run-specific file marker match. LangGraph requires the manual fixture below. |
+| `artifacts-pi` / `artifacts-openai` / `artifacts-langgraph` | One artifact appears in `producedArtifacts` and is queryable by source and request ID. Download size, SHA-256, `Content-Type`, and the run-specific file marker match. |
 | `callback-sse` | The delivered completion callback and terminal SSE frame carry the same produced artifact ref. |
 | `artifact-child` | The parent `call_agent` result contains the child's artifact ref, and the parent's `producedArtifacts` is empty. |
 
@@ -44,8 +44,7 @@ artifacts against a dedicated lab tenant. The contracts are
   registration to free workers. Once registered, they can stay suspended for
   later runs. Retained Agents use an existing `worker` alias revision when it
   already points at the fixture child.
-- Dedicated Actor templates and the shared artifact Actor need the lab's
-  baseline PostgreSQL and model gateway egress rules, as listed in
+- Dedicated pi and OpenAI fixtures use the lab's baseline egress rules, as listed in
   [`egress-policy.json`](../../runtime/deploy/substrate/egress-policy.json).
   Inspect the parsed policy with `kubectl-ate get egress-policy`; an absent
   policy can still give exit 0. The runner retires dedicated bindings after each step. Allow room for
@@ -53,21 +52,33 @@ artifacts against a dedicated lab tenant. The contracts are
   baseline Actor. Each dedicated Agent also needs room for one binding under
   its configured aggregate cap.
 
-## Manual LangGraph fixture
+## Stock LangGraph fixture
 
-`artifacts-langgraph` reports `MANUAL` by default. An otherwise successful
-default run prints `D3 partially verified` and records the same coverage in
-the evidence JSON. On `vela-01`, use the
-existing lab checkout at `/root/workspace/vela-e2-268e071`. Its
-`sdk/python/.lab-substrate/langgraph_substrate.py` launcher wraps
-`vela_langgraph_adapter` with the Substrate identity from the mounted system
-information. The lab's `d1-d3-langgraph-268e071` template and its artifact
-clone `d1-d3-langgraph-artifacts-268e071` were built for that launcher. The
-artifact clone uses writable `VELA_ARTIFACT_DIR=/var/lib/vela-state/.vela-artifacts`.
-The shared probe `e2e-probe-langgraph-artifacts` must be running for the duration
-of the check and have the baseline egress policy. Enable this check with
-`LANGGRAPH_LAB=1`. Stock `sdk/python/examples/langgraph_server.py` registration
-is tracked in [issue #159](https://github.com/ai-hermes/vela/issues/159).
+The default run requires `artifacts-langgraph`. Use the
+[stock image and ActorTemplate instructions](../../sdk/python/deploy/substrate/README.md)
+to create a running shared probe with model-only egress and the cluster
+profile's runtime credential. The runner uses `e2e-probe-langgraph-stock`
+as both Actor and Agent name. Set `LANGGRAPH_ARTIFACT_ACTOR_NAME` to use a
+different probe. Keep the probe running through the artifact download.
+
+For evidence of a fresh registration, use a new probe name. The runner
+registers it with `harnessAdapter: "langgraph"` and records `201` under
+`evidence.langgraph_registration`. It records `reused` for an existing
+Agent with a matching binding.
+
+```sh
+LANGGRAPH_ARTIFACT_ACTOR_NAME="$ACTOR_NAME" RUNTIME_COMMIT="$REVISION" \
+  RUNTIME_EXPECTED_DIGESTS="$(jq -cn --arg digest "$LANGGRAPH_DIGEST" '{langgraph:$digest}')" \
+  samples/e2e/run-d1-d3-e2e.sh --apply --steps artifacts-langgraph \
+  --evidence-file /tmp/langgraph-evidence.json
+```
+
+The single step requires the shared Actor, a control plane with configured
+artifact storage, and tenant credentials. It uses the same artifact
+assertions as the full run. To tear down a one-off probe, use the captured
+artifact ID to delete the tenant artifact, disable the fresh Agent through
+the admin API, and delete the probe's Actor, egress policy, and template.
+The registration and request history remain in the test tenant.
 
 ## Run and restore
 
@@ -92,7 +103,7 @@ is tracked in [issue #159](https://github.com/ai-hermes/vela/issues/159).
 
    ```sh
    samples/e2e/run-d1-d3-e2e.sh --self-test
-   export RUNTIME_COMMIT=268e071 SNAPSHOT_DB_DEPLOYMENT=postgres LANGGRAPH_LAB=1
+   export RUNTIME_COMMIT="$REVISION" SNAPSHOT_DB_DEPLOYMENT=postgres
    export CALLBACK_TLS_CERT=/root/workspace/vela-e2-268e071/.lab-callback/tls.crt
    export CALLBACK_TLS_KEY=/root/workspace/vela-e2-268e071/.lab-callback/tls.key
    samples/e2e/run-d1-d3-e2e.sh --apply --evidence-file /tmp/d1-d3-evidence.json
@@ -146,8 +157,8 @@ Review it before sharing. Use `--dry-run` to print the plan without mutations.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | All required checks passed and cleanup succeeded. A default full run without `LANGGRAPH_LAB=1` reports `D3 partially verified` and marks LangGraph `MANUAL`. |
+| 0 | All selected checks passed and cleanup succeeded. |
 | 1 | A hard assertion or cleanup failed. Cleanup failures retain private recovery state and print its path. |
 | 2 | Required invocation settings are missing or invalid. |
-| 4 | A selected required check was `MANUAL` or skipped, or the explicitly selected LangGraph check lacked its manual fixture. |
+| 4 | A selected required check was `MANUAL` or skipped. |
 | 5 | No checks ran. |

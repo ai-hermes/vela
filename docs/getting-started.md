@@ -47,15 +47,17 @@ runtime image and ActorTemplate environment, not by the tenant API.
 | --- | --- | --- | --- |
 | `pi-durable` (default) | `VELA_MODEL_PROVIDER` / `VELA_MODEL_ID` | Built-in coding tool set (bash, file tools, ...); tools named in `VELA_APPROVAL_TOOLS` require approval | General coding / execution agents |
 | `openai-agents` | Template environment | Your module (`VELA_OPENAI_ADAPTER_MODULE`) | Custom TypeScript agents |
+| [`langgraph`](../sdk/python/deploy/substrate/README.md) | `VELA_LLM_BASE_URL` / `VELA_LLM_MODEL` | Built-in shell, file, and artifact tools | Stock Python example on Substrate |
 | Custom (e.g. LangGraph via [`sdk/python`](../sdk/python/README.md)) | Your code | Your code | Existing Python agents, maximum control |
 
 See [`runtime/README.md`](../runtime/README.md) for the runtime environment
 variables and [`runtime-adapter-openai-agents.md`](runtime-adapter-openai-agents.md) /
 [`runtime-adapter-langgraph.md`](runtime-adapter-langgraph.md) for adapters.
 
-Create an Actor from a template. Each Actor needs its own egress policy (PG and
-the model gateway) **before** its first resume; without it the wakeup probe
-(`/readyz`) returns 503 and the Actor ends up `ACTOR_STATE_CRASHED`.
+Create an Actor from a template and configure its egress policy **before** its
+first resume. The `pi-durable` example below needs PostgreSQL during wakeup and
+model gateway access to run requests. The stock LangGraph template needs only
+[model egress](../sdk/python/deploy/substrate/README.md#start-a-pre-provisioned-actor).
 
 ```sh
 ATE="kubectl-ate --context <ctx> --token-file <token>"
