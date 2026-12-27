@@ -21,7 +21,7 @@ artifacts against a dedicated lab tenant. The contracts are
 ## Lab prerequisites
 
 - Bash ≥ 4, `kubectl`, `kubectl-ate`, `jq`, `curl`, `openssl`, and Python 3.
-  Set `RUNTIME_COMMIT` to the revision deployed on the lab. The run takes place
+  Set `RUNTIME_COMMIT` to the revision you expect to be deployed. The run takes place
   against `kind-substrate`, cluster profile `d1-d3-lab`, and tenant `vela-e2e`
   by default. Use a dedicated test tenant and serialize `--apply` runs for it
   and for the named callback receiver.
@@ -55,7 +55,9 @@ artifacts against a dedicated lab tenant. The contracts are
 
 ## Manual LangGraph fixture
 
-`artifacts-langgraph` reports `MANUAL` by default. On `vela-01`, use the
+`artifacts-langgraph` reports `MANUAL` by default. An otherwise successful
+default run prints `D3 partially verified` and records the same coverage in
+the evidence JSON. On `vela-01`, use the
 existing lab checkout at `/root/workspace/vela-e2-268e071`. Its
 `sdk/python/.lab-substrate/langgraph_substrate.py` launcher wraps
 `vela_langgraph_adapter` with the Substrate identity from the mounted system
@@ -120,11 +122,31 @@ is tracked in [issue #159](https://github.com/ai-hermes/vela/issues/159).
 
 The evidence JSON contains assertion results, request IDs, retry times, ledger
 measurements and Actor state, plus the runner exit code and cleanup result.
+Runner cleanup covers the fixtures described in step 3. Capture WorkerPool,
+probe and control-plane restoration checks separately with their own provenance.
+
+For each completed artifact probe, the runner attempts to read the digest-pinned
+image from the actual probe Actor's referenced Substrate ActorTemplate. The
+`runtimeImages` entries identify the request and label their source as
+`actor-template`. A pin is configuration evidence. Substrate's Actor status
+exposes the hosting Worker assignment and does not attest the guest container's
+loaded digest. A Kubernetes Worker pod image would identify the Worker itself.
+
+To compare a pin with `expectedRuntimeRevision`, optionally set
+`RUNTIME_EXPECTED_DIGESTS` to a JSON object whose keys are harness names
+(`pi-durable`, `openai-agents`, `langgraph`) and whose values are `sha256:…`
+digests from trusted build records for that revision. Supply the matching OCI
+descriptor digest (index or manifest). A confirmed mismatch fails the artifact
+step. If a pin or independent expected digest is unavailable, the runner warns
+that the revision is unverified and records the reason. Automatic verification
+of lab-built images would require a trusted revision-to-digest record for each
+lab build and a way to observe the digest loaded by the Actor.
+
 Review it before sharing. Use `--dry-run` to print the plan without mutations.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | All required checks passed and cleanup succeeded. The default full run reports LangGraph separately as `MANUAL` unless `LANGGRAPH_LAB=1`. |
+| 0 | All required checks passed and cleanup succeeded. A default full run without `LANGGRAPH_LAB=1` reports `D3 partially verified` and marks LangGraph `MANUAL`. |
 | 1 | A hard assertion or cleanup failed. Cleanup failures retain private recovery state and print its path. |
 | 2 | Required invocation settings are missing or invalid. |
 | 4 | A selected required check was `MANUAL` or skipped, or the explicitly selected LangGraph check lacked its manual fixture. |

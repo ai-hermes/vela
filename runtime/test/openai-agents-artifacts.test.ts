@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore } from "../src/artifact-store.js";
@@ -141,10 +142,88 @@ test("OpenAI retains one hourly sweep across open and stops it on sleep or close
   }
 });
 
+test("OpenAI startup retention preserves the oldest interrupted artifact with a waiting checkpoint", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-retention-waiting-"));
+  const mock = await createMockModelServer(({ index }) => {
+    if (index === 1 || index === 3) {
+      return { toolCalls: [{ id: `publish_${index}`, name: "publish_artifact", arguments: { path: "report.txt" } }] };
+    }
+    if (index === 2) {
+      return { toolCalls: [{ id: "wait_1", name: "call_agent", arguments: { agent: "worker", prompt: "work" } }] };
+    }
+    return { text: index === 4 ? "terminal" : "resumed" };
+  });
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const artifacts = new ArtifactStore(join(root, "private"));
+  let now = Date.now();
+  const options = {
+    baseURL: mock.url, apiKey: "k", model: "m", api: "chat_completions" as const,
+    workspaceRoot, stateRoot, durablePending: true, now: () => now,
+    env: { VELA_ARTIFACT_DIR: artifacts.root, VELA_ARTIFACT_RETENTION_DAYS: "7" },
+  };
+  const first = createOpenAIHarnessAdapter(options);
+  const reopened = createOpenAIHarnessAdapter(options);
+  try {
+    for (const conversation of ["default", "terminal"]) {
+      const cwd = join(workspaceRoot, conversation);
+      await mkdir(cwd, { recursive: true });
+      await writeFile(join(cwd, "report.txt"), conversation);
+    }
+    await first.open();
+    const { submissionId: waitingId } = await first.submit("waiting", "Publish, then wait for the child");
+    let waiting = await first.status(waitingId);
+    const waitingDeadline = Date.now() + 15000;
+    while (!waiting.pendingInputs?.length && Date.now() < waitingDeadline) {
+      await delay(25);
+      waiting = await first.status(waitingId);
+    }
+    assert.equal(waiting.status, "interrupted");
+    assert.equal(waiting.pendingInputs?.length, 1);
+    assert.equal(waiting.artifacts?.length, 1);
+    const session = new FileSessionStore(workspaceRoot, stateRoot, "default");
+    const checkpoint = await session.readCheckpoint(waitingId);
+    assert.equal(checkpoint?.phase, "waiting");
+    assert.ok(checkpoint?.runState);
+
+    const { submissionId: terminalId } = await first.submit("terminal", "Publish and finish", "terminal");
+    assert.equal((await waitForDone(first, terminalId)).artifacts?.length, 1);
+    await first.close();
+    assert.deepEqual(await artifacts.submissionIds(), [waitingId, terminalId]);
+    now += 8 * 86400000;
+    await reopened.open();
+
+    // The startup scan visits ascending submission IDs. The later terminal
+    // directory disappearing establishes that it already swept the waiting run.
+    const sweepDeadline = Date.now() + 5000;
+    while ((await artifacts.submissionIds()).includes(terminalId) && Date.now() < sweepDeadline) await delay(10);
+    assert.deepEqual(await artifacts.submissionIds(), [waitingId]);
+    const recovered = await reopened.status(waitingId);
+    assert.equal(recovered.status, "interrupted");
+    assert.deepEqual(recovered.pendingInputs, waiting.pendingInputs);
+    assert.deepEqual(recovered.artifacts, waiting.artifacts);
+    assert.deepEqual(await session.readCheckpoint(waitingId), checkpoint);
+    const content = await reopened.artifactContent(waitingId, waiting.artifacts![0]!.uri.split(":")[1]!);
+    assert.ok(content);
+    assert.equal(await text(content.stream), "default");
+
+    await reopened.input(waitingId, {
+      kind: "result", target: waiting.pendingInputs![0]!.id,
+      idempotencyKey: "retention-resume", payload: { output: "child finished" },
+    });
+    assert.equal((await waitForDone(reopened, waitingId)).answer, "resumed");
+  } finally {
+    await first.close();
+    await reopened.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function waitForDone(adapter: ReturnType<typeof createOpenAIHarnessAdapter>, id: number) {
   const deadline = Date.now() + 15000;
   let record = await adapter.status(id);
-  while (record.status === "running" && Date.now() < deadline) {
+  while ((record.status === "running" || record.status === "interrupted") && Date.now() < deadline) {
     await delay(25);
     record = await adapter.status(id);
   }
