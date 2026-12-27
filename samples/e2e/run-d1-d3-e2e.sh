@@ -4,9 +4,14 @@
 #
 # Safety: no cluster mutation without --apply. --dry-run prints the plan;
 # --self-test runs offline checks only. Quota overrides, the callback endpoint
-# and the callback receiver are removed on exit. The e2e tenant and its Agents
+# and the callback receiver are restored or removed on exit. The e2e tenant and its Agents
 # are fixed-name fixtures and are intentionally retained for repeat runs.
 set -euo pipefail
+
+if ((BASH_VERSINFO[0] < 4)); then
+  printf 'Bash 4 or later is required.\n' >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RECEIVER_PY="$SCRIPT_DIR/callback-receiver/receiver.py"
@@ -27,16 +32,17 @@ OPENAI_ACTOR_NAME="${OPENAI_ACTOR_NAME:-e2e-probe-openai}"
 LANGGRAPH_ARTIFACT_ACTOR_NAME="${LANGGRAPH_ARTIFACT_ACTOR_NAME:-e2e-probe-langgraph-artifacts}"
 CALLBACK_HOST="${CALLBACK_HOST:-callback-receiver.vela-runtime.svc.cluster.local}"
 CALLBACK_URL="https://$CALLBACK_HOST/callbacks"
-CALLBACK_TLS_CERT="${CALLBACK_TLS_CERT:-/root/workspace/vela-e2-268e071/.lab-callback/tls.crt}"
-CALLBACK_TLS_KEY="${CALLBACK_TLS_KEY:-/root/workspace/vela-e2-268e071/.lab-callback/tls.key}"
+CALLBACK_TLS_CERT="${CALLBACK_TLS_CERT:-}"
+CALLBACK_TLS_KEY="${CALLBACK_TLS_KEY:-}"
 CALLBACK_IMAGE="${CALLBACK_IMAGE:-python:3.12-alpine}"
-RUN_ID="${RUN_ID:-$(date +%s)}"
+RUN_ID="$(date -u +%Y%m%d-%H%M%S)-$(openssl rand -hex 4)"
 TIMEOUT="${E2E_TIMEOUT:-300}"
 KEEP_FIXTURES="${KEEP_FIXTURES:-0}"
 EVIDENCE_FILE="${EVIDENCE_FILE:-}"
-STATE_FILE="${STATE_FILE:-/tmp/vela-e2e-state-${TENANT_ID}.log}"
-RUNTIME_COMMIT="${RUNTIME_COMMIT:-268e071}"
-LANGGRAPH_LAUNCHER="${LANGGRAPH_LAUNCHER:-lab-only identity launcher wrapping sdk/python/vela_langgraph_adapter; stock examples/langgraph_server.py lacks Substrate identity}"
+RUNTIME_COMMIT="${RUNTIME_COMMIT:-}"
+LANGGRAPH_LAB="${LANGGRAPH_LAB:-0}"
+SNAPSHOT_DB_DEPLOYMENT="${SNAPSHOT_DB_DEPLOYMENT:-}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vela-d1-d3-$RUN_ID.XXXXXXXX")"
 
 APPLY=0
 SELF_TEST=0
@@ -45,9 +51,10 @@ SKIP_STEPS=""
 declare -a STEP_NAMES=()
 declare -A STEP_RESULTS=()
 SUMMARY_OK=1
-EVIDENCE_LOG="$(mktemp)"
-STATE_LOG="$STATE_FILE"
-touch "$STATE_LOG"
+REPORT_READY=0
+EVIDENCE_LOG="$WORK_DIR/evidence"
+STATE_LOG="$WORK_DIR/state"
+touch "$EVIDENCE_LOG" "$STATE_LOG" "$WORK_DIR/aggregates" "$WORK_DIR/requests" "$WORK_DIR/callback-resources"
 HTTP_CODE=""
 HTTP_BODY=""
 HTTP_RETRY_AFTER=""
@@ -81,6 +88,8 @@ Usage: samples/e2e/run-d1-d3-e2e.sh [--apply] [--dry-run] [--self-test]
        [--steps csv|all] [--skip csv] [--base-url URL] [--tenant ID]
        [--context KUBE_CONTEXT] [--evidence-file FILE] [--keep-fixtures]
 
+Apply requires RUNTIME_COMMIT. The snapshot step needs SNAPSHOT_DB_DEPLOYMENT.
+Set LANGGRAPH_LAB=1 to run the optional lab LangGraph fixture.
 Defaults: clusterId=d1-d3-lab, atespace=vela-runtime, tenant=vela-e2e.
 Actor probe names: PI_ACTOR_NAME, OPENAI_ACTOR_NAME, LANGGRAPH_ARTIFACT_ACTOR_NAME.
 Callback TLS: CALLBACK_TLS_CERT / CALLBACK_TLS_KEY (or pre-create Secret
@@ -155,8 +164,7 @@ issue_tenant_key() {
 }
 revoke_tenant_key() {
   [[ -n "$TENANT_KEY_ID" && -z "${TENANT_API_KEY:-}" ]] || return 0
-  admin DELETE "/admin/v1/tenants/$TENANT_ID/api-keys/$TENANT_KEY_ID" >/dev/null 2>&1 || \
-    warn "could not revoke tenant key $TENANT_KEY_ID"
+  admin DELETE "/admin/v1/tenants/$TENANT_ID/api-keys/$TENANT_KEY_ID" && expect_http 204 "revoke tenant key"
 }
 
 pick_free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
@@ -189,13 +197,18 @@ ensure_agent() {
   admin POST "/admin/v1/tenants/$TENANT_ID/agents" "$body" || return 1
   case "$HTTP_CODE" in
     201) jq -r '.agent.id' <<<"$HTTP_BODY"; return 0 ;;
-    409|503) return 4 ;;
+    503) return 4 ;;
     *) err "register $name: HTTP $HTTP_CODE $(printf '%s' "$HTTP_BODY" | head -c 200)"; return 1 ;;
   esac
 }
 
 ensure_alias() {
-  local parent="$1" child="$2" rev="e2e-alias-$RUN_ID" body
+  local parent="$1" child="$2" rev="e2e-worker-$2" body path="/admin/v1/tenants/$TENANT_ID/agents/$1/config-revisions"
+  admin GET "$path/active" || return 1
+  if [[ "$HTTP_CODE" == 200 ]] && jq -e --arg c "$child" '.revision.config.subagents == {worker:$c}' <<<"$HTTP_BODY" >/dev/null; then
+    return 0
+  fi
+  [[ "$HTTP_CODE" == 200 || "$HTTP_CODE" == 404 ]] || { err "lookup active alias revision: HTTP $HTTP_CODE"; return 1; }
   body="$(jq -cn --arg c "$child" --arg r "$rev" '{revisionId:$r,config:{subagents:{worker:$c}}}')"
   admin POST "/admin/v1/tenants/$TENANT_ID/agents/$parent/config-revisions" "$body" || return 1
   [[ "$HTTP_CODE" == "201" || "$HTTP_CODE" == "409" ]] || { err "create alias revision: HTTP $HTTP_CODE $HTTP_BODY"; return 1; }
@@ -214,19 +227,45 @@ wait_rpm_clear() {
   err "rpm window did not clear"
   return 1
 }
+set_quota() {
+  local path="/admin/v1/tenants/$TENANT_ID/quota" original changed first=0
+  if [[ ! -f "$WORK_DIR/quota" ]]; then
+    admin GET "$path" && expect_http 200 "read quota overrides" || return 1
+    original="$(python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["overrides"]))' <<<"$HTTP_BODY")" || return 1
+    changed="$(python3 -c 'import json, sys; before=json.load(sys.stdin); print(any(before[k] != v for k, v in json.loads(sys.argv[1]).items()))' \
+      "$1" <<<"$original")" || return 1
+    [[ "$changed" == True ]] || return 0
+    printf '%s\n' "$original" > "$WORK_DIR/quota" || return 1
+    first=1
+  fi
+  # Keep the original when a transport or server error leaves the outcome unknown.
+  admin PUT "$path" "$1" || return 1
+  if ((first)) && [[ "$HTTP_CODE" == 4?? ]]; then rm "$WORK_DIR/quota"; fi
+  expect_http 200 "set quota overrides"
+}
+
 restore_quota() {
-  admin PUT "/admin/v1/tenants/$TENANT_ID/quota" '{"maxConcurrent":null,"rpm":null,"dailyTokens":null}' >/dev/null 2>&1 || true
+  [[ -f "$WORK_DIR/quota" ]] || return 0
+  admin PUT "/admin/v1/tenants/$TENANT_ID/quota" "$(<"$WORK_DIR/quota")" && expect_http 200 "restore quota overrides" || return 1
+  python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["overrides"] != json.load(open(sys.argv[1])))' \
+    "$WORK_DIR/quota" <<<"$HTTP_BODY" || { err "restored quota overrides differ from the original"; return 1; }
+  rm "$WORK_DIR/quota"
 }
-suspend_aggregate() {
-  admin POST "/admin/v1/tenants/$TENANT_ID/agents/$1/aggregate-bindings/$2/suspend" >/dev/null 2>&1 || true
-}
+
+binding_path() { printf '/admin/v1/tenants/%s/agents/%s/aggregate-bindings' "$TENANT_ID" "$1"; }
 
 submit_request() {
   local agent="$1" agg="$2" prompt="$3" callback="${4:-}" rid="${5:-}"
   local body
   body="$(jq -cn --arg a "$agg" --arg p "$prompt" --arg c "$callback" --arg r "$rid" \
     '{aggregateId:$a,prompt:$p,callbackUrl:(if $c=="" then null else $c end),requestId:(if $r=="" then null else $r end)}')"
-  tenant POST "/v1/agents/$agent/requests" "$body"
+  if [[ "$agent" != "$(state_get artifact-langgraph_agent)" ]]; then
+    printf '%s %s\n' "$agent" "$agg" >> "$WORK_DIR/aggregates"
+  fi
+  tenant POST "/v1/agents/$agent/requests" "$body" || return 1
+  if [[ "$HTTP_CODE" == 202 ]]; then
+    jq -er '.request.id' <<<"$HTTP_BODY" >> "$WORK_DIR/requests" || return 1
+  fi
 }
 
 poll_request() {
@@ -250,6 +289,7 @@ request_tools() {
     else
       tenant GET "/v1/requests/$id/tools?limit=200&cursor=$(jq -rn --arg c "$cursor" '$c|@uri')" || return 1
     fi
+    expect_http 200 "request tools" || { rm -f "$tmp"; return 1; }
     page="$HTTP_BODY"
     jq -c '.tools[]?' <<<"$page" >> "$tmp"
     cursor="$(jq -r '.nextCursor // empty' <<<"$page")"
@@ -293,6 +333,7 @@ step_bootstrap() {
     "artifact-openai:openai-agents:dedicated:$OPENAI_ACTOR_NAME" \
     "artifact-langgraph-shared:langgraph:shared:$LANGGRAPH_ARTIFACT_ACTOR_NAME"; do
     IFS=: read -r name harness policy actor <<<"$spec"
+    [[ "$harness" != langgraph || "$LANGGRAPH_LAB" == 1 ]] || continue
     rc=0; id="$(ensure_agent "e2e-$name" "$harness" "$policy" "$actor")" || rc=$?
     if [[ "$rc" == "4" ]]; then
       detail "MANUAL: $harness probe Actor '$actor' unavailable; $name agent not registered"
@@ -305,7 +346,6 @@ step_bootstrap() {
   done
   [[ -n "$(state_get parent_agent)" && -n "$(state_get child_agent)" ]] \
     || { err "core agents missing"; return 1; }
-  state_set snapshot_agent "$(state_get parent_agent)"
   state_set artifact-pi_agent "$(state_get parent_agent)"
   state_set artifact-langgraph_agent "$(state_get artifact-langgraph-shared_agent)"
   ensure_alias "$(state_get parent_agent)" "$(state_get child_agent)" || return 1
@@ -313,26 +353,32 @@ step_bootstrap() {
 }
 
 step_quota_429() {
-  ((APPLY)) || { detail "dry-run: rpm=1, second submit must be 429 + Retry-After"; return 5; }
+  local agent agg="quota-$RUN_ID" id retry_after
+  local prompt='Use the bash tool to run exactly `sleep 20` once, then reply with exactly OK.'
+  agent="$(state_get parent_agent)"
   wait_rpm_clear || return 1
-  admin PUT "/admin/v1/tenants/$TENANT_ID/quota" '{"rpm":1}'; expect_http 200 "set rpm=1" || return 1
-  submit_request "$(state_get parent_agent)" "quota-$RUN_ID" "Reply with exactly OK." "" "quota-a-$RUN_ID" || return 1
-  expect_http 202 "first request" || { restore_quota; return 1; }
-  submit_request "$(state_get parent_agent)" "quota-$RUN_ID" "Reply with exactly OK." "" "quota-b-$RUN_ID" || return 1
-  if [[ "$HTTP_CODE" != "429" ]]; then
-    err "expected 429 for second request, got $HTTP_CODE: $HTTP_BODY"; restore_quota; return 1
-  fi
-  jq -e '.quota == "rpm"' <<<"$HTTP_BODY" >/dev/null || { err "429 body: $HTTP_BODY"; restore_quota; return 1; }
+  set_quota '{"maxConcurrent":1,"rpm":1}' || return 1
+  submit_request "$agent" "$agg" "$prompt" "" "quota-a-$RUN_ID" || return 1
+  expect_http 202 "first request" || return 1
+  id="$(jq -er '.request.id' <<<"$HTTP_BODY")" || return 1
+  submit_request "$agent" "$agg" "Reply with exactly OK." "" "quota-b-$RUN_ID" || return 1
+  expect_http 429 "concurrent quota" && jq -e '.quota == "concurrent"' <<<"$HTTP_BODY" >/dev/null \
+    && [[ "$HTTP_RETRY_AFTER" == 5 ]] || { err "expected concurrent quota and Retry-After 5"; return 1; }
+  record_evidence concurrent_retry_after "$HTTP_RETRY_AFTER"
+  set_quota '{"maxConcurrent":0}' || return 1
+  submit_request "$agent" "$agg" "Reply with exactly OK." "" "quota-b-$RUN_ID" || return 1
+  expect_http 429 "RPM quota" && jq -e '.quota == "rpm"' <<<"$HTTP_BODY" >/dev/null \
+    || { err "expected rpm quota"; return 1; }
   [[ "$HTTP_RETRY_AFTER" =~ ^[0-9]+$ ]] && ((HTTP_RETRY_AFTER >= 1 && HTTP_RETRY_AFTER <= 60)) \
-    || { err "Retry-After '$HTTP_RETRY_AFTER' outside 1..60"; restore_quota; return 1; }
-  local retry_after="$HTTP_RETRY_AFTER"
-  submit_request "$(state_get parent_agent)" "quota-$RUN_ID" "Reply with exactly OK." "" "quota-a-$RUN_ID" || return 1
-  expect_http 202 "idempotent replay under quota" || { restore_quota; return 1; }
-  jq -e '.created == false' <<<"$HTTP_BODY" >/dev/null || { err "replay created a new request"; restore_quota; return 1; }
-  record_evidence "quota_429_retry_after" "$retry_after"
-  restore_quota
-  suspend_aggregate "$(state_get parent_agent)" "quota-$RUN_ID"
-  pass "quota 429 + Retry-After + replay"
+    || { err "Retry-After '$HTTP_RETRY_AFTER' outside 1..60"; return 1; }
+  retry_after="$HTTP_RETRY_AFTER"
+  submit_request "$agent" "$agg" "$prompt" "" "quota-a-$RUN_ID" || return 1
+  expect_http 202 "idempotent replay under quota" || return 1
+  jq -e --arg id "$id" '.created == false and .request.id == $id' <<<"$HTTP_BODY" >/dev/null \
+    || { err "replay did not return the original request"; return 1; }
+  poll_request "$id" >/dev/null || return 1
+  record_evidence quota_429_retry_after "$retry_after"
+  pass "concurrent and RPM quota 429 + Retry-After + replay"
 }
 
 step_quota_child() {
@@ -343,39 +389,40 @@ step_quota_child() {
   warm="$(jq -r '.request.id' <<<"$HTTP_BODY")"
   poll_request "$warm" >/dev/null || return 1
   wait_rpm_clear || return 1
-  admin PUT "/admin/v1/tenants/$TENANT_ID/quota" '{"rpm":1}'; expect_http 200 "set rpm=1" || return 1
-  local parent prompt final tools
+  set_quota '{"rpm":1}' || return 1
+  local parent prompt tools
   parent="$(state_get parent_agent)"
   prompt='Call the tool call_agent exactly once with agent "worker" and prompt "Reply with the single word done.". After the tool returns, reply with only the tool result text. Do not call any other tool.'
-  submit_request "$parent" "$child_agg" "$prompt" "" "quota-child-$RUN_ID" || { restore_quota; return 1; }
-  expect_http 202 "parent request" || { restore_quota; return 1; }
+  submit_request "$parent" "$child_agg" "$prompt" "" "quota-child-$RUN_ID" || return 1
+  expect_http 202 "parent request" || return 1
   local id; id="$(jq -r '.request.id' <<<"$HTTP_BODY")"
-  final="$(poll_request "$id")" || { restore_quota; return 1; }
-  tools="$(request_tools "$id")" || { restore_quota; return 1; }
+  poll_request "$id" >/dev/null || return 1
+  tools="$(request_tools "$id")" || return 1
   jq -e '[.[] | select(.name == "call_agent" and .isError == true
-      and ((.output // []) | map(.text // "") | join(" ") | contains("quota_exceeded")))] | length > 0' \
+      and ((.output // []) | map(.text // "") | join(" ") | contains("quota_exceeded") and contains("tenant quota exceeded: rpm")))] | length > 0' \
     <<<"$tools" >/dev/null \
-    || { err "call_agent did not surface quota_exceeded; tools: $(printf '%s' "$tools" | head -c 300)"; restore_quota; return 1; }
-  tenant GET "/v1/requests?agentId=$(state_get child_agent)&limit=100" || { restore_quota; return 1; }
+    || { err "call_agent did not surface quota_exceeded; tools: $(printf '%s' "$tools" | head -c 300)"; return 1; }
+  tenant GET "/v1/requests?agentId=$(state_get child_agent)&limit=100" || return 1
   jq -e --arg p "$id" '[.items[]? | select(.parentRequestId == $p)] | length == 0' <<<"$HTTP_BODY" >/dev/null \
-    || { err "quota rejection still created a child request"; restore_quota; return 1; }
+    || { err "quota rejection still created a child request"; return 1; }
   record_evidence "quota_child_parent" "$id"
-  restore_quota
-  suspend_aggregate "$parent" "$child_agg"
-  suspend_aggregate "$(state_get child_agent)" "$child_agg"
+  record_evidence quota_child_dimension rpm
   pass "child quota_exceeded injected to parent"
 }
 
 step_quota_ledger() {
   ((APPLY)) || { detail "dry-run: ledger delta must equal reported usage"; return 5; }
-  local before after final expected used_before delta id
+  local before after final expected used_before delta id day start end retry lower upper view
+  day="$(date -u +%F)"
   admin GET "/admin/v1/tenants/$TENANT_ID/quota" || return 1
+  expect_http 200 "ledger baseline" || return 1
   before="$HTTP_BODY"; used_before="$(jq -r '.usage.dailyTokens' <<<"$before")"
   submit_request "$(state_get parent_agent)" "ledger-$RUN_ID" "Reply with exactly OK." "" "ledger-$RUN_ID" || return 1
   expect_http 202 "ledger request" || return 1
   id="$(jq -r '.request.id' <<<"$HTTP_BODY")"
   final="$(poll_request "$id")" || return 1
   expected="$(jq -r '[.request.result.usage[]? | ((.inputTokens // 0) + (.outputTokens // 0))] | add // 0' <<<"$final")"
+  ((expected > 0)) || { err "runtime reported no positive usage[]"; return 1; }
   local i
   for i in $(seq 1 20); do
     admin GET "/admin/v1/tenants/$TENANT_ID/quota" || return 1
@@ -384,58 +431,127 @@ step_quota_ledger() {
     sleep 1
   done
   delta=$(( $(jq -r '.usage.dailyTokens' <<<"$after") - used_before ))
-  (( delta > 0 )) || { err "token ledger did not increase (usage reported: $expected)"; return 1; }
-  if (( expected > 0 )); then
-    (( delta == expected )) || { err "ledger delta $delta != reported usage $expected"; return 1; }
-  else
-    warn "runtime reported no usage[]; verified increase only"
-  fi
-  [[ "$(jq -r '.usage.day' <<<"$before")" == "$(jq -r '.usage.day' <<<"$after")" ]] \
-    || { err "ledger day changed mid-run"; return 1; }
-  tenant GET /v1/quota; expect_http 200 "tenant quota" || return 1
-  [[ "$(jq -r '.usage.dailyTokens' <<<"$HTTP_BODY")" == "$(jq -r '.usage.dailyTokens' <<<"$after")" ]] \
+  ((delta == expected)) || { err "ledger delta $delta != reported usage $expected"; return 1; }
+  tenant GET /v1/quota && expect_http 200 "tenant quota" || return 1
+  for view in "$before" "$after" "$HTTP_BODY"; do
+    jq -e --arg day "$day" '.usage.day == $day' <<<"$view" >/dev/null \
+      || { err "ledger day does not equal UTC day $day"; return 1; }
+  done
+  [[ "$day" == "$(date -u +%F)" ]] || { err "UTC day changed during ledger test"; return 1; }
+  local total
+  total="$(jq -r '.usage.dailyTokens' <<<"$after")"
+  jq -e --argjson total "$total" '.usage.dailyTokens == $total' <<<"$HTTP_BODY" >/dev/null \
     || { err "tenant/admin ledger mismatch"; return 1; }
-  admin PUT "/admin/v1/tenants/$TENANT_ID/quota" "$(jq -cn --argjson n "$(jq -r '.usage.dailyTokens' <<<"$after")" '{dailyTokens:$n}')" || return 1
-  expect_http 200 "set dailyTokens" || return 1
+  set_quota "{\"dailyTokens\":$total}" || return 1
+  start="$(date -u +%s)"
   submit_request "$(state_get parent_agent)" "ledger-limit-$RUN_ID" "Reply with exactly OK." "" "ledger-limit-$RUN_ID" || return 1
-  [[ "$HTTP_CODE" == "429" && "$(jq -r '.quota' <<<"$HTTP_BODY")" == "daily_tokens" ]] \
-    || { err "daily_tokens not rejected: $HTTP_CODE $HTTP_BODY"; restore_quota; return 1; }
-  [[ "$HTTP_RETRY_AFTER" =~ ^[0-9]+$ ]] && ((HTTP_RETRY_AFTER >= 1 && HTTP_RETRY_AFTER <= 86400)) \
-    || { err "daily Retry-After '$HTTP_RETRY_AFTER' invalid"; restore_quota; return 1; }
-  record_evidence "token_ledger_delta" "$delta"
-  restore_quota
-  suspend_aggregate "$(state_get parent_agent)" "ledger-$RUN_ID"
+  end="$(date -u +%s)"
+  expect_http 429 "daily tokens quota" && jq -e '.quota == "daily_tokens"' <<<"$HTTP_BODY" >/dev/null \
+    || { err "expected daily_tokens quota"; return 1; }
+  retry="$HTTP_RETRY_AFTER"
+  lower=$((86400 - end % 86400 - 2))
+  upper=$((86400 - start % 86400 + 2))
+  [[ "$retry" =~ ^[0-9]+$ ]] && ((start / 86400 == end / 86400 && retry >= 1 && retry <= 86400 && retry >= lower && retry <= upper)) \
+    || { err "daily Retry-After '$retry' outside UTC-midnight bounds $lower..$upper"; return 1; }
+  record_evidence token_ledger_delta "$delta"
+  record_evidence token_ledger_day "$day"
+  record_evidence daily_tokens_retry_after "$retry"
   pass "token ledger accounting ($delta tokens) + daily_tokens 429"
 }
 
+snapshot_sql() {
+  kubectl --context "$CONTEXT" -n "$CONTROL_NS" exec -i "deployment/$SNAPSHOT_DB_DEPLOYMENT" -c postgres -- \
+    sh -c 'exec psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' psql "$@"
+}
+
+actor_worker_state() {
+  kubectl-ate get actor "$1" --context "$CONTEXT" -a "$ATESPACE" -o json | jq -ce '
+    {phase:.status.state, pod:(.status.workerAssignment.workerPod // null),
+     podUid:(.status.workerAssignment.workerPodUid // null), generation:.status.lastAssignedGeneration}'
+}
+
 step_snapshot() {
-  ((APPLY)) || { detail "dry-run: suspend dedicated aggregate, /tools must use snapshot"; return 5; }
-  local agent agg id final tools1 tools2 marker="snapshot-$RUN_ID"
-  agent="$(state_get snapshot_agent)"; agg="snap-$RUN_ID"
-  submit_request "$agent" "$agg" "Use the bash tool to run exactly \`echo $marker\` and reply with only the command's stdout." "" "snap-$RUN_ID" || return 1
+  [[ -n "$SNAPSHOT_DB_DEPLOYMENT" ]] || { err "set SNAPSHOT_DB_DEPLOYMENT to the lab PostgreSQL deployment"; return 1; }
+  local agent agg="snap-$RUN_ID" id final tools1 tools2 marker="snapshot-$RUN_ID"
+  local key="d1-d3-$RUN_ID" prompt deadline binding actor asleep response
+  agent="$(state_get parent_agent)"
+  prompt="Use bash to run exactly \`echo $marker\`. Then call wait_for_event with source webhook and key $key. After the event arrives, reply with exactly OK."
+  submit_request "$agent" "$agg" "$prompt" "" "snap-$RUN_ID" || return 1
   expect_http 202 "snapshot request" || return 1
-  id="$(jq -r '.request.id' <<<"$HTTP_BODY")"
-  final="$(poll_request "$id")" || return 1
-  tenant GET "/v1/requests/$id/tools?limit=200" || return 1
+  id="$(jq -er '.request.id' <<<"$HTTP_BODY")" || return 1
+  deadline=$((SECONDS + TIMEOUT))
+  while :; do
+    tenant GET "/v1/requests/$id" && expect_http 200 "waiting request" || return 1
+    if jq -e '.request.status == "admitted" and any(.request.pendingInputs[]?; .kind == "event" and .name == "wait_for_event")' \
+      <<<"$HTTP_BODY" >/dev/null; then break; fi
+    ((SECONDS < deadline)) || { err "snapshot request never reached the admitted event wait"; return 1; }
+    sleep 2
+  done
+  tenant GET "/v1/requests/$id/tools?limit=200" && expect_http 200 "live tools" || return 1
   tools1="$HTTP_BODY"
-  [[ "$(jq -r '.source' <<<"$tools1")" == "snapshot" ]] || { err "terminal /tools source != snapshot"; return 1; }
-  jq -e --arg m "$marker" '[.tools[] | select(.name == "bash" and ((.output // []) | map(.text // "") | join(" ") | contains($m)))] | length > 0' \
-    <<<"$tools1" >/dev/null || { err "snapshot missing bash marker"; return 1; }
-  admin POST "/admin/v1/tenants/$TENANT_ID/agents/$agent/aggregate-bindings/$agg/suspend" || true
-  admin GET "/admin/v1/tenants/$TENANT_ID/agents/$agent/aggregate-bindings" || return 1
-  jq -e --arg a "$agg" '.aggregateBindings[] | select(.aggregateId == $a) | .state == "suspended"' <<<"$HTTP_BODY" >/dev/null \
-    || { err "aggregate $agg not suspended after suspend"; return 1; }
-  tenant GET "/v1/requests/$id/tools?limit=200" || return 1
+  jq -e --arg m "$marker" '.source == "live" and any(.tools[]; .name == "bash" and
+    any(.output[]?; (.text // "") | contains($m)))' <<<"$tools1" >/dev/null \
+    || { err "live tools missing bash marker"; return 1; }
+  admin GET "$(binding_path "$agent")" && expect_http 200 "snapshot binding" || return 1
+  binding="$(jq -ce --arg a "$agg" '.aggregateBindings[] | select(.aggregateId == $a and .state == "active")' <<<"$HTTP_BODY")" || return 1
+  actor="$(jq -er '.actorName' <<<"$binding")" || return 1
+
+  # Accelerate only this fixture's automatic idle path, keeping the normal suspend fence.
+  response="$(snapshot_sql -v request_id="$id" <<'SQL'
+UPDATE vela.aggregate_bindings AS b
+SET last_activity_at = clock_timestamp() - interval '1 day'
+FROM vela.agent_requests AS r
+WHERE r.id = :'request_id'::uuid AND r.status = 'admitted' AND r.runtime_state = 'interrupted'
+  AND b.active_binding_id = r.binding_id AND b.state = 'active'
+RETURNING b.aggregate_id;
+SQL
+)" || return 1
+  [[ "$response" == "$agg" ]] || { err "could not age the waiting fixture's idle clock"; return 1; }
+  deadline=$((SECONDS + TIMEOUT))
+  while :; do
+    admin GET "$(binding_path "$agent")" && expect_http 200 "snapshot binding" || return 1
+    if jq -e --arg a "$agg" 'any(.aggregateBindings[]; .aggregateId == $a and .state == "suspended")' \
+      <<<"$HTTP_BODY" >/dev/null; then
+      asleep="$(actor_worker_state "$actor")" || return 1
+      if jq -e '.phase == "ACTOR_STATE_SUSPENDED" and .pod == null and .podUid == null' <<<"$asleep" >/dev/null; then break; fi
+    fi
+    ((SECONDS < deadline)) || { err "snapshot Actor did not suspend"; return 1; }
+    sleep 2
+  done
+  tenant GET "/v1/requests/$id" && expect_http 200 "suspended waiting request" || return 1
+  jq -e '.request.status == "admitted" and .request.waiting == true' <<<"$HTTP_BODY" >/dev/null || return 1
+  tenant GET "/v1/requests/$id/tools?limit=200" && expect_http 200 "suspend snapshot" || return 1
   tools2="$HTTP_BODY"
-  [[ "$(jq -r '.source' <<<"$tools2")" == "snapshot" ]] || { err "/tools woke actor (source != snapshot)"; return 1; }
-  jq -en --argjson a "$(jq -c '.tools' <<<"$tools1")" --argjson b "$(jq -c '.tools' <<<"$tools2")" '$a == $b' >/dev/null \
-    || { err "snapshot changed after suspend"; return 1; }
-  admin GET "/admin/v1/tenants/$TENANT_ID/agents/$agent/aggregate-bindings" || return 1
-  jq -e --arg a "$agg" '.aggregateBindings[] | select(.aggregateId == $a) | .state == "suspended"' <<<"$HTTP_BODY" >/dev/null \
-    || { err "GET /tools resumed the actor"; return 1; }
-  state_set snapshot_agent "$agent"; state_set snapshot_agg "$agg"
-  record_evidence "snapshot_request" "$id"
-  pass "sleeping actor served /tools from snapshot without wake"
+  jq -e --argjson before "$tools1" '.source == "snapshot" and .tools == $before.tools' <<<"$tools2" >/dev/null \
+    || { err "suspend snapshot differs from live tools"; return 1; }
+  [[ "$(actor_worker_state "$actor")" == "$asleep" ]] || { err "Actor changed after reading fresh snapshot"; return 1; }
+
+  # There is no time-based TTL. Simulate an older capture behind the current suspend claim.
+  response="$(snapshot_sql -v request_id="$id" <<'SQL'
+UPDATE vela.request_tool_snapshots AS s
+SET captured_at = b.suspend_claimed_at - interval '1 second'
+FROM vela.agent_requests AS r JOIN vela.aggregate_bindings AS b ON b.active_binding_id = r.binding_id
+WHERE r.id = :'request_id'::uuid AND r.status = 'admitted' AND b.state = 'suspended'
+  AND s.request_id = r.id AND s.kind = 'suspend' AND s.state = 'ok'
+RETURNING s.request_id;
+SQL
+)" || return 1
+  [[ "$response" == "$id" ]] || { err "could not age the fixture's suspend snapshot"; return 1; }
+  tenant GET "/v1/requests/$id/tools?limit=200" && expect_http 503 "stale suspend snapshot" || return 1
+  jq -e '.error == "tool history is unavailable"' <<<"$HTTP_BODY" >/dev/null || return 1
+  [[ "$(actor_worker_state "$actor")" == "$asleep" ]] || { err "Actor changed after reading stale snapshot"; return 1; }
+  record_evidence snapshot_actor_state "$asleep"
+  record_evidence snapshot_stale_http 503
+
+  tenant POST /v1/events "$(jq -cn --arg k "$key" '{key:$k,payload:"OK"}')" && expect_http 200 "release event wait" || return 1
+  jq -e '.matched == 1' <<<"$HTTP_BODY" >/dev/null || return 1
+  final="$(poll_request "$id")" || return 1
+  jq -e '.request.status == "completed"' <<<"$final" >/dev/null || return 1
+  tenant GET "/v1/requests/$id/tools?limit=200" && expect_http 200 "terminal snapshot" || return 1
+  jq -e --arg m "$marker" '.source == "snapshot" and any(.tools[]; .name == "bash" and
+    any(.output[]?; (.text // "") | contains($m)))' <<<"$HTTP_BODY" >/dev/null || return 1
+  record_evidence snapshot_request "$id"
+  pass "admitted wait served fresh snapshot and rejected stale snapshot without waking Actor; final snapshot retained"
 }
 
 step_callback_receiver() {
@@ -443,33 +559,28 @@ step_callback_receiver() {
   kubectl --context "$CONTEXT" -n "$RUNTIME_NS" get secret callback-receiver-tls >/dev/null 2>&1 \
     || [[ -r "$CALLBACK_TLS_CERT" && -r "$CALLBACK_TLS_KEY" ]] \
     || { detail "MANUAL: create callback-receiver-tls or provide CALLBACK_TLS_CERT/KEY"; return 4; }
-  local secret_file callback_secret endpoint_id
-  callback_secret="$(openssl rand -hex 32)"
-  secret_file="$(mktemp)"; chmod 600 "$secret_file"
-  printf '%s' "$callback_secret" > "$secret_file"
-  if ! kubectl --context "$CONTEXT" -n "$RUNTIME_NS" get secret callback-receiver-tls >/dev/null 2>&1; then
+  local secret_file="$WORK_DIR/callback-secret" callback_secret endpoint_id tls
+  local resources="$WORK_DIR/callback-resources"
+  admin GET "/admin/v1/tenants/$TENANT_ID/callback-endpoints" && expect_http 200 "list callback endpoints" || return 1
+  jq -e --arg u "$CALLBACK_URL" 'all(.endpoints[]?; .url != $u)' <<<"$HTTP_BODY" >/dev/null \
+    || { err "callback URL already registered on this tenant"; return 1; }
+  tls="$(kubectl --context "$CONTEXT" -n "$RUNTIME_NS" get secret callback-receiver-tls --ignore-not-found -o name)" || return 1
+  if [[ -z "$tls" ]]; then
     kubectl --context "$CONTEXT" -n "$RUNTIME_NS" create secret tls callback-receiver-tls \
-      --cert="$CALLBACK_TLS_CERT" --key="$CALLBACK_TLS_KEY" --dry-run=client -o yaml \
-      | kubectl --context "$CONTEXT" apply -f - || { rm -f "$secret_file"; return 1; }
+      --cert="$CALLBACK_TLS_CERT" --key="$CALLBACK_TLS_KEY" -o name >> "$resources" || return 1
   fi
+  callback_secret="$(openssl rand -hex 32)" || return 1
+  printf '%s' "$callback_secret" > "$secret_file"
   kubectl --context "$CONTEXT" -n "$RUNTIME_NS" create secret generic callback-receiver-secret \
-    --from-file=secret="$secret_file" \
-    --dry-run=client -o yaml | kubectl --context "$CONTEXT" apply -f - || { rm -f "$secret_file"; return 1; }
+    --from-file=secret="$secret_file" -o name >> "$resources" || return 1
   rm -f "$secret_file"
   kubectl --context "$CONTEXT" -n "$RUNTIME_NS" create configmap callback-receiver-script \
-    --from-file=receiver.py="$RECEIVER_PY" --dry-run=client -o yaml \
-    | kubectl --context "$CONTEXT" apply -f - || return 1
-  sed "s|python:3.12-alpine|$CALLBACK_IMAGE|" "$RECEIVER_MANIFEST" \
-    | kubectl --context "$CONTEXT" apply -f - || return 1
+    --from-file=receiver.py="$RECEIVER_PY" -o name >> "$resources" || return 1
+  sed -e "s|python:3.12-alpine|$CALLBACK_IMAGE|" -e "s|namespace: vela-runtime|namespace: $RUNTIME_NS|" "$RECEIVER_MANIFEST" \
+    | kubectl --context "$CONTEXT" -n "$RUNTIME_NS" create -f - -o name >> "$resources" || return 1
   kubectl --context "$CONTEXT" -n "$RUNTIME_NS" rollout status deploy/callback-receiver --timeout=120s >/dev/null \
     || { err "callback receiver did not roll out"; return 1; }
-  state_set callback_deployed 1
   [[ "$(curl_receiver "/healthz")" == *ok* ]] || { err "receiver healthz failed"; return 1; }
-  admin GET "/admin/v1/tenants/$TENANT_ID/callback-endpoints" || return 1
-  local old
-  for old in $(jq -r --arg u "$CALLBACK_URL" '.endpoints[]? | select(.url == $u) | .id' <<<"$HTTP_BODY"); do
-    admin DELETE "/admin/v1/tenants/$TENANT_ID/callback-endpoints/$old" >/dev/null 2>&1 || true
-  done
   admin POST "/admin/v1/tenants/$TENANT_ID/callback-endpoints" \
     "$(jq -cn --arg u "$CALLBACK_URL" --arg s "$callback_secret" '{url:$u,secret:$s,events:["request.completed"],timeoutMs:5000}')" || return 1
   if [[ "$HTTP_CODE" == "503" ]]; then
@@ -484,7 +595,6 @@ step_callback_receiver() {
   expect_http 200 "callback /test" || return 1
   jq -e '.ok == true' <<<"$HTTP_BODY" >/dev/null \
     || { detail "MANUAL: callback /test failed: $(jq -c '{error,statusCode}' <<<"$HTTP_BODY") (check allowlist, CA trust, receiver TLS)"; return 4; }
-  state_set callback_endpoint "$endpoint_id"
   state_set callback_url "$CALLBACK_URL"
   pass "callback receiver + endpoint registered and tested"
 }
@@ -526,18 +636,19 @@ artifact_case() {
   tenant GET "/v1/artifacts/$aid/download-url" || return 1
   dl="$HTTP_BODY"
   expect_http 200 "download-url" || return 1
-  url="$(jq -r '.download.url' <<<"$dl")"
+  url="$(jq -er '.download.url | strings | select(length > 0)' <<<"$dl")" || return 1
+  url="$(python3 -c 'from urllib.parse import urljoin; import sys; print(urljoin(sys.argv[1], sys.argv[2]))' "$(api_url)/" "$url")" || return 1
   file="$(mktemp)"; hdr="$(mktemp)"
-  code="$(curl -sS -D "$hdr" -o "$file" -w '%{http_code}' "$(api_url)$url")"
+  code="$(curl -sS -D "$hdr" -o "$file" -w '%{http_code}' "$url")"
   [[ "$code" == "200" ]] || { err "download HTTP $code"; rm -f "$file" "$hdr"; return 1; }
   sha="$(openssl dgst -sha256 -hex "$file" | awk '{print $NF}')"
   [[ "sha256:$sha" == "$digest" && "$(wc -c < "$file" | tr -d ' ')" == "$size" ]] \
     || { err "downloaded bytes/digest mismatch"; rm -f "$file" "$hdr"; return 1; }
+  grep -Fq -- "$content" "$file" || { err "downloaded artifact marker missing"; rm -f "$file" "$hdr"; return 1; }
   grep -qi '^content-type: text/plain' "$hdr" || { err "download Content-Type not text/plain"; rm -f "$file" "$hdr"; return 1; }
   rm -f "$file" "$hdr"
   state_set "${harness}_artifact_request" "$id"
   record_evidence "artifact_${harness}" "$id"
-  suspend_aggregate "$agent" "$agg"
   detail "$harness artifact $aid downloaded and digest-verified"
 }
 
@@ -555,6 +666,7 @@ step_artifacts_openai() {
 }
 step_artifacts_langgraph() {
   ((APPLY)) || { detail "dry-run: LangGraph publish/import/download"; return 5; }
+  [[ "$LANGGRAPH_LAB" == 1 ]] || { detail "MANUAL: supply the lab-only LangGraph identity launcher and set LANGGRAPH_LAB=1"; return 4; }
   artifact_case langgraph "$(state_get artifact-langgraph_agent)" || return $?
   pass "LangGraph artifact publish/import/download (lab identity launcher)"
 }
@@ -621,14 +733,13 @@ step_artifact_child() {
     || { err "parent call_agent result missing child ref $child_uri"; return 1; }
   record_evidence "artifact_child_parent" "$id"
   record_evidence "artifact_child_request" "$child_id"
-  suspend_aggregate "$parent" "child-art-$RUN_ID"
-  suspend_aggregate "$child" "child-art-$RUN_ID"
   pass "child artifact ref injected into parent subagent result"
 }
 
 step_self_test() {
   local rc=0
   info "self-test: offline validation"
+  [[ "art-openai-agents-$RUN_ID" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || rc=1
   bash -n "${BASH_SOURCE[0]}" || rc=1
   python3 -m py_compile "$RECEIVER_PY" || rc=1
   rm -rf "$SCRIPT_DIR/callback-receiver/__pycache__"
@@ -662,6 +773,8 @@ run_step() {
   set -e
   cat "$tmp" >&2
   rm -f "$tmp"
+  restore_quota || rc=1
+  cleanup_aggregates || rc=1
   case "$rc" in
     0) mark_pass "$name" ;;
     4) mark_manual "$name" ;;
@@ -671,46 +784,96 @@ run_step() {
 }
 
 CORE_STEPS=(quota-429 quota-child quota-ledger snapshot callback-receiver artifacts-pi
-  artifacts-openai artifacts-langgraph callback-sse artifact-child)
+  artifacts-openai callback-sse artifact-child)
+[[ "$LANGGRAPH_LAB" != 1 ]] || CORE_STEPS+=(artifacts-langgraph)
 
 write_evidence() {
   [[ -n "$EVIDENCE_FILE" ]] || return 0
-  local out ev
-  ev="$(jq -Rn 'reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = ($p[1:]|join("=")))' "$EVIDENCE_LOG" 2>/dev/null || printf '{}')"
-  out="$(jq -cn --arg run "$(date -u +%FT%TZ)" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
-    --arg cluster "$CLUSTER_ID" --arg rc "$RUNTIME_COMMIT" --arg lg "$LANGGRAPH_LAUNCHER" \
-    --argjson ev "$ev" \
-    '{run:$run,context:$ctx,tenant:$tenant,clusterId:$cluster,runtimeCommit:$rc,
-      langgraphLauncher:$lg,evidence:$ev}')"
-  printf '%s\n' "$out" > "$EVIDENCE_FILE"
+  local ev name launcher="manual"
+  [[ "$LANGGRAPH_LAB" != 1 ]] || launcher="lab-only Substrate identity launcher wrapping vela_langgraph_adapter"
+  ev="$(jq -Rn 'reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = ($p[1:]|join("=")))' "$EVIDENCE_LOG")" || return 1
+  for name in "${STEP_NAMES[@]}"; do
+    [[ -z "${STEP_RESULTS[$name]:-}" ]] || printf '%s=%s\n' "$name" "${STEP_RESULTS[$name]}"
+  done | jq -Rn --arg run "$RUN_ID" --arg ctx "$CONTEXT" --arg tenant "$TENANT_ID" \
+    --arg cluster "$CLUSTER_ID" --arg rc "$RUNTIME_COMMIT" --arg lg "$launcher" \
+    --argjson ev "$ev" --argjson exitCode "$1" --arg cleanup "$2" '
+      {run:$run,context:$ctx,tenant:$tenant,clusterId:$cluster,runtimeCommit:$rc,
+       langgraphLauncher:$lg,exitCode:$exitCode,cleanup:$cleanup,evidence:$ev,
+       steps:(reduce inputs as $l ({}; ($l|split("=")) as $p | .[$p[0]] = $p[1]))}' > "$EVIDENCE_FILE" || return 1
   log "evidence written to $EVIDENCE_FILE"
 }
 
+cleanup_requests() {
+  local id deadline status failed=0
+  while read -r id; do
+    deadline=$((SECONDS + TIMEOUT))
+    while :; do
+      if tenant GET "/v1/requests/$id" && [[ "$HTTP_CODE" == 200 ]]; then
+        status="$(jq -r '.request.status' <<<"$HTTP_BODY")"
+        [[ "$status" == completed || "$status" == failed ]] && break
+        if [[ "$status" == admitted ]] && tenant POST "/v1/requests/$id/cancel" '{}' \
+          && [[ "$HTTP_CODE" == 200 || "$HTTP_CODE" == 202 ]]; then
+          poll_request "$id" >/dev/null || failed=1
+          break
+        fi
+      fi
+      if ((SECONDS >= deadline)); then err "could not settle request $id during cleanup"; failed=1; break; fi
+      sleep 2
+    done
+  done < <(sort -u "$WORK_DIR/requests")
+  return "$failed"
+}
+
+cleanup_aggregates() {
+  local agent agg failed=0
+  cleanup_requests || failed=1
+  while read -r agent agg; do
+    if admin POST "$(binding_path "$agent")/$agg/retire"; then
+      [[ "$HTTP_CODE" == 404 ]] && continue
+      if [[ "$HTTP_CODE" == 200 ]] && jq -e '.aggregateBinding.state == "retired"' <<<"$HTTP_BODY" >/dev/null; then
+        continue
+      fi
+    fi
+    err "could not retire $agent/$agg: HTTP $HTTP_CODE"
+    failed=1
+  done < <(sort -u "$WORK_DIR/aggregates")
+  ((failed == 0)) || return 1
+  : > "$WORK_DIR/requests"
+  : > "$WORK_DIR/aggregates"
+}
+
 cleanup() {
+  local rc=$? failed=0 cb resource cleanup_result=PASS
+  trap - EXIT
   set +e
   if ((APPLY)); then
-    restore_quota
-    local agent agg cb
-    agent="$(state_get snapshot_agent)"; agg="$(state_get snapshot_agg)"
-    if [[ -n "$agent" && -n "$agg" ]]; then
-      admin POST "/admin/v1/tenants/$TENANT_ID/agents/$agent/aggregate-bindings/$agg/resume" >/dev/null 2>&1 || true
+    restore_quota || failed=1
+    cleanup_aggregates || failed=1
+    if [[ "$KEEP_FIXTURES" != 1 ]]; then
+      cb="$(state_get callback_endpoint)"
+      if [[ -n "$cb" ]]; then
+        admin DELETE "/admin/v1/tenants/$TENANT_ID/callback-endpoints/$cb" && expect_http 204 "delete callback endpoint" || failed=1
+      fi
+      while read -r resource; do
+        kubectl --context "$CONTEXT" -n "$RUNTIME_NS" delete "$resource" --ignore-not-found >/dev/null || failed=1
+      done < "$WORK_DIR/callback-resources"
     fi
-    cb="$(state_get callback_endpoint)"
-    if [[ "$KEEP_FIXTURES" != "1" && -n "$cb" ]]; then
-      admin DELETE "/admin/v1/tenants/$TENANT_ID/callback-endpoints/$cb" >/dev/null 2>&1 || true
-      state_set callback_endpoint ""
-      state_set callback_url ""
-    fi
-    if [[ "$KEEP_FIXTURES" != "1" && "$(state_get callback_deployed)" == "1" ]]; then
-      kubectl --context "$CONTEXT" -n "$RUNTIME_NS" delete deploy/callback-receiver svc/callback-receiver \
-        cm/callback-receiver-script secret/callback-receiver-secret --ignore-not-found=true >/dev/null 2>&1
-    fi
-    revoke_tenant_key
+    revoke_tenant_key || failed=1
   fi
   stop_api_access
-  rm -f "$EVIDENCE_LOG" "${EVIDENCE_LOG}.tools"
+  rm -f "$WORK_DIR/callback-secret"
+  if ((failed)); then
+    rc=1
+    cleanup_result=FAIL
+    err "cleanup failed; recovery state retained in $WORK_DIR"
+  fi
+  if ((REPORT_READY)); then write_evidence "$rc" "$cleanup_result" || rc=1; fi
+  if ((!failed)); then rm -rf "$WORK_DIR"; fi
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 main() {
   if ((SELF_TEST)); then step_self_test; exit $?; fi
@@ -720,12 +883,15 @@ main() {
     info "snapshot, callback-receiver, artifacts-pi/openai/langgraph, callback-sse, artifact-child"
     exit 5
   fi
+  [[ "$RUNTIME_COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || { err "set RUNTIME_COMMIT to the deployed revision"; exit 2; }
   resolve_admin_token || { err "cannot resolve admin token"; exit 1; }
   ensure_api_access || exit 1
   ensure_tenant || exit 1
   issue_tenant_key || { err "cannot issue tenant key"; exit 1; }
   info "context=$CONTEXT cluster=$CLUSTER_ID tenant=$TENANT_ID run=$RUN_ID"
   run_step preflight step_preflight
+  # Selected checks still need their Agent fixtures in this run.
+  if ! step_in_selection bootstrap && [[ "$SELECTED_STEPS" != preflight ]]; then step_bootstrap || exit 1; fi
   run_step bootstrap step_bootstrap
   run_step quota-429 step_quota_429
   run_step quota-child step_quota_child
@@ -743,9 +909,12 @@ main() {
     [[ -n "${STEP_RESULTS[$name]:-}" ]] || continue
     printf '  %-22s %s\n' "$name" "${STEP_RESULTS[$name]}"
     selected=$((selected + 1))
-    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; SKIP) skipped=$((skipped + 1));; esac
+    case "${STEP_RESULTS[$name]}" in PASS) passed=$((passed + 1));; MANUAL)
+      if [[ "$name" == artifacts-langgraph && "$LANGGRAPH_LAB" != 1 && "$SELECTED_STEPS" == all ]]; then
+        passed=$((passed + 1))
+      fi ;; SKIP) skipped=$((skipped + 1));; esac
   done
-  write_evidence
+  REPORT_READY=1
   if ((SUMMARY_OK == 0)); then err "one or more steps FAILED"; exit 1; fi
   for name in "${CORE_STEPS[@]}"; do
     step_in_selection "$name" || continue
