@@ -21,6 +21,7 @@ chmod 644 "$metadata"/*
 container="$(docker run --detach --network none \
   --mount "type=bind,src=$metadata,dst=/run/ate,readonly" \
   -e VELA_ACTOR_METADATA_DIR=/run/ate \
+  -e VELA_HARNESS_PREFIX=smoke \
   -e VELA_API_TOKEN=langgraph-ci-smoke-token \
   -e VELA_LLM_BASE_URL=http://127.0.0.1:9000/v1 \
   -e VELA_LLM_MODEL=smoke-model \
@@ -45,6 +46,7 @@ else:
     raise RuntimeError("LangGraph Actor did not become ready")
 
 assert ready["state"] == "ready", ready
+assert ready["harnessId"] == "smoke:smoke-space/smoke-actor", ready
 assert ready["identity"] == {"atespace": "smoke-space", "name": "smoke-actor", "uid": "smoke-uid"}, ready
 request = Request(base + "/capabilities", headers={"Authorization": "Bearer " + os.environ["VELA_API_TOKEN"]})
 with urlopen(request, timeout=2) as response:
