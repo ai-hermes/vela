@@ -10,7 +10,6 @@ Guidance for coding agents (and humans) working in this repository.
 | `runtime/` | Runtime HTTP envelope + `HarnessAdapter` implementations (`pi-durable`, `openai-agents`) | TypeScript (Node 24) |
 | `sdk/python/` | Python runtime SDK + LangGraph `HarnessAdapter` (optional pinned LangGraph deps) | Python 3.10+ |
 | `console/` | Operator console | TypeScript / Vite |
-| `studio/` | End-to-end demo / probe app (not core platform) | TypeScript / Vite |
 | `docs/` | Contracts and design docs | Markdown |
 
 ## Source of truth
@@ -64,11 +63,10 @@ cd ../..
 TCK_ADAPTERS=langgraph TCK_PYTHON=<venv-python> node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-**console** / **studio**:
+**console**:
 
 ```sh
 cd console && npm ci && npm run build && npm run typecheck && npm test
-cd studio  && npm ci && npm run typecheck && npm run build && npm test
 ```
 
 CI (`.github/workflows/ci.yml`) runs exactly these; keep them green. Jobs are scoped by changed paths:
@@ -79,7 +77,7 @@ editing `ci.yml` or a manual run runs everything.
 
 - Sandbox / security baselines: `runtime/src/safe-env.ts`, `runtime/src/bash-limits.ts`,
   `runtime/src/workspace-boundary.ts`, auth, rate limiting, `TrustedProxies`, CSRF, egress policy.
-- Existing DB migrations (`control-plane/migrations/`, `studio/server/migrations/`, runtime
+- Existing DB migrations (`control-plane/migrations/`, runtime
   `src/migrate.ts`): add new ones instead of editing old ones.
 - `control-plane/deploy/`, cluster configuration, kubeconfig, credentials of any kind.
 - Files outside the scope your task lists.

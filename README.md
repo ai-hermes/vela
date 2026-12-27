@@ -16,14 +16,12 @@ from preparing an Actor to integrating an application through the tenant API.
 | [`control-plane/`](control-plane/README.md) | Gin BFF / control plane (Go): tenant authentication, Agent registry and routing, PostgreSQL outbox, Redis Streams dispatch and reconciliation |
 | [`runtime/`](runtime/README.md) | Agent runtime (TypeScript): `pi-durable` Harness + `pg-storage` inside a Substrate Actor, shared external PostgreSQL, calling AgentGateway through `pi-ai` |
 | [`console/`](console/README.md) | Platform operator console (Vite + React): operating and debugging the control plane for the platform team |
-| [`studio/`](studio/README.md) | End-user Agent workspace (Vite + React + Node BFF + PostgreSQL) with Dex OIDC terminal-user login |
 | [`sdk/python/`](sdk/python/README.md) | Python SDK for building Vela Runtime Protocol v1/v2 adapters (standard library only) |
 
-`console/` and `studio/` are separate frontends with different audiences: `console/` is the
-platform operator / debugging surface, while `studio/` is the end-user Agent workspace.
-`runtime/`, `control-plane/`, `console/` and `studio/` build and deploy independently, except
-that the two frontends talk to the same control-plane API. Detailed docs and deployment
-manifests live in each directory (`README.md`, `SUBSTRATE.md`, and `deploy/`).
+`console/` is the platform operator and debugging frontend. The end-user Agent workspace,
+[Studio](https://github.com/ai-hermes/vela-apps/tree/main/studio), is maintained in
+[vela-apps](https://github.com/ai-hermes/vela-apps) and connects to the same control-plane API.
+Detailed docs and deployment manifests for the core modules live in their respective directories.
 
 ## Reference samples
 

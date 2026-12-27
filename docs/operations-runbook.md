@@ -95,7 +95,7 @@
 - **镜像与 rollout**：仓库 manifest 使用上游/ghcr 规范镜像引用，部署时通过
   `--image-registry`/`--image-prefix`（env `IMAGE_REGISTRY`/`IMAGE_PREFIX`）统一
   改写到你自己的镜像仓库/前缀（见 §1.1）；Studio 按
-  `studio/deploy/kubernetes/README.md` 单独部署。
+  [Studio 部署指南](https://github.com/ai-hermes/vela-apps/blob/main/studio/deploy/kubernetes/README.md) 单独部署。
   无 HPA：控制面副本数固定（api=2、relay=1、dispatcher=2、reconciler=1），
   以 `rollout status` 等待滚动，API 有 `/healthz`/`/readyz` 探针；WorkerPool
   容量按需手工扩 `replicas`。详细步骤见
@@ -174,7 +174,7 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
   - `nginx:1.27-alpine`
   - `prometheus:v3.15.1@sha256:d445d1806b38f85b5c394a1b87f94113fde0473b45245922c2e8b1bd41fa68ae`
   - `python:3.12-alpine`（samples）
-  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime,studio}`（CI 默认）
+  - `ghcr.io/ai-hermes/vela-{control-plane,console,runtime}`（CI 默认）
 - 部署时可用 `--image-registry` / `--image-prefix`（env `IMAGE_REGISTRY` /
   `IMAGE_PREFIX`）统一改写：例如 registry
   `registry.example.com` + prefix `/container` 会生成
@@ -185,11 +185,11 @@ client / LB ──► Service gateway:443 ──► Service console:80 ──►
 - Vela 镜像由 CI 构建推 ghcr；如需固定 tag/digest，可通过
   `--control-plane-image` / `--console-image`（或 `CP_IMAGE`/`CONSOLE_IMAGE`）
   传入完整引用；runtime 镜像用于 ActorTemplate 与 runtime 迁移 Job；Studio 按
-  `studio/deploy/kubernetes/README.md` 单独部署。若从其他主机 mirror，可用
+  [Studio 部署指南](https://github.com/ai-hermes/vela-apps/blob/main/studio/deploy/kubernetes/README.md) 单独部署。若从其他主机 mirror，可用
   `skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false`。
-  console/studio 镜像由 `.github/workflows/ci.yml` 的 OCI images matrix 构建，
+  console 镜像由 `.github/workflows/ci.yml` 的 OCI images matrix 构建，
   推送 `sha-*`/分支/`latest` tag。
-- 手工 `kubectl apply` 的 manifest（runtime/Studio/samples）可用同一规则渲染：
+- 手工 `kubectl apply` 的 manifest（runtime/samples）可用同一规则渲染：
   ```bash
   IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container \
     python3 scripts/image_refs.py runtime/deploy/substrate/postgres.yaml | \
