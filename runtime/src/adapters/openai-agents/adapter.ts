@@ -2072,6 +2072,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           result = await startStream(agent, restored, run);
           if (signal.aborted) {
             run.abort.abort();
+            // The SDK closes its event stream on abort before it finishes draining started tools.
+            await result.completed.catch(() => undefined);
             await finalizeRun(
               run,
               { status: "unanswered", answer: null, error: abortError(run) },
