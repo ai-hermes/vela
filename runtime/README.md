@@ -503,15 +503,19 @@ real side effects and must be validated against a real model before they are tru
   default is outside that volume and may be lost on Actor sleep; set `VELA_ARTIFACT_DIR` to a
   durable directory on the same volume, outside the workspace root. The directory must be outside
   the workspace root and must not contain it; point it at a durable volume in production. Published
-  files are kept for the life of the submission record. `ArtifactStore.removeSubmission(submissionId)` is
-  the idempotent submission-scoped deletion seam for adapter cleanup. The runtime itself currently
-  has no production submission-record cleanup caller, so D3a/D3b do not delete published files and
-  implement no runtime TTL. A future submission cleanup implementation must call that seam. The
-  control-plane artifact TTL applies only to imported copies.
+  metadata stays durable after byte cleanup; `GET` keeps its refs while content answers `404` once
+  the local file is gone. `ArtifactStore.removeSubmission(submissionId)` remains the full
+  submission-record deletion seam. The control-plane artifact TTL applies only to imported copies.
+- `VELA_ARTIFACT_RETENTION_DAYS`: non-negative integer days before the runtime automatically removes
+  locally published artifact files of terminal submissions (default `7`; `0` disables). Each
+  built-in adapter sweeps at startup and hourly, preserves checkpoints/submission/tool history and
+  artifact metadata, and never calls the control plane. `pi-durable` has no persisted terminal
+  timestamp, so it durably records the first confirmed terminal observation and may clean later
+  than seven days for pre-existing or never-polled artifacts.
 - `VELA_ARTIFACT_MAX_BYTES` / `VELA_ARTIFACT_MAX_TOTAL_BYTES`: per-file (default 64 MiB) and
   per-submission (default 256 MiB) caps for published artifacts. A publish over either limit
   returns a tool error and never interrupts the run. The Python LangGraph server uses the same
-  three variables with the same limits and private-storage rule.
+  retention and limit variables with the same rules.
 - `VELA_APPROVAL_TOOLS`: comma-separated tool names (trimmed; empty/unset = none) that require
   approval. With `VELA_DURABLE_PENDING` enabled they park at the approval gate until `/input`
   approve/reject/error; with it off/default they fail closed and never execute.

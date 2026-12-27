@@ -21,6 +21,7 @@ import {
   readdir,
   rename,
   rm,
+  rmdir,
   unlink,
   type FileHandle,
 } from "node:fs/promises";
@@ -189,6 +190,16 @@ export class ArtifactStore {
     this.root = resolve(root);
   }
 
+  /** Candidate submissions only; durable metadata decides which files may be removed. */
+  async submissionIds(): Promise<number[]> {
+    const entries = await readdir(this.root, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    return entries.filter((entry) => entry.isDirectory() && /^[1-9]\d*$/.test(entry.name))
+      .map((entry) => Number(entry.name)).filter(Number.isSafeInteger).sort((a, b) => a - b);
+  }
+
   private submissionDir(submissionId: number): string {
     if (!Number.isSafeInteger(submissionId) || submissionId <= 0) {
       throw new ArtifactPublishError("invalid_submission", "submission id must be a positive integer");
@@ -234,7 +245,14 @@ export class ArtifactStore {
       if (!info.isFile()) {
         throw new ArtifactPublishError("not_a_regular_file", "artifact path must name a regular file");
       }
-      destination = await open(tempPath, "wx", 0o600);
+      try {
+        destination = await open(tempPath, "wx", 0o600);
+      } catch (error) {
+        // A retention sweep can prune the directory before this copy opens its temp file.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        destination = await open(tempPath, "wx", 0o600);
+      }
       const hash = createHash("sha256");
       const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
       let position = 0;
@@ -332,11 +350,20 @@ export class ArtifactStore {
     }
   }
 
-  /** Remove one artifact; used to undo a copy whose metadata commit failed. */
+  /** Remove one artifact without disturbing concurrent publishers in the directory. */
   async remove(submissionId: number, artifactId: string): Promise<void> {
     if (!ARTIFACT_ID_PATTERN.test(artifactId)) return;
-    await unlink(join(this.submissionDir(submissionId), artifactId)).catch((error) => {
+    const dir = this.submissionDir(submissionId);
+    await unlink(join(dir, artifactId)).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
+  }
+
+  /** Retention only: unexpected or unpublished files keep the directory in place. */
+  async pruneEmptySubmissionDir(submissionId: number): Promise<void> {
+    await rmdir(this.submissionDir(submissionId)).catch((error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
     });
   }
 

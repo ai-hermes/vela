@@ -194,6 +194,6 @@ class HarnessAdapter(ABC):
         raise AdapterUnsupportedError("not supported")
 
     def cleanup_artifacts(self, submission_id: int) -> None:
-        """Idempotently delete artifact metadata/bytes before submission cleanup."""
+        """Idempotently delete locally published bytes while retaining artifact metadata."""
 
         raise AdapterUnsupportedError("not supported")

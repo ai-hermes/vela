@@ -58,6 +58,11 @@ import {
   messageInputId,
 } from "./pending.js";
 import { validateResultInputArtifacts } from "./artifacts.js";
+import { ArtifactStore } from "./artifact-store.js";
+import {
+  artifactExpired, artifactRetentionDays, artifactTerminalAt, artifactTerminalObservedAt,
+  scheduleArtifactRetention,
+} from "./artifact-retention.js";
 import {
   findPublishedArtifact,
   listPublishedArtifacts,
@@ -712,6 +717,8 @@ export class AgentRuntime {
   private readonly cancels = new Map<number, Promise<CancelState>>();
   private readonly conversationAggregates = new Map<number, string>();
   private rootConversationId?: number;
+  private stopArtifactRetention?: () => void;
+  private readonly retentionDays: number;
 
   constructor(private options: {
     connection: PoolConfig;
@@ -726,7 +733,14 @@ export class AgentRuntime {
     mcpServers?: readonly McpServerConfig[];
     /** Bounded per-call MCP timeout; defaults to {@link MCP_DEFAULT_TIMEOUT_MS}. */
     mcpTimeoutMs?: number;
-  }) {}
+    artifactRetentionDays?: number;
+  }) {
+    const retentionDays = options.artifactRetentionDays ?? artifactRetentionDays();
+    if (!Number.isSafeInteger(retentionDays) || retentionDays < 0) {
+      throw new Error("VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days");
+    }
+    this.retentionDays = retentionDays;
+  }
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -818,9 +832,19 @@ export class AgentRuntime {
         await this.ensureConversationModel(root, selection);
         this.state = "ready";
         void h.closed.then(() => {
-          if (this.harness === h && this.state === "ready") this.state = "failed";
+          if (this.harness === h && this.state === "ready") {
+            this.state = "failed";
+            this.stopArtifactRetention?.();
+            this.stopArtifactRetention = undefined;
+          }
         });
         h.resume();
+        if (this.retentionDays > 0) {
+          this.stopArtifactRetention = scheduleArtifactRetention(
+            (signal) => this.sweepArtifacts(h, Date.now(), signal),
+            (error) => console.error("Artifact retention failed", error),
+          );
+        }
         return this.health();
       } catch (error) {
         this.state = "failed";
@@ -996,6 +1020,14 @@ export class AgentRuntime {
       // D3a §4.1: only artifacts this submission published itself (never child-result refs).
       out.artifacts = (await listPublishedArtifacts(h, id, ctx)).map(publishedArtifactRef);
       if (record.status === "done" || record.status === "unanswered") {
+        if (this.retentionDays > 0 && (out.artifacts as unknown[]).length > 0) {
+          try {
+            await artifactTerminalAt(h, id, ctx);
+          } catch (error) {
+            // Supplemental retention bookkeeping must not turn a readable terminal GET into 5xx.
+            console.error(`Artifact retention bookkeeping failed for submission ${id}`, error);
+          }
+        }
         // Terminal submissions never expose pending or state; release the derived-pending cache entry.
         invalidatePendingInputs(h, id);
       } else {
@@ -1047,6 +1079,36 @@ export class AgentRuntime {
       }
       return out;
     });
+  }
+
+  async cleanupExpiredArtifacts(now = Date.now()): Promise<void> {
+    const h = await this.serial(async () => this.ready());
+    await this.sweepArtifacts(h, now);
+  }
+
+  private async sweepArtifacts(h: Harness, now: number, signal?: AbortSignal): Promise<void> {
+    if (this.retentionDays === 0) return;
+    const store = new ArtifactStore();
+    for (const id of await store.submissionIds()) {
+      if (signal?.aborted || this.harness !== h || this.state !== "ready") return;
+      try {
+        await this.serial(async () => {
+          if (signal?.aborted || this.harness !== h || this.state !== "ready") return;
+          const sub = await h.submission(id as SubmissionId, ctx);
+          if (!sub) return;
+          const record = await sub.status(ctx);
+          if (record.status !== "done" && record.status !== "unanswered") return;
+          const terminalAt = await artifactTerminalObservedAt(h, id, now, ctx);
+          if (!artifactExpired(record.status, terminalAt, now, this.retentionDays)) return;
+          for (const artifact of await listPublishedArtifacts(h, id, ctx)) {
+            await store.remove(id, artifact.artifactId);
+          }
+          await store.pruneEmptySubmissionDir(id);
+        });
+      } catch (error) {
+        console.error(`Artifact retention failed for submission ${id}`, error);
+      }
+    }
   }
 
   /** D3a §4.2: resolve one stored artifact record of a known submission, or undefined. */
@@ -1487,6 +1549,8 @@ export class AgentRuntime {
   }
 
   private async dispose() {
+    this.stopArtifactRetention?.();
+    this.stopArtifactRetention = undefined;
     const h = this.harness;
     const p = this.pool;
     const environments = this.environments;

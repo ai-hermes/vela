@@ -157,6 +157,8 @@ class LangGraphAdapter(HarnessAdapter):
         self._saver: StateStoreCheckpointSaver | None = None
         self._artifact_publisher: ArtifactPublisher | None = None
         self._last_ts = 0
+        self._retention_stop = threading.Event()
+        self._retention_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle / capabilities
@@ -199,12 +201,16 @@ class LangGraphAdapter(HarnessAdapter):
                 self._saver = StateStoreCheckpointSaver(self._store)
                 self._state = "ready"
                 self._restore_nonterminal_locked()
+                self._start_artifact_retention_locked()
             return self._health_locked()
 
     def close(self) -> None:
         threads: list[threading.Thread] = []
         with self._lock:
+            retention_thread = self._stop_artifact_retention_locked()
             self._state = "closed"
+            if retention_thread is not None and retention_thread is not threading.current_thread():
+                threads.append(retention_thread)
             for run in list(self._runs.values()):
                 if run.ended:
                     continue
@@ -248,6 +254,7 @@ class LangGraphAdapter(HarnessAdapter):
         with self._lock:
             if self._state in ("closed", "sleeping"):
                 self._state = "ready"
+                self._start_artifact_retention_locked()
             self._condition.notify_all()
 
     def prepare_sleep(self) -> None:
@@ -286,6 +293,7 @@ class LangGraphAdapter(HarnessAdapter):
                     raise AdapterBusyError("Work remains")
                 if not wait_for_interrupt:
                     self._state = "sleeping"
+                    self._stop_artifact_retention_locked()
                     return
             # Release the adapter lock while waiting for the interrupt checkpoint.
             time.sleep(0.01)
@@ -295,6 +303,7 @@ class LangGraphAdapter(HarnessAdapter):
             if self._state == "closed":
                 raise AdapterUnsupportedError("cannot wake a closed adapter")
             self._state = "ready"
+            self._start_artifact_retention_locked()
             self._condition.notify_all()
 
     # ------------------------------------------------------------------
@@ -502,6 +511,65 @@ class LangGraphAdapter(HarnessAdapter):
         with self._lock:
             if self._artifact_publisher is not None:
                 self._artifact_publisher.cleanup(submission_id)
+
+    def cleanup_expired_artifacts(self, now: int | None = None) -> None:
+        with self._lock:
+            publisher = self._artifact_publisher
+            stop = self._retention_stop
+        if publisher is not None:
+            self._sweep_artifacts(publisher, stop, now)
+
+    def _sweep_artifacts(
+        self, publisher: ArtifactPublisher, stop: threading.Event, now: int | None = None,
+    ) -> None:
+        days = self._config.artifact_retention_days
+        if days == 0 or stop.is_set():
+            return
+        at = int(time.time() * 1000) if now is None else now
+        try:
+            candidates = publisher.candidate_submission_ids()
+        except Exception as error:
+            logger.error("Artifact retention scan failed: %s", error)
+            return
+        for submission_id in candidates:
+            try:
+                with self._lock:
+                    if stop.is_set():
+                        return
+                    record = self._load_submission_locked(submission_id)
+                    if not isinstance(record, dict) or record.get("status") not in TERMINAL_STATUSES:
+                        continue
+                    terminal_at = record.get("updatedAt")
+                    if type(terminal_at) is int and terminal_at >= 0 and at - terminal_at >= days * 86400000:
+                        publisher.cleanup(submission_id)
+            except Exception as error:
+                logger.error("Artifact retention failed for submission %s: %s", submission_id, error)
+
+    def _start_artifact_retention_locked(self) -> None:
+        if self._config.artifact_retention_days == 0 or self._retention_thread is not None:
+            return
+        publisher = self._artifact_publisher
+        if publisher is None:
+            return
+        self._retention_stop = threading.Event()
+        self._retention_thread = threading.Thread(
+            target=self._artifact_retention_loop,
+            args=(publisher, self._retention_stop),
+            daemon=True,
+        )
+        self._retention_thread.start()
+
+    def _stop_artifact_retention_locked(self) -> threading.Thread | None:
+        self._retention_stop.set()
+        thread = self._retention_thread
+        self._retention_thread = None
+        return thread
+
+    def _artifact_retention_loop(self, publisher: ArtifactPublisher, stop: threading.Event) -> None:
+        while not stop.is_set():
+            self._sweep_artifacts(publisher, stop)
+            if stop.wait(3600):
+                return
 
     # ------------------------------------------------------------------
     # Progress

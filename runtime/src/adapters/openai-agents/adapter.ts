@@ -62,6 +62,7 @@ import {
   type ToolCallRecord,
 } from "../../protocol.js";
 import { ArtifactStore, artifactLimits, artifactRoot } from "../../artifact-store.js";
+import { artifactExpired, artifactRetentionDays, scheduleArtifactRetention } from "../../artifact-retention.js";
 import {
   normalizeCallAgentArguments,
   validateResultInputArtifacts,
@@ -610,6 +611,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   let runner: Runner | undefined;
   let artifactStore: ArtifactStore | undefined;
   let artifactLimitsConfig: ReturnType<typeof artifactLimits> | undefined;
+  const retentionDays = artifactRetentionDays(env);
+  let stopArtifactRetention: (() => void) | undefined;
   let lastPersistenceError: PersistenceError | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
@@ -737,10 +740,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           reportPersistence("recover", error);
         }
       }
+      startArtifactRetention();
       return health();
     });
 
   async function dispose(): Promise<void> {
+    stopArtifactRetention?.();
+    stopArtifactRetention = undefined;
     const current = provider;
     provider = undefined;
     model = undefined;
@@ -759,6 +765,60 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       throw new AdapterHttpError(503, state === "failed" ? "Adapter failed to open" : "Adapter is not ready");
     }
     return workspace;
+  }
+
+  async function cleanupArtifacts(submissionId: number): Promise<void> {
+    const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+    if (conversationId === undefined) return;
+    await withSubmissionLock(submissionId, async () => {
+      await removeArtifactFiles(artifactStore!, conversationStore(conversationId), submissionId);
+    });
+  }
+
+  async function removeArtifactFiles(
+    files: ArtifactStore, session: SessionStore, submissionId: number, signal?: AbortSignal,
+  ): Promise<void> {
+    for (const artifact of await session.readArtifacts(submissionId)) {
+      if (signal?.aborted) return;
+      await files.remove(submissionId, artifact.artifactId);
+    }
+  }
+
+  function startArtifactRetention(): void {
+    if (retentionDays === 0 || stopArtifactRetention) return;
+    const files = artifactStore!;
+    const index = readyWorkspace();
+    stopArtifactRetention = scheduleArtifactRetention(
+      (signal) => sweepArtifacts(files, index, signal),
+      (error) => console.error("Artifact retention failed", error),
+    );
+  }
+
+  async function sweepArtifacts(files: ArtifactStore, index: WorkspaceStore, signal: AbortSignal): Promise<void> {
+    const at = now();
+    for (const submissionId of await files.submissionIds()) {
+      if (signal.aborted) return;
+      try {
+        await withSubmissionLock(submissionId, async () => {
+          if (signal.aborted) return;
+          const conversationId = await index.conversationOfSubmission(submissionId);
+          if (conversationId === undefined || signal.aborted) return;
+          const session = conversationStore(conversationId);
+          const record = await session.findBySubmissionId(submissionId);
+          if (!record || signal.aborted) return;
+          const run = live.get(submissionId);
+          const legacyInterrupted = !durablePendingActive() && record.status === "interrupted"
+            && (!run || run.ended);
+          const status = legacyInterrupted ? "unanswered" : record.status;
+          if (artifactExpired(status, record.updatedAt, at, retentionDays)) {
+            await removeArtifactFiles(files, session, submissionId, signal);
+            if (!signal.aborted) await files.pruneEmptySubmissionDir(submissionId);
+          }
+        });
+      } catch (error) {
+        console.error(`Artifact retention failed for submission ${submissionId}`, error);
+      }
+    }
   }
 
   function readyConfig(): ResolvedConfig {
@@ -2632,14 +2692,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       return publishedArtifactContent(store, artifactStore!, submissionId, artifactId);
     },
 
-    async cleanupArtifacts(submissionId: number): Promise<void> {
-      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
-      if (conversationId === undefined) return;
-      await withSubmissionLock(submissionId, async () => {
-        await conversationStore(conversationId).deleteArtifacts(submissionId);
-        await artifactStore!.removeSubmission(submissionId);
-      });
-    },
+    cleanupArtifacts,
 
     async progress(submissionId: number): Promise<ProgressFeed> {
       const run = live.get(submissionId);
@@ -2734,6 +2787,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         await openInternal();
         if (durablePendingActive()) await recoverFromDisk();
         else await resumeUnfinishedLegacy();
+        startArtifactRetention();
         return health();
       });
     },

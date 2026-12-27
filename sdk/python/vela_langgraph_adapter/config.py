@@ -56,6 +56,17 @@ class LangGraphConfig:
     artifact_dir: Path | None = None
     artifact_max_bytes: int = DEFAULT_ARTIFACT_MAX_BYTES
     artifact_max_total_bytes: int = DEFAULT_ARTIFACT_MAX_TOTAL_BYTES
+    artifact_retention_days: int = 7
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.artifact_retention_days, bool)
+            or not isinstance(self.artifact_retention_days, int)
+            or self.artifact_retention_days < 0
+        ):
+            raise ValueError(
+                "VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days"
+            )
 
     @classmethod
     def from_env(
@@ -92,6 +103,9 @@ class LangGraphConfig:
                 "VELA_ARTIFACT_MAX_TOTAL_BYTES must be at least VELA_ARTIFACT_MAX_BYTES"
             )
         raw_artifact_dir = source.get("VELA_ARTIFACT_DIR")
+        raw_retention = (source.get("VELA_ARTIFACT_RETENTION_DAYS") or "7").strip() or "7"
+        if not raw_retention.isascii() or not raw_retention.isdecimal():
+            raise ValueError("VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days")
         return cls(
             harness_label=HARNESS_LABEL,
             harness_id=resolved_harness_id,
@@ -112,4 +126,5 @@ class LangGraphConfig:
             ),
             artifact_max_bytes=artifact_max_bytes,
             artifact_max_total_bytes=artifact_max_total_bytes,
+            artifact_retention_days=int(raw_retention),
         )

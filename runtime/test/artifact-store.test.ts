@@ -83,6 +83,39 @@ test("publish enforces the byte limit and leaves no file behind", async () => {
   }
 });
 
+test("publish survives rollback and retention pruning before the temp file opens", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vela-artifact-prune-"));
+  const sourcePath = join(root, "source.txt");
+  const store = new ArtifactStore(join(root, "private"));
+  const options = { submissionId: 1, sourcePath, maxBytes: 1024 };
+  let markCopying!: () => void;
+  let resume!: () => void;
+  const copying = new Promise<void>((resolve) => { markCopying = resolve; });
+  const canResume = new Promise<void>((resolve) => { resume = resolve; });
+  let pending: ReturnType<ArtifactStore["publish"]> | undefined;
+  try {
+    await writeFile(sourcePath, "artifact");
+    await store.publish({ ...options, artifactId: "old" });
+    t.mock.method(store as unknown as { removeStaleTemporaryFiles(dir: string): Promise<void> },
+      "removeStaleTemporaryFiles", async () => {
+        markCopying();
+        await canResume;
+      });
+    pending = store.publish({ ...options, artifactId: "new" });
+    await copying;
+    await store.remove(1, "old");
+    assert.deepEqual(await readdir(join(store.root, "1")), []);
+    await store.pruneEmptySubmissionDir(1);
+    resume();
+    const { file } = await pending;
+    assert.equal(await readFile(join(store.root, file), "utf8"), "artifact");
+  } finally {
+    resume();
+    await pending?.catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("publish rejects directories and open rejects malformed locations", async () => {
   const root = await mkdtemp(join(tmpdir(), "vela-artifact-shape-"));
   try {

@@ -6,11 +6,140 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ArtifactStore } from "../src/artifact-store.js";
-import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { createOpenAIHarnessAdapter, WAKE_NO_STATE_REASON } from "../src/adapters/openai-agents/adapter.js";
 import { createArtifactPublishTool } from "../src/adapters/openai-agents/artifacts.js";
-import { FileSessionStore } from "../src/adapters/openai-agents/store.js";
+import type { RunCheckpoint } from "../src/adapters/openai-agents/pending.js";
+import { FileSessionStore, FileWorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import type { CapturedToolCall } from "../src/adapters/openai-agents/types.js";
+import type { ToolCallRecord } from "../src/protocol.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
+
+test("OpenAI startup retention expires terminal and legacy interrupted bytes, or is disabled", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-retention-"));
+  const mock = await createMockModelServer(() => ({ text: "unused" }));
+  try {
+    for (const days of ["7", "0"]) {
+      const workspaceRoot = join(root, days, "workspace"), stateRoot = join(root, days, "state");
+      const artifacts = new ArtifactStore(join(root, days, "private"));
+      const workspace = new FileWorkspaceStore(join(stateRoot, "openai-agents"));
+      const session = new FileSessionStore(workspaceRoot, stateRoot, "default");
+      await session.ensure();
+      const source = join(root, "source.txt");
+      await writeFile(source, "published");
+      const at = Date.now();
+      const cases = ["done", "error", "unanswered", "running", "interrupted", "done", "interrupted"] as const;
+      for (const [index, status] of cases.entries()) {
+        const id = await workspace.allocateSubmission("default");
+        const legacyDegraded = index === 6;
+        await session.upsertSubmission({ submissionId: id, requestId: `req-${id}`, conversationId: "default",
+          aggregateId: "default", prompt: "test", type: "input", status, answer: null,
+          error: legacyDegraded ? WAKE_NO_STATE_REASON : null,
+          model: "m", api: "chat_completions", createdAt: 1, updatedAt: index === 5 ? at : at - 8 * 86400000 });
+        const published = await artifacts.publish({ submissionId: id, artifactId: "art_test", sourcePath: source, maxBytes: 100 });
+        await session.appendArtifact(id, { ...published, artifactId: "art_test", invocationKey: `${id}:call-${id}`,
+          name: "source.txt", mediaType: "text/plain", createdAt: 1 });
+        const checkpoint: RunCheckpoint = {
+          version: 1, phase: "closed", submissionId: id, agentName: "m",
+          toolNames: ["publish_artifact"], configDigest: "sha256:test", runState: `state-${id}`,
+          pending: [], receipts: {},
+        };
+        await session.writeCheckpoint(id, checkpoint);
+        const toolRecord: ToolCallRecord = {
+          callId: `call-${id}`, name: "publish_artifact", kind: "model", parentCallId: null,
+          status: "done", isError: false, error: null, arguments: { path: "source.txt" },
+          output: [{ type: "text", text: "published" }], diagnostics: [],
+          startedAt: 1, endedAt: 2, durationMs: 1, truncated: false,
+        };
+        await session.appendToolRecord(id, toolRecord);
+        // Keep one expired submission non-empty to prove cleaning preserves unexpected files.
+        if (index === 1) await writeFile(join(artifacts.root, String(id), "unpublished"), "keep");
+      }
+      const adapter = createOpenAIHarnessAdapter({ baseURL: mock.url, apiKey: "k", model: "m",
+        api: "chat_completions", workspaceRoot, stateRoot, durablePending: false,
+        env: { VELA_ARTIFACT_DIR: artifacts.root, VELA_ARTIFACT_RETENTION_DAYS: days } });
+      try {
+        await adapter.open();
+        if (days === "7") {
+          // The scan is asynchronous. The last expired candidate must be pruned before checking.
+          const deadline = Date.now() + 5000;
+          while ((await artifacts.submissionIds()).includes(7) && Date.now() < deadline) await delay(10);
+        }
+        for (const [index] of cases.entries()) {
+          const id = index + 1, content = await artifacts.open(`${id}/art_test`);
+          const expired = days === "7" && (index < 3 || cases[index] === "interrupted");
+          assert.equal(content === undefined, expired);
+          content?.stream.destroy();
+          assert.equal((await session.readArtifacts(id)).length, 1);
+          assert.equal((await session.readCheckpoint(id))?.runState, `state-${id}`);
+          assert.equal((await session.readToolRecords(id)).length, 1);
+          if (index === 1) {
+            assert.equal(await readFile(join(artifacts.root, String(id), "unpublished"), "utf8"), "keep");
+          } else if (expired) {
+            await assert.rejects(
+              readdir(join(artifacts.root, String(id))),
+              (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+            );
+          }
+          const status = await adapter.status(id);
+          assert.equal(status.artifacts?.length, 1);
+          const history = await adapter.toolCalls(id, 50);
+          assert.equal(history.tools.length, 1);
+        }
+        assert.equal(await adapter.artifactContent(1, "art_test") === undefined, days === "7");
+        for (const id of [5, 7]) {
+          const interrupted = await adapter.artifactContent(id, "art_test");
+          assert.equal(interrupted === undefined, days === "7");
+          interrupted?.stream.destroy();
+          assert.equal((await adapter.status(id)).status, "interrupted");
+        }
+        assert.equal((await adapter.submit("req-1", "test")).submissionId, 1);
+        await adapter.close();
+        await adapter.open();
+        assert.equal((await adapter.status(1)).artifacts?.length, 1);
+        const restarted = await adapter.artifactContent(1, "art_test");
+        assert.equal(restarted === undefined, days === "7");
+        restarted?.stream.destroy();
+      } finally { await adapter.close(); }
+    }
+    assert.equal(mock.calls.length, 0);
+  } finally { await mock.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("OpenAI retains one hourly sweep across open and stops it on sleep or close", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-retention-lifecycle-"));
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let finishFirstScan!: (ids: number[]) => void;
+  const firstScan = new Promise<number[]>((resolve) => { finishFirstScan = resolve; });
+  const scan = t.mock.method(ArtifactStore.prototype, "submissionIds", async () => []);
+  scan.mock.mockImplementationOnce(() => firstScan);
+  const adapter = createOpenAIHarnessAdapter({
+    baseURL: "http://127.0.0.1:1/v1", apiKey: "k", model: "m",
+    workspaceRoot: join(root, "workspace"), stateRoot: join(root, "state"),
+    env: { VELA_ARTIFACT_RETENTION_DAYS: "7" },
+  });
+  const hour = 60 * 60 * 1000;
+  try {
+    await adapter.open();
+    await adapter.open();
+    assert.equal(scan.mock.callCount(), 1);
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 1);
+    assert.equal((await adapter.prepareSleep()).state, "sleeping");
+    finishFirstScan([]);
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 1);
+    await adapter.wake();
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 3);
+    await adapter.close();
+    t.mock.timers.tick(hour);
+    assert.equal(scan.mock.callCount(), 3);
+  } finally {
+    finishFirstScan([]);
+    await adapter.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 async function waitForDone(adapter: ReturnType<typeof createOpenAIHarnessAdapter>, id: number) {
   const deadline = Date.now() + 15000;
@@ -23,7 +152,7 @@ async function waitForDone(adapter: ReturnType<typeof createOpenAIHarnessAdapter
   return record;
 }
 
-test("OpenAI publish, immutable content, GET refs and retention cleanup", async () => {
+test("OpenAI publish, immutable content, GET refs and explicit cleanup", async () => {
   const body = "openai-artifact-body";
   const digest = `sha256:${createHash("sha256").update(body).digest("hex")}`;
   const mock = await createMockModelServer((call) => {
@@ -89,7 +218,8 @@ test("OpenAI publish, immutable content, GET refs and retention cleanup", async 
     await reopened.cleanupArtifacts(submissionId);
     await reopened.cleanupArtifacts(submissionId);
     assert.equal(await reopened.artifactContent(submissionId, artifactId), undefined);
-    assert.deepEqual(await readdir(artifactRoot), []);
+    assert.deepEqual((await reopened.status(submissionId)).artifacts, done.artifacts);
+    assert.deepEqual(await readdir(join(artifactRoot, String(submissionId))), []);
     await reopened.close();
   } finally {
     await mock.close();
