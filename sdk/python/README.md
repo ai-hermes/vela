@@ -124,6 +124,8 @@ store.save_checkpoint(submission_id, {...})           # namespace "checkpoints"
 | `VELA_API_TOKEN` | `RuntimeServer`, example server | Bearer token, required and ≥16 chars (constructor `token=` overrides) |
 | `VELA_HOST`, `VELA_PORT` | example server | Bind address/port (default `127.0.0.1:8787`; `0` = ephemeral) |
 | `VELA_HARNESS_ID` | example server | health `harnessId` / `/capabilities.harness` (default `reference`; LangGraph capabilities label is `langgraph`, health `harnessId` uses `VELA_HARNESS_ID`) |
+| `VELA_ACTOR_METADATA_DIR` | `RuntimeServer`, LangGraph server | Enables Substrate Actor mode and points to the mounted `atespace`, `actor-name`, and `actor-uid` files |
+| `VELA_HARNESS_PREFIX` | `RuntimeServer` | Required in Actor mode. The harness ID is `<prefix>:<atespace>/<name>` |
 | `VELA_STATE_DIR` | example / LangGraph servers | Enables `FileStateStore` at this directory; otherwise in-memory (`durableResume:false`) |
 | `VELA_WORKSPACE_ROOT`, `VELA_LLM_BASE_URL`, `VELA_LLM_API_KEY`, `VELA_LLM_MODEL` | LangGraph server | Tool workspace and OpenAI-compatible Chat Completions endpoint/model |
 | `VELA_APPROVAL_TOOLS`, `VELA_DURABLE_PENDING` | LangGraph server | Approval-gated local tools and opt-in durable pending/approval capability switch (default off; invalid boolean fails loudly) |
@@ -133,6 +135,13 @@ server: it is only constructible in-process with `ReferenceAdapter(enable_pendin
 for SDK unit tests. External TCK pending groups (3/4) require a real model adapter; the reference
 server omits all pending capabilities so those groups skip honestly. The LangGraph adapter exposes
 pending/approval via `VELA_DURABLE_PENDING=1`.
+
+The stock `examples/langgraph_server.py` uses Actor mode when launched with the mounted
+metadata and prefix above. Leave `VELA_HARNESS_ID` unset so `RuntimeServer` derives it. For a
+custom adapter, pass `adapter_factory=` to receive that harness ID at construction time. The
+factory receives `None` in standalone mode and can choose its own default. See the
+[Substrate Actor wakeup probe](../../docs/runtime-protocol.md#substrate-actor-wakeup-probe) for
+the readiness and authentication behavior.
 
 ## Protocol coverage matrix
 

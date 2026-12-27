@@ -11,8 +11,9 @@ adapter's internal task, live-state, or document types; a control plane must not
 - Version: `1`. Unknown fields are ignored; adding a field is compatible, changing or removing one
   is not (bump the version).
 
-All endpoints require `Authorization: Bearer <VELA_API_TOKEN>` exactly as the existing endpoints
-do. Errors are JSON `{ "error": "<message>" }` with a non-200 status.
+Runtime endpoints require `Authorization: Bearer <VELA_API_TOKEN>`. The existing
+[Substrate Actor wakeup probe](#substrate-actor-wakeup-probe) is the sole exception. Errors are
+JSON `{ "error": "<message>" }` with a non-200 status.
 
 ## Capabilities
 
@@ -178,6 +179,19 @@ bounded; they are the same channel the retained record's `details`/`diagnostics`
   existing field's meaning within a version.
 - A consumer must ignore fields it does not know, must tolerate a feature being `false`/`"none"`,
   and must treat `truncated`/missing optional fields as unavailable rather than as an error.
+
+### Substrate Actor wakeup probe
+
+When `VELA_ACTOR_METADATA_DIR` is set, the runtime handles `GET /readyz` as the Substrate wakeup
+probe before checking the bearer token. The exception applies only to that method and path in
+Actor mode. Standalone `GET /readyz`, `POST /wake`, and all other runtime routes require the
+bearer token.
+
+The probe opens a dormant harness or wakes a sleeping harness and returns health with
+`identity: {atespace, name, uid}` from the mounted `atespace`, `actor-name`, and `actor-uid`
+files. For `ate-golden` it returns `{state: "golden", identity}` without opening the harness.
+The Actor harness ID is derived as `VELA_HARNESS_PREFIX:atespace/name`. If `VELA_HARNESS_ID` is
+set explicitly, it must match the derived ID for ordinary Actor activation.
 
 ### Authenticated health observation
 

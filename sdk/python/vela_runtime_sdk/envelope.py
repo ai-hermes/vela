@@ -8,7 +8,8 @@ Implements the v1 frozen endpoints and the additive v2 endpoints:
 - ``POST /submissions/:id/cancel``, ``POST /submissions/:id/input``
 - ``POST /prepare-sleep``, ``POST /wake``
 
-All endpoints require ``Authorization: Bearer <VELA_API_TOKEN>``. Errors are JSON
+Endpoints require ``Authorization: Bearer <VELA_API_TOKEN>`` except for the
+Substrate Actor ``GET /readyz`` wakeup probe. Errors are JSON
 ``{"error": "<message>"}`` with a non-200 status; unknown internal errors become a
 generic 503 and are logged without request bodies, headers or tokens.
 """
@@ -23,11 +24,14 @@ import queue
 import re
 import shutil
 import threading
+import time
+from concurrent.futures import Future, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from .adapter import HarnessAdapter
+from .adapter import AdapterHealth, HarnessAdapter
 from .errors import (
     AdapterNotFoundError,
     AdapterUnsupportedError,
@@ -142,12 +146,17 @@ def _discard_body(handler: BaseHTTPRequestHandler, max_bytes: int = SUBMIT_BODY_
 
 
 class RuntimeServer:
-    """Run a :class:`HarnessAdapter` behind the Vela Runtime Protocol HTTP envelope."""
+    """Run a :class:`HarnessAdapter` behind the Vela Runtime Protocol HTTP envelope.
+
+    An adapter factory receives the configured or derived harness ID in Actor mode
+    and ``None`` in standalone mode. A prebuilt Actor adapter must use that same ID.
+    """
 
     def __init__(
         self,
-        adapter: HarnessAdapter,
+        adapter: HarnessAdapter | None = None,
         *,
+        adapter_factory: Callable[[str | None], HarnessAdapter] | None = None,
         token: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -161,6 +170,19 @@ class RuntimeServer:
             raise ValueError("Invalid port")
         if heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
+        self._metadata_dir = os.environ.get("VELA_ACTOR_METADATA_DIR")
+        self._harness_prefix = os.environ.get("VELA_HARNESS_PREFIX", "")
+        self._static_harness_id = None
+        harness_id = None
+        if self._actor_mode:
+            if not self._harness_prefix.strip():
+                raise ValueError("VELA_HARNESS_PREFIX is required in Substrate actor mode")
+            self._static_harness_id = os.environ.get("VELA_HARNESS_ID") or None
+            harness_id = self._static_harness_id or self._actor_harness_id(self._actor_identity())
+        if adapter is None and adapter_factory is not None:
+            adapter = adapter_factory(harness_id)
+        elif adapter is None or adapter_factory is not None:
+            raise ValueError("Provide either adapter or adapter_factory")
         self.adapter = adapter
         self.token = resolved_token
         self.host = host
@@ -175,6 +197,82 @@ class RuntimeServer:
         self._closed = False
         self._streams_lock = threading.Lock()
         self._active_stops: set[threading.Event] = set()
+        self._activated = False
+        self._activation_lock = threading.Lock()
+        self._activation: Future[AdapterHealth] | None = None
+        self._activation_retry_at = 0.0
+
+    @property
+    def _actor_mode(self) -> bool:
+        return self._metadata_dir is not None
+
+    def _actor_identity(self) -> dict[str, str]:
+        if not self._metadata_dir:
+            raise ValueError("Actor metadata is not configured")
+        directory = Path(self._metadata_dir)
+        identity = {}
+        for key, filename in (("atespace", "atespace"), ("name", "actor-name"), ("uid", "actor-uid")):
+            value = (directory / filename).read_text(encoding="utf-8").strip()
+            if not value or "/" in value or len(value.encode("utf-16-le")) > 512:
+                raise ValueError(f"Invalid actor metadata field: {key}")
+            identity[key] = value
+        return identity
+
+    def _actor_harness_id(self, identity: dict[str, str]) -> str:
+        return f"{self._harness_prefix}:{identity['atespace']}/{identity['name']}"
+
+    def _activate_actor(self) -> dict[str, Any]:
+        identity = self._actor_identity()
+        if identity["atespace"] == "ate-golden":
+            return {"state": "golden", "identity": identity}
+        if self.adapter.harness_id != self._actor_harness_id(identity):
+            raise RuntimeError("Actor identity does not match the runtime harness")
+
+        with self._activation_lock:
+            if self._closed:
+                raise HttpError(503, "Runtime is shutting down")
+            activation = self._activation
+            if activation is None:
+                current = self.adapter.health()
+                if self._activated and current.state == "ready":
+                    return {**current.to_dict(), "identity": identity}
+                if time.monotonic() < self._activation_retry_at:
+                    raise HttpError(503, "Activation retry backoff")
+                activation = self._activation = Future()
+                leader = True
+            else:
+                leader = False
+
+        if leader:
+            try:
+                if self._activated and current.state == "sleeping":
+                    self.adapter.wake()
+                    health = self.adapter.health()
+                else:
+                    health = self.adapter.open()
+            except BaseException as error:
+                with self._activation_lock:
+                    self._activation_retry_at = time.monotonic() + 0.25
+                    activation.set_exception(error)
+                    self._activation = None
+            else:
+                with self._activation_lock:
+                    self._activated = True
+                    self._activation_retry_at = 0.0
+                    activation.set_result(health)
+                    self._activation = None
+        return {**activation.result().to_dict(), "identity": identity}
+
+    def _health(self) -> dict[str, Any]:
+        if self._actor_mode and not self._activated:
+            if self._static_harness_id is not None:
+                return {"state": "dormant", "harnessId": self._static_harness_id}
+            return {"state": "dormant"}
+        return self.adapter.health().to_dict()
+
+    def _require_activated(self) -> None:
+        if self._actor_mode and not self._activated:
+            raise HttpError(503, "Runtime is dormant")
 
     @property
     def base_url(self) -> str:
@@ -188,7 +286,7 @@ class RuntimeServer:
                 raise RuntimeError("server already started")
             self._started = True
             self._closed = False
-        if self.open_on_start:
+        if self.open_on_start and not self._actor_mode:
             self.adapter.open()
         handler = _make_handler(self)
         try:
@@ -250,6 +348,10 @@ class RuntimeServer:
                 pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=5.0)
+        with self._activation_lock:
+            activation = self._activation
+        if activation is not None:
+            wait([activation])
         try:
             self.adapter.close()
         except Exception:
@@ -443,13 +545,19 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
         query = parse_qs(parsed_url.query, keep_blank_values=True)
         method = handler.command
 
+        if runtime._actor_mode and method == "GET" and path == "/readyz":
+            _send_json(handler, 200, runtime._activate_actor())
+            return
+
         if not _authorized(handler, runtime.token):
             raise HttpError(401, "Unauthorized")
 
         adapter = runtime.adapter
         if method == "GET" and path == "/health":
-            current = adapter.health()
-            _send_json(handler, 200 if current.state == "ready" else 503, current.to_dict())
+            health = runtime._health()
+            if runtime._actor_mode and _query_first(query, "controlPlane") == "1":
+                health["identity"] = runtime._actor_identity()
+            _send_json(handler, 200 if health["state"] == "ready" else 503, health)
             return
         if method == "GET" and path == "/readyz":
             adapter.ready()
@@ -463,6 +571,7 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             return
         artifact_content_route = _ARTIFACT_CONTENT_PATH.fullmatch(path)
         if method == "GET" and artifact_content_route is not None:
+            runtime._require_activated()
             if adapter.capabilities().features.get("artifacts") is not True:
                 # An undeclared adapter does not expose the §7.2.3 route.
                 raise AdapterNotFoundError("artifact not found")
@@ -480,6 +589,7 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             _send_artifact_content(handler, content)
             return
         if method == "POST" and path == "/submissions":
+            runtime._require_activated()
             raw = _read_raw_body(handler, SUBMIT_BODY_MAX_BYTES, "64 KiB")
             try:
                 parsed = json_loads_strict(raw)
@@ -491,19 +601,26 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             return
         if method == "POST" and path == "/prepare-sleep":
             _discard_body(handler)
+            if runtime._actor_mode and not runtime._activated:
+                _send_json(handler, 200, runtime._health())
+                return
             adapter.prepare_sleep()
             _send_json(handler, 200, adapter.health().to_dict())
             return
         if method == "POST" and path == "/wake":
             _discard_body(handler)
-            adapter.wake()
-            _send_json(handler, 200, adapter.health().to_dict())
+            if runtime._actor_mode:
+                _send_json(handler, 200, runtime._activate_actor())
+            else:
+                adapter.wake()
+                _send_json(handler, 200, adapter.health().to_dict())
             return
 
         submission_route = _parse_submission_path(path)
         if submission_route is not None:
             submission_id, action = submission_route
             if method == "GET" and action is None:
+                runtime._require_activated()
                 record = adapter.status(submission_id)
                 if record is None:
                     raise AdapterNotFoundError("submission not found")
@@ -514,9 +631,11 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 _send_json(handler, 200, result)
                 return
             if method == "GET" and action == "stream":
+                runtime._require_activated()
                 _serve_stream(handler, runtime, submission_id)
                 return
             if method == "GET" and action == "tools":
+                runtime._require_activated()
                 raw_limit = _query_first(query, "limit")
                 if raw_limit is None:
                     limit = DEFAULT_TOOL_PAGE_LIMIT
@@ -544,6 +663,7 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 _send_json(handler, 200, result)
                 return
             if method == "POST" and action == "cancel":
+                runtime._require_activated()
                 raw = _read_raw_body(handler, SUBMIT_BODY_MAX_BYTES, "64 KiB")
                 cancel_request = parse_cancel_request(raw)
                 features = adapter.capabilities().features
@@ -559,6 +679,7 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 )
                 return
             if method == "POST" and action == "input":
+                runtime._require_activated()
                 if not adapter.supports_input():
                     raise AdapterUnsupportedError("not supported")
                 raw = _read_raw_body(handler, INPUT_BODY_MAX_BYTES, "320 KiB")

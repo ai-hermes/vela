@@ -9,8 +9,11 @@ import http.client
 import json
 import os
 import socket
+import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 from unittest import mock
@@ -157,6 +160,199 @@ class EnvelopeTestBase(unittest.TestCase):
             return None
 
         return wait_for(check, timeout=timeout)
+
+
+class ActorLifecycleTests(EnvelopeTestBase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.metadata = Path(directory.name)
+        environment = mock.patch.dict(os.environ, {
+            "VELA_ACTOR_METADATA_DIR": directory.name,
+            "VELA_HARNESS_PREFIX": "test-prefix",
+        }, clear=True)
+        self.env = environment.start()
+        self.addCleanup(environment.stop)
+        self.identity = {"atespace": "test-space", "name": "test-actor", "uid": "test-uid"}
+        self.write_metadata()
+        self.factory = mock.Mock(side_effect=lambda harness_id: ReferenceAdapter(harness=harness_id))
+
+    def tearDown(self) -> None:
+        # launch_actor registers cleanup as soon as the server exists.
+        pass
+
+    def write_metadata(self) -> None:
+        for field, filename in (("atespace", "atespace"), ("name", "actor-name"), ("uid", "actor-uid")):
+            (self.metadata / filename).write_text(f" {self.identity[field]}\n", encoding="utf-8")
+
+    def launch_actor(self) -> None:
+        self.server = RuntimeServer(adapter_factory=self.factory, token=TOKEN)
+        self.adapter = self.server.adapter
+        self.addCleanup(self.server.stop)
+        self.server.start()
+        self.port = self.server.port
+
+    def test_dormant_health_and_capabilities_do_not_activate(self) -> None:
+        self.launch_actor()
+        self.factory.assert_called_once_with("test-prefix:test-space/test-actor")
+        for path, payload in (
+            ("/health", {"state": "dormant"}),
+            ("/health?controlPlane=1", {"state": "dormant", "identity": self.identity}),
+            ("/health?controlPlane=&controlPlane=1", {"state": "dormant"}),
+        ):
+            response = self.request("GET", path)
+            self.assertEqual((response.status, response.json()), (503, payload))
+        for method, path in (
+            ("GET", "/health?controlPlane=1"),
+            ("GET", "/capabilities"),
+            ("POST", "/readyz"),
+            ("POST", "/wake"),
+            ("POST", "/prepare-sleep"),
+            ("POST", "/submissions"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(method, path, token=None).status, 401)
+        self.assertEqual(self.request("GET", "/capabilities").status, 200)
+        self.assertEqual(self.request("GET", "/submissions/1/tools").status, 503)
+        self.assertEqual(self.submit("before-activation").status, 503)
+        with mock.patch.object(self.adapter, "prepare_sleep") as prepare_sleep:
+            response = self.request("POST", "/prepare-sleep", body={})
+            self.assertEqual((response.status, response.json()), (200, {"state": "dormant"}))
+            prepare_sleep.assert_not_called()
+        self.assertEqual(self.adapter.health().state, "closed")
+
+    def test_first_probe_and_sleep_wake(self) -> None:
+        self.launch_actor()
+        health = {"state": "ready", "harnessId": "test-prefix:test-space/test-actor"}
+        expected = {**health, "identity": self.identity}
+        with mock.patch.object(self.adapter, "open", wraps=self.adapter.open) as open_adapter:
+            with mock.patch.object(self.adapter, "wake", wraps=self.adapter.wake) as wake_adapter:
+                response = self.request("GET", "/readyz", token=None)
+                self.assertEqual((response.status, response.json()), (200, expected))
+                self.assertEqual(self.request("GET", "/health").json(), health)
+                self.assertEqual(self.request("GET", "/health?controlPlane=1").json(), expected)
+                for method, path in (("POST", "/wake"), ("GET", "/readyz")):
+                    self.assertEqual(self.request("POST", "/prepare-sleep").json()["state"], "sleeping")
+                    asleep = self.request("GET", "/health?controlPlane=1")
+                    self.assertEqual((asleep.status, asleep.json()), (503, {**expected, "state": "sleeping"}))
+                    self.assertEqual(self.request(method, path).json(), expected)
+                open_adapter.assert_called_once_with()
+                self.assertEqual(wake_adapter.call_count, 2)
+
+    def test_golden_probe_does_not_open_adapter(self) -> None:
+        self.identity["atespace"] = "ate-golden"
+        self.write_metadata()
+        self.launch_actor()
+        with mock.patch.object(self.adapter, "open") as open_adapter:
+            expected = {"state": "golden", "identity": self.identity}
+            response = self.request("GET", "/readyz", token=None)
+            self.assertEqual((response.status, response.json()), (200, expected))
+            self.assertEqual(self.request("POST", "/wake").json(), expected)
+            self.assertEqual(self.request("GET", "/health?controlPlane=1").json(),
+                             {"state": "dormant", "identity": self.identity})
+            open_adapter.assert_not_called()
+            self.assertEqual(self.adapter.health().state, "closed")
+
+    def test_missing_prefix_or_invalid_metadata_prevents_derived_id(self) -> None:
+        with mock.patch.dict(os.environ, {"VELA_HARNESS_PREFIX": " "}):
+            with self.assertRaisesRegex(ValueError, "VELA_HARNESS_PREFIX"):
+                RuntimeServer(adapter_factory=self.factory, token=TOKEN)
+        uid = self.metadata / "actor-uid"
+        uid.unlink()
+        with self.assertRaises(FileNotFoundError):
+            RuntimeServer(adapter_factory=self.factory, token=TOKEN)
+        for invalid in (" \n", "a/b", "a" * 257):
+            with self.subTest(invalid=invalid):
+                uid.write_text(invalid, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid actor metadata field: uid"):
+                    RuntimeServer(adapter_factory=self.factory, token=TOKEN)
+        self.factory.assert_not_called()
+
+    def test_metadata_is_reread_and_harness_mismatch_fails_activation(self) -> None:
+        self.launch_actor()
+        uid = self.metadata / "actor-uid"
+        uid.unlink()
+        self.assertEqual(self.request("GET", "/health?controlPlane=1").status, 503)
+        self.assertNotIn("identity", self.request("GET", "/health?controlPlane=1").json())
+        uid.write_bytes(b"\xff")
+        self.assertEqual(self.request("GET", "/readyz", token=None).status, 503)
+        self.identity["uid"] = "updated-uid"
+        self.identity["name"] = "another-actor"
+        self.write_metadata()
+        self.assertEqual(self.request("GET", "/readyz", token=None).status, 503)
+        observed = self.request("GET", "/health?controlPlane=1")
+        self.assertEqual(observed.json(), {"state": "dormant", "identity": self.identity})
+        self.assertEqual(self.adapter.health().state, "closed")
+        self.identity["name"] = "test-actor"
+        self.write_metadata()
+        self.assertEqual(self.request("GET", "/readyz", token=None).json()["identity"], self.identity)
+
+    def test_explicit_harness_id_is_used_and_must_match_for_activation(self) -> None:
+        self.env["VELA_HARNESS_ID"] = "explicit-harness"
+        self.launch_actor()
+        self.factory.assert_called_once_with("explicit-harness")
+        self.assertEqual(self.request("GET", "/health").json(),
+                         {"state": "dormant", "harnessId": "explicit-harness"})
+        self.assertEqual(self.request("GET", "/readyz", token=None).status, 503)
+        self.assertEqual(self.adapter.health().state, "closed")
+
+    def test_concurrent_probes_share_single_activation(self) -> None:
+        self.launch_actor()
+        opening = threading.Event()
+        joining = threading.Event()
+        release = threading.Event()
+        original_open = self.adapter.open
+        activation = Future()
+        original_result = activation.result
+
+        def slow_open():
+            opening.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test did not release activation")
+            return original_open()
+
+        def observe_result():
+            if not activation.done():
+                joining.set()
+            return original_result()
+
+        with (
+            mock.patch("vela_runtime_sdk.envelope.Future", return_value=activation),
+            mock.patch.object(activation, "result", side_effect=observe_result),
+            mock.patch.object(self.adapter, "open", side_effect=slow_open) as open_adapter,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                readiness = pool.submit(self.request, "GET", "/readyz", token=None)
+                try:
+                    self.assertTrue(opening.wait(timeout=5))
+                    wake = pool.submit(self.request, "POST", "/wake")
+                    self.assertTrue(joining.wait(timeout=5))
+                    observed = self.request("GET", "/health?controlPlane=1")
+                    self.assertEqual((observed.status, observed.json()),
+                                     (503, {"state": "dormant", "identity": self.identity}))
+                finally:
+                    release.set()
+                first, second = readiness.result(timeout=5), wake.result(timeout=5)
+                self.assertEqual((first.status, first.json()), (second.status, second.json()))
+                self.assertEqual(first.status, 200)
+                open_adapter.assert_called_once_with()
+
+    def test_failed_activation_backs_off_and_can_retry(self) -> None:
+        self.launch_actor()
+        original_open = self.adapter.open
+        with (
+            mock.patch("vela_runtime_sdk.envelope.time") as clock,
+            mock.patch.object(self.adapter, "open", side_effect=RuntimeError("open failed")) as open_adapter,
+        ):
+            clock.monotonic.return_value = 1.0
+            self.assertEqual(self.request("POST", "/wake").status, 503)
+            open_adapter.side_effect = original_open
+            self.assertEqual(self.request("GET", "/readyz", token=None).status, 503)
+            open_adapter.assert_called_once_with()
+            self.assertEqual(self.request("GET", "/health").json(), {"state": "dormant"})
+            clock.monotonic.return_value = 1.25
+            self.assertEqual(self.request("GET", "/readyz", token=None).status, 200)
+            self.assertEqual(open_adapter.call_count, 2)
 
 
 class AuthAndLifecycleTests(EnvelopeTestBase):
