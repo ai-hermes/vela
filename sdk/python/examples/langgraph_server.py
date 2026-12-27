@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Run the LangGraph adapter as a standalone Vela runtime.
+"""Run the LangGraph adapter as a standalone Vela runtime or Substrate Actor.
 
 Environment:
 
 - ``VELA_API_TOKEN`` (required, >=16 chars)
 - ``VELA_HOST`` (default ``127.0.0.1``), ``VELA_PORT``/``PORT`` (default ``8787``)
 - ``VELA_HARNESS_ID`` (health identity, default ``langgraph``)
+- ``VELA_ACTOR_METADATA_DIR`` (mounted Actor metadata, enables Actor mode)
+- ``VELA_HARNESS_PREFIX`` (required in Actor mode)
 - ``VELA_WORKSPACE_ROOT`` (tool workspace), ``VELA_STATE_DIR`` (durable file store)
 - ``VELA_LLM_BASE_URL`` / ``VELA_LLM_API_KEY`` / ``VELA_LLM_MODEL``
 - ``VELA_APPROVAL_TOOLS`` (comma-separated local tools needing approval)
@@ -29,7 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vela_langgraph_adapter import LangGraphAdapter, LangGraphConfig  # noqa: E402
+from vela_langgraph_adapter import HARNESS_LABEL, LangGraphAdapter  # noqa: E402
 from vela_runtime_sdk import RuntimeServer  # noqa: E402
 
 
@@ -42,12 +44,15 @@ def main() -> int:
     raw_port = os.environ.get("VELA_PORT") or os.environ.get("PORT") or "8787"
     try:
         port = int(raw_port)
-        config = LangGraphConfig.from_env()
-    except ValueError as error:
+        server = RuntimeServer(
+            adapter_factory=lambda harness_id: LangGraphAdapter(harness_id=harness_id),
+            token=token,
+            host=host,
+            port=port,
+        )
+    except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 2
-    adapter = LangGraphAdapter(config=config)
-    server = RuntimeServer(adapter, token=token, host=host, port=port)
     server.start()
     listening_port = server.port
     print(
@@ -57,8 +62,8 @@ def main() -> int:
                 "host": host,
                 "port": listening_port,
                 "address": {"host": host, "port": listening_port},
-                "harness": config.harness_label,
-                "harnessId": config.harness_id,
+                "harness": HARNESS_LABEL,
+                "harnessId": server.adapter.harness_id,
             }
         ),
         flush=True,
