@@ -37,6 +37,8 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_dispatch_attempts_total",
 		"vela_dispatch_failures_total",
 		"vela_dispatch_deferred_total",
+		"vela_dispatch_reenqueued_total",
+		"vela_dispatch_recovery_errors_total",
 		"vela_wait_delivery_total",
 		"vela_wait_timeouts_total",
 		"vela_wait_cancel_total",

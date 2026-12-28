@@ -262,15 +262,15 @@ LIMIT $1;
 
 -- name: ExpireWait :one
 WITH target AS (
-    SELECT id, deadline_at,
+    SELECT rw.id, rw.deadline_at,
            CASE WHEN kind = 'event'
                      AND route IS NOT NULL
                      AND route->>'source' = 'timer'
                      AND route->>'at' ~ '^-?[0-9]+$'
                 THEN (route->>'at')::numeric <= extract(epoch from deadline_at) * 1000
                 ELSE false END AS timer_fires
-    FROM vela.request_waits
-    WHERE id = $1 AND state = 'open' AND deadline_at <= clock_timestamp()
+    FROM vela.request_waits rw
+    WHERE rw.id = $1 AND rw.state = 'open' AND rw.deadline_at <= clock_timestamp()
 )
 UPDATE vela.request_waits w
 SET state = 'resolved',

@@ -135,12 +135,12 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $4 AND state IN ('active', 'suspended');
 
 -- name: ClaimAggregateDeleting :execrows
-UPDATE vela.aggregate_bindings
+UPDATE vela.aggregate_bindings b
 SET state = 'deleting',
     updated_at = clock_timestamp()
-WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND active_binding_id = $4
-  AND (state = 'deleting' OR (state = 'suspended' AND NOT EXISTS (
+WHERE b.tenant_id = $1 AND b.agent_id = $2 AND b.aggregate_id = $3
+  AND b.active_binding_id = $4
+  AND (b.state = 'deleting' OR (b.state = 'suspended' AND NOT EXISTS (
       SELECT 1 FROM vela.agent_requests r
       WHERE r.binding_id = $4 AND r.status IN ('queued', 'admitted')
   )));

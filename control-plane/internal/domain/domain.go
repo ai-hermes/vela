@@ -83,6 +83,14 @@ type QueuedEvent struct {
 	PromptHash  string    `json:"promptHash"`
 }
 
+type DispatchRecoveryCandidate struct {
+	RequestPK      uuid.UUID
+	OutboxID       int64
+	StreamEntryID  string
+	LastEnqueuedAt time.Time
+	SweepStartedAt time.Time
+}
+
 type OutboxEvent struct {
 	ID          int64
 	AggregateID uuid.UUID

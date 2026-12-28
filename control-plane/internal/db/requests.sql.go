@@ -12,69 +12,157 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getRequestByID = `-- name: GetRequestByID :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
-       callback_endpoint_id,
-       (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url,
-       harvest
-FROM vela.agent_requests
-WHERE id = $1
+const aggregateHasInFlight = `-- name: AggregateHasInFlight :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.agent_requests
+    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+      AND status IN ('queued', 'admitted')
+)::boolean
 `
 
-func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (VelaAgentRequest, error) {
+type AggregateHasInFlightParams struct {
+	TenantID    string    `json:"tenant_id"`
+	AgentID     uuid.UUID `json:"agent_id"`
+	AggregateID string    `json:"aggregate_id"`
+}
+
+func (q *Queries) AggregateHasInFlight(ctx context.Context, arg AggregateHasInFlightParams) (bool, error) {
+	row := q.db.QueryRow(ctx, aggregateHasInFlight, arg.TenantID, arg.AgentID, arg.AggregateID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const cancelAggregateRequests = `-- name: CancelAggregateRequests :execrows
+UPDATE vela.agent_requests
+SET cancel_requested_at = clock_timestamp(),
+    cancel_reason = $4,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+  AND status IN ('queued', 'admitted')
+  AND cancel_requested_at IS NULL
+`
+
+type CancelAggregateRequestsParams struct {
+	TenantID    string      `json:"tenant_id"`
+	AgentID     uuid.UUID   `json:"agent_id"`
+	AggregateID string      `json:"aggregate_id"`
+	Reason      pgtype.Text `json:"reason"`
+}
+
+func (q *Queries) CancelAggregateRequests(ctx context.Context, arg CancelAggregateRequestsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelAggregateRequests,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.Reason,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deferDispatch = `-- name: DeferDispatch :execrows
+UPDATE vela.agent_requests
+SET dispatch_next_attempt_at = $2,
+    updated_at = clock_timestamp()
+WHERE id = $1 AND status = 'queued' AND cancel_requested_at IS NULL
+  AND dispatch_attempts = $3
+  AND dispatch_next_attempt_at IS NOT DISTINCT FROM $4::timestamptz
+`
+
+type DeferDispatchParams struct {
+	ID                    uuid.UUID          `json:"id"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+	PreviousAttempts      int32              `json:"previous_attempts"`
+	PreviousAttemptAt     pgtype.Timestamptz `json:"previous_attempt_at"`
+}
+
+func (q *Queries) DeferDispatch(ctx context.Context, arg DeferDispatchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferDispatch,
+		arg.ID,
+		arg.DispatchNextAttemptAt,
+		arg.PreviousAttempts,
+		arg.PreviousAttemptAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getRequestByID = `-- name: GetRequestByID :one
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.id = $1
+`
+
+type GetRequestByIDRow struct {
+	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl      pgtype.Text      `json:"callback_url"`
+}
+
+func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (GetRequestByIDRow, error) {
 	row := q.db.QueryRow(ctx, getRequestByID, id)
-	var i VelaAgentRequest
+	var i GetRequestByIDRow
 	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.HarnessID,
-		&i.RequestID,
-		&i.Prompt,
-		&i.PromptHash,
-		&i.Status,
-		&i.ActorSubmissionID,
-		&i.Result,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.AgentID,
-		&i.BindingID,
-		&i.AggregateID,
-		&i.DispatchAttempts,
-		&i.DispatchNextAttemptAt,
-		&i.Origin,
-		&i.ParentRequestID,
-		&i.RootRequestID,
-		&i.ParentWaitID,
-		&i.CallDepth,
-		&i.CallPath,
-		&i.RuntimeState,
-		&i.RuntimeObservedAt,
-		&i.ObservedSeq,
-		&i.CancelRequestedAt,
-		&i.CancelReason,
-		&i.CancelAttempts,
-		&i.CancelNextAttemptAt,
-		&i.CancelClaimGen,
-		&i.CancelAcceptedAt,
-		&i.BudgetTokens,
-		&i.BudgetDeadlineAt,
-		&i.Artifacts,
-		&i.CallbackEndpointID,
-		&i.CallbackURL,
-		&i.Harvest,
+		&i.VelaAgentRequest.ID,
+		&i.VelaAgentRequest.TenantID,
+		&i.VelaAgentRequest.HarnessID,
+		&i.VelaAgentRequest.RequestID,
+		&i.VelaAgentRequest.Prompt,
+		&i.VelaAgentRequest.PromptHash,
+		&i.VelaAgentRequest.Status,
+		&i.VelaAgentRequest.ActorSubmissionID,
+		&i.VelaAgentRequest.Result,
+		&i.VelaAgentRequest.LastError,
+		&i.VelaAgentRequest.CreatedAt,
+		&i.VelaAgentRequest.UpdatedAt,
+		&i.VelaAgentRequest.AgentID,
+		&i.VelaAgentRequest.BindingID,
+		&i.VelaAgentRequest.AggregateID,
+		&i.VelaAgentRequest.DispatchAttempts,
+		&i.VelaAgentRequest.DispatchNextAttemptAt,
+		&i.VelaAgentRequest.Origin,
+		&i.VelaAgentRequest.ParentRequestID,
+		&i.VelaAgentRequest.RootRequestID,
+		&i.VelaAgentRequest.ParentWaitID,
+		&i.VelaAgentRequest.CallDepth,
+		&i.VelaAgentRequest.CallPath,
+		&i.VelaAgentRequest.RuntimeState,
+		&i.VelaAgentRequest.RuntimeObservedAt,
+		&i.VelaAgentRequest.ObservedSeq,
+		&i.VelaAgentRequest.CancelRequestedAt,
+		&i.VelaAgentRequest.CancelReason,
+		&i.VelaAgentRequest.CancelAttempts,
+		&i.VelaAgentRequest.CancelNextAttemptAt,
+		&i.VelaAgentRequest.CancelClaimGen,
+		&i.VelaAgentRequest.CancelAcceptedAt,
+		&i.VelaAgentRequest.BudgetTokens,
+		&i.VelaAgentRequest.BudgetDeadlineAt,
+		&i.VelaAgentRequest.Artifacts,
+		&i.VelaAgentRequest.CallbackEndpointID,
+		&i.VelaAgentRequest.PendingSettlement,
+		&i.VelaAgentRequest.HarvestState,
+		&i.VelaAgentRequest.HarvestDeadlineAt,
+		&i.VelaAgentRequest.HarvestLeaseOwner,
+		&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+		&i.VelaAgentRequest.HarvestClaimToken,
+		&i.VelaAgentRequest.Harvest,
+		&i.VelaAgentRequest.QuotaChargedTokens,
+		&i.VelaAgentRequest.DispatchReenqueuedAt,
+		&i.CallbackUrl,
 	)
 	return i, err
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
-       callback_endpoint_id,
-       (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
-FROM vela.agent_requests
-WHERE tenant_id = $1 AND agent_id = $2 AND request_id = $3
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.tenant_id = $1 AND r.agent_id = $2 AND r.request_id = $3
 `
 
 type GetRequestByNaturalKeyParams struct {
@@ -83,47 +171,61 @@ type GetRequestByNaturalKeyParams struct {
 	RequestID string    `json:"request_id"`
 }
 
-func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNaturalKeyParams) (VelaAgentRequest, error) {
+type GetRequestByNaturalKeyRow struct {
+	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl      pgtype.Text      `json:"callback_url"`
+}
+
+func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNaturalKeyParams) (GetRequestByNaturalKeyRow, error) {
 	row := q.db.QueryRow(ctx, getRequestByNaturalKey, arg.TenantID, arg.AgentID, arg.RequestID)
-	var i VelaAgentRequest
+	var i GetRequestByNaturalKeyRow
 	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.HarnessID,
-		&i.RequestID,
-		&i.Prompt,
-		&i.PromptHash,
-		&i.Status,
-		&i.ActorSubmissionID,
-		&i.Result,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.AgentID,
-		&i.BindingID,
-		&i.AggregateID,
-		&i.DispatchAttempts,
-		&i.DispatchNextAttemptAt,
-		&i.Origin,
-		&i.ParentRequestID,
-		&i.RootRequestID,
-		&i.ParentWaitID,
-		&i.CallDepth,
-		&i.CallPath,
-		&i.RuntimeState,
-		&i.RuntimeObservedAt,
-		&i.ObservedSeq,
-		&i.CancelRequestedAt,
-		&i.CancelReason,
-		&i.CancelAttempts,
-		&i.CancelNextAttemptAt,
-		&i.CancelClaimGen,
-		&i.CancelAcceptedAt,
-		&i.BudgetTokens,
-		&i.BudgetDeadlineAt,
-		&i.Artifacts,
-		&i.CallbackEndpointID,
-		&i.CallbackURL,
+		&i.VelaAgentRequest.ID,
+		&i.VelaAgentRequest.TenantID,
+		&i.VelaAgentRequest.HarnessID,
+		&i.VelaAgentRequest.RequestID,
+		&i.VelaAgentRequest.Prompt,
+		&i.VelaAgentRequest.PromptHash,
+		&i.VelaAgentRequest.Status,
+		&i.VelaAgentRequest.ActorSubmissionID,
+		&i.VelaAgentRequest.Result,
+		&i.VelaAgentRequest.LastError,
+		&i.VelaAgentRequest.CreatedAt,
+		&i.VelaAgentRequest.UpdatedAt,
+		&i.VelaAgentRequest.AgentID,
+		&i.VelaAgentRequest.BindingID,
+		&i.VelaAgentRequest.AggregateID,
+		&i.VelaAgentRequest.DispatchAttempts,
+		&i.VelaAgentRequest.DispatchNextAttemptAt,
+		&i.VelaAgentRequest.Origin,
+		&i.VelaAgentRequest.ParentRequestID,
+		&i.VelaAgentRequest.RootRequestID,
+		&i.VelaAgentRequest.ParentWaitID,
+		&i.VelaAgentRequest.CallDepth,
+		&i.VelaAgentRequest.CallPath,
+		&i.VelaAgentRequest.RuntimeState,
+		&i.VelaAgentRequest.RuntimeObservedAt,
+		&i.VelaAgentRequest.ObservedSeq,
+		&i.VelaAgentRequest.CancelRequestedAt,
+		&i.VelaAgentRequest.CancelReason,
+		&i.VelaAgentRequest.CancelAttempts,
+		&i.VelaAgentRequest.CancelNextAttemptAt,
+		&i.VelaAgentRequest.CancelClaimGen,
+		&i.VelaAgentRequest.CancelAcceptedAt,
+		&i.VelaAgentRequest.BudgetTokens,
+		&i.VelaAgentRequest.BudgetDeadlineAt,
+		&i.VelaAgentRequest.Artifacts,
+		&i.VelaAgentRequest.CallbackEndpointID,
+		&i.VelaAgentRequest.PendingSettlement,
+		&i.VelaAgentRequest.HarvestState,
+		&i.VelaAgentRequest.HarvestDeadlineAt,
+		&i.VelaAgentRequest.HarvestLeaseOwner,
+		&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+		&i.VelaAgentRequest.HarvestClaimToken,
+		&i.VelaAgentRequest.Harvest,
+		&i.VelaAgentRequest.QuotaChargedTokens,
+		&i.VelaAgentRequest.DispatchReenqueuedAt,
+		&i.CallbackUrl,
 	)
 	return i, err
 }
@@ -147,13 +249,10 @@ func (q *Queries) GetRequestDispatchState(ctx context.Context, id uuid.UUID) (Ge
 }
 
 const getRequestForTenant = `-- name: GetRequestForTenant :one
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
-       callback_endpoint_id,
-       (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url,
-       harvest
-FROM vela.agent_requests
-WHERE tenant_id = $1 AND id = $2
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.tenant_id = $1 AND r.id = $2
 `
 
 type GetRequestForTenantParams struct {
@@ -161,48 +260,61 @@ type GetRequestForTenantParams struct {
 	ID       uuid.UUID `json:"id"`
 }
 
-func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTenantParams) (VelaAgentRequest, error) {
+type GetRequestForTenantRow struct {
+	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl      pgtype.Text      `json:"callback_url"`
+}
+
+func (q *Queries) GetRequestForTenant(ctx context.Context, arg GetRequestForTenantParams) (GetRequestForTenantRow, error) {
 	row := q.db.QueryRow(ctx, getRequestForTenant, arg.TenantID, arg.ID)
-	var i VelaAgentRequest
+	var i GetRequestForTenantRow
 	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.HarnessID,
-		&i.RequestID,
-		&i.Prompt,
-		&i.PromptHash,
-		&i.Status,
-		&i.ActorSubmissionID,
-		&i.Result,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.AgentID,
-		&i.BindingID,
-		&i.AggregateID,
-		&i.DispatchAttempts,
-		&i.DispatchNextAttemptAt,
-		&i.Origin,
-		&i.ParentRequestID,
-		&i.RootRequestID,
-		&i.ParentWaitID,
-		&i.CallDepth,
-		&i.CallPath,
-		&i.RuntimeState,
-		&i.RuntimeObservedAt,
-		&i.ObservedSeq,
-		&i.CancelRequestedAt,
-		&i.CancelReason,
-		&i.CancelAttempts,
-		&i.CancelNextAttemptAt,
-		&i.CancelClaimGen,
-		&i.CancelAcceptedAt,
-		&i.BudgetTokens,
-		&i.BudgetDeadlineAt,
-		&i.Artifacts,
-		&i.CallbackEndpointID,
-		&i.CallbackURL,
-		&i.Harvest,
+		&i.VelaAgentRequest.ID,
+		&i.VelaAgentRequest.TenantID,
+		&i.VelaAgentRequest.HarnessID,
+		&i.VelaAgentRequest.RequestID,
+		&i.VelaAgentRequest.Prompt,
+		&i.VelaAgentRequest.PromptHash,
+		&i.VelaAgentRequest.Status,
+		&i.VelaAgentRequest.ActorSubmissionID,
+		&i.VelaAgentRequest.Result,
+		&i.VelaAgentRequest.LastError,
+		&i.VelaAgentRequest.CreatedAt,
+		&i.VelaAgentRequest.UpdatedAt,
+		&i.VelaAgentRequest.AgentID,
+		&i.VelaAgentRequest.BindingID,
+		&i.VelaAgentRequest.AggregateID,
+		&i.VelaAgentRequest.DispatchAttempts,
+		&i.VelaAgentRequest.DispatchNextAttemptAt,
+		&i.VelaAgentRequest.Origin,
+		&i.VelaAgentRequest.ParentRequestID,
+		&i.VelaAgentRequest.RootRequestID,
+		&i.VelaAgentRequest.ParentWaitID,
+		&i.VelaAgentRequest.CallDepth,
+		&i.VelaAgentRequest.CallPath,
+		&i.VelaAgentRequest.RuntimeState,
+		&i.VelaAgentRequest.RuntimeObservedAt,
+		&i.VelaAgentRequest.ObservedSeq,
+		&i.VelaAgentRequest.CancelRequestedAt,
+		&i.VelaAgentRequest.CancelReason,
+		&i.VelaAgentRequest.CancelAttempts,
+		&i.VelaAgentRequest.CancelNextAttemptAt,
+		&i.VelaAgentRequest.CancelClaimGen,
+		&i.VelaAgentRequest.CancelAcceptedAt,
+		&i.VelaAgentRequest.BudgetTokens,
+		&i.VelaAgentRequest.BudgetDeadlineAt,
+		&i.VelaAgentRequest.Artifacts,
+		&i.VelaAgentRequest.CallbackEndpointID,
+		&i.VelaAgentRequest.PendingSettlement,
+		&i.VelaAgentRequest.HarvestState,
+		&i.VelaAgentRequest.HarvestDeadlineAt,
+		&i.VelaAgentRequest.HarvestLeaseOwner,
+		&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+		&i.VelaAgentRequest.HarvestClaimToken,
+		&i.VelaAgentRequest.Harvest,
+		&i.VelaAgentRequest.QuotaChargedTokens,
+		&i.VelaAgentRequest.DispatchReenqueuedAt,
+		&i.CallbackUrl,
 	)
 	return i, err
 }
@@ -253,7 +365,7 @@ func (q *Queries) InsertRequest(ctx context.Context, arg InsertRequestParams) (i
 
 const listAdmitted = `-- name: ListAdmitted :many
 WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS issued_at)
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, batch.issued_at
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, batch.issued_at::timestamptz AS issued_at
 FROM vela.agent_requests r CROSS JOIN batch
 WHERE r.status = 'admitted' AND r.id > $1::uuid
   AND r.harvest_state IS DISTINCT FROM 'pending'
@@ -267,8 +379,8 @@ type ListAdmittedParams struct {
 }
 
 type ListAdmittedRow struct {
-	VelaAgentRequest
-	IssuedAt pgtype.Timestamptz `json:"issued_at"`
+	VelaAgentRequest VelaAgentRequest   `json:"vela_agent_request"`
+	IssuedAt         pgtype.Timestamptz `json:"issued_at"`
 }
 
 func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]ListAdmittedRow, error) {
@@ -281,41 +393,51 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 	for rows.Next() {
 		var i ListAdmittedRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.HarnessID,
-			&i.RequestID,
-			&i.Prompt,
-			&i.PromptHash,
-			&i.Status,
-			&i.ActorSubmissionID,
-			&i.Result,
-			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.AgentID,
-			&i.BindingID,
-			&i.AggregateID,
-			&i.DispatchAttempts,
-			&i.DispatchNextAttemptAt,
-			&i.Origin,
-			&i.ParentRequestID,
-			&i.RootRequestID,
-			&i.ParentWaitID,
-			&i.CallDepth,
-			&i.CallPath,
-			&i.RuntimeState,
-			&i.RuntimeObservedAt,
-			&i.ObservedSeq,
-			&i.CancelRequestedAt,
-			&i.CancelReason,
-			&i.CancelAttempts,
-			&i.CancelNextAttemptAt,
-			&i.CancelClaimGen,
-			&i.CancelAcceptedAt,
-			&i.BudgetTokens,
-			&i.BudgetDeadlineAt,
-			&i.Artifacts,
+			&i.VelaAgentRequest.ID,
+			&i.VelaAgentRequest.TenantID,
+			&i.VelaAgentRequest.HarnessID,
+			&i.VelaAgentRequest.RequestID,
+			&i.VelaAgentRequest.Prompt,
+			&i.VelaAgentRequest.PromptHash,
+			&i.VelaAgentRequest.Status,
+			&i.VelaAgentRequest.ActorSubmissionID,
+			&i.VelaAgentRequest.Result,
+			&i.VelaAgentRequest.LastError,
+			&i.VelaAgentRequest.CreatedAt,
+			&i.VelaAgentRequest.UpdatedAt,
+			&i.VelaAgentRequest.AgentID,
+			&i.VelaAgentRequest.BindingID,
+			&i.VelaAgentRequest.AggregateID,
+			&i.VelaAgentRequest.DispatchAttempts,
+			&i.VelaAgentRequest.DispatchNextAttemptAt,
+			&i.VelaAgentRequest.Origin,
+			&i.VelaAgentRequest.ParentRequestID,
+			&i.VelaAgentRequest.RootRequestID,
+			&i.VelaAgentRequest.ParentWaitID,
+			&i.VelaAgentRequest.CallDepth,
+			&i.VelaAgentRequest.CallPath,
+			&i.VelaAgentRequest.RuntimeState,
+			&i.VelaAgentRequest.RuntimeObservedAt,
+			&i.VelaAgentRequest.ObservedSeq,
+			&i.VelaAgentRequest.CancelRequestedAt,
+			&i.VelaAgentRequest.CancelReason,
+			&i.VelaAgentRequest.CancelAttempts,
+			&i.VelaAgentRequest.CancelNextAttemptAt,
+			&i.VelaAgentRequest.CancelClaimGen,
+			&i.VelaAgentRequest.CancelAcceptedAt,
+			&i.VelaAgentRequest.BudgetTokens,
+			&i.VelaAgentRequest.BudgetDeadlineAt,
+			&i.VelaAgentRequest.Artifacts,
+			&i.VelaAgentRequest.CallbackEndpointID,
+			&i.VelaAgentRequest.PendingSettlement,
+			&i.VelaAgentRequest.HarvestState,
+			&i.VelaAgentRequest.HarvestDeadlineAt,
+			&i.VelaAgentRequest.HarvestLeaseOwner,
+			&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+			&i.VelaAgentRequest.HarvestClaimToken,
+			&i.VelaAgentRequest.Harvest,
+			&i.VelaAgentRequest.QuotaChargedTokens,
+			&i.VelaAgentRequest.DispatchReenqueuedAt,
 			&i.IssuedAt,
 		); err != nil {
 			return nil, err
@@ -329,20 +451,18 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 }
 
 const listRequests = `-- name: ListRequests :many
-SELECT id, tenant_id, harness_id, request_id, prompt, prompt_hash, status, actor_submission_id, result, last_error, created_at, updated_at, agent_id, binding_id, aggregate_id, dispatch_attempts, dispatch_next_attempt_at, origin, parent_request_id, root_request_id, parent_wait_id, call_depth, call_path, runtime_state, runtime_observed_at, observed_seq, cancel_requested_at, cancel_reason, cancel_attempts, cancel_next_attempt_at, cancel_claim_gen, cancel_accepted_at, budget_tokens, budget_deadline_at, artifacts,
-       callback_endpoint_id,
-       (SELECT e.url FROM vela.callback_endpoints e
-        WHERE e.id = agent_requests.callback_endpoint_id AND e.tenant_id = agent_requests.tenant_id) AS callback_url
-FROM vela.agent_requests
-WHERE tenant_id = $1
-  AND agent_id = COALESCE($2::uuid, agent_id)
-  AND status = COALESCE($3::text, status)
-  AND aggregate_id = COALESCE($4::text, aggregate_id)
-  AND (created_at, id) < (
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.tenant_id = $1
+  AND r.agent_id = COALESCE($2::uuid, r.agent_id)
+  AND r.status = COALESCE($3::text, r.status)
+  AND r.aggregate_id = COALESCE($4::text, r.aggregate_id)
+  AND (r.created_at, r.id) < (
       COALESCE($5::timestamptz, 'infinity'::timestamptz),
       COALESCE($6::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
   )
-ORDER BY created_at DESC, id DESC
+ORDER BY r.created_at DESC, r.id DESC
 LIMIT $7::int
 `
 
@@ -356,7 +476,12 @@ type ListRequestsParams struct {
 	LimitCount      int32              `json:"limit_count"`
 }
 
-func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]VelaAgentRequest, error) {
+type ListRequestsRow struct {
+	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl      pgtype.Text      `json:"callback_url"`
+}
+
+func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]ListRequestsRow, error) {
 	rows, err := q.db.Query(ctx, listRequests,
 		arg.TenantID,
 		arg.AgentID,
@@ -370,47 +495,56 @@ func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]V
 		return nil, err
 	}
 	defer rows.Close()
-	items := []VelaAgentRequest{}
+	items := []ListRequestsRow{}
 	for rows.Next() {
-		var i VelaAgentRequest
+		var i ListRequestsRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.HarnessID,
-			&i.RequestID,
-			&i.Prompt,
-			&i.PromptHash,
-			&i.Status,
-			&i.ActorSubmissionID,
-			&i.Result,
-			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.AgentID,
-			&i.BindingID,
-			&i.AggregateID,
-			&i.DispatchAttempts,
-			&i.DispatchNextAttemptAt,
-			&i.Origin,
-			&i.ParentRequestID,
-			&i.RootRequestID,
-			&i.ParentWaitID,
-			&i.CallDepth,
-			&i.CallPath,
-			&i.RuntimeState,
-			&i.RuntimeObservedAt,
-			&i.ObservedSeq,
-			&i.CancelRequestedAt,
-			&i.CancelReason,
-			&i.CancelAttempts,
-			&i.CancelNextAttemptAt,
-			&i.CancelClaimGen,
-			&i.CancelAcceptedAt,
-			&i.BudgetTokens,
-			&i.BudgetDeadlineAt,
-			&i.Artifacts,
-			&i.CallbackEndpointID,
-			&i.CallbackURL,
+			&i.VelaAgentRequest.ID,
+			&i.VelaAgentRequest.TenantID,
+			&i.VelaAgentRequest.HarnessID,
+			&i.VelaAgentRequest.RequestID,
+			&i.VelaAgentRequest.Prompt,
+			&i.VelaAgentRequest.PromptHash,
+			&i.VelaAgentRequest.Status,
+			&i.VelaAgentRequest.ActorSubmissionID,
+			&i.VelaAgentRequest.Result,
+			&i.VelaAgentRequest.LastError,
+			&i.VelaAgentRequest.CreatedAt,
+			&i.VelaAgentRequest.UpdatedAt,
+			&i.VelaAgentRequest.AgentID,
+			&i.VelaAgentRequest.BindingID,
+			&i.VelaAgentRequest.AggregateID,
+			&i.VelaAgentRequest.DispatchAttempts,
+			&i.VelaAgentRequest.DispatchNextAttemptAt,
+			&i.VelaAgentRequest.Origin,
+			&i.VelaAgentRequest.ParentRequestID,
+			&i.VelaAgentRequest.RootRequestID,
+			&i.VelaAgentRequest.ParentWaitID,
+			&i.VelaAgentRequest.CallDepth,
+			&i.VelaAgentRequest.CallPath,
+			&i.VelaAgentRequest.RuntimeState,
+			&i.VelaAgentRequest.RuntimeObservedAt,
+			&i.VelaAgentRequest.ObservedSeq,
+			&i.VelaAgentRequest.CancelRequestedAt,
+			&i.VelaAgentRequest.CancelReason,
+			&i.VelaAgentRequest.CancelAttempts,
+			&i.VelaAgentRequest.CancelNextAttemptAt,
+			&i.VelaAgentRequest.CancelClaimGen,
+			&i.VelaAgentRequest.CancelAcceptedAt,
+			&i.VelaAgentRequest.BudgetTokens,
+			&i.VelaAgentRequest.BudgetDeadlineAt,
+			&i.VelaAgentRequest.Artifacts,
+			&i.VelaAgentRequest.CallbackEndpointID,
+			&i.VelaAgentRequest.PendingSettlement,
+			&i.VelaAgentRequest.HarvestState,
+			&i.VelaAgentRequest.HarvestDeadlineAt,
+			&i.VelaAgentRequest.HarvestLeaseOwner,
+			&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+			&i.VelaAgentRequest.HarvestClaimToken,
+			&i.VelaAgentRequest.Harvest,
+			&i.VelaAgentRequest.QuotaChargedTokens,
+			&i.VelaAgentRequest.DispatchReenqueuedAt,
+			&i.CallbackUrl,
 		); err != nil {
 			return nil, err
 		}
@@ -466,7 +600,9 @@ SET dispatch_attempts = dispatch_attempts + 1,
     dispatch_next_attempt_at = $2,
     last_error = $3,
     updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'queued'
+WHERE id = $1 AND status = 'queued' AND cancel_requested_at IS NULL
+  AND dispatch_attempts = $4
+  AND dispatch_next_attempt_at IS NOT DISTINCT FROM $5::timestamptz
 RETURNING dispatch_attempts
 `
 
@@ -474,82 +610,19 @@ type RecordDispatchFailureParams struct {
 	ID                    uuid.UUID          `json:"id"`
 	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
 	LastError             pgtype.Text        `json:"last_error"`
+	PreviousAttempts      int32              `json:"previous_attempts"`
+	PreviousAttemptAt     pgtype.Timestamptz `json:"previous_attempt_at"`
 }
 
 func (q *Queries) RecordDispatchFailure(ctx context.Context, arg RecordDispatchFailureParams) (int32, error) {
-	row := q.db.QueryRow(ctx, recordDispatchFailure, arg.ID, arg.DispatchNextAttemptAt, arg.LastError)
+	row := q.db.QueryRow(ctx, recordDispatchFailure,
+		arg.ID,
+		arg.DispatchNextAttemptAt,
+		arg.LastError,
+		arg.PreviousAttempts,
+		arg.PreviousAttemptAt,
+	)
 	var dispatch_attempts int32
 	err := row.Scan(&dispatch_attempts)
 	return dispatch_attempts, err
-}
-
-const deferDispatch = `-- name: DeferDispatch :execrows
-UPDATE vela.agent_requests
-SET dispatch_next_attempt_at = $2,
-    updated_at = clock_timestamp()
-WHERE id = $1 AND status = 'queued'
-`
-
-type DeferDispatchParams struct {
-	ID                    uuid.UUID          `json:"id"`
-	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
-}
-
-func (q *Queries) DeferDispatch(ctx context.Context, arg DeferDispatchParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deferDispatch, arg.ID, arg.DispatchNextAttemptAt)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const aggregateHasInFlight = `-- name: AggregateHasInFlight :one
-SELECT EXISTS (
-    SELECT 1 FROM vela.agent_requests
-    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-      AND status IN ('queued', 'admitted')
-)::boolean
-`
-
-type AggregateHasInFlightParams struct {
-	TenantID    string    `json:"tenant_id"`
-	AgentID     uuid.UUID `json:"agent_id"`
-	AggregateID string    `json:"aggregate_id"`
-}
-
-func (q *Queries) AggregateHasInFlight(ctx context.Context, arg AggregateHasInFlightParams) (bool, error) {
-	row := q.db.QueryRow(ctx, aggregateHasInFlight, arg.TenantID, arg.AgentID, arg.AggregateID)
-	var column bool
-	err := row.Scan(&column)
-	return column, err
-}
-
-const cancelAggregateRequests = `-- name: CancelAggregateRequests :execrows
-UPDATE vela.agent_requests
-SET cancel_requested_at = clock_timestamp(),
-    cancel_reason = $4,
-    updated_at = clock_timestamp()
-WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND status IN ('queued', 'admitted')
-  AND cancel_requested_at IS NULL
-`
-
-type CancelAggregateRequestsParams struct {
-	TenantID    string      `json:"tenant_id"`
-	AgentID     uuid.UUID   `json:"agent_id"`
-	AggregateID string      `json:"aggregate_id"`
-	Reason      pgtype.Text `json:"reason"`
-}
-
-func (q *Queries) CancelAggregateRequests(ctx context.Context, arg CancelAggregateRequestsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, cancelAggregateRequests,
-		arg.TenantID,
-		arg.AgentID,
-		arg.AggregateID,
-		arg.Reason,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }

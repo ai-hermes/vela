@@ -63,10 +63,11 @@ type ObservationResult struct {
 // completed or failed; LastError is ignored for completed. Completed requires
 // an admitted request; failed settles both queued and admitted requests.
 type SettleRequestInput struct {
-	ID        uuid.UUID       `json:"id"`
-	Status    string          `json:"status"`
-	Result    json.RawMessage `json:"result,omitempty"`
-	LastError string          `json:"lastError,omitempty"`
+	ID         uuid.UUID       `json:"id"`
+	Status     string          `json:"status"`
+	Result     json.RawMessage `json:"result,omitempty"`
+	LastError  string          `json:"lastError,omitempty"`
+	OnlyQueued bool            `json:"-"`
 }
 
 // HarvestClaim is one staged request claimed by a harvest worker. Settlement

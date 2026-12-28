@@ -15,6 +15,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -43,7 +44,7 @@ func TestDispatchRetryStoreQueries(t *testing.T) {
 		t.Fatalf("initial dispatch state = %d / %v / %v; want 0 / nil", attempts, next, err)
 	}
 	scheduled := time.Now().Add(30 * time.Second)
-	attempts, err = db.RecordDispatchFailure(ctx, request.ID, "dispatch deferred; retrying the pinned Actor", scheduled)
+	attempts, err = db.RecordDispatchFailure(ctx, request, "dispatch deferred; retrying the pinned Actor", scheduled)
 	if err != nil || attempts != 1 {
 		t.Fatalf("record failure attempts=%d err=%v; want 1", attempts, err)
 	}
@@ -56,6 +57,20 @@ func TestDispatchRetryStoreQueries(t *testing.T) {
 	storedAttempts, storedNext, err := db.GetDispatchState(ctx, request.ID)
 	if err != nil || storedAttempts != 1 || storedNext == nil || storedNext.Sub(scheduled).Abs() > time.Millisecond {
 		t.Fatalf("dispatch state read back = %d / %v / %v", storedAttempts, storedNext, err)
+	}
+	deferred := scheduled.Add(time.Minute)
+	if changed, err := db.DeferDispatch(ctx, request, deferred); err != nil || changed {
+		t.Fatalf("stale deferral changed retry state: changed=%v err=%v", changed, err)
+	}
+	if changed, err := db.DeferDispatch(ctx, current, deferred); err != nil || !changed {
+		t.Fatalf("current deferral failed: changed=%v err=%v", changed, err)
+	}
+	if _, err := db.RecordDispatchFailure(ctx, current, "stale failure", scheduled); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stale failure should not overwrite the deferral: %v", err)
+	}
+	attempts, next, err = db.GetDispatchState(ctx, request.ID)
+	if err != nil || attempts != 1 || next == nil || next.Sub(deferred).Abs() > time.Millisecond {
+		t.Fatalf("dispatch state after overlap = %d / %v / %v", attempts, next, err)
 	}
 	reason := "dispatch failed after 2 attempts; the pinned Actor is unavailable"
 	if err := db.MarkQueuedFailed(ctx, request.ID, reason); err != nil {
@@ -88,7 +103,7 @@ func TestDispatcherRetriesWithBackoffThenFailsAndACKs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer redisStream.Close()
-	if err := redisStream.Publish(ctx, domain.OutboxEvent{
+	if _, err := redisStream.Publish(ctx, domain.OutboxEvent{
 		ID: 1, AggregateID: request.ID, EventType: domain.RequestQueuedEvent,
 		Payload: json.RawMessage(`{}`),
 	}); err != nil {

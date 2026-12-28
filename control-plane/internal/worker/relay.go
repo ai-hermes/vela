@@ -9,11 +9,11 @@ import (
 )
 
 type OutboxStore interface {
-	PublishOutboxBatch(context.Context, int, func(context.Context, domain.OutboxEvent) error) (int, error)
+	PublishOutboxBatch(context.Context, int, func(context.Context, domain.OutboxEvent) (string, error)) (int, error)
 }
 
 type EventPublisher interface {
-	Publish(context.Context, domain.OutboxEvent) error
+	Publish(context.Context, domain.OutboxEvent) (string, error)
 }
 
 type Relay struct {

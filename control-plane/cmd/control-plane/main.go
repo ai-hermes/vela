@@ -202,6 +202,8 @@ func main() {
 	if cfg.Mode == "all" || cfg.Mode == "relay" {
 		relay := &worker.Relay{Store: db, Stream: redisStream, Interval: cfg.PollInterval, Logger: logger}
 		run("relay", relay.Run)
+		queuedRecovery := &worker.QueuedRecovery{Store: db, Stream: redisStream, Interval: cfg.ReconcileInterval, Logger: logger}
+		run("queued-recovery", queuedRecovery.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "dispatcher" {
 		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, Resumer: provisioner, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}

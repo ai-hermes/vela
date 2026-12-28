@@ -168,7 +168,7 @@ func callbackEventsContain(events []string, event string) bool {
 	return false
 }
 
-func buildCallbackRequestPayload(row db.VelaAgentRequest, waiting bool) callback.RequestPayload {
+func buildCallbackRequestPayload(row db.VelaAgentRequest, callbackURL pgtype.Text, waiting bool) callback.RequestPayload {
 	payload := callback.RequestPayload{
 		ID: row.ID.String(), TenantID: row.TenantID, AgentID: row.AgentID.String(),
 		HarnessID: row.HarnessID, RequestID: row.RequestID, AggregateID: row.AggregateID,
@@ -197,8 +197,8 @@ func buildCallbackRequestPayload(row db.VelaAgentRequest, waiting bool) callback
 	if len(row.Artifacts) > 0 {
 		payload.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
 	}
-	if row.CallbackURL.Valid {
-		value := row.CallbackURL.String
+	if callbackURL.Valid {
+		value := callbackURL.String
 		payload.CallbackURL = &value
 	}
 	if row.CreatedAt.Valid {
@@ -278,9 +278,10 @@ func marshalBoundedCallbackPayload(payload callback.EventPayload) ([]byte, error
 // insertCallbackDeliveryTx writes one outbox row inside the triggering state
 // change transaction. It is a no-op for child/subagent requests, requests
 // without a callback endpoint, deleted endpoints and unsubscribed events.
-func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.VelaAgentRequest,
+func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, row db.GetRequestByIDRow,
 	event, dedupeKey string, occurredAt time.Time, waiting bool,
 	pending *callback.PendingInputPayload, producedArtifacts json.RawMessage) error {
+	request := row.VelaAgentRequest
 	if request.Origin == "subagent" || !request.CallbackEndpointID.Valid {
 		return nil
 	}
@@ -304,7 +305,7 @@ func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, request db.Vel
 		}
 	}
 	deliveryID := uuid.New()
-	requestPayload := buildCallbackRequestPayload(request, waiting)
+	requestPayload := buildCallbackRequestPayload(request, row.CallbackUrl, waiting)
 	requestPayload.ProducedArtifacts = producedArtifacts
 	payload, err := marshalBoundedCallbackPayload(callback.EventPayload{
 		ID: deliveryID.String(), Event: event, OccurredAt: occurredAt.UTC(), Attempt: 1,

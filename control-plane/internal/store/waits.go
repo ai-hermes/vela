@@ -101,13 +101,14 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 		// Resolve the immutable tenant and check for actual dispatch work
 		// without locking rows. Observations with existing children, resolved
 		// waits, or stale state must not serialize tenant submissions.
-		preview, err := q.GetRequestByID(ctx, observation.RequestID)
+		row, err := q.GetRequestByID(ctx, observation.RequestID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.ObservationResult{}, nil
 		}
 		if err != nil {
 			return domain.ObservationResult{}, fmt.Errorf("load request tenant for observation: %w", err)
 		}
+		preview := row.VelaAgentRequest
 		if preview.RuntimeObservedAt.Valid && !observation.IssuedAt.After(preview.RuntimeObservedAt.Time) {
 			return domain.ObservationResult{}, nil
 		}
@@ -389,7 +390,7 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 			dedupeKey := fmt.Sprintf("%s:%s:%s", callback.EventWaiting,
 				observation.RequestID.String(), item.waitID.String())
 			if insertErr := insertCallbackDeliveryTx(ctx, q, requestRow,
-				callback.EventWaiting, dedupeKey, requestRow.UpdatedAt.Time, true, &item.pending, nil); insertErr != nil {
+				callback.EventWaiting, dedupeKey, requestRow.VelaAgentRequest.UpdatedAt.Time, true, &item.pending, nil); insertErr != nil {
 				return domain.ObservationResult{}, insertErr
 			}
 		}
@@ -558,6 +559,9 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	if err != nil {
 		return 0, fmt.Errorf("lock request %s for settle: %w", input.ID, err)
 	}
+	if input.OnlyQueued && (request.Status != "queued" || request.CancelRequestedAt.Valid) {
+		return 0, nil
+	}
 	if request.Status != "queued" && request.Status != "admitted" {
 		return 0, fmt.Errorf("request %s cannot settle from status %s", input.ID, request.Status)
 	}
@@ -648,7 +652,7 @@ func (s *Store) settleRequestTx(ctx context.Context, q *db.Queries, input domain
 	}
 	dedupeKey := fmt.Sprintf("%s:%s", callbackEvent, input.ID.String())
 	if err := insertCallbackDeliveryTx(ctx, q, requestRow, callbackEvent, dedupeKey,
-		requestRow.UpdatedAt.Time, false, nil, producedSnapshotForCallback(callbackEvent, producedSnapshot)); err != nil {
+		requestRow.VelaAgentRequest.UpdatedAt.Time, false, nil, producedSnapshotForCallback(callbackEvent, producedSnapshot)); err != nil {
 		return 0, fmt.Errorf("insert callback delivery for request %s: %w", input.ID, err)
 	}
 	if _, err := q.VoidRequestWaits(ctx, input.ID); err != nil {

@@ -285,7 +285,7 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 	if err != nil {
 		return domain.Request{}, false, err
 	}
-	request := requestFromDB(row)
+	request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
 	if request.PromptHash != hash || request.AggregateID != aggregateID {
 		return domain.Request{}, false, ErrPayloadConflict
 	}
@@ -412,7 +412,7 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	if err != nil {
 		return domain.Request{}, false, err
 	}
-	request := requestFromDB(row)
+	request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
 	if request.PromptHash != hash || request.AggregateID != aggregateID {
 		return domain.Request{}, false, ErrPayloadConflict
 	}
@@ -433,10 +433,10 @@ func requestReplayTx(ctx context.Context, q *db.Queries, tenantID string, agentI
 	if err != nil {
 		return nil, err
 	}
-	if existing.PromptHash != promptHash || existing.AggregateID != aggregateID {
+	if existing.VelaAgentRequest.PromptHash != promptHash || existing.VelaAgentRequest.AggregateID != aggregateID {
 		return nil, ErrPayloadConflict
 	}
-	request := requestFromDB(existing)
+	request := requestWithCallback(existing.VelaAgentRequest, existing.CallbackUrl)
 	return &request, nil
 }
 
@@ -447,7 +447,7 @@ func (s *Store) GetRequestByNaturalKey(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.Request{}, err
 	}
-	return requestFromDB(row), nil
+	return requestWithCallback(row.VelaAgentRequest, row.CallbackUrl), nil
 }
 
 func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {
@@ -455,7 +455,7 @@ func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (
 	if err != nil {
 		return domain.Request{}, err
 	}
-	return requestFromDB(row), nil
+	return requestWithHarvest(row.VelaAgentRequest, row.CallbackUrl), nil
 }
 
 func (s *Store) ListRequests(ctx context.Context, tenantID string, filter domain.RequestFilter, limit int) ([]domain.Request, error) {
@@ -481,7 +481,7 @@ func (s *Store) ListRequests(ctx context.Context, tenantID string, filter domain
 	}
 	requests := make([]domain.Request, 0, len(rows))
 	for _, row := range rows {
-		requests = append(requests, requestFromDB(row))
+		requests = append(requests, requestWithCallback(row.VelaAgentRequest, row.CallbackUrl))
 	}
 	return requests, nil
 }
@@ -491,10 +491,48 @@ func (s *Store) GetRequestByID(ctx context.Context, id uuid.UUID) (domain.Reques
 	if err != nil {
 		return domain.Request{}, err
 	}
-	return requestFromDB(row), nil
+	return requestWithHarvest(row.VelaAgentRequest, row.CallbackUrl), nil
 }
 
-func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(context.Context, domain.OutboxEvent) error) (int, error) {
+func (s *Store) ListStaleQueuedDispatches(ctx context.Context, staleAfter time.Duration, after domain.DispatchRecoveryCandidate, limit int32) ([]domain.DispatchRecoveryCandidate, error) {
+	afterTime := pgtype.Timestamptz{Time: after.LastEnqueuedAt, Valid: true}
+	if after.LastEnqueuedAt.IsZero() {
+		afterTime.InfinityModifier = pgtype.NegativeInfinity
+	}
+	rows, err := s.queries.ListStaleQueuedDispatches(ctx, db.ListStaleQueuedDispatchesParams{
+		StaleAfter:     pgtype.Interval{Microseconds: staleAfter.Microseconds(), Valid: true},
+		QueuedEvent:    domain.RequestQueuedEvent,
+		AfterTime:      afterTime,
+		AfterID:        after.RequestPK,
+		BatchLimit:     limit,
+		SweepStartedAt: pgtype.Timestamptz{Time: after.SweepStartedAt, Valid: !after.SweepStartedAt.IsZero()},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list stale queued dispatches: %w", err)
+	}
+	candidates := make([]domain.DispatchRecoveryCandidate, 0, len(rows))
+	for _, row := range rows {
+		candidates = append(candidates, domain.DispatchRecoveryCandidate{
+			RequestPK: row.RequestPk, OutboxID: row.OutboxID, StreamEntryID: row.StreamEntryID.String,
+			LastEnqueuedAt: row.LastEnqueuedAt.Time, SweepStartedAt: row.SweepStartedAt.Time,
+		})
+	}
+	return candidates, nil
+}
+
+func (s *Store) ReenqueueLostQueued(ctx context.Context, staleAfter time.Duration, outboxIDs []int64) (int64, error) {
+	count, err := s.queries.ReenqueueLostQueued(ctx, db.ReenqueueLostQueuedParams{
+		StaleAfter:    pgtype.Interval{Microseconds: staleAfter.Microseconds(), Valid: true},
+		QueuedEvent:   domain.RequestQueuedEvent,
+		LostOutboxIds: outboxIDs,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("re-enqueue lost queued requests: %w", err)
+	}
+	return count, nil
+}
+
+func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(context.Context, domain.OutboxEvent) (string, error)) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -510,7 +548,8 @@ func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(
 			ID: row.ID, AggregateID: row.AggregateID,
 			EventType: row.EventType, Payload: row.Payload,
 		}
-		if err := publish(ctx, event); err != nil {
+		entryID, err := publish(ctx, event)
+		if err != nil {
 			if deferErr := q.DeferOutbox(ctx, row.ID); deferErr != nil {
 				return 0, errors.Join(err, deferErr)
 			}
@@ -519,7 +558,7 @@ func (s *Store) PublishOutboxBatch(ctx context.Context, limit int, publish func(
 			}
 			return 0, err
 		}
-		if err := q.MarkOutboxPublished(ctx, row.ID); err != nil {
+		if err := q.MarkOutboxPublished(ctx, db.MarkOutboxPublishedParams{ID: row.ID, EntryID: entryID}); err != nil {
 			return 0, err
 		}
 	}
@@ -561,22 +600,33 @@ func (s *Store) GetDispatchState(ctx context.Context, id uuid.UUID) (int, *time.
 	return int(row.DispatchAttempts), next, nil
 }
 
-func (s *Store) RecordDispatchFailure(ctx context.Context, id uuid.UUID, message string, nextAttemptAt time.Time) (int, error) {
+func (s *Store) RecordDispatchFailure(ctx context.Context, request domain.Request, message string, nextAttemptAt time.Time) (int, error) {
 	attempts, err := s.queries.RecordDispatchFailure(ctx, db.RecordDispatchFailureParams{
-		ID: id, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
-		LastError: pgtype.Text{String: message, Valid: true},
+		ID: request.ID, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+		LastError:         pgtype.Text{String: message, Valid: true},
+		PreviousAttempts:  int32(request.DispatchAttempts),
+		PreviousAttemptAt: optionalTimestamp(request.DispatchNextAttemptAt),
 	})
 	return int(attempts), err
 }
 
-func (s *Store) DeferDispatch(ctx context.Context, id uuid.UUID, nextAttemptAt time.Time) (bool, error) {
+func (s *Store) DeferDispatch(ctx context.Context, request domain.Request, nextAttemptAt time.Time) (bool, error) {
 	rows, err := s.queries.DeferDispatch(ctx, db.DeferDispatchParams{
-		ID: id, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+		ID: request.ID, DispatchNextAttemptAt: pgtype.Timestamptz{Time: nextAttemptAt, Valid: true},
+		PreviousAttempts:  int32(request.DispatchAttempts),
+		PreviousAttemptAt: optionalTimestamp(request.DispatchNextAttemptAt),
 	})
 	if err != nil {
-		return false, fmt.Errorf("defer dispatch %s: %w", id, err)
+		return false, fmt.Errorf("defer dispatch %s: %w", request.ID, err)
 	}
 	return rows == 1, nil
+}
+
+func optionalTimestamp(value *time.Time) pgtype.Timestamptz {
+	if value == nil {
+		return pgtype.Timestamptz{}
+	}
+	return pgtype.Timestamptz{Time: *value, Valid: true}
 }
 
 func (s *Store) MarkQueuedFailed(ctx context.Context, id uuid.UUID, message string) error {
@@ -675,16 +725,26 @@ func requestFromDB(row db.VelaAgentRequest) domain.Request {
 	if len(row.Artifacts) > 0 {
 		request.Artifacts = append(json.RawMessage(nil), row.Artifacts...)
 	}
-	if len(row.Harvest) > 0 {
-		request.Harvest = append(json.RawMessage(nil), row.Harvest...)
-	}
 	if row.CallbackEndpointID.Valid {
 		value := row.CallbackEndpointID.UUID
 		request.CallbackEndpointID = &value
 	}
-	if row.CallbackURL.Valid {
-		value := row.CallbackURL.String
+	return request
+}
+
+func requestWithCallback(row db.VelaAgentRequest, callbackURL pgtype.Text) domain.Request {
+	request := requestFromDB(row)
+	if callbackURL.Valid {
+		value := callbackURL.String
 		request.CallbackURL = &value
+	}
+	return request
+}
+
+func requestWithHarvest(row db.VelaAgentRequest, callbackURL pgtype.Text) domain.Request {
+	request := requestWithCallback(row, callbackURL)
+	if len(row.Harvest) > 0 {
+		request.Harvest = append(json.RawMessage(nil), row.Harvest...)
 	}
 	return request
 }
