@@ -58,8 +58,9 @@ run recovery with the configured state store. File survival depends on the under
   record after a result or throw. The MCP interruption behavior above follows from that
   registration and the pinned harness implementation. The restart tests do not kill an
   in-flight MCP request or observe whether its server applied a mutation.
-- [`pending-pi.test.ts`](../runtime/test/pending-pi.test.ts) reopens the same real PostgreSQL
-  state with a parked `call_agent` and completes on `/input`. Across the three adapters,
+- [`pending-pi.test.ts`](../runtime/test/pending-pi.test.ts) sends `SIGKILL` while a
+  `call_agent` input is pending on real PostgreSQL, waits for lease expiry, relaunches,
+  verifies identical `pendingInputs`, and completes on `/input`. Across the three adapters,
   [TCK group 5](../tck/test/suspend.test.mjs) compares identical `pendingInputs` after
   sleep, clean process restart and wake. It resolves an approved `bash` and verifies the
   answer and retained tool result. It has no side-effect counter. The
