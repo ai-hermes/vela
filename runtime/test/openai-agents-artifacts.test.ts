@@ -174,7 +174,8 @@ test("OpenAI startup retention preserves the oldest interrupted artifact with a 
     const { submissionId: waitingId } = await first.submit("waiting", "Publish, then wait for the child");
     let waiting = await first.status(waitingId);
     const waitingDeadline = Date.now() + 15000;
-    while (!waiting.pendingInputs?.length && Date.now() < waitingDeadline) {
+    // Pending input may be visible before the live tool finishes parking.
+    while ((waiting.status !== "interrupted" || !waiting.pendingInputs?.length) && Date.now() < waitingDeadline) {
       await delay(25);
       waiting = await first.status(waitingId);
     }
