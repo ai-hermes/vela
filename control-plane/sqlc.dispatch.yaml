@@ -1,0 +1,31 @@
+# From control-plane/, regenerate with the pinned sqlc image:
+# docker run --rm -v "$PWD:/src" -w /src sqlc/sqlc:1.27.0 generate -f sqlc.dispatch.yaml
+# The default config retains all query sources. This config leaves unrelated
+# bindings alone while their hand-maintained signatures are reconciled.
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "migrations"
+    queries:
+      - "queries/outbox.sql"
+      - "queries/requests.sql"
+    gen:
+      go:
+        package: "db"
+        out: "internal/db"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_empty_slices: true
+        rename:
+          url: "URL"
+          request_uuid: "RequestUUID"
+        overrides:
+          - db_type: "uuid"
+            go_type:
+              import: "github.com/google/uuid"
+              type: "UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type:
+              import: "github.com/google/uuid"
+              type: "NullUUID"

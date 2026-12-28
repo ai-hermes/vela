@@ -51,7 +51,7 @@ func (r *Redis) ensureGroup(ctx context.Context) error {
 
 func (r *Redis) Close() error { return r.client.Close() }
 
-func (r *Redis) Publish(ctx context.Context, event domain.OutboxEvent) error {
+func (r *Redis) Publish(ctx context.Context, event domain.OutboxEvent) (string, error) {
 	return r.client.XAdd(ctx, &redis.XAddArgs{
 		Stream: r.stream,
 		Values: map[string]any{
@@ -59,7 +59,51 @@ func (r *Redis) Publish(ctx context.Context, event domain.OutboxEvent) error {
 			"aggregate_id": event.AggregateID.String(),
 			"event_type":   event.EventType,
 		},
-	}).Err()
+	}).Result()
+}
+
+func (r *Redis) MissingQueuedDispatches(ctx context.Context, candidates []domain.DispatchRecoveryCandidate) ([]int64, error) {
+	const legacyScanLimit = 1000
+	pipe := r.client.Pipeline()
+	var legacy *redis.XMessageSliceCmd
+	probes := make(map[string]*redis.XMessageSliceCmd, len(candidates))
+	for _, candidate := range candidates {
+		id := candidate.StreamEntryID
+		if id == "" {
+			if legacy == nil {
+				legacy = pipe.XRangeN(ctx, r.stream, "-", "+", legacyScanLimit+1)
+			}
+		} else if probes[id] == nil {
+			probes[id] = pipe.XRangeN(ctx, r.stream, id, id, 1)
+		}
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("check queued Redis entries: %w", err)
+	}
+	var legacyPresent map[string]bool
+	if legacy != nil && len(legacy.Val()) <= legacyScanLimit {
+		legacyPresent = make(map[string]bool, len(legacy.Val()))
+		for _, entry := range legacy.Val() {
+			if requestID, ok := entry.Values["aggregate_id"].(string); ok {
+				legacyPresent[requestID] = true
+			}
+		}
+	}
+	var missing []int64
+	for _, candidate := range candidates {
+		requestID := candidate.RequestPK.String()
+		if candidate.StreamEntryID == "" {
+			if legacyPresent != nil && !legacyPresent[requestID] {
+				missing = append(missing, candidate.OutboxID)
+			}
+			continue
+		}
+		entries := probes[candidate.StreamEntryID].Val()
+		if len(entries) == 0 || entries[0].Values["aggregate_id"] != requestID {
+			missing = append(missing, candidate.OutboxID)
+		}
+	}
+	return missing, nil
 }
 
 func (r *Redis) Read(ctx context.Context, block time.Duration, count int64) ([]Message, error) {

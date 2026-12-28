@@ -82,32 +82,117 @@ func (q *Queries) InsertOutbox(ctx context.Context, arg InsertOutboxParams) erro
 	return err
 }
 
-const markOutboxPublished = `-- name: MarkOutboxPublished :exec
-UPDATE vela.outbox
-SET published_at = clock_timestamp(), attempts = attempts + 1
-WHERE id = $1
+const listStaleQueuedDispatches = `-- name: ListStaleQueuedDispatches :many
+SELECT r.id AS request_pk, o.id AS outbox_id, o.stream_entry_id,
+       GREATEST(r.created_at, r.dispatch_reenqueued_at)::timestamptz AS last_enqueued_at,
+       sweep.started_at::timestamptz AS sweep_started_at
+FROM vela.agent_requests r
+CROSS JOIN (SELECT COALESCE($1::timestamptz, statement_timestamp()) AS started_at) sweep
+JOIN LATERAL (
+    SELECT published.id, published.published_at, published.stream_entry_id
+    FROM vela.outbox published
+    WHERE published.aggregate_id = r.id AND published.event_type = $2::text
+    ORDER BY published.id DESC
+    LIMIT 1
+) o ON o.published_at IS NOT NULL
+WHERE r.status = 'queued' AND r.cancel_requested_at IS NULL
+  AND GREATEST(r.created_at, r.dispatch_reenqueued_at)
+      <= sweep.started_at - $3::interval
+  AND (GREATEST(r.created_at, r.dispatch_reenqueued_at), r.id)
+      > ($4::timestamptz, $5::uuid)
+  AND (r.dispatch_next_attempt_at IS NULL OR r.dispatch_next_attempt_at <= statement_timestamp())
+ORDER BY GREATEST(r.created_at, r.dispatch_reenqueued_at), r.id
+LIMIT $6::int
 `
 
-func (q *Queries) MarkOutboxPublished(ctx context.Context, id int64) error {
-	_, err := q.db.Exec(ctx, markOutboxPublished, id)
+type ListStaleQueuedDispatchesParams struct {
+	SweepStartedAt pgtype.Timestamptz `json:"sweep_started_at"`
+	QueuedEvent    string             `json:"queued_event"`
+	StaleAfter     pgtype.Interval    `json:"stale_after"`
+	AfterTime      pgtype.Timestamptz `json:"after_time"`
+	AfterID        uuid.UUID          `json:"after_id"`
+	BatchLimit     int32              `json:"batch_limit"`
+}
+
+type ListStaleQueuedDispatchesRow struct {
+	RequestPk      uuid.UUID          `json:"request_pk"`
+	OutboxID       int64              `json:"outbox_id"`
+	StreamEntryID  pgtype.Text        `json:"stream_entry_id"`
+	LastEnqueuedAt pgtype.Timestamptz `json:"last_enqueued_at"`
+	SweepStartedAt pgtype.Timestamptz `json:"sweep_started_at"`
+}
+
+func (q *Queries) ListStaleQueuedDispatches(ctx context.Context, arg ListStaleQueuedDispatchesParams) ([]ListStaleQueuedDispatchesRow, error) {
+	rows, err := q.db.Query(ctx, listStaleQueuedDispatches,
+		arg.SweepStartedAt,
+		arg.QueuedEvent,
+		arg.StaleAfter,
+		arg.AfterTime,
+		arg.AfterID,
+		arg.BatchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListStaleQueuedDispatchesRow{}
+	for rows.Next() {
+		var i ListStaleQueuedDispatchesRow
+		if err := rows.Scan(
+			&i.RequestPk,
+			&i.OutboxID,
+			&i.StreamEntryID,
+			&i.LastEnqueuedAt,
+			&i.SweepStartedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markOutboxPublished = `-- name: MarkOutboxPublished :exec
+UPDATE vela.outbox
+SET published_at = clock_timestamp(), attempts = attempts + 1, stream_entry_id = $1::text
+WHERE id = $2
+`
+
+type MarkOutboxPublishedParams struct {
+	EntryID string `json:"entry_id"`
+	ID      int64  `json:"id"`
+}
+
+func (q *Queries) MarkOutboxPublished(ctx context.Context, arg MarkOutboxPublishedParams) error {
+	_, err := q.db.Exec(ctx, markOutboxPublished, arg.EntryID, arg.ID)
 	return err
 }
 
-const reenqueueStaleQueued = `-- name: ReenqueueStaleQueued :execrows
+const reenqueueLostQueued = `-- name: ReenqueueLostQueued :execrows
 WITH candidates AS (
     SELECT r.id
     FROM vela.agent_requests r
-    WHERE r.status = 'queued' AND r.cancel_requested_at IS NULL
+    JOIN vela.outbox observed ON observed.aggregate_id = r.id
+    WHERE observed.id = ANY($2::bigint[])
+      AND observed.event_type = $1::text AND observed.published_at IS NOT NULL
+      AND r.status = 'queued' AND r.cancel_requested_at IS NULL
       AND GREATEST(r.created_at, r.dispatch_reenqueued_at)
-          <= statement_timestamp() - $2::interval
+          <= statement_timestamp() - $3::interval
       AND (r.dispatch_next_attempt_at IS NULL OR r.dispatch_next_attempt_at <= statement_timestamp())
       AND NOT EXISTS (
           SELECT 1 FROM vela.outbox o
           WHERE o.aggregate_id = r.id AND o.event_type = $1::text
-            AND o.published_at IS NULL
+            AND o.id > observed.id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM vela.outbox pending
+          WHERE pending.aggregate_id = r.id AND pending.event_type = $1::text
+            AND pending.published_at IS NULL
       )
     ORDER BY GREATEST(r.created_at, r.dispatch_reenqueued_at), r.id
-    LIMIT $3::int
     FOR NO KEY UPDATE OF r SKIP LOCKED
 ), repaired AS (
     UPDATE vela.agent_requests r
@@ -124,16 +209,16 @@ SELECT id, $1::text, jsonb_build_object(
 FROM repaired
 `
 
-type ReenqueueStaleQueuedParams struct {
-	QueuedEvent string          `json:"queued_event"`
-	StaleAfter  pgtype.Interval `json:"stale_after"`
-	BatchLimit  int32           `json:"batch_limit"`
+type ReenqueueLostQueuedParams struct {
+	QueuedEvent   string          `json:"queued_event"`
+	LostOutboxIds []int64         `json:"lost_outbox_ids"`
+	StaleAfter    pgtype.Interval `json:"stale_after"`
 }
 
 // Update the locked request together with the insert so concurrent scans
 // recheck the cooldown on the request row even with an older outbox snapshot.
-func (q *Queries) ReenqueueStaleQueued(ctx context.Context, arg ReenqueueStaleQueuedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, reenqueueStaleQueued, arg.QueuedEvent, arg.StaleAfter, arg.BatchLimit)
+func (q *Queries) ReenqueueLostQueued(ctx context.Context, arg ReenqueueLostQueuedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reenqueueLostQueued, arg.QueuedEvent, arg.LostOutboxIds, arg.StaleAfter)
 	if err != nil {
 		return 0, err
 	}

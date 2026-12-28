@@ -28,8 +28,8 @@ type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
-	RecordDispatchFailure(context.Context, uuid.UUID, string, time.Time) (int, error)
-	DeferDispatch(context.Context, uuid.UUID, time.Time) (bool, error)
+	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
+	DeferDispatch(context.Context, domain.Request, time.Time) (bool, error)
 	SettleRequest(context.Context, domain.SettleRequestInput) error
 }
 
@@ -161,13 +161,16 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			if err := fenceDedicatedAggregate(ctx, d.Store, d.Resumer, request, binding, true); err != nil {
 				if errors.Is(err, ErrAggregateSuspending) {
 					next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
-					if _, deferErr := d.Store.DeferDispatch(ctx, request.ID, next); deferErr != nil {
+					deferred, deferErr := d.Store.DeferDispatch(ctx, request, next)
+					if deferErr != nil {
 						logger.Error("defer dispatch while aggregate fence settles", "error", deferErr)
 						return
 					}
-					logger.Info("dispatch deferred while dedicated aggregate fence settles",
-						"next_attempt_at", next)
-					metrics.IncDispatchDeferred("suspending")
+					if deferred {
+						logger.Info("dispatch deferred while dedicated aggregate fence settles",
+							"next_attempt_at", next)
+						metrics.IncDispatchDeferred("suspending")
+					}
 					return
 				}
 				logger.Warn("aggregate fence before dispatch", "error", err)
@@ -221,6 +224,14 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.Logger.Info("request is no longer dispatchable", "request_id", id,
 			"status", current.Status, "cancel_requested", current.CancelRequestedAt != nil)
 		d.ack(ctx, message.ID, d.Logger, "ack cancelled request")
+		return
+	}
+	if current.DispatchAttempts != request.DispatchAttempts ||
+		(current.DispatchNextAttemptAt == nil) != (request.DispatchNextAttemptAt == nil) {
+		return
+	}
+	if next := current.DispatchNextAttemptAt; next != nil &&
+		(!next.Equal(*request.DispatchNextAttemptAt) || d.now().Before(*next)) {
 		return
 	}
 	submission, err := runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
@@ -332,7 +343,7 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 		d.Logger.Warn("dispatch failed permanently: actor harness mismatch", "request_id", request.ID,
 			"tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
 		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
-			ID: request.ID, Status: "failed", LastError: actor.ErrHarnessConflict.Error(),
+			ID: request.ID, Status: "failed", LastError: actor.ErrHarnessConflict.Error(), OnlyQueued: true,
 		}); failErr != nil {
 			d.Logger.Error("mark harness-mismatch request failed", "request_id", request.ID, "error", failErr)
 			return
@@ -346,12 +357,11 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 	// lastError is exposed by tenant GET/SSE. Detailed transport errors can
 	// include router addresses; retain those only in operator logs.
 	nextAttemptAt := d.now().Add(d.backoff(request.DispatchAttempts + 1))
-	attempts, storeErr := d.Store.RecordDispatchFailure(ctx, request.ID, retryNotice, nextAttemptAt)
+	attempts, storeErr := d.Store.RecordDispatchFailure(ctx, request, retryNotice, nextAttemptAt)
 	if storeErr != nil {
 		if errors.Is(storeErr, pgx.ErrNoRows) {
-			// Another dispatcher or the API already moved the request out of
-			// queued; the message no longer needs redelivery.
-			d.ack(ctx, message.ID, d.Logger, "ack settled request message")
+			// The request may still be queued with a new retry schedule. Keep
+			// this message pending in case it is the only surviving delivery.
 			return
 		}
 		d.Logger.Error("record dispatch failure", "request_id", request.ID, "error", storeErr)
@@ -360,7 +370,7 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 	if attempts >= maxAttempts {
 		reason := fmt.Sprintf("dispatch failed after %d attempts; the pinned Actor is unavailable", attempts)
 		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
-			ID: request.ID, Status: "failed", LastError: reason,
+			ID: request.ID, Status: "failed", LastError: reason, OnlyQueued: true,
 		}); failErr != nil {
 			d.Logger.Error("mark queued request failed", "request_id", request.ID, "error", failErr)
 			return

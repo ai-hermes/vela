@@ -46,13 +46,14 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		q := s.queries.WithTx(tx)
-		route, err := q.GetRequestByID(ctx, input.ID)
+		row, err := q.GetRequestByID(ctx, input.ID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("stage request %s: request not found", input.ID)
 		}
 		if err != nil {
 			return fmt.Errorf("load request %s for settlement staging: %w", input.ID, err)
 		}
+		route := row.VelaAgentRequest
 		suspendWon := false
 		// Aggregate reset and loss settlement lock the aggregate before its
 		// requests. Stage in the same order so a suspend claim and the pending
@@ -121,7 +122,7 @@ func (s *Store) StageRequestSettlement(ctx context.Context, input domain.SettleR
 			if err := tx.Commit(ctx); err != nil {
 				return fmt.Errorf("commit direct settlement for request %s: %w", input.ID, err)
 			}
-			metrics.IncRequestTerminal(settled.Status)
+			metrics.IncRequestTerminal(settled.VelaAgentRequest.Status)
 			return nil
 		}
 		rows, err := q.StageRequestSettlement(ctx, db.StageRequestSettlementParams{

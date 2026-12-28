@@ -23,6 +23,94 @@ type VelaActorBinding struct {
 	AggregateID   pgtype.Text        `json:"aggregate_id"`
 }
 
+type VelaAgent struct {
+	ID              uuid.UUID          `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	Name            string             `json:"name"`
+	Enabled         bool               `json:"enabled"`
+	IsDefault       bool               `json:"is_default"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	IsolationPolicy string             `json:"isolation_policy"`
+	HarnessAdapter  string             `json:"harness_adapter"`
+}
+
+type VelaAgentConfigAlias struct {
+	TenantID      string             `json:"tenant_id"`
+	AgentID       uuid.UUID          `json:"agent_id"`
+	RevisionID    string             `json:"revision_id"`
+	Alias         string             `json:"alias"`
+	TargetAgentID uuid.UUID          `json:"target_agent_id"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
+type VelaAgentConfigRevision struct {
+	ID                 uuid.UUID          `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentID            uuid.UUID          `json:"agent_id"`
+	RevisionID         string             `json:"revision_id"`
+	Digest             string             `json:"digest"`
+	Status             string             `json:"status"`
+	Config             []byte             `json:"config"`
+	CanonicalConfig    []byte             `json:"canonical_config"`
+	CreatedBy          string             `json:"created_by"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	ActivatedAt        pgtype.Timestamptz `json:"activated_at"`
+	RejectedReason     pgtype.Text        `json:"rejected_reason"`
+	RejectedAt         pgtype.Timestamptz `json:"rejected_at"`
+	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
+	MaterializedAt     pgtype.Timestamptz `json:"materialized_at"`
+	MaterializedSkills []byte             `json:"materialized_skills"`
+}
+
+type VelaAgentRequest struct {
+	ID                    uuid.UUID          `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	HarnessID             string             `json:"harness_id"`
+	RequestID             string             `json:"request_id"`
+	Prompt                string             `json:"prompt"`
+	PromptHash            string             `json:"prompt_hash"`
+	Status                string             `json:"status"`
+	ActorSubmissionID     pgtype.Int8        `json:"actor_submission_id"`
+	Result                []byte             `json:"result"`
+	LastError             pgtype.Text        `json:"last_error"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	AgentID               uuid.UUID          `json:"agent_id"`
+	BindingID             uuid.UUID          `json:"binding_id"`
+	AggregateID           string             `json:"aggregate_id"`
+	DispatchAttempts      int32              `json:"dispatch_attempts"`
+	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+	Origin                string             `json:"origin"`
+	ParentRequestID       uuid.NullUUID      `json:"parent_request_id"`
+	RootRequestID         uuid.NullUUID      `json:"root_request_id"`
+	ParentWaitID          uuid.NullUUID      `json:"parent_wait_id"`
+	CallDepth             int32              `json:"call_depth"`
+	CallPath              []uuid.UUID        `json:"call_path"`
+	RuntimeState          pgtype.Text        `json:"runtime_state"`
+	RuntimeObservedAt     pgtype.Timestamptz `json:"runtime_observed_at"`
+	ObservedSeq           pgtype.Int8        `json:"observed_seq"`
+	CancelRequestedAt     pgtype.Timestamptz `json:"cancel_requested_at"`
+	CancelReason          pgtype.Text        `json:"cancel_reason"`
+	CancelAttempts        int32              `json:"cancel_attempts"`
+	CancelNextAttemptAt   pgtype.Timestamptz `json:"cancel_next_attempt_at"`
+	CancelClaimGen        int64              `json:"cancel_claim_gen"`
+	CancelAcceptedAt      pgtype.Timestamptz `json:"cancel_accepted_at"`
+	BudgetTokens          pgtype.Int8        `json:"budget_tokens"`
+	BudgetDeadlineAt      pgtype.Timestamptz `json:"budget_deadline_at"`
+	Artifacts             []byte             `json:"artifacts"`
+	CallbackEndpointID    uuid.NullUUID      `json:"callback_endpoint_id"`
+	PendingSettlement     []byte             `json:"pending_settlement"`
+	HarvestState          pgtype.Text        `json:"harvest_state"`
+	HarvestDeadlineAt     pgtype.Timestamptz `json:"harvest_deadline_at"`
+	HarvestLeaseOwner     pgtype.Text        `json:"harvest_lease_owner"`
+	HarvestLeaseExpiresAt pgtype.Timestamptz `json:"harvest_lease_expires_at"`
+	HarvestClaimToken     uuid.NullUUID      `json:"harvest_claim_token"`
+	Harvest               []byte             `json:"harvest"`
+	QuotaChargedTokens    int64              `json:"quota_charged_tokens"`
+	DispatchReenqueuedAt  pgtype.Timestamptz `json:"dispatch_reenqueued_at"`
+}
+
 type VelaAggregateBinding struct {
 	TenantID           string             `json:"tenant_id"`
 	AgentID            uuid.UUID          `json:"agent_id"`
@@ -44,97 +132,132 @@ type VelaAggregateBinding struct {
 	SuspendClaimedAt   pgtype.Timestamptz `json:"suspend_claimed_at"`
 }
 
-type VelaAgent struct {
-	ID              uuid.UUID          `json:"id"`
-	TenantID        string             `json:"tenant_id"`
-	Name            string             `json:"name"`
-	Enabled         bool               `json:"enabled"`
-	IsDefault       bool               `json:"is_default"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	IsolationPolicy string             `json:"isolation_policy"`
-	HarnessAdapter  string             `json:"harness_adapter"`
+type VelaArtifact struct {
+	ID                uuid.UUID          `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	Name              pgtype.Text        `json:"name"`
+	MediaType         pgtype.Text        `json:"media_type"`
+	Size              pgtype.Int8        `json:"size"`
+	Digest            pgtype.Text        `json:"digest"`
+	Uri               string             `json:"uri"`
+	State             string             `json:"state"`
+	StorageKey        string             `json:"storage_key"`
+	CreatedBy         string             `json:"created_by"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	UploadExpiresAt   pgtype.Timestamptz `json:"upload_expires_at"`
+	UploadedAt        pgtype.Timestamptz `json:"uploaded_at"`
+	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
+	Source            string             `json:"source"`
+	RequestID         uuid.NullUUID      `json:"request_id"`
+	RuntimeArtifactID pgtype.Text        `json:"runtime_artifact_id"`
+	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
 }
 
-type VelaAgentConfigRevision struct {
-	ID                 uuid.UUID          `json:"id"`
-	TenantID           string             `json:"tenant_id"`
-	AgentID            uuid.UUID          `json:"agent_id"`
-	RevisionID         string             `json:"revision_id"`
-	Digest             string             `json:"digest"`
-	Status             string             `json:"status"`
-	Config             []byte             `json:"config"`
-	CreatedBy          string             `json:"created_by"`
-	CreatedAt          pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
-	ActivatedAt        pgtype.Timestamptz `json:"activated_at"`
-	RejectedReason     pgtype.Text        `json:"rejected_reason"`
-	RejectedAt         pgtype.Timestamptz `json:"rejected_at"`
-	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
-	MaterializedAt     pgtype.Timestamptz `json:"materialized_at"`
-	MaterializedSkills []byte             `json:"materialized_skills"`
+type VelaCallbackDelivery struct {
+	ID             uuid.UUID          `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	EndpointID     uuid.NullUUID      `json:"endpoint_id"`
+	RequestID      uuid.UUID          `json:"request_id"`
+	Event          string             `json:"event"`
+	DedupeKey      string             `json:"dedupe_key"`
+	Payload        []byte             `json:"payload"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseUntil     pgtype.Timestamptz `json:"lease_until"`
+	LastError      pgtype.Text        `json:"last_error"`
+	LastStatusCode pgtype.Int4        `json:"last_status_code"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	DeliveredAt    pgtype.Timestamptz `json:"delivered_at"`
+	DeadAt         pgtype.Timestamptz `json:"dead_at"`
 }
 
-type VelaAgentConfigAlias struct {
-	TenantID      string             `json:"tenant_id"`
-	AgentID       uuid.UUID          `json:"agent_id"`
-	RevisionID    string             `json:"revision_id"`
-	Alias         string             `json:"alias"`
-	TargetAgentID uuid.UUID          `json:"target_agent_id"`
+type VelaCallbackEndpoint struct {
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.NullUUID      `json:"agent_id"`
+	URL              string             `json:"url"`
+	Enabled          bool               `json:"enabled"`
+	Events           []string           `json:"events"`
+	TimeoutMs        int32              `json:"timeout_ms"`
+	SecretCiphertext []byte             `json:"secret_ciphertext"`
+	SecretKeyVersion int32              `json:"secret_key_version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type VelaConsoleSession struct {
+	ID             uuid.UUID          `json:"id"`
+	TokenHash      string             `json:"token_hash"`
+	CsrfToken      string             `json:"csrf_token"`
+	Kind           string             `json:"kind"`
+	TenantID       pgtype.Text        `json:"tenant_id"`
+	ApiKeyID       uuid.NullUUID      `json:"api_key_id"`
+	CredentialHash pgtype.Text        `json:"credential_hash"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	LastSeenAt     pgtype.Timestamptz `json:"last_seen_at"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt      pgtype.Timestamptz `json:"revoked_at"`
+}
+
+type VelaOutbox struct {
+	ID            int64              `json:"id"`
+	AggregateID   uuid.UUID          `json:"aggregate_id"`
+	EventType     string             `json:"event_type"`
+	Payload       []byte             `json:"payload"`
+	PublishedAt   pgtype.Timestamptz `json:"published_at"`
+	Attempts      int32              `json:"attempts"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	StreamEntryID pgtype.Text        `json:"stream_entry_id"`
 }
 
-type VelaAgentRequest struct {
-	ID                    uuid.UUID               `json:"id"`
-	TenantID              string                  `json:"tenant_id"`
-	HarnessID             string                  `json:"harness_id"`
-	RequestID             string                  `json:"request_id"`
-	Prompt                string                  `json:"prompt"`
-	PromptHash            string                  `json:"prompt_hash"`
-	Status                string                  `json:"status"`
-	ActorSubmissionID     pgtype.Int8             `json:"actor_submission_id"`
-	Result                []byte                  `json:"result"`
-	LastError             pgtype.Text             `json:"last_error"`
-	CreatedAt             pgtype.Timestamptz      `json:"created_at"`
-	UpdatedAt             pgtype.Timestamptz      `json:"updated_at"`
-	AgentID               uuid.UUID               `json:"agent_id"`
-	BindingID             uuid.UUID               `json:"binding_id"`
-	AggregateID           string                  `json:"aggregate_id"`
-	DispatchAttempts      int32                   `json:"dispatch_attempts"`
-	DispatchNextAttemptAt pgtype.Timestamptz      `json:"dispatch_next_attempt_at"`
-	Origin                string                  `json:"origin"`
-	ParentRequestID       uuid.NullUUID           `json:"parent_request_id"`
-	RootRequestID         uuid.NullUUID           `json:"root_request_id"`
-	ParentWaitID          uuid.NullUUID           `json:"parent_wait_id"`
-	CallDepth             int32                   `json:"call_depth"`
-	CallPath              pgtype.Array[uuid.UUID] `json:"call_path"`
-	RuntimeState          pgtype.Text             `json:"runtime_state"`
-	RuntimeObservedAt     pgtype.Timestamptz      `json:"runtime_observed_at"`
-	ObservedSeq           pgtype.Int8             `json:"observed_seq"`
-	CancelRequestedAt     pgtype.Timestamptz      `json:"cancel_requested_at"`
-	CancelReason          pgtype.Text             `json:"cancel_reason"`
-	CancelAttempts        int32                   `json:"cancel_attempts"`
-	CancelNextAttemptAt   pgtype.Timestamptz      `json:"cancel_next_attempt_at"`
-	CancelClaimGen        int64                   `json:"cancel_claim_gen"`
-	CancelAcceptedAt      pgtype.Timestamptz      `json:"cancel_accepted_at"`
-	BudgetTokens          pgtype.Int8             `json:"budget_tokens"`
-	BudgetDeadlineAt      pgtype.Timestamptz      `json:"budget_deadline_at"`
-	Artifacts             []byte                  `json:"artifacts"`
-	CallbackEndpointID    uuid.NullUUID           `json:"callback_endpoint_id"`
-	CallbackURL           pgtype.Text             `json:"-"`
-	Harvest               []byte                  `json:"harvest"`
+type VelaPolicyHook struct {
+	ID               uuid.UUID          `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	AgentID          uuid.NullUUID      `json:"agent_id"`
+	URL              string             `json:"url"`
+	Enabled          bool               `json:"enabled"`
+	Events           []string           `json:"events"`
+	TimeoutMs        int32              `json:"timeout_ms"`
+	SecretCiphertext []byte             `json:"secret_ciphertext"`
+	SecretKeyVersion int32              `json:"secret_key_version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
-type VelaSubagentCallTree struct {
-	RootRequestID      uuid.UUID          `json:"root_request_id"`
-	TenantID           string             `json:"tenant_id"`
-	LimitTokens        int64              `json:"limit_tokens"`
-	UsedTokens         int64              `json:"used_tokens"`
-	ReservedTokens     int64              `json:"reserved_tokens"`
-	RootReservedTokens int64              `json:"root_reserved_tokens"`
-	RootChargedTokens  int64              `json:"root_charged_tokens"`
-	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
-	CreatedAt          pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+type VelaRequestInputReceipt struct {
+	ID                  uuid.UUID          `json:"id"`
+	TenantID            string             `json:"tenant_id"`
+	AgentID             uuid.UUID          `json:"agent_id"`
+	RequestUUID         uuid.UUID          `json:"request_uuid"`
+	WaitID              uuid.NullUUID      `json:"wait_id"`
+	IdempotencyKey      string             `json:"idempotency_key"`
+	RequestHash         string             `json:"request_hash"`
+	Kind                string             `json:"kind"`
+	Payload             []byte             `json:"payload"`
+	State               string             `json:"state"`
+	InputID             pgtype.Text        `json:"input_id"`
+	CreatedSubmissionID pgtype.Int8        `json:"created_submission_id"`
+	RejectionStatus     pgtype.Int4        `json:"rejection_status"`
+	LastError           pgtype.Text        `json:"last_error"`
+	DeliveryAttempts    int32              `json:"delivery_attempts"`
+	NextAttemptAt       pgtype.Timestamptz `json:"next_attempt_at"`
+	ClaimGen            int64              `json:"claim_gen"`
+	LeaseOwner          pgtype.Text        `json:"lease_owner"`
+	LeaseExpiresAt      pgtype.Timestamptz `json:"lease_expires_at"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
+	RejectedAt          pgtype.Timestamptz `json:"rejected_at"`
+}
+
+type VelaRequestProducedArtifact struct {
+	RequestID uuid.UUID          `json:"request_id"`
+	TenantID  string             `json:"tenant_id"`
+	Artifacts []byte             `json:"artifacts"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
 type VelaRequestToolCall struct {
@@ -182,93 +305,26 @@ type VelaRequestWait struct {
 	LeaseOwner          pgtype.Text        `json:"lease_owner"`
 	LeaseExpiresAt      pgtype.Timestamptz `json:"lease_expires_at"`
 	LastError           pgtype.Text        `json:"last_error"`
-	LastRejection       pgtype.Text        `json:"last_rejection"`
-	LastRejectionStatus pgtype.Int4        `json:"last_rejection_status"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 	ResolvedAt          pgtype.Timestamptz `json:"resolved_at"`
 	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
 	ClearedAt           pgtype.Timestamptz `json:"cleared_at"`
+	LastRejection       pgtype.Text        `json:"last_rejection"`
+	LastRejectionStatus pgtype.Int4        `json:"last_rejection_status"`
 }
 
-type VelaCallbackEndpoint struct {
-	ID               uuid.UUID          `json:"id"`
-	TenantID         string             `json:"tenant_id"`
-	AgentID          uuid.NullUUID      `json:"agent_id"`
-	URL              string             `json:"url"`
-	Enabled          bool               `json:"enabled"`
-	Events           []string           `json:"events"`
-	TimeoutMs        int32              `json:"timeout_ms"`
-	SecretCiphertext []byte             `json:"secret_ciphertext"`
-	SecretKeyVersion int32              `json:"secret_key_version"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
-}
-
-type VelaCallbackDelivery struct {
-	ID             uuid.UUID          `json:"id"`
-	TenantID       string             `json:"tenant_id"`
-	EndpointID     uuid.NullUUID      `json:"endpoint_id"`
-	RequestID      uuid.UUID          `json:"request_id"`
-	Event          string             `json:"event"`
-	DedupeKey      string             `json:"dedupe_key"`
-	Payload        []byte             `json:"payload"`
-	Status         string             `json:"status"`
-	Attempts       int32              `json:"attempts"`
-	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
-	LeaseUntil     pgtype.Timestamptz `json:"lease_until"`
-	LastError      pgtype.Text        `json:"last_error"`
-	LastStatusCode pgtype.Int4        `json:"last_status_code"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	DeliveredAt    pgtype.Timestamptz `json:"delivered_at"`
-	DeadAt         pgtype.Timestamptz `json:"dead_at"`
-}
-
-type VelaPolicyHook struct {
-	ID               uuid.UUID          `json:"id"`
-	TenantID         string             `json:"tenant_id"`
-	AgentID          uuid.NullUUID      `json:"agent_id"`
-	URL              string             `json:"url"`
-	Enabled          bool               `json:"enabled"`
-	Events           []string           `json:"events"`
-	TimeoutMs        int32              `json:"timeout_ms"`
-	SecretCiphertext []byte             `json:"secret_ciphertext"`
-	SecretKeyVersion int32              `json:"secret_key_version"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
-}
-
-type VelaArtifact struct {
-	ID                uuid.UUID          `json:"id"`
-	TenantID          string             `json:"tenant_id"`
-	Name              pgtype.Text        `json:"name"`
-	MediaType         pgtype.Text        `json:"media_type"`
-	Size              pgtype.Int8        `json:"size"`
-	Digest            pgtype.Text        `json:"digest"`
-	Uri               string             `json:"uri"`
-	State             string             `json:"state"`
-	StorageKey        string             `json:"storage_key"`
-	CreatedBy         string             `json:"created_by"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-	UploadExpiresAt   pgtype.Timestamptz `json:"upload_expires_at"`
-	UploadedAt        pgtype.Timestamptz `json:"uploaded_at"`
-	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
-	Source            string             `json:"source"`
-	RequestID         uuid.NullUUID      `json:"request_id"`
-	RuntimeArtifactID pgtype.Text        `json:"runtime_artifact_id"`
-	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
-}
-
-type VelaOutbox struct {
-	ID            int64              `json:"id"`
-	AggregateID   uuid.UUID          `json:"aggregate_id"`
-	EventType     string             `json:"event_type"`
-	Payload       []byte             `json:"payload"`
-	PublishedAt   pgtype.Timestamptz `json:"published_at"`
-	Attempts      int32              `json:"attempts"`
-	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+type VelaSubagentCallTree struct {
+	RootRequestID      uuid.UUID          `json:"root_request_id"`
+	TenantID           string             `json:"tenant_id"`
+	LimitTokens        int64              `json:"limit_tokens"`
+	UsedTokens         int64              `json:"used_tokens"`
+	ReservedTokens     int64              `json:"reserved_tokens"`
+	RootReservedTokens int64              `json:"root_reserved_tokens"`
+	RootChargedTokens  int64              `json:"root_charged_tokens"`
+	DeadlineAt         pgtype.Timestamptz `json:"deadline_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
 type VelaTenant struct {
@@ -282,4 +338,19 @@ type VelaTenantApiKey struct {
 	KeyHash   string             `json:"key_hash"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	RevokedAt pgtype.Timestamptz `json:"revoked_at"`
+}
+
+type VelaTenantQuota struct {
+	TenantID      string             `json:"tenant_id"`
+	MaxConcurrent pgtype.Int4        `json:"max_concurrent"`
+	Rpm           pgtype.Int4        `json:"rpm"`
+	DailyTokens   pgtype.Int8        `json:"daily_tokens"`
+	UpdatedBy     string             `json:"updated_by"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
+type VelaTenantTokenUsage struct {
+	TenantID   string      `json:"tenant_id"`
+	Day        pgtype.Date `json:"day"`
+	UsedTokens int64       `json:"used_tokens"`
 }

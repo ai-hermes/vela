@@ -159,7 +159,7 @@ func TestDispatcherReclaimsPendingMessage(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("create request: created=%v err=%v", created, err)
 	}
-	if err := redisStream.Publish(ctx, domain.OutboxEvent{
+	if _, err := redisStream.Publish(ctx, domain.OutboxEvent{
 		ID: 1, AggregateID: request.ID, EventType: domain.RequestQueuedEvent,
 		Payload: json.RawMessage(`{}`),
 	}); err != nil {

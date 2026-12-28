@@ -352,7 +352,7 @@ func (s *dispatchStoreStub) MarkAdmitted(context.Context, uuid.UUID, int64) erro
 	return nil
 }
 
-func (s *dispatchStoreStub) DeferDispatch(_ context.Context, _ uuid.UUID, next time.Time) (bool, error) {
+func (s *dispatchStoreStub) DeferDispatch(_ context.Context, _ domain.Request, next time.Time) (bool, error) {
 	s.deferCalls++
 	value := next
 	s.nextAttemptAt = next
@@ -360,7 +360,7 @@ func (s *dispatchStoreStub) DeferDispatch(_ context.Context, _ uuid.UUID, next t
 	return true, nil
 }
 
-func (s *dispatchStoreStub) RecordDispatchFailure(_ context.Context, _ uuid.UUID, message string, next time.Time) (int, error) {
+func (s *dispatchStoreStub) RecordDispatchFailure(_ context.Context, _ domain.Request, message string, next time.Time) (int, error) {
 	if s.failureError != nil {
 		return 0, s.failureError
 	}

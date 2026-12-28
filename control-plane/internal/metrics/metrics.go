@@ -33,9 +33,11 @@ type Metrics struct {
 	RequestHarvestDuration prometheus.Histogram
 	ToolSnapshots          *prometheus.CounterVec
 
-	DispatchAttempts prometheus.Counter
-	DispatchFailures *prometheus.CounterVec
-	DispatchDeferred *prometheus.CounterVec
+	DispatchAttempts       prometheus.Counter
+	DispatchFailures       *prometheus.CounterVec
+	DispatchDeferred       *prometheus.CounterVec
+	DispatchReenqueued     prometheus.Counter
+	DispatchRecoveryErrors prometheus.Counter
 
 	WaitDeliveries *prometheus.CounterVec
 	WaitTimeouts   prometheus.Counter
@@ -122,6 +124,14 @@ func New() *Metrics {
 			Name: "vela_dispatch_deferred_total",
 			Help: "Total dispatcher attempts deferred for retry by reason.",
 		}, []string{"reason"}),
+		DispatchReenqueued: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_dispatch_reenqueued_total",
+			Help: "Queued requests re-enqueued after detecting a missing Redis entry.",
+		}),
+		DispatchRecoveryErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "vela_dispatch_recovery_errors_total",
+			Help: "Queued dispatch recovery scans that failed.",
+		}),
 		WaitDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_wait_delivery_total",
 			Help: "Total wait delivery attempts by low-cardinality result.",
@@ -235,6 +245,8 @@ func New() *Metrics {
 		m.DispatchAttempts,
 		m.DispatchFailures,
 		m.DispatchDeferred,
+		m.DispatchReenqueued,
+		m.DispatchRecoveryErrors,
 		m.WaitDeliveries,
 		m.WaitTimeouts,
 		m.WaitCancels,
