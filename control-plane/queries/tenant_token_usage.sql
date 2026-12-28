@@ -8,9 +8,9 @@
 
 -- name: ChargeTenantTokenUsage :one
 WITH current AS (
-    SELECT tenant_id, quota_charged_tokens
-    FROM vela.agent_requests
-    WHERE id = $1
+    SELECT req.tenant_id, req.quota_charged_tokens
+    FROM vela.agent_requests req
+    WHERE req.id = $1
     FOR UPDATE
 ), charged AS (
     UPDATE vela.agent_requests r
