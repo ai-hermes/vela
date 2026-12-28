@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { RunContext } from "@openai/agents";
-import { LOCAL_TOOL_NAMES, createLocalTools } from "../src/adapters/openai-agents/tools.js";
+import { LOCAL_TOOL_NAMES, createLocalTools, runShell } from "../src/adapters/openai-agents/tools.js";
 import type { CapturedToolCall } from "../src/adapters/openai-agents/types.js";
 
 interface Captured {
@@ -226,4 +229,95 @@ test("bash enforces an explicit timeout and kills the command", async () => {
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+function syntheticShell(timeoutMs: number) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const stdio: ChildProcessWithoutNullStreams["stdio"] = [stdin, stdout, stderr, undefined, undefined];
+  const child = Object.assign(new ChildProcess(), { stdin, stdout, stderr, stdio });
+  const controller = new AbortController();
+  const result = runShell("fixture", { cwd: process.cwd(), timeoutMs, shell: "/bin/bash", env: {} },
+    controller.signal, () => child);
+  return { child, controller, result };
+}
+
+function assertShellListenersReleased(child: ChildProcess, signal: AbortSignal): void {
+  for (const event of ["exit", "close", "error"]) assert.equal(child.listenerCount(event), 0, event);
+  assert.equal(child.stdout!.listenerCount("data"), 0);
+  assert.equal(child.stderr!.listenerCount("data"), 0);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+}
+
+for (const trigger of ["exit", "abort", "timeout", "buffer"] as const) {
+  test(`bash bounds the drain of synthetic open stdio after ${trigger}`, { timeout: 5000 }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { child, controller, result } = syntheticShell(trigger === "timeout" ? 100 : 10_000);
+    const unref = t.mock.method(child, "unref");
+    let settled = false;
+    void result.then(() => { settled = true; });
+    child.stdout.write("captured");
+    switch (trigger) {
+      case "exit":
+        child.emit("exit", 7, null);
+        break;
+      case "abort":
+        controller.abort();
+        // An exit during the drain must not restart the grace period.
+        t.mock.timers.tick(100);
+        child.emit("exit", null, "SIGKILL");
+        break;
+      case "timeout":
+        t.mock.timers.tick(100);
+        break;
+      case "buffer":
+        child.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, "a"));
+        child.emit("exit", 0, null);
+        break;
+    }
+    child.stderr.write("during drain");
+    t.mock.timers.tick(trigger === "abort" ? 399 : 499);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(child.stdout.destroyed, false);
+    assert.equal(child.stderr.destroyed, false);
+
+    t.mock.timers.tick(1);
+    const outcome = await result;
+    assert.equal(outcome.exitCode, trigger === "exit" ? 7 : 1);
+    assert.equal(outcome.stoppedBy, trigger === "exit" ? undefined : trigger);
+    assert.equal(outcome.stderr, "during drain");
+    assert.equal(outcome.stdout.startsWith("captured"), true);
+    assert.equal(outcome.stdout.length, trigger === "buffer" ? 16 * 1024 * 1024 : "captured".length);
+    assert.equal(child.stdin.destroyed, true);
+    assert.equal(child.stdout.destroyed, true);
+    assert.equal(child.stderr.destroyed, true);
+    assert.equal(unref.mock.callCount(), 1);
+    assertShellListenersReleased(child, controller.signal);
+  });
+}
+
+test("bash prefers normal close during grace and cancels the fallback timer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { child, controller, result } = syntheticShell(10_000);
+  const unref = t.mock.method(child, "unref");
+  child.emit("exit", 0, null);
+  t.mock.timers.tick(100);
+  child.stdout.end("last output");
+  child.stderr.end();
+  child.emit("close", 0, null);
+  assert.deepEqual(await result, { stdout: "last output", stderr: "", exitCode: 0, stoppedBy: undefined });
+  assertShellListenersReleased(child, controller.signal);
+  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(500);
+  assert.equal(unref.mock.callCount(), 0);
+});
+
+test("bash handles failed spawn close without an exit event", async () => {
+  const { child, controller, result } = syntheticShell(10_000);
+  child.emit("error", new Error("synthetic spawn failure"));
+  child.emit("close", -2, null);
+  assert.deepEqual(await result, { stdout: "", stderr: "", exitCode: 1, stoppedBy: undefined });
+  assertShellListenersReleased(child, controller.signal);
 });
