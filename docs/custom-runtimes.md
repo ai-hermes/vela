@@ -17,6 +17,8 @@ HTTP server that speaks the Runtime Protocol.
   optional and gated by `GET /capabilities`.
 - The [TCK](../tck/README.md) is the executable definition of both. A runtime is compatible when the
   TCK passes against it.
+- See [durable recovery semantics](runtime-recovery-semantics.md) for the built-in adapters'
+  restart and crash behavior and the evidence behind it.
 
 Rules that are easy to miss:
 
