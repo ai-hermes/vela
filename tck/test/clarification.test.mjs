@@ -40,17 +40,35 @@ test("TCK group 6 clarification — Python SDK fixture", {
   assert.equal(progress.submissionId, id);
   assert.deepEqual(progress.pendingInputs, waiting.pendingInputs);
 
-  const text = unique("city");
   const input = (body) => client.raw("POST", `/submissions/${id}/input`, { body });
-  const untargeted = await input({
-    idempotencyKey: unique("untargeted-reply"),
-    kind: "message",
-    payload: { text, mode: "reject" },
-  });
-  assertErrorResponse(untargeted, 409, "untargeted reject while interrupted");
-  const stillWaiting = await client.status(id);
-  assert.equal(stillWaiting.status, 200, stillWaiting.text);
-  assert.deepEqual(stillWaiting.body.pendingInputs, waiting.pendingInputs);
+  async function assertUntargetedLeavesPending() {
+    const untargeted = await input({
+      idempotencyKey: unique("untargeted-reply"),
+      kind: "message",
+      payload: { text: unique("untargeted-city"), mode: "reject" },
+    });
+    if (untargeted.status === 202) {
+      assert.equal(untargeted.body.submissionId, id);
+      assert.equal(untargeted.body.accepted, true);
+      assert.ok(typeof untargeted.body.inputId === "string" && untargeted.body.inputId.length > 0);
+      const { createdSubmissionId } = untargeted.body;
+      assert.ok(Number.isSafeInteger(createdSubmissionId) && createdSubmissionId > 0, untargeted.text);
+      assert.notEqual(createdSubmissionId, id, "untargeted input must create a separate submission");
+      const created = await client.status(createdSubmissionId);
+      assert.equal(created.status, 200, created.text);
+      assert.equal(created.body.submissionId, createdSubmissionId);
+    } else {
+      assertErrorResponse(untargeted, 409, "untargeted reject while interrupted");
+      assert.equal(Object.hasOwn(untargeted.body, "createdSubmissionId"), false);
+    }
+    const stillWaiting = await client.status(id);
+    assert.equal(stillWaiting.status, 200, stillWaiting.text);
+    assert.deepEqual(stillWaiting.body.pendingInputs, waiting.pendingInputs);
+  }
+
+  // Check the live run before restart and the parked run restored afterward.
+  // The queueing outcome can differ, but the original pending input stays open in either case.
+  await assertUntargetedLeavesPending();
 
   await runtime.restart();
   client = runtime.client;
@@ -58,7 +76,9 @@ test("TCK group 6 clarification — Python SDK fixture", {
   assert.equal(restored.status, 200, restored.text);
   assert.equal(restored.body.state, "interrupted");
   assert.deepEqual(restored.body.pendingInputs, waiting.pendingInputs);
+  await assertUntargetedLeavesPending();
 
+  const text = unique("city");
   const reply = {
     idempotencyKey: unique("reply"),
     kind: "message",
