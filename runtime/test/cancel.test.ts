@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { test, before, after } from "node:test";
+import { test, before, after, type TestContext } from "node:test";
 import { Pool } from "pg";
 import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
@@ -18,6 +20,7 @@ const schema = `vela_cancel_${randomUUID().replaceAll("-", "")}`;
 const token = "local-test-token-not-for-production";
 const workspaceRoot = mkdtempSync(join(tmpdir(), "vela-cancel-workspaces-"));
 const children = new Set<ChildProcess>();
+const CANCEL_BUDGET_MS = 2500;
 
 async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000): Promise<T> {
   const end = Date.now() + timeout;
@@ -272,6 +275,198 @@ test("cancel openai-agents: in-flight delayed run aborts and settles via the sha
     rmSync(stateRoot, { recursive: true, force: true });
   }
 });
+
+for (const api of ["responses", "chat_completions"] as const) {
+  test(`cancel openai-agents: ${api} closes an active model stream after an HTTP retry`, { timeout: 20000 }, async (t) => {
+    let closed: { at: number; finished: boolean } | undefined;
+    const paths: Array<string | undefined> = [];
+    const endpoint = createServer((req, res) => {
+      req.resume();
+      req.once("end", () => {
+        paths.push(req.url);
+        if (paths.length === 1) {
+          res.writeHead(503, { "content-type": "application/json", "retry-after-ms": "0" });
+          res.end(JSON.stringify({ error: { message: "retry this attempt" } }));
+          return;
+        }
+        res.once("close", () => { closed = { at: performance.now(), finished: res.writableFinished }; });
+        const delta = api === "responses"
+          ? { type: "response.output_text.delta", delta: "held-model-stream", item_id: "msg_1", output_index: 0, content_index: 0 }
+          : {
+              id: "chatcmpl-held", object: "chat.completion.chunk", created: 1, model: "mock-model",
+              choices: [{ index: 0, delta: { role: "assistant", content: "held-model-stream" }, finish_reason: null }],
+            };
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify(delta)}\n\n`);
+      });
+    }).listen(0, "127.0.0.1");
+    t.after(() => new Promise<void>((resolve) => {
+      endpoint.close(() => resolve());
+      endpoint.closeAllConnections();
+    }));
+    await once(endpoint, "listening");
+    const stateRoot = mkdtempSync(join(tmpdir(), "vela-cancel-oa-state-"));
+    t.after(() => rmSync(stateRoot, { recursive: true, force: true }));
+    const actor = await launch(`cancel-stream-${api}`, {
+      VELA_HARNESS_ADAPTER: "openai-agents",
+      VELA_LLM_BASE_URL: `http://127.0.0.1:${(endpoint.address() as AddressInfo).port}/v1`,
+      VELA_LLM_API_KEY: "test-key",
+      VELA_LLM_MODEL: "mock-model",
+      VELA_LLM_API: api,
+      VELA_STATE_DIR: stateRoot,
+    });
+    try {
+      const { submissionId } = await actor.api("/submissions", { requestId: `stream-${api}`, prompt: "held" }, 202);
+      const path = `/submissions/${submissionId}`;
+      const progress = await fetch(`${actor.base}${path}/stream`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(progress.status, 200);
+      let frames = "";
+      for await (const frame of progress.body!.pipeThrough(new TextDecoderStream())) {
+        frames += frame;
+        if (frames.includes("held-model-stream")) break;
+      }
+      assert.match(frames, /held-model-stream/, "runtime consumed the streaming response");
+      const modelPath = api === "responses" ? "/v1/responses" : "/v1/chat/completions";
+      assert.deepEqual(paths, [modelPath, modelPath]);
+      await actor.api("/prepare-sleep", {}, 409);
+
+      const start = performance.now();
+      const result = await actor.api(`${path}/cancel`, {}, 202);
+      const acknowledged = performance.now() - start;
+      assert.deepEqual(result, { submissionId, cancel: { state: "aborted" } });
+      const { at, finished } = await eventually(async () => closed, CANCEL_BUDGET_MS);
+      const stopped = at - start;
+      t.diagnostic(`model stream closed in ${stopped.toFixed(1)} ms, cancel returned in ${acknowledged.toFixed(1)} ms`);
+      assert.equal(finished, false, "the upstream response closed without completing");
+      assert.ok(stopped >= 0 && stopped < CANCEL_BUDGET_MS);
+      assert.ok(acknowledged < CANCEL_BUDGET_MS);
+      const terminal = await actor.api(path);
+      assert.equal(terminal.status, "unanswered");
+      assert.equal(terminal.reason, "aborted");
+      assert.deepEqual(await actor.api(`${path}/cancel`, {}, 200), { submissionId, cancel: { state: "settled" } });
+      assert.equal((await actor.api("/prepare-sleep", {}, 200)).state, "sleeping");
+      assert.deepEqual(paths, [modelPath, modelPath], "no further attempt was sent after cancel");
+    } finally {
+      await actor.stop();
+    }
+  });
+}
+
+function runningProcesses(pids: number[]): number {
+  const result = spawnSync("ps", ["-o", "stat=", "-p", pids.join(",")], { encoding: "utf8" });
+  assert.ifError(result.error);
+  assert.ok(result.status === 0 || result.status === 1, result.stderr);
+  // Linux may leave the orphaned descendant as a zombie until PID 1 reaps it.
+  return result.stdout.trim().split(/\s+/).filter((stat) => stat !== "" && !stat.startsWith("Z")).length;
+}
+
+for (const approved of [false, true]) {
+  test(`cancel openai-agents: ${approved ? "resumed" : "fresh"} bash stops its shell and child without stopping another submission`, {
+    timeout: 30000,
+    skip: process.platform === "win32",
+  }, (t) => checkOverlappingBash(t, approved));
+}
+
+async function checkOverlappingBash(t: TestContext, approved: boolean): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "vela-cancel-bash-"));
+  const pidFiles = [join(dir, "first.pid"), join(dir, "second.pid")];
+  const mock = await createMockModelServer(({ index }) => {
+    const path = pidFiles[index - 1];
+    if (!path) return { text: "unexpected follow-up" };
+    const quotedPath = `'${path.replaceAll("'", "'\\''")}'`;
+    return { toolCalls: [{
+      id: `call_bash_${index}`,
+      name: "bash",
+      arguments: { command: `sleep 20 & printf '%s %s\\n' "$$" "$!" > ${quotedPath}; wait`, timeout: 20 },
+    }] };
+  });
+  t.after(async () => {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const actor = await launch(approved ? "cancel-bash-approved" : "cancel-bash", {
+    VELA_HARNESS_ADAPTER: "openai-agents",
+    VELA_LLM_BASE_URL: mock.url,
+    VELA_LLM_API_KEY: "test-key",
+    VELA_LLM_MODEL: "mock-model",
+    VELA_LLM_API: "chat_completions",
+    VELA_STATE_DIR: join(dir, "state"),
+    VELA_DURABLE_PENDING: approved ? "1" : "0",
+    VELA_APPROVAL_TOOLS: approved ? "bash" : "",
+    SHELL: "/bin/bash",
+  });
+  const fixturePids: number[][] = [];
+  try {
+    const submissionIds: number[] = [];
+    for (const [index, pidFile] of pidFiles.entries()) {
+      const { submissionId } = await actor.api("/submissions", {
+        requestId: `bash-${index}`, prompt: "hold in bash", aggregateId: `bash-${index}`,
+      }, 202);
+      submissionIds.push(submissionId);
+      if (approved) {
+        const path = `/submissions/${submissionId}`;
+        const pending = await eventually(async () => {
+          const record = await actor.api(path);
+          return record.state === "interrupted" ? record.pendingInputs?.[0] : undefined;
+        }, 5000);
+        assert.equal(pending.kind, "tool_approval");
+        assert.equal(existsSync(pidFile), false);
+        await actor.api(`${path}/input`, {
+          idempotencyKey: `approve-bash-${index}`, kind: "approve", target: pending.id, payload: {},
+        }, 202);
+      }
+      const pids = await eventually(async () => {
+        if (!existsSync(pidFile)) return undefined;
+        const contents = readFileSync(pidFile, "utf8");
+        return /^\d+ \d+\n$/.test(contents) ? contents.trim().split(" ").map(Number) : undefined;
+      }, 5000);
+      fixturePids.push(pids);
+      assert.equal(runningProcesses(pids), 2);
+    }
+    await actor.api("/prepare-sleep", {}, 409);
+
+    for (const [index, submissionId] of submissionIds.entries()) {
+      const path = `/submissions/${submissionId}`;
+      const pids = fixturePids[index]!;
+      const start = performance.now();
+      const [cancel, stopped] = await Promise.all([
+        actor.api(`${path}/cancel`, {}, 202).then((result) => ({ result, elapsed: performance.now() - start })),
+        eventually(async () =>
+          runningProcesses(pids) === 0 ? performance.now() - start : undefined, CANCEL_BUDGET_MS),
+      ]);
+      assert.deepEqual(cancel.result, { submissionId, cancel: { state: "aborted" } });
+      t.diagnostic(`bash group ${index + 1} stopped within ${stopped.toFixed(1)} ms, cancel returned in ${cancel.elapsed.toFixed(1)} ms`);
+      assert.ok(stopped < CANCEL_BUDGET_MS);
+      assert.ok(cancel.elapsed < CANCEL_BUDGET_MS);
+      const terminal = await actor.api(path);
+      assert.equal(terminal.status, "unanswered");
+      assert.equal(terminal.reason, "aborted");
+      const { tools } = await actor.api(`${path}/tools`);
+      assert.deepEqual(tools.map(({ callId, status }: { callId: string; status: string }) => ({ callId, status })),
+        [{ callId: `call_bash_${index + 1}`, status: "aborted" }]);
+      assert.deepEqual(await actor.api(`${path}/cancel`, {}, 200), { submissionId, cancel: { state: "settled" } });
+      if (index === 0) {
+        assert.equal(runningProcesses(fixturePids[1]!), 2);
+        assert.equal((await actor.api(`/submissions/${submissionIds[1]}`)).status, "placed");
+        await actor.api("/prepare-sleep", {}, 409);
+      }
+    }
+    assert.equal((await actor.api("/prepare-sleep", {}, 200)).state, "sleeping");
+    assert.equal(mock.calls.length, 2);
+  } finally {
+    // Stop stragglers from a failing fixture so actor shutdown cannot stall.
+    for (const pids of fixturePids) {
+      if (runningProcesses(pids) === 0) continue;
+      for (const pid of pids) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already stopped */ }
+      }
+    }
+    await actor.stop();
+  }
+}
 
 test("openai-agents close during a run records shutdown rather than user cancel", { timeout: 30000 }, async () => {
   const stateRoot = mkdtempSync(join(tmpdir(), "vela-cancel-close-state-"));

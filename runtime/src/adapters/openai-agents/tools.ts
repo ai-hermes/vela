@@ -10,10 +10,12 @@
  * image reading, and hosted OpenAI tools. `read` returns text only.
  */
 
-import { exec } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { Readable } from "node:stream";
 import { tool, type FunctionTool } from "@openai/agents";
 import type { ProtocolJson, ProtocolObject, ToolCallContent, ToolCallRecord } from "../../protocol.js";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "../../bash-limits.js";
@@ -28,6 +30,7 @@ export const BASH_MAX_LINES = 2000;
 export const BASH_MAX_BYTES = 50 * 1024;
 export { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS };
 const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
+const STDIO_DRAIN_MS = 500;
 
 /** The environment a `bash` child gets when the caller passes none: the shared whitelist, never `process.env`. */
 export function defaultShellEnv(): Record<string, string> {
@@ -73,6 +76,7 @@ interface ToolOutcome {
   structuredOutput?: ProtocolJson;
   isError?: boolean;
   error?: string | null;
+  status?: "aborted";
 }
 
 function utf8Bytes(text: string): number {
@@ -169,15 +173,13 @@ interface ExecOutcome {
   stdout: string;
   stderr: string;
   exitCode: number;
-  timedOut: boolean;
+  stoppedBy?: "timeout" | "abort" | "buffer";
 }
 
 /**
- * Kill the command and everything it forked. The shell is started in its own process group
- * (`detached`), so a timeout can signal the whole group; otherwise a daemonized grandchild would
- * keep the stdio pipe open and the `close` callback (and the run) would hang until it exited.
+ * Signal the shell's process group so descendants that inherit its stdio also stop.
  */
-function killProcessTree(child: import("node:child_process").ChildProcess): void {
+function killProcessGroup(child: ChildProcess): void {
   const pid = child.pid;
   if (pid === undefined) return;
   if (process.platform !== "win32") {
@@ -191,35 +193,86 @@ function killProcessTree(child: import("node:child_process").ChildProcess): void
   try { child.kill("SIGKILL"); } catch { /* already gone */ }
 }
 
-function runShell(command: string, options: { cwd: string; timeoutMs?: number; shell: string; env?: NodeJS.ProcessEnv }): Promise<ExecOutcome> {
+type SpawnShell = (command: string, options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
+
+/** @internal The spawn override allows tests to hold stdio open independently of process exit. */
+export function runShell(
+  command: string,
+  options: { cwd: string; timeoutMs: number; shell: string; env: NodeJS.ProcessEnv },
+  signal?: AbortSignal,
+  spawnShell: SpawnShell = spawn,
+): Promise<ExecOutcome> {
+  if (signal?.aborted) {
+    return Promise.resolve({ stdout: "", stderr: "", exitCode: 1, stoppedBy: "abort" });
+  }
   return new Promise((resolvePromise) => {
-    let timedOut = false;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const child = exec(
-      command,
-      {
-        cwd: options.cwd,
-        shell: options.shell,
-        maxBuffer: EXEC_MAX_BUFFER,
-        ...(options.env === undefined ? {} : { env: options.env }),
-        // POSIX: make the shell a process-group leader so a timeout can kill its whole tree.
-        ...(process.platform === "win32" ? {} : { detached: true }),
-      },
-      (error, stdout, stderr) => {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
-        const record = error as (Error & { code?: number | string; killed?: boolean; signal?: string }) | null;
-        // Our own deadline wins even if the child ignored SIGTERM and only the group SIGKILL ended it.
-        const timedOutOutcome = timedOut || (record?.killed === true && record?.signal === "SIGTERM");
-        const exitCode = typeof record?.code === "number" ? record.code : record === null ? 0 : 1;
-        resolvePromise({ stdout, stderr, exitCode, timedOut: timedOutOutcome });
-      },
-    );
-    if (options.timeoutMs !== undefined) {
-      timeoutId = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child);
-      }, options.timeoutMs);
-    }
+    // exec() does not forward detached. Spawn the shell directly to own its process group.
+    const child = spawnShell(command, {
+      cwd: options.cwd,
+      shell: options.shell,
+      env: options.env,
+      detached: process.platform !== "win32",
+    });
+    let stoppedBy: ExecOutcome["stoppedBy"];
+    let exitCode: number | null = null;
+    let drain: ReturnType<typeof setTimeout> | undefined;
+    const startDrain = () => {
+      // Inherited pipes can remain open after exit or SIGKILL. Give ordinary stdio time to close.
+      drain ??= setTimeout(() => {
+        // After a normal exit, same-group background jobs can still hold the pipes open.
+        if (stoppedBy === undefined) killProcessGroup(child);
+        finish(exitCode);
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+      }, STDIO_DRAIN_MS);
+    };
+    const stop = (reason: NonNullable<ExecOutcome["stoppedBy"]>) => {
+      if (stoppedBy !== undefined) return;
+      stoppedBy = reason;
+      startDrain();
+      killProcessGroup(child);
+    };
+    const collect = (stream: Readable) => {
+      const chunks: Buffer[] = [];
+      let remaining = EXEC_MAX_BUFFER;
+      const onData = (chunk: Buffer) => {
+        if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+        if (chunk.length > remaining) stop("buffer");
+        remaining = Math.max(0, remaining - chunk.length);
+      };
+      stream.on("data", onData);
+      return { chunks, dispose: () => stream.off("data", onData) };
+    };
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    const timeout = setTimeout(() => stop("timeout"), options.timeoutMs);
+    const abort = signal && addAbortListener(signal, () => stop("abort"));
+    const onExit = (code: number | null) => {
+      exitCode = code;
+      startDrain();
+    };
+    const onError = () => { /* Failed spawns also emit close with a negative exit code. */ };
+    const finish = (code: number | null) => {
+      clearTimeout(timeout);
+      clearTimeout(drain);
+      abort?.[Symbol.dispose]();
+      child.off("exit", onExit);
+      child.off("error", onError);
+      child.off("close", finish);
+      stdout.dispose();
+      stderr.dispose();
+      resolvePromise({
+        stdout: Buffer.concat(stdout.chunks).toString("utf8"),
+        stderr: Buffer.concat(stderr.chunks).toString("utf8"),
+        exitCode: stoppedBy === "buffer" || code === null || code < 0 ? 1 : code,
+        stoppedBy,
+      });
+    };
+    child.once("exit", onExit);
+    child.on("error", onError);
+    child.once("close", finish);
   });
 }
 
@@ -255,7 +308,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       callId,
       name,
       arguments: args,
-      status: isError ? "error" : "done",
+      status: outcome.status ?? (isError ? "error" : "done"),
       isError,
       error: outcome.error ?? (isError ? outcome.output : null),
       output: outcome.output === "" ? [] : [{ type: "text", text: outcome.output }],
@@ -427,7 +480,10 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
           timeoutMs: timeoutSeconds * 1000,
           shell,
           env,
-        });
+        }, details?.signal);
+        if (outcome.stoppedBy === "abort") {
+          return { output: "aborted", status: "aborted", isError: true };
+        }
         const combined = outcome.stderr === "" ? outcome.stdout : `${outcome.stdout}${outcome.stdout && !outcome.stdout.endsWith("\n") ? "\n" : ""}${outcome.stderr}`;
         const retained = truncateTail(combined);
         const fullOutputPath = retained.truncated ? await spillFullOutput(callId, combined) : undefined;
@@ -437,7 +493,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
           ...(fullOutputPath === undefined ? {} : { fullOutputPath }),
           exitCode: outcome.exitCode,
         };
-        if (outcome.timedOut) {
+        if (outcome.stoppedBy === "timeout") {
           return {
             output: `Command timed out after ${timeoutSeconds} seconds`,
             details: structuredOutput,
