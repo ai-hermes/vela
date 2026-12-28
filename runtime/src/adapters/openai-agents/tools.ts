@@ -219,6 +219,8 @@ export function runShell(
     const startDrain = () => {
       // Inherited pipes can remain open after exit or SIGKILL. Give ordinary stdio time to close.
       drain ??= setTimeout(() => {
+        // After a normal exit, same-group background jobs can still hold the pipes open.
+        if (stoppedBy === undefined) killProcessGroup(child);
         finish(exitCode);
         child.stdin.destroy();
         child.stdout.destroy();

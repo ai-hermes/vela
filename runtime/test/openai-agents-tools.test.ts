@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { ChildProcess, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { RunContext } from "@openai/agents";
 import { LOCAL_TOOL_NAMES, createLocalTools, runShell } from "../src/adapters/openai-agents/tools.js";
 import type { CapturedToolCall } from "../src/adapters/openai-agents/types.js";
@@ -228,6 +229,35 @@ test("bash enforces an explicit timeout and kills the command", async () => {
     assert.match(call.error ?? "", /timed out after 0.2 seconds/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash stops a background child holding stdio after a successful exit", {
+  skip: process.platform === "win32",
+  timeout: 10_000,
+}, async () => {
+  const outcome = await runShell('sleep 30 & printf "%s\\n" "$!"', {
+    cwd: process.cwd(), timeoutMs: 5_000, shell: "/bin/bash", env: process.env,
+  });
+  const pid = Number(outcome.stdout.trim());
+  assert.ok(Number.isSafeInteger(pid) && pid > 1, `invalid background PID: ${outcome.stdout}`);
+  try {
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.stoppedBy, undefined);
+    const deadline = performance.now() + 1_000;
+    do {
+      const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+      assert.ifError(result.error);
+      assert.ok(result.status === 0 || result.status === 1, result.stderr);
+      const state = result.stdout.trim();
+      // An orphan may remain as a zombie until PID 1 reaps it.
+      if (state === "" || state.startsWith("Z")) return;
+      await delay(25);
+    } while (performance.now() < deadline);
+    assert.fail(`background process ${pid} is still running after bash returned`);
+  } catch (error) {
+    try { process.kill(pid, "SIGKILL"); } catch { /* already stopped */ }
+    throw error;
   }
 });
 
