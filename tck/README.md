@@ -1,10 +1,9 @@
 # Vela Runtime Protocol TCK
 
 The Technology Compatibility Kit is the executable definition of the Runtime Protocol
-(`docs/runtime-protocol.md` v1 and `docs/runtime-protocol-v2.md` §10.3). It is a **black-box**
-harness: it spawns the built runtime (`runtime/dist/server.js`) as a separate process and drives
-it only over HTTP/SSE, acting as the control plane (submit, poll, stream, tools, cleanup). It
-never imports runtime or adapter source code, so any adapter can be checked with the same suite.
+(`docs/runtime-protocol.md` v1 and `docs/runtime-protocol-v2.md` §10.3). The Node test driver is
+**black-box**. It launches a runtime in a separate process or connects to an existing runtime and
+acts as the control plane over HTTP/SSE (submit, poll, stream, tools, cleanup).
 
 ## Design
 
@@ -39,12 +38,13 @@ Currently implemented (v2 §10.3 items 1–9):
 
 | File | Group | Coverage |
 | --- | --- | --- |
-| `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; submit idempotency; status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
+| `test/basic.test.mjs` | 1 — Basic (v1 regression) | capabilities structure; **required** duplicate `requestId` admission (concurrent duplicates and terminal replay reuse one `submissionId`); status/answer terminal state; SSE seq ordering and terminal close/reconnect; tools empty page and pagination stability; auth/submission/body/oversize/method error bodies and status codes |
 | `test/cancel.test.mjs` | 2 — Cancel | auth/validation/unknown; terminal idempotency; in-flight cancel → `unanswered` + `reason:"aborted"`; concurrent duplicate cancel; `prepare-sleep` after cancel; skipped when `features.cancel` is false/absent |
 | `test/approval.test.mjs` | 3 — Approval | approval-required tool (`VELA_APPROVAL_TOOLS=bash`) → non-terminal submission + `pendingInputs` kind `tool_approval` + interrupted progress; approve, approve with modified arguments (executed args reflected in `/tools`), reject and `error` (`expired`) fail-closed with the model seeing the result; idempotency replay/conflict, resolved/unknown target, kind mismatch and malformed/unsupported bodies (`message` with target is a kind mismatch `400` regardless of `inputInjection`); fail-closed check when `features.approvals` is absent |
 | `test/subagent-event.test.mjs` | 4 — subagent_call / event | `call_agent` and `wait_for_event` pending shapes; `result`/`error` injection reaches the model and continues; parallel pending decided independently and remains `interrupted` until all resolved; oversized arguments fail as a tool error without exposing pending; gated on `subagentCalls` / `eventWaits` (verifies tools are not registered when absent) |
 | `test/suspend.test.mjs` | 5 — Suspended-state sleep/wake | runs with `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` (and file `VELA_STATE_DIR` for LangGraph): running submission → `prepare-sleep` 409; pending submission → `prepare-sleep` 200 → clean process restart on the same state → `/wake` 200 → identical durable `pendingInputs` → `/input` completes; same-process `prepare-sleep` + `/wake` preserves event pending; `prepare-sleep` succeeds again after pending cleanup |
 | `test/message.test.mjs` | 6 — Input / message (`kind:"message"`) | capability-gated on `features.inputInjection`; when enabled: busy `steer`/`followUp`, busy `reject` 409 without queueing, `createdSubmissionId` returned for busy `followUp` and idle non-terminal new runs (with GET answer/progress visibility), terminal `done`/`unanswered` rejected with 409 (with and without target), omitted-mode/default `followUp` normalization and idempotency replay/conflict, unknown target 404, non-clarification target 400, message without target does not implicitly resolve pending, and approval payloads still work; when absent/false: asserts honest capability and clear `400`/`501` rejection |
+| `test/clarification.test.mjs` | 6 — Clarification fixture | `clarification` pending on GET and interrupted SSE, stable across a clean restart; untargeted `message` preserves the pending input whether rejected or admitted as a separate submission; targeted `message` delivers the reply and completes the original submission; same-key replay, conflicting payload and terminal rejection |
 | `test/handoff.test.mjs` | 7 — Handoff / agent identity | spawned targets run with `VELA_HANDOFF_DEMO=1` (decision M explicit switch); capability-gated on `features.handoff` / `features.agentIdentity`; when `handoff` is advertised (`openai-agents` declares `"live+history"` only with the switch): script the mock model through offered non-built-in handoff tools (no `transfer_to_*` name dependency; root tool → handoff 1 → handoff 2 → target tool → answer), identify records by `kind:"handoff"`, verify `agent`/`handoffFrom`/handoff `parentCallId` chain, target non-nested tools carry the producing `agent` with `parentCallId:null`, live progress `tools[]` carries `kind`/`parentCallId`/`agent`, pagination passthrough, `instructionsSummary` ≤512 and not the full system instructions, and persistence across a process restart; when only `agentIdentity` is advertised: verify agent on tool records/progress; when absent/false (`pi-durable`, `langgraph`): verify honest absence and skip explicitly |
 | `test/capabilities.test.mjs` | 9 — Compatibility / capabilities consistency | capability vocabulary and harness identity; default-off runtime asserts no pending capabilities (including `handoff`, `agentIdentity`) are declared; `/health` and `/readyz`; v1 consumer flow with additive tolerance (unknown request field); declared capabilities match measured tool history/arguments/output; unsupported `cancel`/`input` endpoints fail with JSON 404/501 and path-only full output is not served |
 | `test/fields.test.mjs` | 8 — Reserved fields (`usage`/`config`/`artifacts`) | capability-gated `runUsage` shape on terminal GET (per-model required fields, optional unknown counters omitted, reported counters may be 0); `config` echo and duplicate-`requestId` idempotency (no override/409), with an explicit skip for the `verify` branch when only `"echo"` is advertised; §7.2 `artifacts` validation (`/input kind:"result"` >64 items / >2 KiB item / unknown artifact or payload field / missing uri → 400), valid result refs accepted and reach the model (model free text is not parsed as refs), `call_agent` fixed schema + permissive argument validation (extra item fields dropped without failure, invalid bounds fail without parking); D3a `publish_artifact` cases gated on `features.artifacts`: an undeclared producer omits GET `artifacts` and answers §4.2 with 404, while a declared producer publishes a workspace file, exposes `{uri:"vela-runtime-artifact:…", name, mediaType, size, digest}` on GET, serves the same bytes/digest on §4.2 with `nosniff`, rejects out-of-workspace paths/symlink escapes/directories/oversize files, keeps duplicate names independent, survives source mutation and a process restart without duplicate records; runs with `VELA_DURABLE_PENDING=1` so `/input` and `call_agent` are available |
@@ -61,14 +61,19 @@ targets with `VELA_DURABLE_PENDING=1` and small `VELA_ARTIFACT_MAX_BYTES` /
 capability honesty remains covered by groups 1/2/9; `features.artifacts` is independent of durable
 pending and is covered by group 8 for all three built-in adapters after D3b.
 
-None of the three adapters (`pi-durable`, `openai-agents`, `langgraph`) exposes a spec-defined tool
-that produces a `clarification` pending, so group 6 covers clarification only as validation
-black-box (unknown-target `404`, non-clarification-target `400`). The clarification resolution path is
-exercised at the runtime/SDK unit level and documented as a limitation rather than adding a non-spec
-tool. The TypeScript runtime envelope does not pre-check `inputInjection`; its adapters handle message
-support themselves (e.g. `openai-agents` returns 400 for an untargeted message). The Python SDK envelope
-pre-rejects only untargeted `message` with 501 when `inputInjection` is absent; targeted messages reach
-adapter target/kind validation (404/400) just like group 3 approval expects.
+The bundled adapter cases cover clarification target validation (unknown-target `404`,
+non-clarification-target `400`). For a positive round trip, group 6 also launches
+`fixtures/clarification_server.py`, which scripts a pending question in `ReferenceAdapter` and
+serves it through the Python SDK `RuntimeServer`. The driver checks that the resolved tool record
+contains the reply and the original submission returns its scripted answer. The question lives
+in the fixture's script. The fixture runs alongside the local LangGraph TCK and its CI job, using a
+separate process and the Python standard library.
+
+The TypeScript runtime envelope leaves message handling to its adapters (for example,
+`openai-agents` returns `400` for an untargeted message). The Python SDK envelope pre-rejects
+untargeted `message` with `501` when `inputInjection` is absent. Targeted messages reach adapter
+target/kind validation (404/400). The fixture exercises targeted resolution with the reference
+adapter's existing `inputInjection:"followUp"` configuration.
 
 ## Adapter configuration
 
@@ -103,10 +108,20 @@ node --test --test-concurrency=1 tck/test/*.test.mjs
 - `TCK_TARGET_TOKEN` (or `VELA_API_TOKEN`): bearer token for auth.
 - `TCK_TARGET_HARNESS` (optional): assert `/capabilities.harness` matches this label.
 
-In external mode the target owns its model, so scripted-LLM assertions (exact mock answers,
-tool-call probing, held in-flight runs) are relaxed or skipped; protocol shape, capabilities,
-v1 consumer flow, error mapping, terminal cancel and validation checks still run. Use the
-spawned mode for full acceptance including the mock-model cases.
+**Duplicate `requestId` admission is required for custom runtime onboarding.** Group 1 always
+runs this check regardless of `/capabilities`. Four concurrent identical submits and a replay
+after completion must all return `202` with the original `submissionId`. In external mode this
+is an HTTP guarantee. Verifying how many times the target executed requires instrumentation on
+that target. The spawned adapter case additionally observes exactly one mock model request for
+its single-turn script. That observation applies to the test run and says nothing about
+exactly-once execution of tools or other side effects.
+
+Configure the external target to complete simple text requests promptly, such as
+`Reply with exactly: ok`. The baseline checks accept any non-empty answer. The target owns the
+model and process lifecycle, so cases that require scripted tool calls (including approval and
+sub-agent/event flows), held in-flight runs, or process restarts skip explicitly. HTTP protocol
+shape, error mapping, terminal cancel when advertised, and validation checks still run where
+the suite can drive them. Exercise the skipped flows in the custom runtime's own deterministic tests.
 
 Common env: unique `VELA_HARNESS_ID`, `VELA_API_TOKEN`, `VELA_HOST=127.0.0.1`, `VELA_PORT=0`,
 temp `VELA_WORKSPACE_ROOT`, temp `VELA_STATE_DIR` (for `openai-agents` and `langgraph`), mock
@@ -142,13 +157,20 @@ cd sdk/python && python3 -m pip install -r requirements-langgraph.txt && cd ../.
 TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
 ```
 
-Observed result (2026-12-22 review fixes, Python 3.14.5 / Node 24.10.0, pinned deps above):
+Run only the Python SDK clarification fixture without installing LangGraph dependencies:
+
+```sh
+TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test tck/test/clarification.test.mjs
+```
+
+LangGraph baseline before the standalone fixture (2026-12-22 review fixes, Python 3.14.5 /
+Node 24.10.0, pinned deps above):
 `tests 45`, `pass 42`, `fail 0`, `skipped 3` — skips are capability-gated and honest: group 8
 `config verify mismatch` (`configRevision:"echo"`), group 7 handoff/agentIdentity (adapter declares
 neither), group 6 message input top-level (adapter declares no `inputInjection`; its rejection
 subtest passes). Groups 1/2/3/4/5/8/9 and group 6's rejection subtest all execute and pass,
 including group 5 cross-process `prepare-sleep` → restart → `/wake` → identical `pendingInputs` →
-`/input` resume. That 39-pass run uses the TCK-injected env described above: **group 5 executes
+`/input` resume. That run uses the TCK-injected env described above: **group 5 executes
 under `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + temp file `VELA_STATE_DIR`**; groups
 3/4/6/8 also run with `VELA_DURABLE_PENDING=1`, while groups 1/2/9 run default-off. Measured
 LangGraph capabilities: default v1 + `cancel:"cooperative"` + `suspend:true` +
@@ -172,5 +194,5 @@ LangGraph capabilities: default v1 + `cancel:"cooperative"` + `suspend:true` +
 
 A separate scoped `python-langgraph` job (triggered by `sdk/python/**` or `tck/**` changes, plus
 manual runs) installs `sdk/python/requirements-langgraph.txt`, runs `compileall` + the Python
-unittest suite, and runs the full TCK with `TCK_ADAPTERS=langgraph TCK_PYTHON=python3` (no
-PostgreSQL service or runtime build required).
+unittest suite, and runs the full TCK with `TCK_ADAPTERS=langgraph TCK_PYTHON=python3`, including
+the SDK clarification fixture. The job needs no PostgreSQL service or TypeScript runtime build.

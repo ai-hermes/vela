@@ -79,6 +79,10 @@ async function runGroup3(t, adapter) {
       t.skip("adapter does not advertise approvals");
       return;
     }
+    if (runtime.external) {
+      t.skip("approval scenarios require the TCK scripted mock model to trigger a pending tool call");
+      return;
+    }
 
     await sub("approval pending shape, interrupted progress and approve executes", async () => {
       const marker = unique("approve");

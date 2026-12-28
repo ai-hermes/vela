@@ -783,7 +783,7 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
 - **挂起态休眠验证环境（组 5）**：TCK 为组 3/4/5/6/8 的子进程注入 `VELA_DURABLE_PENDING=1`，组 3/5
   另加 `VELA_APPROVAL_TOOLS=bash`，LangGraph 子进程另注入临时文件 `VELA_STATE_DIR`、workspace、
   mock `VELA_LLM_BASE_URL`/`VELA_LLM_MODEL=mock-model`/`VELA_LLM_API_KEY` 与唯一
-  `VELA_HARNESS_ID`/`VELA_API_TOKEN`；组 1/2/9 默认关闭 pending 能力。LangGraph 全量 TCK 实测
+  `VELA_HARNESS_ID`/`VELA_API_TOKEN`；组 1/2/9 默认关闭 pending 能力。冻结时 LangGraph 全量 TCK 实测
   `tests 45` / `pass 42` / `fail 0` / `skipped 3`，该 42 pass 即包含组 5 在
   `VELA_DURABLE_PENDING=1` + `VELA_APPROVAL_TOOLS=bash` + 文件 `VELA_STATE_DIR` 下的跨进程休眠/唤醒；
   3 个 skip 为能力诚实缺席（组 8 `verify`、组 7 handoff/agentIdentity、组 6 `inputInjection`）。
@@ -791,10 +791,12 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
   `python-langgraph` job（`sdk/python/**` 或 `tck/**` 变更触发）安装 pinned 依赖后运行
   `compileall` + Python unittest 与 `TCK_ADAPTERS=langgraph` 全量 TCK（不需要 PostgreSQL 或 runtime
   构建）。
-- **组 6 clarification 限制**：三个 adapter（`pi-durable`/`openai-agents`/`langgraph`）及参考 adapter
-  都不提供会生成 `clarification` pending 的协议工具，因此 TCK 组 6 只对 clarification 路径做
-  validation-only 黑盒覆盖（未知 target 404、非 clarification target 400）；真正的 clarification
-  pending 解决路径仅在 SDK 单元测试覆盖，不伪造非协议工具。
+- **组 6 clarification 覆盖**：内置 adapter（`pi-durable`/`openai-agents`/`langgraph`）均无生成
+  `clarification` pending 的内置工具，相关用例覆盖 target 校验（未知 target 404、非 clarification target
+  400）。同一 `python-langgraph` job 另用 `tck/fixtures/clarification_server.py` 运行独立的确定性 fixture，
+  由 Python SDK `RuntimeServer` 提供实际 HTTP/SSE 接口，`ReferenceAdapter` 通过测试脚本产生
+  `clarification` pending。用例覆盖 GET/SSE 挂起、正常重启后保留 pending、无 target 的 message 保留 pending、
+  带 target 的回复恢复原 submission，以及幂等重放/冲突和终态拒绝。fixture 与内置 adapter 的能力测试分开运行。
 - **黑盒**：独立程序，只经 HTTP 调用被测 runtime，不 import 任何 adapter 代码；Python/Go/TS adapter
   共用同一套。
 - **按能力选测**：先读 `/capabilities`，只执行声明能力对应的用例；声明了却不通过即失败，未声明则
@@ -819,8 +821,8 @@ TCK 是 v2 的**可执行定义**，也是 v2 冻结（及冻结后 additive 变
    挂起期间 `GET` 的 `state` 为 `interrupted`，与 progress 快照一致；终态 `GET` 不含 `state`。
 6. **input / message**：busy 时 `steer`/`followUp`；busy `reject` `409`；`followUp` 与 idle 新 run
    返回 `createdSubmissionId` 且可通过 `GET` 跟踪答案/进度；终态（`done`/`unanswered`）`409`；
-   同 key 重放/冲突（含省略 `mode` 与显式 `"followUp"` 等价）；`clarification` 带 `target` 的
-   validation-only 校验（三个 adapter 均不生成 clarification pending，见上）。
+   同 key 重放/冲突（含省略 `mode` 与显式 `"followUp"` 等价）；内置 adapter 用例覆盖
+   `clarification` 的 target 校验，Python SDK fixture 覆盖从挂起到带 `target` 回复并恢复的流程（见上）。
 7. **handoff**：`kind:"handoff"` + `agent` + `parentCallId` 链；`/tools` 透传。
 8. **预留字段**：`runUsage` 形状与必填项；`config` 回显，`"verify"` 下新 admission digest 不一致 `409`、重复 `requestId` 返回既有 submission；
    `artifacts` 形状与上限（经 `/input kind:"result"` / `call_agent` 校验，随 `subagentCalls`/`eventWaits`
@@ -917,8 +919,7 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 保持不变（P 为冻结后的 additive 澄清）。LangGraph 接入暴露的以下协议边界仍待后续明确（当前实现按冻结语义与 TS runtime 实测
 行为对齐，不改变既有规范）：
 
-- **组 6 clarification 限制**：三个 adapter（`pi-durable`/`openai-agents`/`langgraph`）及参考
-  adapter 均不生成 `clarification` pending（无协议定义的生成工具），TCK 只做 validation-only 黑盒
-  覆盖，解决路径仅由 SDK 单元测试覆盖；是否需要补充 clarification 的协议级工具/生成约定待定。
+- **clarification 生成约定**：是否需要补充协议级工具/生成约定仍待定。组 6 通过 Python SDK fixture 的
+  脚本产生 `clarification` pending 并覆盖解决流程；内置 adapter 的相关用例仍为 target 校验（§10.3）。
 - 原列的「targeted `message` 与 `inputInjection` 门控顺序」「unknown-target 状态语义」两项已由决策 P
   落入正文（§4.2、§6）；clarification 生成约定按 2026-12-23 决定暂不定义。
