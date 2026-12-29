@@ -8,6 +8,10 @@
 拉取/校验原语，以及它们与现有租户契约、等待状态机的边界。**不修改** runtime wire 协议，也不改变
 `/v1/requests` 的任何既有字段/状态语义；runtime `configRevision` 保持 `"echo"`。
 
+后续 Actor 侧配置物化与 `configRevision:"verify"` 的设计草案见
+[`actor-delivery.md`](actor-delivery.md)。本文 §4.1 继续记录当前已实现范围，该链接不修改
+v1/v2 冻结协议。
+
 ## 1. 数据模型（迁移 018）
 
 ### 1.1 `vela.agent_config_revisions`
