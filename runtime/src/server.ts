@@ -35,6 +35,7 @@ import {
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
 import { validateArtifacts, validatePublishedArtifacts } from "./artifacts.js";
 import { workspaceRoot } from "./config.js";
+import { warnMissingToolRuntimeIdentity } from "./tool-context.js";
 
 const token = process.env.VELA_API_TOKEN;
 if (!token || token.length < 16) throw new Error("VELA_API_TOKEN must contain at least 16 characters");
@@ -82,6 +83,8 @@ const runtime: HarnessAdapter = await (async () => {
   if (staticHarnessId) return newAdapter(staticHarnessId);
   return newAdapter(harnessIdForActor(actorIdentity()));
 })();
+
+warnMissingToolRuntimeIdentity();
 
 const activeStreams = new Set<() => void>();
 let activation: Promise<AdapterHealth> | undefined;

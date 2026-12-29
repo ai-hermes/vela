@@ -45,7 +45,8 @@ run recovery with the configured state store. File survival depends on the under
 - [`runtime.test.ts`](../runtime/test/runtime.test.ts) sends `SIGKILL` after `model-started` or
   `tool-started`, waits for PostgreSQL lease expiry, and starts a new process. It asserts a new
   epoch, the original submission's answer without resubmitting, reuse of its ID on duplicate
-  admission, and a tool start in the replacement process. A separate `SIGTERM` test checks lease
+  admission, and a tool start in the replacement process. The tool case compares the call ID and
+  the key observed in the tool body in both processes. A separate `SIGTERM` test checks lease
   release and completion of the active and queued submissions. These are deterministic-model and
   replay-safe `echo` cases. They do not count provider requests or cut a production tool after
   it has changed external state.
@@ -82,7 +83,9 @@ run recovery with the configured state store. File survival depends on the under
   exposes adapter errors as a `reason`.
 - [`pending-openai.test.ts`](../runtime/test/pending-openai.test.ts) exercises hard exit while
   waiting, `SIGKILL` with a saved decision before resume, and `SIGKILL` after resume reaches a
-  delayed next model call. The last case checks a one-line append counter after recovery.
+  delayed next model call. The waiting case compares the saved approval's call ID with the
+  restored pending input and the executed tool record, and checks the key observed while the
+  restored tool runs. The last case checks a one-line append counter after recovery.
   It also tests `config_drift` separately. Both crash counters establish a single observed
   append at the tested post-tool boundary. They do not cover a kill before the tool result
   is persisted. See the [checkpoint and restore code](../runtime/src/adapters/openai-agents/adapter.ts)
@@ -92,7 +95,8 @@ run recovery with the configured state store. File survival depends on the under
 
 - [`test_langgraph_adapter.py`](../sdk/python/tests/test_langgraph_adapter.py)
   `test_pending_survives_restart_and_resumes` closes and reopens file state, verifies the
-  parked approval, and checks the answer and tool output after `/input`. TCK group 5
+  parked approval, and checks its call ID, the tool body's derived key, and the answer and
+  tool output after `/input`. TCK group 5
   covers a clean process restart. The Python suite also exercises graceful shutdown during
   `bash` and checks `unanswered`/`shutdown`, an `aborted` tool record and no delayed file write.
 - The active-run degradation and `ready_to_resume`/`resuming` startup paths are described
@@ -128,9 +132,36 @@ original submission and counts mock model requests in its duplicate-admission ca
 `/input` receipts deduplicate a pending decision by `(submissionId, idempotencyKey)` (v2
 §4.2). Sub-agent dispatch has a separate control-plane identity derived from
 `(parentRequestId, pendingInputId)` (v2 §11). Those scopes do not identify an arbitrary
-tool's external operation. For example, the [Pi MCP bridge](../runtime/src/mcp.ts) sends
-the tool name and arguments and an aggregate routing header, with no per-operation
-idempotency key.
+tool's external operation.
+
+The tool execution context exposes an idempotency key scoped to the runtime's tenant and
+agent (v2 §11). Set `VELA_TENANT_ID` and `VELA_AGENT_ID` in the runtime environment to the
+tenant and agent IDs of its binding. Use the same IDs across restarts and for dedicated
+Actors of the same agent. The runtime takes these values from operator configuration.
+The key is the lowercase hex SHA-256 of the compact UTF-8 JSON array
+`[tenantId, agentId, aggregateId, requestId, toolCallId]`. An unavailable aggregate is
+encoded as `null`. The known default aggregate is encoded as `"default"`. Read it through
+[`currentToolContext()`](../runtime/src/tool-context.ts) in the Node runtime or
+[`current_tool_context()`](../sdk/python/vela_langgraph_adapter/tool_context.py) in LangGraph.
+Pi uses the request ID of the first durable input of a harness run and the conversation's
+durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
+call ID. LangGraph uses the stored submission and the ID from the graph's saved model
+message. The Node and LangGraph servers log `tool_idempotency_disabled` once at startup
+when either binding ID is missing or blank. Tools still execute and omit the key.
+The key is also omitted when the request or call ID is missing or a Pi metadata
+lookup throws. A fallback ID used for history does not supply a missing provider call
+ID. A model request issued again can return a new ID for the same intended action.
+Distinct calls need distinct IDs within the same request.
+
+The [Pi MCP bridge](../runtime/src/mcp.ts) sends the same key in
+`tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]` and the outbound HTTP
+`Idempotency-Key` header. Both copies survive the existing session-expiry retry. The
+[loopback MCP fixture](../runtime/test/mcp.test.ts) counts one effect for a repeated key, and
+a second effect for a distinct call with the same arguments. With no key available, the
+bridge omits both fields and still applies its aggregate routing checks. The other two
+adapters ship local tools and have no MCP or managed tool HTTP transport. Arbitrary HTTP
+inside a shell command does not receive a key automatically. The runtime advertises no new
+capability for tool replay or downstream deduplication.
 
 One retained `/tools` entry or one final answer shows what the runtime can report.
 Execution count requires evidence at the operation, such as an append counter or a
@@ -153,15 +184,8 @@ identity along with applying the effect.
   output and history. The Pi deterministic and OpenAI post-tool cases above cover
   particular boundaries. LangGraph still needs hard-kill cases for an ordinary run
   and a run resuming from a decided interrupt.
-- Measure tool-call ID stability when replaying a saved invocation and when a model
-  request is issued again, across the supported profiles. Existing tests use
-  scripted or explicitly supplied IDs and verify specific persisted pending IDs.
-  Reissuing a model turn can produce a different ID for the same intended action.
-  OpenAI Agents local tools and LangGraph have fallback IDs for missing IDs that
-  do not uniquely identify invocations. The OpenAI Agents artifact publisher instead
-  requires a non-empty SDK call ID.
-  Establish stability and uniqueness before using `requestId` and `toolCallId` to
-  derive a downstream operation key as discussed in [issue #167](https://github.com/ai-hermes/vela/issues/167).
-  See the [OpenAI Agents local tools](../runtime/src/adapters/openai-agents/tools.ts),
-  [artifact publisher](../runtime/src/adapters/openai-agents/artifacts.ts) and
-  [LangGraph tool planning](../sdk/python/vela_langgraph_adapter/graph.py).
+- Implement the started and settled records and adapter-specific recovery branches in
+  [issue #178](https://github.com/ai-hermes/vela/issues/178) before claiming verified
+  policy-based recovery. Decide whether `bash` should require manual resolution after an
+  interrupted execution or retain each adapter's current policy. Measure what happens when
+  recovery reissues a model turn, separately from recovery using the saved invocation ID.

@@ -1,0 +1,16 @@
+[
+  ["base",["tenant-1","agent-1","agg-7","请求\u0000🙂","c\u0000/1"],"41a55b9491bf2c05945bb10a043a48f7b70caf89a704b3582bb59b170754a931"],
+  ["other tenant",["tenant-2","agent-1","agg-7","请求\u0000🙂","c\u0000/1"],"c91921fea3e59b0c936ba8ee72a86e950afd7613df026b214d8b49f9e3aa4849"],
+  ["other agent",["tenant-1","agent-2","agg-7","请求\u0000🙂","c\u0000/1"],"05b27119c0ed88b9fb1acfd01dcacf8a3848f111b8072f44ec3ca083d58655ad"],
+  ["other aggregate",["tenant-1","agent-1","default","请求\u0000🙂","c\u0000/1"],"f3d4b66d21a815e1fdc0170043b5a97cbdca0785a857f9da12ced8e86bc63ba3"],
+  ["missing aggregate",["tenant-1","agent-1",null,"请求\u0000🙂","c\u0000/1"],"328bbec799b556b03c9b9c922af93aae54ac70286f93e41640ad4b8951881fce"],
+  ["other request",["tenant-1","agent-1","agg-7","other-request","c\u0000/1"],"65c5643f640479390b5495ad23de323c3de73395e7b8d75127f4c1af2045d6eb"],
+  ["other call",["tenant-1","agent-1","agg-7","请求\u0000🙂","c\u0000/2"],"3a62ca6320cfba88e0f1f2dd1b44f4dcddcf882b50705ea46420a76a5a6fc8df"],
+  ["lone surrogates",["tenant\ud800","agent\udfff","aggregate","请求\u0000🙂","call\udbff"],"2c20639eb2cf36df1fa0b4e51fd8628ef7bda1e62edbd89ef7fab7ed6977e447"],
+  ["delimiter in request",["tenant-1","agent-1","agg-7","a\u0000b","c"],"17b8c7291d3e95845ffa459eec38e71809f4b47dedcda771c8f93d44e206fbe4"],
+  ["delimiter in call",["tenant-1","agent-1","agg-7","a","b\u0000c"],"7e6fffe377d4ec7f6abe02fe603be1dcd7e2ce4194e521cc04070b459ee1320d"],
+  ["missing tenant",[null,"agent-1","agg-7","请求\u0000🙂","c\u0000/1"],null],
+  ["blank agent",["tenant-1"," \t","agg-7","请求\u0000🙂","c\u0000/1"],null],
+  ["missing request",["tenant-1","agent-1","agg-7",null,"c\u0000/1"],null],
+  ["empty call",["tenant-1","agent-1","agg-7","请求\u0000🙂",""],null]
+]

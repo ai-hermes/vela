@@ -71,6 +71,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       connection: options.connection ?? databaseConfig(),
       schema: schemaName(),
       harnessId: options.harnessId,
+      toolIdentity: { tenantId: env.VELA_TENANT_ID, agentId: env.VELA_AGENT_ID },
       hold: readHold(env),
       leaseDurationMs: readLeaseMs(env),
       approvalTools: parseApprovalTools(env.VELA_APPROVAL_TOOLS),
@@ -78,7 +79,10 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       mcpServers,
       // Timeout is only meaningful (and only validated) when MCP is configured.
       mcpTimeoutMs: mcpServers === undefined ? undefined : parseMcpTimeoutMs(env),
-      event: (event) => console.log(JSON.stringify({ event })),
+      event: (event, toolContext) => console.log(JSON.stringify({
+        event,
+        ...(env.VELA_TEST_HOLD === undefined ? {} : toolContext),
+      })),
       artifactRetentionDays: retentionDays,
     });
     if (durablePending) {

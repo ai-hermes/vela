@@ -40,6 +40,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { canonicalizeJsonSchema } from "./tool-schema.js";
+import { currentToolContext } from "./tool-context.js";
 
 export const MCP_SERVERS_ENV = "VELA_MCP_SERVERS";
 export const MCP_TIMEOUT_ENV = "VELA_MCP_TIMEOUT_MS";
@@ -50,6 +51,7 @@ export const MCP_MAX_RESULT_BYTES = 256 * 1024;
 export const MCP_MAX_RESPONSE_BYTES = 256 * 1024;
 export const MCP_AUTHORIZATION_PLACEHOLDER = "Bearer vela-placeholder";
 export const MCP_AGGREGATE_HEADER = "X-Vela-Aggregate";
+export const MCP_IDEMPOTENCY_META_KEY = "io.github.ai-hermes.vela/idempotencyKey";
 /** Protocol version the client offers; the server may negotiate a different one. */
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MCP_CLIENT_NAME = "vela-runtime-mcp";
@@ -377,11 +379,17 @@ export class McpClient {
   }
 
   /** `tools/call` for one tool; `aggregateId` becomes the `X-Vela-Aggregate` header. */
-  async callTool(toolName: string, args: unknown, aggregateId: string): Promise<McpCallResult> {
+  async callTool(toolName: string, args: unknown, aggregateId: string, idempotencyKey?: string): Promise<McpCallResult> {
+    const params: Record<string, unknown> = { name: toolName, arguments: args ?? {} };
+    const headers: Record<string, string> = { [MCP_AGGREGATE_HEADER]: aggregateId };
+    if (idempotencyKey !== undefined) {
+      params._meta = { [MCP_IDEMPOTENCY_META_KEY]: idempotencyKey };
+      headers["Idempotency-Key"] = idempotencyKey;
+    }
     const response = await this.request(
       "tools/call",
-      { name: toolName, arguments: args ?? {} },
-      { [MCP_AGGREGATE_HEADER]: aggregateId },
+      params,
+      headers,
     );
     if (response.error !== undefined) {
       return {
@@ -621,7 +629,9 @@ function createMcpToolRegistration(
         return errorResult("mcp_error", `cannot resolve submission aggregate: ${messageOf(error)}`);
       }
       try {
-        const result = await server.client.callTool(tool.rawName, args, aggregateId);
+        const result = await server.client.callTool(
+          tool.rawName, args, aggregateId, currentToolContext()?.idempotencyKey,
+        );
         if (result.isError) {
           return errorResult("mcp_error", result.text);
         }

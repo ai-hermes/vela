@@ -48,6 +48,14 @@ your OpenAI-compatible HTTPS API base URL, for example
 `VELA_LLM_API_KEY`. Substrate v1.1.0 stores template environment values as
 literals. Keep the rendered file and the template contents private.
 
+Set `VELA_TENANT_ID` and `VELA_AGENT_ID` to the bound tenant ID and Agent UUID
+in the template serving that binding. When registering a new Agent, use the
+UUID returned by registration to render the identity-configured template and
+repoint the same Actor before sending tool traffic.
+If multiple dedicated Agents use the same adapter template, remove both
+`VELA_TENANT_ID` and `VELA_AGENT_ID` from it and expect the
+`tool_idempotency_disabled` startup warning.
+
 The template projects `atespace`, `actor-name`, and `actor-uid` into `/run/ate`.
 `VELA_HARNESS_PREFIX` combines with the atespace and Actor name to form the
 runtime's harness ID. Set a cluster-specific prefix if you run multiple

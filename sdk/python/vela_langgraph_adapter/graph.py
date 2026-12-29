@@ -20,6 +20,7 @@ from langgraph.types import Command, interrupt
 from vela_runtime_sdk.protocol import json_dumps_compact
 
 from .config import LangGraphConfig
+from .tool_context import tool_context
 from .tools import (
     build_tool_definitions,
     cap_tool_output,
@@ -133,17 +134,16 @@ def _classify_tool_call(
     config: LangGraphConfig,
     call: dict[str, Any],
 ) -> dict[str, Any]:
-    call_id = call.get("id")
-    if not isinstance(call_id, str) or call_id == "":
-        call_id = "call_missing_id"
+    raw_id = call.get("id")
+    provider_call_id = raw_id if isinstance(raw_id, str) and raw_id else None
     name = call.get("name") if isinstance(call.get("name"), str) else ""
     raw_args = call.get("args")
     arguments = raw_args if isinstance(raw_args, dict) else {}
     base = {
-        "callId": call_id,
+        "callId": provider_call_id or "call_missing_id",
         "name": name,
         "arguments": arguments,
-        "call": call,
+        "provider_call_id": provider_call_id,
     }
     if not name:
         return {**base, "action": "error", "error": "Validation failed: tool call has no name"}
@@ -298,20 +298,28 @@ def build_agent_graph(
             name: str,
             arguments: dict[str, Any],
             started_at: int,
+            provider_call_id: str | None,
         ) -> ToolMessage:
             adapter._start_tool(run, call_id, name, arguments, started_at)
             result = None
             try:
                 adapter._ensure_running(run)
-                if name == "publish_artifact":
-                    result = adapter._publish_artifact(run, call_id, arguments)
-                else:
-                    result = execute_local_tool_result(
-                        name,
-                        arguments,
-                        config.workspace_root,
-                        cancel_event=run.cancel_event,
-                    )
+                with tool_context(
+                    tenant_id=config.tenant_id,
+                    agent_id=config.agent_id,
+                    aggregate_id=run.aggregate_id,
+                    request_id=run.request_id,
+                    call_id=provider_call_id,
+                ):
+                    if name == "publish_artifact":
+                        result = adapter._publish_artifact(run, call_id, arguments)
+                    else:
+                        result = execute_local_tool_result(
+                            name,
+                            arguments,
+                            config.workspace_root,
+                            cancel_event=run.cancel_event,
+                        )
                 adapter._ensure_running(run)
             except (RunCancelled, RunShutdown) as stop:
                 if isinstance(stop, RunShutdown):
@@ -366,6 +374,7 @@ def build_agent_graph(
         tool_messages: list[ToolMessage] = []
         for item in plan:
             call_id = item["callId"]
+            provider_call_id = item["provider_call_id"]
             name = item["name"]
             arguments = item["arguments"]
             if item["action"] == "error":
@@ -386,7 +395,9 @@ def build_agent_graph(
                 continue
             if item["action"] == "direct":
                 started_at = adapter._now_ms()
-                tool_messages.append(execute_and_record(call_id, name, arguments, started_at))
+                tool_messages.append(
+                    execute_and_record(call_id, name, arguments, started_at, provider_call_id)
+                )
                 continue
 
             # Pending tool call resumed with a decision.
@@ -422,7 +433,7 @@ def build_agent_graph(
                     override = payload.get("arguments")
                     final_arguments = override if isinstance(override, dict) else arguments
                     tool_messages.append(
-                        execute_and_record(call_id, name, final_arguments, started_at)
+                        execute_and_record(call_id, name, final_arguments, started_at, provider_call_id)
                     )
                 else:
                     text = _decision_text(decision)

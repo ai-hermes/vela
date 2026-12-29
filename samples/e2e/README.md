@@ -356,7 +356,8 @@ The script's `runtime-template-env` step (requires `--apply --confirm-drift`)
 clones the live template **by reading** `kubectl-ate get actor-template
 <src> -a vela-runtime -o json` (so real image/env/digest are preserved), renames
 it to `runtime-mcp` (immutable templates cannot be updated), injects/replaces
-`VELA_MCP_SERVERS` (and optional `VELA_APPROVAL_TOOLS`), strips the
+`VELA_MCP_SERVERS`, `VELA_TENANT_ID`, `VELA_AGENT_ID` (and optional
+`VELA_APPROVAL_TOOLS`), strips the
 server-managed fields (`.status`, `.metadata.uid`/`version`/`resourceVersion`/
 `creationTimestamp`/`generation`/`managedFields`, etc.), and
 `create actor-template -f` (idempotent). The source template is auto-detected
@@ -366,6 +367,10 @@ server-managed fields (`.status`, `.metadata.uid`/`version`/`resourceVersion`/
 - **dedicated**: `profiles.json.adapterTemplates["pi-durable"]` (falling back to
   the legacy `substrate.actorTemplate`), because the old `runtime` default does
   not exist on the lab.
+
+The identity comes from `--tenant` and `--agent-id` or tenant-authorized Agent
+discovery. Use this template only for that lab Agent. If the target name already
+exists with missing or different identity, pass a fresh `--new-template` name.
 
 Then per `--path`:
 

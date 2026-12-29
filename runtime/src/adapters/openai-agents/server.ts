@@ -22,6 +22,7 @@ import {
   decodeToolCursor,
 } from "../../tool-audit.js";
 import { validateConfigRef } from "../../protocol.js";
+import { warnMissingToolRuntimeIdentity } from "../../tool-context.js";
 import { isValidAggregateId } from "./store.js";
 import type { OpenAIHarnessAdapter } from "./types.js";
 
@@ -240,6 +241,7 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
 async function main(): Promise<void> {
   const adapter = createOpenAISpikeHarnessAdapter();
   const app = createOpenAIHarnessServer({ adapter });
+  warnMissingToolRuntimeIdentity();
   const port = Number(process.env.VELA_PORT ?? 8787);
   const host = process.env.VELA_HOST ?? "127.0.0.1";
   const bound = await app.listen(port, host);
