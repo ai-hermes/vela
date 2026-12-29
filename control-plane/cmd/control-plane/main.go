@@ -250,8 +250,10 @@ func main() {
 			stops := &provision.EmergencyStops{
 				Store: db, Provisioner: provisioner, Grace: cfg.EmergencyStopGrace,
 				Interval: cfg.CancelInterval, Batch: cfg.CancelBatch,
+				MaxFailures: cfg.EmergencyStopMaxFailures, FailureTimeout: cfg.EmergencyStopFailureTimeout,
 			}
 			run("emergency-stops", stops.Run)
+			run("emergency-orphans", stops.RunOrphans)
 		}
 		callbackDeliverer := &worker.CallbackDeliverer{
 			Store: db, KeyRing: policyKeyRing, Allowlist: cfg.CallbackAllowlist,
