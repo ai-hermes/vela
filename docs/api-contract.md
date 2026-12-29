@@ -306,6 +306,19 @@ work. Confirmed stops fail outstanding requests with reason
 `emergency_actor_stopped` and rotate the binding generation. The next new
 request after recovery provisions a fresh Actor. Shared Actors are handled
 through cooperative cancellation.
+
+If `DeleteActor` continues to fail, the worker records each failed attempt on
+the claimed binding. When failures reach
+`CONTROL_EMERGENCY_STOP_MAX_FAILURES` (default `5`) or the time since the first
+failed attempt reaches `CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT` (default
+`10m`), whichever comes first, the binding transitions from
+`emergency_stopping` to `emergency_failed`. Both settings must be positive.
+`emergency_failed` keeps the current generation fenced, so new submissions for
+that aggregate continue to return `503`; it stops automatic delete retries
+until an admin action. The transition increments
+`vela_emergency_stop_total{outcome="failed"}` once. Successful settlement
+increments `vela_emergency_stop_total{outcome="success"}`. Alert on
+`increase(vela_emergency_stop_total{outcome="failed"}[10m]) > 0`.
 Operational steps are in [the emergency runbook](operations-runbook.md#72-紧急终止开关-175).
 
 ### New: `aggregateId`
@@ -1169,8 +1182,10 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 ```
 
 - `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
-  `emergency_stopping` | `failed` | `retired`. `emergency_stopping` fences the
-  current generation until the emergency stop settles.
+  `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
+  `emergency_stopping` fences the current generation while the worker attempts
+  the stop; `emergency_failed` keeps the same fence after repeated delete
+  failures until an admin retries or force-resets the binding.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,
@@ -1184,14 +1199,16 @@ POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/emergency-recovery
 ```
 
-All four actions require the admin token (`Authorization: Bearer`) or the
-admin console cookie (`vela_admin_session`); cookie sessions must send
+These actions require the admin token (`Authorization: Bearer`) or the admin
+console cookie (`vela_admin_session`); cookie sessions must send
 `X-CSRF-Token` (missing/wrong → `403 {"error":"invalid csrf token"}`). Tenant
 sessions and tenant keys cannot call them (`401`). Success returns
 `200 {"aggregateBinding": AggregateBinding}` with the latest admin view, and
-unknown/cross-tenant Agent or aggregate returns `404`.
+unknown/cross-tenant Agent or aggregate returns `404`. `emergency-recovery`
+adds an `emergencyRecovery` result object as described below.
 
 - `suspend`: manually suspends an `active` aggregate Actor (prepare-sleep →
   `SuspendActor` → conditional `active -> suspended` update). An already
@@ -1212,11 +1229,36 @@ unknown/cross-tenant Agent or aggregate returns `404`.
   `vela_aggregate_resume_total{outcome}`.
 - `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
   binding history; idempotent for already `retired`; `409` when in-flight or
-  when the binding is fenced by an emergency stop.
+  when the binding is fenced by an emergency stop (`emergency_stopping` or
+  `emergency_failed`).
 - `reset`: deletes the old Actor, increments `generation`, derives a new actor
   name, clears live state and sets `retired` so the next request provisions a
   fresh Actor/harness; `409` when in-flight or when the binding is fenced by
-  an emergency stop.
+  an emergency stop (`emergency_stopping` or `emergency_failed`).
+- `emergency-recovery` (additive, #191): strict JSON body
+  `{"action":"retry"|"force_reset","reason":"..."}`. The trimmed reason must
+  contain 1–200 Unicode code points; invalid bodies return `400`.
+  - `retry` is valid only for `emergency_failed`. It resets the failure
+    counters and moves the binding back to `emergency_stopping` with an
+    immediately claimable lease so the worker retries `DeleteActor`. Other
+    states return `409 {"error":"aggregate is not in emergency_failed state"}`.
+  - `force_reset` is valid for `emergency_failed` or for `emergency_stopping`
+    whose lease has expired. It does not wait for `DeleteActor`. Under the
+    aggregate row lock it rotates `generation`, derives the next actor name,
+    clears the active binding, settles outstanding requests on the old binding
+    with reason `aggregate_reset`, clears emergency failure metadata and sets
+    `retired`. The next request provisions a fresh Actor/harness for the new
+    generation; the old Actor may remain in Substrate but is unreachable by the
+    fenced generation. A live `emergency_stopping` lease returns
+    `409 {"error":"emergency stop lease is still active"}`; other states return
+    `409 {"error":"aggregate is not in a recoverable emergency state"}`.
+  - Success returns
+    `200 {"aggregateBinding":AggregateBinding,"emergencyRecovery":{"action":"retry"|"force_reset","changed":true,"affectedRequests":0,"previousGeneration":1,"generation":1}}`.
+    `force_reset` reports the settled request count and incremented generation.
+  - `retry` audits as `aggregate.emergency_stop` with `action:"retry"`, the
+    admin principal, reason, binding and outcome. `force_reset` audits as
+    `aggregate.reset` with `forced:true`, the admin principal, reason, previous
+    and current actor names, generation and settled request count.
 
 ### New: admin config revisions (additive)
 
