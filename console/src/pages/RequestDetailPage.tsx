@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
 import {
@@ -30,11 +30,12 @@ import {
 } from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
-import { ToolCallsPanel } from '../components/ToolCallsPanel';
+import { ToolCallsPanel, useRequestToolCalls } from '../components/ToolCallsPanel';
 import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
+import { extractRejectedSubagentCalls } from '../lib/toolCalls';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -107,6 +108,11 @@ export function RequestDetailPage() {
   const [pendingActionNotice, setPendingActionNotice] = useState('');
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
   const loadGuardRef = useRef(createRequestLoadGuard());
+  const toolHistory = useRequestToolCalls(request?.id);
+  const rejectedSubagentCalls = useMemo(
+    () => extractRejectedSubagentCalls(toolHistory.records),
+    [toolHistory.records],
+  );
   // Mark the active route id during render so an in-flight load for the
   // previous request cannot apply after navigation, before effects run.
   loadGuardRef.current.setActiveId(id);
@@ -515,11 +521,17 @@ export function RequestDetailPage() {
         </Card>
       )}
 
-      {request?.id === id && <ChildRequestsPanel key={`${tenantId}:${id}`} request={request} />}
+      {request?.id === id && (
+        <ChildRequestsPanel
+          key={`${tenantId}:${id}`}
+          request={request}
+          rejectedCalls={rejectedSubagentCalls}
+        />
+      )}
 
       {request && <CallbackDeliveriesPanel requestId={request.id} />}
 
-      {request && <ToolCallsPanel requestId={request.id} />}
+      {request && <ToolCallsPanel requestId={request.id} history={toolHistory} />}
     </div>
   );
 }

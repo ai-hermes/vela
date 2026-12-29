@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -210,61 +210,110 @@ function ToolCallCard({ record }: { record: ToolCallRecord }) {
   );
 }
 
-export function ToolCallsPanel({ requestId }: { requestId: string }) {
+export interface RequestToolCallsState {
+  records: ToolCallRecord[];
+  nextCursor: string | null;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string;
+  loaded: boolean;
+  reload: () => Promise<void>;
+  loadMore: () => Promise<void>;
+}
+
+export function useRequestToolCalls(requestId: string | undefined): RequestToolCallsState {
   const [records, setRecords] = useState<ToolCallRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
+  const requestIdRef = useRef(requestId);
+  requestIdRef.current = requestId;
 
   const loadFirst = useCallback(
-    async (signal?: AbortSignal) => {
+    async () => {
+      if (!requestId) return;
+      const targetId = requestId;
       setLoading(true);
       setError('');
       try {
-        const page = await listRequestTools(requestId, { limit: PAGE_SIZE });
-        if (signal?.aborted) return;
+        const page = await listRequestTools(targetId, { limit: PAGE_SIZE });
+        if (requestIdRef.current !== targetId) return;
         setRecords(page.tools ?? []);
         setNextCursor(page.nextCursor ?? null);
         setLoaded(true);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (requestIdRef.current !== targetId) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         setRecords([]);
         setNextCursor(null);
         setLoaded(true);
         setError(describeToolCallsError(err));
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (requestIdRef.current === targetId) setLoading(false);
       }
     },
     [requestId],
   );
 
   useEffect(() => {
-    const controller = new AbortController();
+    if (!requestId) {
+      setRecords([]);
+      setNextCursor(null);
+      setLoading(false);
+      setLoadingMore(false);
+      setError('');
+      setLoaded(false);
+      return;
+    }
     setRecords([]);
     setNextCursor(null);
+    setLoadingMore(false);
     setLoaded(false);
-    void loadFirst(controller.signal);
-    return () => controller.abort();
-  }, [loadFirst]);
+    void loadFirst();
+  }, [requestId, loadFirst]);
 
   const loadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore) return;
+    if (!requestId || !nextCursor || loadingMore) return;
+    const targetId = requestId;
     setLoadingMore(true);
     setError('');
     try {
-      const page = await listRequestTools(requestId, { limit: PAGE_SIZE, cursor: nextCursor });
+      const page = await listRequestTools(targetId, { limit: PAGE_SIZE, cursor: nextCursor });
+      if (requestIdRef.current !== targetId) return;
       setRecords((previous) => mergeToolCalls(previous, page.tools ?? []));
       setNextCursor(page.nextCursor ?? null);
     } catch (err) {
+      if (requestIdRef.current !== targetId) return;
       setError(describeToolCallsError(err));
     } finally {
-      setLoadingMore(false);
+      if (requestIdRef.current === targetId) setLoadingMore(false);
     }
   }, [requestId, nextCursor, loadingMore]);
+
+  return {
+    records,
+    nextCursor,
+    loading,
+    loadingMore,
+    error,
+    loaded,
+    reload: loadFirst,
+    loadMore,
+  };
+}
+
+export function ToolCallsPanel({
+  requestId,
+  history,
+}: {
+  requestId: string;
+  history?: RequestToolCallsState;
+}) {
+  const internalHistory = useRequestToolCalls(history ? undefined : requestId);
+  const state = history ?? internalHistory;
+  const { records, nextCursor, loading, loadingMore, error, loaded } = state;
 
   return (
     <Card>
@@ -276,7 +325,7 @@ export function ToolCallsPanel({ requestId }: { requestId: string }) {
             Protocol v1）；与 Playground 的实时进度不同，这里记录已持久化，刷新后仍在。
           </CardDescription>
         </div>
-        <Button size="sm" variant="outline" onClick={() => void loadFirst()} disabled={loading}>
+        <Button size="sm" variant="outline" onClick={() => void state.reload()} disabled={loading}>
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           刷新
         </Button>
@@ -292,7 +341,7 @@ export function ToolCallsPanel({ requestId }: { requestId: string }) {
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{error}</span>
             </div>
-            <Button size="sm" variant="outline" onClick={() => void loadFirst()}>
+            <Button size="sm" variant="outline" onClick={() => void state.reload()}>
               重试
             </Button>
           </div>
@@ -321,7 +370,7 @@ export function ToolCallsPanel({ requestId }: { requestId: string }) {
 
         {nextCursor && (
           <div className="flex justify-center pt-1">
-            <Button size="sm" variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
+            <Button size="sm" variant="outline" onClick={() => void state.loadMore()} disabled={loadingMore}>
               {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
               加载更多
             </Button>
