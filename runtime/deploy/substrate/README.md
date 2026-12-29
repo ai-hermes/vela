@@ -173,6 +173,9 @@ Substrate are installed.
    before using the template. For an existing Actor, use a new template name
    and repoint the Actor to the rendered template. Each identity-configured
    template must serve only its configured tenant and Agent.
+   If multiple dedicated Agents use the same adapter template, remove both
+   `VELA_TENANT_ID` and `VELA_AGENT_ID` from it and expect the
+   `tool_idempotency_disabled` startup warning.
 
    ActorTemplate v1.1.0 `EnvVar` supports only literal `value` (there is no
    `secretKeyRef`). Keep `AGENTGATEWAY_API_KEY` in a mode-600 file or
