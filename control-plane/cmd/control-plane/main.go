@@ -246,6 +246,13 @@ func main() {
 			MaxAttempts: cfg.CancelMaxAttempts, RetryBase: cfg.CancelRetryBase, RetryMax: cfg.CancelRetryMax,
 		}
 		run("canceler", canceler.Run)
+		if provisioner != nil {
+			stops := &provision.EmergencyStops{
+				Store: db, Provisioner: provisioner, Grace: cfg.EmergencyStopGrace,
+				Interval: cfg.CancelInterval, Batch: cfg.CancelBatch,
+			}
+			run("emergency-stops", stops.Run)
+		}
 		callbackDeliverer := &worker.CallbackDeliverer{
 			Store: db, KeyRing: policyKeyRing, Allowlist: cfg.CallbackAllowlist,
 			Logger: logger, PerEndpointConcurrency: cfg.CallbackPerEndpointConcurrency,

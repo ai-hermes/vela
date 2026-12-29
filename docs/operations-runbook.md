@@ -1029,3 +1029,32 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
 | **备份/恢复失败** | 脚本非 0 退出；`pg_restore` 报错 | 脚本输出 | 备份失败检查 postgres Pod/磁盘空间、`pg_dump` 权限与 pod 内工具；恢复演练失败检查 dump 是否完整（sha256/大小/`pg_restore --list`）、临时库是否残留并手工 `DROP DATABASE IF EXISTS "vela_restore_drill_..."`；`--live` 被拒绝时按提示先将 control-plane Deployments 缩到 0 并等待 Pod 退出；恢复后如需回滚，把保留的 `vela_pre_restore_*` 改名回 `vela`（确认无连接） |
 | **Admin token 轮换后无法登录/会话失效** | API 401/审计 `session.login_denied` / `auth.denied` | `session.login_denied`、`auth.denied`（只含 method/route/status） | 确认使用 Secret 中最新 `admin-token`（旧 admin session 立即失效是预期行为）；确认 `control-plane-api` rollout 完成（旧 Pod 可能短暂接受旧 token）；console 需重新登录；不要复用旧 token；若 Secret patch 未生效检查 RBAC 与 `kubectl get secret` |
 | **Registry GC 后镜像拉取失败** | Pod `ImagePullBackOff` / registry 404 | `kubectl describe pod`、registry 日志 | 检查是否删掉了当前部署引用的 tag/digest；`gc-registry.sh --dry-run` 时确认保留规则覆盖当前/上一个版本；用 `skopeo`/CI 重新镜像丢失版本；blob GC 只能在确认 manifest 删除后手工执行，且先 dry-run，GC 期间避免并发 push；`--delete-untagged` 需额外谨慎 |
+
+### 7.2 紧急终止开关 (#175)
+
+租户状态存于 PostgreSQL `vela.tenants`，全局状态存于单行表
+`vela.global_kill_switch`。两者独立生效。API 和 reconciler 重启后继续读取同一状态。
+新请求在 PostgreSQL 提交时受开关保护，已提交请求由 reconciler 中的取消 worker 分批处理。
+
+1. 使用管理员身份，带上事故单编号或简短原因。`reason` 会进入审计日志。
+   - 租户暂停用 `POST /admin/v1/tenants/{tenantId}/suspend`，请求体为 `{"reason":"INC-123"}`。
+   - 全局暂停用 `POST /admin/v1/kill-switch`，请求体为 `{"enabled":true,"reason":"INC-123"}`。
+2. 核对返回的 `suspendedAt` 和 `affectedRequests`，并检查 API 审计日志里的
+   `tenant.suspend` 或 `global.suspend`。用请求列表或 SSE 查看终态，等待中的请求在存储层
+   显示为 `admitted`。新请求收到 `503` 和 `scope`；管理员可继续查询。
+3. `CONTROL_EMERGENCY_STOP_GRACE` 默认 30 秒，可设为 `0` 秒。在仍然暂停的范围内，
+   reconciler 会尝试删除宽限期后仍有在途工作或取消未确认的 dedicated Actor，并记录
+   `aggregate.emergency_stop`。删除成功后结算旧绑定上的请求并轮换绑定 generation。
+   删除失败会重试。共享 Actor 只进行协作取消，运行中的外部调用可能继续直到自身返回。
+4. 处置结束后，用 `POST /admin/v1/tenants/{tenantId}/resume` 和 `{"reason":"INC-123 recovered"}`
+   恢复租户，或用 `POST /admin/v1/kill-switch` 和 `{"enabled":false,"reason":"INC-123 recovered"}`
+   清除全局开关。清除后旧请求的协作取消会继续。如果该范围不再受任何暂停开关覆盖，
+   升级到删除 Actor 的流程停止。被删除的 dedicated Actor 由恢复后的首个新请求重新创建。
+
+记录收敛耗时使用本次操作的 `suspendedAt` 与最后一个受影响请求的终态 `updatedAt` 相减。
+
+| 环境 | 场景 | 收敛耗时 |
+| --- | --- | --- |
+| 2026-12-29 本地集成，临时 PostgreSQL 17.12、Redis 8.12.2、Actor 替身，`-race` 连续 5 次 | queued 和 waiting 请求协作取消 | 34.1–306.0 ms |
+| 同一集成环境 | dedicated Actor 未结束，或提交结果未确认，测试宽限期 1 秒 | 1.025–1.075 s |
+| `vela-01` lab，实际 Substrate | 实际 Actor 停止和请求收敛 | 未测量 |

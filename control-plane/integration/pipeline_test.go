@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -25,11 +26,19 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const (
-	testDatabaseURL = "postgresql://vela:local-vela-only@127.0.0.1:55440/vela?sslmode=disable"
-	testRedisAddr   = "127.0.0.1:56379"
-	testAPIToken    = "integration-control-token"
+const testAPIToken = "integration-control-token"
+
+var (
+	testDatabaseURL = integrationEnv("VELA_TEST_DATABASE_URL", "postgresql://vela:local-vela-only@127.0.0.1:55440/vela?sslmode=disable")
+	testRedisAddr   = integrationEnv("VELA_TEST_REDIS_ADDR", "127.0.0.1:56379")
 )
+
+func integrationEnv(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
 
 func TestEndToEndPipelineAndIdempotency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

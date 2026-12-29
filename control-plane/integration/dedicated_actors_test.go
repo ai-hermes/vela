@@ -194,6 +194,17 @@ func (f *fakeDedicatedAte) GetActor(_ context.Context, atespace, name string) (a
 }
 
 func (f *fakeDedicatedAte) DeleteActor(_ context.Context, atespace, name string) error {
+	return f.deleteActor(atespace, name, "")
+}
+
+func (f *fakeDedicatedAte) DeleteActorWithUID(_ context.Context, atespace, name, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("missing Actor UID")
+	}
+	return f.deleteActor(atespace, name, uid)
+}
+
+func (f *fakeDedicatedAte) deleteActor(atespace, name, uid string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCalls++
@@ -202,8 +213,12 @@ func (f *fakeDedicatedAte) DeleteActor(_ context.Context, atespace, name string)
 		return f.deleteErr
 	}
 	f.ensureMapsLocked()
-	if _, ok := f.actors[name]; !ok {
+	entry, ok := f.actors[name]
+	if !ok {
 		return fmt.Errorf("%w: actor %s/%s is missing", ateapi.ErrNotFound, atespace, name)
+	}
+	if uid != "" && entry.UID != uid {
+		return fmt.Errorf("Actor UID precondition failed")
 	}
 	delete(f.actors, name)
 	return nil

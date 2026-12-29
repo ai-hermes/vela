@@ -664,30 +664,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	agentBinding, err := q.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
-	if err != nil {
-		return domain.AggregateBindingRecord{}, fmt.Errorf("load agent binding for reset: %w", err)
-	}
-	generation := int(row.Generation)
-	if generation <= 0 {
-		generation = 1
-	}
-	newGeneration := generation + 1
-	newName := domain.DedicatedActorNameForGeneration(
-		agentBinding.ClusterID, agentBinding.Atespace, tenantID, agentID, aggregateID, newGeneration)
-	var quotaCharged int64
-	if row.ActiveBindingID.Valid {
-		_, charged, settleErr := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
-			failureResult("aggregate_reset"), "aggregate reset")
-		if settleErr != nil {
-			return domain.AggregateBindingRecord{}, fmt.Errorf("fail reset binding requests: %w", settleErr)
-		}
-		quotaCharged = charged
-	}
-	updated, err := q.ResetAggregateBinding(ctx, db.ResetAggregateBindingParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		DesiredActorName: newName,
-	})
+	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, q, row, "aggregate_reset", "aggregate reset")
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
@@ -695,7 +672,28 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 		return domain.AggregateBindingRecord{}, err
 	}
 	metrics.AddTenantTokensUsed(quotaCharged)
-	return aggregateBindingRecordFromDB(updated), nil
+	return updated, nil
+}
+
+func (s *Store) resetAggregateBindingTx(ctx context.Context, q *db.Queries, row db.VelaAggregateBinding, reason, message string) (domain.AggregateBindingRecord, int64, int64, error) {
+	agentBinding, err := q.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: row.TenantID, AgentID: row.AgentID})
+	if err != nil {
+		return domain.AggregateBindingRecord{}, 0, 0, fmt.Errorf("load agent binding for reset: %w", err)
+	}
+	generation := max(1, int(row.Generation)) + 1
+	newName := domain.DedicatedActorNameForGeneration(
+		agentBinding.ClusterID, agentBinding.Atespace, row.TenantID, row.AgentID, row.AggregateID, generation)
+	var settled, quotaCharged int64
+	if row.ActiveBindingID.Valid {
+		settled, quotaCharged, err = s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID, failureResult(reason), message)
+		if err != nil {
+			return domain.AggregateBindingRecord{}, 0, 0, fmt.Errorf("fail reset binding requests: %w", err)
+		}
+	}
+	updated, err := q.ResetAggregateBinding(ctx, db.ResetAggregateBindingParams{
+		TenantID: row.TenantID, AgentID: row.AgentID, AggregateID: row.AggregateID, DesiredActorName: newName,
+	})
+	return aggregateBindingRecordFromDB(updated), settled, quotaCharged, err
 }
 
 // MarkAggregateBindingLost marks an active/suspended aggregate failed after

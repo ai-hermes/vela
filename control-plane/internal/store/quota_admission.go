@@ -126,6 +126,19 @@ func checkTenantQuotaTx(ctx context.Context, q *db.Queries, tenantID string,
 func admitTenantRequestTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
 	agentID uuid.UUID, requestID, promptHash, aggregateID string,
 	defaults domain.TenantQuotaLimits) (*domain.Request, *TenantQuotaExceeded, error) {
+	if err := lockEmergencyAdmission(ctx, tx, tenantID); err != nil {
+		return nil, nil, err
+	}
+	if err := checkEmergencyAdmission(ctx, tx, tenantID); err != nil {
+		var suspended *AdmissionSuspended
+		if errors.As(err, &suspended) {
+			replay, replayErr := requestReplayTx(ctx, q, tenantID, agentID, requestID, promptHash, aggregateID)
+			if replay != nil || replayErr != nil {
+				return replay, nil, replayErr
+			}
+		}
+		return nil, nil, err
+	}
 	locked, err := lockTenantQuotaTx(ctx, tx, q, tenantID, defaults)
 	if err != nil || !locked {
 		return nil, nil, err

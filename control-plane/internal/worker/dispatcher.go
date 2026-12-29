@@ -234,8 +234,14 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		(!next.Equal(*request.DispatchNextAttemptAt) || d.now().Before(*next)) {
 		return
 	}
+	if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
+		return
+	}
 	submission, err := runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 	if err != nil && dedicated {
+		if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
+			return
+		}
 		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
 			submission, err = runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
 		} else {
@@ -261,6 +267,24 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
 	}
+}
+
+func (d *Dispatcher) beginDispatch(ctx context.Context, request domain.Request, binding domain.Binding, messageID string, logger *slog.Logger) bool {
+	emergency, ok := d.Store.(interface {
+		BeginEmergencyAwareDispatch(context.Context, domain.Request, bool) (bool, error)
+	})
+	if !ok {
+		return true
+	}
+	allowed, err := emergency.BeginEmergencyAwareDispatch(ctx, request, binding.AggregateID != "")
+	if err != nil {
+		logger.Error("check emergency cutoff before dispatch", "error", err)
+		return false
+	}
+	if !allowed {
+		d.ack(ctx, messageID, logger, "ack request blocked before dispatch")
+	}
+	return allowed
 }
 
 // handleAdmissionRace handles a failed MarkAdmitted after the Actor already
