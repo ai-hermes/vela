@@ -152,6 +152,14 @@ type AggregateBinding struct {
 	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
+// EmergencyStopClaim pins an attempt to the fenced aggregate generation and
+// its immutable Actor binding. Owner is unique for every lease acquisition.
+type EmergencyStopClaim struct {
+	Binding    Binding
+	Generation int
+	Owner      string
+}
+
 // AggregateBindingRecord is the internal aggregate_bindings row used by the
 // lazy provisioning state machine.
 type AggregateBindingRecord struct {

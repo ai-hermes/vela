@@ -259,7 +259,9 @@ paths:
         different prompt/aggregateId returns `409`. For a `dedicated` Agent,
         provisioning failures return `503` without creating a request.
         New requests exceeding an enabled tenant quota return `429` with the
-        rejected dimension; natural-key replays bypass quota admission.
+        rejected dimension. An emergency suspension returns `503` with
+        `{"error":"request admission is suspended","scope":"tenant"}` (or
+        `"global"`). Natural-key replays bypass both admission checks.
         Cookie-authenticated writes require `X-CSRF-Token`.
       security:
         - bearerAuth: []
@@ -293,7 +295,18 @@ paths:
         '429':
           $ref: '#/components/responses/RateOrQuotaExceeded'
         '503':
-          $ref: '#/components/responses/ServiceUnavailable'
+          description: Service unavailable or request admission suspended
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    properties:
+                      scope:
+                        type: string
+                        enum: [tenant, global]
+                        description: Present when an emergency switch rejected admission
     get:
       tags: [tenant]
       summary: List requests of one Agent
@@ -1367,6 +1380,98 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/suspend: &emergencyTenantSuspend
+    post:
+      tags: [admin]
+      summary: Suspend new tenant requests
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyReason'
+      responses:
+        '200':
+          $ref: '#/components/responses/EmergencySwitchUpdated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/tenants/{tenantId}/suspend: *emergencyTenantSuspend
+  /admin/v1/tenants/{tenantId}/resume: &emergencyTenantResume
+    post:
+      tags: [admin]
+      summary: Resume new tenant requests
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyReason'
+      responses:
+        '200':
+          $ref: '#/components/responses/EmergencySwitchUpdated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/tenants/{tenantId}/resume: *emergencyTenantResume
+  /admin/v1/kill-switch: &emergencyGlobal
+    post:
+      tags: [admin]
+      summary: Set or clear the global emergency switch
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GlobalEmergencySwitch'
+      responses:
+        '200':
+          $ref: '#/components/responses/EmergencySwitchUpdated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/kill-switch: *emergencyGlobal
   /admin/v1/tenants/{tenantId}/quota:
     get:
       tags: [admin]
@@ -2777,6 +2882,12 @@ components:
         type: string
       description: Opaque HMAC-signed presigned URL token.
   responses:
+    EmergencySwitchUpdated:
+      description: Persisted switch state and number of active requests covered by a new suspension
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EmergencySwitchState'
     BadRequest:
       description: Invalid input, JSON or query
       content:
@@ -2875,6 +2986,37 @@ components:
                 type: string
                 enum: [concurrent, rpm, daily_tokens]
   schemas:
+    EmergencyReason:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: &emergencyReason
+          type: string
+          minLength: 1
+          maxLength: 200
+    GlobalEmergencySwitch:
+      type: object
+      additionalProperties: false
+      required: [enabled, reason]
+      properties:
+        enabled:
+          type: boolean
+        reason: *emergencyReason
+    EmergencySwitchState:
+      type: object
+      required: [suspendedAt, changed, affectedRequests]
+      properties:
+        suspendedAt:
+          type: string
+          format: date-time
+          nullable: true
+        changed:
+          type: boolean
+        affectedRequests:
+          type: integer
+          format: int64
+          minimum: 0
     Error:
       type: object
       required: [error]

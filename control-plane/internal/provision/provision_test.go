@@ -247,6 +247,10 @@ func (a *fakeAte) GetActor(_ context.Context, atespace, name string) (ateapi.Act
 	return ateapi.Actor{Atespace: atespace, Name: name, UID: uid, State: "ACTOR_STATE_RUNNING"}, nil
 }
 
+func (a *fakeAte) DeleteActorWithUID(ctx context.Context, atespace, name, _ string) error {
+	return a.DeleteActor(ctx, atespace, name)
+}
+
 func (a *fakeAte) DeleteActor(_ context.Context, atespace, name string) error {
 	a.calls = append(a.calls, "delete:"+atespace+"/"+name)
 	a.deleteCalls++

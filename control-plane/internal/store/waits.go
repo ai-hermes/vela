@@ -123,6 +123,13 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 				return domain.ObservationResult{}, err
 			}
 			if dispatchPossible {
+				if err := lockEmergencyAdmission(ctx, tx, preview.TenantID); err != nil {
+					return domain.ObservationResult{}, err
+				}
+				covered, err := emergencyCancellationPending(ctx, tx, preview.TenantID, preview.CreatedAt.Time)
+				if err != nil || covered {
+					return domain.ObservationResult{}, err
+				}
 				quotaReady = true
 				// Observations that may dispatch still use the authoritative
 				// quota -> request -> tree order, including live usage charges.

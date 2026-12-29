@@ -363,6 +363,9 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	if rejection != nil {
 		return domain.Request{}, false, rejection
 	}
+	if aggregate.State == "emergency_stopping" {
+		return domain.Request{}, false, domain.ErrAggregateStateChanged
+	}
 	id := uuid.New()
 	dbNow, err := q.SelectDBClock(ctx)
 	if err != nil {

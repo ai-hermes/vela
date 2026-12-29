@@ -264,6 +264,50 @@ permission, readiness), submit returns
 is created**; the client may retry the same `requestId` (idempotent). The tenant
 API still never exposes session/conversation/actor naming.
 
+### Emergency admission suspension (#175)
+
+| Admin endpoint | Strict JSON body |
+| --- | --- |
+| `POST /admin/v1/tenants/:tenantId/suspend` | `{"reason":"incident reference"}` |
+| `POST /admin/v1/tenants/:tenantId/resume` | `{"reason":"recovery reference"}` |
+| `POST /admin/v1/kill-switch` | `{"enabled":true,"reason":"incident reference"}`. Set `enabled:false` to clear. |
+
+The same operations are available under `/admin` without `/v1` and use the
+same admin authentication, CSRF checks, and rate-limit bucket. The trimmed
+reason must contain 1–200 Unicode code points. Invalid bodies return `400`,
+and unknown tenants return `404`. Success returns `200` with `suspendedAt`
+(RFC 3339 timestamp or `null`), `changed` (boolean), and `affectedRequests`
+(the number of nonterminal requests in scope when a new suspension was set).
+An idempotent repeat keeps the original timestamp, returns `changed:false`,
+and reports zero affected requests. A clear also reports zero. Each valid
+attempt is audited as `tenant.suspend`, `tenant.resume`, `global.suspend` or
+`global.resume`, with the admin principal, reason, count and outcome.
+
+A suspension rejects new shared and dedicated submissions with
+`503 {"error":"request admission is suspended","scope":"tenant"}`. A global
+suspension takes precedence and returns `"scope":"global"`. No `Retry-After`
+is sent because an operator controls recovery. Existing natural-key replays
+still return `202` with `created:false`, and payload conflicts still return
+`409`. Subagent admission in the affected scope is also fenced. Admin routes
+and tenant request reads remain available. Tenant and global state are stored
+in PostgreSQL, and clearing one scope leaves the other in effect.
+
+The suspension applies a durable cutoff to committed work in scope. Workers
+cancel matching queued, admitted and waiting requests in batches, using the
+existing settlement and cooperative runtime cancel path (v2 §3). Clearing a
+switch allows new submissions and preserves cancellation of previously covered
+requests. While the scope remains suspended, a worker can claim a dedicated
+Actor stop after `CONTROL_EMERGENCY_STOP_GRACE` for covered work still running
+or for an unconfirmed runtime submission or cancellation. The claim fences the
+binding generation and the delete uses the pinned Actor UID. A claim committed
+before a clear continues through settlement. During that time, new submissions
+for the fenced aggregate may receive `503` while other aggregates can admit
+work. Confirmed stops fail outstanding requests with reason
+`emergency_actor_stopped` and rotate the binding generation. The next new
+request after recovery provisions a fresh Actor. Shared Actors are handled
+through cooperative cancellation.
+Operational steps are in [the emergency runbook](operations-runbook.md#72-紧急终止开关-175).
+
 ### New: `aggregateId`
 
 `aggregateId` groups requests: requests in one `(tenantId, agentId,
@@ -1124,8 +1168,9 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 }
 ```
 
-- `state`: `provisioning` | `active` | `suspended` | `deleting` | `failed` |
-  `retired`.
+- `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
+  `emergency_stopping` | `failed` | `retired`. `emergency_stopping` fences the
+  current generation until the emergency stop settles.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,
@@ -1161,15 +1206,17 @@ unknown/cross-tenant Agent or aggregate returns `404`.
 - `resume`: resumes a `suspended` aggregate through the lease/`ResumeActor`/
   probe flow, verifying the pinned UID and Harness before it becomes `active`.
   An already `active` aggregate is idempotent `200` with no RPC. Other states
-  (`failed`, `retired`, `provisioning`, `deleting`) return
+  (`failed`, `retired`, `provisioning`, `deleting`, `emergency_stopping`) return
   `409 {"error":"aggregate is not suspended"}`; actor/ate-api failures return
   `503`. Audited as `aggregate.resume` and counted in
   `vela_aggregate_resume_total{outcome}`.
 - `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
-  binding history; idempotent for already `retired`; `409` when in-flight.
+  binding history; idempotent for already `retired`; `409` when in-flight or
+  when the binding is fenced by an emergency stop.
 - `reset`: deletes the old Actor, increments `generation`, derives a new actor
   name, clears live state and sets `retired` so the next request provisions a
-  fresh Actor/harness; `409` when in-flight.
+  fresh Actor/harness; `409` when in-flight or when the binding is fenced by
+  an emergency stop.
 
 ### New: admin config revisions (additive)
 

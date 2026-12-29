@@ -64,51 +64,52 @@ type VelaAgentConfigRevision struct {
 }
 
 type VelaAgentRequest struct {
-	ID                    uuid.UUID          `json:"id"`
-	TenantID              string             `json:"tenant_id"`
-	HarnessID             string             `json:"harness_id"`
-	RequestID             string             `json:"request_id"`
-	Prompt                string             `json:"prompt"`
-	PromptHash            string             `json:"prompt_hash"`
-	Status                string             `json:"status"`
-	ActorSubmissionID     pgtype.Int8        `json:"actor_submission_id"`
-	Result                []byte             `json:"result"`
-	LastError             pgtype.Text        `json:"last_error"`
-	CreatedAt             pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
-	AgentID               uuid.UUID          `json:"agent_id"`
-	BindingID             uuid.UUID          `json:"binding_id"`
-	AggregateID           string             `json:"aggregate_id"`
-	DispatchAttempts      int32              `json:"dispatch_attempts"`
-	DispatchNextAttemptAt pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
-	Origin                string             `json:"origin"`
-	ParentRequestID       uuid.NullUUID      `json:"parent_request_id"`
-	RootRequestID         uuid.NullUUID      `json:"root_request_id"`
-	ParentWaitID          uuid.NullUUID      `json:"parent_wait_id"`
-	CallDepth             int32              `json:"call_depth"`
-	CallPath              []uuid.UUID        `json:"call_path"`
-	RuntimeState          pgtype.Text        `json:"runtime_state"`
-	RuntimeObservedAt     pgtype.Timestamptz `json:"runtime_observed_at"`
-	ObservedSeq           pgtype.Int8        `json:"observed_seq"`
-	CancelRequestedAt     pgtype.Timestamptz `json:"cancel_requested_at"`
-	CancelReason          pgtype.Text        `json:"cancel_reason"`
-	CancelAttempts        int32              `json:"cancel_attempts"`
-	CancelNextAttemptAt   pgtype.Timestamptz `json:"cancel_next_attempt_at"`
-	CancelClaimGen        int64              `json:"cancel_claim_gen"`
-	CancelAcceptedAt      pgtype.Timestamptz `json:"cancel_accepted_at"`
-	BudgetTokens          pgtype.Int8        `json:"budget_tokens"`
-	BudgetDeadlineAt      pgtype.Timestamptz `json:"budget_deadline_at"`
-	Artifacts             []byte             `json:"artifacts"`
-	CallbackEndpointID    uuid.NullUUID      `json:"callback_endpoint_id"`
-	PendingSettlement     []byte             `json:"pending_settlement"`
-	HarvestState          pgtype.Text        `json:"harvest_state"`
-	HarvestDeadlineAt     pgtype.Timestamptz `json:"harvest_deadline_at"`
-	HarvestLeaseOwner     pgtype.Text        `json:"harvest_lease_owner"`
-	HarvestLeaseExpiresAt pgtype.Timestamptz `json:"harvest_lease_expires_at"`
-	HarvestClaimToken     uuid.NullUUID      `json:"harvest_claim_token"`
-	Harvest               []byte             `json:"harvest"`
-	QuotaChargedTokens    int64              `json:"quota_charged_tokens"`
-	DispatchReenqueuedAt  pgtype.Timestamptz `json:"dispatch_reenqueued_at"`
+	ID                       uuid.UUID          `json:"id"`
+	TenantID                 string             `json:"tenant_id"`
+	HarnessID                string             `json:"harness_id"`
+	RequestID                string             `json:"request_id"`
+	Prompt                   string             `json:"prompt"`
+	PromptHash               string             `json:"prompt_hash"`
+	Status                   string             `json:"status"`
+	ActorSubmissionID        pgtype.Int8        `json:"actor_submission_id"`
+	Result                   []byte             `json:"result"`
+	LastError                pgtype.Text        `json:"last_error"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	AgentID                  uuid.UUID          `json:"agent_id"`
+	BindingID                uuid.UUID          `json:"binding_id"`
+	AggregateID              string             `json:"aggregate_id"`
+	DispatchAttempts         int32              `json:"dispatch_attempts"`
+	DispatchNextAttemptAt    pgtype.Timestamptz `json:"dispatch_next_attempt_at"`
+	Origin                   string             `json:"origin"`
+	ParentRequestID          uuid.NullUUID      `json:"parent_request_id"`
+	RootRequestID            uuid.NullUUID      `json:"root_request_id"`
+	ParentWaitID             uuid.NullUUID      `json:"parent_wait_id"`
+	CallDepth                int32              `json:"call_depth"`
+	CallPath                 []uuid.UUID        `json:"call_path"`
+	RuntimeState             pgtype.Text        `json:"runtime_state"`
+	RuntimeObservedAt        pgtype.Timestamptz `json:"runtime_observed_at"`
+	ObservedSeq              pgtype.Int8        `json:"observed_seq"`
+	CancelRequestedAt        pgtype.Timestamptz `json:"cancel_requested_at"`
+	CancelReason             pgtype.Text        `json:"cancel_reason"`
+	CancelAttempts           int32              `json:"cancel_attempts"`
+	CancelNextAttemptAt      pgtype.Timestamptz `json:"cancel_next_attempt_at"`
+	CancelClaimGen           int64              `json:"cancel_claim_gen"`
+	CancelAcceptedAt         pgtype.Timestamptz `json:"cancel_accepted_at"`
+	BudgetTokens             pgtype.Int8        `json:"budget_tokens"`
+	BudgetDeadlineAt         pgtype.Timestamptz `json:"budget_deadline_at"`
+	Artifacts                []byte             `json:"artifacts"`
+	CallbackEndpointID       uuid.NullUUID      `json:"callback_endpoint_id"`
+	PendingSettlement        []byte             `json:"pending_settlement"`
+	HarvestState             pgtype.Text        `json:"harvest_state"`
+	HarvestDeadlineAt        pgtype.Timestamptz `json:"harvest_deadline_at"`
+	HarvestLeaseOwner        pgtype.Text        `json:"harvest_lease_owner"`
+	HarvestLeaseExpiresAt    pgtype.Timestamptz `json:"harvest_lease_expires_at"`
+	HarvestClaimToken        uuid.NullUUID      `json:"harvest_claim_token"`
+	Harvest                  []byte             `json:"harvest"`
+	QuotaChargedTokens       int64              `json:"quota_charged_tokens"`
+	DispatchReenqueuedAt     pgtype.Timestamptz `json:"dispatch_reenqueued_at"`
+	DedicatedDispatchStarted bool               `json:"dedicated_dispatch_started"`
 }
 
 type VelaAggregateBinding struct {
@@ -199,6 +200,14 @@ type VelaConsoleSession struct {
 	LastSeenAt     pgtype.Timestamptz `json:"last_seen_at"`
 	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
 	RevokedAt      pgtype.Timestamptz `json:"revoked_at"`
+}
+
+type VelaGlobalKillSwitch struct {
+	Singleton       bool               `json:"singleton"`
+	SuspendedAt     pgtype.Timestamptz `json:"suspended_at"`
+	SuspendedReason pgtype.Text        `json:"suspended_reason"`
+	SuspendedBy     pgtype.Text        `json:"suspended_by"`
+	KillCutoff      pgtype.Timestamptz `json:"kill_cutoff"`
 }
 
 type VelaOutbox struct {
@@ -328,8 +337,12 @@ type VelaSubagentCallTree struct {
 }
 
 type VelaTenant struct {
-	ID        string             `json:"id"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID              string             `json:"id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	SuspendedAt     pgtype.Timestamptz `json:"suspended_at"`
+	SuspendedReason pgtype.Text        `json:"suspended_reason"`
+	SuspendedBy     pgtype.Text        `json:"suspended_by"`
+	KillCutoff      pgtype.Timestamptz `json:"kill_cutoff"`
 }
 
 type VelaTenantApiKey struct {

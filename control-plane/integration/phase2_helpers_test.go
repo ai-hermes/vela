@@ -186,13 +186,13 @@ type stubSubmission struct {
 }
 
 type stubRequestBehavior struct {
-	status      string
-	state       string
-	pending     []map[string]any
-	afterStatus string
-	afterState  string
-	afterCancel string
-	usage       json.RawMessage
+	status       string
+	state        string
+	pending      []map[string]any
+	afterStatus  string
+	afterState   string
+	ignoreCancel bool
+	usage        json.RawMessage
 }
 
 type phase2ActorStub struct {
@@ -487,9 +487,11 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		submission.status = "failed"
-		submission.state = ""
-		submission.pending = nil
+		if !s.behaviors[submission.requestID].ignoreCancel {
+			submission.status = "failed"
+			submission.state = ""
+			submission.pending = nil
+		}
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{

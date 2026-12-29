@@ -82,6 +82,7 @@ type Config struct {
 	CancelMaxAttempts       int
 	CancelRetryBase         time.Duration
 	CancelRetryMax          time.Duration
+	EmergencyStopGrace      time.Duration
 	// Subagent call-tree limits (waits design §5.2 / v2 §4.5).
 	SubagentMaxDepth    int
 	SubagentMaxFanout   int
@@ -280,6 +281,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.CancelBatch, err = positiveInt("CONTROL_CANCEL_BATCH", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EmergencyStopGrace, err = durationAllowZero("CONTROL_EMERGENCY_STOP_GRACE", 30*time.Second)
 	if err != nil {
 		return Config{}, err
 	}

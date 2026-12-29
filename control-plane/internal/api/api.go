@@ -225,6 +225,8 @@ func (a API) engine() *gin.Engine {
 	router.GET("/v1/artifacts/download/:token", a.downloadArtifact)
 	router.HEAD("/v1/artifacts/download/:token", a.downloadArtifact)
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
+	a.registerEmergencyRoutes(admin)
+	a.registerEmergencyRoutes(router.Group("/admin", a.authorizeAdmin, a.rateLimitAdmin(limiter)))
 	admin.GET("/actor-bindings/lookup", a.lookupActorBinding)
 	admin.POST("/tenants", a.createTenant)
 	admin.GET("/tenants", a.listTenants)
@@ -449,20 +451,26 @@ func (a API) create(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
+func (a API) writeDedicatedReplay(c *gin.Context, agentID uuid.UUID, requestID, aggregateID, hash string) bool {
+	existing, err := a.Store.GetRequestByNaturalKey(c.Request.Context(), tenant(c), agentID, requestID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false
+	}
+	if !writeRegistryError(c, err) {
+		return true
+	}
+	if existing.PromptHash != hash || existing.AggregateID != aggregateID {
+		c.JSON(http.StatusConflict, gin.H{"error": store.ErrPayloadConflict.Error()})
+		return true
+	}
+	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(existing, false), "created": false})
+	return true
+}
+
 func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string, callbackURL *string) {
 	ctx := c.Request.Context()
 	hash := domain.HashPrompt(prompt)
-	existing, err := a.Store.GetRequestByNaturalKey(ctx, tenant(c), agent.ID, requestID)
-	if err == nil {
-		if existing.PromptHash != hash || existing.AggregateID != aggregateID {
-			c.JSON(http.StatusConflict, gin.H{"error": store.ErrPayloadConflict.Error()})
-			return
-		}
-		c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(existing, false), "created": false})
-		return
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		writeRegistryError(c, err)
+	if a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash) {
 		return
 	}
 	if callbackURL != nil {
@@ -483,6 +491,17 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 	if !agent.Enabled {
 		writeRegistryError(c, store.ErrAgentDisabled)
 		return
+	}
+	if emergency, ok := a.Store.(interface {
+		CheckEmergencyAdmission(context.Context, string) error
+	}); ok {
+		if err := emergency.CheckEmergencyAdmission(ctx, tenant(c)); err != nil {
+			var suspended *store.AdmissionSuspended
+			if !errors.As(err, &suspended) || !a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash) {
+				writeRegistryError(c, err)
+			}
+			return
+		}
 	}
 	if a.Provisioner == nil {
 		c.Header("Retry-After", "5")
@@ -839,10 +858,14 @@ func adminPrincipal(c *gin.Context) string {
 	return c.GetString(ctxPrincipal)
 }
 func writeRegistryError(c *gin.Context, err error) bool {
+	var suspended *store.AdmissionSuspended
 	var quotaErr *store.TenantQuotaExceeded
 	switch {
 	case err == nil:
 		return true
+	case errors.As(err, &suspended):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": suspended.Error(), "scope": suspended.Scope})
+		return false
 	case errors.As(err, &quotaErr):
 		c.Header("Retry-After", strconv.FormatInt(quotaErr.RetryAfter, 10))
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "quota exceeded", "quota": quotaErr.Quota})

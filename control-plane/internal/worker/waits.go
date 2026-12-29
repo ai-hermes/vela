@@ -1043,6 +1043,13 @@ func (c *Canceler) Run(ctx context.Context) error {
 }
 
 func (c *Canceler) Once(ctx context.Context) error {
+	if emergency, ok := c.Store.(interface {
+		CancelEmergencyRequests(context.Context, int) error
+	}); ok {
+		if err := emergency.CancelEmergencyRequests(ctx, c.batch()); err != nil {
+			return err
+		}
+	}
 	if deadlineCanceler, ok := c.Store.(interface {
 		CancelExpiredSubagentRequests(context.Context, int) (int64, error)
 	}); ok {

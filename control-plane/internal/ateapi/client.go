@@ -442,11 +442,23 @@ func (c *Client) ResumeActor(ctx context.Context, atespace, name string) (Actor,
 }
 
 func (c *Client) DeleteActor(ctx context.Context, atespace, name string) error {
+	return c.deleteActor(ctx, atespace, name, nil)
+}
+
+func (c *Client) DeleteActorWithUID(ctx context.Context, atespace, name, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("%w: Actor UID is required", ErrInvalidArgument)
+	}
+	return c.deleteActor(ctx, atespace, name, &ateapipb.DeleteOptions{Uid: uid})
+}
+
+func (c *Client) deleteActor(ctx context.Context, atespace, name string, options *ateapipb.DeleteOptions) error {
 	if atespace == "" || name == "" {
 		return fmt.Errorf("%w: atespace and name are required", ErrInvalidArgument)
 	}
 	if _, err := c.rpc.DeleteActor(ctx, &ateapipb.DeleteActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
+		Actor:   &ateapipb.ObjectRef{Atespace: atespace, Name: name},
+		Options: options,
 	}); err != nil {
 		return mapError(err)
 	}

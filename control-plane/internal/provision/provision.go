@@ -43,6 +43,7 @@ type AteAPI interface {
 	ResumeActor(ctx context.Context, atespace, name string) (ateapi.Actor, bool, error)
 	SuspendActor(ctx context.Context, atespace, name string) (ateapi.Actor, error)
 	DeleteActor(ctx context.Context, atespace, name string) error
+	DeleteActorWithUID(ctx context.Context, atespace, name, uid string) error
 }
 
 type Prober interface {
@@ -565,7 +566,7 @@ func (p *Provisioner) waitForClaim(ctx context.Context, tenantID string, agentID
 		case "suspending":
 			// A suspend fence is in flight; wait for it to settle to active or
 			// suspended, or for its lease to be reclaimed.
-		case "failed", "retired", "deleting":
+		case "failed", "retired", "deleting", "emergency_stopping":
 			detail := ""
 			if record.LastError != nil {
 				detail = *record.LastError
@@ -908,9 +909,15 @@ func (p *Provisioner) deleteAggregateActor(ctx context.Context, tenantID string,
 	if actorName == "" {
 		return "", errors.New("aggregate binding has no actor name")
 	}
-	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return deleteActor(ctx, 30*time.Second, func(ctx context.Context) error {
+		return ateClient.DeleteActor(ctx, agentBinding.Atespace, actorName)
+	})
+}
+
+func deleteActor(ctx context.Context, timeout time.Duration, delete func(context.Context) error) (string, error) {
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := ateClient.DeleteActor(opCtx, agentBinding.Atespace, actorName); err != nil {
+	if err := delete(opCtx); err != nil {
 		if errors.Is(err, ateapi.ErrNotFound) {
 			return "not_found", nil
 		}
@@ -930,6 +937,9 @@ func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agen
 	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
 	if err != nil {
 		return domain.AggregateBinding{}, err
+	}
+	if record.State == "emergency_stopping" {
+		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	actorName := record.DesiredActorName
 	if record.State == "retired" {
@@ -994,6 +1004,9 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 	record, err := p.Store.GetAggregateBinding(ctx, tenantID, agentID, aggregateID)
 	if err != nil {
 		return domain.AggregateBinding{}, err
+	}
+	if record.State == "emergency_stopping" {
+		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	previousName := record.DesiredActorName
 	inFlight, err := p.Store.AggregateHasInFlight(ctx, tenantID, agentID, aggregateID)
