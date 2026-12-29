@@ -475,6 +475,23 @@ func (s *Store) ListRequests(ctx context.Context, tenantID string, filter domain
 	if filter.CursorID != nil {
 		params.CursorID = uuid.NullUUID{UUID: *filter.CursorID, Valid: true}
 	}
+	if filter.ParentRequestID != nil {
+		rows, err := s.queries.ListChildRequests(ctx, db.ListChildRequestsParams{
+			TenantID: params.TenantID, ParentRequestID: *filter.ParentRequestID,
+			AgentID: params.AgentID, Status: params.Status, AggregateID: params.AggregateID,
+			CursorCreatedAt: params.CursorCreatedAt, CursorID: params.CursorID, LimitCount: params.LimitCount,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list child requests: %w", err)
+		}
+		requests := make([]domain.Request, 0, len(rows))
+		for _, row := range rows {
+			request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
+			request.ObservedTokens = row.VelaAgentRequest.QuotaChargedTokens
+			requests = append(requests, request)
+		}
+		return requests, nil
+	}
 	rows, err := s.queries.ListRequests(ctx, params)
 	if err != nil {
 		return nil, err

@@ -84,6 +84,22 @@ WHERE r.tenant_id = sqlc.arg(tenant_id)
 ORDER BY r.created_at DESC, r.id DESC
 LIMIT sqlc.arg(limit_count)::int;
 
+-- name: ListChildRequests :many
+SELECT sqlc.embed(r), e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.tenant_id = sqlc.arg(tenant_id)
+  AND r.parent_request_id = sqlc.arg(parent_request_id)::uuid
+  AND r.agent_id = COALESCE(sqlc.narg(agent_id)::uuid, r.agent_id)
+  AND r.status = COALESCE(sqlc.narg(status)::text, r.status)
+  AND r.aggregate_id = COALESCE(sqlc.narg(aggregate_id)::text, r.aggregate_id)
+  AND (r.created_at, r.id) < (
+      COALESCE(sqlc.narg(cursor_created_at)::timestamptz, 'infinity'::timestamptz),
+      COALESCE(sqlc.narg(cursor_id)::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT sqlc.arg(limit_count)::int;
+
 -- name: AggregateHasInFlight :one
 SELECT EXISTS (
     SELECT 1 FROM vela.agent_requests

@@ -42,6 +42,7 @@ type Request struct {
 	// requests.
 	Origin          string     `json:"-"`
 	ParentRequestID *uuid.UUID `json:"-"`
+	ObservedTokens  int64      `json:"-"`
 	// Budget/artifacts metadata is additive on the request API.
 	BudgetTokens     *int64          `json:"-"`
 	BudgetDeadlineAt *time.Time      `json:"-"`
@@ -67,11 +68,12 @@ type Request struct {
 }
 
 type RequestFilter struct {
-	AgentID     *uuid.UUID
-	Status      *string
-	AggregateID *string
-	CursorTime  *time.Time
-	CursorID    *uuid.UUID
+	AgentID         *uuid.UUID
+	Status          *string
+	AggregateID     *string
+	ParentRequestID *uuid.UUID
+	CursorTime      *time.Time
+	CursorID        *uuid.UUID
 }
 
 type QueuedEvent struct {

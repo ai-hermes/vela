@@ -307,13 +307,15 @@ export function getRequestCapabilities(
   );
 }
 
-export function listRequests(query: RequestListQuery = {}): Promise<RequestListResponse> {
+export function listRequests(query: RequestListQuery = {}, signal?: AbortSignal): Promise<RequestListResponse> {
   return apiFetch<RequestListResponse>('/v1/requests', {
     auth: 'tenant',
+    signal,
     query: {
       agentId: query.agentId,
       status: query.status,
       aggregateId: query.aggregateId,
+      parentRequestId: query.parentRequestId,
       limit: query.limit,
       cursor: query.cursor,
     },

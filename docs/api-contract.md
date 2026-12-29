@@ -128,6 +128,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
 | `pendingInputs` | array | **New.** Open `submission_input` waits. Present only in `GET /v1/requests/:id` and SSE `event: request` frames (not list items). Each item carries the runtime display snapshot (`id`, `kind`, `callId`, `name`, `arguments`, `summary`, `createdAt`, `expiresAt`) plus `deadlineAt` (control-plane deadline), optional `childRequestId` (sub-agent calls), and optional `lastRejection` (last runtime rejection message after a user input was rejected and the wait reopened; cleared on accept/clear). |
 | `parentRequestId` | uuid | **New.** Present on child requests (`origin = "subagent"`). |
+| `tokensUsed` | integer | **New (additive).** In parent-filtered list items, the request's own observed input plus output tokens, excluding descendants. Omitted when no positive usage has been recorded. |
 | `budgetTokens` | integer | **New (additive).** Call-tree token budget metadata: the tree limit on root requests, the reserved allocation on subagent children. Remaining tree budget stays internal. |
 | `budgetDeadlineAt` | timestamp | **New (additive).** Absolute call-tree deadline inherited by subagent children. |
 | `artifacts` | array | **New (additive).** Normalized v2 §7.2 artifact references supplied to a child request via `call_agent`. Stored on the child request; not injected into its prompt or delivered to the child runtime. These input refs are distinct from `producedArtifacts`. |
@@ -306,7 +307,7 @@ HTTP contract.
 ### New: request lists
 
 ```
-GET /v1/requests?agentId=<uuid>&status=<status>&aggregateId=<id>&limit=<n>&cursor=<opaque>
+GET /v1/requests?agentId=<uuid>&status=<status>&aggregateId=<id>&parentRequestId=<uuid>&limit=<n>&cursor=<opaque>
 GET /v1/agents/:agentId/requests?status=<status>&aggregateId=<id>&limit=<n>&cursor=<opaque>
 ```
 
@@ -318,10 +319,15 @@ GET /v1/agents/:agentId/requests?status=<status>&aggregateId=<id>&limit=<n>&curs
   cross-tenant Agent returns `404`.
 - `status` is one of `queued`, `admitted`, `completed`, `failed`.
 - `aggregateId` filters to one group (same DNS-1123 label validation).
+- `parentRequestId` filters to direct children of that request and is supported
+  by the tenant-wide endpoint. A valid UUID for an unknown parent, a parent
+  without children, or a parent in another tenant yields an empty page. The
+  usual filters and keyset ordering (`createdAt` descending, then `id`
+  descending) still apply.
 - `limit` is `1..100`, default `20`.
 - `cursor` is opaque; clients must not parse or construct it.
 - `nextCursor` is `null` when the page is the last one.
-- Invalid `limit`, `cursor`, `status`, `agentId`, or `aggregateId` returns
+- Invalid `limit`, `cursor`, `status`, `agentId`, `aggregateId`, or `parentRequestId` returns
   `400 {"error":"invalid query"}`.
 - Items never carry the full `prompt`.
 

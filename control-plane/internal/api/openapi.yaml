@@ -337,6 +337,16 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: parentRequestId
+          in: query
+          required: false
+          description: |
+            List direct children of the parent within the authenticated tenant.
+            Unknown parents, parents without children, and parents in other
+            tenants yield an empty page. Other filters and the cursor still apply.
+          schema:
+            type: string
+            format: uuid
         - $ref: '#/components/parameters/StatusFilter'
         - $ref: '#/components/parameters/AggregateFilter'
         - $ref: '#/components/parameters/Limit'
@@ -3136,6 +3146,13 @@ components:
           type: string
           format: uuid
           description: Parent request id for child requests (`origin = "subagent"`).
+        tokensUsed:
+          type: integer
+          format: int64
+          minimum: 1
+          description: |
+            The request's own observed input plus output tokens, excluding
+            descendants. Only in parent-filtered list items with positive usage.
         budgetTokens:
           type: integer
           format: int64

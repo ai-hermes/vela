@@ -450,6 +450,115 @@ func (q *Queries) ListAdmitted(ctx context.Context, arg ListAdmittedParams) ([]L
 	return items, nil
 }
 
+const listChildRequests = `-- name: ListChildRequests :many
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
+FROM vela.agent_requests r
+LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+WHERE r.tenant_id = $1
+  AND r.parent_request_id = $2::uuid
+  AND r.agent_id = COALESCE($3::uuid, r.agent_id)
+  AND r.status = COALESCE($4::text, r.status)
+  AND r.aggregate_id = COALESCE($5::text, r.aggregate_id)
+  AND (r.created_at, r.id) < (
+      COALESCE($6::timestamptz, 'infinity'::timestamptz),
+      COALESCE($7::uuid, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid)
+  )
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT $8::int
+`
+
+type ListChildRequestsParams struct {
+	TenantID        string             `json:"tenant_id"`
+	ParentRequestID uuid.UUID          `json:"parent_request_id"`
+	AgentID         uuid.NullUUID      `json:"agent_id"`
+	Status          pgtype.Text        `json:"status"`
+	AggregateID     pgtype.Text        `json:"aggregate_id"`
+	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
+	CursorID        uuid.NullUUID      `json:"cursor_id"`
+	LimitCount      int32              `json:"limit_count"`
+}
+
+type ListChildRequestsRow struct {
+	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl      pgtype.Text      `json:"callback_url"`
+}
+
+func (q *Queries) ListChildRequests(ctx context.Context, arg ListChildRequestsParams) ([]ListChildRequestsRow, error) {
+	rows, err := q.db.Query(ctx, listChildRequests,
+		arg.TenantID,
+		arg.ParentRequestID,
+		arg.AgentID,
+		arg.Status,
+		arg.AggregateID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListChildRequestsRow{}
+	for rows.Next() {
+		var i ListChildRequestsRow
+		if err := rows.Scan(
+			&i.VelaAgentRequest.ID,
+			&i.VelaAgentRequest.TenantID,
+			&i.VelaAgentRequest.HarnessID,
+			&i.VelaAgentRequest.RequestID,
+			&i.VelaAgentRequest.Prompt,
+			&i.VelaAgentRequest.PromptHash,
+			&i.VelaAgentRequest.Status,
+			&i.VelaAgentRequest.ActorSubmissionID,
+			&i.VelaAgentRequest.Result,
+			&i.VelaAgentRequest.LastError,
+			&i.VelaAgentRequest.CreatedAt,
+			&i.VelaAgentRequest.UpdatedAt,
+			&i.VelaAgentRequest.AgentID,
+			&i.VelaAgentRequest.BindingID,
+			&i.VelaAgentRequest.AggregateID,
+			&i.VelaAgentRequest.DispatchAttempts,
+			&i.VelaAgentRequest.DispatchNextAttemptAt,
+			&i.VelaAgentRequest.Origin,
+			&i.VelaAgentRequest.ParentRequestID,
+			&i.VelaAgentRequest.RootRequestID,
+			&i.VelaAgentRequest.ParentWaitID,
+			&i.VelaAgentRequest.CallDepth,
+			&i.VelaAgentRequest.CallPath,
+			&i.VelaAgentRequest.RuntimeState,
+			&i.VelaAgentRequest.RuntimeObservedAt,
+			&i.VelaAgentRequest.ObservedSeq,
+			&i.VelaAgentRequest.CancelRequestedAt,
+			&i.VelaAgentRequest.CancelReason,
+			&i.VelaAgentRequest.CancelAttempts,
+			&i.VelaAgentRequest.CancelNextAttemptAt,
+			&i.VelaAgentRequest.CancelClaimGen,
+			&i.VelaAgentRequest.CancelAcceptedAt,
+			&i.VelaAgentRequest.BudgetTokens,
+			&i.VelaAgentRequest.BudgetDeadlineAt,
+			&i.VelaAgentRequest.Artifacts,
+			&i.VelaAgentRequest.CallbackEndpointID,
+			&i.VelaAgentRequest.PendingSettlement,
+			&i.VelaAgentRequest.HarvestState,
+			&i.VelaAgentRequest.HarvestDeadlineAt,
+			&i.VelaAgentRequest.HarvestLeaseOwner,
+			&i.VelaAgentRequest.HarvestLeaseExpiresAt,
+			&i.VelaAgentRequest.HarvestClaimToken,
+			&i.VelaAgentRequest.Harvest,
+			&i.VelaAgentRequest.QuotaChargedTokens,
+			&i.VelaAgentRequest.DispatchReenqueuedAt,
+			&i.CallbackUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRequests = `-- name: ListRequests :many
 SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, e.url AS callback_url
 FROM vela.agent_requests r

@@ -216,6 +216,8 @@ export interface Request {
   pendingInputs?: PendingInput[];
   /** Additive: parent request for a request spawned by a `subagent_call` wait. */
   parentRequestId?: string | null;
+  /** Own observed input plus output tokens, when available in child listings. */
+  tokensUsed?: number;
   /** Additive (D3c/D3d): imported outputs in runtime publication order; detail/terminal SSE only. */
   producedArtifacts?: ProducedArtifact[];
   createdAt: string;
@@ -387,6 +389,7 @@ export interface RequestListQuery {
   agentId?: string;
   status?: RequestStatus | '';
   aggregateId?: string;
+  parentRequestId?: string;
   limit?: number;
   cursor?: string;
 }

@@ -39,6 +39,10 @@ test('a 410 from the presigned download shows an alert and does not save a file'
   };
   const tokenPath = '/v1/artifacts/download/token-123';
   await page.route('**/api/auth/session', (route) => route.fulfill({ json: session }));
+  await page.route('**/api/v1/agents', (route) => route.fulfill({ json: { agents: [] } }));
+  await page.route('**/api/v1/requests?parentRequestId=**', (route) =>
+    route.fulfill({ json: { items: [], nextCursor: null } }),
+  );
   await page.route('**/api/v1/requests/req-1', (route) => route.fulfill({ json: { request } }));
   await page.route('**/api/v1/requests/req-1/tools**', (route) => route.fulfill({ json: { items: [] } }));
   await page.route('**/api/v1/callback-deliveries?**', (route) => route.fulfill({ json: { items: [] } }));
