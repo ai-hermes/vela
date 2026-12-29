@@ -1,11 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 import { listAgents, listRequests } from '../api/client';
 import { isTerminalStatus, type Request, type RequestListResponse } from '../api/types';
 import { createPollController } from '../lib/requestPolling';
+import {
+  extractRejectedSubagentCalls,
+  type RejectedSubagentCall,
+} from '../lib/toolCalls';
 import { errorMessage } from '../lib/utils';
 import { StatusBadge } from './StatusBadge';
+import type { RequestToolCallsState } from './ToolCallsPanel';
+import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 
@@ -18,8 +24,18 @@ interface BranchProps {
   agentNames: ReadonlyMap<string, string>;
 }
 
-export function ChildRequestsPanel({ request }: { request: Request }) {
+export function ChildRequestsPanel({
+  request,
+  toolHistory,
+}: {
+  request: Request;
+  toolHistory: RequestToolCallsState;
+}) {
   const [agentNames, setAgentNames] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const rejectedCalls = useMemo(
+    () => extractRejectedSubagentCalls(toolHistory.records),
+    [toolHistory.records],
+  );
   useEffect(() => {
     let active = true;
     void listAgents().then(({ agents }) => {
@@ -33,8 +49,9 @@ export function ChildRequestsPanel({ request }: { request: Request }) {
   return (
     <Card>
       <CardHeader><CardTitle>子请求</CardTitle></CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         <ChildBranch parent={request} depth={1} agentNames={agentNames} />
+        <RejectedSubagentCalls rejectedCalls={rejectedCalls} toolHistory={toolHistory} />
       </CardContent>
     </Card>
   );
@@ -133,6 +150,70 @@ function ChildPage({ parent, depth, agentNames, cursor, onPrevious, onNext }: Br
         </div>
       )}
     </div>
+  );
+}
+
+function RejectedSubagentCalls({
+  rejectedCalls,
+  toolHistory,
+}: {
+  rejectedCalls: readonly RejectedSubagentCall[];
+  toolHistory: RequestToolCallsState;
+}) {
+  const { nextCursor, error, loading, loadingMore, loadMore } = toolHistory;
+  if (rejectedCalls.length === 0 && !nextCursor && !error) return null;
+
+  return (
+    <section className="space-y-2" aria-labelledby="rejected-subagent-calls-heading">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 id="rejected-subagent-calls-heading" className="text-sm font-medium">未创建的调用</h4>
+        {nextCursor && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void loadMore()}
+            disabled={loading || loadingMore}
+          >
+            {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+            加载更多工具历史
+          </Button>
+        )}
+      </div>
+      {error ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          工具历史不完整，未创建的调用可能缺失：{error}
+        </p>
+      ) : nextCursor ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          仅加载了部分工具历史，未创建的调用可能未显示完整。
+        </p>
+      ) : null}
+      {rejectedCalls.length > 0 && (
+        <ul className="divide-y rounded-md border" aria-label="未创建的调用">
+          {rejectedCalls.map((call) => (
+            <RejectedSubagentCallRow key={call.callId} rejection={call} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function RejectedSubagentCallRow({ rejection }: { rejection: RejectedSubagentCall }) {
+  return (
+    <li className="p-2 sm:p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        <span className="h-9 w-9 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 break-all font-medium">{rejection.agent}</span>
+        <Badge variant="warning">未创建</Badge>
+        <code className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+          {rejection.code}
+        </code>
+      </div>
+      <p className="mt-1 break-words text-xs text-destructive sm:pl-12">
+        {rejection.message || '未提供错误消息'}
+      </p>
+    </li>
   );
 }
 

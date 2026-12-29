@@ -5,6 +5,8 @@ import type { ToolCallPage, ToolCallRecord } from '../src/api/types.ts';
 import {
   describeToolCallsError,
   extractDiagnostics,
+  extractRejectedSubagentCall,
+  extractRejectedSubagentCalls,
   fullOutputPath,
   mergeToolCalls,
   safeJsonPretty,
@@ -32,6 +34,36 @@ function makeRecord(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
     status: 'done',
     ...overrides,
   };
+}
+
+function makeCallAgentRecord(overrides: Partial<ToolCallRecord> = {}): ToolCallRecord {
+  return makeRecord({
+    name: 'call_agent',
+    status: 'error',
+    isError: true,
+    arguments: { agent: 'analyst', prompt: 'work' },
+    ...overrides,
+  });
+}
+
+function wireCallAgent(
+  callId: string,
+  agent: string,
+  code: string,
+  message: string,
+  wire: 'diagnostics' | 'json' | 'prefix',
+  error: string | null = wire === 'prefix' ? `${code}: ${message}` : message,
+): ToolCallRecord {
+  return makeCallAgentRecord({
+    callId,
+    arguments: { agent, prompt: 'work' },
+    error,
+    output: [{
+      type: 'text',
+      text: wire === 'json' ? JSON.stringify({ error: { code, message } }) : `${code}: ${message}`,
+    }],
+    diagnostics: wire === 'diagnostics' ? [{ severity: 'error', code, message }] : [],
+  });
 }
 
 test('toolStatusMeta maps known statuses and degrades unknown ones to outline', () => {
@@ -138,6 +170,104 @@ test('extractDiagnostics keeps severity/message/code and skips empty entries', (
   );
   assert.deepEqual(extractDiagnostics(undefined), []);
   assert.deepEqual(extractDiagnostics({ severity: 'info' }), []);
+});
+
+test('extracts the five pre-dispatch rejection codes from production wire shapes', async (t) => {
+  const cases = [
+    {
+      name: 'forbidden from pi-durable diagnostics',
+      record: wireCallAgent('call-forbidden', 'unknown-agent', 'forbidden', 'subagent alias is not allowed', 'diagnostics'),
+      expected: { callId: 'call-forbidden', agent: 'unknown-agent', code: 'forbidden', message: 'subagent alias is not allowed' },
+    },
+    {
+      name: 'cycle from OpenAI Agents JSON output',
+      record: wireCallAgent('call-cycle', 'root', 'cycle', 'subagent call cycle detected', 'json'),
+      expected: { callId: 'call-cycle', agent: 'root', code: 'cycle', message: 'subagent call cycle detected' },
+    },
+    {
+      name: 'depth_exceeded from LangGraph code-message text',
+      record: wireCallAgent('call-depth', 'deep-agent', 'depth_exceeded', 'subagent call depth exceeded', 'prefix'),
+      expected: { callId: 'call-depth', agent: 'deep-agent', code: 'depth_exceeded', message: 'subagent call depth exceeded' },
+    },
+    {
+      name: 'budget_exceeded from output text when error is absent',
+      record: wireCallAgent('call-budget', 'worker', 'budget_exceeded', 'subagent token budget exhausted', 'prefix', null),
+      expected: { callId: 'call-budget', agent: 'worker', code: 'budget_exceeded', message: 'subagent token budget exhausted' },
+    },
+    {
+      name: 'quota_exceeded from OpenAI Agents JSON output',
+      record: wireCallAgent('call-quota', 'analyst', 'quota_exceeded', 'daily_tokens quota exceeded', 'json'),
+      expected: { callId: 'call-quota', agent: 'analyst', code: 'quota_exceeded', message: 'daily_tokens quota exceeded' },
+    },
+  ];
+  for (const item of cases) {
+    await t.test(item.name, () => {
+      assert.deepEqual(extractRejectedSubagentCall(item.record), item.expected);
+    });
+  }
+});
+
+test('ignores successful call_agent records even when output resembles a rejection', () => {
+  const record = makeCallAgentRecord({
+    callId: 'call-success',
+    status: 'done',
+    isError: false,
+    error: null,
+    output: [{
+      type: 'text',
+      text: JSON.stringify({ error: { code: 'forbidden', message: 'this is child answer text' } }),
+    }],
+    diagnostics: [{ severity: 'error', code: 'forbidden', message: 'not a tool error' }],
+  });
+  assert.equal(extractRejectedSubagentCall(record), null);
+});
+
+test('ignores failures from other tools', () => {
+  const record = makeRecord({
+    callId: 'bash-denied',
+    name: 'bash',
+    status: 'error',
+    isError: true,
+    error: 'forbidden: bash denied',
+    output: [{ type: 'text', text: 'forbidden: bash denied' }],
+    diagnostics: [{ severity: 'error', code: 'forbidden', message: 'bash denied' }],
+  });
+  assert.equal(extractRejectedSubagentCall(record), null);
+});
+
+test('ignores call_agent failures after a child request was created', () => {
+  for (const code of ['failed', 'cancelled']) {
+    const record = makeCallAgentRecord({
+      callId: `call-${code}`,
+      error: `${code}: child request failed`,
+      output: [{
+        type: 'text',
+        text: JSON.stringify({ error: { code, message: 'child request failed' } }),
+      }],
+      diagnostics: [],
+    });
+    assert.equal(extractRejectedSubagentCall(record), null);
+  }
+});
+
+test('extractRejectedSubagentCalls preserves order and deduplicates callId', () => {
+  const first = makeCallAgentRecord({
+    callId: 'call-1',
+    error: 'forbidden: first',
+    output: [{ type: 'text', text: 'forbidden: first' }],
+  });
+  const second = makeCallAgentRecord({
+    callId: 'call-2',
+    error: 'cycle: second',
+    output: [{ type: 'text', text: 'cycle: second' }],
+  });
+  assert.deepEqual(
+    extractRejectedSubagentCalls([first, first, second]).map(({ callId, code }) => ({ callId, code })),
+    [
+      { callId: 'call-1', code: 'forbidden' },
+      { callId: 'call-2', code: 'cycle' },
+    ],
+  );
 });
 
 test('fullOutputPath only reads a non-empty details.fullOutputPath string', () => {

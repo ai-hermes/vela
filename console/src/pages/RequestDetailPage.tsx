@@ -30,7 +30,7 @@ import {
 } from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
-import { ToolCallsPanel } from '../components/ToolCallsPanel';
+import { ToolCallsPanel, useRequestToolCalls } from '../components/ToolCallsPanel';
 import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
@@ -107,9 +107,34 @@ export function RequestDetailPage() {
   const [pendingActionNotice, setPendingActionNotice] = useState('');
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
   const loadGuardRef = useRef(createRequestLoadGuard());
+  const toolHistory = useRequestToolCalls(request?.id);
+  const lastToolRefreshRequestRef = useRef<{
+    id: string;
+    request: VelaRequest;
+    terminal: boolean;
+  } | null>(null);
   // Mark the active route id during render so an in-flight load for the
   // previous request cannot apply after navigation, before effects run.
   loadGuardRef.current.setActiveId(id);
+
+  useEffect(() => {
+    if (!request) {
+      lastToolRefreshRequestRef.current = null;
+      return;
+    }
+    const terminal = isTerminalStatus(request.status);
+    const previous = lastToolRefreshRequestRef.current;
+    lastToolRefreshRequestRef.current = { id: request.id, request, terminal };
+    if (
+      !previous ||
+      previous.id !== request.id ||
+      previous.request === request ||
+      previous.terminal
+    ) {
+      return;
+    }
+    void toolHistory.reload({ force: terminal });
+  }, [request, toolHistory.reload]);
 
   const load = useCallback(
     async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
@@ -515,11 +540,17 @@ export function RequestDetailPage() {
         </Card>
       )}
 
-      {request?.id === id && <ChildRequestsPanel key={`${tenantId}:${id}`} request={request} />}
+      {request?.id === id && (
+        <ChildRequestsPanel
+          key={`${tenantId}:${id}`}
+          request={request}
+          toolHistory={toolHistory}
+        />
+      )}
 
       {request && <CallbackDeliveriesPanel requestId={request.id} />}
 
-      {request && <ToolCallsPanel requestId={request.id} />}
+      {request && <ToolCallsPanel history={toolHistory} />}
     </div>
   );
 }

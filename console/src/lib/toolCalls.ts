@@ -139,6 +139,105 @@ export interface ToolDiagnostic {
   code?: string;
 }
 
+export const SUBAGENT_REJECTION_CODES = [
+  'forbidden', 'cycle', 'depth_exceeded', 'budget_exceeded', 'quota_exceeded',
+] as const;
+
+export type SubagentRejectionCode = (typeof SUBAGENT_REJECTION_CODES)[number];
+
+export interface RejectedSubagentCall {
+  callId: string;
+  agent: string;
+  code: SubagentRejectionCode;
+  message: string;
+}
+
+const SUBAGENT_REJECTION_CODE_SET = new Set<string>(SUBAGENT_REJECTION_CODES);
+
+function isSubagentRejectionCode(value: string): value is SubagentRejectionCode {
+  return SUBAGENT_REJECTION_CODE_SET.has(value);
+}
+
+type CodeMessage = { code: SubagentRejectionCode; message: string };
+
+function parseCodeMessage(value: unknown): CodeMessage | null {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return null;
+    if (text.startsWith('{') || text.startsWith('[')) {
+      try {
+        return parseCodeMessage(JSON.parse(text) as unknown);
+      } catch {
+        // Not JSON; fall through to the `code: message` wire shape.
+      }
+    }
+    const separator = text.indexOf(':');
+    const rawCode = (separator >= 0 ? text.slice(0, separator) : text).trim();
+    if (!isSubagentRejectionCode(rawCode)) return null;
+    return { code: rawCode, message: separator >= 0 ? text.slice(separator + 1).trim() : '' };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const nested = record.error === undefined ? null : parseCodeMessage(record.error);
+  if (nested) return nested;
+  const rawCode = typeof record.code === 'string' ? record.code.trim() : '';
+  if (!isSubagentRejectionCode(rawCode)) return null;
+  return { code: rawCode, message: typeof record.message === 'string' ? record.message.trim() : '' };
+}
+
+/**
+ * Recognize a `call_agent` failure that was rejected before a child request
+ * existed. Runtime adapters emit the same control-plane error in three wire
+ * shapes: pi-durable diagnostics, OpenAI Agents JSON output, and LangGraph
+ * `code: message` text.
+ */
+export function extractRejectedSubagentCall(
+  record: ToolCallRecord,
+): RejectedSubagentCall | null {
+  if (record.name !== 'call_agent') return null;
+  if (record.isError !== true && record.status !== 'error') return null;
+
+  const candidates: CodeMessage[] = [];
+  for (const diagnostic of extractDiagnostics(record.diagnostics)) {
+    const rawCode = typeof diagnostic.code === 'string' ? diagnostic.code.trim() : '';
+    if (!isSubagentRejectionCode(rawCode)) continue;
+    candidates.push({
+      code: rawCode,
+      message: typeof diagnostic.message === 'string' ? diagnostic.message.trim() : '',
+    });
+  }
+  const fromError = parseCodeMessage(record.error);
+  if (fromError) candidates.push(fromError);
+  const fromOutput = parseCodeMessage(summarizeToolOutput(record.output).text);
+  if (fromOutput) candidates.push(fromOutput);
+
+  const primary = candidates[0];
+  if (!primary) return null;
+  const message =
+    candidates.find((candidate) => candidate.code === primary.code && candidate.message)?.message ??
+    primary.message;
+  const rawAgent = record.arguments && typeof record.arguments === 'object' && !Array.isArray(record.arguments)
+    ? (record.arguments as Record<string, unknown>).agent
+    : undefined;
+  const agent = typeof rawAgent === 'string' && rawAgent.trim() ? rawAgent.trim() : 'call_agent';
+  return { callId: record.callId, agent, code: primary.code, message };
+}
+
+/** Extract unique pre-dispatch rejections from the parent's `/tools` records. */
+export function extractRejectedSubagentCalls(
+  records: readonly ToolCallRecord[],
+): RejectedSubagentCall[] {
+  const seen = new Set<string>();
+  const rejected: RejectedSubagentCall[] = [];
+  for (const record of records) {
+    const item = extractRejectedSubagentCall(record);
+    if (!item || seen.has(item.callId)) continue;
+    seen.add(item.callId);
+    rejected.push(item);
+  }
+  return rejected;
+}
+
 /** Extract `{severity,message,code}` diagnostics from the opaque runtime value. */
 export function extractDiagnostics(value: unknown): ToolDiagnostic[] {
   if (!Array.isArray(value)) return [];
