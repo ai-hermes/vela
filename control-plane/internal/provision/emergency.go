@@ -71,6 +71,17 @@ func (e *EmergencyStops) Run(ctx context.Context) error {
 	if _, _, err := emergencyStopThresholds(e.MaxFailures, e.FailureTimeout); err != nil {
 		return err
 	}
+	return e.run(ctx, "scan emergency Actor stops", e.Once)
+}
+
+func (e *EmergencyStops) RunOrphans(ctx context.Context) error {
+	if _, ok := e.Store.(emergencyOrphanStore); !ok {
+		return nil
+	}
+	return e.run(ctx, "scan emergency orphan Actors", e.OnceOrphans)
+}
+
+func (e *EmergencyStops) run(ctx context.Context, message string, once func(context.Context) error) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -78,8 +89,8 @@ func (e *EmergencyStops) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-timer.C:
-			if err := e.Once(ctx); err != nil && ctx.Err() == nil {
-				e.Provisioner.logger().Error("scan emergency Actor stops", "error", err)
+			if err := once(ctx); err != nil && ctx.Err() == nil {
+				e.Provisioner.logger().Error(message, "error", err)
 			}
 			timer.Reset(e.Interval)
 		}
@@ -91,25 +102,11 @@ func (e *EmergencyStops) Once(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var orphanErr error
-	if orphans, ok := e.Store.(emergencyOrphanStore); ok {
-		orphanErr = e.sweepOrphans(ctx, orphans)
-		if count, countErr := orphans.CountEmergencyOrphans(ctx); countErr != nil {
-			if orphanErr == nil {
-				orphanErr = countErr
-			}
-		} else {
-			metrics.SetEmergencyOrphanActors(count)
-		}
-	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	candidates, err := e.Store.ListEmergencyStops(ctx, e.after, e.Grace, e.Batch)
 	if err != nil {
-		if orphanErr != nil {
-			return errors.Join(orphanErr, err)
-		}
 		return err
 	}
 	for _, record := range candidates {
@@ -136,6 +133,22 @@ func (e *EmergencyStops) Once(ctx context.Context) error {
 	}
 	if len(candidates) < e.Batch {
 		e.after = uuid.Nil
+	}
+	return nil
+}
+
+func (e *EmergencyStops) OnceOrphans(ctx context.Context) error {
+	orphans, ok := e.Store.(emergencyOrphanStore)
+	if !ok {
+		return nil
+	}
+	orphanErr := e.sweepOrphans(ctx, orphans)
+	if count, countErr := orphans.CountEmergencyOrphans(ctx); countErr != nil {
+		if orphanErr == nil {
+			orphanErr = countErr
+		}
+	} else {
+		metrics.SetEmergencyOrphanActors(count)
 	}
 	return orphanErr
 }

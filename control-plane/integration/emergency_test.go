@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -239,6 +240,35 @@ func (a blockingEmergencyDelete) DeleteActorWithUID(ctx context.Context, atespac
 	}
 }
 
+type gatedEmergencyDelete struct {
+	*fakeDedicatedAte
+	blockUID string
+	started  chan string
+	release  chan struct{}
+	returned chan struct{}
+	once     sync.Once
+}
+
+func (a *gatedEmergencyDelete) DeleteActorWithUID(ctx context.Context, atespace, name, uid string) error {
+	if uid != a.blockUID {
+		return a.fakeDedicatedAte.DeleteActorWithUID(ctx, atespace, name, uid)
+	}
+	first := false
+	a.once.Do(func() {
+		first = true
+		a.started <- uid
+	})
+	if first {
+		defer close(a.returned)
+	}
+	select {
+	case <-a.release:
+		return a.fakeDedicatedAte.DeleteActorWithUID(ctx, atespace, name, uid)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestEmergencyDeleteDoesNotBlockTogglesOrAdmission(t *testing.T) {
 	env := newMultitenantEnv(t, 0)
 	ate := blockingEmergencyDelete{env.ate, make(chan string, 1), make(chan struct{}), make(chan struct{})}
@@ -305,6 +335,92 @@ func TestEmergencyDeleteDoesNotBlockTogglesOrAdmission(t *testing.T) {
 	current, err := env.db.GetRequestByID(env.ctx, request.ID)
 	if err != nil || current.Status != "failed" {
 		t.Fatalf("claimed request after both switches cleared: status=%q err=%v", current.Status, err)
+	}
+}
+
+func TestEmergencyOrphanCleanupDoesNotBlockNewStop(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	_, _, oldBinding, _ := forceResetExpiredEmergency(t, env, "emergency-orphan-blocked")
+	gate := &gatedEmergencyDelete{
+		fakeDedicatedAte: env.ate,
+		blockUID:         oldBinding.ActorUID,
+		started:          make(chan string, 1),
+		release:          make(chan struct{}),
+		returned:         make(chan struct{}),
+	}
+	defer close(gate.release)
+	env.provisioner.Ate = gate
+	env.provisioner.OperationTimeout = time.Minute
+
+	ctx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	stops := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Grace: 0, Interval: 10 * time.Millisecond,
+		Batch: 1, MaxFailures: 1, FailureTimeout: time.Hour,
+		OrphanRetryBase: 10 * time.Millisecond, OrphanRetryMax: 20 * time.Millisecond,
+	}
+	orphansDone := make(chan error, 1)
+	stopsDone := make(chan error, 1)
+	go func() { orphansDone <- stops.RunOrphans(ctx) }()
+	go func() { stopsDone <- stops.Run(ctx) }()
+
+	select {
+	case uid := <-gate.started:
+		if uid != oldBinding.ActorUID {
+			t.Fatalf("orphan delete UID = %q, want %q", uid, oldBinding.ActorUID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("orphan delete RPC did not start")
+	}
+
+	agent := env.registerDedicated(t, "emergency-after-blocked-orphan")
+	request := admitEmergencyRun(t, env, agent, "emergency-after-blocked-orphan-request")
+	target := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	targetBinding, err := env.db.GetBinding(env.ctx, *target.ActiveBindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "blocked orphan drill"}, 200, nil)
+
+	eventually(t, 5*time.Second, func() bool {
+		current, err := env.db.GetAggregateBinding(env.ctx, "integration", agent.Agent.ID, "emergency")
+		request, requestErr := env.db.GetRequestByID(env.ctx, request.ID)
+		return err == nil && requestErr == nil && current.State == "retired" && request.Status == "failed"
+	})
+	select {
+	case <-gate.returned:
+		t.Fatal("new emergency stop completed only after the blocked orphan RPC returned")
+	default:
+	}
+	if _, _, found := env.ate.actorState(targetBinding.ActorName); found {
+		t.Fatalf("new emergency stop left Actor %s running", targetBinding.ActorName)
+	}
+
+	cancel()
+	for _, worker := range []struct {
+		name string
+		done <-chan error
+	}{
+		{name: "emergency-stops", done: stopsDone},
+		{name: "emergency-orphans", done: orphansDone},
+	} {
+		select {
+		case err := <-worker.done:
+			if err != nil {
+				t.Fatalf("%s worker returned %v", worker.name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s worker did not stop after cancellation", worker.name)
+		}
+	}
+	select {
+	case <-gate.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked orphan RPC did not stop after cancellation")
+	}
+	if uid, _, found := env.ate.actorState(oldBinding.ActorName); !found || uid != oldBinding.ActorUID {
+		t.Fatalf("blocked orphan cleanup unexpectedly removed old Actor %s", oldBinding.ActorName)
 	}
 }
 
@@ -662,7 +778,7 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 
 	stops.OrphanRetryBase = 5 * time.Millisecond
 	stops.OrphanRetryMax = 10 * time.Millisecond
-	if err := stops.Once(env.ctx); err != nil {
+	if err := stops.OnceOrphans(env.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
@@ -676,7 +792,7 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 	}
 	env.ate.setDeleteErr(nil)
 	eventually(t, 5*time.Second, func() bool {
-		if err := stops.Once(env.ctx); err != nil {
+		if err := stops.OnceOrphans(env.ctx); err != nil {
 			t.Fatal(err)
 		}
 		count, err := env.db.CountEmergencyOrphans(env.ctx)
@@ -782,7 +898,7 @@ func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
 		Store: env.db, Provisioner: env.provisioner, Batch: 1,
 		OrphanRetryBase: 10 * time.Millisecond, OrphanRetryMax: 20 * time.Millisecond,
 	}
-	if err := worker.Once(env.ctx); err != nil {
+	if err := worker.OnceOrphans(env.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
@@ -806,7 +922,7 @@ func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
 		OrphanRetryBase: 10 * time.Millisecond, OrphanRetryMax: 20 * time.Millisecond,
 	}
 	eventually(t, 5*time.Second, func() bool {
-		if err := restarted.Once(env.ctx); err != nil {
+		if err := restarted.OnceOrphans(env.ctx); err != nil {
 			t.Fatal(err)
 		}
 		return env.ate.deleteCount() >= 2
@@ -817,7 +933,7 @@ func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
 
 	env.ate.setDeleteErr(nil)
 	eventually(t, 5*time.Second, func() bool {
-		if err := restarted.Once(env.ctx); err != nil {
+		if err := restarted.OnceOrphans(env.ctx); err != nil {
 			t.Fatal(err)
 		}
 		count, err := reopened.CountEmergencyOrphans(env.ctx)
@@ -844,7 +960,7 @@ func TestEmergencyForceResetPreservesSameNameReplacementUID(t *testing.T) {
 		Store: env.db, Provisioner: env.provisioner, Batch: 1,
 		OrphanRetryBase: time.Millisecond, OrphanRetryMax: 5 * time.Millisecond,
 	}
-	if err := stops.Once(env.ctx); err != nil {
+	if err := stops.OnceOrphans(env.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 0 {
