@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -112,6 +113,57 @@ func newFenceStore(state string, events *[]string) *fenceTestStore {
 			TenantID: "tenant", AggregateID: "agg-1", State: state, ActiveBindingID: &bindingID,
 		},
 		events: events,
+	}
+}
+
+type emergencyDispatchStore struct {
+	*dispatchStoreStub
+	*fenceTestStore
+	covered func() bool
+}
+
+func (s emergencyDispatchStore) GetBinding(ctx context.Context, id uuid.UUID) (domain.Binding, error) {
+	return s.fenceTestStore.GetBinding(ctx, id)
+}
+
+func (s emergencyDispatchStore) EmergencyCancellationPending(context.Context, domain.Request) (bool, error) {
+	return s.covered(), nil
+}
+
+func TestDispatcherChecksEmergencyCutoffBeforeDedicatedActorOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		checks      int
+		events      []string
+	}{
+		{name: "covered hibernated request never wakes Actor", state: "suspended", checks: 1, events: []string{"cutoff"}},
+		{name: "switch set during failed readiness prevents recovery", state: "active", checks: 2, events: []string{"cutoff", "touch", "ready", "cutoff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			fence := newFenceStore(tc.state, &events)
+			request := domain.Request{ID: uuid.New(), BindingID: fence.binding.ID, Status: "queued"}
+			checks := 0
+			store := emergencyDispatchStore{
+				dispatchStoreStub: &dispatchStoreStub{request: request},
+				fenceTestStore:    fence,
+				covered: func() bool {
+					events = append(events, "cutoff")
+					checks++
+					return checks >= tc.checks
+				},
+			}
+			queue := &dispatchStreamStub{}
+			runtime := &fenceOrderRuntime{events: &events, readyErr: errors.New("actor unavailable")}
+			dispatcher := testDispatcher(store, queue, runtime)
+			dispatcher.Resumer = &fenceTestResumer{events: &events, store: fence}
+			dispatcher.process(context.Background(), stream.Message{
+				ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+			})
+			if !slices.Equal(events, tc.events) || !slices.Equal(queue.acks, []string{"1-0"}) || store.dispatchCalls != 0 {
+				t.Fatalf("events = %v, want %v; ACKs = %v; dispatch failures = %d", events, tc.events, queue.acks, store.dispatchCalls)
+			}
+		})
 	}
 }
 

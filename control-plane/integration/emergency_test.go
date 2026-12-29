@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -214,6 +215,190 @@ func TestEmergencyDedicatedGraceAndRecovery(t *testing.T) {
 	fresh := env.aggregateRecord(t, agent.Agent.ID, "emergency")
 	if fresh.ActiveBindingID == nil || *fresh.ActiveBindingID == *old.ActiveBindingID || fresh.Generation <= old.Generation {
 		t.Fatal("resume reused the stopped Actor generation")
+	}
+}
+
+type blockingEmergencyDelete struct {
+	*fakeDedicatedAte
+	started  chan string
+	release  chan struct{}
+	returned chan struct{}
+}
+
+func (a blockingEmergencyDelete) DeleteActorWithUID(ctx context.Context, atespace, name, uid string) error {
+	defer close(a.returned)
+	a.started <- uid
+	select {
+	case <-a.release:
+		return a.fakeDedicatedAte.DeleteActorWithUID(ctx, atespace, name, uid)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestEmergencyDeleteDoesNotBlockTogglesOrAdmission(t *testing.T) {
+	env := newMultitenantEnv(t, 0)
+	ate := blockingEmergencyDelete{env.ate, make(chan string, 1), make(chan struct{}), make(chan struct{})}
+	env.provisioner.Ate = ate
+	base := env.server.URL
+	peer := env.tenantWithKey(t, base, "emergency-peer")
+	other := register(t, base, peer.TenantID, "other-tenant")
+	agent := registerAgentWithPolicy(t, base, "integration", "emergency-blocking-delete", "dedicated")
+	created := env.submit(t, base, testAPIToken, agent, "in-flight", "emergency", "test", 202).Request
+	request, err := env.db.GetRequestByID(env.ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := env.db.GetBinding(env.ctx, request.BindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.db.MarkAdmitted(env.ctx, request.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	tenantPath := "/admin/v1/tenants/integration/"
+	globalPath := "/admin/v1/kill-switch"
+	call(t, base, "POST", tenantPath+"suspend", adminToken, map[string]string{"reason": "drill"}, 200, nil)
+	stops := &provision.EmergencyStops{Store: env.db, Provisioner: env.provisioner, Batch: 1}
+	ctx, cancel := context.WithTimeout(env.ctx, 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- stops.Once(ctx) }()
+	select {
+	case uid := <-ate.started:
+		if uid != binding.ActorUID {
+			t.Fatalf("delete UID = %q, want %q", uid, binding.ActorUID)
+		}
+	case <-ctx.Done():
+		t.Fatal("delete RPC did not start")
+	}
+	call(t, base, "POST", globalPath, adminToken, map[string]any{"enabled": true, "reason": "drill"}, 200, nil)
+	call(t, base, "POST", globalPath, adminToken, map[string]any{"enabled": false, "reason": "clear drill"}, 200, nil)
+	cleared := make(chan error, 1)
+	go func() {
+		_, err := env.db.SetEmergencySwitch(ctx, "", false, "repeat clear", "test")
+		cleared <- err
+	}()
+	env.submit(t, base, peer.Key, other, "unrelated", "default", "test", 202)
+	if err := <-cleared; err != nil {
+		t.Fatal(err)
+	}
+	call(t, base, "POST", tenantPath+"resume", adminToken, map[string]string{"reason": "clear drill"}, 200, nil)
+	env.submit(t, base, testAPIToken, agent, "unfenced-aggregate", "other", "test", 202)
+	env.submit(t, base, testAPIToken, agent, "fenced-aggregate", "emergency", "test", 503)
+	if _, _, err := env.db.CreateRequestWithBinding(env.ctx, "integration", agent.Agent.ID,
+		binding.ID, "pre-resolved-binding", "emergency", "test"); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("admission on pre-resolved fenced binding = %v", err)
+	}
+	select {
+	case <-ate.returned:
+		t.Fatal("toggle or admission waited for the blocked delete RPC")
+	default:
+	}
+	close(ate.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	current, err := env.db.GetRequestByID(env.ctx, request.ID)
+	if err != nil || current.Status != "failed" {
+		t.Fatalf("claimed request after both switches cleared: status=%q err=%v", current.Status, err)
+	}
+}
+
+func TestEmergencyStopReclaimsExpiredLeaseAfterClear(t *testing.T) {
+	for _, replacement := range []string{"", "replacement-uid"} {
+		name := "already deleted"
+		if replacement != "" {
+			name = "UID changed"
+		}
+		t.Run(name, func(t *testing.T) {
+			env := newPhase2Env(t, 0)
+			agent := env.registerDedicated(t, "emergency-restart")
+			request := admitEmergencyRun(t, env, agent, "emergency-crash")
+			old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+			unclaimed := env.createRequest(t, agent, "no-stop-after-clear", "unclaimed")
+			if started, err := env.db.BeginEmergencyAwareDispatch(env.ctx, unclaimed, true); err != nil || !started {
+				t.Fatalf("start unclaimed submission = %t, err = %v", started, err)
+			}
+			unclaimedAggregate := env.aggregateRecord(t, agent.Agent.ID, "unclaimed")
+			if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", true, "drill", "test"); err != nil {
+				t.Fatal(err)
+			}
+			first, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute)
+			if err != nil || first == nil {
+				t.Fatalf("claim before crash = %+v, err=%v", first, err)
+			}
+			if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", false, "clear drill", "test"); err != nil {
+				t.Fatal(err)
+			}
+			if claim, err := env.db.ClaimEmergencyStop(env.ctx, unclaimedAggregate, 0, time.Minute); err != nil || claim != nil {
+				t.Fatalf("new stop claimed after clear: claim=%+v err=%v", claim, err)
+			}
+			if claim, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute); err != nil || claim != nil {
+				t.Fatalf("took a live lease: claim=%+v err=%v", claim, err)
+			}
+			expire := func() {
+				env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
+					WHERE active_binding_id = $1`, old.ActiveBindingID)
+			}
+			expire() // Worker lost after committing the fence and before the RPC.
+			reopened, err := store.Open(env.ctx, testDatabaseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			second, err := reopened.ClaimEmergencyStop(env.ctx, old, 0, time.Minute)
+			if err != nil || second == nil || second.Owner == first.Owner || second.Generation != first.Generation || second.Binding != first.Binding {
+				t.Fatalf("claim after restart = %+v, first = %+v, err = %v", second, first, err)
+			}
+			staleGeneration, staleUID := *second, *second
+			staleGeneration.Generation--
+			staleUID.Binding.ActorUID = "stale"
+			for _, stale := range []domain.EmergencyStopClaim{*first, staleGeneration, staleUID} {
+				if completed, _, err := env.db.CompleteEmergencyStop(env.ctx, stale); err != nil || completed {
+					t.Fatalf("stale claim completed = %t, err = %v", completed, err)
+				}
+			}
+			binding := second.Binding
+			if err := env.ate.DeleteActorWithUID(env.ctx, binding.Atespace, binding.ActorName, binding.ActorUID); err != nil {
+				t.Fatal(err)
+			}
+			if replacement != "" {
+				env.ate.setActorUID(binding.ActorName, replacement)
+			}
+			expire() // Another crash after delete and before settlement.
+			stops := &provision.EmergencyStops{Store: reopened, Provisioner: env.provisioner, Batch: 1}
+			if err := stops.Once(env.ctx); err != nil {
+				t.Fatal(err)
+			}
+			reset := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+			if reset.State != "retired" || reset.Generation != old.Generation+1 || reset.ActiveBindingID != nil ||
+				reset.LeaseOwner != nil || env.ate.deleteCount() != 2 {
+				t.Fatalf("recovered binding = %+v, delete calls = %d", reset, env.ate.deleteCount())
+			}
+			if uid, _, found := env.ate.actorState(binding.ActorName); found != (replacement != "") || uid != replacement {
+				t.Fatalf("old name after retry = UID %q, found %t; want %q", uid, found, replacement)
+			}
+			current, err := reopened.GetRequestByID(env.ctx, request.ID)
+			if err != nil || current.Status != "failed" {
+				t.Fatalf("stop settlement = %q, err = %v", current.Status, err)
+			}
+			created := env.createRequest(t, agent, "after-recovery", "emergency")
+			fresh, err := reopened.GetRequestByID(env.ctx, created.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if completed, _, err := reopened.CompleteEmergencyStop(env.ctx, *second); err != nil || completed {
+				t.Fatalf("stale completion after fresh provisioning = %t, err = %v", completed, err)
+			}
+			if claim, err := reopened.ClaimEmergencyStop(env.ctx, old, 0, time.Minute); err != nil || claim != nil {
+				t.Fatalf("stale candidate acquired a lease: claim=%+v err=%v", claim, err)
+			}
+			active := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+			if active.State != "active" || active.Generation != reset.Generation || active.ActiveBindingID == nil || *active.ActiveBindingID != fresh.BindingID {
+				t.Fatalf("stale attempt changed new binding: %+v", active)
+			}
+		})
 	}
 }
 

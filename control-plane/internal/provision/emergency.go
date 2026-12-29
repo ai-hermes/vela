@@ -2,9 +2,11 @@ package provision
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
@@ -12,7 +14,8 @@ import (
 
 type emergencyStopStore interface {
 	ListEmergencyStops(context.Context, uuid.UUID, time.Duration, int) ([]domain.AggregateBindingRecord, error)
-	StopEmergencyAggregate(context.Context, domain.AggregateBindingRecord, time.Duration, func(context.Context, domain.Binding) error) (bool, int64, error)
+	ClaimEmergencyStop(context.Context, domain.AggregateBindingRecord, time.Duration, time.Duration) (*domain.EmergencyStopClaim, error)
+	CompleteEmergencyStop(context.Context, domain.EmergencyStopClaim) (bool, int64, error)
 }
 
 type EmergencyStops struct {
@@ -47,7 +50,7 @@ func (e *EmergencyStops) Once(ctx context.Context) error {
 	}
 	for _, record := range candidates {
 		e.after = *record.ActiveBindingID
-		stopped, settled, err := e.Store.StopEmergencyAggregate(ctx, record, e.Grace, e.Provisioner.deleteEmergencyActor)
+		stopped, settled, err := e.stop(ctx, record)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -68,6 +71,18 @@ func (e *EmergencyStops) Once(ctx context.Context) error {
 	return nil
 }
 
+func (e *EmergencyStops) stop(ctx context.Context, record domain.AggregateBindingRecord) (bool, int64, error) {
+	lease := e.Provisioner.operationTimeout() + e.Interval
+	claim, err := e.Store.ClaimEmergencyStop(ctx, record, e.Grace, lease)
+	if err != nil || claim == nil {
+		return false, 0, err
+	}
+	if err := e.Provisioner.deleteEmergencyActor(ctx, claim.Binding); err != nil {
+		return false, 0, err
+	}
+	return e.Store.CompleteEmergencyStop(ctx, *claim)
+}
+
 func (p *Provisioner) deleteEmergencyActor(ctx context.Context, binding domain.Binding) error {
 	profile, ok := p.Profiles[binding.ClusterID]
 	if !ok {
@@ -77,8 +92,17 @@ func (p *Provisioner) deleteEmergencyActor(ctx context.Context, binding domain.B
 	if err != nil {
 		return err
 	}
-	_, err = deleteActor(ctx, p.operationTimeout(), func(ctx context.Context) error {
-		return client.DeleteActorWithUID(ctx, binding.Atespace, binding.ActorName, binding.ActorUID)
-	})
-	return err
+	opCtx, cancel := context.WithTimeout(ctx, p.operationTimeout())
+	defer cancel()
+	err = client.DeleteActorWithUID(opCtx, binding.Atespace, binding.ActorName, binding.ActorUID)
+	if err == nil || errors.Is(err, ateapi.ErrNotFound) {
+		return nil
+	}
+	// A retry may find the name occupied by a different Actor. Checking UID
+	// lets the old binding settle while the replacement stays untouched.
+	if current, lookupErr := client.GetActor(opCtx, binding.Atespace, binding.ActorName); errors.Is(lookupErr, ateapi.ErrNotFound) ||
+		(lookupErr == nil && current.UID != "" && current.UID != binding.ActorUID) {
+		return nil
+	}
+	return fmt.Errorf("delete emergency Actor: %w", err)
 }

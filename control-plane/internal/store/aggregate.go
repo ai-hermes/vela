@@ -225,6 +225,8 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 		return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, BindingID: row.ActiveBindingID.UUID, Record: record}, nil
 	case "deleting":
 		return domain.AggregateClaim{}, errors.New("aggregate binding is being deleted")
+	case "emergency_stopping":
+		return domain.AggregateClaim{}, domain.ErrAggregateStateChanged
 	default:
 		return domain.AggregateClaim{}, fmt.Errorf("aggregate binding has unknown state %q", row.State)
 	}
@@ -621,6 +623,9 @@ func (s *Store) RetireAggregateBinding(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
+	if row.State == "emergency_stopping" {
+		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
+	}
 	if row.State == "retired" {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.AggregateBindingRecord{}, err
@@ -663,6 +668,9 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	})
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
+	}
+	if row.State == "emergency_stopping" {
+		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, q, row, "aggregate_reset", "aggregate reset")
 	if err != nil {

@@ -295,12 +295,16 @@ The suspension applies a durable cutoff to committed work in scope. Workers
 cancel matching queued, admitted and waiting requests in batches, using the
 existing settlement and cooperative runtime cancel path (v2 §3). Clearing a
 switch allows new submissions and preserves cancellation of previously covered
-requests. While the scope remains suspended, a dedicated Actor still running
-a covered request after `CONTROL_EMERGENCY_STOP_GRACE` can be deleted using
-its pinned UID. Escalation also covers unconfirmed runtime submissions and
-cancellations. Confirmed stops fail outstanding requests with reason `emergency_actor_stopped` and
-rotate the binding generation. The next new request after recovery provisions
-a fresh Actor. Shared Actors are handled through cooperative cancellation.
+requests. While the scope remains suspended, a worker can claim a dedicated
+Actor stop after `CONTROL_EMERGENCY_STOP_GRACE` for covered work still running
+or for an unconfirmed runtime submission or cancellation. The claim fences the
+binding generation and the delete uses the pinned Actor UID. A claim committed
+before a clear continues through settlement. During that time, new submissions
+for the fenced aggregate may receive `503` while other aggregates can admit
+work. Confirmed stops fail outstanding requests with reason
+`emergency_actor_stopped` and rotate the binding generation. The next new
+request after recovery provisions a fresh Actor. Shared Actors are handled
+through cooperative cancellation.
 Operational steps are in [the emergency runbook](operations-runbook.md#72-紧急终止开关-175).
 
 ### New: `aggregateId`
@@ -1158,8 +1162,9 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 }
 ```
 
-- `state`: `provisioning` | `active` | `suspended` | `deleting` | `failed` |
-  `retired`.
+- `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
+  `emergency_stopping` | `failed` | `retired`. `emergency_stopping` fences the
+  current generation until the emergency stop settles.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,
@@ -1195,15 +1200,17 @@ unknown/cross-tenant Agent or aggregate returns `404`.
 - `resume`: resumes a `suspended` aggregate through the lease/`ResumeActor`/
   probe flow, verifying the pinned UID and Harness before it becomes `active`.
   An already `active` aggregate is idempotent `200` with no RPC. Other states
-  (`failed`, `retired`, `provisioning`, `deleting`) return
+  (`failed`, `retired`, `provisioning`, `deleting`, `emergency_stopping`) return
   `409 {"error":"aggregate is not suspended"}`; actor/ate-api failures return
   `503`. Audited as `aggregate.resume` and counted in
   `vela_aggregate_resume_total{outcome}`.
 - `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
-  binding history; idempotent for already `retired`; `409` when in-flight.
+  binding history; idempotent for already `retired`; `409` when in-flight or
+  when the binding is fenced by an emergency stop.
 - `reset`: deletes the old Actor, increments `generation`, derives a new actor
   name, clears live state and sets `retired` so the next request provisions a
-  fresh Actor/harness; `409` when in-flight.
+  fresh Actor/harness; `409` when in-flight or when the binding is fenced by
+  an emergency stop.
 
 ### New: admin config revisions (additive)
 

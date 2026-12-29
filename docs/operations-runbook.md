@@ -1043,13 +1043,18 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
    `tenant.suspend` 或 `global.suspend`。用请求列表或 SSE 查看终态，等待中的请求在存储层
    显示为 `admitted`。新请求收到 `503` 和 `scope`；管理员可继续查询。
 3. `CONTROL_EMERGENCY_STOP_GRACE` 默认 30 秒，可设为 `0` 秒。在仍然暂停的范围内，
-   reconciler 会尝试删除宽限期后仍有在途工作或取消未确认的 dedicated Actor，并记录
-   `aggregate.emergency_stop`。删除成功后结算旧绑定上的请求并轮换绑定 generation。
-   删除失败会重试。共享 Actor 只进行协作取消，运行中的外部调用可能继续直到自身返回。
+   reconciler 可为宽限期后仍有在途工作、提交未确认或取消未确认的 dedicated Actor
+   持久化停止声明。绑定进入 `emergency_stopping` 后，worker 在数据库事务外按绑定的
+   Actor UID 删除。删除确认后结算旧绑定上的请求、轮换 generation，并记录
+   `aggregate.emergency_stop`。RPC 失败或 worker 中断后，其他 worker 可在租约到期时接手；
+   旧 UID 已不存在也可完成结算。共享 Actor 只进行协作取消，运行中的外部调用可能继续
+   直到自身返回。
 4. 处置结束后，用 `POST /admin/v1/tenants/{tenantId}/resume` 和 `{"reason":"INC-123 recovered"}`
    恢复租户，或用 `POST /admin/v1/kill-switch` 和 `{"enabled":false,"reason":"INC-123 recovered"}`
-   清除全局开关。清除后旧请求的协作取消会继续。如果该范围不再受任何暂停开关覆盖，
-   升级到删除 Actor 的流程停止。被删除的 dedicated Actor 由恢复后的首个新请求重新创建。
+   清除全局开关。旧请求的协作取消会继续。范围内的开关全部清除后，worker 停止领取新的
+   删除任务，已持久化的停止声明继续结算。相关 aggregate 在此期间可能返回 `503`，可用
+   管理接口查看 `emergency_stopping` 状态，并检查 `aggregate.emergency_stop` 审计；
+   其余 aggregate 恢复准入。相关 aggregate 结算后，由首个新请求创建下一代 Actor。
 
 记录收敛耗时使用本次操作的 `suspendedAt` 与最后一个受影响请求的终态 `updatedAt` 相减。
 
@@ -1057,4 +1062,6 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
 | --- | --- | --- |
 | 2026-12-29 本地集成，临时 PostgreSQL 17.12、Redis 8.12.2、Actor 替身，`-race` 连续 5 次 | queued 和 waiting 请求协作取消 | 34.1–306.0 ms |
 | 同一集成环境 | dedicated Actor 未结束，或提交结果未确认，测试宽限期 1 秒 | 1.025–1.075 s |
+| 2026-12-29 停止声明修订后，本地临时 PostgreSQL 17.9、Redis 7.2.14、Actor 替身，`-race` 连续 5 次 | queued 和 waiting 请求协作取消 | 29.0–56.3 ms |
+| 同一修订后集成环境 | dedicated Actor 未结束，或提交结果未确认，测试宽限期 1 秒 | 1.028–1.095 s |
 | `vela-01` lab，实际 Substrate | 实际 Actor 停止和请求收敛 | 未测量 |

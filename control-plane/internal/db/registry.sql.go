@@ -220,9 +220,14 @@ const getTenant = `-- name: GetTenant :one
 SELECT id, created_at FROM vela.tenants WHERE id = $1
 `
 
-func (q *Queries) GetTenant(ctx context.Context, id string) (VelaTenant, error) {
+type GetTenantRow struct {
+	ID        string             `json:"id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetTenant(ctx context.Context, id string) (GetTenantRow, error) {
 	row := q.db.QueryRow(ctx, getTenant, id)
-	var i VelaTenant
+	var i GetTenantRow
 	err := row.Scan(&i.ID, &i.CreatedAt)
 	return i, err
 }
@@ -467,15 +472,20 @@ const listTenants = `-- name: ListTenants :many
 SELECT id, created_at FROM vela.tenants ORDER BY created_at, id
 `
 
-func (q *Queries) ListTenants(ctx context.Context) ([]VelaTenant, error) {
+type ListTenantsRow struct {
+	ID        string             `json:"id"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListTenants(ctx context.Context) ([]ListTenantsRow, error) {
 	rows, err := q.db.Query(ctx, listTenants)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []VelaTenant{}
+	items := []ListTenantsRow{}
 	for rows.Next() {
-		var i VelaTenant
+		var i ListTenantsRow
 		if err := rows.Scan(&i.ID, &i.CreatedAt); err != nil {
 			return nil, err
 		}
