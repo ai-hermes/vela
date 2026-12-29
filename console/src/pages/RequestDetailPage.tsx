@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Ban, Check, Copy, RefreshCw } from 'lucide-react';
 import {
@@ -35,7 +35,6 @@ import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
-import { extractRejectedSubagentCalls } from '../lib/toolCalls';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -109,13 +108,33 @@ export function RequestDetailPage() {
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
   const loadGuardRef = useRef(createRequestLoadGuard());
   const toolHistory = useRequestToolCalls(request?.id);
-  const rejectedSubagentCalls = useMemo(
-    () => extractRejectedSubagentCalls(toolHistory.records),
-    [toolHistory.records],
-  );
+  const lastToolRefreshRequestRef = useRef<{
+    id: string;
+    request: VelaRequest;
+    terminal: boolean;
+  } | null>(null);
   // Mark the active route id during render so an in-flight load for the
   // previous request cannot apply after navigation, before effects run.
   loadGuardRef.current.setActiveId(id);
+
+  useEffect(() => {
+    if (!request) {
+      lastToolRefreshRequestRef.current = null;
+      return;
+    }
+    const terminal = isTerminalStatus(request.status);
+    const previous = lastToolRefreshRequestRef.current;
+    lastToolRefreshRequestRef.current = { id: request.id, request, terminal };
+    if (
+      !previous ||
+      previous.id !== request.id ||
+      previous.request === request ||
+      previous.terminal
+    ) {
+      return;
+    }
+    void toolHistory.reload({ force: terminal });
+  }, [request, toolHistory.reload]);
 
   const load = useCallback(
     async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
@@ -525,13 +544,13 @@ export function RequestDetailPage() {
         <ChildRequestsPanel
           key={`${tenantId}:${id}`}
           request={request}
-          rejectedCalls={rejectedSubagentCalls}
+          toolHistory={toolHistory}
         />
       )}
 
       {request && <CallbackDeliveriesPanel requestId={request.id} />}
 
-      {request && <ToolCallsPanel requestId={request.id} history={toolHistory} />}
+      {request && <ToolCallsPanel history={toolHistory} />}
     </div>
   );
 }

@@ -211,14 +211,29 @@ function ToolCallCard({ record }: { record: ToolCallRecord }) {
 }
 
 export interface RequestToolCallsState {
+  requestId: string | undefined;
   records: ToolCallRecord[];
   nextCursor: string | null;
   loading: boolean;
   loadingMore: boolean;
   error: string;
   loaded: boolean;
-  reload: () => Promise<void>;
+  /** Coalesces with in-flight work unless `force` queues one follow-up reload. */
+  reload: (options?: { force?: boolean }) => Promise<void>;
   loadMore: () => Promise<void>;
+}
+
+interface ToolOperation {
+  epoch: number;
+  kind: 'reload' | 'loadMore';
+  token: object;
+  promise: Promise<void>;
+}
+
+interface QueuedReload {
+  epoch: number;
+  token: object;
+  promise: Promise<void>;
 }
 
 export function useRequestToolCalls(requestId: string | undefined): RequestToolCallsState {
@@ -229,90 +244,169 @@ export function useRequestToolCalls(requestId: string | undefined): RequestToolC
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
   const requestIdRef = useRef(requestId);
+  const activeRequestIdRef = useRef<string | undefined>(undefined);
+  const epochRef = useRef(0);
+  const loadedPagesRef = useRef(0);
+  const inFlightRef = useRef<ToolOperation | null>(null);
+  const queuedReloadRef = useRef<QueuedReload | null>(null);
   requestIdRef.current = requestId;
 
-  const loadFirst = useCallback(
-    async () => {
-      if (!requestId) return;
-      const targetId = requestId;
-      setLoading(true);
-      setError('');
+  const isCurrent = useCallback(
+    (targetId: string, epoch: number) =>
+      requestIdRef.current === targetId && epochRef.current === epoch,
+    [],
+  );
+
+  const startReload = useCallback((targetId: string, epoch: number): Promise<void> => {
+    if (!isCurrent(targetId, epoch)) return Promise.resolve();
+    const token = {};
+    setLoading(true);
+    const promise = Promise.resolve().then(async () => {
       try {
-        const page = await listRequestTools(targetId, { limit: PAGE_SIZE });
-        if (requestIdRef.current !== targetId) return;
-        setRecords(page.tools ?? []);
-        setNextCursor(page.nextCursor ?? null);
+        const pagesToRefresh = Math.max(1, loadedPagesRef.current);
+        let refreshed: ToolCallRecord[] = [];
+        let cursor: string | undefined;
+        let next: string | null = null;
+        let pagesFetched = 0;
+        for (let index = 0; index < pagesToRefresh; index += 1) {
+          const page = await listRequestTools(targetId, { limit: PAGE_SIZE, cursor });
+          if (!isCurrent(targetId, epoch)) return;
+          refreshed = mergeToolCalls(refreshed, page.tools ?? []);
+          next = page.nextCursor ?? null;
+          pagesFetched += 1;
+          if (!next) break;
+          cursor = next;
+        }
+        loadedPagesRef.current = pagesFetched;
+        setRecords(refreshed);
+        setNextCursor(next);
         setLoaded(true);
+        setError('');
       } catch (err) {
-        if (requestIdRef.current !== targetId) return;
+        if (!isCurrent(targetId, epoch)) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setRecords([]);
-        setNextCursor(null);
         setLoaded(true);
         setError(describeToolCallsError(err));
       } finally {
-        if (requestIdRef.current === targetId) setLoading(false);
+        if (inFlightRef.current?.token === token) inFlightRef.current = null;
+        if (isCurrent(targetId, epoch) && queuedReloadRef.current?.epoch !== epoch) {
+          setLoading(false);
+        }
       }
-    },
-    [requestId],
-  );
+    });
+    inFlightRef.current = { epoch, kind: 'reload', token, promise };
+    return promise;
+  }, [isCurrent]);
+
+  const queueReload = useCallback((
+    targetId: string,
+    epoch: number,
+    after: Promise<void>,
+  ): Promise<void> => {
+    const existing = queuedReloadRef.current;
+    if (existing?.epoch === epoch) return existing.promise;
+    const token = {};
+    setLoading(true);
+    const promise = Promise.resolve().then(async () => {
+      await after.catch(() => {});
+      if (!isCurrent(targetId, epoch)) return;
+      if (queuedReloadRef.current?.token === token) queuedReloadRef.current = null;
+      await startReload(targetId, epoch);
+    });
+    queuedReloadRef.current = { epoch, token, promise };
+    const clearQueued = () => {
+      if (queuedReloadRef.current?.token === token) queuedReloadRef.current = null;
+    };
+    void promise.then(clearQueued, clearQueued);
+    return promise;
+  }, [isCurrent, startReload]);
+
+  const reload = useCallback((options: { force?: boolean } = {}): Promise<void> => {
+    const targetId = requestIdRef.current;
+    if (!targetId) return Promise.resolve();
+    const epoch = epochRef.current;
+    const queued = queuedReloadRef.current;
+    if (queued?.epoch === epoch) return queued.promise;
+    const current = inFlightRef.current;
+    if (current?.epoch === epoch) {
+      if (options.force) return queueReload(targetId, epoch, current.promise);
+      return current.promise;
+    }
+    return startReload(targetId, epoch);
+  }, [queueReload, startReload]);
 
   useEffect(() => {
-    if (!requestId) {
-      setRecords([]);
-      setNextCursor(null);
-      setLoading(false);
-      setLoadingMore(false);
-      setError('');
-      setLoaded(false);
-      return;
-    }
+    if (activeRequestIdRef.current === requestId) return;
+    activeRequestIdRef.current = requestId;
+    epochRef.current += 1;
+    loadedPagesRef.current = 0;
+    inFlightRef.current = null;
+    queuedReloadRef.current = null;
     setRecords([]);
     setNextCursor(null);
+    setLoading(false);
     setLoadingMore(false);
+    setError('');
     setLoaded(false);
-    void loadFirst();
-  }, [requestId, loadFirst]);
+    if (requestId) {
+      void startReload(requestId, epochRef.current);
+    }
+  }, [requestId, startReload]);
 
   const loadMore = useCallback(async () => {
-    if (!requestId || !nextCursor || loadingMore) return;
-    const targetId = requestId;
+    const targetId = requestIdRef.current;
+    if (!targetId || !nextCursor || loadingMore) return;
+    if (inFlightRef.current || queuedReloadRef.current) return;
+    const epoch = epochRef.current;
+    const token = {};
+    const cursor = nextCursor;
     setLoadingMore(true);
-    setError('');
-    try {
-      const page = await listRequestTools(targetId, { limit: PAGE_SIZE, cursor: nextCursor });
-      if (requestIdRef.current !== targetId) return;
-      setRecords((previous) => mergeToolCalls(previous, page.tools ?? []));
-      setNextCursor(page.nextCursor ?? null);
-    } catch (err) {
-      if (requestIdRef.current !== targetId) return;
-      setError(describeToolCallsError(err));
-    } finally {
-      if (requestIdRef.current === targetId) setLoadingMore(false);
-    }
-  }, [requestId, nextCursor, loadingMore]);
+    const promise = Promise.resolve().then(async () => {
+      try {
+        const page = await listRequestTools(targetId, { limit: PAGE_SIZE, cursor });
+        if (!isCurrent(targetId, epoch)) return;
+        setRecords((previous) => mergeToolCalls(previous, page.tools ?? []));
+        setNextCursor(page.nextCursor ?? null);
+        loadedPagesRef.current += 1;
+        setLoaded(true);
+        setError('');
+      } catch (err) {
+        if (!isCurrent(targetId, epoch)) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setLoaded(true);
+        setError(describeToolCallsError(err));
+      } finally {
+        if (inFlightRef.current?.token === token) inFlightRef.current = null;
+        if (isCurrent(targetId, epoch)) setLoadingMore(false);
+      }
+    });
+    inFlightRef.current = { epoch, kind: 'loadMore', token, promise };
+    await promise;
+  }, [isCurrent, loadingMore, nextCursor]);
 
   return {
+    requestId,
     records,
     nextCursor,
     loading,
     loadingMore,
     error,
     loaded,
-    reload: loadFirst,
+    reload,
     loadMore,
   };
 }
 
-export function ToolCallsPanel({
-  requestId,
-  history,
-}: {
-  requestId: string;
-  history?: RequestToolCallsState;
-}) {
-  const internalHistory = useRequestToolCalls(history ? undefined : requestId);
+type ToolCallsPanelProps =
+  | { requestId: string; history?: never }
+  | { history: RequestToolCallsState; requestId?: never };
+
+export function ToolCallsPanel(props: ToolCallsPanelProps) {
+  const history = 'history' in props ? props.history : undefined;
+  const standaloneRequestId = 'requestId' in props ? props.requestId : undefined;
+  const internalHistory = useRequestToolCalls(history ? undefined : standaloneRequestId);
   const state = history ?? internalHistory;
+  const requestId = state.requestId ?? standaloneRequestId ?? '';
   const { records, nextCursor, loading, loadingMore, error, loaded } = state;
 
   return (
@@ -325,7 +419,7 @@ export function ToolCallsPanel({
             Protocol v1）；与 Playground 的实时进度不同，这里记录已持久化，刷新后仍在。
           </CardDescription>
         </div>
-        <Button size="sm" variant="outline" onClick={() => void state.reload()} disabled={loading}>
+        <Button size="sm" variant="outline" onClick={() => void state.reload()} disabled={loading || loadingMore}>
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           刷新
         </Button>
@@ -370,7 +464,7 @@ export function ToolCallsPanel({
 
         {nextCursor && (
           <div className="flex justify-center pt-1">
-            <Button size="sm" variant="outline" onClick={() => void state.loadMore()} disabled={loadingMore}>
+            <Button size="sm" variant="outline" onClick={() => void state.loadMore()} disabled={loading || loadingMore}>
               {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
               加载更多
             </Button>
