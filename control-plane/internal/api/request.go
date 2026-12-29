@@ -33,6 +33,7 @@ type requestResponse struct {
 	Waiting           bool                   `json:"waiting"`
 	PendingInputs     []pendingInputResponse `json:"pendingInputs,omitempty"`
 	ParentRequestID   *uuid.UUID             `json:"parentRequestId,omitempty"`
+	TokensUsed        *int64                 `json:"tokensUsed,omitempty"`
 	BudgetTokens      *int64                 `json:"budgetTokens,omitempty"`
 	BudgetDeadlineAt  *time.Time             `json:"budgetDeadlineAt,omitempty"`
 	Artifacts         json.RawMessage        `json:"artifacts,omitempty"`

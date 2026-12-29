@@ -941,6 +941,77 @@ func TestSubagentChildSettlementDeliveryAndCancellationCascade(t *testing.T) {
 	}
 }
 
+func TestSubagentRequestListTraversesTree(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	base := server.URL
+	agentA := register(t, base, "integration", "call-tree-a").Agent.ID
+	agentB := register(t, base, "integration", "call-tree-b").Agent.ID
+	agentC := register(t, base, "integration", "call-tree-c").Agent.ID
+	activateSubagentAliases(t, base, agentA, "rev-a", map[string]uuid.UUID{"b": agentB})
+	activateSubagentAliases(t, base, agentB, "rev-b", map[string]uuid.UUID{"c": agentC})
+
+	root := createSubagentParent(t, ctx, db, conn, agentA, "call-tree", "tree", 800)
+	observePending(t, ctx, db, conn, root.ID, 800,
+		subagentPending("first", "b", "first"), subagentPending("second", "b", "second"))
+	child := loadSubagentWaitByPending(t, ctx, conn, root.ID, "first").ChildRequestID.UUID
+	sibling := loadSubagentWaitByPending(t, ctx, conn, root.ID, "second").ChildRequestID.UUID
+	admitSubagentChild(t, ctx, conn, child, 801)
+	observePending(t, ctx, db, conn, child, 801, subagentPending("nested", "c", "nested"))
+	grandchild := loadSubagentWaitByPending(t, ctx, conn, child, "nested").ChildRequestID.UUID
+	admitSubagentChild(t, ctx, conn, grandchild, 802)
+	if err := db.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: grandchild, Status: "completed",
+		Result: json.RawMessage(`{"status":"done","usage":[{"model":"m","inputTokens":7,"outputTokens":11}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_requests SET created_at=$1 WHERE id IN ($2, $3)`,
+		root.CreatedAt, child, sibling); err != nil {
+		t.Fatal(err)
+	}
+
+	type requestPage struct {
+		Items []struct {
+			ID              uuid.UUID `json:"id"`
+			ParentRequestID uuid.UUID `json:"parentRequestId"`
+			TokensUsed      int64     `json:"tokensUsed"`
+		} `json:"items"`
+		NextCursor *string `json:"nextCursor"`
+	}
+	list := func(token string, parent uuid.UUID, query string) requestPage {
+		t.Helper()
+		var page requestPage
+		call(t, base, "GET", "/v1/requests?parentRequestId="+parent.String()+query, token, nil, 200, &page)
+		return page
+	}
+	first, second := child, sibling
+	if first.String() < second.String() {
+		first, second = second, first
+	}
+	page := list(testAPIToken, root.ID, "&limit=1&agentId="+agentB.String()+"&aggregateId=tree")
+	if len(page.Items) != 1 || page.Items[0].ID != first || page.Items[0].ParentRequestID != root.ID || page.NextCursor == nil {
+		t.Fatalf("first child page: %+v", page)
+	}
+	page = list(testAPIToken, root.ID, "&limit=1&cursor="+*page.NextCursor)
+	if len(page.Items) != 1 || page.Items[0].ID != second || page.NextCursor != nil {
+		t.Fatalf("second child page: %+v", page)
+	}
+	page = list(testAPIToken, child, "&status=completed")
+	if len(page.Items) != 1 || page.Items[0].ID != grandchild || page.Items[0].ParentRequestID != child || page.Items[0].TokensUsed != 18 {
+		t.Fatalf("grandchild page after settlement: %+v", page)
+	}
+
+	call(t, base, "POST", "/admin/v1/tenants", adminToken, map[string]string{"id": "other"}, 201, nil)
+	var other struct{ Key string }
+	call(t, base, "POST", "/admin/v1/tenants/other/api-keys", adminToken, nil, 201, &other)
+	for _, page := range []requestPage{list(other.Key, root.ID, ""), list(testAPIToken, uuid.New(), ""), list(testAPIToken, grandchild, "")} {
+		if page.Items == nil || len(page.Items) != 0 || page.NextCursor != nil {
+			t.Fatalf("expected empty child list: %+v", page)
+		}
+	}
+}
+
 func TestSubagentAPIParentViewAndOutboxDispatch(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)

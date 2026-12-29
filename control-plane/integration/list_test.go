@@ -204,6 +204,8 @@ func TestRequestListPaginationFiltersAndValidation(t *testing.T) {
 		"/v1/requests?cursor=not-base64!",
 		"/v1/requests?cursor=e30",
 		"/v1/requests?agentId=not-a-uuid",
+		"/v1/requests?parentRequestId=not-a-uuid",
+		"/v1/requests?parentRequestId=",
 		"/v1/agents/not-a-uuid/requests",
 		agentPath + "?agentId=" + agentID.String(),
 	} {

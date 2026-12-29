@@ -27,12 +27,12 @@ import {
   REQUEST_POLL_INTERVAL_MS,
   createPollController,
   createRequestLoadGuard,
-  shouldPollRequest,
 } from '../lib/requestPolling';
 import { TokenRequired } from '../components/TokenRequired';
 import { StatusBadge } from '../components/StatusBadge';
 import { ToolCallsPanel } from '../components/ToolCallsPanel';
 import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
+import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
 import { Badge } from '../components/ui/badge';
@@ -105,7 +105,6 @@ export function RequestDetailPage() {
   const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
   const [pendingActionError, setPendingActionError] = useState('');
   const [pendingActionNotice, setPendingActionNotice] = useState('');
-  const [awaitingQueuedDelivery, setAwaitingQueuedDelivery] = useState(false);
   const pendingKeyRef = useRef<IdempotencyKeyState | null>(null);
   const loadGuardRef = useRef(createRequestLoadGuard());
   // Mark the active route id during render so an in-flight load for the
@@ -153,7 +152,6 @@ export function RequestDetailPage() {
     setPendingActionError('');
     setPendingActionNotice('');
     setSubmittingInputId(null);
-    setAwaitingQueuedDelivery(false);
     pendingKeyRef.current = null;
     const controller = new AbortController();
     void load(controller.signal);
@@ -185,12 +183,9 @@ export function RequestDetailPage() {
     return () => controller.abort();
   }, [requestId, requestStatus]);
 
+  const shouldPoll = requestStatus !== undefined && !isTerminalStatus(requestStatus);
   useEffect(() => {
-    if (request && isTerminalStatus(request.status)) setAwaitingQueuedDelivery(false);
-  }, [request?.status]);
-  const shouldPoll = shouldPollRequest(request, { awaitingQueuedDelivery });
-  useEffect(() => {
-    if (!shouldPoll) return;
+    if (!shouldPoll || loading) return;
     const controller = new AbortController();
     const poller = createPollController({
       intervalMs: REQUEST_POLL_INTERVAL_MS,
@@ -202,7 +197,7 @@ export function RequestDetailPage() {
       controller.abort();
       poller.stop();
     };
-  }, [shouldPoll, load]);
+  }, [shouldPoll, loading, load]);
 
   const onPendingInputAction = async (action: PendingInputAction) => {
     if (!request || submittingInputId) return;
@@ -219,7 +214,6 @@ export function RequestDetailPage() {
       });
       if (!loadGuardRef.current.isActive(actionRequestId)) return;
       pendingKeyRef.current = outcome.keyState;
-      if (outcome.queued) setAwaitingQueuedDelivery(true);
       if (!outcome.refreshed && outcome.response?.request) {
         setRequest(outcome.response.request);
       }
@@ -520,6 +514,8 @@ export function RequestDetailPage() {
           </CardContent>
         </Card>
       )}
+
+      {request?.id === id && <ChildRequestsPanel key={`${tenantId}:${id}`} request={request} />}
 
       {request && <CallbackDeliveriesPanel requestId={request.id} />}
 

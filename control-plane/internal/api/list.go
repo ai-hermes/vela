@@ -110,6 +110,14 @@ func (a API) listRequests(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if raw, present := c.GetQuery("parentRequestId"); present {
+		parentID, err := uuid.Parse(raw)
+		if err != nil {
+			invalidQuery(c)
+			return
+		}
+		filter.ParentRequestID = &parentID
+	}
 	if raw, present := c.GetQuery("agentId"); present {
 		agentID, err := uuid.Parse(raw)
 		if err != nil {
@@ -181,7 +189,14 @@ func (a API) respondRequestList(c *gin.Context, filter domain.RequestFilter, lim
 	}
 	items := make([]requestResponse, 0, len(requests))
 	for _, request := range requests {
-		items = append(items, presentRequest(request, false))
+		item := presentRequest(request, false)
+		if filter.ParentRequestID != nil {
+			tokens := max(request.ObservedTokens, domain.TokenUsage(request.Result))
+			if tokens > 0 {
+				item.TokensUsed = &tokens
+			}
+		}
+		items = append(items, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "nextCursor": nextCursor})
 }
