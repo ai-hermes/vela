@@ -57,6 +57,8 @@ class LangGraphConfig:
     artifact_max_bytes: int = DEFAULT_ARTIFACT_MAX_BYTES
     artifact_max_total_bytes: int = DEFAULT_ARTIFACT_MAX_TOTAL_BYTES
     artifact_retention_days: int = 7
+    tenant_id: str | None = None
+    agent_id: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -127,4 +129,6 @@ class LangGraphConfig:
             artifact_max_bytes=artifact_max_bytes,
             artifact_max_total_bytes=artifact_max_total_bytes,
             artifact_retention_days=int(raw_retention),
+            tenant_id=source.get("VELA_TENANT_ID"),
+            agent_id=source.get("VELA_AGENT_ID"),
         )

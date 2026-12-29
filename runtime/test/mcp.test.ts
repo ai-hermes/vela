@@ -519,9 +519,9 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     }
     if (req.method === "tools/call") {
       const key = (req.body.params as { _meta?: Record<string, string> })._meta?.[MCP_IDEMPOTENCY_META_KEY];
-      if (key === undefined) return { status: 400 };
-      if (!priorResults.has(key)) priorResults.set(key, `stored ${++effectCount}`);
-      return { body: { jsonrpc: "2.0", id: req.body.id, result: { content: [{ type: "text", text: priorResults.get(key) }] } } };
+      if (key !== undefined && !priorResults.has(key)) priorResults.set(key, `stored ${++effectCount}`);
+      const text = key === undefined ? `stored ${++effectCount}` : priorResults.get(key);
+      return { body: { jsonrpc: "2.0", id: req.body.id, result: { content: [{ type: "text", text }] } } };
     }
     return { status: 400, body: { jsonrpc: "2.0", id: req.body.id, error: { code: -32601, message: "unknown" } } };
   });
@@ -537,8 +537,8 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     assert.equal(extension.name, "vela.mcp");
     assert.equal(extension.tools?.length, 1);
 
-    const tool = withPiToolContext(extension).tools![0];
-    const invoke = (callId: string) => tool.execute(
+    const scope = { tenantId: "tenant-1", agentId: "agent-1", resolveAggregate: async () => "agg-7" };
+    const invoke = (callId: string, toolScope = scope) => withPiToolContext(extension, toolScope).tools![0]!.execute(
       { text: "hi" },
       {
         ...toolCallApi(42), callId,
@@ -557,10 +557,12 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     const separate = await invoke("c\0/2");
     assert.deepEqual((separate as { output?: unknown }).output, [{ type: "text", text: "stored 2" }]);
     assert.equal(effectCount, 2, "a separate call with the same arguments applies a separate effect");
-    assert.deepEqual(resolved, ["42", "42", "42"]);
+    const legacy = await invoke("c\0/1", { ...scope, agentId: "" });
+    assert.deepEqual((legacy as { output?: unknown }).output, [{ type: "text", text: "stored 3" }]);
+    assert.deepEqual(resolved, ["42", "42", "42", "42"]);
 
     const calls = fake.requests.filter((entry) => entry.method === "tools/call");
-    const key = "4efef9a009fb4b64f3e1d3b350696ebc3cac97e681dac8aa2597601d9e205e74";
+    const key = "41a55b9491bf2c05945bb10a043a48f7b70caf89a704b3582bb59b170754a931";
     for (const call of calls.slice(0, 2)) {
       assert.equal(header(call, "x-vela-aggregate"), "agg-7");
       assert.equal(header(call, "idempotency-key"), key);
@@ -569,6 +571,8 @@ test("MCP tools execute through the extension and become ordinary tools", async 
       });
     }
     assert.notEqual(header(calls[2], "idempotency-key"), key);
+    assert.equal(header(calls[3], "idempotency-key"), undefined);
+    assert.deepEqual(calls[3].body.params, { name: "remember", arguments: { text: "hi" } });
     assert.ok(fake.requests.filter((request) => request.method !== "tools/call").every((request) =>
       header(request, "idempotency-key") === undefined && !Object.hasOwn(request.body.params as object, "_meta")));
   } finally {

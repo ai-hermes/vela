@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -295,6 +295,8 @@ async function launch(harnessId: string, hold = "") {
     VELA_SCHEMA: schema,
     VELA_API_TOKEN: token,
     VELA_HARNESS_ID: harnessId,
+    VELA_TENANT_ID: "tenant-1",
+    VELA_AGENT_ID: "agent-1",
     VELA_HOST: "127.0.0.1",
     VELA_PORT: "0",
     VELA_LEASE_MS: "2000",
@@ -390,8 +392,9 @@ test("HTTP guards, concurrent duplicate admission, isolation, sleep/reopen prese
 for (const phase of ["model", "tool"]) {
   test(`SIGKILL during ${phase}: new process resumes without resubmit; request ID survives`, { timeout: 30000 }, async () => {
     const harnessId = `crash-${phase}`;
+    const request = { requestId: "crash-request", prompt: "restart", aggregateId: "team-crash" };
     const a = await launch(harnessId, phase);
-    const submitted = await a.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
+    const submitted = await a.api("/submissions", request, 202);
     const before = await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
     await a.api("/prepare-sleep", {}, 409);
     await terminate(a.child, "SIGKILL");
@@ -406,11 +409,14 @@ for (const phase of ["model", "tool"]) {
     try {
       assert.ok(b.ready.epoch > a.ready.epoch);
       assert.equal(answer(await done(b, submitted.submissionId)), "length=7");
-      const duplicate = await b.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
+      const duplicate = await b.api("/submissions", request, 202);
       assert.equal(duplicate.submissionId, submitted.submissionId);
       const after = b.events.find((event) => event.event === "tool-started");
       assert.ok(after);
-      assert.match(after.idempotencyKey, /^[0-9a-f]{64}$/);
+      const expected = createHash("sha256")
+        .update(JSON.stringify(["tenant-1", "agent-1", request.aggregateId, request.requestId, after.callId]))
+        .digest("hex");
+      assert.equal(after.idempotencyKey, expected);
       const history = await b.api(`/submissions/${submitted.submissionId}/tools`);
       assert.equal(history.tools[0].callId, after.callId);
       if (phase === "tool") {

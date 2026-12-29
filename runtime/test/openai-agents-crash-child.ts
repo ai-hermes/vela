@@ -57,7 +57,9 @@ async function main(): Promise<void> {
         : {}),
     });
     await adapter.open();
-    const { submissionId } = await adapter.submit(`req-${mode}`, `prompt-${mode}`, "default");
+    const { submissionId } = await adapter.submit(
+      `req-${mode}`, `prompt-${mode}`, process.env.VELA_CRASH_AGGREGATE ?? "default",
+    );
     await waitForPending(adapter, submissionId);
     if (mode === "waiting") {
       process.exit(9);

@@ -6,22 +6,40 @@ export interface ToolContext {
   readonly idempotencyKey: string;
 }
 
+export interface ToolRuntimeIdentity {
+  readonly tenantId?: string;
+  readonly agentId?: string;
+}
+
+interface ToolInvocation extends ToolRuntimeIdentity {
+  readonly aggregateId?: string;
+  readonly requestId?: string;
+  readonly callId?: string;
+}
+
 const toolContext = new AsyncLocalStorage<ToolContext | undefined>();
 
 export function currentToolContext(): ToolContext | undefined {
   return toolContext.getStore();
 }
 
+export function hasToolRuntimeIdentity(
+  identity: ToolRuntimeIdentity,
+): identity is Required<ToolRuntimeIdentity> {
+  return /[^ \t\n\r\v\f]/.test(identity.tenantId ?? "") &&
+    /[^ \t\n\r\v\f]/.test(identity.agentId ?? "");
+}
+
 export function withToolContext<T>(
-  requestId: string | undefined,
-  callId: string | undefined,
+  scope: ToolInvocation,
   execute: () => T,
 ): T {
-  const invocation = requestId && callId
+  const { tenantId, agentId, aggregateId, requestId, callId } = scope;
+  const invocation = hasToolRuntimeIdentity(scope) && requestId && callId
     ? {
         callId,
         idempotencyKey: createHash("sha256")
-          .update(JSON.stringify([requestId, callId]), "utf8")
+          .update(JSON.stringify([tenantId, agentId, aggregateId ?? null, requestId, callId]), "utf8")
           .digest("hex"),
       }
     : undefined;

@@ -304,7 +304,13 @@ def build_agent_graph(
             result = None
             try:
                 adapter._ensure_running(run)
-                with tool_context(run.request_id, provider_call_id):
+                with tool_context(
+                    tenant_id=config.tenant_id,
+                    agent_id=config.agent_id,
+                    aggregate_id=run.aggregate_id,
+                    request_id=run.request_id,
+                    call_id=provider_call_id,
+                ):
                     if name == "publish_artifact":
                         result = adapter._publish_artifact(run, call_id, arguments)
                     else:

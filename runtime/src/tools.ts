@@ -6,7 +6,7 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createBashTool, createEditTool, createReadTool, createWriteTool, type BashExecution, type ReadToolOptions } from "@earendil-works/pi-durable/tools";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
-import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
+import { withPiToolContext, type PiToolScope } from "./adapters/pi-durable/tool-context.js";
 import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
@@ -135,6 +135,7 @@ export interface ProductionRegistryOptions {
   durablePending?: boolean;
   /** Loaded MCP bridge (empty when `VELA_MCP_SERVERS` is unset). */
   mcp?: { extension: Extension; toolNames: string[] };
+  toolScope?: PiToolScope;
 }
 
 export async function createProductionRegistry(options: ProductionRegistryOptions = {}): Promise<Registry> {
@@ -149,7 +150,8 @@ export async function createProductionRegistry(options: ProductionRegistryOption
       message: error instanceof Error ? error.message : String(error),
     }));
   }
-  const install = (extension: Extension) => registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(extension)));
+  const install = (extension: Extension) =>
+    registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(extension), options.toolScope));
 
   install(hardenedCodingTools(images ? { images } : {}));
 

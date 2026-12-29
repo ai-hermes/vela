@@ -22,6 +22,7 @@ import { createMockModelServer, type MockModelServer } from "./openai-agents-moc
 const testDir = dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = join(testDir, "..");
 const TOKEN = "test-token-at-least-16-chars";
+const TOOL_IDENTITY_ENV = { VELA_TENANT_ID: "tenant-1", VELA_AGENT_ID: "agent-1" };
 
 function adapterOptions(
   mock: MockModelServer,
@@ -100,6 +101,7 @@ function spawnPendingChild(
   mock: MockModelServer,
   workspaceRoot: string,
   stateRoot: string,
+  aggregateId = "default",
 ): { child: ChildProcess; stderr: () => string } {
   let stderr = "";
   const child = spawn(
@@ -116,6 +118,8 @@ function spawnPendingChild(
         VELA_STATE_DIR: stateRoot,
         VELA_APPROVAL_TOOLS: "bash",
         VELA_CRASH_MODE: mode,
+        VELA_CRASH_AGGREGATE: aggregateId,
+        ...TOOL_IDENTITY_ENV,
       },
       stdio: ["ignore", "ignore", "pipe"],
     },
@@ -1311,13 +1315,15 @@ test("pending survives a real process restart; crash before/during resume recove
     const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-pending-restart-"));
     const stateRoot = await mkdtemp(join(tmpdir(), "vela-pending-st-"));
     try {
-      const { child, stderr } = spawnPendingChild("waiting", mock, workspaceRoot, stateRoot);
+      const aggregateId = "team-restart";
+      const { child, stderr } = spawnPendingChild("waiting", mock, workspaceRoot, stateRoot, aggregateId);
       const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
       assert.equal(code, 9, stderr());
-      const saved = await readCheckpoint(stateRoot, 1);
+      const saved = await readCheckpoint(stateRoot, 1, aggregateId);
       assert.equal(saved.pending[0].callId, "call_b");
       const invocations: ToolContext[] = [];
       const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot, {
+        env: TOOL_IDENTITY_ENV,
         now: () => {
           const invocation = currentToolContext();
           if (invocation) invocations.push(invocation);
@@ -1354,7 +1360,9 @@ test("pending survives a real process restart; crash before/during resume recove
         assert.equal(done.status, "done");
         assert.equal(done.answer, "waiting resumed");
         assert.equal((await adapter.toolCalls(1, 50)).tools[0]?.callId, saved.pending[0].callId);
-        const idempotencyKey = createHash("sha256").update('["req-waiting","call_b"]').digest("hex");
+        const idempotencyKey = createHash("sha256")
+          .update(JSON.stringify(["tenant-1", "agent-1", aggregateId, "req-waiting", "call_b"]))
+          .digest("hex");
         assert.ok(invocations.length > 0);
         for (const invocation of invocations) {
           assert.deepEqual(invocation, { callId: saved.pending[0].callId, idempotencyKey });

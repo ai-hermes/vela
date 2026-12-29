@@ -71,6 +71,7 @@ import {
 } from "./artifact-publish.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
+import type { ToolRuntimeIdentity } from "./tool-context.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -725,6 +726,7 @@ export class AgentRuntime {
     connection: PoolConfig;
     schema: string;
     harnessId: string;
+    toolIdentity?: ToolRuntimeIdentity;
     leaseDurationMs?: number;
     hold?: Hold;
     event?: EventSink;
@@ -760,13 +762,17 @@ export class AgentRuntime {
     if (this.dependencies) return this.dependencies;
     const approvalTools = this.options.approvalTools ?? [];
     const durablePending = this.options.durablePending === true;
+    const toolScope = {
+      ...this.options.toolIdentity,
+      resolveAggregate: (conversationId: number) => this.findAggregate(conversationId),
+    };
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
-        const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
+        const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}), toolScope);
         if (approvalTools.length > 0 || durablePending) {
           dependencies.registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(
             createPendingExtension({ approvalTools, durablePending }),
-          )));
+          ), toolScope));
         }
         return dependencies;
       }
@@ -781,7 +787,7 @@ export class AgentRuntime {
       const mcp = createMcpExtension(loaded, (conversationId) => this.resolveAggregate(conversationId));
       return {
         models,
-        registry: await createProductionRegistry({ approvalTools, durablePending, mcp }),
+        registry: await createProductionRegistry({ approvalTools, durablePending, mcp, toolScope }),
       };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
@@ -876,6 +882,14 @@ export class AgentRuntime {
    * instead of silently reading/writing the shared `default` aggregate.
    */
   async resolveAggregate(conversationId: number): Promise<string> {
+    const aggregateId = await this.findAggregate(conversationId);
+    if (aggregateId === undefined) {
+      throw new Error(`no submission aggregate mapping for conversation ${conversationId}`);
+    }
+    return aggregateId;
+  }
+
+  private async findAggregate(conversationId: number): Promise<string | undefined> {
     const cached = this.conversationAggregates.get(conversationId);
     if (cached !== undefined) return cached;
     if (this.rootConversationId !== undefined && conversationId === this.rootConversationId) {
@@ -890,7 +904,7 @@ export class AgentRuntime {
         return doc.aggregateId;
       }
     }
-    throw new Error(`no submission aggregate mapping for conversation ${conversationId}`);
+    return undefined;
   }
 
   submit(

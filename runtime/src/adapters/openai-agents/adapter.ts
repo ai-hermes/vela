@@ -598,6 +598,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | und
  */
 export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = {}): OpenAIHarnessAdapter {
   const env = options.env ?? process.env;
+  const toolIdentity = { tenantId: env.VELA_TENANT_ID, agentId: env.VELA_AGENT_ID };
   const now = options.now ?? (() => Date.now());
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   const pendingEnabled = resolveDurablePending(options.durablePending, env);
@@ -1019,9 +1020,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return tools.map((base) => ({
       ...base,
       invoke(context, input, details) {
-        return withToolContext(run.submission.requestId, details?.toolCall?.callId, () =>
-          base.invoke(context, input, details),
-        );
+        return withToolContext({
+          ...toolIdentity,
+          aggregateId: run.submission.aggregateId,
+          requestId: run.submission.requestId,
+          callId: details?.toolCall?.callId,
+        }, () => base.invoke(context, input, details));
       },
     }));
   }

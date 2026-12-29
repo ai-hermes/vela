@@ -484,6 +484,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         approvals: str = "",
         store=None,
         artifact_env=None,
+        identity_env=None,
     ):
         env = {
             "VELA_LLM_BASE_URL": self.mock.base_url,
@@ -495,6 +496,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             "VELA_APPROVAL_TOOLS": approvals,
         }
         env.update(artifact_env or {})
+        env.update(identity_env or {})
         config = LangGraphConfig.from_env(
             env
         )
@@ -723,7 +725,8 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             closed_adapter.close()
 
     def test_pending_survives_restart_and_resumes(self) -> None:
-        adapter = self.make_adapter(pending=True, approvals="bash")
+        identity_env = {"VELA_TENANT_ID": "tenant-1", "VELA_AGENT_ID": "agent-1"}
+        adapter = self.make_adapter(pending=True, approvals="bash", identity_env=identity_env)
         self.mock.set_script(
             [
                 {"toolCalls": [{"id": "call_restart", "name": "bash", "arguments": {"command": "printf restart-ok"}}]},
@@ -734,13 +737,17 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                 },
             ]
         )
-        admission = adapter.submit(SubmitRequest(requestId="restart-1", prompt="sleep pending"))
+        admission = adapter.submit(
+            SubmitRequest(requestId="restart-1", prompt="sleep pending", aggregateId="team-restart")
+        )
         pending_record = wait_pending(adapter, admission.submissionId)
         before = pending_record.pendingInputs
         adapter.prepare_sleep()
         adapter.close()
 
-        reopened = self.make_adapter(pending=True, approvals="bash", store=FileStateStore(self.state_dir))
+        reopened = self.make_adapter(
+            pending=True, approvals="bash", store=FileStateStore(self.state_dir), identity_env=identity_env
+        )
         invocations = []
 
         def capture_context(*args, **kwargs):
@@ -770,7 +777,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             tools = reopened.tool_calls(admission.submissionId, 50).tools
             self.assertEqual(tools[0]["callId"], before[0]["callId"])
             self.assertEqual(invocations, [
-                ToolContext("call_restart", "da0695f90de0a17e74b6216e259265b69545ac1ef45b5e784b984e07b986d940"),
+                ToolContext("call_restart", "70de030b27718e05e7da25ac1351b5a3c07be9bd9b8bd98d0fe6bed235169f38"),
             ])
             self.assertEqual(tools[0]["status"], "done")
             self.assertIn("restart-ok", tools[0]["output"][0]["text"])
@@ -780,14 +787,19 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             reopened.close()
 
     def test_tool_context_uses_the_same_key_encoding_as_node(self) -> None:
-        with tool_context("请求\0🙂", "c\0/1"):
-            self.assertEqual(
-                current_tool_context(),
-                ToolContext("c\0/1", "4efef9a009fb4b64f3e1d3b350696ebc3cac97e681dac8aa2597601d9e205e74"),
-            )
-            with tool_context("request", None):
+        fixture = Path(__file__).resolve().parents[3] / "runtime/test/fixtures/tool-idempotency-keys.json"
+        fields = ("tenant_id", "agent_id", "aggregate_id", "request_id", "call_id")
+        for name, values, expected in json.loads(fixture.read_text(encoding="utf-8")):
+            with self.subTest(name=name), tool_context(**dict(zip(fields, values))):
+                invocation = current_tool_context()
+                self.assertEqual(invocation, ToolContext(values[-1], expected) if expected else None)
+        scope = dict(zip(fields, ("tenant-1", "agent-1", "agg-7", "request", "call")))
+        with tool_context(**scope):
+            invocation = current_tool_context()
+            self.assertIsNotNone(invocation)
+            with tool_context(**{**scope, "agent_id": None}):
                 self.assertIsNone(current_tool_context())
-            self.assertIsNotNone(current_tool_context())
+            self.assertEqual(current_tool_context(), invocation)
         self.assertIsNone(current_tool_context())
 
     def test_cancel_running_and_shutdown_semantics(self) -> None:

@@ -25,11 +25,24 @@ def current_tool_context() -> ToolContext | None:
 
 
 @contextmanager
-def tool_context(request_id: str | None, call_id: str | None) -> Iterator[None]:
+def tool_context(
+    *,
+    tenant_id: str | None,
+    agent_id: str | None,
+    aggregate_id: str | None,
+    request_id: str | None,
+    call_id: str | None,
+) -> Iterator[None]:
     invocation = None
-    if request_id and call_id:
+    if (
+        tenant_id and tenant_id.strip(" \t\n\r\v\f")
+        and agent_id and agent_id.strip(" \t\n\r\v\f")
+        and request_id and call_id
+    ):
         # Escape lone surrogates as JSON.stringify does.
-        payload = json_dumps_compact([request_id, call_id]).encode("utf-8", "backslashreplace")
+        payload = json_dumps_compact(
+            [tenant_id, agent_id, aggregate_id, request_id, call_id]
+        ).encode("utf-8", "backslashreplace")
         invocation = ToolContext(call_id, hashlib.sha256(payload).hexdigest())
     token = _tool_context.set(invocation)
     try:

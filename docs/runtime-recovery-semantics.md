@@ -134,24 +134,30 @@ original submission and counts mock model requests in its duplicate-admission ca
 `(parentRequestId, pendingInputId)` (v2 §11). Those scopes do not identify an arbitrary
 tool's external operation.
 
-The tool execution context exposes an idempotency key when both the durable request ID
-and a non-empty tool call ID are available. It is the lowercase hex SHA-256 of the UTF-8
-JSON array `[requestId, toolCallId]` serialized without spaces. Read it through
+The tool execution context exposes an idempotency key scoped to the runtime's tenant and
+agent (v2 §11). Set `VELA_TENANT_ID` and `VELA_AGENT_ID` in the runtime environment to the
+tenant and agent IDs of its binding. Use the same IDs across restarts and for dedicated
+Actors of the same agent. The runtime takes these values from operator configuration.
+The key is the lowercase hex SHA-256 of the compact UTF-8 JSON array
+`[tenantId, agentId, aggregateId, requestId, toolCallId]`. An unavailable aggregate is
+encoded as `null`. The known default aggregate is encoded as `"default"`. Read it through
 [`currentToolContext()`](../runtime/src/tool-context.ts) in the Node runtime or
 [`current_tool_context()`](../sdk/python/vela_langgraph_adapter/tool_context.py) in LangGraph.
-Pi uses the first durable input of a harness run as its request ID, including when the run
-absorbs follow-ups. OpenAI Agents uses the submission and the SDK function call ID. LangGraph
-uses the submission and the ID from the graph's saved model message. Both adapters omit the key
-for calls without a provider ID, even if history shows a fallback call ID. A model request
-issued again can return a new ID for the same intended action. Distinct calls need distinct IDs
-within the same request for this scheme to distinguish them.
+Pi uses the request ID of the first durable input of a harness run and the conversation's
+durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
+call ID. LangGraph uses the stored submission and the ID from the graph's saved model
+message. Existing deployments without both configured IDs continue executing tools and
+omit the key. The same applies when the request or call ID is missing or a Pi metadata
+lookup throws. A fallback ID used for history does not supply a missing provider call
+ID. A model request issued again can return a new ID for the same intended action.
+Distinct calls need distinct IDs within the same request.
 
 The [Pi MCP bridge](../runtime/src/mcp.ts) sends the same key in
 `tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]` and the outbound HTTP
 `Idempotency-Key` header. Both copies survive the existing session-expiry retry. The
 [loopback MCP fixture](../runtime/test/mcp.test.ts) counts one effect for a repeated key, and
-a second effect for a distinct call with the same arguments. Scope downstream deduplication
-to the caller and aggregate, since Pi request IDs are conversation-scoped. The other two
+a second effect for a distinct call with the same arguments. With no key available, the
+bridge omits both fields and still applies its aggregate routing checks. The other two
 adapters ship local tools and have no MCP or managed tool HTTP transport. Arbitrary HTTP
 inside a shell command does not receive a key automatically. The runtime advertises no new
 capability for tool replay or downstream deduplication.
