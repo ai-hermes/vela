@@ -1779,6 +1779,57 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/emergency-recovery:
+    post:
+      tags: [admin]
+      summary: Retry or force-reset an emergency-stopped dedicated aggregate
+      description: |
+        Recovers a binding stuck in `emergency_failed`, or force-resets an
+        expired `emergency_stopping` lease without waiting for `DeleteActor`.
+        Admin token or admin cookie required; cookie sessions must send
+        `X-CSRF-Token`. `retry` is accepted only for `emergency_failed` and
+        returns the binding to `emergency_stopping` with reset failure
+        counters. `force_reset` rotates generation, clears the active binding,
+        settles old-binding requests as `aggregate_reset`, and sets `retired`;
+        a live `emergency_stopping` lease returns `409`. Existing
+        `retire`/`reset` actions keep their `409` semantics for emergency
+        fenced states. Retry is audited as `aggregate.emergency_stop`; force
+        reset is audited as `aggregate.reset` with `forced:true`.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/AggregateIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmergencyRecoveryRequest'
+      responses:
+        '200':
+          description: Emergency recovery applied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmergencyRecoveryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /admin/v1/tenants/{tenantId}/agents/{agentId}/aggregate-bindings/{aggregateId}/suspend:
     post:
       tags: [admin]
@@ -4223,7 +4274,7 @@ components:
           type: string
         state:
           type: string
-          enum: [provisioning, active, suspended, deleting, failed, retired]
+          enum: [provisioning, active, suspending, suspended, deleting, emergency_stopping, emergency_failed, failed, retired]
         actorName:
           type: string
         actorUid:
@@ -4292,9 +4343,48 @@ components:
           type: string
         state:
           type: string
-          enum: [provisioning, active, suspended, deleting, failed, retired]
+          enum: [provisioning, active, suspending, suspended, deleting, emergency_stopping, emergency_failed, failed, retired]
         generation:
           type: integer
+    EmergencyRecoveryRequest:
+      type: object
+      additionalProperties: false
+      required: [action, reason]
+      properties:
+        action:
+          type: string
+          enum: [retry, force_reset]
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 200
+    EmergencyRecovery:
+      type: object
+      required: [action, changed, affectedRequests, previousGeneration, generation]
+      properties:
+        action:
+          type: string
+          enum: [retry, force_reset]
+        changed:
+          type: boolean
+        affectedRequests:
+          type: integer
+          format: int64
+          minimum: 0
+        previousGeneration:
+          type: integer
+          minimum: 1
+        generation:
+          type: integer
+          minimum: 1
+    EmergencyRecoveryResponse:
+      type: object
+      required: [aggregateBinding, emergencyRecovery]
+      properties:
+        aggregateBinding:
+          $ref: '#/components/schemas/AggregateBinding'
+        emergencyRecovery:
+          $ref: '#/components/schemas/EmergencyRecovery'
     TenantLoginRequest:
       type: object
       required: [apiKey]

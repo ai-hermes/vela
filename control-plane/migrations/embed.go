@@ -47,6 +47,7 @@ var FileNames = []string{
 	"032_outbox_stream_entry.sql",
 	"033_emergency_kill_switch.sql",
 	"034_emergency_stop_claim.sql",
+	"035_emergency_stop_recovery.sql",
 }
 
-const Version = 34
+const Version = 35

@@ -7,9 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -400,6 +403,309 @@ func TestEmergencyStopReclaimsExpiredLeaseAfterClear(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	var logs bytes.Buffer
+	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	agent := env.registerDedicated(t, "emergency-failure-threshold")
+	admitted := admitEmergencyRun(t, env, agent, "emergency-threshold-request")
+	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	env.ate.setDeleteErr(errors.New("substrate unavailable"))
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "failure drill"}, 200, nil)
+
+	failedBefore := emergencyStopMetric(t, env.server.URL, "failed")
+	env.provisioner.OperationTimeout = 20 * time.Millisecond
+	stops := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Grace: 0, Interval: time.Millisecond,
+		Batch: 10, MaxFailures: 3, FailureTimeout: time.Hour,
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		eventually(t, 5*time.Second, func() bool {
+			if err := stops.Once(env.ctx); err != nil {
+				t.Fatal(err)
+			}
+			return env.ate.deleteCount() >= attempt
+		})
+	}
+	failedAfter := emergencyStopMetric(t, env.server.URL, "failed")
+	if failedAfter-failedBefore != 1 {
+		t.Fatalf("failed emergency stop metric delta = %v, want 1", failedAfter-failedBefore)
+	}
+
+	record := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if record.State != "emergency_failed" || record.LeaseOwner != nil || record.LeaseExpiresAt != nil ||
+		record.Generation != old.Generation || record.ActiveBindingID == nil ||
+		*record.ActiveBindingID != *old.ActiveBindingID || record.LastError == nil ||
+		!strings.Contains(*record.LastError, "substrate unavailable") || env.ate.deleteCount() != 3 {
+		t.Fatalf("failed binding = %+v, delete calls = %d", record, env.ate.deleteCount())
+	}
+	env.provisioner.OperationTimeout = 5 * time.Second
+	submitPath := "/v1/agents/" + agent.Agent.ID.String() + "/requests"
+	call(t, env.server.URL, "POST", submitPath, testAPIToken, map[string]string{
+		"requestId": "fenced-after-threshold", "prompt": "blocked", "aggregateId": "emergency",
+	}, 503, nil)
+	aggregatePath := "/admin/v1/tenants/integration/agents/" + agent.Agent.ID.String() +
+		"/aggregate-bindings/emergency"
+	call(t, env.server.URL, "POST", aggregatePath+"/retire", adminToken, nil, 409, nil)
+	call(t, env.server.URL, "POST", aggregatePath+"/reset", adminToken, nil, 409, nil)
+
+	env.ate.setDeleteErr(nil)
+	logs.Reset()
+	successBefore := emergencyStopMetric(t, env.server.URL, "success")
+	var recovered emergencyRecoveryResponse
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "retry", "reason": "substrate recovered"}, 200, &recovered)
+	if recovered.AggregateBinding.State != "emergency_stopping" ||
+		recovered.AggregateBinding.Generation != old.Generation ||
+		recovered.AggregateBinding.BindingID == nil ||
+		*recovered.AggregateBinding.BindingID != *old.ActiveBindingID ||
+		recovered.EmergencyRecovery.Action != "retry" || !recovered.EmergencyRecovery.Changed ||
+		recovered.EmergencyRecovery.AffectedRequests != 0 ||
+		recovered.EmergencyRecovery.PreviousGeneration != old.Generation ||
+		recovered.EmergencyRecovery.Generation != old.Generation {
+		t.Fatalf("retry response = %+v", recovered)
+	}
+	for _, expected := range []string{
+		`"audit_event":"aggregate.emergency_stop"`,
+		`"audit_result":"success"`,
+		`"action":"retry"`,
+		`"actor":"admin-token:`,
+		`"reason":"substrate recovered"`,
+	} {
+		if !bytes.Contains(logs.Bytes(), []byte(expected)) {
+			t.Fatalf("retry audit missing %s in %s", expected, logs.String())
+		}
+	}
+
+	if err := stops.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	successAfter := emergencyStopMetric(t, env.server.URL, "success")
+	if successAfter-successBefore != 1 {
+		t.Fatalf("successful emergency stop metric delta = %v, want 1", successAfter-successBefore)
+	}
+	settled := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if settled.State != "retired" || settled.Generation != old.Generation+1 ||
+		settled.ActiveBindingID != nil || settled.LeaseOwner != nil || env.ate.deleteCount() != 4 {
+		t.Fatalf("retry-settled binding = %+v, delete calls = %d", settled, env.ate.deleteCount())
+	}
+	current, err := env.db.GetRequestByID(env.ctx, admitted.ID)
+	if err != nil || current.Status != "failed" {
+		t.Fatalf("retry-settled request = %+v, err = %v", current, err)
+	}
+
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/resume",
+		adminToken, map[string]string{"reason": "failure drill complete"}, 200, nil)
+	env.createRequest(t, agent, "emergency-after-retry", "emergency")
+	fresh := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if fresh.State != "active" || fresh.Generation != old.Generation+1 ||
+		fresh.ActiveBindingID == nil || *fresh.ActiveBindingID == *old.ActiveBindingID ||
+		fresh.DesiredActorName == old.DesiredActorName {
+		t.Fatalf("fresh binding after retry = %+v", fresh)
+	}
+}
+
+func TestEmergencyStopFailureTimeoutTransitionsToRecoverableState(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "emergency-failure-timeout")
+	admitEmergencyRun(t, env, agent, "emergency-timeout-request")
+	env.ate.setDeleteErr(errors.New("substrate unavailable"))
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "timeout drill"}, 200, nil)
+
+	failedBefore := emergencyStopMetric(t, env.server.URL, "failed")
+	env.provisioner.OperationTimeout = 20 * time.Millisecond
+	stops := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Grace: 0, Interval: time.Millisecond,
+		Batch: 10, MaxFailures: 10, FailureTimeout: 40 * time.Millisecond,
+	}
+	if err := stops.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if first.State != "emergency_stopping" || env.ate.deleteCount() != 1 {
+		t.Fatalf("first failure = %+v, delete calls = %d", first, env.ate.deleteCount())
+	}
+	time.Sleep(60 * time.Millisecond)
+	eventually(t, 5*time.Second, func() bool {
+		if err := stops.Once(env.ctx); err != nil {
+			t.Fatal(err)
+		}
+		return env.ate.deleteCount() >= 2
+	})
+	failedAfter := emergencyStopMetric(t, env.server.URL, "failed")
+	if failedAfter-failedBefore != 1 {
+		t.Fatalf("failed emergency stop metric delta = %v, want 1", failedAfter-failedBefore)
+	}
+	record := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if record.State != "emergency_failed" || env.ate.deleteCount() != 2 {
+		t.Fatalf("timeout binding = %+v, delete calls = %d", record, env.ate.deleteCount())
+	}
+}
+
+func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	var logs bytes.Buffer
+	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	agent := env.registerDedicated(t, "emergency-force-reset")
+	admitted := admitEmergencyRun(t, env, agent, "emergency-force-admitted")
+	queued := env.createRequest(t, agent, "emergency-force-queued", "emergency")
+	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	oldBinding, err := env.db.GetBinding(env.ctx, *old.ActiveBindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.ate.setDeleteErr(errors.New("substrate unavailable"))
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "force reset drill"}, 200, nil)
+	stops := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Grace: 0, Interval: time.Millisecond,
+		Batch: 10, MaxFailures: 1, FailureTimeout: time.Hour,
+	}
+	if err := stops.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if record := env.aggregateRecord(t, agent.Agent.ID, "emergency"); record.State != "emergency_failed" {
+		t.Fatalf("binding before force reset = %+v", record)
+	}
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/resume",
+		adminToken, map[string]string{"reason": "force reset drill"}, 200, nil)
+	submitPath := "/v1/agents/" + agent.Agent.ID.String() + "/requests"
+	call(t, env.server.URL, "POST", submitPath, testAPIToken, map[string]string{
+		"requestId": "blocked-before-force-reset", "prompt": "blocked", "aggregateId": "emergency",
+	}, 503, nil)
+
+	logs.Reset()
+	aggregatePath := "/admin/v1/tenants/integration/agents/" + agent.Agent.ID.String() +
+		"/aggregate-bindings/emergency"
+	var recovered emergencyRecoveryResponse
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "force_reset", "reason": "force recover"}, 200, &recovered)
+	if recovered.AggregateBinding.State != "retired" ||
+		recovered.AggregateBinding.Generation != old.Generation+1 ||
+		recovered.AggregateBinding.BindingID != nil ||
+		recovered.AggregateBinding.ActorName == old.DesiredActorName ||
+		recovered.EmergencyRecovery.Action != "force_reset" ||
+		!recovered.EmergencyRecovery.Changed ||
+		recovered.EmergencyRecovery.AffectedRequests != 2 ||
+		recovered.EmergencyRecovery.PreviousGeneration != old.Generation ||
+		recovered.EmergencyRecovery.Generation != old.Generation+1 {
+		t.Fatalf("force reset response = %+v", recovered)
+	}
+	for _, expected := range []string{
+		`"audit_event":"aggregate.reset"`,
+		`"audit_result":"success"`,
+		`"forced":true`,
+		`"actor":"admin-token:`,
+		`"reason":"force recover"`,
+		`"affected_requests":2`,
+		`"previous_actor_name":"` + oldBinding.ActorName + `"`,
+	} {
+		if !bytes.Contains(logs.Bytes(), []byte(expected)) {
+			t.Fatalf("force reset audit missing %s in %s", expected, logs.String())
+		}
+	}
+	if uid, _, found := env.ate.actorState(oldBinding.ActorName); !found || uid != oldBinding.ActorUID {
+		t.Fatalf("force reset touched old Actor %s: uid=%q found=%t", oldBinding.ActorName, uid, found)
+	}
+	if env.ate.deleteCount() != 1 {
+		t.Fatalf("force reset delete calls = %d, want only the failed emergency attempt", env.ate.deleteCount())
+	}
+	for _, id := range []uuid.UUID{admitted.ID, queued.ID} {
+		current, err := env.db.GetRequestByID(env.ctx, id)
+		var failure struct {
+			Reason string `json:"reason"`
+		}
+		if err == nil {
+			err = json.Unmarshal(current.Result, &failure)
+		}
+		if err != nil || current.Status != "failed" || current.LastError == nil ||
+			*current.LastError != "aggregate reset" || failure.Reason != "aggregate_reset" {
+			t.Fatalf("force-reset request %s = %+v, err = %v", id, current, err)
+		}
+	}
+
+	env.createRequest(t, agent, "emergency-after-force-reset", "emergency")
+	fresh := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	if fresh.State != "active" || fresh.Generation != old.Generation+1 ||
+		fresh.ActiveBindingID == nil || *fresh.ActiveBindingID == *old.ActiveBindingID ||
+		fresh.DesiredActorName == old.DesiredActorName {
+		t.Fatalf("fresh binding after force reset = %+v", fresh)
+	}
+	if _, _, found := env.ate.actorState(fresh.DesiredActorName); !found {
+		t.Fatalf("new generation Actor %s was not provisioned", fresh.DesiredActorName)
+	}
+}
+
+func TestEmergencyForceResetRequiresExpiredLease(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "emergency-expired-lease")
+	admitEmergencyRun(t, env, agent, "emergency-expired-lease-request")
+	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "lease drill"}, 200, nil)
+	if claim, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute); err != nil || claim == nil {
+		t.Fatalf("claim emergency stop = %+v, err = %v", claim, err)
+	}
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/resume",
+		adminToken, map[string]string{"reason": "lease drill"}, 200, nil)
+
+	aggregatePath := "/admin/v1/tenants/integration/agents/" + agent.Agent.ID.String() +
+		"/aggregate-bindings/emergency"
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "retry", "reason": "not failed yet"}, 409, nil)
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "force_reset", "reason": "live lease"}, 409, nil)
+	env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
+		WHERE active_binding_id = $1`, old.ActiveBindingID)
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "force_reset", "reason": "expired lease"}, 200, nil)
+	if record := env.aggregateRecord(t, agent.Agent.ID, "emergency"); record.State != "retired" ||
+		record.Generation != old.Generation+1 || env.ate.deleteCount() != 0 {
+		t.Fatalf("expired-lease force reset = %+v, delete calls = %d", record, env.ate.deleteCount())
+	}
+	env.createRequest(t, agent, "emergency-after-expired-lease", "emergency")
+}
+
+type emergencyRecoveryResponse struct {
+	AggregateBinding  domain.AggregateBinding     `json:"aggregateBinding"`
+	EmergencyRecovery provision.EmergencyRecovery `json:"emergencyRecovery"`
+}
+
+func emergencyStopMetric(t *testing.T, baseURL, outcome string) float64 {
+	t.Helper()
+	res, err := http.Get(baseURL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d", res.StatusCode)
+	}
+	prefix := `vela_emergency_stop_total{outcome="` + outcome + `"}`
+	for _, line := range strings.Split(string(body), "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			t.Fatalf("malformed metric line %q", line)
+		}
+		value, err := strconv.ParseFloat(fields[1], 64)
+		if err != nil {
+			t.Fatalf("parse metric %q: %v", line, err)
+		}
+		return value
+	}
+	t.Fatalf("metric %s not found in /metrics", prefix)
+	return 0
 }
 
 func admitEmergencyRun(t *testing.T, env *phase2Env, agent domain.RegisteredAgent, key string) domain.Request {

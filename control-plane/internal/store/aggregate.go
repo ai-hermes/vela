@@ -225,7 +225,7 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 		return domain.AggregateClaim{Outcome: domain.AggregateClaimWait, BindingID: row.ActiveBindingID.UUID, Record: record}, nil
 	case "deleting":
 		return domain.AggregateClaim{}, errors.New("aggregate binding is being deleted")
-	case "emergency_stopping":
+	case "emergency_stopping", "emergency_failed":
 		return domain.AggregateClaim{}, domain.ErrAggregateStateChanged
 	default:
 		return domain.AggregateClaim{}, fmt.Errorf("aggregate binding has unknown state %q", row.State)
@@ -623,7 +623,7 @@ func (s *Store) RetireAggregateBinding(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" {
+	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	if row.State == "retired" {
@@ -669,10 +669,10 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" {
+	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
-	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, q, row, "aggregate_reset", "aggregate reset")
+	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "aggregate_reset", "aggregate reset")
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
@@ -683,7 +683,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	return updated, nil
 }
 
-func (s *Store) resetAggregateBindingTx(ctx context.Context, q *db.Queries, row db.VelaAggregateBinding, reason, message string) (domain.AggregateBindingRecord, int64, int64, error) {
+func (s *Store) resetAggregateBindingTx(ctx context.Context, tx pgx.Tx, q *db.Queries, row db.VelaAggregateBinding, reason, message string) (domain.AggregateBindingRecord, int64, int64, error) {
 	agentBinding, err := q.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: row.TenantID, AgentID: row.AgentID})
 	if err != nil {
 		return domain.AggregateBindingRecord{}, 0, 0, fmt.Errorf("load agent binding for reset: %w", err)
@@ -701,7 +701,16 @@ func (s *Store) resetAggregateBindingTx(ctx context.Context, q *db.Queries, row 
 	updated, err := q.ResetAggregateBinding(ctx, db.ResetAggregateBindingParams{
 		TenantID: row.TenantID, AgentID: row.AgentID, AggregateID: row.AggregateID, DesiredActorName: newName,
 	})
-	return aggregateBindingRecordFromDB(updated), settled, quotaCharged, err
+	if err != nil {
+		return domain.AggregateBindingRecord{}, 0, 0, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE vela.aggregate_bindings
+		SET emergency_stop_failures = 0, emergency_stop_first_failed_at = NULL
+		WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3`,
+		row.TenantID, row.AgentID, row.AggregateID); err != nil {
+		return domain.AggregateBindingRecord{}, 0, 0, fmt.Errorf("clear emergency stop failure metadata: %w", err)
+	}
+	return aggregateBindingRecordFromDB(updated), settled, quotaCharged, nil
 }
 
 // MarkAggregateBindingLost marks an active/suspended aggregate failed after

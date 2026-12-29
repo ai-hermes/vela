@@ -566,7 +566,7 @@ func (p *Provisioner) waitForClaim(ctx context.Context, tenantID string, agentID
 		case "suspending":
 			// A suspend fence is in flight; wait for it to settle to active or
 			// suspended, or for its lease to be reclaimed.
-		case "failed", "retired", "deleting", "emergency_stopping":
+		case "failed", "retired", "deleting", "emergency_stopping", "emergency_failed":
 			detail := ""
 			if record.LastError != nil {
 				detail = *record.LastError
@@ -938,7 +938,7 @@ func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBinding{}, err
 	}
-	if record.State == "emergency_stopping" {
+	if record.State == "emergency_stopping" || record.State == "emergency_failed" {
 		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	actorName := record.DesiredActorName
@@ -1005,7 +1005,7 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 	if err != nil {
 		return domain.AggregateBinding{}, err
 	}
-	if record.State == "emergency_stopping" {
+	if record.State == "emergency_stopping" || record.State == "emergency_failed" {
 		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	previousName := record.DesiredActorName
