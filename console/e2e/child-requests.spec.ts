@@ -10,7 +10,7 @@ function request(id: string, status: RequestStatus = 'completed'): Request {
   };
 }
 
-async function mockTree(page: Page, list: (parent: string | null, cursor: string | null) => RequestListResponse) {
+async function mockTree(page: Page, list: (parent: string | null, cursor: string | null) => RequestListResponse | null) {
   await page.route('**/api/auth/session', (route) => route.fulfill({ json: {
     tenant: { tenantId: 'tenant-a', csrfToken: 'test', expiresAt: '2099-01-01T00:00:00Z' },
     admin: null,
@@ -24,7 +24,8 @@ async function mockTree(page: Page, list: (parent: string | null, cursor: string
   await page.route('**/api/v1/requests?*', (route) => {
     const query = new URL(route.request().url()).searchParams;
     expect(query.get('limit')).toBe('10');
-    return route.fulfill({ json: list(query.get('parentRequestId'), query.get('cursor')) });
+    const result = list(query.get('parentRequestId'), query.get('cursor'));
+    return result ? route.fulfill({ json: result }) : route.fulfill({ status: 503 });
   });
 }
 
@@ -35,6 +36,33 @@ test('shows the empty child request state', async ({ page }) => {
   });
   await page.goto('/requests/root');
   await expect(page.getByText('暂无子请求')).toBeVisible();
+});
+
+test('running child elapsed time keeps ticking through a failed poll', async ({ page }) => {
+  const start = Date.parse(request('child').createdAt);
+  await page.clock.install({ time: start - 5000 });
+  await page.clock.pauseAt(start);
+  let loads = 0;
+  let fail = false;
+  await mockTree(page, () => {
+    loads += 1;
+    return fail ? null : { items: [request('child', 'admitted')], nextCursor: null };
+  });
+  await page.goto('/requests/root');
+  const row = page.getByRole('link', { name: '分析 Agent' }).locator('..');
+  await expect(row).toContainText('耗时 0.0 秒');
+  const initialLoads = loads;
+  await page.clock.runFor(1000);
+  await expect(row).toContainText('耗时 1.0 秒');
+  expect(loads).toBe(initialLoads);
+
+  fail = true;
+  const failedPoll = page.waitForResponse((response) =>
+    response.url().includes('parentRequestId=root') && response.status() === 503,
+  );
+  await page.clock.runFor(2000);
+  await failedPoll;
+  await expect(row).toContainText('耗时 3.0 秒');
 });
 
 test('pages siblings, loads descendants on expansion, and polls a running child to failure', async ({ page }) => {

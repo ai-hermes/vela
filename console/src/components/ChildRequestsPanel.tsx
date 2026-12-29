@@ -62,8 +62,18 @@ function ChildPage({ parent, depth, agentNames, cursor, onPrevious, onNext }: Br
   const [page, setPage] = useState<RequestListResponse | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const [now, setNow] = useState(Date.now);
   const parentId = parent.id;
   const parentActive = !isTerminalStatus(parent.status);
+  const hasActiveChildren = page?.items.some((item) => !isTerminalStatus(item.status));
+
+  useEffect(() => {
+    if (!hasActiveChildren) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveChildren]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -112,7 +122,7 @@ function ChildPage({ parent, depth, agentNames, cursor, onPrevious, onNext }: Br
       ) : (
         <ul className="divide-y rounded-md border">
           {page.items.map((request) => (
-            <ChildRequest key={request.id} request={request} depth={depth} agentNames={agentNames} />
+            <ChildRequest key={request.id} request={request} depth={depth} agentNames={agentNames} now={now} />
           ))}
         </ul>
       )}
@@ -126,14 +136,15 @@ function ChildPage({ parent, depth, agentNames, cursor, onPrevious, onNext }: Br
   );
 }
 
-function ChildRequest({ request, depth, agentNames }: {
+function ChildRequest({ request, depth, agentNames, now }: {
   request: Request;
   depth: number;
   agentNames: ReadonlyMap<string, string>;
+  now: number;
 }) {
   const [expanded, setExpanded] = useState(false);
   const agent = agentNames.get(request.agentId) ?? request.agentId;
-  const endTime = isTerminalStatus(request.status) ? Date.parse(request.updatedAt) : Date.now();
+  const endTime = isTerminalStatus(request.status) ? Date.parse(request.updatedAt) : now;
   const seconds = Math.max(0, endTime - Date.parse(request.createdAt)) / 1000;
   return (
     <li className="p-2 sm:p-3">
