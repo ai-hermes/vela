@@ -1024,7 +1024,8 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
 | **Target down（监控抓取失败）** | 告警 `VelaTargetDown`；`up{job=~"vela-api|vela-workers"} == 0` | Prometheus 日志；Pod 状态/事件 | 检查 target pod 是否 Running/Ready、`/metrics` 是否可访问（`kubectl port-forward` 或 job 配置）；确认 `CONTROL_METRICS_ENABLED` 非 false、`CONTROL_METRICS_LISTEN_ADDR=0.0.0.0:9090`、容器端口 9090；确认 `control-plane.yaml` 的 9090 NetworkPolicy 已改为允许 `vela-monitoring`（apply 最新清单）；确认 Prometheus ClusterRole 可 list/watch pods、ServiceAccount 绑定正确；`vela-api`/`vela-workers` 都是 pod SD，检查 pod label 与 9090 容器端口（不是 Service 静态 target） |
 | **HTTP 5xx 比例高** | 告警 `VelaHTTP5xxRate`；`vela_http_requests_total{status=~"5.."}` / 总请求 | API 日志（JSON）、审计 `auth.denied`（401 不计入 5xx）；503 多来自 provisioning capacity/quota | 检查 control-plane-api Pod 状态、PostgreSQL/Redis 连接、`/readyz`；看 4xx/5xx 按 route 分布（Grafana/`/metrics`）；若集中在 provisioning，按 capacity/quota 处理；确认不是配置/迁移版本不匹配 |
 | **Suspend / Egress / Delete / Reset 失败** | `VelaAggregateSuspendFailed`、`VelaEgressUpdateFailed`、`VelaAggregateDeleteFailed`、`VelaAggregateResetFailed`；对应 `vela_aggregate_*_total{outcome="failed"}`（busy 是正常跳过，不告警） | `audit_event=aggregate.suspend` / `aggregate.egress_update` / `aggregate.delete` / `aggregate.reset`，`audit_result=success|busy|failed`，带 `error` 摘要 | `suspend/egress` 失败下轮 reconciler 会重试；`delete` 失败会保持 `deleting` 由下一 tick 补偿（查 ate-api 可达性与 `DeleteActor` 错误）；`reset` 失败检查 409（有 in-flight 请求）或 ate-api。确认 ate-api `PermissionDenied` 时检查 `vela-runtime` atespace 的 AccessPolicy 是否仍授予 control-plane Pod identity `editor` |
-| **Emergency stop 持续失败** | `vela_emergency_stop_total{outcome="failed"}`；建议告警 `increase(vela_emergency_stop_total{outcome="failed"}[10m]) > 0` | `aggregate.emergency_stop`（`audit_result=failure`，带 `binding_id`/`error`）；进入 `emergency_failed` 后由 admin 恢复时另见 `aggregate.emergency_stop` 或 `aggregate.reset` | 查看 admin aggregate binding 的 `state=emergency_failed` 与 `lastError`，确认 ate-api/Cluster profile 故障后，用 `emergency-recovery` 选择 `retry` 或 `force_reset`；不要手工改库 |
+| **Emergency stop 持续失败** | `vela_emergency_stop_total{outcome="failed"}`；建议告警 `increase(vela_emergency_stop_total{outcome="failed"}[10m]) > 0` | `aggregate.emergency_stop`（`audit_result=failure`，带 `binding_id`/`error`；进入 `emergency_failed` 时带 `state:"emergency_failed"`）；admin 恢复另见 `aggregate.emergency_stop`（`retry`）或 `aggregate.reset`（`forced:true`） | 查看 admin aggregate binding 的 `state=emergency_failed` 与 `lastError`，确认 ate-api/Cluster profile 故障后，用 `emergency-recovery` 选择 `retry` 或 `force_reset`；`force_reset` 会立即恢复准入并在后台继续清理旧 Actor，不要手工改库 |
+| **Emergency force-reset 旧 Actor 待清理** | `vela_emergency_orphan_actors > 0`；`vela_aggregate_reset_total{outcome="failed"}`；`force_reset` 成功/失败均计入该 reset counter | `aggregate.reset`（`forced:true`，带 `actor_uid`/`cluster_id`/`atespace`、`actor_stopped:false`、`orphan_tracked:true`）；后台重试为 `aggregate.emergency_stop`（`action:"orphan_cleanup"`，带 `binding_id`/`actor_uid`/`error`） | 先用 `emergency-recovery` 响应确认 `actorStopped:false`、`orphanTracked:true`，再检查 `vela_emergency_orphan_actors` 与上述审计定位字段；确认 worker 正在运行、Cluster profile 和 ate-api 可达，并用 `kubectl-ate ... get actor <name> -a <atespace>` 核对旧 UID 是否仍在。worker 会以租约和封顶退避持续按旧 UID 重试，确认旧 UID 消失后才移除清理记录；同名但 UID 不同的新 Actor 会保留。不要手工删除表行或直接改库 |
 | **TLS / Secure cookie / 网关 502/404** | `VelaHTTP5xxRate` 不适用；直接 curl/port-forward 验证 | gateway/console nginx 日志 | 检查 `vela-tls` Secret 存在且类型/keys 正确、gateway Pod Ready、gateway 能解析并连接 console（console Service 存在、label `app: console`、Service 80 → Pod 8080、console NetworkPolicy 允许 `app: gateway` 8080）；确认访问的是 HTTPS，`X-Forwarded-Proto: https` 到达 control-plane；证书过期用 §2.3 轮换；确认 console 的 `/api/` 代理正常 |
 | **监控端口被 NetworkPolicy 拦截 / 打开过宽** | 抓取失败 / 安全审计 | netpol YAML | 重新 apply `control-plane.yaml` 确认 `allow-api` 保留 8080 来自 0.0.0.0/0、9090 仅来自 `vela-monitoring`；workers 的 9090 仅来自 `vela-monitoring`；如需在 lab 之外访问 Prometheus UI 请用 port-forward 或限制 `allow-prometheus-ingress` 来源 |
 | **备份/恢复失败** | 脚本非 0 退出；`pg_restore` 报错 | 脚本输出 | 备份失败检查 postgres Pod/磁盘空间、`pg_dump` 权限与 pod 内工具；恢复演练失败检查 dump 是否完整（sha256/大小/`pg_restore --list`）、临时库是否残留并手工 `DROP DATABASE IF EXISTS "vela_restore_drill_..."`；`--live` 被拒绝时按提示先将 control-plane Deployments 缩到 0 并等待 Pod 退出；恢复后如需回滚，把保留的 `vela_pre_restore_*` 改名回 `vela`（确认无连接） |
@@ -1053,7 +1054,9 @@ Console 写操作走 cookie 会话并自动附带 `X-CSRF-Token`；只登录 adm
    如果 `DeleteActor` 持续失败，失败次数达到 `CONTROL_EMERGENCY_STOP_MAX_FAILURES`
    （默认 `5`）或从首次失败起经过 `CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT`
    （默认 `10m`），以先到者为准，绑定会从 `emergency_stopping` 转为
-   `emergency_failed`。两个配置项都必须是正数，非法配置会使 worker 启动失败。
+   `emergency_failed`。两个配置项由 `config.Load` 在启动时校验（包括 api-only 模式），
+   必须为正数，非法配置会使进程启动失败；合法值会注入 worker。进入
+   `emergency_failed` 的失败审计带 `state:"emergency_failed"`。
    `emergency_failed` 继续 fence 当前 generation，但停止自动重试，并递增
    `vela_emergency_stop_total{outcome="failed"}`；成功结算递增同指标的
    `outcome="success"`。建议为该失败计数配置
@@ -1082,13 +1085,35 @@ Content-Type: application/json
   让 worker 立即重新尝试按原 UID 删除。
 - 若需要立即解除准入阻塞，使用 `{"action":"force_reset","reason":"INC-123"}`。
   它允许从 `emergency_failed` 或租约已过期的 `emergency_stopping` 执行，不等待
-  `DeleteActor` 成功，而是在行锁内轮换 generation、清空 active binding、把旧 binding
-  上的未完成请求结算为 `aggregate_reset` 并置为 `retired`。之后首个新请求会创建
-  新一代 Actor；旧 Actor 可能仍留在 Substrate，但旧 generation 已无法再被路由。
-  `emergency_stopping` 租约仍有效时返回 `409`，避免接管正在执行的删除。
+  `DeleteActor` 成功，而是在同一事务内轮换 generation、清空 active binding、把旧 binding
+  上的未完成请求结算为 `aggregate_reset`、持久化待清理旧 Actor（binding、cluster、
+  atespace、name、UID）并置为 `retired`。响应中的 `actorStopped:false` 和
+  `orphanTracked:true` 表示旧 Actor **尚未确认停止**，但清理任务已持久化。之后首个
+  新请求会立即创建新一代 Actor；旧 Actor 可能仍留在 Substrate，但旧 generation 已无法
+  再被路由，worker 会继续在事务外以租约和封顶指数退避按旧 UID 调用
+  `DeleteActorWithUID`，直到确认旧 UID 不存在（删除成功/NotFound，或查询到同名新 UID）。
+  同名但 UID 不同的替换 Actor 不会被删除。`emergency_stopping` 租约仍有效时返回 `409`，
+  避免接管正在执行的删除；`force_reset` 成功和失败（含 409）都会递增
+  `vela_aggregate_reset_total{outcome}`。
 - `force_reset` 审计沿用 `aggregate.reset` 格式并带 `forced:true`、管理员 principal、
-  reason、前后 actor 名称、generation 和 `affected_requests`；`retry` 审计沿用
-  `aggregate.emergency_stop` 格式并带 `action:"retry"`。
+  reason、`actor_uid`、`cluster_id`、`atespace`、`actor_stopped`、`orphan_tracked`、
+  前后 actor 名称、generation 和 `affected_requests`；`retry` 审计沿用
+  `aggregate.emergency_stop` 格式并带 `action:"retry"`。后台清理尝试同样审计为
+  `aggregate.emergency_stop`，带 `action:"orphan_cleanup"`、`binding_id`、`actor_uid`、
+  `cluster_id`、`atespace`、`attempt` 和 `error`。
+
+验证 `force_reset` 清理状态：
+
+1. 检查恢复响应：`actorStopped` 应为 `false`，`orphanTracked` 应为 `true`。
+2. 检查 `aggregate.reset` 的 `forced:true` 审计，记录 `actor_uid`、`cluster_id` 和
+   `atespace`；随后观察 `aggregate.emergency_stop` 的 `orphan_cleanup` 审计是否持续失败或
+   转为成功。
+3. 检查 `vela_emergency_orphan_actors`：`force_reset` 后增加，worker 确认旧 UID 消失后
+   归零；长时间不归零时结合 `error`、`retry_after` 和 ate-api 状态排查。
+4. 在 Substrate 中用 `kubectl-ate ... get actor <actor_name> -a <atespace>` 核对目标 Actor：
+   旧 UID 应最终消失；若同名 Actor 已被不同 UID 替换，则该替换 Actor 应保留。
+5. 不通过手工 SQL 删除清理行或修改 binding；如 worker 持续失败，先恢复 Cluster profile、
+   ate-api 与 worker 健康状态，再等待持久化清理任务自动收敛。
 
 记录收敛耗时使用本次操作的 `suspendedAt` 与最后一个受影响请求的终态 `updatedAt` 相减。
 

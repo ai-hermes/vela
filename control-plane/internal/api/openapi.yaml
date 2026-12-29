@@ -1790,11 +1790,22 @@ paths:
         `X-CSRF-Token`. `retry` is accepted only for `emergency_failed` and
         returns the binding to `emergency_stopping` with reset failure
         counters. `force_reset` rotates generation, clears the active binding,
-        settles old-binding requests as `aggregate_reset`, and sets `retired`;
-        a live `emergency_stopping` lease returns `409`. Existing
-        `retire`/`reset` actions keep their `409` semantics for emergency
-        fenced states. Retry is audited as `aggregate.emergency_stop`; force
-        reset is audited as `aggregate.reset` with `forced:true`.
+        settles old-binding requests as `aggregate_reset`, sets `retired`, and
+        persists the old Actor for asynchronous UID-fenced deletion in the same
+        transaction; a live `emergency_stopping` lease returns `409`.
+        `force_reset` does not guarantee the old Actor has stopped yet:
+        `actorStopped` is `false` and `orphanTracked` is `true`. The worker
+        retries `DeleteActorWithUID` outside the transaction under a lease and
+        capped backoff, removes the persisted record only after the old UID is
+        confirmed gone, and preserves a same-name replacement with a different
+        UID. `vela_emergency_orphan_actors` reflects the persisted backlog and
+        force-reset success/failure is counted in
+        `vela_aggregate_reset_total{outcome}`. Existing `retire`/`reset`
+        actions keep their `409` semantics for emergency fenced states. Retry
+        is audited as `aggregate.emergency_stop`; force reset is audited as
+        `aggregate.reset` with `forced:true`, old Actor locator fields, and
+        `actor_stopped`/`orphan_tracked`. Orphan cleanup attempts are audited
+        as `aggregate.emergency_stop` with `action:"orphan_cleanup"`.
       security:
         - bearerAuth: []
         - adminCookieAuth: []
@@ -1887,8 +1898,9 @@ paths:
         the latest admin view. An already `active` aggregate is idempotent
         (`200`, no RPC). Returns `404` for an unknown or cross-tenant
         Agent/aggregate, `409` `{"error":"aggregate is not suspended"}` for
-        other states (`failed`, `retired`, `provisioning`, `deleting`), and
-        `503` when the Actor/ate-api resume fails. Audited as
+        other states (`failed`, `retired`, `provisioning`, `deleting`,
+        `suspending`, `emergency_stopping`, `emergency_failed`), and `503`
+        when the Actor/ate-api resume fails. Audited as
         `aggregate.resume` and counted in `vela_aggregate_resume_total{outcome}`.
       security:
         - bearerAuth: []
@@ -4360,13 +4372,17 @@ components:
           maxLength: 200
     EmergencyRecovery:
       type: object
-      required: [action, changed, affectedRequests, previousGeneration, generation]
+      required: [action, actorStopped, orphanTracked, affectedRequests, previousGeneration, generation]
       properties:
         action:
           type: string
           enum: [retry, force_reset]
-        changed:
+        actorStopped:
           type: boolean
+          description: True only when the old Actor UID was confirmed absent before returning.
+        orphanTracked:
+          type: boolean
+          description: True when force_reset persisted the old Actor for asynchronous cleanup.
         affectedRequests:
           type: integer
           format: int64

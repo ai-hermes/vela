@@ -106,7 +106,8 @@ func TestEmergencyRecoveryDispatchAndConflict(t *testing.T) {
 				BindingID: &bindingID, CreatedAt: now, UpdatedAt: now,
 			},
 			Recovery: provision.EmergencyRecovery{
-				Action: "retry", Changed: true, PreviousGeneration: 2, Generation: 2,
+				Action: "retry", ActorStopped: false, OrphanTracked: false,
+				PreviousGeneration: 2, Generation: 2,
 			},
 		},
 	}
@@ -144,7 +145,8 @@ func TestEmergencyRecoveryDispatchAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stub.action != "retry" || stub.reason != "substrate recovered" ||
-		output.EmergencyRecovery.Action != "retry" || !output.EmergencyRecovery.Changed ||
+		output.EmergencyRecovery.Action != "retry" || output.EmergencyRecovery.ActorStopped ||
+		output.EmergencyRecovery.OrphanTracked ||
 		output.AggregateBinding.State != "emergency_stopping" {
 		t.Fatalf("retry output = %+v, stub = %+v", output, stub)
 	}
@@ -172,6 +174,73 @@ func TestEmergencyRecoveryDispatchAndConflict(t *testing.T) {
 			defer response.Body.Close()
 			if response.StatusCode != http.StatusConflict {
 				t.Fatalf("%s status = %d, want 409", action, response.StatusCode)
+			}
+		})
+	}
+}
+
+func TestEmergencyRecoveryAuthAndCSRF(t *testing.T) {
+	agentID := uuid.New()
+	adminToken := strings.Repeat("a", 32)
+	path := "/admin/v1/tenants/integration/agents/" + agentID.String() +
+		"/aggregate-bindings/emergency/emergency-recovery"
+	sessions := callbackDeliverySessionStore{
+		tenantToken: "tenant-cookie",
+		tenant: domain.ConsoleSession{
+			ID: uuid.New(), CSRFToken: "tenant-csrf", Kind: "tenant", TenantID: "integration",
+		},
+		adminToken: "admin-cookie",
+		admin: domain.ConsoleSession{
+			ID: uuid.New(), CSRFToken: "admin-csrf", Kind: "admin",
+			CredentialHash: hashCredential(adminToken),
+		},
+	}
+	server := httptest.NewServer(API{
+		AdminToken:  adminToken,
+		Provisioner: &emergencyRecoveryProvisionerStub{},
+		Sessions:    sessions,
+	}.Router())
+	defer server.Close()
+
+	request := func(headers map[string]string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, server.URL+path,
+			strings.NewReader(`{"action":"retry","reason":"auth check"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		want    int
+	}{
+		"tenant key": {
+			headers: map[string]string{"Authorization": "Bearer tenant-key"},
+			want:    http.StatusUnauthorized,
+		},
+		"tenant session cookie": {
+			headers: map[string]string{"Cookie": tenantSessionCookie + "=tenant-cookie"},
+			want:    http.StatusUnauthorized,
+		},
+		"admin cookie without csrf": {
+			headers: map[string]string{"Cookie": adminSessionCookie + "=admin-cookie"},
+			want:    http.StatusForbidden,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := request(tc.headers); got != tc.want {
+				t.Fatalf("status = %d, want %d", got, tc.want)
 			}
 		})
 	}

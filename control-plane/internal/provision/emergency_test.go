@@ -6,8 +6,6 @@ import (
 )
 
 func TestEmergencyStopThresholds(t *testing.T) {
-	t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "")
-	t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "")
 	maxFailures, timeout, err := emergencyStopThresholds(0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -17,9 +15,7 @@ func TestEmergencyStopThresholds(t *testing.T) {
 			maxFailures, timeout, defaultEmergencyStopMaxFailures, defaultEmergencyStopFailureTimeout)
 	}
 
-	t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "7")
-	t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "3m")
-	maxFailures, timeout, err = emergencyStopThresholds(0, 0)
+	maxFailures, timeout, err = emergencyStopThresholds(7, 3*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,44 +24,37 @@ func TestEmergencyStopThresholds(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name string
-		set  func()
-		arg  func() (int, time.Duration)
+		name           string
+		maxFailures    int
+		failureTimeout time.Duration
 	}{
-		{
-			name: "zero max failures",
-			set:  func() { t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "0") },
-			arg:  func() (int, time.Duration) { return 0, time.Minute },
-		},
-		{
-			name: "invalid max failures",
-			set:  func() { t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "many") },
-			arg:  func() (int, time.Duration) { return 0, time.Minute },
-		},
-		{
-			name: "zero timeout",
-			set:  func() { t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "0s") },
-			arg:  func() (int, time.Duration) { return 3, 0 },
-		},
-		{
-			name: "invalid timeout",
-			set:  func() { t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "soon") },
-			arg:  func() (int, time.Duration) { return 3, 0 },
-		},
-		{
-			name: "negative explicit threshold",
-			set:  func() {},
-			arg:  func() (int, time.Duration) { return -1, time.Minute },
-		},
+		{name: "negative max failures", maxFailures: -1, failureTimeout: time.Minute},
+		{name: "negative timeout", maxFailures: 3, failureTimeout: -time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "7")
-			t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "3m")
-			test.set()
-			maxFailures, timeout := test.arg()
-			if _, _, err := emergencyStopThresholds(maxFailures, timeout); err == nil {
+			if _, _, err := emergencyStopThresholds(test.maxFailures, test.failureTimeout); err == nil {
 				t.Fatal("expected threshold validation error")
 			}
 		})
+	}
+}
+
+func TestEmergencyOrphanBackoffIsBounded(t *testing.T) {
+	for _, test := range []struct {
+		attempts int
+		want     time.Duration
+	}{
+		{attempts: 1, want: 10 * time.Millisecond},
+		{attempts: 2, want: 20 * time.Millisecond},
+		{attempts: 3, want: 40 * time.Millisecond},
+		{attempts: 4, want: 50 * time.Millisecond},
+		{attempts: 20, want: 50 * time.Millisecond},
+	} {
+		if got := emergencyOrphanBackoff(test.attempts, 10*time.Millisecond, 50*time.Millisecond); got != test.want {
+			t.Fatalf("backoff(%d) = %s, want %s", test.attempts, got, test.want)
+		}
+	}
+	if got := emergencyOrphanBackoff(2, 2*time.Second, time.Second); got != 2*time.Second {
+		t.Fatalf("backoff with max below base = %s, want base", got)
 	}
 }

@@ -368,6 +368,46 @@ func TestWaitWorkerConfigDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopConfigDefaultsOverridesAndValidation(t *testing.T) {
+	cfg := loadDefaults(t)
+	if cfg.EmergencyStopGrace != 30*time.Second ||
+		cfg.EmergencyStopMaxFailures != 5 ||
+		cfg.EmergencyStopFailureTimeout != 10*time.Minute {
+		t.Fatalf("emergency stop defaults = grace %v, failures %d, timeout %v",
+			cfg.EmergencyStopGrace, cfg.EmergencyStopMaxFailures, cfg.EmergencyStopFailureTimeout)
+	}
+
+	t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "7")
+	t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "3m")
+	cfg = loadDefaults(t)
+	if cfg.EmergencyStopMaxFailures != 7 || cfg.EmergencyStopFailureTimeout != 3*time.Minute {
+		t.Fatalf("emergency stop overrides = failures %d, timeout %v",
+			cfg.EmergencyStopMaxFailures, cfg.EmergencyStopFailureTimeout)
+	}
+
+	for _, invalid := range []struct {
+		name  string
+		value string
+	}{
+		{"CONTROL_EMERGENCY_STOP_MAX_FAILURES", "0"},
+		{"CONTROL_EMERGENCY_STOP_MAX_FAILURES", "-1"},
+		{"CONTROL_EMERGENCY_STOP_MAX_FAILURES", "many"},
+		{"CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "0s"},
+		{"CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "-1s"},
+		{"CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "soon"},
+	} {
+		t.Run(invalid.name+"="+invalid.value, func(t *testing.T) {
+			t.Setenv("CONTROL_MODE", "api")
+			t.Setenv("CONTROL_EMERGENCY_STOP_MAX_FAILURES", "5")
+			t.Setenv("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", "10m")
+			t.Setenv(invalid.name, invalid.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("invalid %s=%q accepted in api mode", invalid.name, invalid.value)
+			}
+		})
+	}
+}
+
 func TestSkillRegistryAllowlistAndCredentialsConfig(t *testing.T) {
 	t.Setenv("CONTROL_SKILL_REGISTRY_ALLOWLIST", "registry.example.com, http://127.0.0.1:5000 ,")
 	t.Setenv("CONTROL_SKILL_CREDENTIALS_FILE", "/tmp/credentials.json")

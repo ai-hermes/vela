@@ -250,6 +250,7 @@ func main() {
 			stops := &provision.EmergencyStops{
 				Store: db, Provisioner: provisioner, Grace: cfg.EmergencyStopGrace,
 				Interval: cfg.CancelInterval, Batch: cfg.CancelBatch,
+				MaxFailures: cfg.EmergencyStopMaxFailures, FailureTimeout: cfg.EmergencyStopFailureTimeout,
 			}
 			run("emergency-stops", stops.Run)
 		}

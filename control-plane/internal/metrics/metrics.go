@@ -68,6 +68,8 @@ type Metrics struct {
 	AggregateDeleteTotal       *prometheus.CounterVec
 	AggregateResetTotal        *prometheus.CounterVec
 	AggregateLostTotal         *prometheus.CounterVec
+	EmergencyStopTotal         *prometheus.CounterVec
+	EmergencyOrphanActors      prometheus.Gauge
 
 	SSEConnectionsActive prometheus.Gauge
 }
@@ -220,12 +222,20 @@ func New() *Metrics {
 		}, []string{"outcome"}),
 		AggregateResetTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_aggregate_reset_total",
-			Help: "Total manual dedicated aggregate reset outcomes.",
+			Help: "Total manual dedicated aggregate reset and emergency force-reset outcomes.",
 		}, []string{"outcome"}),
 		AggregateLostTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_aggregate_lost_total",
 			Help: "Total dedicated aggregate actor loss/drift detections by reason.",
 		}, []string{"reason"}),
+		EmergencyStopTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "vela_emergency_stop_total",
+			Help: "Total dedicated aggregate emergency stop outcomes.",
+		}, []string{"outcome"}),
+		EmergencyOrphanActors: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_emergency_orphan_actors",
+			Help: "Current number of force-reset dedicated Actors awaiting confirmed deletion.",
+		}),
 		SSEConnectionsActive: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "vela_sse_connections_active",
 			Help: "Current number of active SSE progress streams.",
@@ -270,6 +280,8 @@ func New() *Metrics {
 		m.AggregateDeleteTotal,
 		m.AggregateResetTotal,
 		m.AggregateLostTotal,
+		m.EmergencyStopTotal,
+		m.EmergencyOrphanActors,
 		m.SSEConnectionsActive,
 	)
 	m.initSeries()
@@ -344,6 +356,9 @@ func (m *Metrics) initSeries() {
 	}
 	for _, reason := range []string{"not_found", "uid_drift"} {
 		m.AggregateLostTotal.WithLabelValues(reason)
+	}
+	for _, outcome := range []string{"success", "failed"} {
+		m.EmergencyStopTotal.WithLabelValues(outcome)
 	}
 }
 
@@ -562,6 +577,17 @@ func IncAggregateReset(outcome string) {
 
 func IncAggregateLost(reason string) {
 	Default().AggregateLostTotal.WithLabelValues(normalizeOneOf(reason, "not_found", "uid_drift")).Inc()
+}
+
+func IncEmergencyStop(outcome string) {
+	Default().EmergencyStopTotal.WithLabelValues(normalizeOneOf(outcome, "success", "failed")).Inc()
+}
+
+func SetEmergencyOrphanActors(count int64) {
+	if count < 0 {
+		count = 0
+	}
+	Default().EmergencyOrphanActors.Set(float64(count))
 }
 
 func IncSSEConnectionsActive() { Default().SSEConnectionsActive.Inc() }

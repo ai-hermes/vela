@@ -85,9 +85,10 @@ scrape_configs:
 | `vela_provisioning_reclaimed_total` | counter | — | maintainer 回收过期 provisioning lease 的 aggregate 数量累计。 |
 | `vela_failed_retry_total` | counter | `outcome` | 失败 aggregate 自动重试结果：`success`、`failed`、`skipped`（保留值，当前实现主要产生 `success`/`failed`）。 |
 | `vela_aggregate_delete_total` | counter | `outcome` | 自动删除（`CONTROL_AGGREGATE_DELETE_AFTER`）结果：`success`（DeleteActor 成功）、`not_found`（DeleteActor 返回 NotFound 但按成功退休）、`failed`（DeleteActor/状态更新失败，保留 `deleting` 下轮补偿）。手动 retire 不计入本指标（仅审计 `aggregate.retire`）。 |
-| `vela_aggregate_reset_total` | counter | `outcome` | 手动 reset（`POST .../reset`）结果：`success`、`failed`。404/409 等前置校验拒绝不计入。 |
+| `vela_aggregate_reset_total` | counter | `outcome` | 手动 reset（`POST .../reset`）及 `emergency-recovery` 的 `force_reset` 结果：`success`、`failed`。普通 `reset` 的 404/409 前置校验拒绝不计入；`force_reset` 的失败（含 409 lease/state 冲突）计入 `failed`。 |
 | `vela_aggregate_lost_total` | counter | `reason` | identify 对账检测到 dedicated Actor 丢失或 UID 漂移并标记 failed 的次数：`not_found`、`uid_drift`。 |
 | `vela_emergency_stop_total` | counter | `outcome` | 紧急停止结果：`success`（按 UID 删除确认并完成旧 binding 结算）、`failed`（DeleteActor 持续失败达到次数或时间阈值，进入 `emergency_failed`）。 |
+| `vela_emergency_orphan_actors` | gauge | — | 当前等待确认删除的 `force_reset` 旧 Actor 数量，来源于 `vela.emergency_orphan_actors` 表的持久化行数；worker 每轮通过 `COUNT(*)` 刷新。`force_reset` 在同一事务中增加，确认旧 UID 已消失后删除。 |
 
 > 指标数值可通过 `curl -s http://127.0.0.1:8080/metrics | grep '^vela_'`（未配置独立 listener）或 `curl -s http://127.0.0.1:9090/metrics | grep '^vela_'`（配置 `CONTROL_METRICS_LISTEN_ADDR` 后 8080 返回 404）快速检查。
 
@@ -121,11 +122,14 @@ sum by (reason) (increase(vela_aggregate_lost_total[10m])) > 0
 # 自动删除失败（Aggregate 留在 deleting，等待 reconciler 补偿重试）
 sum(increase(vela_aggregate_delete_total{outcome="failed"}[10m])) > 0
 
-# 手动 reset 失败
-sum(increase(vela_aggregate_reset_total{outcome="failed"}[10m])) > 0
-
 # 紧急停止持续失败，aggregate 进入 emergency_failed
 sum(increase(vela_emergency_stop_total{outcome="failed"}[10m])) > 0
+
+# force_reset 后仍有旧 Actor 待确认删除（持续不归零需要告警）
+vela_emergency_orphan_actors > 0
+
+# 手动 reset / force_reset 失败
+sum(increase(vela_aggregate_reset_total{outcome="failed"}[10m])) > 0
 
 # dispatcher 失败按原因分解
 sum by (reason) (rate(vela_dispatch_failures_total[5m]))
@@ -195,9 +199,9 @@ sum(rate(vela_http_requests_total{status=~"5.."}[5m]))
 | `aggregate.actor_lost` | `Maintainer.ReconcileIdentity` 检测到 `GetActor` NotFound，aggregate 标记 failed 且旧 binding 未完成请求失败（reason `actor_lost`） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `reason`（`not_found`）, `error?` | `failure` |
 | `aggregate.uid_drift` | `Maintainer.ReconcileIdentity` 检测到 Actor UID 与绑定不符，aggregate 标记 failed 且旧 binding 未完成请求失败（reason `actor_uid_drift`） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `reason`（`uid_drift`）, `error?` | `failure` |
 | `aggregate.delete` | `Maintainer.DeleteIdle` 自动删除空闲 suspended aggregate 的 Actor | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `binding_id`, `outcome`（`success`/`not_found`/`failed`）, `error?` | `success` / `failure` |
-| `aggregate.emergency_stop` | 紧急停止 worker 删除/结算，以及 admin `emergency-recovery` 的 `retry` | `tenant_id`, `agent_id`, `aggregate_id`, `binding_id`, `affected_requests?`, `action?`, `actor?`, `reason?`, `error?` | `success` / `failure` |
+| `aggregate.emergency_stop` | 紧急停止 worker 删除/结算、`force_reset` orphan 后台清理，以及 admin `emergency-recovery` 的 `retry` | `tenant_id`, `agent_id`, `aggregate_id`, `binding_id`, `actor_name?`, `actor_uid?`, `cluster_id?`, `atespace?`, `affected_requests?`, `state?`, `action?`（`retry` / `orphan_cleanup`）, `attempt?`, `retry_after?`, `actor?`, `reason?`, `error?` | `success` / `failure` |
 | `aggregate.retire` | `POST .../aggregate-bindings/:aggregateId/retire`（含幂等重放） | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`, `outcome?`, `idempotent?`, `error?` | `success` / `failure` |
-| `aggregate.reset` | `POST .../aggregate-bindings/:aggregateId/reset`，以及 `emergency-recovery` 的 `force_reset` | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`（新名称）, `previous_actor_name`, `generation`, `forced?`, `actor?`, `reason?`, `affected_requests?`, `outcome?`, `error?` | `success` / `failure` |
+| `aggregate.reset` | `POST .../aggregate-bindings/:aggregateId/reset`，以及 `emergency-recovery` 的 `force_reset` | `tenant_id`, `agent_id`, `aggregate_id`, `actor_name`（新名称）, `previous_actor_name`, `actor_uid?`, `cluster_id?`, `atespace?`, `generation`, `forced?`, `actor_stopped?`, `orphan_tracked?`, `actor?`, `reason?`, `affected_requests?`, `outcome?`, `error?` | `success` / `failure` |
 
 > `aggregate.actor_lost` / `aggregate.uid_drift` / `aggregate.delete` 的字段与 Prometheus 指标互补：指标只保留固定小集合 label，审计日志保留 tenant/agent/aggregate/actor/binding 标识。手动 retire 不计入 `vela_aggregate_delete_total`，仅记录 `aggregate.retire`。
 >
@@ -254,5 +258,5 @@ jq 'select(.audit == true and .tenant_id == "acme" and (.audit_event | startswit
 | `CONTROL_DB_MAX_CONNS` | `16` | 每个 control-plane 进程的 pgx 连接池大小；必须为正整数。进程还会各开 1 条 listener 连接，总连接数约 `进程数×(值+1)`，需与 PostgreSQL `max_connections` 对齐。 |
 | `CONTROL_AGGREGATE_DELETE_AFTER` | `0`（禁用） | 自动删除空闲 suspended aggregate 的阈值（如 `24h`）；`0`/`0s` 禁用。必须是非负 duration，负值启动失败。reconciler 只删除 Substrate Actor 并置 `retired`，不删除外部 PG 的 pi-durable harness 数据。 |
 | `CONTROL_EMERGENCY_STOP_GRACE` | `30s` | 紧急停止对在途/未确认 dedicated Actor 的宽限期；`0` 表示立即 eligible，必须是非负 duration。 |
-| `CONTROL_EMERGENCY_STOP_MAX_FAILURES` | `5` | 连续 `DeleteActor` 失败达到此次数时，将 binding 转为 `emergency_failed`；必须为正整数。 |
-| `CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT` | `10m` | 从首次 `DeleteActor` 失败起经过该时长后，即使未达到次数阈值也转为 `emergency_failed`；必须为正 duration。 |
+| `CONTROL_EMERGENCY_STOP_MAX_FAILURES` | `5` | 连续 `DeleteActor` 失败达到此次数时，将 binding 转为 `emergency_failed`；`config.Load` 在启动时（包括 api 模式）校验为正整数并注入 worker。 |
+| `CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT` | `10m` | 从首次 `DeleteActor` 失败起经过该时长后，即使未达到次数阈值也转为 `emergency_failed`；`config.Load` 在启动时（包括 api 模式）校验为正 duration 并注入 worker。 |

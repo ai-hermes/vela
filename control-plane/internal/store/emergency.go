@@ -33,8 +33,33 @@ type EmergencySwitch struct {
 
 type EmergencyForceResetResult struct {
 	Record             domain.AggregateBindingRecord
+	PreviousBinding    domain.Binding
 	PreviousGeneration int
 	AffectedRequests   int64
+	ActorStopped       bool
+	OrphanTracked      bool
+}
+
+// EmergencyOrphanActor is an immutable old binding persisted by emergency
+// force_reset so the worker can keep deleting it by pinned UID after the
+// aggregate has moved to a new generation.
+type EmergencyOrphanActor struct {
+	BindingID    uuid.UUID
+	TenantID     string
+	AgentID      uuid.UUID
+	AggregateID  string
+	ClusterID    string
+	Atespace     string
+	ActorName    string
+	ActorUID     string
+	AttemptCount int
+	LastError    string
+}
+
+// EmergencyOrphanClaim pins one orphan cleanup attempt to a worker lease.
+type EmergencyOrphanClaim struct {
+	Orphan EmergencyOrphanActor
+	Owner  string
 }
 
 func lockEmergencyScope(ctx context.Context, tx pgx.Tx, tenantID string, exclusive bool) error {
@@ -400,7 +425,8 @@ func (s *Store) RetryEmergencyStop(ctx context.Context, tenantID string, agentID
 // ForceResetEmergencyAggregate fences off an emergency_failed binding, or an
 // emergency_stopping binding whose lease has expired, without waiting for
 // DeleteActor. Rotating the generation makes any surviving old Actor
-// unreachable by the next request.
+// unreachable by the next request, and the same transaction persists the old
+// binding so the worker keeps retrying deletion by pinned UID.
 func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (EmergencyForceResetResult, error) {
 	var result EmergencyForceResetResult
 	tx, err := s.pool.Begin(ctx)
@@ -428,19 +454,130 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 	default:
 		return result, ErrEmergencyRecoveryNotAllowed
 	}
+	if !row.ActiveBindingID.Valid {
+		return result, errors.New("emergency force reset requires an active binding")
+	}
+	binding, err := q.GetBinding(ctx, row.ActiveBindingID.UUID)
+	if err != nil {
+		return result, fmt.Errorf("load emergency reset Actor binding: %w", err)
+	}
+	previousBinding := bindingFromDB(binding)
+	if previousBinding.ActorUID == "" || previousBinding.AggregateID != aggregateID {
+		return result, errors.New("emergency force reset requires a dedicated binding with an Actor UID")
+	}
 	previousGeneration := int(row.Generation)
 	updated, settled, quotaCharged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "aggregate_reset", "aggregate reset")
 	if err != nil {
 		return result, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO vela.emergency_orphan_actors
+		(binding_id, tenant_id, agent_id, aggregate_id, cluster_id, atespace, actor_name, actor_uid)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		previousBinding.ID, previousBinding.TenantID, previousBinding.AgentID, previousBinding.AggregateID,
+		previousBinding.ClusterID, previousBinding.Atespace, previousBinding.ActorName, previousBinding.ActorUID); err != nil {
+		return result, fmt.Errorf("track emergency orphan Actor: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return result, err
 	}
 	metrics.AddTenantTokensUsed(quotaCharged)
 	result.Record = updated
+	result.PreviousBinding = previousBinding
 	result.PreviousGeneration = previousGeneration
 	result.AffectedRequests = settled
+	result.ActorStopped = false
+	result.OrphanTracked = true
 	return result, nil
+}
+
+// ClaimDueEmergencyOrphans leases due force-reset orphan rows. The RPC is
+// always executed after this transaction commits.
+func (s *Store) ClaimDueEmergencyOrphans(ctx context.Context, owner string, lease time.Duration, limit int) ([]EmergencyOrphanClaim, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	micros, err := leaseMicros(lease)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `WITH due AS (
+			SELECT binding_id FROM vela.emergency_orphan_actors
+			WHERE next_attempt_at <= statement_timestamp()
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= statement_timestamp())
+			ORDER BY next_attempt_at, binding_id
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		), claimed AS (
+			UPDATE vela.emergency_orphan_actors o
+			SET lease_owner = $1,
+			    lease_expires_at = clock_timestamp() + ($2::bigint * interval '1 microsecond'),
+			    updated_at = clock_timestamp()
+			FROM due
+			WHERE o.binding_id = due.binding_id
+			RETURNING o.binding_id, o.tenant_id, o.agent_id, o.aggregate_id, o.cluster_id,
+			          o.atespace, o.actor_name, o.actor_uid, o.attempt_count,
+			          COALESCE(o.last_error, '') AS last_error
+		)
+		SELECT binding_id, tenant_id, agent_id, aggregate_id, cluster_id,
+		       atespace, actor_name, actor_uid, attempt_count, last_error
+		FROM claimed ORDER BY binding_id`, owner, micros, limit)
+	if err != nil {
+		return nil, fmt.Errorf("claim due emergency orphan Actors: %w", err)
+	}
+	defer rows.Close()
+	claims := make([]EmergencyOrphanClaim, 0, limit)
+	for rows.Next() {
+		var orphan EmergencyOrphanActor
+		if err := rows.Scan(&orphan.BindingID, &orphan.TenantID, &orphan.AgentID, &orphan.AggregateID,
+			&orphan.ClusterID, &orphan.Atespace, &orphan.ActorName, &orphan.ActorUID,
+			&orphan.AttemptCount, &orphan.LastError); err != nil {
+			return nil, fmt.Errorf("scan emergency orphan Actor: %w", err)
+		}
+		claims = append(claims, EmergencyOrphanClaim{Orphan: orphan, Owner: owner})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read emergency orphan Actors: %w", err)
+	}
+	return claims, nil
+}
+
+// CompleteEmergencyOrphan removes a cleanup row only while the caller still
+// owns its lease. The caller must already have confirmed the old UID is gone.
+func (s *Store) CompleteEmergencyOrphan(ctx context.Context, bindingID uuid.UUID, owner string) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM vela.emergency_orphan_actors
+		WHERE binding_id = $1 AND lease_owner = $2`, bindingID, owner)
+	if err != nil {
+		return false, fmt.Errorf("complete emergency orphan Actor: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RescheduleEmergencyOrphan records a failed cleanup attempt, applies the
+// caller's capped backoff, and releases the lease while retaining ownership
+// fencing on the update.
+func (s *Store) RescheduleEmergencyOrphan(ctx context.Context, bindingID uuid.UUID, owner string, retryAfter time.Duration, message string) (bool, error) {
+	message = boundedEmergencyStopError(message)
+	micros := retryMicros(retryAfter)
+	tag, err := s.pool.Exec(ctx, `UPDATE vela.emergency_orphan_actors
+		SET attempt_count = attempt_count + 1,
+		    next_attempt_at = clock_timestamp() + ($3::bigint * interval '1 microsecond'),
+		    last_error = $4,
+		    lease_owner = NULL,
+		    lease_expires_at = NULL,
+		    updated_at = clock_timestamp()
+		WHERE binding_id = $1 AND lease_owner = $2`, bindingID, owner, micros, message)
+	if err != nil {
+		return false, fmt.Errorf("reschedule emergency orphan Actor: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (s *Store) CountEmergencyOrphans(ctx context.Context) (int64, error) {
+	var count int64
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM vela.emergency_orphan_actors`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count emergency orphan Actors: %w", err)
+	}
+	return count, nil
 }
 
 func (s *Store) CompleteEmergencyStop(ctx context.Context, claim domain.EmergencyStopClaim) (bool, int64, error) {

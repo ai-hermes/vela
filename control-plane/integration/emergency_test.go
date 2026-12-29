@@ -416,6 +416,7 @@ func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
 	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
 		adminToken, map[string]string{"reason": "failure drill"}, 200, nil)
 
+	logs.Reset()
 	failedBefore := emergencyStopMetric(t, env.server.URL, "failed")
 	env.provisioner.OperationTimeout = 20 * time.Millisecond
 	stops := &provision.EmergencyStops{
@@ -433,6 +434,9 @@ func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
 	failedAfter := emergencyStopMetric(t, env.server.URL, "failed")
 	if failedAfter-failedBefore != 1 {
 		t.Fatalf("failed emergency stop metric delta = %v, want 1", failedAfter-failedBefore)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(`"state":"emergency_failed"`)) {
+		t.Fatalf("failure threshold audit missing emergency_failed state transition: %s", logs.String())
 	}
 
 	record := env.aggregateRecord(t, agent.Agent.ID, "emergency")
@@ -462,7 +466,8 @@ func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
 		recovered.AggregateBinding.Generation != old.Generation ||
 		recovered.AggregateBinding.BindingID == nil ||
 		*recovered.AggregateBinding.BindingID != *old.ActiveBindingID ||
-		recovered.EmergencyRecovery.Action != "retry" || !recovered.EmergencyRecovery.Changed ||
+		recovered.EmergencyRecovery.Action != "retry" || recovered.EmergencyRecovery.ActorStopped ||
+		recovered.EmergencyRecovery.OrphanTracked ||
 		recovered.EmergencyRecovery.AffectedRequests != 0 ||
 		recovered.EmergencyRecovery.PreviousGeneration != old.Generation ||
 		recovered.EmergencyRecovery.Generation != old.Generation {
@@ -491,6 +496,9 @@ func TestEmergencyStopFailureThresholdRetryRecovery(t *testing.T) {
 	if settled.State != "retired" || settled.Generation != old.Generation+1 ||
 		settled.ActiveBindingID != nil || settled.LeaseOwner != nil || env.ate.deleteCount() != 4 {
 		t.Fatalf("retry-settled binding = %+v, delete calls = %d", settled, env.ate.deleteCount())
+	}
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 0 {
+		t.Fatalf("normal emergency stop orphan gauge = %v, want 0", got)
 	}
 	current, err := env.db.GetRequestByID(env.ctx, admitted.ID)
 	if err != nil || current.Status != "failed" {
@@ -579,6 +587,7 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 	}, 503, nil)
 
 	logs.Reset()
+	resetSuccessBefore := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="success"}`)
 	aggregatePath := "/admin/v1/tenants/integration/agents/" + agent.Agent.ID.String() +
 		"/aggregate-bindings/emergency"
 	var recovered emergencyRecoveryResponse
@@ -589,24 +598,36 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 		recovered.AggregateBinding.BindingID != nil ||
 		recovered.AggregateBinding.ActorName == old.DesiredActorName ||
 		recovered.EmergencyRecovery.Action != "force_reset" ||
-		!recovered.EmergencyRecovery.Changed ||
+		recovered.EmergencyRecovery.ActorStopped ||
+		!recovered.EmergencyRecovery.OrphanTracked ||
 		recovered.EmergencyRecovery.AffectedRequests != 2 ||
 		recovered.EmergencyRecovery.PreviousGeneration != old.Generation ||
 		recovered.EmergencyRecovery.Generation != old.Generation+1 {
 		t.Fatalf("force reset response = %+v", recovered)
 	}
+	if got := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="success"}`); got != resetSuccessBefore+1 {
+		t.Fatalf("force reset success metric = %v, want %v", got, resetSuccessBefore+1)
+	}
 	for _, expected := range []string{
 		`"audit_event":"aggregate.reset"`,
 		`"audit_result":"success"`,
 		`"forced":true`,
+		`"actor_stopped":false`,
+		`"orphan_tracked":true`,
 		`"actor":"admin-token:`,
 		`"reason":"force recover"`,
 		`"affected_requests":2`,
 		`"previous_actor_name":"` + oldBinding.ActorName + `"`,
+		`"actor_uid":"` + oldBinding.ActorUID + `"`,
+		`"cluster_id":"` + oldBinding.ClusterID + `"`,
+		`"atespace":"` + oldBinding.Atespace + `"`,
 	} {
 		if !bytes.Contains(logs.Bytes(), []byte(expected)) {
 			t.Fatalf("force reset audit missing %s in %s", expected, logs.String())
 		}
+	}
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
+		t.Fatalf("force reset orphan count = %d, err = %v", count, err)
 	}
 	if uid, _, found := env.ate.actorState(oldBinding.ActorName); !found || uid != oldBinding.ActorUID {
 		t.Fatalf("force reset touched old Actor %s: uid=%q found=%t", oldBinding.ActorName, uid, found)
@@ -638,13 +659,64 @@ func TestEmergencyForceResetRecoversAdmissionAndAudits(t *testing.T) {
 	if _, _, found := env.ate.actorState(fresh.DesiredActorName); !found {
 		t.Fatalf("new generation Actor %s was not provisioned", fresh.DesiredActorName)
 	}
+
+	stops.OrphanRetryBase = 5 * time.Millisecond
+	stops.OrphanRetryMax = 10 * time.Millisecond
+	if err := stops.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
+		t.Fatalf("orphan count after failed cleanup = %d, err = %v", count, err)
+	}
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 1 {
+		t.Fatalf("orphan gauge after failed cleanup = %v, want 1", got)
+	}
+	if _, _, found := env.ate.actorState(oldBinding.ActorName); !found {
+		t.Fatal("failed orphan cleanup removed the old Actor")
+	}
+	env.ate.setDeleteErr(nil)
+	eventually(t, 5*time.Second, func() bool {
+		if err := stops.Once(env.ctx); err != nil {
+			t.Fatal(err)
+		}
+		count, err := env.db.CountEmergencyOrphans(env.ctx)
+		return err == nil && count == 0
+	})
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 0 {
+		t.Fatalf("orphan count after confirmed cleanup = %d, err = %v", count, err)
+	}
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 0 {
+		t.Fatalf("orphan gauge after confirmed cleanup = %v, want 0", got)
+	}
+	if _, _, found := env.ate.actorState(oldBinding.ActorName); found {
+		t.Fatal("confirmed orphan cleanup left the old Actor running")
+	}
+	if uid, _, found := env.ate.actorState(fresh.DesiredActorName); !found || uid == "" {
+		t.Fatalf("orphan cleanup removed new generation Actor %s", fresh.DesiredActorName)
+	}
+	for _, expected := range []string{
+		`"action":"orphan_cleanup"`,
+		`"actor_uid":"` + oldBinding.ActorUID + `"`,
+		`"cluster_id":"` + oldBinding.ClusterID + `"`,
+		`"atespace":"` + oldBinding.Atespace + `"`,
+	} {
+		if !bytes.Contains(logs.Bytes(), []byte(expected)) {
+			t.Fatalf("orphan cleanup audit missing %s in %s", expected, logs.String())
+		}
+	}
 }
 
 func TestEmergencyForceResetRequiresExpiredLease(t *testing.T) {
 	env := newPhase2Env(t, 0)
+	var logs bytes.Buffer
+	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	agent := env.registerDedicated(t, "emergency-expired-lease")
 	admitEmergencyRun(t, env, agent, "emergency-expired-lease-request")
 	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	oldBinding, err := env.db.GetBinding(env.ctx, *old.ActiveBindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
 		adminToken, map[string]string{"reason": "lease drill"}, 200, nil)
 	if claim, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute); err != nil || claim == nil {
@@ -657,17 +729,195 @@ func TestEmergencyForceResetRequiresExpiredLease(t *testing.T) {
 		"/aggregate-bindings/emergency"
 	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
 		map[string]string{"action": "retry", "reason": "not failed yet"}, 409, nil)
+	logs.Reset()
+	resetFailedBefore := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="failed"}`)
 	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
 		map[string]string{"action": "force_reset", "reason": "live lease"}, 409, nil)
+	if got := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="failed"}`); got != resetFailedBefore+1 {
+		t.Fatalf("force reset failed metric = %v, want %v", got, resetFailedBefore+1)
+	}
+	for _, expected := range []string{
+		`"audit_event":"aggregate.reset"`,
+		`"audit_result":"failure"`,
+		`"forced":true`,
+		`"actor_uid":"` + oldBinding.ActorUID + `"`,
+		`"cluster_id":"` + oldBinding.ClusterID + `"`,
+		`"atespace":"` + oldBinding.Atespace + `"`,
+		`"error":"emergency stop lease is still active"`,
+	} {
+		if !bytes.Contains(logs.Bytes(), []byte(expected)) {
+			t.Fatalf("failed force reset audit missing %s in %s", expected, logs.String())
+		}
+	}
 	env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
 		WHERE active_binding_id = $1`, old.ActiveBindingID)
+	logs.Reset()
+	resetSuccessBefore := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="success"}`)
 	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
 		map[string]string{"action": "force_reset", "reason": "expired lease"}, 200, nil)
 	if record := env.aggregateRecord(t, agent.Agent.ID, "emergency"); record.State != "retired" ||
 		record.Generation != old.Generation+1 || env.ate.deleteCount() != 0 {
 		t.Fatalf("expired-lease force reset = %+v, delete calls = %d", record, env.ate.deleteCount())
 	}
+	if got := prometheusMetric(t, env.server.URL, `vela_aggregate_reset_total{outcome="success"}`); got != resetSuccessBefore+1 {
+		t.Fatalf("expired-lease force reset success metric = %v, want %v", got, resetSuccessBefore+1)
+	}
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
+		t.Fatalf("expired-lease force reset orphan count = %d, err = %v", count, err)
+	}
 	env.createRequest(t, agent, "emergency-after-expired-lease", "emergency")
+}
+
+func TestEmergencyForceResetOrphanSurvivesWorkerRestart(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	var logs bytes.Buffer
+	env.provisioner.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	_, _, oldBinding, recovered := forceResetExpiredEmergency(t, env, "emergency-orphan-restart")
+	if recovered.EmergencyRecovery.ActorStopped || !recovered.EmergencyRecovery.OrphanTracked {
+		t.Fatalf("force reset response = %+v", recovered)
+	}
+
+	env.ate.setDeleteErr(errors.New("substrate unavailable"))
+	worker := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Batch: 1,
+		OrphanRetryBase: 10 * time.Millisecond, OrphanRetryMax: 20 * time.Millisecond,
+	}
+	if err := worker.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
+		t.Fatalf("orphan count after first failure = %d, err = %v", count, err)
+	}
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 1 {
+		t.Fatalf("orphan gauge after first failure = %v, want 1", got)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(`"action":"orphan_cleanup"`)) ||
+		!bytes.Contains(logs.Bytes(), []byte(`"audit_result":"failure"`)) {
+		t.Fatalf("orphan failure audit missing: %s", logs.String())
+	}
+
+	reopened, err := store.Open(env.ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	restarted := &provision.EmergencyStops{
+		Store: reopened, Provisioner: env.provisioner, Batch: 1,
+		OrphanRetryBase: 10 * time.Millisecond, OrphanRetryMax: 20 * time.Millisecond,
+	}
+	eventually(t, 5*time.Second, func() bool {
+		if err := restarted.Once(env.ctx); err != nil {
+			t.Fatal(err)
+		}
+		return env.ate.deleteCount() >= 2
+	})
+	if count, err := reopened.CountEmergencyOrphans(env.ctx); err != nil || count != 1 {
+		t.Fatalf("orphan count after restarted failure = %d, err = %v", count, err)
+	}
+
+	env.ate.setDeleteErr(nil)
+	eventually(t, 5*time.Second, func() bool {
+		if err := restarted.Once(env.ctx); err != nil {
+			t.Fatal(err)
+		}
+		count, err := reopened.CountEmergencyOrphans(env.ctx)
+		return err == nil && count == 0
+	})
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 0 {
+		t.Fatalf("orphan gauge after restart cleanup = %v, want 0", got)
+	}
+	if _, _, found := env.ate.actorState(oldBinding.ActorName); found {
+		t.Fatalf("restarted worker left orphan Actor %s running", oldBinding.ActorName)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(`"audit_result":"success"`)) {
+		t.Fatalf("orphan success audit missing: %s", logs.String())
+	}
+}
+
+func TestEmergencyForceResetPreservesSameNameReplacementUID(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	_, _, oldBinding, _ := forceResetExpiredEmergency(t, env, "emergency-replacement-uid")
+	const replacementUID = "replacement-uid"
+	env.ate.setActorUID(oldBinding.ActorName, replacementUID)
+
+	stops := &provision.EmergencyStops{
+		Store: env.db, Provisioner: env.provisioner, Batch: 1,
+		OrphanRetryBase: time.Millisecond, OrphanRetryMax: 5 * time.Millisecond,
+	}
+	if err := stops.Once(env.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := env.db.CountEmergencyOrphans(env.ctx); err != nil || count != 0 {
+		t.Fatalf("orphan count after replacement UID = %d, err = %v", count, err)
+	}
+	uid, _, found := env.ate.actorState(oldBinding.ActorName)
+	if !found || uid != replacementUID {
+		t.Fatalf("replacement Actor = uid %q, found %t; want %q", uid, found, replacementUID)
+	}
+	if got := prometheusMetric(t, env.server.URL, "vela_emergency_orphan_actors "); got != 0 {
+		t.Fatalf("orphan gauge after replacement UID = %v, want 0", got)
+	}
+}
+
+func TestEmergencyOrphanLeaseFencing(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	_, _, oldBinding, _ := forceResetExpiredEmergency(t, env, "emergency-orphan-lease")
+
+	first, err := env.db.ClaimDueEmergencyOrphans(env.ctx, "worker-a", time.Minute, 1)
+	if err != nil || len(first) != 1 || first[0].Orphan.BindingID != oldBinding.ID {
+		t.Fatalf("first orphan claim = %+v, err = %v", first, err)
+	}
+	second, err := env.db.ClaimDueEmergencyOrphans(env.ctx, "worker-b", time.Minute, 1)
+	if err != nil || len(second) != 0 {
+		t.Fatalf("live orphan lease was reclaimed: %+v, err = %v", second, err)
+	}
+	if completed, err := env.db.CompleteEmergencyOrphan(env.ctx, oldBinding.ID, "worker-b"); err != nil || completed {
+		t.Fatalf("wrong owner completed orphan = %t, err = %v", completed, err)
+	}
+	if rescheduled, err := env.db.RescheduleEmergencyOrphan(env.ctx, oldBinding.ID, "worker-b", time.Second, "wrong owner"); err != nil || rescheduled {
+		t.Fatalf("wrong owner rescheduled orphan = %t, err = %v", rescheduled, err)
+	}
+	env.exec(t, `UPDATE vela.emergency_orphan_actors
+		SET lease_expires_at = clock_timestamp() WHERE binding_id = $1`, oldBinding.ID)
+	second, err = env.db.ClaimDueEmergencyOrphans(env.ctx, "worker-b", time.Minute, 1)
+	if err != nil || len(second) != 1 || second[0].Owner != "worker-b" {
+		t.Fatalf("expired orphan lease takeover = %+v, err = %v", second, err)
+	}
+	if completed, err := env.db.CompleteEmergencyOrphan(env.ctx, oldBinding.ID, "worker-a"); err != nil || completed {
+		t.Fatalf("stale owner completed orphan = %t, err = %v", completed, err)
+	}
+	if rescheduled, err := env.db.RescheduleEmergencyOrphan(env.ctx, oldBinding.ID, "worker-a", time.Second, "stale owner"); err != nil || rescheduled {
+		t.Fatalf("stale owner rescheduled orphan = %t, err = %v", rescheduled, err)
+	}
+	if completed, err := env.db.CompleteEmergencyOrphan(env.ctx, oldBinding.ID, "worker-b"); err != nil || !completed {
+		t.Fatalf("current owner completed orphan = %t, err = %v", completed, err)
+	}
+}
+
+func forceResetExpiredEmergency(t *testing.T, env *phase2Env, agentName string) (domain.RegisteredAgent, domain.AggregateBindingRecord, domain.Binding, emergencyRecoveryResponse) {
+	t.Helper()
+	agent := env.registerDedicated(t, agentName)
+	admitEmergencyRun(t, env, agent, agentName+"-request")
+	old := env.aggregateRecord(t, agent.Agent.ID, "emergency")
+	oldBinding, err := env.db.GetBinding(env.ctx, *old.ActiveBindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/suspend",
+		adminToken, map[string]string{"reason": "force reset setup"}, 200, nil)
+	if claim, err := env.db.ClaimEmergencyStop(env.ctx, old, 0, time.Minute); err != nil || claim == nil {
+		t.Fatalf("claim emergency stop = %+v, err = %v", claim, err)
+	}
+	call(t, env.server.URL, "POST", "/admin/v1/tenants/integration/resume",
+		adminToken, map[string]string{"reason": "force reset setup"}, 200, nil)
+	env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
+		WHERE active_binding_id = $1`, old.ActiveBindingID)
+	aggregatePath := "/admin/v1/tenants/integration/agents/" + agent.Agent.ID.String() +
+		"/aggregate-bindings/emergency"
+	var recovered emergencyRecoveryResponse
+	call(t, env.server.URL, "POST", aggregatePath+"/emergency-recovery", adminToken,
+		map[string]string{"action": "force_reset", "reason": "expired lease"}, 200, &recovered)
+	return agent, old, oldBinding, recovered
 }
 
 type emergencyRecoveryResponse struct {
@@ -676,6 +926,11 @@ type emergencyRecoveryResponse struct {
 }
 
 func emergencyStopMetric(t *testing.T, baseURL, outcome string) float64 {
+	t.Helper()
+	return prometheusMetric(t, baseURL, `vela_emergency_stop_total{outcome="`+outcome+`"}`)
+}
+
+func prometheusMetric(t *testing.T, baseURL, prefix string) float64 {
 	t.Helper()
 	res, err := http.Get(baseURL + "/metrics")
 	if err != nil {
@@ -689,7 +944,6 @@ func emergencyStopMetric(t *testing.T, baseURL, outcome string) float64 {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /metrics status = %d", res.StatusCode)
 	}
-	prefix := `vela_emergency_stop_total{outcome="` + outcome + `"}`
 	for _, line := range strings.Split(string(body), "\n") {
 		if !strings.HasPrefix(line, prefix) {
 			continue
