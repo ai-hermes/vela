@@ -9,8 +9,10 @@
 `/v1/requests` 的任何既有字段/状态语义；runtime `configRevision` 保持 `"echo"`。
 
 后续 Actor 侧配置物化与 `configRevision:"verify"` 的设计草案见
-[`actor-delivery.md`](actor-delivery.md)。本文 §4.1 继续记录当前已实现范围，该链接不修改
-v1/v2 冻结协议。
+[`actor-delivery.md`](actor-delivery.md)。该草案要求 #184 先以独立 additive P0a spec PR
+定义 `tenantId`/`agentId` 与 `submissionIdentity`；#176 再以 P0b spec PR 定义 custom-runtime
+契约、manifest 与 `VELA_CONFIG_DIR`，并以独立前置 PR 在请求上固定 revision、由控制面发送
+`config`。本文 §4.1 继续记录当前已实现范围，该链接不修改 v1/v2 冻结协议。
 
 ## 1. 数据模型（迁移 018）
 
