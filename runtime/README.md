@@ -21,7 +21,8 @@ npm ci --ignore-scripts
 npm run pg:up
 npm run build
 npm run migrate
-VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent \
+  VELA_TENANT_ID=demo VELA_AGENT_ID=demo-agent npm start
 ```
 
 In another terminal:
@@ -254,7 +255,8 @@ only from the `AGENTGATEWAY_API_KEY` environment variable. Example startup:
 export AGENTGATEWAY_API_KEY='<your key>'
 export VELA_MODEL_PROVIDER=agentgateway
 export VELA_MODEL_ID=gpt-6-astra
-VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent \
+  VELA_TENANT_ID=demo VELA_AGENT_ID=demo-agent npm start
 ```
 
 When `VELA_MODEL_ID` is omitted, AgentGateway defaults to `gpt-6-astra`.
@@ -291,7 +293,8 @@ selects it:
 export VELA_LLM_BASE_URL='https://llm.example.com/v1'
 export VELA_LLM_API_KEY='<your key>'
 export VELA_LLM_MODEL='qwen-max'
-VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent npm start
+VELA_API_TOKEN=local-demo-token-change-me VELA_HARNESS_ID=demo-agent \
+  VELA_TENANT_ID=demo VELA_AGENT_ID=demo-agent npm start
 ```
 
 | Variable | Required | Default | Notes |
@@ -461,6 +464,9 @@ real side effects and must be validated against a real model before they are tru
   always uses `autoMigrate:false`.
 - `VELA_HARNESS_ID`: required explicitly; must not change randomly across
   restarts.
+- `VELA_TENANT_ID` / `VELA_AGENT_ID`: set these to the binding's tenant ID
+  and Agent UUID. If either is missing or blank, startup emits
+  `tool_idempotency_disabled` and tools run without idempotency keys.
 - `VELA_API_TOKEN`: at least 16 characters; this is an experiment API gate,
   not a tenant auth system.
 - `VELA_HOST` / `VELA_PORT`: default `127.0.0.1:8787`; the image listens on

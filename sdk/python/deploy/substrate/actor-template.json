@@ -8,6 +8,8 @@
       "command": ["/usr/local/bin/python3", "/app/examples/langgraph_server.py"],
       "env": [
         { "name": "VELA_API_TOKEN", "value": "<ACTOR_TOKEN>" },
+        { "name": "VELA_TENANT_ID", "value": "<TENANT_ID>" },
+        { "name": "VELA_AGENT_ID", "value": "<AGENT_ID>" },
         { "name": "VELA_ACTOR_METADATA_DIR", "value": "/run/ate" },
         { "name": "VELA_HARNESS_PREFIX", "value": "substrate-langgraph" },
         { "name": "VELA_LLM_BASE_URL", "value": "<MODEL_BASE_URL>" },

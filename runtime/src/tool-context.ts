@@ -30,6 +30,15 @@ export function hasToolRuntimeIdentity(
     /[^ \t\n\r\v\f]/.test(identity.agentId ?? "");
 }
 
+export function warnMissingToolRuntimeIdentity(env: NodeJS.ProcessEnv = process.env): void {
+  if (!hasToolRuntimeIdentity({ tenantId: env.VELA_TENANT_ID, agentId: env.VELA_AGENT_ID })) {
+    console.warn(JSON.stringify({
+      event: "tool_idempotency_disabled",
+      message: "Set VELA_TENANT_ID and VELA_AGENT_ID to enable scoped tool idempotency keys.",
+    }));
+  }
+}
+
 export function withToolContext<T>(
   scope: ToolInvocation,
   execute: () => T,

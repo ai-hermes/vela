@@ -6,6 +6,7 @@ Environment:
 - ``VELA_API_TOKEN`` (required, >=16 chars)
 - ``VELA_HOST`` (default ``127.0.0.1``), ``VELA_PORT``/``PORT`` (default ``8787``)
 - ``VELA_HARNESS_ID`` (health identity, default ``langgraph``)
+- ``VELA_TENANT_ID`` / ``VELA_AGENT_ID`` (binding identity for tool idempotency)
 - ``VELA_ACTOR_METADATA_DIR`` (mounted Actor metadata, enables Actor mode)
 - ``VELA_HARNESS_PREFIX`` (required in Actor mode)
 - ``VELA_WORKSPACE_ROOT`` (tool workspace), ``VELA_STATE_DIR`` (durable file store)
@@ -16,6 +17,7 @@ Environment:
 Usage::
 
     VELA_API_TOKEN=local-demo-token-change-me \\
+    VELA_TENANT_ID=demo VELA_AGENT_ID=langgraph-demo \\
     VELA_LLM_BASE_URL=http://127.0.0.1:9000/v1 VELA_LLM_MODEL=mock-model \\
     python3 sdk/python/examples/langgraph_server.py
 """
@@ -53,6 +55,18 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 2
+    if not all(
+        os.environ.get(name, "").strip(" \t\n\r\v\f")
+        for name in ("VELA_TENANT_ID", "VELA_AGENT_ID")
+    ):
+        print(
+            json.dumps({
+                "event": "tool_idempotency_disabled",
+                "message": "Set VELA_TENANT_ID and VELA_AGENT_ID to enable scoped tool idempotency keys.",
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
     server.start()
     listening_port = server.port
     print(

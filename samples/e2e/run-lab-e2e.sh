@@ -1019,13 +1019,12 @@ resolve_shared_original_template() {
   fi
 }
 
-# create an immutable MCP template cloned from SRC_TEMPLATE with VELA_MCP_SERVERS
-# (and optional VELA_APPROVAL_TOOLS) injected. Prints the new template name.
+# Clone an immutable MCP template with the selected Agent's binding identity.
 create_mcp_template() {
-  local src="$1" new_name="$2" mcp_json cur newjson tmpf
+  local src="$1" new_name="$2" mcp_json cur newjson tmpf existing
   if ((DRY_RUN)); then
     log "  [dry-run] kubectl-ate get actor-template $src -a $RUNTIME_NS -o json"
-    log "  [dry-run] clone to $new_name + VELA_MCP_SERVERS + (approval); kubectl-ate create actor-template -f <template.json>"
+    log "  [dry-run] clone to $new_name with MCP config and tenant/Agent identity"
     printf '%s' "$new_name"
     return 0
   fi
@@ -1036,7 +1035,7 @@ create_mcp_template() {
   # created fresh under the new name). Volumes must stay identical to the
   # source: Substrate refuses to repoint an Actor when template volumes differ.
   newjson="$(jq -c --arg name "$new_name" --argjson mcp "$mcp_json" \
-    --arg approval "${VELA_APPROVAL_TOOLS:-}" \
+    --arg approval "${VELA_APPROVAL_TOOLS:-}" --arg tenant "$TENANT_ID" --arg agent "$AGENT_ID" \
     '.metadata.name = $name
      | del(.status)
      | del(.metadata.uid, .metadata.version, .metadata.resourceVersion,
@@ -1045,8 +1044,11 @@ create_mcp_template() {
            .metadata.selfLink, .metadata.deletionTimestamp,
            .metadata.deletionGracePeriodSeconds, .metadata.ownerReferences,
            .metadata.finalizers)
-     | .containers[].env = ([ .containers[].env[] | select(.name != "VELA_MCP_SERVERS" and .name != "VELA_APPROVAL_TOOLS") ]
-         + [ {name:"VELA_MCP_SERVERS", value: ($mcp | tostring)} ]
+     | .containers[].env |= ([ .[]? | select(.name != "VELA_MCP_SERVERS" and .name != "VELA_APPROVAL_TOOLS"
+           and .name != "VELA_TENANT_ID" and .name != "VELA_AGENT_ID") ]
+         + [ {name:"VELA_MCP_SERVERS", value: ($mcp | tostring)},
+             {name:"VELA_TENANT_ID", value: $tenant},
+             {name:"VELA_AGENT_ID", value: $agent} ]
          + (if $approval != "" then [ {name:"VELA_APPROVAL_TOOLS", value: $approval} ] else [] end))' \
     <<<"$cur")" || { err "jq template transform failed"; return 1; }
   jq empty <<<"$newjson" >/dev/null || { err "transformed template JSON invalid"; return 1; }
@@ -1055,7 +1057,16 @@ create_mcp_template() {
   if ((DRY_RUN)); then log "  [dry-run] kubectl-ate create actor-template -f $tmpf (name $new_name)"; rm -f "$tmpf"; return 0; fi
   if ate create actor-template -f "$tmpf" >/dev/null 2>&1; then
     detail "created immutable template $new_name"
-  elif ate get actor-template "$new_name" -a "$RUNTIME_NS" -o json >/dev/null 2>&1; then
+  elif existing="$(ate get actor-template "$new_name" -a "$RUNTIME_NS" -o json 2>/dev/null)"; then
+    if ! jq -e --arg tenant "$TENANT_ID" --arg agent "$AGENT_ID" '
+      (.containers | length) > 0 and all(.containers[];
+        [.env[]? | select(.name == "VELA_TENANT_ID") | .value] == [$tenant] and
+        [.env[]? | select(.name == "VELA_AGENT_ID") | .value] == [$agent])
+    ' <<<"$existing" >/dev/null; then
+      err "template $new_name has a different or missing tenant/Agent identity; choose a fresh --new-template name"
+      rm -f "$tmpf"
+      return 1
+    fi
     detail "template $new_name already exists (idempotent)"
   else
     err "failed to create actor-template $new_name"; rm -f "$tmpf"; return 1
@@ -1124,6 +1135,7 @@ step_runtime_template_env() {
     return 0
   fi
   require_ate || return 1
+  require_request_context || return $?
   case "$EGRESS_PATH" in
     shared) shared_template_repoint || return 1 ;;
     dedicated) dedicated_adapter_templates || return $? ;;

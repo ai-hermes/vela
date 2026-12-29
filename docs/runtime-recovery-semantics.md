@@ -146,8 +146,9 @@ encoded as `null`. The known default aggregate is encoded as `"default"`. Read i
 Pi uses the request ID of the first durable input of a harness run and the conversation's
 durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
 call ID. LangGraph uses the stored submission and the ID from the graph's saved model
-message. Existing deployments without both configured IDs continue executing tools and
-omit the key. The same applies when the request or call ID is missing or a Pi metadata
+message. The Node and LangGraph servers log `tool_idempotency_disabled` once at startup
+when either binding ID is missing or blank. Tools still execute and omit the key.
+The key is also omitted when the request or call ID is missing or a Pi metadata
 lookup throws. A fallback ID used for history does not supply a missing provider call
 ID. A model request issued again can return a new ID for the same intended action.
 Distinct calls need distinct IDs within the same request.

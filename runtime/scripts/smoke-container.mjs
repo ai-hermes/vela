@@ -17,6 +17,8 @@ try {
     "-e", "VELA_SCHEMA=vela",
     "-e", `VELA_API_TOKEN=${token}`,
     "-e", "VELA_HARNESS_ID=container-smoke",
+    "-e", "VELA_TENANT_ID=smoke",
+    "-e", "VELA_AGENT_ID=container-smoke",
     "vela-runtime:stage1");
   const port = docker("port", container, "8787/tcp").split(":").at(-1);
   const base = `http://127.0.0.1:${port}`;

@@ -22,6 +22,7 @@ import { createMockModelServer } from "./mock-model.mjs";
 export const ADAPTERS = ["pi-durable", "openai-agents"];
 export const SPAWNABLE_ADAPTERS = ["pi-durable", "openai-agents", "langgraph"];
 export const DEFAULT_DATABASE_URL = "postgresql://vela:local-vela-only@127.0.0.1:55439/vela";
+export const TCK_TENANT_ID = "tck";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const RUNTIME_DIR = join(REPO_ROOT, "runtime");
@@ -108,6 +109,8 @@ function buildEnv({ adapter, harnessId, token, workspaceRoot, stateDir, mockUrl,
   Object.assign(env, {
     VELA_HARNESS_ADAPTER: adapter,
     VELA_HARNESS_ID: harnessId,
+    VELA_TENANT_ID: TCK_TENANT_ID,
+    VELA_AGENT_ID: harnessId,
     VELA_API_TOKEN: token,
     VELA_HOST: "127.0.0.1",
     VELA_PORT: "0",

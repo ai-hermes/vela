@@ -12,6 +12,8 @@
         { "name": "VELA_PG_CA_FILE", "value": "/app/certs/pg-ca.crt" },
         { "name": "VELA_SCHEMA", "value": "vela" },
         { "name": "VELA_API_TOKEN", "value": "<ACTOR_TOKEN>" },
+        { "name": "VELA_TENANT_ID", "value": "<TENANT_ID>" },
+        { "name": "VELA_AGENT_ID", "value": "<AGENT_ID>" },
         { "name": "VELA_ACTOR_METADATA_DIR", "value": "/run/ate" },
         { "name": "VELA_HARNESS_PREFIX", "value": "substrate-lab" },
         { "name": "VELA_LEASE_MS", "value": "10000" },

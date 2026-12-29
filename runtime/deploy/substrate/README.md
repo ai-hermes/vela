@@ -169,6 +169,11 @@ Substrate are installed.
      create actor-template -f runtime/deploy/substrate/actor-template.json
    ```
 
+   Replace `<TENANT_ID>` and `<AGENT_ID>` with the bound tenant ID and Agent UUID
+   before using the template. For an existing Actor, use a new template name
+   and repoint the Actor to the rendered template. Each identity-configured
+   template must serve only its configured tenant and Agent.
+
    ActorTemplate v1.1.0 `EnvVar` supports only literal `value` (there is no
    `secretKeyRef`). Keep `AGENTGATEWAY_API_KEY` in a mode-600 file or
    Kubernetes Secret out of band, inject it as a literal env value carefully,

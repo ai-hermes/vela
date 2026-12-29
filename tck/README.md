@@ -94,6 +94,12 @@ the external-target mode. LangGraph needs the pinned optional deps
 (`sdk/python/requirements-langgraph.txt`: `langgraph==1.3.5`, `langgraph-checkpoint==4.4.1`,
 `langchain-core==1.9.6`, `langchain-openai==1.8.11`).
 
+Each spawned runtime receives `VELA_TENANT_ID=tck` and a `VELA_AGENT_ID` unique
+to the test process and stable across its restarts. The tool-idempotency test
+checks that each bundled adapter emits a single startup warning if identity
+is missing. It also verifies the key on a real Pi MCP request over loopback
+HTTPS. That fixture uses `openssl` to generate a temporary certificate.
+
 ### External target (third-party runtime)
 
 Instead of spawning the built runtime, point the TCK at an already-running runtime over HTTP:
