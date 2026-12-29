@@ -392,7 +392,7 @@ for (const phase of ["model", "tool"]) {
     const harnessId = `crash-${phase}`;
     const a = await launch(harnessId, phase);
     const submitted = await a.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
-    await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
+    const before = await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
     await a.api("/prepare-sleep", {}, 409);
     await terminate(a.child, "SIGKILL");
     await eventually(async () => {
@@ -408,7 +408,15 @@ for (const phase of ["model", "tool"]) {
       assert.equal(answer(await done(b, submitted.submissionId)), "length=7");
       const duplicate = await b.api("/submissions", { requestId: "crash-request", prompt: "restart" }, 202);
       assert.equal(duplicate.submissionId, submitted.submissionId);
-      assert.ok(b.events.some((event) => event.event === "tool-started"));
+      const after = b.events.find((event) => event.event === "tool-started");
+      assert.ok(after);
+      assert.match(after.idempotencyKey, /^[0-9a-f]{64}$/);
+      const history = await b.api(`/submissions/${submitted.submissionId}/tools`);
+      assert.equal(history.tools[0].callId, after.callId);
+      if (phase === "tool") {
+        assert.equal(after.callId, before.callId);
+        assert.equal(after.idempotencyKey, before.idempotencyKey);
+      }
     } finally { await b.stop(); }
   });
 }

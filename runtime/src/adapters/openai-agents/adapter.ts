@@ -75,6 +75,7 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
+import { withToolContext } from "../../tool-context.js";
 import {
   applyTracingPolicy,
   resolveConfig,
@@ -1015,7 +1016,14 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         }),
       );
     }
-    return tools;
+    return tools.map((base) => ({
+      ...base,
+      invoke(context, input, details) {
+        return withToolContext(run.submission.requestId, details?.toolCall?.callId, () =>
+          base.invoke(context, input, details),
+        );
+      },
+    }));
   }
 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */

@@ -70,6 +70,7 @@ import {
   type StoredArtifact,
 } from "./artifact-publish.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
+import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -763,9 +764,9 @@ export class AgentRuntime {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
         const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}));
         if (approvalTools.length > 0 || durablePending) {
-          dependencies.registry.install(canonicalizeExtensionToolSchemas(
+          dependencies.registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(
             createPendingExtension({ approvalTools, durablePending }),
-          ));
+          )));
         }
         return dependencies;
       }

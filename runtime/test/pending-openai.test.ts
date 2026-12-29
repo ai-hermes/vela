@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   type OpenAIAdapterOptions,
 } from "../src/adapters/openai-agents/index.js";
 import type { OpenAIHarnessAdapter, ProgressSnapshot, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
+import { currentToolContext, type ToolContext } from "../src/tool-context.js";
 import { createMockModelServer, type MockModelServer } from "./openai-agents-mock.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -1312,7 +1314,16 @@ test("pending survives a real process restart; crash before/during resume recove
       const { child, stderr } = spawnPendingChild("waiting", mock, workspaceRoot, stateRoot);
       const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
       assert.equal(code, 9, stderr());
-      const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot));
+      const saved = await readCheckpoint(stateRoot, 1);
+      assert.equal(saved.pending[0].callId, "call_b");
+      const invocations: ToolContext[] = [];
+      const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot, {
+        now: () => {
+          const invocation = currentToolContext();
+          if (invocation) invocations.push(invocation);
+          return Date.now();
+        },
+      }));
       try {
         await adapter.open();
         const records = await new Promise<SubmissionStatus[]>(async (resolve) => {
@@ -1330,6 +1341,7 @@ test("pending survives a real process restart; crash before/during resume recove
         const pending = records[0]!;
         assert.equal(pending.state, "interrupted");
         assert.equal(pending.pendingInputs![0]!.id, "pi_call_b");
+        assert.equal(pending.pendingInputs![0]!.callId, saved.pending[0].callId);
         assert.equal(pending.pendingInputs![0]!.kind, "tool_approval");
         assert.deepEqual(pending.pendingInputs![0]!.arguments, { command: "echo wait > wait.txt" });
         await adapter.input(1, {
@@ -1341,6 +1353,12 @@ test("pending survives a real process restart; crash before/during resume recove
         const done = await waitTerminal(adapter, 1);
         assert.equal(done.status, "done");
         assert.equal(done.answer, "waiting resumed");
+        assert.equal((await adapter.toolCalls(1, 50)).tools[0]?.callId, saved.pending[0].callId);
+        const idempotencyKey = createHash("sha256").update('["req-waiting","call_b"]').digest("hex");
+        assert.ok(invocations.length > 0);
+        for (const invocation of invocations) {
+          assert.deepEqual(invocation, { callId: saved.pending[0].callId, idempotencyKey });
+        }
       } finally {
         await adapter.close();
       }

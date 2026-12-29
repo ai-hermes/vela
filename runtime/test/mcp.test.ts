@@ -3,12 +3,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { AddressInfo } from "node:net";
 import { test } from "node:test";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   createMcpExtension,
   loadMcpTools,
   McpClient,
   mcpToolName,
   MCP_AUTHORIZATION_PLACEHOLDER,
+  MCP_IDEMPOTENCY_META_KEY,
   MCP_MAX_RESULT_BYTES,
   MCP_MAX_TOOL_NAME_LENGTH,
   MCP_PROTOCOL_VERSION,
@@ -20,6 +22,7 @@ import {
 } from "../src/mcp.js";
 import { createToolAuditExtension, AUDITED_TOOLS } from "../src/tool-audit.js";
 import { createAdapterFromEnv } from "../src/harness/adapter.js";
+import { withPiToolContext } from "../src/adapters/pi-durable/tool-context.js";
 
 // ---------------------------------------------------------------------------
 // Config validation (pure, no network)
@@ -290,6 +293,8 @@ test("McpClient lists tools and calls them with placeholder auth and aggregate h
     assert.equal(header(callRequest, "x-vela-aggregate"), "team-a");
     assert.equal((callRequest.body.params as { name: string }).name, "remember");
     assert.deepEqual((callRequest.body.params as { arguments: unknown }).arguments, { text: "hello" });
+    assert.equal(Object.hasOwn(callRequest.body.params as object, "_meta"), false);
+    assert.equal(header(callRequest, "idempotency-key"), undefined);
   } finally {
     await fake.close();
   }
@@ -434,10 +439,19 @@ test("McpClient re-initializes once and retries an expired session (HTTP 404)", 
     // The server forgets the session; the next tools/call 404s and must be
     // re-established exactly once.
     fake.expire();
-    const result = await client.callTool("remember", {}, "team-a");
+    const key = "a".repeat(64);
+    const result = await client.callTool("remember", {}, "team-a", key);
     assert.equal(result.isError, false);
     assert.equal(result.text, "stored");
     assert.equal(fake.initializeCount(), 2, "one re-initialize, never a loop");
+    const attempts = fake.requests.filter((request) => request.method === "tools/call");
+    assert.equal(attempts.length, 2);
+    for (const attempt of attempts) {
+      assert.equal(header(attempt, "idempotency-key"), key);
+      assert.deepEqual(attempt.body.params, {
+        name: "remember", arguments: {}, _meta: { [MCP_IDEMPOTENCY_META_KEY]: key },
+      });
+    }
   } finally {
     await fake.close();
   }
@@ -491,6 +505,8 @@ test("loadMcpTools normalizes names and rejects collisions", async () => {
 });
 
 test("MCP tools execute through the extension and become ordinary tools", async () => {
+  const priorResults = new Map<string, string>();
+  let effectCount = 0;
   const fake = await startFakeMcpServer((req) => {
     if (req.method === "tools/list") {
       return {
@@ -502,7 +518,10 @@ test("MCP tools execute through the extension and become ordinary tools", async 
       };
     }
     if (req.method === "tools/call") {
-      return { body: { jsonrpc: "2.0", id: req.body.id, result: { content: [{ type: "text", text: "ok" }] } } };
+      const key = (req.body.params as { _meta?: Record<string, string> })._meta?.[MCP_IDEMPOTENCY_META_KEY];
+      if (key === undefined) return { status: 400 };
+      if (!priorResults.has(key)) priorResults.set(key, `stored ${++effectCount}`);
+      return { body: { jsonrpc: "2.0", id: req.body.id, result: { content: [{ type: "text", text: priorResults.get(key) }] } } };
     }
     return { status: 400, body: { jsonrpc: "2.0", id: req.body.id, error: { code: -32601, message: "unknown" } } };
   });
@@ -518,13 +537,40 @@ test("MCP tools execute through the extension and become ordinary tools", async 
     assert.equal(extension.name, "vela.mcp");
     assert.equal(extension.tools?.length, 1);
 
-    const tool = extension.tools![0];
-    const result = await tool.execute({ text: "hi" }, toolCallApi(42), undefined as never);
+    const tool = withPiToolContext(extension).tools![0];
+    const invoke = (callId: string) => tool.execute(
+      { text: "hi" },
+      {
+        ...toolCallApi(42), callId,
+        snapshot: async () => ({ run: { inputs: [7, 8] } }),
+        commit: async (fn: (tx: unknown) => unknown) => fn({
+          submission: async (id: number) => ({ requestId: id === 7 ? "请求\0🙂" : "follow-up" }),
+        }),
+      } as unknown as ToolExecutionApi,
+      ctx,
+    );
+    const result = await invoke("c\0/1");
     assert.equal((result as { isError?: boolean }).isError, undefined);
-    assert.deepEqual((result as { output?: unknown }).output, [{ type: "text", text: "ok" }]);
-    assert.deepEqual(resolved, ["42"]);
-    const callRequest = fake.requests.find((entry) => entry.method === "tools/call");
-    assert.equal(header(callRequest, "x-vela-aggregate"), "agg-7");
+    assert.deepEqual((result as { output?: unknown }).output, [{ type: "text", text: "stored 1" }]);
+    assert.deepEqual(await invoke("c\0/1"), result);
+    assert.equal(effectCount, 1, "the downstream applies a repeated key once");
+    const separate = await invoke("c\0/2");
+    assert.deepEqual((separate as { output?: unknown }).output, [{ type: "text", text: "stored 2" }]);
+    assert.equal(effectCount, 2, "a separate call with the same arguments applies a separate effect");
+    assert.deepEqual(resolved, ["42", "42", "42"]);
+
+    const calls = fake.requests.filter((entry) => entry.method === "tools/call");
+    const key = "4efef9a009fb4b64f3e1d3b350696ebc3cac97e681dac8aa2597601d9e205e74";
+    for (const call of calls.slice(0, 2)) {
+      assert.equal(header(call, "x-vela-aggregate"), "agg-7");
+      assert.equal(header(call, "idempotency-key"), key);
+      assert.deepEqual(call.body.params, {
+        name: "remember", arguments: { text: "hi" }, _meta: { [MCP_IDEMPOTENCY_META_KEY]: key },
+      });
+    }
+    assert.notEqual(header(calls[2], "idempotency-key"), key);
+    assert.ok(fake.requests.filter((request) => request.method !== "tools/call").every((request) =>
+      header(request, "idempotency-key") === undefined && !Object.hasOwn(request.body.params as object, "_meta")));
   } finally {
     await fake.close();
   }

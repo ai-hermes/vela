@@ -100,7 +100,7 @@ test("the resolved read/write/edit tools reject paths outside the conversation w
 
       const env = await environments.get({ conversationId: conversation.id } as EnvTarget);
       const workspace = env.cwd;
-      // A minimal ToolExecutionApi: the guard and the outer audit wrap only need these members.
+      // A minimal ToolExecutionApi for invoking the resolved tools outside a run.
       const api = {
         env,
         conversationId: conversation.id,
@@ -111,6 +111,7 @@ test("the resolved read/write/edit tools reject paths outside the conversation w
         retainedOutput: () => ({ text: "", truncated: false }),
         diagnostic: () => undefined,
         details: async () => undefined,
+        snapshot: async () => undefined,
         commit: async () => undefined,
         getTask: async () => undefined,
       } as unknown as ToolExecutionApi;

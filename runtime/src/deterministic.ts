@@ -7,13 +7,15 @@ import {
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTool, type Registry } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
+import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
+import { currentToolContext, type ToolContext } from "./tool-context.js";
 import { installConfiguredProviders } from "./llm.js";
 import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { createToolAuditExtension } from "./tool-audit.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 
 export type Hold = "model" | "tool" | undefined;
-export type EventSink = (event: string) => void;
+export type EventSink = (event: string, toolContext?: ToolContext) => void;
 const model: Model<"openai-responses"> = {
   id: "deterministic",
   name: "Deterministic Vela model",
@@ -115,7 +117,7 @@ export function createDeterministicModels(hold: Hold, event: EventSink): Mutable
  */
 export function createDeterministicRegistry(hold: Hold, event: EventSink): Registry {
   const registry = createRegistry();
-  registry.install(canonicalizeExtensionToolSchemas(defineExtension({
+  registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(defineExtension({
     name: "vela",
     tools: [defineTool({
       name: "echo",
@@ -123,15 +125,15 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink): Regis
       parameters: obj({ text: str() }),
       replay: "safe",
       execute: async ({ text }, _api, ctx) => {
-        event("tool-started");
+        event("tool-started", currentToolContext());
         if (hold === "tool") await untilAborted(ctx.abortSignal);
         return { output: [{ type: "text", text: `length=${Array.from(text).length}` }] };
       },
     })],
-  })));
+  }))));
   // Keep the deterministic demo honest about `features.artifacts`: the publish tool exists even
   // though the deterministic model never calls it.
-  registry.install(canonicalizeExtensionToolSchemas(createArtifactPublishExtension()));
+  registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(createArtifactPublishExtension())));
   // The audit extension adds wraps, not tools: the registry still exposes `echo` and
   // `publish_artifact` only.
   registry.install(createToolAuditExtension());

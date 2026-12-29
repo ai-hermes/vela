@@ -112,9 +112,10 @@ def _now_iso() -> str:
 
 
 class _Run:
-    def __init__(self, submission_id: int, prompt: str) -> None:
+    def __init__(self, submission_id: int, prompt: str, request_id: str | None = None) -> None:
         self.submission_id = submission_id
         self.prompt = prompt
+        self.request_id = request_id
         self.seq = 0
         self.text = ""
         self.thinking = ""
@@ -441,7 +442,7 @@ class LangGraphAdapter(HarnessAdapter):
             )
             checkpoint = self._new_checkpoint(submission_id, request.prompt)
             self._save_checkpoint_locked(submission_id, checkpoint)
-            run = _Run(submission_id, request.prompt)
+            run = _Run(submission_id, request.prompt, request.requestId)
             self._runs[submission_id] = run
             self._start_worker_locked(run, resume=False)
             return SubmissionAdmission(
@@ -789,7 +790,7 @@ class LangGraphAdapter(HarnessAdapter):
             self._save_checkpoint_locked(submission_id, checkpoint)
             run = self._runs.get(submission_id)
             if run is None:
-                run = _Run(submission_id, str(record.get("prompt", "")))
+                run = _Run(submission_id, str(record.get("prompt", "")), record.get("requestId"))
                 self._runs[submission_id] = run
             if unresolved or run.executing:
                 # Partial resolution stays interrupted; if all decisions landed while the
@@ -1251,7 +1252,7 @@ class LangGraphAdapter(HarnessAdapter):
                 continue
             if submission_id in self._runs:
                 continue
-            run = _Run(submission_id, str(record.get("prompt", "")))
+            run = _Run(submission_id, str(record.get("prompt", "")), record.get("requestId"))
             checkpoint = self._load_checkpoint_locked(submission_id)
             if checkpoint is None:
                 record["status"] = "unanswered"

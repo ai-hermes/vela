@@ -37,6 +37,7 @@ if HAVE_LANGGRAPH:
         StateStoreCheckpointSaver,
     )
     from vela_langgraph_adapter.config import parse_approval_tools, parse_bool
+    from vela_langgraph_adapter.tool_context import ToolContext, current_tool_context, tool_context
     from vela_langgraph_adapter.tools import (
         MAX_LOCAL_OUTPUT_BYTES,
         execute_local_tool_result,
@@ -740,32 +741,54 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         adapter.close()
 
         reopened = self.make_adapter(pending=True, approvals="bash", store=FileStateStore(self.state_dir))
+        invocations = []
+
+        def capture_context(*args, **kwargs):
+            invocations.append(current_tool_context())
+            return execute_local_tool_result(*args, **kwargs)
+
         try:
             reopened.wake()
             restored = wait_pending(reopened, admission.submissionId)
             self.assertEqual(restored.state, "interrupted")
             self.assertEqual(restored.pendingInputs, before)
-            reopened.input(
-                admission.submissionId,
-                parse_input_request(
-                    {
-                        "idempotencyKey": "restart-key",
-                        "kind": "approve",
-                        "target": before[0]["id"],
-                        "payload": {},
-                    }
-                ),
-            )
-            done = wait_terminal(reopened, admission.submissionId)
+            with patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=capture_context):
+                reopened.input(
+                    admission.submissionId,
+                    parse_input_request(
+                        {
+                            "idempotencyKey": "restart-key",
+                            "kind": "approve",
+                            "target": before[0]["id"],
+                            "payload": {},
+                        }
+                    ),
+                )
+                done = wait_terminal(reopened, admission.submissionId)
             self.assertEqual(done.status, "done")
             self.assertEqual(done.answer, "restart-done")
             tools = reopened.tool_calls(admission.submissionId, 50).tools
+            self.assertEqual(tools[0]["callId"], before[0]["callId"])
+            self.assertEqual(invocations, [
+                ToolContext("call_restart", "da0695f90de0a17e74b6216e259265b69545ac1ef45b5e784b984e07b986d940"),
+            ])
             self.assertEqual(tools[0]["status"], "done")
             self.assertIn("restart-ok", tools[0]["output"][0]["text"])
             reopened.prepare_sleep()
             reopened.wake()
         finally:
             reopened.close()
+
+    def test_tool_context_uses_the_same_key_encoding_as_node(self) -> None:
+        with tool_context("请求\0🙂", "c\0/1"):
+            self.assertEqual(
+                current_tool_context(),
+                ToolContext("c\0/1", "4efef9a009fb4b64f3e1d3b350696ebc3cac97e681dac8aa2597601d9e205e74"),
+            )
+            with tool_context("request", None):
+                self.assertIsNone(current_tool_context())
+            self.assertIsNotNone(current_tool_context())
+        self.assertIsNone(current_tool_context())
 
     def test_cancel_running_and_shutdown_semantics(self) -> None:
         adapter = self.make_adapter()

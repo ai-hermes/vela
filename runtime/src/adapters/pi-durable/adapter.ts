@@ -78,7 +78,10 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       mcpServers,
       // Timeout is only meaningful (and only validated) when MCP is configured.
       mcpTimeoutMs: mcpServers === undefined ? undefined : parseMcpTimeoutMs(env),
-      event: (event) => console.log(JSON.stringify({ event })),
+      event: (event, toolContext) => console.log(JSON.stringify({
+        event,
+        ...(env.VELA_TEST_HOLD === undefined ? {} : toolContext),
+      })),
       artifactRetentionDays: retentionDays,
     });
     if (durablePending) {
