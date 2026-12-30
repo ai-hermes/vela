@@ -233,31 +233,41 @@ prompt or `aggregateId` returns `409`.
 
 ### Proposed: per-run budget (GH #186)
 
-This is an additive proposal under review. Decision IDs refer to
-[the run budget design](run-budget.md), which also defines the TCK assertions.
+This section is non-normative. Runtime v2 §§8–9 are unchanged.
+[The run budget design](run-budget.md) records decisions D1–D6 and the proposed TCK assertions.
 
-- **Revision and submit (D1–D2).** An admin config revision may set
-  `config.modelParams.runBudget`. A tenant may submit an optional
-  `runBudget` with only `maxTokens` and/or `maxCostUsd` to lower configured
-  limits. For example, a revision with `maxTokens:1000` accepts
+- **Revision and submit (D1–D2).** An admin config revision may set the
+  top-level `config.runBudget` alongside `modelParams`. A tenant may submit
+  an optional `runBudget` with only `maxTokens` and/or `maxCostNanoUsd` to
+  lower configured limits. For example, a revision with `maxTokens:1000` accepts
   `{"prompt":"Summarize","runBudget":{"maxTokens":600}}`. An invalid value,
   unknown key, or attempt to add or raise a dimension returns `400`. The
   first admission pins the effective budget. The same natural key and
   normalized override replay the original request even after a revision
-  change. A different override on that key returns `409`.
+  change. A different override on that key returns `409`. Activation
+  checks static harness support. Submit remains asynchronous (`202`).
+  A dispatch to an Actor missing the required capability settles the request
+  as `failed` with `failure.reason:"budget_unsupported"` before sending a
+  runtime submission.
 - **Exhaustion (D3–D4).** In `fail` mode the existing terminal request status
   is `failed` with
   `failure:{"kind":"unanswered","reason":"budget_exhausted"}`. In `pending`
   mode an eligible budget wait uses `status:"admitted"`, `waiting:true` and
   `pendingInputs[].kind:"budget"` in GET detail and SSE `request` frames.
   Resolving the wait resumes the same request.
-- **Renewal (D3).** A tenant caller authorized by the Agent's budget approval
-  policy may send `approve` to that wait via the existing
+- **Renewal (D3).** A caller with the existing same-tenant input permission
+  may send `approve` to that wait via
   `POST /v1/requests/:id/input` with, for example,
   `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
   the current run, bounded by its pinned ceilings. `reject` uses the
-  existing reason payload. Existing receipt, audit and queued delivery
-  rules apply to both. See the design for permissions and timeout.
+  existing reason payload. The `request.input` hook receives a computed
+  budget delta and can restrict the decision through the existing policy flow.
+  Receipt, audit and queued delivery rules apply. A rejection or expiration
+  resumes the run with the error result under Runtime v2 §4.2. Any subsequent
+  model call remains subject to its preflight budget check.
+- **Console and Studio.** The proposed budget card and optional read-only
+  `runBudget:{limit,charged}` use the same API and are gated on the request's
+  budget capability. See [the display proposal](run-budget.md).
 - **Quota and child requests (D5–D6).** Run exhaustion is an execution
   outcome. Tenant quota exhaustion keeps its admission-time `429` and
   `quota_exceeded` child result. A child dispatch that cannot reserve run
@@ -583,8 +593,7 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
   present it must name an `open` `submission_input` wait of this request:
   unknown target `404 {"error":"pending input not found"}`; non-open
   `409 {"error":"input already resolved"}`; kind mismatch vs the wait kind
-  `400` (mapping: `tool_approval` ↔ `approve`/`reject`; `clarification` ↔
-  `message`).
+  `400` (see target mapping below).
 - `payload`: required strict per-kind shape — `approve`: `{}` or
   `{arguments: object}`; `reject`: `{reason?: string}`; `message`:
   `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
@@ -594,6 +603,12 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
 - `message` without `target` is not a wait resolution: it proxies runtime
   `/input kind:"message"` queue injection (v2 §6). `message` with `target`
   resolves a `clarification` wait.
+
+| Pending kind | Accepted tenant input kinds |
+| --- | --- |
+| `tool_approval` | `approve` / `reject` |
+| `clarification` | `message` |
+| `budget` (proposed, non-normative) | `approve` / `reject` |
 
 Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
 state check. Every tenant input — targeted wait decisions and no-target

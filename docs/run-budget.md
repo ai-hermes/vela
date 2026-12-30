@@ -2,94 +2,121 @@
 
 ## 一、适用范围
 
-本提案供评审。文末 D1–D6 给出待维护者决定的选项，对应 [租户 API](api-contract.md#proposed-per-run-budget-gh-186) 和 [Runtime v2 §7.4](runtime-protocol-v2.md) 的候选扩展。默认提交、既有 pending kind、`usage[]` 和 v1 端点沿用现行契约。预算能力由 runtime 在通过对应 TCK 后才声明。
+本文记录已决定的 D1–D6，供后续实现和验收。[租户 API](api-contract.md#proposed-per-run-budget-gh-186) 与 [Runtime v2 §7.4](runtime-protocol-v2.md) 只描述拟增能力。现行 v1/v2 行为继续适用。预算能力通过对应 TCK 后才声明。
 
-预算在每次向模型提供方发出请求前检查，覆盖同一 submission 内的工具循环、同一 run 内的多模型调用、重试，以及经控制面派发的子树。Runtime 使用本地持久状态和控制面物化的配置。子调用、预算续批与超时仍由控制面编排，经现有 `/input` 方向投递。
+每次向模型提供方发出请求前执行预算检查，覆盖工具循环、多模型调用、重试和控制面派发的子树。Runtime 使用本地持久状态与控制面物化的配置，通过现有 pending 和 `/input` 参与子调用与续批。
 
 ## 二、配置、提交与续批
 
 ### 2.1 Revision 与单次覆盖（D1–D2）
 
-推荐 revision 在 `config.modelParams` 内定义预算，例如：
+`runBudget` 位于 revision 的 `config` 对象顶层，与 `modelParams` 同级。现有 `modelParams` 仅做对象校验（`control-plane/internal/domain/config.go:767`）。示例配置如下。
 
 ```json
-{"runBudget":{"maxTokens":1000,"maxCostUsd":0.025,"onExhausted":"pending"}}
+{"runBudget":{"maxTokens":1000,"maxCostNanoUsd":25000000,"minOutputTokens":16,"onExhausted":"pending"}}
 ```
 
-- 至少提供一个上限。`maxTokens` 是正安全整数，`maxCostUsd` 是正数，可精确表示为整数 nanoUSD（1 USD = 10⁹ nanoUSD），且转换结果在安全整数范围内。缺省维度不设限。`onExhausted` 默认 `fail`。省略整个对象即未配置该能力。备选是把模式放入 `approvalConfig`，可复用审批配置层，但一个预算须查两处才能知道其行为。
-- 租户提交的 `runBudget` 只接受已有维度的上限。提供值必须合法且小于或等于 revision 对应值。省略维度取 revision 值，空对象与省略等价。`null`、未知字段、给未配置预算的 revision 传入上限、增加新维度或提高上限返回 `400`，且不创建请求。
-- 控制面在首次准入记录归一化覆盖值，并固定 revision、有效额度和上界。自然键重放先于当前 revision 和日配额检查。同键、同 prompt、同 aggregate 且同归一化覆盖值返回原请求和 `created:false`，即使 active revision 已切换。覆盖值有实质变化返回 `409`。不带覆盖值的旧请求继续按现有规则重放。备选是同键永远以首次覆盖值为准，可减少重试冲突，但旧客户端重发时可能误以为更低的预算已生效。
-- Runtime `POST /submissions` 的候选可选字段独立于 §7.3 的 `config`，例如 `"runBudget":{"maxTokens":600,"ceiling":{"maxTokens":1000},"onExhausted":"pending"}`。预算设置与选定的计价表一起固定到本次 admission。Runtime 对重复 `requestId` 继续返回原 submission，额度继承首次 admission。备选是为每次 submission 物化单独的只读额度记录，可避免扩展提交信封，但每次重试和唤醒都要保证同一份记录可用。
-- 控制面在模型可运行前核验目标声明的 `features.runBudget` 满足所选模式。推荐首次提交无法确认支持时返回 `503`，不以无预算模式派发。没有能力路由的情况下，备选是先只允许预算绑定到已验证的 adapter，省去动态探测，但缩小部署范围。
+- 至少提供一个上限。`maxTokens`、`maxCostNanoUsd` 和显式的 `minOutputTokens` 均为正安全整数。1 USD = 10⁹ nanoUSD，成本计算向上取整。省略的预算维度不设限。`onExhausted` 默认 `fail`，`minOutputTokens` 默认 1。省略 `runBudget` 即未启用。
+- 租户提交的 `runBudget` 只接受 `maxTokens` 和 `maxCostNanoUsd`。提供的值不得超过 revision 对应上限，省略维度取 revision 值。空对象与省略等价。`null`、未知字段、给未配置的维度设值或提高上限返回 `400`，不创建请求。
+- 首次准入记录归一化覆盖值，并固定 revision、有效额度及上界。自然键重放先于当前 revision 和日配额检查。同键、同 prompt、同 aggregate 且覆盖值相同返回原请求和 `created:false`，包括 active revision 已切换时。覆盖值不同返回 `409`。Runtime 的重复 `requestId` 保留首次 admission 语义。
+- **激活时静态检查。** 控制面按 binding 的 `harnessAdapter` 与已实现模式的静态支持表校验 revision，拒绝无法支持所选模式的激活。现有注册保存 harness 标识（`control-plane/internal/domain/registry.go:77–88`）。静态检查不当作 Actor 已声明能力的证据。
+- **派发时动态检查。** 租户提交保持异步 `202`。控制面在向已就绪 Actor 发送 `POST /submissions` 前读 `/capabilities`。确认缺少所需 `features.runBudget` 时将已接收租户请求结算为 `failed`，`failure.reason:"budget_unsupported"`，不向 runtime 派发。探测暂不可达沿用现有派发重试，探测成功前不派发。
+- Runtime 的可选 `runBudget` admission 字段携带服务端计算的额度、上界、模式、最小输出和计价快照引用，独立于 §7.3 的 `config`。对子调用，有效额度与上界还受祖先预留约束。以下为示例。
+
+```json
+{
+  "runBudget": {
+    "maxTokens": 600,
+    "ceiling": {"maxTokens": 1000},
+    "minOutputTokens": 16,
+    "onExhausted": "pending",
+    "pricing": {"version": "2026-12", "digest": "sha256:<64hex>"}
+  }
+}
+```
 
 ### 2.2 耗尽、审批与超时（D3）
 
-- **`fail`。** 持久化终态 `status:"unanswered"` 和 `reason:"budget_exhausted"`，终态通过现有 progress 流交付，GET 为权威视图。控制面对租户映射为 `failed` 和 `failure.reason:"budget_exhausted"`。继续支持现有 cancel，先持久化的取消或终态获胜。
-- **`pending`。** 若当前有效额度不够、但在固定上界内仍可批准足以满足调用前检查的额度，登记一个持久的 `kind:"budget"`，复用 §4.1 的 `id`、时间戳和快照规则。它关联被阻塞的模型步骤，`callId` 可空。展示参数只含受限维度、当前额度、上界和可继续所需的最小额度，不含 prompt 或模型请求内容。没有在执行的工具时，GET 和 progress 都为 `interrupted`。若固定上界也无法满足该调用，走 `fail` 终态，不创建无法解决的预算等待。
-- **批准。** 推荐沿用 `approve`，把 `payload.arguments` 限定为绝对新额度 `maxTokens` / `maxCostUsd`，至少提供一个被阻塞的维度。`maxTokens:900` 把 600 调到 900，已使用额度不清零。批准必须在固定上界及祖先预留内覆盖全部阻塞维度。超上界、减额、增加维度或仍不足以继续返回 `400`，pending 保持打开。有效批准与恢复点一并持久化，调用模型前再次执行预算检查。备选是隐式恢复到 revision 上限，客户端更简单，但审批人无法限定本次追加的额度。
-- **权限。** 推荐默认禁止租户自行续批。由控制面按预设规则发起批准，或由通过显式预算审批策略的同租户调用方经租户 `/input` 投递。候选策略复用 `request.input` policy hook，要求显式 allow。未获授权返回 `403`，pending 保持打开。审计仅记录目标、额度变化和审批来源等结构化元数据。备选是沿用工具审批的默认租户权限，集成成本较低，但会扩大能增加开销的主体。控制面自动审批仍受同一固定上界约束。
-- **拒绝和过期。** 沿用 `reject` 载荷及 §4.2 的控制面 `error` / `expired` 投递。Runtime 先解决预算等待并恢复到同一预算检查，保持原额度并禁止再次为该次拒绝或过期的调用登记预算等待。若仍无法继续，该检查产生 `budget_exhausted`，此前没有新的 LLM 请求。旧 pending kind 的错误交还模型行为照旧。备选是让拒绝后尝试更小的同模型调用，可多保留部分工作，但要定义模型可观察的降级策略以及重复等待的边界。
-- **恢复。** 预算等待、使用量和批准收据随 run 持久化。对声明 `suspend:true` 的 adapter，挂起态可按 §4.7 休眠和唤醒。相同幂等键的相同批准重放原 `202`，不会再增加额度。相同键不同载荷或已解决 target 换键返回 `409`。未知 target 返回 `404`，已知 target 的 kind 不匹配返回 `400`。
+- **`fail`。** 调用前预算不足时按预算耗尽路径收尾，runtime 终态为 `status:"unanswered"` 和 `reason:"budget_exhausted"`。现有 progress 流交付终态，GET 为权威视图。租户请求为 `failed`，`failure.reason:"budget_exhausted"`。仍遵循 §4.1 的其他 pending 解决规则和现有 cancel 语义。
+- **`pending`。** 若当前额度不足、固定上界内仍能批准足以容纳最小调用的额度，登记一个持久的 `kind:"budget"`，复用 §4.1 的 ID 和快照规则。展示参数只含受限维度、当前额度、上界和最小所需额度。没有运行中工具时，GET 与 progress 为 `interrupted`。固定上界也无法容纳最小调用时，走正常预算耗尽路径。
+- **批准。** `approve` 的 `payload.arguments` 接收绝对额度 `maxTokens` 和/或 `maxCostNanoUsd`，覆盖全部阻塞维度。批准不重置已用额度，受首次固定的 revision 上界及祖先预留限制。超上界、减额、新增维度或不足以继续返回 `400`，等待保持打开。有效批准与恢复点一并持久化。
+- **权限。** 沿用同租户的 `/input` 权限和收据规则。为预算批准提供由控制面计算的额度增量作为 `request.input` hook 请求上下文。Hook 的 `allow` 继续原决定，`deny` 或 `pending` 沿用现有策略流程。Hook 无权增加额度或放宽校验。Vela 不代租户自动审批，控制面负责校验、审计和投递。
+- **拒绝和过期。** 收到 `reject` 或控制面注入的 `error`（`code:"expired"`）时，按 §4.2 将错误作为该 pending 的结果写回 run，恢复执行。下一次模型调用重新检查预算。若能容纳输入上界与 `minOutputTokens`，照常调用，模型可以基于错误完成回答。若无法容纳，进入正常的预算耗尽终止路径。同一次耗尽在持久状态中只允许登记一个预算 pending，拒绝或过期后也不能为同一缺口再次登记。终止由下一次预算检查触发。
+- **恢复。** 预算、等待和批准收据随 run 持久化。声明 `suspend:true` 的 adapter 按 §4.7 休眠并唤醒。相同幂等键与载荷重放原 `202`。同键不同载荷或已解决 target 换键返回 `409`，未知 target 返回 `404`，kind 不匹配返回 `400`。
 
 ## 三、模型调用前检查与计价
 
-### 3.1 为下一次请求预留上界（D4）
+### 3.1 输入上界、输出上限与预留（D4）
 
-推荐在实际 provider 请求和所有重试之前，按该次请求的最终序列化内容计算输入 token 的可靠上界。计入历史、tools schema、提供方封装和适用的多模态输入。再把输出 token 上限缩到 token 和成本剩余额度同时容纳的值，且必须能约束提供方计费的全部输出，包括计费推理 token。算式中的已用额度还包括未结算的模型和子调用预留。
+按最终 provider 请求计算保守输入上界。首批支持的纯文本路由按输入项的 UTF-8 字节数求和，加上每条消息的 framing 和工具 schema 的路由固定开销。计入 system、历史、工具结果以及序列化后工具 schema 的全部 UTF-8 字节。固定开销须取该路由和模型已验证的上界。对无法验证字节上界、无法覆盖提供方隐式内容或不支持的多模态请求，预算模式在发出请求前拒绝该路径。
 
 ```text
 remaining = effectiveLimit - charged - reserved
-allow the request only when inputUpperBound + enforcedOutputCap <= remainingTokens
-and the corresponding upper cost <= remainingCost, where applicable
+allow only if minOutputTokens <= enforcedOutputCap
+          and inputUpperBound + enforcedOutputCap <= remainingTokens
+          and upperCost <= remainingCost, where applicable
 ```
 
-- 示例：剩 30 token、输入上界 20，允许用输出上限 10 发出一次请求。若实际正好使用 30 且模型直接给出最终回答，run 成功结束。若回答需要下一轮 LLM，则下一次模型请求被拦截。若只剩 20 且必须预留至少 1 个输出 token，本轮请求也不会发出。
-- 对不支持可靠输入上界或无法限制计费输出的模型路径，推荐未配置预算时照常运行，配置了预算则拒绝该模型调用。人工续批只能解决额度不足。输入估不准、提供方忽略输出上限等问题须由 provider 约束、保守估计或路由能力解决。备选是只看累计用量，到线后才拦下一轮，可覆盖更多 provider，但允许最后一次调用超额。
-- 预留与调用身份在发出请求前持久化。得到权威用量后将预留原子地转换为实际消耗并释放余额。对缺少权威用量的失败、超时或进程恢复，保留预留作为预算消耗，除非可靠证据证明提供方未执行或已结算。新重试须有新预留。若实际用量超过已证明的上界，记录实际用量与异常，阻止后续模型调用。硬上限的承诺依赖 provider 提供可执行上界。
-- 拟新增 `vela_run_budget_exhausted_total`。在一次预算不足导致的持久挂起或阻止后续调用的预算终态上计一次，重放、重启与同一等待转终态不重复计数。再次获批并运行后发生的另一次耗尽单独计次。
+`enforcedOutputCap` 取 provider 默认输出上限与剩余 token 和成本可容纳的最大输出量中最小值，并覆盖提供方计费的推理 token。低于 `minOutputTokens` 时进入 `fail` / `pending` 判断。每次实际 provider 调用都注入上限，包括工具循环、handoff 和重试。无法强制限制计费输出的路由在发出请求前被拒绝。
+
+| Adapter | 单次输出上限的拟注入位置 |
+| --- | --- |
+| pi-durable | pi-ai 单次 stream 调用的 `maxTokens` 选项。现有 generic 模型从 `VELA_LLM_MAX_TOKENS` 读取静态上限并写入模型定义（`runtime/src/llm.ts:114`、`runtime/src/llm.ts:199`）。 |
+| OpenAI Agents | 每次 provider 请求的 Agents SDK `modelSettings.maxTokens`，在当前 Agent 的 model 边界逐次设置，包括 handoff 目标的调用（`runtime/src/adapters/openai-agents/adapter.ts:1042–1047`）。 |
+| LangGraph | 每次在 agent node 的 `ChatOpenAI` 调用绑定 `max_tokens`（`sdk/python/vela_langgraph_adapter/graph.py:238–253`）。 |
+
+- 如果预算把输出上限压低且 provider 返回 `finish_reason:"length"` 或等价信号，记录 `budget_exhausted` 并保留已用额度。已流出的部分文本可以观察，终态不将其发布为成功答案。恰好用完预算且 provider 正常给出最终回答时仍成功。
+- 每次真实请求发出前持久化预留和调用身份。权威用量到达后原子地结算并释放差额。用量无法确认时按全额预留扣减，只有可靠证据证明未执行或已有结算时才能释放。另一次重试须独立预留。实际用量超过已验证上界时记录异常及实际用量，阻止后续调用。
+- `vela_run_budget_exhausted_total` 对每次持久化的耗尽计一次。重放、重启、同一等待恢复后沿耗尽路径终止均不重复计数。
 
 ### 3.2 单价快照与缺价（D5）
 
-- 推荐控制面物化版本化单价表，由 run 及其子树固定同一版本，以实际路由的 provider/model 为键，按每百万 token 的输入、输出价计费。可选的缓存输入价只作用于 `cachedInputTokens` 对应子集。`reasoningTokens` 已含于输出时不重复加价。对成本预留使用可能适用的最高单价，结算用同一版本的实际计费分类。换算为 nanoUSD 时向上取整，避免精度导致少预留。
-- 某模型缺价时，推荐有有效 token 上限则仅放行受 token 上限约束的调用，并输出有界告警及标明成本覆盖不全。未知成本保留未知，不作为 0 USD 向用户报告。缺价调用期间的成本上限只约束有价格的部分。如果配置只有成本上限且没有有效 token 上限，直接拦截并告警。备选是缺价一律拒绝，美元上限可完整执行，但会阻断可安全退化到 token 限制的请求。实时向外查询单价会令同一 run 的预算判断随价格变化，且增加调用时的外部依赖。
-- 日配额继续按各节点实际观测到的自身用量入账。模型调用预留、用于缺失用量的保守扣减和子树结算只参与 run 预算。相关准入语义见 [租户配额 §5](tenant-quotas.md#5-token-入账)。
+- 控制面物化按 provider/model 索引的单价快照。Runtime 在首次 admission 校验 `runBudget.pricing:{version,digest}` 与本地快照一致，并将引用与快照内容持久化到 run 状态。digest 是规范化价格表字节的 SHA-256。所有后代继承同一份快照，重试、审批和唤醒均使用该快照。
+- 以每百万 token 的整数 nanoUSD 计入输入、输出，可选缓存价仅作用于缓存输入子集。已含在输出的推理 token 只计一次。预留用可能适用的最高单价，结算用该快照的实际计费分类，金额向上取整。pi-ai generic model 的 `cost` 字段当前初始化为 0（`runtime/src/llm.ts:196`）。预算计算读取固定单价快照，零占位值不视为报价。
+- 缺价且有有效 token 上限时按 token 上限检查，发出告警并标记成本覆盖不全。成本未知不记作 0。只有成本上限且缺价时拒绝模型调用。日配额继续按各节点实际观测到的自身用量入账。[租户配额 §5](tenant-quotas.md#5-token-入账)
 
 ## 四、子树预留与结算（D6）
 
-- 推荐复用控制面的 Q19 调用树编排与事务边界，在有 run 预算的调用树中增加逐层额度预留。每个 runtime 持有父级分配的可执行额度，且本地用量加所有未结算预留不得超过该额度。父 runtime 在发布 `subagent_call` pending 前扣除分配给该子树的额度。候选为 pending 可选元数据 `budgetReservation`，用 pending ID 作为预留身份。既有 `call_agent` 参数 schema 保持原样。子调用的额度分配由平台计算。
-- 控制面在现有派发事务中先检查租户配额及 Q19 条件，再验证父级预留的身份和额度。子 run 的实际额度受父级预留、子 revision 上限和现有树 token 分配中适用的最小值约束。父节点运行与兄弟派发都只能使用各自已分配的额度。没有额度或无法证明目标 runtime 执行预算检查时，控制面不派发子请求，以 `budget_exceeded` 解决该等待。仅因未结算预留导致父节点暂时无法执行下一轮时，等待对应子调用结算后重新检查当前额度。
-- 子 runtime 的终态 GET 拟增加可选 `budgetCharge`，使用 `chargedTokens` / `chargedCostNanoUsd` 报告**自身**实际扣减与无法确认用量的保守扣减。控制面用请求身份按节点结算一次，以子树为单位汇总各节点扣减，包括失败和取消。能确认从未执行时按零结算。无法获得某子树的可靠结算时按其整笔预留记账，该子树的后代不再另计。
-- 待后代结束或无法确认的预留已保守结算后，控制面将扣减和退款固定为同一个快照。建议在协商过预算能力的父 run 的 `result` / `error` payload 增加可选 `budgetSettlement`，例如 `{"chargedTokens":20,"chargedCostNanoUsd":4000}`。父 runtime 用目标 pending ID 幂等地用结算值替换原预留，释放差额。成功结果原有 `usage` 仍只含直接子 submission 的自身用量，父 runtime 不再将该字段叠加到 `budgetSettlement`。
-- 既有子调用错误码保持原义。派发阶段预算不足沿用 `budget_exceeded`。已派发的子 run 因预算耗尽而失败时，其自身结果记录 `budget_exhausted`，向父级继续走 §4.5 的失败回包并带结算值。父 run 可处理工具错误，如果接下来的模型请求无法通过自己的预算检查，再走父 run 的 `fail` 或 `pending`。不向不支持扩展的 counterpart 发送新字段。
-- 示例：父 run 上限 100，已用 30，两个并行子树各预留 25，父节点此时可用 20。一个子树报告直接使用 8 且后代失败前用了 12，结算 20 并释放 5。另一个子树取消后用量不可确认，保留 25。父节点可用 25，结算重放仍为 25。
-- 备选是由控制面在子树结束后回传累计用量，父仅从下一轮模型调用开始检查。实现较简单，但并行父子可能在同步前已经超额。另一个备选是由模型网关持有整树共享预算，每次调用原子扣减。额度利用率较好，但要统一全部 provider 路由及持久状态，同时保持 runtime 不主动调用控制面。分层预留可以靠现有调用方向提供硬边界，代价是暂时闲置已分配但未使用的额度。
+- Q19 现有根行锁与公平份额分配继续适用（`control-plane/internal/store/subagents.go:142`、`control-plane/internal/store/subagents.go:181`、`control-plane/internal/store/subagents.go:219–234`）。在预算启用的树内，控制面把有效并行扇出上限（现有配置 `CONTROL_SUBAGENT_MAX_FANOUT`，`control-plane/internal/config/config.go:460`）随预算配置物化给 runtime。
+- 父 runtime 按同一批 `call_agent` 的记录顺序，在发布 `subagent_call` 前原子预留。对每个受限维度，按 `floor(remaining / (maxParallel - activeReservations + 1))` 分配。这里 `remaining` 已扣当前用量和预留，分母额外留一份给父节点。已达并行上限或某受限维度分得 0 时，以现有工具错误 `budget_exceeded` 回给模型。已预留额度以 pending ID 为键，经可选 `budgetReservation` 元数据发布。既有 `call_agent` 参数保持原样。
+- 控制面先检查租户配额和 Q19 再验证预留。子额度只能下调，取父级预留、子 revision 上限和 Q19 分配等适用限制的最小值，差额随 `budgetSettlement` 释放。无可分配额度时以 `budget_exceeded` 解决该子调用意图。已创建的子请求在派发时缺少能力，走 §2.1 的 `budget_unsupported` 终态和 §4.5 的失败回包。父下一次模型请求因在途预留暂时无法执行时，等待对应子调用结算后重新检查。
+- 子 runtime 的终态 GET 拟通过 `budgetCharge` 报告自身的实际扣减和无法确认用量的保守扣减。控制面按请求身份结算各节点，包含失败和取消。能确认从未执行时按零结算。用量无法确认的子树按全额预留扣减，其后代不另计。
+- 控制面在子树结束或保守结算后固定结算快照，通过已协商的 `result` / `error` payload 可选 `budgetSettlement` 注回，例如 `{"chargedTokens":20,"chargedCostNanoUsd":4000}`。父 runtime 按 pending ID 幂等替换预留并释放差额。直接子节点的 `usage` 保持 §7.1 自身用量口径，不叠加到已汇总的结算中。
+- 派发前额度不足沿用 `budget_exceeded`。已派发的子 run 耗尽记录自身 `budget_exhausted`，向父级按 §4.5 发送失败结果及结算。父级继续执行并在下一次模型调用前检查自身预算。
+- 示例：父上限 100，已用 25，并行上限 2，两个子树依次预留 25，父可用 25。一个子树结算 20（直接 8、失败后代 12），释放 5。另一个子树取消后无可靠用量，按 25 扣减。父可用 30，重放结算仍为 30。
 
-## 五、拟增验收断言
+## 五、Console 与 Studio（R1-10）
 
-Runtime TCK 按 `features.runBudget` 选择分支，使用确定性 mock LLM 记录请求次数和实际发送的输出上限。TCK 通过 HTTP 扮演控制面。涉及租户 API、真实控制面派发事务和入账的断言放入控制面集成测试。
+两端使用同一租户 API，按 §4.3 / §10.2 的方式读取请求能力。声明 `features.runBudget:"fail+pending"` 时展示预算等待卡片，列出受限维度、当前额度和可批准上界，提交操作走 `/input`。声明预算能力时展示 `budget_exhausted` 原因和可选只读 `runBudget:{limit,charged}`，数据来自请求详情与 SSE `request` 帧。能力探测失败导致的 `budget_unsupported` 仍按现有失败原因展示。缺价时显示成本覆盖不全。
+
+## 六、拟增验收断言
+
+Runtime TCK 按 `features.runBudget` 选测，使用纯文本路由 fixture 与可观测的 mock provider 记录最终请求。测试根据 mock 捕获的输入和已知 framing 开销独立计算输入上界。控制面集成测试覆盖租户权限、revision 管理、真实派发事务和入账。
 
 | 场景 | Runtime TCK 可观测断言 |
 | --- | --- |
-| 缺省与能力 | 无预算提交走现有结果和 usage 形状。声明 `fail` 的目标通过硬上限和终态分支。声明 `fail+pending` 的目标还通过续批，声明 `suspend:true` 时包括跨进程恢复。 |
-| 恰好用尽、工具循环和并发 | 多轮工具调用逐轮累加，mock 记录最后一次输出上限和精确边界。恰好用尽后可返回已有最终回答。若还需下一轮，GET 出现预算终态且 SSE 给出最终快照并关流，mock 请求数保持不变。并发的两个尝试不能同时占用同一余额。 |
-| 无可靠上界或用量 | 首轮输入超过剩余额度，或 mock 路由无法约束计费输出时，模型调用数为 0。模拟发出后断连且用量缺失，重启和重试不能把未确认的预留重新花掉。 |
-| 单价与缺价 | 用已知价目、缓存和推理 token 的脚本验证临界 USD 额度及上限裁剪。缺价且有 token 限制时，仅在 token 可容纳时放行并产生告警。只有成本上限且缺价时，mock 请求数为 0。变更物化单价后既有 run 仍按固定版本检查。 |
-| `pending` 及恢复 | SSE 与 GET 均可观察到稳定的 `budget` target，静止时为 `interrupted`，mock 调用数不增长。休眠、重启和 `wake` 后验证 target、额度与累计量。批准后恢复同一 submission，下一次请求使用新上限计算。过高或不足的批准保留等待。拒绝及 `expired` 解决等待后落预算终态。这四种情况下 mock 调用数均不增长。 |
-| `/input` 重放 | 相同批准键重放同一收据且只续批一次。更换 payload 或对已解决 target 换键返回 `409`。无效 payload 或错误 kind 返回 `400` 并保留等待，未知 target 返回 `404`。耗尽计数只在新的持久预算拦截上增加。 |
-| 子调用结算 | 验证子 runtime 终态 `budgetCharge` 只含自身预算扣减。TCK 向父 runtime 注入成功和失败的子树结算，故意让直接子节点的 `usage` 与子树值不同。两条并行 pending 分次结算，父的可用额度既不重复扣直接用量，也不因重放释放两次。再用 mock 请求数验证父在收到失败子树扣减后无法发出超额调用。 |
+| 缺省与能力 | 无预算提交保留现有结果和 usage，新增测试按能力选测。 |
+| 工具循环、边界和截断 | 每次 mock 捕获的输入上界加实际下发的输出上限不超过本轮可用余额。脚本化用量恰好用尽时，完整回答成功，需下一轮时模型调用数不增加且 GET/SSE 终态为 `budget_exhausted`。预算压缩后返回 `length` 时是预算耗尽终态。只能提供低于 `minOutputTokens` 的上限时模型调用数为 0。 |
+| 无可靠上界或用量 | fixture 的路由开关声明无法强制计费输出上限，mock 请求数为 0。模拟发送后断连且用量缺失，重启与重试仍按全额预留限制余额。 |
+| 计价与缺价 | 用已知单价、缓存和推理 token 断言成本边界。缺价且有 token 上限时依 token 放行并告警，仅有成本上限时无调用。修改已物化价格后，已准入 run 和后代沿用原版本及 digest。 |
+| 等待、批准与唤醒 | GET 和 SSE 可见同一预算 target，静止时为 `interrupted`。声明 `suspend:true` 的目标休眠并重启后保留 target、余额和累计量。同一 submission 获批后按新上限续跑，过高或不足的批准返回 `400` 并保留等待。 |
+| 拒绝、过期与防重复等待 | 用可容纳较短恢复请求的 fixture，分别注入 `reject` 和 `expired`。mock 收到携带错误结果的继续调用，模型可作最终回答。另一组 fixture 恢复请求无法容纳最小调用，错误结果写回后在调用前耗尽，mock 请求数不增长，GET/SSE 给出 `budget_exhausted`，没有第二个预算 pending。 |
+| 并行子调用及结算 | 两个并行 `call_agent` 的预留之和不超过父可用额度。父下一轮输入上界与输出上限的和须小于或等于扣除尚未结算预留的余额，也可等结算后再调用。注入成功与失败子树的结算，直接子节点 `usage` 不重复扣减，结算重放不重复退款。 |
+| 收据及指标 | 重放原批准收据，换载荷或对已解决 target 换键返回 `409`，未知 target 返回 `404`，已知 target 的错误 kind 返回 `400`。单次耗尽只计一次。 |
 
 控制面集成测试覆盖以下断言：
 
-- 合法下调返回 `202`，提高或增加维度返回 `400`。旧提交重放不变，切换 revision 后相同覆盖重放原请求，改变覆盖返回 `409`。
-- 无受支持的 runtime 时有预算请求不会被无约束派发。未经授权的批准不能续批。已授权批准走现有收据、审计、SSE 和休眠投递流程。
-- 并发子调用的分配之和不超过父预留。失败和取消仍消耗已用额度，未确认消耗不会被提前退款。预留失败返回 `budget_exceeded` 且不创建子请求。租户准入失败仍返回 `quota_exceeded`，不占用调用树额度。
-- 同一用量重复观测只入账一次。日配额按各节点自身的实际 token 扣减，续批和子树退款不改变日配额。
+- 预算 revision 静态不兼容时激活被拒绝。静态通过且合法提交返回 `202`，动态能力缺失时终态为 `failed` / `budget_unsupported`，没有向 runtime 派发。
+- 合法下调返回 `202`。提高或增加维度返回 `400`，相同覆盖跨 revision 切换仍可幂等重放，改变覆盖返回 `409`。
+- 同租户凭据可投递 approve/reject。Hook 收到额度增量且只能收紧，deny/pending 沿用现有回执，跨租户保持现有鉴权规则。
+- 派发可缩小分配，差额由结算释放。失败、取消和未知用量按约定扣减。预留失败返回 `budget_exceeded`，租户准入失败仍返回 `quota_exceeded`，均不创建子请求。
+- 日配额按各节点自身的实际 token 入账，重复观测幂等。续批和子树退款不改变日配额。
 
-## 六、待维护者决定
+## 七、已决定
 
-- **待决定 D1 · Revision 配置。** 是否采用 `modelParams.runBudget.onExhausted` 并默认 `fail`，以及单位和精度限制。备选是将模式放到 `approvalConfig`。
-- **待决定 D2 · 提交与能力门控。** 是否采用可选下调字段、覆盖值参与租户幂等、runtime 首次 admission 固定预算及缺能力时 `503`。备选包括始终保留首次覆盖、物化每次 submission 的额度记录及限制可配置预算的 adapter。
-- **待决定 D3 · 续批。** 是否采用显式授权、绝对额度且最多恢复到固定上界，并在拒绝或过期后复查预算。备选是复用默认工具审批权限，或隐式恢复上限。需要一并确认无可续批空间时的终态和费用审批策略。
-- **待决定 D4 · 硬上限。** 是否只支持能给出可靠输入上界并限制计费输出的 provider 路径，未知用量保守占用额度。备选是累计用量触线后停止，接受最后一次调用超额。
-- **待决定 D5 · 计价与缺价。** 是否固定整树单价快照，并只允许带有效 token 上限的请求在缺价时退化。备选是任何缺价时都阻止调用。
-- **待决定 D6 · 子树计账。** 是否采用逐层预留和协商后的 `budgetSettlement`，以及尚无法确认用量时保守扣减的处理。备选是仅在子树结束后同步，或由统一模型网关原子扣减。
+- **已决定 D1 · Revision 配置。** `config.runBudget` 与 `modelParams` 同级。默认 `fail`，成本使用整数 nanoUSD，向上取整。
+- **已决定 D2 · 提交与能力。** 覆盖只下调并参与幂等。激活按 harness 静态检查，派发按实际能力检查，缺能力落 `budget_unsupported` 终态。
+- **已决定 D3 · 续批。** 同租户 `/input` 审批受 hook 与固定上界约束，批准授予绝对额度。拒绝和过期按 §4.2 写回再续跑，后续调用前据当前余额判定，同一次耗尽最多登记一个预算 pending。
+- **已决定 D4 · 调用前检查。** 保守字节上界、`minOutputTokens` 和持久预留；预算裁剪导致截断以耗尽收尾，未知用量按预留全额扣减。
+- **已决定 D5 · 计价。** 整树固定同一单价快照，缺价按 token 上限降级并告警，无 token 上限则拒绝。
+- **已决定 D6 · 子树计账。** 按确定性规则逐层预留并结算，用量无法确认的子树按全额预留扣减。

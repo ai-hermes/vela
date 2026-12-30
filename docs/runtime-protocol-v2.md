@@ -653,15 +653,20 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 ### 7.4 单次 run 预算（#186 增量提案，待评审）
 
-[设计文档](run-budget.md)给出了候选 wire 形状、待决定项和 §10.3 的拟增用例。
-以下扩展以预算能力协商并显式启用为前提。
+本节为非规范性内容，§8 / §9 未变更。[设计文档](run-budget.md)记录 D1–D6
+及拟增 TCK 断言。以下扩展以预算能力协商并显式启用为前提。
 
 - `features.runBudget` 拟用 `false` | `"fail"` | `"fail+pending"`。
-  `POST /submissions` 拟新增可选 `runBudget`，只传当前 submission 的有效额度与上界。
+  `POST /submissions` 拟新增可选 `runBudget`，携带当前 submission 的有效额度、
+  上界、最小输出、模式及 `pricing:{version,digest}`。首次 admission 校验并持久化单价快照。
   revision 与单价表仍由控制面物化，§7.3 的 `config` 仍只携带引用。
 - 超限终态拟复用 `status:"unanswered"`，增加 `reason:"budget_exhausted"`。
   可续批时由 runtime 按 §4.1 登记稳定、持久的 `kind:"budget"`，由控制面按 §4.2
   经 `/input` 投递决策。挂起、休眠、唤醒和收据沿用 §4.1、§4.2 和 §4.7。
+- `reject` 和 `error`（`code:"expired"`）按 §4.2 将错误写回 run 并继续。
+  下一次模型调用先检查当前额度能否容纳输入上界与 `minOutputTokens`。能容纳则继续调用，
+  否则走正常的 `budget_exhausted` 路径。同一次耗尽只登记一个预算 pending，拒绝或过期后
+  不会为同一缺口重复登记。
 - 子调用拟在 `subagent_call` pending 和对应的 `result` / `error` payload 增加可选预留与结算元数据，
   在子 submission 的终态 GET 增加可选的自身预算扣减。控制面先派发并结算子树，再向父 submission
   投递结果。§7.1 的 `usage[]` 继续只报告本 submission 用量。
