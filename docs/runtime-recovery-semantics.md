@@ -622,11 +622,12 @@ checkpointed on `tool_call_item` before dispatch. Until that is proven, the desi
 assume a stable call ID. [`open()`](../runtime/src/adapters/openai-agents/adapter.ts#L732-L744)
 [`wake()`](../runtime/src/adapters/openai-agents/adapter.ts#L2792-L2805)
 
-**Result-slot requirement and orphan handling.** A result slot exists when the saved
-`RunState` or saved model message still references the stored `callId` and the SDK can accept
-a tool output or error for that `callId`. Before resuming `RunState`, the adapter scans durable
-execution records for started-only entries and checks whether a result slot exists. Each call
-ID has its own invocation identity, key, and pending ID.
+**Result-slot requirement and orphan handling.** An original result slot requires the
+original call item in the restored `RunState`'s generated items or interruptions, with an
+SDK path that can dispatch that call or accept its result. A synthetic call/result pair
+staged with `addInput` is model input and confers no original result slot. Before dispatch,
+scan started-only execution records for original slots. Each call ID has its own invocation
+identity, key, and pending ID.
 
 When the original result slot exists, recovery can use it:
 
@@ -650,43 +651,72 @@ When there is no original result slot, the started record is an orphan. No orpha
   Suppress its tool body and any replay of the interrupted model turn for this call.
   A replacement call ID cannot use the original invocation's deduplication key.
 
-If other pending inputs are already registered, wait for all their decisions under §4.1,
-including `/input` after sleep and wake (§4.7). Restore the original `RunState` and apply
-every saved decision using its own pending kind and call ID. Approvals use their normal
-execution or result path. Rejection and `error {code:"expired"}` reach the model as tool
-errors under §4.2. On that same resume, stage a tool error with `code:"interrupted"` for
-each fail-closed orphan and continue the original run.
+**Pending decisions still to deliver.** Match registered pending entries to interruptions
+in the restored `RunState` by `(kind, callId)`. Include entries awaiting a decision and
+entries with a durable decision that still awaits SDK application. Exclude already applied
+decisions even if their entries remain in `checkpoint.pending`. Active checkpoint updates
+save a new `runState` and retain the pending entries.
+[`persistActiveCheckpoint`](../runtime/src/adapters/openai-agents/adapter.ts#L1158-L1171)
+
+Wait for all matching pending decisions under §4.1, including `/input` after sleep and wake
+(§4.7). Resume the original `RunState` and deliver each decision under §4.2. Approvals use
+their normal execution or result path. Rejection and `error {code:"expired"}` reach the next
+model request as tool errors. Stage a tool error with `code:"interrupted"` for each fail-closed
+orphan in the same resume when the SDK accepts the synthetic input.
+
+This mixed checkpoint rule is defensive. Vela uses the SDK's default `toolUseBehavior`.
+The adapter drains the current stream before registering interruptions and waits for all
+decisions before scheduling resume. Normal execution therefore does not produce the mixed
+checkpoint with a live interruption and a started-only orphan.
+[Agent configuration](../runtime/src/adapters/openai-agents/adapter.ts#L1039-L1048)
+[Pending registration](../runtime/src/adapters/openai-agents/adapter.ts#L1756-L1825)
+[Resume gate](../runtime/src/adapters/openai-agents/adapter.ts#L2381-L2386)
 
 For an orphan whose original call item is missing, rebuild that item from its durable
 call ID, tool name, and original model arguments. Stage it together with a
 `function_call_result` carrying the same call ID using `RunState.addInput(...)` after
 restoring the waiting checkpoint. This adds transcript items to the next model request
-without scheduling the orphan's tool. If history for the next model request already
-contains the original call, stage only the missing result. Persist the staged result
-with the checkpoint and check staged input and restored history by call ID on re-entry
-to avoid duplicate delivery. Responses serializes the result as `function_call_output`.
-Chat Completions serializes it as a `tool` message.
+without scheduling the orphan's tool. Persist the staged pair with the checkpoint and
+check staged input and restored history by call ID to avoid duplicate delivery. Responses
+serializes the result as `function_call_output`. Chat Completions uses a `tool` message.
+
+`addInput` can throw `UserError` in a terminal state, with no active or remaining model turn,
+while an accepted response awaits local processing, or when `toolUseBehavior` may
+end the run. If it throws while decisions are still owed, discard the synthetic input
+and use ordinary SDK resume to deliver the legitimate decisions in the next model request.
+The orphan stays fail-closed and its tool body is never dispatched. If the SDK or provider
+reports a missing-pair error after the decisions are delivered, use normal error finalization.
+Persist runtime record `status:"error"` and its reason. The shared HTTP projection
+continues to expose terminal errors as `status:"unanswered"` with the reason.
+[SDK guard](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-core/src/runState.ts#L3456-L3510)
+[Runtime error finalization](../runtime/src/adapters/openai-agents/adapter.ts#L2097-L2112)
+[HTTP submission mapping](../runtime/src/adapters/openai-agents/framework-adapter.ts#L128-L175)
 
 The pinned OpenAI Agents SDK 0.24.0 was verified with a streamed fake model. A checkpoint
 with three registered tool approvals and no orphan call item was serialized and restored.
 After approve, reject, and expiry decisions and a staged orphan call/result pair, the
 resumed model request contained all four results. Only the approved tool body ran. Both
-SDK converters serialized the original orphan call ID and the synthetic error.
+SDK converters serialized the original orphan call ID and the synthetic error. A separate
+fixture used a function-valued `toolUseBehavior` that continued the model turn. Its
+`addInput` call threw `UserError`, and ordinary resume delivered approve, reject, and
+expiry and finished the run.
 [Vela waiting checkpoint](../runtime/src/adapters/openai-agents/adapter.ts#L1189-L1205)
 [Vela restore and decisions](../runtime/src/adapters/openai-agents/adapter.ts#L1980-L2014)
 [SDK version](../runtime/package-lock.json#L1061-L1079)
-[SDK `RunState.addInput`](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-core/src/runState.ts#L3455-L3512)
 [SDK turn input](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-core/src/runner/turnPreparation.ts#L207-L250)
 [Responses converter](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-openai/src/openaiResponsesConverter.ts#L1050-L1098)
 [Chat Completions converter](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-openai/src/openaiChatCompletionsConverter.ts#L511-L582)
 
-With a fail-closed orphan and no other registered pending to deliver, keep the existing
-degradation path. The submission record is `interrupted` in legacy mode and
-`unanswered` with pending enabled. Both expose HTTP submission `status:"unanswered"`
-with a reason. Tool errors carry `code:"interrupted"`. Under v2 §4.1,
-`state:"interrupted"` describes a nonterminal run that is only waiting.
+**Degradation with no active pending.** If the pre-resume scan finds any fail-closed
+orphan and no pending entry awaiting a decision or its application, degrade the entire
+submission before dispatch. This takes precedence over `idempotent` orphan reissue and
+recovery of calls with original slots in the same pass. It avoids prompting the model to
+repeat an intent whose effects are unknown. The submission record is `interrupted` in
+legacy mode and `unanswered` with pending enabled. Both expose HTTP
+`status:"unanswered"` with the degradation reason. Tool errors carry
+`code:"interrupted"`. Under v2 §4.1, `state:"interrupted"` describes a nonterminal run
+that is only waiting.
 [Degraded record](../runtime/src/adapters/openai-agents/adapter.ts#L1323-L1344)
-[HTTP mapping](../runtime/src/adapters/openai-agents/framework-adapter.ts#L128-L175)
 
 The model may reissue the same intent under a new call ID. That new call is a distinct
 invocation and must not share the orphan's key, started record, or pending ID.
@@ -824,14 +854,23 @@ reaches the original slot so the run continues.
 - **Pi-durable:** exercise the repeated park wake and the separate recovery signal. Also
   cover Vela settled before Pi commits, startup repair from a committed Pi result, and
   marking records for pruned tasks as abandoned.
-- **OpenAI Agents:** restore a `RunState` that still has the original slot and saved approval
-  for the two-crash case. Test that an `idempotent` orphan is abandoned and a reissued model
-  turn can produce a distinct invocation. For each fail-closed policy, cover a mixed run
-  across sleep and wake. Assert delivery of approve, reject, expiry, and the orphan's
-  synthetic error to the resumed model, with zero orphan body executions and no duplicate
-  delivery after another restart. Also test an isolated fail-closed orphan in both pending
-  modes. Assert record status `interrupted` in legacy mode and `unanswered` with pending
-  enabled, with HTTP `status:"unanswered"` and a reason in both modes.
+- **OpenAI Agents:** restore a `RunState` with the original slot and saved approval for
+  the two-crash case. Test that an `idempotent` orphan is abandoned and model reissue can
+  produce a distinct invocation. For each fail-closed policy, inject a constructed mixed
+  checkpoint with a started-only orphan, undecided and decided-but-unapplied SDK
+  interruptions, and an already applied historical decision. Exercise sleep, wake and
+  `/input`, and verify the historical entry does not participate. Assert delivery of
+  approve, reject, expiry, and the synthetic error with zero orphan body executions.
+  Restart after staging and verify the call still classifies as an orphan and the
+  resume does not queue a duplicate pair.
+  Inject `addInput` `UserError` to verify ordinary resume delivers the pending decisions.
+  A subsequent missing-pair failure must record `error` with its reason. The SDK probe
+  covers ordinary resume after `UserError`. Adapter-level checkpoint injection remains
+  untested in this design PR. With only historical pending entries, test fail-closed
+  degradation taking precedence over reissue for an `idempotent` orphan or dispatch
+  for a call with an original slot. Cover both modes and check record `interrupted` in
+  legacy mode, `unanswered` with pending enabled, and HTTP `status:"unanswered"` with the
+  reason.
 - **LangGraph:** re-enter the tools node from the saved interrupt and decision for the
   two-crash case. Cover entering the saved tools node for all three policies, sync durability
   or the self-contained execution record, and the missing provider call ID path.
@@ -871,9 +910,11 @@ persisted submission identity and are implemented separately.
 3. **Maintainer signed off.** OpenAI Agents registers a recovery pending only for a call
    with its original result slot. It marks `idempotent` orphans `abandoned` and allows model
    reissue. For `retryable` or `requiresManualResolution` orphans, fail closed at the
-   invocation. If another registered pending must deliver a result, wait for the pending
-   decisions, restore the run and add the orphan's tool error with `code:"interrupted"`
-   to the same resume. Otherwise use the existing degradation path.
+   invocation. Pending entries with a matching SDK interruption that await a decision
+   or its application take priority. Wait for those decisions, restore the run, and deliver
+   them even if the SDK rejects the orphan's synthetic `code:"interrupted"` result.
+   Without such pending entries, a fail-closed orphan degrades the submission before
+   dispatching other recovery work.
 4. The v2 §4.1 8 KiB `arguments` limit applies unchanged. Oversized arguments produce an
    `arguments_too_large` error and no pending.
 5. With pending disabled, `requiresManualResolution` settles a tool error with
