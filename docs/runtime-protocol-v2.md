@@ -926,8 +926,8 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 
 ## 12. Proposed tool audit collection (#189)
 
-本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。[D1](audit-events.md#decisions)
-对应的契约获批后移除 Proposed 标记。控制面发起全部调用，沿用 runtime bearer
+本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。实现实测并通过审计 TCK 后
+移除 Proposed 标记。控制面发起全部调用，沿用 runtime bearer
 鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools`、`/stream`、`/input`
 与工具结算语义沿用冻结规范。
 
@@ -936,43 +936,52 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 `protocolVersion`。建议 wire 如下。
 
 - `GET /submissions/:id/tool-audit?after=<seq>&limit=<n>` 返回
-  `{journalId, events, highWatermark, finalSeq, writeFailures}`。默认从 `after=0` 开始，
-  `limit` 取 `1..200`（默认 `50`）。返回 `seq > after` 的前 `limit` 条，
-  严格升序。序号从 1 开始，无间隙，wire 上使用十进制字符串（非负 int64）。
-  下次用页末序号继续。空页保留请求的 `after`，可再次拉取。
+  `{journalId, events, highWatermark, finalSeq, writeFailures, capacity, retained, droppedSinceSeq, droppedCount}`。
+  默认 `after=0`，`limit` 取 `1..200`（默认 `50`）。每个纳入审计的工具
+  最终结算分配一个从 1 开始的连续序号。可读记录与持久化缺口区间覆盖该序列。
+  序号和计数均为非负 int64 十进制字符串。
 - `journalId` 是每个持久 submission 日志的 UUID，在同一存储重启后稳定，
-  替换或重建存储时生成新的身份。单次读取中的 `highWatermark` 为已持久化
-  的最大序号（无记录时为 `"0"`），并与页内容同一快照读取。
-  仅在来源终止且所有应写记录都已持久化后返回非空 `finalSeq`，
-  值等于最终 `highWatermark`。其他时候 `finalSeq` 为 `null`。
-- `writeFailures` 是该 `journalId` 自创建以来的写入失败尝试数，使用非负
-  int64 十进制字符串。同一日志跨页、重试和同存储重启保持单调不减，可以从
-  `"0"` 开始。控制面对同一日志的新增差值计数，新的日志身份单独计数。
+  替换或重建存储时生成新的身份。`highWatermark` 为已持久化记录或缺口的最大
+  序号，初始为 `"0"`，与页内容同一快照读取。来源终止且每个结算序号均已
+  持久化为记录或缺口后，`finalSeq` 等于最终 `highWatermark`，否则为 `null`。
+  控制面的已提交进度到达 `finalSeq` 才算读完。若已记录缺口，覆盖状态为有缺口。
+- `capacity` 是单个 journal 可保留的事件条数上限，`retained` 是尚未回收的
+  事件条数。两值同页返回，控制面据剩余容量识别逼近上限。先回收可回收的已确认
+  前缀。仍无空间时，将新结算序号记为缺口并留存区间元数据，工具照常执行。
+- 分页从 `seq > after` 开始，升序返回最多 `limit` 条记录，在第一个缺口前
+  停止。若缺口紧接本页末尾或本页从缺口开始，则 `droppedSinceSeq` 是页内
+  缺口起始序号（含），`droppedCount` 是从该序号起连续缺失的条数。
+  无缺口时分别为 `null` 和 `"0"`。控制面提交本页事件、缺口和进度后，
+  用 `droppedSinceSeq + droppedCount - 1` 作为 `after` 继续读取后续记录。
+  无缺口时用页末序号，空页保留请求的 `after`。一页最多报告一个连续缺口。
+- `writeFailures` 只返回该 `journalId` 已持久化的写入失败次数。持久值
+  单调不减，崩溃前未落盘的增量可能丢失，因此重启后可能少计。控制面按
+  同一日志身份观测到的持久增量计数。容量丢弃由 `droppedCount` 单独记录。
 - 每条事件只含 `seq`、安全的 `callId`、`name`、`endedAt`、结算
   `status` 和 `result`。`name` 为 v1 `ToolCallRecord.name` 中已纳入审计
   的注册工具名。`endedAt` 沿用 v1 的 epoch 毫秒，未知时为 `null`。
   同一 submission 的同一逻辑工具调用仅产生一条最终结算记录，确认后的
-  记录也受重放去重保护。`interrupted` 仅在该次调用已最终结算时记录。
+  记录也受重放去重保护。`pending`、`running`、`sleeping` 和 `waiting`
+  不进入 journal。`interrupted` 和 `unavailable` 仅在该次调用已最终结算时记录。
 - `POST /submissions/:id/tool-audit/ack` 接受严格 JSON
-  `{journalId, through}`，确认到 `through`（含）的连续前缀。
+  `{journalId, through}`，确认到 `through`（含）的连续前缀，包括已记录的缺口。
   成功返回 `200 {ackedThrough}`。重复或更小的确认请求幂等，
   返回当前最大确认值。控制面只在同一 PG 事务提交事件及进度后发确认。
   Runtime 可回收已确认前缀。
 - 错误体沿用 v1。无凭据或凭据无效返回 `401`。未知 submission
   返回 `404`。无效参数或请求体返回 `400`。确认身份不匹配、超出已持久化
   尾部的序号、`after` 小于已回收的最大序号时均返回 `409`。
-  临时不可读返回 `503` 可重试。已确认不可恢复的本地记录缺口用
-  `409 {"error":"tool audit journal gap"}` 表示，并附可读取的
-  `journalId` 和 `writeFailures`。若缺口前仍有可读记录，先分页返回这些记录。
-  控制面遇到缺口或日志身份切换时保留
-  已导入前缀，并按设计报告覆盖缺口。
+  临时不可读返回 `503` 可重试。容量导致的已知缺口使用上述正常分页字段
+  表示。来源损坏等无法定位边界的永久缺口用
+  `409 {"error":"tool audit journal gap"}` 表示，附可读取的 `journalId`
+  和 `writeFailures`。缺口前仍可读的记录先正常分页。控制面保留已导入前缀并按设计收尾。
 
 | 最终 `status` | 来源条件 | `result` |
 | --- | --- | --- |
 | `done` | v1 `isError` 为 `false` | `success` |
 | `done` | v1 `isError` 为 `true` | `failure` |
 | `blocked` | — | `denied` |
-| `error`、`aborted`、`interrupted` | — | `failure` |
+| `error`、`aborted`、`interrupted`、`unavailable` | — | `failure` |
 
 未确认日志跨 `prepare-sleep`、同一持久存储上的进程重启及 `wake` 保留。
 运行中的 submission 仍按 §4.7 对 `prepare-sleep` 返回 `409`。控制面只

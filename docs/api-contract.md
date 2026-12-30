@@ -1412,7 +1412,8 @@ it includes `config`, `digest`, `status` and `aliases`, and never exposes local 
 ### Proposed: tenant audit events (additive, #189)
 
 This Proposed section is outside the frozen wire contract, OpenAPI, and the
-current TCK. Remove the Proposed marker on approval of the D3 contract.
+current TCK. Remove the Proposed marker once the implementation has been
+verified in practice and the audit TCK passes.
 See the recorded [D2 and D3 decisions](audit-events.md#decisions).
 
 `GET /v1/audit-events?limit=<n>&cursor=<opaque>` uses the tenant key or tenant
@@ -1447,8 +1448,10 @@ no CSRF token. The service never contacts a runtime to answer a list request.
   `400 {"error":"invalid limit"}`. Use the section 5 descending keyset and
   cursor format. This endpoint adds an anchor check beyond section 5.
   A supplied cursor must identify an online, visible row for the authenticated
-  tenant. Invalid, other-tenant and expired cursors return the same
-  `400 {"error":"invalid cursor"}`. The client can restart from page one.
+  tenant. Invalid and other-tenant cursors return
+  `400 {"error":"invalid cursor"}`. The same response is reserved for
+  anchors that expire under a future online retention policy. The first
+  release retains online rows. The client can restart from page one.
   New appends appear on a fresh first page. The first release defines
   `limit` and `cursor`. Filtering is a follow-up under [D3](audit-events.md#decisions).
 - When persistence is disabled, an authenticated request returns
