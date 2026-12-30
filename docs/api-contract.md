@@ -203,6 +203,7 @@ internals.
 | --- | --- | --- |
 | `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
 | `unknown_submission` | `result.status = "unknown_submission"` | omitted |
+| `actor_failed` | Proposed #186 budget dispatch failure. The Actor lacks the required capability or cannot load the pinned pricing snapshot. | `"budget_unsupported"` |
 | `actor_failed` | any other failed row | omitted |
 
 The Actor's `detail` payload is never exposed; it stays in operator logs.
@@ -230,6 +231,57 @@ Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
+
+### Proposed: per-run budget (GH #186)
+
+This section is non-normative. Runtime v2 §§8–9 are unchanged.
+[The run budget design](run-budget.md) records decisions D1–D6 and the proposed TCK assertions.
+
+- **Revision and submit (D1–D2).** An admin config revision may set the
+  top-level `config.runBudget` alongside `modelParams`. A tenant may submit
+  an optional `runBudget` with only `maxTokens` and/or `maxCostNanoUsd` to
+  lower configured limits. For example, a revision with `maxTokens:1000` accepts
+  `{"prompt":"Summarize","runBudget":{"maxTokens":600}}`. An invalid value,
+  unknown key, or attempt to add or raise a dimension returns `400`. The
+  first admission pins the effective budget separately. For idempotency,
+  compare the RFC 8785 (JCS) digest of the explicitly supplied override.
+  An omitted override and `{}` have the same digest. Revision defaults are
+  excluded from the digest. An otherwise identical request replays the original
+  even after a revision change. A different override digest on that key
+  returns `409`. Activation checks static harness support. Submit remains
+  asynchronous (`202`). A missing Actor capability prevents dispatch.
+  A missing pinned pricing snapshot rejects runtime admission. Both settle the
+  request as `failed` with `failure:{"kind":"actor_failed","reason":"budget_unsupported"}`.
+- **Exhaustion (D3–D4).** In `fail` mode the existing terminal request status
+  is `failed` with
+  `failure:{"kind":"unanswered","reason":"budget_exhausted"}`. In `pending`
+  mode an eligible budget wait uses `status:"admitted"`, `waiting:true` and
+  `pendingInputs[].kind:"budget"` in GET detail and SSE `request` frames.
+  Resolving the wait resumes the same request.
+- **Renewal (D3).** A caller with the existing same-tenant input permission
+  may send `approve` to that wait via
+  `POST /v1/requests/:id/input` with, for example,
+  `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
+  the current run, bounded by its pinned ceilings. `reject` uses the
+  existing reason payload. For a new budget approval, the control plane
+  validates the wait's current limits, pinned ceilings, and displayed minima
+  before invoking the hook. An empty payload or `arguments` object, a higher
+  value than the ceiling, a reduction, a new dimension, a value below a
+  displayed minimum, or no increase returns `400`. The `request.input` hook
+  receives only positive deltas in `permissionDelta.budget` (`tokens` and/or
+  `costNanoUsd`) and can restrict the decision through the existing policy flow.
+  Runtime validates the decision again on delivery. A runtime `400` reopens
+  the wait with `pendingInputs[].lastRejection` under the existing rules.
+  Receipt, audit and queued delivery rules apply. A rejection or an internal
+  `error` delivery resumes the run with the error result under Runtime v2 §4.2.
+  Any subsequent model call remains subject to its preflight budget check.
+- **Console and Studio.** The proposed budget card and optional read-only
+  `runBudget:{limit,charged}` use the same API and are gated on the request's
+  budget capability. See [the display proposal](run-budget.md).
+- **Quota and child requests (D5–D6).** Run exhaustion is an execution
+  outcome. Tenant quota exhaustion keeps its admission-time `429` and
+  `quota_exceeded` child result. A child dispatch that cannot reserve run
+  budget uses the existing `budget_exceeded` child error.
 
 ### New: tenant request quotas (batch D1b)
 
@@ -306,6 +358,22 @@ work. Confirmed stops fail outstanding requests with reason
 `emergency_actor_stopped` and rotate the binding generation. The next new
 request after recovery provisions a fresh Actor. Shared Actors are handled
 through cooperative cancellation.
+
+If `DeleteActor` continues to fail, the worker records each failed attempt on
+the claimed binding. When failures reach
+`CONTROL_EMERGENCY_STOP_MAX_FAILURES` (default `5`) or the time since the first
+failed attempt reaches `CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT` (default
+`10m`), whichever comes first, the binding transitions from
+`emergency_stopping` to `emergency_failed`. Both settings are parsed and
+validated by `config.Load` at process startup in every mode (including
+`api`-only), and injected into the worker; both must be positive.
+`emergency_failed` keeps the current generation fenced, so new submissions for
+that aggregate continue to return `503`; it stops automatic delete retries
+until an admin action. The failure audit records `state:"emergency_failed"`.
+The transition increments
+`vela_emergency_stop_total{outcome="failed"}` once. Successful settlement
+increments `vela_emergency_stop_total{outcome="success"}`. Alert on
+`increase(vela_emergency_stop_total{outcome="failed"}[10m]) > 0`.
 Operational steps are in [the emergency runbook](operations-runbook.md#72-紧急终止开关-175).
 
 ### New: `aggregateId`
@@ -535,8 +603,7 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
   present it must name an `open` `submission_input` wait of this request:
   unknown target `404 {"error":"pending input not found"}`; non-open
   `409 {"error":"input already resolved"}`; kind mismatch vs the wait kind
-  `400` (mapping: `tool_approval` ↔ `approve`/`reject`; `clarification` ↔
-  `message`).
+  `400` (see target mapping below).
 - `payload`: required strict per-kind shape — `approve`: `{}` or
   `{arguments: object}`; `reject`: `{reason?: string}`; `message`:
   `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
@@ -546,6 +613,12 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
 - `message` without `target` is not a wait resolution: it proxies runtime
   `/input kind:"message"` queue injection (v2 §6). `message` with `target`
   resolves a `clarification` wait.
+
+| Pending kind | Accepted tenant input kinds |
+| --- | --- |
+| `tool_approval` | `approve` / `reject` |
+| `clarification` | `message` |
+| `budget` (proposed, non-normative) | `approve` / `reject` |
 
 Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
 state check. Every tenant input — targeted wait decisions and no-target
@@ -1169,8 +1242,10 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 ```
 
 - `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
-  `emergency_stopping` | `failed` | `retired`. `emergency_stopping` fences the
-  current generation until the emergency stop settles.
+  `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
+  `emergency_stopping` fences the current generation while the worker attempts
+  the stop; `emergency_failed` keeps the same fence after repeated delete
+  failures until an admin retries or force-resets the binding.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,
@@ -1184,14 +1259,16 @@ POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/resume
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire
 POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset
+POST /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/emergency-recovery
 ```
 
-All four actions require the admin token (`Authorization: Bearer`) or the
-admin console cookie (`vela_admin_session`); cookie sessions must send
+These actions require the admin token (`Authorization: Bearer`) or the admin
+console cookie (`vela_admin_session`); cookie sessions must send
 `X-CSRF-Token` (missing/wrong → `403 {"error":"invalid csrf token"}`). Tenant
 sessions and tenant keys cannot call them (`401`). Success returns
 `200 {"aggregateBinding": AggregateBinding}` with the latest admin view, and
-unknown/cross-tenant Agent or aggregate returns `404`.
+unknown/cross-tenant Agent or aggregate returns `404`. `emergency-recovery`
+adds an `emergencyRecovery` result object as described below.
 
 - `suspend`: manually suspends an `active` aggregate Actor (prepare-sleep →
   `SuspendActor` → conditional `active -> suspended` update). An already
@@ -1206,17 +1283,60 @@ unknown/cross-tenant Agent or aggregate returns `404`.
 - `resume`: resumes a `suspended` aggregate through the lease/`ResumeActor`/
   probe flow, verifying the pinned UID and Harness before it becomes `active`.
   An already `active` aggregate is idempotent `200` with no RPC. Other states
-  (`failed`, `retired`, `provisioning`, `deleting`, `emergency_stopping`) return
+  (`failed`, `retired`, `provisioning`, `deleting`, `suspending`,
+  `emergency_stopping`, `emergency_failed`) return
   `409 {"error":"aggregate is not suspended"}`; actor/ate-api failures return
   `503`. Audited as `aggregate.resume` and counted in
   `vela_aggregate_resume_total{outcome}`.
 - `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
   binding history; idempotent for already `retired`; `409` when in-flight or
-  when the binding is fenced by an emergency stop.
+  when the binding is fenced by an emergency stop (`emergency_stopping` or
+  `emergency_failed`).
 - `reset`: deletes the old Actor, increments `generation`, derives a new actor
   name, clears live state and sets `retired` so the next request provisions a
   fresh Actor/harness; `409` when in-flight or when the binding is fenced by
-  an emergency stop.
+  an emergency stop (`emergency_stopping` or `emergency_failed`).
+- `emergency-recovery` (additive, #191): strict JSON body
+  `{"action":"retry"|"force_reset","reason":"..."}`. The trimmed reason must
+  contain 1–200 Unicode code points; invalid bodies return `400`.
+  - `retry` is valid only for `emergency_failed`. It resets the failure
+    counters and moves the binding back to `emergency_stopping` with an
+    immediately claimable lease so the worker retries `DeleteActor`. Other
+    states return `409 {"error":"aggregate is not in emergency_failed state"}`.
+  - `force_reset` is valid for `emergency_failed` or for `emergency_stopping`
+    whose lease has expired. It does not wait for `DeleteActor` and does not
+    guarantee the old Actor has stopped when it returns. Under the aggregate
+    row lock, in the same transaction, it rotates `generation`, derives the
+    next actor name, clears the active binding, settles outstanding requests
+    on the old binding with reason `aggregate_reset`, persists the abandoned
+    Actor (binding, cluster, atespace, actor name, pinned UID, and aggregate
+    locators) for asynchronous cleanup, clears emergency failure metadata and
+    sets `retired`. The next request provisions a fresh Actor/harness for the
+    new generation and admission is no longer blocked by the emergency fence.
+    A background worker claims persisted orphans with a lease, performs
+    `DeleteActorWithUID` outside the database transaction, and retries with
+    capped exponential backoff until the pinned UID is confirmed absent
+    (`DeleteActorWithUID` success/`NotFound`, or `GetActor` reports `NotFound`
+    or a different UID). A same-name replacement Actor with a new UID is
+    preserved. The persisted backlog is exposed as
+    `vela_emergency_orphan_actors`; force-reset success and failure are counted
+    in `vela_aggregate_reset_total{outcome}`. A live `emergency_stopping` lease
+    returns
+    `409 {"error":"emergency stop lease is still active"}`; other states return
+    `409 {"error":"aggregate is not in a recoverable emergency state"}`.
+  - Success returns
+    `200 {"aggregateBinding":AggregateBinding,"emergencyRecovery":{"action":"retry"|"force_reset","actorStopped":false,"orphanTracked":false|true,"affectedRequests":0,"previousGeneration":1,"generation":1}}`.
+    `retry` reports `actorStopped:false` and `orphanTracked:false`; `force_reset`
+    reports `actorStopped:false` and `orphanTracked:true` together with the
+    settled request count and incremented generation.
+  - `retry` audits as `aggregate.emergency_stop` with `action:"retry"`, the
+    admin principal, reason, binding and outcome. `force_reset` audits as
+    `aggregate.reset` with `forced:true`, the admin principal, reason,
+    `actor_uid`, `cluster_id`, `atespace`, `actor_stopped:false`,
+    `orphan_tracked:true`, previous and current actor names, generation and
+    settled request count. Background orphan cleanup attempts audit as
+    `aggregate.emergency_stop` with `action:"orphan_cleanup"` and the same
+    locator fields.
 
 ### New: admin config revisions (additive)
 

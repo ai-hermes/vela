@@ -73,10 +73,12 @@ data:
       gzip_proxied any;
       gzip_types application/json application/javascript text/css text/plain text/javascript image/svg+xml;
 
-      upstream console_upstream {
-        server console.vela-control-plane.svc.cluster.local:80;
-        keepalive 16;
-      }
+      # Resolve the console Service at request time instead of config load.
+      # A static `server console...:80;` is resolved when the config is parsed;
+      # on a freshly redeployed cluster where CoreDNS or the console Service is
+      # not resolvable yet, nginx would exit with `[emerg] host not found in
+      # upstream` and the gateway pod would crash-loop like the console used to.
+      resolver 10.96.0.10 ipv6=off valid=30s;
 
       server {
         listen 8443 ssl;
@@ -102,7 +104,10 @@ data:
         }
 
         location / {
-          proxy_pass http://console_upstream;
+          # Variable proxy_pass: resolved per request via the resolver above,
+          # so the gateway starts even when the console is not ready yet.
+          set $console console.vela-control-plane.svc.cluster.local:80;
+          proxy_pass http://$console;
           proxy_http_version 1.1;
 
           proxy_set_header Host $host;

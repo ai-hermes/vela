@@ -42,7 +42,18 @@ test('nginx config listens on unprivileged 8080 and keeps temp paths under /tmp'
   // Existing routes, headers, and proxy contract remain intact.
   assert.match(nginxConf, /location = \/healthz/);
   assert.match(nginxConf, /location \/api\//);
-  assert.match(nginxConf, /proxy_pass http:\/\/control-plane\.vela-control-plane\.svc\.cluster\.local:8080\/;/);
+  assert.match(nginxConf, /^resolver 10\.96\.0\.10 ipv6=off valid=30s;$/m);
+  const apiLocationStart = nginxConf.indexOf('location /api/ {');
+  const assetsLocationStart = nginxConf.indexOf('location /assets/ {');
+  assert.ok(apiLocationStart >= 0 && assetsLocationStart > apiLocationStart);
+  const apiLocation = nginxConf.slice(apiLocationStart, assetsLocationStart);
+  assert.match(
+    apiLocation,
+    /set \$control_plane control-plane\.vela-control-plane\.svc\.cluster\.local:8080;/,
+  );
+  assert.match(apiLocation, /rewrite \^\/api\/\(\.\*\)\$ \/\$1 break;/);
+  assert.match(apiLocation, /proxy_pass http:\/\/\$control_plane;/);
+  assert.doesNotMatch(apiLocation, /proxy_pass http:\/\/control-plane\./);
   assert.match(nginxConf, /location \/assets\//);
   assert.match(nginxConf, /try_files \$uri \$uri\/ \/index\.html;/);
   for (const header of [

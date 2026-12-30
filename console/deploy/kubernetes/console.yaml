@@ -1,3 +1,127 @@
+---
+# Fixed nginx server config, mounted over /etc/nginx/conf.d/default.conf so
+# deployments keep working with existing (pre-fix) console images.
+#
+# The image bakes console/nginx.conf; keep this block in sync with it. The
+# important difference is the /api/ upstream: it is resolved per request via
+# `resolver` + a variable proxy_pass instead of at config load. nginx resolves
+# static upstream hostnames when the config is parsed, so on a freshly
+# redeployed cluster where the control-plane Service (or CoreDNS) is not
+# resolvable yet, the old config made nginx exit with
+# `[emerg] host not found in upstream` and the console pod crash-looped.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: console-nginx
+  namespace: vela-control-plane
+  labels:
+    app: console
+data:
+  default.conf: |
+    # Keep every nginx temp path under /tmp so the runtime container can run as a
+    # non-root user with readOnlyRootFilesystem (Kubernetes mounts an emptyDir).
+    client_body_temp_path /tmp/client_temp;
+    proxy_temp_path       /tmp/proxy_temp;
+    fastcgi_temp_path     /tmp/fastcgi_temp;
+    uwsgi_temp_path       /tmp/uwsgi_temp;
+    scgi_temp_path        /tmp/scgi_temp;
+
+    # Resolve the control-plane Service at request time instead of config load.
+    # nginx resolves static upstream hostnames when the config is parsed; if the
+    # control-plane Service (or CoreDNS on a freshly redeployed cluster) is not
+    # resolvable yet, nginx exits with `[emerg] host not found in upstream` and
+    # the console pod crash-loops. Request-time resolution lets nginx start
+    # immediately and return 502 until the Service exists, so the console no
+    # longer depends on deploy ordering or DNS readiness.
+    resolver 10.96.0.10 ipv6=off valid=30s;
+
+    # Preserve an upstream X-Forwarded-Proto (e.g. TLS termination at the gateway)
+    # and fall back to this hop's scheme when absent.
+    map $http_x_forwarded_proto $vela_forwarded_proto {
+        default $http_x_forwarded_proto;
+        ""      $scheme;
+    }
+
+    server {
+        # Unprivileged port so nginx can run as uid 101 without root capabilities.
+        listen 8080;
+        listen [::]:8080;
+        server_name _;
+
+        root /usr/share/nginx/html;
+        index index.html;
+        client_max_body_size 1m;
+
+        gzip off;
+
+        # Static/console security headers. add_header is not inherited into nested
+        # locations that define their own add_header, so repeat them below.
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+
+        location = /healthz {
+            access_log off;
+            default_type text/plain;
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header X-Frame-Options DENY always;
+            add_header Referrer-Policy no-referrer always;
+            return 200 "ok\n";
+        }
+
+        # Reverse proxy API traffic to the control-plane Service. A trailing slash
+        # on proxy_pass strips the /api/ prefix: /api/v1/agents -> /v1/agents.
+        location /api/ {
+            # Variable proxy_pass: resolved per request via the resolver above.
+            # The rewrite strips the /api/ prefix, matching the trailing-slash
+            # behaviour of the former static proxy_pass.
+            set $control_plane control-plane.vela-control-plane.svc.cluster.local:8080;
+            rewrite ^/api/(.*)$ /$1 break;
+            proxy_pass http://$control_plane;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $vela_forwarded_proto;
+            # Preserve auth/correlation headers explicitly.
+            proxy_set_header Authorization $http_authorization;
+            proxy_set_header Cookie $http_cookie;
+            proxy_set_header X-CSRF-Token $http_x_csrf_token;
+            proxy_set_header X-Request-Id $http_x_request_id;
+            proxy_pass_request_headers on;
+
+            # SSE and long-running streams must not be buffered or gzip-compressed.
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_cache off;
+            gzip off;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+            proxy_connect_timeout 5s;
+            proxy_set_header Accept-Encoding "";
+        }
+
+        location /assets/ {
+            try_files $uri =404;
+            expires 1y;
+            add_header Cache-Control "public, immutable" always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header X-Frame-Options DENY always;
+            add_header Referrer-Policy no-referrer always;
+        }
+
+        # SPA fallback for client-side routes.
+        location / {
+            try_files $uri $uri/ /index.html;
+            add_header Cache-Control "no-cache" always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header X-Frame-Options DENY always;
+            add_header Referrer-Policy no-referrer always;
+        }
+    }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,9 +191,16 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: nginx-conf
+          configMap:
+            name: console-nginx
 ---
 apiVersion: v1
 kind: Service

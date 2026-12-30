@@ -68,21 +68,23 @@ type Config struct {
 	FailedRetryMax         time.Duration
 	SuspendPrepareTimeout  time.Duration
 	// Wait delivery, timeout scanner, and canceler loops.
-	WaitDeliveryInterval    time.Duration
-	WaitDeliveryBatch       int
-	WaitDeliveryLease       time.Duration
-	WaitDeliveryMaxAttempts int
-	WaitDeliveryRetryBase   time.Duration
-	WaitDeliveryRetryMax    time.Duration
-	WaitTimeoutInterval     time.Duration
-	WaitTimeoutBatch        int
-	CancelInterval          time.Duration
-	CancelBatch             int
-	CancelLease             time.Duration
-	CancelMaxAttempts       int
-	CancelRetryBase         time.Duration
-	CancelRetryMax          time.Duration
-	EmergencyStopGrace      time.Duration
+	WaitDeliveryInterval        time.Duration
+	WaitDeliveryBatch           int
+	WaitDeliveryLease           time.Duration
+	WaitDeliveryMaxAttempts     int
+	WaitDeliveryRetryBase       time.Duration
+	WaitDeliveryRetryMax        time.Duration
+	WaitTimeoutInterval         time.Duration
+	WaitTimeoutBatch            int
+	CancelInterval              time.Duration
+	CancelBatch                 int
+	CancelLease                 time.Duration
+	CancelMaxAttempts           int
+	CancelRetryBase             time.Duration
+	CancelRetryMax              time.Duration
+	EmergencyStopGrace          time.Duration
+	EmergencyStopMaxFailures    int
+	EmergencyStopFailureTimeout time.Duration
 	// Subagent call-tree limits (waits design §5.2 / v2 §4.5).
 	SubagentMaxDepth    int
 	SubagentMaxFanout   int
@@ -285,6 +287,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.EmergencyStopGrace, err = durationAllowZero("CONTROL_EMERGENCY_STOP_GRACE", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EmergencyStopMaxFailures, err = positiveInt("CONTROL_EMERGENCY_STOP_MAX_FAILURES", 5)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EmergencyStopFailureTimeout, err = positiveDuration("CONTROL_EMERGENCY_STOP_FAILURE_TIMEOUT", 10*time.Minute)
 	if err != nil {
 		return Config{}, err
 	}

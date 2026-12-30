@@ -2,13 +2,16 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
+	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 type emergencySwitchStore interface {
@@ -72,4 +75,78 @@ func (a API) registerEmergencyRoutes(admin *gin.RouterGroup) {
 	admin.POST("/tenants/:tenantId/suspend", func(c *gin.Context) { a.emergencySwitch(c, "tenant.suspend") })
 	admin.POST("/tenants/:tenantId/resume", func(c *gin.Context) { a.emergencySwitch(c, "tenant.resume") })
 	admin.POST("/kill-switch", func(c *gin.Context) { a.emergencySwitch(c, "") })
+}
+
+type emergencyRecoveryProvisioner interface {
+	RetryEmergencyStop(context.Context, string, uuid.UUID, string, string, string) (provision.EmergencyRecoveryResult, error)
+	ForceResetEmergencyAggregate(context.Context, string, uuid.UUID, string, string, string) (provision.EmergencyRecoveryResult, error)
+}
+
+type emergencyRecoveryRequest struct {
+	Action string `json:"action"`
+	Reason string `json:"reason"`
+}
+
+func (a API) emergencyRecovery(c *gin.Context) {
+	aggregateID := c.Param("aggregateId")
+	if _, ok := parseAggregateID(&aggregateID); !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid aggregateId"})
+		return
+	}
+	agentID, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	var input emergencyRecoveryRequest
+	if err := decode(c, &input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	input.Action = strings.TrimSpace(input.Action)
+	reason := strings.TrimSpace(input.Reason)
+	if input.Action != "retry" && input.Action != "force_reset" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "action must be retry or force_reset"})
+		return
+	}
+	if reason == "" || utf8.RuneCountInString(reason) > 200 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reason must be 1 to 200 characters"})
+		return
+	}
+	if a.Provisioner == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	recovery, ok := a.Provisioner.(emergencyRecoveryProvisioner)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "emergency recovery is unavailable"})
+		return
+	}
+	operator := adminPrincipal(c)
+	if operator == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin principal is unavailable"})
+		return
+	}
+	var result provision.EmergencyRecoveryResult
+	var err error
+	switch input.Action {
+	case "retry":
+		result, err = recovery.RetryEmergencyStop(c.Request.Context(), c.Param("tenantId"), agentID, aggregateID, operator, reason)
+	case "force_reset":
+		result, err = recovery.ForceResetEmergencyAggregate(c.Request.Context(), c.Param("tenantId"), agentID, aggregateID, operator, reason)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrEmergencyRetryNotAllowed),
+			errors.Is(err, store.ErrEmergencyRecoveryNotAllowed),
+			errors.Is(err, store.ErrEmergencyLeaseActive):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		default:
+			writeRegistryError(c, err)
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"aggregateBinding":  result.Binding,
+		"emergencyRecovery": result.Recovery,
+	})
 }

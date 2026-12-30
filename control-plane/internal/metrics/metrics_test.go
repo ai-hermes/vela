@@ -55,6 +55,8 @@ func TestHandlerExposesRegistry(t *testing.T) {
 		"vela_aggregate_delete_total",
 		"vela_aggregate_reset_total",
 		"vela_aggregate_lost_total",
+		"vela_emergency_stop_total",
+		"vela_emergency_orphan_actors",
 		"vela_sse_connections_active",
 		"go_goroutines",
 	} {
@@ -214,6 +216,9 @@ func TestAggregatePhase3MetricsRegisteredAndNormalized(t *testing.T) {
 		`vela_aggregate_reset_total{outcome="failed"} 0`,
 		`vela_aggregate_lost_total{reason="not_found"} 0`,
 		`vela_aggregate_lost_total{reason="uid_drift"} 0`,
+		`vela_emergency_stop_total{outcome="success"} 0`,
+		`vela_emergency_stop_total{outcome="failed"} 0`,
+		`vela_emergency_orphan_actors 0`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics output missing %q", want)
@@ -239,6 +244,15 @@ func TestAggregatePhase3MetricsRegisteredAndNormalized(t *testing.T) {
 	IncAggregateLost("tenant-specific")
 	if got := testutil.ToFloat64(def.AggregateLostTotal.WithLabelValues("other")); got < 1 {
 		t.Fatalf("unexpected lost reason did not normalize to other: %v", got)
+	}
+	beforeStopFailed := testutil.ToFloat64(def.EmergencyStopTotal.WithLabelValues("failed"))
+	IncEmergencyStop("failed")
+	if got := testutil.ToFloat64(def.EmergencyStopTotal.WithLabelValues("failed")); got != beforeStopFailed+1 {
+		t.Fatalf("emergency stop failed counter = %v, want %v", got, beforeStopFailed+1)
+	}
+	SetEmergencyOrphanActors(3)
+	if got := testutil.ToFloat64(def.EmergencyOrphanActors); got != 3 {
+		t.Fatalf("emergency orphan gauge = %v, want 3", got)
 	}
 }
 
