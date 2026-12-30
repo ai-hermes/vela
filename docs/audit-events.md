@@ -1,53 +1,79 @@
 # PostgreSQL 审计事件设计（#189）
 
-状态为提案。本文描述推荐行为，尚待文末 D1–D5 决定。租户查询见
+状态为提案，文末记录维护者已决定的 D1–D5。租户查询见
 [API 契约 §4](api-contract.md#proposed-tenant-audit-events-additive-189)。
 已有 stdout 审计继续使用[原有事件、字段和级别](observability.md#2-audit-log)。
 
 ## Runtime 工具审计采集
 
-推荐由控制面主动拉取按 submission 持久化的工具审计记录，见
-[Runtime Protocol v2 §12](runtime-protocol-v2.md#12-tool-audit-collection-189-proposal)。
+控制面主动拉取按 submission 持久化的工具审计记录，见
+[Runtime Protocol v2 §12](runtime-protocol-v2.md#12-proposed-tool-audit-collection-189)。
 控制面通过已认证、已核对身份的 Actor binding 拉取。租户、Agent 和请求归属
 由控制面自己的记录确定。Runtime 无需控制面凭据或指向控制面的出站访问。
 
 - **记录来源。** 对声明能力并启用审计的 runtime，工具最终结算时将安全元数据写入
   可重放日志，或在同一个持久提交中写入重放所需的记录。稳定的工具结算身份防止
   重启和重放重复产生日志记录。该能力覆盖 adapter 用受控 fixture 验证过的工具。
-  adapter 必须能恢复未写完的结算记录才能声明能力。控制面持续拉取，也在正常
-  Actor 退役前尽力排空。已部署且未声明能力的 runtime 继续原有流程，并记录覆盖缺口。
+  adapter 必须能恢复未写完的结算记录才能声明能力。已部署且未声明能力的 runtime
+  继续原有流程，由控制面记录覆盖缺口。
+- **休眠与 harvest。** 正常 suspend 调用 `prepare-sleep` 前，以及执行 harvest
+  或正常退役前，控制面在已运行的 Actor 上先限时排空 journal 到当前高水位。
+  排空结束或超时后 suspend 继续调用 `prepare-sleep`。读取或确认无法及时完成时，
+  剩余条目跨 sleep/wake 持久保留，待下一次正常唤醒后从已提交的序号续拉。
+  `prepare-sleep` 对运行中 submission 的 `409` 沿用 v2 §4.7。控制面
+  绝不为审计唤醒 Actor，遵循现有工具历史的休眠边界。
+  [API 契约 §4](api-contract.md#new-request-tool-history) · [control-plane/internal/api/tools.go:36](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/tools.go#L36-L40)
 - **交付与去重。** 每个已登记的来源按连续序号消费。控制面在同一 PG 事务中追加
   审计、记录来源身份并推进进度，提交后才向 runtime 确认。来源键使用控制面保存的
   request ID、绑定 ID、runtime 持久日志 ID 及序号，并由唯一约束去重。
   并发消费者以同一进度串行提交。事务失败从已提交的位置重读。确认丢失时重发，
   确认游标只会前进。Runtime 仅回收已确认的前缀，并保留当前来源的日志身份、
   进度和防重放所需的状态。
-- **暂时失败。** Runtime 本地写入失败以结构化错误和可采集计数暴露，从持久
-  结算记录重试，并在待写记录处理完成前保留未结束标记。PG 写入失败由控制面重试，
-  期间保留未确认记录。两端均增加 `vela_audit_write_failures_total{stage}`
-  （`runtime_journal`、`ledger` 或 `control_outbox`），告警建议对所有
-  stage 使用 `increase(vela_audit_write_failures_total[5m]) > 0`。指标只用固定
-  stage 标签。外部采集覆盖 runtime 计数和错误日志，
-  包括进程可能在下一次指标抓取之前退出的情形。告警不记录参数、输出或凭据。
+- **暂时失败。** Runtime 从持久结算记录重试写入，待写记录处理完成前保留
+  未结束标记。Runtime 不提供 metrics 端点，故拉取响应携带每个 journal
+  持久化的单调计数 `writeFailures`。控制面持久保存每个 `journalId` 的最高
+  已观测值和累计增量，重复或乱序页面不重复计数，新的日志身份从自己的累计值
+  计入增量。控制面据此暴露 `vela_audit_write_failures_total{stage="runtime_journal"}`，
+  PG 链写入和 outbox 写入失败分别计入 `ledger` 和 `control_outbox`。
+  建议对所有 stage 告警 `increase(vela_audit_write_failures_total[5m]) > 0`。
+  Runtime 无法保存计数时另输出无敏感字段的结构化错误，由运行日志监控告警。
+  PG 写入失败时控制面从已提交进度重试，runtime 保留未确认记录。
 - **无法补回。** 已开启采集的 submission 遇到永久 Actor 丢失、日志身份变化、
   不可重读的序号或不可恢复的本地持久化失败时，保留已导入前缀，报覆盖缺口并告警。
   PG 恢复后追加去重的 `tool.audit_gap`，附已确认可用的导入边界及固定原因码。
   控制面仅在已导入 runtime 声明的最终序号后标记完整。容量逼近上限时提前告警。
-  D1 决定容量耗尽后是维持工具可用并报告缺口，还是为未开始的工具启用背压。
+  容量耗尽时工具照常可用，记录 `tool.audit_gap` 并告警，无工具背压。
   紧急停止可立即执行。源在确认前永久毁损时，系统能证明已导入范围和已知缺口，
   无法恢复缺失的工具记录。
 
-备选是复用现有控制面 harvest/suspend 对 `GET /submissions/:id/tools` 的拉取。
-它无需新增 runtime wire，适合可接受有限覆盖的首版。工具历史的 1024 条保留窗口、
-快照条数/字节上限、不可用状态和缺少持久确认只能支持尽力采集。若采用该方案，
-快照截断或不可用必须记录覆盖缺口，跳过的本地写入仍需显式告警。
+现有工具历史不能作为独立 journal。其每个会话最多保留 1024 条索引，且
+`safePersist` 捕获错误后会静默丢弃记录。控制面 harvest/suspend 快照另有
+条数和字节上限，也没有持久确认。
+[runtime/src/tool-audit.ts:66](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L66) · [runtime/src/tool-audit.ts:638](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L638-L639)
+
 现有 `POST /v1/events` 是租户外部事件等待入口，`progress` SSE 是不可重放快照，
 两条链路继续保留其原有语义。
+
+首版只收录 `AUDITED_TOOLS` 中的已注册工具
+（`read`、`write`、`edit`、`bash`、`codemode`、`tool_search` 和仅供
+测试或演示的 `echo`）。MCP 即使出现在现有工具历史中也不进入首版 journal。
+[runtime/src/tool-audit.ts:82](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L82-L90) · [runtime/src/tool-audit.ts:711](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L711-L712)
+
+| Adapter | `AUDITED_TOOLS` | MCP |
+| --- | --- | --- |
+| `pi-durable` | 纳入 | 不纳入 |
+| `openai-agents` | 纳入 | 不纳入 |
+| `langgraph` | 不纳入 | 不纳入 |
 
 ## 控制面事件与持久化
 
 启用时持久化以下事件及其已鉴权、可归属的有效尝试结果。关闭时继续输出原有
 stdout 审计。建议从部署级默认关闭开始，仅对启用后的操作采集。
+
+控制面在操作或决策形成结果时记录 `occurredAt`，写入 outbox 后重试沿用原值。
+`occurredAt` 随证据写入 `attrs` 并纳入哈希，租户 API 将它投影为顶层时间。
+`createdAt` 表示最终追加时间，仍用于分页。工具结算用 runtime 的
+`endedAt` 生成 `occurredAt`，未知时两字段均为 `null`。缺口事件用检测时间。
 
 - **紧急终止。** 租户级 `tenant.suspend` / `tenant.resume`、全局级
   `global.suspend` / `global.resume`、实际 `aggregate.emergency_stop`
@@ -61,24 +87,30 @@ stdout 审计。建议从部署级默认关闭开始，仅对启用后的操作�
   异步 `policy.decision.resolve` 记录对应的最终决议。记录决策及其结果，
   包含无业务状态变更的 deny 和 fail-closed 路径。
 
-推荐复用操作的 PG 事务，原子保存业务状态和审计 outbox，
-由可重试的消费者追加链。无状态变更的决策或失败尝试用独立事务保存 outbox，
-在允许结果生效前确保记录已持久化。不可与 PG 同事务提交的 Actor 删除操作，
-先在持久 claim 中记录尝试身份，再以同一身份结算；若崩溃后结果不确定，
-按既有恢复路径继续查验，保持尝试可追踪。紧急围栏和删除流程不等待 outbox
-消费者追平。outbox 写入失败必须告警，重试按相同来源身份去重。
-D5 决定审计独立故障时的语义。既有成功响应、策略 fail-closed 和安全围栏语义
-是设计约束。若无法同时满足，需另行评审。
+业务状态与审计 outbox 在同一 PG 事务提交，由可重试的消费者追加链。
+无状态变更的 deny 和失败路径先用独立事务保存 outbox，再让结果生效。
+不可与 PG 同事务提交的 Actor 删除操作先在持久 claim 中记录尝试身份，
+再以同一身份结算。崩溃后结果不确定时，按既有恢复路径继续查验。紧急围栏
+和删除流程无需等待消费者追平。outbox 写入失败告警并沿用既有失败处理，
+保持策略 fail-closed 和安全围栏语义。重试按相同来源身份去重。链追加前
+事件暂不可查询，监控 outbox 积压量和最老待处理记录的年龄。
 
-备选是在各业务事务直接追加链。可立即查询已提交事件，并省去消费者，但会把
-每租户链头锁和哈希开销加到紧急处理、配额、revision 和 policy 路径上。
-outbox 允许写入后短暂不可见，需监控最老待处理记录的年龄和积压量。
+## 持久化证据
+
+链行保存完整的安全审计证据。对可归属的管理操作，`attrs` 保留管理员
+principal（`admin_principal`）、限长且清洗过的 `reason`，以及存在时的 `key_id`。
+这些字段及 `occurredAt` 都纳入行哈希。清洗原因时去除控制字符，遮蔽可识别
+的凭据，无法安全保留的内容用固定脱敏值代替。原始工具参数或结果、路径、hook 正文、token、
+API key 明文和错误正文不进入证据。现有 stdout 记录管理员与原因，
+并用 key ID 关联凭据操作。
+[control-plane/internal/api/emergency.go:67](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/emergency.go#L67-L68) · [control-plane/internal/provision/emergency.go:359](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/provision/emergency.go#L353-L359) · [control-plane/internal/api/registry.go:77](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/registry.go#L77)
 
 ## 租户可见字段与分页
 
 ### Tenant visibility
 
-推荐只对已鉴权租户返回自己链上的下列投影。未知事件和未列出的字段默认排除。
+只对已鉴权租户返回自己链上的下列投影。白名单在读取时生效，未知事件和
+未列出的字段默认排除。
 `actor` 表示发起者类别（`admin`、`tenant`、`system`、`runtime`），
 省略凭据标识、管理员身份和底层 Actor 标识。全局切换只从受限的平台链查验。
 下表中的字段只在操作获得对应值时出现，始终返回 `attrs` 对象。
@@ -90,31 +122,26 @@ outbox 允许写入后短暂不可见，需监控最老待处理记录的年龄�
 | `tenant_quota.update` | `changedFields`（实际变更的 `maxConcurrent`、`rpm`、`dailyTokens` 字段名数组） |
 | `config_revision.activate` | `agentId`、`revisionId` |
 | `request.policy`、`policy.decision.resolve` | `requestId`（控制面 UUID）、`policyDecisionId`、`decision`（`allow`、`deny`、`pending`） |
-| `tool.settled` | `requestId`（控制面 UUID）、`callId`、`status`（固定枚举） |
+| `tool.settled` | `requestId`（控制面 UUID）、`callId`、`name`（已注册工具名）、`endedAt`（RFC 3339 或 `null`）、`status`（v2 §12 枚举） |
 | `tool.audit_gap` | `requestId`（控制面 UUID）、`reasonCode`（`unsupported`、`source_lost`、`source_changed`、`journal_gap`） |
 
-列表和持久化均排除自由文本原因、错误详情、工具参数和结果、路径、hook
-响应正文及 secret。诊断标识与链校验字段只供受限的离线归档流程使用。
-推荐的 `callId` 来源是 adapter 生成或验证过的调用标识。以用户数据构造的标识必须
-投影为不透明关联值。
+`aggregate.reset` 仅收录证据含 `forced:true` 的紧急恢复，投影为
+`action:"force_reset"`。普通 reset 也使用同名 stdout 事件，本期审计链和
+租户列表均不收录普通 reset。
+[control-plane/internal/api/openapi.yaml:1806](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/openapi.yaml#L1805-L1808) · [control-plane/internal/provision/provision.go:1017](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/provision/provision.go#L1017-L1047)
 
-D2 的备选是向租户增加可稳定关联的管理员假名、配额新值和受影响租户的
-全局操作摘要。排障时能跨事件关联，代价是新增身份与全局操作的披露边界，
-需要明确权限与投影字段。历史 stdout attrs 不作为响应 schema。
+租户列表省略持久化的管理员 principal、`reason`、`key_id`、诊断标识和
+链校验字段。`callId` 使用 adapter 生成或验证过的标识。若来源由用户数据
+构造，使用不透明关联值。
 
 ### 分页与关闭状态
 
-推荐沿用 [API 契约 §5](api-contract.md#5-pagination) 的降序 keyset。
-在租户可见数据上验证游标锚点并读取下一页，两步使用同一读快照。
+列表沿用 [API 契约 §5](api-contract.md#5-pagination) 的降序 keyset，并额外
+要求租户可见的游标锚点仍在在线表内。验证锚点和读取下一页使用同一读快照。
 链按序追加，在链头锁内分配严格前进的 `createdAt`（同一时间或时钟回拨时
 使用上一条时间加 1 微秒），新行排在已发出的游标之前。归档后无法解析的
-锚点按契约返回 `400`。备选是用签名的租户绑定游标封装排序键，
-可在锚点归档后继续分页，但引入签名密钥生命周期与游标版本兼容。
-
-功能关闭时推荐认证后返回明确的 `503`，使客户端区分功能关闭和没有记录。
-备选 `200` 空页让客户端沿用正常渲染路径，也会掩盖覆盖状态。
-备选 `404` 适合完全隐藏能力，客户端无法区分配置关闭和旧部署。
-D3 同时审定页面形状、游标行为和关闭状态。
+锚点按契约返回 `400`。功能关闭时，认证成功后返回
+`503 {"error":"audit events are disabled"}`，启用但无记录时返回空 `items`。
 
 ## 哈希链、验证与保留
 
@@ -131,37 +158,44 @@ D3 同时审定页面形状、游标行为和关闭状态。
 - 离线工具按链和时间升序从导出的行重算所有摘要，检查首锚、序列、前向引用和
   末尾摘要，与独立保存的可信清单核对。等长内容改写、中间删行和末尾截断都能被
   相应检查发现。只有锚定的范围能抵抗拥有数据库所有者权限的攻击者重写整段。
-- 推荐首版不定时清除在线记录，定期导出已提交前缀到受限且不可变的归档。
-  每段清单包含租户或平台链身份、规则版本、首尾 ID、行数、前导和尾部摘要，
-  在 PG 之外为清单保留可信副本。恢复时先验归档段，再用归档尾摘要接上在线段。
-  备选是在批准的在线窗口后仅移出已归档且验链成功的连续前缀，经专用运维路径
-  进行，保留链头、已归档边界和去重进度。这样可控制在线容量，同时缩短 API
-  可查询范围并让部分游标过期。D4 确定保留政策和归档证明要求。
+- 首版保留全部在线记录，按段将已提交的连续记录导出到受限且不可变的归档。
+  每段清单包含租户或平台链身份、规则版本、首尾 ID、行数、前导和尾部摘要。
+  清单在 PG 之外留存并签名。恢复时验证清单签名与归档段，再用归档尾摘要
+  接上在线段。在线移出需另行评审。
 
 ## 可测验收断言
 
+跨进程用例使用同一个持久存储重启。OpenAI Agents 使用同一 `VELA_STATE_DIR`
+文件 store，pi-durable 使用同一 PostgreSQL schema。Park 用例复用现有
+`VELA_DURABLE_PENDING=1` 和 `VELA_APPROVAL_TOOLS=bash` fixture。
+[tck/lib/runtime-process.mjs:122](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/tck/lib/runtime-process.mjs#L122-L129) · [tck/test/suspend.test.mjs:77](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/tck/test/suspend.test.mjs#L77-L80)
+
 | 验证层 | 场景与断言 |
 | --- | --- |
-| Runtime TCK | 对同一 submission 触发两次确定性的工具结算，按 `limit=1` 拉取。序号连续，日志 ID 稳定，只含安全元数据。暂停结算时 `finalSeq` 为空，结算并持久化后等于最终序号。重复拉取同一区间得到相同记录，未确认记录跨同一存储的重启仍可拉取。确认幂等，越过末尾、错误日志 ID、跨 submission 确认都被拒绝。确认第一条后，第二条仍可拉取。 |
-| Runtime TCK | 无凭据的新增端点请求返回 `401`。能力缺席时控制面 stub 不调用新端点，v1 tools、SSE、cancel 和外部事件等待用例继续通过。本地 fixture 启动 runtime 时不提供控制面地址或凭据，仍可执行工具并拉取完整日志。 |
-| 故障注入集成 | 本地日志持久化暂时失败时出现 runtime 指标和告警事件，重试后记录可拉取，工具结果保持原语义。注入 PG 提交失败时进度不上移、无确认且指标递增。提交后中断确认再重试，只有一条链记录。永久丢失未导入的来源时保留已导入前缀，告警并记录 `tool.audit_gap`。让 outbox 消费者下线，操作与 outbox 仍原子提交，恢复后每个来源事件只追加一次。 |
-| 控制面 API 集成 | 执行租户紧急暂停和实际停止、配额变更、revision 激活、policy allow/deny/pending 和回调。outbox 排空后，本租户能读预期事件、结果和投影。另一个租户读不到这些行，admin 凭据返回 `401`。全局切换出现在平台链，跨租户和无效游标统一 `400`，启用归档移出时过期游标也返回 `400`。功能关闭按 D3 返回约定响应。翻页间追加新事件，原遍历无重复或跳项。向管理员原因、hook 和工具输入注入秘密标记，确认列表和归档均不含标记。 |
-| PG 与离线工具 | 应用角色的 UPDATE、DELETE 和 TRUNCATE 被拒绝。具有 DML 权限但无 DDL 权限的测试角色触发 UPDATE/DELETE 防护。并发追加同租户链无分叉、跨租户链独立。验证工具接受完整链和归档衔接，拒绝数据改写、删行、重排和相对可信末尾的截断。 |
+| Runtime TCK · 分页与确认 | 对同一 submission 触发两次确定性的工具结算，按 `limit=1` 拉取。断言序号连续、同页重读一致、日志 ID 稳定，只含白名单字段，`name`、`endedAt` 和状态到结果的映射符合 §12。暂停结算时 `finalSeq` 为空，持久结算后等于最终序号。确认幂等，越过末尾、错误日志 ID 和跨 submission 确认被拒绝。确认第一条后第二条仍可拉取。 |
+| Runtime TCK · 跨进程休眠 | Mock 先让一个已收录工具结算并读取其日志但暂不确认，再让下一次 `bash` 调用停在审批 park。运行中 `prepare-sleep` 返回 `409`，进入 park 后返回 `200`。对同一持久存储重启进程并 `wake`，从最后已确认的序号续拉，断言未确认的 `journalId`、序号、内容和累计失败计数仍在，再确认并注入审批结果。 |
+| Runtime TCK · 鉴权与兼容 | 无凭据的新增端点请求返回 `401`。本地 fixture 启动 runtime 时不提供控制面地址或凭据，仍能执行工具并拉取日志。v1 tools、SSE、cancel 和外部事件等待的既有用例继续通过。 |
+| 控制面采集集成 | 能力缺席时不请求新端点。对已启动的 Actor 先排空再调用 `prepare-sleep`，忙碌时仍收到 `409`。排空超时后，未确认记录在正常唤醒后可拉取，采集器本身不唤醒 Actor。 |
+| 故障注入集成 | Runtime 暂时写入失败时，后续拉取返回递增的 `writeFailures`。重读、乱序和同存储重启后只按新增差值增加控制面指标并告警。注入 PG 提交失败时进度不上移、无确认且指标递增。中断确认后重试仍只有一条链记录。永久丢失来源或容量耗尽时保留已导入前缀、记录 `tool.audit_gap` 并告警，容量耗尽不阻塞工具。暂停 outbox 消费者时业务状态与 outbox 仍原子提交，恢复后每个来源事件只追加一次。 |
+| 控制面 API 集成 | 执行租户紧急暂停和实际停止、配额变更、revision 激活、policy allow/deny/pending 和回调。outbox 排空后本租户在 `items` 读到预期事件及 `occurredAt`，`createdAt` 为稍后追加时间。强制 reset 投影为 `action:"force_reset"`，普通 reset 不出现。另一租户读不到这些行，admin 凭据返回 `401`，全局切换出现在平台链。跨租户、无效和过期游标统一 `400`，关闭后认证成功返回约定的 `503`。翻页间追加新事件，原遍历无重复或跳项。 |
+| PG 与离线工具 | 持久化的管理员 principal、清洗后的原因和适用的 key ID 可离线查验，租户投影只给 actor 类别且省略证据标识。注入的凭据、工具输入和 hook 正文均不进入归档或列表。普通运行角色无法 UPDATE、DELETE 或 TRUNCATE，具备 DML 的测试角色也触发更新/删除防护。并发追加同租户链无分叉、跨租户链独立。验证器接受签名清单和完整链，拒绝伪造清单、数据改写、删行、重排及相对可信末尾的截断。 |
 
 Runtime TCK 经 HTTP 验证 Runtime Protocol。租户列表、数据库约束、outbox 和
 监控由控制面集成测试验证，两类断言均为后续实现的验收条件。
 
-## Pending decisions
+## Decisions
 
-- **待决定 D1 · 工具覆盖与容量。** 采用可确认的独立拉取日志，还是接受现有快照的
-  尽力覆盖。选择前者时，确定首版 adapter/工具覆盖、日志容量及耗尽策略。推荐
-  保持已开始工具的语义，容量耗尽时显式记录缺口并告警；前置背压需要单独批准。
-- **待决定 D2 · 租户可见范围。** 采纳字段白名单和仅展示发起者类别，或批准具体
-  管理员假名、配额值和全局操作摘要的披露。
-- **待决定 D3 · 列表契约。** 审定响应形状、§5 游标及锚点过期行为、默认关闭
-  时的 `503`。签名游标和关闭时返回 `200` 空页或 `404` 为备选。
-- **待决定 D4 · 保留与归档。** 确定在线和归档期限、独立可信清单位置与签名要求、
-  归档移出权限和执行窗口。推荐先完成不可变归档与验证，再引入在线移出。
-- **待决定 D5 · 控制面故障。** 审定同事务 outbox、独立故障下的操作与告警语义
-  及可见性延迟目标。推荐操作和 outbox 原子提交，紧急流程独立于链消费者。
-  比较直接追加时对紧急处理延迟的影响。
+- **已决定 D1 · 工具覆盖与容量。** 采用可确认的独立 journal。首版覆盖
+  pi-durable 和 openai-agents 的 `AUDITED_TOOLS`。容量耗尽时维持工具可用，
+  记录 `tool.audit_gap` 并告警，不做背压。
+- **已决定 D2 · 租户可见范围。** 租户按字段白名单投影，`actor` 只给类别。
+  持久行保留完整的安全 attrs 并纳入哈希。
+- **已决定 D3 · 列表契约。** 使用 §5 keyset 和 `items` 响应键。过期锚点
+  返回 `400`。关闭时认证成功后返回 `503 {"error":"audit events are disabled"}`。
+  - **过滤子项。** 首版定义 `limit` 和 `cursor`。按 `event`、`requestId` 和
+    时间范围过滤列入后续增量，不改变已决定的分页及关闭行为。
+- **已决定 D4 · 保留与归档。** 首版不在线清除。分段导出到不可变归档，清单在
+  PG 之外留存并签名。在线移出另行评审。
+- **已决定 D5 · 控制面故障。** 业务状态与 outbox 同事务提交。无状态变更的
+  deny/失败使用独立事务先写 outbox，再让结果生效。紧急围栏无需等待消费者
+  追平。监控 outbox 积压和最老待处理记录的年龄。

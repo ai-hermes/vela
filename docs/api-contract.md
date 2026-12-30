@@ -1411,9 +1411,9 @@ it includes `config`, `digest`, `status` and `aliases`, and never exposes local 
 
 ### Proposed: tenant audit events (additive, #189)
 
-This section is a proposal under review. It describes the recommended API
-pending [D2–D3](audit-events.md#pending-decisions). The service does not
-currently expose this endpoint.
+This Proposed section is outside the frozen wire contract, OpenAPI, and the
+current TCK. Remove the Proposed marker on approval of the D3 contract.
+See the recorded [D2 and D3 decisions](audit-events.md#decisions).
 
 `GET /v1/audit-events?limit=<n>&cursor=<opaque>` uses the tenant key or tenant
 session in section 1. The authenticated tenant supplies the only scope.
@@ -1422,12 +1422,13 @@ no CSRF token. The service never contacts a runtime to answer a list request.
 
 ```json
 {
-  "auditEvents": [{
+  "items": [{
     "id": "00000000-0000-4000-8000-000000000001",
     "event": "config_revision.activate",
     "result": "success",
     "actor": "admin",
     "attrs": {"agentId": "00000000-0000-4000-8000-000000000002", "revisionId": "rev_example"},
+    "occurredAt": "2026-12-30T11:59:59Z",
     "createdAt": "2026-12-30T12:00:00Z"
   }],
   "nextCursor": null
@@ -1435,23 +1436,27 @@ no CSRF token. The service never contacts a runtime to answer a list request.
 ```
 
 - `200` returns only the [allowlisted projection](audit-events.md#tenant-visibility)
-  of committed rows. `id` is a UUID, `createdAt` is the RFC 3339 append time,
+  of committed rows. `id` is a UUID, `occurredAt` is the RFC 3339 event time
+  (or `null` when a tool's end time is unknown), and `createdAt` is the RFC
+  3339 append time.
   `result` is `success`, `failure` or `denied`, and `actor` is the initiator
   category `admin`, `tenant`, `system` or `runtime`. `attrs` is an object
-  with event-specific keys. An empty page contains `"auditEvents":[]`.
+  with event-specific keys. An empty page contains `"items":[]`.
   `nextCursor` is `null` on the last page.
 - `limit` is an integer in `1..200`, default `50`. Invalid limits return
   `400 {"error":"invalid limit"}`. Use the section 5 descending keyset and
-  cursor format. A supplied cursor must identify an online, visible row for
-  the authenticated tenant. Invalid, other-tenant and expired cursors return
-  the same `400 {"error":"invalid cursor"}`. The client can restart from page
-  one. New appends appear on a fresh first page.
+  cursor format. This endpoint adds an anchor check beyond section 5.
+  A supplied cursor must identify an online, visible row for the authenticated
+  tenant. Invalid, other-tenant and expired cursors return the same
+  `400 {"error":"invalid cursor"}`. The client can restart from page one.
+  New appends appear on a fresh first page. The first release defines
+  `limit` and `cursor`. Filtering is a follow-up under [D3](audit-events.md#decisions).
 - When persistence is disabled, an authenticated request returns
   `503 {"error":"audit events are disabled"}`. A failed list read returns
   `503 {"error":"audit events are unavailable"}`.
 
 The [audit design](audit-events.md) covers collection, persistence, archival,
-compatibility assertions and the outstanding decisions.
+compatibility assertions and the recorded decisions.
 
 ## 5. Pagination
 

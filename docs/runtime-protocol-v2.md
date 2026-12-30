@@ -924,19 +924,19 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 - 原列的「targeted `message` 与 `inputInjection` 门控顺序」「unknown-target 状态语义」两项已由决策 P
   落入正文（§4.2、§6）；clarification 生成约定按 2026-12-23 决定暂不定义。
 
-## 12. Tool audit collection (#189, proposal)
+## 12. Proposed tool audit collection (#189)
 
-本节是 [#189 审计设计](audit-events.md) 的可选增量草案，待
-[D1](audit-events.md#pending-decisions) 审定。控制面发起全部调用，沿用 runtime
-bearer 鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools`、`/stream`、
-`/input` 与工具结算语义沿用冻结规范。
+本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。[D1](audit-events.md#decisions)
+对应的契约获批后移除 Proposed 标记。控制面发起全部调用，沿用 runtime bearer
+鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools`、`/stream`、`/input`
+与工具结算语义沿用冻结规范。
 
 `features.toolAuditJournal: true` 只在启用且 adapter 已验证持久记录、重放和确认时
 声明。未声明时控制面沿用 §2 降级，并记录未覆盖的来源。该能力不改变
 `protocolVersion`。建议 wire 如下。
 
 - `GET /submissions/:id/tool-audit?after=<seq>&limit=<n>` 返回
-  `{journalId, events, highWatermark, finalSeq}`。默认从 `after=0` 开始，
+  `{journalId, events, highWatermark, finalSeq, writeFailures}`。默认从 `after=0` 开始，
   `limit` 取 `1..200`（默认 `50`）。返回 `seq > after` 的前 `limit` 条，
   严格升序。序号从 1 开始，无间隙，wire 上使用十进制字符串（非负 int64）。
   下次用页末序号继续。空页保留请求的 `after`，可再次拉取。
@@ -945,12 +945,14 @@ bearer 鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools
   的最大序号（无记录时为 `"0"`），并与页内容同一快照读取。
   仅在来源终止且所有应写记录都已持久化后返回非空 `finalSeq`，
   值等于最终 `highWatermark`。其他时候 `finalSeq` 为 `null`。
-- 每条事件只含 `seq`、安全的 `callId`、结算 `status` 和 `result`。
-  `status` 使用已结算的 v1 状态子集 `done|error|blocked|interrupted|aborted`
-  （`interrupted` 仅在记录已最终结算时使用）。`result` 取
-  `success|failure|denied`，其中成功完成为 `success`、明确拒绝为 `denied`，
-  其余结算错误为 `failure`。同一工具逻辑调用在同一 submission 中只产生
-  一个最终结算事件。旧记录即使已被确认，重放也不能产生第二条记录。
+- `writeFailures` 是该 `journalId` 自创建以来的写入失败尝试数，使用非负
+  int64 十进制字符串。同一日志跨页、重试和同存储重启保持单调不减，可以从
+  `"0"` 开始。控制面对同一日志的新增差值计数，新的日志身份单独计数。
+- 每条事件只含 `seq`、安全的 `callId`、`name`、`endedAt`、结算
+  `status` 和 `result`。`name` 为 v1 `ToolCallRecord.name` 中已纳入审计
+  的注册工具名。`endedAt` 沿用 v1 的 epoch 毫秒，未知时为 `null`。
+  同一 submission 的同一逻辑工具调用仅产生一条最终结算记录，确认后的
+  记录也受重放去重保护。`interrupted` 仅在该次调用已最终结算时记录。
 - `POST /submissions/:id/tool-audit/ack` 接受严格 JSON
   `{journalId, through}`，确认到 `through`（含）的连续前缀。
   成功返回 `200 {ackedThrough}`。重复或更小的确认请求幂等，
@@ -960,9 +962,22 @@ bearer 鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools
   返回 `404`。无效参数或请求体返回 `400`。确认身份不匹配、超出已持久化
   尾部的序号、`after` 小于已回收的最大序号时均返回 `409`。
   临时不可读返回 `503` 可重试。已确认不可恢复的本地记录缺口用
-  `409 {"error":"tool audit journal gap"}` 表示。控制面遇到缺口或日志身份
-  切换时保留已导入前缀，并按设计报告覆盖缺口。
+  `409 {"error":"tool audit journal gap"}` 表示，并附可读取的
+  `journalId` 和 `writeFailures`。若缺口前仍有可读记录，先分页返回这些记录。
+  控制面遇到缺口或日志身份切换时保留
+  已导入前缀，并按设计报告覆盖缺口。
 
-按 §10.3 以能力门控运行新增 HTTP TCK。验收覆盖顺序、分页、跨重启重放、
-确认、认证、字段白名单和能力缺席的降级。测试矩阵见
+| 最终 `status` | 来源条件 | `result` |
+| --- | --- | --- |
+| `done` | v1 `isError` 为 `false` | `success` |
+| `done` | v1 `isError` 为 `true` | `failure` |
+| `blocked` | — | `denied` |
+| `error`、`aborted`、`interrupted` | — | `failure` |
+
+未确认日志跨 `prepare-sleep`、同一持久存储上的进程重启及 `wake` 保留。
+运行中的 submission 仍按 §4.7 对 `prepare-sleep` 返回 `409`。控制面只
+在 Actor 已唤醒时拉取，续拉从已提交的序号开始。
+
+后续按 §10.3 以能力门控新增 HTTP TCK。验收覆盖顺序、分页、跨进程休眠
+续拉、确认、认证、状态映射和字段白名单。测试矩阵见
 [可测验收断言](audit-events.md#可测验收断言)。
