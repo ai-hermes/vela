@@ -147,6 +147,10 @@ ON CONFLICT (tenant_id, day) DO UPDATE SET used_tokens = tenant_token_usage.used
 Q19 调用树预算（`CONTROL_SUBAGENT_MAX_TOKENS`）限制单棵树，本文限制整个租户的日用量，两者独立判定，
 同时生效。
 
+[#186 run 级预算提案](run-budget.md)拟在每次发出 LLM 请求前检查当前 run 及其子树的额度。
+日配额仍按实际观测到的各 submission 用量在 UTC 日入账，仍只在新请求准入时判定。
+模型调用预留、子树额度和续批都不会扣减、退款或重置日配额。
+
 ### 5.3 残留限制
 
 - 内置 adapter 的 `runUsage` 目前只有 `"final"`，运行中的请求在终态前不入账；日额度只在新请求进入时判定，
