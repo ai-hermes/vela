@@ -950,3 +950,91 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
   脚本产生 `clarification` pending 并覆盖解决流程；内置 adapter 的相关用例仍为 target 校验（§10.3）。
 - 原列的「targeted `message` 与 `inputInjection` 门控顺序」「unknown-target 状态语义」两项已由决策 P
   落入正文（§4.2、§6）；clarification 生成约定按 2026-12-23 决定暂不定义。
+
+## 12. Proposed tool audit collection (#189)
+
+本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。移除 Proposed 标记前，
+实现须实测并通过审计 TCK，在 §8 能力矩阵和 §9 增量清单补录 `toolAuditJournal`，
+在 §9 补录 journal 的 GET 和 ACK 端点，并在控制面 OpenAPI 加入
+`GET /v1/audit-events`。控制面发起全部调用，沿用 runtime bearer
+鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools`、`/stream`、`/input`
+与工具结算语义沿用冻结规范。
+
+`features.toolAuditJournal: true` 只在启用且 adapter 已验证持久记录、重放和确认时
+声明。未声明时控制面沿用 §2 降级，并记录未覆盖的来源。该能力不改变
+`protocolVersion`。建议 wire 如下。
+
+- `GET /submissions/:id/tool-audit?after=<seq>&limit=<n>` 返回
+  `{journalId, events, highWatermark, finalSeq, writeFailures, capacity, retained, droppedSinceSeq, droppedCount}`。
+  默认 `after=0`，`limit` 取 `1..200`（默认 `50`）。每个纳入审计的工具
+  最终结算分配一个从 1 开始的连续序号。可读记录与持久化缺口区间覆盖该序列。
+  序号和计数均为非负 int64 十进制字符串。
+- `journalId` 是每个持久 submission 日志的 UUID，在同一存储重启后稳定，
+  替换或重建存储时生成新的身份。`highWatermark` 为已持久化记录或缺口的最大
+  序号，初始为 `"0"`，与页内容同一快照读取。来源终止且每个结算序号均已
+  持久化为记录或缺口后，`finalSeq` 等于最终 `highWatermark`，否则为 `null`。
+  控制面的已提交进度到达 `finalSeq` 才算读完。若已记录缺口，覆盖状态为有缺口。
+- 控制面首次从 `after=0` 拉取，在提交首个 `200` 页的事务内登记 `journalId`。
+  之后每个 `200` 页（含空页）都在提交事务内核对已登记的 `journalId`。
+  身份不一致时拒绝整页，不导入、不推进进度、不发 ACK，以 `source_changed`
+  收尾并保留已导入前缀。身份相同但读取时的 `after` 已过期时，从当前已提交进度重读。
+- `capacity` 是单个 journal 可保留的事件条数上限，`retained` 是尚未回收的
+  事件条数。两值同页返回，控制面据剩余容量识别逼近上限。先回收可回收的已确认
+  前缀。仍无空间时，将新结算序号记为缺口并留存区间元数据，工具照常执行。
+- 分页从 `seq > after` 开始，升序返回最多 `limit` 条记录，在第一个缺口前
+  停止。若缺口紧接本页末尾或本页从缺口开始，则 `droppedSinceSeq` 是页内
+  缺口起始序号（含），`droppedCount` 是从该序号起连续缺失的条数。
+  无缺口时分别为 `null` 和 `"0"`。控制面提交本页事件、缺口和进度后，
+  用 `droppedSinceSeq + droppedCount - 1` 作为 `after` 继续读取后续记录。
+  无缺口时用页末序号，空页保留请求的 `after`。一页最多报告一个连续缺口。
+- `writeFailures` 只返回该 `journalId` 已持久化的写入失败次数。持久值
+  单调不减，崩溃前未落盘的增量可能丢失，因此重启后可能少计。控制面按
+  同一日志身份观测到的持久增量计数。容量丢弃由 `droppedCount` 单独记录。
+- 每条事件只含 `seq`、安全的 `callId`、`name`、`endedAt`、结算
+  `status` 和 `result`。`name` 为 v1 `ToolCallRecord.name` 中已纳入审计
+  的注册工具名。`endedAt` 沿用 v1 的 epoch 毫秒，未知时为 `null`。
+  同一 submission 的同一逻辑工具调用仅产生一条最终结算记录，确认后的
+  记录也受重放去重保护。`pending`、`running`、`sleeping` 和 `waiting`
+  不进入 journal。最终结算指该次调用已无法再恢复，例如所在 submission 已进入
+  终态。`interrupted` 和 `unavailable` 只有达到这一条件时才分配序号。
+- `POST /submissions/:id/tool-audit/ack` 接受严格 JSON
+  `{journalId, through}`，确认到 `through`（含）的连续前缀，包括已记录的缺口。
+  成功返回 `200 {ackedThrough}`。重复或更小的确认请求幂等，
+  返回当前最大确认值。控制面只在同一 PG 事务提交事件及进度后发确认。
+  Runtime 可回收已确认前缀。
+- 错误体沿用 v1。无凭据或凭据无效返回 `401`。未知 submission
+  返回 `404`。无效参数或请求体返回 `400`，临时不可读返回可重试的 `503`。
+  - Actor 已唤醒且身份核对通过后，若对已登记来源的 GET 或 ACK 返回未知
+    submission 的 `404`，控制面以 `journal_gap` 收尾并保留已导入前缀。
+  - ACK 的 `journalId` 不匹配时返回
+    `409 {"error":"tool audit journal mismatch","journalId":"<uuid>"}`，
+    其中 `journalId` 为当前日志身份。
+  - `after` 或 `through` 大于 `highWatermark` 时返回
+    `409 {"error":"tool audit sequence exceeds high watermark","journalId":"<uuid>","highWatermark":"<seq>"}`，
+    提供当前日志身份和持久化高水位。
+  - 收到上述身份或序号冲突后，控制面核对已登记的日志身份与已提交进度。
+    若返回的 `journalId` 已变更，以 `source_changed` 收尾。身份相同且响应中的
+    `highWatermark` 小于该来源的已提交进度时，以 `journal_gap` 收尾。
+    两种情况均保留已导入前缀。
+    身份相同且 `highWatermark` 不低于已提交进度时，从已提交进度重新读取。
+  - `after` 小于已回收的最大序号时返回
+    `409 {"error":"tool audit cursor was compacted"}`。控制面重读已提交进度，
+    若该游标仍落在回收边界之前（例如从备份恢复），以 `journal_gap` 收尾。
+  - 容量导致的已知缺口使用正常分页字段表示。来源损坏等无法定位边界的永久缺口返回
+    `409 {"error":"tool audit journal gap"}`，附可读取的 `journalId` 和
+    `writeFailures`。缺口前仍可读的记录先正常分页。控制面保留已导入前缀并按设计收尾。
+
+| 最终 `status` | 来源条件 | `result` |
+| --- | --- | --- |
+| `done` | v1 `isError` 为 `false` | `success` |
+| `done` | v1 `isError` 为 `true` | `failure` |
+| `blocked` | — | `denied` |
+| `error`、`aborted`、`interrupted`、`unavailable` | — | `failure` |
+
+未确认日志跨 `prepare-sleep`、同一持久存储上的进程重启及 `wake` 保留。
+运行中的 submission 仍按 §4.7 对 `prepare-sleep` 返回 `409`。控制面只
+在 Actor 已唤醒时拉取，续拉从已提交的序号开始。
+
+后续按 §10.3 以能力门控新增 HTTP TCK。验收覆盖顺序、分页、跨进程休眠
+续拉、确认、认证、状态映射和字段白名单。测试矩阵见
+[可测验收断言](audit-events.md#可测验收断言)。
