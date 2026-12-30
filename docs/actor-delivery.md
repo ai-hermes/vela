@@ -1,6 +1,6 @@
 # Control-plane → Actor 配置与身份下发设计（#176 / #184）
 
-状态：**设计草案，已纳入 PR #195 第五轮复核与维护者更正**。
+状态：**设计草案，已纳入 PR #195 第六轮复核与维护者决定**。
 本 PR 只改设计文档，不写代码，不修改 v1/v2 冻结条款，不扩展到 #177。
 
 本文统一设计控制面 → Actor 的两条通道。
@@ -16,6 +16,7 @@ runtime 能获知 digest 时必须校验，不一致返回 `409 {"error":"config
 详见 §3.4、§5 和[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。
 Q7、Q12、Q16 及异常恢复路径的决定见[第四轮 review](https://github.com/ai-hermes/vela/pull/195#issuecomment-8227050137)。
 R5-1 至 R5-8 见[第五轮复核](https://github.com/ai-hermes/vela/pull/195#issuecomment-8227510563)。R5-1 以维护者后续更正为准。
+R6-1 采用方案 A。见[第六轮复核与维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8228132517)。
 
 ## 0. 结论摘要
 
@@ -294,11 +295,12 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 binding 并入队，由切换 worker claim、确认 snapshot `COMPLETED`，再在同一 fence 下执行
 `UpdateActor` → `ResumeActor` → probe，成功才更新 mounted 状态。已挂齐且无 fence 时可走普通 resume。
 
-**快照未就绪时的 wake（R5-6）**。本轮切换延期后，已有 mounted 集合能满足的工作（如旧 run 的
+**快照未就绪时的 wake（R5-6、R6-9）**。本轮切换延期后，已有 mounted 集合能满足的工作（如旧 run 的
 `/input` 或 cancel）可按原模板普通 resume，经 UID/harness 核验后继续。管理端显式 wake 也可用
-该路径。普通 resume 成功后保持现有 mounted 集合，等下一次 suspend 再尝试配置切换。若 Actor
-仍休眠，原 snapshot 变为 `COMPLETED` 后可重新检查。需要未挂载 digest 的新请求保持 queued 并
-按 Q12 结算，它们不触发旧模板唤醒。若普通 resume 也失败，按下文异常恢复规则处理。
+该路径。普通 resume 成功后保持现有 mounted 集合，由切换 worker 按退避策略重新发起 active switch。
+queued 请求会挡住 idle suspend（`control-plane/queries/aggregate_bindings.sql:202-215`），因此重试
+使用允许 queued 的切换 claim。若 Actor 仍休眠，snapshot 变为 `COMPLETED` 后可重新检查。需要未挂载
+digest 的新请求保持 queued 并按 Q12 结算，它们不触发旧模板唤醒。若普通 resume 也失败，按下文恢复。
 
 每个入口在任何 wake RPC 前都按 pinned binding 检查 assignment 和所需 digest。
 
@@ -357,47 +359,82 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
   只等待其他在途操作。恢复完成后经 probe 和条件写回才开放派发。
   校验 epoch 后，以当前 Actor 的 UID/version 填入 `RevertActorRequest.Options`，回到上一个
   `COMPLETED` durable snapshot，再 resume 一次。guard 拒绝时重新读取身份与状态，交回正常
-  失败恢复。Revert 成功时发出 `/data` 回滚事件，记录 snapshot 标识，说明捕获以后接收的
-  submission 和 pendingInputs 可能丢失。resume/probe 成功后持同一 lease 核对下文各类记录。
+  失败恢复。Revert 成功时审计工作区回滚并记录 snapshot 标识。resume/probe 成功后持同一 lease，
+  按下文的状态存储位置核对与通知。
   见 `control-plane/internal/ateapi/ateapipb/ateapi.proto:53-59`、`:2591-2626` 和
   `control-plane/internal/worker/reconciler.go:217-236`。没有可恢复的 `COMPLETED` snapshot 或再次
   resume 失败时，走现有失败恢复。此机制独立于 Q2，支持带 guard 的 `RevertActor` 的部署均可启用，
   包括 v1.1.0；能力未知的版本关闭自动 Revert。idle/egress suspend 仍用异步默认值。
   正常唤醒遵循 v2 §4.7 的 pendingInputs 恢复语义。见 [Substrate v1.1.0 Revert 实现](https://github.com/agent-substrate/substrate/blob/v1.1.0/cmd/ateapi/internal/controlapi/workflow_revert.go#L52-L86)。
 
-**Revert 后核对与补偿（R5-1、R5-7）**。P0b 明确平台回退历史快照是独立的数据丢失事件，由控制面
-补偿。runtime 的正常重启和 sleep/wake 仍按 v2 §4.1、§4.7 在持久状态上恢复；原收据、终态和已导入
-产物遵循 v2 §4.2、§6、§7.2 及租户契约。扫描该 pinned binding 在 snapshot 捕获后已受理、挂起或
-结算的请求，以及受理输入、
-cancel 和 §6 子 submission。按 Substrate 捕获时间与 DB 时钟的已知偏差上限向前扩大扫描窗口，
-不要用上传完成时间。捕获时间或偏差上限不可用时全量核对该 binding（包括终态），时间不确定的
-消息报告为可能丢失。按以下规则在释放 fence 前补偿：
+**运行时状态位置（R6-1，方案 A）**。P0b 在控制面部署或 profile 中按实际 runtime 声明
+`runtimeStateLocation` 为 `snapshot` 或 `external`，缺省为 `snapshot`，以 binding 的部署配置为准。
+OpenAI Agents 的文件状态放在 Actor 快照内，使用 `snapshot`。pi-durable 的实际 profile 声明
+`external`，持久状态在外部 PostgreSQL，若恢复时仍连接同一存储，Revert 只回滚工作区。
+声明是控制面配置，不新增 runtime wire 字段或 capability。
+见 `docs/dedicated-actors.md:70-77`、`docs/runtime-recovery-semantics.md:10-22`。
 
-- **Targeted wait**。若恢复后的 `GET /submissions/:id` 确认同一 pending 再次处于未解决状态，将旧
+- `external`：租户只收到“工作区已回滚”的通知。wait、子 submission 和原请求仍在已验证的 binding
+  上通过 GET 核对。全程不发 POST，不套用下文的消息丢失、重开 wait 或补偿 cancel；独立的 GET
+  404 走既有丢失核对，不归因为快照回滚。
+- `snapshot`：按下文执行回滚补偿。正常重启及 sleep/wake 仍按 v2 §4.1、§4.7 恢复；原收据、
+  终态和控制面已导入的产物继续遵循 v2 §4.2、§6、§7.2 及租户契约。
+
+**回滚纪元（R6-2）**。文件存储的 submission 计数器随快照回退，数值 ID 可以复用。控制面按
+`(binding, revert_epoch, submission_id)` 保存运行时引用。确认 Revert 成功后在同一恢复 lease 下
+持久化推进一次纪元，再开放新 admission。旧引用保持原纪元；在恢复 fence 下结合快照边界和 GET
+核对同一原对象，确认存续才恢复代理。已标记为回滚丢失的旧引用只返回控制面失败记录，读写路径
+都不再代理该 ID。新对象即使复用了相同数值，也只登记在新纪元。旧收据保留原 ID 和原绑定引用。
+见 `runtime/src/adapters/openai-agents/store.ts:242-254`。
+
+**核对窗口（R6-3）**。扫描 pinned binding 时以 runtime 受理或投递成功的时间为准。复用
+`request_waits.accepted_at`、receipt 的 `accepted_at` 及后台 cancel 的 `cancel_accepted_at`；对
+admission、同步 cancel 记录首次确认受理的时间。请求创建或 cancel intent 时间不代表已送达。
+终态以结算时间入选，子 submission 同时关联原 receipt 的受理时间。按 Substrate 捕获时间与 DB
+时钟的已知偏差上限向前扩大窗口；捕获时间、偏差或相关受理时间不可用时，全量核对相应记录。
+投递中或结果未知的记录一律先 GET 核对，不能确认时保持待核对，禁止把时间或 POST 当成受理证据。
+见 `control-plane/queries/waits.sql:53-64`、`:340-345`、
+`control-plane/queries/input_receipts.sql:92-104`、`control-plane/queries/requests.sql:26-32`、
+`control-plane/internal/api/cancel.go:102-139`。
+
+**快照内状态的补偿**。持恢复 lease 在开放新派发前处理：
+
+- **Targeted wait（R6-4）**。若恢复后的 `GET /submissions/:id` 确认同一 pending 再次处于未解决状态，将旧
   wait 标为因回滚丢失并作废，为该 pending 新建 wait，使用新的 waitID 和 `cpw:<newWaitID>`，
   等租户重新决定。旧 wait 与原收据保留关联，只保留幂等元数据，遵循 §11 的 payload 清除要求。
   原租户 key 仍按 receipt-first 返回原 `202`。新租户 key 只在 runtime 确认该 target 未解决且新
-  wait 为 open 时可投递；target 仍已解决时换 key 仍返回 `409`。新 migration 保证同一 pending
-  只有一个当前 wait，同时保留旧 wait 和 receipt 的关联。记录审计并发租户事件说明需重新决定。
+  wait 为 open 时可投递；target 仍已解决时换 key 仍返回 `409`。GET 返回 200 但没有该 pending
+  时只作废旧 wait；submission 返回 404 时走下文父请求结算。新 migration 将 014 的
+  `(request_uuid, pending_id)` 唯一性限定为非 `void` 的 `submission_input` wait；当前查找和 upsert
+  使用同一谓词，旧 wait 仍通过 receipt 查到。记录审计，以及需重新决定时的租户通知。
   见 `docs/runtime-protocol-v2.md:274-283`、`:859-862`、`docs/api-contract.md:549-576`、
   `control-plane/internal/worker/waits.go:211-220`、`control-plane/migrations/014_request_waits.sql:47-48`。
 - **无 target message**。snapshot 后已受理的 `cpi:<receipt>` 一律按丢失处理。原收据仍可原样重放，
-  保留 `inputId` 及 `createdSubmissionId` 的原值或缺省。记录审计并发租户事件，说明消息可能未生效，
+  保留 `inputId` 及 `createdSubmissionId` 的原值或缺省。记录审计和租户通知，说明消息可能未生效，
   由租户决定是否用新 key 重发。无论 payload 是否仍存在，都禁止自动执行或用 `POST /input` 探测。
   见 `docs/runtime-protocol-v2.md:493-499`、`control-plane/internal/worker/waits.go:698-706`。
-- **§6 子 submission**。原 `createdSubmissionId` 经已验证 Actor 的 `GET` 确认 404 时，控制面记录
+- **§6 子 submission（R6-6）**。原 `createdSubmissionId` 经已验证 Actor 的 `GET` 确认 404 时，控制面记录
   `status=failed`、`failure.kind=unknown_submission`、`failure.reason=snapshot_rollback` 并审计。
-  租户可按父请求及原子 ID 查询该失败记录；这是控制面的增量查询，原 receipt 和 runtime 端点照常。
-  P3c2 将该原因增量列入 `api-contract.md` §3（`docs/api-contract.md:196-207`）。
-- **原请求与 cancel**。已受理请求在已验证 Actor 上确认 404 时走既有 `unknown_submission` 结算。
+  租户通过控制面新增的 `GET /v1/requests/:id/input-submissions/:createdSubmissionId?inputId=<receiptID>`
+  查询。父请求 UUID 和原 `inputId` 定位租户 receipt，再按 receipt 的原纪元返回失败记录。原 receipt
+  与 runtime 端点照常。
+- **原请求与 cancel（R6-6、R6-8）**。已受理的父请求在已验证 Actor 上确认回滚丢失（404）时，
+  沿用 `unknown_submission` 结算，记录 `failure.reason=snapshot_rollback`。
   snapshot 后已结算的请求若仍存在，向 runtime 发 §3 cancel 并审计；已记录 `cancel_requested_at`
-  的请求重发 cancel。cancel 沿用 best-effort 语义。保持控制面原终态、final snapshot、结算与已导入
-  产物，避免重复结算或发布。
-  见 `docs/runtime-protocol-v2.md:133-158`、`:632-634`、
+  且经 GET 核对仍可取消的请求重发 cancel。复活的终态 run 在 cancel 送达前仍可能执行工具或产生
+  外部副作用，按 v2 §3.2、§11 的 at-least-once 处理。控制面保留原终态、final snapshot、结算及
+  已导入产物，避免重复结算或发布。P3c2 将 `api-contract.md` §3 的 `unknown_submission` reason
+  列更新为“缺省或 `snapshot_rollback`”（`docs/api-contract.md:196-207`）。
+  见 `docs/runtime-protocol-v2.md:152-158`、`:632-634`、`:863-864`、
   `control-plane/internal/worker/reconciler.go:217-236`、`control-plane/internal/store/emergency.go:187-194`。
 
-补偿由同一恢复 lease 和 epoch 保护，按本次 Revert 与原 wait/receipt 的身份去重。租户回滚事件与审计
-只携带标识和恢复结果，不含原 payload。
+**租户回滚通知（R6-5）**。补偿和通知按本次 Revert 与原 wait/receipt 的身份去重。Request JSON 增量
+增加可选的 `rollbackNotices[]`，每项只含适用的 `receiptId`、`waitId`、`createdSubmissionId` 和
+`reason`，省略无关的 ID，审计也不保存 payload。`external` 只写 `workspace_rollback`，展示为
+“工作区已回滚”。通知更新时持久化并推进 `updatedAt`，通过现有 `request` SSE 帧和
+`GET /v1/requests/:id` 详情提供。流按既有规则在终态关闭，后来追加的通知可读 GET 详情。
+P3c2 补充租户契约的 Request JSON 和 SSE 小节（`docs/api-contract.md:110-135`、
+`:1433-1453`）。
 - **卷替换版本门控**。上游合入前，启用此能力的 Vela 只能用
   [`warjiang/substrate@feat/repoint-image-volume`](https://github.com/warjiang/substrate/tree/feat/repoint-image-volume)
   的 `v1.2.0-imgvol.1` 镜像。上游合入后，仅放行确认包含该能力的发布版本。v1.1.0 和未知版本
@@ -496,9 +533,11 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   绝不为 GC 单独触发 suspend/update/resume。
   删除 digest 会改变 `bundleDigest` 并使 snapshot 失效，这正是不能独立触发 GC 的原因。
 - 暂时性 registry/网络/容量失败保持请求 `queued`，按 Q12 计算最大等待年龄。永久 bundle `failed`
-  时尽早把受影响的 queued 请求置为 `failed`，使用同一原因。**Q12 的租户映射（R5-8）**沿用
-  `failure.kind=actor_failed`，以 `failure.reason` 和 `lastError` 的 `config revision unavailable`
-  明确请求因配置等待未被 Actor 受理。见 `docs/api-contract.md:196-207`、
+  时尽早把受影响的 queued 请求置为 `failed`，使用同一原因。**Q12 的租户映射（R6-7）**沿用
+  `failure.kind=actor_failed`，机器可读的 `failure.reason` 为 `config_revision_unavailable`，
+  `lastError` 仍为可读的 `config revision unavailable`。P4c 将 `api-contract.md` §3 的
+  `actor_failed` reason 列写为“有 `result.reason` 时透传，否则缺省”，并列出 Q12 原因。
+  见 `docs/api-contract.md:196-207`、
   `control-plane/internal/api/request.go:184-200`。dedicated 首次 provision 失败仍沿用现有 503、不创建
   `agent_request` 的语义（`docs/dedicated-actors.md:188-192`）。
 - 删除 ActorTemplate 会连带删除 golden actor/tag
@@ -562,7 +601,7 @@ P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fo
 | 2 | P9（#184 control plane） | 从 pinned binding 派生身份并发送，断言与请求一致。旧 runtime 忽略未知字段 | shared/dedicated、重复请求、`/input` 不覆盖 |
 | 3 | P10a/b/c（#184 runtime） | Pi、OpenAI Agents、Python SDK/LangGraph 分别持久化身份并用于工具键，按 adapter 拆 ≤500 行 | 重启/重放稳定、旧记录 env/none、两 dedicated Agent 共用模板 |
 | 4 | P10d（#184 收尾） | `submissionIdentity` 能力翻转、TCK、文档与部署说明 | 能力实测、兼容降级 |
-| 5 | P0b（#176 spec） | `VELA_CONFIG_DIR`、manifest、多 revision 目录、digest 格式/路径、已批准 H2、§6 子 submission 的 config 继承、custom-runtime 契约。定义平台 Revert 的控制面补偿边界；会话链触及 revision 上限的策略留待 Q9 决定。 | 保留 §4.2/§6 的收据语义、§4.7 的正常 wake 及 §7.3 生效边界、去重和 409 |
+| 5 | P0b（#176 spec） | `VELA_CONFIG_DIR`、manifest、多 revision 目录、digest 格式/路径、已批准 H2、§6 子 submission 的 config 继承、custom-runtime 契约。定义控制面部署/profile 的 `runtimeStateLocation`、两类 Revert 补偿边界；会话链触及 revision 上限的策略留待 Q9 决定。 | 保留 §4.2/§6 的收据语义、§4.7 的正常 wake 及 §7.3 生效边界、去重和 409 |
 | 6 | P1（前置接线） | `agent_requests` pin revision/digest。Dispatcher/Actor client 发送 `config`。先覆盖 echo | 新/旧请求边界、重复 `requestId` |
 | 7 | P2a | revision OCI layer builder、tenant-qualified content key/layer envelope、manifest、体积与 cap 校验 | 字节/digest、路径校验、租户隔离、无凭据 |
 | 8 | P2b | registry push、租户 path、同步 activation 超时/失败、不可变 layer 保存 | 4xx/503、原 active 保留、重试 |
@@ -570,10 +609,10 @@ P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fo
 | 10 | P3b1 | dedicated 多 revision assignment schema/store、desired/mounted 集合计算、跟踪 `createdSubmissionId` 的继承引用 | 非终态请求和 runtime 创建的 submission 均保留、cap/deadline 判定 |
 | 11 | P3b2 | dedicated reconciler 接入、base 漂移收敛、lazy shrink 规划 | 单 binding 收敛、无 GC 单独冷启动 |
 | 12a | P3c1 | dispatch fence/claim 及结果未知重放、aggregate lease、`config_switching` / `switch_kind` migration 和消费方、紧急终止抢占、egress fence。更新 `api-contract.md` 的 drain tool history（`docs/api-contract.md:411-453`）、状态枚举与 `emergency_stopping` 可抢占 `config_switching`（`:1187-1191`），以及管理端 resume 409 集合（`:1226-1232`）。 | 派发延后不扣 attempts、admission 复用、cancel/分组 Ready、live 到 snapshot、抢占及 harvest 重试 |
-| 12b | P3c2 | Dedicated switch、mounted fallback resume、同步 suspend、递增 drain、异常 resume 的有 guard 回滚及 §3.4 补偿。新增 wait 当前记录的 migration，并在 `api-contract.md` 增量记录回滚事件与 §3 子 submission 失败原因和可查询状态。 | 闲置 suspended 保持休眠、snapshot 门槛、原收据稳定、重开 targeted wait、子 submission 404 才标丢失 |
+| 12b | P3c2 | Dedicated switch、mounted fallback 后按退避重试 active switch、同步 suspend、递增 drain、有 guard 回滚与 §3.4 补偿。新增回滚纪元及非 void wait 唯一性的 migration。更新 `api-contract.md` 的 Request JSON、SSE、子 submission 查询与 §3 的父子失败原因。 | 旧纪元丢失 ID 不代理、外部状态仅 GET、原收据稳定、重开 targeted wait、终态后 GET 可读通知 |
 | 13 | P4a | shared opt-in、assignment lease/fence 接入，复用 P3c1 fence/claim 原语 | 未 opt-in 不 fence、竞态、旧 digest 不越过 fence |
 | 14 | P4b | shared switch flow `prepare-sleep`/同步 suspend/update/resume/probe 与失败恢复 | 只有 running 阻塞、interrupted 保留旧 digest、失败可重试 |
-| 15 | P4c | Dispatcher typed 409、重试/退避、lazy GC、cap/deadline 队列处理。更新 `api-contract.md`，写明 Q12 的 `failed` / `failure.kind=actor_failed` 映射及 `config revision unavailable`（`docs/api-contract.md:196-207`、`:1513-1520`）。 | 409 保留、无 GC 单独冷启动、未受理请求的原因可见 |
+| 15 | P4c | Dispatcher typed 409、重试/退避、lazy GC、cap/deadline 队列处理。更新 `api-contract.md` §3 的 `actor_failed` reason 列，并记录 Q12 的 `config_revision_unavailable` 与可读 `lastError`（`docs/api-contract.md:196-207`、`:1513-1520`）。 | 409 保留、无 GC 单独冷启动、机器可读与人可读错误各自正确 |
 | 16 | P5/P6/P7 | Pi、OpenAI Agents、Python SDK/LangGraph 读取与校验，支持相应 §6 创建的 submission 继承。Pi 先独立 dedup lookup，再 verify，再 insert | 精确字节、409、重启恢复、echo 和 §6 重放 |
 | 17 | P8 | 三个内置 adapter 升 `verify`、能力矩阵与 TCK | 全量 TCK、诚实声明 |
 
@@ -594,10 +633,11 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
   验证 `prepare-sleep` 成功前 cancel 和不唤醒的 tool history 可用，之后用有效快照。等待在途
   resume/recover/Submit，结果不明时验证同 key Submit 只受理一次。
 - **切换与恢复集成验收**。验证闲置 suspended Actor 延迟到 wake 才切换，`PENDING` 与上传失败时
-  旧 digest 可独立唤醒、新 digest 按 Q12 结算；`COMPLETED` 后更新时保留 UID 与 `/data`。覆盖
-  v1.1.0 的 guarded Revert、时钟偏差及全量核对、原收据重放、targeted wait 重开与 409、无 target
-  message 零重发、丢失子 ID 可查、复活终态请求的 cancel 及结算不重复。覆盖紧急终止抢占所有
-  合格生命周期状态、旧 epoch 停步及 harvest 遇 fence 可重试。
+  旧 digest 可独立唤醒、queued 时退避再做 active switch、Q12 区分 reason 与 lastError。
+  `COMPLETED` 后更新时保留 UID 与 `/data`。覆盖 v1.1.0 的 guarded Revert、带时钟偏差的受理时间、
+  in-flight 先 GET、外部状态无 POST 或消息丢失通知、快照内状态保留原收据及 targeted wait 三种
+  GET 结果。验证复用 ID 时旧纪元丢失记录仍可查、终态后 GET 可见通知、cancel 和结算不重复。
+  覆盖紧急终止抢占合格生命周期状态、旧 epoch 停步及 harvest 重试。
 - shared opt-in switch、只有 running 阻塞、interrupted 保留旧 digest、失败恢复。cap 达限 defer、
   非终态 deadline 不删 digest、lazy shrink 不触发单独冷启动。验证由 `/input` 创建的 submission
   继承目标 config、幂等重放返回同一 ID、目标先终态时子 digest 仍受保留。
@@ -642,7 +682,7 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
 | Q9 | cap 默认值与达限语义 | 待确认 | 是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，以及 binding 达限延期切换、Agent activation 仍可成功、新请求有界等待？是否允许运营覆盖上限？§6 会话链长期 pin 旧 digest 并触顶时的处理由 P0b 拍板。 |
 | Q10 | deadline 与 retention | 待确认 | 是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？ |
 | Q11 | 同步 activation 与失败码 | 待确认 | 是否确认 activation 同步构建并推送 revision layer、设可配置超时（建议沿用现有 5 分钟预算）、layer ready 后才 active？无效/许可失败用 4xx，registry 网络/超时用 `503 {"error":"config bundle materialization failed"}`？每个 binding 的实际 switch 由 reconciler 异步收敛。 |
-| Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，记录 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
+| Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，reason 为 `config_revision_unavailable`，lastError 为 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
 | Q13 | echo 与无 active revision | 待确认 | 是否确认 `echo` 可以 pin 并回显 `config` 引用，但不构建 bundle、不派生模板、不因配置切换 fence？无 active revision 时所有 runtime 都不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle？ |
 | Q14 | #188 别名与剩余路由决策 | 待确认 | 是否确认只把模型别名放入 bundle，由 AgentGateway/控制面解析，不修改 v2 §7.3？请拍板租户路由表所有权、fallback 策略、别名白名单执行位置、实际 provider/model 的事件与用量观测，以及是否永久不需要 submission 级路由字段。 |
 | Q15 | 交付顺序与拆分 | 待确认 | 是否确认 #184 先（P0a → P9 → P10），再 #176（P0b → P1 → P2–P8），以 Q2 为 P1–P3 平台前置？P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
