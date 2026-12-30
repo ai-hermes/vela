@@ -1,6 +1,6 @@
 # Control-plane → Actor 配置与身份下发设计（#176 / #184）
 
-状态：**设计草案（已按 PR #195 review 6546638363 与 6547741538 修订），待跨模型复审与人工拍板**。
+状态：**设计草案，已纳入 PR #195 第三轮 review 与维护者对 Q1、Q2 的决定**。
 本 PR 只改设计文档，不写代码，不修改 v1/v2 冻结条款，不扩展到 #177。
 
 本文统一设计控制面 → Actor 的两条通道。
@@ -12,29 +12,29 @@
 runtime 能获知 digest 时必须校验，不一致返回 `409 {"error":"config mismatch"}`。重复 `requestId`
 先去重，不比较也不覆盖配置。runtime 绝不调用控制面，能力只声明实测行为。
 
-其中 **H2（多 revision `verify` 对 v2 §7.3 的解释）** 与 **Substrate v1.1.0 不能在 `UpdateActor`
-中替换配置 image volume 的平台冲突** 均未获批准，见 §4 与 §5。在人工拍板前不得当作已批准方案实现。
+维护者已批准多 revision `verify` 作为冻结 v2 §7.3 的解释（Q1），并选定 Substrate 上游路线（Q2）。
+详见 §3.4、§5 和[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。
 
 ## 0. 结论摘要
 
 1. **按内容寻址的 revision 层 + 按 binding 组合**。每个 revision 是独立的只读 OCI layer，composite image 只引用目标 active digest 与全部非终态请求 digest 的 manifest。目录名为 `sha256-<64hex>`，wire 仍为 `sha256:<64hex>`，`contentKey` 包含 `tenant_id`。
 2. **在途 run 固定 digest，先 pin 再派发**。admission 固定 `{revisionId,digest}`。当前 `actor.Client.Submit` 尚未发送 `config`，`agent_requests` 也未 pin，因此 P1 是独立前置 PR。
-3. **切换必须全量 fence，且存在 Substrate 阻塞**。控制面新增 dedicated `config_switching` 状态、aggregate lease、all-dispatch fence 与 in-flight dispatch claim，queued 新 digest 不阻塞切换。Substrate v1.1.0 的 `UpdateActor` 拒绝改变 volumes，in-place 更新当前不可行，见 §3.4 与 §4。
-4. **H2 是待批准的规范解释**。推荐多 revision `verify` 只校验“digest 指向已挂载 revision 且 `config.json` 精确字节哈希一致”。runtime 无法拒绝控制面错误 pin 到旧 digest 的新准入，旧 digest 新准入的安全责任落在控制面 pin。
+3. **切换必须全量 fence**。控制面新增 dedicated `config_switching` 状态、aggregate lease、all-dispatch fence 与 in-flight dispatch claim，queued 新 digest 不阻塞切换。同步 suspend 并确认 durable snapshot 已 `COMPLETED` 后，使用支持卷引用替换的 Substrate 版本更新配置，见 §3.4。
+4. **H2 是已批准的规范解释**。多 revision `verify` 校验“digest 指向已挂载 revision 且 `config.json` 精确字节哈希一致”。控制面负责在新准入时 pin 当时的 active revision。
 5. **#184 只从 pinned binding 派生身份**。runtime 只在新 `POST /submissions` 接收并持久化。`/input`、`kind:"message"` 和重复请求均不覆盖。manifest 不承载身份，旧记录恢复走旧 env/none。
-6. **先规格、先 #184**。P0a（#184 additive spec）→ P9/P10（#184）先合入，再 P0b（#176 spec，先解决 H2）→ P1 → P2–P8。每个实现 PR 控制在 ≤500 changed lines，超过则继续拆分。
+6. **先规格、先 #184**。P0a（#184 additive spec）→ P9/P10（#184）先合入，再 P0b（#176 spec）→ P1–P8。Q2 是 P1–P3 的平台门槛，已验证的 fork 镜像可用于开工。每个实现 PR 控制在 ≤500 changed lines，超过则继续拆分。
 
 ## 1. 现状与硬约束
 
 | 事实 | 依据 | 对设计的约束 |
 | --- | --- | --- |
-| v2 已冻结，只允许 additive。§7.3 只传 `{revisionId,digest}`，verify 不一致返回 409，重复 `requestId` 不比较。digest 格式为 `sha256:<64hex>` | `docs/runtime-protocol-v2.md:1-3`、`:114-123`、`:636-652`、`:887-889` | `tenantId`/`agentId` 和配置契约只能增量。verify 只比较 digest。多 revision 解释属 H2 待批准项 |
+| v2 已冻结，只允许 additive。§7.3 只传 `{revisionId,digest}`，verify 不一致返回 409，重复 `requestId` 不比较。digest 格式为 `sha256:<64hex>` | `docs/runtime-protocol-v2.md:1-3`、`:114-123`、`:636-652`、`:887-889` | `tenantId`/`agentId` 和配置契约只能增量。verify 只比较 digest，多 revision 解释已批准 |
 | runtime 不调用控制面，能力必须反映实测行为 | `docs/runtime-protocol-v2.md:68-73`、`:670-680`、`docs/custom-runtimes.md:25-34` | Actor 只读本地挂载。`verify`/`submissionIdentity` 只能在 TCK 通过后声明 |
 | 当前 `actor.Client.Submit` 只发 `requestId/prompt/aggregateId`，`InsertRequest` 没有 revision/digest 参数 | `control-plane/internal/actor/client.go:221-222`、`control-plane/internal/store/store.go:253-260` | P1 必须先给请求 pin revision 并由 Dispatcher 发送 `config`，否则 echo 也未接线 |
-| revision 权威内容是 JCS 字节，总量 ≤128 KiB。skills 在激活时拉取、校验，总解包 ≤64 MiB、下载 ≤128 MiB，并受 SSRF 限制 | `docs/agent-config-revisions.md:74-108`、`:146-241`、`control-plane/internal/domain/config.go:22-36`、`control-plane/internal/skills/materializer.go:34-40` | `config.json` 必须逐字节等于 `canonical_config`。每个 revision 与 binding 都需要数量与体积上限 |
+| revision 权威内容是 JCS 字节，总量 ≤128 KiB。skills 在激活时拉取、校验，总解包 ≤64 MiB、下载 ≤128 MiB，并受 SSRF 限制 | `docs/agent-config-revisions.md:68-104`、`:140-235`、`control-plane/internal/domain/config.go:22-36`、`control-plane/internal/skills/materializer.go:34-40` | `config.json` 必须逐字节等于 `canonical_config`。每个 revision 与 binding 都需要数量与体积上限 |
 | shared 每个 Agent 一个 Actor。dedicated 每个 `(tenant,agent,aggregate)` 一个 Actor。migration 011 允许新 binding 行但保持旧历史 | `docs/dedicated-actors.md:11-23`、`:137-168`、`control-plane/migrations/011_dedicated_phase3.sql:1-24` | 挂载状态按 `(binding_id, actor_uid)` 记录。shared 需要新增 opt-in 状态机 |
 | `adapterTemplates` 按 adapter 选共享模板 | `control-plane/internal/actor/resolver.go:36-65`、`:253-269` | 同一 adapter 的 dedicated Agent 共用模板，静态 tenant/agent env 必然不可靠 |
-| Substrate v1.1.0 无 ConfigMap、无 per-Actor env、无 `UpdateActorTemplate`。image volume 只读且 digest 固定，换 image 会使 snapshot 失效。`UpdateActor` 改指模板时实际实现拒绝任何 volume/mount 变化 | `control-plane/internal/ateapi/ateapipb/ateapi.proto:291-307`、`:1595-1599`、`:1794-1799`、`:1977-1987`、`:2471-2494`、[substrate@v1.1.0 actor.go:348-420](https://github.com/agent-substrate/substrate/blob/98439b14ecc47f0dbf8937dd3e67965fd1e6040b/cmd/ateapi/internal/controlapi/actor.go#L348-L420) | 配置只能通过模板级 OCI image volume 传递。in-place 换 image 当前被平台拒绝，P3c 阻塞，见 §3.4 与 §4 |
+| Substrate v1.1.0 无 ConfigMap、无 per-Actor env、无 `UpdateActorTemplate`，且 `UpdateActor` 拒绝 volume/mount 变化 | `control-plane/internal/ateapi/ateapipb/ateapi.proto:291-307`、`:1595-1599`、`:1794-1799`、`:1977-1987`、`:2471-2494`、[substrate@v1.1.0 actor.go:348-420](https://github.com/agent-substrate/substrate/blob/98439b14ecc47f0dbf8937dd3e67965fd1e6040b/cmd/ateapi/internal/controlapi/actor.go#L348-L420) | 配置通过模板级只读 OCI image volume 传递。原地切换需要支持卷引用替换的 Substrate 版本，见 §3.4 |
 | 当前三个内置 adapter 都声明 `configRevision:"echo"`。Pi 的 dedup 在 `conversation.admit` 内。旧 runtime 忽略未知顶层字段。HTTP 路由只靠 runtime bearer token | `runtime/src/protocol.ts:101-117`、`runtime/src/runtime.ts:938-948`、`runtime/src/server.ts:147-150`、`:397-414`、`sdk/python/vela_runtime_sdk/protocol.py:609` | verify 必须在独立 dedup lookup 后、insert 前。P9 可先于 P10。身份字段的信任边界是控制面到 Actor |
 | 当前工具幂等身份只来自 `VELA_TENANT_ID`/`VELA_AGENT_ID` | `runtime/src/tool-context.ts:26-55`、`sdk/python/vela_langgraph_adapter/tool_context.py:28-51`、`docs/runtime-recovery-semantics.md:137-164` | #184 要把身份随 submission 持久化，并保留旧记录 env/none 恢复语义 |
 | `budget_deadline_at` 在创建请求时写入，但自动到期取消目前只覆盖 `origin='subagent'` | `control-plane/internal/store/store.go:253-260`、`control-plane/queries/subagents.sql:103-126` | 不能假设所有非终态请求会按 deadline 自动清理。digest 保留以请求状态为准 |
@@ -86,7 +86,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   与该 revision 的 skills。binding 的 composite image 只组合目标 active digest 与所有非终态请求
   digest 的 layer manifest，不重新复制或打包配置。切换只更新 manifest，降低构建延迟。manifest 变化
   会改变 `bundleDigest` 并使 snapshot 失效，冷启动成本明确接受。
-- **verify 规则（H2 待批准）**。runtime 只接受“digest 格式合法、`revisions/sha256-<64hex>` 已挂载、
+- **verify 规则（H2 已批准，见 Q1）**。runtime 只接受“digest 格式合法、`revisions/sha256-<64hex>` 已挂载、
   且该目录 `config.json` 的精确字节 SHA-256 等于 digest”的新 admission。它不比较 `revisionId`。
   目录缺失、不可读、文件损坏或哈希不一致时返回 `409 {"error":"config mismatch"}`，不把 `/readyz`
   置为失败，避免唤醒时 crash-loop。malformed digest 建议返回 400，见 Q8。
@@ -110,7 +110,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - `tenantId` 为非空白字符串，≤128 字节，沿用 `control-plane/internal/store/registry.go:37-40`。
   `agentId` 是 UUID。`domain.Request.AgentID` 的类型是 `uuid.UUID`
   （`control-plane/internal/domain/domain.go:17`），API 通过 `uuid.Parse` 校验输入
-  （`control-plane/internal/api/api.go:408`、`:788-795`），控制面发送其规范小写字符串。两者必须成对
+  （`control-plane/internal/api/api.go:409`、`:789-796`），控制面发送其规范小写字符串。两者必须成对
   出现。runtime 按收到的字符串原样持久化，不做归一化。仅出现一个字段时返回 400，且不与 env 拼接。
   两者都缺省时回退旧的 env/none 行为。
 - Dispatcher 只从已加载的 pinned binding 行派生 `tenantId`/`agentId`，并断言其与请求记录一致。
@@ -125,8 +125,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   每个 submission 持久化的身份，见 `docs/runtime-recovery-semantics.md:137-164` 与
   [#194](https://github.com/ai-hermes/vela/issues/194)。
 - 请求身份与环境变量同时存在且不同时，推荐请求优先并告警一次。P10 后可弃用 env，见 Q6。
-- 推荐新增实测 capability `features.submissionIdentity`。控制面可对使用工具幂等键的 dedicated
-  Agent 要求该 capability，或先告警降级，见 Q7。
+- 推荐新增实测 capability `features.submissionIdentity`。使用工具幂等键的 dedicated Agent 缺少
+  该能力时，建议告警并沿用原有 env/none 行为，见 Q7。
 - `manifest.json` 是 per revision 内容，contentKey 不含 `agentId`，同一租户两个 Agent 配置相同时会
   共享 manifest，因此它不能承载 Agent 身份，也不做身份交叉检查。身份唯一来源是 pinned binding
   派生的 submission 字段。
@@ -146,7 +146,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 | OCI image volume（多 revision） | config ≤128 KiB，skills 解包 ≤64 MiB、下载 ≤128 MiB | 首次拉取和换 `bundleDigest` 有冷启动成本，warm 节点可复用 layer | 只读、digest 固定，按租户隔离 layer/manifest/模板/缓存元数据 | **推荐** |
 
 依据是 `control-plane/internal/ateapi/ateapipb/ateapi.proto:1934-1992`、`:1775-1782`、
-`:1879-1894`、`:2142-2175`、`:2242-2259` 与 `docs/agent-config-revisions.md:224-241`。
+  `:1879-1894`、`:2142-2175`、`:2242-2259` 与 `docs/agent-config-revisions.md:220-235`。
 `ImageVolumeSource` 只读挂载且更换 image 会使 snapshot 失效，因此设计接受配置集合变化时冷启动。
 每个 revision 一个 OCI layer，binding composite 只改 manifest 引用，避免切换时重新打包配置。
 
@@ -166,6 +166,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   且 composite 解包总量 ≤512 MiB。达限语义见 Q9 与 §3.5。
 - 一个 ActorTemplate 只新增一个 config volume/mount，避免触及 32 个 volume/mount 上限
   （`control-plane/internal/ateapi/ateapipb/ateapi.proto:1595-1599`、`:1794-1799`）。
+  首次配置挂载随 Actor 创建，后续切换复用同一个 volume/mount，见 §3.4。
 - 派生模板复制 base 的容器、资源与 snapshot 配置，并显式设置
   `snapshotConfig.goldenSnapshotConfig.mode: GOLDEN_SNAPSHOT_MODE_DISABLED`，沿用当前 runtime 模板
   （`runtime/deploy/substrate/README.md:241-243`）。启用 golden snapshot 会为每个集合创建 golden
@@ -206,50 +207,53 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - **全量 dispatch fence**。只检查请求 digest ∈ `mounted_digests` 不足以阻止切换窗口。所有 verify
   binding 都需要一个持久化 switch fence 与 lease。切换 worker 在调用 `prepare-sleep` 前，先在同一
   DB 事务中取得租约、进入 `config_switching`/`switching` 状态并递增 `config_fence_epoch`。该 fence
-  阻止该 binding 上所有 `Submit`、wake 和 `/input` 投递，不再按 digest 区分。
-- **原子 dispatch claim 与竞态**。Dispatcher 在调用 runtime 前，必须在同一 DB 事务中检查 fence 与
-  `mounted_digests`，并为该请求写入 in-flight dispatch claim（携带 fence epoch 与过期时间）。若
-  claim 先提交，切换 worker 会看到它并等待其结束或取消。若切换 fence 先提交，Dispatcher 无法
-  claim，只能延后。参考 `control-plane/internal/store/emergency.go:134-146` 的原子 DB dispatch 记录
-  方式，替换当前仅在 `suspending` 时 defer 的检查
-  （`control-plane/internal/worker/aggregate_fence.go:29-77`、`dispatcher.go:163-182`、`:246-279`）。
-- **in-flight `runtime.Submit`**。切换 worker 不得在存在未结束 dispatch claim 时调用
-  `prepare-sleep`。claim 的 TTL 必须大于 Actor HTTP timeout，worker 只在 claim 完成、失败或 HTTP
-  context 已取消后继续。若 Submit 已创建 running run，`prepare-sleep` 会返回 409 busy，切换必须
-  退避重试，不得 suspend 正在运行的 Actor。
+  覆盖该 binding 上所有 `Submit`、wake（包括 reconciler 分组的 `Ready`）、`/input` 与 cancel 投递，
+  对所有 digest 生效。投递或 wake 在可能唤醒 Actor 的调用前领取同一 fence 下的 claim。
+- **原子 dispatch claim 与竞态**。Dispatcher 在可能唤醒 Actor 之前，必须在同一 DB 事务中检查
+  fence 与 `mounted_digests`，并为该请求写入 in-flight dispatch claim（携带 fence epoch 与过期时间）。
+  若 claim 先提交，切换 worker 等待该临界区结束；若 fence 先提交，Dispatcher 延后派发。
+  原子 DB 记录参考 `control-plane/internal/store/emergency.go:173-185`。
+- **claim 的 TTL 与不确定投递**。TTL 必须覆盖整个临界区，从 `ResumeAggregate`、`Ready`、
+  `RecoverAggregate` 到 `Submit`（含恢复后的重试）及写回 admission 结果。见
+  `control-plane/internal/worker/dispatcher.go:163-219`、`:246-273`。操作预算必须落在有效 claim 内。
+  切换 worker 等 claim 结束并确认没有仍可能到达 Actor 的投递后，才调用 `prepare-sleep`。
+  context 取消、超时或 claim 过期都无法证明 Submit 未送达。结果不明时保留 fence，由 reconciler
+  核对该 `requestId` 的 admission 结果和旧投递是否已排空。若已产生 running run，按 §3.4 的有界
+  drain 处理。
 - **queued 新 digest 不阻塞切换**。配置切换使用独立 `ClaimAggregateConfigSwitching`，不使用拒绝任何
   queued 请求的 `ClaimAggregateSuspending`（`control-plane/queries/aggregate_bindings.sql:219-238`）。
   新 digest 请求可以保持 queued，等切换完成后派发。旧 digest 的非终态请求仍保留在 mounted 集合中。
 - **失败清理**。切换失败必须恢复 Actor 到已知状态并释放 lease/fence，或保持 fence 交给 reconciler
   重试。不得在 Actor 状态未知时重新开放派发。具体状态机见 §3.5。
 
-### 3.4 (4) dedicated/shared 休眠唤醒、active switch 与 Substrate 阻塞
+### 3.4 (4) dedicated/shared 休眠唤醒、active switch 与 Substrate 版本门槛
 
 | 候选 | 取舍 | 结论 |
 | --- | --- | --- |
 | 删除并按新模板重建 Actor | 创建路径简单，但 UID 变化，binding/harness 状态失配 | 不采用 |
 | 仅在 idle suspend 时更新模板 | 新 digest 请求 queued 后 `ClaimAggregateSuspending` 永远拒绝，形成 H1 死锁 | 不采用 |
-| 专门 active switch：lease + fence → prepare-sleep → suspend → update → resume → probe | 保持 UID，允许 interrupted 继续，queued 新 digest 不阻塞切换。依赖 Substrate 支持更新 image volume | **推荐控制面设计，平台侧阻塞** |
-| 动态只读 CSI/external volume 或重建 binding | 可能绕开 image volume 更新，但需平台能力或会改变 UID/需要并行双 Actor | 作为平台备选，待拍板 |
+| 专门 active switch：lease + fence → prepare-sleep → 同步 suspend → update → resume → probe | 保持 UID，允许 interrupted 继续，queued 新 digest 不阻塞切换。依赖 Substrate 支持更新 image volume 引用 | **采用，平台路线见 Q2** |
 
 **dedicated active switch（H1）** 参考 `reconcileEgressRecord` 的 active 分支
-（`control-plane/internal/provision/maintainer.go:520-623`），但补齐当前 egress 流程缺少的 aggregate
-lease、all-dispatch fence 与 in-flight claim。流程如下。
+（`control-plane/internal/provision/maintainer.go:546-623`）。流程如下。
 
 1. Activation 已把新 revision 置为 active。Reconciler 发现 binding 的 `mounted_digests` 未覆盖目标
    digest 或非终态请求 digest 时，为该 binding 创建/推进 assignment。
 2. Worker 在 DB 事务中取得 aggregate lease，写入 `aggregate_bindings.state='config_switching'` 与
-   `config_fence_epoch`，并持久化 switch phase。该 claim 允许 queued 请求，只拒绝其他 lease 持有者。
-   它必须与 idle suspend、resume、egress update 互斥。
-3. Dispatcher 的新 claim 被 fence 阻止。Worker 等待已通过旧 fence 的 in-flight dispatch claim 结束。
-   若 Submit 创建了 running run，`prepare-sleep` 返回 409，worker 记录 `actor_busy`，恢复 active 并
-   释放 lease/fence，稍后重试。新 digest 的 queued 请求不参与 busy 判定。
-4. `prepare-sleep` 成功后，worker 调用 `SuspendActor` 并校验 UID 与 `ACTOR_STATE_SUSPENDED`，与现有
-   suspend 流程一致（`control-plane/internal/provision/provision.go:1080-1197`）。claim 必须允许从
-   `active` 或 `suspended` 进入 `config_switching`。若 Actor 已经 suspended，则跳过 prepare/suspend，
-   直接在 fence 下 update。
-5. Worker 调用 `UpdateActor` 指向新的派生模板。模板必须包含目标 active digest 与全部非终态请求
-   digest。**此步在 Substrate v1.1.0 上会被拒绝**，见下文。
+   `config_fence_epoch`，并持久化 switch phase。该 claim 允许 queued 请求，允许从 `active` 或
+   `suspended` 进入，且必须与 idle suspend、resume、egress update 互斥。
+3. Fence 阻止新的投递 claim。Worker 等待已有 claim 排空，再调用 `prepare-sleep`。若返回 `409 busy`，
+   记录 `actor_busy`，保留 lease/fence 并在有上限的 drain 窗口内退避重试（建议每次切换最多 30 秒，
+   从首次 busy 起算，接管沿用同一截止时间）。这期间旧 digest 的 Submit 和会话 `/input` 也延后。
+   已经 running 的 run 可以自行结束，或登记 pending 并进入 `interrupted`；等待 pending 的 run 可继续
+   留在 `interrupted`，`prepare-sleep` 在只剩这些 run 时必须成功（v2 §4.7，
+   `docs/runtime-protocol-v2.md:422-431`）。因此切换无需等 fence 拦住的投递解开 pending。若窗口到期
+   仍 busy，确认 Actor 仍 active 后释放 lease/fence，退避再试。drain 时间计入 Q12 的 10 分钟上限。
+4. `prepare-sleep` 成功后，worker 同步调用 `SuspendActor`，校验 UID、`ACTOR_STATE_SUSPENDED`，
+   并确认本次 durable snapshot 已 `COMPLETED`。已 suspended 的 Actor 跳过 prepare/suspend，
+   仍须在 fence 下确认当前 durable snapshot 为 `COMPLETED`，之后才能进入第 5 步。
+5. Worker 调用 `UpdateActor` 指向只替换 config image volume `reference` 的派生模板。新 composite
+   包含目标 active digest 与全部非终态请求 digest。Substrate 版本与卷形状要求见下文。
 6. `ResumeActor` 后校验 UID，再 `Probe` 校验 UID/harness 与 pinned binding 一致。成功后在同一 DB
    事务中提交 `mounted_digests`、composite `bundleDigest`、清除 switch fence/lease，并把 aggregate
    恢复为 active。queued 新 digest 请求随后可被 claim。
@@ -257,38 +261,59 @@ lease、all-dispatch fence 与 in-flight claim。流程如下。
    新 run 使用新 digest。此结果必须覆盖 restart、snapshot 失效后的冷启动和 suspend/wake。
 
 **休眠唤醒先检查 assignment**。`EnsureAggregateBinding` 或 Dispatcher 遇到 suspended Actor 时，若
-目标 digest 尚未挂载，不得直接 `ResumeActor` 走旧模板。必须先 claim config switch，在 fence 下
-`UpdateActor` 再 `ResumeActor`/probe。只有 `mounted_digests` 已覆盖目标时，普通 resume 路径才可直接
-唤醒。
+目标 digest 尚未挂载，admission 复用已有 binding 并入队，由切换 worker claim、确认 snapshot
+`COMPLETED`，再执行 `UpdateActor` → `ResumeActor` → probe。只有 `mounted_digests` 已覆盖目标且
+没有 switch fence 时，普通 resume 路径才可直接唤醒。
 
 **失败恢复与可重试** 如下。
 
-- `prepare-sleep` 返回 409 busy 或暂时性 actor 错误时，恢复 active、释放 lease/fence 并指数退避。
-- `SuspendActor` 成功但 `UpdateActor` 失败时，用旧模板 `ResumeActor` 并 probe，恢复 active，释放
-  fence。若恢复失败，保持 `config_switching` 与 lease，交给 reconciler 继续恢复，期间禁止派发。
+- `prepare-sleep` 返回 409 busy 时按第 3 步 drain。其他暂时性错误只有在确认 Actor 仍 active 后，
+  才释放 lease/fence 并指数退避。
+- `UpdateActor` 报错后先核对 Actor 引用的模板。确认旧模板仍生效时，resume/probe 后恢复 active。
+  结果未知或恢复失败时保留 `config_switching`，交给 reconciler 继续恢复，期间禁止派发。
 - `UpdateActor` 成功但 `ResumeActor`/probe 失败时，持久化 phase 为已更新，保持 fence 并重试 resume
   /probe。不得回滚到旧模板后再假装切换成功。
-- lease 过期后另一个 worker 可以接管。所有提交都带 `lease_owner` 与 `config_fence_epoch` 条件，防止
-  过期 worker 写回旧状态。
+- lease 过期后另一个 worker 可以接管。每一步 Actor RPC（包括恢复）前都重新核验 binding、lease owner
+  与 epoch，写回也以 `lease_owner` 和 `config_fence_epoch` 为条件。失去 lease 或 epoch 后立即停止，
+  由新 owner 核对任何已发 RPC 的结果。
 - 永久性错误（UID/harness 漂移、base template 失效、平台拒绝 volume 变更）把 assignment 标为
   `blocked`/`stale`，不再热循环重试。请求保持 queued 或按 Q12 有界失败，operator 可见原因。
 
-**Substrate v1.1.0 平台阻塞**。`UpdateActor` 实际实现要求 Actor 处于 suspended，并要求新旧模板的
-volumes 与已有容器的 volume mounts 完全相等（[actor.go:348-420](https://github.com/agent-substrate/substrate/blob/98439b14ecc47f0dbf8937dd3e67965fd1e6040b/cmd/ateapi/internal/controlapi/actor.go#L348-L420)）。
-配置 OCI image volume 的 digest 改变即改变 volume，因此上述第 5 步会得到 `FailedPrecondition`。
-当前不能把 in-place switch 写成已可行。待拍板方案包括以下三项。
+**Substrate v1.1.0 不支持切换，Q2 已决定走上游路线**。v1.1.0 的 `UpdateActor` 要求 suspended，
+并要求新旧模板的 volumes 与 volume mounts 完全相同；改 image 引用会返回 `FailedPrecondition`。
+见 [substrate@v1.1.0 actor.go:348-420](https://github.com/agent-substrate/substrate/blob/98439b14ecc47f0dbf8937dd3e67965fd1e6040b/cmd/ateapi/internal/controlapi/actor.go#L348-L420)。
 
-- **上游 Substrate 支持 suspended Actor 原子替换只读 image volume**，保留 Actor UID，接受 snapshot
-  失效并重新拉取。该方案最符合多 revision 与 interrupted run 语义。
-- **平台提供可动态更新的只读 CSI/external config volume**。v1.1.0 中 `external` 仍是 preview，且没有
-  只读 mount 字段，需要新的供给与隔离契约。
-- **重建 Actor + 新 binding**。UID 会变化，必须额外处理旧 binding 上的非终态请求，不能直接满足在途
-  run 固定 digest。当前不推荐。
+- **所需能力**。在 `SUSPENDED` Actor 上，`UpdateActor` 只允许替换已有 config image volume 的
+  `reference`。模板的其余字段保持不变，包括 mounts、卷名和类型、durable volumes 和 snapshot
+  位置，且 Actor UID 保持不变。禁止删除旧模板后借 `errActorTemplateNotFound` 跳过卷检查。
+- **首次挂载**。新 Actor 由已含 config volume/mount 的派生模板创建。有 active revision 且通过
+  门控时，dedicated 首次 provision 使用该模板（创建入口见 `control-plane/internal/provision/provision.go:625`）。
+  已存在但没有兼容卷和 mount 的 Actor 无法通过这项能力原地启用配置物化。它继续使用已有模式；
+  shared opt-in 也要求 Actor 已从具备兼容挂载的模板创建。base 漂移需要改变其它字段时同样不能
+  走这条切换路径，assignment 保持 `stale` 并暴露原因。
+- **同步 suspend**。切换仅在 durable snapshot 为 `COMPLETED` 后执行 `UpdateActor`，实测同步
+  suspend 耗时 0.1–0.4 s。配置镜像变化接受冷启动，已完成的 durable snapshot 保留 `/data`。
+- **所有 resume 的恢复规则**。若原 worker 已不存在且该次 resume 因此崩溃，reconciler 先执行
+  `RevertActor`，再 resume 一次。Revert 成功即发事件，说明 `/data` 已回滚到上一个
+  `COMPLETED` snapshot。此规则适用于普通唤醒、恢复和 egress 等所有 resume，包括配置切换。
+  再次 resume 失败时进入原失败恢复流程。
+- **版本门控**。上游合入前，启用此能力的 Vela 只能用
+  [`warjiang/substrate@feat/repoint-image-volume`](https://github.com/warjiang/substrate/tree/feat/repoint-image-volume)
+  的 `v1.2.0-imgvol.1` 镜像。上游合入后，仅放行确认包含该能力的发布版本。v1.1.0 和未知版本
+  关闭该能力。P1–P3 可基于 fork 开工。见 [Q2 平台实测](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225647767)。
+
+**紧急终止与 egress（N3）**。按现有紧急终止触发条件，候选扫描与实际 claim 都须接受
+`config_switching`，可抢占有效的 switch lease，并在进入 `emergency_stopping` 的同一事务递增
+`config_fence_epoch`。现有候选与 claim 分别见 `control-plane/internal/store/emergency.go:215-224`、
+`:237-286`。切换 worker 的下一步 RPC 或恢复写回必须服从新 epoch。egress active 路径当前没有
+aggregate lease（`control-plane/internal/provision/maintainer.go:546-623`）。P3c1 在 active 路径
+从 `prepare-sleep` 前到 resume/probe 与条件写回结束使用同一把 aggregate lease；suspended 路径
+的 egress 更新也须持有这把 lease，防止与已休眠 Actor 的 config switch 交错。
 
 **shared Actor** 当前没有 suspend/resume/fence/lease 状态机，由运维按名称注册。P4a 需要显式 opt-in
 （profile 或注册 flag），否则跳过物化并保持 `echo`。opt-in 后复用同一 assignment lease/fence，流程为
-`prepare-sleep → SuspendActor → UpdateActor → ResumeActor → probe`，参考
-`control-plane/internal/provision/maintainer.go:520-623`。v2 §4.7 的 `prepare-sleep` 在所有 run 都是
+`prepare-sleep → 同步 SuspendActor → 确认 durable snapshot COMPLETED → UpdateActor → ResumeActor → probe`，
+沿用相同的版本门控、drain 与恢复规则。v2 §4.7 的 `prepare-sleep` 在所有 run 都是
 `interrupted` 时返回成功（`docs/runtime-protocol-v2.md:422-432`），所以只有 `running` 工作阻塞切换。
 shared 的 fence 必须覆盖整个 binding，不能只检查 digest。
 
@@ -317,6 +342,21 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
 | `aggregate_bindings` | 增加 `config_switching` 状态 | dedicated active switch 与 all-dispatch fence 的权威状态，和 idle `suspending` 分离 |
 | `agent_requests` | 保持现有状态机 | 增加 pinned `revisionId`/`configDigest` 与 in-flight dispatch claim 关联，供派发、fence 与 GC 使用 |
 
+**`config_switching` 消费方（N1，采用方案 a）**。切换期间 admission 可复用 binding 并入队，切换
+lease 到期后要按已持久化的 phase 恢复。单独的状态让现有 idle suspend 继续按自己的候选条件、
+admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为准。
+
+| 消费方 | `config_switching` 行为 |
+| --- | --- |
+| Dispatcher，`control-plane/internal/worker/aggregate_fence.go:69-75`、`control-plane/internal/worker/dispatcher.go:163-182`、`:394-424` | 走 `DeferDispatch`，保持 queued，不增加 `dispatch_attempts`，不走 `recordError`。 |
+| Admission 与普通 resume，`control-plane/internal/provision/provision.go:474-503`、`:549-592`、`:782-795`、`control-plane/internal/store/aggregate.go:218-231` | `ClaimAggregateBinding` 与 `waitForClaim` 返回现有 `active_binding_id` 的 reuse，admission 立即入队，切换本身不导致 503。`ResumeAggregate` 及 `RecoverAggregate` 遇到 fence 返回可延后结果，不发 wake，见 `provision.go:834-839`。紧急停止的准入检查继续生效。 |
+| 分组 reconciler，`control-plane/internal/worker/reconciler.go:171-199` | 跳过 interrupted run；有其他 run 的分组也延后会唤醒 Actor 的 `Ready`，直到 fence 释放。drain 只依赖 `prepare-sleep` 报告的运行状态。 |
+| Tool history，`control-plane/internal/api/tools.go:82-99`、`:213-238` | 初次检查及 live 读取前复查均走现有 suspend snapshot 路径；切换记录本轮 claim 时间，worker 在 suspend 前尝试捕获本轮快照。快照缺失或无效时沿用对应错误响应，不访问 live Actor。 |
+| Harvest，`control-plane/internal/store/harvest.go:56-83`、`:100-125`、`control-plane/internal/worker/artifact_import.go:127-139` | 用同一事务判定切换已抢先，沿用 suspend 的 settlement 分支。已 pending 的 harvest 保留待处理，fence 内延后可能唤醒 Actor 的导入。 |
+| `/input` 与 cancel，`control-plane/internal/worker/waits.go:130-160`、`:1107-1125`、`:1215-1224`、`control-plane/internal/api/cancel.go:77-102` | 保留 queued 的 input/cancel 投递供重试。同步 cancel 遇到 fence 走现有 cancel unavailable 503；终态短路保持原语义。 |
+| 生命周期与管理面，`control-plane/queries/aggregate_bindings.sql:97-108`、`:219-238`、`:260-285`、`docs/api-contract.md:1187-1191`、`:1216-1241` | idle suspend、退役、重置、普通管理端 resume、identity/egress 调和均不得接管切换，管理操作沿用现有冲突响应。管理端状态枚举增量记录 `config_switching`；紧急终止按 §3.4 抢占。 |
+| DB schema，`control-plane/migrations/034_emergency_stop_claim.sql:1-7`、`control-plane/migrations/035_emergency_stop_recovery.sql:8-15` | 新 migration 扩展由 034 引入、035 更新的 state CHECK，保留全部现有状态（含 `emergency_failed`）及紧急终止约束。历史 migration 不改。 |
+
 收敛规则如下。
 
 - Reconciler 复用现有生命周期循环（`control-plane/internal/worker/reconciler.go:83-131`），为 active
@@ -340,8 +380,8 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
   一次已经必要的 switch（新 active digest、新非终态 digest）或 idle suspend 时，一并删除不再被目标
   revision、非终态请求或 composite manifest 引用的 digest。绝不为 GC 单独触发 suspend/update/resume。
   删除 digest 会改变 `bundleDigest` 并使 snapshot 失效，这正是不能独立触发 GC 的原因。
-- 暂时性 registry/网络/容量失败保持请求 `queued`，但设最大等待年龄。永久 bundle `failed` 后让请求
-  进入 `failed`，使用独立错误码，见 Q12。dedicated 首次 provision 失败仍沿用现有 503、不创建
+- 暂时性 registry/网络/容量失败保持请求 `queued`，按 Q12 计算最大等待年龄。永久 bundle `failed`
+  时尽早把受影响的 queued 请求置为 `failed`，使用同一错误码。dedicated 首次 provision 失败仍沿用现有 503、不创建
   `agent_request` 的语义（`docs/dedicated-actors.md:188-192`）。
 - GC 只删除不再被任何非终态请求、目标 revision、composite manifest 或派生模板引用的 layer/manifest。
   删除 ActorTemplate 会连带删除 golden actor/tag
@@ -359,6 +399,7 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
 - **capability gate**。只有 runtime 真正读取 mount 的 `verify` 才构建派生模板并 fence binding。
   `echo` 不读 mount，因此不应因 echo 构建派生模板或 fence。控制面若未观测到实测 capability，按
   缺失/false 处理。无 active revision 时统一不 pin、不发送 `config`、不 fence、不构建空 bundle。
+  配置物化还须通过 §3.4 的 Substrate 版本门控。
 - P0b 的 custom-runtime 契约必须写明 `VELA_CONFIG_DIR`（默认 `/run/vela/config`）、manifest schema、
   多 revision 目录、digest 格式与路径映射、仅比较 digest、缺失/损坏返回 409、`/readyz` 不因配置
   缺失失败。
@@ -383,7 +424,7 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
 | #186 单次 run 预算 | `modelParams` ≤16 KiB | 基线随 bundle。每请求下调高频且小 | 基线放 bundle。每请求上限另设 additive 字段。单价表放平台/共享版本化层 |
 | #188 模型路由 | `modelParams` 中的模型别名 | 别名随 revision。租户路由表高频 | 别名放 bundle，由 AgentGateway/控制面解析为具体 provider/model。具体路由不随 submission 下发 |
 
-- #185 的字段已在 revision schema 中（`docs/agent-config-revisions.md:76-99`、
+- #185 的字段已在 revision schema 中（`docs/agent-config-revisions.md:70-91`、
   `control-plane/internal/domain/config.go:22-36`），随 `config.digest` 固定，回滚 revision 即回滚策略。
 - #186 的 revision 基线 `runBudget` 放 `modelParams`。每请求下调上限是小字段但高频，必须另设
   additive 字段并单独评审，不能随每次请求重建 bundle。子 Agent 用量计入父 run。单价表跨 Agent 共享，
@@ -394,8 +435,9 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
 
 ### 3.8 (8) ≤500 行 PR 拆分与对应 TCK
 
-先独立交付 #184，再交付 #176。P0a 合入后才做 P9/P10。P0b 合入后才做 P1–P8。P0a/P0b 是未来
-规格 PR，不修改本 PR 的冻结条款。
+先独立交付 #184，再交付 #176。P0a 合入后才做 P9/P10。P0b 是 P1–P8 的规格前置，Q2 是
+P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fork 镜像开工；P3 交付时
+默认关闭不支持版本的卷引用替换，P4 复用同一门控。P0a/P0b 是未来规格 PR。
 
 | 顺序 | PR | 内容 | 重点验证 |
 | --- | --- | --- | --- |
@@ -403,23 +445,23 @@ Actor 冷启动时按 `bundleDigest` 重新拉取同一 image，不能依赖旧 
 | 2 | P9（#184 control plane） | 从 pinned binding 派生身份并发送，断言与请求一致。旧 runtime 忽略未知字段 | shared/dedicated、重复请求、`/input` 不覆盖 |
 | 3 | P10a/b/c（#184 runtime） | Pi、OpenAI Agents、Python SDK/LangGraph 分别持久化身份并用于工具键，按 adapter 拆 ≤500 行 | 重启/重放稳定、旧记录 env/none、两 dedicated Agent 共用模板 |
 | 4 | P10d（#184 收尾） | `submissionIdentity` 能力翻转、TCK、文档与部署说明 | 能力实测、兼容降级 |
-| 5 | P0b（#176 spec） | `VELA_CONFIG_DIR`、manifest、多 revision 目录、digest 格式/路径、`verify` = 已挂载 revision 且 `config.json` 哈希一致、H2 解释与替代方案、custom-runtime 契约 | 规格评审，H2 人工批准前不实现 |
+| 5 | P0b（#176 spec） | `VELA_CONFIG_DIR`、manifest、多 revision 目录、digest 格式/路径、冻结 v2 §7.3 已批准的 H2 解释、custom-runtime 契约 | 规格评审，保留 §7.3 生效边界、去重与 409 |
 | 6 | P1（前置接线） | `agent_requests` pin revision/digest。Dispatcher/Actor client 发送 `config`。先覆盖 echo | 新/旧请求边界、重复 `requestId` |
 | 7 | P2a | revision OCI layer builder、tenant-qualified content key/layer envelope、manifest、体积与 cap 校验 | 字节/digest、路径校验、租户隔离、无凭据 |
 | 8 | P2b | registry push、租户 path、同步 activation 超时/失败、不可变 layer 保存 | 4xx/503、原 active 保留、重试 |
-| 9 | P3a | ate-api 模板/`UpdateActor` 封装、派生模板命名、base 漂移检测 | UID 不变、base 漂移 stale |
+| 9 | P3a | ate-api 模板/`UpdateActor` 封装、派生模板命名、首次挂载、base 漂移检测和 Substrate 版本门控 | fork 只改 image reference、UID 不变、v1.1.0 禁用、不兼容 base 漂移 stale |
 | 10 | P3b1 | dedicated 多 revision assignment schema/store、desired/mounted 集合计算 | 集合计算、非终态保留、cap/deadline 判定 |
 | 11 | P3b2 | dedicated reconciler 接入、base 漂移收敛、lazy shrink 规划 | 单 binding 收敛、无 GC 单独冷启动 |
-| 12 | P3c | generic all-dispatch fence/claim + active dedicated switch、aggregate lease、`config_switching`、失败恢复、集成验收 active Actor → activate → 新请求完成 | 竞态 fence、queued 新 digest 不阻塞、suspend/wake、restart。**受 Substrate 阻塞** |
-| 13 | P4a | shared opt-in、assignment lease/fence 接入，复用 P3c fence/claim 原语 | 未 opt-in 不 fence、竞态、旧 digest 不越过 fence |
-| 14 | P4b | shared switch flow `prepare-sleep`/suspend/update/resume/probe 与失败恢复 | 只有 running 阻塞、interrupted 保留旧 digest、失败可重试 |
+| 12a | P3c1 | all-dispatch fence/claim、aggregate lease、`config_switching` migration 和消费方、紧急终止抢占、egress lease | 派发延后不扣 attempts、admission 复用、cancel/分组 Ready、抢占与 egress 互斥 |
+| 12b | P3c2 | dedicated switch、同步 suspend、bounded drain、所有 resume 的 Revert 恢复、fork 上的集成验收 | active Actor → activate → 新请求完成；snapshot COMPLETED、旧 worker 丢失恢复、回滚事件、冷启动 |
+| 13 | P4a | shared opt-in、assignment lease/fence 接入，复用 P3c1 fence/claim 原语 | 未 opt-in 不 fence、竞态、旧 digest 不越过 fence |
+| 14 | P4b | shared switch flow `prepare-sleep`/同步 suspend/update/resume/probe 与失败恢复 | 只有 running 阻塞、interrupted 保留旧 digest、失败可重试 |
 | 15 | P4c | Dispatcher typed 409、重试/退避、lazy GC、cap/deadline 队列处理 | 409 保留、无 GC 单独冷启动、容量失败 |
 | 16 | P5/P6/P7 | Pi、OpenAI Agents、Python SDK/LangGraph 读取与校验。Pi 先独立 dedup lookup，再 verify，再 insert | 精确字节、409、重启恢复、echo 保持 |
 | 17 | P8 | 三个内置 adapter 升 `verify`、能力矩阵与 TCK | 全量 TCK、诚实声明 |
 
-表中斜杠分隔的编号表示独立 PR。每个实现 PR 控制在 ≤500 changed lines。P3c 若 migration + fence +
-switch flow + 集成测试超限，按“DB fence/claim 原语”和“switch 流程/恢复”拆成 P3c1/P3c2，两者共同
-满足同一集成验收，不得把 active dedicated switch 留在未分配状态。P4a/P4b/P4c 同理继续拆。
+表中斜杠分隔的编号表示独立 PR。每个实现 PR 控制在 ≤500 changed lines。P3c1/P3c2 共同满足
+active dedicated switch 的集成验收。超过行数时继续拆分，并保留对应的集成验收。
 
 TCK 至少覆盖以下行为。
 
@@ -431,8 +473,11 @@ TCK 至少覆盖以下行为。
 - **interrupted → activate 新 revision → suspend/wake**。旧 run 恢复旧 digest，新 run 使用新 digest。
   进程重启和 snapshot 失效后的冷启动也保持相同结果。
 - **active dedicated switch 集成验收**。active Actor → activate 新 revision → 新请求完成。覆盖
-  queued 新 digest 不阻塞切换、in-flight `runtime.Submit` 被等待、旧 queued 请求不越过 fence、
-  失败恢复与重试。该验收依赖 Substrate 平台方案落地。
+  queued 新 digest 不阻塞切换、admission 复用、fence 延后不扣 attempts、旧 digest 与 input/cancel/Ready
+  不越过 fence、等待 in-flight resume/recover/Submit、取消 context 后投递未确认时保持 fence。
+- **切换与恢复集成验收**。在 fork 上覆盖 busy drain 成功与到期退让、同步 snapshot 完成后再更新、UID
+  和 `/data` 保留、原 worker 丢失后 Revert + resume 及回滚事件、紧急终止抢占有效 switch lease、
+  旧 epoch worker 停步和 egress 互斥。验证 v1.1.0 关闭切换，以及无兼容卷的 Actor 不走原地更新。
 - shared opt-in switch、只有 running 阻塞、interrupted 保留旧 digest、失败恢复。cap 达限 defer、
   非终态 deadline 不删 digest、lazy shrink 不触发单独冷启动。
 - 租户隔离。两个租户相同字节产生不同 layer/diffID、registry path、模板与缓存元数据。bundle 不含
@@ -443,15 +488,13 @@ TCK 至少覆盖以下行为。
   `config.json` 与 `sha256:<64hex>`。黑盒 TCK 无法检查 Substrate ActorTemplate、lease 或冷启动，需
   控制面集成测试和实验室用例补充。
 
-## 4. 限制与未决冲突
+## 4. 限制与未决事项
 
-- **H2 未获批准**。多 revision `verify` 允许任意已挂载 digest。runtime 没有控制面状态或 admission
-  epoch，无法区分旧 queued 请求与被控制面错误 pin 到旧 digest 的新准入。替代方案包括严格单当前
-  revision、带 active pointer/epoch 的区分，以及本设计的信任控制面 pin。P0b 必须把此解释、信任
-  代价与旧 digest 新准入语义列为人工拍板项。
-- **Substrate v1.1.0 平台阻塞**。`UpdateActor` 拒绝改变模板 volumes/mounts，配置 image digest 变化
-  无法 in-place 更新。P3c/P4b 在平台方案拍板前不能实现为可运行 switch。推荐上游支持 suspended
-  Actor 替换只读 image volume，备选动态只读 volume 或重建 binding。
+- **H2 已批准**。多 revision `verify` 校验请求引用的已挂载 digest。控制面将新准入 pin 到当时
+  active 的 revision，旧 queued 请求保留原 pin。runtime 无法发现控制面错误 pin 到已挂载的旧 digest。
+  P0b 记录该责任边界及已批准的解释。
+- **Substrate 版本与模板限制**。v1.1.0 无法原地切换，Q2 已选定上游路线。fork 只支持替换既有卷的
+  引用，首次挂载和 base 漂移的限制见 §3.4。上游合入前用已实测 fork 镜像进行实现与验证。
 - **#184/#176 都需要 additive 规格 PR**。本 PR 不改 `docs/runtime-protocol-v2.md` 冻结条款，也不
   修改 `docs/custom-runtimes.md`。P0a/P0b 是后续独立规格 PR。
 - **#188 的冲突按别名方案收敛**。具体 provider/model 随 submission 下发与 v2 §7.3 冲突，推荐保留
@@ -463,20 +506,23 @@ TCK 至少覆盖以下行为。
   冷启动。这些由控制面集成测试与实验室测试覆盖。
 - **本次未运行模块测试**。本 PR 仅改 Markdown，不触碰 Go、TypeScript 或 Python 代码。
 
-## 5. 待拍板 Q&A
+## 5. 决策表
 
-1. **H2 多 revision `verify` 语义（未批准）**。是否接受 `verify` 等于“digest 指向已挂载 revision 且 `config.json` 精确字节哈希一致”，允许控制面把新准入 pin 到旧 digest，安全责任交给控制面？替代方案是严格单当前 revision、active pointer + admission epoch，或额外 signed 字段。推荐多 revision 加严格控制面 pin，但必须人工批准后才能写入 P0b 并实现。
-2. **Substrate active switch 平台方案（阻塞）**。是否推动 Substrate 支持 suspended Actor 原子替换只读 image volume 并保留 UID，并接受 snapshot 失效？若否，选择动态只读 CSI volume 还是重建 Actor/binding，并明确旧非终态请求处理。
-3. **shared Actor 切换**。是否批准多 revision bundle + `prepare-sleep`/`SuspendActor`/`UpdateActor`/`ResumeActor`/probe，只有 running 阻塞，且仅 opt-in shared？
-4. **派生模板**。是否允许控制面在 profile/注册 opt-in 下克隆运维模板并派生新模板，未 opt-in 时保持 echo？派生模板按 base name/uid/version + `bundleDigest` 命名并由 reconciler 检测漂移。
-5. **内部 registry**。是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？
-6. **#184 身份规则**。是否确认只从 pinned binding 派生、请求优先并告警一次、仅一个字段时 400 且不与 env 拼接、P10 后弃用 env？
-7. **`submissionIdentity` 能力**。是否新增实测 capability，并让控制面对 dedicated Agent 的工具幂等要求该 capability，或先告警降级？
-8. **malformed digest 状态码**。建议 `verify` 对不匹配 `^sha256:[0-9a-f]{64}$` 的 digest 在任何文件访问前返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 是否继续容忍旧的任意非空字符串以保持兼容？
-9. **cap 默认值与达限语义**。是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，并采用“单个 binding 达限时 defer switch、Agent activation 仍可成功、新请求有界等待”而不是拒绝 activation？是否允许运营覆盖上限？
-10. **deadline 与 retention**。是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？
-11. **同步 activation 与失败码**。是否确认 activation 同步构建并推送 revision layer、设可配置超时（建议沿用现有 5 分钟预算）、layer ready 后才 active？无效/许可失败用 4xx，registry 网络/超时用 `503 {"error":"config bundle materialization failed"}`？每个 binding 的实际 switch 由 reconciler 异步收敛。
-12. **有界 queued 与错误码**。暂时性失败或 cap 阻塞时，请求保持 queued 到有界最大年龄（建议默认 10 分钟）。超时后转终态 failed 并使用独立错误码（建议 `config revision unavailable`）。请拍板数值与错误码。
-13. **echo 与无 active revision**。是否确认 `echo` 可以 pin 并回显 `config` 引用，但不构建 bundle、不派生模板、不 fence？无 active revision 时所有 runtime 都不 pin、不发送 `config`、不 fence、不构建空 bundle？
-14. **#188 别名与剩余路由决策**。是否确认只把模型别名放入 bundle，由 AgentGateway/控制面解析，不修改 v2 §7.3？请拍板租户路由表所有权、fallback 策略、别名白名单执行位置、实际 provider/model 的事件与用量观测，以及是否永久不需要 submission 级路由字段。
-15. **交付顺序与拆分**。是否确认 #184 先（P0a → P9 → P10），再 #176（P0b → P1 → P2–P8），并将 P0a/P0b 拆成两个独立规格 PR？是否确认每个实现 PR ≤500 行，P3c 超限时拆为 P3c1/P3c2 但保持同一 active dedicated switch 验收？
+| 编号 | 议题 | 状态 | 决定或建议 |
+| --- | --- | --- | --- |
+| Q1 | 多 revision `verify` | 已决定 | 维护者批准将已挂载 revision 的精确字节哈希校验作为冻结 v2 §7.3 的解释。控制面负责按准入时的 active revision pin。见[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。 |
+| Q2 | Substrate 平台路线 | 已决定 | 走上游 image volume 引用替换路线。P1–P3 可基于 fork `v1.2.0-imgvol.1` 开工。版本门控、同步 snapshot 与所有 resume 的回滚恢复见 §3.4。见[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。 |
+| Q3 | shared Actor 切换 | 待确认 | 是否批准仅对 opt-in shared 使用多 revision bundle，并复用 §3.4 的同步 suspend、版本门控、drain 与恢复规则？ |
+| Q4 | 派生模板 | 待确认 | 是否允许控制面在 profile/注册 opt-in 下克隆运维模板并派生新模板，未 opt-in 时保持 echo？派生模板按 base name/uid/version + `bundleDigest` 命名并由 reconciler 检测漂移。 |
+| Q5 | 内部 registry | 待确认 | 是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？ |
+| Q6 | #184 身份规则 | 待确认 | 是否确认只从 pinned binding 派生、请求优先并告警一次、仅一个字段时 400 且不与 env 拼接、P10 后弃用 env？ |
+| Q7 | `submissionIdentity` 能力 | 建议 | 新增实测 capability。对使用工具幂等键的 dedicated Agent，缺少该能力时告警并沿用 env/none，准入保持兼容。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
+| Q8 | malformed digest 状态码 | 待确认 | 建议 `verify` 对不匹配 `^sha256:[0-9a-f]{64}$` 的 digest 在任何文件访问前返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 是否继续容忍旧的任意非空字符串以保持兼容？ |
+| Q9 | cap 默认值与达限语义 | 待确认 | 是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，并采用“单个 binding 达限时 defer switch、Agent activation 仍可成功、新请求有界等待”而不是拒绝 activation？是否允许运营覆盖上限？ |
+| Q10 | deadline 与 retention | 待确认 | 是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？ |
+| Q11 | 同步 activation 与失败码 | 待确认 | 是否确认 activation 同步构建并推送 revision layer、设可配置超时（建议沿用现有 5 分钟预算）、layer ready 后才 active？无效/许可失败用 4xx，registry 网络/超时用 `503 {"error":"config bundle materialization failed"}`？每个 binding 的实际 switch 由 reconciler 异步收敛。 |
+| Q12 | 有界 queued 与错误码 | 建议 | 默认以请求创建时起算 10 分钟墙钟时间，适用于因暂时性配置错误或容量未派发的 queued 请求；§3.4 的有界 drain 与退避都计入。到期仍因配置等待时，通过现有失败路径置为 `failed`，原因用 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
+| Q13 | echo 与无 active revision | 待确认 | 是否确认 `echo` 可以 pin 并回显 `config` 引用，但不构建 bundle、不派生模板、不 fence？无 active revision 时所有 runtime 都不 pin、不发送 `config`、不 fence、不构建空 bundle？ |
+| Q14 | #188 别名与剩余路由决策 | 待确认 | 是否确认只把模型别名放入 bundle，由 AgentGateway/控制面解析，不修改 v2 §7.3？请拍板租户路由表所有权、fallback 策略、别名白名单执行位置、实际 provider/model 的事件与用量观测，以及是否永久不需要 submission 级路由字段。 |
+| Q15 | 交付顺序与拆分 | 待确认 | 是否确认 #184 先（P0a → P9 → P10），再 #176（P0b → P1 → P2–P8），以 Q2 为 P1–P3 平台前置？P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
+| Q16 | 紧急终止与 egress | 纳入设计 | 符合触发条件的紧急终止可抢占 `config_switching` lease 并推进 epoch。切换 worker 每一步重新核验 epoch。egress 与切换共用 aggregate lease，归入 P3c1。见 §3.4。 |
