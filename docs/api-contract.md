@@ -1413,7 +1413,10 @@ it includes `config`, `digest`, `status` and `aliases`, and never exposes local 
 
 This Proposed section is outside the frozen wire contract, OpenAPI, and the
 current TCK. Remove the Proposed marker once the implementation has been
-verified in practice and the audit TCK passes.
+verified in practice and the audit TCK passes. Before removing the marker,
+record `toolAuditJournal` in Runtime Protocol v2 sections 8 and 9, list the
+journal GET and ACK endpoints in section 9, and add `GET /v1/audit-events`
+to the control-plane OpenAPI document.
 See the recorded [D2 and D3 decisions](audit-events.md#decisions).
 
 `GET /v1/audit-events?limit=<n>&cursor=<opaque>` uses the tenant key or tenant

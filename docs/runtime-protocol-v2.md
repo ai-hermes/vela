@@ -926,8 +926,10 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
 
 ## 12. Proposed tool audit collection (#189)
 
-本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。实现实测并通过审计 TCK 后
-移除 Proposed 标记。控制面发起全部调用，沿用 runtime bearer
+本节尚不属于冻结的 wire 契约、OpenAPI 或现有 TCK。移除 Proposed 标记前，
+实现须实测并通过审计 TCK，在 §8 能力矩阵和 §9 增量清单补录 `toolAuditJournal`，
+在 §9 补录 journal 的 GET 和 ACK 端点，并在控制面 OpenAPI 加入
+`GET /v1/audit-events`。控制面发起全部调用，沿用 runtime bearer
 鉴权及身份核对。Runtime 不获得控制面凭据。现有 `/tools`、`/stream`、`/input`
 与工具结算语义沿用冻结规范。
 
@@ -962,19 +964,24 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
   的注册工具名。`endedAt` 沿用 v1 的 epoch 毫秒，未知时为 `null`。
   同一 submission 的同一逻辑工具调用仅产生一条最终结算记录，确认后的
   记录也受重放去重保护。`pending`、`running`、`sleeping` 和 `waiting`
-  不进入 journal。`interrupted` 和 `unavailable` 仅在该次调用已最终结算时记录。
+  不进入 journal。最终结算指该次调用已无法再恢复，例如所在 submission 已进入
+  终态。`interrupted` 和 `unavailable` 只有达到这一条件时才分配序号。
 - `POST /submissions/:id/tool-audit/ack` 接受严格 JSON
   `{journalId, through}`，确认到 `through`（含）的连续前缀，包括已记录的缺口。
   成功返回 `200 {ackedThrough}`。重复或更小的确认请求幂等，
   返回当前最大确认值。控制面只在同一 PG 事务提交事件及进度后发确认。
   Runtime 可回收已确认前缀。
 - 错误体沿用 v1。无凭据或凭据无效返回 `401`。未知 submission
-  返回 `404`。无效参数或请求体返回 `400`。确认身份不匹配、超出已持久化
-  尾部的序号、`after` 小于已回收的最大序号时均返回 `409`。
-  临时不可读返回 `503` 可重试。容量导致的已知缺口使用上述正常分页字段
-  表示。来源损坏等无法定位边界的永久缺口用
-  `409 {"error":"tool audit journal gap"}` 表示，附可读取的 `journalId`
-  和 `writeFailures`。缺口前仍可读的记录先正常分页。控制面保留已导入前缀并按设计收尾。
+  返回 `404`。无效参数或请求体返回 `400`，临时不可读返回可重试的 `503`。
+  - ACK 的 `journalId` 不匹配时返回 `409 {"error":"tool audit journal mismatch"}`。
+  - `after` 或 `through` 大于 `highWatermark` 时返回
+    `409 {"error":"tool audit sequence exceeds high watermark"}`。
+  - `after` 小于已回收的最大序号时返回
+    `409 {"error":"tool audit cursor was compacted"}`。控制面重读已提交进度，
+    若该游标仍落在回收边界之前（例如从备份恢复），以 `journal_gap` 收尾。
+  - 容量导致的已知缺口使用正常分页字段表示。来源损坏等无法定位边界的永久缺口返回
+    `409 {"error":"tool audit journal gap"}`，附可读取的 `journalId` 和
+    `writeFailures`。缺口前仍可读的记录先正常分页。控制面保留已导入前缀并按设计收尾。
 
 | 最终 `status` | 来源条件 | `result` |
 | --- | --- | --- |
