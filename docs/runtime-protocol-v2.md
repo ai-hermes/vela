@@ -659,15 +659,18 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - `features.runBudget` 拟用 `false` | `"fail"` | `"fail+pending"`。
   `POST /submissions` 拟新增可选 `runBudget`，携带当前 submission 的有效额度、
   上界、最小输出、模式及 `pricing:{version,digest}`。首次 admission 校验并持久化单价快照。
-  revision 与单价表仍由控制面物化，§7.3 的 `config` 仍只携带引用。
+  Runtime 保留未终结 run 引用的快照。控制面保留整树固定版本并为后代物化。
+  新 admission 缺少匹配快照时返回 `400 {"error":"budget pricing snapshot unavailable"}`，
+  已接收的重复 `requestId` 重放原 submission。§7.3 的 `config` 引用和校验不变。
 - 超限终态拟复用 `status:"unanswered"`，增加 `reason:"budget_exhausted"`。
   可续批时由 runtime 按 §4.1 登记稳定、持久的 `kind:"budget"`，由控制面按 §4.2
   经 `/input` 投递决策。挂起、休眠、唤醒和收据沿用 §4.1、§4.2 和 §4.7。
-- `reject` 和 `error`（`code:"expired"`）按 §4.2 将错误写回 run 并继续。
-  下一次模型调用先检查当前额度能否容纳输入上界与 `minOutputTokens`。能容纳则继续调用，
-  否则走正常的 `budget_exhausted` 路径。同一次耗尽只登记一个预算 pending，拒绝或过期后
-  不会为同一缺口重复登记。
-- 子调用拟在 `subagent_call` pending 和对应的 `result` / `error` payload 增加可选预留与结算元数据，
+- `reject` 和 `error`（`code:"expired"`）按 §4.2 将错误作为有界中立合成消息写回 run 并继续。
+  合成消息计入调用前输入上界。历史未压缩且输入只增不减时，下一次调用前检查走正常的
+  `budget_exhausted` 路径。若 adapter 压缩历史并保留错误消息，调用仍须通过预算检查。
+  每个有效额度代次只登记一个预算 pending，批准提高有效额度后开启新代次。
+- 子调用拟在 `subagent_call` 的顶层 `pendingInputs[].budgetReservation` 放置可选预留元数据，
+  在对应的 `result` / `error` payload 放置可选结算元数据，
   在子 submission 的终态 GET 增加可选的自身预算扣减。控制面先派发并结算子树，再向父 submission
   投递结果。§7.1 的 `usage[]` 继续只报告本 submission 用量。
   Runtime 只做本地检查、登记意图和消费控制面注回的数据。

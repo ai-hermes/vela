@@ -203,6 +203,7 @@ internals.
 | --- | --- | --- |
 | `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
 | `unknown_submission` | `result.status = "unknown_submission"` | omitted |
+| `actor_failed` | Proposed #186 budget dispatch failure. The Actor lacks the required capability or cannot load the pinned pricing snapshot. | `"budget_unsupported"` |
 | `actor_failed` | any other failed row | omitted |
 
 The Actor's `detail` payload is never exposed; it stays in operator logs.
@@ -242,13 +243,15 @@ This section is non-normative. Runtime v2 §§8–9 are unchanged.
   lower configured limits. For example, a revision with `maxTokens:1000` accepts
   `{"prompt":"Summarize","runBudget":{"maxTokens":600}}`. An invalid value,
   unknown key, or attempt to add or raise a dimension returns `400`. The
-  first admission pins the effective budget. The same natural key and
-  normalized override replay the original request even after a revision
-  change. A different override on that key returns `409`. Activation
-  checks static harness support. Submit remains asynchronous (`202`).
-  A dispatch to an Actor missing the required capability settles the request
-  as `failed` with `failure.reason:"budget_unsupported"` before sending a
-  runtime submission.
+  first admission pins the effective budget separately. For idempotency,
+  compare the RFC 8785 (JCS) digest of the explicitly supplied override.
+  An omitted override and `{}` have the same digest. Revision defaults are
+  excluded from the digest. An otherwise identical request replays the original
+  even after a revision change. A different override digest on that key
+  returns `409`. Activation checks static harness support. Submit remains
+  asynchronous (`202`). A missing Actor capability prevents dispatch.
+  A missing pinned pricing snapshot rejects runtime admission. Both settle the
+  request as `failed` with `failure:{"kind":"actor_failed","reason":"budget_unsupported"}`.
 - **Exhaustion (D3–D4).** In `fail` mode the existing terminal request status
   is `failed` with
   `failure:{"kind":"unanswered","reason":"budget_exhausted"}`. In `pending`
@@ -261,7 +264,8 @@ This section is non-normative. Runtime v2 §§8–9 are unchanged.
   `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
   the current run, bounded by its pinned ceilings. `reject` uses the
   existing reason payload. The `request.input` hook receives a computed
-  budget delta and can restrict the decision through the existing policy flow.
+  delta in `permissionDelta.budget` (`tokens` and/or `costNanoUsd`) and can
+  restrict the decision through the existing policy flow.
   Receipt, audit and queued delivery rules apply. A rejection or expiration
   resumes the run with the error result under Runtime v2 §4.2. Any subsequent
   model call remains subject to its preflight budget check.
