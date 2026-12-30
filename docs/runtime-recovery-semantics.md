@@ -26,7 +26,7 @@ run recovery with the configured state store. File survival depends on the under
 | Adapter and operation | Clean restart | Crash during the operation |
 | --- | --- | --- |
 | **Pi · LLM** | Committed transcript and answer survive. A parked run continues from its durable tasks. | A committed assistant turn is used as transcript state. An interrupted generation can issue a new model request when retry is available, or end `unanswered` when recovery is exhausted. A checkpointed deferred response can be polled again. Provider execution and billing can be uncertain. [P1](#p1-pi-run-and-tool-recovery) |
-| **Pi · tools** | Committed tool results stay in the transcript. Parked calls can continue on input. Retained history is bounded. | The harness records execution intent before the tool body. After intent, an unfinished call is retried only if both saved and current replay policy are `safe` and the restart limit permits it. Otherwise it settles with an interrupted or restart-limit error. The shipped coding tool factories, including `bash`, default to `unsafe`. Audit records are written after the tool returns or throws and can be upserted for the same task. They do not control replay or count executions. [P1](#p1-pi-run-and-tool-recovery) |
+| **Pi · tools** | Committed tool results stay in the transcript. Parked calls can continue on input. Retained history is bounded. | The harness records execution intent before the tool body. After intent, an unfinished call is retried only if both saved and current replay policy are `safe` and the restart limit permits it. Otherwise it settles with a tool error, `code:"interrupted"` or `code:"restart_limit"`. The shipped coding tool factories, including `bash`, default to `unsafe`. Audit records are written after the tool returns or throws and can be upserted for the same task. They do not control replay or count executions. [P1](#p1-pi-run-and-tool-recovery) |
 | **Pi · workspace and artifacts** | Existing workspace files remain on the same volume. An explicitly published artifact retains its PostgreSQL metadata and private copy if both stores survive. | Workspace writes are outside the harness checkpoint. A file may already be changed when the tool reports interruption. `publish_artifact` memoizes an ID before copying and uses a durable invocation record keyed by conversation, task and call. Replaying the same identity can reuse the published record or retry the copy at the same private path before metadata commits. [A1](#a1-workspace-and-artifacts) |
 | **Pi · external effects** | Effects that already happened remain in the external system. | The MCP bridge explicitly declares `replay:"unsafe"`. After execution intent, the harness does not re-invoke the interrupted unsafe call on recovery. The remote operation may have happened, partially happened or never been sent. That is at-most-once **automatic execution of that tool body after intent**, with an uncertain remote outcome. A fresh model-issued call can repeat the operation. [P1](#p1-pi-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
 | **OpenAI Agents · LLM** | Completed submissions and persisted session history can be read back. A waiting checkpoint resumes on input with pending enabled. | Best-effort restore starts from saved SDK `RunState`, including checkpoints at tool, message and handoff output boundaries. A model call in progress can be issued again. The SDK does not resume the live stream. Missing or unrestorable state is recorded as `interrupted` with an error in legacy mode and `unanswered` with an error in pending-enabled mode. Both map to `unanswered` with a `reason` in the shared HTTP envelope. [O1](#o1-openai-agents-run-and-tool-recovery) |
@@ -207,7 +207,7 @@ values.
 | --- | --- | --- |
 | `idempotent` | The adapter can safely rerun the same durable invocation. The body or its persisted dedupe mechanism converges to one observable result or effect. | Rerun automatically with the persisted effective arguments. Reuse the persisted #180 key when one exists. |
 | `retryable` | The downstream operation accepts the persisted stable key and deduplicates it. | Rerun automatically only when the original key was persisted and the tool has a verified path that carries it to the downstream operation. |
-| `requiresManualResolution` | The side effect is uncertain and needs a person. | With a result slot, durable pending enabled, and no prior approved recovery attempt, register or restore the call's single `tool_recovery` pending. With pending disabled or the approved attempt already started, settle an `interrupted` error result. |
+| `requiresManualResolution` | The side effect is uncertain and needs a person. | With a result slot, durable pending enabled, and no prior approved recovery attempt, register or restore the call's single `tool_recovery` pending. With pending disabled or the approved attempt already started, settle a tool error with `code:"interrupted"`. |
 
 - The policy is evaluated only when a durable started record exists. A fresh call and a
   pre-execution `tool_approval` are not recovery decisions.
@@ -227,11 +227,10 @@ values.
   [`resolveDurablePending`](../runtime/src/adapters/openai-agents/config.ts), and LangGraph
   [`LangGraphConfig`](../sdk/python/vela_langgraph_adapter/config.py), `approvals` is not
   declared. Under v2 §4.2 fail-closed and §8, the adapter cannot register a pending.
-  `requiresManualResolution` then returns an `interrupted` error result to the model and does
-  not rerun. Pi's current `unsafe` recovery already has this shape. OpenAI Agents and
-  LangGraph need the same degraded branch when they add started records. When OpenAI Agents
-  has no result slot, the orphan branch below fails closed without pretending to return an
-  error result.
+  `requiresManualResolution` then returns a tool error with `code:"interrupted"` in the
+  original result slot. Pi's current `unsafe` recovery already has this shape. OpenAI Agents
+  and LangGraph need the same branch when they add started records. OpenAI Agents calls
+  with no original result slot follow the orphan policy below.
 
 **Declaration point.** The field belongs on the adapter-local Vela tool registration, beside
 `name`, `description`, `parameters`, and `execute`. It is runtime metadata. `/capabilities`
@@ -291,11 +290,19 @@ transport.
   that commits the advance can invoke the body under that approval. A failed commit prevents
   execution. Pre-execution `tool_approval` and automatic replay leave the marker unchanged.
 - A committed result takes precedence. On re-entry with a started-only record and
-  `recoveryAttempts: 1`, settle an `interrupted` error in the original result slot so the run
-  can continue. Check the marker before consulting the saved decision or dispatching the
-  body. The rule also covers a crash between the marker commit and body entry. A saved
+  `recoveryAttempts: 1`, settle a tool error with `code:"interrupted"` in the original slot
+  and continue the run. Check the marker before consulting the saved decision or dispatching
+  the body. The rule also covers a crash between the marker commit and body entry. A saved
   approval with the marker still at `0` can start its one authorized attempt. Recovery
   reapplies a persisted rejection or timeout as a tool error without registering a new wait.
+- OpenAI Agents and LangGraph also persist a separate count of automatic reruns for the
+  same call. Increment it durably before each automatic body invocation. Use a default
+  limit of five interrupted execution attempts, including the original attempt. After the
+  original and four automatic reruns have been interrupted, settle a tool error with
+  `code:"interrupted"` in the original slot and continue the run. Pi applies its own
+  `restartLimit` (default five) and emits `code:"restart_limit"` at the limit. See pi-durable
+  1.8.0 `dist/harness/agent.js` line 37, `dist/harness/live.js` lines 51–55, and
+  `dist/harness/tool.js` lines 134–142 and 270–277.
 - The guarantee covers process crashes with the same durable state surviving. It does not
   cover power loss, filesystem loss, or concurrent multi-writer corruption. OpenAI Agents
   [`fsyncDir`](../runtime/src/adapters/openai-agents/store.ts) and Python
@@ -349,9 +356,9 @@ The reasons are:
 `write` and `edit` use the same manual policy because workspace changes can be partial.
 For a started-only manual call with a result slot, the first recovery can register
 `tool_recovery` when durable pending is enabled. With pending disabled or the approved
-recovery attempt already started, it settles an `interrupted` error result. Current
+recovery attempt already started, it settles a tool error with `code:"interrupted"`. Current
 behavior differs by adapter. Pi creates coding tools without `replay`, so pi-durable applies
-`unsafe`. An interrupted unsafe call settles as an interrupted error and does not rerun.
+`unsafe`. An interrupted unsafe call settles a tool error with `code:"interrupted"`.
 OpenAI Agents has no started record, so a crash that loses both the output and retained
 record can execute `bash` again. LangGraph records started only in memory. A stale
 non-pending run becomes `unanswered` with `reason:"shutdown"`, while a resumed tools node can
@@ -379,12 +386,20 @@ unchanged for pre-execution `tool_approval`.
 
 Each invocation can register at most one recovery pending. Recovery after a crash with an
 unresolved `tr_<callId>` restores that same pending. If the approved rerun is interrupted
-after `recoveryAttempts` reaches `1`, the adapter settles an `interrupted` error without a
-new wait. This bounds each recovery approval to one rerun and avoids reusing a resolved
-ID, which would violate §4.1 uniqueness, collide with the control-plane unique index, and
+after `recoveryAttempts` reaches `1`, the adapter settles a tool error with
+`code:"interrupted"` without a new wait. This bounds each approval to one rerun and avoids
+reusing a resolved ID, which would violate §4.1 uniqueness, collide with the unique index, and
 return `409 input already resolved` for a new input key under §4.2. The single-attempt
 rule preserves the original pending ID and requires no attempt-scoped wire IDs.
 [`request_waits_pending_uq`](../control-plane/migrations/014_request_waits.sql#L47)
+
+Within a submission, store and look up recovery decisions by `(kind, callId)`, with
+`kind:"tool_recovery"` required for the recovery branch. The pre-execution `tool_approval`
+decision remains separate even when it has the same `callId`. OpenAI Agents must scope
+its decision tables and interruption matching by kind. LangGraph must pass the kind to
+`_decision_for_call` and match it when reading the checkpoint.
+[`collectDecisionTables`](../runtime/src/adapters/openai-agents/adapter.ts#L419-L447)
+[`_decision_for_call`](../sdk/python/vela_langgraph_adapter/adapter.py#L973-L988)
 
 ```jsonc
 {
@@ -402,7 +417,8 @@ rule preserves the original pending ID and requires no attempt-scoped wire IDs.
 `pendingInputs[]` has no generic `payload` field. The v2 §4.1 `arguments` limit of 8 KiB
 applies unchanged. If the stored arguments exceed 8 KiB, the adapter does not register a
 pending, does not truncate, and, when a model result slot exists, returns an
-`arguments_too_large` error. With no result slot, the orphan branch below fails closed.
+`arguments_too_large` error. A call with no original result slot follows the orphan
+policy below.
 `arguments` carries the persisted effective arguments from the started record. If an earlier
 `tool_approval` edited the arguments, this is the post-approval object even when it differs
 from the model's initial object.
@@ -432,12 +448,12 @@ The recovery flow is:
 
 1. On recovery, the adapter finds a durable started record with no result and a
    `requiresManualResolution` policy. It checks the original result slot and the attempt
-   marker. An OpenAI Agents orphan fails closed at this point without registering a pending.
+   marker. The OpenAI Agents orphan branch handles any missing slot before pending registration.
 2. With a result slot and the marker at `0`, the adapter persists or restores the single
    `tool_recovery` pending when durable pending is enabled. `GET /submissions/:id` exposes
    `pendingInputs[]` and reports `state:"interrupted"` only while no tool is executing
    (§4.1). The pending survives sleep and wake under §4.7. With pending disabled or the
-   marker at `1`, the adapter settles an `interrupted` error result.
+   marker at `1`, the adapter settles a tool error with `code:"interrupted"`.
 3. A person submits `POST /submissions/:id/input` with `idempotencyKey`, `target`, `kind`,
    and `payload`.
 4. The runtime validates the request under v2 §4.2. A duplicate
@@ -494,7 +510,7 @@ MCP bridge explicitly sets `replay:"unsafe"` and drops server annotations.
 `@earendil-works/pi-durable@1.8.0`, `dist/harness/tool.js` commits
 `{ phase: "execute", arguments, replay }` through `commitIntent` before calling the tool
 body. On recovery, the `execute` phase reruns only when both the saved and current replay
-values are `safe`. Otherwise it settles a `failed` result with code `interrupted` and a
+values are `safe`. Otherwise it settles a failed tool result with `code:"interrupted"` and a
 message that the tool may have partially run. A committed terminal `ToolTask` result is
 reused and does not rerun.
 
@@ -502,8 +518,9 @@ reused and does not rerun.
 record to distinguish three states. Pi calls `tool.execute(args, api, ctx)` on a first run and
 on recovery. `api.wake` is `undefined` in both cases if the call has never woken from a park.
 After a park, recovery can carry the same `wake` as the interrupted attempt. This rule applies
-when pi-durable invokes the wrapper. On `replay:"unsafe"` recovery, pi-durable settles the
-interrupted error itself. See pi-durable 1.8.0 `dist/harness/tool.js` lines 104–168 and 385.
+when pi-durable invokes the wrapper. On `replay:"unsafe"` recovery, pi-durable settles a
+tool error with `code:"interrupted"` itself. See pi-durable 1.8.0 `dist/harness/tool.js`
+lines 104–168 and 385.
 
 1. **No Vela record.** The wrapper commits the Vela started record and then invokes the tool
    body. This is also the state after a crash between Pi's `commitIntent` and the Vela
@@ -512,7 +529,8 @@ interrupted error itself. See pi-durable 1.8.0 `dist/harness/tool.js` lines 104�
 2. **Started-only Vela record.** With `recoveryAttempts: 0`, apply the stricter of the stored
    and current policy. The manual branch can park once or consume its saved approval by
    committing `recoveryAttempts: 1` before the body. With `recoveryAttempts: 1`, return an
-   `interrupted` tool error before reading the signal, with no body execution or new park.
+   tool error with `code:"interrupted"` before reading the signal, with no body execution
+   or new park.
 3. **Settled Vela record.** The wrapper returns the stored result without invoking the body.
 
 Pi's checkpoint and the Vela execution record are separate commits. The proposed order is:
@@ -525,9 +543,9 @@ Pi's checkpoint and the Vela execution record are separate commits. The proposed
 A Vela record commit failure aborts before the body. A crash between Pi's commit and the
 Vela commit leaves no Vela record, so the body never ran. If pi-durable reaches the wrapper
 on recovery, the wrapper commits the record and runs the body. If saved or current replay is
-`unsafe`, pi-durable settles the interrupted error without calling the wrapper. A crash
-after the Vela commit but before the body is the started-only false-positive window and
-follows the policy branch.
+`unsafe`, pi-durable settles a tool error with `code:"interrupted"` without calling the
+wrapper. A crash after the Vela commit but before the body is the started-only false-positive
+window and follows the policy branch.
 
 **Policy to replay and nested reattachment.** Pi maps `idempotent` and `retryable` to
 `replay:"safe"`. It maps `requiresManualResolution` to `safe` when durable pending is enabled
@@ -542,15 +560,19 @@ writes `ToolCallDoc` and `ToolCallIndexDoc` only after the tool returns or throw
 failure is ignored. These records do not control replay and cannot serve as the started
 record or the write-ahead template.
 
-**Manual branch and gaps.** With `replay:"safe"`, Pi enters the wrapper on recovery, and the
-wrapper can enforce policy and return a durable park for manual resolution. Pi already
-supports parking from inside `execute` with `replay:"safe"` through
-[`parkForResolution`](../runtime/src/pending.ts), which returns a `sleep` with a pending
-signal. The shared recovery wrapper must check its attempt marker before using this pattern.
-`readSignal` reads the persisted decision again after a crash, so the signal alone cannot
-authorize another body execution. With pending disabled, `replay:"unsafe"` settles an
-interrupted error without entering the wrapper. The Vela wrapper and durable execution record
-can use the existing pi-durable extension points. [`readSignal`](../runtime/src/pending.ts#L606)
+**Manual branch and gaps.** With `replay:"safe"`, the wrapper can park from inside
+`execute` using the existing `parkForResolution` pattern. Use a dedicated
+`tool_recovery` signal key, separate from the pre-execution approval and result
+keys. Derive `tr_<callId>` for a `tool_recovery` park. Extend `acceptsInputKind` to accept
+`approve`, `reject`, and control-plane `error` for this kind and route them to its signal key.
+Check the attempt marker before reading the recovery signal. `readSignal` can return
+the same durable decision after a crash. With pending disabled, `replay:"unsafe"` settles
+a tool error with `code:"interrupted"` without entering the wrapper.
+[`parkForResolution`](../runtime/src/pending.ts#L583-L587)
+[`readSignal`](../runtime/src/pending.ts#L606)
+[`pendingFromRecord`](../runtime/src/pending.ts#L316-L330)
+[Signal dispatch](../runtime/src/pending.ts#L503-L522)
+[`acceptsInputKind`](../runtime/src/pending.ts#L546-L557)
 
 **Key stability.** [Pi tool context](../runtime/src/adapters/pi-durable/tool-context.ts)
 uses the first durable input's request ID, the conversation aggregate mapping, and the
@@ -564,14 +586,19 @@ proposed recovery path stores the key at start and reuses that value on retry.
 **Proposed storage and schedule.** Keep Pi's durable `ToolTask` `execute` checkpoint as the
 authoritative started intent and its terminal transcript result as the authoritative result.
 Add a conversation-scoped Vela execution record in PostgreSQL, committed before the body, for
-the Pi task ID, policy, effective arguments, key, and recovery-attempt marker. Transition the
-record to settled after the Pi result commits. Treat `ToolCallDoc` as a projection only.
-Repair any missed transition in a Vela startup sweep under the harness lease, after opening
+the Pi task ID, policy, effective arguments, key, and recovery-attempt marker. As soon as
+the body returns or throws, commit its tool result to the Vela record as settled before the
+wrapper returns to Pi. If a crash leaves Vela settled before Pi commits its result and Pi
+re-enters the wrapper, state 3 returns the stored result through normal Pi finalization.
+Treat `ToolCallDoc` as a projection only.
+
+Repair missed transitions in a Vela startup sweep under the harness lease, after opening
 the harness and before resuming its scheduler. The sweep matches started-only records to
 committed Pi results by task identity and copies those results into settled records
-idempotently. It leaves records without a committed result for the recovery policy. A
-terminal `ToolTask` never enters `execute` again, and pi-durable 1.8.0 runs `afterTool` before
-the result commit (`dist/harness/tool.js` lines 416–417 and 786–788).
+idempotently. Mark residual records for pruned `ToolTask`s as `abandoned` and exclude
+them from recovery. Surviving tasks without committed results follow the recovery policy.
+A terminal `ToolTask` never enters `execute` again, and pi-durable 1.8.0 runs `afterTool`
+before the result commit (`dist/harness/tool.js` lines 416–417 and 786–788).
 [Harness startup](../runtime/src/runtime.ts#L822-L848)
 
 #### OpenAI Agents
@@ -605,23 +632,61 @@ When the original result slot exists, recovery can use it:
 
 - `requiresManualResolution` uses the single `tr_<callId>` pending when pending is enabled
   and the marker is `0`. The pre-resume check enforces the marker before the SDK can dispatch
-  the tool. With the marker at `1` and no committed result, recovery injects an
-  `interrupted` error into the exact slot and resumes. `reject` and `expired` likewise
-  inject their error results and continue the run under v2 §4.2.
+  the tool. With the marker at `1` and no committed result, recovery injects a tool
+  error with `code:"interrupted"` into the exact slot and resumes. `reject` and `expired`
+  likewise inject their error results and continue the run under v2 §4.2.
 - `retryable` auto-reruns only when the saved `RunState` still references the stored call ID
   and the persisted key is available. The adapter must be able to return or inject the
-  result into that slot. Otherwise it follows the manual or interrupted-error path.
+  result into that slot. A missing key routes to the manual policy.
 - `idempotent` reruns only the stored invocation with the persisted effective arguments and
-  only when the adapter can return or inject its result into the saved call slot. Otherwise
-  it follows the manual or interrupted-error path.
+  only when the adapter can return or inject its result into the saved call slot.
 
-When no result slot exists, the started record is an orphan. The pre-resume scan fails the
-invocation closed immediately through the same degraded path as pending-disabled recovery.
-The adapter never registers a `tr_` pending for an orphan, so Console has no approval action
-for it. The adapter skips tool dispatch and model reissue and reports the orphan reason in
-the degraded `unanswered` outcome. Any other pending inputs remain subject to the §4.1 rule
-that the run can end only once all pending inputs have been resolved or expired. This is a
-local runtime transition. [Existing degradation path](../runtime/src/adapters/openai-agents/adapter.ts#L1323-L1344)
+When there is no original result slot, the started record is an orphan. No orphan gets a
+`tr_` pending. Use the stricter of its stored and current policies:
+
+- `idempotent`: mark the invocation `abandoned`. Restore `RunState` and allow it to
+  reissue the model turn. Any new call ID identifies a new invocation.
+- `retryable` and `requiresManualResolution`: fail closed for the original invocation.
+  Suppress its tool body and any replay of the interrupted model turn for this call.
+  A replacement call ID cannot use the original invocation's deduplication key.
+
+If other pending inputs are already registered, wait for all their decisions under §4.1,
+including `/input` after sleep and wake (§4.7). Restore the original `RunState` and apply
+every saved decision using its own pending kind and call ID. Approvals use their normal
+execution or result path. Rejection and `error {code:"expired"}` reach the model as tool
+errors under §4.2. On that same resume, stage a tool error with `code:"interrupted"` for
+each fail-closed orphan and continue the original run.
+
+For an orphan whose original call item is missing, rebuild that item from its durable
+call ID, tool name, and original model arguments. Stage it together with a
+`function_call_result` carrying the same call ID using `RunState.addInput(...)` after
+restoring the waiting checkpoint. This adds transcript items to the next model request
+without scheduling the orphan's tool. If history for the next model request already
+contains the original call, stage only the missing result. Persist the staged result
+with the checkpoint and check staged input and restored history by call ID on re-entry
+to avoid duplicate delivery. Responses serializes the result as `function_call_output`.
+Chat Completions serializes it as a `tool` message.
+
+The pinned OpenAI Agents SDK 0.24.0 was verified with a streamed fake model. A checkpoint
+with three registered tool approvals and no orphan call item was serialized and restored.
+After approve, reject, and expiry decisions and a staged orphan call/result pair, the
+resumed model request contained all four results. Only the approved tool body ran. Both
+SDK converters serialized the original orphan call ID and the synthetic error.
+[Vela waiting checkpoint](../runtime/src/adapters/openai-agents/adapter.ts#L1189-L1205)
+[Vela restore and decisions](../runtime/src/adapters/openai-agents/adapter.ts#L1980-L2014)
+[SDK version](../runtime/package-lock.json#L1061-L1079)
+[SDK `RunState.addInput`](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-core/src/runState.ts#L3455-L3512)
+[SDK turn input](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-core/src/runner/turnPreparation.ts#L207-L250)
+[Responses converter](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-openai/src/openaiResponsesConverter.ts#L1050-L1098)
+[Chat Completions converter](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-openai/src/openaiChatCompletionsConverter.ts#L511-L582)
+
+With a fail-closed orphan and no other registered pending to deliver, keep the existing
+degradation path. The submission record is `interrupted` in legacy mode and
+`unanswered` with pending enabled. Both expose HTTP submission `status:"unanswered"`
+with a reason. Tool errors carry `code:"interrupted"`. Under v2 §4.1,
+`state:"interrupted"` describes a nonterminal run that is only waiting.
+[Degraded record](../runtime/src/adapters/openai-agents/adapter.ts#L1323-L1344)
+[HTTP mapping](../runtime/src/adapters/openai-agents/framework-adapter.ts#L128-L175)
 
 The model may reissue the same intent under a new call ID. That new call is a distinct
 invocation and must not share the orphan's key, started record, or pending ID.
@@ -635,11 +700,11 @@ root, for example
 `VELA_STATE_DIR/openai-agents/<conversationId>/runs/<submissionId>.tool-executions.json`.
 Write it with the existing atomic temp-file, `fsync`, and rename helpers before `run()`
 executes the body. Record `callId`, tool name, effective arguments, policy, #180 key when
-present, `startedAt`, and the recovery-attempt marker before execution. Persist the settled
-result afterward. Keep `tools.jsonl` as the retained history projection and `RunState` as SDK
-state. Recovery checks the execution record, the saved call slot, and retained history.
-A settled result prevents a rerun and can repair a missing
-`tools.jsonl` projection without executing the body.
+present, `startedAt`, the original model call descriptor, and both attempt counters before
+execution. Persist the settled result afterward. Keep `tools.jsonl` as the retained
+history projection and `RunState` as SDK state. Recovery checks the execution record,
+the saved call slot, and retained history. A settled result prevents a rerun and can
+repair a missing `tools.jsonl` projection without executing the body.
 
 **Gaps.** Add the started record and a pre-resume scan that checks for a settled result, verifies
 the slot, and applies the attempt marker and policy before SDK dispatch. Add the orphan scan
@@ -687,21 +752,22 @@ node again can execute a tool whose result already exists.
 **Proposed storage.** Add a durable per-submission execution record in `StateStore`, for
 example a new `tool_executions` namespace, written before `execute_local_tool_result` or
 artifact publication. The record stores the started identity, policy, #180 key, effective
-arguments, recovery-attempt marker, and settled result. It is the authoritative recovery
+arguments, both attempt counters, and settled result. It is the authoritative recovery
 state. The existing `tools` namespace remains the retained history projection, and
 `langgraph_checkpoints` remains the LangGraph state. There is no cross-namespace
 transaction. Recovery checks the execution record before the ordinary shutdown branch.
 A settled result prevents a rerun. For a started-only record with an original result slot,
 check the marker before the tools node acts on a saved decision.
-With `recoveryAttempts: 1`, return an `interrupted` tool message in the original slot and
-continue. With `recoveryAttempts: 0`, apply the policy and use the single `tr_<callId>`
+With `recoveryAttempts: 1`, return a tool error with `code:"interrupted"` in the original
+slot and continue. With `recoveryAttempts: 0`, apply the policy and use the single `tr_<callId>`
 pending for manual recovery when pending is enabled. With pending disabled, manual
-recovery returns an `interrupted` error result.
-`idempotent` and `retryable` need a new recovery path that re-enters the tools node from the
-saved model message with the same provider call ID, effective arguments, and key. The saved
-model message must contain a result slot for that call ID. If it does not, the adapter fails
-closed instead of sharing `call_missing_id` or reissuing the model turn. Recovery reuses the
-persisted #180 key and original provider call ID, never recomputing the key from
+recovery returns a tool error with `code:"interrupted"`.
+All three policies need a recovery path that re-enters the tools node from the saved
+model message with the same provider call ID, effective arguments, and key. The manual
+branch enters the node to park and resume the `tr_<callId>` pending before executing.
+The saved model message must contain a result slot for that call ID. If it does not, the
+adapter fails closed. Recovery reuses the persisted #180 key and original provider call ID,
+never recomputing the key from
 `call_missing_id` or a reissued model message. `MemoryStateStore` loses state on process exit
 and reports `durableResume:false`. Directory fsync is best effort, so the guarantee covers
 process crashes rather than power loss. This adapter has no MCP transport.
@@ -737,34 +803,42 @@ recommendation and does not change the contract.
 Each adapter PR adds focused tests for all three recovery branches, an existing settled
 result that must not rerun, a failed started commit that must prevent the body from running,
 the started-before-body false-positive window, key stability across recovery, and the
-pending-disabled interrupted-error branch. A `retryable` test with a missing key must verify
+pending-disabled tool error branch. A `retryable` test with a missing key must verify
 the manual fallback, and a `requiresManualResolution` test must verify that the body does not
 run before `/input`. Each adapter also adds the H3 regression case: an approved
 `tool_approval`, a crash in the middle of the body, a `tr_` recovery pending, and a second
 `approve`. The test asserts that recovery does not execute the body before the second
 `approve`, that `tr_<callId>` does not collide with the earlier `pi_` pending ID or produce a
 duplicate pending on retry, and that the second `approve` reuses the persisted key and
-effective arguments. It does not assert at-most-once effects for an arbitrary manual body,
-because the second `approve` intentionally reruns it.
+effective arguments. Leave the original approval in storage across restart and verify that
+it cannot resolve the `tool_recovery` pending with the same call ID. The second `approve`
+explicitly authorizes another attempt and may repeat a manual tool's effects.
 
 Each adapter also tests two crashes for the same manual invocation. Crash the first body
 before its result commits, restore it, and approve its single `tr_<callId>`. Crash the
 approved rerun after the attempt marker commits and the body starts, before any result
 commits. On the second restart, assert that the saved approval is still present, the body
-count stays at two, no new pending appears, and an `interrupted` tool error reaches the
-original slot and the run continues.
+count stays at two, no new pending appears, and a tool error with `code:"interrupted"`
+reaches the original slot so the run continues.
 
-- **Pi-durable:** exercise the repeated park wake and persisted signal. Also cover the
-  three record states, two-commit ordering, and startup repair when the Pi result committed
-  before the Vela record became settled.
+- **Pi-durable:** exercise the repeated park wake and the separate recovery signal. Also
+  cover Vela settled before Pi commits, startup repair from a committed Pi result, and
+  marking records for pruned tasks as abandoned.
 - **OpenAI Agents:** restore a `RunState` that still has the original slot and saved approval
-  for the two-crash case. Separately, test an orphan with pending enabled and through
-  legacy `wake()` with pending disabled. Assert degraded `unanswered` with a reason, no
-  recovery pending, no model reissue, and no body execution in both modes. Check that a new
-  call ID uses a distinct invocation identity.
+  for the two-crash case. Test that an `idempotent` orphan is abandoned and a reissued model
+  turn can produce a distinct invocation. For each fail-closed policy, cover a mixed run
+  across sleep and wake. Assert delivery of approve, reject, expiry, and the orphan's
+  synthetic error to the resumed model, with zero orphan body executions and no duplicate
+  delivery after another restart. Also test an isolated fail-closed orphan in both pending
+  modes. Assert record status `interrupted` in legacy mode and `unanswered` with pending
+  enabled, with HTTP `status:"unanswered"` and a reason in both modes.
 - **LangGraph:** re-enter the tools node from the saved interrupt and decision for the
-  two-crash case. Also cover sync durability or the self-contained execution record,
-  and the missing provider call ID path.
+  two-crash case. Cover entering the saved tools node for all three policies, sync durability
+  or the self-contained execution record, and the missing provider call ID path.
+
+OpenAI Agents and LangGraph also test the automatic rerun cutoff. Inject crashes through
+five interrupted attempts. The next restore must return `code:"interrupted"` in the
+original slot and continue the run with the body count still at five.
 
 The runtime validation commands are `npm run build && npm run typecheck && npm test`. Python
 validation runs `python3 -m compileall -q vela_runtime_sdk vela_langgraph_adapter` and
@@ -786,22 +860,24 @@ persisted submission identity and are implemented separately.
    and `reject`, with an independent `tr_<callId>` pending ID namespace. The ID is based on
    the durable call identity, never on Pi's `pi_<task>` task ID or an existing `pi_` pending
    ID. Each call gets at most one recovery pending. A crash during the approved rerun
-   settles an `interrupted` error without a second pending. The additive §4.1 entry and the
-   tenant API, control-plane, and Console changes are a separate follow-up PR.
+   settles a tool error with `code:"interrupted"` without a second pending. The additive §4.1
+   entry and the tenant API, control-plane, and Console changes are a separate follow-up PR.
 2. `approve` authorizes one rerun with the persisted effective arguments and the same
    persisted #180 key when one exists. The adapter commits `recoveryAttempts: 1` before
-   entering the body. If the attempt is interrupted, recovery settles an `interrupted`
-   tool error in the original slot and the run continues. An `approve` with edited arguments
-   returns `400`. `reject` and timeout return an error result to the model and the run
-   continues.
-3. **Maintainer signed off.** OpenAI Agents requires the exact original result slot to
-   create a recovery pending. Orphans fail closed through the pending-disabled degradation
-   path, regardless of the pending flag. Console has no recovery approval action for an
-   orphan.
+   entering the body. If the attempt is interrupted, recovery settles a tool error with
+   `code:"interrupted"` in the original slot and the run continues. An `approve` with edited
+   arguments returns `400`. `reject` and timeout return a tool error to the model and the
+   run continues.
+3. **Maintainer signed off.** OpenAI Agents registers a recovery pending only for a call
+   with its original result slot. It marks `idempotent` orphans `abandoned` and allows model
+   reissue. For `retryable` or `requiresManualResolution` orphans, fail closed at the
+   invocation. If another registered pending must deliver a result, wait for the pending
+   decisions, restore the run and add the orphan's tool error with `code:"interrupted"`
+   to the same resume. Otherwise use the existing degradation path.
 4. The v2 §4.1 8 KiB `arguments` limit applies unchanged. Oversized arguments produce an
    `arguments_too_large` error and no pending.
-5. With pending disabled, `requiresManualResolution` settles an `interrupted` error result
-   and does not rerun.
+5. With pending disabled, `requiresManualResolution` settles a tool error with
+   `code:"interrupted"` in its original result slot. OpenAI Agents orphans follow decision 3.
 6. **Maintainer signed off.** The built-in table sets `read`, `tool_search`, `codemode`, and
    `publish_artifact` to `idempotent`, `write`, `edit`, and `bash` to
    `requiresManualResolution`, and exempts the park tools. Undeclared tools default to
@@ -821,9 +897,9 @@ persisted submission identity and are implemented separately.
    [api-contract.md](api-contract.md) mapping, control-plane wait handling, and Console
    `PendingInputKind`, pending helpers, recovery card, and tests.
 2. OpenAI Agents must measure whether `RunState` can checkpoint on `tool_call_item` before
-   dispatch and whether the saved state can accept a result or error for the exact call ID.
-   If the exact result slot cannot be restored, apply the signed-off orphan path during
-   the pre-resume scan.
+   dispatch and expose the original slot. When recovery finds no original slot, apply
+   decision 3 during the pre-resume scan. The pinned SDK probe verified staging a synthetic
+   orphan result while resuming existing pending decisions.
 3. LangGraph must verify `durability="sync"` or the self-contained execution record and
    reconciliation path. A missing provider call ID must remain an error and cannot share a
    recovery identity.
