@@ -36,7 +36,7 @@ func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
 			t.Fatalf("FileNames[%d] %q is not embedded: %v", i, name, err)
 		}
 	}
-	if Version != 36 || FileNames[len(FileNames)-1] != "036_emergency_orphan_actors.sql" {
+	if Version != 37 || FileNames[len(FileNames)-1] != "037_run_budgets.sql" {
 		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[len(FileNames)-1])
 	}
 }

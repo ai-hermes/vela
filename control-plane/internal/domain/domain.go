@@ -47,6 +47,8 @@ type Request struct {
 	BudgetTokens     *int64          `json:"-"`
 	BudgetDeadlineAt *time.Time      `json:"-"`
 	Artifacts        json.RawMessage `json:"-"`
+	// Loaded for natural-key replay.
+	RunBudgetOverrideDigest string `json:"-"`
 	// Callback reference/echo stay internal; the Request API exposes the
 	// callback endpoint URL as optional callbackUrl.
 	CallbackEndpointID *uuid.UUID `json:"-"`

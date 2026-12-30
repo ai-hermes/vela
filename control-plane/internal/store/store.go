@@ -198,6 +198,10 @@ func (s *Store) CreateRequest(ctx context.Context, tenantID string, agentID uuid
 // to a registered callback endpoint. Idempotent replay uses the first
 // admission and never compares or overwrites a later callbackUrl.
 func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
+	return s.AdmitRequest(ctx, tenantID, agentID, requestID, aggregateID, prompt, callbackURL, domain.RunBudgetOverride{})
+}
+
+func (s *Store) AdmitRequest(ctx context.Context, tenantID string, agentID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string, override domain.RunBudgetOverride) (domain.Request, bool, error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -215,7 +219,7 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 		return domain.Request{}, false, err
 	}
 	hash := domain.HashPrompt(prompt)
-	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID)
+	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID, override)
 	if err != nil {
 		return domain.Request{}, false, err
 	}
@@ -235,7 +239,11 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 	}
 	harnessID := binding.HarnessID
 
-	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, s.quotaDefaults)
+	revisionID, budget, err := resolveRequestRunBudget(ctx, tx, tenantID, agentID, override)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, override, s.quotaDefaults)
 	if err != nil {
 		return domain.Request{}, false, err
 	}
@@ -266,6 +274,9 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 	}
 	created := rows == 1
 	if created {
+		if err := insertRequestRunBudget(ctx, tx, id, revisionID, budget, override); err != nil {
+			return domain.Request{}, false, err
+		}
 		payload, err := json.Marshal(domain.QueuedEvent{
 			RequestDBID: id, TenantID: tenantID, HarnessID: harnessID,
 			RequestID: requestID, Prompt: prompt, PromptHash: hash,
@@ -286,7 +297,7 @@ func (s *Store) CreateRequestWithCallbackEndpoint(ctx context.Context, tenantID 
 		return domain.Request{}, false, err
 	}
 	request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
-	if request.PromptHash != hash || request.AggregateID != aggregateID {
+	if request.PromptHash != hash || request.AggregateID != aggregateID || !override.MatchesDigest(row.RunBudgetOverrideDigest.String) {
 		return domain.Request{}, false, ErrPayloadConflict
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -302,6 +313,10 @@ func (s *Store) CreateRequestWithBinding(ctx context.Context, tenantID string, a
 // CreateRequestWithBindingWithCallbackEndpoint is the dedicated-agent variant
 // of CreateRequestWithCallbackEndpoint.
 func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context, tenantID string, agentID, bindingID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string) (domain.Request, bool, error) {
+	return s.AdmitRequestWithBinding(ctx, tenantID, agentID, bindingID, requestID, aggregateID, prompt, callbackURL, domain.RunBudgetOverride{})
+}
+
+func (s *Store) AdmitRequestWithBinding(ctx context.Context, tenantID string, agentID, bindingID uuid.UUID, requestID, aggregateID, prompt string, callbackURL *string, override domain.RunBudgetOverride) (domain.Request, bool, error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -316,7 +331,7 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 		return domain.Request{}, false, err
 	}
 	hash := domain.HashPrompt(prompt)
-	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID)
+	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, hash, aggregateID, override)
 	if err != nil {
 		return domain.Request{}, false, err
 	}
@@ -353,7 +368,11 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	if !aggregate.ActiveBindingID.Valid || aggregate.ActiveBindingID.UUID != binding.ID {
 		return domain.Request{}, false, errors.New("aggregate binding is not active for this request")
 	}
-	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, s.quotaDefaults)
+	revisionID, budget, err := resolveRequestRunBudget(ctx, tx, tenantID, agentID, override)
+	if err != nil {
+		return domain.Request{}, false, err
+	}
+	replay, rejection, err := admitTenantRequestTx(ctx, tx, q, tenantID, agentID, requestID, hash, aggregateID, override, s.quotaDefaults)
 	if err != nil {
 		return domain.Request{}, false, err
 	}
@@ -387,6 +406,9 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 	}
 	created := rows == 1
 	if created {
+		if err := insertRequestRunBudget(ctx, tx, id, revisionID, budget, override); err != nil {
+			return domain.Request{}, false, err
+		}
 		payload, err := json.Marshal(domain.QueuedEvent{
 			RequestDBID: id, TenantID: tenantID, HarnessID: binding.HarnessID,
 			RequestID: requestID, Prompt: prompt, PromptHash: hash,
@@ -416,7 +438,7 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 		return domain.Request{}, false, err
 	}
 	request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
-	if request.PromptHash != hash || request.AggregateID != aggregateID {
+	if request.PromptHash != hash || request.AggregateID != aggregateID || !override.MatchesDigest(row.RunBudgetOverrideDigest.String) {
 		return domain.Request{}, false, ErrPayloadConflict
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -426,7 +448,7 @@ func (s *Store) CreateRequestWithBindingWithCallbackEndpoint(ctx context.Context
 }
 
 func requestReplayTx(ctx context.Context, q *db.Queries, tenantID string, agentID uuid.UUID,
-	requestID, promptHash, aggregateID string) (*domain.Request, error) {
+	requestID, promptHash, aggregateID string, override domain.RunBudgetOverride) (*domain.Request, error) {
 	existing, err := q.GetRequestByNaturalKey(ctx, db.GetRequestByNaturalKeyParams{
 		TenantID: tenantID, AgentID: agentID, RequestID: requestID,
 	})
@@ -436,7 +458,8 @@ func requestReplayTx(ctx context.Context, q *db.Queries, tenantID string, agentI
 	if err != nil {
 		return nil, err
 	}
-	if existing.VelaAgentRequest.PromptHash != promptHash || existing.VelaAgentRequest.AggregateID != aggregateID {
+	if existing.VelaAgentRequest.PromptHash != promptHash || existing.VelaAgentRequest.AggregateID != aggregateID ||
+		!override.MatchesDigest(existing.RunBudgetOverrideDigest.String) {
 		return nil, ErrPayloadConflict
 	}
 	request := requestWithCallback(existing.VelaAgentRequest, existing.CallbackUrl)
@@ -450,7 +473,9 @@ func (s *Store) GetRequestByNaturalKey(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.Request{}, err
 	}
-	return requestWithCallback(row.VelaAgentRequest, row.CallbackUrl), nil
+	request := requestWithCallback(row.VelaAgentRequest, row.CallbackUrl)
+	request.RunBudgetOverrideDigest = row.RunBudgetOverrideDigest.String
+	return request, nil
 }
 
 func (s *Store) GetRequest(ctx context.Context, tenantID string, id uuid.UUID) (domain.Request, error) {

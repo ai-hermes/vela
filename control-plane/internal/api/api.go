@@ -66,6 +66,12 @@ type tenantQuotaPrecheckStore interface {
 	PrecheckTenantQuota(context.Context, string) (*store.TenantQuotaExceeded, error)
 }
 
+type runBudgetRequestStore interface {
+	ValidateRunBudgetOverride(context.Context, string, uuid.UUID, domain.RunBudgetOverride) error
+	AdmitRequest(context.Context, string, uuid.UUID, string, string, string, *string, domain.RunBudgetOverride) (domain.Request, bool, error)
+	AdmitRequestWithBinding(context.Context, string, uuid.UUID, uuid.UUID, string, string, string, *string, domain.RunBudgetOverride) (domain.Request, bool, error)
+}
+
 type Prober interface {
 	Probe(context.Context, domain.Registration) (domain.Binding, error)
 }
@@ -387,6 +393,8 @@ func (a API) create(c *gin.Context) {
 		AggregateID *string `json:"aggregateId"`
 		Prompt      string  `json:"prompt"`
 		CallbackURL *string `json:"callbackUrl"`
+
+		RunBudget json.RawMessage `json:"runBudget"`
 	}
 	if err := decode(c, &input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
@@ -414,13 +422,25 @@ func (a API) create(c *gin.Context) {
 	if !writeRegistryError(c, err) {
 		return
 	}
+	override, err := domain.ParseRunBudgetOverride(input.RunBudget)
+	if !writeRegistryError(c, err) {
+		return
+	}
+	budgetStore, _ := a.Store.(runBudgetRequestStore)
+	if !override.Empty() && budgetStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "run budget overrides are unavailable"})
+		return
+	}
 	if agent.IsolationPolicy == "dedicated" {
-		a.createDedicated(c, agent, input.RequestID, aggregateID, input.Prompt, input.CallbackURL)
+		a.createDedicated(c, agent, input.RequestID, aggregateID, input.Prompt, input.CallbackURL, override, budgetStore)
 		return
 	}
 	var request domain.Request
 	var created bool
-	if input.CallbackURL != nil {
+	if !override.Empty() {
+		request, created, err = budgetStore.AdmitRequest(
+			c.Request.Context(), tenant(c), agentID, input.RequestID, aggregateID, input.Prompt, input.CallbackURL, override)
+	} else if input.CallbackURL != nil {
 		callbackStore, ok := a.Store.(callbackRequestStore)
 		if !ok {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "callback endpoints are unavailable"})
@@ -452,7 +472,7 @@ func (a API) create(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"request": presentRequest(request, false), "created": created})
 }
 
-func (a API) writeDedicatedReplay(c *gin.Context, agentID uuid.UUID, requestID, aggregateID, hash string) bool {
+func (a API) writeDedicatedReplay(c *gin.Context, agentID uuid.UUID, requestID, aggregateID, hash string, override domain.RunBudgetOverride) bool {
 	existing, err := a.Store.GetRequestByNaturalKey(c.Request.Context(), tenant(c), agentID, requestID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false
@@ -460,7 +480,7 @@ func (a API) writeDedicatedReplay(c *gin.Context, agentID uuid.UUID, requestID, 
 	if !writeRegistryError(c, err) {
 		return true
 	}
-	if existing.PromptHash != hash || existing.AggregateID != aggregateID {
+	if existing.PromptHash != hash || existing.AggregateID != aggregateID || !override.MatchesDigest(existing.RunBudgetOverrideDigest) {
 		c.JSON(http.StatusConflict, gin.H{"error": store.ErrPayloadConflict.Error()})
 		return true
 	}
@@ -468,10 +488,10 @@ func (a API) writeDedicatedReplay(c *gin.Context, agentID uuid.UUID, requestID, 
 	return true
 }
 
-func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string, callbackURL *string) {
+func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggregateID, prompt string, callbackURL *string, override domain.RunBudgetOverride, budgetStore runBudgetRequestStore) {
 	ctx := c.Request.Context()
 	hash := domain.HashPrompt(prompt)
-	if a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash) {
+	if a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash, override) {
 		return
 	}
 	if callbackURL != nil {
@@ -493,12 +513,20 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 		writeRegistryError(c, store.ErrAgentDisabled)
 		return
 	}
+	if !override.Empty() {
+		if err := budgetStore.ValidateRunBudgetOverride(ctx, tenant(c), agent.ID, override); err != nil {
+			if !a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash, override) {
+				writeRegistryError(c, err)
+			}
+			return
+		}
+	}
 	if emergency, ok := a.Store.(interface {
 		CheckEmergencyAdmission(context.Context, string) error
 	}); ok {
 		if err := emergency.CheckEmergencyAdmission(ctx, tenant(c)); err != nil {
 			var suspended *store.AdmissionSuspended
-			if !errors.As(err, &suspended) || !a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash) {
+			if !errors.As(err, &suspended) || !a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash, override) {
 				writeRegistryError(c, err)
 			}
 			return
@@ -515,6 +543,9 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 			return
 		}
 		if rejection != nil {
+			if a.writeDedicatedReplay(c, agent.ID, requestID, aggregateID, hash, override) {
+				return
+			}
 			a.metrics().TenantQuotaRejections.WithLabelValues(rejection.Quota, "tenant").Inc()
 			writeRegistryError(c, rejection)
 			return
@@ -544,7 +575,10 @@ func (a API) createDedicated(c *gin.Context, agent domain.Agent, requestID, aggr
 	}
 	var request domain.Request
 	var created bool
-	if callbackURL != nil {
+	if !override.Empty() {
+		request, created, err = budgetStore.AdmitRequestWithBinding(
+			ctx, tenant(c), agent.ID, bindingID, requestID, aggregateID, prompt, callbackURL, override)
+	} else if callbackURL != nil {
 		callbackStore, ok := a.Store.(callbackRequestStore)
 		if !ok {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "callback endpoints are unavailable"})
@@ -877,6 +911,8 @@ func writeRegistryError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusConflict, gin.H{"error": actor.ErrHarnessConflict.Error()})
 	case errors.Is(err, actor.ErrInvalidHarnessAdapter):
 		c.JSON(http.StatusBadRequest, gin.H{"error": actor.ErrInvalidHarnessAdapter.Error()})
+	case errors.Is(err, domain.ErrInvalidRunBudget):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrAgentDisabled):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, store.ErrInvalid), errors.Is(err, actor.ErrRoute):

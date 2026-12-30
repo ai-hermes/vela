@@ -93,6 +93,7 @@ type AgentConfig struct {
 	Prompt         string            `json:"prompt,omitempty"`
 	Instructions   string            `json:"instructions,omitempty"`
 	ModelParams    json.RawMessage   `json:"modelParams,omitempty"`
+	RunBudget      json.RawMessage   `json:"runBudget,omitempty"`
 	ToolConfig     json.RawMessage   `json:"toolConfig,omitempty"`
 	ApprovalConfig json.RawMessage   `json:"approvalConfig,omitempty"`
 	Skills         []SkillRef        `json:"skills,omitempty"`
@@ -766,6 +767,21 @@ func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAge
 	}
 	if err := validateJSONObject("modelParams", config.ModelParams, MaxConfigModelBytes); err != nil {
 		return NormalizedAgentConfig{}, err
+	}
+	if len(config.RunBudget) > 0 {
+		// Check the original numeric values before JCS rounds them to doubles.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return NormalizedAgentConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		for key := range fields {
+			if key != "runBudget" && strings.EqualFold(key, "runBudget") {
+				return NormalizedAgentConfig{}, fmt.Errorf("%w: unknown field %q", ErrInvalidConfig, key)
+			}
+		}
+		if _, err := ParseRevisionRunBudget(fields["runBudget"]); err != nil {
+			return NormalizedAgentConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
 	}
 	if err := validateJSONObject("toolConfig", config.ToolConfig, MaxConfigToolBytes); err != nil {
 		return NormalizedAgentConfig{}, err
