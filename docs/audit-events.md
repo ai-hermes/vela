@@ -23,9 +23,12 @@
   `prepare-sleep` 对运行中 submission 的 `409` 沿用 v2 §4.7。控制面
   绝不为审计唤醒 Actor，遵循现有工具历史的休眠边界。
   [API 契约 §4](api-contract.md#new-request-tool-history) · [control-plane/internal/api/tools.go:36](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/tools.go#L36-L40)
-- **交付与去重。** 每个已登记的来源按连续序号消费。控制面在同一 PG 事务中追加
-  审计（含已知缺口）、记录来源身份并推进进度，提交后才向 runtime 确认。来源键使用控制面保存的
-  request ID、绑定 ID、runtime 持久日志 ID 及序号，并由唯一约束去重。
+- **交付与去重。** 控制面首次从 `after=0` 拉取，在首个 `200` 页的提交事务内登记
+  `journalId`。之后每个 `200` 页（含空页）都在同一提交事务内核对已登记身份。
+  不一致时不导入该页、不推进进度、不发 ACK，保留已导入前缀并以 `source_changed`
+  收尾。核对通过后按连续序号追加审计（含已知缺口）并推进进度，提交后才向
+  runtime 确认。来源键使用控制面保存的 request ID、绑定 ID、日志 ID 及序号，
+  并由唯一约束去重。
   并发消费者以同一进度串行提交。事务失败从已提交的位置重读。确认丢失时重发，
   确认游标只会前进。Runtime 仅回收已确认的前缀，并保留当前来源的日志身份、
   进度和防重放所需的状态。
@@ -43,8 +46,10 @@
   读取正时长阈值，默认 `24h`。开放来源因休眠或暂时不可读而连续无法推进采集的
   时长达到阈值时告警。Actor 仍可恢复且 request 在等审批或外部事件时，告警和
   采集期限耗尽均保留来源，等正常唤醒后续拉。控制面不为审计唤醒 Actor。
-- **收尾。** 控制面在 request 进入终态、Actor 确认退役或永久丢失、harvest 确认
-  永久失败三类情况中首次发生任一项时起算采集期限。暂时 harvest 失败继续重试。
+- **收尾。** 采集期限由控制面环境变量 `CONTROL_AUDIT_COLLECTION_DEADLINE` 配置，
+  取正时长，默认 `15m`，与 `CONTROL_AUDIT_COLLECTION_WARN_AFTER` 独立。
+  控制面在 request 进入终态、Actor 确认退役或永久丢失、harvest 确认永久失败
+  三类情况中首次发生任一项时起算并持久化截止时间。暂时 harvest 失败继续重试。
   Actor 退役时立即起算尚未开始的期限，期限耗尽且仍未读完就关闭该退役来源，
   无需等待 request 解除挂起或进入终态。
   确认 Actor 退役或永久丢失一律用 `source_lost`。其余来源因 request 终态或
@@ -54,7 +59,9 @@
   关闭后保留已导入前缀，停止拉取该来源。紧急停止随时可执行。控制面收到日志身份
   或进度冲突时，按 v2 §12 核对已登记的 `journalId` 和已提交进度。日志身份变化用
   `source_changed`，身份相同但高水位回退到已提交进度之前等不可恢复缺口用
-  `journal_gap`。
+  `journal_gap`。身份相同且高水位不低于已提交进度时，从已提交进度重读。
+  Actor 已唤醒并通过身份核对后，对已登记来源的 GET 或 ACK 若返回未知 submission
+  的 `404`，统一以 `journal_gap` 收尾并保留已导入前缀。
 - **容量缺口。** 拉取使用 `capacity`/`retained` 报压力，并用
   `droppedSinceSeq`/`droppedCount` 报可定位的丢弃区间。同一成功响应既能
   预警，又能定位后续续拉位置。每个区间以 `capacity_exhausted` 写入
@@ -117,11 +124,13 @@ stdout 审计。建议从部署级默认关闭开始，仅对启用后的操作�
 
 `policy.decision.resolve` 记录通过验证的回调结果。首次成功决议记为 `success`
 （HTTP `200`），重复决议记为 `denied`（HTTP `409`，原因 `already_resolved`）。
-通过 hook 签名校验且决议合法后，决议存储失败并返回 HTTP `503` 时记为 `failure`。
+通过 hook 签名校验且决议合法后，`ResolvePolicyDecision` 返回 `pgx.ErrNoRows` 导致
+HTTP `404`，或其他存储错误导致 HTTP `503` 时，均记为 `failure`。
 这些结果保留已验证回调的 `decision`。重复和失败决议通过已鉴权回调对应的 wait
-记录反查，以 `wait.TenantID` 归属租户。验签前的不可用分支沿用运行诊断，无法
-确认归属的尝试不写入租户链。
-[control-plane/internal/api/policy.go:807](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L806-L842) · [control-plane/internal/api/policy.go:886](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L885-L907) · [control-plane/internal/api/policy.go:882](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L866-L883) · [control-plane/internal/api/policy.go:798](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L796-L842)
+记录反查，以 `wait.TenantID` 归属租户。无法通过 wait 确认租户的尝试不写入
+租户链，验签前的不可用分支沿用运行诊断。验签后因无效 JSON 或不合法决议
+返回的 `400` 不写入审计。
+[control-plane/internal/api/policy.go:807](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L806-L842) · [control-plane/internal/api/policy.go:886](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L885-L907) · [control-plane/internal/api/policy.go:877](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L872-L883) · [control-plane/internal/api/policy.go:846](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L845-L869) · [control-plane/internal/api/policy.go:798](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L796-L842)
 
 业务状态与审计 outbox 在同一 PG 事务提交，由可重试的消费者追加链。
 无状态变更的 deny 和失败路径先用独立事务保存 outbox，再让结果生效。
@@ -229,10 +238,11 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 | Runtime TCK · 鉴权与兼容 | 无凭据的新增端点请求返回 `401`。本地 fixture 启动 runtime 时不提供控制面地址或凭据，仍能执行工具并拉取日志。v1 tools、SSE、cancel 和外部事件等待的既有用例继续通过。 |
 | 控制面采集集成 | 能力缺席时不请求新端点。对已启动的 Actor 先排空再调用 `prepare-sleep`，忙碌时仍收到 `409`。排空超时后，未确认记录在正常唤醒后可拉取，采集器本身不唤醒 Actor。 |
 | Runtime TCK · 容量与故障 | 上限为一条时读取序号 1 暂不确认，断言 `capacity=retained="1"`。下一次工具照常结算，返回 `droppedSinceSeq="2"`、`droppedCount="1"`。确认至 2 后腾出空间，按 `after=2` 可读序号 3，终态 `finalSeq="3"`。单次注入失败并重试后能读到计数增量。计数刷盘前重启时保留原持久值，未落盘的增量可丢失。 |
-| 控制面告警与收尾 | 设置短的 `CONTROL_AUDIT_COLLECTION_WARN_AFTER`。可恢复 Actor 因审批或事件挂起达到阈值时只告警，正常唤醒后仍读到新结算。暂时 harvest 失败继续重试。Actor 未丢失时，request 终态或 harvest 永久失败导致的未收完来源逾期记一次 `not_collected`。仍挂起的 request 遇 Actor 退役当即开始计时，期限到后记一次 `source_lost`。两类收尾均保留已导入前缀，无审计唤醒。 |
-| 控制面序号冲突 | 存储替换后，旧进度超出新 journal 高水位，按新 `journalId` 记 `source_changed`。相同身份回滚到已提交进度之前，或已提交游标在回收边界之前，记 `journal_gap`。两类均保留已导入前缀。容量缺口独立记 `capacity_exhausted`，带缺口的来源不会标为完整。 |
+| 控制面告警与收尾 | 为 `CONTROL_AUDIT_COLLECTION_WARN_AFTER` 和 `CONTROL_AUDIT_COLLECTION_DEADLINE` 分别设置不同的短时长，验证两者独立。可恢复 Actor 因审批或事件挂起达到告警阈值时只告警，正常唤醒后仍读到新结算。暂时 harvest 失败继续重试。Actor 未丢失时，request 终态或 harvest 永久失败导致的未收完来源逾期记一次 `not_collected`。仍挂起的 request 遇 Actor 退役当即开始计时，期限到后记一次 `source_lost`。两类收尾均保留已导入前缀，无审计唤醒。 |
+| 控制面日志身份 | 首个 `200` 页登记 `journalId`。替换存储后，当新日志高水位不低于旧进度时，GET 返回新身份的 `200` 页，断言整页未导入、未 ACK，保留原前缀，仅记一次 `source_changed`。新高水位低于旧进度时通过 `409` 得到相同收尾结果。 |
+| 控制面序号冲突 | 同身份回滚到已提交进度之前，或已提交游标在回收边界之前，记 `journal_gap`。同身份的过期冲突响应未显示回滚时，从已提交进度重读。Actor 已正常唤醒并通过身份核对，但存储清空导致已登记来源的 GET 或 ACK 返回未知 submission 的 `404` 时，也只记一次 `journal_gap`。保留已导入前缀。容量缺口独立记 `capacity_exhausted`，带缺口的来源不会标为完整。 |
 | 故障注入集成 | 重读、乱序和同存储重启后只将 `writeFailures` 新增的持久差值计入指标。注入 PG 提交失败时进度不上移、无确认且指标递增。中断确认后重试仍只有一条链记录。暂停 outbox 消费者时业务状态与 outbox 仍原子提交，恢复后每个来源事件只追加一次。 |
-| 控制面回调集成 | 已验证的回调首次成功返回 `200` 并记 `success`，重复返回 `409` 并记 `denied`，注入决议存储失败且 outbox 可用时返回 `503` 并记 `failure`。三种事件都归属 wait 的租户。验签前的 `503` 不写入租户链。 |
+| 控制面回调集成 | 已验证的回调首次成功返回 `200` 并记 `success`，重复返回 `409` 并记 `denied`。决议合法时注入 `pgx.ErrNoRows` 或其他存储错误，分别返回 `404` 或 `503`，outbox 可用时均记 `failure`。事件归属 wait 的租户。无法确认租户、验签前的 `503` 或验签后校验不通过的 `400` 均不写入租户链。 |
 | 控制面 API 集成 | 执行租户紧急暂停和实际停止、配额变更、revision 激活及 policy 的 allow、明确 deny、pending、fail-closed 和回调，断言 `decision` 与 `result` 的组合。outbox 排空后本租户在 `items` 读到预期事件及 `occurredAt`，`createdAt` 为追加时间。强制 reset 投影为 `action:"force_reset"`，普通 reset 不出现。另一租户读不到这些行，admin 凭据返回 `401`，全局切换出现在平台链。跨租户和无效游标统一 `400`，保留期限导致的过期分支留待在线移出。关闭后认证成功返回约定的 `503`。翻页间追加新事件，原遍历无重复或跳项。 |
 | PG 与离线工具 | 持久化的管理员 principal、清洗后的原因和适用的 key ID 可离线查验，租户投影只给 actor 类别且省略证据标识。注入的凭据、工具输入和 hook 正文均不进入归档或列表。普通运行角色无法 UPDATE、DELETE 或 TRUNCATE，具备 DML 的测试角色也触发更新/删除防护。并发追加同租户链无分叉、跨租户链独立。验证器接受签名清单、在线链头签名及完整链，拒绝伪造签名、数据改写、删行、重排及相对可信链头的截断。 |
 
