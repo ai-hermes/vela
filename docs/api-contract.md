@@ -1409,6 +1409,50 @@ Requires the tenant API key or tenant session. Cross-tenant/unknown Agent or no 
 revision returns `404`. The tenant view omits `materializedAt` and `materializedSkills`;
 it includes `config`, `digest`, `status` and `aliases`, and never exposes local paths.
 
+### Proposed: tenant audit events (additive, #189)
+
+This section is a proposal under review. It describes the recommended API
+pending [D2–D3](audit-events.md#pending-decisions). The service does not
+currently expose this endpoint.
+
+`GET /v1/audit-events?limit=<n>&cursor=<opaque>` uses the tenant key or tenant
+session in section 1. The authenticated tenant supplies the only scope.
+Missing/invalid credentials and admin credentials return `401`. Reads need
+no CSRF token. The service never contacts a runtime to answer a list request.
+
+```json
+{
+  "auditEvents": [{
+    "id": "00000000-0000-4000-8000-000000000001",
+    "event": "config_revision.activate",
+    "result": "success",
+    "actor": "admin",
+    "attrs": {"agentId": "00000000-0000-4000-8000-000000000002", "revisionId": "rev_example"},
+    "createdAt": "2026-12-30T12:00:00Z"
+  }],
+  "nextCursor": null
+}
+```
+
+- `200` returns only the [allowlisted projection](audit-events.md#tenant-visibility)
+  of committed rows. `id` is a UUID, `createdAt` is the RFC 3339 append time,
+  `result` is `success`, `failure` or `denied`, and `actor` is the initiator
+  category `admin`, `tenant`, `system` or `runtime`. `attrs` is an object
+  with event-specific keys. An empty page contains `"auditEvents":[]`.
+  `nextCursor` is `null` on the last page.
+- `limit` is an integer in `1..200`, default `50`. Invalid limits return
+  `400 {"error":"invalid limit"}`. Use the section 5 descending keyset and
+  cursor format. A supplied cursor must identify an online, visible row for
+  the authenticated tenant. Invalid, other-tenant and expired cursors return
+  the same `400 {"error":"invalid cursor"}`. The client can restart from page
+  one. New appends appear on a fresh first page.
+- When persistence is disabled, an authenticated request returns
+  `503 {"error":"audit events are disabled"}`. A failed list read returns
+  `503 {"error":"audit events are unavailable"}`.
+
+The [audit design](audit-events.md) covers collection, persistence, archival,
+compatibility assertions and the outstanding decisions.
+
 ## 5. Pagination
 
 - Order: `createdAt DESC, id DESC`. `id` breaks ties so the order is total.
@@ -1543,7 +1587,9 @@ replacements. It is not persisted and never replayed: after the terminal
 
 - Dispatcher retry limits, backoff, and a dead-letter stream.
 - A read-only path for `runtime.query()`.
-- Audit log storage/retention (structured audit log events are emitted by the server, but their format is not a client contract).
+- Audit storage and retention policy, offline verification, and the structured
+  stdout audit log format. The proposed tenant audit events endpoint in
+  section 4 defines only the client-visible list contract.
 - Generated client types (the OpenAPI document itself is served at `GET /openapi.yaml`, section 1).
 - A tenant-visible Agent/Actor health endpoint.
 - Persisted or replayed live progress: the `progress` snapshots in section 6
