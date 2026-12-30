@@ -203,6 +203,7 @@ internals.
 | --- | --- | --- |
 | `unanswered` | `result.status = "unanswered"` | `result.reason`, or `"unspecified"` |
 | `unknown_submission` | `result.status = "unknown_submission"` | omitted |
+| `actor_failed` | Proposed #186 budget dispatch failure. The Actor lacks the required capability or cannot load the pinned pricing snapshot. | `"budget_unsupported"` |
 | `actor_failed` | any other failed row | omitted |
 
 The Actor's `detail` payload is never exposed; it stays in operator logs.
@@ -230,6 +231,57 @@ Submit returns `202 {"request":Request,"created":bool}`. Idempotency is scoped
 to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
+
+### Proposed: per-run budget (GH #186)
+
+This section is non-normative. Runtime v2 §§8–9 are unchanged.
+[The run budget design](run-budget.md) records decisions D1–D6 and the proposed TCK assertions.
+
+- **Revision and submit (D1–D2).** An admin config revision may set the
+  top-level `config.runBudget` alongside `modelParams`. A tenant may submit
+  an optional `runBudget` with only `maxTokens` and/or `maxCostNanoUsd` to
+  lower configured limits. For example, a revision with `maxTokens:1000` accepts
+  `{"prompt":"Summarize","runBudget":{"maxTokens":600}}`. An invalid value,
+  unknown key, or attempt to add or raise a dimension returns `400`. The
+  first admission pins the effective budget separately. For idempotency,
+  compare the RFC 8785 (JCS) digest of the explicitly supplied override.
+  An omitted override and `{}` have the same digest. Revision defaults are
+  excluded from the digest. An otherwise identical request replays the original
+  even after a revision change. A different override digest on that key
+  returns `409`. Activation checks static harness support. Submit remains
+  asynchronous (`202`). A missing Actor capability prevents dispatch.
+  A missing pinned pricing snapshot rejects runtime admission. Both settle the
+  request as `failed` with `failure:{"kind":"actor_failed","reason":"budget_unsupported"}`.
+- **Exhaustion (D3–D4).** In `fail` mode the existing terminal request status
+  is `failed` with
+  `failure:{"kind":"unanswered","reason":"budget_exhausted"}`. In `pending`
+  mode an eligible budget wait uses `status:"admitted"`, `waiting:true` and
+  `pendingInputs[].kind:"budget"` in GET detail and SSE `request` frames.
+  Resolving the wait resumes the same request.
+- **Renewal (D3).** A caller with the existing same-tenant input permission
+  may send `approve` to that wait via
+  `POST /v1/requests/:id/input` with, for example,
+  `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
+  the current run, bounded by its pinned ceilings. `reject` uses the
+  existing reason payload. For a new budget approval, the control plane
+  validates the wait's current limits, pinned ceilings, and displayed minima
+  before invoking the hook. An empty payload or `arguments` object, a higher
+  value than the ceiling, a reduction, a new dimension, a value below a
+  displayed minimum, or no increase returns `400`. The `request.input` hook
+  receives only positive deltas in `permissionDelta.budget` (`tokens` and/or
+  `costNanoUsd`) and can restrict the decision through the existing policy flow.
+  Runtime validates the decision again on delivery. A runtime `400` reopens
+  the wait with `pendingInputs[].lastRejection` under the existing rules.
+  Receipt, audit and queued delivery rules apply. A rejection or an internal
+  `error` delivery resumes the run with the error result under Runtime v2 §4.2.
+  Any subsequent model call remains subject to its preflight budget check.
+- **Console and Studio.** The proposed budget card and optional read-only
+  `runBudget:{limit,charged}` use the same API and are gated on the request's
+  budget capability. See [the display proposal](run-budget.md).
+- **Quota and child requests (D5–D6).** Run exhaustion is an execution
+  outcome. Tenant quota exhaustion keeps its admission-time `429` and
+  `quota_exceeded` child result. A child dispatch that cannot reserve run
+  budget uses the existing `budget_exceeded` child error.
 
 ### New: tenant request quotas (batch D1b)
 
@@ -551,8 +603,7 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
   present it must name an `open` `submission_input` wait of this request:
   unknown target `404 {"error":"pending input not found"}`; non-open
   `409 {"error":"input already resolved"}`; kind mismatch vs the wait kind
-  `400` (mapping: `tool_approval` ↔ `approve`/`reject`; `clarification` ↔
-  `message`).
+  `400` (see target mapping below).
 - `payload`: required strict per-kind shape — `approve`: `{}` or
   `{arguments: object}`; `reject`: `{reason?: string}`; `message`:
   `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
@@ -562,6 +613,12 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
 - `message` without `target` is not a wait resolution: it proxies runtime
   `/input kind:"message"` queue injection (v2 §6). `message` with `target`
   resolves a `clarification` wait.
+
+| Pending kind | Accepted tenant input kinds |
+| --- | --- |
+| `tool_approval` | `approve` / `reject` |
+| `clarification` | `message` |
+| `budget` (proposed, non-normative) | `approve` / `reject` |
 
 Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
 state check. Every tenant input — targeted wait decisions and no-target
