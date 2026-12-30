@@ -423,6 +423,11 @@ policy below.
 `tool_approval` edited the arguments, this is the post-approval object even when it differs
 from the model's initial object.
 
+The control-plane follow-up must apply v2 §11 to `tool_recovery` arguments. Clear the
+mirror when the pending is resolved, expires, or is cancelled, and omit raw arguments
+and payloads from audit records. [Privacy](runtime-protocol-v2.md#L859-L862)
+[Input audit](runtime-protocol-v2.md#L308-L309)
+
 The effective arguments are the values actually executed after any pre-execution approval
 override. In Pi, the `beforeTool` hook in [pending.ts](../runtime/src/pending.ts) can replace
 the arguments, and `commitIntent` in pi-durable persists the validated final object. In
@@ -651,23 +656,26 @@ When there is no original result slot, the started record is an orphan. No orpha
   Suppress its tool body and any replay of the interrupted model turn for this call.
   A replacement call ID cannot use the original invocation's deduplication key.
 
-**Pending decisions still to deliver.** Match registered pending entries to interruptions
-in the restored `RunState` by `(kind, callId)`. Include entries awaiting a decision and
-entries with a durable decision that still awaits SDK application. Exclude already applied
-decisions even if their entries remain in `checkpoint.pending`. Active checkpoint updates
-save a new `runState` and retain the pending entries.
+**Pending decisions still to deliver.** Include every registered pending in the submission,
+of any kind, that awaits resolution or application of a saved decision. This includes
+Vela-managed `tool_recovery` entries awaiting a decision or application of an approval,
+even without an SDK interruption for that pending. Match SDK-backed entries by
+`(kind, callId)` and include SDK interruptions newly registered during restore. Register
+those interruptions before testing for degradation. Exclude already applied decisions
+even if active checkpoint updates retain their entries in `checkpoint.pending`.
 [`persistActiveCheckpoint`](../runtime/src/adapters/openai-agents/adapter.ts#L1158-L1171)
+[Registration during restore](../runtime/src/adapters/openai-agents/adapter.ts#L1997-L2035)
 
-Wait for all matching pending decisions under §4.1, including `/input` after sleep and wake
-(§4.7). Resume the original `RunState` and deliver each decision under §4.2. Approvals use
-their normal execution or result path. Rejection and `error {code:"expired"}` reach the next
-model request as tool errors. Stage a tool error with `code:"interrupted"` for each fail-closed
-orphan in the same resume when the SDK accepts the synthetic input.
+Wait for all unresolved entries in this set under §4.1, including `/input` after sleep and wake
+(§4.7). Resume the original `RunState` and deliver each decision under §4.2 through its SDK
+or Vela handling path. Approvals use their normal execution or result path. Rejection and
+`error {code:"expired"}` reach the next model request as tool errors. Stage a tool error with
+`code:"interrupted"` for each fail-closed orphan in the same resume when the SDK accepts
+the synthetic input.
 
-This mixed checkpoint rule is defensive. Vela uses the SDK's default `toolUseBehavior`.
-The adapter drains the current stream before registering interruptions and waits for all
-decisions before scheduling resume. Normal execution therefore does not produce the mixed
-checkpoint with a live interruption and a started-only orphan.
+The mixed checkpoint case with native SDK interruptions is defensive under the current
+scheduling. Vela uses the SDK's default `toolUseBehavior`. The adapter drains the current
+stream before registering interruptions and waits for all decisions before scheduling resume.
 [Agent configuration](../runtime/src/adapters/openai-agents/adapter.ts#L1039-L1048)
 [Pending registration](../runtime/src/adapters/openai-agents/adapter.ts#L1756-L1825)
 [Resume gate](../runtime/src/adapters/openai-agents/adapter.ts#L2381-L2386)
@@ -708,10 +716,11 @@ expiry and finished the run.
 [Chat Completions converter](https://github.com/openai/openai-agents-js/blob/3f3d0a6880e666a9232229eb7d3efd54d513e417/packages/agents-openai/src/openaiChatCompletionsConverter.ts#L511-L582)
 
 **Degradation with no active pending.** If the pre-resume scan finds any fail-closed
-orphan and no pending entry awaiting a decision or its application, degrade the entire
-submission before dispatch. This takes precedence over `idempotent` orphan reissue and
-recovery of calls with original slots in the same pass. It avoids prompting the model to
-repeat an intent whose effects are unknown. The submission record is `interrupted` in
+orphan and no pending in the set defined above, degrade the entire submission before
+dispatch. A `tr_<callId>` that has yet to be registered in the same scan does not enter
+that set. Degradation takes precedence over creating that pending, `idempotent` orphan
+reissue, and recovery of calls with original slots. It avoids prompting the model to repeat
+an intent whose effects are unknown. The submission record is `interrupted` in
 legacy mode and `unanswered` with pending enabled. Both expose HTTP
 `status:"unanswered"` with the degradation reason. Tool errors carry
 `code:"interrupted"`. Under v2 §4.1, `state:"interrupted"` describes a nonterminal run
@@ -857,20 +866,22 @@ reaches the original slot so the run continues.
 - **OpenAI Agents:** restore a `RunState` with the original slot and saved approval for
   the two-crash case. Test that an `idempotent` orphan is abandoned and model reissue can
   produce a distinct invocation. For each fail-closed policy, inject a constructed mixed
-  checkpoint with a started-only orphan, undecided and decided-but-unapplied SDK
-  interruptions, and an already applied historical decision. Exercise sleep, wake and
-  `/input`, and verify the historical entry does not participate. Assert delivery of
-  approve, reject, expiry, and the synthetic error with zero orphan body executions.
+  checkpoint with a started-only orphan and an already applied historical decision.
+  Exercise SDK interruptions, including one newly registered during restore, and
+  Vela-managed recovery pendings, including an undecided entry and an approval awaiting
+  application. Exercise sleep, wake and `/input`. Verify historical entries do not
+  participate and the pending results and synthetic error reach the model with zero
+  orphan body executions.
   Restart after staging and verify the call still classifies as an orphan and the
   resume does not queue a duplicate pair.
   Inject `addInput` `UserError` to verify ordinary resume delivers the pending decisions.
   A subsequent missing-pair failure must record `error` with its reason. The SDK probe
   covers ordinary resume after `UserError`. Adapter-level checkpoint injection remains
   untested in this design PR. With only historical pending entries, test fail-closed
-  degradation taking precedence over reissue for an `idempotent` orphan or dispatch
-  for a call with an original slot. Cover both modes and check record `interrupted` in
-  legacy mode, `unanswered` with pending enabled, and HTTP `status:"unanswered"` with the
-  reason.
+  degradation taking precedence over a yet-to-be-registered `tr_<callId>`, reissue for an
+  `idempotent` orphan, or dispatch for a call with an original slot. Check record
+  `interrupted` in legacy mode, `unanswered` with pending enabled, and HTTP
+  `status:"unanswered"` with the reason.
 - **LangGraph:** re-enter the tools node from the saved interrupt and decision for the
   two-crash case. Cover entering the saved tools node for all three policies, sync durability
   or the self-contained execution record, and the missing provider call ID path.
@@ -910,11 +921,12 @@ persisted submission identity and are implemented separately.
 3. **Maintainer signed off.** OpenAI Agents registers a recovery pending only for a call
    with its original result slot. It marks `idempotent` orphans `abandoned` and allows model
    reissue. For `retryable` or `requiresManualResolution` orphans, fail closed at the
-   invocation. Pending entries with a matching SDK interruption that await a decision
-   or its application take priority. Wait for those decisions, restore the run, and deliver
-   them even if the SDK rejects the orphan's synthetic `code:"interrupted"` result.
-   Without such pending entries, a fail-closed orphan degrades the submission before
-   dispatching other recovery work.
+   invocation. Pending entries of any kind awaiting resolution or application take
+   priority, including registered `tool_recovery` entries and SDK interruptions registered
+   during restore. Wait for those decisions and deliver them even if the SDK rejects the
+   synthetic `code:"interrupted"` result. With none of these pending entries, a fail-closed
+   orphan degrades the submission before dispatching other recovery work or registering
+   a new `tr_<callId>` in the same scan.
 4. The v2 §4.1 8 KiB `arguments` limit applies unchanged. Oversized arguments produce an
    `arguments_too_large` error and no pending.
 5. With pending disabled, `requiresManualResolution` settles a tool error with
