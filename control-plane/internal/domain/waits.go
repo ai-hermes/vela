@@ -213,7 +213,7 @@ var (
 // mapping for tenant-supplied input kinds.
 func InputKindMatchesWait(waitKind, inputKind string) bool {
 	switch waitKind {
-	case "tool_approval":
+	case "tool_approval", "tool_recovery":
 		return inputKind == "approve" || inputKind == "reject"
 	case "clarification":
 		return inputKind == "message"

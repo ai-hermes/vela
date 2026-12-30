@@ -421,6 +421,8 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 		PendingInputs: []domain.PendingInput{
 			{ID: "pi-a", Kind: "tool_approval", Name: "bash", Summary: "approve bash",
 				Arguments: json.RawMessage(`{"command":"ARG_SECRET_A"}`)},
+			{ID: "tr_r", Kind: "tool_recovery", CallID: "r", Name: "bash", Summary: "recover bash",
+				Arguments: json.RawMessage(`{"command":"ARG_SECRET_R"}`)},
 			{ID: "pi-c", Kind: "clarification", Summary: "which one?",
 				Arguments: json.RawMessage(`{"q":"ARG_SECRET_C"}`)},
 			{ID: "pi-x", Kind: "custom", Name: "form", Summary: "fill form",
@@ -436,8 +438,8 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 		t.Fatalf("observe waits applied=%v err=%v", observed.Applied, err)
 	}
 	waitingRows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID)
-	if len(waitingRows) != 3 {
-		t.Fatalf("waiting deliveries = %d, want 3: %+v", len(waitingRows), waitingRows)
+	if len(waitingRows) != 4 {
+		t.Fatalf("waiting deliveries = %d, want 4: %+v", len(waitingRows), waitingRows)
 	}
 	gotPending := map[string]bool{}
 	for _, row := range waitingRows {
@@ -446,7 +448,7 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 		}
 		rawText := string(row.Payload)
 		for _, forbidden := range []string{
-			"PROMPT_WAIT_SECRET", "ARG_SECRET_A", "ARG_SECRET_C", "ARG_SECRET_X",
+			"PROMPT_WAIT_SECRET", "ARG_SECRET_A", "ARG_SECRET_R", "ARG_SECRET_C", "ARG_SECRET_X",
 			`"arguments"`, `"prompt"`, `"result"`,
 		} {
 			if strings.Contains(rawText, forbidden) {
@@ -460,12 +462,15 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 		if pending["kind"] == "" || pending["deadlineAt"] == "" || pending["name"] == nil || pending["summary"] == nil {
 			t.Fatalf("pendingInput summary incomplete: %v", pending)
 		}
+		if id == "tr_r" && pending["kind"] != "tool_recovery" {
+			t.Fatalf("recovery pending kind = %v", pending["kind"])
+		}
 		requestPayload := payload["request"].(map[string]any)
 		if requestPayload["waiting"] != true || requestPayload["status"] != "admitted" {
 			t.Fatalf("waiting request payload = %v", requestPayload)
 		}
 	}
-	if len(gotPending) != 3 || !gotPending["pi-a"] || !gotPending["pi-c"] || !gotPending["pi-x"] {
+	if len(gotPending) != 4 || !gotPending["pi-a"] || !gotPending["tr_r"] || !gotPending["pi-c"] || !gotPending["pi-x"] {
 		t.Fatalf("waiting pending ids = %v", gotPending)
 	}
 
@@ -474,7 +479,7 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 	if _, err := db.ObserveRequest(ctx, observation); err != nil {
 		t.Fatal(err)
 	}
-	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 3 {
+	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 4 {
 		t.Fatalf("re-observation duplicated waiting deliveries: %d", len(rows))
 	}
 
@@ -499,7 +504,7 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 	if _, err := db.ObserveRequest(ctx, observation); err != nil {
 		t.Fatal(err)
 	}
-	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 3 {
+	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 4 {
 		t.Fatalf("Q12 reopen emitted a duplicate waiting delivery: %d", len(rows))
 	}
 
@@ -516,7 +521,7 @@ func TestCallbackOutboxWritesInTriggerTransactionsAndPayloadSafety(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 3 {
+	if rows := listCallbackDeliveryRows(t, ctx, conn, waitingRequest.ID); len(rows) != 4 {
 		t.Fatalf("policy wait emitted request.waiting: %d", len(rows))
 	}
 	_ = logger

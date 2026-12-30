@@ -868,10 +868,12 @@ reaches the original slot so the run continues.
   produce a distinct invocation. For each fail-closed policy, inject a constructed mixed
   checkpoint with a started-only orphan and an already applied historical decision.
   Exercise SDK interruptions, including one newly registered during restore, and
-  Vela-managed recovery pendings, including an undecided entry and an approval awaiting
-  application. Exercise sleep, wake and `/input`. Verify historical entries do not
-  participate and the pending results and synthetic error reach the model with zero
-  orphan body executions.
+  Vela-managed recovery pendings, including an undecided entry, an approval awaiting
+  application, and a persisted rejection awaiting application. Restore the rejection as a
+  tool error in the original result slot without rerunning the tool or registering a new
+  recovery pending for that call. Exercise sleep, wake and `/input`. Verify historical
+  entries do not participate and the pending results and synthetic error reach the model
+  with zero orphan body executions.
   Restart after staging and verify the call still classifies as an orphan and the
   resume does not queue a duplicate pair.
   Inject `addInput` `UserError` to verify ordinary resume delivers the pending decisions.

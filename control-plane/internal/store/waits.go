@@ -880,7 +880,7 @@ type pendingCallbackWait struct {
 
 func isCallbackWaitKind(kind string) bool {
 	switch kind {
-	case "tool_approval", "clarification", "custom":
+	case "tool_approval", "tool_recovery", "clarification", "custom":
 		return true
 	default:
 		return false

@@ -68,7 +68,7 @@ admin API（`/admin/v1/tenants/:tenantId/callback-endpoints`）：`POST` 创建�
 | --- | --- | --- |
 | `request.completed` | 请求进入 `completed` | `(request_id, event)` |
 | `request.failed` | 请求进入 `failed`（含取消） | `(request_id, event)` |
-| `request.waiting` | 出现一个**可人工处理**的 open wait（`submission_input` 且 pending `kind` ∈ `tool_approval` / `clarification` / `custom`） | `(request_id, event, wait_id)` |
+| `request.waiting` | 出现一个**可人工处理**的 open wait（`submission_input` 且 pending `kind` ∈ `tool_approval` / `tool_recovery` / `clarification` / `custom`） | `(request_id, event, wait_id)` |
 | `callback.test` | admin `/test` | 不入库 |
 
 - `request.waiting` 每个新 wait 一条；同一 wait 因 runtime 拒绝而重开（Q12）不再重复推送。

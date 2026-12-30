@@ -217,6 +217,7 @@ progress 快照与 `GET /submissions/:id` 新增可选 `pendingInputs[]`（中�
 | `kind` | 意图 | 谁来解决 | `/input` 的 `kind` |
 | --- | --- | --- | --- |
 | `tool_approval` | 某个工具调用需人工批准 | 人（经控制面 / Console） | `approve` \| `reject` |
+| `tool_recovery` | 已中断的工具调用可能已产生副作用，需人工决定是否以已保存的参数重试一次 | 人（经控制面 / Console） | `approve` \| `reject` |
 | `clarification` | 模型向用户提问 | 人 | `message` |
 | `subagent_call` | 请求调用另一个 Agent（§4.5） | 控制面 | `result` \| `error` |
 | `event` | 等待一个外部事件（§4.6） | 控制面（事件源 / webhook / 定时） | `result` \| `error` |

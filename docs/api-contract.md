@@ -617,6 +617,7 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
 | Pending kind | Accepted tenant input kinds |
 | --- | --- |
 | `tool_approval` | `approve` / `reject` |
+| `tool_recovery` | `approve` / `reject`. An approval uses `{}` and authorizes one retry with the saved effective arguments. The runtime rejects an `arguments` override with `400`. |
 | `clarification` | `message` |
 | `budget` (proposed, non-normative) | `approve` / `reject` |
 
