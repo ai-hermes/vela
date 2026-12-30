@@ -22,7 +22,7 @@
   剩余条目跨 sleep/wake 持久保留。来源仍开放时，在正常唤醒后从已提交的序号续拉。
   `prepare-sleep` 对运行中 submission 的 `409` 沿用 v2 §4.7。控制面
   绝不为审计唤醒 Actor，遵循现有工具历史的休眠边界。
-  [API 契约 §4](api-contract.md#new-request-tool-history) · [control-plane/internal/api/tools.go:36](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/tools.go#L36-L40)
+  [API 契约 §4](api-contract.md#new-request-tool-history) · [control-plane/internal/api/tools.go:36](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/tools.go#L36-L40)
 - **交付与去重。** 每个已登记的来源按连续序号消费。控制面在同一 PG 事务中追加
   审计（含已知缺口）、记录来源身份并推进进度，提交后才向 runtime 确认。来源键使用控制面保存的
   request ID、绑定 ID、runtime 持久日志 ID 及序号，并由唯一约束去重。
@@ -39,17 +39,22 @@
   建议对所有 stage 告警 `increase(vela_audit_write_failures_total[5m]) > 0`。
   Runtime 无法保存计数时另输出无敏感字段的结构化错误，由运行日志监控告警。
   PG 写入失败时控制面从已提交进度重试，runtime 保留未确认记录。
-- **收尾。** 采集期限从控制面首次确认以下任一情况时起算。控制面已判定 request
-  进入终态，或已确认 Actor 退役 / harvest 永久失败。期限按部署配置计算，
-  暂时的 harvest 失败继续重试。request 仍在等待审批或外部事件等挂起期间，
-  即使超过告警阈值或已开始的采集期限，也只告警、保留来源。下次正常唤醒后
-  继续拉取，包括恢复后新结算的工具。控制面不为审计唤醒 Actor。
-  采集期限耗尽且 request 不再挂起时，若进度仍未到达 `finalSeq`，用 `not_collected`
-  关闭采集，已确认 Actor 退役或永久丢失时用 `source_lost`。
+- **挂起告警。** 控制面从部署环境变量 `CONTROL_AUDIT_COLLECTION_WARN_AFTER`
+  读取正时长阈值，默认 `24h`。开放来源因休眠或暂时不可读而连续无法推进采集的
+  时长达到阈值时告警。Actor 仍可恢复且 request 在等审批或外部事件时，告警和
+  采集期限耗尽均保留来源，等正常唤醒后续拉。控制面不为审计唤醒 Actor。
+- **收尾。** 控制面在 request 进入终态、Actor 确认退役或永久丢失、harvest 确认
+  永久失败三类情况中首次发生任一项时起算采集期限。暂时 harvest 失败继续重试。
+  Actor 退役时立即起算尚未开始的期限，期限耗尽且仍未读完就关闭该退役来源，
+  无需等待 request 解除挂起或进入终态。
+  确认 Actor 退役或永久丢失一律用 `source_lost`。其余来源因 request 终态或
+  harvest 永久失败收尾时用 `not_collected`。
   控制面每个来源只追加一条收尾 `tool.audit_gap` 并告警，保存最后已导入序号
   及已知的缺口边界，与关闭标记原子提交。PG 暂不可用时重试同一收尾操作。
-  关闭后保留已导入前缀，停止拉取该来源。紧急停止随时可执行。确认日志身份变化
-  或不可恢复的 journal 缺口时，分别用 `source_changed` 和 `journal_gap` 收尾。
+  关闭后保留已导入前缀，停止拉取该来源。紧急停止随时可执行。控制面收到日志身份
+  或进度冲突时，按 v2 §12 核对已登记的 `journalId` 和已提交进度。日志身份变化用
+  `source_changed`，身份相同但高水位回退到已提交进度之前等不可恢复缺口用
+  `journal_gap`。
 - **容量缺口。** 拉取使用 `capacity`/`retained` 报压力，并用
   `droppedSinceSeq`/`droppedCount` 报可定位的丢弃区间。同一成功响应既能
   预警，又能定位后续续拉位置。每个区间以 `capacity_exhausted` 写入
@@ -60,7 +65,7 @@
 现有工具历史不能作为独立 journal。其每个会话最多保留 1024 条索引，且
 `safePersist` 捕获错误后会静默丢弃记录。控制面 harvest/suspend 快照另有
 条数和字节上限，也没有持久确认。
-[runtime/src/tool-audit.ts:66](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L66) · [runtime/src/tool-audit.ts:638](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L638-L639)
+[runtime/src/tool-audit.ts:66](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L66) · [runtime/src/tool-audit.ts:638](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L638-L639)
 
 现有 `POST /v1/events` 是租户外部事件等待入口，`progress` SSE 是不可重放快照，
 两条链路继续保留其原有语义。
@@ -68,7 +73,7 @@
 首版只收录 `AUDITED_TOOLS` 中的已注册工具
 （`read`、`write`、`edit`、`bash`、`codemode`、`tool_search` 和仅供
 测试或演示的 `echo`）。MCP 即使出现在现有工具历史中也不进入首版 journal。
-[runtime/src/tool-audit.ts:82](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L82-L90) · [runtime/src/tool-audit.ts:711](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/tool-audit.ts#L711-L712)
+[runtime/src/tool-audit.ts:82](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L82-L90) · [runtime/src/tool-audit.ts:711](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/tool-audit.ts#L711-L712)
 
 | Adapter | `AUDITED_TOOLS` | MCP |
 | --- | --- | --- |
@@ -108,13 +113,15 @@ stdout 审计。建议从部署级默认关闭开始，仅对启用后的操作�
 | 等待决议后，worker 成功排队继续执行 / 继续执行失败并结算 | `allow` | `success` / `failure` |
 | 等待决议后，worker 按拒绝结算（含超时拒绝） | `deny` | `denied` |
 
-[control-plane/internal/api/policy.go:485](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/policy.go#L470-L490) · [control-plane/internal/api/policy.go:501](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/policy.go#L494-L502) · [control-plane/internal/worker/policy.go:79](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/worker/policy.go#L63-L92) · [control-plane/internal/worker/policy.go:119](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/worker/policy.go#L116-L142)
+[control-plane/internal/api/policy.go:485](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L470-L490) · [control-plane/internal/api/policy.go:501](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L494-L502) · [control-plane/internal/worker/policy.go:79](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/worker/policy.go#L63-L92) · [control-plane/internal/worker/policy.go:119](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/worker/policy.go#L116-L142)
 
 `policy.decision.resolve` 记录通过验证的回调结果。首次成功决议记为 `success`
 （HTTP `200`），重复决议记为 `denied`（HTTP `409`，原因 `already_resolved`）。
-两种结果都保留已验证回调的 `decision`。重复决议的租户归属通过已鉴权回调对应的
-wait 记录反查，使用 `wait.TenantID` 决定写入哪条租户链。
-[control-plane/internal/api/policy.go:807](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/policy.go#L806-L842) · [control-plane/internal/api/policy.go:886](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/policy.go#L885-L907)
+通过 hook 签名校验且决议合法后，决议存储失败并返回 HTTP `503` 时记为 `failure`。
+这些结果保留已验证回调的 `decision`。重复和失败决议通过已鉴权回调对应的 wait
+记录反查，以 `wait.TenantID` 归属租户。验签前的不可用分支沿用运行诊断，无法
+确认归属的尝试不写入租户链。
+[control-plane/internal/api/policy.go:807](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L806-L842) · [control-plane/internal/api/policy.go:886](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L885-L907) · [control-plane/internal/api/policy.go:882](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L866-L883) · [control-plane/internal/api/policy.go:798](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/policy.go#L796-L842)
 
 业务状态与审计 outbox 在同一 PG 事务提交，由可重试的消费者追加链。
 无状态变更的 deny 和失败路径先用独立事务保存 outbox，再让结果生效。
@@ -132,7 +139,7 @@ principal（`admin_principal`）、限长且清洗过的 `reason`，以及存在
 的凭据，无法安全保留的内容用固定脱敏值代替。原始工具参数或结果、路径、hook 正文、token、
 API key 明文和错误正文不进入证据。现有 stdout 记录管理员与原因，
 并用 key ID 关联凭据操作。
-[control-plane/internal/api/emergency.go:67](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/emergency.go#L67-L68) · [control-plane/internal/provision/emergency.go:359](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/provision/emergency.go#L353-L359) · [control-plane/internal/api/registry.go:77](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/registry.go#L77)
+[control-plane/internal/api/emergency.go:67](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/emergency.go#L67-L68) · [control-plane/internal/provision/emergency.go:359](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/provision/emergency.go#L353-L359) · [control-plane/internal/api/registry.go:77](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/registry.go#L77)
 
 ## 租户可见字段与分页
 
@@ -157,7 +164,7 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 `aggregate.reset` 仅收录证据含 `forced:true` 的紧急恢复，投影为
 `action:"force_reset"`。普通 reset 也使用同名 stdout 事件，本期审计链和
 租户列表均不收录普通 reset。
-[control-plane/internal/api/openapi.yaml:1806](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/api/openapi.yaml#L1805-L1808) · [control-plane/internal/provision/provision.go:1017](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/control-plane/internal/provision/provision.go#L1017-L1047)
+[control-plane/internal/api/openapi.yaml:1806](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/api/openapi.yaml#L1805-L1808) · [control-plane/internal/provision/provision.go:1017](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/control-plane/internal/provision/provision.go#L1017-L1047)
 
 租户列表省略持久化的管理员 principal、`reason`、`key_id`、诊断标识和
 链校验字段。`callId` 使用 adapter 生成或验证过的标识。若来源由用户数据
@@ -201,12 +208,12 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 跨进程用例使用同一个持久存储重启。OpenAI Agents 使用同一 `VELA_STATE_DIR`
 文件 store，pi-durable 使用同一 PostgreSQL schema。Park 用例复用现有
 `VELA_DURABLE_PENDING=1` 和 `VELA_APPROVAL_TOOLS=bash` fixture。
-[tck/lib/runtime-process.mjs:122](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/tck/lib/runtime-process.mjs#L122-L129) · [tck/test/suspend.test.mjs:77](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/tck/test/suspend.test.mjs#L77-L80)
+[tck/lib/runtime-process.mjs:122](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/tck/lib/runtime-process.mjs#L122-L129) · [tck/test/suspend.test.mjs:77](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/tck/test/suspend.test.mjs#L77-L80)
 
 以下开关供后续实现的本地测试 fixture 使用。Runtime 与现有 `VELA_TEST_HOLD`
 一样从传入的环境变量读取并校验 `VELA_TEST_*`。这些开关不影响 capabilities，
 不属于 §12 wire，部署时禁止设置。
-[runtime/src/adapters/pi-durable/adapter.ts:36](https://github.com/ai-hermes/vela/blob/dc9b74694175c66ea404e8f20c69eef4d9e4cadd/runtime/src/adapters/pi-durable/adapter.ts#L35-L39)
+[runtime/src/adapters/pi-durable/adapter.ts:36](https://github.com/ai-hermes/vela/blob/b170263d6ba362c4ae41e4042db80f07c23d7d60/runtime/src/adapters/pi-durable/adapter.ts#L35-L39)
 
 | 测试开关 | 注入行为 |
 | --- | --- |
@@ -217,14 +224,16 @@ API key 明文和错误正文不进入证据。现有 stdout 记录管理员与�
 | 验证层 | 场景与断言 |
 | --- | --- |
 | Runtime TCK · 分页与确认 | 对同一 submission 触发两次确定性的工具结算，按 `limit=1` 拉取。断言序号连续、同页重读一致、日志 ID 稳定，只含白名单字段，`name`、`endedAt` 和状态到结果的映射符合 §12。未结算的 `pending`、`running`、`sleeping`、`waiting` 不分配序号，暂停结算时 `finalSeq` 为空，持久结算后等于最终序号。确认幂等，越过末尾、错误日志 ID 和跨 submission 确认被拒绝。确认第一条后第二条仍可拉取。 |
-| Runtime TCK · 结算与冲突 | 断言可恢复的 `interrupted` 或 `unavailable` 不分配序号，只有无法恢复的最终结算才写入。分别用错误 `journalId`、超过尾部的序号、早于回收边界的 `after` 请求，验证 §12 对应的三个 `409` 错误体。 |
+| Runtime TCK · 结算与冲突 | 断言可恢复的 `interrupted` 或 `unavailable` 不分配序号，只有无法恢复的最终结算才写入。验证 §12 的三个 `409` 错误体。身份不匹配返回当前 `journalId`，GET 或 ACK 序号超出尾部时返回当前 `journalId` 和 `highWatermark`。 |
 | Runtime TCK · 跨进程休眠 | Mock 先让一个已收录工具结算并读取其日志但暂不确认，再让下一次 `bash` 调用停在审批 park。运行中 `prepare-sleep` 返回 `409`，进入 park 后返回 `200`。对同一持久存储重启进程并 `wake`，从最后已确认的序号续拉，断言未确认的 `journalId`、序号、内容和累计失败计数仍在，再确认并注入审批结果。 |
 | Runtime TCK · 鉴权与兼容 | 无凭据的新增端点请求返回 `401`。本地 fixture 启动 runtime 时不提供控制面地址或凭据，仍能执行工具并拉取日志。v1 tools、SSE、cancel 和外部事件等待的既有用例继续通过。 |
 | 控制面采集集成 | 能力缺席时不请求新端点。对已启动的 Actor 先排空再调用 `prepare-sleep`，忙碌时仍收到 `409`。排空超时后，未确认记录在正常唤醒后可拉取，采集器本身不唤醒 Actor。 |
 | Runtime TCK · 容量与故障 | 上限为一条时读取序号 1 暂不确认，断言 `capacity=retained="1"`。下一次工具照常结算，返回 `droppedSinceSeq="2"`、`droppedCount="1"`。确认至 2 后腾出空间，按 `after=2` 可读序号 3，终态 `finalSeq="3"`。单次注入失败并重试后能读到计数增量。计数刷盘前重启时保留原持久值，未落盘的增量可丢失。 |
-| 控制面收尾集成 | 审批或事件挂起和暂时 harvest 失败都不启动采集期限，暂时失败继续重试。挂起超过告警阈值或已起算的期限时只告警，正常唤醒后读到新结算。分别由 request 终态、Actor 退役和永久 harvest 失败触发期限，耗尽后对未读完且未挂起的来源只追加一次 `not_collected` 或 `source_lost`。备份恢复后，已提交游标落在回收边界前时以 `journal_gap` 收尾。保留已导入前缀，无审计唤醒。容量缺口独立写为 `capacity_exhausted`，带缺口的来源不会标为完整。 |
+| 控制面告警与收尾 | 设置短的 `CONTROL_AUDIT_COLLECTION_WARN_AFTER`。可恢复 Actor 因审批或事件挂起达到阈值时只告警，正常唤醒后仍读到新结算。暂时 harvest 失败继续重试。Actor 未丢失时，request 终态或 harvest 永久失败导致的未收完来源逾期记一次 `not_collected`。仍挂起的 request 遇 Actor 退役当即开始计时，期限到后记一次 `source_lost`。两类收尾均保留已导入前缀，无审计唤醒。 |
+| 控制面序号冲突 | 存储替换后，旧进度超出新 journal 高水位，按新 `journalId` 记 `source_changed`。相同身份回滚到已提交进度之前，或已提交游标在回收边界之前，记 `journal_gap`。两类均保留已导入前缀。容量缺口独立记 `capacity_exhausted`，带缺口的来源不会标为完整。 |
 | 故障注入集成 | 重读、乱序和同存储重启后只将 `writeFailures` 新增的持久差值计入指标。注入 PG 提交失败时进度不上移、无确认且指标递增。中断确认后重试仍只有一条链记录。暂停 outbox 消费者时业务状态与 outbox 仍原子提交，恢复后每个来源事件只追加一次。 |
-| 控制面 API 集成 | 执行租户紧急暂停和实际停止、配额变更、revision 激活及 policy 的 allow、明确 deny、pending、fail-closed 和回调，断言 `decision` 与 `result` 的组合。重复提交已验证的回调，断言重放返回 `409`，`denied` 事件同样归属该 wait 的租户。outbox 排空后本租户在 `items` 读到预期事件及 `occurredAt`，`createdAt` 为追加时间。强制 reset 投影为 `action:"force_reset"`，普通 reset 不出现。另一租户读不到这些行，admin 凭据返回 `401`，全局切换出现在平台链。跨租户和无效游标统一 `400`，保留期限导致的过期分支留待在线移出。关闭后认证成功返回约定的 `503`。翻页间追加新事件，原遍历无重复或跳项。 |
+| 控制面回调集成 | 已验证的回调首次成功返回 `200` 并记 `success`，重复返回 `409` 并记 `denied`，注入决议存储失败且 outbox 可用时返回 `503` 并记 `failure`。三种事件都归属 wait 的租户。验签前的 `503` 不写入租户链。 |
+| 控制面 API 集成 | 执行租户紧急暂停和实际停止、配额变更、revision 激活及 policy 的 allow、明确 deny、pending、fail-closed 和回调，断言 `decision` 与 `result` 的组合。outbox 排空后本租户在 `items` 读到预期事件及 `occurredAt`，`createdAt` 为追加时间。强制 reset 投影为 `action:"force_reset"`，普通 reset 不出现。另一租户读不到这些行，admin 凭据返回 `401`，全局切换出现在平台链。跨租户和无效游标统一 `400`，保留期限导致的过期分支留待在线移出。关闭后认证成功返回约定的 `503`。翻页间追加新事件，原遍历无重复或跳项。 |
 | PG 与离线工具 | 持久化的管理员 principal、清洗后的原因和适用的 key ID 可离线查验，租户投影只给 actor 类别且省略证据标识。注入的凭据、工具输入和 hook 正文均不进入归档或列表。普通运行角色无法 UPDATE、DELETE 或 TRUNCATE，具备 DML 的测试角色也触发更新/删除防护。并发追加同租户链无分叉、跨租户链独立。验证器接受签名清单、在线链头签名及完整链，拒绝伪造签名、数据改写、删行、重排及相对可信链头的截断。 |
 
 Runtime TCK 经 HTTP 验证 Runtime Protocol。租户列表、数据库约束、outbox 和

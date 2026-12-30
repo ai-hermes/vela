@@ -1000,9 +1000,16 @@ v2 已于 2026-12-22 冻结；此后仅允许 additive 变更（规则同 §2）
   Runtime 可回收已确认前缀。
 - 错误体沿用 v1。无凭据或凭据无效返回 `401`。未知 submission
   返回 `404`。无效参数或请求体返回 `400`，临时不可读返回可重试的 `503`。
-  - ACK 的 `journalId` 不匹配时返回 `409 {"error":"tool audit journal mismatch"}`。
+  - ACK 的 `journalId` 不匹配时返回
+    `409 {"error":"tool audit journal mismatch","journalId":"<uuid>"}`，
+    其中 `journalId` 为当前日志身份。
   - `after` 或 `through` 大于 `highWatermark` 时返回
-    `409 {"error":"tool audit sequence exceeds high watermark"}`。
+    `409 {"error":"tool audit sequence exceeds high watermark","journalId":"<uuid>","highWatermark":"<seq>"}`，
+    提供当前日志身份和持久化高水位。
+  - 收到上述身份或序号冲突后，控制面核对已登记的日志身份与已提交进度。
+    若返回的 `journalId` 已变更，以 `source_changed` 收尾。身份相同且响应中的
+    `highWatermark` 小于该来源的已提交进度时，以 `journal_gap` 收尾。
+    两种情况均保留已导入前缀。
   - `after` 小于已回收的最大序号时返回
     `409 {"error":"tool audit cursor was compacted"}`。控制面重读已提交进度，
     若该游标仍落在回收边界之前（例如从备份恢复），以 `journal_gap` 收尾。
