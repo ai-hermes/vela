@@ -665,7 +665,10 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - 超限终态拟复用 `status:"unanswered"`，增加 `reason:"budget_exhausted"`。
   可续批时由 runtime 按 §4.1 登记稳定、持久的 `kind:"budget"`，由控制面按 §4.2
   经 `/input` 投递决策。挂起、休眠、唤醒和收据沿用 §4.1、§4.2 和 §4.7。
-- `reject` 和 `error`（`code:"expired"`）按 §4.2 将错误作为有界中立合成消息写回 run 并继续。
+  `features.runBudget:"fail+pending"` 视同挂起类能力，非终态的 `GET /submissions/:id`
+  必须返回 §4.1 的 `state`。同时声明 `suspend:true` 时，必须支持 §4.7 的挂起态休眠和唤醒。
+- `reject` 和任意合法的 `error` 按 §4.2 将错误作为有界中立合成消息写回 run 并继续。
+  `code:"expired"` 使用固定的过期文本，其余 error code 使用 `Budget approval failed.`。
   合成消息计入调用前输入上界。历史未压缩且输入只增不减时，下一次调用前检查走正常的
   `budget_exhausted` 路径。若 adapter 压缩历史并保留错误消息，调用仍须通过预算检查。
   每个有效额度代次只登记一个预算 pending，批准提高有效额度后开启新代次。

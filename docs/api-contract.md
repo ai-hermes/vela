@@ -263,12 +263,18 @@ This section is non-normative. Runtime v2 §§8–9 are unchanged.
   `POST /v1/requests/:id/input` with, for example,
   `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
   the current run, bounded by its pinned ceilings. `reject` uses the
-  existing reason payload. The `request.input` hook receives a computed
-  delta in `permissionDelta.budget` (`tokens` and/or `costNanoUsd`) and can
-  restrict the decision through the existing policy flow.
-  Receipt, audit and queued delivery rules apply. A rejection or expiration
-  resumes the run with the error result under Runtime v2 §4.2. Any subsequent
-  model call remains subject to its preflight budget check.
+  existing reason payload. For a new budget approval, the control plane
+  validates the wait's current limits, pinned ceilings, and displayed minima
+  before invoking the hook. An empty payload or `arguments` object, a higher
+  value than the ceiling, a reduction, a new dimension, a value below a
+  displayed minimum, or no increase returns `400`. The `request.input` hook
+  receives only positive deltas in `permissionDelta.budget` (`tokens` and/or
+  `costNanoUsd`) and can restrict the decision through the existing policy flow.
+  Runtime validates the decision again on delivery. A runtime `400` reopens
+  the wait with `pendingInputs[].lastRejection` under the existing rules.
+  Receipt, audit and queued delivery rules apply. A rejection or an internal
+  `error` delivery resumes the run with the error result under Runtime v2 §4.2.
+  Any subsequent model call remains subject to its preflight budget check.
 - **Console and Studio.** The proposed budget card and optional read-only
   `runBudget:{limit,charged}` use the same API and are gated on the request's
   budget capability. See [the display proposal](run-budget.md).

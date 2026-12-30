@@ -38,13 +38,13 @@
 ### 2.2 耗尽、审批与超时（D3）
 
 - **`fail`。** 调用前预算不足时按预算耗尽路径收尾，runtime 终态为 `status:"unanswered"` 和 `reason:"budget_exhausted"`。现有 progress 流交付终态，GET 为权威视图。租户请求为 `failed`，`failure.reason:"budget_exhausted"`。仍遵循 §4.1 的其他 pending 解决规则和现有 cancel 语义。
-- **`pending`。** 若当前额度不足、固定上界内仍能批准足以容纳最小调用的额度，登记一个持久的 `kind:"budget"`，复用 §4.1 的 ID 和快照规则。展示参数只含受限维度、当前额度、上界和最小所需额度。没有运行中工具时，GET 与 progress 为 `interrupted`。固定上界也无法容纳最小调用时，走正常预算耗尽路径。
-- **批准。** `approve` 的 `payload.arguments` 接收绝对额度 `maxTokens` 和/或 `maxCostNanoUsd`，覆盖全部阻塞维度。批准不重置已用额度，受首次固定的 revision 上界及祖先预留限制。超上界、减额、新增维度或不足以继续返回 `400`，等待保持打开。有效批准与恢复点一并持久化。
-- **权限。** 沿用同租户的 `/input` 权限和收据规则。预算批准的 `request.input` hook 请求在 `permissionDelta.budget` 中携带控制面计算的额度增量，仅包含获批准后各维度增加的量（`tokens`、`costNanoUsd`）。Hook 的 `allow` 继续原决定，`deny` 或 `pending` 沿用现有策略流程。Hook 无权增加额度或放宽校验。控制面负责校验、审计和投递，续批由租户发起。
-- **拒绝和过期。** 收到 `reject` 或 `error`（`code:"expired"`）后，按 §4.2 把错误作为 pending 的结果写回 run，再恢复执行。各 adapter 用中立合成消息表达该结果，文本固定为 `Budget approval was rejected.` 或 `Budget approval expired.`，上限为 128 UTF-8 字节，不复制审批理由或构造工具调用 ID。合成消息进入模型上下文，连同消息 framing 一起计入下一次调用的输入上界。
-- **恢复后的检查。** 在途预留先结算，拒绝和过期本身均不增加额度。在输入只增不减的路径上，恢复后对同一模型步骤的调用前检查必然以 `budget_exhausted` 结束，mock 不会收到新的请求。只有 adapter 压缩历史后让输入上界加 `minOutputTokens` 实际落入当前预算内，才会继续调用。压缩时保留本次合成错误消息。终止由新的调用前检查触发。
-- **防重复等待。** 每个 submission 持久化有效额度代次，自 0 开始。每个代次最多登记一次预算 pending，拒绝、过期、结算退款、休眠和重启均沿用原代次。只有批准实际提高至少一个有效额度时，才与批准收据原子地递增代次。已登记的代次再次耗尽时走正常预算终止路径。
-- **恢复。** 预算、等待和批准收据随 run 持久化。声明 `suspend:true` 的 adapter 按 §4.7 休眠并唤醒。相同幂等键与载荷重放原 `202`。同键不同载荷或已解决 target 换键返回 `409`，未知 target 返回 `404`，kind 不匹配返回 `400`。
+- **`pending`。** 若当前额度不足、固定上界内仍能批准足以容纳最小调用的额度，登记一个持久的 `kind:"budget"`，复用 §4.1 的 ID 和快照规则。展示参数只含受限维度、当前额度、上界和最小所需额度。`runBudget:"fail+pending"` 视同挂起类能力，非终态 GET 必须返回 `state`。等待中且没有运行中工具时，GET 与 progress 为 `interrupted`。固定上界也无法容纳最小调用时，走正常预算耗尽路径。
+- **批准。** `approve` 的 `payload.arguments` 接收绝对额度 `maxTokens` 和/或 `maxCostNanoUsd`，省略的维度沿用当前额度。控制面沿用收据优先规则，对新批准先按等待快照校验再调用 hook。空 payload `{}` 或空 `arguments`、超过 revision 和祖先预留确定的固定上界、减额、新增维度、低于任一展示的最小所需额度、未提高任何额度均返回 `400`。这些请求不调用 hook，等待保持打开。
+- **权限与最终校验。** 沿用同租户的 `/input` 权限。通过控制面校验后，`request.input` hook 的 `permissionDelta.budget` 只包含实际为正的增量（`tokens`、`costNanoUsd`）。Hook 的 `allow` 继续原决定，`deny` 或 `pending` 沿用现有策略流程。控制面负责审计和投递，续批由租户发起。Runtime 投递时按当时的权威预算与等待状态做最终校验。额度校验失败返回 `400`，控制面按现有规则重新打开等待并设置 `pendingInputs[].lastRejection`。有效批准与恢复点一并持久化，已用额度继续累计。
+- **拒绝和错误。** 收到 `reject` 或任意合法的 `error` 后，按 §4.2 把错误作为 pending 的结果写回 run，再恢复执行。各 adapter 使用中立合成消息：`reject` 为 `Budget approval was rejected.`，`error` 的 `code:"expired"` 为 `Budget approval expired.`，其他 error code 为 `Budget approval failed.`。消息上限为 128 UTF-8 字节，不复制审批理由、错误载荷或构造工具调用 ID。消息进入模型上下文，连同 framing 一起计入下一次调用的输入上界。
+- **恢复后的检查。** 在途预留先结算，拒绝和错误本身均不增加额度。在输入只增不减的路径上，恢复后对同一模型步骤的调用前检查必然以 `budget_exhausted` 结束，模型请求数不增加。只有 adapter 压缩历史后让输入上界加 `minOutputTokens` 实际落入当前预算内，才会继续调用。压缩时保留本次合成错误消息。终止由新的调用前检查触发。
+- **防重复等待。** 每个 submission 持久化有效额度代次，自 0 开始。每个代次最多登记一次预算 pending，拒绝、错误、结算退款、休眠和重启均沿用原代次。只有批准实际提高至少一个有效额度时，才与批准收据原子地递增代次。已登记的代次再次耗尽时走正常预算终止路径。
+- **恢复。** 预算、等待和批准收据随 run 持久化。同时声明 `runBudget:"fail+pending"` 和 `suspend:true` 的 adapter 必须按 §4.7 支持挂起态休眠和唤醒。相同幂等键与载荷重放原 `202`。同键不同载荷或已解决 target 换键返回 `409`，未知 target 返回 `404`，kind 不匹配返回 `400`。
 
 ## 三、模型调用前检查与计价
 
@@ -102,16 +102,18 @@ Runtime TCK 按 `features.runBudget` 选测，使用纯文本路由 fixture 与�
 | 工具循环、边界和截断 | 每次 mock 捕获的输入上界加实际下发的输出上限不超过本轮可用余额。脚本化用量恰好用尽时，完整回答成功，需下一轮时模型调用数不增加且 GET/SSE 终态为 `budget_exhausted`。两种模式下预算裁剪后返回 `length` 均到耗尽终态，无预算 pending。只能提供低于 `minOutputTokens` 的上限时模型调用数为 0。 |
 | 无可靠上界或用量 | fixture 的路由开关声明无法强制计费输出上限，mock 请求数为 0。模拟发送后断连且用量缺失，重启与重试仍按全额预留限制余额。 |
 | 计价与缺价 | 用已知单价、缓存和推理 token 断言成本边界。缺价且有 token 上限时依 token 放行并告警，仅有成本上限时无调用。更新已物化价格后，同一已准入 run 继续使用原版本及 digest。新 admission 找不到匹配快照时返回约定的 `400`，无模型调用。 |
-| 等待、批准与唤醒 | GET 和 SSE 可见同一预算 target，静止时为 `interrupted`。声明 `suspend:true` 的目标休眠并重启后保留 target、代次、余额和累计量。同一 submission 获批提高额度后按新上限续跑，再次耗尽可在新代次登记等待。过高或不足的批准返回 `400` 并保留等待。 |
-| 拒绝、过期与防重复等待 | 在历史未压缩的 fixture 中分别注入 `reject` 和 `expired`。通过 fixture 的 HTTP 测试探针确认错误合成消息已写回，然后断言 mock 请求数不增长、GET/SSE 终态为 `budget_exhausted`，且整个流程只有一个预算 pending。探针仅用于 fixture。对支持历史压缩的 adapter，可选测压缩后预算能够容纳调用的场景，断言下一次 mock 请求中含有该错误消息。 |
+| 等待、批准与唤醒 | `fail+pending` 目标的非终态 GET 都有 `state`。GET 和 SSE 可见同一预算 target，静止时为 `interrupted`。同时声明 `suspend:true` 的目标休眠并重启后保留 target、代次、余额和累计量。上述断言独立于其他挂起类能力。同一 submission 获批提高额度后按新上限续跑，再次耗尽可在新代次登记等待。过高或不足的批准返回 `400` 并保留等待。 |
+| 拒绝、错误与防重复等待 | 在历史未压缩的场景中分别注入 `reject`、`error`（`expired`）和其他合法 `error`。通过标准 HTTP/SSE 和 mock 确认模型请求数不增长、终态为 `budget_exhausted`，且同一代次只观察到一个预算 pending ID。对支持历史压缩的 adapter，可选测压缩后预算足够的场景，断言下一次 mock 请求包含对应的合成错误消息。 |
 | 并行子调用及结算 | 两个并行 `call_agent` 的预留之和不超过父可用额度。父下一轮输入上界与输出上限的和须小于或等于扣除尚未结算预留的余额，也可等结算后再调用。注入成功与失败子树的结算，直接子节点 `usage` 不重复扣减，结算重放不重复退款。 |
 | 收据及指标 | 重放原批准收据，换载荷或对已解决 target 换键返回 `409`，未知 target 返回 `404`，已知 target 的错误 kind 返回 `400`。单次耗尽只计一次。 |
+
+各 adapter 的单元测试验证拒绝、过期和其他错误的合成消息在恢复模型步骤前写回 run，文本在长度限制内并计入输入上界。TypeScript adapter 通过 `runtime/` 的 `npm test` 验证，LangGraph 通过 `sdk/python/` 的 `python3 -m unittest discover -s tests -v` 验证。
 
 控制面集成测试覆盖以下断言：
 
 - 预算 revision 静态不兼容时激活被拒绝。静态通过且合法提交返回 `202`，动态能力缺失时终态为 `failed` / `actor_failed` / `budget_unsupported`，没有向 runtime 派发。
 - 合法下调返回 `202`。提高或增加维度返回 `400`。切换 revision 并改变未显式覆盖的默认维度后，同一覆盖仍重放原请求，改变显式覆盖返回 `409`。省略与 `{}` 互相重放。
-- 同租户凭据可投递 approve/reject。Hook 经 `permissionDelta.budget` 收到额度增量且只能收紧，deny/pending 沿用现有回执，跨租户保持现有鉴权规则。
+- 同租户凭据可投递 approve/reject。空批准、超上界、减额、新增维度、未达到展示最小值或未实际加额均在 hook 前返回 `400`。Hook 经 `permissionDelta.budget` 仅收到正增量，deny/pending 沿用现有回执。Runtime 最终校验返回 `400` 时等待重新打开并更新 `lastRejection`。跨租户保持现有鉴权规则。
 - 父 run 准入后更新单价，控制面派发其后代时仍携带旧版本及 digest，并物化旧快照。若目标缺少该快照且 runtime 返回约定的 `400`，子请求结算为 `failed` / `actor_failed` / `budget_unsupported`。
 - 派发可缩小分配，差额由结算释放。失败、取消和未知用量按约定扣减。预留失败返回 `budget_exceeded`，租户准入失败仍返回 `quota_exceeded`，均不创建子请求。
 - 日配额按各节点自身的实际 token 入账，重复观测幂等。续批和子树退款不改变日配额。
@@ -120,7 +122,7 @@ Runtime TCK 按 `features.runBudget` 选测，使用纯文本路由 fixture 与�
 
 - **已决定 D1 · Revision 配置。** `config.runBudget` 与 `modelParams` 同级。默认 `fail`，成本使用整数 nanoUSD，向上取整。
 - **已决定 D2 · 提交与能力。** 覆盖只下调并参与幂等。激活按 harness 静态检查，派发按实际能力检查，缺能力落 `budget_unsupported` 终态。
-- **已决定 D3 · 续批。** 同租户 `/input` 审批受 hook 与固定上界约束，批准授予绝对额度。拒绝和过期按 §4.2 写回再续跑，后续调用前据当前余额判定。每个有效额度代次最多登记一个预算 pending。
+- **已决定 D3 · 续批。** 同租户 `/input` 审批受 hook 与固定上界约束，批准授予绝对额度。拒绝和任意 `error` 按 §4.2 写回再续跑，后续调用前据当前余额判定。每个有效额度代次最多登记一个预算 pending。
 - **已决定 D4 · 调用前检查。** 保守字节上界、`minOutputTokens` 和持久预留；预算裁剪导致截断以耗尽收尾，未知用量按预留全额扣减。
 - **已决定 D5 · 计价。** 整树固定同一单价快照，缺价按 token 上限降级并告警，无 token 上限则拒绝。
 - **已决定 D6 · 子树计账。** 按确定性规则逐层预留并结算，用量无法确认的子树按全额预留扣减。
