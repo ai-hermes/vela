@@ -231,6 +231,38 @@ to `(tenantId, agentId, requestId)`: the same normalized prompt **and the same
 `aggregateId`** returns the existing request with `created:false`; a different
 prompt or `aggregateId` returns `409`.
 
+### Proposed: per-run budget (GH #186)
+
+This is an additive proposal under review. Decision IDs refer to
+[the run budget design](run-budget.md), which also defines the TCK assertions.
+
+- **Revision and submit (D1–D2).** An admin config revision may set
+  `config.modelParams.runBudget`. A tenant may submit an optional
+  `runBudget` with only `maxTokens` and/or `maxCostUsd` to lower configured
+  limits. For example, a revision with `maxTokens:1000` accepts
+  `{"prompt":"Summarize","runBudget":{"maxTokens":600}}`. An invalid value,
+  unknown key, or attempt to add or raise a dimension returns `400`. The
+  first admission pins the effective budget. The same natural key and
+  normalized override replay the original request even after a revision
+  change. A different override on that key returns `409`.
+- **Exhaustion (D3–D4).** In `fail` mode the existing terminal request status
+  is `failed` with
+  `failure:{"kind":"unanswered","reason":"budget_exhausted"}`. In `pending`
+  mode an eligible budget wait uses `status:"admitted"`, `waiting:true` and
+  `pendingInputs[].kind:"budget"` in GET detail and SSE `request` frames.
+  Resolving the wait resumes the same request.
+- **Renewal (D3).** A tenant caller authorized by the Agent's budget approval
+  policy may send `approve` to that wait via the existing
+  `POST /v1/requests/:id/input` with, for example,
+  `payload:{"arguments":{"maxTokens":900}}`. These are absolute limits on
+  the current run, bounded by its pinned ceilings. `reject` uses the
+  existing reason payload. Existing receipt, audit and queued delivery
+  rules apply to both. See the design for permissions and timeout.
+- **Quota and child requests (D5–D6).** Run exhaustion is an execution
+  outcome. Tenant quota exhaustion keeps its admission-time `429` and
+  `quota_exceeded` child result. A child dispatch that cannot reserve run
+  budget uses the existing `budget_exceeded` child error.
+
 ### New: tenant request quotas (batch D1b)
 
 Before creating a new request on either the shared or dedicated path, the

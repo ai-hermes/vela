@@ -651,6 +651,22 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   并返回这份规范化字节，任何一方可对返回的配置原样复算 digest（决策 O）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
+### 7.4 单次 run 预算（#186 增量提案，待评审）
+
+[设计文档](run-budget.md)给出了候选 wire 形状、待决定项和 §10.3 的拟增用例。
+以下扩展以预算能力协商并显式启用为前提。
+
+- `features.runBudget` 拟用 `false` | `"fail"` | `"fail+pending"`。
+  `POST /submissions` 拟新增可选 `runBudget`，只传当前 submission 的有效额度与上界。
+  revision 与单价表仍由控制面物化，§7.3 的 `config` 仍只携带引用。
+- 超限终态拟复用 `status:"unanswered"`，增加 `reason:"budget_exhausted"`。
+  可续批时由 runtime 按 §4.1 登记稳定、持久的 `kind:"budget"`，由控制面按 §4.2
+  经 `/input` 投递决策。挂起、休眠、唤醒和收据沿用 §4.1、§4.2 和 §4.7。
+- 子调用拟在 `subagent_call` pending 和对应的 `result` / `error` payload 增加可选预留与结算元数据，
+  在子 submission 的终态 GET 增加可选的自身预算扣减。控制面先派发并结算子树，再向父 submission
+  投递结果。§7.1 的 `usage[]` 继续只报告本 submission 用量。
+  Runtime 只做本地检查、登记意图和消费控制面注回的数据。
+
 ## 8. 能力矩阵 v2（建议取值与降级）
 
 | 能力 | pi-durable 建议 | OpenAI Agents 建议 | LangGraph（Python）实测 | 缺失时降级 |
