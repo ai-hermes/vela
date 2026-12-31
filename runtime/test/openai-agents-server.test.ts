@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { BusyError, UnsupportedError, createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { createOpenAIHarnessServer } from "../src/adapters/openai-agents/server.js";
+import { FileSessionStore, FileWorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import type { OpenAIHarnessAdapter } from "../src/adapters/openai-agents/types.js";
 import { currentToolContext, type ToolContext } from "../src/tool-context.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
@@ -65,7 +66,7 @@ test("server exposes the protocol endpoints end to end", async () => {
     const agentId = "ABCD0000-0000-4000-8000-000000000001";
     const submit = await jsonFetch(`${base}/submissions`, {
       method: "POST",
-      body: JSON.stringify({ requestId: "http-1", prompt: "echo", tenantId, agentId }),
+      body: JSON.stringify({ requestId: "http-1", prompt: "echo", tenantId, agentId, runBudget: null }),
     });
     assert.equal(submit.status, 202);
     const submissionId = (submit.body as { submissionId: number }).submissionId;
@@ -82,6 +83,7 @@ test("server exposes the protocol endpoints end to end", async () => {
     const status = await jsonFetch(`${base}/submissions/${submissionId}`);
     assert.equal(status.status, 200);
     assert.equal((status.body as { status: string }).status, "done");
+    assert.equal(await adapter.pricingTable(submissionId), undefined);
     assert.equal(Object.hasOwn(status.body as object, "tenantId"), false);
     assert.equal(Object.hasOwn(status.body as object, "agentId"), false);
 
@@ -126,6 +128,118 @@ test("server exposes the protocol endpoints end to end", async () => {
     await rm(workspaceRoot, { recursive: true, force: true });
     await rm(stateRoot, { recursive: true, force: true });
   }
+});
+
+test("pricing admission validates before writes and retains the exact snapshot across restart", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-pricing-"));
+  const mock = await createMockModelServer(() => ({ text: "priced" }));
+  const configDir = join(root, "config");
+  const stateRoot = join(root, "state");
+  const workspaceRoot = join(root, "workspace");
+  const options = {
+    baseURL: mock.url,
+    apiKey: "k",
+    model: "m",
+    api: "chat_completions" as const,
+    workspaceRoot,
+    stateRoot,
+    env: { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir },
+  };
+  let adapter = createOpenAIHarnessAdapter(options);
+  let app = createOpenAIHarnessServer({ adapter, token: TOKEN });
+  t.after(async () => {
+    await app.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  let { port } = await app.listen(0, "127.0.0.1");
+  const url = () => `http://127.0.0.1:${port}`;
+  const submit = (requestId: string, runBudget?: unknown, aggregateId = "default") =>
+    jsonFetch(`${url()}/submissions`, {
+      method: "POST",
+      body: JSON.stringify({ requestId, prompt: "echo", aggregateId, runBudget }),
+    });
+
+  // JCS orders "10" before "2"; JSON.stringify would reorder these keys.
+  const bytes = Buffer.from('{"providers":{"p":{'
+    + '"10":{"inputNanoUsdPerMillion":1,"outputNanoUsdPerMillion":2},'
+    + '"2":{"inputNanoUsdPerMillion":3,"outputNanoUsdPerMillion":4}}},"schemaVersion":1}');
+  const digestFor = (data: string | Buffer) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
+  const pricing = { version: "v1", digest: digestFor(bytes) };
+  const snapshotPath = ({ version, digest }: typeof pricing) =>
+    join(configDir, "pricing", version, `sha256-${digest.slice(7)}`, "table.json");
+  const mount = async (ref: typeof pricing, data: string | Buffer) => {
+    const path = snapshotPath(ref);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, data);
+  };
+  await mount(pricing, bytes);
+  const missingFile = { ...pricing, version: "missing-file" };
+  await mkdir(dirname(snapshotPath(missingFile)), { recursive: true });
+  const mismatch = { ...pricing, version: "mismatch" };
+  await mount(mismatch, '{"providers":{},"schemaVersion":1}');
+  const invalidBytes = '{"providers":{},"schemaVersion":2}';
+  const invalidTable = { ...pricing, digest: digestFor(invalidBytes) };
+  await mount(invalidTable, invalidBytes);
+
+  assert.equal((await fetch(`${url()}/readyz`)).status, 200);
+  const index = new FileWorkspaceStore(join(stateRoot, "openai-agents"));
+  const originalMapping = await readFile(index.conversationsFile);
+  const entriesBefore = (await readdir(root, { recursive: true })).sort();
+  const rejected = { status: 400, body: { error: "budget pricing snapshot unavailable" } };
+  for (const [requestId, budget, aggregateId] of [
+    ["missing-version", { pricing: { ...pricing, version: "absent" } }, "new-aggregate"],
+    ["missing-file", { pricing: missingFile }, "default"],
+    ["digest-mismatch", { pricing: mismatch }, "default"],
+    ["invalid-table", { pricing: invalidTable }, "default"],
+    ["invalid-budget", null, "default"],
+    ["missing-pricing", {}, "default"],
+    ["invalid-ref", { pricing: { ...pricing, digest: "invalid" } }, "default"],
+  ] as const) {
+    assert.deepEqual(await submit(requestId, budget, aggregateId), rejected, requestId);
+    assert.deepEqual((await readdir(root, { recursive: true })).sort(), entriesBefore, requestId);
+    assert.deepEqual(await readFile(index.conversationsFile), originalMapping, requestId);
+    assert.deepEqual(await index.listSubmissionRefs(), [], requestId);
+  }
+  assert.equal(mock.calls.length, 0);
+
+  const accepted = { status: 202, body: { requestId: "priced", submissionId: 1 } };
+  assert.deepEqual(await Promise.all([
+    submit("priced", { pricing }),
+    submit("priced", { pricing }),
+  ]), [accepted, accepted]);
+  const assertStoredSnapshot = async () => {
+    const store = new FileSessionStore(workspaceRoot, stateRoot, "default");
+    const [record, ...others] = await store.readSubmissions();
+    assert.deepEqual(others, []);
+    assert.deepEqual(record?.pricingSnapshot, { ...pricing, bytesBase64: bytes.toString("base64") });
+    assert.deepEqual(await adapter.pricingTable(1), JSON.parse(bytes.toString("utf8")));
+    const status = await jsonFetch(`${url()}/submissions/1`);
+    assert.equal(status.status, 200);
+    assert.equal(Object.hasOwn(status.body as object, "pricingSnapshot"), false);
+  };
+  await assertStoredSnapshot();
+  await mock.waitForCalls(1);
+  await app.close();
+
+  await rm(snapshotPath(pricing));
+  adapter = createOpenAIHarnessAdapter(options);
+  app = createOpenAIHarnessServer({ adapter, token: TOKEN });
+  ({ port } = await app.listen(0, "127.0.0.1"));
+  assert.deepEqual(await submit("priced", { pricing }), accepted);
+  assert.deepEqual(await submit("priced", null), accepted);
+  assert.deepEqual(await submit("fresh", { pricing }), rejected);
+  await assertStoredSnapshot();
+  assert.equal(mock.calls.length, 1);
+
+  assert.deepEqual(await submit("unbudgeted"), {
+    status: 202,
+    body: { requestId: "unbudgeted", submissionId: 2 },
+  });
+  assert.equal(await adapter.pricingTable(2), undefined);
+  assert.equal(await adapter.pricingTable(3), undefined);
+  const caps = await jsonFetch(`${url()}/capabilities`);
+  assert.equal(Object.hasOwn((caps.body as { features: object }).features, "runBudget"), false);
 });
 
 test("server maps BusyError to 409 and UnsupportedError to 501", async () => {

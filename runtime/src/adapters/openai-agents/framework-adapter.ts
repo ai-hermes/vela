@@ -216,6 +216,7 @@ export function createOpenAIHarnessAdapter(
           input.aggregateId,
           input.config,
           { tenantId: input.tenantId, agentId: input.agentId },
+          input.runBudget,
         );
         return { submissionId: result.submissionId, status: "placed" };
       } catch (error) {

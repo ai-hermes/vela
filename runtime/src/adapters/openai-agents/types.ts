@@ -32,6 +32,7 @@ import type {
   ToolCallPage,
   ToolCallStatus,
 } from "../../protocol.js";
+import type { PricingRef, PricingTable } from "../../run-budget-pricing.js";
 import type { PersistenceError, StorageBackend } from "./storage.js";
 
 /** The harness label this adapter reports on `/capabilities`. */
@@ -158,6 +159,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   error: string | null;
   usage?: RunUsage[];
   config?: ConfigRef;
+  pricingSnapshot?: PricingRef & { bytesBase64: string };
   model: string;
   api: OpenAIAdapterApi;
   createdAt: number;
@@ -165,7 +167,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity> & {
+export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity | "pricingSnapshot"> & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
@@ -226,7 +228,10 @@ export interface OpenAIHarnessAdapter {
     aggregateId?: string,
     config?: ConfigRef,
     identity?: SubmissionIdentityFields,
+    runBudget?: unknown,
   ): Promise<SubmitResult>;
+  /** Pricing persisted at admission. Older and unbudgeted submissions have no snapshot. */
+  pricingTable(submissionId: number): Promise<PricingTable | undefined>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   input(submissionId: number, request: InputRequest): Promise<{ inputId: string }>;
   status(submissionId: number): Promise<SubmissionStatus>;

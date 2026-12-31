@@ -57,7 +57,7 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
   const adapter = createOpenAIHarnessAdapter({
     harnessId: "wire-harness",
-    env: mockEnv(mock.url, workspaceRoot, stateRoot),
+    env: { ...mockEnv(mock.url, workspaceRoot, stateRoot), VELA_RUN_BUDGET_PRICING: "1" },
     workspaceRoot,
   });
   try {
@@ -68,11 +68,17 @@ test("framework shim wires open/ready/submit/status/progress/toolCalls end to en
     await adapter.ready();
     assert.equal(adapter.health().state, "ready");
 
-    const submitted = await adapter.submit({
+    const input = {
       requestId: "wire-1",
       aggregateId: "default",
       prompt: "please echo wired",
+    };
+    await assert.rejects(() => adapter.submit({ ...input, runBudget: null }), {
+      name: "HttpError",
+      status: 400,
+      message: "budget pricing snapshot unavailable",
     });
+    const submitted = await adapter.submit(input);
     assert.equal(submitted.status, "placed");
     assert.equal(typeof submitted.submissionId, "number");
 
