@@ -10,8 +10,9 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after, type TestContext } from "node:test";
 import { Pool } from "pg";
-import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
+import { fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { applyRuntimeMigrations } from "../src/migrate.js";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
@@ -33,7 +34,7 @@ async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000):
 }
 
 before(async () => {
-  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+  await applyRuntimeMigrations(fromPgPool(db), schema);
 });
 after(async () => {
   for (const child of children) await terminate(child, "SIGKILL");

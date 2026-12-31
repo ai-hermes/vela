@@ -6,9 +6,10 @@ import { test, before, after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import {
-  applyPgMigrations, createPgSchema, fromPgPool,
+  fromPgPool,
 } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { applyRuntimeMigrations } from "../src/migrate.js";
 import { CAPABILITIES_FEATURES } from "../src/protocol.js";
 
 // Hardcoded isolated Compose endpoint, exactly like the main runtime suite.
@@ -24,7 +25,7 @@ const MODEL_ENV = [
 ];
 
 before(async () => {
-  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+  await applyRuntimeMigrations(fromPgPool(db), schema);
 });
 after(async () => {
   for (const child of children) await terminate(child, "SIGKILL");

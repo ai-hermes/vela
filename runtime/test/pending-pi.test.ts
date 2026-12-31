@@ -8,8 +8,9 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after } from "node:test";
 import { Pool } from "pg";
-import { applyPgMigrations, createPgSchema, fromPgPool } from "pi-durable-pg";
+import { fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { applyRuntimeMigrations } from "../src/migrate.js";
 import {
   acceptsInputKind,
   DEFAULT_MESSAGE_MODE,
@@ -28,7 +29,7 @@ const children = new Set<ChildProcess>();
 const mocks: MockModelServer[] = [];
 
 before(async () => {
-  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+  await applyRuntimeMigrations(fromPgPool(db), schema);
 });
 after(async () => {
   for (const child of children) await terminate(child, "SIGKILL");
@@ -281,7 +282,8 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     { toolCalls: [{ id: "b4", name: "bash", arguments: { command: "printf expired > expired.txt" } }] },
     { text: "expired-final" },
   ]);
-  const actor = await launch(`approval-${randomUUID().slice(0, 8)}`, mock.url, {
+  const harnessId = `approval-${randomUUID().slice(0, 8)}`;
+  const actor = await launch(harnessId, mock.url, {
     VELA_APPROVAL_TOOLS: " bash ",
   });
   try {
@@ -394,6 +396,12 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     const fourthDone = await actor.waitDone(fourth.submissionId);
     assert.equal(existsSync(conversationFile(fourthDone, actor.workspace, "expired.txt")), false);
     assert.match(allText(mock.calls.at(-1)?.body.messages), /approval error \(expired\): deadline passed/);
+    const executions = await db.query(`SELECT call_id, policy, arguments->>'command' AS command
+      FROM "${schema}".tool_executions WHERE harness_id = $1 ORDER BY call_id`, [harnessId]);
+    assert.deepEqual(executions.rows, [
+      { call_id: "b1", policy: "requiresManualResolution", command: "printf approved > approved.txt" },
+      { call_id: "b2", policy: "requiresManualResolution", command: "printf modified > modified.txt" },
+    ]);
   } finally {
     await actor.stop();
   }

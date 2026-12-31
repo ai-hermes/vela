@@ -9,7 +9,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createModels, type MutableModels } from "@earendil-works/pi-ai/models";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { createPostgresStoragePool, type PostgresStoragePool } from "pi-durable-pg";
+import { createNodePgDriver, createPgSchema, createStoragePoolFromDriver, type PostgresStoragePool } from "pi-durable-pg";
 import type { PoolConfig } from "pg";
 import { workspaceRoot } from "./config.js";
 import { sanitizedShellEnv } from "./safe-env.js";
@@ -71,6 +71,8 @@ import {
 } from "./artifact-publish.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
+import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
+import { assertRuntimeMigrations } from "./migrate.js";
 import type { ToolRuntimeIdentity } from "./tool-context.js";
 import {
   boundDiagnostics,
@@ -709,6 +711,7 @@ function normalizeInputRequest(request: InputRequest): InputRequest {
 
 export class AgentRuntime {
   private pool?: PostgresStoragePool;
+  private toolExecutions?: PiToolExecutions;
   private harness?: Harness;
   private state: "closed" | "opening" | "ready" | "quiescing" | "sleeping" | "failed" = "closed";
   private tail: Promise<unknown> = Promise.resolve();
@@ -765,6 +768,10 @@ export class AgentRuntime {
     const toolScope = {
       ...this.options.toolIdentity,
       resolveAggregate: (conversationId: number) => this.findAggregate(conversationId),
+      executions: () => {
+        if (!this.toolExecutions) throw new Error("Pi tool execution storage is closed");
+        return this.toolExecutions;
+      },
     };
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
@@ -805,14 +812,18 @@ export class AgentRuntime {
       if (this.harness || this.pool) await this.dispose();
       this.state = "opening";
       try {
-        this.pool = await createPostgresStoragePool(this.options.connection, {
+        const driver = await createNodePgDriver(this.options.connection);
+        this.pool = createStoragePoolFromDriver(driver, {
           schema: this.options.schema,
           autoMigrate: false,
           leaseDurationMs: this.options.leaseDurationMs ?? 30000,
           ownerId: `runtime-${process.pid}`,
           lockTimeoutMs: 0,
         });
+        const schema = createPgSchema({ schema: this.options.schema });
+        await assertRuntimeMigrations(driver, schema);
         const storage = await this.pool.open(this.options.harnessId);
+        this.toolExecutions = new PiToolExecutions(driver, schema, storage);
         this.epoch = storage.fencingToken;
         const selection = selectedModel();
         this.selection = selection;
@@ -1573,6 +1584,7 @@ export class AgentRuntime {
     this.pool = undefined;
     try { await h?.close(ctx); }
     finally {
+      this.toolExecutions = undefined;
       try { await p?.close(); }
       // Best-effort: kill child processes the per-conversation environments still run. A failure
       // here must never block or fail closing the runtime.

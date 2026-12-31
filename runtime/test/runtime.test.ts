@@ -10,15 +10,18 @@ import { test, before, after } from "node:test";
 import { Pool } from "pg";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
-  LiveDoc, ROOT_CONVERSATION_ID, type ConversationId,
+  defineTool, LiveDoc, ROOT_CONVERSATION_ID, type ConversationId, type TaskId, type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import {
   applyPgMigrations, createPgSchema, fromPgPool, createPostgresStoragePool,
   PostgresStorageLeaseLostError, PostgresStorageLocked,
 } from "pi-durable-pg";
+import { obj } from "@earendil-works/pi-schema";
 import { LOCAL_DATABASE } from "../src/config.js";
+import { applyRuntimeMigrations } from "../src/migrate.js";
 import { AgentRuntime } from "../src/runtime.js";
 import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapter.js";
+import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durable/tool-executions.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -252,7 +255,7 @@ async function eventually<T>(fn: () => Promise<T | undefined>, timeout = 15000):
 }
 
 before(async () => {
-  await applyPgMigrations(fromPgPool(db), createPgSchema({ schema }));
+  await applyRuntimeMigrations(fromPgPool(db), schema);
 });
 after(async () => {
   for (const child of children) await terminate(child, "SIGKILL");
@@ -355,6 +358,123 @@ function answer(record: any) {
     .filter((item: any) => item.type === "text").map((item: any) => item.text).join("");
 }
 
+test("Pi runtime refuses a version 1 schema and opens after migration 002", async () => {
+  const upgrade = createPgSchema({ schema: `${schema}_upgrade` });
+  const driver = fromPgPool(db);
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE },
+    schema: upgrade.schemaName, harnessId: "migration-check" });
+  try {
+    await applyPgMigrations(driver, upgrade);
+    await db.query(`INSERT INTO ${upgrade.tables.durableMetadata} (harness_id, next_id, next_seq) VALUES ('existing', 7, 9)`);
+    await assert.rejects(runtime.open(), /migration 002.*npm run migrate/);
+    assert.equal(runtime.health().state, "failed");
+    await Promise.all([1, 2].map(() => applyRuntimeMigrations(driver, upgrade.schemaName)));
+    const versions = await db.query(`SELECT version FROM ${upgrade.tables.durableSchema} ORDER BY version`);
+    assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }]);
+    const metadata = await db.query(`SELECT next_id, next_seq FROM ${upgrade.tables.durableMetadata} WHERE harness_id = 'existing'`);
+    assert.deepEqual(metadata.rows, [{ next_id: "7", next_seq: "9" }]);
+    await db.query(`SELECT task_id FROM ${toolExecutionsTable(upgrade)}`);
+    assert.equal((await runtime.open()).state, "ready");
+  } finally {
+    await runtime.close();
+    await db.query(`DROP SCHEMA IF EXISTS ${upgrade.quotedSchema} CASCADE`);
+  }
+});
+
+test("Pi execution records expose started state in the body and settle before return or throw", async () => {
+  const driver = fromPgPool(db);
+  const pgSchema = createPgSchema({ schema });
+  await db.query(`ALTER TABLE ${toolExecutionsTable(pgSchema)} ADD CHECK (
+    harness_id <> 'record-order' OR task_id <> 4 OR settled_at IS NULL)`);
+  const pool = await createPostgresStoragePool(db, { schema, autoMigrate: false });
+  const storage = await pool.open("record-order");
+  const executions = new PiToolExecutions(driver, pgSchema, storage);
+  try {
+    for (const scenario of [
+      { taskId: 2, shouldThrow: false, failsSettle: false },
+      { taskId: 3, shouldThrow: true, failsSettle: false },
+      { taskId: 4, shouldThrow: true, failsSettle: true },
+    ]) {
+      const { taskId, shouldThrow, failsSettle } = scenario;
+      const api: Pick<ToolExecutionApi, "conversationId" | "taskId" | "callId" | "retainedOutput" | "diagnostic" | "details"> = {
+        conversationId: ROOT_CONVERSATION_ID,
+        taskId: taskId as TaskId,
+        callId: "call-1",
+        retainedOutput: () => ({ text: "streamed", truncated: false }),
+        diagnostic() {},
+        async details() {},
+      };
+      const failure = new Error("tool threw");
+      const diagnostic = { severity: "info", message: "tool report" } as const;
+      const result = { details: { status: "done" } };
+      const tool = defineTool({
+        name: "custom",
+        description: "Test tool",
+        parameters: obj({}),
+        async execute(_args, call, context) {
+          const started = await executions.read(api);
+          assert.ok(started);
+          assert.equal(started.policy, "requiresManualResolution");
+          assert.equal(started.recovery_attempts, 0);
+          assert.equal(started.idempotency_key, null);
+          assert.equal(started.settled_at, null);
+          assert.equal(started.outcome, null);
+          call.diagnostic(diagnostic);
+          await call.details({ status: "running" }, context);
+          if (shouldThrow) throw failure;
+          return result;
+        },
+      });
+      const running = executions.execute(tool, {}, api as ToolExecutionApi, ctx);
+      if (shouldThrow) await assert.rejects(running, (error) => error === failure);
+      else assert.equal(await running, result);
+      const settled = await executions.read(api);
+      if (failsSettle) {
+        assert.equal(settled?.settled_at, null);
+        assert.equal(settled?.outcome, null);
+        continue;
+      }
+      assert.ok(settled?.settled_at);
+      assert.deepEqual(settled.outcome, {
+        ...(shouldThrow ? { kind: "threw", message: failure.message } : { kind: "returned", result }),
+        retainedOutput: { text: "streamed", truncated: false },
+        details: { status: "running" },
+        diagnostics: [diagnostic],
+      });
+    }
+  } finally {
+    try { await storage.close(ctx); }
+    finally { await pool.close(); }
+  }
+});
+
+test("a failed started-record commit prevents Pi from entering the tool body", { timeout: 30000 }, async () => {
+  const table = toolExecutionsTable(createPgSchema({ schema }));
+  await db.query(`ALTER TABLE ${table} ADD CHECK (harness_id <> 'started-write-failure')`);
+  const actor = await launch("started-write-failure");
+  try {
+    const run = await actor.api("/submissions", { requestId: "write-failure", prompt: "hello" }, 202);
+    await done(actor, run.submissionId);
+    assert.ok(!actor.events.some((event) => event.event === "tool-started"));
+    const history = await actor.api(`/submissions/${run.submissionId}/tools`);
+    assert.equal(history.tools[0].isError, true);
+    const records = await db.query(`SELECT task_id FROM ${table} WHERE harness_id = 'started-write-failure'`);
+    assert.deepEqual(records.rows, []);
+  } finally { await actor.stop(); }
+});
+
+test("Pi receives the original tool output when the settled write fails", { timeout: 30000 }, async () => {
+  const table = toolExecutionsTable(createPgSchema({ schema }));
+  await db.query(`ALTER TABLE ${table} ADD CHECK (harness_id <> 'settled-write-failure' OR settled_at IS NULL)`);
+  const actor = await launch("settled-write-failure");
+  try {
+    const run = await actor.api("/submissions", { requestId: "settled-write-failure", prompt: "hello" }, 202);
+    assert.equal(answer(await done(actor, run.submissionId)), "length=5");
+    const records = await db.query(`SELECT settled_at, outcome FROM ${table} WHERE harness_id = 'settled-write-failure'`);
+    assert.deepEqual(records.rows, [{ settled_at: null, outcome: null }]);
+  } finally { await actor.stop(); }
+});
+
 test("HTTP guards, concurrent duplicate admission, isolation, sleep/reopen preserves history", { timeout: 30000 }, async () => {
   const a = await launch("actor-a");
   const b = await launch("actor-b");
@@ -393,9 +513,24 @@ for (const phase of ["model", "tool"]) {
   test(`SIGKILL during ${phase}: new process resumes without resubmit; request ID survives`, { timeout: 30000 }, async () => {
     const harnessId = `crash-${phase}`;
     const request = { requestId: "crash-request", prompt: "restart", aggregateId: "team-crash" };
+    const table = toolExecutionsTable(createPgSchema({ schema }));
+    const records = () => db.query(`SELECT task_id, arguments, call_id, idempotency_key, started_at, settled_at, outcome
+      FROM ${table} WHERE harness_id = $1`, [harnessId]);
     const a = await launch(harnessId, phase);
     const submitted = await a.api("/submissions", request, 202);
     const before = await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
+    const beforeCrash = await records();
+    if (phase === "tool") {
+      assert.equal(beforeCrash.rowCount, 1);
+      const started = beforeCrash.rows[0];
+      assert.equal(started.call_id, before.callId);
+      assert.equal(started.idempotency_key, before.idempotencyKey);
+      assert.deepEqual(started.arguments, { text: "restart" });
+      assert.equal(started.settled_at, null);
+      assert.equal(started.outcome, null);
+    } else {
+      assert.equal(beforeCrash.rowCount, 0);
+    }
     await a.api("/prepare-sleep", {}, 409);
     await terminate(a.child, "SIGKILL");
     await eventually(async () => {
@@ -419,9 +554,17 @@ for (const phase of ["model", "tool"]) {
       assert.equal(after.idempotencyKey, expected);
       const history = await b.api(`/submissions/${submitted.submissionId}/tools`);
       assert.equal(history.tools[0].callId, after.callId);
+      const afterCrash = await records();
+      assert.equal(afterCrash.rowCount, 1);
+      const settled = afterCrash.rows[0];
+      assert.equal(settled.idempotency_key, expected);
+      assert.ok(settled.settled_at instanceof Date);
+      assert.deepEqual(settled.outcome.result.output, [{ type: "text", text: "length=7" }]);
       if (phase === "tool") {
         assert.equal(after.callId, before.callId);
         assert.equal(after.idempotencyKey, before.idempotencyKey);
+        assert.equal(settled.task_id, beforeCrash.rows[0].task_id);
+        assert.deepEqual(settled.started_at, beforeCrash.rows[0].started_at);
       }
     } finally { await b.stop(); }
   });
