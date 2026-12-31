@@ -6,8 +6,8 @@ import {
   argumentsEditorText,
   boundedJsonText,
   buildClarificationMessageAction,
+  buildRejectAction,
   buildToolApproveAction,
-  buildToolRejectAction,
   childRequestPath,
   formatLastRejection,
   isActionablePendingKind,
@@ -29,6 +29,8 @@ export interface PendingInputsPanelProps {
   pendingInputs: PendingInput[];
   /** True only when capabilities advertise `features.approvals === "live+decisions"`. */
   decisionsEnabled: boolean;
+  /** Budget waits advertise their decision capability independently. */
+  budgetDecisionsEnabled?: boolean;
   submittingId?: string | null;
   actionError?: string;
   actionNotice?: string;
@@ -156,7 +158,7 @@ function ToolDecisionCard({
   const reject = () => {
     if (busy) return;
     setEditorError('');
-    void onAction(buildToolRejectAction(input, reason));
+    void onAction(buildRejectAction(input, reason));
   };
 
   return (
@@ -304,6 +306,54 @@ function ClarificationCard({
   );
 }
 
+function BudgetPendingCard({
+  input,
+  decisionsEnabled,
+  busy,
+  submitting,
+  now,
+  onAction,
+}: {
+  input: PendingInput;
+  decisionsEnabled: boolean;
+  busy: boolean;
+  submitting: boolean;
+  now: number;
+  onAction: PendingInputsPanelProps['onAction'];
+}) {
+  const reasonId = useId();
+  const [reason, setReason] = useState('');
+
+  return (
+    <section aria-label={`预算续批 ${input.id}`} className="space-y-3 rounded-md border border-amber-200 bg-amber-50/40 p-3">
+      <PendingCardHeader input={input} />
+      <PendingMetadata input={input} now={now} />
+      {decisionsEnabled && (
+        <>
+          <div className="space-y-1.5">
+            <Label htmlFor={reasonId} className="text-xs">拒绝原因（可选）</Label>
+            <Input
+              id={reasonId}
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              disabled={busy}
+            />
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => void onAction(buildRejectAction(input, reason))}
+          >
+            {submitting ? '正在提交…' : '拒绝续批'}
+          </Button>
+        </>
+      )}
+    </section>
+  );
+}
+
 function ReadOnlyPendingCard({
   input,
   now,
@@ -344,12 +394,12 @@ function ReadOnlyPendingCard({
 
 /**
  * Render pending-input cards whenever pendingInputs exists. Decision controls
- * require `features.approvals === "live+decisions"`; everything else renders
- * read-only (fail-closed).
+ * require the capability for the corresponding wait kind.
  */
 export function PendingInputsPanel({
   pendingInputs,
   decisionsEnabled,
+  budgetDecisionsEnabled = false,
   submittingId,
   actionError,
   actionNotice,
@@ -400,6 +450,19 @@ export function PendingInputsPanel({
       <div className="space-y-3">
         {pendingInputs.map((input) => {
           const submitting = submittingId === input.id;
+          if (input.kind === 'budget') {
+            return (
+              <BudgetPendingCard
+                key={input.id}
+                input={input}
+                decisionsEnabled={budgetDecisionsEnabled}
+                busy={busy}
+                submitting={submitting}
+                now={displayNow}
+                onAction={onAction}
+              />
+            );
+          }
           if (pendingInputCardMode(input.kind, decisionsEnabled) === 'actions') {
             if (input.kind === 'tool_approval' || input.kind === 'tool_recovery') {
               return (

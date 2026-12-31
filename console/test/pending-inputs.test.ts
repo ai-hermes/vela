@@ -17,7 +17,7 @@ import {
   boundedJsonText,
   buildClarificationMessageAction,
   buildToolApproveAction,
-  buildToolRejectAction,
+  buildRejectAction,
   childRequestPath,
   describeInputActionError,
   formatLastRejection,
@@ -60,6 +60,31 @@ function makePending(overrides: Partial<PendingInput> = {}): PendingInput {
     ...overrides,
   };
 }
+
+test('budget rejection posts the existing input envelope to the pending target', async () => {
+  const input = { id: 'budget-1', kind: 'budget' };
+  const action = buildRejectAction(input, '  达到成本限制  ');
+  await withFetchStub(async (url, init) => {
+    assert.equal(url, '/api/v1/requests/req-1/input');
+    assert.equal(init?.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init?.body)), {
+      idempotencyKey: 'budget-decision',
+      target: 'budget-1',
+      kind: 'reject',
+      payload: { reason: '达到成本限制' },
+    });
+    return Response.json({ accepted: true, delivery: 'queued' }, { status: 202 });
+  }, async () => {
+    const outcome = await submitPendingInputAction({
+      action,
+      keyState: null,
+      generateKey: () => 'budget-decision',
+      submit: (body) => submitRequestInput('req-1', body),
+    });
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.queued, true);
+  });
+});
 
 test('submitRequestInput posts the strict input body with CSRF and surfaces 202 queued', async () => {
   const payload: SubmitRequestInputResponse = {
@@ -274,7 +299,7 @@ test('tool recovery approves with saved arguments and rejects with a reason', ()
     ok: true,
     action: { input: pending, target: 'tr_call_1', kind: 'approve', payload: {} },
   });
-  assert.deepEqual(buildToolRejectAction(pending, '  result unknown  '), {
+  assert.deepEqual(buildRejectAction(pending, '  result unknown  '), {
     input: pending, target: 'tr_call_1', kind: 'reject', payload: { reason: 'result unknown' },
   });
 });
@@ -313,11 +338,11 @@ test('tool approval editor validates JSON objects and only sends modified argume
 
 test('reject and clarification action builders trim optional/required fields', () => {
   const pending = makePending();
-  const rejectNoReason = buildToolRejectAction(pending, '   ');
+  const rejectNoReason = buildRejectAction(pending, '   ');
   assert.deepEqual(rejectNoReason.payload, {});
   assert.equal(rejectNoReason.kind, 'reject');
 
-  const rejectReason = buildToolRejectAction(pending, '  unsafe command  ');
+  const rejectReason = buildRejectAction(pending, '  unsafe command  ');
   assert.deepEqual(rejectReason.payload, { reason: 'unsafe command' });
 
   const clarification = makePending({ id: 'pi_2', kind: 'clarification', summary: 'Which env?' });
