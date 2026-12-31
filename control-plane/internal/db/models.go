@@ -188,6 +188,27 @@ type VelaCallbackEndpoint struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
+type VelaConfigBundle struct {
+	TenantID                string             `json:"tenant_id"`
+	ConfigDigest            string             `json:"config_digest"`
+	SchemaVersion           int32              `json:"schema_version"`
+	ContentKey              string             `json:"content_key"`
+	Status                  string             `json:"status"`
+	LayerDiffID             string             `json:"layer_diff_id"`
+	LayerBlobDigest         pgtype.Text        `json:"layer_blob_digest"`
+	RegistryRepository      pgtype.Text        `json:"registry_repository"`
+	ManifestDigest          pgtype.Text        `json:"manifest_digest"`
+	CompositeManifestDigest pgtype.Text        `json:"composite_manifest_digest"`
+	SizeBytes               pgtype.Int8        `json:"size_bytes"`
+	LeaseOwner              pgtype.Text        `json:"lease_owner"`
+	LeaseExpiresAt          pgtype.Timestamptz `json:"lease_expires_at"`
+	Attempts                int32              `json:"attempts"`
+	RetryAt                 pgtype.Timestamptz `json:"retry_at"`
+	LastError               pgtype.Text        `json:"last_error"`
+	CreatedAt               pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+}
+
 type VelaConsoleSession struct {
 	ID             uuid.UUID          `json:"id"`
 	TokenHash      string             `json:"token_hash"`

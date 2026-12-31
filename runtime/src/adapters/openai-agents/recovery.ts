@@ -65,9 +65,15 @@ export function recoveryErrorResult(record: Started, error: RecoveryError, at: n
   return { ...capturedResult(record, recoveryOutput(error), error.message, at), status: "error" as const };
 }
 
-export function sdkResult(state: RunState<unknown, Agent>, agent: string, callId: string) {
-  return state._generatedItems.find((item) => item.type === "tool_call_output_item" && item.agent.name === agent
-    && item.rawItem.type === "function_call_result" && item.rawItem.callId === callId)?.rawItem;
+export function sdkResult(state: RunState<unknown, Agent>, agent: string, callId: string, fingerprint: string) {
+  // The SDK pairs the output with its original call, even after history compaction.
+  for (const [owner, invocations] of state._completedToolInvocationEvidence) {
+    const pair = invocations.get(callId)?.items;
+    if (!pair || owner.name !== agent) continue;
+    const [call, result] = pair;
+    if (call.rawItem.type === "function_call" && invocationFingerprint(agent, call.rawItem) === fingerprint
+      && result.rawItem.type === "function_call_result") return result.rawItem;
+  }
 }
 
 export function slotFingerprints(state: RunState<unknown, Agent>): Set<string> {
@@ -78,10 +84,10 @@ export function slotFingerprints(state: RunState<unknown, Agent>): Set<string> {
   const agent = state.currentAgent.name;
   return new Set(source.flatMap((item) => {
     const raw = item.rawItem;
-    return "agent" in item && item.agent.name === agent && raw.type === "function_call"
-      && state._lastProcessedResponse?.functions.some(({ toolCall }) =>
-        invocationFingerprint(agent, toolCall) === invocationFingerprint(agent, raw))
-      && !sdkResult(state, agent, raw.callId) ? [invocationFingerprint(agent, raw)] : [];
+    if (!("agent" in item) || item.agent !== state.currentAgent || raw.type !== "function_call") return [];
+    const fingerprint = invocationFingerprint(agent, raw);
+    return state._lastProcessedResponse?.functions.some(({ toolCall }) => invocationFingerprint(agent, toolCall) === fingerprint)
+      && !sdkResult(state, agent, raw.callId, fingerprint) ? [fingerprint] : [];
   }));
 }
 
@@ -115,12 +121,10 @@ export async function scanRecovery(
       });
       continue;
     }
-    const result = sdkResult(state, agentName, callId);
-    const output = result?.type === "function_call_result" ? result.output : undefined;
+    const fingerprint = executionFingerprint(execution);
+    const output = sdkResult(state, agentName, callId, fingerprint)?.output;
     const text = typeof output === "string" ? output : output && "text" in output ? output.text : undefined;
-    if (text !== undefined
-      && state._generatedItems.some((item) => "agent" in item && item.agent.name === agentName && item.rawItem.type === "function_call"
-        && invocationFingerprint(agentName, item.rawItem) === executionFingerprint(execution))) {
+    if (text !== undefined) {
       const captured = capturedResult(execution, text, null, at);
       await store.settleToolExecution(submissionId, callIdentity, captured);
       await project(captured, agentName);
@@ -131,7 +135,7 @@ export async function scanRecovery(
     recoveryOwed ||= saved !== undefined;
     const current = toolPolicy(name);
     const automatic = automaticRecovery(execution.policy, current, execution.idempotencyKey);
-    if (!slots.has(executionFingerprint(execution))) {
+    if (!slots.has(fingerprint)) {
       // Staged input stays an orphan until the SDK admits its result into the model history.
       if (state.history.some((item) => item.type === "function_call_result" && item.callId === callId
         && item.output === recoveryOutput(interrupted))) continue;
@@ -161,7 +165,7 @@ export async function scanRecovery(
         next = { code: "arguments_too_large", message: "Recovery arguments exceed the pending input size limit" };
       }
     }
-    actions.set(executionFingerprint(execution), { execution, next });
+    actions.set(fingerprint, { execution, next });
   }
   if (orphans.length && !sdkOwed && !recoveryOwed && !pending.some((entry) => entry.decision === null)) {
     return { actions, blocked, manual, degraded: "interrupted: a tool execution has no original result slot" };

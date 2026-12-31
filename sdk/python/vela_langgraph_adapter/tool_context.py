@@ -28,22 +28,29 @@ def has_tool_runtime_identity(tenant_id: str | None, agent_id: str | None) -> bo
     return bool((tenant_id or "").strip(" \t\n\r\v\f") and (agent_id or "").strip(" \t\n\r\v\f"))
 
 
-@contextmanager
-def tool_context(
+def make_tool_context(
     *,
     tenant_id: str | None,
     agent_id: str | None,
     aggregate_id: str | None,
     request_id: str | None,
     call_id: str | None,
-) -> Iterator[None]:
-    invocation = None
+) -> ToolContext | None:
     if has_tool_runtime_identity(tenant_id, agent_id) and request_id and call_id:
         # Escape lone surrogates as JSON.stringify does.
         payload = json_dumps_compact(
             [tenant_id, agent_id, aggregate_id, request_id, call_id]
         ).encode("utf-8", "backslashreplace")
-        invocation = ToolContext(call_id, hashlib.sha256(payload).hexdigest())
+        return ToolContext(call_id, hashlib.sha256(payload).hexdigest())
+    return None
+
+
+def tool_context(**identity):
+    return bind_tool_context(make_tool_context(**identity))
+
+
+@contextmanager
+def bind_tool_context(invocation: ToolContext | None) -> Iterator[None]:
     token = _tool_context.set(invocation)
     try:
         yield

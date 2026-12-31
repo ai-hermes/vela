@@ -57,6 +57,7 @@ import {
 export const PENDING_INPUT_SIGNAL_NAME = "vela.pending-input";
 export const PENDING_SIGNAL_KEY_APPROVAL = "approval";
 export const PENDING_SIGNAL_KEY_RESOLUTION = "resolution";
+const PENDING_SIGNAL_KEY_RECOVERY = "tool_recovery";
 
 export const PendingInputSignal = defineSignal({
   name: PENDING_INPUT_SIGNAL_NAME,
@@ -181,7 +182,7 @@ function utf8Bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value ?? {}), "utf8");
 }
 
-function errorResult(code: string, message: string): ToolExecutionResult {
+export function errorResult(code: string, message: string): ToolExecutionResult {
   return {
     isError: true,
     output: [{ type: "text", text: `${code}: ${message}` }],
@@ -270,15 +271,20 @@ export async function taskToolCallName(
 export interface DerivedPendingInput {
   pending: PendingInput;
   taskId: number;
-  signalKey: typeof PENDING_SIGNAL_KEY_APPROVAL | typeof PENDING_SIGNAL_KEY_RESOLUTION;
+  signalKey: typeof PENDING_SIGNAL_KEY_APPROVAL | typeof PENDING_SIGNAL_KEY_RESOLUTION | typeof PENDING_SIGNAL_KEY_RECOVERY;
   pendingKind: PendingInputKind;
 }
 
 function pendingSignalKey(kind: PendingInputKind): DerivedPendingInput["signalKey"] {
+  if (kind === "tool_recovery") return PENDING_SIGNAL_KEY_RECOVERY;
   return kind === "tool_approval" ? PENDING_SIGNAL_KEY_APPROVAL : PENDING_SIGNAL_KEY_RESOLUTION;
 }
 
-function pendingIdForRecord(record: StoredTask): string {
+function pendingIdForRecord(record: StoredTask, kind: PendingInputKind): string {
+  const checkpoint = record.state.checkpoint;
+  if (kind === "tool_recovery" && isPlainObject(checkpoint) && isPlainObject(checkpoint.checkpoint)) {
+    return `tr_${checkpoint.checkpoint.callIdentity}`;
+  }
   return `pi_${record.id}`;
 }
 
@@ -310,6 +316,9 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
   if (checkpoint.phase === "parked") {
     const inner = checkpoint.checkpoint;
     if (!isPlainObject(inner) || inner.phase !== "parked") return undefined;
+    if (inner.kind === "tool_recovery" && typeof inner.callIdentity === "string" && inner.callIdentity !== "") {
+      return inner.kind;
+    }
     if (inner.kind === "subagent_call" || inner.kind === "event" || inner.kind === "clarification") {
       return inner.kind;
     }
@@ -333,7 +342,7 @@ async function pendingFromRecord(
     ? record.state.checkpoint as Record<string, unknown>
     : {};
   const base = {
-    id: pendingIdForRecord(record),
+    id: pendingIdForRecord(record, pendingKind),
     kind: pendingKind as PendingInputKind,
     createdAt: typeof record.startedAt === "number" ? record.startedAt : 0,
     expiresAt: null as number | null,
@@ -377,6 +386,17 @@ async function pendingFromRecord(
     };
   }
   const inner = isPlainObject(checkpoint.checkpoint) ? checkpoint.checkpoint as Record<string, unknown> : {};
+  if (pendingKind === "tool_recovery") {
+    if (typeof inner.submissionId !== "number" || typeof inner.name !== "string" || typeof inner.callId !== "string") {
+      return undefined;
+    }
+    return {
+      owner: inner.submissionId, taskId: record.id, pendingKind,
+      pending: { ...base, callId: inner.callId, name: inner.name, arguments: toProtocolObject(inner.arguments),
+        createdAt: typeof inner.createdAt === "number" ? inner.createdAt : base.createdAt,
+        summary: boundedSummary(`${inner.name} may not have started or may have partially run and requires manual resolution`) },
+    };
+  }
   let args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
   if (pendingKind === "subagent_call") {
     const checked = normalizeCallAgentArguments(args);
@@ -477,7 +497,7 @@ export async function expireNestedPendingInputs(api: ToolExecutionApi, context: 
       if (!record) return;
       const kind = pendingKindForRecord(record);
       if (kind === undefined) return;
-      const target = pendingIdForRecord(record);
+      const target = pendingIdForRecord(record, kind);
       const signal = await tx.signal(id, PendingInputSignal, pendingSignalKey(kind), {
         kind: "error",
         idempotencyKey: `expired_${target}`,
@@ -604,7 +624,7 @@ export function derivePendingInputs(
 
 /** Whether a pending kind accepts an `/input` kind (§2.4 / §4.1 mapping). */
 export function acceptsInputKind(pendingKind: PendingInputKind, inputKind: InputKind): boolean {
-  if (pendingKind === "tool_approval") {
+  if (pendingKind === "tool_approval" || pendingKind === "tool_recovery") {
     return inputKind === "approve" || inputKind === "reject" || inputKind === "error";
   }
   if (pendingKind === "subagent_call" || pendingKind === "event") {
@@ -639,6 +659,30 @@ export interface PendingExtensionOptions {
 const TOO_LARGE_MARKER = "arguments_too_large:";
 const APPROVAL_REQUIRED_MARKER = "approval_required:";
 const EXPIRED_MARKER = "approval error (expired):";
+
+export async function toolRecoveryDecision(
+  call: { callId: string; callIdentity: string; name: string; arguments: JsonValue; submissionId: number },
+  api: ToolExecutionApi, context: Context,
+): Promise<"approve" | ToolExecutionResult | ToolPark> {
+  const limit = pendingArgumentsMaxBytes("tool_recovery");
+  if (utf8Bytes(call.arguments) > limit) return errorResult("arguments_too_large", `${call.name} arguments exceed ${limit} bytes`);
+  const signal = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_RECOVERY, context);
+  if (signal?.kind === "expired") return errorResult("expired", "pending input expired");
+  if (signal?.kind === "value") {
+    const { kind, payload } = signal.value;
+    const data = isPlainObject(payload) ? payload : {};
+    if (kind === "approve" && !Object.hasOwn(data, "arguments")) return "approve";
+    if (kind === "reject") return errorResult("rejected", typeof data.reason === "string" ? data.reason : "recovery rejected");
+    if (kind === "error") return errorResult(String(data.code ?? "error"), String(data.message ?? ""));
+    return errorResult("invalid_input", "invalid tool recovery decision");
+  }
+  const checkpoint = isPlainObject(api.checkpoint) ? api.checkpoint : {};
+  return {
+    kind: "sleep", signals: [PendingInputSignal.key(PENDING_SIGNAL_KEY_RECOVERY)],
+    checkpoint: { ...call, phase: "parked", kind: "tool_recovery",
+      createdAt: typeof checkpoint.createdAt === "number" ? checkpoint.createdAt : api.now() },
+  };
+}
 
 async function parkForResolution(
   args: unknown,

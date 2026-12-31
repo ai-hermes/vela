@@ -78,7 +78,7 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
-import { currentToolContext, hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import { deriveToolContext, hasToolRuntimeIdentity, withStoredToolContext, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
   ConfigError,
@@ -964,9 +964,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
     };
     const { submissionId, requestId } = run.submission;
-    const withIdentity = <T>(callId: string | undefined, execute: () => T, persistedKey?: string | null): T => withToolContext({
-      ...run.toolIdentity, aggregateId: run.submission.aggregateId, requestId, callId, persistedKey,
-    }, execute);
+    const toolIdentity = { ...run.toolIdentity, aggregateId: run.submission.aggregateId, requestId };
     const recoveryFor = (call: FunctionCallItem) => runtime.recovery?.get(invocationFingerprint(agentName, call));
     const executionSink: ToolCallSink = {
       async start(call, args) {
@@ -985,9 +983,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             policy: toolPolicy(name),
             recoveryAttempts: 0,
             automaticReruns: 0,
-          }, (id) => withIdentity(id, () => ({
-            startedAt: now(), idempotencyKey: currentToolContext()?.idempotencyKey ?? null,
-          })), retained !== undefined);
+          }, (id) => ({
+            startedAt: now(), idempotencyKey: deriveToolContext({ ...toolIdentity, callId: id })?.idempotencyKey ?? null,
+          }), retained !== undefined);
           const callIdentity = execution?.callIdentity ?? callId;
           let result: Pick<CapturedToolCall, "output"> | undefined = retained;
           if (execution?.status === "done" || execution?.status === "error") {
@@ -1010,11 +1008,14 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
               result = { output: [{ type: "text", text: recoveryOutput(interrupted) }] };
             }
           }
+          const idempotencyKey = execution?.idempotencyKey;
           return {
             callIdentity,
             startedAt: execution?.startedAt,
             result,
-            run: (body) => withIdentity(callIdentity, body, execution?.idempotencyKey),
+            run: (body) => idempotencyKey === undefined
+              ? withToolContext({ ...toolIdentity, callId: callIdentity }, body)
+              : withStoredToolContext(idempotencyKey ? { callId: callIdentity, idempotencyKey } : undefined, body),
           };
         } catch (error) {
           reportPersistence("startToolExecution", error);
@@ -1124,7 +1125,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const invoke = () => base.invoke(context, args ? JSON.stringify(args) : input, details);
         return recordedTools.has(base) && callId
           ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
-          : withIdentity(callId, invoke);
+          : withToolContext({ ...toolIdentity, callId }, invoke);
       },
     }));
   }
@@ -2106,8 +2107,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       let sdkOwed = false;
       for (const item of restored.getInterruptions()) {
         const info = interruptionInfo(item);
-        if (sdkResult(restored, item.agent.name, info.callId)) continue;
-        if (item.rawItem.type === "function_call" && started.has(invocationFingerprint(item.agent.name, item.rawItem))) {
+        const fingerprint = item.rawItem.type === "function_call"
+          ? invocationFingerprint(item.agent.name, item.rawItem) : undefined;
+        if (fingerprint && sdkResult(restored, item.agent.name, info.callId, fingerprint)) continue;
+        if (fingerprint && started.has(fingerprint)) {
           // The write-ahead record proves this approval already reached its tool.
           restored.approve(item);
           continue;

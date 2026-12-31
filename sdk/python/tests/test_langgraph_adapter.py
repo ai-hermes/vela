@@ -39,6 +39,7 @@ if HAVE_LANGGRAPH:
         StateStoreCheckpointSaver,
     )
     from vela_langgraph_adapter.config import parse_approval_tools, parse_bool
+    from vela_langgraph_adapter.graph import RunShutdown
     from vela_langgraph_adapter.submission_config import load_config_snapshot
     from vela_langgraph_adapter.tool_context import ToolContext, current_tool_context, tool_context
     from vela_langgraph_adapter.tools import (
@@ -168,7 +169,7 @@ class ScriptedChatServer:
                         "content": turn.get("text"),
                         "tool_calls": [
                             {
-                                "id": item.get("id") or f"call_{index}_{pos}",
+                                "id": item.get("id", f"call_{index}_{pos}"),
                                 "type": "function",
                                 "function": {
                                     "name": item["name"],
@@ -939,6 +940,176 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     self.assertEqual(wait_terminal(adapter, admission.submissionId).status, "done")
                 finally:
                     adapter.close()
+
+    def test_tool_execution_write_ahead_and_settled_reuse_after_restart(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="bash")
+        self.addCleanup(adapter.close)
+        call_id = "call_write_ahead"
+        call_identity = f"{call_id}#2"
+        read_call = {"id": "call_missing_file", "name": "read", "arguments": {"path": "absent.txt"}}
+        self.mock.set_script([
+            {"toolCalls": [{**read_call, "id": call_id}]},
+            {"toolCalls": [
+                {"id": call_id, "name": "bash", "arguments": {"command": "printf original"}},
+                read_call,
+            ]},
+            lambda body: {
+                "text": [message["content"] for message in body["messages"]
+                         if message.get("tool_call_id") == call_id][-1]
+            },
+        ])
+        admission = adapter.submit(SubmitRequest(
+            "write-ahead", "run", "group", tenantId="tenant", agentId=_IDENTITY_AGENT,
+        ))
+        submission_id = admission.submissionId
+        key = str(submission_id)
+        store = FileStateStore(self.state_dir)
+        pending = wait_pending(adapter, submission_id).pendingInputs[0]
+        self.assertEqual(set(store.get("tool_executions", key)), {call_id})
+        history_before = adapter.tool_calls(submission_id, 50).tools
+        override = {"command": "printf approved"}
+
+        def observe_start(*args, **kwargs):
+            invocation = expected_tool_context(
+                "tenant", _IDENTITY_AGENT, "group", "write-ahead", call_identity,
+            )
+            self.assertEqual(current_tool_context(), invocation)
+            started = store.get("tool_executions", key)[call_identity]
+            self.assertTrue(started.pop("fingerprint"))
+            self.assertEqual(started, {
+                "requestId": "write-ahead",
+                "callId": call_id,
+                "callIdentity": call_identity,
+                "name": "bash",
+                "idempotencyKey": invocation.idempotency_key,
+                "arguments": override,
+                "recoveryPolicy": "requiresManualResolution",
+                "recoveryAttempts": 0,
+                "automaticReruns": 0,
+                "status": "started",
+                "startedAt": adapter._runs[submission_id].tools[call_id]["startedAt"],
+                "result": None,
+            })
+            saver = StateStoreCheckpointSaver(store)
+            saved = saver.get_tuple({"configurable": {"thread_id": key}})
+            self.assertEqual(
+                saved.checkpoint["channel_values"]["messages"][-1].tool_calls[0]["id"],
+                call_id,
+            )
+            return execute_local_tool_result(*args, **kwargs)
+
+        # Stop after the execution result commits, before the retained projection and graph output.
+        with (
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=observe_start) as execute,
+            patch.object(adapter, "_retain_tool_result_locked", side_effect=RunShutdown),
+        ):
+            adapter.input(submission_id, InputRequest("approve", "approve", {"arguments": override}, pending["id"]))
+            run = adapter._runs[submission_id]
+            wait_for(lambda: run.thread is not None and not run.thread.is_alive())
+            execute.assert_called_once()
+        settled = store.get("tool_executions", key)[call_identity]
+        self.assertEqual(settled["status"], "done")
+        self.assertEqual(settled["modelContent"], "approved")
+        self.assertEqual(adapter.tool_calls(submission_id, 50).tools, history_before)
+        adapter.close()
+
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result", wraps=execute_local_tool_result) as execute:
+            reopened = self.make_adapter(pending=True, approvals="bash", store=FileStateStore(self.state_dir))
+            self.addCleanup(reopened.close)
+            self.assertEqual(wait_terminal(reopened, submission_id).answer, "approved")
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[:2], ("read", {"path": "absent.txt"}))
+        executions = store.get("tool_executions", key)
+        self.assertEqual(executions[call_identity], settled)
+        self.assertEqual(executions["call_missing_file"]["status"], "error")
+        self.assertEqual(executions["call_missing_file"]["recoveryPolicy"], "idempotent")
+        self.assertTrue(executions["call_missing_file"]["result"]["isError"])
+        history = reopened.tool_calls(submission_id, 50).tools
+        self.assertEqual([row["callId"] for row in history], [call_id, call_id, "call_missing_file"])
+
+    def test_reused_provider_id_allocates_distinct_identities(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="write")
+        self.addCleanup(adapter.close)
+        (self.workspace / "a").write_text("AAA", encoding="utf-8")
+        (self.workspace / "b").write_text("BBB", encoding="utf-8")
+        read_a = {"id": "x", "name": "read", "arguments": {"path": "a"}}
+        read_b = {**read_a, "arguments": {"path": "b"}}
+        writes = [
+            {"id": "x", "name": "write", "arguments": {"path": path, "content": path}}
+            for path in ("c", "d")
+        ]
+        self.mock.set_script([
+            {"toolCalls": [read_a]}, {"toolCalls": [read_b]},
+            {"toolCalls": [{**read_a, "id": "x#2"}, *writes, read_b, read_b]},
+            lambda body: {"text": " ".join(m["content"] for m in body["messages"]
+                                           if m.get("role") == "tool" and m["content"] in ("AAA", "BBB"))},
+        ])
+        run = adapter.submit(SubmitRequest("reuse", "run", "group", tenantId="tenant", agentId=_IDENTITY_AGENT))
+        pending = wait_pending(adapter, run.submissionId, count=2).pendingInputs
+        self.assertEqual([item["callId"] for item in pending], ["x", "x"])
+        for item in pending:
+            adapter.input(run.submissionId, InputRequest(item["id"], "approve", {}, item["id"]))
+        self.assertEqual(wait_terminal(adapter, run.submissionId).answer, "AAA BBB AAA BBB BBB")
+        for path in ("c", "d"):
+            self.assertEqual((self.workspace / path).read_text(encoding="utf-8"), path)
+        executions = FileStateStore(self.state_dir).get("tool_executions", str(run.submissionId))
+        self.assertEqual(set(executions), {"x", "x#2", "x#2#2", "x#3", "x#4", "x#5", "x#6"})
+        self.assertEqual(executions["x#2"]["modelContent"], "BBB")
+        self.assertEqual(executions["x#2#2"]["callId"], "x#2")
+        for identity, row in executions.items():
+            self.assertEqual(row["callIdentity"], identity)
+            self.assertEqual(row["idempotencyKey"], expected_tool_context(
+                "tenant", _IDENTITY_AGENT, "group", "reuse", identity,
+            ).idempotency_key)
+        history = adapter.tool_calls(run.submissionId, 50).tools
+        self.assertEqual([row["callId"] for row in history], ["x", "x", "x#2", "x", "x", "x", "x"])
+
+    def test_failed_started_commit_prevents_tool_execution(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store)
+        self.addCleanup(adapter.close)
+        self.mock.set_script([{"toolCalls": [
+            {"id": "call_fail", "name": "write", "arguments": {"path": "side-effect.txt", "content": "x"}},
+        ]}])
+        put = store.put
+
+        def fail_start(namespace, key, value):
+            if namespace == "tool_executions":
+                raise OSError("started commit failed")
+            put(namespace, key, value)
+
+        with (
+            patch.object(store, "put", side_effect=fail_start),
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute,
+            self.assertLogs("vela_langgraph_adapter", level="ERROR") as logs,
+        ):
+            admission = adapter.submit(SubmitRequest("fail-start", "write"))
+            self.assertEqual(wait_terminal(adapter, admission.submissionId).reason, "error")
+        self.assertIn("started commit failed", "\n".join(logs.output))
+        execute.assert_not_called()
+        self.assertEqual(store.list("tool_executions"), {})
+        self.assertEqual(adapter.tool_calls(admission.submissionId, 50).tools, [])
+
+    def test_missing_provider_call_id_fails_before_dispatch(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(pending=True, approvals="write", store=store)
+        self.addCleanup(adapter.close)
+        self.mock.set_script([{"toolCalls": [
+            {"id": "valid", "name": "read", "arguments": {"path": "example.txt"}},
+            {"id": None, "name": "write", "arguments": {"path": "example.txt", "content": "x"}},
+        ]}])
+        with (
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute,
+            self.assertLogs("vela_langgraph_adapter", level="ERROR") as logs,
+        ):
+            admission = adapter.submit(SubmitRequest("missing-call-id", "run"))
+            terminal = wait_terminal(adapter, admission.submissionId)
+        self.assertEqual(terminal.reason, "error")
+        self.assertFalse(terminal.pendingInputs)
+        self.assertIn("Tool call is missing a provider call ID", "\n".join(logs.output))
+        execute.assert_not_called()
+        self.assertEqual(store.list("tool_executions"), {})
+        self.assertEqual(adapter.tool_calls(admission.submissionId, 50).tools, [])
 
     def test_submit_usage_config_and_tool_history(self) -> None:
         adapter = self.make_adapter()

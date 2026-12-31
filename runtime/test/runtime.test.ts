@@ -366,7 +366,7 @@ function answer(record: any) {
     .filter((item: any) => item.type === "text").map((item: any) => item.text).join("");
 }
 
-test("Pi runtime refuses a version 1 schema and opens after migration 002", async () => {
+test("Pi runtime refuses a version 1 schema and opens after the runtime migrations", async () => {
   const upgrade = createPgSchema({ schema: `${schema}_upgrade` });
   const driver = fromPgPool(db);
   const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE },
@@ -378,7 +378,7 @@ test("Pi runtime refuses a version 1 schema and opens after migration 002", asyn
     assert.equal(runtime.health().state, "failed");
     await Promise.all([1, 2].map(() => applyRuntimeMigrations(driver, upgrade.schemaName)));
     const versions = await db.query(`SELECT version FROM ${upgrade.tables.durableSchema} ORDER BY version`);
-    assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }]);
+    assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }, { version: 3 }]);
     const metadata = await db.query(`SELECT next_id, next_seq FROM ${upgrade.tables.durableMetadata} WHERE harness_id = 'existing'`);
     assert.deepEqual(metadata.rows, [{ next_id: "7", next_seq: "9" }]);
     await db.query(`SELECT task_id FROM ${toolExecutionsTable(upgrade)}`);
@@ -977,7 +977,7 @@ test("Pi reuses the submission key and execution record when a parked tool wakes
   const observed: ReturnType<typeof currentToolContext>[] = [];
   // Make the deterministic tool wait on a durable signal after entering its tracked body.
   t.mock.method(PiToolExecutions.prototype, "execute", function (
-    this: PiToolExecutions, ...[tool, args, api, context]: Parameters<typeof original>
+    this: PiToolExecutions, ...[tool, args, api, context, invocation]: Parameters<typeof original>
   ) {
     return original.call(this, {
       ...tool,
@@ -992,7 +992,7 @@ test("Pi reuses the submission key and execution record when a parked tool wakes
           checkpoint: { phase: "parked", kind: "event" },
         };
       },
-    }, args, api, context);
+    }, args, api, context, invocation);
   });
   const env: NodeJS.ProcessEnv = { ...process.env, VELA_WORKSPACE_ROOT: workspaceRoot };
   for (const name of MODEL_ENV) delete env[name];
