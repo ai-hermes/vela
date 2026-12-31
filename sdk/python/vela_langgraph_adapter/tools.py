@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from vela_runtime_sdk.protocol import (
     MAX_TOOL_OUTPUT_BYTES,
@@ -629,6 +629,25 @@ def _function_tool(name: str, description: str, parameters: dict[str, Any]) -> d
     }
 
 
+@dataclass(frozen=True)
+class McpTool:
+    """An MCP tool whose calls are dispatched through a local bridge."""
+
+    server: str
+    tool: str
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    execute: Callable[[dict[str, Any]], ToolExecutionResult]
+
+    @property
+    def canonical(self) -> str:
+        return f"mcp:{self.server}/{self.tool}"
+
+    def definition(self) -> dict[str, Any]:
+        return _function_tool(self.name, self.description, self.parameters)
+
+
 LOCAL_TOOL_DEFINITIONS = [
     _function_tool(
         "bash",
@@ -759,7 +778,8 @@ WAIT_FOR_EVENT_DEFINITION = _function_tool(
 
 
 def build_tool_definitions(durable_pending: bool) -> list[dict[str, Any]]:
-    tools = [*LOCAL_TOOL_DEFINITIONS, PUBLISH_ARTIFACT_DEFINITION]
+    tools = [item for item in LOCAL_TOOL_DEFINITIONS if item["function"]["name"] in _LOCAL_EXECUTORS]
+    tools.append(PUBLISH_ARTIFACT_DEFINITION)
     if durable_pending:
         tools.append(CALL_AGENT_DEFINITION)
         tools.append(WAIT_FOR_EVENT_DEFINITION)

@@ -10,7 +10,7 @@ pending inputs and resumes with ``Command(resume=...)``.
 from __future__ import annotations
 
 from hashlib import sha256
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Mapping, TypedDict
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -23,8 +23,8 @@ from vela_runtime_sdk.protocol import json_dumps_compact, stable_stringify
 
 from .config import LangGraphConfig
 from .tool_context import ToolContext, bind_tool_context
+from .tool_policy import ToolPolicy, permits
 from .tools import (
-    build_tool_definitions,
     cap_tool_output,
     execute_local_tool_result,
     pending_size_error,
@@ -46,6 +46,9 @@ _MESSAGE_ID_PREFIX = "vela-ai:"
 MAX_AUTOMATIC_RERUNS = 4
 _RECOVERY_POLICIES = ("idempotent", "retryable", "requiresManualResolution")
 _INTERRUPTED = "interrupted: execution started without a committed result"
+_TOOL_DENIED = ("tool_denied", "Tool call denied by policy.")
+_APPROVAL_REQUIRED = ("approval_required", "Tool call requires approval.")
+_PENDING_TOOLS = {"call_agent": "subagent_call", "wait_for_event": "event"}
 
 
 class AgentState(TypedDict, total=False):
@@ -139,6 +142,8 @@ def _classify_tool_call(
     call: dict[str, Any],
     message_id: str,
     position: int,
+    registry: Mapping[str, str],
+    policy: ToolPolicy | None,
 ) -> dict[str, Any]:
     call_id = call.get("id")
     if not isinstance(call_id, str) or not call_id:
@@ -155,52 +160,17 @@ def _classify_tool_call(
     }
     if not name:
         return {**base, "action": "error", "error": "Validation failed: tool call has no name"}
-    if name == "call_agent":
+    if policy is not None:
+        known = name in registry or name in _PENDING_TOOLS or name in policy["allowed"] or name in registry.values()
+        if known and not permits(policy, registry, name):
+            return {**base, "action": "reject", "rejection": _TOOL_DENIED}
+        needs_approval = name in policy["approvals"]
+    else:
+        needs_approval = name not in _PENDING_TOOLS and name in config.approval_tools
+    if needs_approval:
         if not config.durable_pending:
-            return {
-                **base,
-                "action": "error",
-                "error": "Validation failed: call_agent is not supported (subagentCalls disabled)",
-            }
-        validation = validate_call_agent(arguments)
-        if validation.error is not None:
-            return {**base, "action": "error", "error": validation.error, "arguments": arguments}
-        normalized = validation.arguments
-        assert normalized is not None
-        size_error = pending_size_error("subagent_call", normalized)
-        if size_error is not None:
-            return {**base, "action": "error", "error": size_error, "arguments": normalized}
-        return {
-            **base,
-            "action": "pending",
-            "pending_kind": "subagent_call",
-            "arguments": normalized,
-            "summary": f"call_agent {normalized.get('agent', '')}",
-        }
-    if name == "wait_for_event":
-        if not config.durable_pending:
-            return {
-                **base,
-                "action": "error",
-                "error": "Validation failed: wait_for_event is not supported (eventWaits disabled)",
-            }
-        validation = validate_wait_for_event(arguments)
-        if validation.error is not None:
-            return {**base, "action": "error", "error": validation.error, "arguments": arguments}
-        normalized = validation.arguments
-        assert normalized is not None
-        size_error = pending_size_error("event", normalized)
-        if size_error is not None:
-            return {**base, "action": "error", "error": size_error, "arguments": normalized}
-        return {
-            **base,
-            "action": "pending",
-            "pending_kind": "event",
-            "arguments": normalized,
-            "summary": f"wait_for_event {normalized.get('source', '')}",
-        }
-    if name in config.approval_tools:
-        if not config.durable_pending:
+            if policy is not None:
+                return {**base, "action": "reject", "rejection": _APPROVAL_REQUIRED}
             return {
                 **base,
                 "action": "error",
@@ -216,18 +186,42 @@ def _classify_tool_call(
             "arguments": arguments,
             "summary": f"approve {name}",
         }
-    if name in ("bash", "read", "write", "edit", "publish_artifact"):
+    if name in _PENDING_TOOLS:
+        if not config.durable_pending:
+            feature = "subagentCalls" if name == "call_agent" else "eventWaits"
+            return {**base, "action": "error",
+                    "error": f"Validation failed: {name} is not supported ({feature} disabled)"}
+        return {**base, **_protocol_pending(name, arguments)}
+    if name in registry:
         return {**base, "action": "direct"}
     return {**base, "action": "error", "error": f"Validation failed: unknown tool {name}"}
 
 
-def saved_tool_plan(config: LangGraphConfig, state: AgentState) -> list[dict[str, Any]]:
+def _protocol_pending(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    kind = _PENDING_TOOLS[name]
+    validator = validate_call_agent if name == "call_agent" else validate_wait_for_event
+    validation = validator(arguments)
+    if validation.error is not None:
+        return {"action": "error", "error": validation.error, "arguments": arguments}
+    normalized = validation.arguments
+    assert normalized is not None
+    size_error = pending_size_error(kind, normalized)
+    if size_error is not None:
+        return {"action": "error", "error": size_error, "arguments": normalized}
+    field = "agent" if name == "call_agent" else "source"
+    return {"action": "pending", "pending_kind": kind, "arguments": normalized,
+            "summary": f"{name} {normalized.get(field, '')}"}
+
+
+def saved_tool_plan(
+    config: LangGraphConfig, state: AgentState, registry: Mapping[str, str], policy: ToolPolicy | None,
+) -> list[dict[str, Any]]:
     messages = state.get("messages") or []
     message = messages[-1] if messages else None
     if not isinstance(message, AIMessage) or not message.id or not message.tool_calls:
         raise ValueError("Tool node is missing its saved AI message")
     return [
-        {**_classify_tool_call(config, call, message.id, position),
+        {**_classify_tool_call(config, call, message.id, position, registry, policy),
          "legacy": not message.id.startswith(_MESSAGE_ID_PREFIX)}
         for position, call in enumerate(message.tool_calls)
     ]
@@ -278,6 +272,12 @@ def _decision_text(decision: dict[str, Any]) -> str:
     return "error: invalid pending decision"
 
 
+def _approved_arguments(item: dict[str, Any], decision: dict[str, Any]) -> dict[str, Any]:
+    payload = decision.get("payload")
+    override = payload.get("arguments") if isinstance(payload, dict) else None
+    return override if isinstance(override, dict) else item["arguments"]
+
+
 def build_agent_graph(
     config: LangGraphConfig,
     saver: Any,
@@ -286,6 +286,7 @@ def build_agent_graph(
     *,
     tool_identity: tuple[str | None, str | None],
     system_texts: list[str],
+    policy: ToolPolicy | None = None,
 ):
     system_messages = [SystemMessage(content=text) for text in system_texts]
     llm = ChatOpenAI(
@@ -298,7 +299,12 @@ def build_agent_graph(
         max_retries=0,
         request_timeout=config.request_timeout_seconds,
     )
-    bound_llm = llm.bind_tools(build_tool_definitions(config.durable_pending))
+    registry = adapter._tool_registry
+    definitions = [
+        definition for definition in adapter._tool_definitions
+        if policy is None or permits(policy, registry, definition["function"]["name"])
+    ]
+    bound_llm = llm.bind_tools(definitions) if definitions else llm
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)
@@ -319,14 +325,7 @@ def build_agent_graph(
             update["answer"] = text
         return update
 
-    def tools_node(state: AgentState) -> dict[str, Any]:
-        adapter._ensure_running(run)
-        plan = saved_tool_plan(config, state)
-        executions = adapter._tool_executions(run.submission_id)
-        for item in plan:
-            execution = executions.get(item["fingerprint"])
-            if execution is not None:
-                _plan_recovery(config, item, execution)
+    def wait_for_decisions(plan: list[dict[str, Any]]) -> None:
         descriptors = [
             {
                 "callId": item["callId"],
@@ -355,15 +354,53 @@ def build_agent_graph(
             interrupt({"callIds": [entry["callId"] for entry in descriptors]})
         adapter._ensure_running(run)
 
+    def tools_node(state: AgentState) -> dict[str, Any]:
+        adapter._ensure_running(run)
+        plan = saved_tool_plan(config, state, registry, policy)
+        executions = adapter._tool_executions(run.submission_id)
+        for item in plan:
+            execution = executions.get(item["fingerprint"])
+            if item["action"] == "reject":
+                execution = adapter._start_tool(
+                    run, item["callId"], item["name"], {}, adapter._now_ms(),
+                    item["fingerprint"], tool_identity, rejection=item["rejection"],
+                )
+            if execution is not None:
+                _plan_recovery(config, item, execution)
+        wait_for_decisions(plan)
+
+        # An approved protocol tool may now register its own separate intent.
+        protocol_intents = []
+        for item in plan:
+            if item["action"] != "pending" or item["name"] not in _PENDING_TOOLS:
+                continue
+            if item["pending_kind"] != "tool_approval":
+                continue
+            decision = adapter._decision_for_call(run.submission_id, item["fingerprint"], "tool_approval")
+            assert decision is not None
+            if decision["kind"] == "approve":
+                item.update(_protocol_pending(item["name"], _approved_arguments(item, decision)))
+                protocol_intents.append(item)
+        if protocol_intents:
+            wait_for_decisions(protocol_intents)
+
         def execute_and_record(
             item: dict[str, Any],
             arguments: dict[str, Any],
             started_at: int,
         ) -> ToolMessage:
             call_id, name = item["callId"], item["name"]
+            rejection = None
+            if policy is not None:
+                if not permits(policy, registry, name):
+                    rejection = _TOOL_DENIED
+                elif name in policy["approvals"]:
+                    approval = adapter._decision_for_call(run.submission_id, item["fingerprint"], "tool_approval")
+                    if not config.durable_pending or not approval or approval["kind"] != "approve":
+                        rejection = _APPROVAL_REQUIRED
             execution = adapter._start_tool(
-                run, call_id, name, arguments, started_at, item["fingerprint"], tool_identity,
-                attempt=item.get("attempt"),
+                run, call_id, name, {} if rejection else arguments, started_at,
+                item["fingerprint"], tool_identity, attempt=item.get("attempt"), rejection=rejection,
             )
             if execution["result"] is not None:
                 return ToolMessage(content=execution["modelContent"], tool_call_id=call_id, name=name)
@@ -375,6 +412,8 @@ def build_agent_graph(
                     adapter._ensure_running(run)
                     if name == "publish_artifact":
                         result = adapter._publish_artifact(run, call_identity, arguments, legacy=item["legacy"])
+                    elif name in adapter._mcp_tools:
+                        result = adapter._mcp_tools[name].execute(arguments)
                     else:
                         result = execute_local_tool_result(
                             name,
@@ -454,11 +493,8 @@ def build_agent_graph(
                 decision = adapter._decision_for_call(run.submission_id, item["fingerprint"], kind)
                 assert decision is not None
                 if decision["kind"] == "approve":
-                    payload = decision.get("payload")
-                    if kind == "tool_approval" and isinstance(payload, dict):
-                        override = payload.get("arguments")
-                        if isinstance(override, dict):
-                            arguments = override
+                    if kind == "tool_approval":
+                        arguments = _approved_arguments(item, decision)
                     tool_messages.append(execute_and_record(item, arguments, started_at))
                     continue
                 content = _decision_text(decision)

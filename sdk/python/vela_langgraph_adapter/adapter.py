@@ -14,6 +14,7 @@ import logging
 import re
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Mapping
@@ -51,6 +52,7 @@ from vela_runtime_sdk.protocol import (
     bound_pending_summary,
     bound_tool_record,
     build_capabilities,
+    json_dumps_compact,
     paginate_tool_records,
     run_state_for,
     stable_stringify,
@@ -64,9 +66,12 @@ from .graph import MAX_AUTOMATIC_RERUNS, RunCancelled, RunShutdown, build_agent_
 from .artifacts import ArtifactPublisher
 from .submission_config import CONFIG_APPLICATION_VERSION, config_system_texts, load_config_snapshot
 from .tool_context import has_tool_runtime_identity, make_tool_context
+from .tool_policy import MCP_NAME, PROVIDER_NAME, InvalidToolPolicy, ToolPolicy, resolve_tool_policy
 from .tools import (
+    McpTool,
     PUBLISH_ARTIFACT_TOOL_NAME,
     ToolExecutionResult,
+    build_tool_definitions,
     cap_tool_output,
     tool_recovery_policy,
 )
@@ -179,6 +184,7 @@ class LangGraphAdapter(HarnessAdapter):
         env: Mapping[str, str] | None = None,
         harness_id: str | None = None,
         harness_label: str | None = None,
+        mcp_tools: tuple[McpTool, ...] = (),
     ) -> None:
         self._config = config or LangGraphConfig.from_env(env, harness_id=harness_id)
         if store is None:
@@ -191,6 +197,23 @@ class LangGraphAdapter(HarnessAdapter):
         self._harness_label = harness_label or self._config.harness_label or HARNESS_LABEL
         self._harness_id = self._config.harness_id
         self._pending_enabled = self._config.durable_pending
+        self._tool_definitions = build_tool_definitions(self._pending_enabled)
+        names = [item["function"]["name"] for item in self._tool_definitions]
+        self._tool_registry = {name: name for name in names}
+        reserved = {item["function"]["name"] for item in build_tool_definitions(True)}
+        self._mcp_tools: dict[str, McpTool] = {}
+        for tool in mcp_tools:
+            if (
+                not PROVIDER_NAME.fullmatch(tool.name) or len(tool.name) > 64
+                or not MCP_NAME.fullmatch(tool.canonical) or len(tool.canonical) > 128
+                or tool.name in reserved or tool.canonical in self._tool_registry.values()
+                or not callable(tool.execute)
+            ):
+                raise ValueError("invalid or ambiguous MCP tool registration")
+            reserved.add(tool.name)
+            self._tool_registry[tool.name] = tool.canonical
+            self._tool_definitions.append(deepcopy(tool.definition()))
+            self._mcp_tools[tool.name] = tool
         self._state = "closed"
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
@@ -519,6 +542,13 @@ class LangGraphAdapter(HarnessAdapter):
             if config_bytes is not None:
                 record["configBytesBase64"] = base64.b64encode(config_bytes).decode("ascii")
                 record["configApplicationVersion"] = CONFIG_APPLICATION_VERSION
+                try:
+                    record["toolPolicy"] = resolve_tool_policy(
+                        config_bytes, self._tool_registry, self._config.approval_tools,
+                    )
+                except InvalidToolPolicy as error:
+                    logger.warning("Invalid tool policy for submission %s: %s", submission_id, error)
+                    record["toolPolicy"] = {"allowed": {}, "approvals": []}
             if snapshot is not None:
                 pricing, data = snapshot
                 record["pricingSnapshot"] = {
@@ -1006,8 +1036,9 @@ class LangGraphAdapter(HarnessAdapter):
         tool_identity: tuple[str | None, str | None],
         *,
         attempt: str | None = None,
+        rejection: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Commit a new start or read the result of the same graph invocation."""
+        """Read a settled invocation, commit a rejection, or commit a new start."""
         with self._lock, self._store._lock:
             key = str(run.submission_id)
             executions = self._store.get(_TOOL_EXECUTIONS_NS, key) or {}
@@ -1017,6 +1048,8 @@ class LangGraphAdapter(HarnessAdapter):
                     if previous["result"] not in (self._store.get(_TOOLS_NS, key) or []):
                         self._retain_tool_result_locked(run, previous["result"], deduplicate=False)
                     return previous
+                if rejection is not None:
+                    return self._record_tool_rejection(run, previous, rejection)
                 if (
                     attempt is None or previous["recoveryAttempts"]
                     or (attempt == "automaticReruns" and previous[attempt] >= MAX_AUTOMATIC_RERUNS)
@@ -1052,8 +1085,24 @@ class LangGraphAdapter(HarnessAdapter):
                 "startedAt": started_at,
                 "result": None,
             }
+            if rejection is not None:
+                return self._record_tool_rejection(run, execution, rejection)
             self._commit_tool_start_locked(run, executions, execution)
             return execution
+
+    def _record_tool_rejection(
+        self, run: _Run, execution: dict[str, Any], rejection: tuple[str, str],
+    ) -> dict[str, Any]:
+        code, message = rejection
+        content = json_dumps_compact({"error": {"code": code, "message": message}})
+        self._record_tool_result(
+            run, call_id=execution["callId"], name=execution["name"], arguments={},
+            status="error", is_error=True, error=message, output_text=content,
+            started_at=execution["startedAt"], call_identity=execution["callIdentity"],
+            model_content=content, execution=execution,
+            diagnostic={"severity": "error", "code": code, "message": message},
+        )
+        return execution
 
     def _commit_tool_start_locked(self, run: _Run, executions: dict[str, Any], execution: dict[str, Any]) -> None:
         executions[execution["callIdentity"]] = execution
@@ -1220,7 +1269,10 @@ class LangGraphAdapter(HarnessAdapter):
         deduplicate: bool = False,
         model_content: str | None = None,
         call_identity: str | None = None,
+        execution: dict[str, Any] | None = None,
+        diagnostic: dict[str, str] | None = None,
     ) -> None:
+        submission = self._load_submission_locked(run.submission_id) if diagnostic else None
         ended_at = self._now_ms()
         duration = max(0, ended_at - started_at)
         capped = cap_tool_output(output_text)
@@ -1239,7 +1291,8 @@ class LangGraphAdapter(HarnessAdapter):
             error=error[:512] if isinstance(error, str) else None,
             arguments=arguments,
             output=[{"type": "text", "text": bounded_output}],
-            diagnostics=[],
+            diagnostics=[diagnostic] if diagnostic else [],
+            details={"config": submission["config"]} if submission and submission.get("config") else None,
             startedAt=started_at,
             endedAt=ended_at,
             durationMs=duration,
@@ -1254,7 +1307,9 @@ class LangGraphAdapter(HarnessAdapter):
         with self._lock, self._store._lock:
             if model_content is not None:
                 key = str(run.submission_id)
-                executions = self._store.get(_TOOL_EXECUTIONS_NS, key)
+                executions = self._store.get(_TOOL_EXECUTIONS_NS, key) or {}
+                if execution is not None:
+                    executions[call_identity] = execution
                 executions[call_identity].update(
                     status=status,
                     result=bounded,
@@ -1273,6 +1328,8 @@ class LangGraphAdapter(HarnessAdapter):
                 "output": bounded_output,
                 "elapsedMs": duration,
             }
+            if diagnostic:
+                run.tools[call_id].update(isError=is_error, diagnostics=bounded["diagnostics"])
             self._bump_run_locked(run)
 
     def _retain_tool_result_locked(
@@ -1324,9 +1381,14 @@ class LangGraphAdapter(HarnessAdapter):
         self._bump_run_locked(run)
         self._start_worker_locked(run, resume=True)
 
-    def _resume_graph(self, graph, config: dict[str, Any], submission_id: int) -> dict[str, Any]:
+    def _resume_graph(
+        self, graph, config: dict[str, Any], submission_id: int, policy: ToolPolicy | None,
+    ) -> dict[str, Any]:
         snapshot = graph.get_state(config)
-        plan = saved_tool_plan(self._config, snapshot.values) if snapshot.next == ("tools",) else []
+        plan = (
+            saved_tool_plan(self._config, snapshot.values, self._tool_registry, policy)
+            if snapshot.next == ("tools",) else []
+        )
         executions = self._tool_executions(submission_id)
         slots = {item["fingerprint"] for item in plan}
         orphan = any(row["result"] is None and fingerprint not in slots
@@ -1413,6 +1475,7 @@ class LangGraphAdapter(HarnessAdapter):
                 identity = self._tool_identity_locked(run)
                 config_snapshot = record.get("configBytesBase64")
                 config_version = record.get("configApplicationVersion")
+                policy = record.get("toolPolicy")
             system_texts = (
                 config_system_texts(base64.b64decode(config_snapshot, validate=True), config_version)
                 if config_snapshot is not None
@@ -1420,10 +1483,11 @@ class LangGraphAdapter(HarnessAdapter):
             )
             graph = build_agent_graph(
                 self._config, saver, self, run, tool_identity=identity, system_texts=system_texts,
+                policy=policy,
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
-                result = self._resume_graph(graph, config, run.submission_id)
+                result = self._resume_graph(graph, config, run.submission_id, policy)
             else:
                 result = graph.invoke(
                     {
