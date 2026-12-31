@@ -377,26 +377,44 @@ export class FileSessionStore implements SessionStorePort {
     return (await readJsonFile<ToolExecutionRecord[]>(this.toolExecutionsFile(submissionId))) ?? [];
   }
 
-  async startToolExecution(submissionId: number, start: ToolExecutionStart): Promise<ToolExecutionRecord | undefined> {
+  async startToolExecution(
+    submissionId: number,
+    start: ToolExecutionStart,
+    metadataFor: Parameters<SessionStorePort["startToolExecution"]>[2],
+    hasRetainedResult = false,
+  ): Promise<ToolExecutionRecord | undefined> {
     const path = this.toolExecutionsFile(submissionId);
     return this.lock.run(path, async () => {
       const records = await this.readToolExecutions(submissionId);
-      const prior = records.find((record) => record.callId === start.callId);
+      const { callId, agentName, name, originalArgumentsDigest } = start;
+      const group = records.filter((record) => record.callId === callId);
+      const prior = group.find((record) => record.agentName === agentName
+        && record.name === name && record.originalArgumentsDigest === originalArgumentsDigest);
+      if (hasRetainedResult && (group.length === 0 || group.length === 1 && prior?.status === "started")) {
+        return undefined;
+      }
       if (prior) return prior;
-      await writeJsonFile(path, [...records, { ...start, status: "started" }]);
+      const callIdentity = group.length === 0 ? callId : `${callId}#${group.length + 1}`;
+      if (records.some((record) => record.callIdentity === callIdentity)) {
+        throw new Error(`Conflicting tool call identity ${callIdentity}`);
+      }
+      const started = { ...start, ...metadataFor(callIdentity), callIdentity, status: "started" } as const;
+      await writeJsonFile(path, [...records, started]);
+      return started;
     });
   }
 
   async settleToolExecution(
     submissionId: number,
+    callIdentity: string,
     result: CapturedToolCall & { status: "done" | "error" },
   ): Promise<void> {
     const path = this.toolExecutionsFile(submissionId);
     await this.lock.run(path, async () => {
       const records = await this.readToolExecutions(submissionId);
-      const index = records.findIndex((record) => record.callId === result.callId);
+      const index = records.findIndex((record) => record.callIdentity === callIdentity);
       const prior = records[index];
-      if (!prior) throw new Error(`Tool execution ${result.callId} has no started record`);
+      if (!prior) throw new Error(`Tool execution ${callIdentity} has no started record`);
       if (prior.status !== "started") return;
       records[index] = { ...prior, status: result.status, result };
       await writeJsonFile(path, records);

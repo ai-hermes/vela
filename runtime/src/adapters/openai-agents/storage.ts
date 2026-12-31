@@ -27,17 +27,18 @@ import type { CapturedToolCall, SubmissionRecord } from "./types.js";
 export interface ToolExecutionStart {
   requestId: string;
   callId: string;
+  agentName: string;
   name: string;
   arguments: ProtocolObject;
   originalArguments: string;
+  originalArgumentsDigest: string;
   policy: "idempotent" | "retryable" | "requiresManualResolution";
-  idempotencyKey: string | null;
-  startedAt: number;
   recoveryAttempts: number;
   automaticReruns: number;
 }
 
-export type ToolExecutionRecord = ToolExecutionStart & (
+type ToolExecutionMetadata = { startedAt: number; idempotencyKey: string | null };
+export type ToolExecutionRecord = ToolExecutionStart & ToolExecutionMetadata & { callIdentity: string } & (
   | { status: "started" }
   | { status: "done" | "error"; result: CapturedToolCall }
 );
@@ -100,10 +101,17 @@ export interface SessionStore {
   appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
-  /** Commit the first start or return the existing execution for the same call. */
-  startToolExecution(submissionId: number, start: ToolExecutionStart): Promise<ToolExecutionRecord | undefined>;
+  /** Return or commit this invocation's record. Undefined means legacy history already settled it. */
+  startToolExecution(
+    submissionId: number,
+    start: ToolExecutionStart,
+    metadataFor: (callIdentity: string) => ToolExecutionMetadata,
+    hasRetainedResult?: boolean,
+  ): Promise<ToolExecutionRecord | undefined>;
   /** Commit the first result for a started execution. */
-  settleToolExecution(submissionId: number, result: CapturedToolCall & { status: "done" | "error" }): Promise<void>;
+  settleToolExecution(
+    submissionId: number, callIdentity: string, result: CapturedToolCall & { status: "done" | "error" },
+  ): Promise<void>;
   /** Published artifacts of one submission, in publish order, outside the run checkpoint. */
   readArtifacts(submissionId: number): Promise<StoredArtifact[]>;
   /**

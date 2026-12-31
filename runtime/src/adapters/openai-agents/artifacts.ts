@@ -141,14 +141,15 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
         return outputText(prior.output);
       }
       const args = argumentsOf(input);
-      const startedAt = now();
-      const settled = await options.sink.start?.(call, args as ProtocolObject, startedAt);
-      if (settled) return outputText(settled.output);
+      const execution = await options.sink.start?.(call, args as ProtocolObject);
+      if (execution?.result) return outputText(execution.result.output);
+      const callIdentity = execution?.callIdentity ?? callId;
+      const startedAt = execution?.startedAt ?? now();
       details?.signal?.throwIfAborted();
       let outcome: ToolOutcome;
       try {
-        outcome = await options.lock(async () => {
-          const invocationKey = `${options.submissionId}:${callId}`;
+        const body = () => options.lock(async () => {
+          const invocationKey = `${options.submissionId}:${callIdentity}`;
           const records = await options.sessionStore.readArtifacts(options.submissionId);
           const replay = records.find((record) => record.invocationKey === invocationKey);
           if (replay !== undefined) {
@@ -230,6 +231,7 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
           await options.artifactStore.removeTemporaryFiles(options.submissionId).catch(() => undefined);
           return { output: publicResult(committed) };
         });
+        outcome = await (execution?.run(body) ?? body());
       } catch (error) {
         if (error instanceof ArtifactPublishError) {
           outcome = { output: `${error.code}: ${error.message}`, isError: true, error: error.message };
@@ -255,7 +257,7 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
         startedAt,
         endedAt,
         durationMs: Math.max(0, endedAt - startedAt),
-      });
+      }, callIdentity);
       return outcome.output;
     },
   });

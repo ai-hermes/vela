@@ -300,13 +300,15 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
     // Replay guard: a resumed run must never repeat a tool call that already produced a record.
     const prior = options.replay?.get(callId);
     if (isSettled(prior)) return outputText(prior.output);
-    const startedAt = now();
-    const settled = await options.sink.start?.(call, args, startedAt);
-    if (settled) return outputText(settled.output);
+    const execution = await options.sink.start?.(call, args);
+    if (execution?.result) return outputText(execution.result.output);
+    const callIdentity = execution?.callIdentity ?? callId;
+    const startedAt = execution?.startedAt ?? now();
     details?.signal?.throwIfAborted();
     let outcome: ToolOutcome;
     try {
-      outcome = await run(callId);
+      const body = () => run(callIdentity);
+      outcome = await (execution?.run(body) ?? body());
     } catch (error) {
       outcome = { output: `Error: ${messageOf(error)}`, isError: true, error: messageOf(error) };
     }
@@ -326,7 +328,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       endedAt,
       durationMs: Math.max(0, endedAt - startedAt),
     };
-    await options.sink.settle(captured);
+    await options.sink.settle(captured, callIdentity);
     return outcome.output;
   };
 

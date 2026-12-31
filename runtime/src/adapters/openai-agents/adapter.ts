@@ -478,6 +478,16 @@ function parseArguments(raw: unknown): ProtocolObject {
   }
 }
 
+function digestOriginalArguments(raw: string): string {
+  let canonical: string;
+  try {
+    canonical = `json:${stableStringify(JSON.parse(raw))}`;
+  } catch {
+    canonical = `raw:${raw}`;
+  }
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
 function messageText(item: RunItemStreamEvent["item"]): string {
   const content = (item as { rawItem?: { content?: unknown } }).rawItem?.content;
   if (!Array.isArray(content)) return "";
@@ -950,35 +960,51 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
     };
     const { submissionId, requestId } = run.submission;
+    const withIdentity = <T>(callId: string | undefined, execute: () => T): T => withToolContext({
+      ...run.toolIdentity, aggregateId: run.submission.aggregateId, requestId, callId,
+    }, execute);
     const executionSink: ToolCallSink = {
-      async start(call, args, startedAt) {
+      async start(call, args) {
         const { callId, name, arguments: originalArguments } = call;
+        const prior = runtime.replay?.get(callId);
+        const retained = prior?.kind === "model" && (prior.status === "done" || prior.status === "error")
+          && (prior.agent?.name ?? AGENT_NAME) === agentName && prior.name === name
+          && stableStringify(prior.arguments) === stableStringify(boundToolCallRecord({ ...prior, arguments: args }).arguments)
+          ? prior : undefined;
         try {
-          const prior = await store.startToolExecution(submissionId, {
+          const execution = await store.startToolExecution(submissionId, {
             requestId,
             callId,
+            agentName,
             name,
             arguments: args,
             originalArguments,
+            originalArgumentsDigest: digestOriginalArguments(originalArguments),
             policy: name === "read" || name === PUBLISH_ARTIFACT_TOOL_NAME
               ? "idempotent"
               : "requiresManualResolution",
-            idempotencyKey: currentToolContext()?.idempotencyKey ?? null,
-            startedAt,
             recoveryAttempts: 0,
             automaticReruns: 0,
-          });
-          return prior && prior.status !== "started" ? prior.result : undefined;
+          }, (id) => withIdentity(id, () => ({
+            startedAt: now(), idempotencyKey: currentToolContext()?.idempotencyKey ?? null,
+          })), retained !== undefined);
+          const callIdentity = execution?.callIdentity ?? callId;
+          return {
+            callIdentity,
+            startedAt: execution?.startedAt,
+            result: execution ? (execution.status === "started" ? undefined : execution.result) : retained,
+            run: (body) => withIdentity(callIdentity, body),
+          };
         } catch (error) {
           reportPersistence("startToolExecution", error);
           throw error;
         }
       },
-      async settle(captured) {
+      async settle(captured, callIdentity = captured.callId) {
         const { status } = captured;
         if (status === "done" || status === "error") {
           try {
-            await store.settleToolExecution(submissionId, { ...captured, status });
+            await store.settleToolExecution(submissionId, callIdentity, { ...captured, status });
           } catch (error) {
             // Keep the existing retained result path available after the body has run.
             reportPersistence("settleToolExecution", error);
@@ -991,7 +1017,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       cwd: store.cwd,
       now,
       sink: executionSink,
-      ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
       ...(cfg.durablePending ? { approvalTools: approvalSet } : {}),
     });
     const tools = local.map((base) => {
@@ -1054,7 +1079,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       limits: artifactLimitsConfig!,
       sink: executionSink,
       lock: <T>(fn: () => Promise<T>) => withSubmissionLock(run.submission.submissionId, fn),
-      ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
       now,
     }));
     const recordedTools = new Set(tools);
@@ -1072,15 +1096,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       ...base,
       invoke(context, input, details) {
         const callId = details?.toolCall?.callId;
-        const invoke = () => withToolContext({
-          ...run.toolIdentity,
-          aggregateId: run.submission.aggregateId,
-          requestId,
-          callId,
-        }, () => base.invoke(context, input, details));
+        const invoke = () => base.invoke(context, input, details);
         return recordedTools.has(base) && callId
           ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
-          : invoke();
+          : withIdentity(callId, invoke);
       },
     }));
   }

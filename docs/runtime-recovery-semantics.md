@@ -621,31 +621,20 @@ before the result commit (`dist/harness/tool.js` lines 416–417 and 786–788).
 
 #### OpenAI Agents
 
-**Current execution and recovery.** The table above describes the pre-implementation
-baseline. [tools.ts](../runtime/src/adapters/openai-agents/tools.ts)
-and [artifacts.ts](../runtime/src/adapters/openai-agents/artifacts.ts) await the durable
-started commit before entering the tool body. They commit the result through the same
-execution record before appending the retained `ToolCallRecord` to `tools.jsonl`. The
-existing `RunState` checkpoints still occur on `tool_call_output_item`,
-`message_output_item`, and `handoff_output_item`. The pending-enabled `open()` and legacy
-`wake()` paths still use their existing resume logic.
+**Write-ahead execution.** The table above describes the baseline. Local tools and
+`publish_artifact` commit a started record before the body and a result before writing
+`tools.jsonl`. A failed start commit prevents the body from running. The adapter
+checkpoints `RunState` on `tool_call_output_item`, `message_output_item`, and
+`handoff_output_item` events. All three occur after the tool output exists.
 
-**Measured with `@openai/agents` 0.24.0.**
-The [streaming probe](../runtime/test/openai-agents-run-state.test.ts) uses a local
-Chat Completions mock and `Runner.run(..., { stream: true })`.
+**SDK 0.24.0 [Chat Completions streaming probe](../runtime/test/openai-agents-run-state.test.ts).**
 
-- The stream consumer can serialize `RunState` at `tool_call_item` before the tool
-  body starts. The runner does not wait for the consumer to commit the snapshot.
-  Neither that snapshot nor one taken inside the tool body restores the call in generated
-  items or interruptions. Resume sends the user turn to the model again, which can return
-  a new call ID. The original invocation has no usable result slot in either snapshot.
-- A snapshot taken after the SDK parks a tool approval restores the interruption with
-  the original call ID. Approving it dispatches that call, and the next model request
-  receives the tool result under the same ID.
-- The Chat Completions streaming converter represents an omitted provider ID as an
-  empty `callId`. The runner rejects it before dispatch with `ModelBehaviorError`
-  (`Tool invocation is missing a non-empty call ID.`). The runtime creates neither
-  an execution record nor an idempotency key for that invocation.
+- The consumer can serialize `RunState` at `tool_call_item` before the body starts. The SDK
+  does not await the commit. Restore has no original result slot and reissues the model turn.
+- A parked approval preserves its original result slot. After approval, the next model
+  request receives the tool result under the original call ID.
+- An omitted provider ID becomes an empty `callId`. The SDK rejects it before dispatch
+  with `ModelBehaviorError`, so the adapter creates neither a record nor a #180 key.
 
 **Result-slot requirement and orphan handling.** An original result slot requires the
 original call item in the restored `RunState`'s generated items or interruptions, with an
@@ -754,21 +743,27 @@ a replacement model call ID. When a result slot exists and the model later choos
 call ID, that is a new model decision with a new invocation. The adapter does not reissue
 the model turn as part of recovery.
 
-**Storage.** The [file store](../runtime/src/adapters/openai-agents/store.ts) keeps a
-per-submission `runs/<submissionId>.tool-executions.json` under the existing conversation
-state root. The started record has `requestId`, `callId`, tool name, original model arguments,
-effective arguments, recovery policy, the #180 key when available, `startedAt`, and both
-attempt counters initialized to zero. A settled record adds the captured result. If the
-start commit fails, the body cannot run. If the result commit fails, the adapter reports
-the failure and still attempts to append the retained result. A cancellation without a
-completed result leaves the execution record started. A subsequent dispatch with the same
-call ID can reuse an already-settled result without writing another record.
+**Storage.** The adapter keeps a durable per-submission execution record at
+`VELA_STATE_DIR/openai-agents/<conversationId>/runs/<submissionId>.tool-executions.json`.
+Write it with the existing atomic temp-file, `fsync`, and rename helpers before `run()`
+executes the body. Record `callId`, tool name, effective arguments, policy, #180 key when
+present, `startedAt`, the original model call descriptor, and both attempt counters before
+execution. Persist the settled result afterward. Keep `tools.jsonl` as the retained
+history projection and `RunState` as SDK state. Recovery checks the execution record,
+the saved call slot, and retained history. A settled result prevents a rerun and can
+repair a missing `tools.jsonl` projection without executing the body.
 
-**Gaps.** Add a pre-resume scan that checks for a settled result, repairs a missing history
-projection, verifies the slot, and applies the attempt marker and policy before SDK dispatch.
-Add the orphan scan to both recovery paths, including legacy `wake()` before
-`resumeUnfinishedLegacy()` can dispatch a run. A call without a provider ID has no recovery
-identity and cannot register a recovery pending.
+The record includes `requestId` and fingerprints agent name, tool name, and the digest
+of canonical original arguments. A provider ID's first fingerprint has
+`callIdentity = callId`. Different fingerprints get `callId#2`, `callId#3`, and so on.
+The record and #180 key use the persisted identity. Only a matching fingerprint reuses
+a settled execution result.
+
+**Gaps.** Add the pre-resume scan for started-only records, including failed result commits.
+The scan checks the slot and applies the attempt marker and policy before SDK dispatch.
+Include the orphan scan in legacy `wake()` before `resumeUnfinishedLegacy()` can dispatch a run.
+The scan must run on
+both recovery paths because pending-disabled startup skips `recoverFromDisk()`.
 The file store assumes one writer process, and `compareAndSwapCheckpoint` is serialized by an
 in-process lock only. Multiple processes require a transactional store. Directory fsync is
 best effort, so the guarantee covers process crashes rather than power loss. This adapter has
@@ -968,10 +963,11 @@ persisted submission identity and are implemented separately.
 1. Approve and land the separate additive v2 §4.1 `tool_recovery` one-row PR with the
    [api-contract.md](api-contract.md) mapping, control-plane wait handling, and Console
    `PendingInputKind`, pending helpers, recovery card, and tests.
-2. OpenAI Agents must measure whether `RunState` can checkpoint on `tool_call_item` before
-   dispatch and expose the original slot. When recovery finds no original slot, apply
-   decision 3 during the pre-resume scan. The pinned SDK probe verified staging a synthetic
-   orphan result while resuming existing pending decisions.
+2. The [OpenAI Agents SDK 0.24.0 probe](../runtime/test/openai-agents-run-state.test.ts)
+   verified that a `tool_call_item` snapshot can be serialized before dispatch but restores
+   without the original result slot. A parked approval retains that slot. Apply decision 3
+   when the future pre-resume scan finds no original slot. The separate synthetic orphan
+   result probe verified delivery while resuming existing pending decisions.
 3. LangGraph must verify `durability="sync"` or the self-contained execution record and
    reconciliation path. A missing provider call ID must remain an error and cannot share a
    recovery identity.
