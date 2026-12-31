@@ -229,6 +229,54 @@ test("the replay guard returns a retained tool result instead of re-executing th
   }
 });
 
+for (const failStart of [false, true]) {
+  test(`write-ahead execution with start commit ${failStart ? "failure" : "success"}`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "vela-oa-execution-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const workspaceRoot = join(root, "workspace");
+    const stateRoot = join(root, "state");
+    const marker = join(workspaceRoot, "default", "marker.txt");
+    const mock = await createMockModelServer(({ index }) => index === 1
+      ? { toolCalls: [{ id: "call_write", name: "write", arguments: { path: "marker.txt", content: "executed" } }] }
+      : { text: "done" });
+    t.after(() => mock.close());
+    class ObservedStore extends FileSessionStore {
+      override async startToolExecution(...params: Parameters<FileSessionStore["startToolExecution"]>) {
+        if (failStart) throw new Error("start commit failed");
+        const started = await super.startToolExecution(...params);
+        const [written] = await this.readToolExecutions(params[0]);
+        assert.equal(written?.status, "started");
+        await assert.rejects(readFile(marker), { code: "ENOENT" });
+        return started;
+      }
+    }
+    const failures: string[] = [];
+    const adapter = createOpenAIHarnessAdapter({
+      baseURL: mock.url, apiKey: "k", model: "m", api: "chat_completions", workspaceRoot, stateRoot,
+      storage: {
+        workspaceStore: () => new FileWorkspaceStore(join(stateRoot, "openai-agents")),
+        sessionStore: (id) => new ObservedStore(workspaceRoot, stateRoot, id),
+      },
+      onPersistenceError: ({ operation, error }) => void failures.push(`${operation}: ${error.message}`),
+    });
+    t.after(() => adapter.close());
+    await adapter.open();
+    const { submissionId } = await adapter.submit("req-write", "write the marker");
+    assert.equal((await waitForStatus(adapter, submissionId, (r) => r.status !== "running")).status, "done");
+    const store = new FileSessionStore(workspaceRoot, stateRoot, "default");
+    const rows = await store.readToolExecutions(submissionId);
+    if (failStart) {
+      assert.deepEqual(failures, ["startToolExecution: start commit failed"]);
+      assert.deepEqual(rows, []);
+      await assert.rejects(readFile(marker), { code: "ENOENT" });
+    } else {
+      assert.deepEqual(failures, []);
+      assert.deepEqual(rows.map(({ status }) => status), ["done"]);
+      assert.equal(await readFile(marker, "utf8"), "executed");
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persistence failures are surfaced (never silent)
 // ---------------------------------------------------------------------------------------------

@@ -193,6 +193,11 @@ test("approve with override executes override args, records actual args, keeps m
     const tools = await adapter.toolCalls(submissionId, 50);
     assert.equal(tools.tools.length, 1);
     assert.deepEqual(tools.tools[0]!.arguments, override);
+    const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+    const [execution] = await store.readToolExecutions(submissionId);
+    assert.equal(execution?.status, "done");
+    assert.deepEqual(execution.arguments, override);
+    assert.deepEqual(JSON.parse(execution.originalArguments), item.arguments);
 
     // The model history keeps the original function_call arguments.
     const resumedMessages = JSON.stringify(mock.calls[1]!.body.messages ?? []);

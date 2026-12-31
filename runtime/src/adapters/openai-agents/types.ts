@@ -265,5 +265,14 @@ export interface CapturedToolCall {
 }
 
 export interface ToolCallSink {
-  settle(captured: CapturedToolCall): void | Promise<void>;
+  start?(
+    call: import("@openai/agents").FunctionCallItem,
+    args: ProtocolObject,
+  ): Promise<{
+    callIdentity: string;
+    startedAt?: number;
+    result?: Pick<CapturedToolCall, "output">;
+    run<T>(body: () => T): T;
+  }>;
+  settle(captured: CapturedToolCall, callIdentity?: string): void | Promise<void>;
 }

@@ -288,17 +288,27 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
   /** Run one tool body and report the settled call to the sink exactly once. */
   const wrap = async (
     name: string,
-    callId: string,
+    details: Parameters<FunctionTool["invoke"]>[2],
     args: ProtocolObject,
-    run: () => Promise<ToolOutcome>,
+    run: (callId: string) => Promise<ToolOutcome>,
   ): Promise<string> => {
+    const call = details?.toolCall;
+    if (!call || typeof call.callId !== "string" || call.callId === "") {
+      return `invalid_tool_call_id: ${name} requires the SDK tool call ID`;
+    }
+    const { callId } = call;
     // Replay guard: a resumed run must never repeat a tool call that already produced a record.
     const prior = options.replay?.get(callId);
     if (isSettled(prior)) return outputText(prior.output);
-    const startedAt = now();
+    const execution = await options.sink.start?.(call, args);
+    if (execution?.result) return outputText(execution.result.output);
+    const callIdentity = execution?.callIdentity ?? callId;
+    const startedAt = execution?.startedAt ?? now();
+    details?.signal?.throwIfAborted();
     let outcome: ToolOutcome;
     try {
-      outcome = await run();
+      const body = () => run(callIdentity);
+      outcome = await (execution?.run(body) ?? body());
     } catch (error) {
       outcome = { output: `Error: ${messageOf(error)}`, isError: true, error: messageOf(error) };
     }
@@ -318,13 +328,8 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       endedAt,
       durationMs: Math.max(0, endedAt - startedAt),
     };
-    await options.sink.settle(captured);
+    await options.sink.settle(captured, callIdentity);
     return outcome.output;
-  };
-
-  const callIdOf = (details: { toolCall?: { callId?: string } } | undefined, name: string): string => {
-    const callId = details?.toolCall?.callId;
-    return typeof callId === "string" && callId !== "" ? callId : `${name}:local`;
   };
 
   const approvalFor = (name: string): { needsApproval?: true } =>
@@ -342,13 +347,12 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       limit: z.number().int().optional().describe("Maximum number of lines to read"),
     }),
     async execute({ path, offset, limit }, _context, details) {
-      const callId = callIdOf(details, "read");
       const args: ProtocolObject = {
         path,
         ...(offset === undefined ? {} : { offset }),
         ...(limit === undefined ? {} : { limit }),
       };
-      return wrap("read", callId, args, async () => {
+      return wrap("read", details, args, async () => {
         const absolute = await resolvePath(options.cwd, path);
         const content = await readFile(absolute, "utf8");
         const allLines = content.split("\n");
@@ -379,8 +383,7 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       content: z.string().describe("Content to write to the file"),
     }),
     async execute({ path, content }, _context, details) {
-      const callId = callIdOf(details, "write");
-      return wrap("write", callId, { path, content }, async () => {
+      return wrap("write", details, { path, content }, async () => {
         const absolute = await resolvePath(options.cwd, path);
         await mkdir(dirname(absolute), { recursive: true });
         await writeFile(absolute, content, "utf8");
@@ -409,12 +412,11 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
         .describe("One or more targeted replacements, matched against the original file"),
     }),
     async execute({ path, edits }, _context, details) {
-      const callId = callIdOf(details, "edit");
       const args: ProtocolObject = {
         path,
         edits: edits.map((edit) => ({ oldText: edit.oldText, newText: edit.newText })),
       };
-      return wrap("edit", callId, args, async () => {
+      return wrap("edit", details, args, async () => {
         if (edits.length === 0) throw new Error("edits must contain at least one replacement");
         const absolute = await resolvePath(options.cwd, path);
         const original = await readFile(absolute, "utf8");
@@ -469,9 +471,8 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
         ),
     }),
     async execute({ command, timeout }, _context, details) {
-      const callId = callIdOf(details, "bash");
       const args: ProtocolObject = { command, ...(timeout === undefined ? {} : { timeout }) };
-      return wrap("bash", callId, args, async () => {
+      return wrap("bash", details, args, async (callId) => {
         // A missing, zero, negative, or non-finite timeout uses the default; a value above the cap
         // is clamped. The command is killed on timeout and the error result reports it.
         const timeoutSeconds = normalizeBashTimeoutSeconds(timeout);
