@@ -65,6 +65,17 @@ func TestActiveRecoveryCarriesDispatchClaimAndDrainsOthers(t *testing.T) {
 	if ok, err := env.db.UpdateClaimedDispatch(env.ctx, own, 0); err != nil || !ok {
 		t.Fatalf("continued dispatch under handed-off claim: %v, %v", ok, err)
 	}
+	if ok, err := env.db.UpdateClaimedDispatch(env.ctx, own, 42); err != nil || !ok {
+		t.Fatalf("commit admission under handed-off claim: %v, %v", ok, err)
+	}
+	conn, err := pgx.Connect(env.ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(env.ctx)
+	if got := readAdmittedAt(t, env.ctx, conn, own.RequestID); got == nil {
+		t.Fatal("claimed admission has no timestamp")
+	}
 }
 
 func TestRecoveryTakeoverRetainsExpiredOriginForReplay(t *testing.T) {
@@ -123,6 +134,12 @@ func TestConfigDrainReplaysCancelsAndPublishesTools(t *testing.T) {
 	if ok, err := env.db.UpdateClaimedDispatch(ctx, claim, 0); err != nil || !ok {
 		t.Fatalf("record potential Submit: %t, %v", ok, err)
 	}
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	must(err)
+	defer conn.Close(ctx)
+	if got := readAdmittedAt(t, ctx, conn, request.ID); got != nil {
+		t.Fatalf("possible Submit produced an admission timestamp: %v", got)
+	}
 	runtime, err := env.resolver.Resolve(ctx, request)
 	must(err)
 	original, err := runtime.Submit(ctx, actor.SubmitRequest{
@@ -132,12 +149,19 @@ func TestConfigDrainReplaysCancelsAndPublishesTools(t *testing.T) {
 	must(err)
 	env.exec(t, "UPDATE vela.dispatch_claims SET expires_at = clock_timestamp() WHERE request_id = $1", request.ID)
 	env.exec(t, "UPDATE vela.agent_requests SET cancel_requested_at = clock_timestamp() WHERE id = $1", request.ID)
+	if got := readAdmittedAt(t, ctx, conn, request.ID); got != nil {
+		t.Fatalf("lost response produced an admission timestamp: %v", got)
+	}
 	release := switchAggregate(t, env, request)
+	before := dbClock(t, ctx, conn)
 	go (&worker.Reconciler{Store: env.db, Resolver: env.resolver, Interval: 10 * time.Millisecond, Logger: env.logger}).Run(ctx)
 	eventually(t, 5*time.Second, func() bool {
 		row, err := env.db.GetRequestByID(ctx, request.ID)
 		return err == nil && row.Status == "admitted" && row.ActorSubmissionID != nil && *row.ActorSubmissionID == original.SubmissionID
 	})
+	if got := readAdmittedAt(t, ctx, conn, request.ID); got == nil || got.Before(before) || got.After(dbClock(t, ctx, conn)) {
+		t.Fatalf("replayed admission admitted_at = %v, want DB time of confirmation", got)
+	}
 	cancelWorker := &worker.Canceler{Store: env.db, Resolver: env.resolver, Logger: env.logger}
 	must(cancelWorker.Once(ctx))
 	if cancelled, err := env.db.GetRequestByID(ctx, request.ID); err != nil || cancelled.CancelAcceptedAt == nil {

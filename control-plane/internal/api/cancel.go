@@ -23,8 +23,8 @@ const maxCancelReasonRunes = 200
 // cancelRequest proxies Runtime Protocol v2 §3 `POST /submissions/:id/cancel`
 // for one tenant request. The control plane owns auth, request lookup, body
 // validation, Actor wake/verify, error mapping, and audit; the runtime returns
-// the neutral cancel state. The request row is not mutated: the reconciler
-// observes the runtime's terminal `unanswered`/`aborted` state asynchronously.
+// the neutral cancel state. The control plane records the first confirmation
+// time. The reconciler observes the runtime's terminal state asynchronously.
 func (a API) cancelRequest(c *gin.Context) {
 	id, ok := requestUUID(c)
 	if !ok {
@@ -152,6 +152,12 @@ func (a API) cancelRequest(c *gin.Context) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "cancel is unavailable"})
 		}
 		return
+	}
+	switch result.State {
+	case "aborted", "already_placed", "settled":
+		if err := a.Store.RecordSyncCancelAccepted(op.Context, request.ID, request.BindingID, submissionID); err != nil {
+			a.logger().Warn("persist runtime cancel confirmation", "request_id", request.ID, "error", err)
+		}
 	}
 	status := http.StatusAccepted
 	if result.State == "settled" {

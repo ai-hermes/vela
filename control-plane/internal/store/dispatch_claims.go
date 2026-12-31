@@ -121,6 +121,7 @@ func (s *Store) UpdateClaimedDispatch(ctx context.Context, c DispatchClaim, subm
 ), changed AS (
     UPDATE vela.agent_requests r SET dedicated_dispatch_started = true,
       actor_submission_id = NULLIF($5, 0), status = CASE WHEN $5 > 0 THEN 'admitted' ELSE r.status END,
+      admitted_at = CASE WHEN $5 > 0 THEN COALESCE(r.admitted_at, clock_timestamp()) ELSE r.admitted_at END,
       last_error = CASE WHEN $5 > 0 THEN NULL ELSE r.last_error END, updated_at = clock_timestamp()
     FROM owned WHERE r.id = owned.request_id AND r.status = 'queued'
       AND ($5 > 0 OR r.cancel_requested_at IS NULL)

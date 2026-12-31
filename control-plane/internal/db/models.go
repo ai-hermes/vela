@@ -110,6 +110,7 @@ type VelaAgentRequest struct {
 	QuotaChargedTokens       int64              `json:"quota_charged_tokens"`
 	DispatchReenqueuedAt     pgtype.Timestamptz `json:"dispatch_reenqueued_at"`
 	DedicatedDispatchStarted bool               `json:"dedicated_dispatch_started"`
+	AdmittedAt               pgtype.Timestamptz `json:"admitted_at"`
 }
 
 type VelaAggregateBinding struct {

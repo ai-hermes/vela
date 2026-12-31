@@ -32,6 +32,7 @@ type RequestStore interface {
 	CreateRequest(context.Context, string, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	CreateRequestWithBinding(context.Context, string, uuid.UUID, uuid.UUID, string, string, string) (domain.Request, bool, error)
 	GetRequest(context.Context, string, uuid.UUID) (domain.Request, error)
+	RecordSyncCancelAccepted(ctx context.Context, id, bindingID uuid.UUID, submissionID int64) error
 	GetRequestByNaturalKey(context.Context, string, uuid.UUID, string) (domain.Request, error)
 	GetRequestHarvestState(context.Context, uuid.UUID) (string, error)
 	GetRequestToolSnapshot(context.Context, uuid.UUID) (domain.ToolSnapshot, bool, error)

@@ -626,10 +626,12 @@ not supported by this endpoint yet; it returns `409` and is deferred to a
 future task (the runtime cancel protocol only addresses admitted submissions).
 
 Cancel is cooperative / best-effort (v2 §3.2): `202` means the request was
-accepted, not that all side effects have already stopped. The control plane
-does **not** mutate the request row on cancel. The runtime's terminal state is
-`status:"unanswered"` + `reason:"aborted"`, which the existing reconciler
-observes and stores as the existing `status:"failed"` request with
+accepted, not that all side effects have already stopped. When the runtime
+confirms `aborted`, `already_placed`, or `settled`, the control plane records
+the first confirmation in the internal `cancel_accepted_at` field. Failed or
+unknown calls and the local terminal short circuit leave that field alone.
+The reconciler observes the runtime's terminal `status:"unanswered"` +
+`reason:"aborted"` and stores it as a `status:"failed"` request with
 `failure.kind:"unanswered"` and `failure.reason:"aborted"`. Clients observe
 that terminal status asynchronously through `GET /v1/requests/:id` or the
 existing SSE stream; no new request status is introduced.

@@ -632,6 +632,15 @@ func (s *Store) MarkAdmitted(ctx context.Context, id uuid.UUID, submissionID int
 	return nil
 }
 
+func (s *Store) RecordSyncCancelAccepted(ctx context.Context, id, bindingID uuid.UUID, submissionID int64) error {
+	if err := s.queries.RecordSyncCancelAccepted(ctx, db.RecordSyncCancelAcceptedParams{
+		ID: id, BindingID: bindingID, ActorSubmissionID: pgtype.Int8{Int64: submissionID, Valid: true},
+	}); err != nil {
+		return fmt.Errorf("record synchronous cancel confirmation for request %s: %w", id, err)
+	}
+	return nil
+}
+
 func (s *Store) MarkDispatchError(ctx context.Context, id uuid.UUID, message string) error {
 	return s.queries.MarkDispatchError(ctx, db.MarkDispatchErrorParams{
 		ID: id, LastError: pgtype.Text{String: message, Valid: true},

@@ -21,9 +21,14 @@ import (
 
 type fakeCancelStore struct {
 	RequestStore
-	request domain.Request
-	getErr  error
-	binding domain.AggregateBinding
+	request         domain.Request
+	getErr          error
+	binding         domain.AggregateBinding
+	cancelRecordErr error
+}
+
+func (s fakeCancelStore) RecordSyncCancelAccepted(context.Context, uuid.UUID, uuid.UUID, int64) error {
+	return s.cancelRecordErr
 }
 
 func (s fakeCancelStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
@@ -204,6 +209,21 @@ func TestCancelSuccessStatusesAndShape(t *testing.T) {
 				t.Fatalf("runtime call = called:%v id:%d reason:%q", runtime.called, runtime.submissionID, runtime.reason)
 			}
 		})
+	}
+}
+
+func TestCancelPreservesRuntimeResponseWhenRecordingFails(t *testing.T) {
+	request := admittedCancelRequest()
+	store := fakeCancelStore{request: request, cancelRecordErr: errors.New("database unavailable")}
+	runtime := &fakeCancelRuntime{result: actor.CancelResult{State: "settled"}}
+	server := newCancelServer(t, store, fakeCancelResolver{runtime: runtime}, nil)
+	res := doCancelRequest(t, server, request, "", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	cancel, ok := decodeCancelBody(t, res)["cancel"].(map[string]any)
+	if !ok || cancel["state"] != "settled" {
+		t.Fatalf("cancel = %#v, want settled", cancel)
 	}
 }
 
