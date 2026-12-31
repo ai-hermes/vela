@@ -395,6 +395,32 @@ export function validateConfigRef(value: unknown): { config?: ConfigRef; error?:
   return { config: { revisionId: record.revisionId as string, digest: record.digest as string } };
 }
 
+/** Raw §7.5 request fields. Presence and types are checked only on new admission. */
+export interface SubmissionIdentityFields {
+  tenantId?: unknown;
+  agentId?: unknown;
+}
+
+/** Validated §7.5 identity for a new admission. */
+export type SubmissionIdentity = { tenantId: string; agentId: string };
+
+/** Call after requestId deduplication so a retry can carry any identity values. */
+export function validateSubmissionIdentity({ tenantId, agentId }: SubmissionIdentityFields):
+  { identity?: SubmissionIdentity; error?: string } {
+  if (tenantId === undefined && agentId === undefined) return {};
+  if (tenantId === undefined || agentId === undefined) {
+    return { error: "tenantId and agentId must be provided together" };
+  }
+  if (typeof tenantId !== "string" || !/\P{White_Space}/u.test(tenantId) || Buffer.byteLength(tenantId, "utf8") > 128) {
+    return { error: "tenantId must be a non-blank string of at most 128 UTF-8 bytes" };
+  }
+  if (typeof agentId !== "string" ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(agentId)) {
+    return { error: "agentId must be a UUID string" };
+  }
+  return { identity: { tenantId, agentId } };
+}
+
 /** §5 in-submission agent identity; `id` is the framework agent name (decision E1). */
 export interface AgentIdentity {
   id: string;

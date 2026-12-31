@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import { test } from "node:test";
-import type { ToolExecutionApi } from "@earendil-works/pi-durable";
+import { LiveDoc, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   createMcpExtension,
@@ -542,7 +542,11 @@ test("MCP tools execute through the extension and become ordinary tools", async 
       { text: "hi" },
       {
         ...toolCallApi(42), callId,
-        snapshot: async () => ({ run: { inputs: [7, 8] } }),
+        snapshot: async (token: unknown, key: unknown) => {
+          if (token === LiveDoc) return { run: { inputs: [7, 8] } };
+          // Only the follow-up submission has a stored identity.
+          return key === "8" ? { tenantIdJson: '"follow-up-tenant"', agentId: "different-agent" } : undefined;
+        },
         commit: async (fn: (tx: unknown) => unknown) => fn({
           submission: async (id: number) => ({ requestId: id === 7 ? "请求\0🙂" : "follow-up" }),
         }),

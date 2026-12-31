@@ -49,6 +49,7 @@ import type {
   ConfigRef,
   InputRequest,
   ProtocolCapabilities,
+  SubmissionIdentityFields,
   SubmissionV2Fields,
   ToolCallPage,
 } from "../protocol.js";
@@ -89,6 +90,13 @@ export type AdapterCancelResult = { state: CancelState };
 /** Result of {@link HarnessAdapter.input}; repeating an idempotency key returns the same result. */
 export type AdapterInputResult = { inputId: string; createdSubmissionId?: number };
 
+export type AdapterSubmitRequest = SubmissionIdentityFields & {
+  requestId?: string;
+  aggregateId: string;
+  prompt: string;
+  config?: ConfigRef;
+};
+
 /** One harness implementation behind the HTTP envelope. */
 export interface HarnessAdapter {
   /** Stable identity of this harness; never changes across a process restart. */
@@ -106,13 +114,9 @@ export interface HarnessAdapter {
   /**
    * Durable admission of one request; resolves without waiting for the model. `config` (v2 §7.3)
    * is optional; adapters that do not declare `features.configRevision` ignore it.
+   * Adapters implementing §7.5 validate identity after their durable dedup lookup.
    */
-  submit(input: {
-    requestId?: string;
-    aggregateId: string;
-    prompt: string;
-    config?: ConfigRef;
-  }): Promise<AdapterSubmission>;
+  submit(input: AdapterSubmitRequest): Promise<AdapterSubmission>;
   /** Durable status of a submission, or `undefined` when it is unknown. */
   status(submissionId: number): Promise<AdapterSubmission | undefined>;
   /**
