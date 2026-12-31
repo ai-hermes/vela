@@ -395,6 +395,11 @@ export function validateConfigRef(value: unknown): { config?: ConfigRef; error?:
   return { config: { revisionId: record.revisionId as string, digest: record.digest as string } };
 }
 
+/** Raw §7.4 proposal field. Adapters may validate it after deduplication on new admission. */
+export interface SubmissionRunBudgetFields {
+  runBudget?: unknown;
+}
+
 /** Raw §7.5 request fields. Presence and types are checked only on new admission. */
 export interface SubmissionIdentityFields {
   tenantId?: unknown;

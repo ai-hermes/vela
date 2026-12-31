@@ -82,7 +82,10 @@ export function createOpenAIHarnessAdapter(options) {
     async close() {},
     health() { return { state: "ready", harnessId }; },
     async ready() {},
-    async submit() { return { submissionId: 1, status: "placed" }; },
+    async submit(input) {
+      console.log(JSON.stringify({ event: "submit", requestId: input.requestId, runBudget: input.runBudget }));
+      return { submissionId: 1, status: "placed" };
+    },
     async status(id) {
       if (id === 404) throw tagged("AdapterNotFoundError", 404, "unknown submission");
       if (id === 4090) throw statusOnly(409, "busy by status only");
@@ -342,7 +345,7 @@ test("importModule-injected name-marked errors map to 409/404/501 through the en
   });
 });
 
-test("spawned server maps name/status-marked adapter errors to 409/404/501", { timeout: 30000 }, async () => {
+test("spawned server forwards admission fields and maps adapter errors", { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "vela-openai-error-"));
   const modulePath = join(dir, "openai-error-adapter.mjs");
   writeFileSync(modulePath, FAKE_ADAPTER_MODULE, "utf8");
@@ -380,17 +383,29 @@ test("spawned server maps name/status-marked adapter errors to 409/404/501", { t
       return events.find((event) => event.event === "listening");
     });
     const base = `http://127.0.0.1:${ready.address.port}`;
-    const call = async (path: string, method: "GET" | "POST", expected: number) => {
+    const call = async (path: string, method: "GET" | "POST", expected: number, body = {}) => {
       const res = await fetch(base + path, {
         method,
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: method === "POST" ? JSON.stringify({}) : undefined,
+        body: method === "POST" ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(10000),
       });
       const payload: any = await res.json();
       assert.equal(res.status, expected, JSON.stringify(payload));
       return payload;
     };
+    const pricing = { version: "p-1", digest: `sha256:${"a".repeat(64)}` };
+    for (const [requestId, fields] of [
+      ["budget-absent", {}],
+      ["budget-valid", { runBudget: { pricing } }],
+      ["budget-malformed", { runBudget: null }],
+    ] as const) {
+      const accepted = await call("/submissions", "POST", 202, { requestId, prompt: "test", ...fields });
+      assert.deepEqual(accepted, { submissionId: 1, requestId });
+      const forwarded = await eventually(async () =>
+        events.find((event) => event.event === "submit" && event.requestId === requestId));
+      assert.deepEqual(forwarded, { event: "submit", requestId, ...fields });
+    }
     assert.equal((await call("/prepare-sleep", "POST", 409)).error, "busy");
     assert.equal((await call("/submissions/404", "GET", 404)).error, "unknown submission");
     assert.equal((await call("/wake", "POST", 501)).error, "unsupported");

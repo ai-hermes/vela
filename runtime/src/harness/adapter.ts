@@ -50,6 +50,7 @@ import type {
   InputRequest,
   ProtocolCapabilities,
   SubmissionIdentityFields,
+  SubmissionRunBudgetFields,
   SubmissionV2Fields,
   ToolCallPage,
 } from "../protocol.js";
@@ -90,7 +91,7 @@ export type AdapterCancelResult = { state: CancelState };
 /** Result of {@link HarnessAdapter.input}; repeating an idempotency key returns the same result. */
 export type AdapterInputResult = { inputId: string; createdSubmissionId?: number };
 
-export type AdapterSubmitRequest = SubmissionIdentityFields & {
+export type AdapterSubmitRequest = SubmissionIdentityFields & SubmissionRunBudgetFields & {
   requestId?: string;
   aggregateId: string;
   prompt: string;
