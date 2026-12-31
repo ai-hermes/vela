@@ -39,6 +39,7 @@ if HAVE_LANGGRAPH:
         StateStoreCheckpointSaver,
     )
     from vela_langgraph_adapter.config import parse_approval_tools, parse_bool
+    from vela_langgraph_adapter.submission_config import load_config_snapshot
     from vela_langgraph_adapter.tool_context import ToolContext, current_tool_context, tool_context
     from vela_langgraph_adapter.tools import (
         MAX_LOCAL_OUTPUT_BYTES,
@@ -70,6 +71,17 @@ _PRICING_TABLE = (
     b'"outputNanoUsdPerMillion":2}}},"schemaVersion":1}'
 )
 _LOAD_PRICING = "vela_langgraph_adapter.adapter.load_pricing_snapshot"
+_LOAD_CONFIG = "vela_langgraph_adapter.adapter.load_config_snapshot"
+_OPEN_CONFIG = "vela_langgraph_adapter.submission_config.open"
+_SPEC_CONFIG_VECTORS = (
+    (b"{}", "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"),
+    (
+        ('{"prompt":"你好","skills":[{"image":"registry.example/ns/skill@sha256:'
+         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"demo"}]}')
+        .encode("utf-8"),
+        "sha256:38c4b5485e6c13db1a1bc9a91d4fc814bdd002a47f59685ff028d8d991575d03",
+    ),
+)
 
 
 def expected_tool_context(tenant_id, agent_id, aggregate_id, request_id, call_id):
@@ -216,6 +228,15 @@ def wait_pending(adapter: LangGraphAdapter, submission_id: int, count: int = 1):
 
 @unittest.skipUnless(HAVE_LANGGRAPH, "langgraph dependencies are not installed")
 class LangGraphConfigAndToolTests(unittest.TestCase):
+    def test_config_revision_mode_and_mount_defaults(self) -> None:
+        env = {"VELA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "VELA_LLM_MODEL": "mock-model"}
+        for fields in ({}, {"VELA_CONFIG_DIR": ""}):
+            config = LangGraphConfig.from_env({**env, **fields})
+            self.assertEqual(config.config_dir, Path("/run/vela/config"))
+            self.assertEqual(config.config_revision_mode, "echo")
+        with self.assertRaisesRegex(ValueError, "VELA_LANGGRAPH_CONFIG_REVISION"):
+            LangGraphConfig.from_env({**env, "VELA_LANGGRAPH_CONFIG_REVISION": "unknown"})
+
     def test_pricing_config_defaults(self) -> None:
         env = {"VELA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "VELA_LLM_MODEL": "mock-model"}
         self.assertIsNone(LangGraphConfig.from_env(env).run_budget_pricing_dir)
@@ -517,6 +538,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         artifact_env=None,
         identity_env=None,
         pricing: str | None = None,
+        config_mode: str = "echo",
     ):
         env = {
             "VELA_LLM_BASE_URL": self.mock.base_url,
@@ -527,6 +549,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             "VELA_DURABLE_PENDING": "1" if pending else "0",
             "VELA_APPROVAL_TOOLS": approvals,
             "VELA_CONFIG_DIR": str(self.root / "config"),
+            "VELA_LANGGRAPH_CONFIG_REVISION": config_mode,
         }
         if pricing is not None:
             env["VELA_RUN_BUDGET_PRICING"] = pricing
@@ -610,6 +633,195 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.assertEqual(adapter.status(1).config, config.to_dict())
         self.assertEqual(set(store.list("submissions")), {"1"})
         self.assertEqual(store.get("requests", "legacy")["submissionId"], 1)
+
+    def mount_revision(self, data, digest=None):
+        digest = digest or "sha256:" + hashlib.sha256(data).hexdigest()
+        path = self.root / "config" / "revisions" / digest.replace(":", "-") / "config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return ConfigRef(revisionId="rev_a", digest=digest), path
+
+    def test_config_verify_http_admission_and_retry(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store, pricing="1", config_mode="verify")
+        self.addCleanup(adapter.close)
+        token = "test-token-1234567890"
+        server = RuntimeServer(adapter, token=token, port=0).start()
+        self.addCleanup(server.stop)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(connection.close)
+
+        def request(method, path, body=None):
+            connection.request(
+                method, path, json.dumps(body) if body is not None else None,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        def submit(request_id, **fields):
+            return request("POST", "/submissions", {"requestId": request_id, "prompt": "hello", **fields})
+
+        empty, digest = _SPEC_CONFIG_VECTORS[0]
+        ref = {"revisionId": "rev_a", "digest": digest}
+        bad_format = (400, {"error": "invalid config"})
+        mismatch = (409, {"error": "config mismatch"})
+        with patch(_OPEN_CONFIG, create=True) as read, patch(_LOAD_PRICING) as pricing:
+            for malformed in (None, {"revisionId": "rev_a"}, *(
+                {**ref, "digest": invalid}
+                for invalid in ("../config", digest.upper(), digest + "\n", "", 1, "x" * 257)
+            )):
+                with self.subTest(malformed=malformed):
+                    self.assertEqual(submit("new", config=malformed, runBudget={}), bad_format)
+            read.assert_not_called()
+            pricing.assert_not_called()
+
+        self.assertEqual(submit("new", config=ref, runBudget={}), mismatch)
+        _, path = self.mount_revision(empty + b"\n", digest)
+        self.assertEqual(submit("new", config=ref), mismatch)
+        corrupt_ref, _ = self.mount_revision(b"{")
+        self.assertEqual(submit("new", config=corrupt_ref.to_dict()), mismatch)
+        with patch(_OPEN_CONFIG, create=True, side_effect=PermissionError):
+            self.assertEqual(submit("new", config=ref), mismatch)
+        self.assertEqual(request("GET", "/readyz"), (200, adapter.health().to_dict()))
+        self.assertEqual(store.list("requests"), {})
+        self.assertEqual(store.list("submissions"), {})
+        self.assertIsNone(store.get("meta", "nextSubmissionId"))
+
+        path.write_bytes(empty)
+        for index, config in enumerate((ref, {**ref, "revisionId": "../../different"}), 1):
+            status, admitted = submit(f"req-{index}", config=config)
+            self.assertEqual(status, 202, admitted)
+            self.assertEqual(admitted["submissionId"], index)
+            status, record = request("GET", f"/submissions/{index}")
+            self.assertEqual((status, record["config"]), (200, config))
+            self.assertNotIn("configBytesBase64", record)
+
+        path.unlink()
+        with patch(_OPEN_CONFIG, create=True, side_effect=PermissionError) as read:
+            for config in (ref, None, {**ref, "digest": "other"}):
+                self.assertEqual(submit("req-1", config=config, runBudget={}), (202, {
+                    "submissionId": 1, "requestId": "req-1", "created": False,
+                }))
+            status, admitted = submit("plain")
+            self.assertEqual(status, 202)
+            self.assertNotIn("config", request("GET", f'/submissions/{admitted["submissionId"]}')[1])
+            read.assert_not_called()
+        self.assertEqual(request("GET", "/submissions/1")[1]["config"], ref)
+        self.assertEqual(adapter.capabilities().features["configRevision"], "echo")
+
+    def test_config_echo_preserves_opaque_digest(self) -> None:
+        adapter = self.make_adapter()
+        self.addCleanup(adapter.close)
+        config = {"revisionId": "rev_echo", "digest": " opaque/digest "}
+        request = parse_submit_request(
+            {"requestId": "echo", "prompt": "hello", "config": config},
+            defer_config_validation=True,
+        )
+        with patch(_OPEN_CONFIG, create=True, side_effect=AssertionError) as read:
+            admitted = adapter.submit(request)
+            record = wait_terminal(adapter, admitted.submissionId)
+            read.assert_not_called()
+        self.assertEqual(record.config, config)
+        self.assertEqual(self.mock.calls[0]["body"]["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_config_verify_reads_once_for_concurrent_request_id(self) -> None:
+        adapters = [
+            self.make_adapter(store=FileStateStore(self.state_dir), config_mode="verify")
+            for _ in range(2)
+        ]
+        for adapter in adapters:
+            self.addCleanup(adapter.close)
+        config, _ = self.mount_revision(*_SPEC_CONFIG_VECTORS[0])
+        request = SubmitRequest("concurrent", "hello", config=config)
+        with patch(_LOAD_CONFIG, wraps=load_config_snapshot) as verify:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(adapter.submit, request) for adapter in adapters]
+                results = [future.result(timeout=3) for future in futures]
+            verify.assert_called_once()
+        self.assertEqual(len({result.submissionId for result in results}), 1)
+        self.assertEqual(sum(result.created for result in results), 1)
+        self.assertEqual(wait_terminal(adapters[0], results[0].submissionId).config, config.to_dict())
+
+    def test_config_rejection_preserves_orphan_reservation_until_valid_retry(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store, config_mode="verify")
+        self.addCleanup(adapter.close)
+        config, path = self.mount_revision(*_SPEC_CONFIG_VECTORS[0])
+        request = SubmitRequest("retry", "hello", config=config)
+        with patch.object(adapter, "_save_submission_locked", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                adapter.submit(request)
+        reservation = store.get("requests", request.requestId)
+        self.assertEqual(store.list("submissions"), {})
+
+        path.unlink()
+        with self.assertRaisesRegex(HttpError, "config mismatch") as rejected:
+            adapter.submit(request)
+        self.assertEqual(rejected.exception.status, 409)
+        self.assertEqual(store.get("requests", request.requestId), reservation)
+        self.assertEqual(store.get("meta", "nextSubmissionId"), reservation["submissionId"])
+        self.assertEqual(store.list("submissions"), {})
+
+        self.mount_revision(*_SPEC_CONFIG_VECTORS[0])
+        admission = adapter.submit(request)
+        self.assertTrue(admission.created)
+        self.assertEqual(store.get("requests", request.requestId)["submissionId"], admission.submissionId)
+        self.assertEqual(wait_terminal(adapter, admission.submissionId).config, config.to_dict())
+
+    def test_config_uses_persisted_verified_bytes_after_mount_changes_and_wake(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store, pending=True, approvals="bash", config_mode="verify")
+        self.addCleanup(adapter.close)
+        data, digest = _SPEC_CONFIG_VECTORS[1]
+        spec_config, _ = self.mount_revision(data, digest)
+        text_config = b'{"instructions":"Keep the rules","prompt":"Fixed context"}'
+        config, path = self.mount_revision(text_config)
+        self.mock.set_script([
+            {"text": "vector"},
+            {"toolCalls": [{"id": "call_config", "name": "bash", "arguments": {"command": "echo fixed"}}]},
+            {"text": "resumed"},
+        ])
+        vector = adapter.submit(SubmitRequest("vector", "first", config=spec_config))
+        self.assertEqual(wait_terminal(adapter, vector.submissionId).status, "done")
+        self.assertEqual(self.mock.calls[0]["body"]["messages"][0], {"role": "system", "content": "你好"})
+
+        def verify_once(*args):
+            verified = load_config_snapshot(*args)
+            path.write_bytes(b'{"prompt":"changed mount"}')
+            return verified
+
+        with patch(_LOAD_CONFIG, side_effect=verify_once) as verify:
+            admission = adapter.submit(SubmitRequest("fixed", "user message", config=config))
+            pending = wait_pending(adapter, admission.submissionId)
+            verify.assert_called_once()
+        stored = store.get("submissions", str(admission.submissionId))
+        self.assertEqual(base64.b64decode(stored["configBytesBase64"]), text_config)
+
+        adapter.prepare_sleep()
+        adapter.close()
+        path.unlink()
+        with patch(_OPEN_CONFIG, create=True, side_effect=AssertionError) as read:
+            reopened = self.make_adapter(pending=True, approvals="bash", config_mode="verify")
+            self.addCleanup(reopened.close)
+            reopened.wake()
+            restored = reopened.status(admission.submissionId)
+            self.assertEqual(restored.config, config.to_dict())
+            self.assertEqual(restored.pendingInputs, pending.pendingInputs)
+            request = InputRequest("approve-config", "approve", {}, restored.pendingInputs[0]["id"])
+            receipt = reopened.input(admission.submissionId, request)
+            done = wait_terminal(reopened, admission.submissionId)
+            self.assertEqual(reopened.input(admission.submissionId, request), receipt)
+            read.assert_not_called()
+        self.assertEqual(done.answer, "resumed")
+        self.assertEqual(done.config, config.to_dict())
+        expected = [
+            {"role": "system", "content": "Keep the rules"},
+            {"role": "system", "content": "Fixed context"},
+            {"role": "user", "content": "user message"},
+        ]
+        self.assertEqual(self.mock.calls[1]["body"]["messages"], expected)
+        self.assertEqual(self.mock.calls[2]["body"]["messages"][:3], expected)
 
     def test_pricing_http_admission_and_restart(self) -> None:
         store = FileStateStore(self.state_dir)

@@ -19,6 +19,7 @@ from vela_runtime_sdk.artifacts import (
 )
 
 HARNESS_LABEL = "langgraph"
+_DEFAULT_CONFIG_DIR = Path("/run/vela/config")
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
@@ -60,8 +61,12 @@ class LangGraphConfig:
     tenant_id: str | None = None
     agent_id: str | None = None
     run_budget_pricing_dir: Path | None = None
+    config_revision_mode: str = "echo"
+    config_dir: Path = _DEFAULT_CONFIG_DIR
 
     def __post_init__(self) -> None:
+        if self.config_revision_mode not in ("echo", "verify"):
+            raise ValueError('VELA_LANGGRAPH_CONFIG_REVISION must be "echo" or "verify"')
         if (
             isinstance(self.artifact_retention_days, bool)
             or not isinstance(self.artifact_retention_days, int)
@@ -109,6 +114,7 @@ class LangGraphConfig:
         raw_retention = (source.get("VELA_ARTIFACT_RETENTION_DAYS") or "7").strip() or "7"
         if not raw_retention.isascii() or not raw_retention.isdecimal():
             raise ValueError("VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days")
+        config_dir = Path(source.get("VELA_CONFIG_DIR") or _DEFAULT_CONFIG_DIR)
         return cls(
             harness_label=HARNESS_LABEL,
             harness_id=resolved_harness_id,
@@ -132,9 +138,7 @@ class LangGraphConfig:
             artifact_retention_days=int(raw_retention),
             tenant_id=source.get("VELA_TENANT_ID"),
             agent_id=source.get("VELA_AGENT_ID"),
-            run_budget_pricing_dir=(
-                Path(source.get("VELA_CONFIG_DIR") or "/run/vela/config")
-                if source.get("VELA_RUN_BUDGET_PRICING") == "1"
-                else None
-            ),
+            run_budget_pricing_dir=config_dir if source.get("VELA_RUN_BUDGET_PRICING") == "1" else None,
+            config_revision_mode=source.get("VELA_LANGGRAPH_CONFIG_REVISION", "echo"),
+            config_dir=config_dir,
         )

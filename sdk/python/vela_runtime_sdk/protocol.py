@@ -511,6 +511,13 @@ class SubmitRequest:
     agentId: Any = field(default=_SubmissionIdentityField.MISSING, repr=False)
     # Ellipsis distinguishes an omitted budget from explicit JSON null.
     runBudget: Any = field(default=Ellipsis, repr=False)
+    _raw_config: Any = field(default=Ellipsis, repr=False, kw_only=True)
+
+    def validated_config(self) -> ConfigRef | None:
+        """Resolve the config after requestId deduplication."""
+        if self._raw_config is not Ellipsis:
+            return parse_config_ref(self._raw_config)
+        return self.config
 
 
 @dataclass
@@ -600,7 +607,7 @@ def build_capabilities(
 # ---------------------------------------------------------------------------------------------
 
 
-def parse_submit_request(parsed: Any) -> SubmitRequest:
+def parse_submit_request(parsed: Any, *, defer_config_validation: bool = False) -> SubmitRequest:
     if not is_plain_object(parsed):
         raise HttpError(400, "Invalid request body")
     request_id = parsed.get("requestId")
@@ -616,9 +623,12 @@ def parse_submit_request(parsed: Any) -> SubmitRequest:
     aggregate_id = parsed.get("aggregateId", DEFAULT_AGGREGATE_ID)
     if not is_valid_aggregate_id(aggregate_id):
         raise HttpError(400, "invalid aggregateId")
-    config: ConfigRef | None = None
-    if "config" in parsed:
-        config = parse_config_ref(parsed["config"])
+    raw_config = parsed.get("config", Ellipsis)
+    config = (
+        parse_config_ref(raw_config)
+        if raw_config is not Ellipsis and not defer_config_validation
+        else None
+    )
     # Unknown top-level fields are ignored for v1 additive tolerance.
     return SubmitRequest(
         requestId=request_id,
@@ -628,6 +638,7 @@ def parse_submit_request(parsed: Any) -> SubmitRequest:
         tenantId=parsed.get("tenantId", _SubmissionIdentityField.MISSING),
         agentId=parsed.get("agentId", _SubmissionIdentityField.MISSING),
         runBudget=parsed.get("runBudget", Ellipsis),
+        _raw_config=raw_config if defer_config_validation else Ellipsis,
     )
 
 
@@ -663,7 +674,11 @@ def parse_config_ref(value: Any) -> ConfigRef:
         field_value = value.get(name)
         if not isinstance(field_value, str) or field_value.strip() == "":
             raise HttpError(400, f"config.{name} must be a non-empty string")
-        if utf16_len(field_value) > CONFIG_REF_FIELD_MAX_CHARS:
+        try:
+            length = utf16_len(field_value)
+        except UnicodeEncodeError:
+            raise HttpError(400, f"config.{name} must be valid Unicode") from None
+        if length > CONFIG_REF_FIELD_MAX_CHARS:
             raise HttpError(
                 400,
                 f"config.{name} must be at most {CONFIG_REF_FIELD_MAX_CHARS} characters",

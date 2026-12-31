@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -20,6 +20,7 @@ from langgraph.types import Command, interrupt
 from vela_runtime_sdk.protocol import json_dumps_compact
 
 from .config import LangGraphConfig
+from .submission_config import config_system_texts
 from .tool_context import tool_context
 from .tools import (
     build_tool_definitions,
@@ -236,8 +237,11 @@ def build_agent_graph(
     run: Any,
     *,
     tool_identity: tuple[str | None, str | None],
+    config_bytes: bytes | None,
 ):
     tenant_id, agent_id = tool_identity
+    system_texts = config_system_texts(config_bytes) if config_bytes is not None else []
+    system_messages = [SystemMessage(content=text) for text in system_texts]
     llm = ChatOpenAI(
         model=config.llm_model,
         api_key=config.llm_api_key,
@@ -252,7 +256,7 @@ def build_agent_graph(
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)
-        messages = list(state.get("messages") or [])
+        messages = [*system_messages, *(state.get("messages") or [])]
         response = bound_llm.invoke(messages)
         adapter._ensure_running(run)
         usage = _merge_usage(

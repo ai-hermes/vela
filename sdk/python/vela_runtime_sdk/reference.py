@@ -40,6 +40,7 @@ from .protocol import (
     CancelRequest,
     CancelResult,
     Capabilities,
+    ConfigRef,
     InputRequest,
     InputResult,
     PendingInput,
@@ -242,6 +243,8 @@ class _Shutdown(Exception):
 
 class ReferenceAdapter(HarnessAdapter):
     """Deterministic adapter for tests, local smoke and adapter examples."""
+
+    defer_config_validation = True
 
     def __init__(
         self,
@@ -576,6 +579,8 @@ class ReferenceAdapter(HarnessAdapter):
                     requestId=request.requestId,
                     created=False,
                 )
+        config = request.validated_config()
+        if isinstance(existing, dict):
             # Stale index entry (submission record missing): drop it and re-admit.
             self._store.delete(_REQUESTS_NS, request.requestId)
 
@@ -584,7 +589,6 @@ class ReferenceAdapter(HarnessAdapter):
 
         submission_id = self._store.update(_META_NS, _NEXT_ID_KEY, allocate)
         now = self._clock()
-        config = request.config.to_dict() if request.config is not None else None
         record: dict[str, Any] = {
             "submissionId": submission_id,
             "requestId": request.requestId,
@@ -594,7 +598,7 @@ class ReferenceAdapter(HarnessAdapter):
             "status": "queued",
             "answer": None,
             "reason": None,
-            "config": config,
+            "config": config.to_dict() if config is not None else None,
             "usage": None,
             "createdAt": now,
             "updatedAt": now,
@@ -899,11 +903,13 @@ class ReferenceAdapter(HarnessAdapter):
                     ).encode("utf-8")
                 ).hexdigest()[:24]
                 new_request_id = f"msg-{submission_id}-{message_key}"
+                config = record.get("config")
                 admission = self._submit_locked(
                     SubmitRequest(
                         requestId=new_request_id,
                         prompt=text,
                         aggregateId=str(record.get("aggregateId") or "default"),
+                        config=ConfigRef.from_dict(config) if config is not None else None,
                     )
                 )
                 checkpoint = checkpoint or self._new_checkpoint(submission_id)

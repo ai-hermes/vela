@@ -595,6 +595,7 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         for duplicate_body in (
             {"requestId": "req-1", "prompt": "different"},
             {"requestId": "req-1", "prompt": "hello", "aggregateId": "other"},
+            {"requestId": "req-1", "prompt": "hello", "config": None},
             {
                 "requestId": "req-1",
                 "prompt": "different",
