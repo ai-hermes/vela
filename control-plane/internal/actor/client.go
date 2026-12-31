@@ -461,11 +461,28 @@ type Capabilities struct {
 	Features        CapabilitiesFeatures `json:"features"`
 }
 
-// CapabilitiesFeatures is the optional v2 feature set.
+// CapabilitiesFeatures is the optional v2 feature set. Absent fields indicate
+// unsupported capabilities.
 type CapabilitiesFeatures struct {
-	Artifacts bool `json:"artifacts"`
+	Artifacts bool            `json:"artifacts"`
+	RunBudget json.RawMessage `json:"runBudget,omitempty"`
 	// Ignore non-boolean values so this advisory capability cannot affect readiness.
 	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
+}
+
+func (f CapabilitiesFeatures) SupportsRunBudget(onExhausted string) bool {
+	var capability string
+	if err := json.Unmarshal(f.RunBudget, &capability); err != nil {
+		return false
+	}
+	switch onExhausted {
+	case "fail":
+		return capability == "fail" || capability == "fail+pending"
+	case "pending":
+		return capability == "fail+pending"
+	default:
+		return false
+	}
 }
 
 // Capabilities reads the Actor's static /capabilities document. It never wakes

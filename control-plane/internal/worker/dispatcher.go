@@ -24,8 +24,11 @@ const (
 	retryNotice        = "dispatch deferred; retrying the pinned Actor"
 )
 
+var errBudgetAdmissionUnavailable = errors.New("budgeted dispatch awaiting pricing snapshot support")
+
 type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
+	GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
@@ -221,6 +224,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			return
 		}
 	}
+	budgetMode, err := d.Store.GetRequestRunBudgetMode(ctx, id)
+	if err != nil {
+		d.recordError(ctx, message, request, "other", fmt.Errorf("read pinned run budget mode: %w", err))
+		return
+	}
 	// Re-read under the dispatcher's current state right before Submit so a
 	// cancel intent recorded while the Actor was waking prevents dispatch.
 	current, err := d.Store.GetRequestByID(ctx, id)
@@ -249,6 +257,10 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	if err := actor.CheckPinnedBinding(current, binding); err != nil {
 		d.recordError(ctx, message, current, "resolve", err)
+		return
+	}
+	if budgetMode != "" {
+		d.gateBudgetedDispatch(ctx, message, current, runtime, budgetMode, logger)
 		return
 	}
 	if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
@@ -297,6 +309,42 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
 	}
+}
+
+func (d *Dispatcher) gateBudgetedDispatch(ctx context.Context, message stream.Message, request domain.Request,
+	runtime actor.Runtime, mode string, logger *slog.Logger) {
+	provider, ok := runtime.(capabilitiesRuntime)
+	if !ok {
+		d.recordError(ctx, message, request, "ready", errors.New("actor runtime does not expose capabilities"))
+		return
+	}
+	capabilities, err := provider.Capabilities(ctx)
+	if err != nil {
+		d.recordError(ctx, message, request, "ready", fmt.Errorf("probe actor run budget capability: %w", err))
+		return
+	}
+	if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+		return
+	}
+	if capabilities.Features.SupportsRunBudget(mode) {
+		// A budgeted request can only be submitted with its pinned budget
+		// and pricing snapshot. That admission path is added with D5.
+		d.recordError(ctx, message, request, "admission", errBudgetAdmissionUnavailable)
+		return
+	}
+	metrics.IncDispatchFailure("admission")
+	d.failUnsupportedBudget(ctx, message, request, logger)
+}
+
+func (d *Dispatcher) failUnsupportedBudget(ctx context.Context, message stream.Message, request domain.Request, logger *slog.Logger) {
+	if err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true,
+		Result: json.RawMessage(`{"status":"actor_failed","reason":"budget_unsupported"}`),
+	}); err != nil {
+		logger.Error("settle request with unsupported actor budget", "error", err)
+		return
+	}
+	d.ack(ctx, message.ID, logger, "ack unsupported budget request")
 }
 
 func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.Request, messageID string, logger *slog.Logger) bool {
@@ -448,6 +496,10 @@ func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, re
 		return
 	}
 	if attempts >= maxAttempts {
+		if errors.Is(err, errBudgetAdmissionUnavailable) {
+			d.failUnsupportedBudget(ctx, message, request, d.Logger)
+			return
+		}
 		reason := fmt.Sprintf("dispatch failed after %d attempts; the pinned Actor is unavailable", attempts)
 		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
 			ID: request.ID, Status: "failed", LastError: reason, OnlyQueued: true,
