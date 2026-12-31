@@ -103,3 +103,70 @@ func (s *Store) AuditStorePrivilegedRuntime(ctx context.Context) (bool, error) {
 		FROM pg_catalog.pg_class WHERE oid IN ('vela.audit_events'::regclass, 'vela.audit_chain_heads'::regclass)`).Scan(&privileged)
 	return privileged, err
 }
+
+type AuditEventCursor struct {
+	CreatedAt time.Time
+	ID        uuid.UUID
+}
+
+type AuditEventRow struct {
+	AuditEventCursor
+	Event  string
+	Result string
+	Actor  string
+	Attrs  json.RawMessage
+}
+
+var ErrInvalidAuditEventCursor = errors.New("invalid audit event cursor")
+
+// Use the same visibility predicate for the anchor and the page.
+const visibleAuditEvents = ` FROM vela.audit_events
+	WHERE tenant_id = $1
+		AND actor IN ('admin', 'tenant', 'system', 'runtime')
+		AND result IN ('success', 'failure', 'denied')
+		AND (event IN ('tenant.suspend', 'tenant.resume', 'aggregate.emergency_stop',
+			'tenant_quota.update', 'config_revision.activate', 'request.policy',
+			'policy.decision.resolve', 'tool.settled', 'tool.audit_gap')
+			OR (event = 'aggregate.reset' AND attrs @> '{"forced":true}'))`
+
+func (s *Store) ListAuditEvents(ctx context.Context, tenantID string, cursor *AuditEventCursor, limit int) ([]AuditEventRow, error) {
+	if cursor != nil && !cursor.CreatedAt.Equal(cursor.CreatedAt.Truncate(time.Microsecond)) {
+		return nil, ErrInvalidAuditEventCursor
+	}
+	var events []AuditEventRow
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		// Scope the runtime role's row-level read policy to this transaction.
+		if _, err := tx.Exec(ctx, `SELECT set_config('vela.audit_tenant_id', $1, true)`, tenantID); err != nil {
+			return fmt.Errorf("scope audit event read: %w", err)
+		}
+		query := `SELECT id, created_at, event, result, actor, attrs` + visibleAuditEvents
+		args := []any{tenantID, limit}
+		if cursor != nil {
+			var exists bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1`+visibleAuditEvents+`
+				AND id = $2 AND created_at = $3)`, tenantID, cursor.ID, cursor.CreatedAt).Scan(&exists)
+			if err != nil {
+				return fmt.Errorf("check audit event cursor: %w", err)
+			}
+			if !exists {
+				return ErrInvalidAuditEventCursor
+			}
+			query += ` AND (created_at, id) < ($3, $4)`
+			args = append(args, cursor.CreatedAt, cursor.ID)
+		}
+		rows, err := tx.Query(ctx, query+` ORDER BY created_at DESC, id DESC LIMIT $2`, args...)
+		if err != nil {
+			return err
+		}
+		events, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (AuditEventRow, error) {
+			var event AuditEventRow
+			err := row.Scan(&event.ID, &event.CreatedAt, &event.Event, &event.Result, &event.Actor, &event.Attrs)
+			return event, err
+		})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list audit events: %w", err)
+	}
+	return events, nil
+}
