@@ -2,19 +2,16 @@
 
 ## 1. 已决定的边界
 
-Revision 用 `modelParams.model` 声明模型别名，例如 `default`、`fast`、`reasoning`。
-bundle 中的路由信息只有别名，由 AgentGateway 或控制面解析具体 provider/model。
-沿用冻结的 v2 §7.3，`config` 仍承载 `{revisionId,digest}`，路由表独立发布。
+bundle 中的路由信息只有 `modelParams` 中的模型别名，由 AgentGateway 或控制面解析具体
+provider/model。沿用冻结的 v2 §7.3，`config` 仍承载 `{revisionId,digest}`。
 [#176 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083) ·
 [Actor Delivery §3.7](actor-delivery.md#37-7-185186188-在该通道中的适用性) ·
 [Runtime v2 §7.3](runtime-protocol-v2.md#73-config配置版本引用)
 
-[#188](https://github.com/ai-hermes/vela/issues/188) 原提案要求把解析的 provider/model 随
-submission 下发。以下方案在控制面与 AgentGateway 内保存首次解析所需的版本和执行记录，
-用来重放与审计。模型调用走已配置的 AgentGateway 通道，runtime 无需回调控制面。
-旧配置未声明别名时沿用部署选模。
-
 ## 2. 待确认的路由决策
+
+#188 原提案要求把解析的 provider/model 随 submission 下发。路由版本与执行记录的
+保存方式见 §2.1，submission 字段方案见 §2.5。[#188](https://github.com/ai-hermes/vela/issues/188)
 
 ### 2.1 租户路由表归属
 
@@ -31,9 +28,13 @@ submission 下发。以下方案在控制面与 AgentGateway 内保存首次解�
 | 租户独占路由表，平台只管理 provider/model 许可 | 租户自主性高。每个租户都须维护 alias 和默认候选，接入成本更高。 |
 
 两层方案需要为平台基线和租户覆盖分别管理版本并审计操作者、前后版本及变更内容。
-首次准入固定有效路由版本，普通发布只影响新准入。重复请求沿用首次记录，唤醒和重试
-沿用原版本。回滚 revision 后，新请求用回滚 revision 的别名按当前有效表重新解析。
-已准入请求仍受当前撤销约束，gateway 每次调用前从原候选中排除被撤销项。
+
+**首次解析版本与执行记录（待维护者确认）。** 推荐由控制面在首次准入时固定有效路由版本，
+AgentGateway 按尝试记录所用版本、实际候选和执行结果，供重放与审计。普通发布只影响新准入。
+重复请求沿用首次记录，唤醒和重试按原版本解析。回滚 revision 后，新请求用回滚 revision
+的别名按当前有效表解析。AgentGateway 每次调用前从原候选中排除已撤销项。
+备选是每次模型调用按当前有效表解析，仅记录实际尝试。这样可省去请求级的版本关联和快照保留，
+但同一 run 在恢复或重试时可能换路，审计只能解释已记录的尝试。
 
 ### 2.2 Fallback 和预算
 
@@ -52,8 +53,9 @@ submission 下发。以下方案在控制面与 AgentGateway 内保存首次解�
   有效 token 上限时按 token 上限检查并记录成本覆盖不全。仅设成本上限且缺价时拒绝该次
   模型调用。缺价检查和预算不足本身均不触发 fallback。
   [D5](run-budget.md#32-单价快照与缺价d5)
-- 预算模式下，runtime 在每次调用前必须知道实际候选、完成 D4 检查并持久化预留。
-  AgentGateway 须能在模型调用通道固定该次已检查的候选，确认与预检一致后才转发。
+- 预算模式下，runtime 只经 AgentGateway 的模型调用通道获取已固定的实际候选，不访问控制面。
+  runtime 用候选的 provider/model 在本地 D5 快照查价，完成 D4 的输出上限检查和持久化预留。
+  AgentGateway 确认候选与预检一致后才转发。
   预算路径在具备这项能力后才启用 fallback。无法确认最终候选或强制输出上限时，
   按 D4 拒绝向 provider 发出调用。
 
@@ -62,13 +64,18 @@ submission 下发。以下方案在控制面与 AgentGateway 内保存首次解�
 | 单一候选 | 预算和故障归因最简单，短时上游故障会直接影响请求成功率。 |
 | 遍历整条候选链 | 覆盖更多上游故障，增加尾延迟、预留与恢复复杂度，也更容易放大上游过载。 |
 
-### 2.3 别名白名单执行位置
+### 2.3 别名配置与白名单执行位置
 
 **待维护者确认。**
 
+| 子决策 | 推荐 | 备选 | 取舍 |
+| --- | --- | --- | --- |
+| 别名字段（待维护者确认） | 使用 `modelParams.model`，例如 `fast` | 使用独立的 `modelParams.alias` | `model` 沿用 #188 的示例，但需检查旧 revision 是否已用该键保存其他值。`alias` 的语义更明确，可避免复用 `model`。 |
+| 无别名配置（待维护者确认） | 未启用别名路由的旧配置沿用部署选模，启用前补齐合法别名 | 缺省时解析租户的 `default` 别名 | 沿用部署选模可保留旧配置行为，需要明确启用边界。缺省走 `default` 可统一治理，但可能改变旧请求实际使用的模型。 |
+
 **推荐：控制面在首次准入时执行，AgentGateway 在调用前复核。** 激活时做别名格式和平台
 目录校验，及早发现拼写错误。首次准入按租户有效表校验别名，已撤销或没有许可候选时，
-新租户请求返回拟议的 `400 {"error":"model_not_allowed"}`。幂等重放先返回原准入结果。
+新租户请求返回拟议的 `400 {"error":"model not allowed"}`。幂等重放先返回原准入结果。
 子调用沿用现有 `forbidden` 边界。Gateway 按可信租户上下文复核别名和每个候选，覆盖
 准入后撤销与 fallback。需要执行白名单的调用缺少可信上下文时拒绝路由。
 [API 契约 §2](api-contract.md#2-request-object) · [API 契约 §4](api-contract.md#4-endpoints)
@@ -112,8 +119,8 @@ submission 下发。以下方案在控制面与 AgentGateway 内保存首次解�
 
 **待维护者确认。**
 
-**推荐：首版沿用现有 submission 字段。** 控制面在首次准入时用已有请求身份记录别名
-与路由版本，在派发前把关联提供给 AgentGateway。Gateway 侧以经过验证的租户和请求
+**推荐：首版沿用现有 submission 字段。** 采用 §2.1 的推荐方案时，控制面用已有请求身份
+记录别名与路由版本，在派发前把关联提供给 AgentGateway。Gateway 侧以经过验证的租户和请求
 上下文查找该关联，Actor 继续按已挂载的 revision 读取别名，经模型调用通道使用该上下文。
 相同请求重放、派发重试或唤醒时使用原关联。§7.3.3 只规定 `config` 继承，若 `/input`
 创建的独立 submission 无法在首次模型调用前建立可靠的路由关联，则该路径暂不启用别名
@@ -137,7 +144,7 @@ D4/D5 的预检与计价快照就绪。
 | 2 | 租户覆盖存储、许可求交集和租户隔离 | ≤450 | 越权写入拒绝，平台撤销优先 |
 | 3 | 平台路由发布管理 API、审计与 OpenAPI | ≤450 | 权限、并发发布及审计 |
 | 4 | 租户路由 CRUD、审计与 OpenAPI | ≤450 | 另一个租户不可读写，覆盖只能收紧 |
-| 5 | 激活校验、首次准入白名单和路由版本固定 | ≤450 | `model_not_allowed`、幂等重放与 revision 回滚 |
+| 5 | 激活校验、首次准入白名单和路由版本固定 | ≤450 | `model not allowed`、幂等重放与 revision 回滚 |
 | 6 | 为 AgentGateway 建立可信租户与请求关联，按原版本解析一个候选 | ≤450 | 首次调用前可解析，重试和唤醒复用，撤销即时生效 |
 | 7 | 接入首个支持的 adapter，验证别名选模 | ≤450 | 挂载别名、旧配置、跨租户拒绝、派发重试及恢复 |
 | 8 | 在未启用预算的路径接入有界 fallback 和尝试记录 | ≤450 | 上游限流触发一次切换，输出后与结果不明时停止切换 |
