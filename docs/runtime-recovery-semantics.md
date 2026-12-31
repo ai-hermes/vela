@@ -765,7 +765,7 @@ for suffixed call identities. The adapter repairs missing tool history from a se
 journal result. The journal and recovery scan supply replay results to both local and
 artifact tools through their shared execution sink.
 
-SDK 0.24.0 rejects reuse of a call ID for different arguments within the same agent.
+SDK 0.24.0 rejects reuse of a call ID for different arguments by the same agent during a run.
 For restored checkpoints, an SDK output settles a journal entry only when its paired
 call in the SDK's completion evidence matches the original invocation fingerprint.
 
