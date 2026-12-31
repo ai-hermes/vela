@@ -85,6 +85,9 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
         ...(env.VELA_TEST_HOLD === undefined ? {} : toolContext),
       })),
       artifactRetentionDays: retentionDays,
+      runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1"
+        ? { configDir: env.VELA_CONFIG_DIR || "/run/vela/config" }
+        : undefined,
     });
     if (durablePending) {
       this.input = async (submissionId, request) => {
@@ -128,6 +131,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
         input.aggregateId,
         input.config,
         { tenantId: input.tenantId, agentId: input.agentId },
+        input.runBudget,
       );
       // Durable admission only; the envelope answers `202` with the submission id.
       return { submissionId: result.submissionId, status: "placed" };

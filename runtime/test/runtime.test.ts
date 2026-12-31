@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after } from "node:test";
 import { Pool } from "pg";
@@ -21,13 +21,15 @@ import { LOCAL_DATABASE } from "../src/config.js";
 import { applyRuntimeMigrations } from "../src/migrate.js";
 import { AgentRuntime } from "../src/runtime.js";
 import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapter.js";
+import type { StoredSubmissionPricing } from "../src/adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durable/tool-executions.js";
+import { lookupPrice } from "../src/run-budget-pricing.js";
 import { currentToolContext } from "../src/tool-context.js";
 import { PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
 import type { Harness } from "@earendil-works/pi-durable";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 
 // Hardcoded isolated Compose endpoint. Neither DATABASE_URL nor VELA_DATABASE_URL
 // can redirect this suite to an existing business database.
@@ -598,6 +600,219 @@ test("Pi rejects invalid identities before creating a new submission", { timeout
     assert.deepEqual(rows, []);
     assert.deepEqual(await storedIdentities("identity-invalid"), []);
   } finally { await actor.stop(); }
+});
+
+const pricingJcs = '{"providers":{"example":{"text-v1":{"inputNanoUsdPerMillion":1,"outputNanoUsdPerMillion":2}}},"schemaVersion":1}';
+const emptyPricingJcs = '{"providers":{},"schemaVersion":1}';
+const pricingUnavailable = { error: "budget pricing snapshot unavailable" };
+
+async function mountPricing(configDir: string, version: string, jcs: string,
+  digest = `sha256:${createHash("sha256").update(jcs).digest("hex")}`,
+) {
+  const pricing = { version, digest };
+  const path = join(configDir, "pricing", version, digest.replace(":", "-"), "table.json");
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, jcs);
+  return { pricing, path };
+}
+
+async function storedPricing(harnessId: string) {
+  const { rows } = await db.query<{ submission_id: string; content: StoredSubmissionPricing }>(`
+    SELECT d.key_value AS submission_id, r.content
+    FROM "${schema}".documents d JOIN "${schema}".document_revisions r
+      ON d.harness_id = r.harness_id AND d.id = r.document_id
+    WHERE d.harness_id = $1 AND d.kind = 'vela.submission-pricing'
+  `, [harnessId]);
+  return new Map(rows.map(({ submission_id, content }) => [Number(submission_id), content]));
+}
+
+async function admissionRowCounts(harnessId: string) {
+  const tables = ["conversations", "submissions", "documents", "document_revisions", "entries", "tasks"];
+  const counts = tables.map((table) =>
+    `SELECT '${table}' AS table_name, count(*) FROM "${schema}"."${table}" WHERE harness_id = $1`);
+  const { rows } = await db.query(counts.join(" UNION ALL ") + " ORDER BY table_name", [harnessId]);
+  return rows;
+}
+
+test("Pi pricing rejects invalid snapshots without writes or conversation allocation", { timeout: 30000 }, async () => {
+  const harnessId = "pricing-rejected";
+  const configDir = mkdtempSync(join(workspaceRoot, "pricing-rejected-"));
+  const legacyRequest = { requestId: "legacy", prompt: "old run", aggregateId: "legacy-aggregate" };
+  const legacy = await launch(harnessId, "", { VELA_RUN_BUDGET_PRICING: undefined });
+  let admitted: { submissionId: number };
+  try {
+    admitted = await legacy.api("/submissions", legacyRequest, 202);
+    await done(legacy, admitted.submissionId);
+  } finally { await legacy.stop(); }
+  // Simulate a conversation recorded before the reverse mapping was introduced.
+  const removed = await db.query(`WITH removed AS (
+      DELETE FROM "${schema}".documents WHERE harness_id = $1 AND kind = 'vela.conversation-aggregate'
+      RETURNING id
+    )
+    DELETE FROM "${schema}".document_revisions WHERE harness_id = $1 AND document_id IN (SELECT id FROM removed)
+  `, [harnessId]);
+  assert.equal(removed.rowCount, 1);
+
+  const actor = await launch(harnessId, "", { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir });
+  try {
+    const valid = await mountPricing(configDir, "p-1", pricingJcs);
+    const tampered = await mountPricing(configDir, "p-2", pricingJcs, valid.pricing.digest);
+    await writeFile(tampered.path, pricingJcs.replace(":1,", ":3,"));
+    const nonJcs = await mountPricing(configDir, "p-3", pricingJcs + "\n");
+    const mismatched = await mountPricing(configDir, "p-4", emptyPricingJcs, valid.pricing.digest);
+    const badSchema = await mountPricing(configDir, "p-5", '{"providers":{},"schemaVersion":2}');
+    const oversized = await mountPricing(configDir, "p-6", " ".repeat(65_537));
+    const unreadable = await mountPricing(configDir, "p-7", pricingJcs);
+    await unlink(unreadable.path);
+    await mkdir(unreadable.path);
+    const before = await admissionRowCounts(harnessId);
+    for (const [label, runBudget] of Object.entries({
+      missing_ref: {},
+      null_budget: null,
+      wrong_version_format: { pricing: { ...valid.pricing, version: "../p-1" } },
+      wrong_digest_format: { pricing: { ...valid.pricing, digest: "sha256:abc" } },
+      missing_file: { pricing: { ...valid.pricing, version: "p-missing" } },
+      tampered_byte: { pricing: tampered.pricing },
+      non_jcs: { pricing: nonJcs.pricing },
+      digest_mismatch: { pricing: mismatched.pricing },
+      invalid_schema: { pricing: badSchema.pricing },
+      too_large: { pricing: oversized.pricing },
+      unreadable: { pricing: unreadable.pricing },
+    })) {
+      assert.deepEqual(await actor.api("/submissions", {
+        requestId: label, prompt: "bad", aggregateId: "new-aggregate", runBudget,
+      }, 400), pricingUnavailable, label);
+      assert.deepEqual(await admissionRowCounts(harnessId), before, label);
+    }
+    assert.deepEqual(await actor.api("/submissions", {
+      ...legacyRequest, requestId: "invalid-on-existing", runBudget: {},
+    }, 400), pricingUnavailable);
+    assert.deepEqual(await actor.api("/submissions", { ...legacyRequest, runBudget: null }, 202), admitted);
+    assert.deepEqual(await admissionRowCounts(harnessId), before);
+    assert.equal((await storedPricing(harnessId)).size, 0);
+  } finally { await actor.stop(); }
+});
+
+test("Pi persists each pricing snapshot with admission and recovers without the mount", { timeout: 30000 }, async (t) => {
+  const harnessId = "pricing-recovery";
+  const configDir = mkdtempSync(join(workspaceRoot, "pricing-recovery-"));
+  const mounted = await mountPricing(configDir, "p-1", pricingJcs);
+  const empty = await mountPricing(configDir, "p-2", emptyPricingJcs);
+  const overrides = { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir };
+  const request = { requestId: "priced", prompt: "recover", runBudget: { pricing: mounted.pricing } };
+  const actor = await launch(harnessId, "model", overrides);
+  let first: { submissionId: number };
+  let second: { submissionId: number };
+  let plain: { submissionId: number };
+  const expectedSnapshot = (pricing: typeof mounted.pricing, bytes: string) => ({
+    ...pricing, bytesBase64: Buffer.from(bytes).toString("base64"),
+  });
+  try {
+    const { features } = await actor.api("/capabilities");
+    assert.equal(Object.hasOwn(features, "runBudget"), false);
+    first = await actor.api("/submissions", request, 202);
+    const firstStored = await storedPricing(harnessId);
+    assert.deepEqual(firstStored.get(first.submissionId), expectedSnapshot(mounted.pricing, pricingJcs));
+    // The held run cannot settle and update its submission row before this read.
+    const { rows } = await db.query(`SELECT s.xmin = r.xmin AS same_transaction
+      FROM "${schema}".submissions s JOIN "${schema}".documents d
+        ON d.harness_id = s.harness_id AND d.key_value = s.id::text
+      JOIN "${schema}".document_revisions r ON r.harness_id = d.harness_id AND r.document_id = d.id
+      WHERE s.harness_id = $1 AND s.id = $2 AND d.kind = 'vela.submission-pricing'`,
+    [harnessId, first.submissionId]);
+    assert.deepEqual(rows, [{ same_transaction: true }]);
+
+    second = await actor.api("/submissions", {
+      requestId: "empty-priced", aggregateId: "other", prompt: "empty", runBudget: { pricing: empty.pricing },
+    }, 202);
+    plain = await actor.api("/submissions", { requestId: "plain", prompt: "plain" }, 202);
+    const before = await storedPricing(harnessId);
+    assert.deepEqual(before, new Map([
+      [first.submissionId, expectedSnapshot(mounted.pricing, pricingJcs)],
+      [second.submissionId, expectedSnapshot(empty.pricing, emptyPricingJcs)],
+    ]));
+    const status = await actor.api(`/submissions/${first.submissionId}`);
+    for (const field of ["pricing", "runBudget", "bytesBase64"]) assert.equal(Object.hasOwn(status, field), false);
+    assert.ok(!JSON.stringify(status).includes(expectedSnapshot(mounted.pricing, pricingJcs).bytesBase64));
+    await eventually(async () => actor.events.find((event) => event.event === "model-started"));
+    await unlink(mounted.path);
+    assert.deepEqual(await actor.api("/submissions", request, 202), first);
+    assert.deepEqual(await actor.api("/submissions", { ...request, runBudget: { pricing: empty.pricing } }, 202), first);
+    assert.deepEqual(await actor.api("/submissions", { ...request, requestId: "removed" }, 400), pricingUnavailable);
+    assert.deepEqual(await storedPricing(harnessId), before);
+    await unlink(empty.path);
+  } finally { await actor.stop(); }
+
+  const env: NodeJS.ProcessEnv = { ...process.env, VELA_WORKSPACE_ROOT: workspaceRoot };
+  for (const name of MODEL_ENV) delete env[name];
+  t.mock.property(process, "env", env);
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId, runBudgetPricing: { configDir } });
+  try {
+    await runtime.open();
+    assert.deepEqual(await runtime.submit(request.requestId, request.prompt, "default", undefined, {}, request.runBudget), first);
+    const table = await runtime.pricingTable(first.submissionId);
+    assert.deepEqual(table, JSON.parse(pricingJcs));
+    assert.ok(table);
+    assert.deepEqual(lookupPrice(table, "example", "text-v1"), {
+      inputNanoUsdPerMillion: 1, outputNanoUsdPerMillion: 2, cachedInputNanoUsdPerMillion: 1,
+    });
+    assert.deepEqual(await runtime.pricingTable(second.submissionId), JSON.parse(emptyPricingJcs));
+    assert.equal(await runtime.pricingTable(plain.submissionId), undefined);
+    for (const [id, length] of [[first.submissionId, 7], [second.submissionId, 5], [plain.submissionId, 5]]) {
+      const terminal = await eventually(async () => {
+        const status = await runtime.query(id);
+        assert.notEqual(status.status, "unanswered", JSON.stringify(status));
+        return status.status === "done" ? status : undefined;
+      });
+      assert.equal(answer(terminal), `length=${length}`);
+    }
+  } finally { await runtime.close(); }
+});
+
+test("Pi concurrent priced retries admit one submission and preserve the winning snapshot", { timeout: 30000 }, async () => {
+  const harnessId = "pricing-race";
+  const configDir = mkdtempSync(join(workspaceRoot, "pricing-race-"));
+  const a = await mountPricing(configDir, "p-1", pricingJcs);
+  const b = await mountPricing(configDir, "p-22", emptyPricingJcs);
+  const actor = await launch(harnessId, "", { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir });
+  try {
+    const results = await Promise.all([a, b].map(({ pricing }) => actor.api("/submissions", {
+      requestId: "concurrent", aggregateId: "new-aggregate", prompt: pricing.version, runBudget: { pricing },
+    }, 202)));
+    assert.deepEqual(results[0], results[1]);
+    const { submissionId } = results[0];
+    const { rows } = await db.query(`SELECT id FROM "${schema}".submissions WHERE harness_id = $1`, [harnessId]);
+    assert.deepEqual(rows.map(({ id }) => Number(id)), [submissionId]);
+    const snapshots = await storedPricing(harnessId);
+    assert.equal(snapshots.size, 1);
+    const persisted = snapshots.get(submissionId);
+    assert.ok(persisted);
+    const winner = persisted.version === a.pricing.version ? a : b;
+    assert.deepEqual(persisted, {
+      ...winner.pricing, bytesBase64: (await readFile(winner.path)).toString("base64"),
+    });
+    assert.equal(answer(await done(actor, submissionId)), `length=${winner.pricing.version.length}`);
+  } finally { await actor.stop(); }
+});
+
+test("Pi with pricing off ignores runBudget and retains ordinary config and identity admission", { timeout: 30000 }, async () => {
+  for (const [name, toggle] of [["default", undefined], ["off", "0"]] as const) {
+    const harnessId = `pricing-${name}`;
+    const actor = await launch(harnessId, "", { VELA_RUN_BUDGET_PRICING: toggle });
+    try {
+      const config = { revisionId: "pricing-off-config", digest: "sha256:example" };
+      const request = { requestId: "ignored-budget", aggregateId: "regular", prompt: "unchanged",
+        config, ...mixedCaseIdentity, runBudget: null };
+      const admitted = await actor.api("/submissions", request, 202);
+      const terminal = await done(actor, admitted.submissionId);
+      assert.equal(answer(terminal), "length=9");
+      assert.deepEqual(terminal.config, config);
+      assert.deepEqual(await storedIdentities(harnessId), [{ submissionId: admitted.submissionId, ...mixedCaseIdentity }]);
+      assert.equal((await storedPricing(harnessId)).size, 0);
+      assert.deepEqual(await actor.api("/submissions", { ...request, runBudget: {} }, 202), admitted);
+    } finally { await actor.stop(); }
+  }
 });
 
 for (const { phase, suffix, identity, noEnv } of [

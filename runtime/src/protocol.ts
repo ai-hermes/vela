@@ -6,6 +6,8 @@
  * `docs/runtime-protocol.md`.
  */
 
+import { validatePricingRef, type PricingRef } from "./run-budget-pricing.js";
+
 export const PROTOCOL_VERSION = "2";
 
 /**
@@ -393,6 +395,20 @@ export function validateConfigRef(value: unknown): { config?: ConfigRef; error?:
     }
   }
   return { config: { revisionId: record.revisionId as string, digest: record.digest as string } };
+}
+
+/** Raw §7.4 proposal field. Adapters may validate it after deduplication on new admission. */
+export interface SubmissionRunBudgetFields {
+  runBudget?: unknown;
+}
+
+/** Extract the §7.4 pricing reference for a new admission that carries runBudget. */
+export function validateRunBudgetPricing(value: unknown): PricingRef | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value) ||
+      !Object.hasOwn(value, "pricing")) return undefined;
+  const { pricing } = value as Record<string, unknown>;
+  if (!validatePricingRef(pricing)) return undefined;
+  return { version: pricing.version, digest: pricing.digest };
 }
 
 /** Raw §7.5 request fields. Presence and types are checked only on new admission. */
