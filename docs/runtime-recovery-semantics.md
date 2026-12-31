@@ -754,10 +754,10 @@ the saved call slot, and retained history. A settled result prevents a rerun and
 repair a missing `tools.jsonl` projection without executing the body.
 
 The record includes `requestId` and fingerprints agent name, tool name, and the digest
-of canonical original arguments. A provider ID's first fingerprint has
-`callIdentity = callId`. Different fingerprints get `callId#2`, `callId#3`, and so on.
-The record and #180 key use the persisted identity. Only a matching fingerprint reuses
-a settled execution result.
+of canonical original arguments. At the first started write for a fingerprint, the adapter
+persists the first free `callIdentity` in the submission from `callId`, `callId#2`, `callId#3`,
+and so on. Provider IDs `x`, `x`, `x#2` with distinct fingerprints get `x`, `x#2`, `x#2#2`.
+Matching fingerprints reuse the stored identity and #180 key.
 
 **Gaps.** Add the pre-resume scan for started-only records, including failed result commits.
 The scan checks the slot and applies the attempt marker and policy before SDK dispatch.

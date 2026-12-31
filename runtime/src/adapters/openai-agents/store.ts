@@ -394,9 +394,10 @@ export class FileSessionStore implements SessionStorePort {
         return undefined;
       }
       if (prior) return prior;
-      const callIdentity = group.length === 0 ? callId : `${callId}#${group.length + 1}`;
-      if (records.some((record) => record.callIdentity === callIdentity)) {
-        throw new Error(`Conflicting tool call identity ${callIdentity}`);
+      const occupied = new Set(records.map((record) => record.callIdentity));
+      let callIdentity = callId;
+      for (let suffix = 2; occupied.has(callIdentity); suffix++) {
+        callIdentity = `${callId}#${suffix}`;
       }
       const started = { ...start, ...metadataFor(callIdentity), callIdentity, status: "started" } as const;
       await writeJsonFile(path, [...records, started]);

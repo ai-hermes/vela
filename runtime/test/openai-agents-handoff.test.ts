@@ -158,16 +158,16 @@ test("handoff call/output items map to kind:handoff records with agent identity 
   }
 });
 
-test("handoff agents can reuse a provider call ID for a different execution", async (t) => {
+test("handoff agents can reuse provider call IDs even when a literal ID collides", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "vela-oa-reused-call-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspaceRoot = join(root, "workspace");
   const stateRoot = join(root, "state");
   const mock = await createMockModelServer(({ index }) => {
     if (index === 2) return { toolCalls: [{ id: "handoff", name: "transfer_to_research", arguments: {} }] };
-    if (index === 1 || index === 3) {
-      const name = index === 1 ? "a" : "b";
-      return { toolCalls: [{ id: "call_0", name: "write", arguments: { path: `${name}.txt`, content: name } }] };
+    if (index === 1 || index === 3 || index === 4) {
+      const name = { 1: "a", 3: "b", 4: "c" }[index];
+      return { toolCalls: [{ id: index === 4 ? "x#2" : "x", name: "write", arguments: { path: `${name}.txt`, content: name } }] };
     }
     return { text: "done" };
   });
@@ -180,16 +180,16 @@ test("handoff agents can reuse a provider call ID for a different execution", as
   const adapter = createOpenAIHarnessAdapter(options);
   t.after(() => adapter.close());
   await adapter.open();
-  const { submissionId } = await adapter.submit("req-reuse", "write both files");
+  const { submissionId } = await adapter.submit("req-reuse", "write three files");
   await collectUntilEnd(adapter, submissionId);
   assert.equal((await adapter.status(submissionId)).status, "done");
   assert.match(JSON.stringify(mock.calls[3]?.body.messages), /Successfully wrote to b\.txt/);
   const store = new FileSessionStore(workspaceRoot, stateRoot, "default");
-  for (const name of ["a", "b"]) assert.equal(await readFile(join(store.cwd, `${name}.txt`), "utf8"), name);
+  for (const name of ["a", "b", "c"]) assert.equal(await readFile(join(store.cwd, `${name}.txt`), "utf8"), name);
   const writes = (await adapter.toolCalls(submissionId, 50)).tools.filter(({ name }) => name === "write");
-  assert.deepEqual(writes.map(({ agent }) => agent?.name), ["vela", "research"]);
+  assert.deepEqual(writes.map(({ agent, callId }) => [agent?.name, callId]), [["vela", "x"], ["research", "x"], ["research", "x#2"]]);
   const executions = await store.readToolExecutions(submissionId);
-  assert.deepEqual(executions.map(({ callIdentity }) => callIdentity), ["call_0", "call_0#2"]);
+  assert.deepEqual(executions.map(({ callIdentity }) => callIdentity), ["x", "x#2", "x#2#2"]);
   for (const execution of executions) {
     assert.equal(execution.idempotencyKey, createHash("sha256").update(JSON.stringify(
       ["tenant", "agent", "default", "req-reuse", execution.callIdentity],
@@ -200,9 +200,9 @@ test("handoff agents can reuse a provider call ID for a different execution", as
   t.after(() => reopened.close());
   await reopened.open();
   const reopenedStore = new FileSessionStore(workspaceRoot, stateRoot, "default");
-  const prior = await reopenedStore.startToolExecution(submissionId, executions[1]!,
+  const prior = await reopenedStore.startToolExecution(submissionId, executions[2]!,
     () => assert.fail("the stored identity and key are reused"));
-  assert.deepEqual(prior, executions[1]);
+  assert.deepEqual(prior, executions[2]);
   assert.deepEqual(await reopenedStore.readToolExecutions(submissionId), executions);
 });
 
