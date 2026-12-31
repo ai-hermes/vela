@@ -82,6 +82,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 }
 
 func (r *Reconciler) once(ctx context.Context) {
+	if err := r.replayDispatch(ctx); err != nil {
+		r.Logger.Error("reconcile unknown Submit", "error", err)
+	}
 	r.reconcileAdmitted(ctx)
 	r.runLifecycle(ctx)
 	if r.Config != nil {

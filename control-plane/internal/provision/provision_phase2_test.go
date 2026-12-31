@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -89,6 +90,30 @@ func TestEnsureAggregateBindingResumeMismatchFailsClosed(t *testing.T) {
 	}
 	if len(store.resumed) != 0 || len(store.failResumeLogs) != 1 {
 		t.Fatalf("mismatched resume was not failed closed: resumed=%v failResume=%v", store.resumed, store.failResumeLogs)
+	}
+}
+
+func TestEnsureAggregateBindingStopsResumeAfterLeaseLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		callsBeforeLoss int
+	}{{"before resume", 0}, {"before probe", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tenantID, agentID, store, ate, prober, _ := suspendedFixture(t, uuid.New())
+			store.checkResumeLease = func() error {
+				if len(ate.calls) == tc.callsBeforeLoss {
+					return domain.ErrAggregateStateChanged
+				}
+				return nil
+			}
+			provisioner := testProvisioner(store, ate, prober)
+			_, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default")
+			if !errors.Is(err, domain.ErrAggregateStateChanged) || len(ate.calls) != tc.callsBeforeLoss ||
+				prober.calls != 0 || len(store.resumed) != 0 || len(store.failResumeLogs) != 0 {
+				t.Fatalf("lost lease: err=%v, RPCs=%v, probes=%d, commits=%v, failures=%v",
+					err, ate.calls, prober.calls, store.resumed, store.failResumeLogs)
+			}
+		})
 	}
 }
 
@@ -207,12 +232,20 @@ func (s *fakeMaintainerStore) SuspendAggregateBinding(_ context.Context, _ strin
 	s.suspended = append(s.suspended, bindingID)
 	return 1, nil
 }
-func (s *fakeMaintainerStore) UpdateAggregateEgressHash(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID, hash string) (int64, error) {
-	if s.egressHashes == nil {
-		s.egressHashes = make(map[uuid.UUID]string)
+func (s *fakeMaintainerStore) ClaimEgressSwitch(_ context.Context, binding domain.Binding, owner string, _ time.Duration) (store.ConfigSwitchLease, string, error) {
+	return store.ConfigSwitchLease{BindingID: binding.ID, Owner: owner}, "egress_suspended", nil
+}
+func (s *fakeMaintainerStore) CheckEgressSwitch(context.Context, store.ConfigSwitchLease) error {
+	return nil
+}
+func (s *fakeMaintainerStore) FinishEgressSwitch(_ context.Context, lease store.ConfigSwitchLease, _ string, hash *string) error {
+	if hash != nil {
+		if s.egressHashes == nil {
+			s.egressHashes = make(map[uuid.UUID]string)
+		}
+		s.egressHashes[lease.BindingID] = *hash
 	}
-	s.egressHashes[bindingID] = hash
-	return 1, nil
+	return nil
 }
 
 func (s *fakeMaintainerStore) ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error) {

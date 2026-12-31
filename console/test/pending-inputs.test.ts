@@ -12,12 +12,13 @@ import type {
   Request,
   SubmitRequestInputResponse,
 } from '../src/api/types.ts';
+import { budgetFields, buildBudgetApproveAction } from '../src/lib/runBudget.ts';
 import {
   argumentsEditorText,
   boundedJsonText,
   buildClarificationMessageAction,
   buildToolApproveAction,
-  buildToolRejectAction,
+  buildRejectAction,
   childRequestPath,
   describeInputActionError,
   formatLastRejection,
@@ -60,6 +61,39 @@ function makePending(overrides: Partial<PendingInput> = {}): PendingInput {
     ...overrides,
   };
 }
+
+test('budget decisions post the existing input envelope to the pending target', async () => {
+  const input = { id: 'budget-1', kind: 'budget' };
+  const fields = budgetFields({
+    dimensions: ['tokens'],
+    limit: { maxTokens: 600, maxCostNanoUsd: 12 },
+    ceiling: { maxTokens: 1000, maxCostNanoUsd: 12 },
+    minimum: { maxTokens: 650 },
+  });
+  assert.ok(fields);
+  const approval = buildBudgetApproveAction(input, fields, { maxTokens: '650' });
+  assert.ok(approval.ok);
+  const calls: unknown[] = [];
+  await withFetchStub(async (url, init) => {
+    assert.equal(url, '/api/v1/requests/req-1/input');
+    assert.equal(init?.method, 'POST');
+    calls.push(JSON.parse(String(init?.body)));
+    return Response.json({ accepted: true, delivery: 'queued' }, { status: 202 });
+  }, async () => {
+    for (const action of [approval.action, buildRejectAction(input, '  达到成本限制  ')]) {
+      const outcome = await submitPendingInputAction({
+        action, keyState: null, generateKey: () => `budget-${action.kind}`,
+        submit: (body) => submitRequestInput('req-1', body),
+      });
+      assert.equal(outcome.ok, true);
+      assert.equal(outcome.queued, true);
+    }
+  });
+  assert.deepEqual(calls, [
+    { idempotencyKey: 'budget-approve', target: 'budget-1', kind: 'approve', payload: { arguments: { maxTokens: 650 } } },
+    { idempotencyKey: 'budget-reject', target: 'budget-1', kind: 'reject', payload: { reason: '达到成本限制' } },
+  ]);
+});
 
 test('submitRequestInput posts the strict input body with CSRF and surfaces 202 queued', async () => {
   const payload: SubmitRequestInputResponse = {
@@ -274,7 +308,7 @@ test('tool recovery approves with saved arguments and rejects with a reason', ()
     ok: true,
     action: { input: pending, target: 'tr_call_1', kind: 'approve', payload: {} },
   });
-  assert.deepEqual(buildToolRejectAction(pending, '  result unknown  '), {
+  assert.deepEqual(buildRejectAction(pending, '  result unknown  '), {
     input: pending, target: 'tr_call_1', kind: 'reject', payload: { reason: 'result unknown' },
   });
 });
@@ -313,11 +347,11 @@ test('tool approval editor validates JSON objects and only sends modified argume
 
 test('reject and clarification action builders trim optional/required fields', () => {
   const pending = makePending();
-  const rejectNoReason = buildToolRejectAction(pending, '   ');
+  const rejectNoReason = buildRejectAction(pending, '   ');
   assert.deepEqual(rejectNoReason.payload, {});
   assert.equal(rejectNoReason.kind, 'reject');
 
-  const rejectReason = buildToolRejectAction(pending, '  unsafe command  ');
+  const rejectReason = buildRejectAction(pending, '  unsafe command  ');
   assert.deepEqual(rejectReason.payload, { reason: 'unsafe command' });
 
   const clarification = makePending({ id: 'pi_2', kind: 'clarification', summary: 'Which env?' });

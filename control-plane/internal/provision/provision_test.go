@@ -55,18 +55,19 @@ type fakeStore struct {
 	claimErr  error
 	claimLogs []claimCall
 
-	records        []domain.AggregateBindingRecord
-	getErr         error
-	getCalls       int
-	committed      *domain.Binding
-	commitHash     string
-	commitErr      error
-	failLogs       []failCall
-	failErr        error
-	bindings       map[uuid.UUID]domain.Binding
-	resumed        []uuid.UUID
-	resumeErr      error
-	failResumeLogs []resumeFailCall
+	records          []domain.AggregateBindingRecord
+	getErr           error
+	getCalls         int
+	committed        *domain.Binding
+	commitHash       string
+	commitErr        error
+	failLogs         []failCall
+	failErr          error
+	bindings         map[uuid.UUID]domain.Binding
+	resumed          []uuid.UUID
+	resumeErr        error
+	checkResumeLease func() error
+	failResumeLogs   []resumeFailCall
 
 	inFlight        bool
 	inFlightErr     error
@@ -137,7 +138,14 @@ func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Bin
 	return binding.ID, nil
 }
 
-func (s *fakeStore) CommitAggregateResume(_ context.Context, _ string, _ uuid.UUID, _ string, _ string, bindingID uuid.UUID) error {
+func (s *fakeStore) CheckAggregateResumeLease(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64) error {
+	if s.checkResumeLease != nil {
+		return s.checkResumeLease()
+	}
+	return nil
+}
+
+func (s *fakeStore) CommitAggregateResume(_ context.Context, _ string, _ uuid.UUID, _ string, _ string, bindingID uuid.UUID, _ int64) error {
 	if s.resumeErr != nil {
 		return s.resumeErr
 	}
@@ -150,7 +158,7 @@ func (s *fakeStore) FailAggregateBinding(_ context.Context, _ string, _ uuid.UUI
 	return s.failErr
 }
 
-func (s *fakeStore) FailAggregateResume(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string) error {
+func (s *fakeStore) FailAggregateResume(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner string, _ uuid.UUID, _ int64, message string) error {
 	s.failResumeLogs = append(s.failResumeLogs, resumeFailCall{aggregateID: aggregateID, owner: owner, message: message})
 	return s.failErr
 }

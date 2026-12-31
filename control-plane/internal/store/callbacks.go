@@ -174,6 +174,14 @@ func buildCallbackRequestPayload(row db.VelaAgentRequest, callbackURL pgtype.Tex
 		HarnessID: row.HarnessID, RequestID: row.RequestID, AggregateID: row.AggregateID,
 		PromptHash: row.PromptHash, Status: row.Status, Waiting: waiting,
 	}
+	if row.CancelReason.Valid {
+		payload.Cancellation = domain.RequestCancellationFor(
+			row.Status,
+			row.CancelReason.String,
+			row.ActorSubmissionID.Valid,
+			row.Result,
+		)
+	}
 	if row.ActorSubmissionID.Valid {
 		value := row.ActorSubmissionID.Int64
 		payload.ActorSubmissionID = &value
@@ -263,7 +271,7 @@ func marshalBoundedCallbackPayload(payload callback.EventPayload) ([]byte, error
 		AgentID: payload.Request.AgentID, HarnessID: payload.Request.HarnessID,
 		RequestID: payload.Request.RequestID, AggregateID: payload.Request.AggregateID,
 		PromptHash: payload.Request.PromptHash, Status: payload.Request.Status,
-		Waiting:   payload.Request.Waiting,
+		Waiting: payload.Request.Waiting, Cancellation: payload.Request.Cancellation,
 		CreatedAt: payload.Request.CreatedAt, UpdatedAt: payload.Request.UpdatedAt,
 	}
 	if raw, err = json.Marshal(payload); err != nil {
@@ -325,8 +333,7 @@ func insertCallbackDeliveryTx(ctx context.Context, q *db.Queries, row db.GetRequ
 }
 
 // producedSnapshotForCallback keeps the settlement-time snapshot on the
-// request.completed event only. Failed/waiting events keep their existing
-// payload shape (docs/agent-artifacts.md §6).
+// request.completed event only (docs/agent-artifacts.md §6).
 func producedSnapshotForCallback(event string, produced json.RawMessage) json.RawMessage {
 	if event != callback.EventCompleted {
 		return nil

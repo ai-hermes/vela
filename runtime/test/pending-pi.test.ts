@@ -821,14 +821,15 @@ test("Pi resumes and runs input children using their original verified config by
   }
 });
 
-test("Pi retains the old section order when recovering an unversioned verify snapshot", async () => {
+test("Pi recovers a pre-upgrade snapshot and pins text and tool policy for its new child", async () => {
   const mock = await scriptedMock([
     { toolCalls: [{ id: "old_config", name: "call_agent", arguments: { agent: "analyst", prompt: "wait" } }] },
     { text: "resumed" },
+    { text: "child" },
   ]);
   const harnessId = "config-pre-upgrade";
   const configDir = tempWorkspace();
-  const bytes = '{"instructions":"rules","prompt":"context"}';
+  const bytes = '{"instructions":"rules","prompt":"context","toolConfig":{"deny":["bash"]}}';
   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
   const mounted = join(configDir, "revisions", digest.replace(":", "-"), "config.json");
   await mkdir(dirname(mounted), { recursive: true });
@@ -841,7 +842,7 @@ test("Pi retains the old section order when recovering an unversioned verify sna
     const { pendingInputs: [pending] } = await actor.waitPending(submissionId);
     await actor.stop();
     const result = await db.query(`
-      UPDATE "${schema}".document_revisions r SET content = r.content - 'applicationVersion'
+      UPDATE "${schema}".document_revisions r SET content = r.content - 'applicationVersion' - 'toolPolicy'
       FROM "${schema}".documents d
       WHERE r.harness_id = d.harness_id AND r.document_id = d.id
         AND d.harness_id = $1 AND d.kind = 'vela.submission-config' AND d.key_value = $2
@@ -851,13 +852,26 @@ test("Pi retains the old section order when recovering an unversioned verify sna
 
     actor = await launch(harnessId, mock.url, env);
     assert.deepEqual((await actor.waitPending(submissionId)).config, config);
+    const child = await actor.api(`/submissions/${submissionId}/input`, {
+      idempotencyKey: "child", kind: "message", payload: { text: "child", mode: "followUp" },
+    }, 202);
     await actor.api(`/submissions/${submissionId}/input`, {
       idempotencyKey: "resolved", kind: "result", target: pending.id, payload: { output: "ready" },
     }, 202);
     assert.deepEqual((await actor.waitDone(submissionId)).config, config);
-    const messages = mock.calls[1]!.body.messages as { role: string; content: string }[];
-    assert.match(messages.find(({ role }) => role === "system")?.content ?? "",
-      /<vela-config>\ncontext\n\nrules\n<\/vela-config>/);
+    assert.deepEqual((await actor.waitDone(child.createdSubmissionId)).config, config);
+    const systemText = (index: number) => {
+      const messages = mock.calls[index]!.body.messages as { role: string; content: string }[];
+      return messages.find(({ role }) => role === "system")?.content ?? "";
+    };
+    const offersBash = (index: number) => {
+      const tools = mock.calls[index]!.body.tools as { function: { name: string } }[];
+      return tools.some((tool) => tool.function.name === "bash");
+    };
+    assert.match(systemText(1), /<vela-config>\ncontext\n\nrules\n<\/vela-config>/);
+    assert.equal(offersBash(1), true);
+    assert.match(systemText(2), /<vela-config>\nrules\n\ncontext\n<\/vela-config>/);
+    assert.equal(offersBash(2), false);
   } finally {
     await actor.stop();
   }

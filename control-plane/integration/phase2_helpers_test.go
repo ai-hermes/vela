@@ -342,6 +342,10 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(s.health(actorName))
 	case r.Method == http.MethodGet && path == "/health":
+		if r.URL.Query().Get("controlPlane") == "1" {
+			_ = json.NewEncoder(w).Encode(s.health(actorName))
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"state": "ready", "harnessId": "test:" + s.atespace + "/" + actorName,
 		})
@@ -387,6 +391,14 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 		s.submitCalls++
+		for id, sub := range s.submissions {
+			if sub.requestID == input.RequestID && sub.tenantID == input.TenantID && sub.agentID == input.AgentID {
+				s.mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"submissionId": id, "requestId": input.RequestID})
+				return
+			}
+		}
 		s.nextID++
 		id := s.nextID
 		submission := &stubSubmission{requestID: input.RequestID, tenantID: input.TenantID, agentID: input.AgentID, status: "done"}

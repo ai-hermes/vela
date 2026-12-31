@@ -216,9 +216,10 @@ var ErrAggregateConfigSwitching = errors.New("aggregate configuration switch in 
 var ErrAggregateStateChanged = errors.New("aggregate state changed concurrently")
 
 type AggregateClaim struct {
-	Outcome   string
-	BindingID uuid.UUID
-	Record    AggregateBindingRecord
+	Outcome    string
+	BindingID  uuid.UUID
+	Record     AggregateBindingRecord
+	FenceEpoch int64
 }
 
 // DedicatedActorName derives the DNS-1123 label for a dedicated aggregate

@@ -1205,6 +1205,7 @@ func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (
 		return actor.CancelResult{}, fmt.Errorf("resolve actor for cancel: %w", err)
 	}
 	dedicated := false
+	op := DrainRPC{Context: ctx}
 	aggregateID := request.AggregateID
 	var binding domain.Binding
 	if c.Store != nil && request.BindingID != uuid.Nil {
@@ -1216,15 +1217,23 @@ func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (
 		aggregateID = binding.AggregateID
 		dedicated = binding.AggregateID != ""
 		if dedicated {
-			if err := fenceDedicatedAggregate(ctx, c.Store, c.Resumer, request, binding, true); err != nil {
+			op, err = BeginDrainRPC(ctx, c.Store, request)
+			if err != nil {
 				return actor.CancelResult{}, err
+			}
+			defer op.Close()
+			ctx = op.Context
+			if !op.Switching() {
+				if err := fenceDedicatedAggregate(ctx, c.Store, c.Resumer, request, binding, true); err != nil {
+					return actor.CancelResult{}, err
+				}
 			}
 		}
 	}
-	if readyErr := runtime.Ready(ctx); readyErr != nil {
-		if dedicated {
+	if readyErr := op.Ready(runtime); readyErr != nil {
+		if dedicated && !op.Switching() && op.Check() == nil && c.Resumer != nil {
 			if recoverErr := c.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, aggregateID); recoverErr == nil {
-				readyErr = runtime.Ready(ctx)
+				readyErr = op.Ready(runtime)
 			} else {
 				readyErr = fmt.Errorf("%w; recover fallback: %w", readyErr, recoverErr)
 			}
@@ -1245,8 +1254,11 @@ func (c *Canceler) cancelAdmitted(ctx context.Context, request domain.Request) (
 	if len(runes) > 200 {
 		reason = string(runes[:200])
 	}
+	if err := op.Check(); err != nil {
+		return actor.CancelResult{}, err
+	}
 	result, err := cancelRuntime.Cancel(ctx, *request.ActorSubmissionID, reason)
-	if err == nil && dedicated {
+	if err == nil && dedicated && !op.Switching() {
 		if touchErr := touchAggregateAfterSuccess(ctx, c.Store, request, binding); touchErr != nil {
 			return result, touchErr
 		}

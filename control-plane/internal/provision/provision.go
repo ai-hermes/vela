@@ -57,9 +57,10 @@ type Store interface {
 	GetAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	CommitAggregateBinding(context.Context, domain.Binding, string, string) (uuid.UUID, error)
-	CommitAggregateResume(context.Context, string, uuid.UUID, string, string, uuid.UUID) error
+	CheckAggregateResumeLease(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64) error
+	CommitAggregateResume(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64) error
 	FailAggregateBinding(context.Context, string, uuid.UUID, string, string, string, time.Duration, time.Duration) error
-	FailAggregateResume(context.Context, string, uuid.UUID, string, string, string) error
+	FailAggregateResume(context.Context, string, uuid.UUID, string, string, uuid.UUID, int64, string) error
 	GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error)
 	AggregateHasInFlight(context.Context, string, uuid.UUID, string) (bool, error)
 	RetireAggregateBinding(context.Context, string, uuid.UUID, string) (domain.AggregateBindingRecord, error)
@@ -475,7 +476,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 	case domain.AggregateClaimReuse:
 		return claim.BindingID, nil
 	case domain.AggregateClaimResume:
-		return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID)
+		return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID, claim.FenceEpoch)
 	case domain.AggregateClaimWait:
 		resolvedClaim, err := p.waitForClaim(ctx, tenantID, agentID, aggregateID, actorName, owner, lease, poll)
 		if err != nil {
@@ -493,7 +494,7 @@ func (p *Provisioner) EnsureAggregateBinding(ctx context.Context, tenantID strin
 		case domain.AggregateClaimReuse:
 			return resolvedClaim.BindingID, nil
 		case domain.AggregateClaimResume:
-			return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, resolvedClaim.BindingID)
+			return p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, resolvedClaim.BindingID, resolvedClaim.FenceEpoch)
 		case domain.AggregateClaimClaimed:
 		default:
 			return uuid.Nil, fmt.Errorf("%w: unknown claim outcome %q", ErrProvisionFailed, resolvedClaim.Outcome)
@@ -667,7 +668,7 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 	return bindingID, expectedUID, nil
 }
 
-func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner, harnessAdapter string, bindingID uuid.UUID) (resultID uuid.UUID, resultErr error) {
+func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profile actor.Profile, agentBinding domain.Binding, tenantID string, agentID uuid.UUID, aggregateID, actorName, owner, harnessAdapter string, bindingID uuid.UUID, epoch int64) (resultID uuid.UUID, resultErr error) {
 	defer func() {
 		outcome := "success"
 		result := audit.ResultSuccess
@@ -690,43 +691,55 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
 	)
+	markFailed := func(err error) {
+		p.markResumeFailed(tenantID, agentID, aggregateID, owner, bindingID, epoch, err)
+	}
+	checkLease := func() error {
+		return p.Store.CheckAggregateResumeLease(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch)
+	}
 	binding, err := p.Store.GetBinding(ctx, bindingID)
 	if err != nil {
 		wrapped := fmt.Errorf("load suspended aggregate binding: %w", err)
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	if binding.ID != bindingID || !bindingMatches(binding, tenantID, agentID, aggregateID, actorName, agentBinding) {
 		wrapped := errors.New("suspended aggregate binding does not match aggregate mapping")
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	logger.Info("resuming dedicated actor")
+	if err := checkLease(); err != nil {
+		return uuid.Nil, fmt.Errorf("%w: revalidate lease before resume: %w", ErrProvisionFailed, err)
+	}
 	resumed, _, err := ateClient.ResumeActor(ctx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
 		wrapped := fmt.Errorf("resume actor: %w", err)
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	if resumed.UID != binding.ActorUID {
 		wrapped := fmt.Errorf("resume actor uid %q does not match bound uid %q", resumed.UID, binding.ActorUID)
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
+	}
+	if err := checkLease(); err != nil {
+		return uuid.Nil, fmt.Errorf("%w: revalidate lease before probe: %w", ErrProvisionFailed, err)
 	}
 	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
 	if err != nil {
 		wrapped := fmt.Errorf("probe actor: %w", err)
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
 		wrapped := fmt.Errorf("probed actor identity uid=%q harness=%q does not match pinned binding uid=%q harness=%q",
 			probed.ActorUID, probed.HarnessID, binding.ActorUID, binding.HarnessID)
-		p.markResumeFailed(tenantID, agentID, aggregateID, owner, wrapped)
+		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
-	if err := p.Store.CommitAggregateResume(ctx, tenantID, agentID, aggregateID, owner, bindingID); err != nil {
+	if err := p.Store.CommitAggregateResume(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch); err != nil {
 		wrapped := fmt.Errorf("commit aggregate resume: %w", err)
 		logger.Error("commit aggregate resume", "error", err)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
@@ -791,7 +804,7 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 				}
 				return nil
 			case domain.AggregateClaimResume:
-				_, err := p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID)
+				_, err := p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID, claim.FenceEpoch)
 				return err
 			case domain.AggregateClaimWait:
 			default:
@@ -1417,14 +1430,14 @@ func (p *Provisioner) markFailed(tenantID string, agentID uuid.UUID, aggregateID
 	}
 }
 
-func (p *Provisioner) markResumeFailed(tenantID string, agentID uuid.UUID, aggregateID, owner string, cause error) {
+func (p *Provisioner) markResumeFailed(tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID, epoch int64, cause error) {
 	message := cause.Error()
 	if len([]rune(message)) > 1000 {
 		message = string([]rune(message)[:1000])
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := p.Store.FailAggregateResume(ctx, tenantID, agentID, aggregateID, owner, message); err != nil {
+	if err := p.Store.FailAggregateResume(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch, message); err != nil {
 		p.logger().Warn("mark aggregate resume failed",
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID, "error", err)
 	}

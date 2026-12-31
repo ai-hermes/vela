@@ -20,6 +20,7 @@ import {
   createMcpExtension,
   loadMcpTools,
   MCP_DEFAULT_TIMEOUT_MS,
+  normalizeMcpToolSegment,
   type McpServerConfig,
 } from "./mcp.js";
 import {
@@ -77,7 +78,9 @@ import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity
 import {
   runConfig, SubmissionConfigDoc, submissionConfigExtension,
 } from "./adapters/pi-durable/submission-config.js";
-import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
+import { createPiToolPolicyExtension, isPolicyRefusal } from "./adapters/pi-durable/tool-policy-extension.js";
+import { snapshotToolPolicy } from "./adapters/pi-durable/tool-policy.js";
+import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, decodeConfig, loadConfigBytes } from "./submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
@@ -159,7 +162,8 @@ export interface ProgressTool {
   kind?: ToolCallKind;
   parentCallId?: string | null;
   agent?: AgentIdentity;
-  status: ToolSlot["status"];
+  status: ToolSlot["status"] | "error";
+  isError?: true;
   output?: string;
   droppedBytes?: number;
   droppedLines?: number;
@@ -389,7 +393,7 @@ export class ProgressFeed {
             }
           }
           if (this.isStopped() || !this.listeners) break;
-          this.emitNow(queued, pending);
+          await this.emitNow(queued, pending);
         }
       } finally {
         this.flushing = false;
@@ -397,7 +401,7 @@ export class ProgressFeed {
     })();
   }
 
-  private emitNow(live: Readonly<LiveState>, pendingInputs: PendingInput[]): void {
+  private async emitNow(live: Readonly<LiveState>, pendingInputs: PendingInput[]): Promise<void> {
     if (this.state === "stopped" || !this.listeners) return;
     const snapshot = progressSnapshot(
       live,
@@ -413,6 +417,22 @@ export class ProgressFeed {
       // closes the stream (the terminal request frame is authoritative).
       return;
     }
+    if (snapshot.state === "running") {
+      await Promise.all([...(live.tools ?? []), ...(live.nestedTools ?? [])].map(async (slot) => {
+        if (slot.status !== "done" || slot.taskId === undefined) return;
+        const retained = await this.h.snapshot(ToolCallDoc, this.conversationId, String(slot.taskId), ctx).catch(() => undefined);
+        const diagnostic = (retained?.record as unknown as ToolCallRecord | undefined)?.diagnostics?.[0];
+        if (!diagnostic || !isPolicyRefusal(diagnostic)) return;
+        const tool = snapshot.tools.find((tool) => tool.callId === slot.callId);
+        const error = {
+          status: "error" as const, isError: true as const, arguments: {}, details: undefined, diagnostics: [diagnostic],
+          output: JSON.stringify({ error: { code: diagnostic.code, message: diagnostic.message } }),
+        };
+        if (tool) Object.assign(tool, error);
+        else snapshot.tools.push({ callId: slot.callId, name: slot.name, ...deriveCallIdentity(slot.callId), ...error });
+      }));
+    }
+    if (this.isStopped()) return;
     this.sequence += 1;
     if (snapshot.state === "running" || snapshot.state === "interrupted") this.sawRunning = true;
     this.listeners.onSnapshot(snapshot);
@@ -566,7 +586,7 @@ export function fallbackRecord(message: Record<string, unknown>, args: ProtocolO
     status: isError ? "error" : "done",
     isError,
     error: diagnostics.find((diagnostic) => diagnostic.severity === "error")?.message ?? null,
-    arguments: args ?? {},
+    arguments: isError && diagnostics.some(isPolicyRefusal) ? {} : args ?? {},
     output: fallbackContent(message),
     details: message.details as ProtocolJson | undefined,
     diagnostics,
@@ -776,11 +796,14 @@ export class AgentRuntime {
     const pending = (async () => {
       if (selection.provider === DETERMINISTIC_PROVIDER) {
         const dependencies = deterministicDependencies(this.options.hold, this.options.event ?? (() => {}), toolScope);
-        if (approvalTools.length > 0 || durablePending) {
+        if (durablePending) {
           dependencies.registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(
-            createPendingExtension({ approvalTools, durablePending }),
+            createPendingExtension({ durablePending }),
           ), toolScope));
         }
+        dependencies.registry.install(createPiToolPolicyExtension(
+          dependencies.registry, new Map(), approvalTools, durablePending, () => this.harness,
+        ));
         return dependencies;
       }
       const models = createModels();
@@ -792,10 +815,11 @@ export class AgentRuntime {
           })
         : [];
       const mcp = createMcpExtension(loaded, (conversationId) => this.resolveAggregate(conversationId));
-      return {
-        models,
-        registry: await createProductionRegistry({ approvalTools, durablePending, mcp, toolScope }),
-      };
+      const aliases = new Map(loaded.flatMap(({ config, tools }) => tools.map(({ name, rawName }) =>
+        [name, { server: config.name, segment: normalizeMcpToolSegment(rawName) }] as const)));
+      const registry = await createProductionRegistry({ durablePending, mcp, toolScope });
+      registry.install(createPiToolPolicyExtension(registry, aliases, approvalTools, durablePending, () => this.harness));
+      return { models, registry };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
     this.dependencies = pending;
@@ -963,6 +987,9 @@ export class AgentRuntime {
         throw new HttpError(400, this.options.configVerificationDir === undefined ? error : "invalid config");
       }
       const bytesBase64 = config === undefined ? undefined : await this.configBytes(config.digest);
+      const toolPolicy = bytesBase64 === undefined ? undefined : snapshotToolPolicy(
+        decodeConfig(Buffer.from(bytesBase64, "base64")), this.options.approvalTools ?? [],
+      );
       let pricingSnapshot: StoredSubmissionPricing | undefined;
       if (this.options.runBudgetPricing !== undefined && runBudget !== undefined) {
         const errorMessage = "budget pricing snapshot unavailable";
@@ -992,6 +1019,7 @@ export class AgentRuntime {
           ...config,
           steer: false,
           ...(bytesBase64 === undefined ? {} : { bytesBase64, applicationVersion: CONFIG_APPLICATION_VERSION }),
+          ...(toolPolicy === undefined ? {} : { toolPolicy }),
         });
         if (identity !== undefined) {
           await tx.doc(SubmissionIdentityDoc, String(id), {
@@ -1004,6 +1032,9 @@ export class AgentRuntime {
         }
         return { id, identity };
       }, ctx);
+      if (toolPolicy && "invalid" in toolPolicy) {
+        console.warn(JSON.stringify({ event: "invalid_tool_policy", submissionId }));
+      }
       const env = this.options.toolIdentity;
       if (!this.warnedIdentityMismatch && identity && env && hasToolRuntimeIdentity(env) &&
           (identity.tenantId !== env.tenantId || identity.agentId.toLowerCase() !== env.agentId.toLowerCase())) {
@@ -1342,6 +1373,11 @@ export class AgentRuntime {
         );
         // A steer stays in the active run. A separate child is a fresh admission.
         const applicationVersion = steer ? inherited?.applicationVersion : CONFIG_APPLICATION_VERSION;
+        const toolPolicy = inherited?.toolPolicy ?? (
+          !steer && bytesBase64 !== undefined
+            ? snapshotToolPolicy(decodeConfig(Buffer.from(bytesBase64, "base64")), this.options.approvalTools ?? [])
+            : undefined
+        );
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
@@ -1355,6 +1391,7 @@ export class AgentRuntime {
           steer,
           ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
           ...(bytesBase64 === undefined || applicationVersion === undefined ? {} : { applicationVersion }),
+          ...(toolPolicy === undefined ? {} : { toolPolicy }),
         });
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.

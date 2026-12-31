@@ -88,6 +88,7 @@ import {
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
+import { canonicalName, pinToolPolicy, toolDecision, validToolIdentity, type ToolIdentity } from "./tool-policy.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, KeyedLock, isValidAggregateId } from "./store.js";
@@ -224,7 +225,13 @@ interface LiveRun {
   handoffToolTargets: Map<string, string>;
   /** Agent name per tool callId observed from stream items (sink fallback). */
   toolAgents: Map<string, string>;
+  toolRestrictions: Map<string, Map<string, ToolRestriction>>;
+  restrictedCalls: Map<string, ToolRestriction>;
 }
+
+type ToolRestriction = { name: string; code: "tool_denied" | "approval_required"; message: string };
+const TOOL_DENIED_MESSAGE = "Tool call denied by policy.";
+const restrictionOutput = ({ code, message }: ToolRestriction) => recoveryOutput({ code, message });
 
 function abortError(run: LiveRun): string {
   if (run.cancelRequested) return "aborted";
@@ -303,11 +310,10 @@ export function computeConfigDigest(config: ResolvedConfig): string {
   return `sha256:${createHash("sha256").update(stableStringify(payload)).digest("hex")}`;
 }
 
-function checkpointDigestFor(_record: SubmissionRecord, config: ResolvedConfig): string {
-  // Always derive the digest from the actual adapter configuration. The §7.3 `config` ref on the
-  // submission is only echoed back to the control plane; comparing it with itself on resume would
-  // make config drift undetectable.
-  return computeConfigDigest(config);
+function checkpointDigestFor(record: SubmissionRecord, config: ResolvedConfig): string {
+  const pin = record.toolPolicy;
+  if (pin === undefined) return computeConfigDigest(config);
+  return computeConfigDigest({ ...config, approvalTools: "invalid" in pin ? [] : pin.environmentApproval });
 }
 
 function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
@@ -626,6 +632,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     throw new ConfigError('VELA_OPENAI_CONFIG_REVISION must be "echo" or "verify"');
   }
   const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
+  const registered = new Map(Object.entries(options.localTools ?? {}).map(([agent, tools]) =>
+    [agent, tools.map((tool) => ({ ...tool, mcp: tool.mcp && { ...tool.mcp } }))] as const));
+  const registrations = [...registered].flatMap(([agent, tools]) => tools.map((identity) =>
+    JSON.stringify([agent, identity.name, canonicalName(identity)]))).sort();
+  const checkpointToolNames = (cfg: ResolvedConfig) => [...toolNamesForConfig(cfg), ...registrations];
   const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
@@ -731,6 +742,24 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     state = "opening";
     try {
       config = resolveConfig(options, env);
+      const topology = agentTopologyFor(config.instructions, config.handoffDemo);
+      for (const [agent, tools] of registered) {
+        const spec = topology.agents.find(({ name }) => name === agent);
+        if (!spec) throw new ConfigError("Unknown agent for local tool registration");
+        const names = new Set([
+          ...LOCAL_TOOL_NAMES, PUBLISH_ARTIFACT_TOOL_NAME, CALL_AGENT_TOOL_NAME, WAIT_FOR_EVENT_TOOL_NAME,
+          ...spec.handoffs.map((target) => `transfer_to_${target}`),
+        ]);
+        for (const identity of tools) {
+          const canonical = canonicalName(identity);
+          if (typeof identity.execute !== "function" ||
+            !validToolIdentity(identity) || names.has(identity.name) || names.has(canonical)) {
+            throw new ConfigError("Invalid or ambiguous local tool registration");
+          }
+          names.add(identity.name);
+          names.add(canonical);
+        }
+      }
       applyTracingPolicy();
       storage = buildStorage(config);
       artifactStore = new ArtifactStore(artifactRoot(config.workspaceRoot, env));
@@ -895,6 +924,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       handoffCalls: new Map(),
       handoffToolTargets: new Map(),
       toolAgents: new Map(),
+      toolRestrictions: new Map(),
+      restrictedCalls: new Map(),
     };
   }
 
@@ -941,14 +972,23 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
   }
 
-  function approvalRequiredTools(): ReadonlySet<string> {
-    const cfg = config;
-    const names = new Set<string>(cfg?.approvalTools ?? []);
-    if (cfg?.durablePending) {
-      names.add(CALL_AGENT_TOOL_NAME);
-      names.add(WAIT_FOR_EVENT_TOOL_NAME);
-    }
-    return names;
+  function decisionFor(run: LiveRun, identity: ToolIdentity) {
+    const pin = run.submission.toolPolicy;
+    return pin === undefined ? "allow" : toolDecision(pin, identity);
+  }
+
+  function restrictionFor(run: LiveRun, agentName: string, identity: ToolIdentity, canApprove: boolean) {
+    const decision = decisionFor(run, identity);
+    const code = decision === "deny" ? "tool_denied"
+      : decision === "approve" && !canApprove ? "approval_required" : undefined;
+    if (code === undefined) return undefined;
+    const restriction: ToolRestriction = {
+      name: canonicalName(identity),
+      code,
+      message: code === "tool_denied" ? TOOL_DENIED_MESSAGE : "Tool requires unavailable human approval.",
+    };
+    run.toolRestrictions.get(agentName)!.set(identity.name, restriction);
+    return restriction;
   }
 
   /** Build one agent's tools, wiring the per-agent sink (identity/parent chain) and replay guard. */
@@ -959,7 +999,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     runtime: ToolRuntime,
   ): FunctionTool<any, any, any>[] {
     const cfg = config!;
-    const approvalSet = new Set(cfg.approvalTools);
+    const extra = registered.get(agentName) ?? [];
+    const identities = new Map(extra.map((identity) => [identity.name, identity]));
+    const pin = run.submission.toolPolicy;
+    const approvalSet = new Set(pin === undefined ? cfg.approvalTools :
+      [...LOCAL_TOOL_NAMES.map((name) => ({ name })), ...extra, { name: PUBLISH_ARTIFACT_TOOL_NAME }]
+        .filter((identity) => toolDecision(pin, identity) === "approve").map(({ name }) => name));
     const sink = {
       settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
     };
@@ -1040,11 +1085,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       cwd: store.cwd,
       now,
       sink: executionSink,
+      registered: extra,
       ...(cfg.durablePending ? { approvalTools: approvalSet } : {}),
     });
     const tools = local.map((base) => {
       const isApproval = approvalSet.has(base.name);
-      if (isApproval && !cfg.durablePending) {
+      if (pin === undefined && isApproval && !cfg.durablePending) {
         // §2.7 fail-closed: durable pending is disabled, so pending capabilities are not declared
         // and an approval-required tool returns an error result instead of executing.
         return {
@@ -1079,21 +1125,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           },
         } as typeof base;
       }
-      if (isApproval && cfg.durablePending) {
-        const baseInvoke = base.invoke.bind(base);
-        return {
-          ...base,
-          async invoke(context: unknown, input: string, details: unknown) {
-            const call = (details as { toolCall?: FunctionCallItem } | undefined)?.toolCall;
-            const override = call && !recoveryFor(call) ? runtime.overrides?.get(call.callId) : undefined;
-            return baseInvoke(
-              context as never,
-              override === undefined ? input : JSON.stringify(override),
-              details as never,
-            );
-          },
-        } as typeof base;
-      }
       return base;
     });
     tools.push(createArtifactPublishTool({
@@ -1117,18 +1148,31 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         }),
       );
     }
-    return tools.map((base) => ({
-      ...base,
-      invoke(context, input, details) {
-        const call = details?.toolCall;
-        const callId = call?.callId;
-        const args = call && recoveryFor(call)?.execution.arguments;
-        const invoke = () => base.invoke(context, args ? JSON.stringify(args) : input, details);
-        return recordedTools.has(base) && callId
-          ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
-          : withToolContext({ ...toolIdentity, callId }, invoke);
-      },
-    }));
+    return tools.flatMap((base) => {
+      const recorded = recordedTools.has(base);
+      const restriction = restrictionFor(run, agentName, identities.get(base.name) ?? base, recorded && cfg.durablePending);
+      if (restriction?.code === "tool_denied") return [];
+      const approval = approvalSet.has(base.name) && (pin !== undefined || base.name !== PUBLISH_ARTIFACT_TOOL_NAME);
+      return [{
+        ...base,
+        ...(restriction ? {
+          needsApproval: async () => false,
+          errorFunction: () => restrictionOutput(restriction),
+        } : {}),
+        ...(pin && approval && cfg.durablePending ? { needsApproval: async () => true } : {}),
+        async invoke(context, input, details) {
+          if (restriction) return restrictionOutput(restriction);
+          const call = details?.toolCall;
+          const callId = call?.callId;
+          const args = call && (recoveryFor(call)?.execution.arguments ??
+            (approval && recorded ? runtime.overrides?.get(call.callId) : undefined));
+          const invoke = () => base.invoke(context, args === undefined ? input : JSON.stringify(args), details);
+          return recorded && callId
+            ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
+            : withToolContext({ ...toolIdentity, callId }, invoke);
+        },
+      }];
+    });
   }
 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
@@ -1142,6 +1186,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const topology = agentTopologyFor(instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {
+      run.toolRestrictions.set(spec.name, new Map());
       const tools = buildToolsForAgent(run, store, spec.name, runtime);
       agents.set(
         spec.name,
@@ -1155,10 +1200,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
     for (const spec of topology.agents) {
       const agent = agents.get(spec.name)!;
-      agent.handoffs = spec.handoffs.map((targetName) => {
+      agent.handoffs = spec.handoffs.flatMap((targetName) => {
         const target = agents.get(targetName);
         if (!target) throw new Error(`unknown handoff target ${targetName}`);
-        return handoff(target);
+        const transfer = handoff(target);
+        return restrictionFor(run, spec.name, { name: transfer.toolName }, false) ? [] : [transfer];
       });
     }
     run.handoffToolTargets.clear();
@@ -1183,9 +1229,21 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     input: string | AgentInputItem[] | RunState<unknown, Agent>,
     run: LiveRun,
   ): Promise<StreamedRun> {
+    let modelAgent = run.currentAgent;
     return (await runner!.run(agent, input as never, {
       stream: true,
       signal: run.abort.signal,
+      ...(run.submission.toolPolicy === undefined ? {} : {
+        toolNotFoundBehavior: "return_error_to_model" as const,
+        callModelInputFilter: ({ agent: owner, modelData }) => {
+          modelAgent = owner.name;
+          return modelData;
+        },
+        toolErrorFormatter: ({ kind, toolName }) => {
+          const restriction = run.toolRestrictions.get(modelAgent)?.get(toolName);
+          return kind === "tool_not_found" && restriction ? restrictionOutput(restriction) : undefined;
+        },
+      }),
     })) as unknown as StreamedRun;
   }
 
@@ -1202,7 +1260,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       phase,
       submissionId: record.submissionId,
       agentName: AGENT_NAME,
-      toolNames: toolNamesForConfig(cfg),
+      toolNames: checkpointToolNames(cfg),
       configDigest: checkpointDigestFor(record, cfg),
       runState,
       pending,
@@ -1517,12 +1575,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       output: captured.output,
       ...(captured.details === undefined ? {} : { details: captured.details }),
       ...(captured.structuredOutput === undefined ? {} : { structuredOutput: captured.structuredOutput }),
-      diagnostics: [] as ToolCallDiagnostic[],
+      diagnostics: captured.diagnostics ?? [],
       startedAt: captured.startedAt,
       endedAt: captured.endedAt,
       durationMs: captured.durationMs,
       truncated: false,
-      adapter: { harness: OPENAI_HARNESS },
+      adapter: {
+        harness: OPENAI_HARNESS,
+        ...(captured.diagnostics && run.submission.config ? { ref: { ...run.submission.config } } : {}),
+      },
       agent: identity,
     });
     await persistToolRecord(run, record, {
@@ -1536,6 +1597,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       elapsedMs: record.durationMs ?? undefined,
       arguments: record.arguments,
       ...(record.details === undefined ? {} : { details: record.details }),
+      ...(record.diagnostics.length === 0 ? {} : { diagnostics: record.diagnostics }),
     });
   }
 
@@ -1600,6 +1662,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     args: ProtocolObject,
     code: string,
     message: string,
+    policy = false,
   ): Promise<void> {
     const at = now();
     const text = JSON.stringify({ error: { code, message } });
@@ -1610,6 +1673,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       status: "error",
       isError: true,
       error: message,
+      ...(policy ? { diagnostics: [{ severity: "error", code, message }] } : {}),
       output: [{ type: "text", text }],
       startedAt: at,
       endedAt: at,
@@ -1768,6 +1832,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const raw = item.rawItem as unknown as FunctionCallItem;
       const agentName = item.agent?.name ?? run.currentAgent;
       run.toolAgents.set(raw.callId, agentName);
+      const providerName = raw.namespace && raw.namespace !== raw.name ? `${raw.namespace}.${raw.name}` : raw.name;
+      const restriction = run.toolRestrictions.get(agentName)?.get(providerName);
+      if (restriction) {
+        run.restrictedCalls.set(raw.callId, restriction);
+        return;
+      }
       const identity = identityForAgent(run, agentName);
       const parentCallId = null;
       const existing = run.tools.get(raw.callId);
@@ -1778,9 +1848,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         kind: pendingKindForTool(raw.name),
         arguments: args,
       };
+      // Verified runs publish pending from the SDK's approval event after tool lookup.
       const needsApproval =
+        run.submission.toolPolicy === undefined &&
         config?.durablePending === true &&
-        approvalRequiredTools().has(raw.name) &&
+        (info.kind !== "tool_approval" || config.approvalTools.includes(raw.name)) &&
         !run.decidedCallIds.has(raw.callId);
       const provisional =
         needsApproval && withinPendingArgumentsLimit(info) ? pendingEntryFromInfo(info, now()) : undefined;
@@ -1828,8 +1900,14 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     } else if (item.type === "tool_call_output_item") {
       const raw = item.rawItem as unknown as FunctionCallResultItem;
       run.livePending.delete(raw.callId);
-      const existing = run.tools.get(raw.callId);
       const agentName = item.agent?.name ?? run.toolAgents.get(raw.callId) ?? run.currentAgent;
+      const restriction = run.restrictedCalls.get(raw.callId) ?? run.toolRestrictions.get(agentName)?.get(raw.name);
+      run.restrictedCalls.delete(raw.callId);
+      if (restriction && item.output === restrictionOutput(restriction)) {
+        await settleSyntheticError(run, raw.callId, restriction.name, {}, restriction.code, restriction.message, true);
+        return;
+      }
+      const existing = run.tools.get(raw.callId);
       const identity = identityForAgent(run, agentName);
       const parentCallId = run.agentParentCallId.get(identity.id) ?? null;
       // The sink settles our local tools before this event; only fill in if it did not.
@@ -2062,7 +2140,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       if (!freshCheckpoint || freshCheckpoint.phase !== "resuming") return "abort";
       if (
         checkpoint.agentName !== AGENT_NAME ||
-        !sameStringList(checkpoint.toolNames, toolNamesForConfig(cfg)) ||
+        !sameStringList(checkpoint.toolNames, checkpointToolNames(cfg)) ||
         checkpoint.configDigest !== checkpointDigestFor(freshRecord, cfg)
       ) {
         await degradeSubmission(store, freshRecord, "config_drift");
@@ -2684,6 +2762,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const store = conversationStore(conversationId);
         await store.ensure();
         const submissionId = await workspace.allocateSubmission(conversationId);
+        const toolPolicy = configBytesBase64 === undefined ? undefined :
+          pinToolPolicy(configBytesBase64, config!.approvalTools);
         const record: SubmissionRecord = {
           submissionId,
           requestId,
@@ -2698,6 +2778,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           ...(configBytesBase64 === undefined ? {} : {
             configBytesBase64, configApplicationVersion: CONFIG_APPLICATION_VERSION,
           }),
+          ...(toolPolicy === undefined ? {} : { toolPolicy }),
           ...checked.identity,
           ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
           model: config!.model,
@@ -2706,6 +2787,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           updatedAt: now(),
         };
         await store.upsertSubmission(record);
+        if (toolPolicy && "invalid" in toolPolicy) {
+          console.warn(JSON.stringify({ event: "invalid_tool_policy", submissionId, revisionId: configRef?.revisionId }));
+        }
         if (durablePendingActive()) activeSubmissions.set(submissionId, conversationId);
 
         const run = makeLiveRun(record);
@@ -2857,6 +2941,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         agentId: _agentId,
         configBytesBase64: _configBytesBase64,
         configApplicationVersion: _configApplicationVersion,
+        toolPolicy: _toolPolicy,
         pricingSnapshot: _pricingSnapshot,
         ...publicRecord
       } = record;

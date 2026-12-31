@@ -7,7 +7,7 @@ const MAX_CONFIG_BYTES = 128 * 1024;
 export const CONFIG_DIGEST = /^sha256:[0-9a-f]{64}$/;
 export const CONFIG_APPLICATION_VERSION = 1;
 
-function decodeConfig(bytes: Buffer): { prompt?: string; instructions?: string } {
+export function decodeConfig(bytes: Buffer): Record<string, unknown> & { prompt?: string; instructions?: string } {
   const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("config must be an object");
@@ -17,7 +17,7 @@ function decodeConfig(bytes: Buffer): { prompt?: string; instructions?: string }
       (instructions !== undefined && typeof instructions !== "string")) {
     throw new Error("invalid config text");
   }
-  return { prompt, instructions };
+  return value as Record<string, unknown> & { prompt?: string; instructions?: string };
 }
 
 export function configSystemText(bytesBase64: string, version: number | undefined): string | undefined {

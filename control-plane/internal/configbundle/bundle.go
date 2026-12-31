@@ -21,7 +21,6 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -81,11 +80,11 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 	if tenantID == "" || !utf8.ValidString(tenantID) {
 		return Bundle{}, fmt.Errorf("%w: valid tenant ID required", domain.ErrInvalidConfig)
 	}
-	config, err := domain.NormalizeAgentConfig(canonical, uuid.Nil)
-	if err != nil || config.Digest != configDigest || !bytes.Equal(config.Canonical, canonical) {
-		return Bundle{}, fmt.Errorf("%w: config bytes or digest do not match saved JCS", domain.ErrInvalidConfig)
+	config, err := domain.VerifyAgentConfigSnapshot(canonical, configDigest)
+	if err != nil {
+		return Bundle{}, fmt.Errorf("verify saved config revision: %w", err)
 	}
-	m, err := revisionManifest(config, materialized.Skills)
+	m, err := revisionManifest(config, configDigest, materialized.Skills)
 	if err != nil {
 		return Bundle{}, err
 	}
@@ -150,10 +149,10 @@ func digest[T string | []byte](data T) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(data)))
 }
 
-func revisionManifest(config domain.NormalizedAgentConfig, materialized []domain.MaterializedSkill) (manifest, error) {
-	result := manifest{SchemaVersion: schemaVersion, ConfigDigest: config.Digest, Skills: make([]manifestSkill, 0, len(config.Config.Skills))}
-	expected := make(map[string]string, len(config.Config.Skills))
-	for _, ref := range config.Config.Skills {
+func revisionManifest(config domain.AgentConfig, digest string, materialized []domain.MaterializedSkill) (manifest, error) {
+	result := manifest{SchemaVersion: schemaVersion, ConfigDigest: digest, Skills: make([]manifestSkill, 0, len(config.Skills))}
+	expected := make(map[string]string, len(config.Skills))
+	for _, ref := range config.Skills {
 		expected[domain.EffectiveSkillName(ref)] = ref.Image
 	}
 	for _, skill := range materialized {

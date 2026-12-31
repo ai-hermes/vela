@@ -1,11 +1,13 @@
 import { defineDocFamily, defineExtension, LiveDoc, type SubmissionId } from "@earendil-works/pi-durable";
 import type { ConfigRef } from "../../protocol.js";
 import { configSystemText } from "../../submission-config.js";
+import type { ToolPolicySnapshot } from "./tool-policy.js";
 
-type StoredSubmissionConfig = Partial<ConfigRef> & {
+export type StoredSubmissionConfig = Partial<ConfigRef> & {
   bytesBase64?: string;
   applicationVersion?: number;
   steer?: boolean;
+  toolPolicy?: ToolPolicySnapshot;
 };
 
 export const SubmissionConfigDoc = defineDocFamily<StoredSubmissionConfig, StoredSubmissionConfig>({
