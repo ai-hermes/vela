@@ -222,6 +222,16 @@ type AggregateClaim struct {
 	FenceEpoch int64
 }
 
+type AggregateLease struct {
+	TenantID    string
+	AgentID     uuid.UUID
+	AggregateID string
+	BindingID   *uuid.UUID
+	State       string
+	Owner       string
+	Epoch       int64
+}
+
 // DedicatedActorName derives the DNS-1123 label for a dedicated aggregate
 // actor. The canonical encoding and hash version are permanent: changing them
 // would orphan pi-durable harness state.

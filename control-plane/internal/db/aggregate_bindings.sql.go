@@ -842,6 +842,7 @@ func (q *Queries) RetireAggregateBindingAfterDelete(ctx context.Context, arg Ret
 const failAggregateDelete = `-- name: FailAggregateDelete :execrows
 UPDATE vela.aggregate_bindings
 SET last_error = $5,
+    lease_owner = NULL, lease_expires_at = NULL,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $4 AND state = 'deleting'

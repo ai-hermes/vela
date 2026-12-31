@@ -67,6 +67,7 @@ type fakeStore struct {
 	resumed          []uuid.UUID
 	resumeErr        error
 	checkResumeLease func() error
+	checkLease       func() error
 	failResumeLogs   []resumeFailCall
 
 	inFlight        bool
@@ -128,7 +129,17 @@ func (s *fakeStore) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding,
 	return domain.Binding{}, errors.New("binding not found")
 }
 
-func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Binding, owner, egressHash string) (uuid.UUID, error) {
+func (s *fakeStore) ReadAggregateLease(context.Context, domain.AggregateLease) (int64, error) {
+	return 0, nil
+}
+func (s *fakeStore) CheckAggregateLease(context.Context, domain.AggregateLease) error {
+	if s.checkLease != nil {
+		return s.checkLease()
+	}
+	return nil
+}
+
+func (s *fakeStore) CommitAggregateBinding(_ context.Context, binding domain.Binding, _ domain.AggregateLease, egressHash string) (uuid.UUID, error) {
 	if s.commitErr != nil {
 		return uuid.Nil, s.commitErr
 	}
@@ -153,8 +164,8 @@ func (s *fakeStore) CommitAggregateResume(_ context.Context, _ string, _ uuid.UU
 	return nil
 }
 
-func (s *fakeStore) FailAggregateBinding(_ context.Context, _ string, _ uuid.UUID, aggregateID, owner, message string, retryBase, retryMax time.Duration) error {
-	s.failLogs = append(s.failLogs, failCall{aggregateID: aggregateID, owner: owner, message: message, retryBase: retryBase, retryMax: retryMax})
+func (s *fakeStore) FailAggregateBinding(_ context.Context, l domain.AggregateLease, message string, retryBase, retryMax time.Duration) error {
+	s.failLogs = append(s.failLogs, failCall{aggregateID: l.AggregateID, owner: l.Owner, message: message, retryBase: retryBase, retryMax: retryMax})
 	return s.failErr
 }
 
@@ -198,11 +209,11 @@ func (s *fakeStore) ClaimAggregateSuspending(context.Context, string, uuid.UUID,
 	return true, nil
 }
 
-func (s *fakeStore) RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error) {
+func (s *fakeStore) RestoreAggregateSuspending(context.Context, domain.AggregateLease) (bool, error) {
 	return true, nil
 }
 
-func (s *fakeStore) CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error) {
+func (s *fakeStore) CommitAggregateSuspending(context.Context, domain.AggregateLease) (int64, error) {
 	if s.suspendRows != nil {
 		return *s.suspendRows, nil
 	}
@@ -420,6 +431,25 @@ func TestEnsureAggregateBindingSuccess(t *testing.T) {
 	wantHash, _ := EgressTemplateHash(testProfile().EgressRules)
 	if store.commitHash != wantHash || store.commitHash == "" {
 		t.Fatalf("committed egress hash = %q, want %q", store.commitHash, wantHash)
+	}
+}
+
+func TestProvisionStopsBeforeNextRPCWhenLeaseIsLost(t *testing.T) {
+	ate := &fakeAte{createUID: "uid"}
+	store := &fakeStore{
+		agentBinding: domain.Binding{ClusterID: "substrate", Atespace: "space", CredentialRef: "vela"},
+		claims:       []domain.AggregateClaim{{Outcome: domain.AggregateClaimClaimed}},
+		checkLease: func() error {
+			if len(ate.calls) != 0 {
+				return domain.ErrAggregateStateChanged
+			}
+			return nil
+		},
+	}
+	p := testProvisioner(store, ate, &fakeProber{})
+	_, err := p.EnsureAggregateBinding(context.Background(), "acme", uuid.New(), "default")
+	if !errors.Is(err, domain.ErrAggregateStateChanged) || len(ate.calls) != 1 || store.committed != nil {
+		t.Fatalf("after provisioning lease loss: error=%v RPCs=%v committed=%v", err, ate.calls, store.committed)
 	}
 }
 

@@ -157,6 +157,9 @@ func (c *Client) GetActor(ctx context.Context, atespace, name string) (Actor, er
 	if atespace == "" || name == "" {
 		return Actor{}, fmt.Errorf("%w: atespace and name are required", ErrInvalidArgument)
 	}
+	if err := actor.CheckLease(ctx); err != nil {
+		return Actor{}, err
+	}
 	actor, err := c.rpc.GetActor(ctx, &ateapipb.GetActorRequest{
 		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
 	})

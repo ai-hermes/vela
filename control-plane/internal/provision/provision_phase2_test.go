@@ -195,6 +195,13 @@ type fakeMaintainerStore struct {
 	retireRows         int64
 }
 
+func (s *fakeMaintainerStore) ReadAggregateLease(context.Context, domain.AggregateLease) (int64, error) {
+	return 0, nil
+}
+func (s *fakeMaintainerStore) CheckAggregateLease(context.Context, domain.AggregateLease) error {
+	return nil
+}
+
 func (s *fakeMaintainerStore) ReclaimExpiredProvisioning(_ context.Context, base, max time.Duration) (int, error) {
 	s.reclaimCalls++
 	s.reclaimBase, s.reclaimMax = base, max
@@ -206,10 +213,10 @@ func (s *fakeMaintainerStore) ReclaimExpiredSuspending(context.Context) (int, er
 func (s *fakeMaintainerStore) ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error) {
 	return true, nil
 }
-func (s *fakeMaintainerStore) RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error) {
+func (s *fakeMaintainerStore) RestoreAggregateSuspending(context.Context, domain.AggregateLease) (bool, error) {
 	return true, nil
 }
-func (s *fakeMaintainerStore) CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error) {
+func (s *fakeMaintainerStore) CommitAggregateSuspending(context.Context, domain.AggregateLease) (int64, error) {
 	return 1, nil
 }
 func (s *fakeMaintainerStore) ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error) {
@@ -259,27 +266,27 @@ func (s *fakeMaintainerStore) MarkAggregateBindingLost(_ context.Context, _ stri
 	s.lostReasons = append(s.lostReasons, resultReason)
 	return 1, nil
 }
-func (s *fakeMaintainerStore) ClaimAggregateDeleting(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID) (int64, error) {
+func (s *fakeMaintainerStore) ClaimAggregateDeleting(_ context.Context, l domain.AggregateLease, _ time.Duration) (int64, error) {
 	rows := s.claimDeletingRows
 	if rows == 0 {
 		rows = 1
 	}
 	if rows > 0 {
-		s.claimedDeleting = append(s.claimedDeleting, bindingID)
+		s.claimedDeleting = append(s.claimedDeleting, *l.BindingID)
 	}
 	return rows, nil
 }
-func (s *fakeMaintainerStore) MarkAggregateRetired(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID) (int64, error) {
+func (s *fakeMaintainerStore) MarkAggregateRetired(_ context.Context, l domain.AggregateLease) (int64, error) {
 	rows := s.retireRows
 	if rows == 0 {
 		rows = 1
 	}
 	if rows > 0 {
-		s.retiredAfterDelete = append(s.retiredAfterDelete, bindingID)
+		s.retiredAfterDelete = append(s.retiredAfterDelete, *l.BindingID)
 	}
 	return rows, nil
 }
-func (s *fakeMaintainerStore) FailAggregateDelete(_ context.Context, _ string, _ uuid.UUID, _ string, _ uuid.UUID, message string) error {
+func (s *fakeMaintainerStore) FailAggregateDelete(_ context.Context, _ domain.AggregateLease, message string) error {
 	s.deleteFailures = append(s.deleteFailures, message)
 	return s.deleteFailureErr
 }
