@@ -72,9 +72,12 @@ type Binding struct {
 	ActorUID      string    `json:"actorUid"`
 	HarnessID     string    `json:"harnessId"`
 	CredentialRef string    `json:"credentialRef"`
+
+	ConfigGate BindingConfigGate `json:"-"`
 }
 
 type Registration struct {
+	AggregateID     string `json:"-"`
 	Name            string `json:"name"`
 	ClusterID       string `json:"clusterId"`
 	Atespace        string `json:"atespace"`
@@ -249,4 +252,14 @@ func DedicatedActorNameForGeneration(clusterID, atespace, tenantID string, agent
 		strconv.Itoa(generation)
 	sum := sha256.Sum256([]byte(canonical))
 	return "agg-" + hex.EncodeToString(sum[:])[:32]
+}
+
+type BindingConfigGate struct {
+	Mode, SubstrateVersion string
+	MeasuredAt             time.Time
+}
+
+func (g BindingConfigGate) AllowsMaterialization(deployedVersion string) bool {
+	return !g.MeasuredAt.IsZero() && g.Mode == "verify" &&
+		g.SubstrateVersion == deployedVersion && deployedVersion == "v1.2.0-imgvol.1"
 }

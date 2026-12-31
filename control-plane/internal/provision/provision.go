@@ -607,7 +607,7 @@ func registrationFor(binding domain.Binding, harnessAdapter string) domain.Regis
 	return domain.Registration{
 		ClusterID: binding.ClusterID, Atespace: binding.Atespace,
 		ActorName: binding.ActorName, CredentialRef: binding.CredentialRef,
-		HarnessAdapter: harnessAdapter,
+		HarnessAdapter: harnessAdapter, AggregateID: binding.AggregateID,
 	}
 }
 
@@ -657,7 +657,7 @@ func (p *Provisioner) provisionAndCommit(ctx context.Context, ateClient AteAPI, 
 		ID: uuid.New(), TenantID: tenantID, AgentID: agentID,
 		AggregateID: aggregateID, ClusterID: agentBinding.ClusterID,
 		Atespace: agentBinding.Atespace, ActorName: actorName,
-		ActorUID: probed.ActorUID, HarnessID: probed.HarnessID,
+		ActorUID: probed.ActorUID, HarnessID: probed.HarnessID, ConfigGate: probed.ConfigGate,
 		CredentialRef: agentBinding.CredentialRef,
 	}
 	bindingID, err := p.Store.CommitAggregateBinding(ctx, binding, owner, egressHash)

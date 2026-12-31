@@ -487,6 +487,19 @@ type CapabilitiesFeatures struct {
 	ConfigRevision     json.RawMessage `json:"configRevision,omitempty"`
 }
 
+func (f CapabilitiesFeatures) configGate(version string) domain.BindingConfigGate {
+	var mode string
+	_ = json.Unmarshal(f.ConfigRevision, &mode)
+	switch {
+	case mode == "verify", mode == "echo":
+	case string(f.ConfigRevision) == "false":
+		mode = "false"
+	default:
+		mode = ""
+	}
+	return domain.BindingConfigGate{Mode: mode, SubstrateVersion: version, MeasuredAt: time.Now()}
+}
+
 func (f CapabilitiesFeatures) supportsConfigRevision() bool {
 	var mode string
 	return json.Unmarshal(f.ConfigRevision, &mode) == nil && (mode == "echo" || mode == "verify")

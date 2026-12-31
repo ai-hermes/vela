@@ -392,6 +392,11 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
+	if !binding.ConfigGate.MeasuredAt.IsZero() {
+		if err := observeBindingConfigGate(ctx, tx, binding, binding.ConfigGate); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	var quotaCharged int64
 	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
 		_, charged, settleErr := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,

@@ -33,6 +33,10 @@ type BindingStore interface {
 	GetAgent(context.Context, string, uuid.UUID) (domain.Agent, error)
 }
 
+type configGateObserver interface {
+	ObserveBindingConfigGate(context.Context, domain.Binding, domain.BindingConfigGate) error
+}
+
 // Profiles are operator-controlled; credential values are never read from PG.
 type Profile struct {
 	RouterAddr    string            `json:"routerAddr"`
@@ -47,6 +51,7 @@ type Profile struct {
 	// adapter has no fallback and fails closed during registration/provisioning.
 	AdapterTemplates map[string]string `json:"adapterTemplates,omitempty"`
 	EgressRules      []EgressRule      `json:"egressRules,omitempty"`
+	SubstrateVersion string            `json:"substrateVersion,omitempty"`
 }
 
 // AdapterTemplate resolves the ActorTemplate for a harness adapter on this
@@ -292,6 +297,10 @@ func (r *Resolver) Probe(ctx context.Context, input domain.Registration) (domain
 		return domain.Binding{}, fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, requested, capabilities.Harness)
 	}
 	b.ActorUID, b.HarnessID = health.Identity.UID, health.HarnessID
+	b.ConfigGate = capabilities.Features.configGate(r.profiles[b.ClusterID].SubstrateVersion)
+	if observer, ok := r.store.(configGateObserver); ok && input.AggregateID != "" {
+		return b, observer.ObserveBindingConfigGate(ctx, b, b.ConfigGate)
+	}
 	return b, nil
 }
 

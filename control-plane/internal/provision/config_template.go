@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -117,4 +119,36 @@ func addConfigMount(template *pb.ActorTemplate, container *pb.Container, image s
 	container.VolumeMounts = append(container.VolumeMounts, &pb.VolumeMount{Name: ateapi.ConfigVolumeName, MountPath: dir})
 	template.Volumes = append(template.Volumes, &pb.Volume{Name: ateapi.ConfigVolumeName, Image: &pb.ImageVolumeSource{Reference: image}})
 	return nil
+}
+
+func (p *Provisioner) ConfigBaseStale(ctx context.Context, b domain.Binding, assignment store.ActorConfigAssignment) (bool, error) {
+	agent, err := p.Store.GetAgent(ctx, b.TenantID, b.AgentID)
+	if err != nil {
+		return false, err
+	}
+	profile := p.Profiles[b.ClusterID]
+	client, err := p.ateFor(profile)
+	if err != nil {
+		return false, err
+	}
+	templates, ok := client.(TemplateAPI)
+	if !ok {
+		return false, errors.New("ate-api client cannot read templates")
+	}
+	name := profile.AdapterTemplate(agent.HarnessAdapter)
+	template, err := templates.GetActorTemplate(ctx, b.Atespace, name)
+	if errors.Is(err, ateapi.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	pinned := &pb.ResourceMetadata{Atespace: b.Atespace, Name: name, Uid: *assignment.BaseUID}
+	if assignment.BaseTemplate != nil {
+		pinned.Name = *assignment.BaseTemplate
+	}
+	if assignment.BaseVersion != nil {
+		pinned.Version, _ = strconv.ParseInt(*assignment.BaseVersion, 10, 64)
+	}
+	return BaseTemplateStale(pinned, template.GetMetadata()), nil
 }
