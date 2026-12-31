@@ -56,6 +56,8 @@ type Metrics struct {
 	CallbackOutboxPending    prometheus.Gauge
 	CallbackDeadTotal        prometheus.Counter
 
+	AuditOutboxPending, AuditOutboxOldestAgeSeconds, AuditStorePrivilegedRuntime prometheus.Gauge
+
 	ArtifactOperations *prometheus.CounterVec
 
 	ProvisionTotal             *prometheus.CounterVec
@@ -183,6 +185,15 @@ func New() *Metrics {
 			Name: "vela_callback_dead_total",
 			Help: "Total callback deliveries moved to dead.",
 		}),
+		AuditOutboxPending: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_audit_outbox_pending", Help: "Number of pending audit outbox rows.",
+		}),
+		AuditOutboxOldestAgeSeconds: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_audit_outbox_oldest_age_seconds", Help: "Age of the oldest pending audit outbox row in seconds.",
+		}),
+		AuditStorePrivilegedRuntime: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vela_audit_store_privileged_runtime", Help: "Whether the audit-enabled process has privileged access to audit events.",
+		}),
 		ArtifactOperations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "vela_artifact_operations_total",
 			Help: "Total artifact API operations by low-cardinality operation and result.",
@@ -269,6 +280,7 @@ func New() *Metrics {
 		m.CallbackDeliveryDuration,
 		m.CallbackOutboxPending,
 		m.CallbackDeadTotal,
+		m.AuditOutboxPending, m.AuditOutboxOldestAgeSeconds, m.AuditStorePrivilegedRuntime,
 		m.ArtifactOperations,
 		m.ProvisionTotal,
 		m.ProvisionDuration,

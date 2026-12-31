@@ -250,10 +250,26 @@ func EffectiveSkillName(ref SkillRef) string {
 // HTML escaping, and no insignificant whitespace is emitted. Duplicate object
 // keys, invalid UTF-8 and unpaired surrogates are rejected.
 func CanonicalJSON(raw []byte) ([]byte, error) {
-	if !utf8.Valid(raw) {
+	return canonicalJSON(jcsParser{data: raw})
+}
+
+// CanonicalAuditAttrs preserves exact unsafe integer literals as decimal strings.
+func CanonicalAuditAttrs(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return []byte("{}"), nil
+	}
+	// Reserve one nesting level for the enclosing audit row.
+	attrs, err := canonicalJSON(jcsParser{data: raw, depth: 1, auditIntegers: true})
+	if err == nil && attrs[0] != '{' {
+		return nil, errors.New("audit attrs must be an object")
+	}
+	return attrs, err
+}
+
+func canonicalJSON(parser jcsParser) ([]byte, error) {
+	if !utf8.Valid(parser.data) {
 		return nil, errors.New("JSON is not valid UTF-8")
 	}
-	parser := jcsParser{data: raw}
 	value, err := parser.parseDocument()
 	if err != nil {
 		return nil, err
@@ -266,9 +282,9 @@ func CanonicalJSON(raw []byte) ([]byte, error) {
 }
 
 type jcsParser struct {
-	data  []byte
-	pos   int
-	depth int
+	data          []byte
+	pos, depth    int
+	auditIntegers bool
 }
 
 func (p *jcsParser) parseDocument() (any, error) {
@@ -554,7 +570,14 @@ func (p *jcsParser) parseNumber() (any, error) {
 			p.pos++
 		}
 	}
-	return json.Number(string(p.data[start:p.pos])), nil
+	number := json.Number(p.data[start:p.pos])
+	if p.auditIntegers && !strings.ContainsAny(string(number), ".eE") {
+		n, err := number.Int64()
+		if err != nil || n < -maxSafeInteger || n > maxSafeInteger {
+			return string(number), nil
+		}
+	}
+	return number, nil
 }
 
 func writeJCSValue(buffer *bytes.Buffer, value any) error {

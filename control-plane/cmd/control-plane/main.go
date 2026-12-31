@@ -106,6 +106,15 @@ func main() {
 		logger.Error("check schema", "error", err)
 		os.Exit(1)
 	}
+	if cfg.AuditEventsEnabled {
+		privileged, err := db.AuditStorePrivilegedRuntime(ctx)
+		if err != nil {
+			logger.Warn("check audit store privileges", "error", err)
+		} else if privileged {
+			logger.Warn("control-plane database role can modify audit events")
+			metrics.Default().AuditStorePrivilegedRuntime.Set(1)
+		}
+	}
 
 	var redisStream *stream.Redis
 	if cfg.Mode == "all" || cfg.Mode == "relay" || cfg.Mode == "dispatcher" {
@@ -210,6 +219,11 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
+		if cfg.AuditEventsEnabled {
+			run("audit-outbox", func(ctx context.Context) error {
+				return runAuditOutbox(ctx, db, cfg.ReconcileInterval, logger)
+			})
+		}
 		maintainer := &provision.Maintainer{
 			Store: db, Provisioner: provisioner, Resolver: resolver, Logger: logger,
 			IdleSuspendAfter:     cfg.IdleSuspendAfter,
@@ -307,4 +321,24 @@ func main() {
 	}
 	<-ctx.Done()
 	wg.Wait()
+}
+
+func runAuditOutbox(ctx context.Context, db *store.Store, interval time.Duration, logger *slog.Logger) error {
+	tick, m := time.Tick(interval), metrics.Default()
+	for ctx.Err() == nil {
+		_, appendErr := db.AppendPendingAuditEvents(ctx, 100)
+		count, age, backlogErr := db.AuditOutboxBacklog(ctx)
+		if backlogErr == nil {
+			m.AuditOutboxPending.Set(float64(count))
+			m.AuditOutboxOldestAgeSeconds.Set(age)
+		}
+		if err := errors.Join(appendErr, backlogErr); err != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "process audit outbox", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick:
+		}
+	}
+	return nil
 }

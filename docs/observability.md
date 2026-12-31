@@ -89,6 +89,9 @@ scrape_configs:
 | `vela_aggregate_lost_total` | counter | `reason` | identify 对账检测到 dedicated Actor 丢失或 UID 漂移并标记 failed 的次数：`not_found`、`uid_drift`。 |
 | `vela_emergency_stop_total` | counter | `outcome` | 紧急停止结果：`success`（按 UID 删除确认并完成旧 binding 结算）、`failed`（DeleteActor 持续失败达到次数或时间阈值，进入 `emergency_failed`）。 |
 | `vela_emergency_orphan_actors` | gauge | — | 当前等待确认删除的 `force_reset` 旧 Actor 数量，来源于 `vela.emergency_orphan_actors` 表的持久化行数；worker 每轮通过 `COUNT(*)` 刷新。`force_reset` 在同一事务中增加，确认旧 UID 已消失后删除。 |
+| `vela_audit_outbox_pending` | gauge | — | 审计消费者观察到的待追加记录数。 |
+| `vela_audit_outbox_oldest_age_seconds` | gauge | — | 最老待追加记录的年龄（秒），队列为空时为 0。 |
+| `vela_audit_store_privileged_runtime` | gauge | — | 审计开启时，启动自检发现数据库角色为超级用户、拥有审计事件表或链头表，或具有任一表的插入、更新、删除、清空权限时为 1，并记录一次告警。 |
 
 > 指标数值可通过 `curl -s http://127.0.0.1:8080/metrics | grep '^vela_'`（未配置独立 listener）或 `curl -s http://127.0.0.1:9090/metrics | grep '^vela_'`（配置 `CONTROL_METRICS_LISTEN_ADDR` 后 8080 返回 404）快速检查。
 
