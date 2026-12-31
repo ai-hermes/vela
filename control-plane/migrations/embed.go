@@ -49,6 +49,7 @@ var FileNames = []string{
 	"034_emergency_stop_claim.sql",
 	"035_emergency_stop_recovery.sql",
 	"036_emergency_orphan_actors.sql",
+	"037_run_budgets.sql",
 }
 
-const Version = 36
+const Version = 37

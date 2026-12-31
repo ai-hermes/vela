@@ -6,9 +6,10 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, sqlc.narg(callba
 ON CONFLICT (tenant_id, agent_id, request_id) DO NOTHING;
 
 -- name: GetRequestByNaturalKey :one
-SELECT sqlc.embed(r), e.url AS callback_url
+SELECT sqlc.embed(r), e.url AS callback_url, b.override_digest AS run_budget_override_digest
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+LEFT JOIN vela.request_run_budgets b ON b.request_id = r.id
 WHERE r.tenant_id = $1 AND r.agent_id = $2 AND r.request_id = $3;
 
 -- name: GetRequestForTenant :one

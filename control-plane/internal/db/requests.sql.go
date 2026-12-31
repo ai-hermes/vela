@@ -160,9 +160,10 @@ func (q *Queries) GetRequestByID(ctx context.Context, id uuid.UUID) (GetRequestB
 }
 
 const getRequestByNaturalKey = `-- name: GetRequestByNaturalKey :one
-SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, e.url AS callback_url
+SELECT r.id, r.tenant_id, r.harness_id, r.request_id, r.prompt, r.prompt_hash, r.status, r.actor_submission_id, r.result, r.last_error, r.created_at, r.updated_at, r.agent_id, r.binding_id, r.aggregate_id, r.dispatch_attempts, r.dispatch_next_attempt_at, r.origin, r.parent_request_id, r.root_request_id, r.parent_wait_id, r.call_depth, r.call_path, r.runtime_state, r.runtime_observed_at, r.observed_seq, r.cancel_requested_at, r.cancel_reason, r.cancel_attempts, r.cancel_next_attempt_at, r.cancel_claim_gen, r.cancel_accepted_at, r.budget_tokens, r.budget_deadline_at, r.artifacts, r.callback_endpoint_id, r.pending_settlement, r.harvest_state, r.harvest_deadline_at, r.harvest_lease_owner, r.harvest_lease_expires_at, r.harvest_claim_token, r.harvest, r.quota_charged_tokens, r.dispatch_reenqueued_at, r.dedicated_dispatch_started, e.url AS callback_url, b.override_digest AS run_budget_override_digest
 FROM vela.agent_requests r
 LEFT JOIN vela.callback_endpoints e ON e.id = r.callback_endpoint_id AND e.tenant_id = r.tenant_id
+LEFT JOIN vela.request_run_budgets b ON b.request_id = r.id
 WHERE r.tenant_id = $1 AND r.agent_id = $2 AND r.request_id = $3
 `
 
@@ -173,8 +174,9 @@ type GetRequestByNaturalKeyParams struct {
 }
 
 type GetRequestByNaturalKeyRow struct {
-	VelaAgentRequest VelaAgentRequest `json:"vela_agent_request"`
-	CallbackUrl      pgtype.Text      `json:"callback_url"`
+	VelaAgentRequest        VelaAgentRequest `json:"vela_agent_request"`
+	CallbackUrl             pgtype.Text      `json:"callback_url"`
+	RunBudgetOverrideDigest pgtype.Text      `json:"run_budget_override_digest"`
 }
 
 func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNaturalKeyParams) (GetRequestByNaturalKeyRow, error) {
@@ -228,6 +230,7 @@ func (q *Queries) GetRequestByNaturalKey(ctx context.Context, arg GetRequestByNa
 		&i.VelaAgentRequest.DispatchReenqueuedAt,
 		&i.VelaAgentRequest.DedicatedDispatchStarted,
 		&i.CallbackUrl,
+		&i.RunBudgetOverrideDigest,
 	)
 	return i, err
 }

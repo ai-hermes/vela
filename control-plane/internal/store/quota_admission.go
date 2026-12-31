@@ -125,14 +125,14 @@ func checkTenantQuotaTx(ctx context.Context, q *db.Queries, tenantID string,
 // without quota evaluation; a new request returns either a rejection or nil.
 func admitTenantRequestTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantID string,
 	agentID uuid.UUID, requestID, promptHash, aggregateID string,
-	defaults domain.TenantQuotaLimits) (*domain.Request, *TenantQuotaExceeded, error) {
+	override domain.RunBudgetOverride, defaults domain.TenantQuotaLimits) (*domain.Request, *TenantQuotaExceeded, error) {
 	if err := lockEmergencyAdmission(ctx, tx, tenantID); err != nil {
 		return nil, nil, err
 	}
 	if err := checkEmergencyAdmission(ctx, tx, tenantID); err != nil {
 		var suspended *AdmissionSuspended
 		if errors.As(err, &suspended) {
-			replay, replayErr := requestReplayTx(ctx, q, tenantID, agentID, requestID, promptHash, aggregateID)
+			replay, replayErr := requestReplayTx(ctx, q, tenantID, agentID, requestID, promptHash, aggregateID, override)
 			if replay != nil || replayErr != nil {
 				return replay, nil, replayErr
 			}
@@ -143,7 +143,7 @@ func admitTenantRequestTx(ctx context.Context, tx pgx.Tx, q *db.Queries, tenantI
 	if err != nil || !locked {
 		return nil, nil, err
 	}
-	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, promptHash, aggregateID)
+	replay, err := requestReplayTx(ctx, q, tenantID, agentID, requestID, promptHash, aggregateID, override)
 	if err != nil || replay != nil {
 		return replay, nil, err
 	}

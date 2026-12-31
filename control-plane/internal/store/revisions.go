@@ -252,6 +252,10 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.ConfigRevision{}, fmt.Errorf("stored config is invalid: %w", err)
 	}
+	// No harness implements either run budget mode yet.
+	if len(config.RunBudget) != 0 {
+		return domain.ConfigRevision{}, fmt.Errorf("%w: harness does not support run budgets", domain.ErrInvalidConfig)
+	}
 	if len(config.Skills) > 0 && (materialized == nil || len(materialized.Skills) == 0) {
 		return domain.ConfigRevision{}, domain.ErrSkillsNotMaterialized
 	}

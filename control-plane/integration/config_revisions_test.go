@@ -97,8 +97,8 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)
 	}
-	if migrations.Version != 36 {
-		t.Fatalf("migrations.Version = %d, want 36", migrations.Version)
+	if migrations.Version != 37 {
+		t.Fatalf("migrations.Version = %d, want 37", migrations.Version)
 	}
 	agentA := register(t, server.URL, "integration", "config-agent-a")
 	agentB := register(t, server.URL, "integration", "config-agent-b")
@@ -580,6 +580,20 @@ func TestAgentConfigRevisionOCISkillMaterialization(t *testing.T) {
 	if registry.requestCount() != 0 {
 		t.Fatal("create revision pulled skills before activation")
 	}
+	t.Run("budget_rejected_before_materialization", func(t *testing.T) {
+		budget := createRevision(t, server.URL, agent.Agent.ID, map[string]any{
+			"revisionId": "rev-budget-skill",
+			"config": map[string]any{
+				"runBudget": map[string]int{"maxTokens": 1000},
+				"skills":    []map[string]string{{"image": registry.imageRef(), "name": "demo", "credentialRef": "reg-cred"}},
+			},
+		}, 201)
+		path := revisionPath("integration", agent.Agent.ID) + "/" + budget.RevisionID + "/activate"
+		adminRaw(t, server.URL, "POST", path, adminToken, "", 400)
+		if count := registry.requestCount(); count != 0 {
+			t.Fatalf("budget revision activation made %d registry requests, want 0", count)
+		}
+	})
 	var activated struct {
 		Revision domain.ConfigRevision `json:"revision"`
 	}
