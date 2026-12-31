@@ -18,15 +18,13 @@ PIN = {"hookId": "40972f8b-89f0-48d1-99dd-375e436371ef", "generation": 3}
 class ToolCallPolicyTests(unittest.TestCase):
     def test_admission_and_inheritance(self):
         self.assertIsNone(parse_tool_call_policy({"requestId": "legacy"}))
-        parent = {"toolCallPolicy": {**PIN, "selectors": ["write", "mcp:memory/*"]}}
+        parent = {"toolCallPolicy": {"selectors": ["write", "mcp:memory/*"]}}
         policy = parse_tool_call_policy(parent)
-        self.assertEqual(policy.hook_id, PIN["hookId"])
-        self.assertEqual(policy.generation, 3)
         self.assertEqual(policy.to_dict(), parent["toolCallPolicy"])
         restored = ToolCallPolicy.from_dict(json.loads(json.dumps(policy.to_dict())))
         self.assertEqual(restored, policy)
 
-        child = {"requestId": "child", "toolCallPolicy": {**PIN, "matchAll": True}}
+        child = {"requestId": "child", "toolCallPolicy": {"matchAll": True}}
         inherit_tool_call_policy(parent, child)
         self.assertEqual(parse_tool_call_policy(child), policy)
         child["toolCallPolicy"]["selectors"].clear()
@@ -36,19 +34,38 @@ class ToolCallPolicyTests(unittest.TestCase):
         inherit_tool_call_policy({}, child)
         self.assertEqual(child, {"requestId": "child"})
 
-    def test_rejects_invalid_pins(self):
+    def test_restores_legacy_pins_but_rejects_them_at_admission(self):
+        for instruction in ({"selectors": ["write"]}, {"matchAll": True}):
+            snapshot = {**PIN, **instruction}
+            restored = ToolCallPolicy.from_dict(json.loads(json.dumps(snapshot)))
+            self.assertEqual((restored.hook_id, restored.generation), (PIN["hookId"], 3))
+            self.assertEqual(restored.to_dict(), snapshot)
+            self.assertEqual(restored.selectors, ToolCallPolicy.from_dict(instruction).selectors)
+            child = {}
+            inherit_tool_call_policy({"toolCallPolicy": snapshot}, child)
+            self.assertEqual(ToolCallPolicy.from_dict(child["toolCallPolicy"]), restored)
+            with self.assertRaises(HttpError) as error:
+                parse_tool_call_policy({"toolCallPolicy": snapshot})
+            self.assertEqual(error.exception.status, 400)
+
+    def test_rejects_invalid_legacy_pins(self):
         malformed = [
-            None, True, [], {}, {"matchAll": True},
             {**PIN, "hookId": "", "matchAll": True},
             {**PIN, "hookId": 1, "matchAll": True},
             {**PIN, "hookId": "invalid", "matchAll": True},
-            {**PIN, "matchAll": True, "unknown": False},
-            {**PIN, "matchAll": True, "selectors": ["write"]},
         ]
         malformed += [{**PIN, "generation": value, "matchAll": True}
                       for value in (None, False, True, 0, -1, "1", 1.0)]
-        malformed += [{**PIN, "matchAll": value} for value in (None, False, 1, "true")]
-        malformed += [{**PIN, "selectors": value} for value in (
+        for snapshot in malformed:
+            with self.subTest(snapshot=snapshot), self.assertRaises(HttpError) as error:
+                ToolCallPolicy.from_dict(snapshot)
+            self.assertEqual(error.exception.status, 400)
+
+    def test_rejects_invalid_instructions(self):
+        malformed = [None, True, [], {}, {"matchAll": True, "unknown": False},
+                     {"matchAll": True, "selectors": ["write"]}]
+        malformed += [{"matchAll": value} for value in (None, False, 1, "true")]
+        malformed += [{"selectors": value} for value in (
             None, "write", [], ["write", "write"], [1], [""], ["*"], ["mcp:*/*"],
             ["mcp:memory"], ["mcp:memory/a*"], ["mcp:memory/a/b"], ["mcp:Memory/*"],
             ["mcp:memory-/*"], ["mcp:" + "m" * 64 + "/*"], [" write"], ["write\n"],
@@ -63,13 +80,13 @@ class ToolCallPolicyTests(unittest.TestCase):
         names = ("mcp_memory_read", "mcp:memory/read")
         for selector in (*names, "mcp:memory/*"):
             with self.subTest(selector=selector):
-                policy = ToolCallPolicy.from_dict({**PIN, "selectors": [selector]})
+                policy = parse_tool_call_policy({"toolCallPolicy": {"selectors": [selector]}})
                 self.assertTrue(policy.matches(*names))
                 self.assertFalse(policy.matches("memory2_read", "mcp:memory2/read"))
                 self.assertFalse(policy.matches("mcp_memory_write", "custom"))
-        match_all = ToolCallPolicy.from_dict({**PIN, "matchAll": True})
+        match_all = parse_tool_call_policy({"toolCallPolicy": {"matchAll": True}})
         self.assertTrue(match_all.matches("write", "write"))
-        self.assertEqual(match_all.to_dict(), {**PIN, "matchAll": True})
+        self.assertEqual(match_all.to_dict(), {"matchAll": True})
 
 
 class ToolCallGateTests(unittest.TestCase):

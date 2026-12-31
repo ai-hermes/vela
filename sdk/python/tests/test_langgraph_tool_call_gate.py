@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from vela_runtime_sdk import FileStateStore, HttpError, InputRequest
-from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
+from vela_runtime_sdk.tool_call_policy import parse_tool_call_policy
 
 try:
     import langchain_openai  # noqa: F401
@@ -39,11 +39,8 @@ class LangGraphToolCallGateTests(unittest.TestCase):
 
     def build(self, selectors, *, tool_policy=None, approval_tools=(), durable_pending=True):
         store = FileStateStore(self.root)
-        pin = ToolCallPolicy.from_dict({
-            "hookId": "4af120f8-884e-47a2-a8c3-a76293f5a7bc",
-            "generation": 1,
-            "selectors": selectors,
-        })
+        instruction = {"matchAll": True} if selectors is None else {"selectors": selectors}
+        pin = parse_tool_call_policy({"toolCallPolicy": instruction})
         gate = LangGraphToolCallGate(
             store, 1, self.registry, call_policy=pin,
             tool_policy=tool_policy, approval_tools=approval_tools, durable_pending=durable_pending,
@@ -206,7 +203,7 @@ class LangGraphToolCallGateTests(unittest.TestCase):
         self.assertEqual(self.executed, [{"text": "original-1"}])
 
     def test_started_tool_with_no_committed_result_is_not_reexecuted_on_rebuild(self):
-        gate, graph = self.build(["write"])
+        gate, graph = self.build(None)
         self.start(graph, "write")
         pending, = gate.pending_inputs()
         gate.apply_input(InputRequest("allow", "approve", {}, pending["id"]))
@@ -222,7 +219,7 @@ class LangGraphToolCallGateTests(unittest.TestCase):
             self.resume(graph)
 
         self.execute = execute
-        gate, graph = self.build(["write"])
+        gate, graph = self.build(None)
         message = graph.invoke(None, self.config, durability="sync")["messages"][-1]
         self.assertEqual(message.status, "error")
         self.assertEqual(json.loads(message.content)["error"]["code"], "interrupted")
