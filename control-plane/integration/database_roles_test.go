@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/migrations"
@@ -289,6 +290,13 @@ func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.St
 	check(err, domain.ErrConfigConflict)
 	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 2, "different-key", "v2-diff")
 	check(err, nil)
+
+	const emptyDigest = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+	builder := configbundle.Builder{Record: db.UpsertConfigBundle}
+	bundle, err := builder.Build(ctx, tenant, []byte("{}"), emptyDigest, domain.ConfigMaterialization{})
+	check(err, nil)
+	_, err = other.UpsertConfigBundle(ctx, tenant, emptyDigest, 1, bundle.ContentKey, "different")
+	check(err, domain.ErrConfigConflict)
 }
 
 func assertRuntimeDatabaseGrants(t *testing.T, ctx context.Context, conn *pgx.Conn) {

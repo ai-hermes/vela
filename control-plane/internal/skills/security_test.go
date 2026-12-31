@@ -546,7 +546,7 @@ func TestMaterializeContextCancellationAndStagingCleanup(t *testing.T) {
 	// Stale .staging directories are garbage-collected; fresh ones survive.
 	root := tempDir(t)
 	agentID := uuid.New()
-	base := filepath.Join(root, tenantPathComponent("tenant"), agentID.String())
+	base := filepath.Join(root, TenantPathComponent("tenant"), agentID.String())
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		t.Fatal(err)
 	}

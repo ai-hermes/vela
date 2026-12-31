@@ -140,6 +140,12 @@ type Config struct {
 	// inline JSON value is treated as a secret and is never logged.
 	SkillCredentialsFile string
 	SkillCredentials     string
+	// CONTROL_CONFIG_BUNDLE_REGISTRY is a host[:port] or origin using the skill
+	// registry allowlist. CONTROL_CONFIG_BUNDLE_REPOSITORY_PREFIX defaults to vela.
+	ConfigBundleRegistry, ConfigBundleRepositoryPrefix string
+	// CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE or CONTROL_CONFIG_BUNDLE_CREDENTIALS
+	// supplies a skills-format credential map with a dedicated "write" entry.
+	ConfigBundleCredentialsFile, ConfigBundleCredentials string
 	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
 	// artifact endpoints fail closed with 503 while the API still starts.
 	ArtifactSigningKey                string
@@ -204,6 +210,10 @@ func Load() (Config, error) {
 		ArtifactDir:                env("CONTROL_ARTIFACT_DIR", "/var/lib/vela/artifacts"),
 	}
 	cfg.SkillRegistryAllowlist = splitList(os.Getenv("CONTROL_SKILL_REGISTRY_ALLOWLIST"))
+	cfg.ConfigBundleRegistry = os.Getenv("CONTROL_CONFIG_BUNDLE_REGISTRY")
+	cfg.ConfigBundleRepositoryPrefix = env("CONTROL_CONFIG_BUNDLE_REPOSITORY_PREFIX", "vela")
+	cfg.ConfigBundleCredentialsFile = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE")
+	cfg.ConfigBundleCredentials = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS")
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error

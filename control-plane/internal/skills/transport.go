@@ -157,6 +157,38 @@ func blockedRegistryAddress(ip net.IP, allowPrivate bool) bool {
 
 const defaultRegistryRequestTimeout = 5 * time.Minute
 
+// RegistryWriteClient shares the skills transport and confines write credentials to one origin.
+type RegistryWriteClient struct {
+	origin url.URL
+	client *http.Client
+	auth   string
+}
+
+func NewRegistryWriteClient(origin *url.URL, allowlist []string, credential Credential) (*RegistryWriteClient, error) {
+	m := Materializer{RegistryAllowlist: allowlist}
+	rules, err := m.effectiveAllowlist()
+	if err != nil || m.validateRequestURL(origin, rules) != nil {
+		return nil, domain.ErrSkillRegistryForbidden
+	}
+	scope, err := parseCredentialHost(credential.Host)
+	if err != nil || !scope.matchesURL(origin) || credential.empty() {
+		return nil, errors.New("registry write credential is missing or out of scope")
+	}
+	return &RegistryWriteClient{origin: *origin, client: m.newHTTPClient(rules), auth: basicOrStaticAuth(&credential)}, nil
+}
+
+func (c *RegistryWriteClient) Do(req *http.Request) (*http.Response, error) {
+	if req.URL.User != nil || !sameOrigin(&c.origin, req.URL) {
+		return nil, domain.ErrSkillRegistryForbidden
+	}
+	req.Header.Set("Authorization", c.auth)
+	response, err := c.client.Do(req)
+	if err != nil && !errors.Is(err, errBlockedRegistryAddress) {
+		return nil, errors.New("registry write request failed")
+	}
+	return response, sanitizeNetworkError(err)
+}
+
 func (m *Materializer) newHTTPClient(rules []allowlistRule) *http.Client {
 	// Dial, TLS and response-header phases keep their short transport
 	// timeouts; the overall deadline is a separate, larger bound so slow but
