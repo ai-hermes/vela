@@ -817,10 +817,7 @@ func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAge
 			return NormalizedAgentConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 		}
 	}
-	if err := validateJSONObject("toolConfig", config.ToolConfig, MaxConfigToolBytes); err != nil {
-		return NormalizedAgentConfig{}, err
-	}
-	if err := validateJSONObject("approvalConfig", config.ApprovalConfig, MaxConfigApprovalBytes); err != nil {
+	if err := validateToolPolicy(config.ToolConfig, config.ApprovalConfig); err != nil {
 		return NormalizedAgentConfig{}, err
 	}
 	if err := validateJSONObject("metadata", config.Metadata, MaxConfigMetadataBytes); err != nil {
@@ -887,21 +884,26 @@ func ensureEOF(decoder *json.Decoder) error {
 }
 
 func validateJSONObject(name string, raw json.RawMessage, max int) error {
+	_, err := decodeConfigJSONObject(name, raw, max)
+	return err
+}
+
+func decodeConfigJSONObject(name string, raw json.RawMessage, max int) (map[string]json.RawMessage, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
+		return nil, nil
 	}
 	if len(raw) > max {
-		return fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidConfig, name, max)
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidConfig, name, max)
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
-		return fmt.Errorf("%w: %s must be a JSON object", ErrInvalidConfig, name)
+		return nil, fmt.Errorf("%w: %s must be a JSON object", ErrInvalidConfig, name)
 	}
-	return nil
+	return object, nil
 }
 
 // DecodeAgentConfig decodes an already-canonical revision config without
-// re-validating target agents.
+// applying creation-time validation.
 func DecodeAgentConfig(raw json.RawMessage) (AgentConfig, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return AgentConfig{}, errors.New("config is empty")

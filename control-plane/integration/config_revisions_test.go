@@ -87,6 +87,63 @@ func adminRaw(t *testing.T, base, method, path, token, body string, status int) 
 	return response
 }
 
+func TestAgentConfigRevisionToolPolicyCompatibility(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	server := newConfigRevisionServer(t, ctx, db, nil, nil)
+	agent := register(t, server.URL, "integration", "tool-policy-agent")
+	path := revisionPath("integration", agent.Agent.ID)
+
+	const legacy = `{"approvalConfig":{"tools":null},"toolConfig":{"allow":"read","custom":true}}`
+	sum := sha256.Sum256([]byte(legacy))
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	// Simulate a revision created before the known fields were validated.
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO vela.agent_config_revisions
+			(tenant_id, agent_id, revision_id, status, digest, config, canonical_config, created_by)
+		VALUES ('integration', $1, 'legacy', 'draft', $2, convert_from($3::bytea, 'UTF8')::jsonb, $3, 'legacy-admin')
+	`, agent.Agent.ID, digest, []byte(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Revision domain.ConfigRevision `json:"revision"`
+	}
+	call(t, server.URL, "GET", path+"/legacy", adminToken, nil, 200, &response)
+	if string(response.Revision.Config) != legacy || response.Revision.Digest != digest {
+		t.Fatalf("legacy revision changed: %#v", response.Revision)
+	}
+	call(t, server.URL, "POST", path+"/legacy/activate", adminToken, nil, 200, &response)
+	call(t, server.URL, "GET", path+"/active", adminToken, nil, 200, &response)
+	if response.Revision.Status != "active" || string(response.Revision.Config) != legacy || response.Revision.Digest != digest {
+		t.Fatalf("legacy active revision changed: %#v", response.Revision)
+	}
+
+	for _, invalid := range []struct {
+		config string
+		field  string
+	}{
+		{legacy, "toolConfig.allow"},
+		{`{"toolConfig":{"deny":["mcp:store/get*"]}}`, "toolConfig.deny[0]"},
+		{`{"approvalConfig":{"tools":["mcp:store/*"]}}`, "approvalConfig.tools[0]"},
+	} {
+		got := adminRaw(t, server.URL, "POST", path, adminToken, `{"config":`+invalid.config+`}`, 400)
+		if !bytes.Contains(got.body, []byte(invalid.field)) {
+			t.Errorf("error response %s did not identify %s", got.body, invalid.field)
+		}
+	}
+
+	const input = `{"toolConfig":{"future":{"z":2.0,"a":"<"},"allow":["read"]},"approvalConfig":{"future":[1,true],"tools":[]}}`
+	const canonical = `{"approvalConfig":{"future":[1,true],"tools":[]},"toolConfig":{"allow":["read"],"future":{"a":"<","z":2}}}`
+	created := createRevision(t, server.URL, agent.Agent.ID, map[string]any{
+		"revisionId": "with-extensions", "config": json.RawMessage(input),
+	}, 201)
+	call(t, server.URL, "GET", path+"/with-extensions", adminToken, nil, 200, &response)
+	sum = sha256.Sum256([]byte(canonical))
+	if string(created.Config) != canonical || string(response.Revision.Config) != canonical ||
+		created.Digest != "sha256:"+hex.EncodeToString(sum[:]) || response.Revision.Digest != created.Digest {
+		t.Fatalf("extension config failed canonical round trip: created %s, read %s", created.Config, response.Revision.Config)
+	}
+}
+
 func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	server := newConfigRevisionServer(t, ctx, db, nil, nil)

@@ -1404,7 +1404,7 @@ Create request:
 }
 ```
 
-- `config` is strictly validated (unknown fields, duplicate JSON object keys, invalid
+- `config` is strictly validated (unknown top-level fields, duplicate JSON object keys, invalid
   UTF-8/unpaired surrogates rejected) and canonicalized per **RFC 8785 (JCS)**: object keys
   sorted by UTF-16 code units, ECMAScript number formatting, minimal JSON string escaping,
   no insignificant whitespace. `digest = "sha256:" + hex(sha256(canonical UTF-8 bytes))`.
@@ -1418,6 +1418,18 @@ Create request:
   lowercase letters/digits/hyphens (start/end alphanumeric), targets must exist in the same
   tenant and cannot equal the owning Agent. Validation failures return `400`; duplicate
   `revisionId` returns `409`.
+- `config.toolConfig` and `config.approvalConfig` are optional JSON objects. Their canonical
+  JSON, including unknown properties, is limited to 16 KiB and 8 KiB, respectively.
+  Unknown properties are preserved in revision responses and ignored by the runtime.
+  On creation, the known properties `toolConfig.allow`, `toolConfig.deny`, and
+  `approvalConfig.tools`, when present, must be arrays of at most 64 unique tool names
+  of 1–128 ASCII bytes each. Only `allow` and `deny` accept `mcp:<server>/*`. Invalid
+  types (including `null`), invalid names, misplaced wildcards, excess entries or name
+  length, duplicates, and identical selectors in both `allow` and `deny` return `400`
+  with the field path. See [revision config §2.1](agent-config-revisions.md#21-工具和审批策略)
+  for the name grammar and policy semantics. Previously stored revisions remain readable
+  and eligible for activation under the normal lifecycle rules even if they contain
+  values that would now fail creation-time validation.
 - Initial status is `draft`, or `pending_approval` when `requireApproval:true`.
   `createdBy` is the admin principal (`admin-token:<hash-prefix>`, derived from
   the underlying admin credential fingerprint for both bearer and cookie
