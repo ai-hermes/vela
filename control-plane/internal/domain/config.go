@@ -250,7 +250,7 @@ func EffectiveSkillName(ref SkillRef) string {
 // HTML escaping, and no insignificant whitespace is emitted. Duplicate object
 // keys, invalid UTF-8 and unpaired surrogates are rejected.
 func CanonicalJSON(raw []byte) ([]byte, error) {
-	return canonicalJSON(jcsParser{data: raw})
+	return canonicalJSON(jcsParser{data: raw}, nil)
 }
 
 // CanonicalAuditAttrs preserves exact unsafe integer literals as decimal strings.
@@ -259,20 +259,25 @@ func CanonicalAuditAttrs(raw []byte) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	// Reserve one nesting level for the enclosing audit row.
-	attrs, err := canonicalJSON(jcsParser{data: raw, depth: 1, auditIntegers: true})
+	attrs, err := canonicalJSON(jcsParser{data: raw, depth: 1, auditIntegers: true}, nil)
 	if err == nil && attrs[0] != '{' {
 		return nil, errors.New("audit attrs must be an object")
 	}
 	return attrs, err
 }
 
-func canonicalJSON(parser jcsParser) ([]byte, error) {
+func canonicalJSON(parser jcsParser, validate func(any) error) ([]byte, error) {
 	if !utf8.Valid(parser.data) {
 		return nil, errors.New("JSON is not valid UTF-8")
 	}
 	value, err := parser.parseDocument()
 	if err != nil {
 		return nil, err
+	}
+	if validate != nil {
+		if err := validate(value); err != nil {
+			return nil, err
+		}
 	}
 	var buffer bytes.Buffer
 	if err := writeJCSValue(&buffer, value); err != nil {

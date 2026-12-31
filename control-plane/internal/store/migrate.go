@@ -3,19 +3,28 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/migrations"
 )
 
+const appliedMigrationsSQL = `SELECT COALESCE(max(version), 0), COALESCE(array_agg(version), '{}') FROM vela.schema_migrations`
+
 func (s *Store) CheckSchema(ctx context.Context) error {
 	var version int
-	if err := s.pool.QueryRow(ctx, "SELECT COALESCE(max(version),0) FROM vela.schema_migrations").Scan(&version); err != nil {
+	var applied []int32
+	if err := s.pool.QueryRow(ctx, appliedMigrationsSQL).Scan(&version, &applied); err != nil {
 		return fmt.Errorf("schema unavailable; run migration job first")
 	}
 	if version != migrations.Version {
 		return fmt.Errorf("schema version %d, require %d", version, migrations.Version)
+	}
+	for i, file := range migrations.FileNames {
+		if !slices.Contains(applied, int32(i+1)) {
+			return fmt.Errorf("schema migration %s is missing", file)
+		}
 	}
 	return nil
 }
@@ -36,7 +45,8 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 		return err
 	}
 	var version int
-	if err = tx.QueryRow(ctx, "SELECT COALESCE(max(version),0) FROM vela.schema_migrations").Scan(&version); err != nil {
+	var applied []int32
+	if err = tx.QueryRow(ctx, appliedMigrationsSQL).Scan(&version, &applied); err != nil {
 		return err
 	}
 	if version > migrations.Version {
@@ -46,7 +56,7 @@ CREATE TABLE IF NOT EXISTS vela.schema_migrations(version integer PRIMARY KEY, a
 		if i+1 > migrations.Version {
 			return fmt.Errorf("migration list has %d files, schema version is %d", len(migrations.FileNames), migrations.Version)
 		}
-		if i+1 <= version {
+		if slices.Contains(applied, int32(i+1)) {
 			continue
 		}
 		if i+1 == 3 {
