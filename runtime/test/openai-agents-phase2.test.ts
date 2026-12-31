@@ -72,7 +72,10 @@ test("a reused provider call ID remains visible while the suffixed recovery ID t
   });
   await first.open();
   const { submissionId } = await first.submit("reused-call", "start");
-  const registered = await waitForStatus(first, submissionId, (status) => status.pendingInputs?.[0]?.id === "pi_repeat");
+  // The checkpoint can expose the pending input before the submission finishes parking.
+  const registered = await waitForStatus(first, submissionId, (record) =>
+    record.status === "interrupted" && record.pendingInputs?.[0]?.id === "pi_repeat");
+  assert.equal(registered.status, "interrupted");
   assert.equal(registered.pendingInputs?.[0]?.id, "pi_repeat");
   await first.close();
   const store = new ConversationStore(workspaceRoot, stateRoot, "default");
