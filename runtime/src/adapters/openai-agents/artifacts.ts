@@ -16,7 +16,6 @@ import {
   type ArtifactRef,
   type ProtocolJson,
   type ProtocolObject,
-  type ToolCallRecord,
 } from "../../protocol.js";
 import { normalizeToolPathInput } from "../../tool-path.js";
 import { assertWithinWorkspace, WorkspaceBoundaryError } from "../../workspace-boundary.js";
@@ -110,7 +109,6 @@ export interface CreateArtifactPublishToolOptions {
   limits: { maxBytes: number; maxTotalBytes: number };
   sink: ToolCallSink;
   lock: <T>(fn: () => Promise<T>) => Promise<T>;
-  replay?: ReadonlyMap<string, ToolCallRecord>;
   now?: () => number;
 }
 
@@ -136,10 +134,6 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
         return "invalid_tool_call_id: publish_artifact requires the SDK tool call ID";
       }
       const { callId } = call;
-      const prior = options.replay?.get(callId);
-      if (prior !== undefined && (prior.status === "done" || prior.status === "error")) {
-        return outputText(prior.output);
-      }
       const args = argumentsOf(input);
       const execution = await options.sink.start?.(call, args as ProtocolObject);
       if (execution?.result) return outputText(execution.result.output);

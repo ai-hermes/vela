@@ -40,6 +40,7 @@ export interface ToolExecutionStart {
 type ToolExecutionMetadata = { startedAt: number; idempotencyKey: string | null };
 export type ToolExecutionRecord = ToolExecutionStart & ToolExecutionMetadata & { callIdentity: string } & (
   | { status: "started" }
+  | { status: "abandoned" }
   | { status: "done" | "error"; result: CapturedToolCall }
 );
 
@@ -101,6 +102,9 @@ export interface SessionStore {
   appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
+  readToolExecutions(submissionId: number): Promise<ToolExecutionRecord[]>;
+  /** Compare-and-set a started record before another body invocation or abandonment. */
+  updateStartedExecution(submissionId: number, before: ToolExecutionRecord, after: ToolExecutionRecord): Promise<boolean>;
   /** Return or commit this invocation's record. Undefined means legacy history already settled it. */
   startToolExecution(
     submissionId: number,

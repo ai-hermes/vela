@@ -78,7 +78,7 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
-import { currentToolContext, hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import { deriveToolContext, hasToolRuntimeIdentity, withStoredToolContext, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
   ConfigError,
@@ -116,6 +116,10 @@ import {
   type RunCheckpoint,
 } from "./pending.js";
 import { createNeutralTools } from "./pending-tools.js";
+import {
+  digestOriginalArguments, executionFingerprint, interrupted, invocationFingerprint, recoveryErrorResult, recoveryOutput,
+  retainedResult, scanRecovery, sdkResult, toolPolicy, type RecoveryAction,
+} from "./recovery.js";
 import { createLocalTools, LOCAL_TOOL_NAMES } from "./tools.js";
 import {
   createArtifactPublishTool,
@@ -253,9 +257,11 @@ const AGENT_NAME = "vela";
 
 interface ToolRuntime {
   replay?: ReadonlyMap<string, ToolCallRecord>;
+  history?: readonly ToolCallRecord[];
+  recovery?: Map<string, RecoveryAction>;
+  blocked?: Set<string>;
   overrides?: ReadonlyMap<string, ProtocolObject>;
   injections?: ReadonlyMap<string, PendingDecision>;
-  decidedCallIds?: ReadonlySet<string>;
 }
 
 function toolNamesForConfig(config: ResolvedConfig): string[] {
@@ -432,7 +438,7 @@ function collectDecisionTables(checkpoint: RunCheckpoint): {
   const injections = new Map<string, PendingDecision>();
   const decidedCallIds = new Set<string>();
   for (const pending of checkpoint.pending) {
-    if (!pending.decision) continue;
+    if (!pending.decision || pending.kind === "tool_recovery") continue;
     if (pending.callId !== null) decidedCallIds.add(pending.callId);
     if (pending.callId === null) continue;
     const payload = decisionPayloadObject(pending.decision);
@@ -479,16 +485,6 @@ function parseArguments(raw: unknown): ProtocolObject {
   } catch {
     return {};
   }
-}
-
-function digestOriginalArguments(raw: string): string {
-  let canonical: string;
-  try {
-    canonical = `json:${stableStringify(JSON.parse(raw))}`;
-  } catch {
-    canonical = `raw:${raw}`;
-  }
-  return createHash("sha256").update(canonical).digest("hex");
 }
 
 function messageText(item: RunItemStreamEvent["item"]): string {
@@ -968,19 +964,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
     };
     const { submissionId, requestId } = run.submission;
-    const withIdentity = <T>(callId: string | undefined, execute: () => T): T => withToolContext({
-      ...run.toolIdentity, aggregateId: run.submission.aggregateId, requestId, callId,
-    }, execute);
+    const toolIdentity = { ...run.toolIdentity, aggregateId: run.submission.aggregateId, requestId };
+    const recoveryFor = (call: FunctionCallItem) => runtime.recovery?.get(invocationFingerprint(agentName, call));
     const executionSink: ToolCallSink = {
       async start(call, args) {
         const { callId, name, arguments: originalArguments } = call;
-        const prior = runtime.replay?.get(callId);
-        const retained = prior?.kind === "model" && (prior.status === "done" || prior.status === "error")
-          && (prior.agent?.name ?? AGENT_NAME) === agentName && prior.name === name
-          && stableStringify(prior.arguments) === stableStringify(boundToolCallRecord({ ...prior, arguments: args }).arguments)
-          ? prior : undefined;
+        const retained = retainedResult(runtime.history ?? [], agentName, callId, name, args);
         try {
-          const execution = await store.startToolExecution(submissionId, {
+          const recovery = recoveryFor(call);
+          const execution = recovery?.execution ?? await store.startToolExecution(submissionId, {
             requestId,
             callId,
             agentName,
@@ -988,20 +980,43 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             arguments: args,
             originalArguments,
             originalArgumentsDigest: digestOriginalArguments(originalArguments),
-            policy: name === "read" || name === PUBLISH_ARTIFACT_TOOL_NAME
-              ? "idempotent"
-              : "requiresManualResolution",
+            policy: toolPolicy(name),
             recoveryAttempts: 0,
             automaticReruns: 0,
-          }, (id) => withIdentity(id, () => ({
-            startedAt: now(), idempotencyKey: currentToolContext()?.idempotencyKey ?? null,
-          })), retained !== undefined);
+          }, (id) => {
+            const context = deriveToolContext({ ...toolIdentity, callId: id });
+            return withStoredToolContext(context, () => ({ startedAt: now(), idempotencyKey: context?.idempotencyKey ?? null }));
+          }, retained !== undefined);
           const callIdentity = execution?.callIdentity ?? callId;
+          let result: Pick<CapturedToolCall, "output"> | undefined = retained;
+          if (execution?.status === "done" || execution?.status === "error") {
+            result = execution.result;
+          } else if (execution?.status === "abandoned") {
+            result = { output: [{ type: "text", text: recoveryOutput(interrupted) }] };
+          } else if (recovery && typeof recovery.next !== "string") {
+            const failure = recoveryErrorResult(recovery.execution, recovery.next, now());
+            await executionSink.settle(failure, callIdentity);
+            result = failure;
+          } else if (execution) {
+            result = undefined;
+            if (recovery && typeof recovery.next === "string") {
+              const counter = recovery.next;
+              const advanced = { ...execution, [counter]: execution[counter] + 1 };
+              if (!await store.updateStartedExecution(submissionId, execution, advanced)) {
+                throw new Error("Tool recovery attempt is no longer available");
+              }
+            } else if (runtime.blocked?.has(callIdentity)) {
+              result = { output: [{ type: "text", text: recoveryOutput(interrupted) }] };
+            }
+          }
+          const idempotencyKey = execution?.idempotencyKey;
           return {
             callIdentity,
             startedAt: execution?.startedAt,
-            result: execution ? (execution.status === "started" ? undefined : execution.result) : retained,
-            run: (body) => withIdentity(callIdentity, body),
+            result,
+            run: (body) => idempotencyKey === undefined
+              ? withToolContext({ ...toolIdentity, callId: callIdentity }, body)
+              : withStoredToolContext(idempotencyKey ? { callId: callIdentity, idempotencyKey } : undefined, body),
           };
         } catch (error) {
           reportPersistence("startToolExecution", error);
@@ -1034,15 +1049,17 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         // and an approval-required tool returns an error result instead of executing.
         return {
           ...base,
-          async invoke(_context: unknown, input: string, details: unknown) {
+          async invoke(context: unknown, input: string, details: unknown) {
+            const call = (details as { toolCall?: FunctionCallItem } | undefined)?.toolCall;
+            if (call && recoveryFor(call)) return base.invoke(context as never, input, details as never);
             const callId =
               (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId ??
               `${base.name}:local`;
-            const prior = runtime.replay?.get(callId);
-            if (prior && (prior.status === "done" || prior.status === "error")) {
+            const args = parseArguments(input);
+            const prior = retainedResult(runtime.history ?? [], agentName, callId, base.name, args);
+            if (prior) {
               return outputTextOf(prior.output);
             }
-            const args = parseArguments(input);
             const message = `approval required for ${base.name}, but durable pending is not enabled`;
             const text = JSON.stringify({ error: { code: "approval_required", message } });
             const at = now();
@@ -1067,8 +1084,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         return {
           ...base,
           async invoke(context: unknown, input: string, details: unknown) {
-            const callId = (details as { toolCall?: { callId?: string } } | undefined)?.toolCall?.callId;
-            const override = callId === undefined ? undefined : runtime.overrides?.get(callId);
+            const call = (details as { toolCall?: FunctionCallItem } | undefined)?.toolCall;
+            const override = call && !recoveryFor(call) ? runtime.overrides?.get(call.callId) : undefined;
             return baseInvoke(
               context as never,
               override === undefined ? input : JSON.stringify(override),
@@ -1103,11 +1120,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return tools.map((base) => ({
       ...base,
       invoke(context, input, details) {
-        const callId = details?.toolCall?.callId;
-        const invoke = () => base.invoke(context, input, details);
+        const call = details?.toolCall;
+        const callId = call?.callId;
+        const args = call && recoveryFor(call)?.execution.arguments;
+        const invoke = () => base.invoke(context, args ? JSON.stringify(args) : input, details);
         return recordedTools.has(base) && callId
           ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
-          : withIdentity(callId, invoke);
+          : withToolContext({ ...toolIdentity, callId }, invoke);
       },
     }));
   }
@@ -2053,12 +2072,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       abortRun();
       return;
     }
-    const agent = buildAgent(run, store, {
+    const runtime: ToolRuntime = {
       replay,
+      history: existingRecords,
       overrides: tables.overrides,
       injections: tables.injections,
-      decidedCallIds: tables.decidedCallIds,
-    });
+    };
+    const agent = buildAgent(run, store, runtime);
     let restored: RunState<unknown, Agent>;
     try {
       restored = await RunState.fromString(agent, checkpoint.runState);
@@ -2076,53 +2096,53 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
     if (signal.aborted || state !== "ready") return;
     restoreRunAgentState(run, restored.currentAgent?.name, existingRecords);
-    const interruptions = restored.getInterruptions() as unknown[];
-    const added: PendingEntry[] = [];
-    let unresolved = 0;
-    for (const item of interruptions) {
-      const info = interruptionInfo(item);
-      let pending =
-        checkpoint.pending.find((entry) => entry.callId === info.callId) ??
-        checkpoint.pending.find((entry) => entry.id === pendingIdForCall(info.callId));
-      if (pending === undefined) {
-        pending = pendingEntryFromInfo(info, now());
-        added.push(pending);
-      }
-      if (pending.decision === null) {
-        unresolved += 1;
-        continue;
-      }
-      applyDecisionToState(restored, item, pending);
-    }
-    if (signal.aborted || state !== "ready") return;
-    if (added.length > 0 || unresolved > 0) {
-      await withSubmissionLock(record.submissionId, async () => {
-        if (signal.aborted || state !== "ready") return;
-        const freshRecord = (await store.findBySubmissionId(record.submissionId)) ?? record;
-        if (isTerminalStatus(freshRecord.status)) return;
-        const freshCheckpoint = await readCheckpointCompat(store, freshRecord);
-        if (!freshCheckpoint || freshCheckpoint.phase !== "resuming") return;
-        const written = await updateCheckpoint(store, freshRecord, (current) => {
-          if (!current || current.phase !== "resuming") return undefined;
-          return {
-            ...current,
-            phase: "waiting",
-            runState: restored.toString(),
-            pending: mergePending(current.pending, added),
-          };
-        });
-        if (!written.written) return;
-        await markInterruptedRecord(store, freshRecord);
-      });
-      return;
-    }
-    // Phase A: update the record to running (and confirm the resume still owns the checkpoint).
     const prepared = await withSubmissionLock(record.submissionId, async () => {
       if (signal.aborted || state !== "ready") return undefined;
       const freshRecord = (await store.findBySubmissionId(record.submissionId)) ?? record;
       if (isTerminalStatus(freshRecord.status)) return undefined;
       const freshCheckpoint = await readCheckpointCompat(store, freshRecord);
       if (!freshCheckpoint || freshCheckpoint.phase !== "resuming") return undefined;
+      const executions = await store.readToolExecutions(record.submissionId);
+      const started = new Set(executions.map(executionFingerprint));
+      const added: PendingEntry[] = [];
+      let sdkOwed = false;
+      for (const item of restored.getInterruptions()) {
+        const info = interruptionInfo(item);
+        const fingerprint = item.rawItem.type === "function_call"
+          ? invocationFingerprint(item.agent.name, item.rawItem) : undefined;
+        if (fingerprint && sdkResult(restored, item.agent.name, info.callId, fingerprint)) continue;
+        if (fingerprint && started.has(fingerprint)) {
+          // The write-ahead record proves this approval already reached its tool.
+          restored.approve(item);
+          continue;
+        }
+        sdkOwed = true;
+        const pending = freshCheckpoint.pending.find((entry) => entry.kind === info.kind && entry.callId === info.callId);
+        if (pending) applyDecisionToState(restored, item, pending);
+        else if (withinPendingArgumentsLimit(info)) added.push(pendingEntryFromInfo(info, now()));
+        else restored.reject(item, { message: "arguments_too_large: pending arguments exceed the size limit" });
+      }
+      const pending = mergePending(freshCheckpoint.pending, added);
+      const plan = await scanRecovery(store, record.submissionId, restored, existingRecords, pending, true, now(), sdkOwed,
+        (result, agentName) => settleToolCall(run, result, agentName), executions);
+      if (plan.degraded) {
+        await degradeSubmission(store, freshRecord, plan.degraded);
+        return undefined;
+      }
+      runtime.recovery = plan.actions;
+      runtime.blocked = plan.blocked;
+      const entries = mergePending(pending, plan.manual);
+      const waiting = entries.some((entry) => entry.decision === null);
+      const serialized = restored.toString();
+      if (waiting || serialized !== freshCheckpoint.runState) {
+        await updateCheckpoint(store, freshRecord, (current) => current?.phase === "resuming"
+          ? { ...current, phase: waiting ? "waiting" : "resuming", pending: entries, runState: serialized }
+          : undefined);
+      }
+      if (waiting) {
+        await markInterruptedRecord(store, freshRecord);
+        return undefined;
+      }
       if (freshRecord.status === "running") return freshRecord;
       const running: SubmissionRecord = {
         ...freshRecord,
@@ -2210,11 +2230,24 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       replay.set(toolRecord.callId, toolRecord);
     }
     const run = makeLiveRun(record);
-    const agent = buildAgent(run, store, { replay });
+    const runtime: ToolRuntime = { replay, history: existingRecords };
+    const agent = buildAgent(run, store, runtime);
     let result: StreamedRun;
     try {
       const restored = await RunState.fromString(agent, serialized);
       restoreRunAgentState(run, restored.currentAgent?.name, existingRecords);
+      const plan = await scanRecovery(store, record.submissionId, restored, existingRecords, [], false, now(), false,
+        (result, agentName) => settleToolCall(run, result, agentName), await store.readToolExecutions(record.submissionId));
+      if (plan.degraded) {
+        await degradeSubmission(store, record, plan.degraded);
+        return;
+      }
+      runtime.recovery = plan.actions;
+      runtime.blocked = plan.blocked;
+      for (const item of restored.getInterruptions()) {
+        if (item.rawItem.type === "function_call" &&
+          plan.actions.has(invocationFingerprint(item.agent.name, item.rawItem))) restored.approve(item);
+      }
       result = await startStream(agent, restored, run);
     } catch (error) {
       await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
@@ -2283,6 +2316,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       let checkpoint: RunCheckpoint | undefined;
       try {
         checkpoint = await readCheckpointCompat(store, record);
+        // Ordinary waits stay parked; check config drift when their decisions resume the run.
+        if (checkpoint?.phase === "waiting" && unresolvedPending(checkpoint).length
+          && (checkpoint.configDigest !== checkpointDigestFor(record, config!)
+            || !(await store.readToolExecutions(record.submissionId)).some(({ status }) => status === "started"))) {
+          if (record.status === "running") await markInterruptedRecord(store, record);
+          continue;
+        }
       } catch (error) {
         await degradeSubmission(store, record, `${WAKE_RESTORE_FAILED_PREFIX}${messageOf(error)}`);
         continue;
@@ -2290,10 +2330,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       if (record.status === "running") {
         if (!checkpoint || checkpoint.runState.trim() === "") {
           await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
-          continue;
-        }
-        if (checkpoint.phase === "waiting" && checkpoint.pending.some((entry) => entry.decision === null)) {
-          await markInterruptedRecord(store, record);
           continue;
         }
         if (checkpoint.phase === "closed") {
@@ -2325,7 +2361,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           await degradeSubmission(store, record, WAKE_NO_STATE_REASON);
           continue;
         }
-        if (checkpoint.phase === "ready_to_resume" || checkpoint.phase === "resuming") {
+        if (checkpoint.phase === "ready_to_resume" || checkpoint.phase === "resuming" || checkpoint.phase === "waiting") {
           tasks.push(
             startResumeTask(
               ref.submissionId,
@@ -2333,7 +2369,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
                 const claimed = await claimResumeForTask(
                   ref.submissionId,
                   ref.conversationId,
-                  ["ready_to_resume", "resuming"],
+                  ["ready_to_resume", "resuming", "waiting"],
                   signal,
                 );
                 if (!claimed) return;
@@ -2377,8 +2413,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (kind === "message") throw new BadRequestError("message input is not supported");
     if (kind === "custom") throw new BadRequestError("custom input is not supported");
     if (kind === "approve" || kind === "reject") {
-      if (pending.kind !== "tool_approval") {
+      if (pending.kind !== "tool_approval" && pending.kind !== "tool_recovery") {
         throw new BadRequestError("input kind does not match pending kind");
+      }
+      if (pending.kind === "tool_recovery" && kind === "approve"
+        && isPlainObject(request.payload) && Object.hasOwn(request.payload, "arguments")) {
+        throw new BadRequestError("tool_recovery approval does not accept arguments");
       }
       return;
     }
@@ -2391,6 +2431,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     if (kind === "error") {
       if (
         pending.kind !== "tool_approval" &&
+        pending.kind !== "tool_recovery" &&
         pending.kind !== "subagent_call" &&
         pending.kind !== "event"
       ) {

@@ -213,7 +213,10 @@ test("the replay guard returns a retained tool result instead of re-executing th
         },
       ],
     ]);
-    const tools = createLocalTools({ cwd, replay, sink: { settle: (call) => void captured.push(call) } });
+    const tools = createLocalTools({ cwd, sink: {
+      start: async ({ callId }) => ({ callIdentity: callId, result: replay.get(callId), run: (body) => body() }),
+      settle: (call) => void captured.push(call),
+    } });
     const bash = tools.find((tool) => tool.name === "bash")!;
     const ctx = new RunContext();
     const output = await bash.invoke(

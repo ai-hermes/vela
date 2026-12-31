@@ -392,7 +392,7 @@ export class FileSessionStore implements SessionStorePort {
       const group = records.filter((record) => record.callId === callId);
       const prior = group.find((record) => record.agentName === agentName
         && record.name === name && record.originalArgumentsDigest === originalArgumentsDigest);
-      if (hasRetainedResult && (group.length === 0 || group.length === 1 && prior?.status === "started")) {
+      if (hasRetainedResult && group.length === 0) {
         return undefined;
       }
       if (prior) return prior;
@@ -404,6 +404,20 @@ export class FileSessionStore implements SessionStorePort {
       const started = { ...start, ...metadataFor(callIdentity), callIdentity, status: "started" } as const;
       await writeJsonFile(path, [...records, started]);
       return started;
+    });
+  }
+
+  async updateStartedExecution(submissionId: number, before: ToolExecutionRecord, after: ToolExecutionRecord): Promise<boolean> {
+    const path = this.toolExecutionsFile(submissionId);
+    return this.lock.run(path, async () => {
+      const records = await this.readToolExecutions(submissionId);
+      const index = records.findIndex((entry) => entry.callIdentity === before.callIdentity);
+      const current = records[index];
+      if (current?.status !== "started" || current.recoveryAttempts !== before.recoveryAttempts
+        || current.automaticReruns !== before.automaticReruns) return false;
+      records[index] = after;
+      await writeJsonFile(path, records);
+      return true;
     });
   }
 
