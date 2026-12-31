@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/google/uuid"
@@ -23,6 +24,10 @@ import (
 const demoDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 const demoImage = "registry.example/ns/skill@" + demoDigest
 const demoConfig = `{"prompt":"你好","skills":[{"image":"` + demoImage + `","name":"demo"}]}`
+
+func discardBundle(context.Context, string, string, int32, string, string) (db.VelaConfigBundle, error) {
+	return db.VelaConfigBundle{}, nil
+}
 
 func TestSpecVectors(t *testing.T) {
 	for _, tt := range []struct {
@@ -39,7 +44,7 @@ func TestSpecVectors(t *testing.T) {
 				materialized = demoSkill(t.TempDir())
 				writeFile(t, filepath.Join(materialized.Skills[0].Path, "SKILL.md"), "demo instructions")
 			}
-			var b Builder
+			b := Builder{Record: discardBundle}
 			build := func(tenant string) Bundle {
 				out, err := b.Build(context.Background(), tenant, []byte(tt.config), tt.digest, materialized)
 				if err != nil {
@@ -69,7 +74,7 @@ func TestSpecVectors(t *testing.T) {
 }
 
 func TestInvalidConfig(t *testing.T) {
-	var b Builder
+	b := Builder{Record: discardBundle}
 	for _, input := range []string{"{}\n", "\uFEFF{}", `{"prompt": "\u4f60"}`, `null`} {
 		if _, err := b.Build(context.Background(), "tenant", []byte(input), digest(input), domain.ConfigMaterialization{}); !errors.Is(err, domain.ErrInvalidConfig) {
 			t.Errorf("accepted non-JCS or non-object config %q: %v", input, err)
@@ -85,56 +90,37 @@ func TestSkillOrderDoesNotChangeBundle(t *testing.T) {
 	otherImage := "registry.example/ns/other@" + otherDigest
 	config := fmt.Sprintf(`{"skills":[{"image":%q,"name":"demo"},{"image":%q,"name":"other"}]}`, demoImage, otherImage)
 	materialized := demoSkill(t.TempDir())
-	materialized.Skills = append(materialized.Skills, domain.MaterializedSkill{
-		Name: "other", Image: otherImage, Digest: otherDigest, Path: t.TempDir(),
-	})
-	var b Builder
-	build := func() Bundle {
-		t.Helper()
-		bundle, err := b.Build(context.Background(), "tenant", []byte(config), digest(config), materialized)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return bundle
-	}
-	first := build()
-	slices.Reverse(materialized.Skills)
-	second := build()
+	materialized.Skills = append(materialized.Skills, domain.MaterializedSkill{Name: "other", Image: otherImage, Digest: otherDigest, Path: t.TempDir()})
+	b := Builder{Record: discardBundle}
 	want := digest(fmt.Sprintf(`["tenant",%q,[%q,%q],1]`, digest(config), demoDigest, otherDigest))
-	if first.ContentKey != want || second.ContentKey != want || !bytes.Equal(first.Layer, second.Layer) {
-		t.Fatal("skill input order changed the sorted content key or layer bytes")
+	var layer []byte
+	for range 2 {
+		bundle, err := b.Build(context.Background(), "tenant", []byte(config), digest(config), materialized)
+		if err != nil || bundle.ContentKey != want || (layer != nil && !bytes.Equal(layer, bundle.Layer)) {
+			t.Fatalf("skill input order changed the sorted content key or layer bytes: %v", err)
+		}
+		layer = bundle.Layer
+		slices.Reverse(materialized.Skills)
 	}
 }
 
 func TestExtractedSizeLimits(t *testing.T) {
-	root := t.TempDir()
-	file := filepath.Join(root, "skill")
+	file := filepath.Join(t.TempDir(), "skill")
 	writeFile(t, file, "")
-	for _, test := range []struct {
-		name             string
-		bytes, remaining int64
-		want             error
-	}{
-		{"at skill limit", maxSkillBytes, 0, nil},
-		{"over skill limit", maxSkillBytes + 1, maxSkillBytes, domain.ErrSkillSizeLimit},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if err := os.Truncate(file, test.bytes); err != nil {
-				t.Fatal(err)
-			}
-			var entries []archiveEntry
-			skillBudget := int64(maxSkillBytes)
-			err := collectSkill(context.Background(), root, "skills/demo", &entries, &skillBudget)
-			if !errors.Is(err, test.want) || skillBudget != test.remaining {
-				t.Fatalf("remaining budget %d, error %v, want %d and %v", skillBudget, err, test.remaining, test.want)
-			}
-		})
+	for _, size := range []int64{maxSkillBytes, maxSkillBytes + 1} {
+		if err := os.Truncate(file, size); err != nil {
+			t.Fatal(err)
+		}
+		var entries []archiveEntry
+		budget := int64(maxSkillBytes)
+		err := collectSkill(context.Background(), filepath.Dir(file), "skills/demo", &entries, &budget)
+		if size == maxSkillBytes && (err != nil || budget != 0) ||
+			size > maxSkillBytes && (!errors.Is(err, domain.ErrSkillSizeLimit) || budget != maxSkillBytes) {
+			t.Fatalf("skills size %d: remaining budget %d, error %v", size, budget, err)
+		}
 	}
-	if err := checkRevisionSize(maxRevisionBytes); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkRevisionSize(maxRevisionBytes + 1); !errors.Is(err, domain.ErrSkillSizeLimit) {
-		t.Fatalf("expected revision size limit error, got %v", err)
+	if at, over := checkRevisionSize(maxRevisionBytes), checkRevisionSize(maxRevisionBytes+1); at != nil || !errors.Is(over, domain.ErrSkillSizeLimit) {
+		t.Fatalf("revision limit: at cap %v, over cap %v", at, over)
 	}
 }
 
@@ -148,7 +134,7 @@ func TestInvalidSkill(t *testing.T) {
 	if err := os.Truncate(large, maxRevisionBytes); err != nil {
 		t.Fatal(err)
 	}
-	var b Builder
+	b := Builder{Record: discardBundle}
 	for _, tc := range []struct {
 		name string
 		edit func(m *domain.ConfigMaterialization)
@@ -175,7 +161,16 @@ func TestInvalidSkill(t *testing.T) {
 }
 
 func TestConflictingSkillContent(t *testing.T) {
-	var b Builder
+	var recorded string
+	b := Builder{Record: func(_ context.Context, tenant, _ string, _ int32, _, diffID string) (db.VelaConfigBundle, error) {
+		if tenant == "tenant-a" {
+			if recorded != "" && recorded != diffID {
+				return db.VelaConfigBundle{}, domain.ErrConfigConflict
+			}
+			recorded = diffID
+		}
+		return db.VelaConfigBundle{}, nil
+	}}
 	root := t.TempDir()
 	name := filepath.Join(root, "SKILL.md")
 	build := func(tenant string) error {
@@ -192,10 +187,6 @@ func TestConflictingSkillContent(t *testing.T) {
 	}
 	if err := build("tenant-b"); err != nil {
 		t.Fatal(err)
-	}
-	b.SkipLocalConflictCheck = true
-	if err := build("tenant-a"); err != nil {
-		t.Fatalf("builder with persistent conflict detection: %v", err)
 	}
 }
 
@@ -239,7 +230,7 @@ func TestMaterializerCredentialsAndCacheStayOutOfBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(materialized.Skills[0].Path, 0o755) })
-	var b Builder
+	b := Builder{Record: discardBundle}
 	out, err := b.Build(ctx, "tenant", []byte(config), digest(config), materialized)
 	if err != nil {
 		t.Fatal(err)

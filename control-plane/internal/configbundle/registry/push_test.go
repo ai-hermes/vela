@@ -3,7 +3,6 @@ package registry
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/config"
 	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
+	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 )
@@ -31,7 +31,9 @@ func pushConfig(origin string) config.Config {
 
 func emptyBundle(t *testing.T, tenant string) configbundle.Bundle {
 	t.Helper()
-	var b configbundle.Builder
+	b := configbundle.Builder{Record: func(context.Context, string, string, int32, string, string) (db.VelaConfigBundle, error) {
+		return db.VelaConfigBundle{}, nil
+	}}
 	bundle, err := b.Build(context.Background(), tenant, []byte("{}"), digest([]byte("{}")), domain.ConfigMaterialization{})
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +42,8 @@ func emptyBundle(t *testing.T, tenant string) configbundle.Bundle {
 }
 
 func TestPushByDigest(t *testing.T) {
+	firstBundle, secondBundle := emptyBundle(t, "tenant-a"), emptyBundle(t, "tenant-b")
+	layers := map[string][]byte{firstBundle.TenantPath(): firstBundle.Layer, secondBundle.TenantPath(): secondBundle.Layer}
 	var mu sync.Mutex
 	blobs := make(map[string][]byte)
 	var uploads atomic.Int32
@@ -64,28 +68,14 @@ func TestPushByDigest(t *testing.T) {
 				t.Errorf("invalid body at %s: %v", r.URL.Path, err)
 			}
 			if repo, ref, ok := strings.Cut(r.URL.Path, "/manifests/"); ok {
-				type blobDescriptor struct {
-					MediaType, Digest string
-					Size              int64
-				}
-				var manifest struct {
-					SchemaVersion int
-					MediaType     string
-					Config        blobDescriptor
-					Layers        []blobDescriptor
-				}
-				if err := json.Unmarshal(body, &manifest); err != nil || len(manifest.Layers) != 1 ||
-					manifest.SchemaVersion != 2 || manifest.MediaType != imageManifestType || r.Header.Get("Content-Type") != imageManifestType || ref != digest(body) {
-					t.Errorf("invalid digest PUT or image manifest: %s", body)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				layer := manifest.Layers[0]
-				configBody := blobs[repo+"/blobs/"+manifest.Config.Digest]
-				if layer.MediaType != layerType || manifest.Config.MediaType != imageConfigType ||
-					digest(blobs[repo+"/blobs/"+layer.Digest]) != layer.Digest || int64(len(blobs[repo+"/blobs/"+layer.Digest])) != layer.Size ||
-					digest(configBody) != manifest.Config.Digest || int64(len(configBody)) != manifest.Config.Size ||
-					!bytes.Contains(configBody, []byte(`"diff_ids":["`+layer.Digest+`"]`)) {
+				tenant := strings.Split(repo, "/")[4]
+				layer := layers[tenant]
+				diffID := digest(layer)
+				conf := []byte(fmt.Sprintf(`{"architecture":"unknown","os":"linux","rootfs":{"type":"layers","diff_ids":[%q]}}`, diffID))
+				want := fmt.Sprintf(`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":%q,"digest":%q,"size":%d},"layers":[{"mediaType":%q,"digest":%q,"size":%d}]}`,
+					imageManifestType, imageConfigType, digest(conf), len(conf), layerType, diffID, len(layer))
+				if string(body) != want || ref != digest(body) || r.Header.Get("Content-Type") != imageManifestType ||
+					!bytes.Equal(blobs[repo+"/blobs/"+digest(conf)], conf) || !bytes.Equal(blobs[repo+"/blobs/"+diffID], layer) {
 					t.Error("manifest must reference its uploaded config and uncompressed revision layer")
 				}
 			} else if repo, _, ok := strings.Cut(r.URL.Path, "/blobs/uploads/"); ok {
@@ -109,9 +99,8 @@ func TestPushByDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	push := func(tenant string) PublishedBundle {
+	push := func(tenant string, bundle configbundle.Bundle) PublishedBundle {
 		t.Helper()
-		bundle := emptyBundle(t, tenant)
 		result, err := p.Push(context.Background(), bundle)
 		wantRepo := strings.TrimPrefix(registry.URL, "http://") + "/test/vela/" + skills.TenantPathComponent(tenant) + "/config-bundles"
 		if err != nil || result.Repository != wantRepo || result.LayerBlobDigest != bundle.DiffID || result.SizeBytes != int64(len(bundle.Layer)) {
@@ -119,25 +108,22 @@ func TestPushByDigest(t *testing.T) {
 		}
 		return result
 	}
-	first := push("tenant-a")
-	if uploads.Load() != 2 || push("tenant-a") != first || uploads.Load() != 2 {
+	first := push("tenant-a", firstBundle)
+	if uploads.Load() != 2 || push("tenant-a", firstBundle) != first || uploads.Load() != 2 {
 		t.Fatal("repeat push must reuse the uploaded config and layer")
 	}
-	other := push("tenant-b")
+	other := push("tenant-b", secondBundle)
 	if uploads.Load() != 4 || other.Repository == first.Repository || other.LayerBlobDigest == first.LayerBlobDigest || other.ManifestDigest == first.ManifestDigest {
 		t.Fatal("identical tenant inputs must produce separate repositories, layers and manifests")
 	}
 }
 
 func TestPushErrorsKeepCredentialsPrivate(t *testing.T) {
-	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("push contacted a foreign registry origin")
-	}))
+	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("foreign origin contacted") }))
 	defer foreign.Close()
 	var logs bytes.Buffer
-	previous := slog.Default()
+	defer slog.SetDefault(slog.Default())
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
 	for _, test := range []struct {
 		name   string
 		status int
@@ -171,12 +157,8 @@ func TestPushErrorsKeepCredentialsPrivate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx := context.Background()
-			if test.status == 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
-				defer cancel()
-			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
 			_, err = p.Push(ctx, emptyBundle(t, "tenant"))
 			var pushErr *PushError
 			if !errors.As(err, &pushErr) || pushErr.Kind != test.want || strings.Contains(err.Error(), writeSentinel) {

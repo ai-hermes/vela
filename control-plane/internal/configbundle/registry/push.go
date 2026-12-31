@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 
 	"github.com/ai-hermes/vela/control-plane/internal/config"
@@ -109,7 +108,7 @@ func (p *Pusher) Push(ctx context.Context, bundle configbundle.Bundle) (Publishe
 }
 
 func (p *Pusher) pushBlob(ctx context.Context, base, blobDigest string, blob []byte) error {
-	res, err := p.request(ctx, http.MethodHead, base+"/blobs/"+blobDigest, "", blobDigest, nil, http.StatusOK, http.StatusNotFound)
+	res, err := p.request(ctx, http.MethodHead, base+"/blobs/"+blobDigest, "", blobDigest, nil, http.StatusOK)
 	if err != nil || res.StatusCode == http.StatusOK {
 		return err
 	}
@@ -129,7 +128,7 @@ func (p *Pusher) pushBlob(ctx context.Context, base, blobDigest string, blob []b
 	return err
 }
 
-func (p *Pusher) request(ctx context.Context, method, endpoint, contentType, expectedDigest string, body []byte, statuses ...int) (*http.Response, error) {
+func (p *Pusher) request(ctx context.Context, method, endpoint, contentType, expectedDigest string, body []byte, status int) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, &PushError{Kind: PushPermanent, step: method}
@@ -145,7 +144,7 @@ func (p *Pusher) request(ctx context.Context, method, endpoint, contentType, exp
 		return nil, &PushError{Kind: PushRetryable, step: method}
 	}
 	defer res.Body.Close()
-	if slices.Contains(statuses, res.StatusCode) {
+	if res.StatusCode == status || (method == http.MethodHead && res.StatusCode == http.StatusNotFound) {
 		if actual := res.Header.Get("Docker-Content-Digest"); res.StatusCode != http.StatusNotFound && expectedDigest != "" && actual != "" && actual != expectedDigest {
 			return nil, &PushError{Kind: PushPermanent, step: "digest verification"}
 		}
