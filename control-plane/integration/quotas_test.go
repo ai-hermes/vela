@@ -17,8 +17,8 @@ func TestTenantQuotaMigrationObjectsAndStore(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if migrations.Version != 40 {
-		t.Fatalf("migrations.Version = %d, want 40", migrations.Version)
+	if migrations.Version != 41 {
+		t.Fatalf("migrations.Version = %d, want 41", migrations.Version)
 	}
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)

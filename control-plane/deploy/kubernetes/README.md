@@ -220,6 +220,9 @@ One-time migration (PostgreSQL backup/restore; reversible via dump):
    ```
    `backup-postgres.sh`/`restore-postgres.sh` select the postgres pod by
    `app=postgres`, so they work unchanged with the stable pod name `postgres-0`.
+   Provision the archive's migration and runtime roles in the target cluster
+   first. Restore preserves schema and object grants and revokes. It checks the
+   runtime group's schema access before promoting a backup that has the role split.
 5. Verify data and stable identity:
    ```bash
    kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
@@ -232,10 +235,8 @@ Fresh installs need no migration: the StatefulSets create
 
 Control-plane components use a non-root, read-only-root image. They **do not
 migrate on startup**: the schema must already be at the version the binary
-expects (currently **v21**, see `control-plane/migrations/embed.go`
-`Version = 21` and `021_subagent_budget.sql`; earlier v9–v11 added dedicated
-actors phase 2/3, v10 added `vela.console_sessions`). Run the migration Job
-from `migrate.yaml`; its manifest name is currently
+expects (currently **v41**, see `control-plane/migrations/embed.go`). Run the
+migration Job from `migrate.yaml`. Its manifest name is currently
 `control-plane-migrate-v12` (historical name; `deploy-all.sh` reads the Job
 name from the manifest).
 
@@ -260,8 +261,9 @@ name from the manifest).
 Create `control-plane-secrets` and `pg-tls` out of band:
 
 - `control-plane-secrets`:
-  - `pg-password`: dedicated control-plane PG password
-  - `database-url`: dedicated control-plane connection string (TLS, see below)
+  - `pg-password`: PostgreSQL initialization account password
+  - `migrate-database-url`: migration Job connection as the schema owner
+  - `database-url`: API, relay, dispatcher, and reconciler connection as the runtime login
   - `actor-token`: credential for the runtime Actor template
   - `admin-token`: independent random token, at least 32 characters
 - `pg-tls` (same namespace, `vela-control-plane`): server certificate and key for
@@ -307,27 +309,54 @@ kubectl -n vela-control-plane create secret generic pg-tls \
 The `pg-tls` secret is namespace-scoped; `runtime/deploy/substrate/postgres.yaml`
 uses a separate `pg-tls` secret in `vela-runtime`.
 
-The `database-url` value must use TLS with certificate verification (pgx
-accepts URL query parameters):
-
-```text
-postgresql://vela:<password>@postgres.vela-control-plane.svc:5432/vela?sslmode=verify-full&sslrootcert=/etc/control-plane-pg/ca.crt
-```
-
+Both connection URLs target `postgres.vela-control-plane.svc:5432/vela` with
+TLS certificate verification. Include
+`sslmode=verify-full&sslrootcert=/etc/control-plane-pg/ca.crt` in each URL.
 Only `ca.crt` is projected into the control-plane and migrate pods, at
-`/etc/control-plane-pg/ca.crt`; `server.key` stays mounted only in the
-`postgres` pod. (In YAML, quote the URL or escape `&` as `&amp;` if embedding it
-in an env value; when creating the secret with `kubectl --from-literal`, put
-the whole URL in single quotes in the shell.)
+`/etc/control-plane-pg/ca.crt`. The `server.key` stays in the postgres pod.
 
-Example (with the password already stored in `pg-password`):
+### PostgreSQL roles
 
-```bash
-PG_PASSWORD=$(kubectl -n vela-control-plane get secret control-plane-secrets \
-  -o jsonpath='{.data.pg-password}' | base64 -d)
-kubectl -n vela-control-plane patch secret control-plane-secrets \
-  --type=merge -p "{\"stringData\":{\"database-url\":\"postgresql://vela:${PG_PASSWORD}@postgres.vela-control-plane.svc:5432/vela?sslmode=verify-full&sslrootcert=/etc/control-plane-pg/ca.crt\"}}"
+Provision the roles in the control-plane PostgreSQL cluster before running the
+schema v41 migration. On a fresh deployment, start PostgreSQL first and run
+the following as the database administrator:
+
+```sql
+CREATE ROLE vela_control_runtime NOLOGIN;
+CREATE ROLE vela_control_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT vela_control_runtime TO vela_control_app WITH INHERIT TRUE, SET FALSE;
+GRANT CONNECT ON DATABASE vela TO vela_control_app;
+
+CREATE ROLE vela_control_migrate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT CONNECT, CREATE ON DATABASE vela TO vela_control_migrate;
 ```
+
+Set separate login passwords through your secret management process and populate
+the two Secret keys with the corresponding TLS connection URLs. Keep the
+runtime login and group out of the migration role and any privileged roles.
+
+On an existing installation, create the runtime group and login as above
+before running v41. Use the existing owner of the `vela` schema and objects
+as the migration login, typically the original `vela` account. The
+`claim_audit_event` and `finish_audit_event` functions retain the migration
+owner. The Job applies the grants to existing business and audit objects,
+including databases that ran 038 before the runtime group existed. If the group
+is absent when 041 runs, the migration emits a PostgreSQL warning and records
+v41 while skipping the grants. After provisioning the roles, apply
+`control-plane/migrations/041_control_runtime_privileges.sql` as the migration
+owner. Check grants on tables and sequences created after 041 and add any
+missing permissions before switching the deployments to the runtime URL.
+
+The migration sets default privileges without `FOR ROLE`. Only future objects
+created by the login that executes it get those defaults, including
+`SELECT` and `INSERT` on new tables in `vela`. Grant additional business DML
+explicitly in the migration for the table that needs it. For protected tables,
+revoke inherited default grants from the group and grant only the documented
+access. The audit worker writes through the functions and has only restricted
+outbox access. With `CONTROL_AUDIT_EVENTS_ENABLED=true`, verify
+`vela_audit_store_privileged_runtime` is 0 after startup.
+
+### Routing configuration
 
 `control-plane-routing` holds:
 
@@ -452,7 +481,7 @@ terminal requests are available in detail. Receipt replay keeps the original
    `runtime/deploy/substrate/egress-policy.json` in sync with `egressRules`
    and template names aligned with the ActorTemplates installed in
    `vela-runtime`.
-4. **Schema v21 / runtime actor ready** — run the runtime schema migration
+4. **Schema v41 / runtime actor ready** — run the runtime schema migration
    and resume `runtime-1` first (`runtime/deploy/substrate/README.md`), then
    run the migration Job from `migrate.yaml` (currently
    `control-plane-migrate-v12`) before starting the control-plane deployments.
@@ -479,11 +508,12 @@ terminal requests are available in detail. Receipt replay keeps the original
    `ate.dev/api-access: "true"`), StatefulSets `postgres`/`redis` (`postgres-0`/
    `redis-0`, PVCs `data-postgres-0`/`data-redis-0`), `pg-tls` (separate
    namespace-scoped cert), Secrets `control-plane-secrets` (`pg-password`,
-   `database-url`, `actor-token`, `admin-token`), and ConfigMap
+   `migrate-database-url`, `database-url`, `actor-token`, `admin-token`), and ConfigMap
    `control-plane-routing` (`profiles.json` + `bootstrap.json`, created
-   manually). Keep the four control-plane deployments at 0 replicas until the
+   manually). Provision the PostgreSQL roles once PostgreSQL is ready.
+   Keep the four control-plane deployments at 0 replicas until the
    migration Job from `migrate.yaml` (currently
-   `control-plane-migrate-v12`, schema v21) succeeds. It registers the bootstrap
+   `control-plane-migrate-v12`, schema v41) succeeds. It registers the bootstrap
    tenant/Agent and records versioned migrations under one advisory-locked
    transaction. `deploy-all.sh` performs this base → migration → apps order
    automatically.
@@ -779,6 +809,8 @@ Deployment order:
 1. **Preflight**: kubectl/context reachable, namespace exists; when deploying
    control-plane, requires Secrets `control-plane-secrets` and `pg-tls` and
    ConfigMap `control-plane-routing` (fail with instructions if missing).
+   When running the migration Job, preflight also checks that
+   `control-plane-secrets` contains a non-empty `migrate-database-url`.
 2. **Control-plane base**: applies the safe parts of `control-plane.yaml`
    (Namespace, ServiceAccount, `StatefulSet/postgres` + `StatefulSet/redis` with
    their `volumeClaimTemplates`, `control-plane-config`, Services,
@@ -790,7 +822,7 @@ Deployment order:
    `deployment/postgres|redis` or orphan `postgres-data`/`redis-data` PVCs
    (see the StatefulSet migration section above).
 3. **Migration Job** (`migrate.yaml`, currently named
-   `control-plane-migrate-v12`; schema v21): old Job is deleted, the manifest
+   `control-plane-migrate-v12`; schema v41): old Job is deleted, the manifest
    is rendered with `--control-plane-image`, applied, and waited on with logs
    printed (non-zero on failure/timeout).
 4. **Control-plane rollout**: the four app Deployments are rendered from
@@ -940,17 +972,18 @@ retrying forever.
 
 ## Updating a release
 
-1. Let CI build and push the new image, mirror it into the local registry, and
+1. For the v41 cutover, scale the four deployments to 0, provision the
+   PostgreSQL roles and update both database keys in `control-plane-secrets`.
+2. Let CI build and push the new image, mirror it into the local registry, and
    pass the mirrored ref to
    `control-plane/deploy/scripts/deploy-all.sh --control-plane-image ...`
    (or update the manifests if you are not using the script). `deploy-all.sh`
-   re-runs the migration Job and rolls the control-plane Deployments in the
-   safe order.
-2. If migrating manually, scale the four deployments to 0, run the migration
-   Job from `migrate.yaml` (currently named `control-plane-migrate-v12`) with
-   the new image, verify schema version **21** (or the version the new binary
-   expects), then start them again.
-3. To change the runtime image or env, create a new `ActorTemplate` and run
+   re-runs the migration Job before rolling the control-plane Deployments.
+3. If migrating manually, scale the deployments to 0, delete the completed
+   migration Job, and recreate it from `migrate.yaml` with the new image. Verify
+   the Job succeeded and the schema is at the version the new binary expects
+   before restarting the deployments.
+4. To change the runtime image or env, create a new `ActorTemplate` and run
    `kubectl-ate update actor <name> --template <new>` while the Actor is
    suspended; see `runtime/deploy/substrate/README.md` for the Actor UID
    pinning in `actor_bindings`.

@@ -161,3 +161,29 @@ grep -q 'registry.example.com/container/nginx:1.27-alpine' <<<"$out" \
 grep -q 'registry.example.com/container/prometheus:v3.15.1@sha256:' <<<"$out" \
   || { echo "$out" >&2; fail "dry-run did not prefix prometheus default image"; }
 pass "deploy-all --dry-run rewrites default images with registry/prefix"
+
+# --- Test 7: migration preflight requires the Secret key --------------------
+cat > "$TMPDIR/bin/kubectl" <<'FAKE'
+#!/usr/bin/env bash
+case " $* " in
+  *" get secret control-plane-secrets -o "*)
+    printf '%s' "${FAKE_MIGRATE_KEY:-}"
+    ;;
+  *" get "*) ;;
+  *) exit 99 ;;
+esac
+FAKE
+for scenario in missing present skip; do
+  flags=(--skip-console --skip-gateway --skip-monitoring)
+  key=""
+  expected="required key 'migrate-database-url' is missing or empty"
+  case "$scenario" in
+    present) key=present; expected="legacy Deployment" ;;
+    skip) flags+=(--skip-migrate); expected="legacy Deployment" ;;
+  esac
+  if out="$(PATH="$TMPDIR/bin:$PATH" FAKE_MIGRATE_KEY="$key" bash "$DEPLOY_ALL" "${flags[@]}" 2>&1)"; then
+    fail "expected preflight to stop for scenario $scenario"
+  fi
+  grep -qF "$expected" <<<"$out" || { echo "$out" >&2; fail "unexpected preflight result for $scenario"; }
+done
+pass "migration preflight checks the URL key only when running the Job"

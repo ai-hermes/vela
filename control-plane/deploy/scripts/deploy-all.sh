@@ -361,6 +361,9 @@ preflight() {
     log "[dry-run] would require kubectl in PATH and a reachable context"
     if (( RUN_CONTROL_PLANE == 1 )); then
       echo "[dry-run] would check namespace ${NAMESPACE}, Secrets ${NAMESPACE}/{control-plane-secrets,pg-tls}, ConfigMap ${NAMESPACE}/control-plane-routing"
+      if (( RUN_MIGRATE == 1 )); then
+        echo "[dry-run] would check for migrate-database-url in ${NAMESPACE}/control-plane-secrets"
+      fi
       echo "[dry-run] would NOT create or overwrite those Secrets/ConfigMap"
       echo "[dry-run] would refuse legacy postgres/redis Deployments or orphan postgres-data/redis-data PVCs; migrate per control-plane/deploy/kubernetes/README.md"
     elif (( RUN_CONSOLE == 1 || RUN_GATEWAY == 1 )); then
@@ -382,6 +385,10 @@ preflight() {
       kn get secret "$item" >/dev/null 2>&1 \
         || die "required Secret '${NAMESPACE}/${item}' not found; initialize it per control-plane/deploy/kubernetes/README.md (this script never creates or overwrites it)"
     done
+    if (( RUN_MIGRATE == 1 )); then
+      [[ "$(kn get secret control-plane-secrets -o go-template='{{if index .data "migrate-database-url"}}present{{end}}' 2>/dev/null)" == present ]] \
+        || die "required key 'migrate-database-url' is missing or empty in Secret '${NAMESPACE}/control-plane-secrets'; see control-plane/deploy/kubernetes/README.md"
+    fi
     kn get configmap control-plane-routing >/dev/null 2>&1 \
       || die "ConfigMap '${NAMESPACE}/control-plane-routing' not found; initialize routing profiles/bootstrap first (see control-plane/deploy/kubernetes/README.md). The script will not overwrite existing control-plane-routing data."
     # Legacy Deployments share the app=postgres/redis labels with the new
