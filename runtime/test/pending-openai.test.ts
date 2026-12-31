@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1722,6 +1722,74 @@ test("prepareSleep ignores historical done submissions and accepts pure waiting"
   }
 });
 
+test("verified config bytes survive sleep and restart with no mounted revision", async (t) => {
+  const mock = await createMockModelServer((call) =>
+    call.index === 1
+      ? { toolCalls: [{ id: "call_config", name: "bash", arguments: { command: "echo config" } }] }
+      : { text: "resumed with config" },
+  );
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-recovery-config-"));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const configDir = join(root, "mount");
+  const instructions = "process system instructions";
+  const bytes = JSON.stringify({ instructions: "revision instructions", prompt: "revision prompt" });
+  const hex = createHash("sha256").update(bytes).digest("hex");
+  const ref = { revisionId: "original", digest: `sha256:${hex}` };
+  const revision = join(configDir, "revisions", `sha256-${hex}`);
+  const options = adapterOptions(mock, workspaceRoot, stateRoot, {
+    env: { VELA_CONFIG_DIR: configDir, VELA_OPENAI_CONFIG_REVISION: "verify" },
+    instructions,
+  });
+  const first = createOpenAIHarnessAdapter(options);
+  const restarted = createOpenAIHarnessAdapter(options);
+  const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+  t.after(async () => {
+    await first.close();
+    await restarted.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await mkdir(revision, { recursive: true });
+  await writeFile(join(revision, "config.json"), bytes);
+  await first.open();
+  const { submissionId } = await first.submit("verified", "submitted user prompt", "default", ref);
+  const waiting = await waitPending(first, submissionId);
+  const snapshot = Buffer.from(bytes).toString("base64");
+  assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
+  assert.deepEqual(waiting.config, ref);
+  assert.equal((await first.prepareSleep()).state, "sleeping");
+  await first.close();
+  await rm(configDir, { recursive: true });
+
+  await restarted.open();
+  assert.equal((await restarted.prepareSleep()).state, "sleeping");
+  assert.equal((await restarted.wake()).state, "ready");
+  const recovered = await waitPending(restarted, submissionId);
+  assert.deepEqual(recovered.config, ref);
+  assert.deepEqual(recovered.pendingInputs, waiting.pendingInputs);
+  await restarted.input(submissionId, {
+    kind: "approve",
+    idempotencyKey: "verified-approve",
+    target: recovered.pendingInputs![0]!.id,
+    payload: {},
+  });
+  const done = await waitTerminal(restarted, submissionId);
+  assert.equal(done.status, "done", done.error ?? undefined);
+  assert.deepEqual(done.config, ref);
+  assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
+  assert.equal(mock.calls.length, 2);
+  for (const call of mock.calls) {
+    const messages = call.body.messages as Array<{ role: string; content: unknown }>;
+    assert.ok(messages.some(({ role, content }) => role === "system" && content === instructions));
+    assert.deepEqual(messages.find(({ role }) => role === "user")?.content, [
+      { type: "text", text: "submitted user prompt" },
+    ]);
+    assert.doesNotMatch(JSON.stringify(messages), /revision instructions|revision prompt/);
+  }
+});
+
 test("shared HTTP server /input route drives the framework shim and keeps v1 status placed", { timeout: 30000 }, async () => {
   const mock = await createMockModelServer((call) =>
     call.index === 1
@@ -1754,6 +1822,9 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     VELA_WORKSPACE_ROOT: workspaceRoot,
     VELA_STATE_DIR: stateRoot,
     VELA_DURABLE_PENDING: "1",
+    VELA_OPENAI_CONFIG_REVISION: "verify",
+    VELA_RUN_BUDGET_PRICING: "1",
+    VELA_CONFIG_DIR: join(stateRoot, "mount"),
     VELA_APPROVAL_TOOLS: "bash",
     VELA_TENANT_ID: REQUEST_IDENTITY.tenantId,
     VELA_AGENT_ID: REQUEST_IDENTITY.agentId.toLowerCase(),
@@ -1821,9 +1892,35 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
 
     const identityWarnings = () => stderr.split("\n").filter((line) => line.includes('"event":"submission_identity_mismatch"'));
     const request = { requestId: "http-pending-1", prompt: "run" };
-    const submitted = await api("/submissions", { ...request, ...REQUEST_IDENTITY }, 202);
+    assert.deepEqual(await api("/submissions", {
+      ...request, config: null, tenantId: 123, runBudget: null,
+    }, 400), { error: "invalid config" });
+    const hex = createHash("sha256").update("{}").digest("hex");
+    const config = { revisionId: "http-verify", digest: `sha256:${hex}` };
+    const revision = join(stateRoot, "mount", "revisions", `sha256-${hex}`);
+    await mkdir(revision, { recursive: true });
+    await writeFile(join(revision, "config.json"), "{}");
+    assert.match((await api("/submissions", { ...request, config, tenantId: 123, runBudget: null }, 400)).error, /tenantId/);
+    assert.deepEqual(await api("/submissions", { ...request, config, runBudget: null }, 400), {
+      error: "budget pricing snapshot unavailable",
+    });
+    const pricingBytes = Buffer.from('{"providers":{},"schemaVersion":1}');
+    const priceHex = createHash("sha256").update(pricingBytes).digest("hex");
+    const pricing = { version: "v1", digest: `sha256:${priceHex}` };
+    const pricingDir = join(stateRoot, "mount", "pricing", pricing.version, `sha256-${priceHex}`);
+    await mkdir(pricingDir, { recursive: true });
+    await writeFile(join(pricingDir, "table.json"), pricingBytes);
+    const submission = { ...request, ...REQUEST_IDENTITY, config, runBudget: { pricing } };
+    const submitted = await api("/submissions", submission, 202);
     const id = submitted.submissionId as number;
     assert.equal(id, 1);
+    await rm(revision, { recursive: true });
+    await rm(pricingDir, { recursive: true });
+    assert.deepEqual(await api("/submissions", submission, 202), submitted);
+    assert.deepEqual(await api("/submissions", {
+      ...submission, requestId: "fresh-after-removal",
+    }, 409), { error: "config mismatch" });
+    assert.deepEqual(await api("/submissions", { ...request, config: null }, 202), submitted);
     assert.deepEqual(await api("/submissions", { ...request, tenantId: 123 }, 202), submitted);
     const otherIdentity = { tenantId: REQUEST_IDENTITY.tenantId, agentId: OTHER_AGENT_ID };
     assert.deepEqual(await api("/submissions", { ...request, ...otherIdentity }, 202), submitted);
@@ -1834,6 +1931,9 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
         : undefined;
     });
     assert.equal(pendingRecord.status, "placed");
+    assert.deepEqual(pendingRecord.config, config);
+    assert.equal(Object.hasOwn(pendingRecord, "configBytesBase64"), false);
+    assert.equal(Object.hasOwn(pendingRecord, "pricingSnapshot"), false);
     assert.equal(pendingRecord.pendingInputs[0].id, "pi_call_b");
     assert.equal("tenantId" in pendingRecord || "agentId" in pendingRecord, false);
     assert.equal(identityWarnings().length, 0, "Agent UUID comparison ignores case");
@@ -1866,6 +1966,8 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal("tenantId" in done || "agentId" in done, false);
     const stored = await new ConversationStore(workspaceRoot, stateRoot, "default").findBySubmissionId(id);
     assert.deepEqual({ tenantId: stored?.tenantId, agentId: stored?.agentId }, REQUEST_IDENTITY);
+    assert.equal(stored?.configBytesBase64, Buffer.from("{}").toString("base64"));
+    assert.deepEqual(stored?.pricingSnapshot, { ...pricing, bytesBase64: pricingBytes.toString("base64") });
     const messageTarget = await api(
       `/submissions/${id}/input`,
       { idempotencyKey: "http-msg", kind: "message", target: "pi_call_b", payload: { text: "hi" } },

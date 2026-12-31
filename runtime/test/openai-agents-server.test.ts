@@ -130,7 +130,7 @@ test("server exposes the protocol endpoints end to end", async () => {
   }
 });
 
-test("pricing admission validates before writes and retains the exact snapshot across restart", async (t) => {
+test("pricing admission validates before writes and retains both exact snapshots across restart", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "vela-oa-pricing-"));
   const mock = await createMockModelServer(() => ({ text: "priced" }));
   const configDir = join(root, "config");
@@ -143,7 +143,7 @@ test("pricing admission validates before writes and retains the exact snapshot a
     api: "chat_completions" as const,
     workspaceRoot,
     stateRoot,
-    env: { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir },
+    env: { VELA_RUN_BUDGET_PRICING: "1", VELA_CONFIG_DIR: configDir, VELA_OPENAI_CONFIG_REVISION: "verify" },
   };
   let adapter = createOpenAIHarnessAdapter(options);
   let app = createOpenAIHarnessServer({ adapter, token: TOKEN });
@@ -154,10 +154,10 @@ test("pricing admission validates before writes and retains the exact snapshot a
   });
   let { port } = await app.listen(0, "127.0.0.1");
   const url = () => `http://127.0.0.1:${port}`;
-  const submit = (requestId: string, runBudget?: unknown, aggregateId = "default") =>
+  const submit = (requestId: string, runBudget?: unknown, aggregateId = "default", config?: unknown) =>
     jsonFetch(`${url()}/submissions`, {
       method: "POST",
-      body: JSON.stringify({ requestId, prompt: "echo", aggregateId, runBudget }),
+      body: JSON.stringify({ requestId, prompt: "echo", aggregateId, runBudget, config }),
     });
 
   // JCS orders "10" before "2"; JSON.stringify would reorder these keys.
@@ -165,6 +165,11 @@ test("pricing admission validates before writes and retains the exact snapshot a
     + '"10":{"inputNanoUsdPerMillion":1,"outputNanoUsdPerMillion":2},'
     + '"2":{"inputNanoUsdPerMillion":3,"outputNanoUsdPerMillion":4}}},"schemaVersion":1}');
   const digestFor = (data: string | Buffer) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
+  const configBytes = Buffer.from("{}");
+  const config = { revisionId: "priced", digest: digestFor(configBytes) };
+  const revisionPath = join(configDir, "revisions", `sha256-${config.digest.slice(7)}`, "config.json");
+  await mkdir(dirname(revisionPath), { recursive: true });
+  await writeFile(revisionPath, configBytes);
   const pricing = { version: "v1", digest: digestFor(bytes) };
   const snapshotPath = ({ version, digest }: typeof pricing) =>
     join(configDir, "pricing", version, `sha256-${digest.slice(7)}`, "table.json");
@@ -196,7 +201,7 @@ test("pricing admission validates before writes and retains the exact snapshot a
     ["missing-pricing", {}, "default"],
     ["invalid-ref", { pricing: { ...pricing, digest: "invalid" } }, "default"],
   ] as const) {
-    assert.deepEqual(await submit(requestId, budget, aggregateId), rejected, requestId);
+    assert.deepEqual(await submit(requestId, budget, aggregateId, config), rejected, requestId);
     assert.deepEqual((await readdir(root, { recursive: true })).sort(), entriesBefore, requestId);
     assert.deepEqual(await readFile(index.conversationsFile), originalMapping, requestId);
     assert.deepEqual(await index.listSubmissionRefs(), [], requestId);
@@ -205,17 +210,21 @@ test("pricing admission validates before writes and retains the exact snapshot a
 
   const accepted = { status: 202, body: { requestId: "priced", submissionId: 1 } };
   assert.deepEqual(await Promise.all([
-    submit("priced", { pricing }),
-    submit("priced", { pricing }),
+    submit("priced", { pricing }, "default", config),
+    submit("priced", { pricing }, "default", config),
   ]), [accepted, accepted]);
   const assertStoredSnapshot = async () => {
     const store = new FileSessionStore(workspaceRoot, stateRoot, "default");
     const [record, ...others] = await store.readSubmissions();
     assert.deepEqual(others, []);
+    assert.deepEqual(record?.config, config);
+    assert.equal(record?.configBytesBase64, configBytes.toString("base64"));
     assert.deepEqual(record?.pricingSnapshot, { ...pricing, bytesBase64: bytes.toString("base64") });
     assert.deepEqual(await adapter.pricingTable(1), JSON.parse(bytes.toString("utf8")));
     const status = await jsonFetch(`${url()}/submissions/1`);
     assert.equal(status.status, 200);
+    assert.deepEqual((status.body as { config?: unknown }).config, config);
+    assert.equal(Object.hasOwn(status.body as object, "configBytesBase64"), false);
     assert.equal(Object.hasOwn(status.body as object, "pricingSnapshot"), false);
   };
   await assertStoredSnapshot();
@@ -223,11 +232,12 @@ test("pricing admission validates before writes and retains the exact snapshot a
   await app.close();
 
   await rm(snapshotPath(pricing));
+  await rm(revisionPath);
   adapter = createOpenAIHarnessAdapter(options);
   app = createOpenAIHarnessServer({ adapter, token: TOKEN });
   ({ port } = await app.listen(0, "127.0.0.1"));
-  assert.deepEqual(await submit("priced", { pricing }), accepted);
-  assert.deepEqual(await submit("priced", null), accepted);
+  assert.deepEqual(await submit("priced", { pricing }, "default", config), accepted);
+  assert.deepEqual(await submit("priced", null, "default", null), accepted);
   assert.deepEqual(await submit("fresh", { pricing }), rejected);
   await assertStoredSnapshot();
   assert.equal(mock.calls.length, 1);

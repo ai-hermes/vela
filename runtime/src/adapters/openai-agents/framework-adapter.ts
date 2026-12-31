@@ -77,6 +77,7 @@ export interface FrameworkCompatibleAdapter {
   health(): AdapterHealth;
   ready(): Promise<void>;
   submit(input: AdapterSubmitRequest): Promise<FrameworkSubmission>;
+  submitWithRawConfig(input: AdapterSubmitRequest, config: unknown): Promise<FrameworkSubmission>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<FrameworkSubmission | undefined>;
   progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
@@ -190,6 +191,22 @@ export function createOpenAIHarnessAdapter(
   const spike = createOpenAISpikeHarnessAdapter(spikeOptions);
   const pendingEnabled = resolveDurablePending(undefined, env);
 
+  async function submitWithRawConfig(input: AdapterSubmitRequest, rawConfig: unknown): Promise<FrameworkSubmission> {
+    try {
+      const result = await spike.submit(
+        input.requestId ?? "",
+        input.prompt,
+        input.aggregateId,
+        rawConfig,
+        { tenantId: input.tenantId, agentId: input.agentId },
+        input.runBudget,
+      );
+      return { submissionId: result.submissionId, status: "placed" };
+    } catch (error) {
+      translate(error);
+    }
+  }
+
   const adapter: FrameworkCompatibleAdapter = {
     harnessId,
 
@@ -206,23 +223,11 @@ export function createOpenAIHarnessAdapter(
       throw namedError("HttpError", "Adapter is not ready", 503);
     },
 
-    async submit(input): Promise<FrameworkSubmission> {
-      try {
-        // The seam's requestId is optional; the spike rejects an empty one with a 400, which the
-        // envelope maps to HttpError(400) through the same translation path.
-        const result = await spike.submit(
-          input.requestId ?? "",
-          input.prompt,
-          input.aggregateId,
-          input.config,
-          { tenantId: input.tenantId, agentId: input.agentId },
-          input.runBudget,
-        );
-        return { submissionId: result.submissionId, status: "placed" };
-      } catch (error) {
-        translate(error);
-      }
+    submit(input): Promise<FrameworkSubmission> {
+      return submitWithRawConfig(input, input.config);
     },
+
+    submitWithRawConfig,
 
     async cancel(
       submissionId: number,

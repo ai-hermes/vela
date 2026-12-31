@@ -21,7 +21,6 @@ import {
   MIN_TOOL_PAGE_LIMIT,
   decodeToolCursor,
 } from "../../tool-audit.js";
-import { validateConfigRef } from "../../protocol.js";
 import { warnMissingToolRuntimeIdentity } from "../../tool-context.js";
 import { isValidAggregateId } from "./store.js";
 import type { OpenAIHarnessAdapter } from "./types.js";
@@ -126,13 +125,11 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
         }
         const aggregateId = input.aggregateId === undefined ? "default" : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new AdapterHttpError(400, "invalid aggregateId");
-        const parsedConfig = validateConfigRef(input.config);
-        if (parsedConfig.error !== undefined) throw new AdapterHttpError(400, parsedConfig.error);
         const { tenantId, agentId, runBudget } = input;
         respond(
           202,
           await adapter.submit(
-            input.requestId, input.prompt, aggregateId, parsedConfig.config, { tenantId, agentId }, runBudget,
+            input.requestId, input.prompt, aggregateId, input.config, { tenantId, agentId }, runBudget,
           ),
         );
       } else if (req.method === "GET" && /^\/submissions\/\d+$/.test(path)) {

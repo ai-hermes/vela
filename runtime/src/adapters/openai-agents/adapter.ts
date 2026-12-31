@@ -51,7 +51,6 @@ import {
   type CancelState,
   type AgentIdentity,
   type Capabilities,
-  type ConfigRef,
   type InputKind,
   type InputRequest,
   type PendingInput,
@@ -82,11 +81,13 @@ import {
 import { currentToolContext, hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
+  ConfigError,
   resolveConfig,
   resolveDurablePending,
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
+import { CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, KeyedLock, isValidAggregateId } from "./store.js";
@@ -624,6 +625,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   const pendingEnabled = resolveDurablePending(options.durablePending, env);
   const handoffDemo = resolveHandoffDemo(options.handoffDemo, env);
+  const configMode = env.VELA_OPENAI_CONFIG_REVISION ?? "echo";
+  if (configMode !== "echo" && configMode !== "verify") {
+    throw new ConfigError('VELA_OPENAI_CONFIG_REVISION must be "echo" or "verify"');
+  }
+  const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
   const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
@@ -2563,7 +2569,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       requestId: string,
       prompt: string,
       aggregateId = DEFAULT_AGGREGATE_ID,
-      configRef?: ConfigRef,
+      rawConfig?: unknown,
       identityFields: SubmissionIdentityFields = {},
       runBudget?: unknown,
     ): Promise<SubmitResult> {
@@ -2576,11 +2582,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           throw new BadRequestError("prompt is required");
         }
         if (!isValidAggregateId(aggregateId)) throw new BadRequestError("invalid aggregateId");
-        if (configRef !== undefined) {
-          const checked = validateConfigRef(configRef);
-          if (checked.error !== undefined) throw new BadRequestError(checked.error);
-        }
-
         const workspace = readyWorkspace();
         const existingConversationId = await workspace.conversationFor(aggregateId);
         // Idempotent admission: the same (conversation, requestId) returns the original submission,
@@ -2589,6 +2590,20 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const existing = await conversationStore(existingConversationId).findByRequestId(requestId);
           if (existing) return { submissionId: existing.submissionId, requestId };
         }
+        const { config: configRef, error } = validateConfigRef(rawConfig);
+        if (error !== undefined) {
+          throw new BadRequestError(configMode === "verify" ? "invalid config" : error);
+        }
+        let configBytesBase64: string | undefined;
+        if (configMode === "verify" && configRef !== undefined) {
+          if (!CONFIG_DIGEST.test(configRef.digest)) throw new BadRequestError("invalid config");
+          try {
+            configBytesBase64 = await loadConfigBytes(configDir, configRef.digest);
+          } catch {
+            throw new AdapterHttpError(409, "config mismatch");
+          }
+        }
+
         const checked = validateSubmissionIdentity(identityFields);
         if (checked.error !== undefined) throw new BadRequestError(checked.error);
 
@@ -2621,6 +2636,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           answer: null,
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
+          ...(configBytesBase64 === undefined ? {} : { configBytesBase64 }),
           ...checked.identity,
           ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
           model: config!.model,
@@ -2775,7 +2791,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const store = conversationStore(conversationId);
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      const { tenantId: _tenantId, agentId: _agentId, pricingSnapshot: _pricingSnapshot, ...publicRecord } = record;
+      const {
+        tenantId: _tenantId,
+        agentId: _agentId,
+        configBytesBase64: _configBytesBase64,
+        pricingSnapshot: _pricingSnapshot,
+        ...publicRecord
+      } = record;
       const statusRecord: SubmissionStatus = publicRecord;
       statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (isTerminalStatus(record.status)) return statusRecord;
