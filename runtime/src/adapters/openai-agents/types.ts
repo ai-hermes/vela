@@ -23,6 +23,8 @@ import type {
   PendingInput,
   ProtocolObject,
   RunUsage,
+  SubmissionIdentity,
+  SubmissionIdentityFields,
   SubmissionRunState,
   ToolCallKind,
   ToolCallRecord,
@@ -144,7 +146,7 @@ export interface OpenAIArtifactContent {
 export type SubmissionState = "running" | "done" | "error" | "interrupted" | "unanswered";
 
 /** One admitted submission. Persisted in `submissions.json`. */
-export interface SubmissionRecord {
+export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   submissionId: number;
   requestId: string;
   conversationId: string;
@@ -163,7 +165,7 @@ export interface SubmissionRecord {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = SubmissionRecord & {
+export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity> & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
@@ -223,6 +225,7 @@ export interface OpenAIHarnessAdapter {
     prompt: string,
     aggregateId?: string,
     config?: ConfigRef,
+    identity?: SubmissionIdentityFields,
   ): Promise<SubmitResult>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   input(submissionId: number, request: InputRequest): Promise<{ inputId: string }>;

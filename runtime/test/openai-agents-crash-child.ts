@@ -11,12 +11,15 @@
  *   kills the process while the checkpoint stays `ready_to_resume`.
  * - `crash-during-resume`: approve a pending decision, let the background resume reach the next
  *   model call, and stay alive until the test kills the process.
+ * - `crash-in-tool`: park and wake, then exit at the start of the approved tool with its key.
  */
 
+import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { currentToolContext } from "../src/tool-context.js";
 
 function approvalTools(): string[] {
   return (process.env.VELA_APPROVAL_TOOLS ?? "")
@@ -42,7 +45,7 @@ async function main(): Promise<void> {
   if (!stateRoot) throw new Error("VELA_STATE_DIR is required");
   const mode = process.env.VELA_CRASH_MODE;
 
-  if (mode === "waiting" || mode === "crash-before-resume" || mode === "crash-during-resume") {
+  if (mode === "waiting" || mode === "crash-before-resume" || mode === "crash-during-resume" || mode === "crash-in-tool") {
     const adapter = createOpenAIHarnessAdapter({
       baseURL: process.env.VELA_LLM_BASE_URL,
       apiKey: process.env.VELA_LLM_API_KEY ?? "k",
@@ -55,14 +58,29 @@ async function main(): Promise<void> {
       ...(mode === "crash-before-resume"
         ? { beforeResume: () => new Promise<void>(() => undefined) }
         : {}),
+      ...(mode === "crash-in-tool" ? {
+        now: () => {
+          const invocation = currentToolContext();
+          if (invocation) {
+            writeFileSync(join(stateRoot, "first-tool-context.json"), JSON.stringify(invocation));
+            process.exit(10);
+          }
+          return Date.now();
+        },
+      } : {}),
     });
     await adapter.open();
     const { submissionId } = await adapter.submit(
       `req-${mode}`, `prompt-${mode}`, process.env.VELA_CRASH_AGGREGATE ?? "default",
+      undefined, JSON.parse(process.argv[2] ?? "{}"),
     );
     await waitForPending(adapter, submissionId);
     if (mode === "waiting") {
       process.exit(9);
+    }
+    if (mode === "crash-in-tool") {
+      await adapter.prepareSleep();
+      await adapter.wake();
     }
     const status = await adapter.status(submissionId);
     const target = status.pendingInputs![0]!.id;
