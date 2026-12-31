@@ -51,7 +51,6 @@ import {
   type CancelState,
   type AgentIdentity,
   type Capabilities,
-  type ConfigRef,
   type InputKind,
   type InputRequest,
   type PendingInput,
@@ -82,11 +81,13 @@ import {
 import { hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
+  ConfigError,
   resolveConfig,
   resolveDurablePending,
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
+import { CONFIG_DIGEST, configForSubmission, loadConfigBytes } from "./submission-config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
@@ -266,7 +267,7 @@ function toolNamesForConfig(config: ResolvedConfig): string[] {
   ];
 }
 
-/** Stable digest of the adapter's run configuration (used unless a §7.3 config digest is echoed). */
+/** Stable digest of the adapter's effective run configuration. */
 export function computeConfigDigest(config: ResolvedConfig): string {
   const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   const payload = {
@@ -295,11 +296,8 @@ export function computeConfigDigest(config: ResolvedConfig): string {
   return `sha256:${createHash("sha256").update(stableStringify(payload)).digest("hex")}`;
 }
 
-function checkpointDigestFor(_record: SubmissionRecord, config: ResolvedConfig): string {
-  // Always derive the digest from the actual adapter configuration. The §7.3 `config` ref on the
-  // submission is only echoed back to the control plane; comparing it with itself on resume would
-  // make config drift undetectable.
-  return computeConfigDigest(config);
+function checkpointDigestFor(record: SubmissionRecord, config: ResolvedConfig): string {
+  return computeConfigDigest(configForSubmission(record, config));
 }
 
 function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
@@ -613,6 +611,11 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   const pendingEnabled = resolveDurablePending(options.durablePending, env);
   const handoffDemo = resolveHandoffDemo(options.handoffDemo, env);
+  const configMode = env.VELA_OPENAI_CONFIG_REVISION ?? "echo";
+  if (configMode !== "echo" && configMode !== "verify") {
+    throw new ConfigError('VELA_OPENAI_CONFIG_REVISION must be "echo" or "verify"');
+  }
+  const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
   const persistenceReporter: PersistenceErrorReporter | undefined = options.onPersistenceError;
   let state: AdapterHealth["state"] = "closed";
   let config: ResolvedConfig | undefined;
@@ -853,7 +856,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
       }));
     }
-    const topology = agentTopologyFor(config?.instructions ?? "", config?.handoffDemo === true);
+    const cfg = configForSubmission(submission, config!);
+    const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
     const agentIdentities = agentIdentitiesFor(topology);
     const agentParentCallId = new Map<string, string | null>();
     for (const spec of topology.agents) agentParentCallId.set(spec.name, null);
@@ -1044,7 +1048,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
-    const cfg = config!;
+    const cfg = configForSubmission(run.submission, config!);
     const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {
@@ -2499,7 +2503,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       requestId: string,
       prompt: string,
       aggregateId = DEFAULT_AGGREGATE_ID,
-      configRef?: ConfigRef,
+      rawConfig?: unknown,
       identityFields: SubmissionIdentityFields = {},
       runBudget?: unknown,
     ): Promise<SubmitResult> {
@@ -2512,11 +2516,6 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           throw new BadRequestError("prompt is required");
         }
         if (!isValidAggregateId(aggregateId)) throw new BadRequestError("invalid aggregateId");
-        if (configRef !== undefined) {
-          const checked = validateConfigRef(configRef);
-          if (checked.error !== undefined) throw new BadRequestError(checked.error);
-        }
-
         const workspace = readyWorkspace();
         const existingConversationId = await workspace.conversationFor(aggregateId);
         // Idempotent admission: the same (conversation, requestId) returns the original submission,
@@ -2525,6 +2524,20 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const existing = await conversationStore(existingConversationId).findByRequestId(requestId);
           if (existing) return { submissionId: existing.submissionId, requestId };
         }
+        const { config: configRef, error } = validateConfigRef(rawConfig);
+        if (error !== undefined) {
+          throw new BadRequestError(configMode === "verify" ? "invalid config" : error);
+        }
+        let configBytesBase64: string | undefined;
+        if (configMode === "verify" && configRef !== undefined) {
+          if (!CONFIG_DIGEST.test(configRef.digest)) throw new BadRequestError("invalid config");
+          try {
+            configBytesBase64 = await loadConfigBytes(configDir, configRef.digest);
+          } catch {
+            throw new AdapterHttpError(409, "config mismatch");
+          }
+        }
+
         const checked = validateSubmissionIdentity(identityFields);
         if (checked.error !== undefined) throw new BadRequestError(checked.error);
 
@@ -2533,9 +2546,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const pricing = validateRunBudgetPricing(runBudget);
           const message = "budget pricing snapshot unavailable";
           if (pricing === undefined) throw new BadRequestError(message);
-          const snapshot = await loadPricingSnapshot(pricing, {
-            configDir: env.VELA_CONFIG_DIR || "/run/vela/config",
-          });
+          const snapshot = await loadPricingSnapshot(pricing, { configDir });
           if (!snapshot.ok) throw new BadRequestError(message);
           pricingSnapshot = { ...pricing, bytesBase64: snapshot.bytes.toString("base64") };
         }
@@ -2557,6 +2568,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           answer: null,
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
+          ...(configBytesBase64 === undefined ? {} : { configBytesBase64 }),
           ...checked.identity,
           ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
           model: config!.model,
@@ -2711,7 +2723,13 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const store = conversationStore(conversationId);
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      const { tenantId: _tenantId, agentId: _agentId, pricingSnapshot: _pricingSnapshot, ...publicRecord } = record;
+      const {
+        tenantId: _tenantId,
+        agentId: _agentId,
+        configBytesBase64: _configBytesBase64,
+        pricingSnapshot: _pricingSnapshot,
+        ...publicRecord
+      } = record;
       const statusRecord: SubmissionStatus = publicRecord;
       statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (isTerminalStatus(record.status)) return statusRecord;

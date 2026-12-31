@@ -310,8 +310,8 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
 - **单一 checkpoint 文件**：`<state>/openai-agents/<conv>/runs/<id>.checkpoint.json` 原子写入
   （temp + fsync + rename + dir fsync），包含 `RunState`、pending 登记、`/input` 收据、`version`
   （CAS 递增）、`phase ∈ waiting|ready_to_resume|resuming|closed`、`agentName` / `toolNames` /
-  `configDigest`。`configDigest` 始终是当前 adapter 配置的 SHA-256（model/api/baseURL/instructions/
-  approval 策略等），不使用提交里的 §7.3 `config.digest` 自比较；恢复前不一致 →
+  `configDigest`。`configDigest` 是实际 run 配置的 SHA-256（model/api/baseURL/instructions/
+  approval 策略等，含适用的已校验 revision `instructions`）；恢复前不一致 →
   `unanswered` + `reason:"config_drift"`。
 - **pending 工具**：`VELA_APPROVAL_TOOLS=bash,write`（逗号分隔、trim、空=无）把对应本地工具标为
   静态 `needsApproval:true`；`call_agent` / `wait_for_event` 名称与参数 schema 固定取自
@@ -342,16 +342,18 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
   的 Q4 已改为「已确认」：持久性由 ActorTemplate `runtime-openai-v9` 的 durableDir /
   `VELA_STATE_DIR` 保证（运维确认），不做运行时自检。
 
-### 0.12 配置版本校验（#176 P6，待决）
+### 0.12 配置版本校验（#176 P6）
 
-- **新准入顺序（v2 §7.3.2）**。生产入口 `runtime/src/server.ts` 在调用 adapter 前解析并校验
-  `config`，因此非法引用可以在 `requestId` 查重前得到 `400`。满足协议要求需要调整共享入口，
-  让 OpenAI Agents 在查重未命中后校验原始引用。独立 spike server 的同类校验位于 adapter 目录。
-- **运行配置（v2 §7.3.2）**。Agent 从进程级 `instructions` 构建。配置 schema 同时允许 `prompt`
-  和 `instructions`，现有协议和 adapter 映射未定义两者与系统指令及提交 `prompt` 的关系。
-- **输入继承（v2 §7.3.3）**。当前 `/input` 收据用于同一 submission 的 targeted 决策。
-  OpenAI Agents 未声明 `inputInjection`，因此 §6 决策 P 要求拒绝无 `target` 的 `message`。
-  子 submission 的继承和收据重放需要先有一条合规的子 submission 创建路径。
+- **准入（v2 §7.3.2）**。共享 HTTP 入口通过 `submitWithRawConfig` 把原始引用交给 adapter。
+  串行准入先查 `requestId`，再校验和写入。默认 `echo` 在现有字段边界内接受任意 digest 格式并回显引用。
+  内部开关 `VELA_OPENAI_CONFIG_REVISION=verify` 启用精确字节校验，`VELA_CONFIG_DIR` 未设置或为空时
+  使用 `/run/vela/config`。非法引用返回 `400 {"error":"invalid config"}`，无法读取、损坏或摘要不匹配
+  返回 `409 {"error":"config mismatch"}`。两类失败均不创建 submission，且 `/readyz` 独立于配置校验。
+- **运行与恢复**。校验通过后，原始字节与引用随同一条 submission 记录持久化。执行和恢复从快照读取
+  `instructions` 覆盖根 Agent 系统指令，用户输入来自提交的 `prompt`。没有 `instructions` 时使用进程
+  默认值。`GET` 仅回显引用。`features.configRevision` 的 `verify` 声明和对应 TCK 由 P8 交付。
+- **输入继承（v2 §7.3.3）**。现有 targeted 决策和收据继续操作原 submission。子 submission 的配置
+  继承及 `createdSubmissionId` 收据重放随 OpenAI Agents §6 输入注入交付。
 
 ---
 

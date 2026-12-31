@@ -159,6 +159,8 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   error: string | null;
   usage?: RunUsage[];
   config?: ConfigRef;
+  /** Exact verified config.json bytes, private to the adapter. Echo records omit this. */
+  configBytesBase64?: string;
   pricingSnapshot?: PricingRef & { bytesBase64: string };
   model: string;
   api: OpenAIAdapterApi;
@@ -167,7 +169,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity | "pricingSnapshot"> & {
+export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity | "configBytesBase64" | "pricingSnapshot"> & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
@@ -226,7 +228,7 @@ export interface OpenAIHarnessAdapter {
     requestId: string,
     prompt: string,
     aggregateId?: string,
-    config?: ConfigRef,
+    config?: unknown,
     identity?: SubmissionIdentityFields,
     runBudget?: unknown,
   ): Promise<SubmitResult>;
