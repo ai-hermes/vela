@@ -332,10 +332,12 @@ export function listRequests(query: RequestListQuery = {}, signal?: AbortSignal)
 export function listRequestTools(
   requestId: string,
   query: ToolCallListQuery = {},
+  signal?: AbortSignal,
 ): Promise<ToolCallPage> {
   return apiFetch<ToolCallPage>(`/v1/requests/${encodeURIComponent(requestId)}/tools`, {
     auth: 'tenant',
     query: { limit: query.limit, cursor: query.cursor },
+    signal,
   });
 }
 

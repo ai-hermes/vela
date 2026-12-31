@@ -161,24 +161,30 @@ function RejectedSubagentCalls({
   toolHistory: RequestToolCallsState;
 }) {
   const { nextCursor, error, loading, loadingMore, loadMore } = toolHistory;
-  if (rejectedCalls.length === 0 && !nextCursor && !error) return null;
+  const hasRejections = rejectedCalls.length > 0;
+  if (!hasRejections && !nextCursor && !error) return null;
 
   return (
-    <section className="space-y-2" aria-labelledby="rejected-subagent-calls-heading">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 id="rejected-subagent-calls-heading" className="text-sm font-medium">未创建的调用</h4>
-        {nextCursor && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void loadMore()}
-            disabled={loading || loadingMore}
-          >
-            {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
-            加载更多工具历史
-          </Button>
-        )}
-      </div>
+    <section className="space-y-2" aria-labelledby={hasRejections ? 'rejected-subagent-calls-heading' : undefined}>
+      {(hasRejections || nextCursor) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {hasRejections && (
+            <h4 id="rejected-subagent-calls-heading" className="text-sm font-medium">未创建的调用</h4>
+          )}
+          {nextCursor && (
+            <Button
+              className="ml-auto"
+              size="sm"
+              variant="outline"
+              onClick={() => void loadMore()}
+              disabled={loading || loadingMore}
+            >
+              {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+              加载更多工具历史
+            </Button>
+          )}
+        </div>
+      )}
       {error ? (
         <p role="status" className="text-xs text-muted-foreground">
           工具历史不完整，未创建的调用可能缺失：{error}
@@ -188,7 +194,7 @@ function RejectedSubagentCalls({
           仅加载了部分工具历史，未创建的调用可能未显示完整。
         </p>
       ) : null}
-      {rejectedCalls.length > 0 && (
+      {hasRejections && (
         <ul className="divide-y rounded-md border" aria-label="未创建的调用">
           {rejectedCalls.map((call) => (
             <RejectedSubagentCallRow key={call.callId} rejection={call} />
