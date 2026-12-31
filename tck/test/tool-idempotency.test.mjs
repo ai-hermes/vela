@@ -17,7 +17,11 @@ for (const adapter of targets) {
   test(`${adapter} warns once at startup when tool identity is missing`, { timeout: 45_000 }, async (t) => {
     const runtime = await startRuntime(adapter, { env: { VELA_AGENT_ID: undefined } });
     t.after(() => runtime.stop());
-    assert.equal(runtime.stderr().split("\n").filter((line) => line.includes(warningEvent)).length, 1);
+    const warnings = runtime.stderr().split("\n").filter((line) => line.includes(warningEvent));
+    assert.equal(warnings.length, 1);
+    const { message } = JSON.parse(warnings[0]);
+    assert.match(message, /uses submission identity .* from the control plane when available/);
+    assert.match(message, /VELA_TENANT_ID and VELA_AGENT_ID fallback is unavailable for submissions without stored identity/);
   });
 }
 
