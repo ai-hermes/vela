@@ -72,6 +72,7 @@ import {
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
+import { assertRuntimeMigrations } from "./migrate.js";
 import type { ToolRuntimeIdentity } from "./tool-context.js";
 import {
   boundDiagnostics,
@@ -819,8 +820,10 @@ export class AgentRuntime {
           ownerId: `runtime-${process.pid}`,
           lockTimeoutMs: 0,
         });
+        const schema = createPgSchema({ schema: this.options.schema });
+        await assertRuntimeMigrations(driver, schema);
         const storage = await this.pool.open(this.options.harnessId);
-        this.toolExecutions = new PiToolExecutions(driver, createPgSchema({ schema: this.options.schema }), storage);
+        this.toolExecutions = new PiToolExecutions(driver, schema, storage);
         this.epoch = storage.fencingToken;
         const selection = selectedModel();
         this.selection = selection;

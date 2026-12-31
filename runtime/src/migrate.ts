@@ -1,16 +1,27 @@
-import { applyPgMigrations, createNodePgDriver, createPgSchema, type PgDriver } from "pi-durable-pg";
+import { applyPgMigrations, createNodePgDriver, createPgSchema, type PgDriver, type PgSchema } from "pi-durable-pg";
 import { toolExecutionsTable } from "./adapters/pi-durable/tool-executions.js";
 import { databaseConfig, schemaName } from "./config.js";
+
+// Vela 002 shares durable_schema with the vendored pi-durable-pg migrations. Check for version collisions when upgrading that package.
+const TOOL_EXECUTIONS_MIGRATION = 2;
+
+export async function assertRuntimeMigrations(driver: PgDriver, schema: PgSchema): Promise<void> {
+  const { rows } = await driver.reader.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`,
+    [TOOL_EXECUTIONS_MIGRATION]);
+  if (rows.length === 0) {
+    const version = String(TOOL_EXECUTIONS_MIGRATION).padStart(3, "0");
+    throw new Error(`Runtime schema ${schema.schemaName} is missing migration ${version}. Run npm run migrate with the new runtime version.`);
+  }
+}
 
 export async function applyRuntimeMigrations(driver: PgDriver, schemaName: string): Promise<void> {
   const schema = createPgSchema({ schema: schemaName });
   await applyPgMigrations(driver, schema);
 
   // 002: Pi-durable tool execution records. 001 is managed by pi-durable-pg.
-  const version = 2;
   await driver.writeTransaction(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", schema.migrationLockKey);
-    const existing = await tx.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`, [version]);
+    const existing = await tx.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`, [TOOL_EXECUTIONS_MIGRATION]);
     if (existing.rows.length !== 0) return;
 
     await tx.query(`CREATE TABLE ${toolExecutionsTable(schema)} (
@@ -29,7 +40,7 @@ export async function applyRuntimeMigrations(driver: PgDriver, schemaName: strin
       PRIMARY KEY (harness_id, conversation_id, task_id),
       CHECK ((settled_at IS NULL) = (outcome IS NULL))
     )`);
-    await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [version]);
+    await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_EXECUTIONS_MIGRATION]);
   });
 }
 

@@ -83,12 +83,23 @@ export class PiToolExecutions {
     ]));
   }
 
-  private settle(id: ExecutionId, outcome: ToolOutcome): Promise<void> {
-    return this.write((tx) => tx.query(`UPDATE ${toolExecutionsTable(this.schema)}
-      SET outcome = $4::jsonb, settled_at = clock_timestamp()
-      WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3 AND settled_at IS NULL`, [
-      ...this.key(id), JSON.stringify(outcome),
-    ]));
+  private async settle(id: ExecutionId, outcome: ToolOutcome): Promise<void> {
+    try {
+      await this.write((tx) => tx.query(`UPDATE ${toolExecutionsTable(this.schema)}
+        SET outcome = $4::jsonb, settled_at = clock_timestamp()
+        WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3 AND settled_at IS NULL`, [
+        ...this.key(id), JSON.stringify(outcome),
+      ]));
+    } catch (error) {
+      if (error instanceof PostgresStorageLeaseLostError) throw error;
+      // Pi can commit the original outcome. The startup sweep can repair this record from it.
+      console.warn(JSON.stringify({
+        event: "tool_execution_settle_failed",
+        harnessId: this.lease.harnessId,
+        conversationId: id.conversationId,
+        taskId: id.taskId,
+      }));
+    }
   }
 
   async execute(tool: ToolRegistration, args: unknown, api: ToolExecutionApi, context: Context) {

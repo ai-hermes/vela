@@ -358,33 +358,47 @@ function answer(record: any) {
     .filter((item: any) => item.type === "text").map((item: any) => item.text).join("");
 }
 
-test("runtime migration upgrades a Pi schema and can run twice", async () => {
+test("Pi runtime refuses a version 1 schema and opens after migration 002", async () => {
   const upgrade = createPgSchema({ schema: `${schema}_upgrade` });
   const driver = fromPgPool(db);
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE },
+    schema: upgrade.schemaName, harnessId: "migration-check" });
   try {
     await applyPgMigrations(driver, upgrade);
     await db.query(`INSERT INTO ${upgrade.tables.durableMetadata} (harness_id, next_id, next_seq) VALUES ('existing', 7, 9)`);
+    await assert.rejects(runtime.open(), /migration 002.*npm run migrate/);
+    assert.equal(runtime.health().state, "failed");
     await Promise.all([1, 2].map(() => applyRuntimeMigrations(driver, upgrade.schemaName)));
     const versions = await db.query(`SELECT version FROM ${upgrade.tables.durableSchema} ORDER BY version`);
     assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }]);
     const metadata = await db.query(`SELECT next_id, next_seq FROM ${upgrade.tables.durableMetadata} WHERE harness_id = 'existing'`);
     assert.deepEqual(metadata.rows, [{ next_id: "7", next_seq: "9" }]);
     await db.query(`SELECT task_id FROM ${toolExecutionsTable(upgrade)}`);
+    assert.equal((await runtime.open()).state, "ready");
   } finally {
+    await runtime.close();
     await db.query(`DROP SCHEMA IF EXISTS ${upgrade.quotedSchema} CASCADE`);
   }
 });
 
 test("Pi execution records expose started state in the body and settle before return or throw", async () => {
   const driver = fromPgPool(db);
+  const pgSchema = createPgSchema({ schema });
+  await db.query(`ALTER TABLE ${toolExecutionsTable(pgSchema)} ADD CHECK (
+    harness_id <> 'record-order' OR task_id <> 4 OR settled_at IS NULL)`);
   const pool = await createPostgresStoragePool(db, { schema, autoMigrate: false });
   const storage = await pool.open("record-order");
-  const executions = new PiToolExecutions(driver, createPgSchema({ schema }), storage);
+  const executions = new PiToolExecutions(driver, pgSchema, storage);
   try {
-    for (const shouldThrow of [false, true]) {
+    for (const scenario of [
+      { taskId: 2, shouldThrow: false, failsSettle: false },
+      { taskId: 3, shouldThrow: true, failsSettle: false },
+      { taskId: 4, shouldThrow: true, failsSettle: true },
+    ]) {
+      const { taskId, shouldThrow, failsSettle } = scenario;
       const api: Pick<ToolExecutionApi, "conversationId" | "taskId" | "callId" | "retainedOutput" | "diagnostic" | "details"> = {
         conversationId: ROOT_CONVERSATION_ID,
-        taskId: (shouldThrow ? 3 : 2) as TaskId,
+        taskId: taskId as TaskId,
         callId: "call-1",
         retainedOutput: () => ({ text: "streamed", truncated: false }),
         diagnostic() {},
@@ -415,6 +429,11 @@ test("Pi execution records expose started state in the body and settle before re
       if (shouldThrow) await assert.rejects(running, (error) => error === failure);
       else assert.equal(await running, result);
       const settled = await executions.read(api);
+      if (failsSettle) {
+        assert.equal(settled?.settled_at, null);
+        assert.equal(settled?.outcome, null);
+        continue;
+      }
       assert.ok(settled?.settled_at);
       assert.deepEqual(settled.outcome, {
         ...(shouldThrow ? { kind: "threw", message: failure.message } : { kind: "returned", result }),
@@ -441,6 +460,18 @@ test("a failed started-record commit prevents Pi from entering the tool body", {
     assert.equal(history.tools[0].isError, true);
     const records = await db.query(`SELECT task_id FROM ${table} WHERE harness_id = 'started-write-failure'`);
     assert.deepEqual(records.rows, []);
+  } finally { await actor.stop(); }
+});
+
+test("Pi receives the original tool output when the settled write fails", { timeout: 30000 }, async () => {
+  const table = toolExecutionsTable(createPgSchema({ schema }));
+  await db.query(`ALTER TABLE ${table} ADD CHECK (harness_id <> 'settled-write-failure' OR settled_at IS NULL)`);
+  const actor = await launch("settled-write-failure");
+  try {
+    const run = await actor.api("/submissions", { requestId: "settled-write-failure", prompt: "hello" }, 202);
+    assert.equal(answer(await done(actor, run.submissionId)), "length=5");
+    const records = await db.query(`SELECT settled_at, outcome FROM ${table} WHERE harness_id = 'settled-write-failure'`);
+    assert.deepEqual(records.rows, [{ settled_at: null, outcome: null }]);
   } finally { await actor.stop(); }
 });
 

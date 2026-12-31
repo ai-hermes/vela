@@ -69,9 +69,10 @@
 - **部署顺序**：先 runtime（`vela-runtime` namespace/atespace + AccessPolicy、
   runtime `pg-tls`/`pg-auth`、`postgres.yaml`、WorkerPool 的 `workerImage` 使用
   kind 节点可达的本地 registry 路径、ActorTemplates、一次性 Job 跑 runtime schema
-  migration：`node /app/dist/migrate.js` + `VELA_DATABASE_URL`、
-  `VELA_PG_DIRECT_TLS=1`、`VELA_PG_CA_PEM`、`VELA_SCHEMA=vela`，否则 `/readyz`
-  持续 503 并报 `relation "vela.durable_leases" does not exist`；创建 `runtime-1`、
+  migration：`node /app/dist/migrate.js`（等同 `npm run migrate`）+ `VELA_DATABASE_URL`、
+  `VELA_PG_DIRECT_TLS=1`、`VELA_PG_CA_PEM`、`VELA_SCHEMA=vela`。升级 Pi-durable runtime 时也必须
+  先用新版镜像重新运行迁移，再启动 Actor。缺少迁移 `002` 时 Actor 无法就绪，`/readyz` 返回 503。
+  迁移完成后创建 `runtime-1`、
   egress policy、resume 并确认 `ACTOR_STATE_RUNNING`），再 control-plane（迁移会
   探测该 Actor，缺少时报 `actor health returned 404`）。
 - **kubectl-ate**：`--context kind-substrate --token-file /root/.ate/token`；

@@ -16,6 +16,11 @@ OCI image smoke test pass. Real-cluster notes are in `SUBSTRATE.md`.
 
 Requires Node 24.10+, npm, and a running Docker Compose.
 
+When upgrading a Pi-durable runtime, rerun `npm run migrate` with the new
+runtime version before starting it. In the runtime image, use
+`node /app/dist/migrate.js`. The runtime cannot become ready until its
+PostgreSQL schema has migration `002` (tool execution records).
+
 ```bash
 npm ci --ignore-scripts
 npm run pg:up
