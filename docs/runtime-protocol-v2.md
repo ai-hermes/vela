@@ -663,6 +663,11 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   Runtime 保留未终结 run 引用的快照。控制面保留整树固定版本并为后代物化。
   新 admission 缺少匹配快照时返回 `400 {"error":"budget pricing snapshot unavailable"}`，
   已接收的重复 `requestId` 重放原 submission。§7.3 的 `config` 引用和校验不变。
+  拟议 `pricing` 为必带的快照引用，两字段均为字符串。`version` 匹配
+  `^[a-z0-9][a-z0-9-]{0,63}$`，`digest` 匹配 `^sha256:[0-9a-f]{64}$`，按单价表 JCS UTF-8
+  字节计算。表由控制面在派发前物化到 Actor 的本地只读挂载。
+  缺少引用或引用格式错误时，新 admission 同样返回上述 `400`。
+  [D5 表格式与物化](run-budget.md#32-单价快照与缺价d5)
 - 超限终态拟复用 `status:"unanswered"`，增加 `reason:"budget_exhausted"`。
   可续批时由 runtime 按 §4.1 登记稳定、持久的 `kind:"budget"`，由控制面按 §4.2
   经 `/input` 投递决策。挂起、休眠、唤醒和收据沿用 §4.1、§4.2 和 §4.7。
