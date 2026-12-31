@@ -66,7 +66,10 @@ func deriveConfigTemplate(base *pb.ActorTemplate, containerName, bundleImage str
 	if derived.SnapshotConfig == nil {
 		derived.SnapshotConfig = &pb.SnapshotConfig{}
 	}
-	derived.SnapshotConfig.GoldenSnapshotConfig = &pb.GoldenSnapshotConfig{Mode: pb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED}
+	if derived.SnapshotConfig.GoldenSnapshotConfig == nil {
+		derived.SnapshotConfig.GoldenSnapshotConfig = &pb.GoldenSnapshotConfig{}
+	}
+	derived.SnapshotConfig.GoldenSnapshotConfig.Mode = pb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED
 	derived.GoldenEgressPolicy = nil // Substrate forbids this policy when golden snapshots are disabled.
 	for _, volume := range derived.Volumes {
 		if volume.GetName() == ateapi.ConfigVolumeName {
