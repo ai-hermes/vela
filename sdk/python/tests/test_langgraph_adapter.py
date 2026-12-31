@@ -544,6 +544,71 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         path.write_bytes(data)
         return {"version": version, "digest": digest}, path
 
+    def test_admission_recovers_on_both_sides_of_submission_commit(self) -> None:
+        original = SubmitRequest("crash", "original", config=ConfigRef("original", "sha256:abc"))
+        retry = SubmitRequest("crash", "retry", config=ConfigRef("retry", "sha256:def"))
+        for backend in ("file", "memory"):
+            for committed in (False, True):
+                with self.subTest(backend=backend, committed=committed):
+                    root = self.state_dir / f"{backend}-{committed}"
+                    store = FileStateStore(root) if backend == "file" else MemoryStateStore()
+                    adapter = self.make_adapter(store=store)
+                    self.addCleanup(adapter.close)
+                    original_put = store.put
+                    calls_before_crash = len(self.mock.calls)
+
+                    def crash_at_commit(namespace, key, value):
+                        if namespace == "submissions":
+                            if committed:
+                                original_put(namespace, key, value)
+                            raise SystemExit("simulated process exit")
+                        original_put(namespace, key, value)
+
+                    with patch.object(store, "put", side_effect=crash_at_commit):
+                        with self.assertRaisesRegex(SystemExit, "simulated process exit"):
+                            adapter.submit(original)
+                    self.assertEqual(len(self.mock.calls), calls_before_crash)
+
+                    # Reopen the persisted files, or reuse the process-local memory store.
+                    if backend == "file":
+                        store = FileStateStore(root)
+                    reservation = store.get("requests", original.requestId)
+                    original_id = reservation["submissionId"]
+                    self.assertEqual(adapter.status(original_id) is not None, committed)
+                    restarted = self.make_adapter(store=store)
+                    self.addCleanup(restarted.close)
+                    self.assertEqual(store.get("requests", original.requestId) is not None, committed)
+                    admission = restarted.submit(retry)
+                    self.assertEqual(admission.created, not committed)
+                    self.assertEqual(admission.submissionId == original_id, committed)
+                    self.assertEqual(set(store.list("submissions")), {str(admission.submissionId)})
+                    index = store.get("requests", retry.requestId)
+                    self.assertEqual(index["submissionId"], admission.submissionId)
+                    expected_config = original.config if committed else retry.config
+                    self.assertEqual(restarted.status(admission.submissionId).config, expected_config.to_dict())
+                    duplicate = restarted.submit(original)
+                    self.assertEqual(duplicate.submissionId, admission.submissionId)
+                    self.assertFalse(duplicate.created)
+                    if not committed:
+                        wait_terminal(restarted, admission.submissionId)
+
+    def test_restart_recovers_legacy_submission_missing_request_index(self) -> None:
+        store = FileStateStore(self.state_dir)
+        store.put("meta", "nextSubmissionId", 1)
+        config = ConfigRef("original", "sha256:abc")
+        store.put("submissions", "1", {
+            "submissionId": 1, "requestId": "legacy", "status": "queued", "prompt": "original",
+            "aggregateId": "group", "config": config.to_dict(),
+        })
+        adapter = self.make_adapter(store=FileStateStore(self.state_dir))
+        self.addCleanup(adapter.close)
+        replay = adapter.submit(SubmitRequest("legacy", "retry", config=ConfigRef("retry", "sha256:def")))
+        self.assertEqual(replay.submissionId, 1)
+        self.assertFalse(replay.created)
+        self.assertEqual(adapter.status(1).config, config.to_dict())
+        self.assertEqual(set(store.list("submissions")), {"1"})
+        self.assertEqual(store.get("requests", "legacy")["submissionId"], 1)
+
     def test_pricing_http_admission_and_restart(self) -> None:
         store = FileStateStore(self.state_dir)
         adapter = self.make_adapter(store=store, pending=True, approvals="bash", pricing="1")

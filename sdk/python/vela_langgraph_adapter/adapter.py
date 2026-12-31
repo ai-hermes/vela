@@ -117,6 +117,16 @@ def _now_iso() -> str:
     )
 
 
+def _request_index(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "submissionId": record["submissionId"],
+        "requestId": record["requestId"],
+        "digest": stable_stringify(
+            {"prompt": record["prompt"], "aggregateId": record["aggregateId"]}
+        ),
+    }
+
+
 class _Run:
     def __init__(
         self,
@@ -214,8 +224,9 @@ class LangGraphAdapter(HarnessAdapter):
                 self._config.workspace_root.mkdir(parents=True, exist_ok=True)
                 self._artifact_publisher = ArtifactPublisher(self._config, self._store)
                 self._saver = StateStoreCheckpointSaver(self._store)
+                submissions = self._recover_admission_index_locked()
                 self._state = "ready"
-                self._restore_nonterminal_locked()
+                self._restore_nonterminal_locked(submissions)
                 self._start_artifact_retention_locked()
             return self._health_locked()
 
@@ -344,6 +355,37 @@ class LangGraphAdapter(HarnessAdapter):
         record["updatedAt"] = self._next_timestamp_locked()
         self._store.put(_SUBMISSIONS_NS, str(submission_id), record)
 
+    def _recover_admission_index_locked(self) -> dict[str, Any]:
+        with self._store._lock:
+            submissions = self._store.list(_SUBMISSIONS_NS)
+            indexed = set()
+            for request_id, index in self._store.list(_REQUESTS_NS).items():
+                submission_id = index.get("submissionId") if isinstance(index, dict) else None
+                if isinstance(submission_id, int) and isinstance(submissions.get(str(submission_id)), dict):
+                    indexed.add(request_id)
+                else:
+                    self._store.delete(_REQUESTS_NS, request_id)
+
+            # Older releases could leave the submission committed without an index.
+            unindexed = {}
+            for record in submissions.values():
+                if not isinstance(record, dict):
+                    continue
+                request_id = record.get("requestId")
+                submission_id = record.get("submissionId")
+                if not isinstance(request_id, str) or not request_id or request_id in indexed:
+                    continue
+                if not isinstance(submission_id, int) or not (
+                    isinstance(record.get("prompt"), str) and isinstance(record.get("aggregateId"), str)
+                ):
+                    continue
+                previous = unindexed.get(request_id)
+                if previous is None or submission_id < previous["submissionId"]:
+                    unindexed[request_id] = record
+            for request_id, record in unindexed.items():
+                self._store.put(_REQUESTS_NS, request_id, _request_index(record))
+            return submissions
+
     def _load_checkpoint_locked(self, submission_id: int) -> dict[str, Any] | None:
         value = self._store.load_checkpoint(submission_id)
         return value if isinstance(value, dict) else None
@@ -409,7 +451,8 @@ class LangGraphAdapter(HarnessAdapter):
     # ------------------------------------------------------------------
 
     def submit(self, request: SubmitRequest) -> SubmissionAdmission:
-        with self._lock:
+        # Share the store lock with index recovery and other adapters in this process.
+        with self._lock, self._store._lock:
             if self._state == "sleeping":
                 raise HttpError(409, "adapter is sleeping; wake before submit")
             existing = self._store.get(_REQUESTS_NS, request.requestId)
@@ -423,9 +466,6 @@ class LangGraphAdapter(HarnessAdapter):
                     )
 
             snapshot = self._load_admission_pricing(request.runBudget)
-            if isinstance(existing, dict):
-                self._store.delete(_REQUESTS_NS, request.requestId)
-
             identity = validate_submission_identity(request)
 
             def allocate(previous: Any) -> int:
@@ -453,20 +493,16 @@ class LangGraphAdapter(HarnessAdapter):
                     **pricing,
                     "bytesBase64": base64.b64encode(data).decode("ascii"),
                 }
-            self._save_submission_locked(submission_id, record)
-            request_record = {
-                "submissionId": submission_id,
-                "requestId": request.requestId,
-                "digest": stable_stringify(
-                    {"prompt": request.prompt, "aggregateId": request.aggregateId}
-                ),
-            }
+            request_record = _request_index(record)
             if identity is not None:
                 tenant_id, agent_id = identity
                 # JSON-escape lone surrogates so the UTF-8 store preserves the exact value.
                 request_record["tenantIdJson"] = json.dumps(tenant_id)
                 request_record["agentId"] = agent_id
+            # The index reserves the id. It is usable only once the submission exists,
+            # so publishing the submission commits both sides of admission.
             self._store.put(_REQUESTS_NS, request.requestId, request_record)
+            self._save_submission_locked(submission_id, record)
             if identity is not None:
                 self._warn_identity_mismatch_locked(*identity)
             checkpoint = self._new_checkpoint(submission_id, request.prompt)
@@ -1319,8 +1355,7 @@ class LangGraphAdapter(HarnessAdapter):
                 self._bump_run_locked(run)
                 self._condition.notify_all()
 
-    def _restore_nonterminal_locked(self) -> None:
-        submissions = self._store.list(_SUBMISSIONS_NS)
+    def _restore_nonterminal_locked(self, submissions: dict[str, Any]) -> None:
         for key, record in submissions.items():
             if not isinstance(record, dict):
                 continue
