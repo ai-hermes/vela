@@ -157,6 +157,9 @@ func (c *Client) GetActor(ctx context.Context, atespace, name string) (Actor, er
 	if atespace == "" || name == "" {
 		return Actor{}, fmt.Errorf("%w: atespace and name are required", ErrInvalidArgument)
 	}
+	if err := actor.CheckLease(ctx); err != nil {
+		return Actor{}, err
+	}
 	actor, err := c.rpc.GetActor(ctx, &ateapipb.GetActorRequest{
 		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: name},
 	})
@@ -362,6 +365,9 @@ func (c *Client) GetActorEgressPolicy(ctx context.Context, atespace, actorName s
 	if atespace == "" || actorName == "" {
 		return EgressPolicy{}, fmt.Errorf("%w: atespace and actor name are required", ErrInvalidArgument)
 	}
+	if err := actor.CheckLease(ctx); err != nil {
+		return EgressPolicy{}, err
+	}
 	policy, err := c.rpc.GetActorEgressPolicy(ctx, &ateapipb.GetActorEgressPolicyRequest{
 		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
 		Name:  "default",
@@ -386,6 +392,9 @@ func (c *Client) UpdateActorEgressPolicy(ctx context.Context, atespace, actorNam
 	}
 	current, err := c.GetActorEgressPolicy(ctx, atespace, actorName)
 	if err != nil {
+		return err
+	}
+	if err := actor.CheckLease(ctx); err != nil {
 		return err
 	}
 	_, err = c.rpc.UpdateActorEgressPolicy(ctx, &ateapipb.UpdateActorEgressPolicyRequest{

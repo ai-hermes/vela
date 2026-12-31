@@ -161,6 +161,7 @@ type EmergencyStopClaim struct {
 	Binding    Binding
 	Generation int
 	Owner      string
+	FenceEpoch int64
 }
 
 // AggregateBindingRecord is the internal aggregate_bindings row used by the
@@ -220,6 +221,16 @@ type AggregateClaim struct {
 	BindingID  uuid.UUID
 	Record     AggregateBindingRecord
 	FenceEpoch int64
+}
+
+type AggregateLease struct {
+	TenantID    string
+	AgentID     uuid.UUID
+	AggregateID string
+	BindingID   *uuid.UUID
+	State       string
+	Owner       string
+	Epoch       int64
 }
 
 // DedicatedActorName derives the DNS-1123 label for a dedicated aggregate

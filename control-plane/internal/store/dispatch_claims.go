@@ -147,6 +147,7 @@ func (s *Store) ClaimDispatchReplay(ctx context.Context, ttl time.Duration) (Dis
     JOIN vela.tenants t ON t.id = r.tenant_id CROSS JOIN vela.global_kill_switch g
     WHERE c.expires_at <= clock_timestamp() AND r.status = 'queued' AND r.dedicated_dispatch_started
       AND a.state IN ('active', 'config_switching')
+      AND a.switch_kind IS DISTINCT FROM 'recover'
       AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)
     ORDER BY c.expires_at LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED
 ) UPDATE vela.dispatch_claims c SET owner = $1, fence_epoch = a.config_fence_epoch,

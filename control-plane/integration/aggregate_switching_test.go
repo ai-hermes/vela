@@ -13,6 +13,44 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+func TestAggregateLifecycleWritesRejectLostLease(t *testing.T) {
+	ctx, s, conn := setupNotifyTest(t)
+	agentID, err := s.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"provisioning", "suspending", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			insertDedicatedBinding(t, ctx, conn, agentID, state, state+"-uid", state)
+			l := domain.AggregateLease{TenantID: "integration", AgentID: agentID, AggregateID: "mem-" + state,
+				State: state, Owner: "original", Epoch: 1}
+			if err := conn.QueryRow(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = 1,
+				lease_owner = $2, lease_expires_at = clock_timestamp() + interval '1 minute'
+				WHERE aggregate_id = $1 RETURNING active_binding_id`, l.AggregateID, l.Owner).Scan(&l.BindingID); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CheckAggregateLease(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = 2
+				WHERE active_binding_id = $1`, l.BindingID); err != nil {
+				t.Fatal(err)
+			}
+			switch state {
+			case "provisioning":
+				err = s.FailAggregateBinding(ctx, l, "stale", time.Second, time.Minute)
+			case "suspending":
+				_, err = s.CommitAggregateSuspending(ctx, l)
+			case "deleting":
+				_, err = s.MarkAggregateRetired(ctx, l)
+			}
+			if !errors.Is(err, domain.ErrAggregateStateChanged) {
+				t.Fatalf("stale epoch write = %v", err)
+			}
+		})
+	}
+}
+
 func TestAggregateResumeLeaseRejectsStaleEpochAndExpiry(t *testing.T) {
 	ctx, store, conn := setupNotifyTest(t)
 	agentID, err := store.DefaultAgent(ctx, "integration")
