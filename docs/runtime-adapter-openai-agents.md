@@ -342,6 +342,17 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
   的 Q4 已改为「已确认」：持久性由 ActorTemplate `runtime-openai-v9` 的 durableDir /
   `VELA_STATE_DIR` 保证（运维确认），不做运行时自检。
 
+### 0.12 配置版本校验（#176 P6，待决）
+
+- **新准入顺序（v2 §7.3.2）**。生产入口 `runtime/src/server.ts` 在调用 adapter 前解析并校验
+  `config`，因此非法引用可以在 `requestId` 查重前得到 `400`。满足协议要求需要调整共享入口，
+  让 OpenAI Agents 在查重未命中后校验原始引用。独立 spike server 的同类校验位于 adapter 目录。
+- **运行配置（v2 §7.3.2）**。Agent 从进程级 `instructions` 构建。配置 schema 同时允许 `prompt`
+  和 `instructions`，现有协议和 adapter 映射未定义两者与系统指令及提交 `prompt` 的关系。
+- **输入继承（v2 §7.3.3）**。当前 `/input` 收据用于同一 submission 的 targeted 决策。
+  OpenAI Agents 未声明 `inputInjection`，因此 §6 决策 P 要求拒绝无 `target` 的 `message`。
+  子 submission 的继承和收据重放需要先有一条合规的子 submission 创建路径。
+
 ---
 
 ## 1. 目标与非目标
