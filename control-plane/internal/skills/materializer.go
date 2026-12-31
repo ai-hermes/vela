@@ -43,6 +43,11 @@ const (
 	markerFileName                     = ".vela-skill.json"
 )
 
+// IsCacheMarker reports whether a skill-relative path denotes local cache metadata.
+func IsCacheMarker(relative string) bool {
+	return relative == markerFileName
+}
+
 var blobDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // CredentialResolver resolves a credentialRef to a registry credential.
@@ -667,7 +672,7 @@ func safeEntryPath(name string) (string, error) {
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("%w: path traversal", domain.ErrSkillUnsafeArchive)
 	}
-	if cleaned == markerFileName {
+	if IsCacheMarker(cleaned) {
 		return "", fmt.Errorf("%w: reserved entry name", domain.ErrSkillUnsafeArchive)
 	}
 	return cleaned, nil
