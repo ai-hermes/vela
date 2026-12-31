@@ -165,9 +165,8 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 	if request.Status != "admitted" {
 		return domain.TenantInputResult{}, domain.ErrInputAlreadyResolved
 	}
-	if !domain.InputKindMatchesWait(waitRow.Kind, params.Kind) {
-		return domain.TenantInputResult{}, fmt.Errorf("%w: input kind %s does not match pending kind %s",
-			domain.ErrInputKindMismatch, params.Kind, waitRow.Kind)
+	if err := domain.ValidateWaitInput(waitRow.Kind, params.Kind, params.Payload); err != nil {
+		return domain.TenantInputResult{}, err
 	}
 	receiptID := params.ReceiptID
 	if receiptID == uuid.Nil {

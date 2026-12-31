@@ -12,7 +12,7 @@
 
 | 来源 | 例子 | 谁产生 wait | 谁解决 | 解决后做什么 |
 | --- | --- | --- | --- | --- |
-| runtime pending `tool_approval` / `clarification` / `custom` | 审批 `bash` | reconciler 观测到 runtime `pendingInputs` | 租户（API / Console） | 投递 runtime `/input` |
+| runtime pending `tool_approval` / `tool_recovery` / `clarification` / `custom` | 审批或恢复 `bash` | reconciler 观测到 runtime `pendingInputs` | 租户（API / Console） | 投递 runtime `/input` |
 | runtime pending `subagent_call` | `call_agent` | 同上 | 子请求终态 | 投递 `/input kind:result\|error` |
 | runtime pending `event` | `wait_for_event` webhook / timer | 同上 | 事件入口 / 定时器 | 投递 `/input kind:result\|error` |
 | 任意 wait 超时（F） | 审批 24h 未处理 | — | 定时扫描 | 投递 `/input kind:error code:expired` |
@@ -64,7 +64,7 @@ CREATE TABLE vela.request_waits (
     subject_ref       text NULL,              -- config_revision: revision id；policy_decision: 被拦截动作 id
     submission_id     bigint NULL,            -- 观测时的 actorSubmissionId
     pending_id        text NULL,              -- runtime pendingInputs[].id
-    kind              text NOT NULL,          -- tool_approval|clarification|subagent_call|event|custom|config_approval|policy
+    kind              text NOT NULL,          -- tool_approval|tool_recovery|clarification|subagent_call|event|custom|config_approval|policy
     name              text NULL,              -- 工具名 / call_agent / wait_for_event
     call_id           text NULL,
     display           jsonb NULL,             -- 展示快照（§3.3），有界 16 KiB
@@ -230,7 +230,7 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
 
 ## 5. 各来源的解决方式
 
-### 5.1 租户输入（`tool_approval` / `clarification` / `custom`）
+### 5.1 租户输入（`tool_approval` / `tool_recovery` / `clarification` / `custom`）
 
 `POST /v1/requests/:id/input`（v2 §4.3，additive）：
 
@@ -240,8 +240,8 @@ resolved ──领取(claim_gen++)──▶ delivering ──runtime 202──�
    的重试都得到原结果，即使 wait 已 void/cleared、请求已终态。被拒后须换新 key 重试（Q12）。
 2. 校验：`kind ∈ {approve,reject,message}`，`result|error` → `403`；`target` 必须是本请求的
    `submission_input` wait（不存在 → `404`，非 `open` → `409 input already resolved`）；`kind` 与 wait
-   `kind` 不匹配 → `400`。`approve` 带改参：v2 §8 目前**没有**区分「支持改参」的能力位，控制面无法前置
-   判断，改参是否被接受只能由 runtime 投递结果决定（见 §10 Q3）。
+   `kind` 不匹配 → `400`。`tool_recovery` 的 `approve` 只接受 `{}`，带 `arguments` 在 wait 校验时返回
+   `400`。`tool_approval` 是否支持改参仍由 runtime 投递结果决定（见 §10 Q3）。
 3. Policy Hook（4.8，Q17）：`event:"request.input"`；请求体带控制面计算的 `permissionDelta`；
    `deny` → `403`；调用失败 → fail-closed；`pending` → 建一条 `policy_decision` wait 挡住本次输入，
    输入本身暂存为该 wait 的 `resolution`，Policy 放行后才对原 wait 执行 `open→resolved`。

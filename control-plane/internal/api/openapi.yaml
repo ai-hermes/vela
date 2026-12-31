@@ -538,7 +538,9 @@ paths:
           `{arguments: object}`; `reject` `{reason?: string}`; `message`
           `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
           normalizes to `"followUp"` before digesting). Serialized payload
-          must be at most 256 KiB, otherwise `413`.
+          must be at most 256 KiB, otherwise `413`. Approval of a `tool_recovery`
+          wait requires `{}`. The control plane rejects `arguments` with `400`
+          during wait validation, before policy evaluation or delivery.
 
         Idempotency is receipt-first per `(request, idempotencyKey)`: one
         durable receipt row per key (linked to `waitId` for targeted waits)
@@ -3433,7 +3435,7 @@ components:
           type: string
         kind:
           type: string
-          description: Runtime pending kind (`tool_approval`, `clarification`, `subagent_call`, `event`, `custom`, ...).
+          description: Runtime pending kind (`tool_approval`, `tool_recovery`, `clarification`, `subagent_call`, `event`, `custom`, ...).
         callId:
           type: string
         name:

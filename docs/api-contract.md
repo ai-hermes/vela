@@ -617,15 +617,16 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
 | Pending kind | Accepted tenant input kinds |
 | --- | --- |
 | `tool_approval` | `approve` / `reject` |
-| `tool_recovery` | `approve` / `reject`. An approval uses `{}` and authorizes one retry with the saved effective arguments. The runtime rejects an `arguments` override with `400`. |
+| `tool_recovery` | `approve` / `reject`. An approval uses `{}` and authorizes one retry with the saved effective arguments. The control plane returns `400` for an `arguments` override during wait validation, before policy evaluation or delivery. |
 | `clarification` | `message` |
 | `budget` (proposed, non-normative) | `approve` / `reject` |
 
 Idempotency is receipt-first per `(request, idempotencyKey)`, before any wait
-state check. Every tenant input — targeted wait decisions and no-target
-messages — writes one durable row in `vela.request_input_receipts`, keyed by
-`(request_uuid, idempotency_key)` and linked to the wait when targeted. The
-same normalized `(target, kind, payload)` digest replays the original outcome
+state check. Tenant inputs that pass validation, including targeted wait
+decisions and no-target messages, use one durable row in
+`vela.request_input_receipts`, keyed by `(request_uuid, idempotency_key)` and
+linked to the wait when targeted. The same normalized `(target, kind, payload)`
+digest replays the original outcome
 forever (`202` with the same `inputId`/`waitId`/`createdSubmissionId`, or the
 original rejection HTTP status and error message), even after the wait is
 voided, cleared, reopened by another key, or the request is terminal; a

@@ -232,9 +232,8 @@ func (s *Store) CreatePolicyDecision(ctx context.Context, params domain.PolicyDe
 		if waitRow.State != "open" {
 			return domain.PolicyDecisionPending{}, domain.ErrInputAlreadyResolved
 		}
-		if !domain.InputKindMatchesWait(waitRow.Kind, params.Action.Kind) {
-			return domain.PolicyDecisionPending{}, fmt.Errorf("%w: input kind %s does not match pending kind %s",
-				domain.ErrInputKindMismatch, params.Action.Kind, waitRow.Kind)
+		if err := domain.ValidateWaitInput(waitRow.Kind, params.Action.Kind, params.Action.Payload); err != nil {
+			return domain.PolicyDecisionPending{}, err
 		}
 		targetWaitID = waitRow.ID
 	} else {

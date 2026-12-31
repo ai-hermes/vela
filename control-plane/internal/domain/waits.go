@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -201,6 +202,8 @@ var (
 	ErrWaitTargetNotFound = errors.New("pending input not found")
 	// ErrInputKindMismatch means the input kind cannot resolve the wait kind.
 	ErrInputKindMismatch = errors.New("input kind does not match pending kind")
+	// ErrInputArgumentsOverride means a recovery approval attempted to change saved arguments.
+	ErrInputArgumentsOverride = errors.New("tool_recovery approval does not accept arguments")
 	// ErrInputRequestNotAdmitted means a no-target message cannot be sent to a
 	// request that has not been admitted to an Actor yet.
 	ErrInputRequestNotAdmitted = errors.New("request has not been submitted to an actor")
@@ -220,6 +223,28 @@ func InputKindMatchesWait(waitKind, inputKind string) bool {
 	default:
 		return false
 	}
+}
+
+// ValidateWaitInput applies target-specific rules to an otherwise valid tenant input.
+func ValidateWaitInput(waitKind, inputKind string, payload json.RawMessage) error {
+	if !InputKindMatchesWait(waitKind, inputKind) {
+		return fmt.Errorf("%w: input kind %s does not match pending kind %s", ErrInputKindMismatch, inputKind, waitKind)
+	}
+	recoveryApproval := waitKind == "tool_recovery" && inputKind == "approve"
+	if recoveryApproval && InputPayloadOverridesArguments(payload) {
+		return ErrInputArgumentsOverride
+	}
+	return nil
+}
+
+// InputPayloadOverridesArguments reports whether the payload includes an arguments override.
+func InputPayloadOverridesArguments(payload json.RawMessage) bool {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &object); err != nil {
+		return false
+	}
+	_, present := object["arguments"]
+	return present
 }
 
 // TenantInputParams resolves one open submission_input wait from a tenant
