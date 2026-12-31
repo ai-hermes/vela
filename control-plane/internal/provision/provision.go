@@ -19,6 +19,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/toolsnapshot"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -1208,7 +1209,7 @@ func (p *Provisioner) suspendActiveBinding(
 	// stale and never blocks suspension (request-harvest.md §3.1).
 	if snapshots, ok := bindings.(suspendSnapshotStore); ok {
 		snapshotCtx, cancelSnapshots := context.WithTimeout(ctx, prepareTimeout)
-		p.captureSuspendSnapshots(snapshotCtx, snapshots, binding.ID, client, func(ctx context.Context) error {
+		p.captureSuspendSnapshots(store.WithSuspendSnapshotLease(snapshotCtx, l), snapshots, binding.ID, client, func(ctx context.Context) error {
 			return bindings.CheckAggregateLease(ctx, l)
 		})
 		cancelSnapshots()
@@ -1287,7 +1288,7 @@ func (p *Provisioner) captureSuspendSnapshots(ctx context.Context, snapshots sus
 	}
 	ctx = actor.WithLeaseCheck(ctx, check)
 	if err := client.Ready(ctx); err != nil {
-		if check(ctx) != nil {
+		if check(staleContext()) != nil {
 			return
 		}
 		p.logger().Warn("suspend tool snapshot readiness check failed",
@@ -1308,7 +1309,7 @@ func (p *Provisioner) captureSuspendSnapshots(ctx context.Context, snapshots sus
 		}
 		captured, err := toolsnapshot.Capture(ctx, guardedSuspendSnapshot{client, check}, *request.ActorSubmissionID,
 			p.toolSnapshotMaxRecords(), p.toolSnapshotMaxBytes())
-		if check(ctx) != nil {
+		if errors.Is(err, domain.ErrAggregateStateChanged) {
 			return
 		}
 		if err != nil {
