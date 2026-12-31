@@ -14,6 +14,8 @@
 契约、manifest 与 `VELA_CONFIG_DIR`，并以独立前置 PR 在请求上固定 revision、由控制面发送
 `config`。本文 §4.1 继续记录当前已实现范围，该链接不修改 v1/v2 冻结协议。
 
+工具策略的 runtime 执行与 `tool.call` Policy Hook 设计见 [`tool-policy.md`](tool-policy.md)。
+
 ## 1. 数据模型（迁移 018）
 
 ### 1.1 `vela.agent_config_revisions`
