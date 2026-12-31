@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -137,6 +137,19 @@ test("requires an exact version and digest path and verifies the content digest"
   assert.deepEqual(await mount.load(directory), { ok: false, reason: "pricing table is not a regular file" });
 });
 
+test("follows a symlink to a regular pricing snapshot", async (t) => {
+  const mount = await fixture(t);
+  const target = await mount.write(example, exampleRef);
+  const ref = { ...exampleRef, version: "file-link" };
+  const path = mount.path(ref);
+  await mkdir(dirname(path), { recursive: true });
+  await symlink(mount.path(target), path);
+
+  const result = await mount.load(ref);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(result.bytes, Buffer.from(example));
+});
+
 test("validates required wire fields before resolving a path", async (t) => {
   assert.equal(validatePricingRef(exampleRef), true);
   assert.equal(validatePricingRef({ ...exampleRef, version: "a".repeat(64) }), true);
@@ -147,5 +160,34 @@ test("validates required wire fields before resolving a path", async (t) => {
     { ...exampleRef, digest: "sha256:" + "A".repeat(64) }, { ...exampleRef, digest: exampleRef.digest + "\n" }]) {
     assert.equal(validatePricingRef(ref), false);
     assert.deepEqual(await mount.load(ref), { ok: false, reason: "invalid pricing reference" });
+  }
+});
+
+test("verifies the shared Python and TypeScript pricing vectors", async (t) => {
+  const vectors = JSON.parse(await readFile(
+    new URL("../../tck/fixtures/run-budget-pricing/vectors.json", import.meta.url), "utf8",
+  )) as {
+    valid: { name: string; jcs: string; digest: string }[];
+    invalid: { name: string; bytes: string; encoding?: "base64"; reason: string }[];
+  };
+  const mount = await fixture(t);
+  for (const vector of vectors.valid) {
+    await t.test(`accepts ${vector.name}`, async () => {
+      const bytes = Buffer.from(vector.jcs);
+      assert.equal(refFor(bytes).digest, vector.digest);
+      const result = await mount.load(await mount.write(bytes, { version: "shared", digest: vector.digest }));
+      assert.ok(result.ok, JSON.stringify(result));
+      assert.deepEqual(result.bytes, bytes);
+    });
+  }
+  for (const vector of vectors.invalid) {
+    await t.test(`rejects ${vector.name}`, async () => {
+      const bytes = Buffer.from(vector.bytes, vector.encoding ?? "utf8");
+      const result = await mount.load(await mount.write(bytes));
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.ok(result.reason.toLowerCase().includes(vector.reason.toLowerCase()), result.reason);
+      }
+    });
   }
 });

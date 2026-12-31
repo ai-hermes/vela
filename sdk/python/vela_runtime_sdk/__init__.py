@@ -5,6 +5,7 @@ The package is standard-library only. It exposes:
 - :mod:`vela_runtime_sdk.protocol` — neutral wire shapes, bounds and validation helpers.
 - :mod:`vela_runtime_sdk.adapter` — the pluggable ``HarnessAdapter`` seam.
 - :mod:`vela_runtime_sdk.envelope` — the HTTP/SSE protocol envelope.
+- :mod:`vela_runtime_sdk.pricing` — run-budget pricing snapshot verification.
 - :mod:`vela_runtime_sdk.store` — thread-safe in-memory and file-backed state stores.
 - :mod:`vela_runtime_sdk.reference` — a small deterministic reference adapter.
 """
@@ -25,6 +26,7 @@ from .errors import (
     HttpError,
     map_adapter_error,
 )
+from .pricing import load_pricing_snapshot, lookup_price, validate_pricing_ref
 from .protocol import (
     DEFAULT_AGGREGATE_ID,
     PROTOCOL_VERSION,
@@ -82,7 +84,10 @@ __all__ = [
     "ToolCallPage",
     "ToolCallRecord",
     "build_capabilities",
+    "load_pricing_snapshot",
+    "lookup_price",
     "map_adapter_error",
+    "validate_pricing_ref",
 ]
 
 __version__ = "0.1.0"
