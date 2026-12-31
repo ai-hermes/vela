@@ -20,7 +20,7 @@ import (
 )
 
 func TestControlPlaneDatabaseRoles(t *testing.T) {
-	for _, priorVersion := range []int{0, 38, 39, 40, 42} {
+	for _, priorVersion := range []int{0, 38, 39, 40, 42, 43} {
 		scenario := "fresh"
 		if priorVersion != 0 {
 			scenario = fmt.Sprintf("upgrade_from_%03d", priorVersion)
@@ -69,7 +69,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				exec(admin, `CREATE ROLE vela_control_runtime NOLOGIN;
 					GRANT vela_control_runtime TO vela_control_app WITH INHERIT TRUE, SET FALSE`)
 			}
-			if priorVersion == 42 {
+			if priorVersion >= 42 {
 				grantRuntime()
 			}
 			if priorVersion != 0 {
@@ -83,8 +83,14 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 					exec(migrationConn, "INSERT INTO vela.schema_migrations(version) VALUES ($1)", i+1)
 				}
 			}
-			if priorVersion != 42 {
+			if priorVersion < 42 {
 				grantRuntime()
+			}
+			if priorVersion == 43 {
+				exec(migrationConn, "INSERT INTO vela.tenants (id) VALUES ('pre-044')")
+				exec(migrationConn, `INSERT INTO vela.config_bundles
+					(tenant_id, config_digest, schema_version, content_key, status, layer_diff_id)
+					VALUES ('pre-044', 'config', 1, 'pre-044', 'ready', 'diff')`)
 			}
 			migrationStore, err := store.Open(ctx, migrationURL)
 			check(err)
@@ -105,11 +111,30 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			check(err)
 			defer runtimeConn.Close(context.Background())
 			assertRuntimeDatabaseGrants(t, ctx, runtimeConn)
+			if priorVersion == 43 {
+				var status, diffID string
+				check(runtimeConn.QueryRow(ctx, `SELECT status, layer_diff_id FROM vela.config_bundles
+					WHERE tenant_id = 'pre-044' AND content_key = 'pre-044'`).Scan(&status, &diffID))
+				if status != "ready" || diffID != "diff" {
+					t.Fatalf("pre-044 bundle after upgrade: status=%q diffID=%q", status, diffID)
+				}
+			}
 			bootstrap := testBootstrap()[0]
 			exec(runtimeConn, "INSERT INTO vela.tenants (id) VALUES ($1)", bootstrap.TenantID)
 			testConfigBundleTransitions(t, ctx, runtimeStore, runtimeURL, migrationConn, bootstrap.TenantID)
 			agent, err := runtimeStore.RegisterAgent(ctx, bootstrap.TenantID, bootstrap.Registration, bootstrap.Binding)
 			check(err)
+			const actorUID = "roles-assignment-uid"
+			insertDedicatedBinding(t, ctx, runtimeConn, agent.Agent.ID, "roles-assignment", actorUID, "active")
+			key := store.AssignmentKey{ActorUID: actorUID}
+			check(runtimeConn.QueryRow(ctx, "SELECT id FROM vela.actor_bindings WHERE actor_uid = $1", actorUID).Scan(&key.BindingID))
+			_, err = runtimeStore.EnsureActorConfigAssignment(ctx, key)
+			check(err)
+			claimed, err := runtimeStore.ClaimActorConfigAssignment(ctx, key, "role-test", time.Minute)
+			check(err)
+			if claimed.LeaseOwner == nil || *claimed.LeaseOwner != "role-test" {
+				t.Fatalf("assignment lease owner = %v, want role-test", claimed.LeaseOwner)
+			}
 			seed, err := runtimeStore.CurrentPricing(ctx)
 			check(err)
 			revision, err := runtimeStore.CreateConfigRevision(ctx, bootstrap.TenantID, agent.Agent.ID, "token-only",
@@ -187,6 +212,8 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"UPDATE vela.config_bundles SET composite_manifest_digest = NULL",
 				"DELETE FROM vela.config_bundles",
 				"TRUNCATE vela.config_bundles",
+				"DELETE FROM vela.actor_config_assignments",
+				"TRUNCATE vela.actor_config_assignments",
 				"UPDATE vela.runtime_privilege_probe SET id = DEFAULT",
 				"DELETE FROM vela.runtime_privilege_probe",
 				"TRUNCATE vela.runtime_privilege_probe",
