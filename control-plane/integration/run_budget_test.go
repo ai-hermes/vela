@@ -13,9 +13,11 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestRunBudgetAdmissionAndReplay(t *testing.T) {
@@ -132,40 +134,58 @@ func (r *budgetDispatchRuntime) Submit(ctx context.Context, id, prompt, aggregat
 }
 
 func TestRunBudgetDispatchGate(t *testing.T) {
+	const maxAttempts = 2
 	for _, test := range []struct {
-		name, mode, capability, wantStatus string
-		unavailableOnce                    bool
+		name, mode, capability             string
+		unavailableOnce, capped, dedicated bool
 	}{
-		{"missing capability", "fail", "", "failed", false},
-		{"fail alone cannot serve pending", "pending", `"fail"`, "failed", false},
-		{"probe retry before confirmed unsupported", "fail", `false`, "failed", true},
-		{"supported before budget admission is wired", "pending", `"fail+pending"`, "queued", false},
-		{"unbudgeted request", "", "", "admitted", false},
+		{name: "missing capability", mode: "fail"},
+		{name: "fail alone cannot serve pending", mode: "pending", capability: `"fail"`},
+		{name: "probe retry before confirmed unsupported", mode: "fail", capability: `false`, unavailableOnce: true},
+		{name: "shared matching capability reaches limit", mode: "pending", capability: `"fail+pending"`, capped: true},
+		{name: "dedicated matching capability reaches limit", mode: "pending", capability: `"fail+pending"`, capped: true, dedicated: true},
+		{name: "unbudgeted request"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx, db, conn := setupNotifyTest(t)
-			server := newConfigRevisionServer(t, ctx, db, nil, nil)
-			agentID := register(t, server.URL, "integration", "budget-gate").Agent.ID
+			var ctx context.Context
+			var db *store.Store
+			var resumer worker.DedicatedResumer
+			var baseURL string
+			policy := "shared"
+			if test.dedicated {
+				env := newPhase2Env(t, 0)
+				ctx, db, baseURL, resumer = env.ctx, env.db, env.server.URL, env.provisioner
+				policy = "dedicated"
+			} else {
+				ctx, db, _ = setupNotifyTest(t)
+				baseURL = newConfigRevisionServer(t, ctx, db, nil, nil).URL
+			}
+			agentID := registerAgentWithPolicy(t, baseURL, "integration", "budget-gate", policy).Agent.ID
 			revisions := revisionPath("integration", agentID)
 			if test.mode != "" {
-				createRevision(t, server.URL, agentID, map[string]any{
+				createRevision(t, baseURL, agentID, map[string]any{
 					"revisionId": "budget",
 					"config": map[string]any{"runBudget": map[string]any{
 						"maxTokens": 1000, "onExhausted": test.mode,
 					}},
 				}, 201)
 				// Simulate an active revision without enabling production activation.
+				conn, err := pgx.Connect(ctx, testDatabaseURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close(ctx)
 				if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET status='active', activated_at=now()
 WHERE agent_id=$1 AND revision_id='budget'`, agentID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			first := postRequest(t, server.URL+"/v1/agents/"+agentID.String()+"/requests", "budget-gate", "hello")
+			first := postRequest(t, baseURL+"/v1/agents/"+agentID.String()+"/requests", "budget-gate", "hello")
 			if !first.Created || first.Request.Status != "queued" {
 				t.Fatalf("submission did not queue: %+v", first)
 			}
 			if test.mode != "" {
-				call(t, server.URL, "POST", revisions+"/budget/archive", adminToken, nil, 200, nil)
+				call(t, baseURL, "POST", revisions+"/budget/archive", adminToken, nil, 200, nil)
 			}
 
 			queue, err := stream.Open(ctx, testRedisAddr, "", 0, "test:budget:requests", "test-budget", "dispatcher")
@@ -181,9 +201,14 @@ WHERE agent_id=$1 AND revision_id='budget'`, agentID); err != nil {
 			}
 			runtime := &budgetDispatchRuntime{capability: json.RawMessage(test.capability), unavailableOnce: test.unavailableOnce}
 			dispatcher := &worker.Dispatcher{
-				Store: db, Stream: queue, Resolver: fixedResolver{runtime},
+				Store: db, Stream: queue, Resolver: fixedResolver{runtime}, Resumer: resumer,
 				MinIdle: 20 * time.Millisecond, RetryBase: 20 * time.Millisecond,
-				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), MaxAttempts: maxAttempts,
+			}
+			var elapsed atomic.Int64
+			if test.capped {
+				start := time.Now()
+				dispatcher.Now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
 			}
 			runCtx, cancel := context.WithCancel(ctx)
 			done := make(chan error, 1)
@@ -194,18 +219,31 @@ WHERE agent_id=$1 AND revision_id='budget'`, agentID); err != nil {
 					t.Error(err)
 				}
 			}()
+			if test.capped {
+				eventually(t, 5*time.Second, func() bool {
+					req, err := db.GetRequestByID(ctx, id)
+					return err == nil && req.Status == "queued" && req.DispatchAttempts == 1 && req.DispatchNextAttemptAt != nil
+				})
+				elapsed.Store(int64(time.Second))
+			}
+			wantStatus := "failed"
+			if test.mode == "" {
+				wantStatus = "admitted"
+			}
 			eventually(t, 5*time.Second, func() bool {
 				req, err := db.GetRequestByID(ctx, id)
-				return err == nil && req.Status == test.wantStatus &&
-					(test.wantStatus != "queued" || req.DispatchNextAttemptAt != nil)
+				return err == nil && req.Status == wantStatus
 			})
 			current, err := db.GetRequestByID(ctx, id)
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantAttempts := 0
+			wantAttempts, wantProbes := 0, int32(1)
 			if test.unavailableOnce {
-				wantAttempts = 1
+				wantAttempts, wantProbes = 1, 2
+			}
+			if test.capped {
+				wantAttempts, wantProbes = maxAttempts, maxAttempts
 			}
 			if current.DispatchAttempts != wantAttempts {
 				t.Fatalf("dispatch attempts = %d, want %d", current.DispatchAttempts, wantAttempts)
@@ -216,12 +254,20 @@ WHERE agent_id=$1 AND revision_id='budget'`, agentID); err != nil {
 				}
 				return
 			}
-			if runtime.submissions.Load() != 0 || current.ActorSubmissionID != nil || runtime.probes.Load() < int32(wantAttempts+1) {
+			if runtime.submissions.Load() != 0 || current.ActorSubmissionID != nil || runtime.probes.Load() != wantProbes {
 				t.Fatalf("budgeted dispatch submitted %d times, probed %d times, request=%+v",
 					runtime.submissions.Load(), runtime.probes.Load(), current)
 			}
-			if test.wantStatus != "failed" {
-				return
+			if test.capped {
+				if current.DispatchNextAttemptAt != nil {
+					t.Fatal("exhausted budgeted request still has a scheduled attempt")
+				}
+				redisClient := redis.NewClient(&redis.Options{Addr: testRedisAddr})
+				defer redisClient.Close()
+				eventually(t, time.Second, func() bool {
+					pending, err := redisClient.XPending(ctx, "test:budget:requests", "test-budget").Result()
+					return err == nil && pending.Count == 0
+				})
 			}
 			var out struct {
 				Request struct {
@@ -229,11 +275,11 @@ WHERE agent_id=$1 AND revision_id='budget'`, agentID); err != nil {
 					Failure map[string]string
 				}
 			}
-			call(t, server.URL, "GET", "/v1/requests/"+id.String(), testAPIToken, nil, 200, &out)
+			call(t, baseURL, "GET", "/v1/requests/"+id.String(), testAPIToken, nil, 200, &out)
 			if out.Request.Status != "failed" || out.Request.Failure["kind"] != "actor_failed" || out.Request.Failure["reason"] != "budget_unsupported" {
 				t.Fatalf("tenant request = %+v", out.Request)
 			}
-			response, lines := openEventsStream(t, ctx, server.URL, id)
+			response, lines := openEventsStream(t, ctx, baseURL, id)
 			defer response.Body.Close()
 			awaitSSEContains(t, lines, `"failure":{"kind":"actor_failed","reason":"budget_unsupported"}`, time.Second)
 		})
