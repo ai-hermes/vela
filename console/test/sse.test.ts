@@ -130,6 +130,30 @@ test('streamRequestEvents sends cookie credentials, stops at terminal status, an
   assert.deepEqual(seen, ['queued', 'completed']);
 });
 
+test('streamRequestEvents preserves budget data and wait rejections in request snapshots', async () => {
+  const queued = makeRequest();
+  const waiting = makeRequest({
+    status: 'admitted',
+    runBudget: { limit: { maxTokens: 500 }, charged: { tokens: 480, costNanoUsd: 1 }, costCoverageIncomplete: true },
+    pendingInputs: [{ id: 'budget-1', kind: 'budget', lastRejection: 'limit rejected' }],
+  });
+  const exhausted = makeRequest({
+    status: 'failed',
+    runBudget: waiting.runBudget,
+    failure: { kind: 'unanswered', reason: 'budget_exhausted' },
+  });
+  const snapshots = [queued, waiting, exhausted];
+  const seen: Request[] = [];
+  await streamRequestEvents({
+    requestId: 'req-1',
+    fetchImpl: async () => new Response(
+      snapshots.map((request) => `event: request\ndata: ${JSON.stringify(request)}\n\n`).join(''),
+    ),
+    onEvent: (request) => seen.push(request),
+  });
+  assert.deepEqual(seen, snapshots);
+});
+
 test('streamRequestEvents throws ApiError on non-2xx responses', async () => {
   const fakeFetch: typeof fetch = async () =>
     new Response(JSON.stringify({ error: 'unauthorized' }), {
