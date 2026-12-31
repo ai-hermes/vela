@@ -63,8 +63,13 @@ from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import RunCancelled, RunShutdown, build_agent_graph
 from .artifacts import ArtifactPublisher
 from .submission_config import load_config_snapshot
-from .tool_context import has_tool_runtime_identity
-from .tools import PUBLISH_ARTIFACT_TOOL_NAME, ToolExecutionResult, cap_tool_output
+from .tool_context import has_tool_runtime_identity, make_tool_context
+from .tools import (
+    PUBLISH_ARTIFACT_TOOL_NAME,
+    ToolExecutionResult,
+    cap_tool_output,
+    tool_recovery_policy,
+)
 
 logger = logging.getLogger("vela_langgraph_adapter")
 
@@ -96,6 +101,7 @@ def _safe_error_detail(error: BaseException) -> str:
 _SUBMISSIONS_NS = "submissions"
 _REQUESTS_NS = "requests"
 _TOOLS_NS = "tools"
+_TOOL_EXECUTIONS_NS = "tool_executions"
 _META_NS = "meta"
 _NEXT_ID_KEY = "nextSubmissionId"
 _PRICING_UNAVAILABLE = "budget pricing snapshot unavailable"
@@ -108,6 +114,10 @@ class CheckpointPhase(str, Enum):
     RESUMING = "resuming"
     CLOSED = "closed"
     DONE = "done"
+
+
+class ToolExecutionInterrupted(Exception):
+    code = "interrupted"
 
 
 def _now_iso() -> str:
@@ -981,8 +991,47 @@ class LangGraphAdapter(HarnessAdapter):
         name: str,
         arguments: dict[str, Any],
         started_at: int,
-    ) -> None:
-        with self._lock:
+        fingerprint: str,
+        tool_identity: tuple[str | None, str | None],
+    ) -> dict[str, Any]:
+        """Commit a new start or read the result of the same graph invocation."""
+        with self._lock, self._store._lock:
+            key = str(run.submission_id)
+            executions = self._store.get(_TOOL_EXECUTIONS_NS, key) or {}
+            previous = next((entry for entry in executions.values() if entry.get("fingerprint") == fingerprint), None)
+            if previous is not None:
+                if previous["result"] is None:
+                    raise ToolExecutionInterrupted("interrupted: execution started without a committed result")
+                if previous["result"] not in (self._store.get(_TOOLS_NS, key) or []):
+                    self._retain_tool_result_locked(run, previous["result"], deduplicate=False)
+                return previous
+
+            call_identity, suffix = call_id, 2
+            while call_identity in executions:
+                call_identity = f"{call_id}#{suffix}"
+                suffix += 1
+            tenant_id, agent_id = tool_identity
+            invocation = make_tool_context(
+                tenant_id=tenant_id, agent_id=agent_id, aggregate_id=run.aggregate_id,
+                request_id=run.request_id, call_id=call_identity,
+            )
+            execution = {
+                "requestId": run.request_id,
+                "callId": call_id,
+                "callIdentity": call_identity,
+                "fingerprint": fingerprint,
+                "name": name,
+                "idempotencyKey": invocation.idempotency_key if invocation is not None else None,
+                "arguments": arguments,
+                "recoveryPolicy": tool_recovery_policy(name),
+                "recoveryAttempts": 0,
+                "automaticReruns": 0,
+                "status": "started",
+                "startedAt": started_at,
+                "result": None,
+            }
+            executions[call_identity] = execution
+            self._store.put(_TOOL_EXECUTIONS_NS, key, executions)
             run.tools[call_id] = {
                 "callId": call_id,
                 "name": name,
@@ -993,15 +1042,18 @@ class LangGraphAdapter(HarnessAdapter):
                 "startedAt": started_at,
             }
             self._bump_run_locked(run)
+            return execution
 
     def _publish_artifact(
         self,
         run: _Run,
         call_id: str,
         arguments: dict[str, Any],
+        *,
+        legacy: bool = True,
     ):
         with self._lock:
-            records = self._store.get(_TOOLS_NS, str(run.submission_id))
+            records = self._store.get(_TOOLS_NS, str(run.submission_id)) if legacy else None
             if isinstance(records, list):
                 prior = next(
                     (
@@ -1048,14 +1100,21 @@ class LangGraphAdapter(HarnessAdapter):
             for descriptor in descriptors:
                 call_id = descriptor["callId"]
                 kind = descriptor["kind"]
+                fingerprint = descriptor["fingerprint"]
                 existing = None
                 for candidate in pending:
                     if (
                         isinstance(candidate, dict)
-                        and candidate.get("callId") == call_id
-                        and candidate.get("kind") == kind
+                        and (
+                            candidate.get("fingerprint") == fingerprint
+                            or (descriptor["legacy"] and "fingerprint" not in candidate
+                                and candidate.get("callId") == call_id and candidate.get("kind") == kind)
+                        )
                     ):
                         existing = candidate
+                        if "fingerprint" not in existing:
+                            existing["fingerprint"] = fingerprint
+                            changed = True
                         break
                 if existing is None:
                     pending_id = f"pi_{call_id}"
@@ -1071,6 +1130,7 @@ class LangGraphAdapter(HarnessAdapter):
                         "id": pending_id,
                         "kind": kind,
                         "callId": call_id,
+                        "fingerprint": fingerprint,
                         "name": descriptor["name"],
                         "arguments": descriptor["arguments"],
                         "summary": bound_pending_summary(descriptor.get("summary")),
@@ -1093,7 +1153,7 @@ class LangGraphAdapter(HarnessAdapter):
                 self._save_checkpoint_locked(run.submission_id, checkpoint)
             self._bump_run_locked(run)
 
-    def _decision_for_call(self, submission_id: int, call_id: str) -> dict[str, Any] | None:
+    def _decision_for_call(self, submission_id: int, fingerprint: str) -> dict[str, Any] | None:
         with self._lock:
             checkpoint = self._load_checkpoint_locked(submission_id)
             if not checkpoint:
@@ -1104,7 +1164,7 @@ class LangGraphAdapter(HarnessAdapter):
             for entry in pending:
                 if (
                     isinstance(entry, dict)
-                    and entry.get("callId") == call_id
+                    and entry.get("fingerprint") == fingerprint
                     and isinstance(entry.get("decision"), dict)
                 ):
                     return dict(entry["decision"])
@@ -1127,6 +1187,8 @@ class LangGraphAdapter(HarnessAdapter):
         truncated: bool = False,
         original_bytes: int | None = None,
         deduplicate: bool = False,
+        model_content: str | None = None,
+        call_identity: str | None = None,
     ) -> None:
         ended_at = self._now_ms()
         duration = max(0, ended_at - started_at)
@@ -1154,29 +1216,22 @@ class LangGraphAdapter(HarnessAdapter):
             originalBytes=final_original,
             adapter={
                 "harness": self._harness_label,
-                "ref": f"submission:{run.submission_id}/call:{call_id}",
+                "ref": f"submission:{run.submission_id}/call:{call_identity or call_id}",
             },
         )
-        bounded = bound_tool_record(record)
-        with self._lock:
-            records = self._store.get(_TOOLS_NS, str(run.submission_id))
-            if not isinstance(records, list):
-                records = []
-            if deduplicate:
-                existing = next(
-                    (
-                        record
-                        for record in records
-                        if isinstance(record, dict)
-                        and record.get("callId") == call_id
-                        and record.get("name") == name
-                    ),
-                    None,
+        bounded = bound_tool_record(record).to_dict()
+        with self._lock, self._store._lock:
+            if model_content is not None:
+                key = str(run.submission_id)
+                executions = self._store.get(_TOOL_EXECUTIONS_NS, key)
+                executions[call_identity].update(
+                    status=status,
+                    result=bounded,
+                    modelContent=model_content,
                 )
-                if existing is not None:
-                    return
-            records.append(bounded.to_dict())
-            self._store.put(_TOOLS_NS, str(run.submission_id), records)
+                self._store.put(_TOOL_EXECUTIONS_NS, key, executions)
+            if not self._retain_tool_result_locked(run, bounded, deduplicate=deduplicate):
+                return
             run.tools[call_id] = {
                 "callId": call_id,
                 "name": name,
@@ -1188,6 +1243,24 @@ class LangGraphAdapter(HarnessAdapter):
                 "elapsedMs": duration,
             }
             self._bump_run_locked(run)
+
+    def _retain_tool_result_locked(
+        self, run: _Run, result: dict[str, Any], *, deduplicate: bool
+    ) -> bool:
+        key = str(run.submission_id)
+        records = self._store.get(_TOOLS_NS, key)
+        if not isinstance(records, list):
+            records = []
+        if deduplicate and any(
+            isinstance(record, dict)
+            and record.get("callId") == result["callId"]
+            and record.get("name") == result["name"]
+            for record in records
+        ):
+            return False
+        records.append(result)
+        self._store.put(_TOOLS_NS, key, records)
+        return True
 
     # ------------------------------------------------------------------
     # Worker lifecycle
@@ -1234,7 +1307,7 @@ class LangGraphAdapter(HarnessAdapter):
                 and isinstance(entry.get("callId"), str)
                 and isinstance(entry.get("decision"), dict)
             ):
-                decisions[entry["callId"]] = entry["decision"]
+                decisions[entry.get("fingerprint", entry["callId"])] = entry["decision"]
         return decisions
 
     def _settle_interrupt_locked(
@@ -1300,7 +1373,7 @@ class LangGraphAdapter(HarnessAdapter):
             if resume:
                 with self._lock:
                     decisions = self._resume_decisions_locked(run.submission_id)
-                result = graph.invoke(Command(resume=decisions), config)
+                result = graph.invoke(Command(resume=decisions), config, durability="sync")
             else:
                 result = graph.invoke(
                     {
@@ -1309,6 +1382,7 @@ class LangGraphAdapter(HarnessAdapter):
                         "usage": [],
                     },
                     config,
+                    durability="sync",
                 )
             with self._lock:
                 record = self._load_submission_locked(run.submission_id)

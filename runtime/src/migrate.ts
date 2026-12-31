@@ -4,12 +4,15 @@ import { databaseConfig, schemaName } from "./config.js";
 
 // Vela 002 shares durable_schema with the vendored pi-durable-pg migrations. Check for version collisions when upgrading that package.
 const TOOL_EXECUTIONS_MIGRATION = 2;
+const TOOL_CALL_IDENTITY_MIGRATION = 3;
 
 export async function assertRuntimeMigrations(driver: PgDriver, schema: PgSchema): Promise<void> {
-  const { rows } = await driver.reader.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`,
-    [TOOL_EXECUTIONS_MIGRATION]);
-  if (rows.length === 0) {
-    const version = String(TOOL_EXECUTIONS_MIGRATION).padStart(3, "0");
+  const required = [TOOL_EXECUTIONS_MIGRATION, TOOL_CALL_IDENTITY_MIGRATION];
+  const { rows } = await driver.reader.query<{ version: number }>(
+    `SELECT version FROM ${schema.tables.durableSchema} WHERE version = ANY($1::integer[])`, [required]);
+  const missing = required.find((version) => !rows.some((row) => row.version === version));
+  if (missing !== undefined) {
+    const version = String(missing).padStart(3, "0");
     throw new Error(`Runtime schema ${schema.schemaName} is missing migration ${version}. Run npm run migrate with the new runtime version.`);
   }
 }
@@ -41,6 +44,17 @@ export async function applyRuntimeMigrations(driver: PgDriver, schemaName: strin
       CHECK ((settled_at IS NULL) = (outcome IS NULL))
     )`);
     await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_EXECUTIONS_MIGRATION]);
+  });
+
+  // 003: Submission-scoped identity for newly started tool invocations.
+  await driver.writeTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", schema.migrationLockKey);
+    const existing = await tx.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`, [TOOL_CALL_IDENTITY_MIGRATION]);
+    if (existing.rows.length !== 0) return;
+    await tx.query(`ALTER TABLE ${toolExecutionsTable(schema)} ADD COLUMN submission_id BIGINT,
+      ADD COLUMN call_identity TEXT,
+      ADD UNIQUE (harness_id, submission_id, call_identity)`);
+    await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_CALL_IDENTITY_MIGRATION]);
   });
 }
 

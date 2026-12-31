@@ -11,7 +11,7 @@ export interface ToolRuntimeIdentity {
   readonly agentId?: string;
 }
 
-interface ToolInvocation extends ToolRuntimeIdentity {
+export interface ToolInvocation extends ToolRuntimeIdentity {
   readonly aggregateId?: string;
   readonly requestId?: string;
   readonly callId?: string;
@@ -40,12 +40,9 @@ export function warnMissingToolRuntimeIdentity(env: NodeJS.ProcessEnv = process.
   }
 }
 
-export function withToolContext<T>(
-  scope: ToolInvocation,
-  execute: () => T,
-): T {
+export function deriveToolContext(scope: ToolInvocation): ToolContext | undefined {
   const { tenantId, agentId, aggregateId, requestId, callId } = scope;
-  const invocation = hasToolRuntimeIdentity(scope) && requestId && callId
+  return hasToolRuntimeIdentity(scope) && requestId && callId
     ? {
         callId,
         idempotencyKey: createHash("sha256")
@@ -53,5 +50,12 @@ export function withToolContext<T>(
           .digest("hex"),
       }
     : undefined;
+}
+
+export function withToolContext<T>(scope: ToolInvocation, execute: () => T): T {
+  return withStoredToolContext(deriveToolContext(scope), execute);
+}
+
+export function withStoredToolContext<T>(invocation: ToolContext | undefined, execute: () => T): T {
   return toolContext.run(invocation, execute);
 }
