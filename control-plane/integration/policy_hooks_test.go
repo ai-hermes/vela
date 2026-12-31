@@ -1163,6 +1163,56 @@ func TestPolicyPendingAllowDenyTimeoutCallbackAuthStableInputIDAndWaiting(t *tes
 	}
 }
 
+func TestPolicyDecisionCallbackConflictsAfterPayloadCleared(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	stub := newPolicyHookStub(t)
+	stub.configure(http.StatusOK, "pending", "awaiting_review", "", 0)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runtime := &inputTestRuntime{}
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	server := newPolicyInputTestServer(t, db, runtime, logger, stub.server.Client(), ring, nil)
+	deliverer := newPolicyDeliverer(db, runtime, logger)
+
+	const secret = "REPEAT_CALLBACK_HOOK_SECRET"
+	status, raw := createPolicyHookHTTP(t, server.URL, map[string]any{
+		"url": stub.server.URL, "timeoutMs": 1000, "secret": secret,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create hook status=%d raw=%s", status, raw)
+	}
+
+	request, _ := createWaitRequest(t, ctx, db, conn, "policy-repeat-callback", 720, "pi_repeat", "tool_approval",
+		`{"id":"pi_repeat","kind":"tool_approval"}`)
+	status, raw = doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+		"idempotencyKey": "repeat-callback-key", "target": "pi_repeat", "kind": "approve", "payload": map[string]any{},
+	}, nil)
+	if status != http.StatusAccepted {
+		t.Fatalf("pending input status=%d raw=%s", status, raw)
+	}
+	decisionID := decodeInputResponse(t, raw).PolicyDecisionID
+	if decisionID == "" {
+		t.Fatalf("pending input did not return a policy decision id: %s", raw)
+	}
+
+	status, raw = signedCallbackHTTP(t, server.URL, decisionID, secret, map[string]any{"decision": "allow"})
+	if status != http.StatusOK {
+		t.Fatalf("allow callback status=%d raw=%s", status, raw)
+	}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatalf("deliver allowed input: %v", err)
+	}
+	wait := policyDecisionWait(t, ctx, conn, decisionID)
+	if wait.State != "accepted" || !wait.ClearedAt.Valid || len(wait.Resolution) != 0 {
+		t.Fatalf("policy wait after delivery: state=%s cleared=%v resolutionLen=%d", wait.State, wait.ClearedAt.Valid, len(wait.Resolution))
+	}
+
+	status, raw = signedCallbackHTTP(t, server.URL, decisionID, secret, map[string]any{"decision": "deny"})
+	const wantBody = `{"error":"policy decision already resolved"}`
+	if status != http.StatusConflict || string(bytes.TrimSpace(raw)) != wantBody {
+		t.Fatalf("deny callback after payload clear: got %d %s, want %d %s", status, raw, http.StatusConflict, wantBody)
+	}
+}
+
 func TestPolicyContinuationFailureRejectsInputWithoutCancellingRequest(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	stub := newPolicyHookStub(t)

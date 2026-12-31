@@ -431,15 +431,16 @@ func (s *Store) ResolvePolicyDecision(ctx context.Context, params domain.PolicyD
 		}
 		return domain.RequestWait{}, false, fmt.Errorf("lock policy decision wait: %w", err)
 	}
+	// Completed waits may have cleared their resolution payload.
+	if waitRow.State != "open" {
+		return domain.RequestWait{}, false, nil
+	}
 	payload, err := policyWaitPayloadFromRaw(waitRow.Resolution)
 	if err != nil {
 		return domain.RequestWait{}, false, err
 	}
 	if payload.Action.HookID == nil || *payload.Action.HookID != params.HookID {
 		return domain.RequestWait{}, false, pgx.ErrNoRows
-	}
-	if waitRow.State != "open" {
-		return domain.RequestWait{}, false, nil
 	}
 	payload.Decision = &domain.PolicyDecision{
 		Decision: params.Decision, Reason: params.Reason,
