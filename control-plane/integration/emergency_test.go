@@ -487,6 +487,34 @@ func TestEmergencyStopPreemptsEgressAndPreservesItsOwnLiveLease(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopScansAndPreemptsAllOrdinaryLeaseStates(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "emergency-ordinary-lease")
+	request, binding := dispatchClaimRequest(t, env, agent, "emergency-ordinary-lease")
+	if started, err := env.db.BeginEmergencyAwareDispatch(env.ctx, request, true); err != nil || !started {
+		t.Fatalf("record possible Submit: %t, %v", started, err)
+	}
+	if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", true, "drill", "test"); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"active", "suspended", "suspending", "provisioning", "deleting", "config_switching"} {
+		t.Run(state, func(t *testing.T) {
+			env.exec(t, `UPDATE vela.aggregate_bindings SET state = $2, lease_owner = 'ordinary',
+				lease_expires_at = clock_timestamp() + interval '1 minute', config_fence_epoch = 10,
+				switch_kind = CASE WHEN $2 = 'config_switching' THEN 'recover' END,
+				switch_phase = CASE WHEN $2 = 'config_switching' THEN 'recovering' END WHERE active_binding_id = $1`, binding.ID, state)
+			candidates, err := env.db.ListEmergencyStops(env.ctx, uuid.Nil, 0, 10)
+			if err != nil || len(candidates) != 1 {
+				t.Fatalf("scan live %s lease: %+v, %v", state, candidates, err)
+			}
+			claim, err := env.db.ClaimEmergencyStop(env.ctx, candidates[0], 0, time.Minute)
+			if err != nil || claim == nil || claim.Owner == "ordinary" || claim.FenceEpoch != 11 {
+				t.Fatalf("preempt %s lease: %+v, %v", state, claim, err)
+			}
+		})
+	}
+}
+
 func TestEmergencyStopSkipsUnpinnedProvisioning(t *testing.T) {
 	env := newPhase2Env(t, 0)
 	agent := env.registerDedicated(t, "emergency-unpinned")
@@ -555,10 +583,11 @@ func TestEmergencyStopReclaimsExpiredLeaseAfterClear(t *testing.T) {
 			if err != nil || second == nil || second.Owner == first.Owner || second.Generation != first.Generation || second.Binding != first.Binding {
 				t.Fatalf("claim after restart = %+v, first = %+v, err = %v", second, first, err)
 			}
-			staleGeneration, staleUID := *second, *second
+			staleGeneration, staleUID, staleEpoch := *second, *second, *second
 			staleGeneration.Generation--
 			staleUID.Binding.ActorUID = "stale"
-			for _, stale := range []domain.EmergencyStopClaim{*first, staleGeneration, staleUID} {
+			staleEpoch.FenceEpoch--
+			for _, stale := range []domain.EmergencyStopClaim{*first, staleGeneration, staleUID, staleEpoch} {
 				if completed, _, err := env.db.CompleteEmergencyStop(env.ctx, stale); err != nil || completed {
 					t.Fatalf("stale claim completed = %t, err = %v", completed, err)
 				}
