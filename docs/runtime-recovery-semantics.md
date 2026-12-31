@@ -26,17 +26,22 @@ run recovery with the configured state store. File survival depends on the under
 | Adapter and operation | Clean restart | Crash during the operation |
 | --- | --- | --- |
 | **Pi · LLM** | Committed transcript and answer survive. A parked run continues from its durable tasks. | A committed assistant turn is used as transcript state. An interrupted generation can issue a new model request when retry is available, or end `unanswered` when recovery is exhausted. A checkpointed deferred response can be polled again. Provider execution and billing can be uncertain. [P1](#p1-pi-run-and-tool-recovery) |
-| **Pi · tools** | Committed tool results stay in the transcript. Parked calls can continue on input. Retained history is bounded. | The harness records execution intent before the tool body. After intent, an unfinished call is retried only if both saved and current replay policy are `safe` and the restart limit permits it. Otherwise it settles with a tool error, `code:"interrupted"` or `code:"restart_limit"`. The shipped coding tool factories, including `bash`, default to `unsafe`. Audit records are written after the tool returns or throws and can be upserted for the same task. They do not control replay or count executions. [P1](#p1-pi-run-and-tool-recovery) |
+| **Pi · tools** | Committed tool results stay in the transcript. Parked calls can continue on input. Retained history is bounded. | With durable pending enabled, the TCK's started-only `write` waits for `tool_recovery`. Approval runs the saved call once more. Rejection sends a tool error to the original result slot. A committed Vela outcome reaches that slot without another execution. [P1](#p1-pi-run-and-tool-recovery) |
 | **Pi · workspace and artifacts** | Existing workspace files remain on the same volume. An explicitly published artifact retains its PostgreSQL metadata and private copy if both stores survive. | Workspace writes are outside the harness checkpoint. A file may already be changed when the tool reports interruption. `publish_artifact` memoizes an ID before copying and uses a durable invocation record keyed by conversation, task and call. Replaying the same identity can reuse the published record or retry the copy at the same private path before metadata commits. [A1](#a1-workspace-and-artifacts) |
-| **Pi · external effects** | Effects that already happened remain in the external system. | The MCP bridge explicitly declares `replay:"unsafe"`. After execution intent, the harness does not re-invoke the interrupted unsafe call on recovery. The remote operation may have happened, partially happened or never been sent. That is at-most-once **automatic execution of that tool body after intent**, with an uncertain remote outcome. A fresh model-issued call can repeat the operation. [P1](#p1-pi-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
+| **Pi · external effects** | Effects that already happened remain in the external system. | The TCK observes workspace writes. For the MCP bridge's policy and separate downstream key evidence, see [P1](#p1-pi-run-and-tool-recovery) and [X1](#x1-external-effects-and-idempotency). |
 | **OpenAI Agents · LLM** | Completed submissions and persisted session history can be read back. A waiting checkpoint resumes on input with pending enabled. | Best-effort restore starts from saved SDK `RunState`, including checkpoints at tool, message and handoff output boundaries. A model call in progress can be issued again. The SDK does not resume the live stream. Missing or unrestorable state is recorded as `interrupted` with an error in legacy mode and `unanswered` with an error in pending-enabled mode. Both map to `unanswered` with a `reason` in the shared HTTP envelope. [O1](#o1-openai-agents-run-and-tool-recovery) |
-| **OpenAI Agents · tools** | Settled tool history survives in the file store. | A restored checkpoint can already include the tool output. If the SDK dispatches the call again, the adapter can return a retained `done` or `error` result for the same submission and `callId`, bypassing the body. If recovery dispatches a call whose output and settled record are both missing, the body can execute again. This includes the window after an effect but before result persistence. [O1](#o1-openai-agents-run-and-tool-recovery) |
+| **OpenAI Agents · tools** | Settled tool history survives in the file store. | In the TCK's direct `write` case with durable pending enabled, a started-only call lacks its original SDK result slot on restore. The run settles `unanswered` without another model request or tool execution. A committed execution result is reused and the missing tool history is restored. [O1](#o1-openai-agents-run-and-tool-recovery) |
 | **OpenAI Agents · workspace and artifacts** | Existing workspace files remain on the same volume. Artifact metadata is stored separately from `RunState`, and bytes are served from the private artifact directory. | `RunState` neither rolls back workspace writes nor captures files. `publish_artifact` derives its identity from submission and tool call ID. It can reuse committed artifact metadata even if tool history is missing. A retry before metadata commits can copy again to the same private path. [A1](#a1-workspace-and-artifacts) |
-| **OpenAI Agents · external effects** | A saved result can be reported after restart. The external system owns the effect. | If recovery re-dispatches a tool without a matching retained result, its side effects can be attempted again. This is at-least-once replay risk when recovery re-executes the tool. A failed restore or interrupted attempt can also leave the outcome unknown. [O1](#o1-openai-agents-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
-| **LangGraph · LLM** | A completed answer survives in file state. A saved graph interrupt preserves prior graph state and allows the next model turn after `/input`. | The checkpointer stores graph state between steps. The adapter does not generally continue a non-pending active run from its latest graph checkpoint. It settles the stale run `unanswered` with `reason:"shutdown"`. For a pending checkpoint in `ready_to_resume` or `resuming`, startup schedules `Command(resume=...)` against the saved graph. The model operation in progress cannot be reattached. [L1](#l1-langgraph-run-and-tool-recovery) |
-| **LangGraph · tools** | File-backed execution records and retained history survive. On resume from a saved interrupt, the tools node uses the persisted decisions. | A resumed node returns a committed result and stops at a started-only entry. Ordinary stale runs settle as above. [LangGraph](#langgraph) |
+| **OpenAI Agents · external effects** | A saved result can be reported after restart. The external system owns the effect. | In the TCK's direct `write` case, a visible mutation survives an `unanswered` result. [O1](#o1-openai-agents-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
+| **LangGraph · LLM** | A completed answer survives in file state. A saved graph interrupt preserves prior graph state and allows the next model turn after `/input`. | The TCK's kill during the initial model request settles `unanswered` with `reason:"shutdown"` and no second request. Recovery of a saved tools step can continue to the next model turn. [L1](#l1-langgraph-run-and-tool-recovery) |
+| **LangGraph · tools** | File-backed execution records and retained history survive. On resume from a saved interrupt, the tools node uses the persisted decisions. | In direct and previously approved `write` runs, a started-only call waits for a distinct `tool_recovery` decision. A committed execution result reaches the saved result slot without another body execution. [L1](#l1-langgraph-run-and-tool-recovery) |
 | **LangGraph · workspace and artifacts** | Existing workspace files remain on the same volume. File-backed artifact metadata and private bytes survive independently of the graph checkpoint. | There is no workspace rollback. `publish_artifact` deduplicates committed metadata for the same submission and `callIdentity`. A started-only execution blocks another copy for that identity. [A1](#a1-workspace-and-artifacts) |
-| **LangGraph · external effects** | A retained result or a pending decision survives on the file store. The external system owns the effect. | A crash before result commit can leave the effect uncertain. A resumed node stops at a started-only entry. A fresh call ID can repeat the operation. [LangGraph](#langgraph), [X1](#x1-external-effects-and-idempotency) |
+| **LangGraph · external effects** | A retained result or a pending decision survives on the file store. The external system owns the effect. | The TCK's visible workspace mutation survives rejection of the recovery attempt. [L1](#l1-langgraph-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
+
+The [hard-kill TCK](#follow-up-crash-evidence) measures these paths with durable pending
+enabled, the same persistent stores, a mock model, and the built-in workspace `write`.
+`durableResume` describes the recovery paths available for the configured store. The counts
+apply to the tested cuts and decisions. They provide no delivery guarantee for remote effects.
 
 ## Evidence and limits
 
@@ -53,12 +58,11 @@ run recovery with the configured state store. File survival depends on the under
 - Retry and replay behavior comes from `dist/harness/generation.js` and
   `dist/harness/tool.js` in the installed [`1.8.0` dependency](../runtime/package.json).
   The coding tool registrations are in that package's `dist/tools/`. The
-  [Vela coding registry](../runtime/src/tools.ts) preserves the factory replay policies.
-  The [MCP registration](../runtime/src/mcp.ts) sets `unsafe`.
+  [Vela tool wrapper](../runtime/src/adapters/pi-durable/tool-context.ts) maps
+  manual resolution to `unsafe` with durable pending off and `safe` with it on.
   [Tool audit](../runtime/src/tool-audit.ts) runs around execution and persists a bounded
-  record after a result or throw. The MCP interruption behavior above follows from that
-  registration and the pinned harness implementation. The restart tests do not kill an
-  in-flight MCP request or observe whether its server applied a mutation.
+  record after a result or throw. The restart tests do not kill an in-flight MCP request
+  or observe whether its server applied a mutation.
 - [`pending-pi.test.ts`](../runtime/test/pending-pi.test.ts) sends `SIGKILL` while a
   `call_agent` input is pending on real PostgreSQL, waits for lease expiry, relaunches,
   verifies identical `pendingInputs`, and completes on `/input`. Across the three adapters,
@@ -66,6 +70,14 @@ run recovery with the configured state store. File survival depends on the under
   sleep, clean process restart and wake. It resolves an approved `bash` and verifies the
   answer and retained tool result. It has no side-effect counter. The
   [restart helper](../tck/lib/runtime-process.mjs) starts shutdown with `SIGTERM`.
+- [`crash-pi.test.mjs`](../tck/test/crash-pi.test.mjs) kills the runtime at all four
+  boundaries, waits for the PostgreSQL lease to expire, and verifies recovery of the same
+  submission under a new epoch. Started-only `write` calls wait for a `tr_` decision with
+  no model or tool activity while waiting. Approval after the body-entry cut runs the
+  saved call again and produces one mutation. Rejection after the visible-write cut
+  returns the rejection in the original result slot and preserves the existing mutation.
+  The committed cut holds the result after Vela's PostgreSQL commit and before returning
+  it to Pi. The replacement process supplies that result to the model without another write.
 
 ### O1. OpenAI Agents run and tool recovery
 
@@ -87,9 +99,14 @@ run recovery with the configured state store. File survival depends on the under
   restored pending input and the executed tool record, and checks the key observed while the
   restored tool runs. The last case checks a one-line append counter after recovery.
   It also tests `config_drift` separately. Both crash counters establish a single observed
-  append at the tested post-tool boundary. They do not cover a kill before the tool result
-  is persisted. See the [checkpoint and restore code](../runtime/src/adapters/openai-agents/adapter.ts)
+  append at the tested post-tool boundary. See the
+  [checkpoint and restore code](../runtime/src/adapters/openai-agents/adapter.ts)
   and [local tool replay guard](../runtime/src/adapters/openai-agents/tools.ts).
+- [`crash-openai-agents.test.mjs`](../tck/test/crash-openai-agents.test.mjs) drives the
+  four cuts for a direct `write`. At both started-only cuts, the restored checkpoint has
+  no original result slot. The run settles `unanswered` with an interruption reason and
+  no pending input. At the committed cut, `tools.jsonl` is still absent. Recovery
+  delivers the persisted result to the model and restores the tool history.
 
 ### L1. LangGraph run and tool recovery
 
@@ -99,12 +116,12 @@ run recovery with the configured state store. File survival depends on the under
   tool output after `/input`. TCK group 5
   covers a clean process restart. The Python suite also exercises graceful shutdown during
   `bash` and checks `unanswered`/`shutdown`, an `aborted` tool record and no delayed file write.
-- The active-run degradation and `ready_to_resume`/`resuming` startup paths are described
-  from [`_restore_nonterminal_locked`](../sdk/python/vela_langgraph_adapter/adapter.py).
-  The [graph code](../sdk/python/vela_langgraph_adapter/graph.py) places `interrupt()` before
-  the tools node executes its plan and persists tool history separately. The clean-restart
-  and graceful shutdown cases do not measure hard-kill behavior or count duplicate
-  executions during recovery.
+- [`crash-langgraph.test.mjs`](../tck/test/crash-langgraph.test.mjs) kills ordinary runs
+  at all four cuts and repeats the three tool cuts after deciding `tool_approval`.
+  The earlier approval does not authorize the started-only call again. A separate `tr_`
+  decision approves one further body execution at the tool-entry cut or returns a
+  rejection to the model at the visible-write cut. A committed result reaches the model
+  without another body execution in either run mode.
 
 ### A1. Workspace and artifacts
 
@@ -192,18 +209,34 @@ identity along with applying the effect.
 
 ## Follow-up crash evidence
 
-- Add TCK fault injection while a model request is outstanding and while an
-  effectful tool is running. Include a cut after the effect is observable but before
-  the tool result is committed, and a cut after the result is committed. Assert model
-  request counts and tool or downstream mutation counts independently of status,
-  output and history. The Pi deterministic and OpenAI post-tool cases above cover
-  particular boundaries. LangGraph still needs hard-kill cases for an ordinary run
-  and a run resuming from a decided interrupt.
-- Implement the started and settled records and adapter-specific recovery branches in
-  [issue #178](https://github.com/ai-hermes/vela/issues/178) before claiming verified
-  policy-based recovery. The signed-off `bash` policy is `requiresManualResolution`.
-  Measure what happens when a model reissues an intent with a new call ID, separately from
-  recovery using the saved invocation ID. [Built-in tool policies](#built-in-tool-policies)
+The TCK sends `SIGKILL` at a fixture barrier, then starts a new runtime on the same
+state and workspace. Each tuple gives **model requests, tool-body invocations,
+downstream mutations**. The first tuple is read immediately after the kill. The second
+is cumulative across both processes after the original submission settles. The test
+probe appends to three separate counter files outside runtime state and history.
+The mutation counter records completion of the real workspace write, and the tests
+also check the marker on disk. The committed cut is after the adapter's durable
+execution record commit, before the result returns to the harness or reaches tool history.
+
+| `SIGKILL` cut | Pi | OpenAI Agents | LangGraph |
+| --- | --- | --- | --- |
+| Model request outstanding | `(1,0,0) → (3,1,1)` · reissues request and finishes | `(1,0,0) → (3,1,1)` · reissues request and finishes | `(1,0,0) → (1,0,0)` · `unanswered` / `shutdown` |
+| Tool body entered, before mutation | `(1,1,0) → (2,2,1)` · approve recovery | `(1,1,0) → (1,1,0)` · `unanswered` / missing original slot | `(1,1,0) → (2,2,1)` · approve recovery |
+| Mutation visible, result uncommitted | `(1,1,1) → (2,1,1)` · reject recovery | `(1,1,1) → (1,1,1)` · `unanswered` / missing original slot | `(1,1,1) → (2,1,1)` · reject recovery |
+| Tool result committed | `(1,1,1) → (2,1,1)` · reuse result | `(1,1,1) → (3,1,1)` · reuse result | `(1,1,1) → (2,1,1)` · reuse result |
+
+LangGraph records the same counts for the three tool cuts after `tool_approval`
+has been decided. Its initial model cut precedes any interrupt. The TCK measures
+same-invocation recovery. Reissuing an intent with a new call ID remains a distinct
+case. See [the built-in tool policies](#built-in-tool-policies).
+
+Run from the repository root with the Node runtime built, the TCK PostgreSQL
+database running, and `TCK_PYTHON` set to an interpreter with the pinned LangGraph dependencies.
+
+```sh
+TCK_ADAPTERS=pi-durable,openai-agents,langgraph \
+  node --test --test-concurrency=1 tck/test/crash-*.test.mjs
+```
 
 ## Tool recovery design for #178
 
