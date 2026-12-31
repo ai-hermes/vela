@@ -56,6 +56,15 @@ func (s *Store) ListRequestToolCalls(ctx context.Context, requestID uuid.UUID, g
 // rewritten (request-harvest.md §3.4). The boolean reports whether a new
 // snapshot row was written.
 func (s *Store) ReplaceRequestToolSnapshot(ctx context.Context, requestID uuid.UUID, kind, state string, records []actor.ToolCallRecord, truncated bool) (bool, error) {
+	return s.replaceToolSnapshot(ctx, requestID, kind, state, records, truncated, nil)
+}
+
+func (s *Store) PublishConfigSwitchToolSnapshot(ctx context.Context, l ConfigSwitchLease, requestID uuid.UUID, records []actor.ToolCallRecord, truncated bool) error {
+	_, err := s.replaceToolSnapshot(ctx, requestID, domain.ToolSnapshotSuspend, domain.ToolSnapshotStateOK, records, truncated, &l)
+	return err
+}
+
+func (s *Store) replaceToolSnapshot(ctx context.Context, requestID uuid.UUID, kind, state string, records []actor.ToolCallRecord, truncated bool, lease *ConfigSwitchLease) (bool, error) {
 	if kind != domain.ToolSnapshotSuspend && kind != domain.ToolSnapshotFinal {
 		return false, fmt.Errorf("invalid tool snapshot kind %q", kind)
 	}
@@ -82,6 +91,11 @@ func (s *Store) ReplaceRequestToolSnapshot(ctx context.Context, requestID uuid.U
 			return fmt.Errorf("begin replace tool snapshot transaction: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+		if lease != nil {
+			if err := s.lockConfigSnapshot(ctx, tx, *lease, requestID); err != nil {
+				return err
+			}
+		}
 		q := s.queries.WithTx(tx)
 		// Serialize suspend and final replacements for one request. Without
 		// this lock, a final insert can wait for a concurrent suspend insert

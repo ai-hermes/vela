@@ -8,6 +8,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -88,8 +89,8 @@ func (a API) getRequestTools(c *gin.Context) {
 		a.writeToolUnavailable(c)
 		return
 	}
-	if shared || state == "active" {
-		a.serveLiveTools(c, request, cursor, limit, shared)
+	if shared || state == "active" || state == "config_switching" {
+		a.serveLiveTools(c, request, cursor, limit, shared, state == "config_switching")
 		return
 	}
 	if state == "suspending" || state == "suspended" {
@@ -125,7 +126,28 @@ func (a API) toolHistoryAggregateState(ctx context.Context, request domain.Reque
 	return false, aggregate.State, nil
 }
 
-func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int, shared bool) {
+func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolCursor, limit int, shared, switching bool) {
+	op := worker.DrainRPC{Context: c.Request.Context()}
+	if !shared {
+		if !switching && !a.fenceLiveToolHistory(c, request, cursor, limit) {
+			return
+		}
+		var err error
+		op, err = worker.BeginDrainRPC(op.Context, a.Store, request)
+		defer op.Close()
+		if err != nil || switching && !op.Switching() {
+			if s, ok := a.Store.(interface {
+				ConfigDrainPrepared(context.Context, domain.Request) (bool, error)
+			}); ok {
+				if prepared, err := s.ConfigDrainPrepared(op.Context, request); err == nil && prepared {
+					a.serveSnapshotTools(c, request, cursor, limit, false)
+					return
+				}
+			}
+			a.writeToolUnavailable(c)
+			return
+		}
+	}
 	if cursor.Source != "" && cursor.Source != toolCursorLive {
 		a.writeToolCursorError(c)
 		return
@@ -145,11 +167,6 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 		a.writeToolUnavailable(c)
 		return
 	}
-	if !shared {
-		if !a.fenceLiveToolHistory(c, request, cursor, limit) {
-			return
-		}
-	}
 	toolRuntime, ok := runtime.(actor.NonWakingToolCallRuntime)
 	if !ok {
 		a.logger().Warn("actor runtime does not expose non-waking tool history",
@@ -157,7 +174,7 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 		a.writeToolUnavailable(c)
 		return
 	}
-	if err := toolRuntime.ReadyWithoutWake(c.Request.Context()); err != nil {
+	if err := toolRuntime.ReadyWithoutWake(op.Context); err != nil {
 		if errors.Is(err, actor.ErrHarnessConflict) {
 			a.logger().Warn("actor harness mismatch for tool history",
 				"request_id", request.ID, "submission_id", *request.ActorSubmissionID, "error", err)
@@ -169,7 +186,11 @@ func (a API) serveLiveTools(c *gin.Context, request domain.Request, cursor toolC
 		a.writeToolUnavailable(c)
 		return
 	}
-	page, err := toolRuntime.ToolCalls(c.Request.Context(), *request.ActorSubmissionID, limit, runtimeCursor)
+	if err := op.Check(); err != nil {
+		a.writeToolUnavailable(c)
+		return
+	}
+	page, err := toolRuntime.ToolCalls(op.Context, *request.ActorSubmissionID, limit, runtimeCursor)
 	if err != nil {
 		if errors.Is(err, actor.ErrToolHistoryNotFound) {
 			a.logger().Warn("actor does not know submission for tool history",
