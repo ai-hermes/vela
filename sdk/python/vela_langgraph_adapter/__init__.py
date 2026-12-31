@@ -3,6 +3,7 @@
 from .adapter import LangGraphAdapter
 from .config import HARNESS_LABEL, LangGraphConfig
 from .tools import (
+    McpTool,
     ToolExecutionResult,
     build_tool_definitions,
     cap_tool_output,
@@ -16,6 +17,7 @@ __all__ = [
     "HARNESS_LABEL",
     "LangGraphAdapter",
     "LangGraphConfig",
+    "McpTool",
     "ToolExecutionResult",
     "build_tool_definitions",
     "cap_tool_output",
