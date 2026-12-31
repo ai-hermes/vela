@@ -57,6 +57,12 @@ func TestAuditOutboxAndChain(t *testing.T) {
 	runtimeStore, err := store.Open(ctx, runtimeURL.String())
 	check(err)
 	defer runtimeStore.Close()
+	if privileged, err := runtimeStore.AuditStorePrivilegedRuntime(ctx); err != nil || privileged {
+		t.Fatalf("runtime audit privilege check: want false, got %t, err=%v", privileged, err)
+	}
+	if privileged, err := db.AuditStorePrivilegedRuntime(ctx); err != nil || !privileged {
+		t.Fatalf("superuser audit privilege check: want true, got %t, err=%v", privileged, err)
+	}
 	tenantA, tenantB := "committed", "other"
 	enqueue := func(source string, tenant *string, withBusinessWrite bool) {
 		t.Helper()

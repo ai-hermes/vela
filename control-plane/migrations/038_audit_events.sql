@@ -74,9 +74,10 @@ BEGIN
         RAISE EXCEPTION 'audit row differs from pending event';
     END IF;
     UPDATE vela.audit_chain_heads SET created_at = p_time, hash = digest
-        WHERE (tenant_id = pending.tenant_id OR (tenant_id IS NULL AND pending.tenant_id IS NULL)) AND hash = p_prev
-        AND (created_at IS NULL OR created_at < p_time);
-    IF NOT FOUND THEN RAISE EXCEPTION 'audit chain head changed'; END IF;
+        WHERE (tenant_id = pending.tenant_id OR (tenant_id IS NULL AND pending.tenant_id IS NULL))
+          AND hash = p_prev AND (created_at IS NULL OR created_at < p_time)
+          AND p_time <= GREATEST(clock_timestamp(), created_at + interval '1 microsecond');
+    IF NOT FOUND THEN RAISE EXCEPTION 'audit chain head changed or timestamp is invalid'; END IF;
     INSERT INTO vela.audit_events VALUES (pending.id, pending.tenant_id, pending.event,
         pending.result, pending.actor, pending.attrs, p_time, p_prev, digest);
     UPDATE vela.audit_outbox SET consumed_at = clock_timestamp() WHERE source_id = p_source;

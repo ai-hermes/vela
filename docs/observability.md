@@ -91,7 +91,7 @@ scrape_configs:
 | `vela_emergency_orphan_actors` | gauge | — | 当前等待确认删除的 `force_reset` 旧 Actor 数量，来源于 `vela.emergency_orphan_actors` 表的持久化行数；worker 每轮通过 `COUNT(*)` 刷新。`force_reset` 在同一事务中增加，确认旧 UID 已消失后删除。 |
 | `vela_audit_outbox_pending` | gauge | — | 审计消费者观察到的待追加记录数。 |
 | `vela_audit_outbox_oldest_age_seconds` | gauge | — | 最老待追加记录的年龄（秒），队列为空时为 0。 |
-| `vela_audit_store_privileged_runtime` | gauge | — | 审计开启时，启动自检发现数据库角色为超级用户、拥有审计表或具有修改、删除、清空权限时为 1，并记录一次告警。 |
+| `vela_audit_store_privileged_runtime` | gauge | — | 审计开启时，启动自检发现数据库角色为超级用户、拥有审计事件表或链头表，或具有任一表的插入、更新、删除、清空权限时为 1，并记录一次告警。 |
 
 > 指标数值可通过 `curl -s http://127.0.0.1:8080/metrics | grep '^vela_'`（未配置独立 listener）或 `curl -s http://127.0.0.1:9090/metrics | grep '^vela_'`（配置 `CONTROL_METRICS_LISTEN_ADDR` 后 8080 返回 404）快速检查。
 

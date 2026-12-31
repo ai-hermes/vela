@@ -98,8 +98,8 @@ func (s *Store) AuditOutboxBacklog(ctx context.Context) (count int64, age float6
 func (s *Store) AuditStorePrivilegedRuntime(ctx context.Context) (bool, error) {
 	var privileged bool
 	err := s.pool.QueryRow(ctx, `SELECT current_setting('is_superuser') = 'on'
-		OR pg_has_role(relowner, 'USAGE') OR has_table_privilege(oid, 'UPDATE,DELETE,TRUNCATE')
-		OR has_any_column_privilege(oid, 'UPDATE')
-		FROM pg_catalog.pg_class WHERE oid = 'vela.audit_events'::regclass`).Scan(&privileged)
+		OR bool_or(pg_has_role(relowner, 'USAGE') OR has_table_privilege(oid, 'DELETE,TRUNCATE')
+			OR has_any_column_privilege(oid, 'INSERT,UPDATE'))
+		FROM pg_catalog.pg_class WHERE oid IN ('vela.audit_events'::regclass, 'vela.audit_chain_heads'::regclass)`).Scan(&privileged)
 	return privileged, err
 }
