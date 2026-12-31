@@ -82,7 +82,12 @@ func TestDedicatedIdleSuspendAndAutoResume(t *testing.T) {
 		t.Fatal("prepare-sleep was not called before suspend")
 	}
 
+	revision := createPinTestRevision(t, env.ctx, env.db, agent.Agent.ID, "rev-dedicated")
+	if _, err := env.db.ActivateConfigRevision(env.ctx, "integration", agent.Agent.ID, revision.RevisionID, "admin", nil); err != nil {
+		t.Fatal(err)
+	}
 	resumed := env.createRequest(t, agent, "idle-second", "agg-a")
+	assertConfigPin(t, env.ctx, env.db, resumed.ID, revision)
 	active := env.aggregateRecord(t, agent.Agent.ID, "agg-a")
 	if active.State != "active" || active.SuspendedAt != nil || active.LeaseOwner != nil {
 		t.Fatalf("aggregate after resume = %+v", active)

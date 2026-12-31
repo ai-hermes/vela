@@ -102,7 +102,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			check(err)
 			seed, err := runtimeStore.CurrentPricing(ctx)
 			check(err)
-			_, err = runtimeStore.CreateConfigRevision(ctx, bootstrap.TenantID, agent.Agent.ID, "token-only",
+			revision, err := runtimeStore.CreateConfigRevision(ctx, bootstrap.TenantID, agent.Agent.ID, "token-only",
 				[]byte(`{"runBudget":{"maxTokens":100}}`), "role-test", false)
 			check(err)
 			activateBudgetTestRevision(t, ctx, runtimeConn, agent.Agent.ID, "token-only")
@@ -115,6 +115,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				t.Fatalf("read request as runtime login: status=%q err=%v", got.Status, err)
 			}
 			assertRequestPricingPin(t, ctx, runtimeStore, request.ID, seed)
+			assertConfigPin(t, ctx, runtimeStore, request.ID, revision)
 			_, err = runtimeStore.SetAgentEnabled(ctx, bootstrap.TenantID, agent.Agent.ID, false)
 			check(err)
 
@@ -168,6 +169,8 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"TRUNCATE vela.pricing_current, vela.pricing_versions, vela.pricing_publications",
 				"UPDATE vela.request_pricing_pins SET version = version",
 				"DELETE FROM vela.request_pricing_pins",
+				"UPDATE vela.request_config_pins SET config_revision_id = config_revision_id",
+				"DELETE FROM vela.request_config_pins",
 				"UPDATE vela.runtime_privilege_probe SET id = DEFAULT",
 				"DELETE FROM vela.runtime_privilege_probe",
 				"TRUNCATE vela.runtime_privilege_probe",

@@ -419,6 +419,10 @@ func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) 
 	return "", nil
 }
 
+func (*dispatchStoreStub) GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error) {
+	return nil, nil
+}
+
 func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
 	if s.getError != nil {
 		return domain.Request{}, s.getError

@@ -72,6 +72,12 @@ var (
 	digestPattern     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
+// ConfigReference identifies one immutable Agent config revision on the Actor wire.
+type ConfigReference struct {
+	RevisionID string `json:"revisionId"`
+	Digest     string `json:"digest"`
+}
+
 // SkillRef is one digest-pinned OCI skill reference declared by a config
 // revision. CredentialRef names a credential in the materializer's resolver;
 // the resolved secret is never persisted, logged or returned.
