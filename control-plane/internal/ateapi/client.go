@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	ateapipb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
@@ -58,9 +59,10 @@ type (
 )
 
 type Client struct {
-	conn *grpc.ClientConn
-	rpc  ateapipb.ControlClient
-	addr string
+	conn            *grpc.ClientConn
+	rpc             ateapipb.ControlClient
+	addr            string
+	imageVolumeSwap bool
 }
 
 // NewClient builds a lazy gRPC client for ate-api. The connection is
@@ -88,7 +90,8 @@ func NewClient(addr, serverName string, material *actor.RouterTLS) (*Client, err
 }
 
 func newClient(conn *grpc.ClientConn, addr string) *Client {
-	return &Client{conn: conn, rpc: ateapipb.NewControlClient(conn), addr: addr}
+	return &Client{conn: conn, rpc: ateapipb.NewControlClient(conn), addr: addr,
+		imageVolumeSwap: os.Getenv("SUBSTRATE_IMAGE_VOLUME_SWAP") == "enabled"}
 }
 
 func (c *Client) Addr() string { return c.addr }

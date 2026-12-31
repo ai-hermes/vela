@@ -279,13 +279,14 @@ suspend/resume 会丢状态。
 
 **路径边界**：`read`/`write`/`edit` 先用 `assertWithinWorkspace(cwd, path)` 解析路径（逐段跟随
 符号链接，含悬空链接），越出 `<VELA_WORKSPACE_ROOT>/<conversationId>` 即返回错误结果；返回的
-canonical 路径就是实际读写路径，避免 check/use 之间的链接切换。对 pi-durable，这层校验作为
-`vela.coding-hardening` 扩展的 `wrapTool` 装在 `read/write/edit` 上。
+canonical 路径就是实际读写路径，避免 check/use 之间的链接切换。pi-durable 在
+`coding-tools` 注册时用 `guardPath` 包装这三个工具。恢复重跑时也用同一防护校验持久化路径。
 
 **bash 超时**：`normalizeBashTimeoutSeconds` 对缺省/非法/非正数用默认值 120s，超过 600s 则截到
 600s。OpenAI adapter 超时后用 `detached` 进程组 `SIGKILL` 整棵进程树（否则守护化子进程会握住
-stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-durable 侧由 `vela.coding-hardening`
-的 `bash` wrapper 注入同一默认/上限。这样挂起的命令不会永久占住 run、连带阻塞 `prepare-sleep`。
+stdio 让 `close` 回调迟迟不返回），并返回 `isError` 结果；pi-durable 侧的 `coding-tools`
+注册用 `guardBashTimeout` 对首次执行和恢复重跑应用同一默认值与上限。这样挂起的命令不会永久占住 run、
+连带阻塞 `prepare-sleep`。
 
 **剩余风险（不夸大）**：`bash` 仍运行未受限的 shell，可读绝对宿主路径、`/proc/<pid>/environ`
 等，环境白名单只移除 `env` 这种最直接的泄漏；真正的隔离边界仍是 Substrate Actor/容器，而不是

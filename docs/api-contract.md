@@ -56,10 +56,23 @@ existing path, field, or status changes meaning.
 - Errors: `{"error": "<message>"}` with `400` invalid input, `401`
   unauthorized, `403` invalid CSRF token, `404` not found (also used for
   cross-tenant resources), `409` conflict, `503` unavailable.
-- Request bodies are strict JSON: unknown fields are rejected. Body limit is
-  70 KiB, except `POST /v1/requests/:id/input` whose serialized `payload` may
-  be up to 256 KiB (`413` beyond); `prompt` is at most 64 KiB; `requestId` at
-  most 200 characters.
+- Unknown fields in a defined control-plane JSON request object return `400`.
+  For the tenant API, this applies to `POST /v1/agents/:agentId/requests`,
+  `POST /v1/requests/:id/cancel`, `POST /v1/requests/:id/input`,
+  `POST /v1/events`, and `POST /v1/artifacts`, as well as the hook-authenticated
+  `POST /v1/policy-decisions/:id`.
+  - Nested fields follow their own schemas. Event `payload` and permitted
+    approval `payload.arguments` carry caller-defined JSON data. Admin
+    [config revisions](#new-admin-config-revisions-additive) preserve extension
+    properties inside `toolConfig` and `approvalConfig`.
+  - `DELETE /v1/artifacts/:id` and `POST /v1/callback-deliveries/:id/redrive`
+    ignore the request body. `PUT /v1/artifacts/upload/:token` consumes raw
+    artifact bytes.
+  - The separate [Runtime Protocol v1](runtime-protocol.md) ignores unknown
+    fields.
+- The default JSON body limit is 70 KiB. For `POST /v1/requests/:id/input`,
+  the serialized `payload` may be up to 256 KiB (`413` beyond). Submit
+  `prompt` is at most 64 KiB and `requestId` at most 200 characters.
 - Timestamps are RFC 3339 with nanoseconds.
 - The server sends **no CORS headers**. Browsers must call it same-origin; in
   development that is the Vite dev proxy (section 8).
@@ -615,7 +628,8 @@ Runtime Protocol v2 §4.2/§4.3 additive endpoint. Tenant key or
 `vela_tenant_session` cookie (admin token rejected with `401`; cookie writes
 require `X-CSRF-Token`). Unknown or cross-tenant requests return `404`.
 
-Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
+Body: strict JSON `{idempotencyKey, target?, kind, payload}`. Unknown
+top-level fields return `400`.
 
 - `idempotencyKey`: non-empty string, at most 200 characters.
 - `kind`: `approve` | `reject` | `message`. `result` / `error` return
@@ -630,7 +644,10 @@ Body: strict JSON `{idempotencyKey, target?, kind, payload}`.
   `{text: string, mode?: "steer"|"followUp"|"reject"}` (omitted `mode`
   normalizes to `"followUp"` before digesting). Serialized `payload` must be
   ≤256 KiB, otherwise `413 {"error":"payload exceeds 256 KiB"}`. Unknown
-  fields/wrong types return `400`.
+  fields in the per-kind `payload` object and wrong types return `400`.
+  When a wait permits an `arguments` override, the control plane accepts
+  caller-defined keys inside that object as tool arguments, subject to
+  the applicable tool and policy checks.
 - `message` without `target` is not a wait resolution: it proxies runtime
   `/input kind:"message"` queue injection (v2 §6). `message` with `target`
   resolves a `clarification` wait.
@@ -824,16 +841,16 @@ Runtime Protocol v2 §4.6 / waits design §5.3 additive endpoint. Tenant key or
 `vela_tenant_session` cookie (admin token rejected with `401`; cookie writes
 require `X-CSRF-Token`). Matches only waits of the authenticated tenant.
 
-Body: strict JSON `{key, payload}`; unknown fields or trailing JSON return
-`400 {"error":"invalid JSON"}`.
+Body: strict JSON `{key, payload}`. Unknown top-level fields or trailing JSON
+return `400 {"error":"invalid JSON"}`.
 
 - `key`: non-empty, non-blank string, at most 200 characters. Blank/missing
   or too-long keys return `400`.
-- `payload`: required JSON value of any type (including `null`). Missing
-  `payload` or invalid JSON returns `400`. The serialized `payload` must be
-  at most 64 KiB, otherwise `413 {"error":"payload exceeds 64 KiB"}`; the raw
-  request body is additionally capped at 70 KiB and oversized bodies return
-  `413`.
+- `payload`: required JSON value of any type (including `null`). Object
+  properties are preserved in the event wait result. Missing `payload` or
+  invalid JSON returns `400`. The serialized `payload` must be at most 64 KiB,
+  otherwise `413 {"error":"payload exceeds 64 KiB"}`. The raw request body is
+  additionally capped at 70 KiB and oversized bodies return `413`.
 
 Resolves all `open` event waits for `(tenantId, key)` whose route is
 `{"source":"webhook","key":key}` to `resolution_kind:"result"`,
@@ -1404,10 +1421,11 @@ Create request:
 }
 ```
 
-- `config` is strictly validated (unknown top-level fields, duplicate JSON object keys, invalid
-  UTF-8/unpaired surrogates rejected) and canonicalized per **RFC 8785 (JCS)**: object keys
+- Unknown fields in the create request, in `config` itself, or in a `config.skills[]`
+  entry return `400`. `config` also rejects duplicate JSON object keys, invalid UTF-8,
+  and unpaired surrogates. It is canonicalized per **RFC 8785 (JCS)** with object keys
   sorted by UTF-16 code units, ECMAScript number formatting, minimal JSON string escaping,
-  no insignificant whitespace. `digest = "sha256:" + hex(sha256(canonical UTF-8 bytes))`.
+  and no insignificant whitespace. `digest = "sha256:" + hex(sha256(canonical UTF-8 bytes))`.
   The control plane stores the exact canonical bytes and returns them as `config`, so
   `sha256(returned config bytes) == digest` and round-trips are byte-stable (jsonb key/number
   rewriting is not relied upon). Total config ≤128 KiB. `revisionId` matches
@@ -1418,11 +1436,14 @@ Create request:
   lowercase letters/digits/hyphens (start/end alphanumeric), targets must exist in the same
   tenant and cannot equal the owning Agent. Validation failures return `400`; duplicate
   `revisionId` returns `409`.
+- `config.modelParams` and `config.metadata` also accept caller-defined object properties,
+  which are stored and returned as part of the canonical config.
 - `config.toolConfig` and `config.approvalConfig` are optional JSON objects. Their canonical
   JSON, including unknown properties, is limited to 16 KiB and 8 KiB, respectively.
-  Unknown properties are preserved in revision responses and ignored by the runtime.
-  On creation, the known properties `toolConfig.allow`, `toolConfig.deny`, and
-  `approvalConfig.tools`, when present, must be arrays of at most 64 unique tool names
+  Unknown properties contribute to the revision digest and are preserved in revision
+  responses, including the tenant active-revision lookup. The runtime ignores them.
+  On creation, the case-sensitive properties `toolConfig.allow`, `toolConfig.deny`,
+  and `approvalConfig.tools`, when present, must be arrays of at most 64 unique tool names
   of 1–128 ASCII bytes each. Only `allow` and `deny` accept `mcp:<server>/*`. Invalid
   types (including `null`), invalid names, misplaced wildcards, excess entries or name
   length, duplicates, and identical selectors in both `allow` and `deny` return `400`
