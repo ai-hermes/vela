@@ -196,6 +196,7 @@ test("capabilities declare runUsage final and configRevision echo for both adapt
       artifacts: true,
       runUsage: "final",
       configRevision: "echo",
+      submissionIdentity: true,
     });
     assert.equal(oaCaps.features.artifacts, true);
     assert.equal(oaCaps.features.handoff ?? false, false);

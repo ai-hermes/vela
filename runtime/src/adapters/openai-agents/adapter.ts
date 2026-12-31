@@ -2459,6 +2459,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             : {}),
           runUsage: "final",
           configRevision: "echo",
+          submissionIdentity: true,
           artifacts: true,
           ...(pendingEnabled
             ? { approvals: "live+decisions" as const, subagentCalls: true, eventWaits: true }

@@ -86,9 +86,19 @@ original strings from the selected source. See
 
 Advertise `features.submissionIdentity: true` only after persisting the identity, using it
 for tool keys, and passing the corresponding TCK, including restart recovery and replay.
-Until then, leave the capability absent or set it to `false`. The control plane cannot tell
-which Actors use tool idempotency keys, so it warns for every dedicated Actor missing the
-capability, at most once per Actor client instance. Admission continues with the existing fallback.
+Until then, leave the capability absent or set it to `false`. The control plane continues to
+dispatch submissions during a rolling upgrade, including to older runtimes. It warns at most once
+per Actor client instance for every dedicated Actor whose capability is absent or `false`.
+
+Pi advertises support with its PostgreSQL store. OpenAI Agents and LangGraph advertise support
+with durable file state. Deploy OpenAI Agents with `VELA_STATE_DIR` on a durable volume and
+configure the same for LangGraph to enable its file store. LangGraph's memory store declares
+`false`, and the Python SDK reference adapter omits the capability.
+
+Leave both fallback environment variables unset when multiple dedicated Agents share an
+ActorTemplate. New submissions that carry identity still get scoped tool keys on upgraded
+runtimes. The startup warning for a missing environment pair describes the fallback for
+submissions without stored identity.
 
 ## Choose an integration path
 

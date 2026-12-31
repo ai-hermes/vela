@@ -59,7 +59,8 @@ at first admission when the control plane sends `tenantId` and `agentId`,
 including after a restart. With no stored pair, LangGraph uses the
 environment fallback. If either variable is missing or blank, the startup
 event `tool_idempotency_disabled` applies to that fallback path.
-Advertising `features.submissionIdentity: true` is scheduled for P10d. See
+With file storage (`VELA_STATE_DIR`), LangGraph advertises
+`features.submissionIdentity: true`. In-memory storage reports `false`. See
 [v2 §7.5](../../../../docs/runtime-protocol-v2.md#75-submission-identity).
 
 The template projects `atespace`, `actor-name`, and `actor-uid` into `/run/ate`.
