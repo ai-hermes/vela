@@ -2,11 +2,9 @@
  * Framework-compatible shim: adapts the OpenAI Agents spike adapter to the frozen `HarnessAdapter`
  * seam that the framework owns at `runtime/src/harness/adapter.ts`.
  *
- * The seam file is **not** present on this branch, so this module deliberately does **not** import
- * it. Instead it declares a local structural type, {@link FrameworkCompatibleAdapter}, whose method
- * surface is identical to `HarnessAdapter`. `index.ts` exports the factory under the exact name the
- * framework's dynamic loader looks for (`createOpenAIHarnessAdapter`), so the compiled module can
- * be loaded by `VELA_HARNESS_ADAPTER=openai-agents` without a compile-time dependency on the seam.
+ * `index.ts` exports the factory under the name the framework's dynamic loader looks for
+ * (`createOpenAIHarnessAdapter`), so the compiled module can be loaded by
+ * `VELA_HARNESS_ADAPTER=openai-agents`.
  *
  * Error compatibility: the framework envelope maps adapter errors by `error.name`. Every error
  * raised by the spike is therefore translated to a fresh `Error` carrying the seam's exact name and
@@ -14,11 +12,11 @@
  */
 
 import type { Readable } from "node:stream";
+import type { AdapterSubmitRequest } from "../../harness/adapter.js";
 import type {
   CancelRequest,
   CancelState,
   Capabilities,
-  ConfigRef,
   InputRequest,
   PendingInput,
   ToolCallPage,
@@ -69,7 +67,7 @@ export interface FrameworkSubmission {
   [key: string]: unknown;
 }
 
-/** The structural `HarnessAdapter` surface this shim implements without importing the seam. */
+/** The structural `HarnessAdapter` surface this shim implements. */
 export interface FrameworkCompatibleAdapter {
   /** Stable harness identity; never changes across a process restart. */
   readonly harnessId: string;
@@ -78,12 +76,7 @@ export interface FrameworkCompatibleAdapter {
   close(): Promise<void>;
   health(): AdapterHealth;
   ready(): Promise<void>;
-  submit(input: {
-    requestId?: string;
-    aggregateId: string;
-    prompt: string;
-    config?: ConfigRef;
-  }): Promise<FrameworkSubmission>;
+  submit(input: AdapterSubmitRequest): Promise<FrameworkSubmission>;
   cancel(submissionId: number, options?: CancelRequest): Promise<{ state: CancelState }>;
   status(submissionId: number): Promise<FrameworkSubmission | undefined>;
   progress(submissionId: number, signal: AbortSignal, emit: (snapshot: unknown) => void): Promise<void>;
@@ -222,6 +215,7 @@ export function createOpenAIHarnessAdapter(
           input.prompt,
           input.aggregateId,
           input.config,
+          { tenantId: input.tenantId, agentId: input.agentId },
         );
         return { submissionId: result.submissionId, status: "placed" };
       } catch (error) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BusyError, UnsupportedError, createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { createOpenAIHarnessServer } from "../src/adapters/openai-agents/server.js";
 import type { OpenAIHarnessAdapter } from "../src/adapters/openai-agents/types.js";
+import { currentToolContext, type ToolContext } from "../src/tool-context.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
 const TOKEN = "test-token-at-least-16-chars";
@@ -22,12 +24,13 @@ async function jsonFetch(url: string, init: RequestInit = {}): Promise<{ status:
 
 test("server exposes the protocol endpoints end to end", async () => {
   const mock = await createMockModelServer((call) =>
-    call.index === 1
+    call.index % 2 === 1
       ? { toolCalls: [{ id: "call_http", name: "bash", arguments: { command: "echo over-http" } }] }
       : { text: "http answer" },
   );
   const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-oa-server-"));
   const stateRoot = await mkdtemp(join(tmpdir(), "vela-oa-state-"));
+  const invocations: ToolContext[] = [];
   const adapter = createOpenAIHarnessAdapter({
     baseURL: mock.url,
     apiKey: "k",
@@ -35,6 +38,12 @@ test("server exposes the protocol endpoints end to end", async () => {
     api: "chat_completions",
     workspaceRoot,
     stateRoot,
+    env: {},
+    now: () => {
+      const invocation = currentToolContext();
+      if (invocation) invocations.push(invocation);
+      return Date.now();
+    },
   });
   const app = createOpenAIHarnessServer({ adapter, token: TOKEN });
   const { port } = await app.listen(0, "127.0.0.1");
@@ -52,9 +61,11 @@ test("server exposes the protocol endpoints end to end", async () => {
     assert.equal(caps.status, 200);
     assert.equal((caps.body as { harness: string }).harness, "openai-agents");
 
+    const tenantId = " tenant ";
+    const agentId = "ABCD0000-0000-4000-8000-000000000001";
     const submit = await jsonFetch(`${base}/submissions`, {
       method: "POST",
-      body: JSON.stringify({ requestId: "http-1", prompt: "echo" }),
+      body: JSON.stringify({ requestId: "http-1", prompt: "echo", tenantId, agentId }),
     });
     assert.equal(submit.status, 202);
     const submissionId = (submit.body as { submissionId: number }).submissionId;
@@ -71,6 +82,30 @@ test("server exposes the protocol endpoints end to end", async () => {
     const status = await jsonFetch(`${base}/submissions/${submissionId}`);
     assert.equal(status.status, 200);
     assert.equal((status.body as { status: string }).status, "done");
+    assert.equal(Object.hasOwn(status.body as object, "tenantId"), false);
+    assert.equal(Object.hasOwn(status.body as object, "agentId"), false);
+
+    const assertToolKey = (requestId: string, agentId: string) => {
+      const key = createHash("sha256").update(JSON.stringify([tenantId, agentId, "default", requestId, "call_http"])).digest("hex");
+      assert.ok(invocations.length > 0);
+      for (const invocation of invocations.splice(0)) {
+        assert.deepEqual(invocation, { callId: "call_http", idempotencyKey: key });
+      }
+      return key;
+    };
+    const firstKey = assertToolKey("http-1", agentId);
+    const secondAgentId = "abcd0000-0000-4000-8000-000000000002";
+    const second = await jsonFetch(`${base}/submissions`, {
+      method: "POST",
+      body: JSON.stringify({ requestId: "http-2", prompt: "echo", tenantId, agentId: secondAgentId }),
+    });
+    assert.equal(second.status, 202);
+    const secondId = (second.body as { submissionId: number }).submissionId;
+    const secondStream = await fetch(`${base}/submissions/${secondId}/stream`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.match(await secondStream.text(), /"callId":"call_http"/);
+    assert.notEqual(assertToolKey("http-2", secondAgentId), firstKey);
 
     const tools = await jsonFetch(`${base}/submissions/${submissionId}/tools?limit=50`);
     assert.equal(tools.status, 200);
@@ -89,6 +124,7 @@ test("server exposes the protocol endpoints end to end", async () => {
     await app.close();
     await mock.close();
     await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
   }
 });
 
