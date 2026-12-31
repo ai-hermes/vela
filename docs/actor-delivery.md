@@ -589,7 +589,7 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 | Issue | 字段 | 通道与频率 | 推荐 |
 | --- | --- | --- | --- |
 | #185 工具策略 | `toolConfig` ≤16 KiB、`approvalConfig` ≤8 KiB | 随 revision 进入 bundle，低频 | admission 时冻结。`VELA_APPROVAL_TOOLS` 只做并集收紧。实测后声明 `toolPolicy` |
-| #186 单次 run 预算 | `modelParams` ≤16 KiB | 基线随 bundle。每请求下调高频且小 | 基线放 bundle。每请求上限另设 additive 字段。单价表放平台/共享版本化层 |
+| #186 单次 run 预算 | `modelParams` ≤16 KiB | 基线随 bundle。每请求下调高频且小 | 基线放 bundle。每请求上限另设 additive 字段。[D5 平台/共享版本化价格层](run-budget.md#323-物化通道) |
 | #188 模型路由 | `modelParams` 中的模型别名 | 别名随 revision。租户路由表高频 | 别名放 bundle，由 AgentGateway/控制面解析为具体 provider/model。具体路由不随 submission 下发 |
 
 - #185 的字段已在 revision schema 中（`docs/agent-config-revisions.md:70-91`、
@@ -597,6 +597,7 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 - #186 的 revision 基线 `runBudget` 放 `modelParams`。每请求下调上限是小字段但高频，必须另设
   additive 字段并单独评审，不能随每次请求重建 bundle。子 Agent 用量计入父 run。单价表跨 Agent 共享，
   变化频繁，不应塞进每个 revision layer，放平台/共享版本化层。
+  [预算基线字段 §2.1](run-budget.md#21-revision-与单次覆盖d1d2) · [单价快照 §3.2](run-budget.md#32-单价快照与缺价d5)
 - #188 的租户白名单与路由表留在控制面/AgentGateway。控制面在 admission 检查别名是否被租户允许。
   runtime 只读取中性别名，具体 provider/model 不经 submission 或 config wire 传输。这样不触发 v2
   §7.3 冲突，也避免高频路由变化导致 bundle 冷启动。剩余路由所有权、fallback 和观测决策见 Q14。

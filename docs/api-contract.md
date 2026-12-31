@@ -283,6 +283,27 @@ This section is non-normative. Runtime v2 §§8–9 are unchanged.
   `quota_exceeded` child result. A child dispatch that cannot reserve run
   budget uses the existing `budget_exceeded` child error.
 
+#### Proposed: run budget pricing administration (D5)
+
+Platform operators manage the global price table through the existing admin
+authentication and CSRF rules. These routes use the strict table format and
+publication lifecycle in [the pricing snapshot design](run-budget.md#32-单价快照与缺价d5).
+
+| Route | Proposed contract |
+| --- | --- |
+| `GET /admin/v1/run-budget/pricing` | `200 {version,digest,table}` for the current version, with `ETag: "<version>"`. |
+| `POST /admin/v1/run-budget/pricing` | Body is the whole price table. Requires one strong `If-Match: "<version>"` from the GET response. Publishes a new immutable version and makes it current in one transaction. Returns `201 {version,digest,table}` with the new ETag. |
+
+POST returns `400` for an invalid table or missing or malformed `If-Match`,
+`412` when another version is current, and `413` if the raw body exceeds
+70 KiB or canonical bytes exceed 64 KiB. A failed precondition creates no
+version. After an ambiguous response, GET the current version before retrying
+with the original precondition. Publishing a replacement retires the
+previous version for new root requests. Existing request trees keep their pinned
+version. Publishing `{"schemaVersion":1,"providers":{}}` withdraws all quotes
+for new roots and preserves the D5 missing-price behavior. Tenant routes and
+daily token quota accounting keep their existing contracts.
+
 ### New: tenant request quotas (batch D1b)
 
 Before creating a new request on either the shared or dedicated path, the

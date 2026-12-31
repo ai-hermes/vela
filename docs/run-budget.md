@@ -79,6 +79,59 @@ allow only if minOutputTokens <= enforcedOutputCap
 - 以每百万 token 的整数 nanoUSD 计入输入、输出，可选缓存价仅作用于缓存输入子集。已含在输出的推理 token 只计一次。预留用可能适用的最高单价，结算用该快照的实际计费分类，金额向上取整。pi-ai generic model 的 `cost` 字段当前初始化为 0（`runtime/src/llm.ts:196`）。预算计算读取固定单价快照，零占位值不视为报价。
 - 缺价且有有效 token 上限时按 token 上限检查，发出告警并标记成本覆盖不全。成本未知不记作 0。只有成本上限且缺价时拒绝模型调用。日配额继续按各节点实际观测到的自身用量入账。[租户配额 §5](tenant-quotas.md#5-token-入账)
 
+#### 3.2.1 来源、发布与固定
+
+- 平台运维维护一张跨 Agent 的参考单价表，通过控制面的拟议 admin API 发布。控制面 PostgreSQL 是权威来源，保存所有版本的规范化字节和 digest，以及唯一的当前版本。首次部署在同一个迁移事务中建立空表版本 `{"schemaVersion":1,"providers":{}}` 并设为当前版本。空表是有效快照，各路由按缺价规则处理。[拟议管理 API](api-contract.md#proposed-run-budget-pricing-administration-d5)
+- 每次发布由控制面用 PostgreSQL 序列分配字符串 `p-<十进制序号>`（从 1 开始，允许跳号）。同一事务写入不可变版本、切换当前指针并记录操作者、前后版本、digest 和发布时间。旧版本同时下线，只停止用于新根请求。禁止覆盖、重用或重新激活版本号。回滚通过重新发布旧表生成新版本，digest 可以相同。撤销单条报价时发布删掉该路由的新表。首版保留所有历史版本，无删除接口。
+- 预算根请求在 §2.1 的幂等检查后，随首次准入事务从数据库读取并固定当时的当前 `{version,digest}`，包括只设 token 上限的请求。派发重试读取已固定的版本。控制面创建后代请求时在同一事务复制根的引用，整树终结前始终可按引用取回原字节。发布与固定并发时准入只会读到提交前或提交后的完整版本。
+- 按 provider/model 查价属于单次 run 的保护机制。租户日配额继续按实际 token 计数，相同 token 用量在不同模型下消耗相同的日配额。[租户配额 §1](tenant-quotas.md#1-目标与非目标)
+
+#### 3.2.2 表格式与 digest
+
+```json
+{
+  "schemaVersion": 1,
+  "providers": {
+    "example": {
+      "text-v1": {
+        "inputNanoUsdPerMillion": 2000000000,
+        "outputNanoUsdPerMillion": 8000000000,
+        "cachedInputNanoUsdPerMillion": 500000000
+      }
+    }
+  }
+}
+```
+
+- 顶层恰有 `schemaVersion:1` 和 `providers`。`providers` 是 provider ID → model ID → 价格对象的两级映射。按实际选定的 provider/model ID 精确匹配，区分大小写，保留原始 Unicode，不展开别名、通配或默认项。ID 分别为 1–64 和 1–256 UTF-8 字节，最多 64 个 provider、512 个 model 条目（全表合计）。`providers` 可空，每个已列出的 provider 至少包含一个 model。
+- 三个价格字段均以每百万 token 的整数 nanoUSD 表示，范围 `0..9007199254740991`。输入价和输出价必填。缓存输入价可省略，省略时缓存输入按普通输入价计费。显式 0 是发布的零价。缺少精确匹配的路由才按本节的缺价规则处理。JSON 数值字段按十进制整数字面值校验，拒绝负数、分数、指数写法和字符串。
+- 拒绝无效 UTF-8、重复键（包括转义解码后相同的键）、未知字段、`null` 和超限的表。规范化字节上限 64 KiB（65,536 字节）。先严格校验，再对整个表按 JCS 生成 UTF-8 字节。版本号、文件名和管理元数据均在表外。控制面保存并物化这份原始 JCS 字节，文件无 BOM 和末尾换行。digest 为 `sha256:` 加实际文件字节的 SHA-256 小写十六进制。Runtime 验证文件符合表格式、JCS 字节一致且摘要匹配。[RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html#section-3)
+- Wire `version` 匹配 `^[a-z0-9][a-z0-9-]{0,63}$`，`digest` 匹配 `^sha256:[0-9a-f]{64}$`。按字面比较两个字段，禁止按 version 或 digest 单独回退。上例表的 digest 为 `sha256:6bd147a8d4851443728113e7675d934a03da88808464365dc397e8b3ac1b5293`。
+
+#### 3.2.3 物化通道
+
+各方案的 `400` 均指一个新 `POST /submissions` 已到达支持预算的 runtime。物化尚未完成时的控制面等待不会产生该响应。
+
+| 候选 | shared 与 dedicated 的交付方式及取舍 | 何时返回 `400 budget pricing snapshot unavailable` |
+| --- | --- | --- |
+| A. Admission 内联 | 两类 Actor 都随 `runBudget` 接收整表，无生命周期切换。需要新增 wire 内容字段及 admission 安装语义。当前内置 runtime 的提交 body 上限为 64 KiB，表会和 prompt 争用额度，且每次派发重复传输。 | 新 admission 时所需的内联表缺失、无效或和引用不一致。超过请求体上限会先返回 `413`。 |
+| **B. #176 bundle（推荐）** | 两类 Actor 都通过目标 binding 的只读 bundle 挂载平台价格层。Wire 只需短引用，允许多版本共存。依赖 #176 的首次挂载和卷切换，shared 还依赖 opt-in。版本集合变化可能冷启动。 | 本地无匹配版本、文件不可读、表格式或大小无效、JCS 字节或 digest 不匹配。 |
+| C. Actor 启动配置 | 创建或重建时为两类 Actor 注入启动配置。dedicated 共用模板，shared 由运维注册。要安装旧版本需预装多个版本，或更新配置后重启。仅在启动时加载当前表无法覆盖后代对任意旧版本的需求。 | 启动时未装入请求固定的版本，或启动配置损坏、其 digest 与引用不符。 |
+
+推荐方案复用 [#176 的切换、挂载和故障处理](actor-delivery.md#34-4-dedicatedshared-休眠唤醒active-switch-与-substrate-版本门槛)。价格层属于平台，在 binding 级 composite 中与 revision 层并列。切换价格表无需发布 revision，`config.digest` 仍由 revision 内容计算。价格文件路径如下，runtime 校验标识符后才构造路径。
+
+```text
+${VELA_CONFIG_DIR:-/run/vela/config}/pricing/<version>/sha256-<64hex>/table.json
+```
+
+- **派发前。** 控制面从已固定的版本读取字节，构建或复用不可变价格层。Dispatcher 在同一个 binding 和 Actor UID 下确认目标 bundle 已挂载精确引用，再携带 `runBudget.pricing:{version,digest}` 派发。换卷前按 #176 的 fence 排空在途 admission claim。复用已挂载的匹配层。多个版本可并存，价格字节计入 #176 的 composite 容量上限。需要切换时先保留结果待核对的派发引用，并按请求创建时间和请求 ID 依次加入待派发引用。装不下的请求继续等待。已准入的 run 用持久化副本，可在这次切换时移除其挂载版本。需要向该 Actor 再派发同版本的后代时按固定引用加回。
+- **Dedicated。** 用 #176 兼容布局创建 Actor。若创建早于请求 pin，则首次派发前再安装固定版本。复用 #176 的 aggregate lease 和 fence 更新 bundle，在同一 UID 上完成同步休眠、换卷、唤醒及探测后再派发。挂起 Actor 在本次唤醒前准备所需的 bundle。
+- **Shared。** 控制面只向已 opt-in 且具备可切换挂载的 shared Actor 派发预算请求。若后代固定的是目标 Actor 未挂载的旧版本，控制面按目标 shared binding 取得 assignment lease，将旧价格层加入其 composite，经整个 binding 的 fence 排空在途派发并按 #176 同步休眠、换卷、唤醒及探测，确认同一 UID 后才派发。已挂载的匹配版本复用。此过程与该 shared Agent 的当前 revision 或当前价格版本无关。
+- **本地校验和保留。** Runtime 先按 `requestId` 去重，命中则重放原 submission。新 admission 读取并校验指定挂载文件，在返回 `202` 前将引用与已校验字节同 submission 原子持久化到其 durable state。所有未终结 run 都持有自己的引用，包括等待审批、休眠和待恢复的 run。继续执行从持久状态读取，即使旧挂载已移除也可恢复。若按精确引用共享字节，最后一个使用者进入持久终态后才允许回收，保留既有重放所需的 submission 记录。Runtime 不调用控制面。
+- **失败边界。** 建议 pricing-only 物化失败沿用 #176 的有界切换等待（Q12，自请求创建起至多 10 分钟）。确认目标不支持该挂载、物化永久失败，或等待到期且确认未受理时，由控制面结算 `failed` / `actor_failed` / `budget_unsupported`。若投递结果不明，先按原请求身份收敛 admission 结果。若 runtime 已收到新 admission 但无法校验本地快照，返回本节既定的 `400`，不创建 submission，控制面按同一终态结算，区别于 §7.3 的 `409`。有效快照缺少某个报价时执行模型调用前的缺价规则。
+
+实现验收应覆盖旧版本的子请求分别派发至未挂载该版本的 shared 和 dedicated Actor。先发布新版本，再验证目标 Actor 获得旧表才接收派发。移除旧挂载并重启后验证在途 run 仍按原价恢复，同 `requestId` 可重放，新 `requestId` 引用已移除版本时返回 `400`。缺少缓存价、空表、错误版本以及篡改文件字节分别独立验证。
+
 ## 四、子树预留与结算（D6）
 
 - Q19 现有根行锁与公平份额分配继续适用（`control-plane/internal/store/subagents.go:142`、`control-plane/internal/store/subagents.go:181`、`control-plane/internal/store/subagents.go:219–234`）。在预算启用的树内，控制面把有效并行扇出上限（现有配置 `CONTROL_SUBAGENT_MAX_FANOUT`，`control-plane/internal/config/config.go:460`）随预算配置物化给 runtime。
