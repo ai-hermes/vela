@@ -11,8 +11,12 @@ import (
 
 // GetBindingConfigGate reads the evidence for a pinned binding without contacting the Actor.
 func (s *Store) GetBindingConfigGate(ctx context.Context, id uuid.UUID) (domain.BindingConfigGate, error) {
+	return readBindingConfigGate(ctx, s.pool, id)
+}
+
+func readBindingConfigGate(ctx context.Context, conn db.DBTX, id uuid.UUID) (domain.BindingConfigGate, error) {
 	var gate domain.BindingConfigGate
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(g.mode, ''), COALESCE(g.substrate_version, ''), COALESCE(g.measured_at, '0001-01-01 UTC')
+	err := conn.QueryRow(ctx, `SELECT COALESCE(g.mode, ''), COALESCE(g.substrate_version, ''), COALESCE(g.measured_at, '0001-01-01 UTC')
 FROM vela.actor_bindings b LEFT JOIN vela.binding_config_gates g ON g.binding_id = b.id WHERE b.id = $1`, id).Scan(&gate.Mode, &gate.SubstrateVersion, &gate.MeasuredAt)
 	return gate, err
 }
