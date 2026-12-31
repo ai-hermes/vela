@@ -12,6 +12,7 @@
  *   <state>/openai-agents/<conversationId>/submissions.json     every admitted submission
  *   <state>/openai-agents/<conversationId>/tools.jsonl          one retained tool record per line
  *   <state>/openai-agents/<conversationId>/runs/<id>.checkpoint.json  RunState + pending + receipts
+ *   <state>/openai-agents/<conversationId>/runs/<id>.tool-executions.json  write-ahead tool records
  *
  * Every write is a temp-file + `fsync` + `rename` (durable on the same filesystem) under a per-path
  * async mutex, so a reader never sees a half-written file and concurrent appends do not interleave.
@@ -36,9 +37,11 @@ import type { RunCheckpoint } from "./pending.js";
 import type {
   SessionStore as SessionStorePort,
   StoredArtifact,
+  ToolExecutionRecord,
+  ToolExecutionStart,
   WorkspaceStore as WorkspaceStorePort,
 } from "./storage.js";
-import type { SubmissionRecord } from "./types.js";
+import type { CapturedToolCall, SubmissionRecord } from "./types.js";
 
 /** Per-path async mutex. `run` serializes overlapping calls for the same key. */
 export class KeyedLock {
@@ -364,6 +367,40 @@ export class FileSessionStore implements SessionStorePort {
   async readToolRecords(submissionId: number): Promise<ToolCallRecord[]> {
     const { records } = await readJsonlTolerant<StoredToolCall>(this.toolsFile, { heal: true });
     return records.filter((entry) => entry.submissionId === submissionId).map((entry) => entry.record);
+  }
+
+  private toolExecutionsFile(submissionId: number): string {
+    return join(this.runsDir, `${submissionId}.tool-executions.json`);
+  }
+
+  async readToolExecutions(submissionId: number): Promise<ToolExecutionRecord[]> {
+    return (await readJsonFile<ToolExecutionRecord[]>(this.toolExecutionsFile(submissionId))) ?? [];
+  }
+
+  async startToolExecution(submissionId: number, start: ToolExecutionStart): Promise<ToolExecutionRecord | undefined> {
+    const path = this.toolExecutionsFile(submissionId);
+    return this.lock.run(path, async () => {
+      const records = await this.readToolExecutions(submissionId);
+      const prior = records.find((record) => record.callId === start.callId);
+      if (prior) return prior;
+      await writeJsonFile(path, [...records, { ...start, status: "started" }]);
+    });
+  }
+
+  async settleToolExecution(
+    submissionId: number,
+    result: CapturedToolCall & { status: "done" | "error" },
+  ): Promise<void> {
+    const path = this.toolExecutionsFile(submissionId);
+    await this.lock.run(path, async () => {
+      const records = await this.readToolExecutions(submissionId);
+      const index = records.findIndex((record) => record.callId === result.callId);
+      const prior = records[index];
+      if (!prior) throw new Error(`Tool execution ${result.callId} has no started record`);
+      if (prior.status !== "started") return;
+      records[index] = { ...prior, status: result.status, result };
+      await writeJsonFile(path, records);
+    });
   }
 
   private artifactFile(submissionId: number): string {

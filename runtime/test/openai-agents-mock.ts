@@ -14,7 +14,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 export interface MockToolCall {
-  id: string;
+  id?: string;
   name: string;
   arguments: Record<string, unknown> | string;
 }

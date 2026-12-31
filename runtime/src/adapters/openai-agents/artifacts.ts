@@ -128,19 +128,23 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
       + "change the published bytes. Returns {artifactId,name,mediaType,size,digest}.",
     parameters: PARAMETERS as any,
     strict: false,
-    async execute(input: unknown, _context: unknown, details: unknown) {
+    async execute(input: unknown, _context, details) {
       // @openai/agents 0.24.0 supplies a required FunctionCallItem.callId here. A direct or
       // custom invocation without that identity cannot participate in safe replay deduplication.
-      const callId = (details as { toolCall?: { callId?: unknown } } | undefined)?.toolCall?.callId;
-      if (typeof callId !== "string" || callId === "") {
+      const call = details?.toolCall;
+      if (!call || typeof call.callId !== "string" || call.callId === "") {
         return "invalid_tool_call_id: publish_artifact requires the SDK tool call ID";
       }
+      const { callId } = call;
       const prior = options.replay?.get(callId);
       if (prior !== undefined && (prior.status === "done" || prior.status === "error")) {
         return outputText(prior.output);
       }
       const args = argumentsOf(input);
       const startedAt = now();
+      const settled = await options.sink.start?.(call, args as ProtocolObject, startedAt);
+      if (settled) return outputText(settled.output);
+      details?.signal?.throwIfAborted();
       let outcome: ToolOutcome;
       try {
         outcome = await options.lock(async () => {
@@ -232,7 +236,10 @@ export function createArtifactPublishTool(options: CreateArtifactPublishToolOpti
         } else if (error instanceof WorkspaceBoundaryError) {
           outcome = { output: `path_outside_workspace: ${error.message}`, isError: true, error: error.message };
         } else {
-          throw error;
+          details?.signal?.throwIfAborted();
+          // Match the SDK's default message while retaining the error result.
+          const message = "An error occurred while running the tool.";
+          outcome = { output: message, isError: true, error: message };
         }
       }
       const endedAt = now();

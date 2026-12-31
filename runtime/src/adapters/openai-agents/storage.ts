@@ -20,9 +20,27 @@
  * best-effort log line.
  */
 
-import type { ToolCallRecord } from "../../protocol.js";
+import type { ProtocolObject, ToolCallRecord } from "../../protocol.js";
 import type { RunCheckpoint } from "./pending.js";
-import type { SubmissionRecord } from "./types.js";
+import type { CapturedToolCall, SubmissionRecord } from "./types.js";
+
+export interface ToolExecutionStart {
+  requestId: string;
+  callId: string;
+  name: string;
+  arguments: ProtocolObject;
+  originalArguments: string;
+  policy: "idempotent" | "retryable" | "requiresManualResolution";
+  idempotencyKey: string | null;
+  startedAt: number;
+  recoveryAttempts: number;
+  automaticReruns: number;
+}
+
+export type ToolExecutionRecord = ToolExecutionStart & (
+  | { status: "started" }
+  | { status: "done" | "error"; result: CapturedToolCall }
+);
 
 /** Private durable metadata for one OpenAI Agents `publish_artifact` invocation. */
 export interface StoredArtifact {
@@ -82,6 +100,10 @@ export interface SessionStore {
   appendToolRecord(submissionId: number, record: ToolCallRecord): Promise<void>;
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
+  /** Commit the first start or return the existing execution for the same call. */
+  startToolExecution(submissionId: number, start: ToolExecutionStart): Promise<ToolExecutionRecord | undefined>;
+  /** Commit the first result for a started execution. */
+  settleToolExecution(submissionId: number, result: CapturedToolCall & { status: "done" | "error" }): Promise<void>;
   /** Published artifacts of one submission, in publish order, outside the run checkpoint. */
   readArtifacts(submissionId: number): Promise<StoredArtifact[]>;
   /**

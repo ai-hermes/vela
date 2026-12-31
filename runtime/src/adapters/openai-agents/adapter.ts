@@ -77,7 +77,7 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
-import { hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import { currentToolContext, hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
   resolveConfig,
@@ -87,7 +87,7 @@ import {
 } from "./config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
-import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
+import { FileSessionStore, FileWorkspaceStore, KeyedLock, isValidAggregateId } from "./store.js";
 import type {
   PersistenceError,
   PersistenceErrorReporter,
@@ -124,6 +124,7 @@ import {
   OPENAI_HARNESS,
   type AdapterHealth,
   type CapturedToolCall,
+  type ToolCallSink,
   type OpenAIAdapterOptions,
   type OpenAIArtifactContent,
   type OpenAIHarnessAdapter,
@@ -636,6 +637,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Index of non-terminal, non-live submissions for durable mode (avoids full history scans). */
   const activeSubmissions = new Map<number, string>();
   const submissionLocks = new Map<number, Promise<unknown>>();
+  const toolExecutionLocks = new KeyedLock();
 
   const durablePendingActive = (): boolean => config?.durablePending === true;
 
@@ -947,10 +949,48 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const sink = {
       settle: (captured: CapturedToolCall) => settleToolCall(run, captured, agentName),
     };
+    const { submissionId, requestId } = run.submission;
+    const executionSink: ToolCallSink = {
+      async start(call, args, startedAt) {
+        const { callId, name, arguments: originalArguments } = call;
+        try {
+          const prior = await store.startToolExecution(submissionId, {
+            requestId,
+            callId,
+            name,
+            arguments: args,
+            originalArguments,
+            policy: name === "read" || name === PUBLISH_ARTIFACT_TOOL_NAME
+              ? "idempotent"
+              : "requiresManualResolution",
+            idempotencyKey: currentToolContext()?.idempotencyKey ?? null,
+            startedAt,
+            recoveryAttempts: 0,
+            automaticReruns: 0,
+          });
+          return prior && prior.status !== "started" ? prior.result : undefined;
+        } catch (error) {
+          reportPersistence("startToolExecution", error);
+          throw error;
+        }
+      },
+      async settle(captured) {
+        const { status } = captured;
+        if (status === "done" || status === "error") {
+          try {
+            await store.settleToolExecution(submissionId, { ...captured, status });
+          } catch (error) {
+            // Keep the existing retained result path available after the body has run.
+            reportPersistence("settleToolExecution", error);
+          }
+        }
+        await sink.settle(captured);
+      },
+    };
     const local = createLocalTools({
       cwd: store.cwd,
       now,
-      sink,
+      sink: executionSink,
       ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
       ...(cfg.durablePending ? { approvalTools: approvalSet } : {}),
     });
@@ -1012,11 +1052,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       sessionStore: store,
       artifactStore: artifactStore!,
       limits: artifactLimitsConfig!,
-      sink,
+      sink: executionSink,
       lock: <T>(fn: () => Promise<T>) => withSubmissionLock(run.submission.submissionId, fn),
       ...(runtime.replay === undefined ? {} : { replay: runtime.replay }),
       now,
     }));
+    const recordedTools = new Set(tools);
     if (cfg.durablePending) {
       tools.push(
         ...createNeutralTools({
@@ -1030,12 +1071,16 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return tools.map((base) => ({
       ...base,
       invoke(context, input, details) {
-        return withToolContext({
+        const callId = details?.toolCall?.callId;
+        const invoke = () => withToolContext({
           ...run.toolIdentity,
           aggregateId: run.submission.aggregateId,
-          requestId: run.submission.requestId,
-          callId: details?.toolCall?.callId,
+          requestId,
+          callId,
         }, () => base.invoke(context, input, details));
+        return recordedTools.has(base) && callId
+          ? toolExecutionLocks.run(JSON.stringify([submissionId, callId]), invoke)
+          : invoke();
       },
     }));
   }
