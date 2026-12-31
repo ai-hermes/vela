@@ -23,6 +23,11 @@ type fakeCancelStore struct {
 	RequestStore
 	request domain.Request
 	getErr  error
+	binding domain.AggregateBinding
+}
+
+func (s fakeCancelStore) GetAggregateBindingView(context.Context, string, uuid.UUID, string) (domain.AggregateBinding, error) {
+	return s.binding, nil
 }
 
 func (s fakeCancelStore) Authenticate(context.Context, string) (string, error) {
@@ -143,6 +148,20 @@ func decodeCancelBody(t *testing.T, res *http.Response) map[string]any {
 		t.Fatal(err)
 	}
 	return body
+}
+
+func TestCancelDuringAggregateConfigSwitchReturnsUnavailable(t *testing.T) {
+	request := admittedCancelRequest()
+	request.BindingID = uuid.New()
+	store := fakeCancelStore{request: request, binding: domain.AggregateBinding{
+		State: "config_switching", BindingID: &request.BindingID,
+	}}
+	runtime := &fakeCancelRuntime{result: actor.CancelResult{State: "aborted"}}
+	server := newCancelServer(t, store, fakeCancelResolver{runtime: runtime}, nil)
+	res := doCancelRequest(t, server, request, "", nil)
+	if res.StatusCode != http.StatusServiceUnavailable || runtime.called {
+		t.Fatalf("cancel during switch returned %d, called Actor=%v", res.StatusCode, runtime.called)
+	}
 }
 
 func TestCancelSuccessStatusesAndShape(t *testing.T) {

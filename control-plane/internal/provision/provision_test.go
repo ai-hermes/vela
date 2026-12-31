@@ -31,6 +31,20 @@ type resumeFailCall struct {
 	aggregateID, owner, message string
 }
 
+func TestWaitForClaimReusesConfigSwitchingBinding(t *testing.T) {
+	bindingID := uuid.New()
+	store := &fakeStore{records: []domain.AggregateBindingRecord{{
+		State: "config_switching", ActiveBindingID: &bindingID,
+	}}}
+	p := &Provisioner{Store: store}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	claim, err := p.waitForClaim(ctx, "tenant", uuid.New(), "default", "actor", "owner", time.Minute, time.Second)
+	if err != nil || claim.Outcome != domain.AggregateClaimReuse || claim.BindingID != bindingID || store.getCalls != 1 {
+		t.Fatalf("wait for switching binding = %+v, %v (reads=%d)", claim, err, store.getCalls)
+	}
+}
+
 type fakeStore struct {
 	agent           domain.Agent
 	agentErr        error

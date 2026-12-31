@@ -160,7 +160,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "resolve", err)
 		return
 	}
-	dedicated := binding.AggregateID != "" && d.Resumer != nil
+	dedicated := binding.AggregateID != ""
+	canWake := dedicated && d.Resumer != nil
 	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID,
 		"binding_id", request.BindingID, "request_id", request.ID)
 	if dedicated {
@@ -170,28 +171,22 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 		if _, ok := d.Store.(AggregateFenceStore); ok {
 			if err := fenceDedicatedAggregate(ctx, d.Store, d.Resumer, request, binding, true); err != nil {
-				if errors.Is(err, ErrAggregateSuspending) {
-					next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
-					deferred, deferErr := d.Store.DeferDispatch(ctx, request, next)
-					if deferErr != nil {
-						logger.Error("defer dispatch while aggregate fence settles", "error", deferErr)
-						return
-					}
-					if deferred {
-						logger.Info("dispatch deferred while dedicated aggregate fence settles",
-							"next_attempt_at", next)
-						metrics.IncDispatchDeferred("suspending")
-					}
+				if d.deferFencedDispatch(ctx, request, logger, err) {
 					return
 				}
 				logger.Warn("aggregate fence before dispatch", "error", err)
 				d.recordError(ctx, message, request, "resume", fmt.Errorf("aggregate fence: %w", err))
 				return
 			}
-		} else if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
-			logger.Warn("resume dedicated actor before dispatch", "error", err)
-			d.recordError(ctx, message, request, "resume", fmt.Errorf("resume dedicated actor: %w", err))
-			return
+		} else if canWake {
+			if err := d.Resumer.ResumeAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); err != nil {
+				if d.deferFencedDispatch(ctx, request, logger, err) {
+					return
+				}
+				logger.Warn("resume dedicated actor before dispatch", "error", err)
+				d.recordError(ctx, message, request, "resume", fmt.Errorf("resume dedicated actor: %w", err))
+				return
+			}
 		}
 	}
 	runtime, err := d.Resolver.Resolve(ctx, request)
@@ -206,7 +201,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			d.recordError(ctx, message, request, "harness", readyErr)
 			return
 		}
-		if dedicated {
+		if canWake {
 			if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 				return
 			}
@@ -215,6 +210,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 					return
 				}
 				readyErr = runtime.Ready(ctx)
+			} else if d.deferFencedDispatch(ctx, request, logger, recoverErr) {
+				return
 			} else {
 				logger.Warn("recover dedicated actor after readiness failure", "error", recoverErr)
 				readyErr = fmt.Errorf("%w; resume fallback: %w", readyErr, recoverErr)
@@ -283,7 +280,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config,
 	}
 	submission, err := runtime.Submit(ctx, input)
-	if err != nil && dedicated {
+	if err != nil && canWake {
 		if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
 			return
 		}
@@ -292,6 +289,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 				return
 			}
 			submission, err = runtime.Submit(ctx, input)
+		} else if d.deferFencedDispatch(ctx, current, logger, recoverErr) {
+			return
 		} else {
 			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
 		}
@@ -315,6 +314,25 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
 	}
+}
+
+func (d *Dispatcher) deferFencedDispatch(ctx context.Context, request domain.Request, logger *slog.Logger, cause error) bool {
+	if !IsAggregateDeferred(cause) {
+		return false
+	}
+	next := d.now().Add(d.backoff(request.DispatchAttempts + 1))
+	deferred, err := d.Store.DeferDispatch(ctx, request, next)
+	if err != nil {
+		logger.Error("defer dispatch while aggregate fence settles", "error", err)
+	} else if deferred {
+		logger.Info("dispatch deferred while dedicated aggregate fence settles", "next_attempt_at", next)
+		reason := "suspending"
+		if errors.Is(cause, domain.ErrAggregateConfigSwitching) {
+			reason = "config_switching"
+		}
+		metrics.IncDispatchDeferred(reason)
+	}
+	return true
 }
 
 func (d *Dispatcher) gateBudgetedDispatch(ctx context.Context, message stream.Message, request domain.Request,

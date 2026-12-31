@@ -142,6 +142,9 @@ func (h SubmissionInputHandler) deliverInput(ctx context.Context, request domain
 					if stateErr != nil {
 						return runtime, actor.InputResult{}, fmt.Errorf("%w: load aggregate state: %v", actor.ErrInputUnavailable, stateErr)
 					}
+					if record.State == "config_switching" {
+						return runtime, actor.InputResult{}, fmt.Errorf("%w: %w", actor.ErrInputUnavailable, domain.ErrAggregateConfigSwitching)
+					}
 					if record.State != "active" {
 						return runtime, actor.InputResult{}, fmt.Errorf("%w: actor aggregate is %s", actor.ErrInputUnavailable, record.State)
 					}
@@ -498,7 +501,7 @@ func (d *WaitDeliverer) process(ctx context.Context, claim domain.WaitClaim) {
 	if ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, ErrAggregateSuspending) {
+	if IsAggregateDeferred(err) {
 		attempts := wait.DeliveryAttempts + 1
 		next := d.now().Add(deliveryBackoff(attempts, d.RetryBase, d.RetryMax))
 		written, retryErr := d.Store.RetryWaitConflict(ctx, wait.ID, claim.ClaimGen, next, err.Error())
@@ -718,7 +721,7 @@ func (d *WaitDeliverer) processMessage(ctx context.Context, store MessageInputSt
 	if ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, ErrAggregateSuspending) {
+	if IsAggregateDeferred(err) {
 		next := d.now().Add(deliveryBackoff(receipt.DeliveryAttempts+1, d.RetryBase, d.RetryMax))
 		written, retryErr := store.DeferMessageInput(ctx, receipt.ID, claim.ClaimGen, next, err.Error())
 		if retryErr != nil {
@@ -1109,7 +1112,7 @@ func (c *Canceler) processCancelClaim(ctx context.Context, claim domain.CancelCl
 		if ctx.Err() != nil {
 			return
 		}
-		if errors.Is(err, ErrAggregateSuspending) {
+		if IsAggregateDeferred(err) {
 			next := c.now().Add(deliveryBackoff(claim.Attempt+1, c.RetryBase, c.RetryMax))
 			if deferrer, ok := c.Store.(interface {
 				DeferCancel(context.Context, uuid.UUID, int64, time.Time) (bool, error)

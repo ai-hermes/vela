@@ -1282,7 +1282,9 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 ```
 
 - `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
-  `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
+  `config_switching` | `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
+  `config_switching` temporarily fences Actor lifecycle operations while
+  admission can still queue requests on the pinned binding.
   `emergency_stopping` fences the current generation while the worker attempts
   the stop; `emergency_failed` keeps the same fence after repeated delete
   failures until an admin retries or force-resets the binding.
@@ -1324,18 +1326,18 @@ adds an `emergencyRecovery` result object as described below.
   probe flow, verifying the pinned UID and Harness before it becomes `active`.
   An already `active` aggregate is idempotent `200` with no RPC. Other states
   (`failed`, `retired`, `provisioning`, `deleting`, `suspending`,
-  `emergency_stopping`, `emergency_failed`) return
+  `config_switching`, `emergency_stopping`, `emergency_failed`) return
   `409 {"error":"aggregate is not suspended"}`; actor/ate-api failures return
   `503`. Audited as `aggregate.resume` and counted in
   `vela_aggregate_resume_total{outcome}`.
 - `retire`: deletes the Actor (`NotFound` tolerated), marks `retired`, keeps
   binding history; idempotent for already `retired`; `409` when in-flight or
-  when the binding is fenced by an emergency stop (`emergency_stopping` or
-  `emergency_failed`).
+  when the binding is `config_switching`, `emergency_stopping`, or
+  `emergency_failed`.
 - `reset`: deletes the old Actor, increments `generation`, derives a new actor
   name, clears live state and sets `retired` so the next request provisions a
-  fresh Actor/harness; `409` when in-flight or when the binding is fenced by
-  an emergency stop (`emergency_stopping` or `emergency_failed`).
+  fresh Actor/harness; `409` when in-flight or when the binding is
+  `config_switching`, `emergency_stopping`, or `emergency_failed`.
 - `emergency-recovery` (additive, #191): strict JSON body
   `{"action":"retry"|"force_reset","reason":"..."}`. The trimmed reason must
   contain 1–200 Unicode code points; invalid bodies return `400`.
