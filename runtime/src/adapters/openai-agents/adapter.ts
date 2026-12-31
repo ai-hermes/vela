@@ -1210,7 +1210,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     record: SubmissionRecord,
   ): Promise<RunCheckpoint | undefined> {
     const checkpoint = await store.readCheckpoint(record.submissionId);
-    if (checkpoint) return checkpoint;
+    if (checkpoint) {
+      // Older checkpoints copied suffixed execution identities into the provider callId field.
+      if (!checkpoint.pending.some((entry) => entry.kind === "tool_recovery"
+        && entry.id === `tr_${entry.callId}` && /#\d+$/.test(entry.id))) return checkpoint;
+      const executions = await store.readToolExecutions(record.submissionId);
+      const providerIds = new Map(executions.map(({ callIdentity, callId }) => [`tr_${callIdentity}`, callId]));
+      return {
+        ...checkpoint,
+        pending: checkpoint.pending.map((entry) => entry.kind === "tool_recovery"
+          ? { ...entry, callId: providerIds.get(entry.id) ?? entry.callId } : entry),
+      };
+    }
     const legacy = await store.readRunState(record.submissionId);
     if (legacy === undefined || legacy.trim() === "") return undefined;
     return newCheckpoint(record, legacy, "resuming");

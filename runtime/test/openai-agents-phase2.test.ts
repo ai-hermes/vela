@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { RunContext, type AgentInputItem } from "@openai/agents";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { digestOriginalArguments } from "../src/adapters/openai-agents/recovery.js";
 import { FileSession, createFileSession } from "../src/adapters/openai-agents/session.js";
 import {
   ConversationStore,
@@ -23,7 +24,7 @@ import {
 } from "../src/adapters/openai-agents/store.js";
 import type { StorageBackend } from "../src/adapters/openai-agents/storage.js";
 import { createLocalTools } from "../src/adapters/openai-agents/tools.js";
-import type { CapturedToolCall, OpenAIHarnessAdapter, SubmissionRecord } from "../src/adapters/openai-agents/types.js";
+import type { CapturedToolCall, OpenAIHarnessAdapter, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -35,9 +36,9 @@ const userItem = (text: string): AgentInputItem =>
 async function waitForStatus(
   adapter: OpenAIHarnessAdapter,
   submissionId: number,
-  predicate: (record: SubmissionRecord) => boolean,
+  predicate: (record: SubmissionStatus) => boolean,
   timeoutMs = 15000,
-): Promise<SubmissionRecord> {
+): Promise<SubmissionStatus> {
   const end = Date.now() + timeoutMs;
   let record = await adapter.status(submissionId);
   while (!predicate(record) && Date.now() < end) {
@@ -46,6 +47,75 @@ async function waitForStatus(
   }
   return record;
 }
+
+test("a reused provider call ID remains visible while the suffixed recovery ID targets the decision", async (t) => {
+  const callId = "repeat";
+  const oldArgs = { command: "printf old >> effects.txt" };
+  const nextArgs = { command: "printf new >> effects.txt" };
+  const mock = await createMockModelServer(({ index }) => index === 1
+    ? { toolCalls: [{ id: callId, name: "bash", arguments: nextArgs }] }
+    : { text: "continued" });
+  const root = await mkdtemp(join(tmpdir(), "vela-oa-recovery-id-"));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const options = {
+    baseURL: mock.url, apiKey: "k", model: "m", api: "chat_completions" as const,
+    workspaceRoot, stateRoot, durablePending: true, approvalTools: ["bash"],
+  };
+  const first = createOpenAIHarnessAdapter(options);
+  const second = createOpenAIHarnessAdapter(options);
+  const restarted = createOpenAIHarnessAdapter(options);
+  t.after(async () => {
+    for (const adapter of [restarted, second, first]) await adapter.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await first.open();
+  const { submissionId } = await first.submit("reused-call", "start");
+  const registered = await waitForStatus(first, submissionId, (status) => status.pendingInputs?.[0]?.id === "pi_repeat");
+  assert.equal(registered.pendingInputs?.[0]?.id, "pi_repeat");
+  await first.close();
+  const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+  const seed = (args: typeof oldArgs) => {
+    const originalArguments = JSON.stringify(args);
+    return store.startToolExecution(submissionId, {
+      requestId: "reused-call", agentName: "vela", callId, name: "bash", arguments: args, originalArguments,
+      originalArgumentsDigest: digestOriginalArguments(originalArguments), policy: "requiresManualResolution",
+      recoveryAttempts: 0, automaticReruns: 0,
+    }, () => ({ startedAt: 1, idempotencyKey: null }));
+  };
+  const older = await seed(oldArgs);
+  assert.equal(older?.callIdentity, "repeat");
+  await store.settleToolExecution(submissionId, older.callIdentity, {
+    callId, name: "bash", arguments: oldArgs, status: "done", startedAt: 1, endedAt: 2, durationMs: 1,
+    isError: false, error: null, output: [{ type: "text", text: "old result" }],
+  });
+  const newer = await seed(nextArgs);
+  assert.equal(newer?.callIdentity, "repeat#2");
+  const checkpoint = (await store.readCheckpoint(submissionId))!;
+  await store.writeCheckpoint(submissionId, { ...checkpoint, phase: "resuming", pending: [] });
+
+  const target = "tr_repeat#2";
+  await second.open();
+  const parked = await waitForStatus(second, submissionId, (status) => status.pendingInputs?.[0]?.id === target);
+  assert.deepEqual(parked.pendingInputs?.map(({ id, callId, arguments: args }) => [id, callId, args]), [[target, callId, nextArgs]]);
+  await second.close();
+
+  const saved = (await store.readCheckpoint(submissionId))!;
+  await store.writeCheckpoint(submissionId, { ...saved, pending: saved.pending.map((entry) =>
+    entry.id === target ? { ...entry, callId: newer.callIdentity } : entry) });
+  await restarted.open();
+  assert.equal((await restarted.status(submissionId)).pendingInputs?.[0]?.callId, callId);
+  const rejection = { kind: "reject", payload: { reason: "declined" }, idempotencyKey: "decision" } as const;
+  await assert.rejects(restarted.input(submissionId, { ...rejection, target: callId }), { status: 404 });
+  const receipt = await restarted.input(submissionId, { ...rejection, target });
+  assert.deepEqual(await restarted.input(submissionId, { ...rejection, target }), receipt);
+  assert.equal((await waitForStatus(restarted, submissionId, ({ status }) => status === "done")).status, "done");
+  const messages = mock.calls.at(-1)?.body.messages as Array<{ role: string; tool_call_id?: string; content: string }>;
+  assert.deepEqual(messages.filter(({ role }) => role === "tool").map(({ tool_call_id, content }) =>
+    [tool_call_id, JSON.parse(content).error.code]), [[callId, "rejected"]]);
+  await assert.rejects(readFile(join(store.cwd, "effects.txt")), { code: "ENOENT" });
+});
 
 // ---------------------------------------------------------------------------------------------
 // Corrupt / truncated JSONL tolerance, atomic writes
