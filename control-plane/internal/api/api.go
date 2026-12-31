@@ -103,6 +103,7 @@ type API struct {
 	ProvisionTimeout time.Duration
 	// Skills materializes digest-pinned OCI skills during revision activation.
 	Skills                *skills.Materializer
+	ConfigBundles         *ConfigBundleActivation
 	Resolver              actor.RequestResolver
 	Logger                *slog.Logger
 	EventPollInterval     time.Duration

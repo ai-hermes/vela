@@ -105,7 +105,7 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 	check(err)
 	const fork = "v1.2.0-imgvol.1"
 	id := key.BindingID
-	_, err = conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET state = 'suspended' WHERE active_binding_id = $1`, id)
+	_, err = conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET state = 'suspended', config_fence_epoch = 1 WHERE active_binding_id = $1`, id)
 	check(err)
 	b, err := db.GetBinding(ctx, id)
 	check(err)
@@ -124,6 +124,13 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 			t.Fatalf("unexpected persisted gate: %+v", gate)
 		}
 	}
+	held, err := db.ClaimActorConfigAssignment(ctx, key, "planner", time.Minute)
+	check(err)
+	planLease := store.AssignmentLease{AssignmentKey: key, Owner: "planner", Epoch: held.FenceEpoch}
+	if err := db.SaveConfigPlan(ctx, planLease, rev.Digest, []string{rev.Digest}, store.AssignmentPending, "", fork, 0); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("plan save with stale aggregate epoch: %v", err)
+	}
+	assertWritten(true, func() (bool, error) { return db.ReleaseActorConfigAssignment(ctx, planLease) })
 	_, err = conn.Exec(ctx, `INSERT INTO vela.config_bundles
 (tenant_id, config_digest, schema_version, content_key, layer_diff_id, status, unpacked_bytes, unpacked_diff_id)
 VALUES ('integration', $1, 1, 'key', 'layer', 'ready', 20, 'layer')`, rev.Digest)

@@ -1470,8 +1470,7 @@ Create request:
   `createdBy`, `createdAt`, `updatedAt`, optional `activatedAt`, `rejectedReason`,
   `rejectedAt`, `archivedAt`, `materializedAt`, `materializedSkills` (metadata
   `{name,image,digest}` only), and `aliases`. **No local cache path field or value
-  appears in responses, schemas, DB metadata or logs**; OCI skills in this batch are only
-  pulled and digest-validated, never distributed to Actors.
+  appears in responses, schemas, DB metadata or logs**.
 - `POST .../activate`: only `draft`/`pending_approval` are activatable; archives the
   previous `active` revision and activates this one in one transaction (at most one
   active revision per Agent). If the revision declares `skills`, they are pulled and
@@ -1479,6 +1478,15 @@ Create request:
   forbidden-registry/credential failures return `400`, registry/network failures return
   `503`, and the revision status and previous active revision are unchanged. Illegal
   transitions return `409`.
+  - `CONTROL_CONFIG_BUNDLE_ACTIVATION_ENABLED` defaults to `false`. When enabled
+    for an Agent with a measured `verify` binding on an allowed Substrate version,
+    activation synchronously publishes its revision layer before committing the
+    revision change. Set `CONTROL_CONFIG_BUNDLE_ACTIVATION_TIMEOUT` to override
+    the `5m` budget. `CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS` is a comma-separated
+    list of exact digest-pinned skill images approved for redistribution. A skill
+    outside the list returns `400 {"error":"invalid skill artifact"}`. A registry
+    network failure or timeout returns `503 {"error":"config bundle materialization failed"}`
+    and preserves the prior active revision for retry. Binding switches stay asynchronous.
   - Activation requires an identifiable admin principal; an indeterminate principal
     returns `403 {"error":"admin principal is unavailable"}`.
   - `pending_approval` requires an admin principal **different** from `createdBy`; the same

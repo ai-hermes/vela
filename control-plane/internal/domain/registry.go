@@ -262,7 +262,9 @@ type BindingConfigGate struct {
 	MeasuredAt             time.Time
 }
 
+const ConfigImageVolumeVersion = "v1.2.0-imgvol.1"
+
 func (g BindingConfigGate) AllowsMaterialization(deployedVersion string) bool {
 	return !g.MeasuredAt.IsZero() && g.Mode == "verify" &&
-		g.SubstrateVersion == deployedVersion && deployedVersion == "v1.2.0-imgvol.1"
+		g.SubstrateVersion == deployedVersion && deployedVersion == ConfigImageVolumeVersion
 }

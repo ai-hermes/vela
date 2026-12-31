@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -312,7 +313,7 @@ func (a API) listConfigRevisionAliases(c *gin.Context) {
 }
 
 func (a API) activateConfigRevision(c *gin.Context) {
-	store, ok := a.configRevisions()
+	revisions, ok := a.configRevisions()
 	if !ok {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
 		return
@@ -326,7 +327,7 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		return
 	}
 	tenantID := c.Param("tenantId")
-	current, err := store.GetConfigRevision(c.Request.Context(), tenantID, agentID, revisionID)
+	current, err := revisions.GetConfigRevision(c.Request.Context(), tenantID, agentID, revisionID)
 	if !a.writeConfigRevisionError(c, err) {
 		return
 	}
@@ -366,17 +367,49 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		a.writeConfigRevisionError(c, err)
 		return
 	}
+	ctx := c.Request.Context()
+	publish := false
+	if a.ConfigBundles != nil {
+		candidate, ok := revisions.(configBundleActivationStore)
+		if !ok {
+			a.writeBundleActivationError(c, current, errors.New("config bundle activation store unavailable"))
+			return
+		}
+		needed, err := candidate.AgentNeedsConfigBundle(ctx, tenantID, agentID, a.ConfigBundles.Clusters)
+		if err != nil {
+			a.writeBundleActivationError(c, current, err)
+			return
+		}
+		if needed {
+			publish = true
+			work, cancel := context.WithTimeout(ctx, a.ConfigBundles.Timeout)
+			defer cancel()
+			ctx = work
+			if err := a.ConfigBundles.Publisher.ValidateSkills(config.Skills); err != nil {
+				a.writeBundleActivationError(c, current, err)
+				return
+			}
+		}
+	}
 	var materialized *domain.ConfigMaterialization
 	if len(config.Skills) > 0 {
 		if a.Skills == nil {
+			if publish {
+				a.writeBundleActivationError(c, current, errors.New("skill materializer unavailable"))
+				return
+			}
 			audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 				"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 				"error", "skill materializer is unavailable")
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "skill materialization is unavailable"})
 			return
 		}
-		result, materializeErr := a.Skills.Materialize(c.Request.Context(), tenantID, agentID, config.Skills)
+		result, materializeErr := a.Skills.Materialize(ctx, tenantID, agentID, config.Skills)
 		if materializeErr != nil {
+			if publish {
+				a.writeBundleActivationError(c, current, materializeErr)
+				return
+			}
 			audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 				"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
 				"digest", current.Digest, "error", audit.Error(materializeErr))
@@ -385,7 +418,22 @@ func (a API) activateConfigRevision(c *gin.Context) {
 		}
 		materialized = &result
 	}
-	revision, err := store.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, approver, materialized)
+	if publish {
+		if materialized == nil {
+			materialized = &domain.ConfigMaterialization{}
+		}
+		bundle, publishErr := a.ConfigBundles.Publisher.Publish(ctx, tenantID, current.Config, current.Digest, *materialized)
+		if publishErr != nil || ctx.Err() != nil {
+			a.writeBundleActivationError(c, current, errors.Join(publishErr, ctx.Err()))
+			return
+		}
+		materialized.ReadyBundle = &domain.ConfigBundleReference{ContentKey: bundle.ContentKey, DiffID: bundle.DiffID}
+	}
+	revision, err := revisions.ActivateConfigRevision(c.Request.Context(), tenantID, agentID, revisionID, approver, materialized)
+	if errors.Is(err, store.ErrConfigBundleNotReady) {
+		a.writeBundleActivationError(c, current, err)
+		return
+	}
 	if !a.writeConfigRevisionError(c, err) {
 		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
@@ -479,18 +527,23 @@ func (a API) archiveConfigRevision(c *gin.Context) {
 }
 
 func (a API) writeSkillError(c *gin.Context, err error) {
+	status, message := skillErrorResponse(err)
+	c.JSON(status, gin.H{"error": message})
+}
+
+func skillErrorResponse(err error) (int, string) {
 	switch {
 	case errors.Is(err, domain.ErrSkillCredentialUnavailable):
-		c.JSON(http.StatusBadRequest, gin.H{"error": "skill credential is unavailable"})
+		return http.StatusBadRequest, "skill credential is unavailable"
 	case errors.Is(err, domain.ErrSkillDigestMismatch),
 		errors.Is(err, domain.ErrSkillSizeLimit),
 		errors.Is(err, domain.ErrSkillUnsafeArchive),
 		errors.Is(err, domain.ErrSkillInvalidArtifact),
 		errors.Is(err, domain.ErrInvalidSkillReference),
 		errors.Is(err, domain.ErrSkillRegistryForbidden):
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid skill artifact"})
+		return http.StatusBadRequest, "invalid skill artifact"
 	default:
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "skill materialization failed"})
+		return http.StatusServiceUnavailable, "skill materialization failed"
 	}
 }
 

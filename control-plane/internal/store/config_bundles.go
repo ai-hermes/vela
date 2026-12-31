@@ -12,6 +12,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+var ErrConfigBundleNotReady = errors.New("config bundle is no longer ready")
+
+func lockReadyConfigBundle(ctx context.Context, tx pgx.Tx, tenant, digest string, bundle domain.ConfigBundleReference) error {
+	var ready bool
+	err := tx.QueryRow(ctx, `SELECT true FROM vela.config_bundles
+WHERE tenant_id = $1 AND config_digest = $2 AND content_key = $3 AND layer_diff_id = $4 AND status = 'ready'
+FOR SHARE`, tenant, digest, bundle.ContentKey, bundle.DiffID).Scan(&ready)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrConfigBundleNotReady
+	}
+	return err
+}
+
 // ConfigBundleLease fences writes even when the same owner reacquires a lease.
 type ConfigBundleLease struct {
 	TenantID, ContentKey, Owner string

@@ -9,6 +9,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func (s *Store) AgentNeedsConfigBundle(ctx context.Context, tenant string, agentID uuid.UUID, clusters []string) (bool, error) {
+	var needed bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (
+SELECT FROM vela.aggregate_bindings a
+JOIN vela.actor_bindings b ON b.id = a.active_binding_id
+JOIN vela.binding_config_gates g ON g.binding_id = b.id
+WHERE a.tenant_id = $1 AND a.agent_id = $2 AND b.cluster_id = ANY($3::text[])
+  AND a.state NOT IN ('failed', 'retired') AND g.mode = 'verify' AND g.substrate_version = $4
+)`, tenant, agentID, clusters, domain.ConfigImageVolumeVersion).Scan(&needed)
+	return needed, err
+}
+
 // GetBindingConfigGate reads the evidence for a pinned binding without contacting the Actor.
 func (s *Store) GetBindingConfigGate(ctx context.Context, id uuid.UUID) (domain.BindingConfigGate, error) {
 	var gate domain.BindingConfigGate
@@ -42,10 +54,18 @@ ORDER BY g.binding_id LIMIT $2`, after, limit)
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
+func (s *Store) ConfigPlanEpoch(ctx context.Context, binding domain.Binding) (int64, error) {
+	var epoch int64
+	err := s.pool.QueryRow(ctx, `SELECT config_fence_epoch FROM vela.aggregate_bindings
+WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4
+  AND state IN ('active', 'suspended')`, binding.TenantID, binding.AgentID, binding.AggregateID, binding.ID).Scan(&epoch)
+	return epoch, err
+}
+
 // SaveConfigPlan writes intent without claiming a mounted set or taking over a switch.
 func (s *Store) SaveConfigPlan(ctx context.Context, lease AssignmentLease, target string,
-	desired []string, status AssignmentStatus, reason, deployedVersion string) error {
-	_, err := s.updateActorConfigAssignment(ctx, lease, `UPDATE vela.actor_config_assignments AS x
+	desired []string, status AssignmentStatus, reason, deployedVersion string, aggregateEpoch int64) error {
+	updated, err := s.updateActorConfigAssignment(ctx, lease, `UPDATE vela.actor_config_assignments AS x
 SET target_digest = NULLIF($5, ''),
     desired_digests = COALESCE($6, desired_digests), status = $7,
     blocked_reason = CASE WHEN $7 = 'blocked' THEN $8 END, last_error = NULLIF($8, ''),
@@ -56,10 +76,14 @@ WHERE `+assignmentLeaseGuard+` AND switch_phase IS NULL AND status NOT IN ('appl
   AND EXISTS (SELECT FROM vela.aggregate_bindings a JOIN vela.actor_bindings b ON b.id = a.active_binding_id
     JOIN vela.binding_config_gates g ON g.binding_id = b.id
     WHERE b.id = x.binding_id AND b.actor_uid = x.actor_uid AND g.mode = 'verify' AND g.substrate_version = $9
-      AND a.state IN ('active', 'suspended')
+      AND a.state IN ('active', 'suspended') AND a.config_fence_epoch = $10
       AND (SELECT digest FROM vela.agent_config_revisions r WHERE r.agent_id = b.agent_id
-        AND r.tenant_id = b.tenant_id AND r.status = 'active') IS NOT DISTINCT FROM NULLIF($5, ''))`,
-		target, desired, status, reason, deployedVersion)
+        AND r.tenant_id = b.tenant_id AND r.status = 'active') IS NOT DISTINCT FROM NULLIF($5, '')
+    FOR SHARE OF a)`,
+		target, desired, status, reason, deployedVersion, aggregateEpoch)
+	if err == nil && !updated {
+		return pgx.ErrNoRows
+	}
 	return err
 }
 

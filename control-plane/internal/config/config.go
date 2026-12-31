@@ -146,6 +146,9 @@ type Config struct {
 	// CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE or CONTROL_CONFIG_BUNDLE_CREDENTIALS
 	// supplies a skills-format credential map with a dedicated "write" entry.
 	ConfigBundleCredentialsFile, ConfigBundleCredentials string
+	ConfigBundleActivationEnabled                        bool
+	ConfigBundleActivationTimeout                        time.Duration
+	ConfigBundleApprovedSkills                           []string
 	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
 	// artifact endpoints fail closed with 503 while the API still starts.
 	ArtifactSigningKey                string
@@ -214,9 +217,18 @@ func Load() (Config, error) {
 	cfg.ConfigBundleRepositoryPrefix = env("CONTROL_CONFIG_BUNDLE_REPOSITORY_PREFIX", "vela")
 	cfg.ConfigBundleCredentialsFile = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS_FILE")
 	cfg.ConfigBundleCredentials = os.Getenv("CONTROL_CONFIG_BUNDLE_CREDENTIALS")
+	cfg.ConfigBundleApprovedSkills = splitList(os.Getenv("CONTROL_CONFIG_BUNDLE_APPROVED_SKILLS"))
 	cfg.PolicyAllowlist = splitList(os.Getenv("CONTROL_POLICY_ALLOWLIST"))
 	cfg.CallbackAllowlist = splitList(os.Getenv("CONTROL_CALLBACK_ALLOWLIST"))
 	var err error
+	cfg.ConfigBundleActivationEnabled, err = boolEnv("CONTROL_CONFIG_BUNDLE_ACTIVATION_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ConfigBundleActivationTimeout, err = positiveDuration("CONTROL_CONFIG_BUNDLE_ACTIVATION_TIMEOUT", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.CallbackPerEndpointConcurrency, err = positiveInt("CONTROL_CALLBACK_PER_ENDPOINT_CONCURRENCY", 4)
 	if err != nil {
 		return Config{}, err
