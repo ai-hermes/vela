@@ -1,4 +1,4 @@
-import { createRegistry, defineExtension, wrapTool, type Extension, type Registry, type ToolRegistration, type Wrap } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, type Extension, type Registry, type ToolRegistration } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { getOrThrow, type ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
@@ -87,26 +87,12 @@ function hardenedCodingTools(options: ReadToolOptions): Extension {
   return defineExtension({
     name: "coding-tools",
     tools: [
-      createReadTool(options),
-      createWriteTool(),
-      createEditTool(),
-      createBashTool({ prepare: hardenBashExecution }),
+      guardPath(createReadTool(options), "read"),
+      guardPath(createWriteTool(), "write"),
+      guardPath(createEditTool(), "edit"),
+      guardBashTimeout(createBashTool({ prepare: hardenBashExecution })),
     ],
   });
-}
-
-/**
- * The hardening extension: path boundaries on `read`/`write`/`edit` and a default/ceiling timeout on
- * `bash`. It is installed after `coding-tools`, so its wraps compose over the real tools.
- */
-export function codingHardeningExtension(): Extension {
-  const wraps: Wrap[] = [
-    wrapTool(createReadTool(), (tool) => guardPath(tool, "read")),
-    wrapTool(createWriteTool(), (tool) => guardPath(tool, "write")),
-    wrapTool(createEditTool(), (tool) => guardPath(tool, "edit")),
-    wrapTool(createBashTool(), (tool) => guardBashTimeout(tool)),
-  ];
-  return defineExtension({ name: "vela.coding-hardening", wraps });
 }
 
 /**
@@ -118,7 +104,7 @@ export function codingHardeningExtension(): Extension {
  *   (images pass through untouched) rather than failing to open the Harness.
  * - `tool_search` so deferred / future MCP tools can be discovered lazily.
  * - `codemode` for scripts over the conversation's tools, with the budget above.
- * - `vela.coding-hardening`: `read`/`write`/`edit` are confined to the conversation workspace and
+ * - `read`/`write`/`edit` are confined to the conversation workspace and
  *   `bash` cannot leak host credentials through `env` and always has a timeout.
  * - `vela.mcp` (when configured): the generic MCP bridge's loaded tools, wrapped by the audit
  *   extension so they appear in `ToolCallRecord`.
@@ -167,8 +153,6 @@ export async function createProductionRegistry(options: ProductionRegistryOption
     models: true,
   });
   install(options.durablePending ? expireCodemodePendingOnTimeout(codemode) : codemode);
-
-  install(codingHardeningExtension());
 
   // Install the MCP bridge before the audit extension so its tools are wrapped.
   const mcpToolNames = options.mcp?.toolNames ?? [];
