@@ -21,6 +21,7 @@
 - 幂等比较只用租户显式提交的覆盖值。省略与 `{}` 等价，按 RFC 8785（JCS）做语法规范化并计算摘要，缺省维度不参与摘要。首次准入另行固定 revision、有效额度及上界。自然键重放先于当前 revision 和日配额检查。同键、同 prompt、同 aggregate 且覆盖摘要相同返回原请求和 `created:false`，包括 active revision 已切换时。摘要不同返回 `409`。Runtime 的重复 `requestId` 保留首次 admission 语义。
 - **激活时静态检查。** 控制面按 binding 的 `harnessAdapter` 与已实现模式的静态支持表校验 revision，拒绝无法支持所选模式的激活。现有注册保存 harness 标识（`control-plane/internal/domain/registry.go:77–88`）。静态检查不当作 Actor 已声明能力的证据。
 - **派发时动态检查。** 租户提交保持异步 `202`。控制面在向已就绪 Actor 发送 `POST /submissions` 前读 `/capabilities`。确认缺少所需 `features.runBudget` 时，结算已接收的租户请求为 `failed`，`failure:{"kind":"actor_failed","reason":"budget_unsupported"}`，不向 runtime 派发。本分支沿用 `actor_failed` 分类（`control-plane/internal/api/request.go:184–200`）。探测暂不可达沿用现有派发重试，探测成功前不派发。
+  D5 的预算 admission 尚未接入时，能力匹配的请求沿用现有派发退避，等待计入同一个派发次数上限（`CONTROL_DISPATCH_MAX_ATTEMPTS`，默认 5 次）。若等待达到上限，控制面以同样的 `failed` / `actor_failed` / `budget_unsupported` 终态结算，并确认队列消息。
 - Runtime 的可选 `runBudget` admission 字段携带服务端计算的额度、上界、模式、最小输出和计价快照引用，独立于 §7.3 的 `config`。对子调用，有效额度与上界还受祖先预留约束。以下为示例。
 
 ```json
