@@ -311,6 +311,9 @@ jobs:
       - name: Check deploy scripts syntax
         run: bash -n deploy/scripts/*.sh
 
+      - name: PostgreSQL 17 backup and restore test
+        run: ./deploy/scripts/tests/postgres-restore-test.sh
+
   samples-memory-mcp:
     name: Samples memory-mcp (vet, race tests, PostgreSQL)
     needs: changes

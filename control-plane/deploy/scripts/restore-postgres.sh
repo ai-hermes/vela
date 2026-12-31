@@ -180,11 +180,52 @@ pg_restore_pod() {
     pg_restore -U "$PG_USER" "$@"
 }
 
-restore_into() {
-  local pod="$1" db="$2" file="$3" role
-  role="$(pg_restore_pod "$pod" --list < "$file" |
+preflight_roles() {
+  local pod="$1" file="$2" archive_roles cluster_roles missing
+  RESTORE_ROLE="$(pg_restore_pod "$pod" --list < "$file" |
     sed -nE 's/^[0-9]+; [0-9]+ [0-9]+ SCHEMA - vela (.+)$/\1/p')"
-  [[ -n "$role" && "$role" != *$'\n'* ]] || die "cannot identify the vela schema owner in the archive"
+  [[ -n "$RESTORE_ROLE" && "$RESTORE_ROLE" != *$'\n'* ]] || die "cannot identify the vela schema owner in the archive"
+
+  # The TOC records the schema owner, but the grantees and grantors are in the ACL SQL.
+  archive_roles="$(pg_restore_pod "$pod" --schema-only --no-owner --file=- < "$file" |
+    LC_ALL=C awk '
+      /^-- Name: / {
+        acl = /; Type: (ACL|DEFAULT ACL); Schema: /
+        policy = /; Type: POLICY; Schema: /
+        next
+      }
+      (acl && /^(GRANT |REVOKE |ALTER DEFAULT PRIVILEGES |SET SESSION AUTHORIZATION )/) ||
+      (policy && /^CREATE POLICY /) {
+        # Keep quoted identifiers intact even when they contain SQL keywords.
+        next_is_role = 0
+        while (match($0, /"([^"]|"")*"|[a-zA-Z_][a-zA-Z_0-9$]*|,/)) {
+          word = substr($0, RSTART, RLENGTH)
+          $0 = substr($0, RSTART + RLENGTH)
+          if (policy && (word == "USING" || word == "WITH")) break
+          if (next_is_role && word != ",") {
+            if (word != "PUBLIC") {
+              sub(/^"/, "", word)
+              sub(/"$/, "", word)
+              gsub(/""/, "\"", word)
+              print word
+            }
+            next_is_role = policy
+            continue
+          }
+          if (word == "TO" || word == "FROM" || word == "ROLE" || word == "AUTHORIZATION")
+            next_is_role = 1
+        }
+      }
+    ')"
+  cluster_roles="$(psql_pod "$pod" -d postgres -At -c "SELECT rolname FROM pg_roles;")"
+  missing="$(LC_ALL=C comm -23 \
+    <(printf '%s\n' "$RESTORE_ROLE" "$archive_roles" | sed '/^$/d' | LC_ALL=C sort -u) \
+    <(printf '%s\n' "$cluster_roles" | LC_ALL=C sort -u))"
+  [[ -z "$missing" ]] || die "required archive roles missing from target PostgreSQL cluster:"$'\n'"$missing"
+}
+
+restore_into() {
+  local pod="$1" db="$2" file="$3" role="$RESTORE_ROLE"
   # With --no-owner, SET ROLE makes the migration owner own the restored objects.
   if [[ "$role" != "$PG_USER" ]]; then
     psql_pod "$pod" -d "$db" -c "GRANT CONNECT, CREATE ON DATABASE \"${db}\" TO \"${role//\"/\"\"}\";"
@@ -194,11 +235,18 @@ restore_into() {
 
 sanity_check() {
   local pod="$1" db="$2"
-  local version agents requests tenants bindings sessions
+  local version app_can_login agents requests tenants bindings sessions
   version="$(psql_pod "$pod" -d "$db" -At -c "SELECT COALESCE(max(version),0)::text FROM vela.schema_migrations;")"
   if (( version >= 41 )); then
-    [[ "$(psql_pod "$pod" -d "$db" -At -c "SELECT has_schema_privilege('vela_control_runtime', 'vela', 'USAGE');")" == t ]] \
+    [[ "$(psql_pod "$pod" -d "$db" -At -c "SELECT has_schema_privilege(oid, 'vela', 'USAGE') FROM pg_roles WHERE rolname = 'vela_control_runtime';")" == t ]] \
       || die "restored schema lacks USAGE for vela_control_runtime; use an archive containing runtime grants"
+  fi
+  # Database ACLs are outside the dump. Grant CONNECT explicitly even if PUBLIC has it.
+  app_can_login="$(psql_pod "$pod" -d "$db" -At -c "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'vela_control_app';")"
+  if [[ "$app_can_login" == t ]]; then
+    psql_pod "$pod" -d "$db" -c "GRANT CONNECT ON DATABASE \"${db}\" TO vela_control_app;"
+  elif (( version >= 41 )); then
+    die "target PostgreSQL cluster requires the login role vela_control_app for database CONNECT"
   fi
   agents="$(psql_pod "$pod" -d "$db" -At -c "SELECT count(*)::text FROM vela.agents;")"
   requests="$(psql_pod "$pod" -d "$db" -At -c "SELECT count(*)::text FROM vela.agent_requests;")"
@@ -239,6 +287,7 @@ POD="$(find_pod)"
 trap cleanup EXIT
 
 if [[ "$MODE" == "drill" ]]; then
+  preflight_roles "$POD" "$DUMPFILE"
   DRILL_DB="vela_restore_drill_${TS_DB}"
   [[ "$DRILL_DB" =~ ^[a-z0-9_]+$ ]] || die "invalid generated database name: $DRILL_DB"
   log "drill restore of $DUMPFILE into temporary database ${DRILL_DB} (pod ${POD})"
@@ -294,6 +343,7 @@ EOF
   fi
 fi
 
+preflight_roles "$POD" "$DUMPFILE"
 STAGE_DB="vela_restore_live_${TS_DB}"
 [[ "$STAGE_DB" =~ ^[a-z0-9_]+$ ]] || die "invalid generated database name: $STAGE_DB"
 TEMP_DB="$STAGE_DB"
