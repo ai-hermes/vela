@@ -57,6 +57,7 @@ var FileNames = []string{
 	"042_request_config_pins.sql",
 	"043_config_bundles.sql",
 	"044_actor_config_assignments.sql",
+	"045_aggregate_config_switching.sql",
 }
 
-const Version = 44
+const Version = 45
