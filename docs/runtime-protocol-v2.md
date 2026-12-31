@@ -920,6 +920,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 - **openai-agents adapter**：`cancel` → `run.abort.abort()`；挂起类能力 → 基于 `interruptions` +
   `state.approve/reject` + `RunState` 持久化（需先验证 interrupted-run resume 与跨休眠恢复）；
   `handoff` → `RunHandoffCall/Output` + `agent` 字段（已落地，见 §5 现状）；`agent.asTool` 阶段后续。
+  §7.3.3 配置继承 N/A。该 adapter 未声明 `inputInjection`，`/input` 不创建子 submission。
 - **`runUsage` / `config` / `artifacts`**：三个 adapter 均已落地 `"final"` / `"echo"`；D3a/D3b 后三个 adapter 均提供
   `publish_artifact`、本 submission 的 `GET artifacts[]` 与 §7.2.3 content，并声明 `features.artifacts:true`。
   挂起类能力开启时仍对 `/input`/`call_agent` 引用做校验/透传，子结果不聚合，模型自由文本不解析。

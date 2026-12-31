@@ -87,7 +87,7 @@ import {
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
-import { CONFIG_DIGEST, configForSubmission, loadConfigBytes } from "./submission-config.js";
+import { CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, isValidAggregateId } from "./store.js";
@@ -267,7 +267,7 @@ function toolNamesForConfig(config: ResolvedConfig): string[] {
   ];
 }
 
-/** Stable digest of the adapter's effective run configuration. */
+/** Stable digest of the adapter's run configuration (used unless a §7.3 config digest is echoed). */
 export function computeConfigDigest(config: ResolvedConfig): string {
   const topology = agentTopologyFor(config.instructions, config.handoffDemo);
   const payload = {
@@ -296,8 +296,11 @@ export function computeConfigDigest(config: ResolvedConfig): string {
   return `sha256:${createHash("sha256").update(stableStringify(payload)).digest("hex")}`;
 }
 
-function checkpointDigestFor(record: SubmissionRecord, config: ResolvedConfig): string {
-  return computeConfigDigest(configForSubmission(record, config));
+function checkpointDigestFor(_record: SubmissionRecord, config: ResolvedConfig): string {
+  // Always derive the digest from the actual adapter configuration. The §7.3 `config` ref on the
+  // submission is only echoed back to the control plane; comparing it with itself on resume would
+  // make config drift undetectable.
+  return computeConfigDigest(config);
 }
 
 function isTerminalStatus(status: SubmissionRecord["status"]): boolean {
@@ -856,8 +859,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
       }));
     }
-    const cfg = configForSubmission(submission, config!);
-    const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
+    const topology = agentTopologyFor(config?.instructions ?? "", config?.handoffDemo === true);
     const agentIdentities = agentIdentitiesFor(topology);
     const agentParentCallId = new Map<string, string | null>();
     for (const spec of topology.agents) agentParentCallId.set(spec.name, null);
@@ -1048,7 +1050,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
-    const cfg = configForSubmission(run.submission, config!);
+    const cfg = config!;
     const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {

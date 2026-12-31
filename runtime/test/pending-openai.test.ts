@@ -1717,7 +1717,7 @@ test("prepareSleep ignores historical done submissions and accepts pure waiting"
   }
 });
 
-test("verified instructions survive sleep and restart with no mounted revision", async (t) => {
+test("verified config bytes survive sleep and restart with no mounted revision", async (t) => {
   const mock = await createMockModelServer((call) =>
     call.index === 1
       ? { toolCalls: [{ id: "call_config", name: "bash", arguments: { command: "echo config" } }] }
@@ -1727,17 +1727,18 @@ test("verified instructions survive sleep and restart with no mounted revision",
   const workspaceRoot = join(root, "workspace");
   const stateRoot = join(root, "state");
   const configDir = join(root, "mount");
-  const instructions = "verified system instructions";
-  const bytes = JSON.stringify({ instructions, prompt: "unused revision prompt" });
+  const instructions = "process system instructions";
+  const bytes = JSON.stringify({ instructions: "revision instructions", prompt: "revision prompt" });
   const hex = createHash("sha256").update(bytes).digest("hex");
   const ref = { revisionId: "original", digest: `sha256:${hex}` };
   const revision = join(configDir, "revisions", `sha256-${hex}`);
   const options = adapterOptions(mock, workspaceRoot, stateRoot, {
     env: { VELA_CONFIG_DIR: configDir, VELA_OPENAI_CONFIG_REVISION: "verify" },
-    instructions: "old process instructions",
+    instructions,
   });
   const first = createOpenAIHarnessAdapter(options);
-  const restarted = createOpenAIHarnessAdapter({ ...options, instructions: "new process instructions" });
+  const restarted = createOpenAIHarnessAdapter(options);
+  const store = new ConversationStore(workspaceRoot, stateRoot, "default");
   t.after(async () => {
     await first.close();
     await restarted.close();
@@ -1750,8 +1751,8 @@ test("verified instructions survive sleep and restart with no mounted revision",
   await first.open();
   const { submissionId } = await first.submit("verified", "submitted user prompt", "default", ref);
   const waiting = await waitPending(first, submissionId);
-  const stored = await new ConversationStore(workspaceRoot, stateRoot, "default").findBySubmissionId(submissionId);
-  assert.equal(stored?.configBytesBase64, Buffer.from(bytes).toString("base64"));
+  const snapshot = Buffer.from(bytes).toString("base64");
+  assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
   assert.deepEqual(waiting.config, ref);
   assert.equal((await first.prepareSleep()).state, "sleeping");
   await first.close();
@@ -1772,6 +1773,7 @@ test("verified instructions survive sleep and restart with no mounted revision",
   const done = await waitTerminal(restarted, submissionId);
   assert.equal(done.status, "done", done.error ?? undefined);
   assert.deepEqual(done.config, ref);
+  assert.equal((await store.findBySubmissionId(submissionId))?.configBytesBase64, snapshot);
   assert.equal(mock.calls.length, 2);
   for (const call of mock.calls) {
     const messages = call.body.messages as Array<{ role: string; content: unknown }>;
@@ -1779,7 +1781,7 @@ test("verified instructions survive sleep and restart with no mounted revision",
     assert.deepEqual(messages.find(({ role }) => role === "user")?.content, [
       { type: "text", text: "submitted user prompt" },
     ]);
-    assert.doesNotMatch(JSON.stringify(messages), /unused revision prompt|process instructions/);
+    assert.doesNotMatch(JSON.stringify(messages), /revision instructions|revision prompt/);
   }
 });
 
@@ -1893,6 +1895,11 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     const submitted = await api("/submissions", { ...request, ...REQUEST_IDENTITY, config }, 202);
     const id = submitted.submissionId as number;
     assert.equal(id, 1);
+    await rm(revision, { recursive: true });
+    assert.deepEqual(await api("/submissions", { ...request, ...REQUEST_IDENTITY, config }, 202), submitted);
+    assert.deepEqual(await api("/submissions", {
+      ...request, ...REQUEST_IDENTITY, requestId: "fresh-after-removal", config,
+    }, 409), { error: "config mismatch" });
     assert.deepEqual(await api("/submissions", { ...request, config: null }, 202), submitted);
     assert.deepEqual(await api("/submissions", { ...request, tenantId: 123 }, 202), submitted);
     const otherIdentity = { tenantId: REQUEST_IDENTITY.tenantId, agentId: OTHER_AGENT_ID };

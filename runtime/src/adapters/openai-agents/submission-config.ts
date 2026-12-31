@@ -2,13 +2,11 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
-import type { ResolvedConfig } from "./config.js";
-import type { SubmissionRecord } from "./types.js";
 
 const MAX_CONFIG_BYTES = 128 * 1024;
 export const CONFIG_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-function decodeInstructions(bytes: Buffer): string | undefined {
+function validateConfigBytes(bytes: Buffer): void {
   const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("config must be an object");
@@ -18,7 +16,6 @@ function decodeInstructions(bytes: Buffer): string | undefined {
       (instructions !== undefined && typeof instructions !== "string")) {
     throw new Error("invalid config text");
   }
-  return instructions;
 }
 
 /** The caller has already validated the digest format. */
@@ -38,15 +35,9 @@ export async function loadConfigBytes(configDir: string, digest: string): Promis
     if (length > MAX_CONFIG_BYTES || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== digest) {
       throw new Error("config digest mismatch");
     }
-    decodeInstructions(bytes);
+    validateConfigBytes(bytes);
     return bytes.toString("base64");
   } finally {
     await file.close();
   }
-}
-
-export function configForSubmission(record: SubmissionRecord, config: ResolvedConfig): ResolvedConfig {
-  if (record.configBytesBase64 === undefined) return config;
-  const instructions = decodeInstructions(Buffer.from(record.configBytesBase64, "base64"));
-  return instructions === undefined ? config : { ...config, instructions };
 }
