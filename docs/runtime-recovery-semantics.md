@@ -579,10 +579,11 @@ writes `ToolCallDoc` and `ToolCallIndexDoc` only after the tool returns or throw
 failure is ignored. These records do not control replay and cannot serve as the started
 record or the write-ahead template.
 
-**Manual branch and gaps.** With `replay:"safe"`, the wrapper can park from inside
+**Manual branch.** With `replay:"safe"`, the wrapper parks from inside
 `execute` using the existing `parkForResolution` pattern. Use a dedicated
 `tool_recovery` signal key, separate from the pre-execution approval and result
-keys. Derive `tr_<callId>` for a `tool_recovery` park. Extend `acceptsInputKind` to accept
+keys. Derive `tr_<callIdentity>` from the execution record for a `tool_recovery` park.
+`acceptsInputKind` accepts
 `approve`, `reject`, and control-plane `error` for this kind and route them to its signal key.
 Check the attempt marker before reading the recovery signal. `readSignal` can return
 the same durable decision after a crash. With pending disabled, `replay:"unsafe"` settles
@@ -594,13 +595,11 @@ a tool error with `code:"interrupted"` without entering the wrapper.
 [`acceptsInputKind`](../runtime/src/pending.ts#L546-L557)
 
 **Key stability.** [Pi tool context](../runtime/src/adapters/pi-durable/tool-context.ts)
-uses the first durable input's request ID, the conversation aggregate mapping, and the
-durable `api.callId`. A recovered call keeps that ID, so the #180 key stays stable when
-`VELA_TENANT_ID`, `VELA_AGENT_ID`, request ID, and call ID are available. The #195 design and
-#184 implementation will replace the environment identity with the identity persisted per
-submission. The MCP bridge already sends the key in
-`_meta["io.github.ai-hermes.vela/idempotencyKey"]` and the `Idempotency-Key` header. The
-proposed recovery path stores the key at start and reuses that value on retry.
+uses the first durable input's request ID and persisted tenant and agent IDs, plus the
+conversation aggregate mapping. The execution record allocates `callIdentity` at start and
+uses it as the final input to #180's SHA-256 derivation. Recovery reads the stored identity
+and key. The MCP bridge sends the stored key in
+`_meta["io.github.ai-hermes.vela/idempotencyKey"]` and the `Idempotency-Key` header.
 
 **Proposed storage and schedule.** Keep Pi's durable `ToolTask` `execute` checkpoint as the
 authoritative started intent and its terminal transcript result as the authoritative result.
@@ -923,9 +922,14 @@ persisted submission identity and are implemented separately.
 ### Design decisions
 
 1. The wire representation is additive `tool_recovery` resolved with `approve`
-   and `reject`, with an independent `tr_<callId>` pending ID namespace. The ID is based on
-   the durable call identity, never on Pi's `pi_<task>` task ID or an existing `pi_` pending
-   ID. Each call gets at most one recovery pending. A crash during the approved rerun
+   and `reject`, with an independent `tr_` pending ID namespace. Pi uses
+   `tr_<callIdentity>`. At the first execution-record write, Pi selects the first unoccupied
+   candidate among `callId`, `callId#2`, `callId#3`, and so on in that submission.
+   It writes the chosen identity and the #180 key derived from it in the same transaction,
+   with a unique constraint on the submission and identity. For example, raw IDs
+   `reused-id`, `reused-id`, and `reused-id#2` allocate `reused-id`, `reused-id#2`, and
+   `reused-id#2#2`. Recovery reuses the stored values. Each call gets at most one recovery pending.
+   A crash during the approved rerun
    settles a tool error with `code:"interrupted"` without a second pending. The additive §4.1
    entry and the tenant API, control-plane, and Console changes are a separate follow-up PR.
 2. `approve` authorizes one rerun with the persisted effective arguments and the same

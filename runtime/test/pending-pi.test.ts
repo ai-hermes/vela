@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -408,6 +408,76 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
     await actor.stop();
   }
 });
+
+for (const crashAgain of [false, true]) {
+  test(`Pi recovers a previously approved bash call (second interruption: ${crashAgain})`, { timeout: 45000 }, async () => {
+    const command = "printf x >> recovery-count; while [ ! -f finish ]; do sleep 0.05; done; printf finished";
+    const mock = await scriptedMock([
+      { toolCalls: [{ id: "recover-bash", name: "bash", arguments: { command: "printf wrong > wrong" } }] },
+      { text: "continued" },
+    ]);
+    const harnessId = `recover-bash-${crashAgain}`;
+    const workspace = tempWorkspace();
+    const start = () => launch(harnessId, mock.url, { VELA_APPROVAL_TOOLS: "bash" }, workspace);
+    const row = async () => (await db.query(`SELECT * FROM "${schema}".tool_executions WHERE harness_id = $1`, [harnessId])).rows[0];
+    let actor = await start();
+    try {
+      const tenantId = "tenant";
+      const agentId = randomUUID();
+      const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run", tenantId, agentId }, 202);
+      const path = `/submissions/${submissionId}/input`;
+      const initial = await actor.waitPending(submissionId);
+      const countFile = conversationFile(initial, workspace, "recovery-count");
+      const count = () => existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0;
+      const approval = { idempotencyKey: "old", target: initial.pendingInputs[0].id,
+        kind: "approve", payload: { arguments: { command } } };
+      const receipt = await actor.api(path, approval, 202);
+      await eventually(async () => count() === 1 ? true : undefined);
+      await actor.stop();
+      const started = await row();
+      assert.equal(started.settled_at, null);
+      const key = createHash("sha256").update(JSON.stringify([tenantId, agentId, "default", harnessId, "recover-bash"])).digest("hex");
+      assert.equal(started.idempotency_key, key);
+      actor = await start();
+      const parked = await actor.waitPending(submissionId);
+      const [recovery] = parked.pendingInputs;
+      assert.equal(parked.state, "interrupted");
+      assert.equal(recovery.kind, "tool_recovery");
+      assert.equal(recovery.id, "tr_recover-bash");
+      assert.notEqual(recovery.id, approval.target);
+      assert.deepEqual(recovery.arguments, started.arguments);
+      assert.equal(recovery.arguments.command, command);
+      await actor.api("/prepare-sleep", {}, 200);
+      await actor.api("/wake", {}, 200);
+      assert.deepEqual((await actor.waitPending(submissionId)).pendingInputs, [recovery]);
+      assert.deepEqual(await actor.api(path, approval, 202), receipt);
+      await actor.api(path, { ...approval, idempotencyKey: "old-new" }, 409);
+      await actor.api(path, { ...approval, target: recovery.id, idempotencyKey: "edited" }, 400);
+      assert.equal(count(), 1);
+      if (!crashAgain) writeFileSync(conversationFile(parked, workspace, "finish"), "");
+      const retry = { idempotencyKey: "recovery", target: recovery.id, kind: "approve", payload: {} };
+      const recoveryReceipt = await actor.api(path, retry, 202);
+      await eventually(async () => count() === 2 ? true : undefined);
+      assert.equal((await row()).recovery_attempts, 1);
+      if (crashAgain) {
+        await actor.stop();
+        assert.equal((await row()).settled_at, null);
+        actor = await start();
+      }
+      const completed = await actor.waitDone(submissionId);
+      assert.deepEqual(completed.pendingInputs ?? [], []);
+      assert.equal(count(), 2);
+      const final = await row();
+      assert.equal(final.idempotency_key, key);
+      assert.deepEqual(final.arguments, started.arguments);
+      assert.equal(final.recovery_attempts, 1);
+      if (crashAgain) assert.equal(final.outcome.result.diagnostics[0].code, "interrupted");
+      else assert.match(allText(mock.calls.at(-1)?.body.messages), /finished/);
+      assert.deepEqual(await actor.api(path, retry, 202), recoveryReceipt);
+      await actor.api(path, { ...retry, idempotencyKey: "new-key" }, 409);
+    } finally { await actor.stop(); }
+  });
+}
 
 test("approval and park arguments over kind limits return arguments_too_large without parking", { timeout: 40000 }, async () => {
   const longApproval = "x".repeat(9 * 1024);
