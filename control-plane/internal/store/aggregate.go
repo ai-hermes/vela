@@ -278,22 +278,28 @@ func (s *Store) ClaimAggregateSuspending(ctx context.Context, tenantID string, a
 	return rows == 1, nil
 }
 
-func (s *Store) RestoreAggregateSuspending(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, owner string) (bool, error) {
-	rows, err := s.queries.RestoreAggregateSuspending(ctx, db.RestoreAggregateSuspendingParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		ActiveBindingID: bindingID, LeaseOwner: owner,
+func (s *Store) RestoreAggregateSuspending(ctx context.Context, l domain.AggregateLease) (bool, error) {
+	var rows int64
+	err := s.writeUnderAggregateLease(ctx, l, func(q *db.Queries) (err error) {
+		rows, err = q.RestoreAggregateSuspending(ctx, db.RestoreAggregateSuspendingParams{
+			TenantID: l.TenantID, AgentID: l.AgentID, AggregateID: l.AggregateID,
+			ActiveBindingID: *l.BindingID, LeaseOwner: l.Owner,
+		})
+		return err
 	})
-	if err != nil {
-		return false, err
-	}
-	return rows == 1, nil
+	return rows == 1, err
 }
 
-func (s *Store) CommitAggregateSuspending(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, owner string) (int64, error) {
-	return s.queries.CommitAggregateSuspending(ctx, db.CommitAggregateSuspendingParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		ActiveBindingID: bindingID, LeaseOwner: owner,
+func (s *Store) CommitAggregateSuspending(ctx context.Context, l domain.AggregateLease) (int64, error) {
+	var rows int64
+	err := s.writeUnderAggregateLease(ctx, l, func(q *db.Queries) (err error) {
+		rows, err = q.CommitAggregateSuspending(ctx, db.CommitAggregateSuspendingParams{
+			TenantID: l.TenantID, AgentID: l.AgentID, AggregateID: l.AggregateID,
+			ActiveBindingID: *l.BindingID, LeaseOwner: l.Owner,
+		})
+		return err
 	})
+	return rows, err
 }
 
 func (s *Store) ReclaimExpiredSuspending(ctx context.Context) (int, error) {
@@ -341,9 +347,10 @@ func (s *Store) GetAggregateBinding(ctx context.Context, tenantID string, agentI
 // generation's deterministic name. When switching away from an older active
 // binding, queued/admitted requests pinned to that old binding are explicitly
 // failed so they cannot retry forever.
-func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, owner, egressTemplateHash string) (uuid.UUID, error) {
-	if binding.AggregateID == "" {
-		return uuid.Nil, errors.New("aggregate binding requires aggregate_id")
+func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Binding, l domain.AggregateLease, egressTemplateHash string) (uuid.UUID, error) {
+	if binding.AggregateID == "" || binding.TenantID != l.TenantID || binding.AgentID != l.AgentID ||
+		binding.AggregateID != l.AggregateID || l.State != "provisioning" {
+		return uuid.Nil, domain.ErrAggregateStateChanged
 	}
 	aggregateID := binding.AggregateID
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -371,21 +378,8 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 		return uuid.Nil, fmt.Errorf("aggregate binding generation name mismatch: stored %q committed %q expected %q (generation %d)",
 			row.DesiredActorName, binding.ActorName, expectedName, generation)
 	}
-	switch row.State {
-	case "active", "suspended":
-		if !row.ActiveBindingID.Valid {
-			return uuid.Nil, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return uuid.Nil, err
-		}
-		return row.ActiveBindingID.UUID, nil
-	case "provisioning":
-		if !row.LeaseOwner.Valid || row.LeaseOwner.String != owner {
-			return uuid.Nil, errors.New("aggregate provisioning lease was taken over")
-		}
-	default:
-		return uuid.Nil, fmt.Errorf("aggregate binding is not provisionable: state %s", row.State)
+	if err := checkAggregateLease(ctx, tx, l, false); err != nil {
+		return uuid.Nil, err
 	}
 	if binding.ID == uuid.Nil {
 		binding.ID = uuid.New()
@@ -411,6 +405,9 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 			return uuid.Nil, fmt.Errorf("fail old binding requests: %w", settleErr)
 		}
 		quotaCharged = charged
+	}
+	if err := checkAggregateLease(ctx, tx, l, false); err != nil {
+		return uuid.Nil, err
 	}
 	if err := q.SetAggregateBindingActive(ctx, db.SetAggregateBindingActiveParams{
 		TenantID: binding.TenantID, AgentID: binding.AgentID, AggregateID: aggregateID,
@@ -442,16 +439,18 @@ func retryMicros(value time.Duration) int64 {
 	return micros
 }
 
-func (s *Store) FailAggregateBinding(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner, message string, retryBase, retryMax time.Duration) error {
+func (s *Store) FailAggregateBinding(ctx context.Context, l domain.AggregateLease, message string, retryBase, retryMax time.Duration) error {
 	if len([]rune(message)) > 1000 {
 		message = string([]rune(message)[:1000])
 	}
-	_, err := s.queries.FailAggregateBinding(ctx, db.FailAggregateBindingParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		LeaseOwner: owner, LastError: message,
-		RetryBaseMicros: retryMicros(retryBase), RetryMaxMicros: retryMicros(retryMax),
+	return s.writeUnderAggregateLease(ctx, l, func(q *db.Queries) error {
+		_, err := q.FailAggregateBinding(ctx, db.FailAggregateBindingParams{
+			TenantID: l.TenantID, AgentID: l.AgentID, AggregateID: l.AggregateID,
+			LeaseOwner: l.Owner, LastError: message,
+			RetryBaseMicros: retryMicros(retryBase), RetryMaxMicros: retryMicros(retryMax),
+		})
+		return err
 	})
-	return err
 }
 
 func (s *Store) CheckAggregateResumeLease(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID, epoch int64) error {
@@ -803,7 +802,8 @@ func (s *Store) ListDeleteCandidates(ctx context.Context, olderThan time.Time, l
 // belonging to the aggregate before attempting the suspended -> deleting
 // transition. It only returns 1 once no in-flight requests remain, so the
 // canceler converges them first and a later scan can delete the Actor.
-func (s *Store) ClaimAggregateDeleting(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
+func (s *Store) ClaimAggregateDeleting(ctx context.Context, l domain.AggregateLease, ttl time.Duration) (int64, error) {
+	tenantID, agentID, aggregateID, bindingID := l.TenantID, l.AgentID, l.AggregateID, *l.BindingID
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return 0, err
@@ -825,6 +825,12 @@ func (s *Store) ClaimAggregateDeleting(ctx context.Context, tenantID string, age
 	if row.State != "deleting" && row.State != "suspended" {
 		return 0, nil
 	}
+	var busy bool
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(lease_expires_at > clock_timestamp(), false)
+		FROM vela.aggregate_bindings WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3`,
+		tenantID, agentID, aggregateID).Scan(&busy); err != nil || busy {
+		return 0, err
+	}
 	if _, err := q.CancelAggregateRequests(ctx, db.CancelAggregateRequestsParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
 		Reason: nullableText("aggregate_deleted"),
@@ -837,25 +843,43 @@ func (s *Store) ClaimAggregateDeleting(ctx context.Context, tenantID string, age
 	if err != nil {
 		return 0, err
 	}
+	if rows != 0 {
+		if _, err := tx.Exec(ctx, `UPDATE vela.aggregate_bindings SET lease_owner = $4,
+			lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond')
+			WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3`,
+			tenantID, agentID, aggregateID, l.Owner, ttl.Microseconds()); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
 	return rows, nil
 }
 
-func (s *Store) MarkAggregateRetired(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID) (int64, error) {
-	return s.queries.RetireAggregateBindingAfterDelete(ctx, db.RetireAggregateBindingAfterDeleteParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID, ActiveBindingID: bindingID,
+func (s *Store) MarkAggregateRetired(ctx context.Context, l domain.AggregateLease) (int64, error) {
+	var rows int64
+	err := s.writeUnderAggregateLease(ctx, l, func(q *db.Queries) (err error) {
+		rows, err = q.RetireAggregateBindingAfterDelete(ctx, db.RetireAggregateBindingAfterDeleteParams{
+			TenantID: l.TenantID, AgentID: l.AgentID, AggregateID: l.AggregateID, ActiveBindingID: *l.BindingID,
+		})
+		return err
 	})
+	return rows, err
 }
 
-func (s *Store) FailAggregateDelete(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, bindingID uuid.UUID, message string) error {
+func (s *Store) FailAggregateDelete(ctx context.Context, l domain.AggregateLease, message string) error {
 	if len([]rune(message)) > 1000 {
 		message = string([]rune(message)[:1000])
 	}
-	_, err := s.queries.FailAggregateDelete(ctx, db.FailAggregateDeleteParams{
-		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		ActiveBindingID: bindingID, LastError: message,
+	return s.writeUnderAggregateLease(ctx, l, func(q *db.Queries) error {
+		_, err := q.FailAggregateDelete(ctx, db.FailAggregateDeleteParams{
+			TenantID: l.TenantID, AgentID: l.AgentID, AggregateID: l.AggregateID,
+			ActiveBindingID: *l.BindingID, LastError: boundedEmergencyStopError(message),
+		})
+		if err != nil {
+			return err
+		}
+		return nil
 	})
-	return err
 }

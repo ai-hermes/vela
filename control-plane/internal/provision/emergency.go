@@ -24,6 +24,7 @@ const (
 type emergencyStopStore interface {
 	ListEmergencyStops(context.Context, uuid.UUID, time.Duration, int) ([]domain.AggregateBindingRecord, error)
 	ClaimEmergencyStop(context.Context, domain.AggregateBindingRecord, time.Duration, time.Duration) (*domain.EmergencyStopClaim, error)
+	CheckEmergencyStopLease(context.Context, domain.EmergencyStopClaim) error
 	RecordEmergencyStopFailure(context.Context, domain.EmergencyStopClaim, string, int, time.Duration) (bool, error)
 	CompleteEmergencyStop(context.Context, domain.EmergencyStopClaim) (bool, int64, error)
 }
@@ -177,7 +178,7 @@ func (e *EmergencyStops) sweepOrphans(ctx context.Context, orphans emergencyOrph
 			AggregateID: orphan.AggregateID, ClusterID: orphan.ClusterID, Atespace: orphan.Atespace,
 			ActorName: orphan.ActorName, ActorUID: orphan.ActorUID,
 		}
-		deleteErr := e.Provisioner.deleteEmergencyActor(ctx, binding)
+		deleteErr := e.Provisioner.deleteEmergencyActor(ctx, binding, nil)
 		if deleteErr == nil {
 			completed, completeErr := orphans.CompleteEmergencyOrphan(ctx, orphan.BindingID, claim.Owner)
 			if completeErr != nil {
@@ -222,7 +223,8 @@ func (e *EmergencyStops) stop(ctx context.Context, record domain.AggregateBindin
 	if err != nil || claim == nil {
 		return false, 0, false, err
 	}
-	if err := e.Provisioner.deleteEmergencyActor(ctx, claim.Binding); err != nil {
+	check := func(ctx context.Context) error { return e.Store.CheckEmergencyStopLease(ctx, *claim) }
+	if err := e.Provisioner.deleteEmergencyActor(ctx, claim.Binding, check); err != nil {
 		reached, recordErr := e.Store.RecordEmergencyStopFailure(ctx, *claim, err.Error(), maxFailures, failureTimeout)
 		if recordErr != nil {
 			return false, 0, false, fmt.Errorf("record emergency stop failure: %w (delete error: %v)", recordErr, err)
@@ -383,7 +385,7 @@ func (p *Provisioner) ForceResetEmergencyAggregate(ctx context.Context, tenantID
 	return result, nil
 }
 
-func (p *Provisioner) deleteEmergencyActor(ctx context.Context, binding domain.Binding) error {
+func (p *Provisioner) deleteEmergencyActor(ctx context.Context, binding domain.Binding, checkLease func(context.Context) error) error {
 	profile, ok := p.Profiles[binding.ClusterID]
 	if !ok {
 		return fmt.Errorf("cluster profile %q is not configured", binding.ClusterID)
@@ -394,12 +396,22 @@ func (p *Provisioner) deleteEmergencyActor(ctx context.Context, binding domain.B
 	}
 	opCtx, cancel := context.WithTimeout(ctx, p.operationTimeout())
 	defer cancel()
+	if checkLease != nil {
+		if err := checkLease(opCtx); err != nil {
+			return err
+		}
+	}
 	err = client.DeleteActorWithUID(opCtx, binding.Atespace, binding.ActorName, binding.ActorUID)
 	if err == nil || errors.Is(err, ateapi.ErrNotFound) {
 		return nil
 	}
 	// A retry may find the name occupied by a different Actor. Checking UID
 	// lets the old binding settle while the replacement stays untouched.
+	if checkLease != nil {
+		if err := checkLease(opCtx); err != nil {
+			return err
+		}
+	}
 	if current, lookupErr := client.GetActor(opCtx, binding.Atespace, binding.ActorName); errors.Is(lookupErr, ateapi.ErrNotFound) ||
 		(lookupErr == nil && current.UID != "" && current.UID != binding.ActorUID) {
 		return nil

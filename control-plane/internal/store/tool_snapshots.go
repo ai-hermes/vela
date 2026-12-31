@@ -64,6 +64,12 @@ func (s *Store) PublishConfigSwitchToolSnapshot(ctx context.Context, l ConfigSwi
 	return err
 }
 
+type suspendSnapshotLeaseKey struct{}
+
+func WithSuspendSnapshotLease(ctx context.Context, l domain.AggregateLease) context.Context {
+	return context.WithValue(ctx, suspendSnapshotLeaseKey{}, l)
+}
+
 func (s *Store) replaceToolSnapshot(ctx context.Context, requestID uuid.UUID, kind, state string, records []actor.ToolCallRecord, truncated bool, lease *ConfigSwitchLease) (bool, error) {
 	if kind != domain.ToolSnapshotSuspend && kind != domain.ToolSnapshotFinal {
 		return false, fmt.Errorf("invalid tool snapshot kind %q", kind)
@@ -91,6 +97,11 @@ func (s *Store) replaceToolSnapshot(ctx context.Context, requestID uuid.UUID, ki
 			return fmt.Errorf("begin replace tool snapshot transaction: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
+		if l, ok := ctx.Value(suspendSnapshotLeaseKey{}).(domain.AggregateLease); ok {
+			if err := checkAggregateLease(ctx, tx, l, true); err != nil {
+				return err
+			}
+		}
 		if lease != nil {
 			if err := s.lockConfigSnapshot(ctx, tx, *lease, requestID); err != nil {
 				return err

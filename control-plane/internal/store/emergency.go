@@ -212,12 +212,17 @@ const emergencyStopDue = `EXISTS (
 	      AND (r.status = 'queued' OR (r.status = 'failed' AND r.updated_at >= e.since))))
 )`
 
+const ordinaryEmergencyStates = `a.state IN ('active', 'suspended', 'suspending', 'provisioning', 'deleting', 'config_switching')`
+const expiredEmergencyLease = `a.state = 'emergency_stopping' AND a.lease_expires_at <= clock_timestamp()`
+const pinnedEmergencyActor = ` JOIN vela.actor_bindings b ON b.id = a.active_binding_id
+		AND b.tenant_id = a.tenant_id AND b.agent_id = a.agent_id AND b.aggregate_id = a.aggregate_id
+		AND b.actor_uid <> ''`
+
 func (s *Store) ListEmergencyStops(ctx context.Context, after uuid.UUID, grace time.Duration, limit int) ([]domain.AggregateBindingRecord, error) {
 	rows, err := s.pool.Query(ctx, `SELECT a.tenant_id, a.agent_id, a.aggregate_id, a.active_binding_id
-		FROM vela.aggregate_bindings a WHERE a.active_binding_id > $1
-		AND ((a.state = 'emergency_stopping' AND a.lease_expires_at <= statement_timestamp())
-		OR (a.state IN ('active', 'suspended')
-		AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= statement_timestamp())
+		FROM vela.aggregate_bindings a `+pinnedEmergencyActor+` WHERE a.active_binding_id > $1
+		AND ((`+expiredEmergencyLease+`)
+		OR (`+ordinaryEmergencyStates+`
 		AND (EXISTS (SELECT 1 FROM vela.tenants WHERE suspended_at IS NOT NULL)
 		  OR EXISTS (SELECT 1 FROM vela.global_kill_switch WHERE suspended_at IS NOT NULL))
 		AND `+emergencyStopDue+`))
@@ -235,6 +240,9 @@ func (s *Store) ListEmergencyStops(ctx context.Context, after uuid.UUID, grace t
 // ClaimEmergencyStop fences the old generation before any delete RPC can start.
 // Expired attempts keep the fence and can be retried even after a switch clear.
 func (s *Store) ClaimEmergencyStop(ctx context.Context, candidate domain.AggregateBindingRecord, grace, lease time.Duration) (*domain.EmergencyStopClaim, error) {
+	if candidate.ActiveBindingID == nil {
+		return nil, nil
+	}
 	micros, err := leaseMicros(lease)
 	if err != nil {
 		return nil, err
@@ -246,11 +254,10 @@ func (s *Store) ClaimEmergencyStop(ctx context.Context, candidate domain.Aggrega
 	defer func() { _ = tx.Rollback(ctx) }()
 	var state string
 	var generation int
-	err = tx.QueryRow(ctx, `SELECT a.state, a.generation FROM vela.aggregate_bindings a
+	err = tx.QueryRow(ctx, `SELECT a.state, a.generation FROM vela.aggregate_bindings a `+pinnedEmergencyActor+`
 		WHERE a.tenant_id = $1 AND a.agent_id = $2 AND a.aggregate_id = $3 AND a.active_binding_id = $4
-		AND a.state IN ('active', 'suspended', 'emergency_stopping')
-		AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= statement_timestamp())
-		FOR NO KEY UPDATE SKIP LOCKED`,
+		AND (`+ordinaryEmergencyStates+` OR (`+expiredEmergencyLease+`))
+		FOR NO KEY UPDATE OF a SKIP LOCKED`,
 		candidate.TenantID, candidate.AgentID, candidate.AggregateID, candidate.ActiveBindingID).Scan(&state, &generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -279,17 +286,37 @@ func (s *Store) ClaimEmergencyStop(ctx context.Context, candidate domain.Aggrega
 	if claim.Binding.AggregateID != candidate.AggregateID || claim.Binding.ActorUID == "" {
 		return nil, errors.New("emergency stop requires a dedicated binding with an Actor UID")
 	}
-	if _, err := tx.Exec(ctx, `UPDATE vela.aggregate_bindings SET state = 'emergency_stopping',
+	if err := tx.QueryRow(ctx, `UPDATE vela.aggregate_bindings SET state = 'emergency_stopping',
 		lease_owner = $5, lease_expires_at = clock_timestamp() + ($6::bigint * interval '1 microsecond'),
-		updated_at = clock_timestamp()
-		WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4`,
-		candidate.TenantID, candidate.AgentID, candidate.AggregateID, candidate.ActiveBindingID, claim.Owner, micros); err != nil {
+		config_fence_epoch = config_fence_epoch + 1,
+		switch_kind = NULL, switch_phase = NULL, config_prepared_epoch = NULL, updated_at = clock_timestamp()
+		WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3 AND active_binding_id = $4
+		RETURNING config_fence_epoch`,
+		candidate.TenantID, candidate.AgentID, candidate.AggregateID, candidate.ActiveBindingID, claim.Owner, micros).Scan(&claim.FenceEpoch); err != nil {
 		return nil, fmt.Errorf("persist emergency stop claim: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit emergency stop claim: %w", err)
 	}
 	return claim, nil
+}
+
+func (s *Store) CheckEmergencyStopLease(ctx context.Context, claim domain.EmergencyStopClaim) error {
+	current, err := emergencyStopLeaseCurrent(ctx, s.pool, claim)
+	if err == nil && !current {
+		return domain.ErrAggregateStateChanged
+	}
+	return err
+}
+
+func emergencyStopLeaseCurrent(ctx context.Context, conn db.DBTX, claim domain.EmergencyStopClaim) (bool, error) {
+	var current bool
+	err := conn.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM vela.aggregate_bindings a `+pinnedEmergencyActor+`
+		WHERE a.active_binding_id = $1 AND a.lease_owner = $2 AND a.config_fence_epoch = $3
+		  AND a.generation = $4 AND b.actor_uid = $5 AND a.state = 'emergency_stopping'
+		  AND a.lease_expires_at > clock_timestamp())`, claim.Binding.ID, claim.Owner, claim.FenceEpoch, claim.Generation, claim.Binding.ActorUID).Scan(&current)
+	return current, err
 }
 
 // RecordEmergencyStopFailure persists a failed DeleteActor attempt while the
@@ -313,16 +340,8 @@ func (s *Store) RecordEmergencyStopFailure(ctx context.Context, claim domain.Eme
 	if err != nil {
 		return false, fmt.Errorf("load emergency aggregate: %w", err)
 	}
-	if row.State != "emergency_stopping" || !row.LeaseOwner.Valid || row.LeaseOwner.String != claim.Owner ||
-		!row.ActiveBindingID.Valid || row.ActiveBindingID.UUID != binding.ID || int(row.Generation) != claim.Generation {
-		return false, nil
-	}
-	pinned, err := q.GetBinding(ctx, binding.ID)
-	if err != nil {
-		return false, fmt.Errorf("load emergency Actor binding: %w", err)
-	}
-	if pinned.ActorUid != binding.ActorUID {
-		return false, nil
+	if current, err := emergencyStopLeaseCurrent(ctx, tx, claim); err != nil || !current {
+		return false, err
 	}
 	var failures int
 	var firstFailed pgtype.Timestamptz
@@ -368,9 +387,10 @@ func (s *Store) RecordEmergencyStopFailure(ctx context.Context, claim domain.Eme
 		    updated_at = $7
 		WHERE tenant_id = $8 AND agent_id = $9 AND aggregate_id = $10
 		  AND active_binding_id = $11 AND state = 'emergency_stopping'
-		  AND lease_owner = $12 AND generation = $13`,
+		  AND lease_owner = $12 AND generation = $13 AND config_fence_epoch = $14
+		  AND lease_expires_at > clock_timestamp()`,
 		failures, firstFailedAt, message, nextState, leaseOwner, leaseExpires, now,
-		binding.TenantID, binding.AgentID, binding.AggregateID, binding.ID, claim.Owner, claim.Generation)
+		binding.TenantID, binding.AgentID, binding.AggregateID, binding.ID, claim.Owner, claim.Generation, claim.FenceEpoch)
 	if err != nil {
 		return false, fmt.Errorf("record emergency stop failure: %w", err)
 	}
@@ -597,16 +617,8 @@ func (s *Store) CompleteEmergencyStop(ctx context.Context, claim domain.Emergenc
 	if err != nil {
 		return false, 0, fmt.Errorf("load emergency aggregate: %w", err)
 	}
-	if row.State != "emergency_stopping" || row.LeaseOwner.String != claim.Owner ||
-		!row.ActiveBindingID.Valid || row.ActiveBindingID.UUID != binding.ID || int(row.Generation) != claim.Generation {
-		return false, 0, nil
-	}
-	pinned, err := q.GetBinding(ctx, binding.ID)
-	if err != nil {
-		return false, 0, fmt.Errorf("load emergency Actor binding: %w", err)
-	}
-	if pinned.ActorUid != binding.ActorUID {
-		return false, 0, nil
+	if current, err := emergencyStopLeaseCurrent(ctx, tx, claim); err != nil || !current {
+		return false, 0, err
 	}
 	_, settled, charged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "emergency_actor_stopped", "dedicated Actor stopped by emergency switch")
 	if err != nil {

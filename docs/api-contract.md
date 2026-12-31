@@ -1309,8 +1309,11 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
   keeps the fence until the Actor resumes and passes its identity probe. An
   already suspended Actor stays suspended after its egress update.
   `emergency_stopping` fences the current generation while the worker attempts
-  the stop; `emergency_failed` keeps the same fence after repeated delete
-  failures until an admin retries or force-resets the binding.
+  the stop. A due emergency stop can preempt a live lifecycle lease, including
+  `config_switching`, when the aggregate has a pinned Actor UID. An existing
+  emergency stop lease can be reclaimed after expiry. `emergency_failed` keeps
+  the same fence after repeated delete failures until an admin retries or
+  force-resets the binding.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,

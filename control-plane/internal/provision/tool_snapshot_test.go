@@ -83,7 +83,7 @@ func TestCaptureSuspendSnapshotsStoresEachRequest(t *testing.T) {
 	}}
 	provisioner := &Provisioner{}
 
-	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source, func(context.Context) error { return nil })
 
 	if source.readyCalls != 1 || source.toolCalls != 2 {
 		t.Fatalf("ready=%d toolCalls=%d, want 1 and 2", source.readyCalls, source.toolCalls)
@@ -104,7 +104,7 @@ func TestCaptureSuspendSnapshotsMarksAllStaleWhenNotReady(t *testing.T) {
 	source := &suspendSnapshotSourceFake{readyErr: errors.New("harness mismatch")}
 	provisioner := &Provisioner{}
 
-	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source, func(context.Context) error { return nil })
 
 	if source.toolCalls != 0 {
 		t.Fatalf("toolCalls = %d, want 0 after readiness failure", source.toolCalls)
@@ -127,7 +127,7 @@ func TestCaptureSuspendSnapshotsMarksOnlyFailedRequestStale(t *testing.T) {
 	}
 	provisioner := &Provisioner{}
 
-	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source, func(context.Context) error { return nil })
 
 	if snapshot := store.snapshots[first]; snapshot.State != domain.ToolSnapshotStateOK {
 		t.Fatalf("first snapshot = %#v, want ok", snapshot)
@@ -145,7 +145,7 @@ func TestCaptureSuspendSnapshotsAppliesRecordLimit(t *testing.T) {
 	}}
 	provisioner := &Provisioner{ToolSnapshotMaxRecords: 1}
 
-	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source, func(context.Context) error { return nil })
 
 	snapshot := store.snapshots[id]
 	if snapshot.RecordCount != 1 || !snapshot.Truncated {
@@ -159,7 +159,7 @@ func TestCaptureSuspendSnapshotsSkipsRequestWithoutSubmission(t *testing.T) {
 	source := &suspendSnapshotSourceFake{}
 	provisioner := &Provisioner{}
 
-	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(context.Background(), store, uuid.New(), source, func(context.Context) error { return nil })
 
 	if _, ok := store.snapshots[id]; ok {
 		t.Fatal("request without submission must not get a snapshot")
@@ -179,7 +179,7 @@ func TestCaptureSuspendSnapshotsMarksStaleWithExpiredContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	provisioner.captureSuspendSnapshots(ctx, store, uuid.New(), source)
+	provisioner.captureSuspendSnapshots(ctx, store, uuid.New(), source, func(context.Context) error { return nil })
 
 	if snapshot := store.snapshots[id]; snapshot.State != domain.ToolSnapshotStateStale {
 		t.Fatalf("snapshot = %#v, want stale after expired capture context", snapshot)

@@ -22,6 +22,7 @@ type BindingResolver interface {
 }
 
 type MaintainerStore interface {
+	aggregateLeaseStore
 	ReclaimExpiredProvisioning(context.Context, time.Duration, time.Duration) (int, error)
 	ReclaimExpiredSuspending(context.Context) (int, error)
 	ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error)
@@ -29,17 +30,17 @@ type MaintainerStore interface {
 	ListEgressCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error)
-	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
-	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
+	RestoreAggregateSuspending(context.Context, domain.AggregateLease) (bool, error)
+	CommitAggregateSuspending(context.Context, domain.AggregateLease) (int64, error)
 	ClaimEgressSwitch(context.Context, domain.Binding, string, time.Duration) (store.ConfigSwitchLease, string, error)
 	CheckEgressSwitch(context.Context, store.ConfigSwitchLease) error
 	FinishEgressSwitch(context.Context, store.ConfigSwitchLease, string, *string) error
 	ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	ListDeleteCandidates(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error)
 	MarkAggregateBindingLost(context.Context, string, uuid.UUID, string, uuid.UUID, string, string, time.Duration, time.Duration) (int64, error)
-	ClaimAggregateDeleting(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
-	MarkAggregateRetired(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
-	FailAggregateDelete(context.Context, string, uuid.UUID, string, uuid.UUID, string) error
+	ClaimAggregateDeleting(context.Context, domain.AggregateLease, time.Duration) (int64, error)
+	MarkAggregateRetired(context.Context, domain.AggregateLease) (int64, error)
+	FailAggregateDelete(context.Context, domain.AggregateLease, string) error
 }
 
 // Maintainer runs the phase 2 background lifecycle tasks: provisioning lease
@@ -390,7 +391,9 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 			logger.Warn("resolve ate-api client for delete", "error", err)
 			continue
 		}
-		rows, err := m.Store.ClaimAggregateDeleting(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		l := domain.AggregateLease{TenantID: record.TenantID, AgentID: record.AgentID, AggregateID: record.AggregateID,
+			BindingID: &binding.ID, State: "deleting", Owner: m.Provisioner.owner()}
+		rows, err := m.Store.ClaimAggregateDeleting(ctx, l, m.Provisioner.lease())
 		if err != nil {
 			logger.Warn("claim aggregate for deletion", "error", err)
 			continue
@@ -399,10 +402,16 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 			continue
 		}
 		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
-		deleteErr := ateClient.DeleteActor(opCtx, binding.Atespace, binding.ActorName)
+		l.Epoch, err = m.Store.ReadAggregateLease(opCtx, l)
+		if err != nil {
+			cancel()
+			logger.Warn("read delete lease", "error", err)
+			continue
+		}
+		deleteErr := ateClient.DeleteActorWithUID(opCtx, binding.Atespace, binding.ActorName, binding.ActorUID)
 		cancel()
 		if deleteErr != nil && !errors.Is(deleteErr, ateapi.ErrNotFound) {
-			_ = m.Store.FailAggregateDelete(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, deleteErr.Error())
+			_ = m.Store.FailAggregateDelete(ctx, l, deleteErr.Error())
 			metrics.IncAggregateDelete("failed")
 			audit.Log(m.logger(), "aggregate.delete", audit.ResultFailure,
 				"tenant_id", record.TenantID, "agent_id", record.AgentID,
@@ -415,7 +424,7 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 		if errors.Is(deleteErr, ateapi.ErrNotFound) {
 			outcome = "not_found"
 		}
-		rows, err = m.Store.MarkAggregateRetired(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		rows, err = m.Store.MarkAggregateRetired(ctx, l)
 		if err != nil || rows == 0 {
 			cause := err
 			if cause == nil {
@@ -438,6 +447,24 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 		deleted++
 	}
 	return deleted, nil
+}
+
+func (m *Maintainer) ReconcileRecovery(ctx context.Context, limit int) error {
+	s, ok := m.Store.(*store.Store)
+	if !ok {
+		return nil
+	}
+	rows, err := s.ListExpiredRecoverySwitches(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		err := m.Provisioner.RecoverAggregate(ctx, row.TenantID, row.AgentID, row.AggregateID)
+		if err != nil && !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			m.logger().Warn("retry aggregate recovery", "aggregate_id", row.AggregateID, "error", err)
+		}
+	}
+	return nil
 }
 
 func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error) {
@@ -540,7 +567,8 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 
 	opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
 	defer cancel()
-	check := func() error { return m.Store.CheckEgressSwitch(opCtx, lease) }
+	check := func(ctx context.Context) error { return m.Store.CheckEgressSwitch(ctx, lease) }
+	opCtx = actor.WithLeaseCheck(opCtx, check)
 	finish := func(state string, updateErr error) (bool, error) {
 		var hash *string
 		if updateErr == nil {
@@ -553,7 +581,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 	suspendedOnly := phase == "egress_suspended"
 	alreadySuspended := false
 	if phase == "prepared" {
-		if err := check(); err != nil {
+		if err := check(opCtx); err != nil {
 			return false, err
 		}
 		current, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
@@ -573,7 +601,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 			}
 			return false, fmt.Errorf("prepare Actor for egress switch: %w", err)
 		}
-		if err := check(); err != nil {
+		if err := check(opCtx); err != nil {
 			return false, err
 		}
 		suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
@@ -584,14 +612,14 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 			return false, errors.New("egress suspend returned unexpected Actor identity or state")
 		}
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, err
 	}
 	updateErr := ateClient.UpdateActorEgressPolicy(opCtx, binding.Atespace, binding.ActorName, profile.EgressRules)
 	if suspendedOnly {
 		return finish("suspended", updateErr)
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, errors.Join(updateErr, err)
 	}
 	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
@@ -605,7 +633,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 	if err != nil {
 		return false, err
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, err
 	}
 	probed, err := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding, adapter))
