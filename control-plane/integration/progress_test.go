@@ -35,7 +35,7 @@ type progressActor struct {
 
 func (a *progressActor) Ready(context.Context) error { return nil }
 
-func (a *progressActor) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (a *progressActor) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 

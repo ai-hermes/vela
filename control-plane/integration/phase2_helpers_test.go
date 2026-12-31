@@ -178,6 +178,8 @@ func startPhase2Router(t *testing.T, pki *phase2PKI, backend string) string {
 
 type stubSubmission struct {
 	requestID string
+	tenantID  string
+	agentID   string
 	status    string
 	state     string
 	pending   []map[string]any
@@ -376,6 +378,8 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			RequestID   string `json:"requestId"`
 			AggregateID string `json:"aggregateId"`
+			TenantID    string `json:"tenantId"`
+			AgentID     string `json:"agentId"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -385,7 +389,7 @@ func (s *phase2ActorStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.submitCalls++
 		s.nextID++
 		id := s.nextID
-		submission := &stubSubmission{requestID: input.RequestID, status: "done"}
+		submission := &stubSubmission{requestID: input.RequestID, tenantID: input.TenantID, agentID: input.AgentID, status: "done"}
 		if behavior, ok := s.behaviors[input.RequestID]; ok {
 			submission.status = behavior.status
 			submission.state = behavior.state

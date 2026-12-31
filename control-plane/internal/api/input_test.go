@@ -65,6 +65,7 @@ func TestParseInputRequestValidationAndNormalization(t *testing.T) {
 		{"null_body", `null`, http.StatusBadRequest},
 		{"array_body", `[]`, http.StatusBadRequest},
 		{"unknown_field", `{"idempotencyKey":"k","target":"t","kind":"approve","payload":{},"extra":1}`, http.StatusBadRequest},
+		{"approve_identity_override", `{"idempotencyKey":"k","target":"t","kind":"approve","tenantId":"other","agentId":"other","payload":{}}`, http.StatusBadRequest},
 		{"missing_key", `{"target":"t","kind":"approve","payload":{}}`, http.StatusBadRequest},
 		{"blank_key", `{"idempotencyKey":"  ","target":"t","kind":"approve","payload":{}}`, http.StatusBadRequest},
 		{"long_key", `{"idempotencyKey":"` + strings.Repeat("a", 201) + `","target":"t","kind":"approve","payload":{}}`, http.StatusBadRequest},
@@ -81,6 +82,8 @@ func TestParseInputRequestValidationAndNormalization(t *testing.T) {
 		{"message_empty_text", `{"idempotencyKey":"k","kind":"message","payload":{"text":""}}`, http.StatusBadRequest},
 		{"message_bad_mode", `{"idempotencyKey":"k","kind":"message","payload":{"text":"hi","mode":"later"}}`, http.StatusBadRequest},
 		{"message_unknown_field", `{"idempotencyKey":"k","kind":"message","payload":{"text":"hi","x":1}}`, http.StatusBadRequest},
+		{"message_identity_override", `{"idempotencyKey":"k","kind":"message","tenantId":"other","agentId":"other","payload":{"text":"hi"}}`, http.StatusBadRequest},
+		{"message_payload_identity_override", `{"idempotencyKey":"k","kind":"message","payload":{"text":"hi","tenantId":"other","agentId":"other"}}`, http.StatusBadRequest},
 		{"payload_too_large", `{"idempotencyKey":"k","target":"t","kind":"approve","payload":{"arguments":{"command":"` + strings.Repeat("a", 256<<10) + `"}}}`, http.StatusRequestEntityTooLarge},
 	}
 	for _, test := range cases {

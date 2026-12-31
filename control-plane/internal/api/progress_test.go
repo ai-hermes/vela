@@ -121,7 +121,7 @@ type fakeStreamRuntime struct {
 
 func (r *fakeStreamRuntime) Ready(context.Context) error { return nil }
 
-func (r *fakeStreamRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *fakeStreamRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 

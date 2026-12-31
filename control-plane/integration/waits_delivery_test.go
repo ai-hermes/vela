@@ -445,7 +445,7 @@ func (r *deliveryTestRuntime) inputCount() int {
 }
 
 func (r *deliveryTestRuntime) Ready(context.Context) error { return nil }
-func (r *deliveryTestRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *deliveryTestRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *deliveryTestRuntime) Input(_ context.Context, submissionID int64, _ actor.InputRequest) (actor.InputResult, error) {
@@ -1291,7 +1291,7 @@ type racingDispatchRuntime struct {
 }
 
 func (r *racingDispatchRuntime) Ready(context.Context) error { return nil }
-func (r *racingDispatchRuntime) Submit(ctx context.Context, requestID, _, _ string) (actor.Submission, error) {
+func (r *racingDispatchRuntime) Submit(ctx context.Context, input actor.SubmitRequest) (actor.Submission, error) {
 	r.mu.Lock()
 	r.submitCalls++
 	r.mu.Unlock()
@@ -1301,7 +1301,7 @@ func (r *racingDispatchRuntime) Submit(ctx context.Context, requestID, _, _ stri
 	case <-ctx.Done():
 		return actor.Submission{}, ctx.Err()
 	}
-	return actor.Submission{SubmissionID: 901, RequestID: requestID}, nil
+	return actor.Submission{SubmissionID: 901, RequestID: input.RequestID}, nil
 }
 func (r *racingDispatchRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
 	return nil, "", errors.New("not used")

@@ -701,8 +701,8 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency)。
 - **能力与升级**。`features.submissionIdentity` 为可选布尔值。runtime 只有在实现身份持久化、按持久化身份计算工具键，
   并通过相应 TCK（含重启恢复与重放）后才声明 `true`。旧 runtime 按 §2 忽略新字段并继续使用 env/none，因此控制面
-  可先于 runtime 升级。使用工具幂等键的 dedicated Agent 缺少该能力（`false` 或缺省）时，控制面告警并保留兼容准入，
-  runtime 继续使用 env/none。
+  可先于 runtime 升级。控制面无法判断是否使用工具幂等键，因此对所有缺少该能力（`false` 或缺省）的 dedicated Actor
+  告警，每个 Actor client 实例最多一次。准入保持兼容，runtime 继续使用 env/none。
 
 ## 8. 能力矩阵 v2（建议取值与降级）
 
@@ -718,7 +718,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
 | `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
-| `submissionIdentity` | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | env/none；使用工具幂等键的 dedicated Agent 告警，准入兼容（§7.5） |
+| `submissionIdentity` | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | env/none；所有缺能力的 dedicated Actor 告警，准入兼容（§7.5） |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
 - **诚实声明原则**：capabilities 的取值等于当前**实测**行为，不等于路线图。未实现/未验证的能力

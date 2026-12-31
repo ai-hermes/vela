@@ -120,7 +120,7 @@ func (r *fakeToolRuntime) ReadyWithoutWake(context.Context) error {
 	return r.readyErr
 }
 
-func (r *fakeToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *fakeToolRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
 }
 
@@ -150,7 +150,7 @@ func newWakingOnlyToolRuntime(runtime *fakeToolRuntime) wakingOnlyToolRuntime {
 type plainToolRuntime struct{}
 
 func (plainToolRuntime) Ready(context.Context) error { return nil }
-func (plainToolRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (plainToolRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
 }
 func (plainToolRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

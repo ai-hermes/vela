@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
 )
 
 // ErrSubmissionNotFound means the Actor answered, but its durable harness has
@@ -54,9 +55,11 @@ type Client struct {
 	expected *domain.Binding
 	// expectedHarness is the Agent's normalized harnessAdapter. When set,
 	// Ready verifies /capabilities.harness before the Actor may be used.
-	expectedHarness string
-	harnessMu       sync.Mutex
-	harnessVerified bool
+	expectedHarness          string
+	harnessMu                sync.Mutex
+	harnessVerified          bool
+	submissionIdentity       bool
+	submissionIdentityWarned bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -65,6 +68,14 @@ type Client struct {
 type Submission struct {
 	SubmissionID int64  `json:"submissionId"`
 	RequestID    string `json:"requestId"`
+}
+
+type SubmitRequest struct {
+	RequestID   string    `json:"requestId"`
+	Prompt      string    `json:"prompt"`
+	AggregateID string    `json:"aggregateId"`
+	TenantID    string    `json:"tenantId"`
+	AgentID     uuid.UUID `json:"agentId"`
 }
 
 // defaultResponseMaxBytes bounds Actor JSON bodies when no explicit limit is
@@ -214,12 +225,24 @@ func (c *Client) verifyHarness(ctx context.Context) error {
 	}
 	c.harnessMu.Lock()
 	c.harnessVerified = true
+	c.submissionIdentity = string(capabilities.Features.SubmissionIdentity) == "true"
 	c.harnessMu.Unlock()
 	return nil
 }
 
-func (c *Client) Submit(ctx context.Context, requestID, prompt, aggregateID string) (Submission, error) {
-	body, err := json.Marshal(map[string]string{"requestId": requestID, "prompt": prompt, "aggregateId": aggregateID})
+// ClaimMissingSubmissionIdentityWarning allows one advisory warning per client.
+func (c *Client) ClaimMissingSubmissionIdentityWarning() bool {
+	c.harnessMu.Lock()
+	defer c.harnessMu.Unlock()
+	if !c.harnessVerified || c.submissionIdentity || c.submissionIdentityWarned {
+		return false
+	}
+	c.submissionIdentityWarned = true
+	return true
+}
+
+func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, error) {
+	body, err := json.Marshal(input)
 	if err != nil {
 		return Submission{}, err
 	}
@@ -241,7 +264,7 @@ func (c *Client) Submit(ctx context.Context, requestID, prompt, aggregateID stri
 	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&submission); err != nil {
 		return Submission{}, fmt.Errorf("decode actor admission: %w", err)
 	}
-	if submission.SubmissionID <= 0 || submission.RequestID != requestID {
+	if submission.SubmissionID <= 0 || submission.RequestID != input.RequestID {
 		return Submission{}, errors.New("actor admission returned inconsistent identity")
 	}
 	return submission, nil
@@ -438,10 +461,11 @@ type Capabilities struct {
 	Features        CapabilitiesFeatures `json:"features"`
 }
 
-// CapabilitiesFeatures is the optional v2 feature set. Absent fields decode
-// to false, which is the protocol's "unsupported" value.
+// CapabilitiesFeatures is the optional v2 feature set.
 type CapabilitiesFeatures struct {
 	Artifacts bool `json:"artifacts"`
+	// Ignore non-boolean values so this advisory capability cannot affect readiness.
+	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
 }
 
 // Capabilities reads the Actor's static /capabilities document. It never wakes

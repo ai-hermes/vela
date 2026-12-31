@@ -61,6 +61,35 @@ func newCapabilitiesTestResolver(t *testing.T, agentAdapter string, capabilities
 	return resolver, store, binding, req
 }
 
+func TestClientReadsSubmissionIdentityWithoutGatingReadiness(t *testing.T) {
+	for _, test := range []struct {
+		name, features string
+		supported      bool
+	}{
+		{"missing", `{}`, false},
+		{"false", `{"submissionIdentity":false}`, false},
+		{"legacy unknown type", `{"submissionIdentity":"true"}`, false},
+		{"true", `{"submissionIdentity":true}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resolver, _, _, request := newCapabilitiesTestResolver(t, "pi-durable", http.StatusOK,
+				`{"harness":"pi-durable","features":`+test.features+`}`)
+			ctx := context.Background()
+			runtime, err := resolver.Resolve(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Ready(ctx); err != nil {
+				t.Fatalf("readiness failed: %v", err)
+			}
+			client := runtime.(*Client)
+			if first, again := client.ClaimMissingSubmissionIdentityWarning(), client.ClaimMissingSubmissionIdentityWarning(); first != !test.supported || again {
+				t.Fatalf("warning claimed first = %t, again = %t, support = %t", first, again, test.supported)
+			}
+		})
+	}
+}
+
 func TestResolverReadyAcceptsMatchingHarnessAdapter(t *testing.T) {
 	cases := []struct {
 		name         string

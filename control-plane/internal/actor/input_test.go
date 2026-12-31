@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestClientInputAcceptedRequestAndResponse(t *testing.T) {
@@ -51,6 +53,52 @@ func TestClientInputAcceptedRequestAndResponse(t *testing.T) {
 	payload, _ := sent["payload"].(map[string]any)
 	if payload == nil || payload["arguments"] == nil {
 		t.Fatalf("request payload = %#v", sent["payload"])
+	}
+}
+
+func TestClientInputDoesNotCarrySubmissionIdentity(t *testing.T) {
+	for _, input := range []InputRequest{
+		{Kind: "approve", IdempotencyKey: "wait", Target: "pi_1", Payload: json.RawMessage(`{}`)},
+		{Kind: "message", IdempotencyKey: "message", Payload: json.RawMessage(`{"text":"hello"}`)},
+	} {
+		t.Run(input.Kind, func(t *testing.T) {
+			client, _ := newCancelClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/submissions":
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = io.WriteString(w, `{"submissionId":41,"requestId":"request"}`)
+				case "/submissions/41/input":
+					var body map[string]json.RawMessage
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode input: %v", err)
+					}
+					for _, key := range []string{"tenantId", "agentId"} {
+						if _, ok := body[key]; ok {
+							t.Errorf("input carried %s: %s", key, body[key])
+						}
+					}
+					if string(body["payload"]) != string(input.Payload) {
+						t.Errorf("input payload = %s, want %s", body["payload"], input.Payload)
+					}
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = io.WriteString(w, `{"submissionId":41,"inputId":"in-1","accepted":true}`)
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			ctx := context.Background()
+			submission, err := client.Submit(ctx, SubmitRequest{
+				RequestID: "request", Prompt: "start", AggregateID: "default",
+				TenantID: "tenant", AgentID: uuid.New(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Input(ctx, submission.SubmissionID, input); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

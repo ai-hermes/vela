@@ -30,7 +30,7 @@ type waitTestRuntime struct {
 }
 
 func (r *waitTestRuntime) Ready(context.Context) error { return r.readyErr }
-func (r *waitTestRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *waitTestRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *waitTestRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

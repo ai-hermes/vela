@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -611,7 +612,10 @@ func TestStageRequestSettlementSettlesWhenSuspendWins(t *testing.T) {
 			})
 			submissionIDs := make(map[uuid.UUID]int64, len(requests))
 			for _, request := range requests {
-				submission, err := runtime.Submit(env.ctx, request.RequestID, "hello", request.AggregateID)
+				submission, err := runtime.Submit(env.ctx, actor.SubmitRequest{
+					RequestID: request.RequestID, Prompt: "hello", AggregateID: request.AggregateID,
+					TenantID: request.TenantID, AgentID: request.AgentID,
+				})
 				if err != nil {
 					t.Fatal(err)
 				}

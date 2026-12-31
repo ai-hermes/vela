@@ -129,8 +129,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   每个 submission 持久化的身份，见 [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency) 与
   [#194](https://github.com/ai-hermes/vela/issues/194)。
 - 完整请求身份与完整环境变量身份不同时，runtime 使用请求身份并告警一次。P10 后保留 env/none 兼容回退，见 Q6。
-- 新增实测 capability `features.submissionIdentity`。使用工具幂等键的 dedicated Agent 缺少
-  该能力时，告警并沿用原有 env/none 行为，见 Q7。
+- 新增实测 capability `features.submissionIdentity`。控制面无法判断是否使用工具幂等键，因此对所有缺少该能力的
+  dedicated Actor 告警，每个 Actor client 实例最多一次。准入继续兼容并沿用原有 env/none 行为，见 Q7。
 - `manifest.json` 是 per revision 内容，contentKey 不含 `agentId`，同一租户两个 Agent 配置相同时会
   共享 manifest，因此它不能承载 Agent 身份，也不做身份交叉检查。身份唯一来源是 pinned binding
   派生的 submission 字段。
@@ -690,7 +690,7 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
 | Q4 | 派生模板 | 待确认 | 是否允许控制面在 profile/注册 opt-in 下克隆运维模板并派生新模板，未 opt-in 时保持 echo？派生模板按 base name/uid/version + `bundleDigest` 命名并由 reconciler 检测漂移。 |
 | Q5 | 内部 registry | 待确认 | 是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？ |
 | Q6 | #184 身份规则 | 已决定 | 只从 pinned binding 派生。新 admission 仅提供一个字段时返回 400，不与 env 拼接。完整请求身份优先，与完整环境变量身份不同时告警一次。P10 后保留 env/none 兼容回退，弃用时点另议。 |
-| Q7 | `submissionIdentity` 能力 | 已决定 | 新增实测 capability。对使用工具幂等键的 dedicated Agent，缺少该能力时告警并沿用 env/none，准入保持兼容。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
+| Q7 | `submissionIdentity` 能力 | 已决定 | 控制面无法判断是否使用工具幂等键，因此所有缺能力的 dedicated Actor 都告警，每个 Actor client 实例最多一次。准入保持兼容并沿用 env/none。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
 | Q8 | malformed digest 状态码 | 待确认 | 建议 `verify` 对不匹配 `^sha256:[0-9a-f]{64}$` 的 digest 在任何文件访问前返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 是否继续容忍旧的任意非空字符串以保持兼容？ |
 | Q9 | cap 默认值与达限语义 | 待确认 | 是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，以及 binding 达限延期切换、Agent activation 仍可成功、新请求有界等待？是否允许运营覆盖上限？§6 会话链长期 pin 旧 digest 并触顶时的处理由 P0b 拍板。 |
 | Q10 | deadline 与 retention | 待确认 | 是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？ |

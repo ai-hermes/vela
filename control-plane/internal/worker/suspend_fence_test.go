@@ -68,7 +68,7 @@ func (r *fenceOrderRuntime) Ready(context.Context) error {
 	*r.events = append(*r.events, "ready")
 	return r.readyErr
 }
-func (r *fenceOrderRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *fenceOrderRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	r.submitCalls++
 	*r.events = append(*r.events, "submit")
 	return actor.Submission{SubmissionID: 7, RequestID: "req"}, nil
@@ -343,14 +343,14 @@ func (s *fenceDispatchStore) GetAggregateBinding(context.Context, string, uuid.U
 
 func newFenceDispatcher(state string) (*Dispatcher, *fenceDispatchStore, *fenceOrderRuntime, *fenceTestResumer, *dispatchStreamStub, *[]string) {
 	events := &[]string{}
-	requestID, bindingID := uuid.New(), uuid.New()
+	requestID, bindingID, agentID := uuid.New(), uuid.New(), uuid.New()
 	store := &fenceDispatchStore{
 		dispatchStoreStub: &dispatchStoreStub{
 			request: domain.Request{
-				ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+				ID: requestID, TenantID: "tenant", AgentID: agentID, BindingID: bindingID,
 				RequestID: "req", AggregateID: "agg-1", Prompt: "hello", Status: "queued",
 			},
-			binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-1"},
+			binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: agentID, AggregateID: "agg-1"},
 		},
 		record: domain.AggregateBindingRecord{TenantID: "tenant", AggregateID: "agg-1", State: state, ActiveBindingID: &bindingID},
 		events: events,
@@ -540,7 +540,7 @@ type countingRuntime struct {
 }
 
 func (r *countingRuntime) Ready(context.Context) error { r.readyCalls++; return nil }
-func (r *countingRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *countingRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *countingRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

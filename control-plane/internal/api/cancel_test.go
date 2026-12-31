@@ -50,7 +50,7 @@ type fakeCancelRuntime struct {
 
 func (r *fakeCancelRuntime) Ready(context.Context) error { return r.readyErr }
 
-func (r *fakeCancelRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *fakeCancelRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
 }
 
@@ -69,7 +69,7 @@ func (r *fakeCancelRuntime) Cancel(_ context.Context, id int64, reason string) (
 type plainCancelRuntime struct{}
 
 func (plainCancelRuntime) Ready(context.Context) error { return nil }
-func (plainCancelRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (plainCancelRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
 }
 func (plainCancelRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

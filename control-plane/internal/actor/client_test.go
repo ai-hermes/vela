@@ -16,9 +16,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestClientCONNECTAndAdmission(t *testing.T) {
+	agentID := uuid.MustParse("ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF")
 	pki := newTestPKI(t)
 	listener := pki.listen(t)
 	defer listener.Close()
@@ -82,7 +85,9 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 					errors <- err
 					return
 				}
-				if input["requestId"] != "request-1" || input["prompt"] != "hello" || input["aggregateId"] != "conversation-1" {
+				if len(input) != 5 || input["requestId"] != "request-1" || input["prompt"] != "hello" ||
+					input["aggregateId"] != "conversation-1" || input["tenantId"] != "test-tenant" ||
+					input["agentId"] != "abcdefab-cdef-4abc-8def-abcdefabcdef" {
 					errors <- fmt.Errorf("unexpected admission payload: %#v", input)
 					return
 				}
@@ -107,7 +112,10 @@ func TestClientCONNECTAndAdmission(t *testing.T) {
 	if err := client.Ready(ctx); err != nil {
 		t.Fatal(err)
 	}
-	submission, err := client.Submit(ctx, "request-1", "hello", "conversation-1")
+	submission, err := client.Submit(ctx, SubmitRequest{
+		RequestID: "request-1", Prompt: "hello", AggregateID: "conversation-1",
+		TenantID: "test-tenant", AgentID: agentID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +249,9 @@ func TestSubmissionRejectsMismatchedRequestID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Submit(context.Background(), "expected", "prompt", "default"); err == nil ||
+	if _, err := client.Submit(context.Background(), SubmitRequest{
+		RequestID: "expected", Prompt: "prompt", AggregateID: "default",
+	}); err == nil ||
 		!strings.Contains(err.Error(), "inconsistent identity") {
 		t.Fatalf("expected identity error, got %v", err)
 	}

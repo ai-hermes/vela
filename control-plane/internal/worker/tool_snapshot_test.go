@@ -48,7 +48,7 @@ type snapshotRuntimeFake struct {
 
 func (r *snapshotRuntimeFake) Ready(context.Context) error { return r.readyErr }
 
-func (r *snapshotRuntimeFake) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *snapshotRuntimeFake) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unused")
 }
 

@@ -22,7 +22,7 @@ import (
 type unavailableActor struct{}
 
 func (unavailableActor) Ready(context.Context) error { return errors.New("actor identity mismatch") }
-func (unavailableActor) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (unavailableActor) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("unreachable")
 }
 func (unavailableActor) Query(context.Context, int64) (json.RawMessage, string, error) {

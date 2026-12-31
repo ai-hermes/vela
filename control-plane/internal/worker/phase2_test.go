@@ -34,13 +34,13 @@ func (r *resumeStub) RecoverAggregate(context.Context, string, uuid.UUID, string
 
 func TestDispatcherResumesSuspendedDedicatedBindingBeforeDispatch(t *testing.T) {
 	requestID := uuid.New()
-	bindingID := uuid.New()
+	bindingID, agentID := uuid.New(), uuid.New()
 	store := &dispatchStoreStub{
 		request: domain.Request{
-			ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+			ID: requestID, TenantID: "tenant", AgentID: agentID, BindingID: bindingID,
 			RequestID: "req-1", AggregateID: "agg-a", Prompt: "hello", Status: "queued",
 		},
-		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a"},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: agentID, AggregateID: "agg-a"},
 	}
 	queue := &dispatchStreamStub{}
 	runtime := &actorStub{submission: actor.Submission{SubmissionID: 2, RequestID: "req-1"}}
@@ -60,13 +60,13 @@ func TestDispatcherResumesSuspendedDedicatedBindingBeforeDispatch(t *testing.T) 
 
 func TestDispatcherResumeFailureUsesDispatchRetry(t *testing.T) {
 	requestID := uuid.New()
-	bindingID := uuid.New()
+	bindingID, agentID := uuid.New(), uuid.New()
 	store := &dispatchStoreStub{
 		request: domain.Request{
-			ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+			ID: requestID, TenantID: "tenant", AgentID: agentID, BindingID: bindingID,
 			RequestID: "req-1", AggregateID: "agg-a", Prompt: "hello", Status: "queued",
 		},
-		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a"},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: agentID, AggregateID: "agg-a"},
 	}
 	queue := &dispatchStreamStub{}
 	runtime := &actorStub{submission: actor.Submission{SubmissionID: 2, RequestID: "req-1"}}
@@ -86,13 +86,13 @@ func TestDispatcherResumeFailureUsesDispatchRetry(t *testing.T) {
 
 func TestDispatcherHarnessConflictFailsPermanentlyWithoutRecover(t *testing.T) {
 	requestID := uuid.New()
-	bindingID := uuid.New()
+	bindingID, agentID := uuid.New(), uuid.New()
 	store := &dispatchStoreStub{
 		request: domain.Request{
-			ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+			ID: requestID, TenantID: "tenant", AgentID: agentID, BindingID: bindingID,
 			RequestID: "req-1", AggregateID: "agg-a", Prompt: "hello", Status: "queued",
 		},
-		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a"},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: agentID, AggregateID: "agg-a"},
 	}
 	queue := &dispatchStreamStub{}
 	runtime := &actorStub{readyError: fmt.Errorf("%w: requested pi-durable observed openai-agents", actor.ErrHarnessConflict)}
@@ -130,7 +130,7 @@ func (r *readySequenceRuntime) Ready(context.Context) error {
 	}
 	return nil
 }
-func (r *readySequenceRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *readySequenceRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	r.submitted = true
 	return actor.Submission{SubmissionID: 9, RequestID: "req-1"}, nil
 }
@@ -140,13 +140,13 @@ func (r *readySequenceRuntime) Query(context.Context, int64) (json.RawMessage, s
 
 func TestDispatcherRecoversSuspendedActorRaceUsingDBState(t *testing.T) {
 	requestID := uuid.New()
-	bindingID := uuid.New()
+	bindingID, agentID := uuid.New(), uuid.New()
 	store := &dispatchStoreStub{
 		request: domain.Request{
-			ID: requestID, TenantID: "tenant", AgentID: uuid.New(), BindingID: bindingID,
+			ID: requestID, TenantID: "tenant", AgentID: agentID, BindingID: bindingID,
 			RequestID: "req-1", AggregateID: "agg-a", Prompt: "hello", Status: "queued",
 		},
-		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: uuid.New(), AggregateID: "agg-a"},
+		binding: domain.Binding{ID: bindingID, TenantID: "tenant", AgentID: agentID, AggregateID: "agg-a"},
 	}
 	queue := &dispatchStreamStub{}
 	runtime := &readySequenceRuntime{failFirst: 1}

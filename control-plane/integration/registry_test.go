@@ -47,8 +47,8 @@ func (r routedRuntime) Ready(context.Context) error {
 	}
 	return nil
 }
-func (r routedRuntime) Submit(_ context.Context, id, _, _ string) (actor.Submission, error) {
-	return actor.Submission{RequestID: id, SubmissionID: 1}, nil
+func (r routedRuntime) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
+	return actor.Submission{RequestID: input.RequestID, SubmissionID: 1}, nil
 }
 func (r routedRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
 	raw, _ := json.Marshal(map[string]string{"status": "done", "actor": r.name})

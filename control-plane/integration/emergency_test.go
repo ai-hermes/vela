@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/api"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
@@ -1089,7 +1090,10 @@ func admitEmergencyRun(t *testing.T, env *phase2Env, agent domain.RegisteredAgen
 	if err != nil {
 		t.Fatal(err)
 	}
-	submission, err := runtime.Submit(env.ctx, request.RequestID, request.Prompt, request.AggregateID)
+	submission, err := runtime.Submit(env.ctx, actor.SubmitRequest{
+		RequestID: request.RequestID, Prompt: request.Prompt, AggregateID: request.AggregateID,
+		TenantID: request.TenantID, AgentID: request.AgentID,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
