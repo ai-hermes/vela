@@ -52,6 +52,7 @@ var FileNames = []string{
 	"037_run_budgets.sql",
 	"038_audit_events.sql",
 	"039_pricing.sql",
+	"040_request_pricing_pins.sql",
 }
 
-const Version = 39
+const Version = 40

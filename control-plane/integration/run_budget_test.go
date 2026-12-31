@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/ai-hermes/vela/control-plane/internal/worker"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 )
@@ -39,15 +41,6 @@ func TestRunBudgetAdmissionAndReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close(ctx)
-			// Simulate revisions activated for a budget-capable harness. This
-			// batch rejects activation until a harness implements the feature.
-			setActive := func(revision string) {
-				t.Helper()
-				if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET status='active',activated_at=now()
-WHERE tenant_id='integration' AND agent_id=$1 AND revision_id=$2`, id, revision); err != nil {
-					t.Fatal(err)
-				}
-			}
 			submit := func(requestID, fields string, status int) requestEnvelope {
 				t.Helper()
 				var result requestEnvelope
@@ -56,7 +49,15 @@ WHERE tenant_id='integration' AND agent_id=$1 AND revision_id=$2`, id, revision)
 				return result
 			}
 			submit("lower", `,"runBudget":{"maxTokens":600}`, 400)
-			setActive("first")
+			unbudgeted := submit("unbudgeted", "", 202)
+			if _, err := db.GetRequestPricingPin(ctx, unbudgeted.Request.ID); !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("unbudgeted request pricing lookup = %v, want no rows", err)
+			}
+			firstPricing, err := db.CurrentPricing(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			activateBudgetTestRevision(t, ctx, conn, id, "first")
 			submit("lower", `,"runBudget":{"maxTokens":1001}`, 400)
 			submit("lower", `,"runBudget":null`, 400)
 			lower := submit("lower", `,"runBudget":{"maxTokens":600}`, 202)
@@ -64,6 +65,8 @@ WHERE tenant_id='integration' AND agent_id=$1 AND revision_id=$2`, id, revision)
 			if !lower.Created || !empty.Created {
 				t.Fatal("valid submissions should create requests")
 			}
+			assertRequestPricingPin(t, ctx, db, lower.Request.ID, firstPricing)
+			assertRequestPricingPin(t, ctx, db, empty.Request.ID, firstPricing)
 			var revision string
 			var pinned struct {
 				domain.RunBudget
@@ -83,8 +86,14 @@ WHERE b.request_id=$1`, lower.Request.ID).Scan(&revision, &pinned); err != nil {
 			createRevision(t, server.URL, id, json.RawMessage(
 				`{"revisionId":"next","config":{"runBudget":{"maxTokens":500}}}`), 201)
 			call(t, server.URL, "POST", revisionPath("integration", id)+"/first/archive", adminToken, nil, 200, nil)
-			setActive("next")
+			activateBudgetTestRevision(t, ctx, conn, id, "next")
 			submit("new", `,"runBudget":{"maxCostNanoUsd":1}`, 400)
+			nextPricing := publishTestPricing(t, ctx, db, firstPricing.Version, 42)
+			tokenOnly := submit("token-only", "", 202)
+			if !tokenOnly.Created {
+				t.Fatal("token-only submission should create a request")
+			}
+			assertRequestPricingPin(t, ctx, db, tokenOnly.Request.ID, nextPricing)
 
 			// A full daily quota must not interrupt replay, even after the
 			// original override stops fitting the active revision.
@@ -106,10 +115,21 @@ VALUES ('integration',(now() AT TIME ZONE 'UTC')::date,1)`); err != nil {
 				if got := submit(check.key, check.fields, 202); got.Created || got.Request.ID != check.original.Request.ID {
 					t.Fatalf("replay %s created=%v id=%s", check.key, got.Created, got.Request.ID)
 				}
+				assertRequestPricingPin(t, ctx, db, check.original.Request.ID, firstPricing)
 			}
 			submit("lower", `,"runBudget":{"maxTokens":400}`, 409)
 			submit("lower", "", 409)
 		})
+	}
+}
+
+// Simulate activation on a budget-capable harness while the real activation
+// gate rejects budget revisions.
+func activateBudgetTestRevision(t *testing.T, ctx context.Context, conn *pgx.Conn, agentID uuid.UUID, revision string) {
+	t.Helper()
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET status='active',activated_at=now()
+WHERE tenant_id='integration' AND agent_id=$1 AND revision_id=$2`, agentID, revision); err != nil {
+		t.Fatal(err)
 	}
 }
 
