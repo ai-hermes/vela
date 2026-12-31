@@ -12,6 +12,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -60,13 +61,17 @@ func (a API) cancelRequest(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": message})
 		return
 	}
+	op := worker.DrainRPC{Context: c.Request.Context()}
 	if request.AggregateID != "" {
 		binding, err := a.Store.GetAggregateBindingView(c.Request.Context(), request.TenantID, request.AgentID, request.AggregateID)
-		switching := binding.State == "config_switching" && binding.BindingID != nil && *binding.BindingID == request.BindingID
-		if switching || err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			if switching {
+		if err == nil && binding.BindingID != nil && *binding.BindingID == request.BindingID {
+			op, err = worker.BeginDrainRPC(c.Request.Context(), a.Store, request)
+			defer op.Close()
+			if err == nil && binding.State == "config_switching" && !op.Switching() {
 				err = domain.ErrAggregateConfigSwitching
 			}
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "cancel is unavailable"})
 			return
@@ -89,7 +94,7 @@ func (a API) cancelRequest(c *gin.Context) {
 	// Ready wakes/verifies the Actor through the pinned binding, matching the
 	// router semantics used elsewhere; a failed wakeup is unavailable, not an
 	// internal error.
-	if err := runtime.Ready(c.Request.Context()); err != nil {
+	if err := op.Ready(runtime); err != nil {
 		if errors.Is(err, actor.ErrHarnessConflict) {
 			a.logger().Warn("actor harness mismatch for cancel",
 				"request_id", request.ID, "submission_id", submissionID, "error", err)
@@ -111,7 +116,12 @@ func (a API) cancelRequest(c *gin.Context) {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": "cancel is not supported"})
 		return
 	}
-	result, err := cancelRuntime.Cancel(c.Request.Context(), submissionID, reason)
+	if err := op.Check(); err != nil {
+		a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "cancel is unavailable"})
+		return
+	}
+	result, err := cancelRuntime.Cancel(op.Context, submissionID, reason)
 	if err != nil {
 		switch {
 		case errors.Is(err, actor.ErrCancelUnsupported):
