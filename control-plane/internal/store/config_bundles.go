@@ -18,17 +18,14 @@ type ConfigBundleLease struct {
 	Attempt                     int32
 }
 
-func (s *Store) UpsertConfigBundle(ctx context.Context, tenantID, configDigest, contentKey, diffID string) (db.VelaConfigBundle, error) {
+func (s *Store) UpsertConfigBundle(ctx context.Context, tenantID, configDigest string, schemaVersion int32, contentKey, diffID string) (db.VelaConfigBundle, error) {
 	bundle, err := s.queries.UpsertConfigBundle(ctx, db.UpsertConfigBundleParams{
-		TenantID: tenantID, ConfigDigest: configDigest, ContentKey: contentKey, LayerDiffID: diffID,
+		TenantID: tenantID, ConfigDigest: configDigest, SchemaVersion: schemaVersion, ContentKey: contentKey, LayerDiffID: diffID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) || isUniqueViolation(err) {
 		return db.VelaConfigBundle{}, fmt.Errorf("%w: immutable revision bundle content changed", domain.ErrConfigConflict)
 	}
-	if err != nil {
-		return db.VelaConfigBundle{}, fmt.Errorf("upsert config bundle: %w", err)
-	}
-	return bundle, nil
+	return bundle, bundleUpdated("upsert config bundle", err == nil, err)
 }
 
 func (s *Store) ClaimConfigBundle(ctx context.Context, tenantID, contentKey, owner string, ttl time.Duration) (ConfigBundleLease, error) {
@@ -39,10 +36,7 @@ func (s *Store) ClaimConfigBundle(ctx context.Context, tenantID, contentKey, own
 		TenantID: tenantID, ContentKey: contentKey, Owner: owner,
 		LeaseDuration: pgtype.Interval{Microseconds: ttl.Microseconds(), Valid: true},
 	})
-	if err := bundleUpdated("claim config bundle", attempt > 0, err); err != nil {
-		return ConfigBundleLease{}, err
-	}
-	return ConfigBundleLease{tenantID, contentKey, owner, attempt}, nil
+	return ConfigBundleLease{tenantID, contentKey, owner, attempt}, bundleUpdated("claim config bundle", attempt > 0, err)
 }
 
 func (s *Store) RenewConfigBundle(ctx context.Context, lease ConfigBundleLease, ttl time.Duration) error {
@@ -65,7 +59,7 @@ func (s *Store) MarkConfigBundleReady(ctx context.Context, lease ConfigBundleLea
 		Repository: repository, BlobDigest: blobDigest, Manifest: manifestDigest, Size: size,
 	})
 	if err == nil && outcome == "conflict" {
-		return fmt.Errorf("%w: immutable config bundle registry metadata changed", domain.ErrConfigConflict)
+		return fmt.Errorf("%w: immutable config bundle image content changed", domain.ErrConfigConflict)
 	}
 	return bundleUpdated("mark config bundle ready", outcome == "ready", err)
 }
@@ -78,8 +72,7 @@ func (s *Store) FailConfigBundle(ctx context.Context, lease ConfigBundleLease, r
 }
 
 func (s *Store) MarkConfigBundleStale(ctx context.Context, tenantID, contentKey string, attempt int32) error {
-	key := db.MarkConfigBundleStaleParams{TenantID: tenantID, ContentKey: contentKey, Attempts: attempt}
-	result, err := s.queries.MarkConfigBundleStale(ctx, key)
+	result, err := s.queries.MarkConfigBundleStale(ctx, db.MarkConfigBundleStaleParams{TenantID: tenantID, ContentKey: contentKey, Attempts: attempt})
 	return bundleUpdated("mark config bundle stale", result.RowsAffected() > 0, err)
 }
 

@@ -182,6 +182,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"DELETE FROM vela.request_config_pins",
 				"TRUNCATE vela.request_config_pins",
 				"UPDATE vela.config_bundles SET layer_diff_id = layer_diff_id",
+				"UPDATE vela.config_bundles SET schema_version = schema_version",
 				"UPDATE vela.config_bundles SET composite_manifest_digest = NULL",
 				"DELETE FROM vela.config_bundles",
 				"TRUNCATE vela.config_bundles",
@@ -200,7 +201,6 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 }
 
 func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.Store, runtimeURL string, owner *pgx.Conn, tenant string) {
-	t.Helper()
 	const key = "content-key"
 	check := func(got, want error) {
 		t.Helper()
@@ -208,19 +208,17 @@ func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.St
 			t.Fatalf("got %v, want %v", got, want)
 		}
 	}
-	read := func(wantStatus string) {
+	read := func(wantStatus, wantRepo, wantError string) {
 		t.Helper()
-		row, err := db.UpsertConfigBundle(ctx, tenant, "config", key, "diff")
+		row, err := db.UpsertConfigBundle(ctx, tenant, "config", 1, key, "diff")
 		check(err, nil)
-		if row.Status != wantStatus || row.LayerDiffID != "diff" {
-			t.Fatalf("bundle = %+v, want status %s and same diffID", row, wantStatus)
-		}
-		if wantStatus == "pending" && row.Attempts > 0 && (!row.RetryAt.Valid || !row.LastError.Valid) {
-			t.Fatalf("retryable failure missing error or backoff: %+v", row)
+		if row.Status != wantStatus || row.LayerDiffID != "diff" || row.RegistryRepository.String != wantRepo ||
+			row.LastError.String != wantError || (wantError == "retryable" && !row.RetryAt.Valid) {
+			t.Fatalf("bundle = %+v, want status %s, same diffID, repository %q and error %q with backoff for retryable failures", row, wantStatus, wantRepo, wantError)
 		}
 	}
-	read("pending")
-	read("pending")
+	read("pending", "", "")
+	read("pending", "", "")
 	claim := func(want error) store.ConfigBundleLease {
 		t.Helper()
 		lease, err := db.ClaimConfigBundle(ctx, tenant, key, "worker", time.Minute)
@@ -236,27 +234,34 @@ func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.St
 	check(db.RenewConfigBundle(ctx, first, time.Minute), domain.ErrConfigTransition)
 	check(db.FailConfigBundle(ctx, first, true), domain.ErrConfigTransition)
 	check(db.FailConfigBundle(ctx, second, true), nil)
-	read("pending")
+	read("pending", "", "retryable")
 	claim(domain.ErrConfigTransition)
 	_, err = owner.Exec(ctx, `UPDATE vela.config_bundles SET retry_at = now() WHERE content_key = $1`, key)
 	check(err, nil)
 	third := claim(nil)
 	check(db.MarkConfigBundleReady(ctx, third, "repo", "blob", "manifest", 512), nil)
-	read("ready")
 	check(db.MarkConfigBundleReady(ctx, third, "repo", "blob", "manifest", 512), nil)
+	check(db.MarkConfigBundleReady(ctx, third, "new-repo", "blob", "manifest", 512), nil)
+	read("ready", "repo", "")
 	check(db.MarkConfigBundleReady(ctx, third, "repo", "different", "manifest", 512), domain.ErrConfigConflict)
 	check(db.MarkConfigBundleStale(ctx, tenant, key, third.Attempt), nil)
-	read("stale")
+	read("stale", "repo", "bundle image missing or corrupt")
+	rebuild := claim(nil)
+	check(db.MarkConfigBundleReady(ctx, rebuild, "new-repo", "blob", "manifest", 512), nil)
+	read("ready", "new-repo", "")
+	check(db.MarkConfigBundleStale(ctx, tenant, key, rebuild.Attempt), nil)
 	check(db.FailConfigBundle(ctx, claim(nil), false), nil)
-	read("failed")
+	read("failed", "new-repo", "permanent")
 	claim(domain.ErrConfigTransition)
 	other, err := store.Open(ctx, runtimeURL)
 	check(err, nil)
 	defer other.Close()
-	_, err = other.UpsertConfigBundle(ctx, tenant, "config", key, "different")
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 1, key, "different")
 	check(err, domain.ErrConfigConflict)
-	_, err = other.UpsertConfigBundle(ctx, tenant, "config", "different-key", "diff")
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 1, "different-key", "diff")
 	check(err, domain.ErrConfigConflict)
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 2, "different-key", "v2-diff")
+	check(err, nil)
 }
 
 func assertRuntimeDatabaseGrants(t *testing.T, ctx context.Context, conn *pgx.Conn) {

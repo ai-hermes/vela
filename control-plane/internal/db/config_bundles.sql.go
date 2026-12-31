@@ -44,9 +44,8 @@ func (q *Queries) ClaimConfigBundle(ctx context.Context, arg ClaimConfigBundlePa
 
 const failConfigBundle = `-- name: FailConfigBundle :execresult
 UPDATE vela.config_bundles SET status = CASE WHEN $4::boolean THEN 'pending' ELSE 'failed' END,
-    retry_at = CASE WHEN $4 THEN clock_timestamp() +
-        LEAST(60, 1 << LEAST(attempts - 1, 6)) * interval '1 second' END,
-    last_error = CASE WHEN $4 THEN 'temporary bundle build failure' ELSE 'permanent bundle build failure' END,
+    retry_at = CASE WHEN $4 THEN clock_timestamp() + LEAST(60, 1 << LEAST(attempts - 1, 6)) * interval '1 second' END,
+    last_error = CASE WHEN $4 THEN 'retryable' ELSE 'permanent' END,
     lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND content_key = $2 AND status = 'building'
     AND lease_owner = $5::text AND attempts = $3 AND lease_expires_at > clock_timestamp()
@@ -72,12 +71,12 @@ func (q *Queries) FailConfigBundle(ctx context.Context, arg FailConfigBundlePara
 
 const markConfigBundleReady = `-- name: MarkConfigBundleReady :one
 WITH locked AS (
-    SELECT b.tenant_id, b.config_digest, b.content_key, b.status, b.layer_diff_id, b.layer_blob_digest, b.registry_repository, b.manifest_digest, b.composite_manifest_digest, b.size_bytes, b.lease_owner, b.lease_expires_at, b.attempts, b.retry_at, b.last_error, b.created_at, b.updated_at, b.manifest_digest IS NOT NULL AND (b.layer_blob_digest, b.registry_repository, b.manifest_digest, b.size_bytes)
-        IS DISTINCT FROM ($1::text, $2::text, $3::text, $4::bigint) AS conflict
-    FROM vela.config_bundles b WHERE b.tenant_id = $5::text AND b.content_key = $6::text FOR UPDATE
+    SELECT b.tenant_id, b.config_digest, b.schema_version, b.content_key, b.status, b.layer_diff_id, b.layer_blob_digest, b.registry_repository, b.manifest_digest, b.composite_manifest_digest, b.size_bytes, b.lease_owner, b.lease_expires_at, b.attempts, b.retry_at, b.last_error, b.created_at, b.updated_at, b.manifest_digest IS NOT NULL AND (b.layer_blob_digest, b.manifest_digest, b.size_bytes)
+        IS DISTINCT FROM ($1::text, $2::text, $3::bigint) AS conflict
+    FROM vela.config_bundles b WHERE b.tenant_id = $4::text AND b.content_key = $5::text FOR UPDATE
 ), updated AS (
     UPDATE vela.config_bundles b SET status = 'ready', layer_blob_digest = $1,
-        registry_repository = $2, manifest_digest = $3, size_bytes = $4,
+        registry_repository = $6::text, manifest_digest = $2, size_bytes = $3,
         lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
     FROM locked l WHERE b.tenant_id = l.tenant_id AND b.content_key = l.content_key AND NOT l.conflict
         AND l.status = 'building' AND l.attempts = $7::integer
@@ -90,11 +89,11 @@ SELECT CASE WHEN conflict THEN 'conflict' WHEN status = 'ready' OR EXISTS (SELEC
 
 type MarkConfigBundleReadyParams struct {
 	BlobDigest string `json:"blob_digest"`
-	Repository string `json:"repository"`
 	Manifest   string `json:"manifest"`
 	Size       int64  `json:"size"`
 	TenantID   string `json:"tenant_id"`
 	ContentKey string `json:"content_key"`
+	Repository string `json:"repository"`
 	Attempt    int32  `json:"attempt"`
 	Owner      string `json:"owner"`
 }
@@ -102,11 +101,11 @@ type MarkConfigBundleReadyParams struct {
 func (q *Queries) MarkConfigBundleReady(ctx context.Context, arg MarkConfigBundleReadyParams) (string, error) {
 	row := q.db.QueryRow(ctx, markConfigBundleReady,
 		arg.BlobDigest,
-		arg.Repository,
 		arg.Manifest,
 		arg.Size,
 		arg.TenantID,
 		arg.ContentKey,
+		arg.Repository,
 		arg.Attempt,
 		arg.Owner,
 	)
@@ -156,24 +155,26 @@ func (q *Queries) RenewConfigBundle(ctx context.Context, arg RenewConfigBundlePa
 }
 
 const upsertConfigBundle = `-- name: UpsertConfigBundle :one
-INSERT INTO vela.config_bundles AS b (tenant_id, config_digest, content_key, layer_diff_id)
-VALUES ($1, $2, $3, $4)
+INSERT INTO vela.config_bundles AS b (tenant_id, config_digest, schema_version, content_key, layer_diff_id)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (tenant_id, content_key) DO UPDATE SET updated_at = b.updated_at
-WHERE b.config_digest = EXCLUDED.config_digest AND b.layer_diff_id = EXCLUDED.layer_diff_id
-RETURNING tenant_id, config_digest, content_key, status, layer_diff_id, layer_blob_digest, registry_repository, manifest_digest, composite_manifest_digest, size_bytes, lease_owner, lease_expires_at, attempts, retry_at, last_error, created_at, updated_at
+WHERE b.config_digest = EXCLUDED.config_digest AND b.schema_version = EXCLUDED.schema_version AND b.layer_diff_id = EXCLUDED.layer_diff_id
+RETURNING tenant_id, config_digest, schema_version, content_key, status, layer_diff_id, layer_blob_digest, registry_repository, manifest_digest, composite_manifest_digest, size_bytes, lease_owner, lease_expires_at, attempts, retry_at, last_error, created_at, updated_at
 `
 
 type UpsertConfigBundleParams struct {
-	TenantID     string `json:"tenant_id"`
-	ConfigDigest string `json:"config_digest"`
-	ContentKey   string `json:"content_key"`
-	LayerDiffID  string `json:"layer_diff_id"`
+	TenantID      string `json:"tenant_id"`
+	ConfigDigest  string `json:"config_digest"`
+	SchemaVersion int32  `json:"schema_version"`
+	ContentKey    string `json:"content_key"`
+	LayerDiffID   string `json:"layer_diff_id"`
 }
 
 func (q *Queries) UpsertConfigBundle(ctx context.Context, arg UpsertConfigBundleParams) (VelaConfigBundle, error) {
 	row := q.db.QueryRow(ctx, upsertConfigBundle,
 		arg.TenantID,
 		arg.ConfigDigest,
+		arg.SchemaVersion,
 		arg.ContentKey,
 		arg.LayerDiffID,
 	)
@@ -181,6 +182,7 @@ func (q *Queries) UpsertConfigBundle(ctx context.Context, arg UpsertConfigBundle
 	err := row.Scan(
 		&i.TenantID,
 		&i.ConfigDigest,
+		&i.SchemaVersion,
 		&i.ContentKey,
 		&i.Status,
 		&i.LayerDiffID,

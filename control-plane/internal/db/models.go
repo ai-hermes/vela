@@ -191,6 +191,7 @@ type VelaCallbackEndpoint struct {
 type VelaConfigBundle struct {
 	TenantID                string             `json:"tenant_id"`
 	ConfigDigest            string             `json:"config_digest"`
+	SchemaVersion           int32              `json:"schema_version"`
 	ContentKey              string             `json:"content_key"`
 	Status                  string             `json:"status"`
 	LayerDiffID             string             `json:"layer_diff_id"`
