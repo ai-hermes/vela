@@ -88,7 +88,7 @@ scrape_configs:
 | `vela_aggregate_reset_total` | counter | `outcome` | 手动 reset（`POST .../reset`）及 `emergency-recovery` 的 `force_reset` 结果：`success`、`failed`。普通 `reset` 的 404/409 前置校验拒绝不计入；`force_reset` 的失败（含 409 lease/state 冲突）计入 `failed`。 |
 | `vela_aggregate_lost_total` | counter | `reason` | identify 对账检测到 dedicated Actor 丢失或 UID 漂移并标记 failed 的次数：`not_found`、`uid_drift`。 |
 | `vela_emergency_stop_total` | counter | `outcome` | 紧急停止结果：`success`（按 UID 删除确认并完成旧 binding 结算）、`failed`（DeleteActor 持续失败达到次数或时间阈值，进入 `emergency_failed`）。 |
-| `vela_emergency_orphan_actors` | gauge | — | 当前等待确认删除的 `force_reset` 旧 Actor 数量，来源于 `vela.emergency_orphan_actors` 表的持久化行数；worker 每轮通过 `COUNT(*)` 刷新。`force_reset` 在同一事务中增加，确认旧 UID 已消失后删除。 |
+| `vela_emergency_orphan_actors` | gauge | — | 当前等待确认删除的 `force_reset` 旧 Actor 数量，来源于 `vela.emergency_orphan_actors` 表的持久化行数。`force_reset` 在同一事务中增加，确认旧 UID 已消失后删除。只有运行 worker 的进程才会每轮通过 `COUNT(*)` 刷新，纯 API pod 的值为 0。告警和面板应跨 pod 用 `max()` 聚合，避免 `sum()` 重复计数或单个 pod 漏报。 |
 | `vela_audit_outbox_pending` | gauge | — | 审计消费者观察到的待追加记录数。 |
 | `vela_audit_outbox_oldest_age_seconds` | gauge | — | 最老待追加记录的年龄（秒），队列为空时为 0。 |
 | `vela_audit_store_privileged_runtime` | gauge | — | 审计开启时，启动自检发现数据库角色为超级用户、拥有审计事件表或链头表，或具有任一表的插入、更新、删除、清空权限时为 1，并记录一次告警。 |
@@ -129,7 +129,8 @@ sum(increase(vela_aggregate_delete_total{outcome="failed"}[10m])) > 0
 sum(increase(vela_emergency_stop_total{outcome="failed"}[10m])) > 0
 
 # force_reset 后仍有旧 Actor 待确认删除（持续不归零需要告警）
-vela_emergency_orphan_actors > 0
+# 只有运行 worker 的进程刷新此值。告警和面板用 max() 跨 pod 聚合，避免求和或只看单个 pod。
+max(vela_emergency_orphan_actors) > 0
 
 # 手动 reset / force_reset 失败
 sum(increase(vela_aggregate_reset_total{outcome="failed"}[10m])) > 0

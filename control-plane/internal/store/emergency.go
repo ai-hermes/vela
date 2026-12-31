@@ -455,7 +455,7 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 		return result, ErrEmergencyRecoveryNotAllowed
 	}
 	if !row.ActiveBindingID.Valid {
-		return result, errors.New("emergency force reset requires an active binding")
+		return result, fmt.Errorf("emergency force reset requires an active binding: %w", ErrEmergencyRecoveryNotAllowed)
 	}
 	binding, err := q.GetBinding(ctx, row.ActiveBindingID.UUID)
 	if err != nil {
@@ -463,7 +463,7 @@ func (s *Store) ForceResetEmergencyAggregate(ctx context.Context, tenantID strin
 	}
 	previousBinding := bindingFromDB(binding)
 	if previousBinding.ActorUID == "" || previousBinding.AggregateID != aggregateID {
-		return result, errors.New("emergency force reset requires a dedicated binding with an Actor UID")
+		return result, fmt.Errorf("emergency force reset requires a dedicated binding with an Actor UID: %w", ErrEmergencyRecoveryNotAllowed)
 	}
 	previousGeneration := int(row.Generation)
 	updated, settled, quotaCharged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "aggregate_reset", "aggregate reset")
