@@ -92,6 +92,30 @@ func TestEnsureAggregateBindingResumeMismatchFailsClosed(t *testing.T) {
 	}
 }
 
+func TestEnsureAggregateBindingStopsResumeAfterLeaseLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		callsBeforeLoss int
+	}{{"before resume", 0}, {"before probe", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tenantID, agentID, store, ate, prober, _ := suspendedFixture(t, uuid.New())
+			store.checkResumeLease = func() error {
+				if len(ate.calls) == tc.callsBeforeLoss {
+					return domain.ErrAggregateStateChanged
+				}
+				return nil
+			}
+			provisioner := testProvisioner(store, ate, prober)
+			_, err := provisioner.EnsureAggregateBinding(context.Background(), tenantID, agentID, "default")
+			if !errors.Is(err, domain.ErrAggregateStateChanged) || len(ate.calls) != tc.callsBeforeLoss ||
+				prober.calls != 0 || len(store.resumed) != 0 || len(store.failResumeLogs) != 0 {
+				t.Fatalf("lost lease: err=%v, RPCs=%v, probes=%d, commits=%v, failures=%v",
+					err, ate.calls, prober.calls, store.resumed, store.failResumeLogs)
+			}
+		})
+	}
+}
+
 func TestEnsureAggregateBindingResumeProbeMismatchFailsClosed(t *testing.T) {
 	bindingID := uuid.New()
 	tenantID, agentID, store, ate, _, _ := suspendedFixture(t, bindingID)
