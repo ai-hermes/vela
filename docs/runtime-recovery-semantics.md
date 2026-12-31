@@ -34,9 +34,9 @@ run recovery with the configured state store. File survival depends on the under
 | **OpenAI Agents · workspace and artifacts** | Existing workspace files remain on the same volume. Artifact metadata is stored separately from `RunState`, and bytes are served from the private artifact directory. | `RunState` neither rolls back workspace writes nor captures files. `publish_artifact` derives its identity from submission and tool call ID. It can reuse committed artifact metadata even if tool history is missing. A retry before metadata commits can copy again to the same private path. [A1](#a1-workspace-and-artifacts) |
 | **OpenAI Agents · external effects** | A saved result can be reported after restart. The external system owns the effect. | If recovery re-dispatches a tool without a matching retained result, its side effects can be attempted again. This is at-least-once replay risk when recovery re-executes the tool. A failed restore or interrupted attempt can also leave the outcome unknown. [O1](#o1-openai-agents-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
 | **LangGraph · LLM** | A completed answer survives in file state. A saved graph interrupt preserves prior graph state and allows the next model turn after `/input`. | The checkpointer stores graph state between steps. The adapter does not generally continue a non-pending active run from its latest graph checkpoint. It settles the stale run `unanswered` with `reason:"shutdown"`. For a pending checkpoint in `ready_to_resume` or `resuming`, startup schedules `Command(resume=...)` against the saved graph. The model operation in progress cannot be reattached. [L1](#l1-langgraph-run-and-tool-recovery) |
-| **LangGraph · tools** | File-backed tool records survive. On resume from a saved interrupt, the tools node uses the persisted decisions and can execute approved tools. | Ordinary stale runs are settled as above. A resumed tools node can enter its execution path again if recovery returns to that node. The adapter writes ordinary tool history after execution and does not consult it as a general replay guard. File-backed history is not an execution count. [L1](#l1-langgraph-run-and-tool-recovery) |
-| **LangGraph · workspace and artifacts** | Existing workspace files remain on the same volume. File-backed artifact metadata and private bytes survive independently of the graph checkpoint. | There is no workspace rollback. `publish_artifact` deduplicates committed metadata for the same submission and call ID, and the tool recorder deduplicates that publish entry. An unfinished copy can be attempted again, subject to graph recovery reaching the tool. [A1](#a1-workspace-and-artifacts) |
-| **LangGraph · external effects** | A retained result or a pending decision survives on the file store. The external system owns the effect. | Failure to resume an ordinary run leaves any command's effect uncertain. A pending-resume path that re-enters a tool body can repeat its effects. Neither path provides downstream deduplication. [L1](#l1-langgraph-run-and-tool-recovery), [X1](#x1-external-effects-and-idempotency) |
+| **LangGraph · tools** | File-backed execution records and retained history survive. On resume from a saved interrupt, the tools node uses the persisted decisions. | A resumed node returns a committed result and stops at a started-only entry. Ordinary stale runs settle as above. [LangGraph](#langgraph) |
+| **LangGraph · workspace and artifacts** | Existing workspace files remain on the same volume. File-backed artifact metadata and private bytes survive independently of the graph checkpoint. | There is no workspace rollback. `publish_artifact` deduplicates committed metadata for the same submission and `callIdentity`. A started-only execution blocks another copy for that identity. [A1](#a1-workspace-and-artifacts) |
+| **LangGraph · external effects** | A retained result or a pending decision survives on the file store. The external system owns the effect. | A crash before result commit can leave the effect uncertain. A resumed node stops at a started-only entry. A fresh call ID can repeat the operation. [LangGraph](#langgraph), [X1](#x1-external-effects-and-idempotency) |
 
 ## Evidence and limits
 
@@ -159,8 +159,8 @@ encoded as `null`. The known default aggregate is encoded as `"default"`. Read i
 [`current_tool_context()`](../sdk/python/vela_langgraph_adapter/tool_context.py) in LangGraph.
 Pi uses the request ID of the first durable input of a harness run and the conversation's
 durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
-call ID. LangGraph uses the stored submission and the ID from the graph's saved model
-message. The Node and LangGraph entrypoints log `tool_idempotency_disabled` once at startup
+call ID. LangGraph uses the stored submission and the invocation's persisted `callIdentity`.
+The Node and LangGraph entrypoints log `tool_idempotency_disabled` once at startup
 when either environment binding ID is missing or blank. That warning describes the
 environment fallback for submissions without stored identity.
 The key is also omitted when the request or call ID is missing or a Pi metadata
@@ -335,7 +335,7 @@ These are the signed-off `recoveryPolicy` values for production executable built
 | `tool_search` | `idempotent` | absent | absent | Search returns deferred metadata and repeats the same offered-tool update. Pi already registers `replay:"safe"`. |
 | `codemode` | `idempotent` | absent | absent | Pi's journal replays recorded nested results and reattaches nested calls by key. Nested calls retain their own policy. Pi already registers `replay:"safe"`. |
 | `write`, `edit`, `bash` | `requiresManualResolution` | `requiresManualResolution` | `requiresManualResolution` | Workspace mutation or arbitrary shell effects can be partial. |
-| `publish_artifact` | `idempotent` | `idempotent` | `idempotent` | Dedupe uses the stable invocation identity. File name and content do not form the identity. Pi uses the conversation/task/call invocation key plus a task memo. OpenAI Agents and LangGraph use `(submissionId, callId)` metadata, and LangGraph also deduplicates its recorder row. A new call ID is a new artifact under v2 §7.2.1. |
+| `publish_artifact` | `idempotent` | `idempotent` | `idempotent` | Dedupe uses the stable invocation identity. File name and content do not form the identity. Pi uses the conversation/task/call invocation key plus a task memo. OpenAI Agents and LangGraph use `(submissionId, callIdentity)` metadata, and LangGraph also deduplicates its recorder row. A new invocation creates a new artifact under v2 §7.2.1. |
 | `pi.codemode.models.classify`, `pi.codemode.models.generateImages` | `requiresManualResolution` | absent | absent | Hidden `codemode` internal tools. Provider calls can incur external effects and have no persisted dedupe. |
 | MCP tools | undeclared default `requiresManualResolution` | absent | absent | Annotations are ignored by default. A trusted allowlist may map `idempotentHint` or `readOnlyHint` to `idempotent`. `retryable` still requires measured downstream deduplication and key delivery. |
 | `call_agent`, `wait_for_event` (pending enabled) | exempt | exempt | exempt | Reuse existing `subagent_call` / `event` pending with control-plane `result`/`error`. They never generate `tool_recovery`. Pi keeps `replay:"safe"`. |
@@ -374,9 +374,9 @@ recovery attempt already started, it settles a tool error with `code:"interrupte
 behavior differs by adapter. Pi creates coding tools without `replay`, so pi-durable applies
 `unsafe`. An interrupted unsafe call settles a tool error with `code:"interrupted"`.
 OpenAI Agents has no started record, so a crash that loses both the output and retained
-record can execute `bash` again. LangGraph records started only in memory. A stale
-non-pending run becomes `unanswered` with `reason:"shutdown"`, while a resumed tools node can
-enter the tool body again.
+record can execute `bash` again. LangGraph commits the started record before `bash`.
+A stale non-pending run becomes `unanswered` with `reason:"shutdown"`, while a resumed
+tools node stops at a started-only record.
 
 ### Manual resolution branch
 
@@ -517,7 +517,7 @@ implemented.
 | --- | --- | --- | --- | --- |
 | Pi-durable | Durable `ToolTask` checkpoint with `phase:"execute"`, arguments, and replay policy in PostgreSQL | Terminal tool result in the Pi transcript and task state. `ToolCallDoc` is a post-settlement audit projection. | Yes for Pi's checkpoint. The Vela execution record is proposed. | Yes. A committed tool result is reused. |
 | OpenAI Agents | None. `startedAt` stays in memory. `RunState` checkpoints occur after tool, message, and handoff output items. | `ToolCallRecord` in `tools.jsonl` and SDK `RunState` in `runs/<id>.checkpoint.json` or legacy `runs/<id>.state.json`. | No. | Yes when a retained `done` or `error` record exists. A crash before the output and record can rerun the body. |
-| LangGraph | None. `_start_tool` updates in-memory `run.tools` only. | `ToolCallRecord` in the `StateStore` `tools` namespace. LangGraph graph state is in `langgraph_checkpoints`. | No. | Not guaranteed for ordinary tools. Only `publish_artifact` deduplicates by submission and call ID. A pending resume can re-enter the tools node. |
+| LangGraph | `tool_executions` in `StateStore`, keyed by submission and `callIdentity`. | Settled result in `tool_executions`, projected to `tools` for retained history. LangGraph graph state is in `langgraph_checkpoints`. | Yes with `FileStateStore`. | Yes when the result belongs to the same saved call occurrence. |
 
 #### Pi-durable
 
@@ -772,43 +772,44 @@ no MCP transport.
 
 #### LangGraph
 
-**Current execution and recovery.**
-[graph.py](../sdk/python/vela_langgraph_adapter/graph.py) calls `adapter._start_tool` before
-executing a tool. [adapter.py](../sdk/python/vela_langgraph_adapter/adapter.py)
-`_start_tool` updates only the in-memory `run.tools` map. After the body finishes,
-`_record_tool_result` writes a bounded `ToolCallRecord` to the `StateStore` `tools`
-namespace. [FileStateStore](../sdk/python/vela_runtime_sdk/store.py) uses temp-file, `fsync`,
-and `os.replace` for each key. Graph checkpoints live in the separate
-`langgraph_checkpoints` namespace through
-[checkpoint.py](../sdk/python/vela_langgraph_adapter/checkpoint.py). There is no
-cross-namespace transaction.
+**Checkpoint measurement.** The pinned versions are LangGraph **1.3.5** and
+`langgraph-checkpoint` **4.4.1**. In an agent → tools probe using
+[`StateStoreCheckpointSaver`](../sdk/python/vela_langgraph_adapter/checkpoint.py) and
+[`FileStateStore`](../sdk/python/vela_runtime_sdk/store.py), a saver reopened from disk
+at tool-node entry could read the provider call ID from the prior agent-step checkpoint.
+A `started` marker returned by the tools node first appeared on disk after that node
+returned. With this graph shape, `durability="sync"` saves the original result slot
+before tool dispatch, and a separate write is required for the started record.
+[adapter.py](../sdk/python/vela_langgraph_adapter/adapter.py) invokes the graph with
+`durability="sync"` on both submit and resume.
 
-**Checkpoint durability and missing IDs.** `graph.invoke(...)` is called without a
-`durability` argument in `adapter.py`. If the default is `"async"`, the agent-step
-checkpoint holding `AIMessage.tool_calls` may not be durable before `tools_node` runs. The
-implementation must pass `durability="sync"` or make the execution record self-contained
-with provider call ID, name, effective arguments, policy, key, and result and reconcile it
-against graph state. The current code does neither. `call_missing_id` is shared by every call
-without a provider ID, so it cannot serve as a recovery identity, pending ID, or key input.
-Calls without a provider call ID must be treated as errors and must never share a recovery
-identity.
+**Write-ahead record.** Before the local tool or artifact publisher runs,
+[`graph.py`](../sdk/python/vela_langgraph_adapter/graph.py) commits a self-contained
+`tool_executions` record keyed by submission and `callIdentity`. The first write takes
+the first unoccupied value among `callId`, `callId#2`, `callId#3`, and so on. The fingerprint
+includes the saved ID of each model step's message, the call position, provider call ID,
+tool name and original arguments. Re-entry looks up that fingerprint. The provider call ID
+stays in the model result slot and retained history.
+The record stores the request ID, effective arguments after approval, policy, #180 key
+derived from `callIdentity` when available, and both attempt counters. If the started commit fails,
+the graph aborts before the tool body. The tools node rejects a missing provider call ID
+before registering pending inputs or dispatching any tool in that batch.
+
+On normal tool completion, the adapter commits the status, model-visible result and bounded
+`ToolCallRecord`, then writes the `tools` history projection. A re-entry with a committed
+result reuses the model-visible output and fills a missing history projection. An
+existing history entry is reused. Cooperative cancellation or shutdown can leave a started-only
+entry and an aborted history row. A started-only entry blocks another body invocation.
+`FileStateStore` uses a temp file, `fsync` and `os.replace` per key. Graph checkpoints
+live in `langgraph_checkpoints`. The writes to the three namespaces commit independently.
 
 **Recovery behavior.** `_restore_nonterminal_locked` restores unresolved pending entries. A
 run in `ready_to_resume` or `resuming` with pending schedules `Command(resume=...)`. A
 non-pending active run becomes `unanswered` with `reason:"shutdown"` and its checkpoint is
-closed. A hard crash during an ordinary tool call is therefore not resumed today. Ordinary
-tools do not consult the `tools` history before execution. Only `publish_artifact` checks a
-settled record for the same submission and call ID. A pending resume that reaches the tools
-node again can execute a tool whose result already exists.
+closed. A hard crash during an ordinary tool call is therefore not resumed today.
 
-**Proposed storage.** Add a durable per-submission execution record in `StateStore`, for
-example a new `tool_executions` namespace, written before `execute_local_tool_result` or
-artifact publication. The record stores the started identity, policy, #180 key, effective
-arguments, both attempt counters, and settled result. It is the authoritative recovery
-state. The existing `tools` namespace remains the retained history projection, and
-`langgraph_checkpoints` remains the LangGraph state. There is no cross-namespace
-transaction. Recovery checks the execution record before the ordinary shutdown branch.
-A settled result prevents a rerun. For a started-only record with an original result slot,
+**Follow-up recovery branches.** Recovery will check the execution record before the
+ordinary shutdown branch. For a started-only record with an original result slot,
 check the marker before the tools node acts on a saved decision.
 With `recoveryAttempts: 1`, return a tool error with `code:"interrupted"` in the original
 slot and continue. With `recoveryAttempts: 0`, apply the policy and use the single `tr_<callId>`
@@ -845,9 +846,9 @@ durable recording first and recovery branches second:
 - **OpenAI Agents:** one PR to measure `tool_call_item` checkpointing and result-slot
   behavior and add the durable execution record, then one PR for recovery branches, orphan
   handling, and tests.
-- **LangGraph:** one PR to measure `durability="sync"` or the self-contained execution record
-  and add the `tool_executions` record, then one PR for recovery branches, missing-ID and
-  result-slot handling, and tests.
+- **LangGraph:** one PR for the `durability="sync"` measurement, `tool_executions`
+  records, and missing-ID validation, then one PR for recovery branches, orphan result-slot
+  handling, and tests.
 
 This split deviates from the original one-PR-per-adapter plan only as a scheduling
 recommendation and does not change the contract.
