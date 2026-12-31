@@ -1,0 +1,159 @@
+package ateapi
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type lifecycleFake struct {
+	pb.ControlClient
+	actor     *pb.Actor
+	templates map[string]*pb.ActorTemplate
+	get       func() *pb.Actor
+	suspend   *pb.SuspendOptions
+	updated   *pb.Actor
+	workerErr error
+	revert    *pb.RevertActorRequest_Options
+}
+
+func (f *lifecycleFake) GetActor(context.Context, *pb.GetActorRequest, ...grpc.CallOption) (*pb.Actor, error) {
+	if f.get != nil {
+		return f.get(), nil
+	}
+	return f.actor, nil
+}
+func (f *lifecycleFake) GetActorTemplate(_ context.Context, req *pb.GetActorTemplateRequest, _ ...grpc.CallOption) (*pb.ActorTemplate, error) {
+	if template := f.templates[req.GetActorTemplate().GetName()]; template != nil {
+		return template, nil
+	}
+	return nil, status.Error(codes.NotFound, "template missing")
+}
+func (f *lifecycleFake) SuspendActor(_ context.Context, req *pb.SuspendActorRequest, _ ...grpc.CallOption) (*pb.SuspendActorResponse, error) {
+	f.suspend = req.Options
+	return &pb.SuspendActorResponse{Actor: f.actor}, nil
+}
+func (f *lifecycleFake) UpdateActor(_ context.Context, req *pb.UpdateActorRequest, _ ...grpc.CallOption) (*pb.Actor, error) {
+	f.updated = proto.CloneOf(req.Actor)
+	result := proto.CloneOf(req.Actor)
+	result.Status = f.actor.Status
+	return result, nil
+}
+func (f *lifecycleFake) GetWorker(context.Context, *pb.GetWorkerRequest, ...grpc.CallOption) (*pb.Worker, error) {
+	return &pb.Worker{}, f.workerErr
+}
+func (f *lifecycleFake) RevertActor(_ context.Context, req *pb.RevertActorRequest, _ ...grpc.CallOption) (*pb.RevertActorResponse, error) {
+	f.revert = req.Options
+	result := proto.CloneOf(f.actor)
+	result.Status.State = suspended
+	result.Status.Snapshots = result.Status.Snapshots[:1]
+	return &pb.RevertActorResponse{Actor: result}, nil
+}
+
+func switchActor() *pb.Actor {
+	return &pb.Actor{
+		Metadata:      &pb.ResourceMetadata{Atespace: "space", Name: "actor", Uid: "uid", Version: 6},
+		ActorTemplate: &pb.ObjectRef{Atespace: "space", Name: "old"},
+		Status: &pb.ActorStatus{State: suspended, Snapshots: []*pb.Snapshot{{Uuid: "snapshot", Generation: 1,
+			DurableSnapshot: &pb.SnapshotStorage{State: completed, Object: &pb.ObjectSnapshot{SnapshotUri: "gs://bucket/snapshot"}},
+		}}},
+	}
+}
+
+func TestUpdateActorConfigImage(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("SUBSTRATE_IMAGE_VOLUME_SWAP", "")
+	client := newClient(nil, "fake") // Any RPC would fail the test while the gate is off.
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next"); !errors.Is(err, ErrImageVolumeSwapDisabled) {
+		t.Fatalf("default swap gate = %v", err)
+	}
+	if _, err := client.CreateActorTemplate(ctx, &pb.ActorTemplate{}); !errors.Is(err, ErrImageVolumeSwapDisabled) {
+		t.Fatalf("default template create gate = %v", err)
+	}
+	t.Setenv("SUBSTRATE_IMAGE_VOLUME_SWAP", "enabled")
+	client = newClient(nil, "fake")
+	old := &pb.ActorTemplate{
+		Metadata: &pb.ResourceMetadata{Atespace: "space", Name: "old", Uid: "old-uid", Version: 1},
+		Volumes: []*pb.Volume{{Name: "data", DurableDir: &pb.DurableDirVolumeSource{}},
+			{Name: ConfigVolumeName, Image: &pb.ImageVolumeSource{Reference: "old-image"}}},
+	}
+	old.Volumes[1].Image.ProtoReflect().SetUnknown([]byte{0x10, 0x01})
+	next := proto.CloneOf(old)
+	next.Metadata.Name, next.Metadata.Uid = "next", "next-uid"
+	next.Volumes[1].Image.Reference = "new-image"
+	fake := &lifecycleFake{actor: switchActor(), templates: map[string]*pb.ActorTemplate{"old": old, "next": next}}
+	client.rpc = fake
+	next.Volumes[0].Name = "other-data"
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next"); !errors.Is(err, ErrActorPrecondition) || fake.updated != nil {
+		t.Fatalf("non-image change allowed: %v", err)
+	}
+	next.Volumes[0].Name = "data"
+	next.Volumes[1].Image.ProtoReflect().SetUnknown(nil)
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next"); !errors.Is(err, ErrActorPrecondition) || fake.updated != nil {
+		t.Fatalf("fork field loss allowed: %v", err)
+	}
+	next.Volumes[1].Image.ProtoReflect().SetUnknown(old.Volumes[1].Image.ProtoReflect().GetUnknown())
+	result, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next")
+	if err != nil || result.UID != "uid" || fake.updated.GetMetadata().GetVersion() != 6 || fake.updated.GetActorTemplate().GetName() != "next" ||
+		old.Volumes[1].Image.Reference != "old-image" {
+		t.Fatalf("swap = %+v, %v, request: %v", result, err, fake.updated)
+	}
+}
+
+func TestSuspendActorForConfigSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pending, ready := switchActor(), switchActor()
+	pending.Status.Snapshots[0].DurableSnapshot.State = pb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+	running := proto.CloneOf(ready)
+	running.Status.State = pb.ActorState_ACTOR_STATE_RUNNING
+	calls := 0
+	fake := &lifecycleFake{actor: pending, get: func() *pb.Actor {
+		calls++
+		if calls == 1 {
+			return running
+		}
+		return ready
+	}}
+	client := &Client{rpc: fake, imageVolumeSwap: true}
+	_, snap, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid")
+	if err != nil || snap.GetUuid() != "snapshot" || calls != 2 || fake.suspend.GetMode() != pb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS ||
+		fake.suspend.GetUid() != "uid" || fake.suspend.GetVersion() != 6 {
+		t.Fatalf("sync suspend = %v, %v, options: %v", snap, err, fake.suspend)
+	}
+	fake.suspend = nil
+	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid"); err != nil || fake.suspend != nil {
+		t.Fatalf("already suspended issued another suspend: %v", err)
+	}
+}
+
+func TestRevertActorGuard(t *testing.T) {
+	actor := switchActor()
+	actor.Status.State = pb.ActorState_ACTOR_STATE_CRASHED
+	actor.Status.Snapshots = append(actor.Status.Snapshots, &pb.Snapshot{Uuid: "pending", Generation: 2})
+	fake := &lifecycleFake{actor: actor}
+	client := &Client{rpc: fake} // Revert is independent of the swap gate.
+	guard := RevertGuard{Supported: true, UID: "uid", OriginalWorker: "old-worker", CheckLease: func(context.Context) error { return nil }}
+	ctx := context.Background()
+	if _, _, err := client.RevertActor(ctx, "space", "actor", guard); !errors.Is(err, ErrActorPrecondition) || fake.revert != nil {
+		t.Fatalf("revert while worker still present = %v", err)
+	}
+	fake.workerErr = status.Error(codes.NotFound, "worker gone")
+	leaseLost := errors.New("lease lost")
+	badGuard := guard
+	badGuard.CheckLease = func(context.Context) error { return leaseLost }
+	if _, _, err := client.RevertActor(ctx, "space", "actor", badGuard); !errors.Is(err, leaseLost) || fake.revert != nil {
+		t.Fatalf("revert without lease = %v", err)
+	}
+	result, snapshot, err := client.RevertActor(ctx, "space", "actor", guard)
+	if err != nil || result.UID != "uid" || snapshot != "snapshot" || fake.revert.GetUid() != "uid" || fake.revert.GetVersion() != 6 {
+		t.Fatalf("revert = %+v, %q, %v, options: %v", result, snapshot, err, fake.revert)
+	}
+}
