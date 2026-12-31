@@ -152,8 +152,8 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "resolve", fmt.Errorf("load pinned binding: %w", err))
 		return
 	}
-	if !submissionBindingMatches(request, binding) {
-		d.recordError(ctx, message, request, "resolve", errors.New("request does not match pinned submission binding"))
+	if err := actor.CheckPinnedBinding(request, binding); err != nil {
+		d.recordError(ctx, message, request, "resolve", err)
 		return
 	}
 	dedicated := binding.AggregateID != "" && d.Resumer != nil
@@ -247,16 +247,16 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		(!next.Equal(*request.DispatchNextAttemptAt) || d.now().Before(*next)) {
 		return
 	}
-	if !submissionBindingMatches(current, binding) {
-		d.recordError(ctx, message, current, "resolve", errors.New("reloaded request does not match pinned submission binding"))
+	if err := actor.CheckPinnedBinding(current, binding); err != nil {
+		d.recordError(ctx, message, current, "resolve", err)
 		return
 	}
 	if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
 		return
 	}
 	if binding.AggregateID != "" {
-		support, ok := runtime.(interface{ SupportsSubmissionIdentity() bool })
-		if !ok || !support.SupportsSubmissionIdentity() {
+		reporter, ok := runtime.(interface{ ClaimMissingSubmissionIdentityWarning() bool })
+		if ok && reporter.ClaimMissingSubmissionIdentityWarning() {
 			logger.Warn("dedicated actor lacks submissionIdentity capability; continuing admission")
 		}
 	}
@@ -297,10 +297,6 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
 	}
-}
-
-func submissionBindingMatches(request domain.Request, binding domain.Binding) bool {
-	return binding.ID == request.BindingID && binding.TenantID == request.TenantID && binding.AgentID == request.AgentID
 }
 
 func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.Request, messageID string, logger *slog.Logger) bool {
@@ -415,13 +411,21 @@ func (d *Dispatcher) cancelOrphanRuntime(ctx context.Context, runtime actor.Runt
 
 func (d *Dispatcher) recordError(ctx context.Context, message stream.Message, request domain.Request, reason string, err error) {
 	metrics.IncDispatchFailure(reason)
-	if errors.Is(err, actor.ErrHarnessConflict) {
-		d.Logger.Warn("dispatch failed permanently: actor harness mismatch", "request_id", request.ID,
+	var permanentMessage string
+	var mismatch actor.BindingMismatchError
+	switch {
+	case errors.Is(err, actor.ErrHarnessConflict):
+		permanentMessage = actor.ErrHarnessConflict.Error()
+	case errors.As(err, &mismatch):
+		permanentMessage = mismatch.Error()
+	}
+	if permanentMessage != "" {
+		d.Logger.Warn("dispatch failed permanently", "request_id", request.ID,
 			"tenant_id", request.TenantID, "agent_id", request.AgentID, "binding_id", request.BindingID, "error", err)
 		if failErr := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
-			ID: request.ID, Status: "failed", LastError: actor.ErrHarnessConflict.Error(), OnlyQueued: true,
+			ID: request.ID, Status: "failed", LastError: permanentMessage, OnlyQueued: true,
 		}); failErr != nil {
-			d.Logger.Error("mark harness-mismatch request failed", "request_id", request.ID, "error", failErr)
+			d.Logger.Error("mark mismatched request failed", "request_id", request.ID, "error", failErr)
 			return
 		}
 		d.ack(ctx, message.ID, d.Logger, "ack failed request")

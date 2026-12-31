@@ -21,11 +21,11 @@ import (
 func TestDispatcherSubmissionIdentityAndDedicatedWarning(t *testing.T) {
 	for _, test := range []struct {
 		name, bindingAggregate string
-		supported, warn        bool
+		missing, warn          bool
 	}{
-		{name: "shared"},
-		{name: "dedicated legacy", bindingAggregate: "conversation", warn: true},
-		{name: "dedicated supporting", bindingAggregate: "conversation", supported: true},
+		{name: "shared", missing: true},
+		{name: "dedicated legacy", bindingAggregate: "conversation", missing: true, warn: true},
+		{name: "dedicated supporting", bindingAggregate: "conversation"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
@@ -34,8 +34,8 @@ func TestDispatcherSubmissionIdentityAndDedicatedWarning(t *testing.T) {
 				AggregateID: test.bindingAggregate}
 			store := &dispatchStoreStub{request: request, binding: binding}
 			runtime := &actorStub{
-				submission:         actor.Submission{SubmissionID: 1, RequestID: request.RequestID},
-				submissionIdentity: test.supported,
+				submission:      actor.Submission{SubmissionID: 1, RequestID: request.RequestID},
+				missingIdentity: test.missing,
 			}
 			var logs bytes.Buffer
 			dispatcher := testDispatcher(store, &dispatchStreamStub{}, runtime)
@@ -57,14 +57,15 @@ func TestDispatcherSubmissionIdentityAndDedicatedWarning(t *testing.T) {
 
 func TestDispatcherRejectsMismatchedSubmissionBinding(t *testing.T) {
 	for _, test := range []struct {
-		name             string
+		name, field      string
 		mismatch         func(*domain.Request)
 		changeDuringWake bool
 	}{
-		{"wrong binding id", func(req *domain.Request) { req.BindingID = uuid.New() }, false},
-		{"wrong tenant", func(req *domain.Request) { req.TenantID = "other" }, false},
-		{"wrong agent", func(req *domain.Request) { req.AgentID = uuid.New() }, false},
-		{"changed during wake", func(req *domain.Request) { req.TenantID = "other" }, true},
+		{"wrong binding id", "bindingId", func(req *domain.Request) { req.BindingID = uuid.New() }, false},
+		{"wrong tenant", "tenantId", func(req *domain.Request) { req.TenantID = "other" }, false},
+		{"wrong agent", "agentId", func(req *domain.Request) { req.AgentID = uuid.New() }, false},
+		{"wrong harness", "harnessId", func(req *domain.Request) { req.HarnessID = "other" }, false},
+		{"changed during wake", "tenantId", func(req *domain.Request) { req.TenantID = "other" }, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
@@ -87,9 +88,12 @@ func TestDispatcherRejectsMismatchedSubmissionBinding(t *testing.T) {
 			dispatcher.process(context.Background(), stream.Message{
 				ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
 			})
-			if runtime.submitCalls != 0 || base.admitted || base.dispatchCalls != 1 || len(queue.acks) != 0 {
-				t.Fatalf("mismatched binding: submits=%d admitted=%t failures=%d acks=%v",
-					runtime.submitCalls, base.admitted, base.dispatchCalls, queue.acks)
+			if runtime.submitCalls != 0 || base.admitted || !base.failed || base.dispatchCalls != 0 || len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+				t.Fatalf("mismatched binding: submits=%d admitted=%t failed=%t retries=%d acks=%v",
+					runtime.submitCalls, base.admitted, base.failed, base.dispatchCalls, queue.acks)
+			}
+			if want := "request does not match pinned binding: " + test.field + " differs"; base.lastError != want {
+				t.Fatalf("lastError = %q, want %q", base.lastError, want)
 			}
 			if !test.changeDuringWake && resumer.resumeCalls != 0 {
 				t.Fatal("dispatcher resumed an aggregate for a mismatched binding")
@@ -420,7 +424,7 @@ func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.R
 
 func (s *dispatchStoreStub) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
 	if s.binding.ID == uuid.Nil {
-		return domain.Binding{ID: id, TenantID: s.request.TenantID, AgentID: s.request.AgentID}, nil
+		return domain.Binding{ID: id, TenantID: s.request.TenantID, AgentID: s.request.AgentID, HarnessID: s.request.HarnessID}, nil
 	}
 	return s.binding, nil
 }
@@ -489,16 +493,16 @@ func (s *dispatchStreamStub) Ack(_ context.Context, id string) error {
 }
 
 type actorStub struct {
-	submission         actor.Submission
-	readyError         error
-	submitError        error
-	submitCalls        int
-	lastAggregateID    string
-	lastSubmission     actor.SubmitRequest
-	submissionIdentity bool
-	cancelCalls        []int64
-	cancelReasons      []string
-	cancelFailures     int
+	submission      actor.Submission
+	readyError      error
+	submitError     error
+	submitCalls     int
+	lastAggregateID string
+	lastSubmission  actor.SubmitRequest
+	missingIdentity bool
+	cancelCalls     []int64
+	cancelReasons   []string
+	cancelFailures  int
 }
 
 func (a *actorStub) Ready(context.Context) error { return a.readyError }
@@ -506,7 +510,7 @@ func (a *actorStub) Query(context.Context, int64) (json.RawMessage, string, erro
 	return nil, "", nil
 }
 
-func (a *actorStub) SupportsSubmissionIdentity() bool { return a.submissionIdentity }
+func (a *actorStub) ClaimMissingSubmissionIdentityWarning() bool { return a.missingIdentity }
 func (a *actorStub) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
 	a.submitCalls++
 	a.lastAggregateID = input.AggregateID

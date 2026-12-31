@@ -55,10 +55,11 @@ type Client struct {
 	expected *domain.Binding
 	// expectedHarness is the Agent's normalized harnessAdapter. When set,
 	// Ready verifies /capabilities.harness before the Actor may be used.
-	expectedHarness    string
-	harnessMu          sync.Mutex
-	harnessVerified    bool
-	submissionIdentity bool
+	expectedHarness          string
+	harnessMu                sync.Mutex
+	harnessVerified          bool
+	submissionIdentity       bool
+	submissionIdentityWarned bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -229,11 +230,15 @@ func (c *Client) verifyHarness(ctx context.Context) error {
 	return nil
 }
 
-// SupportsSubmissionIdentity reports the capability from the verified harness.
-func (c *Client) SupportsSubmissionIdentity() bool {
+// ClaimMissingSubmissionIdentityWarning allows one advisory warning per client.
+func (c *Client) ClaimMissingSubmissionIdentityWarning() bool {
 	c.harnessMu.Lock()
 	defer c.harnessMu.Unlock()
-	return c.harnessVerified && c.submissionIdentity
+	if !c.harnessVerified || c.submissionIdentity || c.submissionIdentityWarned {
+		return false
+	}
+	c.submissionIdentityWarned = true
+	return true
 }
 
 func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, error) {

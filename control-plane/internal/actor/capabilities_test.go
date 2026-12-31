@@ -82,8 +82,9 @@ func TestClientReadsSubmissionIdentityWithoutGatingReadiness(t *testing.T) {
 			if err := runtime.Ready(ctx); err != nil {
 				t.Fatalf("readiness failed: %v", err)
 			}
-			if got := runtime.(*Client).SupportsSubmissionIdentity(); got != test.supported {
-				t.Fatalf("supports submission identity = %t, want %t", got, test.supported)
+			client := runtime.(*Client)
+			if first, again := client.ClaimMissingSubmissionIdentityWarning(), client.ClaimMissingSubmissionIdentityWarning(); first != !test.supported || again {
+				t.Fatalf("warning claimed first = %t, again = %t, support = %t", first, again, test.supported)
 			}
 		})
 	}

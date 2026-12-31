@@ -52,9 +52,9 @@ original strings from the selected source. See
 
 Advertise `features.submissionIdentity: true` only after persisting the identity, using it
 for tool keys, and passing the corresponding TCK, including restart recovery and replay.
-Until then, leave the capability absent or set it to `false`. For dedicated Agents that use
-tool idempotency keys, the control plane warns when the capability is missing and continues
-admission with the existing fallback.
+Until then, leave the capability absent or set it to `false`. The control plane cannot tell
+which Actors use tool idempotency keys, so it warns for every dedicated Actor missing the
+capability, at most once per Actor client instance. Admission continues with the existing fallback.
 
 ## Choose an integration path
 

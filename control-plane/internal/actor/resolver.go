@@ -358,13 +358,34 @@ func (r *Resolver) ClientForBinding(ctx context.Context, b domain.Binding) (*Cli
 	return r.cachedClientLocked(b, "")
 }
 
+type BindingMismatchError struct{ field string }
+
+func (e BindingMismatchError) Error() string {
+	return "request does not match pinned binding: " + e.field + " differs"
+}
+
+func CheckPinnedBinding(req domain.Request, b domain.Binding) error {
+	switch {
+	case b.ID != req.BindingID:
+		return BindingMismatchError{field: "bindingId"}
+	case b.TenantID != req.TenantID:
+		return BindingMismatchError{field: "tenantId"}
+	case b.AgentID != req.AgentID:
+		return BindingMismatchError{field: "agentId"}
+	case b.HarnessID != req.HarnessID:
+		return BindingMismatchError{field: "harnessId"}
+	default:
+		return nil
+	}
+}
+
 func (r *Resolver) Resolve(ctx context.Context, req domain.Request) (Runtime, error) {
 	b, err := r.store.GetBinding(ctx, req.BindingID)
 	if err != nil {
 		return nil, err
 	}
-	if b.ID != req.BindingID || b.AgentID != req.AgentID || b.TenantID != req.TenantID || b.HarnessID != req.HarnessID {
-		return nil, errors.New("request does not match pinned binding")
+	if err := CheckPinnedBinding(req, b); err != nil {
+		return nil, err
 	}
 	// The Agent's harnessAdapter is immutable after registration, so a cached
 	// client that already carries a harness expectation can skip the extra PG
