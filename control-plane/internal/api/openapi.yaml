@@ -4381,7 +4381,7 @@ components:
           enum: [retry, force_reset]
         actorStopped:
           type: boolean
-          description: True only when the old Actor UID was confirmed absent before returning.
+          description: Reserved field. Currently always false.
         orphanTracked:
           type: boolean
           description: True when force_reset persisted the old Actor for asynchronous cleanup.

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,6 +162,12 @@ func TestEmergencyRecoveryDispatchAndConflict(t *testing.T) {
 		},
 		"not recoverable": func() {
 			stub.forceErr = store.ErrEmergencyRecoveryNotAllowed
+		},
+		"no active binding": func() {
+			stub.forceErr = fmt.Errorf("emergency force reset requires an active binding: %w", store.ErrEmergencyRecoveryNotAllowed)
+		},
+		"not a dedicated binding with an Actor UID": func() {
+			stub.forceErr = fmt.Errorf("emergency force reset requires a dedicated binding with an Actor UID: %w", store.ErrEmergencyRecoveryNotAllowed)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
