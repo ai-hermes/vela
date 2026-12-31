@@ -17,6 +17,18 @@ type requestRunBudget struct {
 	Ceiling domain.RunBudgetLimits `json:"ceiling"`
 }
 
+// GetRequestRunBudgetMode reads the pinned exhaustion mode for dispatch.
+// An empty mode indicates that the request has no budget snapshot.
+func (s *Store) GetRequestRunBudgetMode(ctx context.Context, requestID uuid.UUID) (string, error) {
+	var mode string
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(NULLIF(budget->>'onExhausted', ''), 'fail')
+FROM vela.request_run_budgets WHERE request_id=$1`, requestID).Scan(&mode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return mode, err
+}
+
 func resolveRequestRunBudget(ctx context.Context, conn db.DBTX, tenantID string, agentID uuid.UUID,
 	override domain.RunBudgetOverride) (uuid.UUID, *requestRunBudget, error) {
 	var revisionID uuid.UUID

@@ -14,6 +14,31 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestRunBudgetCapabilities(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, features string
+		fail, pending  bool
+	}{
+		{"omitted", `{}`, false, false},
+		{"disabled", `{"runBudget":false}`, false, false},
+		{"fail", `{"runBudget":"fail"}`, true, false},
+		{"fail and pending", `{"runBudget":"fail+pending"}`, true, true},
+		{"unknown mode", `{"runBudget":"pending"}`, false, false},
+		{"invalid type", `{"runBudget":true}`, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var features CapabilitiesFeatures
+			if err := json.Unmarshal([]byte(test.features), &features); err != nil {
+				t.Fatal(err)
+			}
+			if fail, pending := features.SupportsRunBudget("fail"), features.SupportsRunBudget("pending"); fail != test.fail || pending != test.pending {
+				t.Fatalf("supported modes = fail:%t pending:%t, want fail:%t pending:%t", fail, pending, test.fail, test.pending)
+			}
+		})
+	}
+}
+
 func newCapabilitiesTestResolver(t *testing.T, agentAdapter string, capabilitiesStatus int, capabilitiesBody string) (*Resolver, bindingStore, domain.Binding, domain.Request) {
 	t.Helper()
 	t.Setenv("TEST_ACTOR_TOKEN", "safe-test-actor-token")

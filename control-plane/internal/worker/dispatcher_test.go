@@ -323,6 +323,10 @@ type dispatchStoreStub struct {
 	nextAttemptAt  time.Time
 }
 
+func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error) {
+	return "", nil
+}
+
 func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {
 	if s.getError != nil {
 		return domain.Request{}, s.getError
