@@ -12,6 +12,7 @@ import type {
   Request,
   SubmitRequestInputResponse,
 } from '../src/api/types.ts';
+import { budgetFields, buildBudgetApproveAction } from '../src/lib/runBudget.ts';
 import {
   argumentsEditorText,
   boundedJsonText,
@@ -61,29 +62,37 @@ function makePending(overrides: Partial<PendingInput> = {}): PendingInput {
   };
 }
 
-test('budget rejection posts the existing input envelope to the pending target', async () => {
+test('budget decisions post the existing input envelope to the pending target', async () => {
   const input = { id: 'budget-1', kind: 'budget' };
-  const action = buildRejectAction(input, '  达到成本限制  ');
+  const fields = budgetFields({
+    dimensions: ['tokens'],
+    limit: { maxTokens: 600, maxCostNanoUsd: 12 },
+    ceiling: { maxTokens: 1000, maxCostNanoUsd: 12 },
+    minimum: { maxTokens: 650 },
+  });
+  assert.ok(fields);
+  const approval = buildBudgetApproveAction(input, fields, { maxTokens: '650' });
+  assert.ok(approval.ok);
+  const calls: unknown[] = [];
   await withFetchStub(async (url, init) => {
     assert.equal(url, '/api/v1/requests/req-1/input');
     assert.equal(init?.method, 'POST');
-    assert.deepEqual(JSON.parse(String(init?.body)), {
-      idempotencyKey: 'budget-decision',
-      target: 'budget-1',
-      kind: 'reject',
-      payload: { reason: '达到成本限制' },
-    });
+    calls.push(JSON.parse(String(init?.body)));
     return Response.json({ accepted: true, delivery: 'queued' }, { status: 202 });
   }, async () => {
-    const outcome = await submitPendingInputAction({
-      action,
-      keyState: null,
-      generateKey: () => 'budget-decision',
-      submit: (body) => submitRequestInput('req-1', body),
-    });
-    assert.equal(outcome.ok, true);
-    assert.equal(outcome.queued, true);
+    for (const action of [approval.action, buildRejectAction(input, '  达到成本限制  ')]) {
+      const outcome = await submitPendingInputAction({
+        action, keyState: null, generateKey: () => `budget-${action.kind}`,
+        submit: (body) => submitRequestInput('req-1', body),
+      });
+      assert.equal(outcome.ok, true);
+      assert.equal(outcome.queued, true);
+    }
   });
+  assert.deepEqual(calls, [
+    { idempotencyKey: 'budget-approve', target: 'budget-1', kind: 'approve', payload: { arguments: { maxTokens: 650 } } },
+    { idempotencyKey: 'budget-reject', target: 'budget-1', kind: 'reject', payload: { reason: '达到成本限制' } },
+  ]);
 });
 
 test('submitRequestInput posts the strict input body with CSRF and surfaces 202 queued', async () => {

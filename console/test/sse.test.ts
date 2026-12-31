@@ -134,7 +134,7 @@ test('streamRequestEvents preserves budget data and wait rejections in request s
   const queued = makeRequest();
   const waiting = makeRequest({
     status: 'admitted',
-    runBudget: { limit: { maxTokens: 500 }, charged: { tokens: 480 } },
+    runBudget: { limit: { maxTokens: 500 }, charged: { tokens: 480, costNanoUsd: 1 }, costCoverageIncomplete: true },
     pendingInputs: [{ id: 'budget-1', kind: 'budget', lastRejection: 'limit rejected' }],
   });
   const exhausted = makeRequest({

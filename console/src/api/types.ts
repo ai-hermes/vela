@@ -192,10 +192,29 @@ export interface PendingInput {
   childRequestId?: string | null;
 }
 
+export interface RunBudgetLimit {
+  readonly maxTokens?: number;
+  readonly maxCostNanoUsd?: number;
+}
+
+export interface RunBudgetCharge {
+  readonly tokens?: number;
+  readonly costNanoUsd?: number;
+}
+
 /** Optional budget projection shared by GET detail and SSE `request` frames. */
 export interface RunBudgetSnapshot {
-  readonly limit: unknown;
-  readonly charged: unknown;
+  readonly limit: RunBudgetLimit;
+  readonly charged: RunBudgetCharge;
+  readonly costCoverageIncomplete?: boolean;
+}
+
+/** Display arguments for an open `kind: "budget"` wait. Minima are absolute limits. */
+export interface RunBudgetWait {
+  readonly dimensions: readonly (keyof RunBudgetCharge)[];
+  readonly limit: RunBudgetLimit;
+  readonly ceiling: RunBudgetLimit;
+  readonly minimum: RunBudgetLimit;
 }
 
 /** Control-plane Request object (docs/api-contract.md §2). */

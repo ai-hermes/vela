@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, Clock, Send, X } from 'lucide-react';
-import type { PendingInput } from '../api/types';
+import type { PendingInput, RunBudgetCharge, RunBudgetLimit } from '../api/types';
 import {
   argumentsEditorText,
   boundedJsonText,
@@ -18,6 +18,7 @@ import {
   toolApprovalEditorState,
   type PendingInputAction,
 } from '../lib/pendingInputs';
+import { budgetFields, buildBudgetApproveAction, formatBudgetAmount } from '../lib/runBudget';
 import { formatTimestamp } from '../lib/utils';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -31,6 +32,7 @@ export interface PendingInputsPanelProps {
   decisionsEnabled: boolean;
   /** Budget waits advertise their decision capability independently. */
   budgetDecisionsEnabled?: boolean;
+  budgetCharged?: RunBudgetCharge;
   submittingId?: string | null;
   actionError?: string;
   actionNotice?: string;
@@ -308,6 +310,7 @@ function ClarificationCard({
 
 function BudgetPendingCard({
   input,
+  charged,
   decisionsEnabled,
   busy,
   submitting,
@@ -315,41 +318,74 @@ function BudgetPendingCard({
   onAction,
 }: {
   input: PendingInput;
+  charged?: RunBudgetCharge;
   decisionsEnabled: boolean;
   busy: boolean;
   submitting: boolean;
   now: number;
   onAction: PendingInputsPanelProps['onAction'];
 }) {
-  const reasonId = useId();
+  const formId = useId();
   const [reason, setReason] = useState('');
+  const [values, setValues] = useState<Partial<Record<keyof RunBudgetLimit, string>>>({});
+  const [error, setError] = useState('');
+  const fields = budgetFields(input.arguments);
 
   return (
     <section aria-label={`预算续批 ${input.id}`} className="space-y-3 rounded-md border border-amber-200 bg-amber-50/40 p-3">
       <PendingCardHeader input={input} />
       <PendingMetadata input={input} now={now} />
-      {decisionsEnabled && (
-        <>
-          <div className="space-y-1.5">
-            <Label htmlFor={reasonId} className="text-xs">拒绝原因（可选）</Label>
-            <Input
-              id={reasonId}
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-              disabled={busy}
-            />
+      <form className="space-y-3" onSubmit={(event) => {
+        event.preventDefault();
+        if (!decisionsEnabled || !fields || busy) return;
+        const result = buildBudgetApproveAction(input, fields, values);
+        setError(result.ok ? '' : result.error);
+        if (result.ok) void onAction(result.action);
+      }}>
+        {fields?.map(({ key, charge, label, unit, limited, current, ceiling, minimum }) => (
+          <div key={key} className="space-y-1.5 rounded-md border bg-background p-3 text-sm">
+            <p className="font-medium">{label}{limited && ' · 受限'}</p>
+            <p>已消耗 {formatBudgetAmount(key, charged?.[charge])} / 当前上限 {formatBudgetAmount(key, current)}</p>
+            <p>固定上界 {formatBudgetAmount(key, ceiling)}</p>
+            {ceiling > current && (
+              <p>最小新上限 {formatBudgetAmount(key, Math.max(current + 1, minimum))}（至少增加 {formatBudgetAmount(key, Math.max(1, minimum - current))}）</p>
+            )}
+            {decisionsEnabled && ceiling > current && (
+              <>
+                <Label htmlFor={`${formId}-${key}`}>
+                  {label}新绝对上限（{unit}{minimum <= current && '，可选'}）
+                </Label>
+                <Input id={`${formId}-${key}`} inputMode="numeric" disabled={busy} value={values[key] ?? ''}
+                  onChange={(event) => {
+                    setValues({ ...values, [key]: event.target.value });
+                    setError('');
+                  }} />
+              </>
+            )}
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={() => void onAction(buildRejectAction(input, reason))}
-          >
-            {submitting ? '正在提交…' : '拒绝续批'}
-          </Button>
-        </>
-      )}
+        )) ?? <p className="text-sm text-muted-foreground">当前等待缺少有效的预算边界，无法批准续批。</p>}
+        {decisionsEnabled && (
+          <>
+            <div className="space-y-1.5">
+              <Label htmlFor={`${formId}-reason`} className="text-xs">拒绝原因（可选）</Label>
+              <Input id={`${formId}-reason`} value={reason} disabled={busy}
+                onChange={(event) => setReason(event.target.value)} />
+            </div>
+            {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+            <div className="flex flex-wrap items-center gap-2">
+              {fields && <Button type="submit" size="sm" disabled={busy}>批准新上限</Button>}
+              <Button type="button" variant="outline" size="sm" disabled={busy}
+                onClick={() => {
+                  setError('');
+                  void onAction(buildRejectAction(input, reason));
+                }}>
+                拒绝续批
+              </Button>
+              {submitting && <span role="status" className="text-sm text-muted-foreground">正在提交…</span>}
+            </div>
+          </>
+        )}
+      </form>
     </section>
   );
 }
@@ -400,6 +436,7 @@ export function PendingInputsPanel({
   pendingInputs,
   decisionsEnabled,
   budgetDecisionsEnabled = false,
+  budgetCharged,
   submittingId,
   actionError,
   actionNotice,
@@ -455,6 +492,7 @@ export function PendingInputsPanel({
               <BudgetPendingCard
                 key={input.id}
                 input={input}
+                charged={budgetCharged}
                 decisionsEnabled={budgetDecisionsEnabled}
                 busy={busy}
                 submitting={submitting}

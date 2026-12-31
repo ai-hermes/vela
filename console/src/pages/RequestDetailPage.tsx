@@ -36,6 +36,7 @@ import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
 import { RequestFailure } from '../components/RequestFailure';
+import { RunBudgetSummary } from '../components/RunBudgetSummary';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -397,11 +398,13 @@ export function RequestDetailPage() {
                 {pendingActionNotice}
               </div>
             )}
+            <RunBudgetSummary budget={request.runBudget} />
             {request.pendingInputs && request.pendingInputs.length > 0 && (
               <PendingInputsPanel
                 pendingInputs={request.pendingInputs}
                 decisionsEnabled={approvalDecisionsEnabled}
                 budgetDecisionsEnabled={budgetDecisionsEnabled && request.status === 'admitted'}
+                budgetCharged={request.runBudget?.charged}
                 submittingId={submittingInputId}
                 onAction={onPendingInputAction}
               />
