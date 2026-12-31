@@ -13,17 +13,25 @@ import (
 // Both input delivery paths target the request's submission and write its child
 // ID to the receipt. The request's immutable pin supplies the inherited pair.
 // A local rejection after a claimed delivery can still hide a remote acceptance.
-// Dispatch claims and interruptions remain queued and admitted, respectively.
+// A failed request may still have live work after an unconfirmed cancel or Submit.
+// For Q7, wait_delivery_failed replaces cancel_unconfirmed in the terminal result.
 func (s *Store) ListConfigAssignmentReferences(ctx context.Context, bindingID uuid.UUID) (configassign.RevisionReferences, error) {
 	rows, err := s.pool.Query(ctx, `WITH pins AS (
-    SELECT r.id, r.status, r.actor_submission_id, rev.revision_id, rev.digest
+    SELECT r.id, r.actor_submission_id, rev.revision_id, rev.digest,
+           (r.status IN ('queued', 'dispatching', 'admitted') OR
+            (r.status = 'failed' AND (
+                r.last_error = 'cancel_unconfirmed'
+                OR (r.dedicated_dispatch_started AND r.actor_submission_id IS NULL)
+                OR (r.last_error = 'wait_delivery_failed' AND r.cancel_reason = 'wait_delivery_failed'
+                    AND r.cancel_attempts > 0 AND r.cancel_accepted_at IS NULL)
+            ))) AS retain_request_pin
     FROM vela.agent_requests r
     JOIN vela.request_config_pins pin ON pin.request_id = r.id
     JOIN vela.agent_config_revisions rev ON rev.id = pin.config_revision_id
     WHERE r.binding_id = $1
 )
 SELECT revision_id, digest, false AS input_reference FROM pins
-WHERE status IN ('queued', 'dispatching', 'admitted')
+WHERE retain_request_pin
 UNION
 SELECT revision_id, digest, true AS input_reference FROM pins p
 WHERE EXISTS (
