@@ -1226,6 +1226,76 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/run-budget/pricing:
+    get:
+      tags: [admin]
+      summary: Read the current run budget price table
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+      responses:
+        '200':
+          description: Current pricing version
+          headers: &pricingETagHeaders
+            ETag:
+              description: Strong ETag containing the quoted pricing version.
+              schema: { type: string, example: '"p-1"' }
+          content: &pricingVersionContent
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunBudgetPricingVersion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [admin]
+      summary: Publish a new immutable run budget pricing version
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: One strong ETag from GET for the version expected to be current.
+          schema: { type: string, pattern: '^"[a-z0-9][a-z0-9-]{0,63}"$', example: '"p-1"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RunBudgetPricingTable'
+      responses:
+        '201':
+          description: Published pricing version, now current
+          headers: *pricingETagHeaders
+          content: *pricingVersionContent
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '412':
+          description: The expected version is no longer current. No version was created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Raw body exceeds 70 KiB or canonical table exceeds 64 KiB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /admin/v1/actor-bindings/lookup:
     get:
       tags: [admin]
@@ -3051,6 +3121,35 @@ components:
                 type: string
                 enum: [concurrent, rpm, daily_tokens]
   schemas:
+    RunBudgetPricingVersion:
+      type: object
+      required: [version, digest, table]
+      properties:
+        version: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }
+        digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        table:
+          $ref: '#/components/schemas/RunBudgetPricingTable'
+    RunBudgetPricingTable:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, providers]
+      properties:
+        schemaVersion: { type: integer, enum: [1] }
+        providers:
+          type: object
+          maxProperties: 64
+          description: Case-sensitive provider ID to model ID map. At most 512 models across the table.
+          additionalProperties:
+            type: object
+            minProperties: 1
+            additionalProperties:
+              type: object
+              additionalProperties: false
+              required: [inputNanoUsdPerMillion, outputNanoUsdPerMillion]
+              properties:
+                inputNanoUsdPerMillion: &runBudgetPrice { type: integer, minimum: 0, maximum: 9007199254740991 }
+                outputNanoUsdPerMillion: *runBudgetPrice
+                cachedInputNanoUsdPerMillion: *runBudgetPrice
     EmergencyReason:
       type: object
       additionalProperties: false

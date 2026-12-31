@@ -283,13 +283,13 @@ This section is non-normative. Runtime v2 §§8–9 are unchanged.
   `quota_exceeded` child result. A child dispatch that cannot reserve run
   budget uses the existing `budget_exceeded` child error.
 
-#### Proposed: run budget pricing administration (D5)
+### Run budget pricing administration (D5)
 
 Platform operators manage the global price table through the existing admin
 authentication and CSRF rules. These routes use the strict table format and
 publication lifecycle in [the pricing snapshot design](run-budget.md#32-单价快照与缺价d5).
 
-| Route | Proposed contract |
+| Route | Contract |
 | --- | --- |
 | `GET /admin/v1/run-budget/pricing` | `200 {version,digest,table}` for the current version, with `ETag: "<version>"`. |
 | `POST /admin/v1/run-budget/pricing` | Body is the whole price table. Requires one strong `If-Match: "<version>"` from the GET response. Publishes a new immutable version and makes it current in one transaction. Returns `201 {version,digest,table}` with the new ETag. |

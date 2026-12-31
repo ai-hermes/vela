@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
+	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/jackc/pgx/v5"
 )
@@ -69,7 +71,20 @@ WITH published AS (
     SELECT version, $4, digest, published_by, published_at FROM published
 )
 SELECT version, table_jcs, digest FROM published`, canonical, digest, actor, current))
-		return err
+		if err != nil {
+			return err
+		}
+		attrs, err := json.Marshal(map[string]string{
+			"previous_version": current,
+			"version":          published.Version,
+			"digest":           published.Digest,
+		})
+		if err != nil {
+			return fmt.Errorf("encode pricing audit attrs: %w", err)
+		}
+		return EnqueueAuditEvent(ctx, tx, "pricing:"+published.Version, AuditEvent{
+			Event: "pricing.publish", Result: audit.ResultSuccess, Actor: actor, Attrs: attrs,
+		})
 	})
 	if err != nil {
 		return PricingVersion{}, fmt.Errorf("publish pricing: %w", err)

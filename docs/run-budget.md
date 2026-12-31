@@ -81,7 +81,7 @@ allow only if minOutputTokens <= enforcedOutputCap
 
 #### 3.2.1 来源、发布与固定
 
-- 平台运维维护一张跨 Agent 的参考单价表，通过控制面的拟议 admin API 发布。控制面 PostgreSQL 是权威来源，保存所有版本的规范化字节和 digest，以及唯一的当前版本。首次部署在同一个迁移事务中建立空表版本 `{"schemaVersion":1,"providers":{}}` 并设为当前版本。空表是有效快照，各路由按缺价规则处理。[拟议管理 API](api-contract.md#proposed-run-budget-pricing-administration-d5)
+- 平台运维维护一张跨 Agent 的参考单价表，通过控制面的 admin API 发布。控制面 PostgreSQL 是权威来源，保存所有版本的规范化字节和 digest，以及唯一的当前版本。首次部署在同一个迁移事务中建立空表版本 `{"schemaVersion":1,"providers":{}}` 并设为当前版本。空表是有效快照，各路由按缺价规则处理。[管理 API](api-contract.md#run-budget-pricing-administration-d5)
 - 每次发布由控制面用 PostgreSQL 序列分配字符串 `p-<十进制序号>`（从 1 开始，允许跳号）。同一事务写入不可变版本、切换当前指针并记录操作者、前后版本、digest 和发布时间。旧版本同时下线，只停止用于新根请求。禁止覆盖、重用或重新激活版本号。回滚通过重新发布旧表生成新版本，digest 可以相同。撤销单条报价时发布删掉该路由的新表。首版保留所有历史版本，无删除接口。
 - 预算根请求在 §2.1 的幂等检查后，随首次准入事务从数据库读取并固定当时的当前 `{version,digest}`，包括只设 token 上限的请求。派发重试读取已固定的版本。控制面创建后代请求时在同一事务复制根的引用，整树终结前始终可按引用取回原字节。发布与固定并发时准入只会读到提交前或提交后的完整版本。
 - 按 provider/model 查价属于单次 run 的保护机制。租户日配额继续按实际 token 计数，相同 token 用量在不同模型下消耗相同的日配额。[租户配额 §1](tenant-quotas.md#1-目标与非目标)
