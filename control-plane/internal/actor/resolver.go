@@ -20,7 +20,7 @@ import (
 
 type Runtime interface {
 	Ready(context.Context) error
-	Submit(context.Context, string, string, string) (Submission, error)
+	Submit(context.Context, SubmitRequest) (Submission, error)
 	Query(context.Context, int64) (json.RawMessage, string, error)
 }
 

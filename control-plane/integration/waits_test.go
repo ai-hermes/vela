@@ -654,7 +654,7 @@ func (r *reconcilerTestRuntime) set(submissionID int64, raw, status string) {
 }
 
 func (r *reconcilerTestRuntime) Ready(context.Context) error { return nil }
-func (r *reconcilerTestRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *reconcilerTestRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *reconcilerTestRuntime) Query(_ context.Context, submissionID int64) (json.RawMessage, string, error) {

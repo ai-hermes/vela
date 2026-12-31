@@ -675,7 +675,7 @@ type subagentDeliveryRuntime struct {
 }
 
 func (r *subagentDeliveryRuntime) Ready(context.Context) error { return nil }
-func (r *subagentDeliveryRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *subagentDeliveryRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *subagentDeliveryRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

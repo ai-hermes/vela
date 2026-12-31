@@ -152,6 +152,10 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "resolve", fmt.Errorf("load pinned binding: %w", err))
 		return
 	}
+	if !submissionBindingMatches(request, binding) {
+		d.recordError(ctx, message, request, "resolve", errors.New("request does not match pinned submission binding"))
+		return
+	}
 	dedicated := binding.AggregateID != "" && d.Resumer != nil
 	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID,
 		"binding_id", request.BindingID, "request_id", request.ID)
@@ -243,10 +247,24 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		(!next.Equal(*request.DispatchNextAttemptAt) || d.now().Before(*next)) {
 		return
 	}
+	if !submissionBindingMatches(current, binding) {
+		d.recordError(ctx, message, current, "resolve", errors.New("reloaded request does not match pinned submission binding"))
+		return
+	}
 	if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
 		return
 	}
-	submission, err := runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
+	if binding.AggregateID != "" {
+		support, ok := runtime.(interface{ SupportsSubmissionIdentity() bool })
+		if !ok || !support.SupportsSubmissionIdentity() {
+			logger.Warn("dedicated actor lacks submissionIdentity capability; continuing admission")
+		}
+	}
+	input := actor.SubmitRequest{
+		RequestID: current.RequestID, Prompt: current.Prompt, AggregateID: current.AggregateID,
+		TenantID: binding.TenantID, AgentID: binding.AgentID,
+	}
+	submission, err := runtime.Submit(ctx, input)
 	if err != nil && dedicated {
 		if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
 			return
@@ -255,7 +273,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
 				return
 			}
-			submission, err = runtime.Submit(ctx, current.RequestID, current.Prompt, current.AggregateID)
+			submission, err = runtime.Submit(ctx, input)
 		} else {
 			logger.Warn("recover dedicated actor after admission failure", "error", recoverErr)
 		}
@@ -279,6 +297,10 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	if err := d.Stream.Ack(ctx, message.ID); err != nil {
 		logger.Error("ack admitted request", "submission_id", submission.SubmissionID, "error", err)
 	}
+}
+
+func submissionBindingMatches(request domain.Request, binding domain.Binding) bool {
+	return binding.ID == request.BindingID && binding.TenantID == request.TenantID && binding.AgentID == request.AgentID
 }
 
 func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.Request, messageID string, logger *slog.Logger) bool {

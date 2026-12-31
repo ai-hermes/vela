@@ -347,8 +347,8 @@ func testBootstrap() []domain.Bootstrap {
 
 func (completedActor) Ready(context.Context) error { return nil }
 
-func (completedActor) Submit(_ context.Context, requestID, _, _ string) (actor.Submission, error) {
-	return actor.Submission{SubmissionID: 91, RequestID: requestID}, nil
+func (completedActor) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
+	return actor.Submission{SubmissionID: 91, RequestID: input.RequestID}, nil
 }
 
 func (completedActor) Query(_ context.Context, submissionID int64) (json.RawMessage, string, error) {

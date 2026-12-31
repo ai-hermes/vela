@@ -1,11 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,86 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+func TestDispatcherSubmissionIdentityAndDedicatedWarning(t *testing.T) {
+	for _, test := range []struct {
+		name, bindingAggregate string
+		supported, warn        bool
+	}{
+		{name: "shared"},
+		{name: "dedicated legacy", bindingAggregate: "conversation", warn: true},
+		{name: "dedicated supporting", bindingAggregate: "conversation", supported: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+				RequestID: "req", AggregateID: "conversation", Status: "queued"}
+			binding := domain.Binding{ID: request.BindingID, TenantID: request.TenantID, AgentID: request.AgentID,
+				AggregateID: test.bindingAggregate}
+			store := &dispatchStoreStub{request: request, binding: binding}
+			runtime := &actorStub{
+				submission:         actor.Submission{SubmissionID: 1, RequestID: request.RequestID},
+				submissionIdentity: test.supported,
+			}
+			var logs bytes.Buffer
+			dispatcher := testDispatcher(store, &dispatchStreamStub{}, runtime)
+			dispatcher.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			dispatcher.Resumer = &resumeStub{}
+			dispatcher.process(context.Background(), stream.Message{
+				ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+			})
+			if !store.admitted || runtime.submitCalls != 1 ||
+				runtime.lastSubmission.TenantID != binding.TenantID || runtime.lastSubmission.AgentID != binding.AgentID {
+				t.Fatalf("admitted = %t, submit calls = %d, input = %+v", store.admitted, runtime.submitCalls, runtime.lastSubmission)
+			}
+			if warned := strings.Contains(logs.String(), "dedicated actor lacks submissionIdentity"); warned != test.warn {
+				t.Fatalf("warning = %t, want %t, logs: %s", warned, test.warn, logs.String())
+			}
+		})
+	}
+}
+
+func TestDispatcherRejectsMismatchedSubmissionBinding(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		mismatch         func(*domain.Request)
+		changeDuringWake bool
+	}{
+		{"wrong binding id", func(req *domain.Request) { req.BindingID = uuid.New() }, false},
+		{"wrong tenant", func(req *domain.Request) { req.TenantID = "other" }, false},
+		{"wrong agent", func(req *domain.Request) { req.AgentID = uuid.New() }, false},
+		{"changed during wake", func(req *domain.Request) { req.TenantID = "other" }, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+				RequestID: "req", AggregateID: "conversation", Status: "queued"}
+			binding := domain.Binding{ID: request.BindingID, TenantID: request.TenantID, AgentID: request.AgentID,
+				AggregateID: request.AggregateID}
+			base := &dispatchStoreStub{request: request, binding: binding}
+			var store DispatchStore = base
+			if test.changeDuringWake {
+				test.mismatch(&request)
+				store = &cancelRaceDispatchStore{dispatchStoreStub: base, second: request}
+			} else {
+				test.mismatch(&base.request)
+			}
+			runtime := &actorStub{}
+			resumer := &resumeStub{}
+			queue := &dispatchStreamStub{}
+			dispatcher := testDispatcher(store, queue, runtime)
+			dispatcher.Resumer = resumer
+			dispatcher.process(context.Background(), stream.Message{
+				ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+			})
+			if runtime.submitCalls != 0 || base.admitted || base.dispatchCalls != 1 || len(queue.acks) != 0 {
+				t.Fatalf("mismatched binding: submits=%d admitted=%t failures=%d acks=%v",
+					runtime.submitCalls, base.admitted, base.dispatchCalls, queue.acks)
+			}
+			if !test.changeDuringWake && resumer.resumeCalls != 0 {
+				t.Fatal("dispatcher resumed an aggregate for a mismatched binding")
+			}
+		})
+	}
+}
 
 func TestDispatcherACKsOnlyAfterAdmissionIsRecorded(t *testing.T) {
 	id := uuid.New()
@@ -129,7 +211,7 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	runtime := &deduplicatingActor{submissions: make(map[string]int64)}
 	message := stream.Message{ID: "1-0", Values: map[string]any{
 		"aggregate_id": id.String(), "prompt": "untrusted", "binding_id": uuid.NewString(),
-		"payload": `{"requestId":"forged","prompt":"untrusted","harnessId":"wrong"}`,
+		"payload": `{"requestId":"forged","prompt":"untrusted","harnessId":"wrong","tenantId":"other","agentId":"forged"}`,
 	}}
 	first := testDispatcher(s, queue, runtime)
 	first.process(context.Background(), message)
@@ -146,11 +228,17 @@ func TestAdmissionRecordFailureRetriesSamePinnedRequest(t *testing.T) {
 	s.admissionError = nil
 	replacement := testDispatcher(s, queue, runtime)
 	replacement.process(context.Background(), message)
-	if len(queue.acks) != 1 || !s.admitted || len(runtime.submissions) != 1 || runtime.calls != 2 {
+	if len(queue.acks) != 1 || !s.admitted || len(runtime.submissions) != 1 || len(runtime.inputs) != 2 {
 		t.Fatal("reclaim did not recover a single durable submission")
 	}
-	if _, ok := runtime.submissions["original:persisted prompt:default"]; !ok {
-		t.Fatal("redis payload overrode PG request identity or prompt")
+	want := actor.SubmitRequest{
+		RequestID: "original", Prompt: "persisted prompt", AggregateID: "default",
+		TenantID: s.request.TenantID, AgentID: s.request.AgentID,
+	}
+	for _, input := range runtime.inputs {
+		if input != want {
+			t.Fatalf("replayed submission = %+v, want %+v", input, want)
+		}
 	}
 }
 
@@ -278,20 +366,20 @@ func TestDispatcherDoesNotACKTransientLoadFailure(t *testing.T) {
 
 type deduplicatingActor struct {
 	submissions map[string]int64
-	calls       int
+	inputs      []actor.SubmitRequest
 }
 
 func (a *deduplicatingActor) Ready(context.Context) error { return nil }
 func (a *deduplicatingActor) Query(context.Context, int64) (json.RawMessage, string, error) {
 	return nil, "", nil
 }
-func (a *deduplicatingActor) Submit(_ context.Context, id, prompt, aggregateID string) (actor.Submission, error) {
-	a.calls++
-	key := id + ":" + prompt + ":" + aggregateID
+func (a *deduplicatingActor) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
+	a.inputs = append(a.inputs, input)
+	key := input.RequestID
 	if _, ok := a.submissions[key]; !ok {
 		a.submissions[key] = int64(len(a.submissions) + 1)
 	}
-	return actor.Submission{SubmissionID: a.submissions[key], RequestID: id}, nil
+	return actor.Submission{SubmissionID: a.submissions[key], RequestID: key}, nil
 }
 
 func testDispatcher(store DispatchStore, redis DispatchStream, actorClient actor.Runtime) *Dispatcher {
@@ -332,7 +420,7 @@ func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.R
 
 func (s *dispatchStoreStub) GetBinding(_ context.Context, id uuid.UUID) (domain.Binding, error) {
 	if s.binding.ID == uuid.Nil {
-		return domain.Binding{ID: id}, nil
+		return domain.Binding{ID: id, TenantID: s.request.TenantID, AgentID: s.request.AgentID}, nil
 	}
 	return s.binding, nil
 }
@@ -401,14 +489,16 @@ func (s *dispatchStreamStub) Ack(_ context.Context, id string) error {
 }
 
 type actorStub struct {
-	submission      actor.Submission
-	readyError      error
-	submitError     error
-	submitCalls     int
-	lastAggregateID string
-	cancelCalls     []int64
-	cancelReasons   []string
-	cancelFailures  int
+	submission         actor.Submission
+	readyError         error
+	submitError        error
+	submitCalls        int
+	lastAggregateID    string
+	lastSubmission     actor.SubmitRequest
+	submissionIdentity bool
+	cancelCalls        []int64
+	cancelReasons      []string
+	cancelFailures     int
 }
 
 func (a *actorStub) Ready(context.Context) error { return a.readyError }
@@ -416,9 +506,11 @@ func (a *actorStub) Query(context.Context, int64) (json.RawMessage, string, erro
 	return nil, "", nil
 }
 
-func (a *actorStub) Submit(_ context.Context, _ string, _ string, aggregateID string) (actor.Submission, error) {
+func (a *actorStub) SupportsSubmissionIdentity() bool { return a.submissionIdentity }
+func (a *actorStub) Submit(_ context.Context, input actor.SubmitRequest) (actor.Submission, error) {
 	a.submitCalls++
-	a.lastAggregateID = aggregateID
+	a.lastAggregateID = input.AggregateID
+	a.lastSubmission = input
 	return a.submission, a.submitError
 }
 func (a *actorStub) Cancel(_ context.Context, submissionID int64, reason string) (actor.CancelResult, error) {

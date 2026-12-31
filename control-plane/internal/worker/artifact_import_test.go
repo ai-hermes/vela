@@ -46,7 +46,7 @@ func (r *artifactRuntime) Capabilities(context.Context) (actor.Capabilities, err
 	return r.capabilities, nil
 }
 
-func (r *artifactRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *artifactRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, nil
 }
 

@@ -41,7 +41,7 @@ type inputTestRuntime struct {
 }
 
 func (r *inputTestRuntime) Ready(context.Context) error { return nil }
-func (r *inputTestRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *inputTestRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *inputTestRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
@@ -1199,7 +1199,7 @@ type blockingInputRuntime struct {
 }
 
 func (r *blockingInputRuntime) Ready(context.Context) error { return nil }
-func (r *blockingInputRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *blockingInputRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, errors.New("not used")
 }
 func (r *blockingInputRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

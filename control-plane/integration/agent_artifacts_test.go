@@ -29,7 +29,7 @@ type harvestArtifactRuntime struct {
 
 func (r *harvestArtifactRuntime) Ready(context.Context) error            { return nil }
 func (r *harvestArtifactRuntime) ReadyWithoutWake(context.Context) error { return nil }
-func (r *harvestArtifactRuntime) Submit(context.Context, string, string, string) (actor.Submission, error) {
+func (r *harvestArtifactRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Submission, error) {
 	return actor.Submission{}, nil
 }
 func (r *harvestArtifactRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {

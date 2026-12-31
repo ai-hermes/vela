@@ -394,16 +394,16 @@ type replayRuntime struct {
 	fail        bool
 }
 
-func (r *replayRuntime) Submit(ctx context.Context, requestID, _, _ string) (actor.Submission, error) {
+func (r *replayRuntime) Submit(ctx context.Context, input actor.SubmitRequest) (actor.Submission, error) {
 	r.mu.Lock()
-	submissionID, exists := r.submissions[requestID]
+	submissionID, exists := r.submissions[input.RequestID]
 	if !exists {
 		submissionID = int64(91 + len(r.submissions))
-		r.submissions[requestID] = submissionID
+		r.submissions[input.RequestID] = submissionID
 	}
 	r.mu.Unlock()
 	select {
-	case r.calls <- requestID:
+	case r.calls <- input.RequestID:
 	case <-ctx.Done():
 		return actor.Submission{}, ctx.Err()
 	}
@@ -412,7 +412,7 @@ func (r *replayRuntime) Submit(ctx context.Context, requestID, _, _ string) (act
 		if r.fail {
 			return actor.Submission{}, errors.New("admission response failed")
 		}
-		return actor.Submission{SubmissionID: submissionID, RequestID: requestID}, nil
+		return actor.Submission{SubmissionID: submissionID, RequestID: input.RequestID}, nil
 	case <-ctx.Done():
 		return actor.Submission{}, ctx.Err()
 	}
