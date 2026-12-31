@@ -1,0 +1,84 @@
+package store
+
+import (
+	"context"
+
+	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// GetBindingConfigGate reads the evidence for a pinned binding without contacting the Actor.
+func (s *Store) GetBindingConfigGate(ctx context.Context, id uuid.UUID) (domain.BindingConfigGate, error) {
+	var gate domain.BindingConfigGate
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(g.mode, ''), COALESCE(g.substrate_version, ''), COALESCE(g.measured_at, '0001-01-01 UTC')
+FROM vela.actor_bindings b LEFT JOIN vela.binding_config_gates g ON g.binding_id = b.id WHERE b.id = $1`, id).Scan(&gate.Mode, &gate.SubstrateVersion, &gate.MeasuredAt)
+	return gate, err
+}
+
+func (s *Store) ObserveBindingConfigGate(ctx context.Context, b domain.Binding, gate domain.BindingConfigGate) error {
+	return observeBindingConfigGate(ctx, s.pool, b, gate)
+}
+
+func observeBindingConfigGate(ctx context.Context, q db.DBTX, b domain.Binding, gate domain.BindingConfigGate) error {
+	_, err := q.Exec(ctx, `INSERT INTO vela.binding_config_gates AS g (binding_id, mode, substrate_version, measured_at)
+SELECT id, $6, $7, $8 FROM vela.actor_bindings
+WHERE cluster_id = $1 AND atespace = $2 AND actor_name = $3 AND actor_uid = $4 AND harness_id = $5 AND aggregate_id IS NOT NULL
+ON CONFLICT (binding_id) DO UPDATE SET mode = EXCLUDED.mode, substrate_version = EXCLUDED.substrate_version, measured_at = EXCLUDED.measured_at
+WHERE g.measured_at < EXCLUDED.measured_at`,
+		b.ClusterID, b.Atespace, b.ActorName, b.ActorUID, b.HarnessID, gate.Mode, gate.SubstrateVersion, gate.MeasuredAt)
+	return err
+}
+
+func (s *Store) ListConfigReconcileBindings(ctx context.Context, after uuid.UUID, limit int) ([]uuid.UUID, error) {
+	rows, err := s.pool.Query(ctx, `SELECT g.binding_id FROM vela.binding_config_gates g
+JOIN vela.aggregate_bindings a ON a.active_binding_id = g.binding_id
+WHERE g.binding_id > $1 AND g.mode = 'verify' AND a.state IN ('active', 'suspended')
+ORDER BY g.binding_id LIMIT $2`, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// SaveConfigPlan writes intent without claiming a mounted set or taking over a switch.
+func (s *Store) SaveConfigPlan(ctx context.Context, lease AssignmentLease, target string,
+	desired []string, status AssignmentStatus, reason, deployedVersion string) error {
+	_, err := s.updateActorConfigAssignment(ctx, lease, `UPDATE vela.actor_config_assignments AS x
+SET target_digest = NULLIF($5, ''),
+    desired_digests = COALESCE($6, desired_digests), status = $7,
+    blocked_reason = CASE WHEN $7 = 'blocked' THEN $8 END, last_error = NULLIF($8, ''),
+    attempts = CASE WHEN $7 = 'retry_wait' THEN LEAST(attempts, 64) + 1 ELSE 0 END,
+    retry_at = CASE WHEN $7 = 'retry_wait' THEN clock_timestamp() + LEAST(60, 1 << LEAST(attempts, 6)) * interval '1 second' END,
+    updated_at = clock_timestamp()
+WHERE `+assignmentLeaseGuard+` AND switch_phase IS NULL AND status NOT IN ('applying', 'retired')
+  AND EXISTS (SELECT FROM vela.aggregate_bindings a JOIN vela.actor_bindings b ON b.id = a.active_binding_id
+    JOIN vela.binding_config_gates g ON g.binding_id = b.id
+    WHERE b.id = x.binding_id AND b.actor_uid = x.actor_uid AND g.mode = 'verify' AND g.substrate_version = $9
+      AND a.state IN ('active', 'suspended')
+      AND (SELECT digest FROM vela.agent_config_revisions r WHERE r.agent_id = b.agent_id
+        AND r.tenant_id = b.tenant_id AND r.status = 'active') IS NOT DISTINCT FROM NULLIF($5, ''))`,
+		target, desired, status, reason, deployedVersion)
+	return err
+}
+
+func (s *Store) ConfigLayer(ctx context.Context, tenant, digest string) (status string, bytes int64, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT status, COALESCE(CASE WHEN unpacked_diff_id = layer_diff_id THEN unpacked_bytes END, 0) FROM vela.config_bundles
+WHERE tenant_id = $1 AND config_digest = $2 AND schema_version = 1`, tenant, digest).Scan(&status, &bytes)
+	return
+}
+
+func (s *Store) SaveConfigLayerSize(ctx context.Context, tenant, key, diffID string, bytes int64) error {
+	_, err := s.pool.Exec(ctx, `UPDATE vela.config_bundles SET unpacked_bytes = $4, unpacked_diff_id = $3
+WHERE tenant_id = $1 AND content_key = $2 AND layer_diff_id = $3 AND unpacked_diff_id IS DISTINCT FROM $3`, tenant, key, diffID, bytes)
+	return err
+}
+
+func (s *Store) ConfigRevisionBytes(ctx context.Context, b domain.Binding, ref domain.ConfigReference) ([]byte, error) {
+	var raw []byte
+	err := s.pool.QueryRow(ctx, `SELECT canonical_config FROM vela.agent_config_revisions
+WHERE tenant_id = $1 AND agent_id = $2 AND revision_id = $3 AND digest = $4`,
+		b.TenantID, b.AgentID, ref.RevisionID, ref.Digest).Scan(&raw)
+	return raw, err
+}

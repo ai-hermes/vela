@@ -7,6 +7,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/configassign"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // ListConfigAssignmentReferences reads request and input pins in one snapshot.
@@ -37,7 +38,7 @@ SELECT revision_id, digest, true AS input_reference FROM pins p
 WHERE EXISTS (
     SELECT FROM vela.request_input_receipts receipt
     WHERE receipt.request_uuid = p.id AND receipt.wait_id IS NULL AND receipt.kind = 'message'
-      AND (receipt.created_submission_id IS NOT NULL OR receipt.state IN ('queued', 'delivering')
+      AND ((receipt.created_submission_id IS NOT NULL AND NOT receipt.child_terminal) OR receipt.state IN ('queued', 'delivering')
            OR (receipt.state = 'rejected' AND receipt.claim_gen > 0 AND p.actor_submission_id IS NOT NULL))
 )
 ORDER BY input_reference, revision_id, digest`, bindingID)
@@ -62,4 +63,34 @@ ORDER BY input_reference, revision_id, digest`, bindingID)
 		return configassign.RevisionReferences{}, fmt.Errorf("read assignment references: %w", err)
 	}
 	return refs, nil
+}
+
+// ObserveConfigChildren refreshes a bounded batch on an already verified, awake binding.
+func (s *Store) ObserveConfigChildren(ctx context.Context, bindingID uuid.UUID, terminal func(int64) bool) error {
+	rows, err := s.pool.Query(ctx, `SELECT i.id, i.created_submission_id
+FROM vela.request_input_receipts i JOIN vela.agent_requests r ON r.id = i.request_uuid
+JOIN vela.request_config_pins p ON p.request_id = r.id
+JOIN vela.binding_config_gates g ON g.binding_id = r.binding_id AND g.mode = 'verify'
+WHERE r.binding_id = $1 AND i.state = 'accepted' AND i.wait_id IS NULL AND i.kind = 'message'
+  AND i.created_submission_id IS NOT NULL AND NOT i.child_terminal
+ORDER BY i.child_checked_at NULLS FIRST, i.id LIMIT 8`, bindingID)
+	if err != nil {
+		return err
+	}
+	type child struct {
+		ID                  uuid.UUID
+		CreatedSubmissionID int64
+	}
+	children, err := pgx.CollectRows(rows, pgx.RowToStructByPos[child])
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		done := terminal(child.CreatedSubmissionID)
+		if _, err := s.pool.Exec(ctx, `UPDATE vela.request_input_receipts SET child_terminal = $3, child_checked_at = clock_timestamp()
+WHERE id = $1 AND created_submission_id = $2 AND NOT child_terminal`, child.ID, child.CreatedSubmissionID, done); err != nil {
+			return err
+		}
+	}
+	return nil
 }
