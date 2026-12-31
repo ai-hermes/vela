@@ -105,6 +105,8 @@ type ociManifest struct {
 	MediaType     string       `json:"mediaType"`
 	Layers        []descriptor `json:"layers"`
 	Manifests     []descriptor `json:"manifests"`
+	raw           []byte
+	digest        string
 }
 
 type marker struct {
@@ -249,13 +251,9 @@ func (m *Materializer) materializeOne(ctx context.Context, base string, ref doma
 	}
 	name := domain.EffectiveSkillName(ref)
 	baseURL := m.registryBaseFor(image, rules)
-	registryURL, err := url.Parse(baseURL)
-	if err != nil {
-		return domain.MaterializedSkill{}, fmt.Errorf("%w: invalid registry URL", domain.ErrSkillRegistryForbidden)
-	}
 	// Resolve and validate the credential before the cache lookup so a cached
 	// artifact cannot bypass missing or mismatched credential references.
-	credential, err := m.resolveCredential(ctx, ref.CredentialRef, registryURL)
+	credential, err := m.resolveRegistryCredential(ctx, ref.CredentialRef, baseURL)
 	if err != nil {
 		return domain.MaterializedSkill{}, err
 	}
@@ -266,15 +264,7 @@ func (m *Materializer) materializeOne(ctx context.Context, base string, ref doma
 	}
 	session := newFetchSession(m, client, rules, credential, image.Repository)
 	escapedRepo := escapeRepository(image.Repository)
-	manifestURL := baseURL + "/v2/" + escapedRepo + "/manifests/" + image.Digest
-	manifestBytes, err := session.get(ctx, manifestURL, acceptManifest, budget, m.maxManifest(), "manifest")
-	if err != nil {
-		return domain.MaterializedSkill{}, err
-	}
-	if err := verifyDigest(manifestBytes, image.Digest); err != nil {
-		return domain.MaterializedSkill{}, fmt.Errorf("%w: manifest digest mismatch", domain.ErrSkillDigestMismatch)
-	}
-	manifest, err := m.resolveManifest(ctx, session, baseURL, escapedRepo, manifestBytes, budget, 0)
+	manifest, err := m.fetchPinnedManifest(ctx, session, baseURL, escapedRepo, image.Digest, budget)
 	if err != nil {
 		return domain.MaterializedSkill{}, err
 	}
@@ -332,7 +322,19 @@ func (m *Materializer) materializeOne(ctx context.Context, base string, ref doma
 	return domain.MaterializedSkill{Name: name, Image: ref.Image, Digest: image.Digest, Path: target}, nil
 }
 
-func (m *Materializer) resolveManifest(ctx context.Context, session *fetchSession, baseURL, escapedRepo string, raw []byte, budget *materializeBudget, depth int) (ociManifest, error) {
+func (m *Materializer) fetchPinnedManifest(ctx context.Context, session *fetchSession, baseURL, escapedRepo, digest string, budget *materializeBudget) (ociManifest, error) {
+	manifestURL := baseURL + "/v2/" + escapedRepo + "/manifests/" + digest
+	raw, err := session.get(ctx, manifestURL, acceptManifest, budget, m.maxManifest(), "manifest")
+	if err != nil {
+		return ociManifest{}, err
+	}
+	if err := verifyDigest(raw, digest); err != nil {
+		return ociManifest{}, fmt.Errorf("%w: manifest digest mismatch", domain.ErrSkillDigestMismatch)
+	}
+	return m.resolveManifest(ctx, session, baseURL, escapedRepo, digest, raw, budget, 0)
+}
+
+func (m *Materializer) resolveManifest(ctx context.Context, session *fetchSession, baseURL, escapedRepo, digest string, raw []byte, budget *materializeBudget, depth int) (ociManifest, error) {
 	if depth > maxManifestDepth {
 		return ociManifest{}, fmt.Errorf("%w: manifest index nesting is too deep", domain.ErrSkillInvalidArtifact)
 	}
@@ -374,7 +376,7 @@ func (m *Materializer) resolveManifest(ctx context.Context, session *fetchSessio
 		if err := verifyDigest(childBytes, selected.Digest); err != nil {
 			return ociManifest{}, fmt.Errorf("%w: indexed manifest digest mismatch", domain.ErrSkillDigestMismatch)
 		}
-		return m.resolveManifest(ctx, session, baseURL, escapedRepo, childBytes, budget, depth+1)
+		return m.resolveManifest(ctx, session, baseURL, escapedRepo, selected.Digest, childBytes, budget, depth+1)
 	}
 	if len(manifest.Layers) == 0 {
 		return ociManifest{}, fmt.Errorf("%w: manifest must contain at least one layer", domain.ErrSkillInvalidArtifact)
@@ -393,6 +395,8 @@ func (m *Materializer) resolveManifest(ctx context.Context, session *fetchSessio
 			return ociManifest{}, fmt.Errorf("%w: layer exceeds blob size limit", domain.ErrSkillSizeLimit)
 		}
 	}
+	manifest.raw = raw
+	manifest.digest = digest
 	return manifest, nil
 }
 
@@ -451,6 +455,14 @@ func mustParseURL(raw string) *url.URL {
 		return &url.URL{Scheme: "http"}
 	}
 	return parsed
+}
+
+func (m *Materializer) resolveRegistryCredential(ctx context.Context, ref, baseURL string) (*Credential, error) {
+	registryURL, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid registry URL", domain.ErrSkillRegistryForbidden)
+	}
+	return m.resolveCredential(ctx, ref, registryURL)
 }
 
 func (m *Materializer) resolveCredential(ctx context.Context, ref string, registryURL *url.URL) (*Credential, error) {
