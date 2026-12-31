@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, before, after } from "node:test";
 import { Pool } from "pg";
@@ -20,6 +21,7 @@ import {
 } from "../src/pending.js";
 import { pendingArgumentsMaxBytes } from "../src/protocol.js";
 import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
+import { EMPTY_CONFIG, PROMPT_CONFIG } from "./fixtures/submission-config.js";
 
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
 const schema = `vela_pending_pi_${randomUUID().replaceAll("-", "")}`;
@@ -582,6 +584,79 @@ test("pending ownership with followUp and prepare-sleep/wake stability", { timeo
 });
 
 
+test("Pi resumes and runs input children using their original verified config bytes", { timeout: 40000 }, async () => {
+  let finishParent!: () => void;
+  const parentAnswer = new Promise<void>((resolve) => { finishParent = resolve; });
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "config_wait", name: "call_agent", arguments: { agent: "analyst", prompt: "wait" } }] },
+    async () => { await parentAnswer; return { text: "parent" }; },
+    { text: "empty" }, { text: "child" }, { text: "plain" }, { text: "plain child" },
+  ]);
+  const harnessId = "config-wake";
+  const configDir = tempWorkspace();
+  const mount = async ({ bytes, digest }: typeof PROMPT_CONFIG) => {
+    const file = join(configDir, "revisions", digest.replace(":", "-"), "config.json");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, bytes);
+    return file;
+  };
+  const mounted = await mount(PROMPT_CONFIG);
+  await mount(EMPTY_CONFIG);
+  const env = { VELA_PI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir };
+  let actor = await launch(harnessId, mock.url, env);
+  try {
+    const config = { revisionId: "old", digest: PROMPT_CONFIG.digest };
+    const parent = await actor.api("/submissions", { requestId: "parent", prompt: "parent", config }, 202);
+    const path = `/submissions/${parent.submissionId}`;
+    const pending = (await actor.waitPending(parent.submissionId)).pendingInputs[0];
+    await writeFile(mounted, EMPTY_CONFIG.bytes);
+    assert.equal((await actor.api("/prepare-sleep", {})).state, "sleeping");
+    assert.equal((await actor.api("/wake", {})).state, "ready");
+    assert.deepEqual((await actor.waitPending(parent.submissionId)).config, config);
+
+    await actor.stop();
+    actor = await launch(harnessId, mock.url, env);
+    const pendingAfterRestart = await actor.waitPending(parent.submissionId);
+    assert.deepEqual(pendingAfterRestart.config, config);
+    assert.equal(pendingAfterRestart.pendingInputs[0].id, pending.id);
+    await actor.api(`${path}/input`, {
+      idempotencyKey: "resolved", kind: "result", target: pending.id, payload: { output: "ready" },
+    }, 202);
+    await mock.waitForCalls(2);
+    const steer = await actor.api(`${path}/input`, {
+      idempotencyKey: "late-steer", kind: "message", payload: { text: "late-steer", mode: "steer" },
+    }, 202);
+    assert.equal("createdSubmissionId" in steer, false);
+    const emptyConfig = { revisionId: "new", digest: EMPTY_CONFIG.digest };
+    const empty = await actor.api("/submissions", { requestId: "empty", prompt: "empty", config: emptyConfig }, 202);
+    const input = { idempotencyKey: "child", kind: "message", payload: { text: "child" } };
+    const child = await actor.api(`${path}/input`, input, 202);
+    assert.equal(child.submissionId, parent.submissionId);
+    assert.equal(typeof child.createdSubmissionId, "number");
+    assert.deepEqual((await actor.api(`/submissions/${child.createdSubmissionId}`)).config, config);
+    const plain = await actor.api("/submissions", { requestId: "plain", prompt: "plain" }, 202);
+    const plainChild = await actor.api(`/submissions/${plain.submissionId}/input`, input, 202);
+    finishParent();
+    await actor.waitDone(parent.submissionId);
+    assert.deepEqual(await actor.api(`${path}/input`, {
+      ...input, payload: { ...input.payload, mode: "followUp" },
+    }, 202), child);
+    assert.deepEqual((await actor.waitDone(child.createdSubmissionId)).config, config);
+    assert.deepEqual((await actor.waitDone(empty.submissionId)).config, emptyConfig);
+    assert.equal("config" in await actor.waitDone(plainChild.createdSubmissionId), false);
+    const configPrompt = (call: (typeof mock.calls)[number]) => {
+      const messages = call.body.messages as { role: string; content: unknown }[];
+      return JSON.stringify(messages.filter((message) => message.role === "system"));
+    };
+    assert.deepEqual(mock.calls.map((call) => configPrompt(call).includes("你好")),
+      [true, true, false, true, false, false]);
+    assert.match(JSON.stringify(mock.calls[2]?.body.messages), /late-steer/);
+  } finally {
+    finishParent();
+    await actor.stop();
+  }
+});
+
 test("approval pending survives prepare-sleep/wake (gate re-run is idempotent)", { timeout: 40000 }, async () => {
   const mock = await scriptedMock([
     { toolCalls: [{ id: "gate_bash", name: "bash", arguments: { command: "printf gate > gate.txt" } }] },
@@ -949,10 +1024,13 @@ test("message input: followUp queues after the busy run, exposes createdSubmissi
         : `follow-missing-${marker}`,
     }),
   ]);
-  const actor = await launch(`msg-follow-${randomUUID().slice(0, 8)}`, mock.url);
+  const config = { revisionId: "echo-only", digest: "opaque digest" };
+  const actor = await launch(`msg-follow-${randomUUID().slice(0, 8)}`, mock.url, {
+    VELA_PI_CONFIG_REVISION: "echo", VELA_CONFIG_DIR: join(tempWorkspace(), "missing"),
+  });
   try {
     const submitted = await actor.api("/submissions", {
-      requestId: "msg-follow-base", aggregateId: `follow-${randomUUID().slice(0, 8)}`, prompt: "start slow",
+      requestId: "msg-follow-base", aggregateId: `follow-${randomUUID().slice(0, 8)}`, prompt: "start slow", config,
     }, 202);
     await mock.waitForCalls(1);
     // Omitted mode normalizes to followUp for both behavior and the receipt digest.
@@ -977,6 +1055,7 @@ test("message input: followUp queues after the busy run, exposes createdSubmissi
     assert.equal(JSON.stringify(mock.calls[0]?.body.messages).includes(marker), false);
     assert.match(JSON.stringify(mock.calls[1]?.body.messages), new RegExp(marker));
     const created = await actor.waitDone(accepted.createdSubmissionId);
+    assert.deepEqual(created.config, config);
     assert.match(allText(created.answerEntry), new RegExp(`follow-seen-${marker}`));
   } finally {
     await actor.stop();

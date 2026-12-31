@@ -68,6 +68,11 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     const durablePending = parseDurablePending(env.VELA_DURABLE_PENDING);
     const mcpServers = parseMcpServersConfig(env);
     const retentionDays = artifactRetentionDays(env);
+    const configMode = env.VELA_PI_CONFIG_REVISION ?? "echo";
+    if (configMode !== "echo" && configMode !== "verify") {
+      throw new Error('VELA_PI_CONFIG_REVISION must be "echo" or "verify"');
+    }
+    const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
       schema: schemaName(),
@@ -85,9 +90,8 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
         ...(env.VELA_TEST_HOLD === undefined ? {} : toolContext),
       })),
       artifactRetentionDays: retentionDays,
-      runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1"
-        ? { configDir: env.VELA_CONFIG_DIR || "/run/vela/config" }
-        : undefined,
+      configVerificationDir: configMode === "verify" ? configDir : undefined,
+      runBudgetPricing: env.VELA_RUN_BUDGET_PRICING === "1" ? { configDir } : undefined,
     });
     if (durablePending) {
       this.input = async (submissionId, request) => {
@@ -124,12 +128,16 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   }
 
   async submit(input: AdapterSubmitRequest): Promise<AdapterSubmission> {
+    return this.submitWithRawConfig(input, input.config);
+  }
+
+  async submitWithRawConfig(input: AdapterSubmitRequest, config: unknown): Promise<AdapterSubmission> {
     try {
       const result = await this.runtime.submit(
         input.requestId ?? randomUUID(),
         input.prompt,
         input.aggregateId,
-        input.config,
+        config,
         { tenantId: input.tenantId, agentId: input.agentId },
         input.runBudget,
       );

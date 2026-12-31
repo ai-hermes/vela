@@ -30,7 +30,6 @@ import {
   validateSubmissionIdentity,
   type CancelRequest,
   type CancelState,
-  type ConfigRef,
   type InputRequest,
   type MessageInputPayload,
   type PendingInput,
@@ -75,6 +74,9 @@ import {
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
+import {
+  CONFIG_DIGEST, loadConfigBytes, runConfig, SubmissionConfigDoc, submissionConfigExtension,
+} from "./adapters/pi-durable/submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
@@ -606,19 +608,6 @@ const ConversationAggregateDoc = defineDocFamily({
 });
 
 /**
- * Session-scoped config reference for one submission (v2 §7.3 echo). Keyed by the numeric
- * submission id as a string; the session document scope partitions by harness id.
- */
-const SubmissionConfigDoc = defineDocFamily<{ revisionId: string; digest: string }, null>({
-  kind: "vela.submission-config",
-  version: 1,
-  scope: "session",
-  family: true,
-  initial: () => ({ revisionId: "", digest: "" }),
-  checkpointWhen: () => true,
-});
-
-/**
  * Cached final usage for one terminal submission (v2 §7.1). Computing it scans
  * the submission's transcript range; store it once so repeated status reads do
  * not rescan long conversations.
@@ -747,6 +736,7 @@ export class AgentRuntime {
     /** Bounded per-call MCP timeout; defaults to {@link MCP_DEFAULT_TIMEOUT_MS}. */
     mcpTimeoutMs?: number;
     artifactRetentionDays?: number;
+    configVerificationDir?: string;
     runBudgetPricing?: { configDir: string };
   }) {
     const retentionDays = options.artifactRetentionDays ?? artifactRetentionDays();
@@ -838,8 +828,10 @@ export class AgentRuntime {
         const environments = this.environments ??= createExecutionEnvironments();
         let harness: Harness;
         try {
+          const dependencies = await this.dependencyBundle(selection);
+          dependencies.registry.install(submissionConfigExtension);
           harness = await Harness.open(storage, {
-            ...(await this.dependencyBundle(selection)),
+            ...dependencies,
             env: (target) => environments.get(target),
           }, ctx);
         } catch (error) {
@@ -926,37 +918,50 @@ export class AgentRuntime {
     return undefined;
   }
 
+  private async configBytes(digest: string): Promise<string | undefined> {
+    const dir = this.options.configVerificationDir;
+    if (dir === undefined) return undefined;
+    if (!CONFIG_DIGEST.test(digest)) throw new HttpError(400, "invalid config");
+    try {
+      return await loadConfigBytes(dir, digest);
+    } catch {
+      throw new HttpError(409, "config mismatch");
+    }
+  }
+
   submit(
     requestId: string,
     prompt: string,
     aggregateId: string = DEFAULT_AGGREGATE_ID,
-    config?: ConfigRef,
+    rawConfig?: unknown,
     identityFields: SubmissionIdentityFields = {},
     runBudget?: unknown,
   ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
-      if (config !== undefined) {
-        const checked = validateConfigRef(config);
-        if (checked.error !== undefined) throw new HttpError(400, checked.error);
-      }
       const h = this.ready();
+      // The runtime queue and the harness lease serialize wire admissions. Resolve only
+      // existing state so a failed preflight cannot allocate or reconfigure a conversation.
+      const conversationId = aggregateId === DEFAULT_AGGREGATE_ID
+        ? ROOT_CONVERSATION_ID
+        : (await h.snapshot(AggregateConversationDoc, aggregateId, ctx))?.conversationId as ConversationId | undefined;
+      if (conversationId !== undefined) {
+        const existing = await h.commit((tx) => tx.submissionByRequest(conversationId, requestId), ctx);
+        if (existing !== undefined) {
+          if (existing.type !== "input") {
+            throw new Error(`Request ${requestId} already identifies a submission of type ${existing.type}`);
+          }
+          return { submissionId: existing.id, requestId };
+        }
+      }
+
+      const { config, error } = validateConfigRef(rawConfig);
+      if (error !== undefined) {
+        throw new HttpError(400, this.options.configVerificationDir === undefined ? error : "invalid config");
+      }
+      const bytesBase64 = config === undefined ? undefined : await this.configBytes(config.digest);
       let pricingSnapshot: StoredSubmissionPricing | undefined;
       if (this.options.runBudgetPricing !== undefined && runBudget !== undefined) {
-        // Resolve only existing state here. aggregateConversation can allocate a conversation,
-        // reconfigure it, or backfill the reverse mapping.
-        const conversationId = aggregateId === DEFAULT_AGGREGATE_ID
-          ? ROOT_CONVERSATION_ID
-          : (await h.snapshot(AggregateConversationDoc, aggregateId, ctx))?.conversationId as ConversationId | undefined;
-        if (conversationId !== undefined) {
-          const existing = await h.commit((tx) => tx.submissionByRequest(conversationId, requestId), ctx);
-          if (existing !== undefined) {
-            if (existing.type !== "input") {
-              throw new Error(`Request ${requestId} already identifies a submission of type ${existing.type}`);
-            }
-            return { submissionId: existing.id, requestId };
-          }
-        }
         const errorMessage = "budget pricing snapshot unavailable";
         const pricing = validateRunBudgetPricing(runBudget);
         if (pricing === undefined) throw new HttpError(400, errorMessage);
@@ -971,49 +976,39 @@ export class AgentRuntime {
       const draft = {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       } as const;
-      let submissionId: number;
-      if (config === undefined && identityFields.tenantId === undefined && identityFields.agentId === undefined &&
-          pricingSnapshot === undefined) {
-        const sub = await conversation.submit(draft, ctx);
-        submissionId = sub.id;
-      } else {
-        // Keep dedup, validation, admission, and metadata persistence on Pi's commit line.
-        const admitted = await h.commit(async (tx) => {
-          const existing = await tx.submissionByRequest(conversation.id, requestId);
-          // Let Pi enforce its submission-type check on duplicate IDs.
-          if (existing) return { id: await conversation.admit(tx, draft) };
+      const { id: submissionId, identity } = await h.commit(async (tx) => {
+        const existing = await tx.submissionByRequest(conversation.id, requestId);
+        // Let Pi enforce its submission-type check if an internal writer admitted the ID.
+        if (existing) return { id: await conversation.admit(tx, draft) };
 
-          const checked = validateSubmissionIdentity(identityFields);
-          if (checked.error !== undefined) throw new HttpError(400, checked.error);
-          const { identity } = checked;
-          const id = await conversation.admit(tx, draft);
-          if (config !== undefined) {
-            const doc = await tx.doc(SubmissionConfigDoc, String(id), null);
-            doc.revisionId = config.revisionId;
-            doc.digest = config.digest;
-          }
-          if (identity !== undefined) {
-            await tx.doc(SubmissionIdentityDoc, String(id), {
-              tenantIdJson: JSON.stringify(identity.tenantId),
-              agentId: identity.agentId,
-            });
-          }
-          if (pricingSnapshot !== undefined) {
-            await tx.doc(SubmissionPricingDoc, String(id), pricingSnapshot);
-          }
-          return { id, identity };
-        }, ctx);
-        submissionId = admitted.id;
-        const env = this.options.toolIdentity;
-        const identity = admitted.identity;
-        if (!this.warnedIdentityMismatch && identity && env && hasToolRuntimeIdentity(env) &&
-            (identity.tenantId !== env.tenantId || identity.agentId.toLowerCase() !== env.agentId.toLowerCase())) {
-          this.warnedIdentityMismatch = true;
-          console.warn(JSON.stringify({
-            event: "submission_identity_mismatch",
-            message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
-          }));
+        const checked = validateSubmissionIdentity(identityFields);
+        if (checked.error !== undefined) throw new HttpError(400, checked.error);
+        const { identity } = checked;
+        const id = await conversation.admit(tx, draft);
+        await tx.doc(SubmissionConfigDoc, String(id), {
+          ...config,
+          steer: false,
+          ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+        });
+        if (identity !== undefined) {
+          await tx.doc(SubmissionIdentityDoc, String(id), {
+            tenantIdJson: JSON.stringify(identity.tenantId),
+            agentId: identity.agentId,
+          });
         }
+        if (pricingSnapshot !== undefined) {
+          await tx.doc(SubmissionPricingDoc, String(id), pricingSnapshot);
+        }
+        return { id, identity };
+      }, ctx);
+      const env = this.options.toolIdentity;
+      if (!this.warnedIdentityMismatch && identity && env && hasToolRuntimeIdentity(env) &&
+          (identity.tenantId !== env.tenantId || identity.agentId.toLowerCase() !== env.agentId.toLowerCase())) {
+        this.warnedIdentityMismatch = true;
+        console.warn(JSON.stringify({
+          event: "submission_identity_mismatch",
+          message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
+        }));
       }
       // submit resolves after durable admission; no wait for the model here.
       return { submissionId, requestId };
@@ -1100,7 +1095,7 @@ export class AgentRuntime {
       if (!sub) throw new HttpError(404, "Unknown submission");
       const record = await sub.status(ctx);
       const storedConfig = await h.snapshot(SubmissionConfigDoc, String(id), ctx);
-      const config = storedConfig && storedConfig.revisionId && storedConfig.digest
+      const config = storedConfig && !storedConfig.steer && storedConfig.revisionId && storedConfig.digest
         ? { revisionId: storedConfig.revisionId, digest: storedConfig.digest }
         : undefined;
       const out: Record<string, unknown> = {
@@ -1332,7 +1327,16 @@ export class AgentRuntime {
     try {
       await h.commit(async (tx) => {
         const live = await tx.doc(LiveDoc, conversationId as ConversationId);
-        const busy = live.run !== undefined;
+        if (live.run && mode === "reject") throw new ConversationBusy(conversationId as ConversationId);
+        const steer = live.run !== undefined && mode === "steer";
+        const inherited = steer
+          ? await runConfig(live.run?.inputs ?? [], (id) => tx.doc(SubmissionConfigDoc, String(id), {}))
+          : await tx.doc(SubmissionConfigDoc, String(submissionId), {});
+        const { revisionId, digest: configDigest } = inherited ?? {};
+        const ref = revisionId && configDigest ? { revisionId, digest: configDigest } : undefined;
+        const bytesBase64 = inherited?.bytesBase64 ?? (
+          !steer && ref ? await this.configBytes(ref.digest) : undefined
+        );
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
@@ -1340,7 +1344,12 @@ export class AgentRuntime {
         });
         // A busy steer merges into the active run, so it has no separate trackable submission;
         // busy followUp and every idle new run get their own submission visible to the caller.
-        createdSubmissionId = busy && mode === "steer" ? undefined : admitted;
+        createdSubmissionId = steer ? undefined : admitted;
+        await tx.doc(SubmissionConfigDoc, String(admitted), {
+          ...ref,
+          steer,
+          ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+        });
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.
         doc.receipts = {
