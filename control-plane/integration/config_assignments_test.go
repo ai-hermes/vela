@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,7 +110,12 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 	b, err := db.GetBinding(ctx, id)
 	check(err)
 	planner := worker.ConfigReconciler{Store: db, Logger: slog.Default(), Profiles: map[string]actor.Profile{"substrate": {SubstrateVersion: fork}},
-		BaseStale: func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error) { return true, nil }}
+		BaseStale: func(_ context.Context, b domain.Binding, _ store.ActorConfigAssignment) (bool, error) {
+			if b.ActorUID == "failing" {
+				return false, errors.New("base template unavailable")
+			}
+			return true, nil
+		}}
 	for _, tc := range []struct{ mode, version string }{{"", fork}, {"false", fork}, {"echo", fork}, {"verify", "v1.1.0"}, {"verify", fork}} {
 		check(db.ObserveBindingConfigGate(ctx, b, domain.BindingConfigGate{Mode: tc.mode, SubstrateVersion: tc.version, MeasuredAt: time.Now()}))
 		gate, err := db.GetBindingConfigGate(ctx, id)
@@ -122,18 +128,53 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 (tenant_id, config_digest, schema_version, content_key, layer_diff_id, status, unpacked_bytes, unpacked_diff_id)
 VALUES ('integration', $1, 1, 'key', 'layer', 'ready', 20, 'layer')`, rev.Digest)
 	check(err)
-	for _, want := range []string{"pending", "stale", "blocked"} {
-		check(planner.Reconcile(ctx))
-		row, err := db.EnsureActorConfigAssignment(ctx, key)
-		check(err)
-		if row.Status != store.AssignmentStatus(want) || !slices.Equal(row.DesiredDigests, []string{rev.Digest}) || !slices.Equal(row.MountedDigests, []string{"a", "b"}) {
-			t.Fatalf("want %s with planned digest and original mounts, got %+v", want, row)
+	insertDedicatedBinding(t, ctx, conn, agentID, "failing", "failing", "suspended")
+	_, err = conn.Exec(ctx, `WITH measured AS (
+    INSERT INTO vela.binding_config_gates SELECT id, 'verify', $1, clock_timestamp() FROM vela.actor_bindings WHERE actor_uid = 'failing'
+    RETURNING binding_id
+) INSERT INTO vela.actor_config_assignments (binding_id, actor_uid, base_uid) SELECT binding_id, 'failing', 'base' FROM measured`, fork)
+	check(err)
+	routes := &configTestResolver{}
+	runCtx, stop := context.WithCancel(ctx)
+	finished := make(chan error, 1)
+	go func() {
+		finished <- (&worker.Reconciler{Store: db, Resolver: routes, Config: &planner, Interval: time.Millisecond, Logger: slog.Default()}).Run(runCtx)
+	}()
+	defer func() {
+		stop()
+		check(<-finished)
+		if calls := routes.calls.Load(); calls != 0 {
+			t.Errorf("Actor access attempts = %d, want 0", calls)
 		}
-		if want == "pending" {
+	}()
+	expectedMounted := []string{"a", "b"}
+	for _, want := range []store.AssignmentStatus{store.AssignmentPending, store.AssignmentReady, store.AssignmentStale, store.AssignmentBlocked} {
+		eventually(t, 5*time.Second, func() bool {
+			row, err := db.EnsureActorConfigAssignment(ctx, key)
+			check(err)
+			return row.Status == want && slices.Equal(row.DesiredDigests, []string{rev.Digest}) && slices.Equal(row.MountedDigests, expectedMounted)
+		})
+		switch want {
+		case store.AssignmentPending:
+			eventually(t, 5*time.Second, func() bool {
+				var failed bool
+				check(conn.QueryRow(ctx, `SELECT attempts > 0 FROM vela.actor_config_assignments WHERE actor_uid = 'failing'`).Scan(&failed))
+				return failed
+			})
+			expectedMounted = []string{"a", rev.Digest}
+			_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET mounted_digests = $2 WHERE binding_id = $1`, id, expectedMounted)
+		case store.AssignmentReady:
 			_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET base_uid = 'base' WHERE binding_id = $1`, id)
-		} else if want == "stale" {
+		case store.AssignmentStale:
 			_, err = conn.Exec(ctx, `UPDATE vela.config_bundles SET unpacked_bytes = 80 * 1024 * 1024`)
 		}
 		check(err)
 	}
+}
+
+type configTestResolver struct{ calls atomic.Int32 }
+
+func (r *configTestResolver) Resolve(context.Context, domain.Request) (actor.Runtime, error) {
+	r.calls.Add(1)
+	return completedActor{}, nil
 }
