@@ -208,6 +208,7 @@ test('only features.approvals === "live+decisions" enables decision actions; liv
 
 test('pending cards stay rendered read-only unless decisions capability is enabled', () => {
   assert.equal(pendingInputCardMode('tool_approval', true), 'actions');
+  assert.equal(pendingInputCardMode('tool_recovery', true), 'actions');
   assert.equal(pendingInputCardMode('clarification', true), 'actions');
   assert.equal(pendingInputCardMode('subagent_call', true), 'read-only');
   assert.equal(pendingInputCardMode('event', true), 'read-only');
@@ -215,13 +216,14 @@ test('pending cards stay rendered read-only unless decisions capability is enabl
   assert.equal(pendingInputCardMode('future-kind', true), 'read-only');
 
   // `live` or missing/failed capabilities: every kind (including actionable ones) is read-only.
-  for (const kind of ['tool_approval', 'clarification', 'subagent_call', 'event', 'custom', 'future-kind']) {
+  for (const kind of ['tool_approval', 'tool_recovery', 'clarification', 'subagent_call', 'event', 'custom', 'future-kind']) {
     assert.equal(pendingInputCardMode(kind, false), 'read-only', `${kind} must be read-only`);
   }
 
   const approvalHint = pendingInputReadOnlyHint('tool_approval', false);
   assert.match(approvalHint, /live\+decisions/);
   assert.match(approvalHint, /只读/);
+  assert.match(pendingInputReadOnlyHint('tool_recovery', false), /live\+decisions/);
   assert.match(pendingInputReadOnlyHint('clarification', false), /只读/);
   assert.match(pendingInputReadOnlyHint('subagent_call', false), /子 Agent 调用/);
   assert.match(pendingInputReadOnlyHint('event', false), /事件等待/);
@@ -251,8 +253,9 @@ test('tool approval submit label reflects valid modified arguments', () => {
   assert.equal(invalid.parsed.ok, false);
 });
 
-test('pendingInputAvailableActions offers actions only for tool_approval and clarification', () => {
+test('pendingInputAvailableActions offers actions for tool_approval, tool_recovery and clarification', () => {
   assert.deepEqual(pendingInputAvailableActions('tool_approval'), ['approve', 'reject']);
+  assert.deepEqual(pendingInputAvailableActions('tool_recovery'), ['approve', 'reject']);
   assert.deepEqual(pendingInputAvailableActions('clarification'), ['message']);
   assert.deepEqual(pendingInputAvailableActions('subagent_call'), []);
   assert.deepEqual(pendingInputAvailableActions('event'), []);
@@ -261,6 +264,18 @@ test('pendingInputAvailableActions offers actions only for tool_approval and cla
   assert.deepEqual(pendingInputKindMeta('future-kind'), {
     label: 'future-kind',
     variant: 'outline',
+  });
+});
+
+test('tool recovery approves with saved arguments and rejects with a reason', () => {
+  const pending = makePending({ id: 'tr_call_1', kind: 'tool_recovery' });
+  assert.deepEqual(pendingInputKindMeta(pending.kind), { label: '工具恢复', variant: 'warning' });
+  assert.deepEqual(buildToolApproveAction(pending, '{"command":"edited"}'), {
+    ok: true,
+    action: { input: pending, target: 'tr_call_1', kind: 'approve', payload: {} },
+  });
+  assert.deepEqual(buildToolRejectAction(pending, '  result unknown  '), {
+    input: pending, target: 'tr_call_1', kind: 'reject', payload: { reason: 'result unknown' },
   });
 });
 

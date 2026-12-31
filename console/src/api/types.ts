@@ -147,6 +147,7 @@ export interface ArtifactDownloadIntentResponse {
 /** Known pendingInputs kinds; unknown values from newer runtimes degrade to read-only. */
 export type PendingInputKind =
   | 'tool_approval'
+  | 'tool_recovery'
   | 'clarification'
   | 'subagent_call'
   | 'event'

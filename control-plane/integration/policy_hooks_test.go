@@ -499,6 +499,55 @@ func TestPolicyHookAdminCRUDValidationSecretRedactionRotationAndEgress(t *testin
 	}
 }
 
+func TestToolRecoveryRejectsApproveArgumentsBeforeDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		withHook  bool
+		arguments map[string]any
+	}{
+		{name: "without hook", arguments: map[string]any{}},
+		{name: "with hook", withHook: true, arguments: map[string]any{"path": "override.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, conn := setupNotifyTest(t)
+			stub := newPolicyHookStub(t)
+			stub.configure(http.StatusOK, "allow", "", "", 0)
+			runtime := &inputTestRuntime{}
+			runtime.setInputErr(actor.ErrInputUnavailable)
+			server := newPolicyInputTestServer(t, db, runtime, nil, stub.server.Client(), testPolicyKeyRing(t, 1, 0, 1), nil)
+
+			if tc.withHook {
+				status, raw := createPolicyHookHTTP(t, server.URL, map[string]any{
+					"url": stub.server.URL, "timeoutMs": 1000, "secret": "recovery-test-hook",
+				})
+				if status != http.StatusCreated {
+					t.Fatalf("create hook status=%d raw=%s", status, raw)
+				}
+			}
+			request, waitID := createWaitRequest(t, ctx, db, conn, "recovery-override", 466,
+				"tr_call", "tool_recovery", `{"id":"tr_call","kind":"tool_recovery"}`)
+			status, raw := doInputHTTP(t, server.URL, request.ID, testAPIToken, map[string]any{
+				"idempotencyKey": "override", "target": "tr_call", "kind": "approve",
+				"payload": map[string]any{"arguments": tc.arguments},
+			}, nil)
+			if status != http.StatusBadRequest || !strings.Contains(string(raw), "tool_recovery approval does not accept arguments") {
+				t.Fatalf("recovery approval status=%d raw=%s", status, raw)
+			}
+			if state, _, _ := waitDBState(t, ctx, conn, waitID); state != "open" {
+				t.Fatalf("recovery wait state=%s, want open", state)
+			}
+			var receipts int
+			if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_input_receipts WHERE request_uuid=$1`, request.ID).
+				Scan(&receipts); err != nil || receipts != 0 {
+				t.Fatalf("input receipts=%d err=%v, want 0", receipts, err)
+			}
+			if hooks, inputs := stub.callCount(), len(runtime.calls()); hooks != 0 || inputs != 0 {
+				t.Fatalf("rejected recovery approval reached hook or runtime: hooks=%d inputs=%d", hooks, inputs)
+			}
+		})
+	}
+}
+
 func TestPolicyInputAllowDenyFailurePermissionDeltaAndReplay(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	stub := newPolicyHookStub(t)

@@ -112,7 +112,8 @@ function PendingMetadata({
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <div className="break-words">
-            上次投递被拒绝：{rejection}。该待处理项仍未解决，可重试或修改后提交。
+            上次投递被拒绝：{rejection}。该待处理项仍未解决，
+            {input.kind === 'tool_recovery' ? '可重新提交决策。' : '可重试或修改后提交。'}
           </div>
         </div>
       )}
@@ -120,7 +121,7 @@ function PendingMetadata({
   );
 }
 
-function ToolApprovalCard({
+function ToolDecisionCard({
   input,
   busy,
   submitting,
@@ -133,12 +134,13 @@ function ToolApprovalCard({
   now?: number;
   onAction: (action: PendingInputAction) => void | Promise<void>;
 }) {
+  const recovery = input.kind === 'tool_recovery';
   const editorId = useId();
   const reasonId = useId();
-  const [editorText, setEditorText] = useState(() => argumentsEditorText(input.arguments));
+  const [editorText, setEditorText] = useState(() => recovery ? '' : argumentsEditorText(input.arguments));
   const [editorError, setEditorError] = useState('');
   const [reason, setReason] = useState('');
-  const editorState = toolApprovalEditorState(editorText, input.arguments);
+  const editorState = recovery ? null : toolApprovalEditorState(editorText, input.arguments);
 
   const approve = () => {
     if (busy) return;
@@ -159,12 +161,17 @@ function ToolApprovalCard({
 
   return (
     <section
-      aria-label={`待审批：${input.name || input.id}`}
+      aria-label={`${recovery ? '待恢复' : '待审批'}：${input.name || input.id}`}
       className="space-y-3 rounded-md border border-amber-200 bg-amber-50/40 p-3"
     >
       <PendingCardHeader input={input} />
       <PendingMetadata input={input} now={now} />
       <ArgumentsBlock value={input.arguments} />
+      {recovery && (
+        <p className="text-sm text-amber-900">
+          工具中断前可能已产生副作用。批准后将使用已保存的参数重试一次，可能重复产生副作用。
+        </p>
+      )}
 
       <div className="space-y-1.5">
         <Label htmlFor={reasonId} className="text-xs">
@@ -179,43 +186,45 @@ function ToolApprovalCard({
         />
       </div>
 
-      <div className="space-y-1.5">
-        <Label htmlFor={editorId} className="text-xs">
-          修改参数后批准（可选，JSON 对象）
-        </Label>
-        <Textarea
-          id={editorId}
-          value={editorText}
-          onChange={(event) => {
-            setEditorText(event.target.value);
-            if (editorError) setEditorError('');
-          }}
-          className="font-mono text-xs"
-          aria-invalid={editorError ? true : undefined}
-          aria-describedby={editorError ? `${editorId}-error` : undefined}
-          disabled={busy}
-        />
-        {editorError && (
-          <div id={`${editorId}-error`} role="alert" className="text-xs text-red-700">
-            {editorError}
-          </div>
-        )}
-        {!editorError && editorState.modifiedHint && (
-          <div role="status" className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            {editorState.modifiedHint}
-          </div>
-        )}
-      </div>
+      {editorState && (
+        <div className="space-y-1.5">
+          <Label htmlFor={editorId} className="text-xs">
+            修改参数后批准（可选，JSON 对象）
+          </Label>
+          <Textarea
+            id={editorId}
+            value={editorText}
+            onChange={(event) => {
+              setEditorText(event.target.value);
+              if (editorError) setEditorError('');
+            }}
+            className="font-mono text-xs"
+            aria-invalid={editorError ? true : undefined}
+            aria-describedby={editorError ? `${editorId}-error` : undefined}
+            disabled={busy}
+          />
+          {editorError && (
+            <div id={`${editorId}-error`} role="alert" className="text-xs text-red-700">
+              {editorError}
+            </div>
+          )}
+          {!editorError && editorState.modifiedHint && (
+            <div role="status" className="flex items-center gap-1.5 text-xs font-medium text-amber-800">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {editorState.modifiedHint}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" onClick={approve} disabled={busy}>
           <Check className="h-3.5 w-3.5" />
-          {submitting ? '正在批准…' : editorState.approveLabel}
+          {submitting ? '正在批准…' : editorState?.approveLabel ?? '批准重试'}
         </Button>
         <Button type="button" size="sm" variant="destructive" onClick={reject} disabled={busy}>
           <X className="h-3.5 w-3.5" />
-          {submitting ? '正在提交…' : '拒绝'}
+          {submitting ? '正在提交…' : recovery ? '拒绝重试' : '拒绝'}
         </Button>
       </div>
     </section>
@@ -336,7 +345,7 @@ function ReadOnlyPendingCard({
 /**
  * Render pending-input cards whenever pendingInputs exists. Decision controls
  * require `features.approvals === "live+decisions"`; everything else renders
- * read-only (fail-closed) including tool_approval and clarification cards.
+ * read-only (fail-closed).
  */
 export function PendingInputsPanel({
   pendingInputs,
@@ -367,7 +376,7 @@ export function PendingInputsPanel({
       </div>
       {hasActionableInputs && !decisionsEnabled && (
         <div className="rounded-md border border-dashed bg-muted/20 p-2.5 text-xs text-muted-foreground">
-          未检测到控制台决策能力（需要 features.approvals = "live+decisions"），审批/澄清卡片仅只读展示。
+          未检测到控制台决策能力（需要 features.approvals = "live+decisions"），待处理卡片仅供查看。
         </div>
       )}
       {actionError && (
@@ -392,9 +401,9 @@ export function PendingInputsPanel({
         {pendingInputs.map((input) => {
           const submitting = submittingId === input.id;
           if (pendingInputCardMode(input.kind, decisionsEnabled) === 'actions') {
-            if (input.kind === 'tool_approval') {
+            if (input.kind === 'tool_approval' || input.kind === 'tool_recovery') {
               return (
-                <ToolApprovalCard
+                <ToolDecisionCard
                   key={input.id}
                   input={input}
                   busy={busy}

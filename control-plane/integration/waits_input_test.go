@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1442,6 +1443,96 @@ func TestInputRejectedKeyReceiptSurvivesLaterSuccessfulKey(t *testing.T) {
 	if status != http.StatusAccepted || responseK2.InputID != waitID || !responseK2.Accepted ||
 		len(runtime.calls()) != callsBefore {
 		t.Fatalf("k2 replay status=%d response=%+v calls=%d", status, responseK2, len(runtime.calls()))
+	}
+}
+
+func TestToolRecoveryWaitDecisionsAndExpiry(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	runtime := &inputTestRuntime{}
+	server := newInputTestServer(t, db, runtime, nil)
+	const submissionID = 464
+	const kind = "tool_recovery"
+	request := createAdmittedRequest(t, ctx, db, conn, "input-tool-recovery", submissionID)
+	openRecovery := func(target string, deadline time.Time) uuid.UUID {
+		display := fmt.Sprintf(`{"id":%q,"kind":%q,"arguments":{"path":"saved.txt"}}`, target, kind)
+		return insertSubmissionWait(t, ctx, conn, request, target, kind, display, deadline)
+	}
+	deadline := time.Now().Add(time.Hour)
+	approved := openRecovery("tr_approve", deadline)
+	rejected := openRecovery("tr_reject", deadline)
+	expired := openRecovery("tr_expire", time.Now().Add(-time.Minute))
+	post := func(target, decision, payload string) (int, []byte) {
+		return doInputHTTP(t, server.URL, request.ID, testAPIToken, fmt.Sprintf(
+			`{"idempotencyKey":%q,"target":%q,"kind":%q,"payload":%s}`, decision+target, target, decision, payload), nil)
+	}
+	if status, raw := post("tr_reject", "message", `{"text":"unknown outcome"}`); status != http.StatusBadRequest || len(runtime.calls()) != 0 {
+		t.Fatalf("kind mismatch status=%d response=%s calls=%v", status, raw, runtime.calls())
+	}
+	for _, decision := range []struct {
+		target  string
+		kind    string
+		payload string
+		waitID  uuid.UUID
+	}{
+		{target: "tr_approve", kind: "approve", payload: `{}`, waitID: approved},
+		{target: "tr_reject", kind: "reject", payload: `{"reason":"unknown outcome"}`, waitID: rejected},
+	} {
+		status, raw := post(decision.target, decision.kind, decision.payload)
+		if status != http.StatusAccepted {
+			t.Fatalf("%s status=%d response=%s", decision.kind, status, raw)
+		}
+		if response := decodeInputResponse(t, raw); !response.Accepted || response.InputID != decision.waitID {
+			t.Fatalf("%s response=%+v", decision.kind, response)
+		}
+	}
+	if state, _, _ := waitDBState(t, ctx, conn, expired); state != "open" {
+		t.Fatalf("sibling recovery wait state=%s, want open", state)
+	}
+	if items, err := db.ExpireDueWaits(ctx, 10); err != nil || len(items) != 1 || items[0].ID != expired {
+		t.Fatalf("expired items=%+v err=%v", items, err)
+	}
+	deliverer := worker.WaitDeliverer{Store: db, Handlers: worker.ResolutionHandlers{
+		"submission_input": worker.SubmissionInputHandler{Store: db, Resolver: fixedResolver{runtime}},
+	}}
+	if err := deliverer.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	calls := runtime.calls()
+	if len(calls) != 3 {
+		t.Fatalf("runtime inputs = %+v", calls)
+	}
+	for i, want := range []struct {
+		target  string
+		kind    string
+		payload map[string]string
+	}{
+		{target: "tr_approve", kind: "approve"},
+		{target: "tr_reject", kind: "reject", payload: map[string]string{"reason": "unknown outcome"}},
+		{target: "tr_expire", kind: "error", payload: map[string]string{"code": "expired", "message": "wait deadline expired"}},
+	} {
+		call := calls[i]
+		var payload map[string]string
+		if err := json.Unmarshal(call.Payload, &payload); err != nil || payload == nil {
+			t.Fatalf("runtime input %q payload=%s err=%v, want JSON object", call.Target, call.Payload, err)
+		}
+		if call.Target != want.target || call.Kind != want.kind || !maps.Equal(payload, want.payload) {
+			t.Fatalf("runtime input %d target=%s kind=%s payload=%v, want %+v", i, call.Target, call.Kind, payload, want)
+		}
+	}
+	if current, err := db.GetRequestByID(ctx, request.ID); err != nil || current.Status != "admitted" {
+		t.Fatalf("request after decisions status=%s err=%v, want admitted", current.Status, err)
+	}
+	// A fresh runtime snapshot without the pendings confirms that the decisions were applied.
+	if observed, err := db.ObserveRequest(ctx, domain.RequestObservation{
+		RequestID: request.ID, SubmissionID: submissionID, IssuedAt: dbClock(t, ctx, conn), RuntimeState: "running",
+	}); err != nil || !observed.Applied {
+		t.Fatalf("observe resumed runtime = %+v err=%v", observed, err)
+	}
+	for _, id := range []uuid.UUID{approved, rejected, expired} {
+		row, _, _, _ := waitColumnsForTest(t, ctx, conn, id)
+		if row.State != "accepted" || !row.ClearedAt.Valid || len(row.Resolution) != 0 || displayHasArguments(row.Display) {
+			t.Fatalf("recovery wait after runtime resumed = %+v", row)
+		}
 	}
 }
 

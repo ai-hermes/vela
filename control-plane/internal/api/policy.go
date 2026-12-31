@@ -579,15 +579,6 @@ func (a API) respondPolicyPending(c *gin.Context, request domain.Request, pendin
 	writeInputResponse(c, response)
 }
 
-func payloadOverridesArguments(payload json.RawMessage) bool {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &object); err != nil {
-		return false
-	}
-	_, present := object["arguments"]
-	return present
-}
-
 func pendingTargetInfo(wait *domain.RequestWait) *policy.PendingTargetInfo {
 	if wait == nil {
 		return nil
@@ -627,9 +618,8 @@ func (a API) validatePolicyInputTarget(ctx context.Context, store policyInputSto
 		if wait.State != "open" {
 			return nil, domain.ErrInputAlreadyResolved
 		}
-		if !domain.InputKindMatchesWait(wait.Kind, parsed.Kind) {
-			return nil, fmt.Errorf("%w: input kind %s does not match pending kind %s",
-				domain.ErrInputKindMismatch, parsed.Kind, wait.Kind)
+		if err := domain.ValidateWaitInput(wait.Kind, parsed.Kind, parsed.Payload); err != nil {
+			return nil, err
 		}
 		return &wait, nil
 	}
@@ -714,7 +704,7 @@ func (a API) inputPolicyGate(c *gin.Context, store inputStore, request domain.Re
 		return true
 	}
 	delta := policy.BuildPermissionDelta(parsed.Kind, parsed.Target, parsed.HasTarget,
-		payloadOverridesArguments(parsed.Payload), pendingTargetInfo(targetWait))
+		domain.InputPayloadOverridesArguments(parsed.Payload), pendingTargetInfo(targetWait))
 	actionID := uuid.NewString()
 	result := a.evaluateInputPolicy(ctx, hook, request, parsed, resolvedBy, actionID, delta)
 	switch result.Outcome {

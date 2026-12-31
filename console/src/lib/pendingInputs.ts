@@ -25,6 +25,7 @@ export interface PendingInputKindMeta {
 
 const KIND_META: Record<string, PendingInputKindMeta> = {
   tool_approval: { label: '工具审批', variant: 'warning' },
+  tool_recovery: { label: '工具恢复', variant: 'warning' },
   clarification: { label: '需要澄清', variant: 'secondary' },
   subagent_call: { label: '子 Agent 调用', variant: 'outline' },
   event: { label: '等待事件', variant: 'outline' },
@@ -41,6 +42,7 @@ export function pendingInputKindMeta(kind: PendingInputKind | string | undefined
 export function pendingInputAvailableActions(kind: PendingInputKind | string | undefined): RequestInputKind[] {
   switch (kind) {
     case 'tool_approval':
+    case 'tool_recovery':
       return ['approve', 'reject'];
     case 'clarification':
       return ['message'];
@@ -72,10 +74,8 @@ export function pendingInputReadOnlyHint(
   kind: PendingInputKind | string | undefined,
   decisionsEnabled: boolean,
 ): string {
-  if (kind === 'tool_approval' || kind === 'clarification') {
-    if (!decisionsEnabled) {
-      return '当前运行时未开启控制台决策操作（需要 features.approvals = "live+decisions"），该待处理项仅作只读展示。';
-    }
+  if (!decisionsEnabled && isActionablePendingKind(kind)) {
+    return '当前运行时未开启控制台决策操作（需要 features.approvals = "live+decisions"），该待处理项仅作只读展示。';
   }
   switch (kind) {
     case 'subagent_call':
@@ -231,6 +231,9 @@ export type ActionBuildResult =
   | { ok: false; error: string };
 
 export function buildToolApproveAction(input: PendingInput, editorText: string): ActionBuildResult {
+  if (input.kind === 'tool_recovery') {
+    return { ok: true, action: { input, target: input.id, kind: 'approve', payload: {} } };
+  }
   const parsed = parseToolArgumentsEditor(editorText, input.arguments);
   if (!parsed.ok) return parsed;
   const payload = parsed.changed && parsed.arguments ? { arguments: parsed.arguments } : {};
