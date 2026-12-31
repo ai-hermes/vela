@@ -57,12 +57,18 @@ func main() {
 	var resolver *actor.Resolver
 	var profiles map[string]actor.Profile
 	var routerTLS *actor.RouterTLS
+	credentialEnvMetrics := actor.NewCredentialEnvMetrics()
+	metrics.Default().Registry.MustRegister(credentialEnvMetrics)
 	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "dispatcher" || cfg.Mode == "reconciler" || cfg.BootstrapFile != "" {
 		profiles, err = actor.LoadProfiles(cfg.ProfilesFile)
 		if err != nil {
 			logger.Error("load actor profiles", "error", err)
 			os.Exit(1)
 		}
+		var exemptions actor.CredentialEnvExemptions
+		inventory := exemptions.Inventory(profiles, time.Now())
+		inventory.Log(ctx, logger)
+		credentialEnvMetrics.Observe(inventory)
 		routerTLS, err = actor.LoadRouterTLS(cfg.ActorClientCert, cfg.ActorServerCA)
 		if err != nil {
 			logger.Error("load router TLS material", "error", err)
