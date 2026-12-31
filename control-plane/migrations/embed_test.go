@@ -36,7 +36,8 @@ func TestMigrationFileListMatchesEmbeddedSQL(t *testing.T) {
 			t.Fatalf("FileNames[%d] %q is not embedded: %v", i, name, err)
 		}
 	}
-	if Version != 43 || FileNames[len(FileNames)-1] != "043_config_bundles.sql" {
-		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[len(FileNames)-1])
+	if Version != 44 || FileNames[len(FileNames)-2] != "043_config_bundles.sql" ||
+		FileNames[len(FileNames)-1] != "044_actor_config_assignments.sql" {
+		t.Fatalf("unexpected migration version/list tail: %d %q", Version, FileNames[len(FileNames)-2:])
 	}
 }
