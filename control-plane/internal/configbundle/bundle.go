@@ -38,7 +38,11 @@ type Bundle struct {
 	Manifest   []byte
 	DiffID     string
 	ContentKey string
+	tenantPath string
 }
+
+// TenantPath returns the registry path component derived during the build.
+func (b Bundle) TenantPath() string { return b.tenantPath }
 
 type manifest struct {
 	SchemaVersion int             `json:"schemaVersion"`
@@ -61,7 +65,9 @@ type revisionKey struct {
 // Builder validates skill content across successful builds using the same
 // instance. Its zero value is ready to use and concurrent builds are safe.
 type Builder struct {
-	diffIDs sync.Map // revisionKey -> immutable diffID
+	// SkipLocalConflictCheck delegates conflict detection to the persistent bundle store.
+	SkipLocalConflictCheck bool
+	diffIDs                sync.Map // revisionKey -> immutable diffID
 }
 
 // Build takes saved JCS bytes and the result of a successful Materialize call
@@ -88,12 +94,13 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 	}
 
 	root := "revisions/sha256-" + strings.TrimPrefix(configDigest, "sha256:")
+	// TODO(#176): replace the unsalted tenant marker with a tenant envelope that resists enumeration.
 	tenantHash := digest(tenantID)
 	configEntry := fileEntry(root+"/config.json", canonical)
 	configEntry.header.PAXRecords = map[string]string{tenantPAXKey: tenantHash}
 	entries := []archiveEntry{dirEntry("revisions"), dirEntry(root), configEntry, fileEntry(root+"/manifest.json", manifestJSON)}
-	used := int64(len(canonical) + len(manifestJSON) + len(tenantPAXKey) + len(tenantHash))
-	skillBudget := min(int64(maxSkillBytes), maxRevisionBytes-used)
+	nonSkillBytes := int64(len(canonical) + len(manifestJSON) + len(tenantPAXKey) + len(tenantHash))
+	skillBudget := int64(maxSkillBytes)
 	if len(m.Skills) > 0 {
 		entries = append(entries, dirEntry(root+"/skills"))
 	}
@@ -104,6 +111,9 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 		if err != nil {
 			return Bundle{}, err
 		}
+	}
+	if err := checkRevisionSize(nonSkillBytes + (maxSkillBytes - skillBudget)); err != nil {
+		return Bundle{}, err
 	}
 	slices.Sort(digests)
 	keyJSON, err := json.Marshal([]any{tenantID, configDigest, digests, schemaVersion})
@@ -119,11 +129,20 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 	if err := ctx.Err(); err != nil {
 		return Bundle{}, err
 	}
-	key := revisionKey{tenantID: tenantID, configDigest: configDigest}
-	if previous, loaded := b.diffIDs.LoadOrStore(key, diffID); loaded && previous != diffID {
-		return Bundle{}, fmt.Errorf("%w: different skill content for config digest", domain.ErrConfigConflict)
+	if !b.SkipLocalConflictCheck {
+		key := revisionKey{tenantID: tenantID, configDigest: configDigest}
+		if previous, loaded := b.diffIDs.LoadOrStore(key, diffID); loaded && previous != diffID {
+			return Bundle{}, fmt.Errorf("%w: different skill content for config digest", domain.ErrConfigConflict)
+		}
 	}
-	return Bundle{Layer: layer, Manifest: manifestJSON, DiffID: diffID, ContentKey: digest(keyJSON)}, nil
+	return Bundle{Layer: layer, Manifest: manifestJSON, DiffID: diffID, ContentKey: digest(keyJSON), tenantPath: skills.TenantPathComponent(tenantID)}, nil
+}
+
+func checkRevisionSize(extractedBytes int64) error {
+	if extractedBytes > maxRevisionBytes {
+		return fmt.Errorf("%w: revision exceeds extracted size limit", domain.ErrSkillSizeLimit)
+	}
+	return nil
 }
 
 func digest[T string | []byte](data T) string {
@@ -204,7 +223,7 @@ func collectSkill(ctx context.Context, source, target string, entries *[]archive
 			return fmt.Errorf("%w: could not inspect materialized file", domain.ErrSkillInvalidArtifact)
 		}
 		if info.Size() < 0 || info.Size() > *budget {
-			return fmt.Errorf("%w: revision layer exceeds extracted size limit", domain.ErrSkillSizeLimit)
+			return fmt.Errorf("%w: skills exceed extracted size limit", domain.ErrSkillSizeLimit)
 		}
 		*budget -= info.Size()
 		item := fileEntry(name, nil)

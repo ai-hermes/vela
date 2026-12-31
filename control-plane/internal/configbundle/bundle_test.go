@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +80,64 @@ func TestInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestSkillOrderDoesNotChangeBundle(t *testing.T) {
+	otherDigest := digest("other")
+	otherImage := "registry.example/ns/other@" + otherDigest
+	config := fmt.Sprintf(`{"skills":[{"image":%q,"name":"demo"},{"image":%q,"name":"other"}]}`, demoImage, otherImage)
+	materialized := demoSkill(t.TempDir())
+	materialized.Skills = append(materialized.Skills, domain.MaterializedSkill{
+		Name: "other", Image: otherImage, Digest: otherDigest, Path: t.TempDir(),
+	})
+	var b Builder
+	build := func() Bundle {
+		t.Helper()
+		bundle, err := b.Build(context.Background(), "tenant", []byte(config), digest(config), materialized)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bundle
+	}
+	first := build()
+	slices.Reverse(materialized.Skills)
+	second := build()
+	want := digest(fmt.Sprintf(`["tenant",%q,[%q,%q],1]`, digest(config), demoDigest, otherDigest))
+	if first.ContentKey != want || second.ContentKey != want || !bytes.Equal(first.Layer, second.Layer) {
+		t.Fatal("skill input order changed the sorted content key or layer bytes")
+	}
+}
+
+func TestExtractedSizeLimits(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "skill")
+	writeFile(t, file, "")
+	for _, test := range []struct {
+		name             string
+		bytes, remaining int64
+		want             error
+	}{
+		{"at skill limit", maxSkillBytes, 0, nil},
+		{"over skill limit", maxSkillBytes + 1, maxSkillBytes, domain.ErrSkillSizeLimit},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := os.Truncate(file, test.bytes); err != nil {
+				t.Fatal(err)
+			}
+			var entries []archiveEntry
+			skillBudget := int64(maxSkillBytes)
+			err := collectSkill(context.Background(), root, "skills/demo", &entries, &skillBudget)
+			if !errors.Is(err, test.want) || skillBudget != test.remaining {
+				t.Fatalf("remaining budget %d, error %v, want %d and %v", skillBudget, err, test.remaining, test.want)
+			}
+		})
+	}
+	if err := checkRevisionSize(maxRevisionBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRevisionSize(maxRevisionBytes + 1); !errors.Is(err, domain.ErrSkillSizeLimit) {
+		t.Fatalf("expected revision size limit error, got %v", err)
+	}
+}
+
 func TestInvalidSkill(t *testing.T) {
 	root, oversized := t.TempDir(), t.TempDir()
 	if err := os.Symlink(t.TempDir(), filepath.Join(root, "link")); err != nil {
@@ -133,6 +192,10 @@ func TestConflictingSkillContent(t *testing.T) {
 	}
 	if err := build("tenant-b"); err != nil {
 		t.Fatal(err)
+	}
+	b.SkipLocalConflictCheck = true
+	if err := build("tenant-a"); err != nil {
+		t.Fatalf("builder with persistent conflict detection: %v", err)
 	}
 }
 
