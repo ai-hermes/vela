@@ -834,6 +834,15 @@ timeout returns its tool error in that slot. `MemoryStateStore` reports `durable
 Directory fsync is best effort, so the guarantee covers process crashes. This adapter has
 no MCP transport.
 
+**Process-crash evidence.** The Python tests start separate processes with the same
+file store and send `SIGKILL` at tool entry after recording each body invocation in a
+separate file. They cover an approved `tool_approval` followed by manual recovery, a
+second crash during the recovery attempt, and the five-attempt automatic cutoff. They
+also check that the tool response reaches the original provider result slot, including
+when its provider call ID had already been used by a previous invocation. The
+`retryable` tests inject a fixture policy and verify key reuse, missing-key fallback,
+and fallback when the current tool no longer declares verified key delivery.
+
 ### Follow-up PR plan and validation
 
 After the design is approved, land the additive v2 §4.1 `tool_recovery` one-row entry, the
