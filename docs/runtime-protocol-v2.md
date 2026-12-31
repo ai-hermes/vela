@@ -652,6 +652,118 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   并返回这份规范化字节，任何一方可对返回的配置原样复算 digest（决策 O）。
 - `features.configRevision`：`false` | `"echo"`（仅记录回显）| `"verify"`（校验 digest）。
 
+#### 7.3.1 Actor 配置挂载（#176）
+
+为通过物化门控的 `verify` binding 派发带 `config` 的新请求时，控制面必须先将其 OCI bundle
+以只读方式挂载到 `VELA_CONFIG_DIR`，并确认请求所需 digest 已挂载。该环境变量由部署设置，
+未设置或为空时使用 `/run/vela/config`。同一挂载可以包含多个 revision。每个 revision 层包含
+一份 `config.json`、`manifest.json` 和可选的 skill 内容。门控与切换见
+[Actor Delivery §3.4](actor-delivery.md#34-4-dedicatedshared-休眠唤醒active-switch-与-substrate-版本门槛)。
+
+```text
+${VELA_CONFIG_DIR:-/run/vela/config}/
+  revisions/
+    sha256-<64hex>/
+      config.json
+      manifest.json
+      skills/<skill-name>/...
+  pricing/<version>/sha256-<64hex>/table.json   # 为 #209 平台价格层预留
+```
+
+- `config.json` 必须是控制面保存的原始 JCS UTF-8 字节，无 BOM 和末尾换行。配置 schema 与
+  规范化规则见 [AgentConfigRevision §2](agent-config-revisions.md#2-配置-schema-与-rfc-8785-规范化)。
+- `manifest.json` 是 UTF-8 JSON 对象。v1 必填字段为整数 `schemaVersion:1`、字符串
+  `configDigest` 和数组 `skills`。`configDigest` 必须与目录名及 `config.json` 的实际 digest
+  一致。无 skill 时 `skills` 为 `[]`。每项必填字符串 `name`、`image`、`digest`、`path`。
+  `name` 为已解析且在 revision 内唯一的 DNS-1123 label，`image` 为已固定 digest 的 OCI 引用，
+  `digest` 为该引用的 `sha256:<64hex>` 后缀，`path` 必须为相对该 revision 根目录的
+  `skills/<name>`。每项对应物化的 skill。manifest 不携带 `revisionId`、租户或 Agent 身份。
+- 每个 revision 使用独立、不可变的 OCI layer。控制面只能在同一租户内按
+  `(tenant_id, configDigest, sorted skill digests, schemaVersion)` 复用。每层须有租户限定
+  envelope，registry path、模板及缓存元数据按租户隔离。同一 `configDigest` 若解析到不同
+  skill 内容须拒绝物化。bundle 不得包含凭据、环境变量内的凭据值、本地缓存路径或 egress
+  规则。`config.json` 中的非密钥 `credentialRef` 原样保留。构建与激活见
+  [Actor Delivery §3.2](actor-delivery.md#32-2-configmapvolumesubstrate-模板文件与-bundle-内容)。
+- `pricing/` 为 D5 的独立平台价格层预留。该层与 `revisions/` 并列参与 binding composite，
+  可改变 `bundleDigest`，不进入 `config.json`、revision manifest 或 `config.digest` 的计算。
+  价格表的 schema、引用与校验见 [D5 规格](run-budget.md#32-单价快照与缺价d5)。
+
+`config.json` 示例向量。下面两行是完整文件字节，各自独立，无末尾换行。以 UTF-8 执行
+`printf '%s' '<配置行>' | shasum -a 256`，将输出的十六进制摘要加 `sha256:` 前缀。
+
+```json
+{}
+```
+
+对应 `manifest.json`：
+
+```json
+{
+  "schemaVersion": 1,
+  "configDigest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "skills": []
+}
+```
+
+```json
+{"prompt":"你好","skills":[{"image":"registry.example/ns/skill@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"demo"}]}
+```
+
+对应 `manifest.json`（skill 镜像引用仅作示例）：
+
+```json
+{
+  "schemaVersion": 1,
+  "configDigest": "sha256:38c4b5485e6c13db1a1bc9a91d4fc814bdd002a47f59685ff028d8d991575d03",
+  "skills": [
+    {
+      "name": "demo",
+      "image": "registry.example/ns/skill@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "path": "skills/demo"
+    }
+  ]
+}
+```
+
+#### 7.3.2 新准入、回显与恢复
+
+- 两种模式均须先按 `requestId` 查重。命中直接返回既有 submission，不读取挂载、不比较或
+  覆盖 `config`，也不因传入的 `config` 返回 `409`。并发重复提交仍以首次受理结果为准。
+- `echo` 只持久化并回显引用，跳过挂载读取及 digest 比较。控制面可发送引用供 `echo` 回显，
+  这条路径无需物化配置。`configRevision` 缺省或为 `false`、或 Agent 无 active revision 时，
+  控制面省略 `config`。新 admission 未附 `config` 时沿用无配置引用行为，旧记录恢复时同样
+  保留引用缺省。
+- `verify` 的新 admission 在插入 submission 前必须校验 `config.digest` 符合
+  `^sha256:[0-9a-f]{64}$`，格式校验先于任何配置文件访问。只从已验证的十六进制部分构造
+  `revisions/sha256-<64hex>/config.json`，不得直接拼接 wire 字符串，也不得用 `revisionId`
+  寻址。`revisionId` 用于审计与回显。
+- **H2（Q1）**。`verify` 必须读取请求引用的已挂载 `config.json`，对精确文件字节计算
+  SHA-256，不重新序列化。目录或文件缺失、不可读、配置损坏或哈希不一致时返回
+  `409 {"error":"config mismatch"}`，不创建 submission。配置校验失败不得使 `/readyz`
+  失败。不同 `revisionId` 可引用同一份字节。控制面负责将固定 `{revisionId,digest}` 与租户
+  请求准入作为同一逻辑步骤，并与 active revision 切换串行化。派发及重试使用该 pin。
+- `verify` 通过后，runtime 必须使用同一份已校验的配置字节，并将 `config` 引用与 submission
+  一起持久化。重启、冷启动和正常 wake 继续使用原引用。§4.7 的 `prepare-sleep`、wake 后的
+  `pendingInputs` 和 `wake` → `readyz` → `/input` 规则继续适用。
+- **Q8 待维护者确认。** 建议 `verify` 对格式错误的 digest 返回
+  `400 {"error":"invalid config"}`，`echo` 继续接受旧的任意非空 digest 字符串。
+  合法 digest 的物化错误适用上述 `409`。
+
+#### 7.3.3 输入创建的 submission
+
+§6 的 `/input` 若创建独立 submission 并返回 `createdSubmissionId`，runtime 必须在受理时
+持久化该子 submission 对被寻址 submission 的 `config` 继承，包括引用缺省。有引用时，
+`verify` 子 run 用所继承引用对应的已物化配置，`echo` 子 run 记录并回显该引用。已有 run
+上的 `steer` 或 targeted input 保留原配置。`/input` 不携带配置覆盖字段。
+
+§4.2 和 §6 的收据规则照常适用。`submissionId` 回显被寻址的 submission，同 key、同归一化
+payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省），不再次执行继承或
+访问挂载。同 key 换 payload、已解决 target 换 key 和在终态投递新 message 的既有 `409`
+继续适用。控制面通过同步和后台 input receipt 跟踪子引用。子 submission 未确认终态时
+必须保留其所需 revision，即使被寻址的 submission 已进入终态。回滚后的收据补偿边界见
+[部署契约](../control-plane/deploy/kubernetes/README.md#runtime-state-location-and-revert-176)。
+
 ### 7.4 单次 run 预算（#186 增量提案，待评审）
 
 本节为非规范性内容，§8 / §9 未变更。[设计文档](run-budget.md)记录 D1–D6

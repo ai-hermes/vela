@@ -370,6 +370,58 @@ Use the shape in `control-plane.yaml` as the template, but set
 `vela-runtime`. Never run `kubectl apply -f control-plane.yaml` wholesale on an
 initialized cluster (it would overwrite live routing data).
 
+### Runtime state location and Revert (#176)
+
+The #176 deployment contract adds `runtimeStateLocation` to the control-plane
+deployment or profile configuration for a binding. Set it according to the
+actual durable submission store. The field accepts `snapshot` (the default
+when omitted) or `external`. The recovery worker uses the binding's deployment
+configuration. Scope the declaration to the runtime deployment when a cluster
+runs runtimes with different storage. This field is control-plane configuration.
+
+| `runtimeStateLocation` | Storage used by the binding | Compensation after guarded Revert |
+| --- | --- | --- |
+| `external` | State outside the Actor snapshot. For `pi-durable`, use `external` when the resumed Actor reconnects to the same durable PostgreSQL store and harness identity. | Notify tenants with `workspace_rollback`. Check original requests, waits and child submissions with GET on the verified binding. Reconciliation sends no POST, declares no messages lost due to Revert, reopens no waits and sends no compensating cancels. Handle an independent `404` via the existing lost-submission checks. |
+| `snapshot` | State captured with the Actor, such as the shipped OpenAI Agents file store on the snapshotted volume. | Advance the Revert epoch once. Under the recovery fence, reconcile old references by GET before sending any POST. Apply the compensation below before reopening dispatch. |
+
+Automatic Revert requires platform support for UID/version guards, a confirmed
+`CRASHED` Actor whose original worker is gone, and a usable `COMPLETED` durable
+snapshot. Hold the recovery lease and fence through Revert, resume, identity and
+harness probe, and reconciliation. Audit the rollback with the snapshot
+identifier. Retry inconclusive checks under the fence. The Revert gate is
+independent of Q2's image-volume replacement gate. Normal sleep and wake
+continue to follow [v2 §4.7](../../../docs/runtime-protocol-v2.md#47-挂起态与休眠).
+
+For `snapshot` recovery, look up runtime references by binding, Revert epoch and
+submission ID. Check old references against the snapshot boundary before
+allowing any runtime POST. Use the recorded admission or delivery times and the clock
+skew window, checking all relevant records if that information is missing.
+Only proxy surviving references. If an ID was lost, return the old
+control-plane outcome even if the numeric ID is later reused.
+
+- If a targeted wait was rolled back, void the old wait. Create a fresh wait
+  and delivery key only if GET confirms the same pending target is unresolved.
+  Keep the original receipt and its replay result.
+- Treat an untargeted message accepted after the snapshot as lost. Preserve its
+  receipt, including `inputId` and `createdSubmissionId` or its absence. Never
+  repost its payload automatically or use POST to test whether it survived.
+  Notify the tenant so it can decide whether to send a new input.
+- Mark a confirmed missing child or admitted parent as `unknown_submission`
+  with reason `snapshot_rollback`. Keep the child's loss associated with the
+  original receipt. Preserve existing terminal outcomes, settlement, final
+  snapshots and imported artifacts. After all GET checks, cancel still-present
+  work already settled after the snapshot and redeliver recorded cancel intents
+  confirmed to remain applicable. External effects may already have occurred.
+
+Both state locations produce a workspace notice for requests that were
+nonterminal at Revert and requests settled after the capture boundary.
+For `snapshot`, affected requests also receive any applicable loss notices.
+Record notices idempotently. Expose `rollbackNotices[]` in request detail and
+the existing `request` SSE frame while the stream is open. Later notices on
+terminal requests are available in detail. Receipt replay keeps the original
+`202` and IDs. Complete recovery rules are in
+[Actor Delivery §3.4](../../../docs/actor-delivery.md#34-4-dedicatedshared-休眠唤醒active-switch-与-substrate-版本门槛).
+
 ## Dedicated actors prerequisites
 
 1. **Namespace label** — `vela-control-plane` must have
