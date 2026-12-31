@@ -14,11 +14,14 @@
  * - `crash-in-tool`: park and wake, then exit at the start of the approved tool with its key.
  */
 
+import childProcess from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
+import { FileSessionStore, FileWorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import { currentToolContext } from "../src/tool-context.js";
 
 function approvalTools(): string[] {
@@ -44,6 +47,45 @@ async function main(): Promise<void> {
   const stateRoot = process.env.VELA_STATE_DIR;
   if (!stateRoot) throw new Error("VELA_STATE_DIR is required");
   const mode = process.env.VELA_CRASH_MODE;
+
+  if (mode?.startsWith("recovery-")) {
+    const isRead = mode === "recovery-read-first" || mode === "recovery-read";
+    const isFirst = mode === "recovery-first" || mode === "recovery-before-body" || mode === "recovery-read-first";
+    const originalSpawn = childProcess.spawn;
+    Object.assign(childProcess, { spawn(...args: unknown[]) {
+      const invocation = currentToolContext();
+      if (invocation) writeFileSync(join(stateRoot, `${mode}.key.json`), JSON.stringify(invocation));
+      return Reflect.apply(originalSpawn, childProcess, args);
+    } });
+    syncBuiltinESMExports();
+    class CrashAfterBody extends FileSessionStore {
+      override async startToolExecution(...params: Parameters<FileSessionStore["startToolExecution"]>) {
+        const execution = await super.startToolExecution(...params);
+        if (mode === "recovery-before-body") process.exit(12);
+        return execution;
+      }
+      override async settleToolExecution() { process.exit(12); }
+    }
+    const adapter = createOpenAIHarnessAdapter({
+      workspaceRoot, stateRoot, api: "chat_completions", durablePending: true, approvalTools: [isRead ? "read" : "bash"],
+      env: { ...process.env, ...(mode === "recovery-second" ? { VELA_AGENT_ID: "changed-env-agent" } : {}) },
+      storage: {
+        workspaceStore: () => new FileWorkspaceStore(join(stateRoot, "openai-agents")),
+        sessionStore: (id) => new CrashAfterBody(workspaceRoot, stateRoot, id),
+      },
+    });
+    await adapter.open();
+    if (isFirst) await adapter.submit("h3", "start");
+    if (mode !== "recovery-read") {
+      await waitForPending(adapter, 1);
+      await adapter.input(1, {
+        idempotencyKey: mode, kind: "approve", target: isFirst ? "pi_h3" : "tr_h3",
+        payload: isFirst && !isRead ? { arguments: { command: "printf x >> count.txt" } } : {},
+      });
+    }
+    setInterval(() => undefined, 1000);
+    return;
+  }
 
   if (mode === "waiting" || mode === "crash-before-resume" || mode === "crash-during-resume" || mode === "crash-in-tool") {
     const adapter = createOpenAIHarnessAdapter({

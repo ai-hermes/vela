@@ -7,18 +7,23 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { Agent, RunContext, RunState, UserError } from "@openai/agents";
 import { createOpenAISpikeHarnessAdapter as createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
+import { frameworkSubmissionView } from "../src/adapters/openai-agents/framework-adapter.js";
+import { automaticRecovery, digestOriginalArguments } from "../src/adapters/openai-agents/recovery.js";
+import type { PendingDecision, PendingEntry, RunCheckpoint } from "../src/adapters/openai-agents/pending.js";
+import type { ToolExecutionStart } from "../src/adapters/openai-agents/storage.js";
 import {
   inputDigest,
   type OpenAIAdapterOptions,
 } from "../src/adapters/openai-agents/index.js";
 import type { OpenAIHarnessAdapter, ProgressSnapshot, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
-import type { SubmissionIdentity } from "../src/protocol.js";
+import type { ProtocolObject, SubmissionIdentity } from "../src/protocol.js";
 import { currentToolContext, type ToolContext } from "../src/tool-context.js";
-import { createMockModelServer, type MockModelServer } from "./openai-agents-mock.js";
+import { createMockModelServer, type MockModelServer, type MockResponder } from "./openai-agents-mock.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = join(testDir, "..");
@@ -1535,6 +1540,348 @@ test("crash before/during pending resume recovers", async () => {
       await rm(stateRoot, { recursive: true, force: true });
     }
   }
+});
+
+const recoveryDecision = (kind: PendingDecision["kind"], payload: ProtocolObject = {}): PendingDecision => ({
+  kind, payload, at: 1, digest: "test", idempotencyKey: `saved-${kind}`,
+});
+
+async function recoveryFixture(
+  t: TestContext,
+  calls: Array<{ id: string; name: string; arguments: ProtocolObject }>,
+  continuation: MockResponder = () => ({ text: "continued" }),
+) {
+  const root = await mkdtemp(join(tmpdir(), "vela-tool-recovery-"));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const mock = await createMockModelServer((call) => call.index === 1 ? { toolCalls: calls } : continuation(call));
+  const options = adapterOptions(mock, workspaceRoot, stateRoot, {
+    approvalTools: [...new Set(calls.map(({ name }) => name))], env: TOOL_IDENTITY_ENV,
+  });
+  const first = createOpenAIHarnessAdapter(options);
+  const adapters = [first];
+  t.after(async () => {
+    for (const adapter of adapters.reverse()) await adapter.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await first.open();
+  await first.submit("recovery", "start");
+  await waitPending(first, 1, calls.length);
+  await first.close();
+  const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+  const checkpoint = (await store.readCheckpoint(1))!;
+  const open = async (extra: Partial<OpenAIAdapterOptions> = {}) => {
+    const adapter = createOpenAIHarnessAdapter({ ...options, ...extra });
+    adapters.push(adapter);
+    await adapter.open();
+    return adapter;
+  };
+  const seed = (call: typeof calls[number], overrides: Partial<ToolExecutionStart> = {}, key: string | null = "persisted-key") => {
+    const originalArguments = JSON.stringify(call.arguments);
+    return store.startToolExecution(1, {
+      requestId: "recovery", agentName: "vela", name: call.name, callId: call.id, arguments: call.arguments,
+      originalArguments, originalArgumentsDigest: digestOriginalArguments(originalArguments),
+      recoveryAttempts: 0, automaticReruns: 0, policy: "requiresManualResolution", ...overrides,
+    }, () => ({ startedAt: 1, idempotencyKey: key }));
+  };
+  const arm = (pending: PendingEntry[], updates: Partial<RunCheckpoint> = {}) =>
+    store.writeCheckpoint(1, { ...checkpoint, phase: "resuming", pending, ...updates });
+  const outputs = () => (mock.calls.at(-1)?.body.messages as Array<{ role: string; tool_call_id?: string; content: string }>)
+    .filter(({ role }) => role === "tool");
+  return { checkpoint, open, arm, seed, store, mock, outputs, stateRoot };
+}
+
+for (const scenario of ["reject", "error", "too large", "missing key", "automatic", "legacy"] as const) {
+  test(`tool recovery keeps the original result slot (${scenario})`, async (t) => {
+    const read = ["missing key", "automatic"].includes(scenario);
+    const call: { id: string; name: string; arguments: ProtocolObject } = read
+      ? { id: "saved", name: "read", arguments: { path: "probe.txt" } }
+      : { id: "saved", name: "bash", arguments: { command: "printf bad > marker.txt" } };
+    const f = await recoveryFixture(t, [call]);
+    await writeFile(join(f.store.cwd, "probe.txt"), "persisted file");
+    await f.seed(call, {
+      policy: scenario === "missing key" ? "retryable" : read ? "idempotent" : "requiresManualResolution",
+      ...(scenario === "too large" ? { arguments: { command: "x".repeat(8500) } } : {}),
+    }, scenario === "missing key" ? null : "persisted-key");
+    await f.arm(f.checkpoint.pending.map((entry) => ({ ...entry, decision: recoveryDecision("approve") })));
+    if (scenario === "legacy") {
+      await f.store.writeRunState(1, f.checkpoint.runState);
+      await f.store.upsertSubmission({ ...(await f.store.findBySubmissionId(1))!, status: "running" });
+    }
+    const adapter = await f.open(scenario === "legacy" ? { durablePending: false } : {});
+    if (scenario === "legacy") await adapter.wake();
+    if (["reject", "error", "missing key"].includes(scenario)) {
+      const parked = await waitPending(adapter, 1);
+      assert.deepEqual(parked.pendingInputs?.map(({ id, kind }) => [id, kind]), [["tr_saved", "tool_recovery"]]);
+      assert.equal(f.mock.calls.length, 1);
+      await assert.rejects(readFile(join(f.store.cwd, "marker.txt")), { code: "ENOENT" });
+      await adapter.prepareSleep();
+      await adapter.wake();
+      await adapter.input(1, {
+        target: "tr_saved", idempotencyKey: "resolution",
+        ...(scenario === "error"
+          ? { kind: "error", payload: { code: "expired", message: "timed out" } } as const
+          : { kind: "reject", payload: { reason: "declined" } } as const),
+      });
+    }
+    assert.equal((await waitTerminal(adapter, 1)).status, "done");
+    const [result] = f.outputs();
+    assert.equal(result?.tool_call_id, "saved");
+    if (scenario === "automatic") assert.match(result!.content, /persisted file/);
+    else assert.equal(JSON.parse(result!.content).error.code,
+      scenario === "error" ? "expired" : scenario === "too large" ? "arguments_too_large"
+        : ["reject", "missing key"].includes(scenario) ? "rejected" : "interrupted");
+    assert.equal((await f.store.readToolExecutions(1))[0]?.automaticReruns,
+      scenario === "automatic" ? 1 : 0);
+    await assert.rejects(readFile(join(f.store.cwd, "marker.txt")), { code: "ENOENT" });
+  });
+}
+
+test("retryable recovery requires a persisted key and a current verified retryable registration", () => {
+  assert.equal(automaticRecovery("retryable", "retryable", "key"), true);
+  assert.equal(automaticRecovery("retryable", "retryable", null), false);
+  assert.equal(automaticRecovery("retryable", "idempotent", "key"), false);
+});
+
+test("an idempotent orphan is abandoned and model reissue allocates a distinct invocation", async (t) => {
+  const call = { id: "first-read", name: "read", arguments: { path: "memo.txt" } };
+  const fixtureCall = { id: "seed", name: "bash", arguments: { command: "true" } };
+  const f = await recoveryFixture(t, [fixtureCall], ({ index }) => index === 2
+    ? { toolCalls: [{ ...call, id: "second-read" }] }
+    : { text: "continued" });
+  await writeFile(join(f.store.cwd, "memo.txt"), "memo");
+  await f.seed(call, { policy: "idempotent" });
+  await f.arm([], { runState: new RunState(new RunContext(), "read the memo", new Agent({ name: "vela" }), 10).toString() });
+  assert.equal((await waitTerminal(await f.open(), 1)).status, "done");
+  const [original, replacement] = await f.store.readToolExecutions(1);
+  assert.deepEqual([original?.status, replacement?.status], ["abandoned", "done"]);
+  assert.deepEqual([original?.callIdentity, replacement?.callIdentity], ["first-read", "second-read"]);
+  assert.notEqual(original?.idempotencyKey, replacement?.idempotencyKey);
+  assert.match(f.outputs()[0]!.content, /memo/);
+});
+
+for (const durablePending of [false, true]) {
+  test(`fail-closed orphan takes precedence over reissue and new recovery waits (${durablePending ? "durable" : "legacy"})`, async (t) => {
+    const original = { id: "original", name: "bash", arguments: { command: "printf bad > marker.txt" } };
+    const f = await recoveryFixture(t, [original]);
+    await f.seed(original);
+    await f.seed({ ...original, id: "unsafe" });
+    await f.seed({ id: "read", name: "read", arguments: { path: "memo.txt" } }, { policy: "idempotent" });
+    const old = f.checkpoint.pending.map((entry) => ({ ...entry, decision: recoveryDecision("approve") }));
+    await f.arm(old);
+    if (!durablePending) {
+      await f.store.writeRunState(1, f.checkpoint.runState);
+      await f.store.upsertSubmission({ ...(await f.store.findBySubmissionId(1))!, status: "running" });
+    }
+    const adapter = await f.open({ durablePending });
+    if (!durablePending) await adapter.wake();
+    const result = await adapter.status(1);
+    assert.equal(result.status, durablePending ? "unanswered" : "interrupted");
+    assert.match(result.error!, /no original result slot/);
+    const view = frameworkSubmissionView(result, durablePending);
+    assert.equal(view.status, "unanswered");
+    assert.equal(view.reason, result.error);
+    assert.equal(result.pendingInputs?.length ?? 0, 0);
+    assert.equal(f.mock.calls.length, 1);
+    assert.deepEqual((await f.store.readToolExecutions(1)).map(({ status }) => status), ["started", "started", "started"]);
+    await assert.rejects(readFile(join(f.store.cwd, "marker.txt")), { code: "ENOENT" });
+  });
+}
+
+test("a retained result repairs a reused call identity after a failed settle commit", async (t) => {
+  const call = { id: "repeat", name: "bash", arguments: { command: "printf bad > marker.txt" } };
+  const f = await recoveryFixture(t, [call]);
+  await f.seed(call, { agentName: "other" });
+  const original = await f.seed(call);
+  assert.equal(original?.callIdentity, "repeat#2");
+  const captured = await f.store.readToolExecutions(1);
+  await f.store.settleToolExecution(1, captured[0]!.callIdentity, {
+    callId: "repeat", name: "bash", arguments: call.arguments, status: "done",
+    startedAt: 1, endedAt: 2, durationMs: 1, isError: false, error: null, output: [],
+  });
+  await f.store.appendToolRecord(1, {
+    callId: "repeat", name: "bash", kind: "model", parentCallId: null, arguments: call.arguments, status: "done",
+    startedAt: 1, endedAt: 2, durationMs: 1, isError: false, error: null, diagnostics: [], truncated: false,
+    output: [{ type: "text", text: "retained #2" }],
+  });
+  await f.arm(f.checkpoint.pending.map((entry) => ({ ...entry, decision: recoveryDecision("approve") })));
+  assert.equal((await waitTerminal(await f.open(), 1)).status, "done");
+  assert.equal(f.outputs()[0]?.content, "retained #2");
+  const settled = (await f.store.readToolExecutions(1)).find(({ callIdentity }) => callIdentity === "repeat#2");
+  assert.equal(settled?.status, "done");
+  await assert.rejects(readFile(join(f.store.cwd, "marker.txt")), { code: "ENOENT" });
+});
+
+for (const [policy, recovery] of [
+  ["retryable", "undecided"],
+  ["requiresManualResolution", "approve"],
+  ["requiresManualResolution", "reject"],
+  ["retryable", "user error"],
+  ["requiresManualResolution", "missing pair"],
+] as const) {
+  test(`mixed checkpoint preserves ${recovery} recovery and SDK decisions (${policy} orphan)`, async (t) => {
+    const original = { id: "original", name: "bash", arguments: { command: "printf yes >> reran.txt" } };
+    const sdk = { id: "sdk", name: "bash", arguments: { command: "printf yes > sdk.txt" } };
+    const orphan = { id: "orphan", name: "bash", arguments: { command: "printf bad > orphan.txt" } };
+    const fallback = recovery === "user error" || recovery === "missing pair";
+    const sdkOwed = recovery === "undecided" || fallback;
+    const f = await recoveryFixture(t, sdkOwed ? [original, sdk] : [original],
+      () => recovery === "missing pair" ? { badRequest: "No tool output found for function call orphan" } : { text: "continued" });
+    await f.seed(original);
+    await f.seed(orphan, { policy });
+    const saved: PendingEntry = {
+      ...f.checkpoint.pending[0]!, callId: original.id, id: "tr_original", kind: "tool_recovery",
+      decision: recovery === "undecided" ? null : recoveryDecision(recovery === "approve" ? "approve" : "reject", { reason: "declined" }),
+    };
+    const originalPending = f.checkpoint.pending.find(({ callId }) => callId === original.id)!;
+    const sdkPending = f.checkpoint.pending.find(({ callId }) => callId === sdk.id);
+    await f.arm([
+      { ...originalPending, decision: recoveryDecision("approve") },
+      { ...originalPending, id: "pi_old", callId: "old", decision: recoveryDecision("approve") },
+      ...(fallback ? [{ ...sdkPending!, decision: recoveryDecision("reject", { reason: "SDK declined" }) }] : []),
+      saved,
+    ]);
+    if (fallback) t.mock.method(RunState.prototype, "addInput", () => { throw new UserError("injected"); });
+    const adapter = await f.open(recovery === "undecided" ? { beforeResumeRun: () => new Promise(() => {}) } : {});
+    let resumed = adapter;
+    if (recovery === "undecided") {
+      assert.deepEqual((await waitPending(adapter, 1, 2)).pendingInputs?.map(({ id }) => id).sort(), ["pi_sdk", "tr_original"]);
+      await adapter.prepareSleep();
+      await adapter.wake();
+      await adapter.input(1, { target: "tr_original", kind: "approve", payload: {}, idempotencyKey: "recovery-ok" });
+      await adapter.input(1, { target: "pi_sdk", kind: "reject", payload: { reason: "SDK declined" }, idempotencyKey: "sdk-no" });
+      const staged = await eventually(async () => {
+        const state = JSON.parse((await f.store.readCheckpoint(1))!.runState);
+        return state.pendingInput?.length ? state : undefined;
+      });
+      assert.deepEqual(staged.pendingInput.map(({ callId }: { callId: string }) => callId), ["orphan", "orphan"]);
+      await adapter.close();
+      resumed = await f.open();
+    }
+    const terminal = await waitTerminal(resumed, 1);
+    assert.equal(terminal.status, recovery === "missing pair" ? "error" : "done");
+    if (recovery === "missing pair") assert.match(frameworkSubmissionView(terminal, true).reason!, /No tool output found/);
+    const outputs = Object.fromEntries(f.outputs().map(({ tool_call_id, content }) => [tool_call_id, content]));
+    if (sdkOwed) assert.match(outputs.sdk!, /SDK declined/);
+    if (fallback) assert.equal(outputs.orphan, undefined);
+    else assert.equal(JSON.parse(outputs.orphan!).error.code, "interrupted");
+    assert.equal(f.outputs().filter(({ tool_call_id }) => tool_call_id === "orphan").length, fallback ? 0 : 1);
+    if (recovery === "reject" || fallback) {
+      assert.match(outputs.original!, /declined/);
+      await assert.rejects(readFile(join(f.store.cwd, "reran.txt")), { code: "ENOENT" });
+    } else assert.equal(await readFile(join(f.store.cwd, "reran.txt"), "utf8"), "yes");
+    await assert.rejects(readFile(join(f.store.cwd, "orphan.txt")), { code: "ENOENT" });
+    assert.equal((await f.store.readCheckpoint(1))!.pending.filter(({ id }) => id === "tr_original").length, 1);
+  });
+}
+
+for (const scenario of ["before body", "H3", "two crashes"] as const) {
+  test(`H3 requires a separate approval (${scenario})`, { timeout: 20000 }, async (t) => {
+    const crashAgain = scenario === "two crashes";
+    const root = await mkdtemp(join(tmpdir(), "vela-h3-"));
+    const workspaceRoot = join(root, "workspace");
+    const stateRoot = join(root, "state");
+    const mock = await createMockModelServer(({ index }) => index === 1
+      ? { toolCalls: [{ id: "h3", name: "bash", arguments: { command: "printf bad > wrong.txt" } }] }
+      : { text: "continued" });
+    const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+    const options = adapterOptions(mock, workspaceRoot, stateRoot, {
+      env: { ...TOOL_IDENTITY_ENV, VELA_AGENT_ID: "restarted-agent" },
+    });
+    const crash = async (mode: string) => {
+      const { child, stderr } = spawnPendingChild(mode, mock, workspaceRoot, stateRoot);
+      t.after(() => terminate(child));
+      const [code] = await once(child, "exit");
+      assert.equal(code, 12, stderr());
+      if (mode !== "recovery-before-body") return JSON.parse(await readFile(join(stateRoot, `${mode}.key.json`), "utf8"));
+    };
+    const adapter = createOpenAIHarnessAdapter(options);
+    const resumed = createOpenAIHarnessAdapter(options);
+    t.after(async () => {
+      await adapter.close();
+      await resumed.close();
+      await mock.close();
+      await rm(root, { recursive: true, force: true });
+    });
+    const beforeBody = scenario === "before body";
+    const key = await crash(beforeBody ? "recovery-before-body" : "recovery-first");
+    const [initial] = await store.readToolExecutions(1);
+    assert.equal(initial?.status, "started");
+    if (!beforeBody) assert.deepEqual(key, { callId: "h3", idempotencyKey: initial.idempotencyKey });
+    await adapter.open();
+    const pending = (await waitPending(adapter, 1)).pendingInputs!;
+    assert.deepEqual(pending.map(({ id, arguments: args }) => [id, args]), [
+      ["tr_h3", { command: "printf x >> count.txt" }],
+    ]);
+    const count = () => readFile(join(store.cwd, "count.txt"), "utf8");
+    if (beforeBody) await assert.rejects(count(), { code: "ENOENT" });
+    else assert.equal(await count(), "x");
+    assert.equal(mock.calls.length, 1);
+    assert.equal((await store.readCheckpoint(1))!.pending.find(({ id }) => id === "pi_h3")?.decision?.kind, "approve");
+    await assert.rejects(adapter.input(1, {
+      target: "tr_h3", kind: "approve", payload: { arguments: {} }, idempotencyKey: "invalid",
+    }), { status: 400 });
+    await adapter.prepareSleep();
+    await adapter.wake();
+    assert.deepEqual((await waitPending(adapter, 1)).pendingInputs, pending);
+    if (crashAgain) {
+      await adapter.close();
+      assert.deepEqual(await crash("recovery-second"), key);
+      const [interrupted] = await store.readToolExecutions(1);
+      assert.equal(interrupted?.status, "started");
+      assert.equal(interrupted.recoveryAttempts, 1);
+      assert.equal((await store.readCheckpoint(1))!.pending.find(({ id }) => id === "tr_h3")?.decision?.kind, "approve");
+      assert.equal(await count(), "xx");
+      await resumed.open();
+    } else {
+      const input = { target: "tr_h3", kind: "approve", payload: {}, idempotencyKey: "recovery" } as const;
+      assert.deepEqual(await adapter.input(1, input), await adapter.input(1, input));
+    }
+    const terminal = await waitTerminal(crashAgain ? resumed : adapter, 1);
+    assert.equal(terminal.status, "done");
+    assert.equal(terminal.pendingInputs?.length ?? 0, 0);
+    assert.equal(await count(), beforeBody ? "x" : "xx");
+    await assert.rejects(readFile(join(store.cwd, "wrong.txt")), { code: "ENOENT" });
+    const messages = mock.calls.at(-1)?.body.messages as Array<{ tool_call_id?: string; content: string }>;
+    const [result] = messages.filter(({ tool_call_id }) => tool_call_id === "h3");
+    assert.ok(result);
+    if (crashAgain) assert.equal(JSON.parse(result.content).error.code, "interrupted");
+    assert.deepEqual((await store.readCheckpoint(1))!.pending.map(({ id }) => id), ["pi_h3", "tr_h3"]);
+  });
+}
+
+test("the fifth interrupted execution exhausts the automatic budget in the original slot", { timeout: 20000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vela-five-attempts-"));
+  const workspaceRoot = join(root, "workspace");
+  const stateRoot = join(root, "state");
+  const mock = await createMockModelServer(({ index }) => index === 1
+    ? { toolCalls: [{ id: "h3", name: "read", arguments: { path: "memo.txt" } }] }
+    : { text: "continued" });
+  const store = new ConversationStore(workspaceRoot, stateRoot, "default");
+  const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot, { approvalTools: ["read"] }));
+  t.after(async () => {
+    await adapter.close();
+    await mock.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(store.cwd, { recursive: true });
+  await writeFile(join(store.cwd, "memo.txt"), "read result");
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { child, stderr } = spawnPendingChild(attempt === 0 ? "recovery-read-first" : "recovery-read", mock, workspaceRoot, stateRoot);
+    t.after(() => terminate(child));
+    assert.equal((await once(child, "exit"))[0], 12, stderr());
+    const [saved] = await store.readToolExecutions(1);
+    assert.equal(saved?.status, "started");
+    assert.equal(saved.automaticReruns, attempt);
+  }
+  assert.equal(mock.calls.length, 1);
+  await adapter.open();
+  assert.equal((await waitTerminal(adapter, 1)).status, "done");
+  const output = (mock.calls.at(-1)?.body.messages as Array<{ tool_call_id?: string; content: string }>)
+    .find(({ tool_call_id }) => tool_call_id === "h3");
+  assert.equal(JSON.parse(output!.content).error.code, "interrupted");
+  assert.equal((await store.readToolExecutions(1))[0]?.automaticReruns, 4);
 });
 
 test("durable pending defaults off; explicit enable flips capabilities and opt-out omits them", async () => {
