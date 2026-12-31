@@ -20,24 +20,25 @@ const call: RegisteredToolCall = {
 };
 const noApprovals = new Set<string>();
 const requireHuman = new Set([call.toolName]);
-const pin = { hookId: "0c144608-d157-4914-b65f-0565c35fbf55", generation: 7 };
-const matchAll = parseToolCallPolicy({ ...pin, matchAll: true });
+const legacyPin = { hookId: "0c144608-d157-4914-b65f-0565c35fbf55", generation: 7 };
+const matchAll = parseToolCallPolicy({ matchAll: true });
 
 function roundTrip<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-test("validates the optional admission pin and rejects unknown fields", () => {
+test("accepts both control-plane ToolCallInstruction JSON vectors", () => {
   assert.equal(parseToolCallPolicy(undefined), undefined);
-  assert.deepEqual(matchAll, { ...pin, matchAll: true });
-  const latest = { ...pin, generation: Number.MAX_SAFE_INTEGER, matchAll: true };
-  assert.deepEqual(parseToolCallPolicy(latest), latest);
+  assert.deepEqual(parseToolCallPolicy(JSON.parse('{"matchAll":true}')), { matchAll: true });
+  assert.deepEqual(parseToolCallPolicy(JSON.parse('{"selectors":["mcp:memory/*","write"]}')), {
+    selectors: ["mcp:memory/*", "write"],
+  });
+});
+
+test("rejects routing metadata and unknown fields on fresh admission", () => {
   for (const invalid of [
-    null, [], "policy", { matchAll: true }, { hookId: pin.hookId, matchAll: true },
-    { generation: 1, matchAll: true }, { ...pin, matchAll: true, unknown: null },
-    ...["", "not-a-uuid", pin.hookId + "\n", 1].map((hookId) => ({ ...pin, hookId, matchAll: true })),
-    ...[null, "7", 0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]
-      .map((generation) => ({ ...pin, generation, matchAll: true })),
+    null, [], "policy", { matchAll: true, hookId: legacyPin.hookId },
+    { selectors: ["write"], generation: 1 }, { ...legacyPin, matchAll: true }, { matchAll: true, unknown: null },
   ]) {
     assert.throws(() => parseToolCallPolicy(invalid), { status: 400 });
   }
@@ -45,10 +46,10 @@ test("validates the optional admission pin and rejects unknown fields", () => {
 
 test("validates the exclusive selector forms and S1 boundaries", () => {
   const selectors = ["write", "mcp:memory/read", "mcp:memory/*", "a".repeat(128)];
-  const policy = parseToolCallPolicy({ ...pin, selectors });
+  const policy = parseToolCallPolicy({ selectors });
   selectors[0] = "bash";
-  assert.deepEqual(policy, { ...pin, selectors: ["write", "mcp:memory/read", "mcp:memory/*", "a".repeat(128)] });
-  assert.ok(parseToolCallPolicy({ ...pin, selectors: Array.from({ length: 64 }, (_, i) => `tool_${i}`) }));
+  assert.deepEqual(policy, { selectors: ["write", "mcp:memory/read", "mcp:memory/*", "a".repeat(128)] });
+  assert.ok(parseToolCallPolicy({ selectors: Array.from({ length: 64 }, (_, i) => `tool_${i}`) }));
 
   for (const invalid of [
     {}, { matchAll: false }, { matchAll: 1 }, { selectors: null }, { selectors: [] }, { selectors: "write" },
@@ -60,20 +61,20 @@ test("validates the exclusive selector forms and S1 boundaries", () => {
       ["mcp:memory/read*"], ["mcp:memory/read/extra"], [`mcp:${"s".repeat(64)}/*`],
     ].map((selectors) => ({ selectors })),
   ]) {
-    assert.throws(() => parseToolCallPolicy({ ...pin, ...invalid }), { status: 400 });
+    assert.throws(() => parseToolCallPolicy(invalid), { status: 400 });
   }
 });
 
 test("matches registered canonical and provider names with exact MCP server wildcards", () => {
   for (const selector of [call.toolName, call.canonicalName, "mcp:memory/*"]) {
-    assert.ok(matchesToolCallPolicy(parseToolCallPolicy({ ...pin, selectors: [selector] }), call));
+    assert.ok(matchesToolCallPolicy(parseToolCallPolicy({ selectors: [selector] }), call));
   }
-  const memory = parseToolCallPolicy({ ...pin, selectors: ["mcp:memory/*"] });
+  const memory = parseToolCallPolicy({ selectors: ["mcp:memory/*"] });
   assert.equal(matchesToolCallPolicy(memory, { ...call, canonicalName: "mcp:memory-v2/read" }), false);
   assert.equal(matchesToolCallPolicy(memory, { ...call, canonicalName: "another_tool" }), false);
   assert.equal(matchesToolCallPolicy(undefined, call), false);
 
-  const initial = createToolCallGateSnapshot(parseToolCallPolicy({ ...pin, selectors: ["write"] }));
+  const initial = createToolCallGateSnapshot(parseToolCallPolicy({ selectors: ["write"] }));
   assert.deepEqual(startToolCallGate(initial, call, noApprovals, 10), {
     snapshot: initial, decision: { kind: "allow", arguments: call.arguments },
   });
@@ -209,9 +210,24 @@ test("an input-created submission inherits the pin and starts with its own calls
     kind: "approve", target: hook.id, idempotencyKey: "hook", payload: {},
   }, 20);
   const child = inheritToolCallGateSnapshot(roundTrip(parent));
-  assert.deepEqual(child, { policy: { ...pin, matchAll: true }, calls: {}, receipts: {} });
+  assert.deepEqual(child, { policy: { matchAll: true }, calls: {}, receipts: {} });
   assert.equal(startToolCallGate(child, call, noApprovals, 30).decision.kind, "pending");
   assert.deepEqual(inheritToolCallGateSnapshot(roundTrip(createToolCallGateSnapshot())), { calls: {}, receipts: {} });
+});
+
+test("resumes a legacy full-pin checkpoint and inherits its selector without routing metadata", () => {
+  const policy = { selectors: ["mcp:memory/*"] };
+  const first = startToolCallGate(createToolCallGateSnapshot(policy), call, requireHuman, 10).snapshot;
+  const legacy = roundTrip({ ...first, policy: { ...policy, ...legacyPin } });
+  const [hook] = toolCallPendingInputs(legacy);
+  const request = { kind: "approve", target: hook.id, idempotencyKey: "hook", payload: {} } as const;
+  const approved = resolveToolCallGate(legacy, request, 20);
+  const restored = roundTrip(approved.snapshot);
+  assert.equal(toolCallPendingInputs(restored)[0].kind, "tool_approval");
+  assert.deepEqual(resolveToolCallGate(restored, request, 30), { snapshot: restored, inputId: approved.inputId });
+  const child = inheritToolCallGateSnapshot(restored);
+  assert.deepEqual(child, { policy, calls: {}, receipts: {} });
+  assert.equal(startToolCallGate(child, call, noApprovals, 30).decision.kind, "pending");
 });
 
 test("oversized pending arguments fail at the v2 UTF-8 boundary", () => {

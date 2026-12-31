@@ -8,12 +8,10 @@ import {
   type ProtocolObject,
 } from "./protocol.js";
 
-export type ToolCallPolicy = { readonly hookId: string; readonly generation: number } & (
+export type ToolCallPolicy =
   | { readonly selectors: readonly string[]; readonly matchAll?: never }
-  | { readonly matchAll: true; readonly selectors?: never }
-);
+  | { readonly matchAll: true; readonly selectors?: never };
 
-const HOOK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOOL_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 function validSelector(value: unknown): value is string {
@@ -24,32 +22,25 @@ function validSelector(value: unknown): value is string {
     (tool === "*" || (tool !== undefined && TOOL_SEGMENT.test(tool)));
 }
 
-/** Validate the optional D7/D13 pin at first admission, after submission receipt lookup. */
+/** Validate the optional D7 instruction at first admission, after submission receipt lookup. */
 export function parseToolCallPolicy(value: unknown): ToolCallPolicy | undefined {
   if (value === undefined) return undefined;
   if (value === null || typeof value !== "object" ||
       ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
     throw new HttpError(400, "toolCallPolicy must be an object");
   }
-  if (Object.keys(value).some((key) => !["hookId", "generation", "selectors", "matchAll"].includes(key))) {
+  if (Object.keys(value).some((key) => key !== "selectors" && key !== "matchAll")) {
     throw new HttpError(400, "toolCallPolicy contains an unknown field");
   }
-  const { hookId, generation, matchAll, selectors } = value as Record<string, unknown>;
-  if (!Object.hasOwn(value, "hookId") || typeof hookId !== "string" || !HOOK_ID.test(hookId)) {
-    throw new HttpError(400, "toolCallPolicy.hookId must be a UUID");
-  }
-  if (!Object.hasOwn(value, "generation") || typeof generation !== "number" ||
-      !Number.isSafeInteger(generation) || generation < 1) {
-    throw new HttpError(400, "toolCallPolicy.generation must be a positive safe integer");
-  }
+  const { matchAll, selectors } = value as Record<string, unknown>;
   if (Object.hasOwn(value, "matchAll") && matchAll === true && !Object.hasOwn(value, "selectors")) {
-    return Object.freeze({ hookId, generation, matchAll: true as const });
+    return Object.freeze({ matchAll: true as const });
   }
   if (Object.hasOwn(value, "selectors") && !Object.hasOwn(value, "matchAll") &&
       Array.isArray(selectors) && selectors.length > 0 && selectors.length <= 64) {
     const entries: unknown[] = [...selectors];
     if (entries.every(validSelector) && new Set(entries).size === entries.length) {
-      return Object.freeze({ hookId, generation, selectors: Object.freeze(entries) });
+      return Object.freeze({ selectors: Object.freeze(entries) });
     }
   }
   throw new HttpError(400, "toolCallPolicy requires matchAll: true or 1 to 64 unique valid selectors");
@@ -107,7 +98,11 @@ export interface ToolCallGateSnapshot {
 }
 
 export function createToolCallGateSnapshot(policy?: ToolCallPolicy): ToolCallGateSnapshot {
-  return { ...(policy === undefined ? {} : { policy }), calls: {}, receipts: {} };
+  const snapshot = { calls: {}, receipts: {} };
+  if (policy === undefined) return snapshot;
+  // Older checkpoints also stored control-plane pin metadata. Carry only the instruction forward.
+  const instruction = policy.matchAll ? { matchAll: true as const } : { selectors: policy.selectors };
+  return { ...snapshot, policy: Object.freeze(instruction) };
 }
 
 /** v2 §7.3.3 inheritance retains the pin and opens a new submission's receipt namespace. */
