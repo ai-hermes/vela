@@ -21,7 +21,7 @@ var ErrToolCallDecisionConflict = errors.New("conflicting tool.call decision")
 
 type ToolCallDecisionKey struct {
 	RequestID  uuid.UUID
-	CallID     string
+	WaitID     uuid.UUID // Durable ID of the unique request/binding/submission/pending wait.
 	HookID     uuid.UUID
 	Generation int64
 }
@@ -32,11 +32,10 @@ type ToolCallDecision struct {
 }
 
 // ToolCallEvaluation carries trusted metadata from the admitted request and
-// authenticated runtime wait. ActionID is stable across attempts and identifies
-// the evaluation in the signed callback route.
+// authenticated runtime wait. WaitID is also the stable signed action ID.
 type ToolCallEvaluation struct {
 	Key                    ToolCallDecisionKey
-	ActionID               string
+	CallID                 string
 	TenantID               string
 	AgentID                uuid.UUID
 	SubmissionID           int64
@@ -48,9 +47,8 @@ type ToolCallEvaluation struct {
 type ToolCallEvaluationStore interface {
 	// TransactToolCall supplies the current tenant-scoped hook, its decrypted
 	// secret, and the first durable decision, each absent if unavailable. A
-	// nil result is read-only. The generation check and first decision write
-	// must be atomic with respect to hook changes and other decision writers.
-	// A write must also honor the wait's state and deadline.
+	// nil result is read-only. Check generation, wait state, and deadline
+	// atomically with the first decision write.
 	TransactToolCall(ctx context.Context, tenantID string, key ToolCallDecisionKey,
 		update func(hook *ToolCallHook, secret []byte, saved *ToolCallDecision) (*ToolCallDecision, error)) error
 }
@@ -90,9 +88,9 @@ func (e ToolCallEvaluation) event(arguments json.RawMessage, schemaFields map[st
 		return toolCallEvent{}, &EvalError{Kind: "invalid_request"}
 	}
 	return toolCallEvent{
-		Event: ToolCallEvent, ActionID: e.ActionID, TenantID: e.TenantID,
+		Event: ToolCallEvent, ActionID: e.Key.WaitID.String(), TenantID: e.TenantID,
 		AgentID: e.AgentID, RequestID: e.Key.RequestID, SubmissionID: e.SubmissionID,
-		HookID: e.Key.HookID, Target: e.Target, CallID: e.Key.CallID,
+		HookID: e.Key.HookID, Target: e.Target, CallID: e.CallID,
 		Tool: toolCallEventTool{Name: name, ToolCallArgumentSummary: summary},
 		PermissionDelta: toolCallApprovalDelta{
 			PermissionDelta:        BuildPermissionDelta("approve", e.Target, true, false, nil),
@@ -103,10 +101,8 @@ func (e ToolCallEvaluation) event(arguments json.RawMessage, schemaFields map[st
 
 func (e ToolCallEvaluation) validateHook(hook *ToolCallHook) error {
 	pin := ToolCallPin{HookID: e.Key.HookID, Generation: e.Key.Generation}
-	if err := pin.ValidateHook(hook); err != nil {
-		return err
-	}
-	if hook.TenantID != e.TenantID || (hook.AgentID != nil && *hook.AgentID != e.AgentID) {
+	if pin.ValidateHook(hook) != nil || hook.TenantID != e.TenantID ||
+		(hook.AgentID != nil && *hook.AgentID != e.AgentID) {
 		return &EvalError{Kind: "policy_unavailable"}
 	}
 	return nil
@@ -117,6 +113,9 @@ func (e ToolCallEvaluation) validateHook(hook *ToolCallHook) error {
 func EvaluateToolCall(ctx context.Context, store ToolCallEvaluationStore, client *http.Client,
 	e ToolCallEvaluation, arguments json.RawMessage, schemaFields map[string]struct{},
 ) (*ToolCallDecision, error) {
+	if e.Key.WaitID == uuid.Nil {
+		return nil, &EvalError{Kind: "invalid_request"}
+	}
 	var saved *ToolCallDecision
 	var hook ToolCallHook
 	var secret []byte
@@ -149,15 +148,15 @@ func EvaluateToolCall(ctx context.Context, store ToolCallEvaluationStore, client
 	return settleToolCall(ctx, store, e, raw, nil)
 }
 
-type toolCallCallback struct {
-	timestamp string
-	signature string
-}
+type toolCallCallback struct{ timestamp, signature string }
 
-// ResolveToolCallCallback requires metadata loaded for the route's action ID.
+// ResolveToolCallCallback requires metadata loaded for the route's wait ID.
 func ResolveToolCallCallback(ctx context.Context, store ToolCallEvaluationStore, e ToolCallEvaluation,
 	timestamp, signature string, now time.Time, raw []byte,
 ) (*ToolCallDecision, error) {
+	if e.Key.WaitID == uuid.Nil {
+		return nil, &EvalError{Kind: "invalid_request"}
+	}
 	seconds, err := strconv.ParseInt(timestamp, 10, 64)
 	if signature == "" || err != nil || seconds < now.Add(-CallbackReplayWindow).Unix() ||
 		seconds > now.Add(CallbackReplayWindow).Unix() || !VerifyCallbackTimestamp(timestamp, now) {
@@ -178,7 +177,7 @@ func settleToolCall(ctx context.Context, store ToolCallEvaluationStore, e ToolCa
 			return nil, err
 		}
 		if callback != nil && (len(secret) == 0 ||
-			!VerifyCallbackSignature(secret, callback.timestamp, e.ActionID, raw, callback.signature)) {
+			!VerifyCallbackSignature(secret, callback.timestamp, e.Key.WaitID.String(), raw, callback.signature)) {
 			return nil, &EvalError{Kind: "invalid_signature"}
 		}
 		incoming, err := parseToolCallDecision(raw, callback == nil)

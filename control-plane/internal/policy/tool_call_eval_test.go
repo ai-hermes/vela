@@ -37,13 +37,12 @@ func (s *toolCallTestStore) TransactToolCall(_ context.Context, _ string, key To
 func newToolCallTest(t *testing.T) (*toolCallTestStore, ToolCallEvaluation) {
 	hook := testHook(t, "https://hook.example/test", 1000)
 	hook.Events = []string{ToolCallEvent}
-	hook.Enabled = true
 	return &toolCallTestStore{
 			hook: &ToolCallHook{PolicyHook: hook, Generation: 7}, secret: []byte("test secret"),
 			saved: make(map[ToolCallDecisionKey]ToolCallDecision),
 		}, ToolCallEvaluation{
-			Key:      ToolCallDecisionKey{RequestID: uuid.New(), CallID: "call_1", HookID: hook.ID, Generation: 7},
-			ActionID: "stable-action-id", TenantID: hook.TenantID, AgentID: uuid.New(),
+			Key:    ToolCallDecisionKey{RequestID: uuid.New(), WaitID: uuid.New(), HookID: hook.ID, Generation: 7},
+			CallID: "call_1", TenantID: hook.TenantID, AgentID: uuid.New(),
 			SubmissionID: 139, Target: "policy_call_1", CanonicalName: "mcp:memory/write", ManualApprovalRequired: true,
 		}
 }
@@ -61,25 +60,27 @@ func toolCallTestClient(reply string, check func(*http.Request)) *http.Client {
 	})}
 }
 
-func TestEvaluateToolCall(t *testing.T) {
+func TestEvaluateToolCallIsolatesWaits(t *testing.T) {
+	store, evaluation := newToolCallTest(t)
+	hook := store.hook
 	for _, outcome := range []string{"allow", "deny", "require_approval"} {
 		t.Run(outcome, func(t *testing.T) {
-			store, evaluation := newToolCallTest(t)
+			store.hook, evaluation.Key.WaitID, evaluation.Target = hook, uuid.New(), "pending_"+outcome
 			requests := 0
 			client := toolCallTestClient(fmt.Sprintf(`{"decision":%q,"reason":"Bearer PRIVATE_REASON"}`, outcome), func(req *http.Request) {
 				requests++
 				raw, err := io.ReadAll(req.Body)
 				req.Body.Close()
 				if err != nil || req.Method != http.MethodPost || req.Header.Get(EventHeader) != ToolCallEvent ||
-					req.Header.Get(DeliveryHeader) != evaluation.ActionID || req.Header.Get(HookIDHeader) != evaluation.Key.HookID.String() ||
+					req.Header.Get(DeliveryHeader) != evaluation.Key.WaitID.String() || req.Header.Get(HookIDHeader) != evaluation.Key.HookID.String() ||
 					!VerifySignature(store.secret, req.Header.Get(TimestampHeader), raw, req.Header.Get(SignatureHeader)) {
 					t.Fatalf("invalid outbound request: %v", err)
 				}
 				var event toolCallEvent
 				if err := json.Unmarshal(raw, &event); err != nil || event.Tool.Name != evaluation.CanonicalName ||
 					event.Tool.ArgumentSummary != "path=[REDACTED]" || event.Tool.Truncated ||
-					event.RequestID != evaluation.Key.RequestID || event.CallID != evaluation.Key.CallID ||
-					event.ActionID != evaluation.ActionID || event.Target != evaluation.Target ||
+					event.RequestID != evaluation.Key.RequestID || event.CallID != evaluation.CallID ||
+					event.ActionID != evaluation.Key.WaitID.String() || event.Target != evaluation.Target ||
 					!event.PermissionDelta.ManualApprovalRequired || event.PermissionDelta.Overrides {
 					t.Fatalf("unexpected event: %s (%v)", raw, err)
 				}
@@ -104,7 +105,7 @@ func TestEvaluateToolCall(t *testing.T) {
 	}
 }
 
-func TestToolCallCallback(t *testing.T) {
+func TestToolCallCallbackIsolatesWaits(t *testing.T) {
 	store, evaluation := newToolCallTest(t)
 	ctx := context.Background()
 	client := toolCallTestClient(`{"decision":"pending"}`, func(*http.Request) {})
@@ -113,8 +114,9 @@ func TestToolCallCallback(t *testing.T) {
 	}
 	now := time.Unix(1800000000, 0)
 	timestamp := fmt.Sprint(now.Unix())
+	first := evaluation.Key.WaitID
 	allow := []byte(`{"decision":"allow"}`)
-	sign := func(id string, raw []byte) string { return SignCallback(store.secret, timestamp, id, raw) }
+	sign := func(id uuid.UUID, raw []byte) string { return SignCallback(store.secret, timestamp, id.String(), raw) }
 	resolve := func(raw []byte, sig string, clock time.Time) (*ToolCallDecision, error) {
 		return ResolveToolCallCallback(ctx, store, evaluation, timestamp, sig, clock, raw)
 	}
@@ -124,24 +126,26 @@ func TestToolCallCallback(t *testing.T) {
 		signature string
 		now       time.Time
 	}{
-		{allow, sign("another-action", allow), now},
-		{deny, sign(evaluation.ActionID, allow), now},
-		{allow, sign(evaluation.ActionID, allow), now.Add(CallbackReplayWindow + time.Second)},
+		{allow, sign(uuid.New(), allow), now},
+		{deny, sign(first, allow), now},
+		{allow, sign(first, allow), now.Add(CallbackReplayWindow + time.Second)},
 	} {
-		if _, err := resolve(errCase.body, errCase.signature, errCase.now); EvalErrorKind(err) != "invalid_signature" {
-			t.Fatalf("got %v; want invalid_signature", err)
+		if _, err := resolve(errCase.body, errCase.signature, errCase.now); EvalErrorKind(err) != "invalid_signature" || len(store.saved) != 0 {
+			t.Fatalf("got %v, saved %+v; want invalid_signature without a receipt", err, store.saved)
 		}
 	}
-	if len(store.saved) != 0 {
-		t.Fatalf("invalid callbacks wrote a decision: %+v", store.saved)
-	}
-	signature := sign(evaluation.ActionID, allow)
+	signature := sign(first, allow)
 	for attempt := 0; attempt < 2; attempt++ {
 		if got, err := resolve(allow, signature, now); err != nil || got == nil || got.Decision != "allow" {
 			t.Fatalf("callback %d got %+v, %v", attempt, got, err)
 		}
 	}
-	if _, err := resolve(deny, sign(evaluation.ActionID, deny), now); !errors.Is(err, ErrToolCallDecisionConflict) {
+	evaluation.Key.WaitID = uuid.New()
+	if got, err := resolve(deny, sign(evaluation.Key.WaitID, deny), now); err != nil || got == nil || got.Decision != "deny" {
+		t.Fatalf("separate wait got %+v, %v", got, err)
+	}
+	evaluation.Key.WaitID = first
+	if _, err := resolve(deny, sign(first, deny), now); !errors.Is(err, ErrToolCallDecisionConflict) {
 		t.Fatalf("conflicting callback got %v", err)
 	}
 	store.hook.Generation++
