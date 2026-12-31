@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { configDigest, createConfigMount } from "../lib/config-mount.mjs";
 import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
 import {
   assertAnswerContains,
@@ -37,9 +38,14 @@ function artifactInput(uri = "s3://bucket/artifacts/report.pdf") {
 }
 
 async function runGroup8(t, adapter) {
+  const mount = await createConfigMount(t);
+  // External verify targets can pre-mount the {} vector from v2 §7.3.1.
+  const { ref: firstConfig } = await mount.write("rev_tck");
+  const { ref: otherConfig } = await mount.write("rev_tck_other", { prompt: "Other revision" });
   const runtime = await startRuntime(adapter, {
     env: {
       VELA_DURABLE_PENDING: "1",
+      VELA_CONFIG_DIR: mount.dir,
       // Small limits keep the over-limit cases fast; they apply to the artifact publish tests only.
       VELA_ARTIFACT_MAX_BYTES: String(MAX_ARTIFACT_BYTES),
       VELA_ARTIFACT_MAX_TOTAL_BYTES: String(MAX_ARTIFACT_TOTAL_BYTES),
@@ -127,7 +133,7 @@ async function runGroup8(t, adapter) {
       }
 
       const marker = randomUUID().slice(0, 8);
-      const config = { revisionId: `rev_${marker}`, digest: `sha256:first-${marker}` };
+      const config = firstConfig;
       if (!runtime.external) mock.setScript([{ text: `config-answer-${marker}` }]);
       const requestId = unique("config");
       const aggregateId = newAggregate("config");
@@ -151,7 +157,7 @@ async function runGroup8(t, adapter) {
         requestId,
         aggregateId,
         prompt: "ignored duplicate",
-        config: { revisionId: `rev_other_${marker}`, digest: "sha256:other" },
+        config: otherConfig,
       });
       assert.equal(duplicate.status, 202, duplicate.text);
       assert.equal(duplicate.body?.submissionId, id, "duplicate requestId must return existing submission");
@@ -160,8 +166,8 @@ async function runGroup8(t, adapter) {
       assert.deepEqual(afterDuplicate.body.config, config, "duplicate requestId must not override config");
 
       if (features.configRevision === "echo") {
-        // A new admission under echo mode simply echoes its own config ref.
-        const second = { revisionId: `rev_${marker}_b`, digest: `sha256:second-${marker}` };
+        // Echo accepts an opaque digest without a mounted revision.
+        const second = { revisionId: `rev_${marker}_b`, digest: `opaque-${marker}` };
         if (!runtime.external) mock.setScript([{ text: `config-answer-b-${marker}` }]);
         const admitted = await client.submit({
           requestId: unique("config-b"),
@@ -183,18 +189,21 @@ async function runGroup8(t, adapter) {
         );
         return;
       }
-      // Verify branch is only reachable for a producer that can materialize config digests.
-      // Per §7.3, a new admission with a mismatched digest must answer 409.
+      const marker = randomUUID().slice(0, 8);
+      const missingConfig = {
+        revisionId: "rev_missing",
+        digest: configDigest(JSON.stringify({ prompt: `Unmaterialized revision ${marker}` })),
+      };
       const mismatched = await client.submit({
         requestId: unique("config-verify-mismatch"),
+        aggregateId: newAggregate("configmissing"),
         prompt: "config verify",
-        config: { revisionId: "rev_verify", digest: "sha256:definitely-mismatched" },
+        config: missingConfig,
       });
       assertErrorResponse(mismatched, 409, "verify new admission mismatch");
+      assert.deepEqual(mismatched.body, { error: "config mismatch" });
 
       // Duplicate requestId still returns the existing submission without digest comparison/409.
-      const marker = randomUUID().slice(0, 8);
-      const config = { revisionId: `rev_${marker}`, digest: `sha256:first-${marker}` };
       if (!runtime.external) mock.setScript([{ text: `verify-answer-${marker}` }]);
       const requestId = unique("config-verify");
       const aggregateId = newAggregate("configverify");
@@ -202,18 +211,19 @@ async function runGroup8(t, adapter) {
         requestId,
         aggregateId,
         prompt: "config verify existing",
-        config,
+        config: firstConfig,
       });
-      if (submitted.status === 202) {
-        const duplicate = await client.submit({
-          requestId,
-          aggregateId,
-          prompt: "ignored",
-          config: { revisionId: "rev_changed", digest: "sha256:changed" },
-        });
-        assert.equal(duplicate.status, 202, duplicate.text);
-        assert.equal(duplicate.body?.submissionId, submitted.body.submissionId);
-      }
+      assert.equal(submitted.status, 202, submitted.text);
+      const duplicate = await client.submit({
+        requestId,
+        aggregateId,
+        prompt: "ignored",
+        config: missingConfig,
+      });
+      assert.equal(duplicate.status, 202, duplicate.text);
+      assert.equal(duplicate.body?.submissionId, submitted.body.submissionId);
+      const record = await client.waitForTerminal(submitted.body.submissionId);
+      assert.deepEqual(record.config, firstConfig);
     });
 
     await sub("artifacts result validation, passthrough and GET exposure rules", async (subT) => {
