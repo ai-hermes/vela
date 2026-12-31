@@ -154,8 +154,8 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)
 	}
-	if migrations.Version != 46 {
-		t.Fatalf("migrations.Version = %d, want 46", migrations.Version)
+	if migrations.Version != 47 {
+		t.Fatalf("migrations.Version = %d, want 47", migrations.Version)
 	}
 	agentA := register(t, server.URL, "integration", "config-agent-a")
 	agentB := register(t, server.URL, "integration", "config-agent-b")

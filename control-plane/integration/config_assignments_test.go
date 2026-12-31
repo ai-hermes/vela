@@ -3,12 +3,17 @@
 package integration
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/actor"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/ai-hermes/vela/control-plane/internal/worker"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -91,5 +96,44 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 	assertWritten(true, func() (bool, error) { return db.ReleaseActorConfigAssignment(ctx, lease) })
 	if _, err := db.ClaimActorConfigAssignment(ctx, store.AssignmentKey{BindingID: uuid.New(), ActorUID: "unknown"}, "worker", time.Minute); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("unknown assignment claim error = %v", err)
+	}
+
+	rev, err := db.CreateConfigRevision(ctx, "integration", agentID, "r1", []byte(`{}`), "test", false)
+	check(err)
+	_, err = db.ActivateConfigRevision(ctx, "integration", agentID, rev.RevisionID, "test", nil)
+	check(err)
+	const fork = "v1.2.0-imgvol.1"
+	id := key.BindingID
+	_, err = conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET state = 'suspended' WHERE active_binding_id = $1`, id)
+	check(err)
+	b, err := db.GetBinding(ctx, id)
+	check(err)
+	planner := worker.ConfigReconciler{Store: db, Logger: slog.Default(), Profiles: map[string]actor.Profile{"substrate": {SubstrateVersion: fork}},
+		BaseStale: func(context.Context, domain.Binding, store.ActorConfigAssignment) (bool, error) { return true, nil }}
+	for _, tc := range []struct{ mode, version string }{{"", fork}, {"false", fork}, {"echo", fork}, {"verify", "v1.1.0"}, {"verify", fork}} {
+		check(db.ObserveBindingConfigGate(ctx, b, domain.BindingConfigGate{Mode: tc.mode, SubstrateVersion: tc.version, MeasuredAt: time.Now()}))
+		gate, err := db.GetBindingConfigGate(ctx, id)
+		check(err)
+		if gate.Mode != tc.mode || gate.AllowsMaterialization(fork) != (tc.mode == "verify" && tc.version == fork) {
+			t.Fatalf("unexpected persisted gate: %+v", gate)
+		}
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO vela.config_bundles
+(tenant_id, config_digest, schema_version, content_key, layer_diff_id, status, unpacked_bytes, unpacked_diff_id)
+VALUES ('integration', $1, 1, 'key', 'layer', 'ready', 20, 'layer')`, rev.Digest)
+	check(err)
+	for _, want := range []string{"pending", "stale", "blocked"} {
+		check(planner.Reconcile(ctx))
+		row, err := db.EnsureActorConfigAssignment(ctx, key)
+		check(err)
+		if row.Status != store.AssignmentStatus(want) || !slices.Equal(row.DesiredDigests, []string{rev.Digest}) || !slices.Equal(row.MountedDigests, []string{"a", "b"}) {
+			t.Fatalf("want %s with planned digest and original mounts, got %+v", want, row)
+		}
+		if want == "pending" {
+			_, err = conn.Exec(ctx, `UPDATE vela.actor_config_assignments SET base_uid = 'base' WHERE binding_id = $1`, id)
+		} else if want == "stale" {
+			_, err = conn.Exec(ctx, `UPDATE vela.config_bundles SET unpacked_bytes = 80 * 1024 * 1024`)
+		}
+		check(err)
 	}
 }

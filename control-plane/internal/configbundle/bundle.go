@@ -42,6 +42,9 @@ type Bundle struct {
 	DiffID     string
 	ContentKey string
 	tenantPath string
+
+	UnpackedBytes int64
+	Ready         bool
 }
 
 // TenantPath returns the registry path component derived during the build.
@@ -110,7 +113,8 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 			return Bundle{}, err
 		}
 	}
-	if err := checkRevisionSize(nonSkillBytes + (maxSkillBytes - skillBudget)); err != nil {
+	unpackedBytes := nonSkillBytes + (maxSkillBytes - skillBudget)
+	if err := checkRevisionSize(unpackedBytes); err != nil {
 		return Bundle{}, err
 	}
 	slices.Sort(digests)
@@ -123,13 +127,15 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 		return Bundle{}, err
 	}
 
-	bundle := Bundle{Layer: layer, Manifest: manifestJSON, DiffID: digest(layer), ContentKey: digest(keyJSON), tenantPath: skills.TenantPathComponent(tenantID)}
-	if _, err := b.Record(ctx, db.UpsertConfigBundleParams{
+	bundle := Bundle{Layer: layer, Manifest: manifestJSON, DiffID: digest(layer), ContentKey: digest(keyJSON), tenantPath: skills.TenantPathComponent(tenantID), UnpackedBytes: unpackedBytes}
+	recorded, err := b.Record(ctx, db.UpsertConfigBundleParams{
 		TenantID: tenantID, ConfigDigest: configDigest, SchemaVersion: schemaVersion, ContentKey: bundle.ContentKey, LayerDiffID: bundle.DiffID,
 		BuilderVersion: builderVersion, SkillContentDigest: pgtype.Text{String: skillContentDigest, Valid: true},
-	}); err != nil {
+	})
+	if err != nil {
 		return Bundle{}, fmt.Errorf("record config bundle: %w", err)
 	}
+	bundle.Ready = recorded.Status == "ready"
 	return bundle, nil
 }
 

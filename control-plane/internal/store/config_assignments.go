@@ -33,6 +33,8 @@ type ActorConfigAssignment struct {
 	Status          AssignmentStatus
 	BlockedReason   *string
 	MountedDigests  []string
+	DesiredDigests  []string
+	BaseTemplate    *string
 	TargetDigest    *string
 	CompositeDigest *string
 	SwitchPhase     *string

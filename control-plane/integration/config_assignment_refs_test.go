@@ -127,6 +127,14 @@ INSERT INTO vela.request_config_pins (request_id, config_revision_id) SELECT $1,
 	if !slices.Equal(refs.RequestPins, requestPins) || !slices.Equal(refs.InputReferences, inputPins) {
 		t.Fatalf("references = %+v, want requests %v and inputs %v", refs, requestPins, inputPins)
 	}
+	_, err = conn.Exec(ctx, `INSERT INTO vela.binding_config_gates VALUES ($1, 'verify', 'v1.2.0-imgvol.1', clock_timestamp())`, bindingID)
+	check(err)
+	check(db.ObserveConfigChildren(ctx, bindingID, func(id int64) bool { return id == childID }))
+	released, err := db.ListConfigAssignmentReferences(ctx, bindingID)
+	check(err)
+	if len(released.InputReferences) != len(inputPins)-1 || slices.Contains(released.InputReferences, inputPins[0]) {
+		t.Fatalf("child pin was not released: %+v", released)
+	}
 	var desired []string
 	sizes := make(map[string]int64)
 	for _, ref := range append(requestPins, inputPins...) {
