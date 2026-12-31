@@ -4618,9 +4618,38 @@ components:
         toolConfig:
           type: object
           additionalProperties: true
+          description: |
+            Optional tool selection policy. The canonical JSON object is limited
+            to 16 KiB. Unknown fields are preserved and ignored by the runtime.
+            New revisions reject any identical selector in both allow and deny.
+            Previously stored revisions may contain values that would fail creation-time validation.
+          properties:
+            allow:
+              allOf:
+                - $ref: '#/components/schemas/ConfigToolSelectors'
+              description: Omit to use the full platform baseline. An empty array allows no tools.
+            deny:
+              allOf:
+                - $ref: '#/components/schemas/ConfigToolSelectors'
+              description: These selectors remove matching tools, including matches from an allow wildcard.
         approvalConfig:
           type: object
           additionalProperties: true
+          description: |
+            Optional tool approval policy. The canonical JSON object is limited
+            to 8 KiB. Unknown fields are preserved and ignored by the runtime.
+            Previously stored revisions may contain values that would fail creation-time validation.
+          properties:
+            tools:
+              type: array
+              maxItems: 64
+              uniqueItems: true
+              description: Exact tool names requiring approval. Omitted or empty adds no requirements.
+              items:
+                type: string
+                minLength: 1
+                maxLength: 128
+                pattern: '^(?:mcp:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/)?[A-Za-z0-9][A-Za-z0-9_-]*$'
         metadata:
           type: object
           additionalProperties: true
@@ -4636,6 +4665,15 @@ components:
           additionalProperties:
             type: string
             format: uuid
+    ConfigToolSelectors:
+      type: array
+      maxItems: 64
+      uniqueItems: true
+      items:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^(?:[A-Za-z0-9][A-Za-z0-9_-]*|mcp:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/(?:[A-Za-z0-9][A-Za-z0-9_-]*|\*))$'
     ConfigSkillRef:
       type: object
       required: [image]

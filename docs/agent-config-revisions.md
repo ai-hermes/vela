@@ -73,15 +73,20 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 
 ## 2. 配置 schema 与 RFC 8785 规范化
 
-`config` 是 JSON object（严格未知字段拒绝，重复 JSON key 拒绝，非法 UTF-8/未配对 surrogate 拒绝）：
+`config` 是 JSON object（拒绝未知顶层字段、重复 JSON key、非法 UTF-8 和未配对 surrogate）：
 
 ```jsonc
 {
   "prompt": "…",                    // 可选，≤64 KiB
   "instructions": "…",              // 可选，≤64 KiB
   "modelParams": { },               // 可选，JSON object ≤16 KiB
-  "toolConfig": { },                // 可选，JSON object ≤16 KiB
-  "approvalConfig": { },            // 可选，JSON object ≤8 KiB
+  "toolConfig": {                   // 可选，JSON object ≤16 KiB
+    "allow": ["read", "mcp:memory/*"],
+    "deny": ["mcp:memory/delete"]
+  },
+  "approvalConfig": {               // 可选，JSON object ≤8 KiB
+    "tools": ["mcp:memory/write"]
+  },
   "metadata": { },                  // 可选，JSON object ≤4 KiB
   "skills": [                       // 可选，≤16 项
     {
@@ -108,6 +113,29 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
 - **精确字节返回**：控制面把 canonical 字节存入 `canonical_config`，读取/响应从该列返回
   `config`（`json.RawMessage`），不依赖 PostgreSQL jsonb 的 key/数字重写。客户端对返回的 `config`
   原始字节复算 `sha256` 必然等于 `digest`；同一规范化字节跨 DB 往返保持稳定。
+
+### 2.1 工具和审批策略
+
+`toolConfig` 和 `approvalConfig` 均可省略或设为 `{}`。各自的大小上限按规范化后的 UTF-8
+字节数计算，包含未知字段。未知字段随 canonical `config` 保存并回读，runtime 忽略它们。下表中
+已知字段的属性名区分大小写。创建 revision 时校验其内容，已有 revision 按原有流程读取和激活。
+
+| 字段 | 取值 | 缺省或空数组 |
+| --- | --- | --- |
+| `toolConfig.allow` | 工具名或 MCP 服务通配符 | 缺省表示完整平台基线。`[]` 表示不允许任何工具 |
+| `toolConfig.deny` | 工具名或 MCP 服务通配符 | 缺省或 `[]` 表示不额外拒绝工具 |
+| `approvalConfig.tools` | 精确工具名 | 缺省或 `[]` 表示不额外要求审批 |
+
+- 每个列表接受 0–64 个字符串，每个名称或通配符占 1–128 ASCII 字节。拒绝 `null`、
+  非数组字段值、非字符串项和列表内的重复项。名称和匹配区分大小写。
+- 内置工具名匹配 `[A-Za-z0-9][A-Za-z0-9_-]*`，例如 `read` 或 `call_agent`。MCP 工具写作
+  `mcp:<server>/<tool>`，其中 `server` 为 1–63 字符的 DNS-1123 label（小写字母、数字、连字符，
+  首尾为字母或数字），`tool` 使用与内置工具名相同的语法。
+- 仅 `allow` 和 `deny` 支持 `mcp:<server>/*`，匹配该服务的所有工具。相同字符串同时出现在
+  `allow` 与 `deny` 时拒绝创建。通配符和精确名称覆盖同一工具时允许保存，执行时 `deny` 优先。
+- 后续执行语义只允许收紧平台策略，有效集合为 `平台基线 ∩ allow − deny`，`approvalConfig.tools`
+  与 `VELA_APPROVAL_TOOLS` 取并集。该环境变量在过渡期继续生效，计划在迁移到 revision 策略后废弃。
+  当前控制面仅存储配置和执行创建校验，策略的下发和执行由后续工作实现。
 
 ## 3. 生命周期、审批主体与事务
 
