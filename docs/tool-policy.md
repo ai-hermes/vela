@@ -1,17 +1,16 @@
 # Runtime 工具策略与 `tool.call` Policy Hook
 
-状态为设计评审。[#185 S2][185] 定义 revision 工具策略的执行边界，[#187][187]
-在获准工具执行前增加可选的控制面 webhook。标记 **needs maintainer confirmation**
-的条目各有候选和推荐，供后续实现卡引用。
+设计已定稿。维护者确认 D1–D13 全部采用方案 A，备选及取舍保留供实现卡追溯。
+[#185 S2][185] 定义 revision 工具策略的执行边界，[#187][187] 在获准工具执行前增加
+可选的控制面 webhook。[维护者确认][decision]
 
 ## 已有契约
 
-- [VELA-59 / #228][228]（S1，LGTM）规定三份已知列表校验名称语法、每表最多 64 项、
+- [VELA-59 / #228][228]（S1，已合并）规定三份已知列表校验名称语法、每表最多 64 项、
   每项最多 128 字节，拒绝表内重复项。通配只出现在 `allow`/`deny`。未知字段保留并回读，
   runtime 忽略。相同条目写在两个表会被拒绝；允许一个 MCP 通配而拒绝其中的精确名时，拒绝优先。
-  未知字段行为以 S1 评审结论为准。
-- [Pi P5 #237][237] 已合并，[OpenAI P6 #235][235] 和 [LangGraph P7 #238][238] 已 LGTM。
-  内部 verify 路径按 digest 读取精确字节并随 submission 持久化。能力仍声明 `echo`，
+- [Pi P5 #237][237]、[OpenAI P6 #235][235] 和 [LangGraph P7 #238][238] 均已合并。
+  内部 verify 路径按 digest 读取精确字节并随 submission 持久化。P5–P7 保留 `echo` 能力声明，
   [#176 P8][176] 负责 verify 实测和声明。
   [Actor Delivery §3.7](actor-delivery.md#37-7-185186188-在该通道中的适用性) 规定
   admission 冻结 revision 策略、`VELA_APPROVAL_TOOLS` 以并集收紧、`toolPolicy` 实测后声明。
@@ -27,7 +26,7 @@
 
 ## 执行与配置边界
 
-### D1 · 各 adapter 的基线 — needs maintainer confirmation
+### D1 · 各 adapter 的基线
 
 有效集合由 runtime 计算。`effective = baseline ∩ allow − deny`。`baseline` 来自当前
 adapter 实际启用、可由本地闸门控制的工具注册，保留 workspace、沙箱、egress、schema、
@@ -36,25 +35,25 @@ capability 等既有约束。策略条目只匹配基线。`call_agent`、`wait_
 先满足调用前闸门，再登记其原有意图。后续实现需要验证两个阶段能独立恢复、共享调用身份；
 任何做不到这点的路径在命中闸门时直接拒绝执行。
 
-| Adapter | 推荐基线 |
+| Adapter | 已采纳的基线 |
 | --- | --- |
 | Pi durable | `createProductionRegistry` 的固定工具集（coding tools、`tool_search`、`codemode`、`publish_artifact`、已启用的中立工具），加 `loadMcpTools` 在该部署成功解析的注册。测试 `deterministic` provider 使用自己的 `echo` fixture 基线。 |
 | OpenAI Agents | 当前 Agent 实际组装的 Vela function tools 和用户/SDK 增加的可拦截 function tools、client-side MCP。逐 Agent 计算，涵盖交接后的 Agent 和可拦截的嵌套调用。 |
 | LangGraph / Python SDK | 当前 graph 为 Agent 提供的定义与 dispatch registry 的交集。参考 adapter 来自 `build_tool_definitions` 与 `tools_node` 的实现；自定义 graph 由用户或 SDK 注册工具与 dispatch。 |
 
-- **A（推荐）**：用上述 adapter 原生注册与执行边界。无法在执行前拦截的 hosted 工具、
+- **A（已采纳）**：用上述 adapter 原生注册与执行边界。无法在执行前拦截的 hosted 工具、
   provider-side MCP 或透传路径在启用策略的拓扑中禁用，直到有可测的前置闸门。保留自定义
   工具的价值，代价是每个注册入口都须证明覆盖。工具调用策略按工具身份生效；允许的通用执行工具
   自身的副作用仍由其沙箱及原有约束控制。
 - **B**：首版仅支持经过 TCK 的固定 Vela 工具，在启用策略的拓扑中禁用其余工具。缩小验收面，
   OpenAI/LangGraph 自定义工具暂不能参与。
 
-### D2 · MCP 名称与现有别名 — needs maintainer confirmation
+### D2 · MCP 名称与现有别名
 
-- **A（推荐）**：以注册时的 `(server, normalizedToolSegment)` 生成 `mcp:<server>/<tool>`。
+- **A（已采纳）**：以注册时的 `(server, normalizedToolSegment)` 生成 `mcp:<server>/<tool>`。
   同时保留 provider 名（Pi 为 `mcp_<server>_<tool>`），原始 MCP 名仅用于 bridge 的 `tools/call`。
   `mcp:memory/*` 匹配 `server` 恰为 `memory` 的记录；`deny: ["mcp:memory/delete"]`
-  再排除该条。`allow`/`deny` 及 revision 审批表的精确条目候选同时匹配 canonical 名和已登记
+  再排除该条。`allow`/`deny` 及 revision 审批表的精确条目同时匹配 canonical 名和已登记
   provider 别名。任何名字命中 deny 都拒绝；审批命中任一名字都收紧。环境变量继续匹配既有
   provider 名。映射从注册元数据获得，不反解下划线；同一作用域发生身份或别名碰撞时拒绝配置。
   这可保留已有精确选择器，代价是须维护无歧义的别名索引。
@@ -65,18 +64,23 @@ capability 等既有约束。策略条目只匹配基线。`call_agent`、`wait_
 现有 Pi 的工具名与碰撞处理见 [`runtime/src/mcp.ts`](../runtime/src/mcp.ts) 的
 `loadMcpTools`、`mcpToolName`、`createMcpToolRegistration`。
 
-### D3 · 空 `allow` 与旧 revision — needs maintainer confirmation
+### D3 · 空 `allow`
 
-- **A（推荐）**：缺省 `allow` 意为整个基线可参与后续 deny；`allow: []` 意为零工具。
+- **A（已采纳）**：缺省 `allow` 意为整个基线可参与后续 deny；`allow: []` 意为零工具。
   缺省 `deny`、`deny: []` 都不排除工具。可以显式禁用所有工具，发布端须保留缺省与空数组的差异。
 - **B**：缺省与空 `allow` 都表示整个基线。可兼容总是序列化空数组的客户端，但显式空名单
   会开放工具，且无法用空名单表达全部禁用。
 
+### D4 · 旧 revision 中的无效规则
+
 旧 revision 可包含在 S1 前写入的、当前会拒绝的已知字段（如 `allow:null`）。
-**D4 · 旧数据 — needs maintainer confirmation**。A（推荐）在已启用执行的 verify 路径
-识别无效已知字段，禁用该 submission 的工具，并记录有界的无效策略原因；保存与回显仍按
-digest 契约。B 在控制面启用策略前扫描并阻止引用无效规则的 binding，待发布修正 revision
-后启用；部署诊断更早，仍需要 runtime 对误投递做拒绝。两个候选都保留未知字段的 S1 语义。
+
+- **A（已采纳）**：在已启用执行的 verify 路径识别无效已知字段，禁用该 submission 的工具，
+  记录有界的无效策略原因。保存与回显沿用 digest 契约。
+- **B**：在控制面启用策略前扫描并阻止引用无效规则的 binding，待发布修正 revision 后启用。
+  部署诊断更早，仍需要 runtime 对误投递做拒绝。
+
+两个方案都保留未知字段的 S1 语义。
 
 ### 模型清单与执行入口
 
@@ -84,7 +88,7 @@ digest 契约。B 在控制面启用策略前扫描并阻止引用无效规则�
 定义也要走相同策略。进入实现前检查实际目标和调用身份；拒绝发生在执行、审批登记与 hook
 之前。审批允许列表内的工具继续出现在清单，缺少 `features.approvals` 时直接以
 `approval_required` 结果拒绝，保持 v2 §4.2 fail-closed。审批集为
-`approvalConfig.tools ∪ VELA_APPROVAL_TOOLS`，候选 #187 hook 另设独立闸门。
+`approvalConfig.tools ∪ VELA_APPROVAL_TOOLS`，#187 hook 另设独立闸门。
 `VELA_APPROVAL_TOOLS` 是迁移期兼容入口，后续废弃需单独安排。
 
 | Adapter | 清单过滤点 | 执行与强行调用 |
@@ -115,9 +119,9 @@ LangGraph 用 `ToolMessage.content`。三者的文本都可解析为下列 JSON�
 webhook 正文均不得进入安全审计。工具历史中的拒绝记录用空参数对象和受控错误。控制面自身的
 hook 决策沿用 `request.policy`、`policy.decision.resolve` 和投递审计。
 
-**D5 · 拒绝审计的读取通道 — needs maintainer confirmation**
+**D5 · 拒绝审计的读取通道**
 
-- **A（推荐）**：使用现有 live progress 与持久工具历史的 `status:"error"`、`isError:true`
+- **A（已采纳）**：使用现有 live progress 与持久工具历史的 `status:"error"`、`isError:true`
   和受控 `diagnostics[].code:"tool_denied"`；控制面从已认证 Actor `/tools` 分页读取或复用
   现有 suspend/harvest 快照，按 `(binding, submissionId, callId, code)` 去重。无须新 wire
   字段或新增从 runtime 出站的流量。progress 仅用于实时提示，工具历史存在保留上限和持久化
@@ -130,7 +134,12 @@ hook 决策沿用 `request.policy`、`policy.decision.resolve` 和投递审计�
 
 ## Proposal · v2 增量与 #187
 
-### D6 · `features.toolPolicy` 与未协商时的行为 — needs maintainer confirmation
+本节记录已采纳的增量设计，供后续协议变更和实现评审引用。
+`features.toolPolicy` 声明 revision 工具策略执行能力，`features.toolCallPolicy` 声明 hook
+闸门能力。`POST /submissions` 的 `toolCallPolicy` 字段携带当前 submission 的闸门指令。
+工具结果用 `tool_denied` 表示策略拒绝，用 `approval_required` 表示所需审批能力不可用。
+
+### D6 · `features.toolPolicy` 与未协商时的行为
 
 echo、缺省 `config` 及没有已验证快照的旧 submission 保留原有工具行为，包含当前环境变量审批。
 不得回读新 active revision 补齐旧 run。在新 admission 的 verify 路径，从已验证字节解析策略，
@@ -140,13 +149,13 @@ echo、缺省 `config` 及没有已验证快照的旧 submission 保留原有工
 targeted input 和 run 内 steer 继续使用原 run 的 pin。Pi 跨队列边界合并输入时按
 `runConfig` 的独立 submission 所有权绑定同一个策略、清单和工具闸门。
 
-- **A（推荐）**：在 `/capabilities.features` 增可选 boolean `toolPolicy`。P8 之后，声明
+- **A（已采纳）**：在 `/capabilities.features` 增可选 boolean `toolPolicy`。P8 之后，声明
   `configRevision:"verify"` 且实际通过清单、强行调用、审批/缺能力拒绝、恢复与回滚测试的
   adapter/运行模式才返回 `true`。其余省略或 `false`。`approvals` 单独协商。
 - **B**：增可选枚举 `toolPolicy:"filter+enforce"`，明确组合保证，也为将来增加模式留词表。
   增加消费者分支，对首版的完整性没有额外信息。
 
-### D7 · 控制面如何通知 runtime 挂起 — needs maintainer confirmation
+### D7 · 控制面如何通知 runtime 挂起
 
 控制面在首次准入固定匹配条件与 hook 路由，runtime 只看已固定的条件。已拒绝工具不进入
 hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和工具路径，不增加每工具的
@@ -154,11 +163,11 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 
 | 方案 | 增量及取舍 |
 | --- | --- |
-| A（推荐）· 准入快照 | 在 `POST /submissions` 增加可选顶层字段 `toolCallPolicy`，例如 `{"selectors":["mcp:memory/*","write"]}`。它是控制面从 admin hook 计算出的调用前闸门指令，经现有受鉴权的运行时准入传递。控制面将 selectors 与 hook 路由/版本和 request pin 一起持久化；runtime 将 selectors 与 submission 一起持久化并于重试时复用。无需修改、合并或重哈希 `config.json`，也无需传输 revision 内容、hook URL、secret 或 admin 配置对象。覆盖普通调用，代价是新 wire/能力和两端持久化。 |
-| B · 只处理既有审批 | 使用 `tool_approval`，控制面从已观测的人工审批中按 `toolFilter` 选择（可限定为 `approvalConfig.tools` 的子集）。没有新的 submission 字段或挂载。`allow` 只能解除额外的 hook 限制，人工审批仍须完成；此候选无法覆盖原来无需审批的普通工具，采用它须由维护者确认缩小 #187 的范围。 |
+| A（已采纳）· 准入快照 | 在 `POST /submissions` 增加可选顶层字段 `toolCallPolicy`，例如 `{"selectors":["mcp:memory/*","write"]}`。它是控制面从 admin hook 计算出的调用前闸门指令，经现有受鉴权的运行时准入传递。控制面将 selectors 与 hook 路由/版本和 request pin 一起持久化；runtime 将 selectors 与 submission 一起持久化并于重试时复用。无需修改、合并或重哈希 `config.json`，也无需传输 revision 内容、hook URL、secret 或 admin 配置对象。覆盖普通调用，代价是新 wire/能力和两端持久化。 |
+| B · 只处理既有审批 | 使用 `tool_approval`，控制面从已观测的人工审批中按 `toolFilter` 选择（可限定为 `approvalConfig.tools` 的子集）。没有新的 submission 字段或挂载。`allow` 只能解除额外的 hook 限制，人工审批仍须完成。覆盖范围限于原来就需要人工审批的调用。 |
 | C · 独立物化层 | 挂载独立的、按 digest 寻址的 hook selector 快照。准入只传专用引用，runtime 校验并固定所读字节；revision 的 `config.digest` 独立。覆盖普通调用，避免 selector 数据随协议传递，但 hook 更新需要层的分发、挂载门控、保留和回收，可能触发 binding 切换。 |
 
-采用 A（C 同理）时，拟增独立 `features.toolCallPolicy:true`，待端到端实测，
+方案 A 增加独立的 `features.toolCallPolicy:true`，待端到端实测，
 且 runtime 同时声明 verify、`toolPolicy` 与 `approvals` 后才可使用。在 echo、无 revision
 或能力不齐的 binding 上，现有无策略提交仍可按已声明能力运行；有生效 `tool.call` 订阅的
 新请求应挡在控制面派发之前，等待兼容 binding 或按有界失败结算，不能静默派发为无 hook
@@ -167,20 +176,21 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 按 D12 A，指令选择非空 `selectors` 或显式 `{"matchAll":true}` 之一。空过滤器不产生
 指令或等待；遇到无法识别的指令形状，已声明 hook 能力的 runtime 拒绝首次准入。
 
-**D8 · pending 类型 — needs maintainer confirmation**
+**D8 · pending 类型**
 
-- **A（推荐，适用于 D7 A/C）**：新增 `pendingInputs[].kind:"approval"` 作为 #187 的
+- **A（已采纳）**：新增 `pendingInputs[].kind:"approval"` 作为 #187 的
   hook-only 请求，使用 v2 §4.1 的可扩展词表和稳定 `id/callId/name`。由控制面处理，
   租户 `/input`、Console 人工审批和 `request.waiting` 的人工通知不将其作为人工授权入口。
   原 `tool_approval` 保留人工语义。增量消费者需实现该 kind 的读、投递、超时及恢复。
 - **B（适用于 D7 B）**：仅处理冻结的 `tool_approval`。控制面持久化 hook 阶段并在它通过前
   拦住人工 approve，hook 拒绝可以解决 wait，hook 同意只开放原人工流程。省一个 runtime
-  kind，覆盖面按 D7 B 收窄。
+  kind，覆盖面按 D7 B 收窄。hook 拒绝可用内部 `kind:"error"` 投递 `tool_denied`，保留
+  人工 reject 的语义。
 
 冻结的 v2 §4.1 中没有 `approval`，原 `tool_approval` 的指定解决者是人。若直接让 webhook
 放行 `tool_approval` 并代替人工审批，会与冻结语义相冲突。D8 A 把 #187 的 `approval`
-明确登记为新 kind，使用同一暂停原语；旧消费者只会把未知 kind 当作 `custom`，所以必须做
-双向能力门控。对于无需人工审批的匹配工具，终局 `allow` 才形成内部 `approve`。
+明确登记为新 kind，使用同一暂停原语。旧消费者会将未知 kind 按 `custom` 处理，对应
+`/input kind:"custom"`，因此控制面和 runtime 必须通过双向能力门控后才能启用 `approval`。
 
 ### 决策、超时与重放
 
@@ -192,7 +202,7 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 | Hook 结果 | 控制面动作 |
 | --- | --- |
 | `allow` | 保存 hook allow，向 runtime 的 hook pending 投递 `/input` `kind:"approve", payload:{}`。有人工审批要求时，它只解除 hook 闸门，然后进入或继续人工审批。 |
-| `deny` | 保存拒绝，向相同 pending 投递 `kind:"reject", payload:{"reason":"<受控原因>"}`；hook 路径将其转换为 `tool_denied` 工具结果。若复用现有人工 wait（D8 B），用内部 `kind:"error", payload:{"code":"tool_denied","message":"<受控原因>"}`，保留人工 reject 的语义。 |
+| `deny` | 保存拒绝，向相同 pending 投递 `kind:"reject", payload:{"reason":"<受控原因>"}`。hook 路径将其转换为 `tool_denied` 工具结果。 |
 | `pending` | 创建与调用 wait 关联的 `policy_decision`，保持工具挂起，复用已签名的回调与租户作用域。只有最终 allow/deny 决议才按上面投递；未决时不投递 `/input`。 |
 | 超时或不可用 | 出站超时、网络、无效响应和未决回调过期均作拒绝，固定低基数原因（如 `policy_timeout`）。主动拒绝在截止前可投递时沿用 reject；§4.2 通用 wait 到期仍用内部 `kind:"error", code:"expired"`，hook pending 将它转换为拒绝结果。取消、终态或 target 消失时按既有 void/收敛规则处理。 |
 
@@ -204,19 +214,19 @@ hook。没有 `tool.call` 订阅时，三个候选均复用既有 dispatch 和�
 durable 执行记录或恢复闸门；已结算只重放结果。运行中崩溃、外部副作用结果不明时沿用
 [工具恢复契约](runtime-recovery-semantics.md)，避免自动重跑。
 
-**D9 · 与人工审批的顺序 — needs maintainer confirmation**
+**D9 · 与人工审批的顺序**
 
-- **A（推荐）**：hook 先评估，allow 后才开放人工审批；两者均需通过。拒绝时没有人工任务，
+- **A（已采纳）**：hook 先评估，allow 后才开放人工审批；两者均需通过。拒绝时没有人工任务，
   但两个等待串行增加延迟；控制面 `request.input` hook 仍对人工输入按现行规则执行。
 - **B**：并行收集，仅在两者通过后提交执行许可；否决立即结算并撤掉另一 wait。
   降低等待时间，须持久化 join，处理早到批准、取消、过期和重复投递。
 
-顺序方案拟以 hook 阶段的稳定 ID 结算一次，再登记原调用独立的 `tool_approval` ID。
+顺序方案以 hook 阶段的稳定 ID 结算一次，再登记原调用独立的 `tool_approval` ID。
 hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢复，不进入工具执行。
 
-**D10 · 人工改参后如何保护已评估输入 — needs maintainer confirmation**
+**D10 · 人工改参后如何保护已评估输入**
 
-- **A（推荐）**：该次调用经 `tool.call` 评估时，人工 `approve` 只接受 `{}`，改参 `400`
+- **A（已采纳）**：该次调用经 `tool.call` 评估时，人工 `approve` 只接受 `{}`，改参 `400`
   并保留该等待。v2 已允许 adapter 拒绝改参，其他调用仍用原能力。避免已审参数与执行参数脱节。
 - **B**：把改参视为新的评估代次。持久化新参数并先验证，再对新摘要重跑 hook，之前的 allow
   不能覆盖新参数。保留改参能力，增加代次 fencing、幂等键和过期处理。
@@ -232,17 +242,17 @@ hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢�
 显示摘要。先做白名单投影、移除控制字符并脱敏，再按 UTF-8 安全边界截断。v2 的 pending
 参数 8 KiB 限制继续独立适用，超限按 `arguments_too_large` 返给模型。
 
-**D11 · 摘要粒度 — needs maintainer confirmation**
+**D11 · 摘要粒度**
 
-- **A（推荐）**：只发送 schema 已知的字段名、类型或存在性，任意值用固定 `[REDACTED]`。
-  不见于白名单的键不抄送，未知或动态 schema 只给参数个数。摘要上限 512 个 Unicode
-  码点且不超过 512 UTF-8 字节，截断置 `truncated:true`。默认压低泄露面，第三方只能基于
-  工具名和粗粒度参数形状做判断。
+- **A（已采纳）**：只发送 schema 已知的字段名、类型或存在性，任意值用固定 `[REDACTED]`。
+  不见于白名单的键不抄送，未知或动态 schema 只给参数个数。摘要上限为 512 UTF-8 字节，
+  截断置 `truncated:true`。默认压低泄露面，第三方只能基于工具名和粗粒度参数形状做判断。
 - **B**：另允许逐工具、逐字段的预审非敏感有限枚举；自由文本、命令、路径、URL、可识别的
   token/秘密仍隐藏，不能安全识别时用固定脱敏值。提高判别精度，需维护和测试 schema 白名单。
 
-示例采用 D7/D8/D11 的推荐组合。`permissionDelta` 由控制面推导，可表达允许这一次调用
-继续越过 hook 闸门的变化；webhook 响应无权改参数或放宽别的限制。
+示例采用已采纳的 D7/D8/D11。`permissionDelta` 由控制面推导，可表达允许这一次调用
+继续越过 hook 闸门的变化。webhook 响应无权改参数或放宽别的限制。
+`submissionId` 和 `target` 用于关联调用与等待，签名回调按 `id` 定位动作。
 
 ```json
 {
@@ -264,9 +274,9 @@ hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢�
 `X-Vela-Event: tool.call`。hook 正文从不进入审计。拒绝原因去控制字符、识别凭据并限长；
 有残留风险时使用固定原因，避免将 webhook 回显引入模型与日志。
 
-**D12 · `toolFilter` 与优先级 — needs maintainer confirmation**
+**D12 · `toolFilter` 与优先级**
 
-- **A（推荐）**：省略 `toolFilter` 匹配所有有效工具；`[]` 不匹配。采用 S1 allow/deny
+- **A（已采纳）**：省略 `toolFilter` 匹配所有有效工具；`[]` 不匹配。采用 S1 allow/deny
   的语法、长度、数量与重复项约束，名称解析沿用 D2。准入先按现有 most-specific 规则选择
   启用且订阅该事件的唯一 hook，随后过滤。agent hook 匹配不到时不回退到 tenant hook。
   接近现有单 hook 语义，tenant default 无法覆盖 agent hook 的空白。
@@ -274,12 +284,13 @@ hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢�
   tenant 可覆盖更多工具，但一次 submission 可能使用两个不同路由，准入和 runtime 都要固定
   有序条件，仍保证每次调用最多一个 hook。
 
-**D13 · 管理变更的在途处理 — needs maintainer confirmation**
+**D13 · 管理变更的在途处理**
 
-- **A（推荐）**：准入固定 hook ID、generation、selectors；若该版本在发起评估前已更改、
+- **A（已采纳）**：准入固定 hook ID、generation、selectors；若该版本在发起评估前已更改、
   禁用或删除，按 `policy_unavailable` 拒绝匹配调用。回调须验证相同 generation 和签名，
   不能用更新后的路由或密钥兑现旧的 allow，未能认证按截止时间结算。已经提交的最终决定
-  使用现有收据重放。旧调用可预测地 fail-closed，无须保留旧密钥，代价是管理变更可能拒绝在途调用。
+  使用现有收据重放。新增的 hook 只适用于之后准入的 submission。旧调用可预测地 fail-closed，
+  无须保留旧密钥，代价是管理变更可能拒绝在途调用。
 - **B**：固定不可变 hook 版本至引用结束，保留加密的签名凭据与回调授权。减少在途拒绝，
   增加留存、轮换和撤销复杂度，新旧目标可能并存。
 
@@ -294,7 +305,7 @@ hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢�
 ## 后续实现 PR 和 #176 P8 依赖
 
 以下每个 PR 控制在 **≤500 变更行**（含相关测试）；同一行中列出的多张卡分别遵守该上限。
-先定稿以上决策，再按 adapter 及控制面职责分批。冻结 wire 的后续规范增量另走评审。
+按已采纳决策分批实施。冻结 wire 的后续规范增量另走评审。
 
 | PR | 模块与验收 | 顺序与 P8 |
 | --- | --- | --- |
@@ -312,3 +323,4 @@ hook allow 至登记人工等待之间的 crash 由已持久的 hook 决策恢�
 [235]: https://github.com/ai-hermes/vela/pull/235
 [237]: https://github.com/ai-hermes/vela/pull/237
 [238]: https://github.com/ai-hermes/vela/pull/238
+[decision]: https://github.com/ai-hermes/vela/pull/245#issuecomment-8257054006
