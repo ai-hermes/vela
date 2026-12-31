@@ -13,6 +13,7 @@
  */
 
 import type { Readable } from "node:stream";
+import type { FunctionTool } from "@openai/agents";
 import type {
   AgentIdentity,
   CancelRequest,
@@ -23,6 +24,7 @@ import type {
   PendingInput,
   ProtocolObject,
   RunUsage,
+  ToolCallDiagnostic,
   SubmissionIdentity,
   SubmissionIdentityFields,
   SubmissionRunState,
@@ -34,11 +36,19 @@ import type {
 } from "../../protocol.js";
 import type { PricingRef, PricingTable } from "../../run-budget-pricing.js";
 import type { PersistenceError, StorageBackend } from "./storage.js";
+import type { ToolIdentity, ToolPolicySnapshot } from "./tool-policy.js";
 
 /** The harness label this adapter reports on `/capabilities`. */
 export const OPENAI_HARNESS = "openai-agents";
 
 export type OpenAIAdapterApi = "responses" | "chat_completions";
+
+/** A client-side function registered by the adapter host for a specific Agent. */
+export interface OpenAILocalToolRegistration extends ToolIdentity {
+  description: string;
+  parameters: FunctionTool["parameters"];
+  execute(args: ProtocolObject, signal?: AbortSignal): Promise<string>;
+}
 
 /** Options accepted by {@link createOpenAISpikeHarnessAdapter}. Every field falls back to a Vela env var. */
 export interface OpenAIAdapterOptions {
@@ -73,6 +83,7 @@ export interface OpenAIAdapterOptions {
   env?: NodeJS.ProcessEnv;
   /** `VELA_APPROVAL_TOOLS`: local tools that require approval (defaults to env). */
   approvalTools?: readonly string[];
+  localTools?: Readonly<Record<string, readonly OpenAILocalToolRegistration[]>>;
   /** Durable pending switch (env `VELA_DURABLE_PENDING`; defaults to off, explicit enable supported). */
   durablePending?: boolean;
   /**
@@ -161,6 +172,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   config?: ConfigRef;
   /** Exact verified config.json bytes, private to the adapter. Echo records omit this. */
   configBytesBase64?: string;
+  toolPolicy?: ToolPolicySnapshot;
   pricingSnapshot?: PricingRef & { bytesBase64: string };
   model: string;
   api: OpenAIAdapterApi;
@@ -169,7 +181,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
 }
 
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
-export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity | "configBytesBase64" | "pricingSnapshot"> & {
+export type SubmissionStatus = Omit<SubmissionRecord, keyof SubmissionIdentity | "configBytesBase64" | "pricingSnapshot" | "toolPolicy"> & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
   /** v2 §4.1 state for non-terminal submissions; omitted once terminal. */
@@ -259,6 +271,7 @@ export interface CapturedToolCall {
   output: ToolCallContent[];
   details?: import("../../protocol.js").ProtocolJson;
   structuredOutput?: import("../../protocol.js").ProtocolJson;
+  diagnostics?: ToolCallDiagnostic[];
   startedAt: number;
   endedAt: number;
   durationMs: number;

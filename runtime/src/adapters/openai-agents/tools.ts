@@ -22,7 +22,8 @@ import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTi
 import { sanitizedShellEnv } from "../../safe-env.js";
 import { assertWithinWorkspace } from "../../workspace-boundary.js";
 import { z } from "zod";
-import type { CapturedToolCall, ToolCallSink } from "./types.js";
+import { isPlainObject } from "./pending.js";
+import type { CapturedToolCall, OpenAILocalToolRegistration, ToolCallSink } from "./types.js";
 
 export const READ_MAX_LINES = 2000;
 export const READ_MAX_BYTES = 50 * 1024;
@@ -47,6 +48,7 @@ export interface CreateLocalToolsOptions {
   shellPath?: string;
   /** Tool names configured with the boolean constant `needsApproval: true`. */
   approvalTools?: ReadonlySet<string>;
+  registered?: readonly OpenAILocalToolRegistration[];
 }
 
 /** The model-visible text of a retained output (text parts joined). */
@@ -502,7 +504,18 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
     },
   });
 
-  return [readTool, writeTool, editTool, bashTool];
+  const registered = options.registered?.map(({ name, description, parameters, execute }) => tool<FunctionTool["parameters"]>({
+    name,
+    description,
+    ...(parameters.additionalProperties ? { parameters, strict: false as const } : { parameters, strict: true as const }),
+    ...approvalFor(name),
+    async execute(input: unknown, _context, details) {
+      if (!isPlainObject(input)) return "invalid_arguments: expected an object";
+      const args = input as ProtocolObject;
+      return wrap(name, details, args, async () => ({ output: await execute(args, details?.signal) }));
+    },
+  })) ?? [];
+  return [readTool, writeTool, editTool, bashTool, ...registered];
 }
 
 /** Names this adapter implements. Anything else is unsupported (no codemode/tool_search). */

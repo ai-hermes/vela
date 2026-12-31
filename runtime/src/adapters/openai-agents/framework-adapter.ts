@@ -97,6 +97,7 @@ export interface CreateFrameworkAdapterOptions {
   harnessId?: string;
   env?: NodeJS.ProcessEnv;
   workspaceRoot?: string;
+  localTools?: OpenAIAdapterOptions["localTools"];
 }
 
 function namedError(name: string, message: string, status?: number): Error {
@@ -187,6 +188,7 @@ export function createOpenAIHarnessAdapter(
     harnessId,
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
+    ...(options.localTools === undefined ? {} : { localTools: options.localTools }),
   };
   const spike = createOpenAISpikeHarnessAdapter(spikeOptions);
   const pendingEnabled = resolveDurablePending(undefined, env);
