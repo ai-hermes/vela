@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	ateapipb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
@@ -27,10 +28,11 @@ var (
 
 // Actor is the control-plane view of an ate-api Actor.
 type Actor struct {
-	Atespace string
-	Name     string
-	UID      string
-	State    string
+	Atespace   string
+	Name       string
+	UID        string
+	State      string
+	WorkerName string
 }
 
 // EgressPolicy is the control-plane view of an Actor's default egress policy.
@@ -58,9 +60,10 @@ type (
 )
 
 type Client struct {
-	conn *grpc.ClientConn
-	rpc  ateapipb.ControlClient
-	addr string
+	conn            *grpc.ClientConn
+	rpc             ateapipb.ControlClient
+	addr            string
+	imageVolumeSwap bool
 }
 
 // NewClient builds a lazy gRPC client for ate-api. The connection is
@@ -88,7 +91,8 @@ func NewClient(addr, serverName string, material *actor.RouterTLS) (*Client, err
 }
 
 func newClient(conn *grpc.ClientConn, addr string) *Client {
-	return &Client{conn: conn, rpc: ateapipb.NewControlClient(conn), addr: addr}
+	return &Client{conn: conn, rpc: ateapipb.NewControlClient(conn), addr: addr,
+		imageVolumeSwap: os.Getenv("SUBSTRATE_IMAGE_VOLUME_SWAP") == "enabled"}
 }
 
 func (c *Client) Addr() string { return c.addr }
@@ -145,6 +149,7 @@ func actorFromProto(actor *ateapipb.Actor, atespace, name string) (Actor, error)
 	return Actor{
 		Atespace: metadata.GetAtespace(), Name: metadata.GetName(),
 		UID: metadata.GetUid(), State: state,
+		WorkerName: actor.GetStatus().GetWorkerAssignment().GetWorker().GetName(),
 	}, nil
 }
 

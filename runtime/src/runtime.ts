@@ -765,6 +765,7 @@ export class AgentRuntime {
     const durablePending = this.options.durablePending === true;
     const toolScope = {
       ...this.options.toolIdentity,
+      durablePending,
       resolveAggregate: (conversationId: number) => this.findAggregate(conversationId),
       executions: () => {
         if (!this.toolExecutions) throw new Error("Pi tool execution storage is closed");
@@ -840,6 +841,7 @@ export class AgentRuntime {
         }
         this.harness = harness;
         const h = harness;
+        await this.toolExecutions.repair(h, storage, ctx);
         const root = await h.root(ctx, {
           agent: { model: { provider: selection.provider, modelId: selection.modelId } },
         });
@@ -1441,6 +1443,10 @@ export class AgentRuntime {
           400,
           `input kind ${request.kind} does not match pending kind ${match.pendingKind}`,
         );
+      }
+      if (match.pendingKind === "tool_recovery" && request.kind === "approve"
+        && Object.hasOwn(request.payload, "arguments")) {
+        throw new HttpError(400, "tool recovery approval uses the saved arguments");
       }
       if (Object.values(receipts).some((receipt) => receipt.pendingId === match.pending.id)) {
         throw new HttpError(409, "input already resolved");

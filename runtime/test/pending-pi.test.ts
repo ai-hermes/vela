@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -407,6 +407,158 @@ test("approval gate: approve, replay/conflict, modified arguments, reject and ex
   } finally {
     await actor.stop();
   }
+});
+
+for (const crashAgain of [false, true]) {
+  test(`Pi recovers a previously approved bash call (second interruption: ${crashAgain})`, { timeout: 45000 }, async () => {
+    const command = "printf x >> recovery-count; while [ ! -f finish ]; do sleep 0.05; done; printf finished";
+    const mock = await scriptedMock([
+      { toolCalls: [{ id: "recover-bash", name: "bash", arguments: { command: "printf wrong > wrong" } }] },
+      { text: "continued" },
+    ]);
+    const harnessId = `recover-bash-${crashAgain}`;
+    const workspace = tempWorkspace();
+    const start = () => launch(harnessId, mock.url, { VELA_APPROVAL_TOOLS: "bash" }, workspace);
+    const row = async () => (await db.query(`SELECT * FROM "${schema}".tool_executions WHERE harness_id = $1`, [harnessId])).rows[0];
+    let actor = await start();
+    try {
+      const tenantId = "tenant";
+      const agentId = randomUUID();
+      const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run", tenantId, agentId }, 202);
+      const path = `/submissions/${submissionId}/input`;
+      const initial = await actor.waitPending(submissionId);
+      const countFile = conversationFile(initial, workspace, "recovery-count");
+      const count = () => existsSync(countFile) ? readFileSync(countFile, "utf8").length : 0;
+      const approval = { idempotencyKey: "old", target: initial.pendingInputs[0].id,
+        kind: "approve", payload: { arguments: { command } } };
+      const receipt = await actor.api(path, approval, 202);
+      await eventually(async () => count() === 1 ? true : undefined);
+      await actor.stop();
+      const started = await row();
+      assert.equal(started.settled_at, null);
+      const key = createHash("sha256").update(JSON.stringify([tenantId, agentId, "default", harnessId, "recover-bash"])).digest("hex");
+      assert.equal(started.idempotency_key, key);
+      actor = await start();
+      const parked = await actor.waitPending(submissionId);
+      const [recovery] = parked.pendingInputs;
+      assert.equal(parked.state, "interrupted");
+      assert.equal(recovery.kind, "tool_recovery");
+      assert.equal(recovery.id, "tr_recover-bash");
+      assert.notEqual(recovery.id, approval.target);
+      assert.deepEqual(recovery.arguments, started.arguments);
+      assert.equal(recovery.arguments.command, command);
+      await actor.api("/prepare-sleep", {}, 200);
+      await actor.api("/wake", {}, 200);
+      assert.deepEqual((await actor.waitPending(submissionId)).pendingInputs, [recovery]);
+      assert.deepEqual(await actor.api(path, approval, 202), receipt);
+      await actor.api(path, { ...approval, idempotencyKey: "old-new" }, 409);
+      await actor.api(path, { ...approval, target: recovery.id, idempotencyKey: "edited" }, 400);
+      assert.equal(count(), 1);
+      if (!crashAgain) writeFileSync(conversationFile(parked, workspace, "finish"), "");
+      const retry = { idempotencyKey: "recovery", target: recovery.id, kind: "approve", payload: {} };
+      const recoveryReceipt = await actor.api(path, retry, 202);
+      await eventually(async () => count() === 2 ? true : undefined);
+      assert.equal((await row()).recovery_attempts, 1);
+      if (crashAgain) {
+        await actor.stop();
+        assert.equal((await row()).settled_at, null);
+        actor = await start();
+      }
+      const completed = await actor.waitDone(submissionId);
+      assert.deepEqual(completed.pendingInputs ?? [], []);
+      assert.equal(count(), 2);
+      const final = await row();
+      assert.equal(final.idempotency_key, key);
+      assert.deepEqual(final.arguments, started.arguments);
+      assert.equal(final.recovery_attempts, 1);
+      if (crashAgain) assert.equal(final.outcome.result.diagnostics[0].code, "interrupted");
+      else assert.match(allText(mock.calls.at(-1)?.body.messages), /finished/);
+      assert.deepEqual(await actor.api(path, retry, 202), recoveryReceipt);
+      await actor.api(path, { ...retry, idempotencyKey: "new-key" }, 409);
+    } finally { await actor.stop(); }
+  });
+}
+
+for (const resumeAfterDeadline of [false, true]) {
+  test(`codemode expires nested tool_recovery (deadline passed before restart: ${resumeAfterDeadline})`, { timeout: 40000 }, async () => {
+    const timeoutMs = 7000;
+    const mock = await scriptedMock([
+      { toolCalls: [{ id: "code", name: "codemode", arguments: { code: [
+        `// @options: {"timeout_ms": ${timeoutMs}}`,
+        'await tools.bash({command: "printf x >> nested-count; sleep 60"});',
+      ].join("\n") } }] },
+      { text: "continued" },
+    ]);
+    const harnessId = `nested-recovery-timeout-${resumeAfterDeadline}`;
+    const workspace = tempWorkspace();
+    let actor = await launch(harnessId, mock.url, {}, workspace);
+    try {
+      const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
+      const before = await actor.api(`/submissions/${submissionId}`);
+      const file = conversationFile(before, workspace, "nested-count");
+      await eventually(async () => existsSync(file) ? true : undefined);
+      const afterDeadline = Date.now() + timeoutMs + 50;
+      await actor.stop();
+      actor = await launch(harnessId, mock.url, {}, workspace);
+      const { pendingInputs } = await actor.waitPending(submissionId);
+      assert.equal(pendingInputs[0].kind, "tool_recovery");
+      assert.equal(pendingInputs[0].id, "tr_code/c1");
+      if (resumeAfterDeadline) {
+        await actor.stop();
+        await delay(Math.max(0, afterDeadline - Date.now()));
+        actor = await launch(harnessId, mock.url, {}, workspace);
+      }
+      await actor.waitDone(submissionId);
+      assert.equal(readFileSync(file, "utf8"), "x");
+      const { rows } = await db.query(`SELECT name, outcome FROM "${schema}".tool_executions
+        WHERE harness_id = $1 ORDER BY name`, [harnessId]);
+      assert.deepEqual(rows.map((row) => row.name), ["bash", "codemode"]);
+      assert.ok(rows[0].outcome, "expired nested recovery must settle before the parent ends");
+      assert.equal(rows[0].outcome.result.diagnostics[0].code, "expired");
+      if (resumeAfterDeadline) {
+        assert.deepEqual(rows[1].outcome.result.output, [
+          { type: "text", text: "Script timed out: its deadline passed while it was interrupted." },
+        ]);
+      }
+      await actor.api(`/submissions/${submissionId}/input`, {
+        target: pendingInputs[0].id, idempotencyKey: "late", kind: "approve", payload: {},
+      }, 409);
+    } finally { await actor.stop(); }
+  });
+}
+
+test("Pi startup repairs a nested result retained by a live codemode caller", { timeout: 30000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "nested", name: "codemode", arguments: { code: [
+      'await tools.bash({command: "printf completed"});',
+      'await tools.wait_for_event({source: "webhook", key: "continue"});',
+    ].join("\n") } }] },
+    { text: "continued" },
+  ]);
+  const table = `"${schema}".tool_executions`;
+  await db.query(`ALTER TABLE ${table} ADD CONSTRAINT fixture_nested_settle CHECK (
+    harness_id <> 'nested-startup-repair' OR name <> 'bash' OR settled_at IS NULL)`);
+  const workspace = tempWorkspace();
+  const start = () => launch("nested-startup-repair", mock.url, {}, workspace);
+  const read = async () => (await db.query(`SELECT settled_at, outcome FROM ${table}
+    WHERE harness_id = 'nested-startup-repair' AND name = 'bash'`)).rows[0];
+  let actor = await start();
+  try {
+    const { submissionId } = await actor.api("/submissions", { requestId: "nested-repair", prompt: "run" }, 202);
+    const { pendingInputs } = await actor.waitPending(submissionId);
+    assert.deepEqual(await read(), { settled_at: null, outcome: null });
+    await actor.stop();
+    await db.query(`ALTER TABLE ${table} DROP CONSTRAINT fixture_nested_settle`);
+    actor = await start();
+    const repaired = await read();
+    assert.ok(repaired.settled_at instanceof Date);
+    assert.deepEqual(repaired.outcome.result.structuredOutput, { output: "completed", exitCode: 0, truncated: false });
+    await actor.api(`/submissions/${submissionId}/input`, {
+      target: pendingInputs[0].id, idempotencyKey: "resume", kind: "result", payload: { output: "continue" },
+    }, 202);
+    await actor.waitDone(submissionId);
+    assert.deepEqual(await read(), repaired);
+  } finally { await actor.stop(); }
 });
 
 test("approval and park arguments over kind limits return arguments_too_large without parking", { timeout: 40000 }, async () => {

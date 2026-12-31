@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { tool, type FunctionTool } from "@openai/agents";
-import type { ProtocolJson, ProtocolObject, ToolCallContent, ToolCallRecord } from "../../protocol.js";
+import type { ProtocolJson, ProtocolObject, ToolCallContent } from "../../protocol.js";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "../../bash-limits.js";
 import { sanitizedShellEnv } from "../../safe-env.js";
 import { assertWithinWorkspace } from "../../workspace-boundary.js";
@@ -45,20 +45,8 @@ export interface CreateLocalToolsOptions {
   /** Overrides for the shell environment. Defaults to the shared safe allow-list, never `process.env`. */
   env?: NodeJS.ProcessEnv;
   shellPath?: string;
-  /**
-   * Retained records from a previous attempt, keyed by `callId`. When a resumed `RunState`
-   * re-dispatches a tool call that already settled, the stored output is returned instead of
-   * re-executing the body, so a crash cannot duplicate a tool side effect. Call IDs that are absent
-   * (or still `running`) execute normally.
-   */
-  replay?: ReadonlyMap<string, ToolCallRecord>;
   /** Tool names configured with the boolean constant `needsApproval: true`. */
   approvalTools?: ReadonlySet<string>;
-}
-
-/** True when a retained record is a settled result we can safely reuse. */
-function isSettled(record: ToolCallRecord | undefined): record is ToolCallRecord {
-  return record !== undefined && (record.status === "done" || record.status === "error");
 }
 
 /** The model-visible text of a retained output (text parts joined). */
@@ -297,9 +285,6 @@ export function createLocalTools(options: CreateLocalToolsOptions): FunctionTool
       return `invalid_tool_call_id: ${name} requires the SDK tool call ID`;
     }
     const { callId } = call;
-    // Replay guard: a resumed run must never repeat a tool call that already produced a record.
-    const prior = options.replay?.get(callId);
-    if (isSettled(prior)) return outputText(prior.output);
     const execution = await options.sink.start?.(call, args);
     if (execution?.result) return outputText(execution.result.output);
     const callIdentity = execution?.callIdentity ?? callId;

@@ -199,7 +199,7 @@ func (m *Materializer) Materialize(ctx context.Context, tenantID string, agentID
 	if err != nil {
 		return domain.ConfigMaterialization{}, errors.New("resolve skill cache root failed")
 	}
-	base := filepath.Join(root, tenantPathComponent(tenantID), agentID.String())
+	base := filepath.Join(root, TenantPathComponent(tenantID), agentID.String())
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		return domain.ConfigMaterialization{}, errors.New("create skill cache directory failed")
 	}
@@ -228,7 +228,8 @@ func (m *Materializer) Materialize(ctx context.Context, tenantID string, agentID
 	return result, nil
 }
 
-func tenantPathComponent(tenantID string) string {
+// TenantPathComponent returns a path-safe component for a tenant ID.
+func TenantPathComponent(tenantID string) string {
 	sum := sha256.Sum256([]byte(tenantID))
 	return "t-" + hex.EncodeToString(sum[:])
 }

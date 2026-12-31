@@ -5,7 +5,35 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Agent, OpenAIProvider, Runner, RunState, tool } from "@openai/agents";
 import { z } from "zod";
+import { invocationFingerprint, sdkResult } from "../src/adapters/openai-agents/recovery.js";
 import { createMockModelServer } from "./openai-agents-mock.js";
+
+test("SDK restores completion evidence and suppresses exact replay before rejecting different arguments", async (t) => {
+  const original = { callId: "repeat", name: "probe", arguments: JSON.stringify({ path: "a" }) };
+  const mock = await createMockModelServer(({ index }) => ({
+    toolCalls: [{ id: original.callId, name: original.name, arguments: { path: index < 3 ? "a" : "b" } }],
+  }));
+  t.after(() => mock.close());
+  const provider = new OpenAIProvider({ baseURL: mock.url, apiKey: "mock", useResponses: false });
+  const effects: string[] = [];
+  const agent = new Agent({
+    name: "probe-agent", model: await provider.getModel("mock"),
+    tools: [tool({
+      name: "probe", description: "Record a path", parameters: z.object({ path: z.string() }),
+      execute({ path }) { effects.push(path); return path; },
+    })],
+  });
+  const runner = new Runner({ tracingDisabled: true });
+  const live = await runner.run(agent, "probe", { stream: true });
+  const failed = assert.rejects(live.completed, /reused for a different invocation after its output was committed/);
+  await Promise.all([failed, assert.rejects(async () => { for await (const _ of live) { /* drain */ } }, /was reused/)]);
+  assert.equal(mock.calls.length, 3);
+  assert.deepEqual(effects, ["a"]);
+  const state = await RunState.fromString(agent, live.state.toString());
+  const find = (call: typeof original) => sdkResult(state, agent.name, call.callId, invocationFingerprint(agent.name, call));
+  assert.deepEqual(find(original)?.output, { type: "text", text: "a" });
+  assert.equal(find({ ...original, arguments: '{"path":"b"}' }), undefined);
+});
 
 for (const scenario of ["before dispatch", "parked approval", "omitted call ID"] as const) {
   test(`SDK tool call checkpoint: ${scenario}`, { timeout: 5000 }, async (t) => {

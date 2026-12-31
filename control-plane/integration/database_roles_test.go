@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/migrations"
 	"github.com/google/uuid"
@@ -18,7 +20,7 @@ import (
 )
 
 func TestControlPlaneDatabaseRoles(t *testing.T) {
-	for _, priorVersion := range []int{0, 38, 39, 40} {
+	for _, priorVersion := range []int{0, 38, 39, 40, 42, 43} {
 		scenario := "fresh"
 		if priorVersion != 0 {
 			scenario = fmt.Sprintf("upgrade_from_%03d", priorVersion)
@@ -63,8 +65,14 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			migrationConn, err := pgx.Connect(ctx, migrationURL)
 			check(err)
 			defer migrationConn.Close(context.Background())
+			grantRuntime := func() {
+				exec(admin, `CREATE ROLE vela_control_runtime NOLOGIN;
+					GRANT vela_control_runtime TO vela_control_app WITH INHERIT TRUE, SET FALSE`)
+			}
+			if priorVersion >= 42 {
+				grantRuntime()
+			}
 			if priorVersion != 0 {
-				// Apply the existing migrations without a runtime group, as on an unsplit installation.
 				exec(migrationConn, `CREATE SCHEMA vela;
 					CREATE TABLE vela.schema_migrations (version integer PRIMARY KEY,
 						applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`)
@@ -75,8 +83,15 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 					exec(migrationConn, "INSERT INTO vela.schema_migrations(version) VALUES ($1)", i+1)
 				}
 			}
-			exec(admin, `CREATE ROLE vela_control_runtime NOLOGIN;
-				GRANT vela_control_runtime TO vela_control_app WITH INHERIT TRUE, SET FALSE`)
+			if priorVersion < 42 {
+				grantRuntime()
+			}
+			if priorVersion == 43 {
+				exec(migrationConn, "INSERT INTO vela.tenants (id) VALUES ('pre-044')")
+				exec(migrationConn, `INSERT INTO vela.config_bundles
+					(tenant_id, config_digest, schema_version, content_key, status, layer_diff_id)
+					VALUES ('pre-044', 'config', 1, 'pre-044', 'ready', 'diff')`)
+			}
 			migrationStore, err := store.Open(ctx, migrationURL)
 			check(err)
 			defer migrationStore.Close()
@@ -96,10 +111,30 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			check(err)
 			defer runtimeConn.Close(context.Background())
 			assertRuntimeDatabaseGrants(t, ctx, runtimeConn)
+			if priorVersion == 43 {
+				var status, diffID string
+				check(runtimeConn.QueryRow(ctx, `SELECT status, layer_diff_id FROM vela.config_bundles
+					WHERE tenant_id = 'pre-044' AND content_key = 'pre-044'`).Scan(&status, &diffID))
+				if status != "ready" || diffID != "diff" {
+					t.Fatalf("pre-044 bundle after upgrade: status=%q diffID=%q", status, diffID)
+				}
+			}
 			bootstrap := testBootstrap()[0]
 			exec(runtimeConn, "INSERT INTO vela.tenants (id) VALUES ($1)", bootstrap.TenantID)
+			testConfigBundleTransitions(t, ctx, runtimeStore, runtimeURL, migrationConn, bootstrap.TenantID)
 			agent, err := runtimeStore.RegisterAgent(ctx, bootstrap.TenantID, bootstrap.Registration, bootstrap.Binding)
 			check(err)
+			const actorUID = "roles-assignment-uid"
+			insertDedicatedBinding(t, ctx, runtimeConn, agent.Agent.ID, "roles-assignment", actorUID, "active")
+			key := store.AssignmentKey{ActorUID: actorUID}
+			check(runtimeConn.QueryRow(ctx, "SELECT id FROM vela.actor_bindings WHERE actor_uid = $1", actorUID).Scan(&key.BindingID))
+			_, err = runtimeStore.EnsureActorConfigAssignment(ctx, key)
+			check(err)
+			claimed, err := runtimeStore.ClaimActorConfigAssignment(ctx, key, "role-test", time.Minute)
+			check(err)
+			if claimed.LeaseOwner == nil || *claimed.LeaseOwner != "role-test" {
+				t.Fatalf("assignment lease owner = %v, want role-test", claimed.LeaseOwner)
+			}
 			seed, err := runtimeStore.CurrentPricing(ctx)
 			check(err)
 			revision, err := runtimeStore.CreateConfigRevision(ctx, bootstrap.TenantID, agent.Agent.ID, "token-only",
@@ -172,6 +207,13 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"UPDATE vela.request_config_pins SET config_revision_id = config_revision_id",
 				"DELETE FROM vela.request_config_pins",
 				"TRUNCATE vela.request_config_pins",
+				"UPDATE vela.config_bundles SET layer_diff_id = layer_diff_id",
+				"UPDATE vela.config_bundles SET schema_version = schema_version",
+				"UPDATE vela.config_bundles SET composite_manifest_digest = NULL",
+				"DELETE FROM vela.config_bundles",
+				"TRUNCATE vela.config_bundles",
+				"DELETE FROM vela.actor_config_assignments",
+				"TRUNCATE vela.actor_config_assignments",
 				"UPDATE vela.runtime_privilege_probe SET id = DEFAULT",
 				"DELETE FROM vela.runtime_privilege_probe",
 				"TRUNCATE vela.runtime_privilege_probe",
@@ -184,6 +226,77 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.Store, runtimeURL string, owner *pgx.Conn, tenant string) {
+	const key = "content-key"
+	check := func(got, want error) {
+		t.Helper()
+		if !errors.Is(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	read := func(wantStatus, wantRepo, wantError string) {
+		t.Helper()
+		row, err := db.UpsertConfigBundle(ctx, tenant, "config", 1, key, "diff")
+		check(err, nil)
+		if row.Status != wantStatus || row.LayerDiffID != "diff" || row.RegistryRepository.String != wantRepo ||
+			row.LastError.String != wantError || (wantError == "retryable" && !row.RetryAt.Valid) {
+			t.Fatalf("bundle = %+v, want status %s, same diffID, repository %q and error %q with backoff for retryable failures", row, wantStatus, wantRepo, wantError)
+		}
+	}
+	read("pending", "", "")
+	read("pending", "", "")
+	claim := func(want error) store.ConfigBundleLease {
+		t.Helper()
+		lease, err := db.ClaimConfigBundle(ctx, tenant, key, "worker", time.Minute)
+		check(err, want)
+		return lease
+	}
+	first := claim(nil)
+	claim(domain.ErrConfigTransition)
+	check(db.RenewConfigBundle(ctx, first, time.Minute), nil)
+	_, err := owner.Exec(ctx, `UPDATE vela.config_bundles SET lease_expires_at = now() WHERE content_key = $1`, key)
+	check(err, nil)
+	second := claim(nil)
+	check(db.RenewConfigBundle(ctx, first, time.Minute), domain.ErrConfigTransition)
+	check(db.FailConfigBundle(ctx, first, true), domain.ErrConfigTransition)
+	check(db.FailConfigBundle(ctx, second, true), nil)
+	read("pending", "", "retryable")
+	claim(domain.ErrConfigTransition)
+	_, err = owner.Exec(ctx, `UPDATE vela.config_bundles SET retry_at = now() WHERE content_key = $1`, key)
+	check(err, nil)
+	third := claim(nil)
+	check(db.MarkConfigBundleReady(ctx, third, "repo", "blob", "manifest", 512), nil)
+	check(db.MarkConfigBundleReady(ctx, third, "repo", "blob", "manifest", 512), nil)
+	check(db.MarkConfigBundleReady(ctx, third, "new-repo", "blob", "manifest", 512), nil)
+	read("ready", "repo", "")
+	check(db.MarkConfigBundleReady(ctx, third, "repo", "different", "manifest", 512), domain.ErrConfigConflict)
+	check(db.MarkConfigBundleStale(ctx, tenant, key, third.Attempt), nil)
+	read("stale", "repo", "bundle image missing or corrupt")
+	rebuild := claim(nil)
+	check(db.MarkConfigBundleReady(ctx, rebuild, "new-repo", "blob", "manifest", 512), nil)
+	read("ready", "new-repo", "")
+	check(db.MarkConfigBundleStale(ctx, tenant, key, rebuild.Attempt), nil)
+	check(db.FailConfigBundle(ctx, claim(nil), false), nil)
+	read("failed", "new-repo", "permanent")
+	claim(domain.ErrConfigTransition)
+	other, err := store.Open(ctx, runtimeURL)
+	check(err, nil)
+	defer other.Close()
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 1, key, "different")
+	check(err, domain.ErrConfigConflict)
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 1, "different-key", "diff")
+	check(err, domain.ErrConfigConflict)
+	_, err = other.UpsertConfigBundle(ctx, tenant, "config", 2, "different-key", "v2-diff")
+	check(err, nil)
+
+	const emptyDigest = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+	builder := configbundle.Builder{Record: db.UpsertConfigBundle}
+	bundle, err := builder.Build(ctx, tenant, []byte("{}"), emptyDigest, domain.ConfigMaterialization{})
+	check(err, nil)
+	_, err = other.UpsertConfigBundle(ctx, tenant, emptyDigest, 1, bundle.ContentKey, "different")
+	check(err, domain.ErrConfigConflict)
 }
 
 func assertRuntimeDatabaseGrants(t *testing.T, ctx context.Context, conn *pgx.Conn) {

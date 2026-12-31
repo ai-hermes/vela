@@ -683,6 +683,14 @@ LOCAL_TOOL_DEFINITIONS = [
 ]
 
 PUBLISH_ARTIFACT_TOOL_NAME = "publish_artifact"
+
+
+def tool_recovery_policy(name: str) -> str:
+    if name in ("read", PUBLISH_ARTIFACT_TOOL_NAME):
+        return "idempotent"
+    return "requiresManualResolution"
+
+
 PUBLISH_ARTIFACT_DEFINITION = _function_tool(
     PUBLISH_ARTIFACT_TOOL_NAME,
     "Publish a workspace file as an immutable artifact. Later source changes do not change it.",

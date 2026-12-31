@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import os
+import signal
 import sys
 import tempfile
 import threading
@@ -11,6 +13,7 @@ import unittest
 import hashlib
 import http.client
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -39,12 +42,14 @@ if HAVE_LANGGRAPH:
         StateStoreCheckpointSaver,
     )
     from vela_langgraph_adapter.config import parse_approval_tools, parse_bool
+    from vela_langgraph_adapter.graph import RunShutdown
     from vela_langgraph_adapter.submission_config import load_config_snapshot
     from vela_langgraph_adapter.tool_context import ToolContext, current_tool_context, tool_context
     from vela_langgraph_adapter.tools import (
         MAX_LOCAL_OUTPUT_BYTES,
         execute_local_tool_result,
         normalize_bash_timeout,
+        tool_recovery_policy,
         validate_call_agent,
         validate_wait_for_event,
     )
@@ -168,7 +173,7 @@ class ScriptedChatServer:
                         "content": turn.get("text"),
                         "tool_calls": [
                             {
-                                "id": item.get("id") or f"call_{index}_{pos}",
+                                "id": item.get("id", f"call_{index}_{pos}"),
                                 "type": "function",
                                 "function": {
                                     "name": item["name"],
@@ -224,6 +229,42 @@ def wait_pending(adapter: LangGraphAdapter, submission_id: int, count: int = 1):
         return None
 
     return wait_for(check)
+
+
+def _append_tool_invocation(path, arguments):
+    context = current_tool_context()
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps([
+            context.call_id if context else None, context.idempotency_key if context else None, arguments,
+        ]) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _kill_during_tool(config, name, log, submission_id, approval, with_identity, retryable):
+    def crash(tool_name, arguments, *args, **kwargs):
+        if tool_name != name:
+            return execute_local_tool_result(tool_name, arguments, *args, **kwargs)
+        _append_tool_invocation(log, arguments)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    def policy(tool_name):
+        return "retryable" if retryable and tool_name == name else tool_recovery_policy(tool_name)
+
+    with (
+        patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=crash),
+        patch("vela_langgraph_adapter.adapter.tool_recovery_policy", side_effect=policy),
+        patch("vela_langgraph_adapter.graph.tool_recovery_policy", side_effect=policy),
+    ):
+        adapter = LangGraphAdapter(config=config)
+        adapter.open()
+        if submission_id is None:
+            identity = {"tenantId": "tenant", "agentId": _IDENTITY_AGENT} if with_identity else {}
+            submission_id = adapter.submit(SubmitRequest("crash", "run", "group", **identity)).submissionId
+        if approval is not None:
+            wait_pending(adapter, submission_id)
+            adapter.input(submission_id, approval)
+        wait_terminal(adapter, submission_id)
 
 
 @unittest.skipUnless(HAVE_LANGGRAPH, "langgraph dependencies are not installed")
@@ -530,11 +571,17 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.addCleanup(self.mock.close)
 
     def make_adapter(
+        self, *, store=None, **options,
+    ):
+        adapter = LangGraphAdapter(config=self.make_config(**options), store=store)
+        adapter.open()
+        return adapter
+
+    def make_config(
         self,
         *,
         pending: bool = False,
         approvals: str = "",
-        store=None,
         artifact_env=None,
         identity_env=None,
         pricing: str | None = None,
@@ -555,12 +602,31 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             env["VELA_RUN_BUDGET_PRICING"] = pricing
         env.update(artifact_env or {})
         env.update(identity_env or {})
-        config = LangGraphConfig.from_env(
-            env
+        return LangGraphConfig.from_env(env)
+
+    def crash_tool(self, config, name, log, submission_id=None, approval=None, *, with_identity=True, retryable=False):
+        process = multiprocessing.get_context("spawn").Process(
+            target=_kill_during_tool,
+            args=(config, name, log, submission_id, approval, with_identity, retryable),
         )
-        adapter = LangGraphAdapter(config=config, store=store)
-        adapter.open()
-        return adapter
+        process.start()
+        try:
+            process.join(timeout=12)
+            self.assertEqual(process.exitcode, -signal.SIGKILL)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+
+    def script_crash_tool(self, call_id, name, arguments, *, earlier_turns=()):
+        self.mock.set_script([
+            *earlier_turns,
+            {"toolCalls": [{"id": call_id, "name": name, "arguments": arguments}]},
+            lambda body: {"text": [
+                message["content"] for message in body["messages"] if message.get("tool_call_id") == call_id
+            ][-1]},
+        ])
 
     def mount_pricing(self, version, data=_PRICING_TABLE, *, digest=None):
         digest = digest or "sha256:" + hashlib.sha256(data).hexdigest()
@@ -939,6 +1005,442 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
                     self.assertEqual(wait_terminal(adapter, admission.submissionId).status, "done")
                 finally:
                     adapter.close()
+
+    def test_tool_execution_write_ahead_and_settled_reuse_after_restart(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="bash")
+        self.addCleanup(adapter.close)
+        call_id = "call_write_ahead"
+        call_identity = f"{call_id}#2"
+        read_call = {"id": "call_missing_file", "name": "read", "arguments": {"path": "absent.txt"}}
+        self.mock.set_script([
+            {"toolCalls": [{**read_call, "id": call_id}]},
+            {"toolCalls": [
+                {"id": call_id, "name": "bash", "arguments": {"command": "printf original"}},
+                read_call,
+            ]},
+            lambda body: {
+                "text": [message["content"] for message in body["messages"]
+                         if message.get("tool_call_id") == call_id][-1]
+            },
+        ])
+        admission = adapter.submit(SubmitRequest(
+            "write-ahead", "run", "group", tenantId="tenant", agentId=_IDENTITY_AGENT,
+        ))
+        submission_id = admission.submissionId
+        key = str(submission_id)
+        store = FileStateStore(self.state_dir)
+        pending = wait_pending(adapter, submission_id).pendingInputs[0]
+        self.assertEqual(set(store.get("tool_executions", key)), {call_id})
+        history_before = adapter.tool_calls(submission_id, 50).tools
+        override = {"command": "printf approved"}
+
+        def observe_start(*args, **kwargs):
+            invocation = expected_tool_context(
+                "tenant", _IDENTITY_AGENT, "group", "write-ahead", call_identity,
+            )
+            self.assertEqual(current_tool_context(), invocation)
+            started = store.get("tool_executions", key)[call_identity]
+            self.assertTrue(started.pop("fingerprint"))
+            self.assertEqual(started, {
+                "requestId": "write-ahead",
+                "callId": call_id,
+                "callIdentity": call_identity,
+                "name": "bash",
+                "idempotencyKey": invocation.idempotency_key,
+                "arguments": override,
+                "recoveryPolicy": "requiresManualResolution",
+                "recoveryAttempts": 0,
+                "automaticReruns": 0,
+                "status": "started",
+                "startedAt": adapter._runs[submission_id].tools[call_id]["startedAt"],
+                "result": None,
+            })
+            saver = StateStoreCheckpointSaver(store)
+            saved = saver.get_tuple({"configurable": {"thread_id": key}})
+            self.assertEqual(
+                saved.checkpoint["channel_values"]["messages"][-1].tool_calls[0]["id"],
+                call_id,
+            )
+            return execute_local_tool_result(*args, **kwargs)
+
+        # Stop after the execution result commits, before the retained projection and graph output.
+        with (
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=observe_start) as execute,
+            patch.object(adapter, "_retain_tool_result_locked", side_effect=RunShutdown),
+        ):
+            adapter.input(submission_id, InputRequest("approve", "approve", {"arguments": override}, pending["id"]))
+            run = adapter._runs[submission_id]
+            wait_for(lambda: run.thread is not None and not run.thread.is_alive())
+            execute.assert_called_once()
+        settled = store.get("tool_executions", key)[call_identity]
+        self.assertEqual(settled["status"], "done")
+        self.assertEqual(settled["modelContent"], "approved")
+        self.assertEqual(adapter.tool_calls(submission_id, 50).tools, history_before)
+        adapter.close()
+
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result", wraps=execute_local_tool_result) as execute:
+            reopened = self.make_adapter(pending=True, approvals="bash", store=FileStateStore(self.state_dir))
+            self.addCleanup(reopened.close)
+            self.assertEqual(wait_terminal(reopened, submission_id).answer, "approved")
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[:2], ("read", {"path": "absent.txt"}))
+        executions = store.get("tool_executions", key)
+        self.assertEqual(executions[call_identity], settled)
+        self.assertEqual(executions["call_missing_file"]["status"], "error")
+        self.assertEqual(executions["call_missing_file"]["recoveryPolicy"], "idempotent")
+        self.assertTrue(executions["call_missing_file"]["result"]["isError"])
+        history = reopened.tool_calls(submission_id, 50).tools
+        self.assertEqual([row["callId"] for row in history], [call_id, call_id, "call_missing_file"])
+
+    def test_reused_provider_id_allocates_distinct_identities(self) -> None:
+        adapter = self.make_adapter(pending=True, approvals="write")
+        self.addCleanup(adapter.close)
+        (self.workspace / "a").write_text("AAA", encoding="utf-8")
+        (self.workspace / "b").write_text("BBB", encoding="utf-8")
+        read_a = {"id": "x", "name": "read", "arguments": {"path": "a"}}
+        read_b = {**read_a, "arguments": {"path": "b"}}
+        writes = [
+            {"id": "x", "name": "write", "arguments": {"path": path, "content": path}}
+            for path in ("c", "d")
+        ]
+        self.mock.set_script([
+            {"toolCalls": [read_a]}, {"toolCalls": [read_b]},
+            {"toolCalls": [{**read_a, "id": "x#2"}, *writes, read_b, read_b]},
+            lambda body: {"text": " ".join(m["content"] for m in body["messages"]
+                                           if m.get("role") == "tool" and m["content"] in ("AAA", "BBB"))},
+        ])
+        run = adapter.submit(SubmitRequest("reuse", "run", "group", tenantId="tenant", agentId=_IDENTITY_AGENT))
+        pending = wait_pending(adapter, run.submissionId, count=2).pendingInputs
+        self.assertEqual([item["callId"] for item in pending], ["x", "x"])
+        for item in pending:
+            adapter.input(run.submissionId, InputRequest(item["id"], "approve", {}, item["id"]))
+        self.assertEqual(wait_terminal(adapter, run.submissionId).answer, "AAA BBB AAA BBB BBB")
+        for path in ("c", "d"):
+            self.assertEqual((self.workspace / path).read_text(encoding="utf-8"), path)
+        executions = FileStateStore(self.state_dir).get("tool_executions", str(run.submissionId))
+        self.assertEqual(set(executions), {"x", "x#2", "x#2#2", "x#3", "x#4", "x#5", "x#6"})
+        self.assertEqual(executions["x#2"]["modelContent"], "BBB")
+        self.assertEqual(executions["x#2#2"]["callId"], "x#2")
+        for identity, row in executions.items():
+            self.assertEqual(row["callIdentity"], identity)
+            self.assertEqual(row["idempotencyKey"], expected_tool_context(
+                "tenant", _IDENTITY_AGENT, "group", "reuse", identity,
+            ).idempotency_key)
+        history = adapter.tool_calls(run.submissionId, 50).tools
+        self.assertEqual([row["callId"] for row in history], ["x", "x", "x#2", "x", "x", "x", "x"])
+
+    def test_failed_started_commit_prevents_tool_execution(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store)
+        self.addCleanup(adapter.close)
+        self.mock.set_script([{"toolCalls": [
+            {"id": "call_fail", "name": "write", "arguments": {"path": "side-effect.txt", "content": "x"}},
+        ]}])
+        put = store.put
+
+        def fail_start(namespace, key, value):
+            if namespace == "tool_executions":
+                raise OSError("started commit failed")
+            put(namespace, key, value)
+
+        with (
+            patch.object(store, "put", side_effect=fail_start),
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute,
+            self.assertLogs("vela_langgraph_adapter", level="ERROR") as logs,
+        ):
+            admission = adapter.submit(SubmitRequest("fail-start", "write"))
+            self.assertEqual(wait_terminal(adapter, admission.submissionId).reason, "error")
+        self.assertIn("started commit failed", "\n".join(logs.output))
+        execute.assert_not_called()
+        self.assertEqual(store.list("tool_executions"), {})
+        self.assertEqual(adapter.tool_calls(admission.submissionId, 50).tools, [])
+
+    def test_saved_manual_start_recovers_only_into_its_original_slot(self) -> None:
+        dispatch = "vela_langgraph_adapter.graph.execute_local_tool_result"
+        for orphan in (False, True):
+            with self.subTest(orphan=orphan):
+                store = FileStateStore(self.state_dir / str(orphan))
+                adapter = self.make_adapter(store=store)
+                self.addCleanup(adapter.close)
+                call_id = "call_write"
+                calls_before = len(self.mock.calls)
+                self.mock.set_script([
+                    {"toolCalls": [{"id": call_id, "name": "write",
+                                    "arguments": {"path": "side-effect.txt", "content": "x"}}]},
+                    lambda body: {"text": next(
+                        message["content"] for message in body["messages"] if message.get("tool_call_id") == call_id
+                    )},
+                ])
+                start = adapter._start_tool
+
+                def stop_after_start(*args, **kwargs):
+                    start(*args, **kwargs)
+                    raise RunShutdown()
+
+                with patch.object(adapter, "_start_tool", side_effect=stop_after_start), patch(dispatch) as execute:
+                    submission_id = adapter.submit(SubmitRequest("saved-start", "write")).submissionId
+                    wait_for(lambda: not adapter._runs[submission_id].thread.is_alive())
+                    execute.assert_not_called()
+                adapter.close()
+                key = str(submission_id)
+                if orphan:
+                    store.delete("langgraph_checkpoints", key)
+                with patch(dispatch) as execute:
+                    reopened = self.make_adapter(store=store)
+                    self.addCleanup(reopened.close)
+                    terminal = wait_terminal(reopened, submission_id)
+                    execute.assert_not_called()
+                self.assertFalse(terminal.pendingInputs)
+                if orphan:
+                    self.assertEqual((terminal.status, terminal.reason), ("unanswered", "error"))
+                    self.assertEqual(len(self.mock.calls), calls_before + 1)
+                    self.assertIsNone(store.get("tool_executions", key)[call_id]["result"])
+                else:
+                    self.assertEqual(terminal.status, "done")
+                    self.assertTrue(terminal.answer.startswith("interrupted:"))
+                    result = store.get("tool_executions", key)[call_id]["result"]
+                    self.assertEqual((result["callId"], result["status"]), (call_id, "error"))
+
+    def test_missing_provider_call_id_fails_before_dispatch(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(pending=True, approvals="write", store=store)
+        self.addCleanup(adapter.close)
+        self.mock.set_script([{"toolCalls": [
+            {"id": "valid", "name": "read", "arguments": {"path": "example.txt"}},
+            {"id": None, "name": "write", "arguments": {"path": "example.txt", "content": "x"}},
+        ]}])
+        with (
+            patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute,
+            self.assertLogs("vela_langgraph_adapter", level="ERROR") as logs,
+        ):
+            admission = adapter.submit(SubmitRequest("missing-call-id", "run"))
+            terminal = wait_terminal(adapter, admission.submissionId)
+        self.assertEqual(terminal.reason, "error")
+        self.assertFalse(terminal.pendingInputs)
+        self.assertIn("Tool call is missing a provider call ID", "\n".join(logs.output))
+        execute.assert_not_called()
+        self.assertEqual(store.list("tool_executions"), {})
+        self.assertEqual(adapter.tool_calls(admission.submissionId, 50).tools, [])
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires SIGKILL")
+    def test_recovery_after_approved_interrupt_hard_kills(self) -> None:
+        call_id = "call_reused"
+        call_identity = f"{call_id}#2"
+        arguments = {"command": "printf approved"}
+        expected = expected_tool_context("tenant", _IDENTITY_AGENT, "group", "crash", call_identity)
+        dispatch = "vela_langgraph_adapter.graph.execute_local_tool_result"
+        for crash_retry in (False, True):
+            with self.subTest(crash_retry=crash_retry):
+                config = replace(self.make_config(pending=True, approvals="bash"),
+                                 state_dir=self.state_dir / f"h3-{crash_retry}")
+                store = FileStateStore(config.state_dir)
+                invocation_log = self.root / f"invocations-{crash_retry}.jsonl"
+                self.script_crash_tool(call_id, "bash", {"command": "printf original"}, earlier_turns=[
+                    {"toolCalls": [{"id": call_id, "name": "read", "arguments": {"path": "missing.txt"}}]},
+                ])
+                initial = InputRequest("initial", "approve", {"arguments": arguments}, f"pi_{call_id}")
+                self.crash_tool(config, "bash", invocation_log, approval=initial)
+                key = next(iter(store.list("submissions")))
+                submission_id = int(key)
+                execution = store.get("tool_executions", key)[call_identity]
+                self.assertEqual(execution["recoveryAttempts"], 0)
+                self.assertIsNone(execution["result"])
+                self.assertEqual(execution["idempotencyKey"], expected.idempotency_key)
+                counted = [call_identity, expected.idempotency_key, arguments]
+
+                parked = LangGraphAdapter(config=config)
+                self.addCleanup(parked.close)
+                parked.open()
+                pending = wait_pending(parked, submission_id).pendingInputs
+                self.assertEqual(len(pending), 1)
+                recovery_id = f"tr_{call_identity}"
+                self.assertEqual(
+                    (pending[0]["id"], pending[0]["callId"], pending[0]["kind"], pending[0]["arguments"]),
+                    (recovery_id, call_id, "tool_recovery", arguments),
+                )
+                parked.prepare_sleep()
+                parked.wake()
+                self.assertEqual(parked.status(submission_id).pendingInputs, pending)
+                self.assertEqual(parked.input(submission_id, initial).inputId, f"in_pi_{call_id}")
+                with self.assertRaises(HttpError) as invalid:
+                    parked.input(submission_id, InputRequest("edit", "approve", {"arguments": {}}, recovery_id))
+                self.assertEqual(invalid.exception.status, 400)
+                self.assertEqual([json.loads(line) for line in invocation_log.read_text().splitlines()], [counted])
+                parked.close()
+
+                recovery = InputRequest("recovery", "approve", {}, recovery_id)
+                if crash_retry:
+                    self.crash_tool(config, "bash", invocation_log, submission_id, recovery)
+                    started = store.get("tool_executions", key)[call_identity]
+                    self.assertEqual(started["recoveryAttempts"], 1)
+                    self.assertIsNone(started["result"])
+
+                def observe(tool_name, args, *rest, **kwargs):
+                    _append_tool_invocation(invocation_log, args)
+                    return execute_local_tool_result(tool_name, args, *rest, **kwargs)
+
+                reopened = LangGraphAdapter(config=config)
+                self.addCleanup(reopened.close)
+                with patch(dispatch, side_effect=observe) as execute:
+                    reopened.open()
+                    if not crash_retry:
+                        self.assertEqual(reopened.status(submission_id).pendingInputs, pending)
+                        reopened.input(submission_id, recovery)
+                    terminal = wait_terminal(reopened, submission_id)
+                    self.assertEqual(execute.call_count, 0 if crash_retry else 1)
+                self.assertEqual(terminal.status, "done")
+                if crash_retry:
+                    self.assertTrue(terminal.answer.startswith("interrupted:"))
+                else:
+                    self.assertEqual(terminal.answer, "approved")
+                self.assertFalse(terminal.pendingInputs)
+                self.assertEqual(reopened.input(submission_id, recovery).inputId, f"in_{recovery_id}")
+                decisions = store.load_checkpoint(submission_id)["pending"]
+                self.assertEqual([entry["id"] for entry in decisions], [initial.target, recovery_id])
+                self.assertEqual([entry["decision"]["kind"] for entry in decisions], ["approve", "approve"])
+                self.assertEqual([json.loads(line) for line in invocation_log.read_text().splitlines()], [counted] * 2)
+                reopened.close()
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires SIGKILL")
+    def test_automatic_reruns_stop_after_five_interrupted_bodies(self) -> None:
+        config = self.make_config()
+        store = FileStateStore(config.state_dir)
+        log = self.root / "automatic.jsonl"
+        call_id = "call_read"
+        arguments = {"path": "fixture.txt"}
+        expected = expected_tool_context("tenant", _IDENTITY_AGENT, "group", "crash", call_id)
+        self.script_crash_tool(call_id, "read", arguments)
+        submission_id = None
+        for automatic_reruns in range(5):
+            self.crash_tool(config, "read", log, submission_id)
+            key = next(iter(store.list("submissions")))
+            submission_id = int(key)
+            execution = store.get("tool_executions", key)[call_id]
+            self.assertEqual(execution["automaticReruns"], automatic_reruns)
+            self.assertEqual(execution["recoveryAttempts"], 0)
+            self.assertIsNone(execution["result"])
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute:
+            reopened = self.make_adapter()
+            self.addCleanup(reopened.close)
+            terminal = wait_terminal(reopened, submission_id)
+            execute.assert_not_called()
+        self.assertEqual(terminal.status, "done")
+        self.assertTrue(terminal.answer.startswith("interrupted:"))
+        self.assertFalse(terminal.pendingInputs)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
+                         [[call_id, expected.idempotency_key, arguments]] * 5)
+
+    def test_orphan_does_not_discard_another_calls_approval_decision(self) -> None:
+        config = self.make_config(pending=True, approvals="bash")
+        store = FileStateStore(config.state_dir)
+        adapter = self.make_adapter(pending=True, approvals="bash", store=store)
+        self.addCleanup(adapter.close)
+        self.script_crash_tool("call_valid", "bash", {"command": "printf result"})
+        submission_id = adapter.submit(SubmitRequest("mixed", "run")).submissionId
+        pending = wait_pending(adapter, submission_id).pendingInputs
+        adapter.prepare_sleep()
+        adapter.close()
+        orphan = {
+            "requestId": "mixed", "callId": "call_orphan", "callIdentity": "call_orphan",
+            "fingerprint": "orphan", "name": "write", "idempotencyKey": None, "arguments": {},
+            "recoveryPolicy": "requiresManualResolution", "recoveryAttempts": 0, "automaticReruns": 0,
+            "status": "started", "startedAt": 1, "result": None,
+        }
+        store.put("tool_executions", str(submission_id), {"call_orphan": orphan})
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute:
+            reopened = LangGraphAdapter(config=config)
+            self.addCleanup(reopened.close)
+            reopened.open()
+            self.assertEqual(reopened.status(submission_id).pendingInputs, pending)
+            reopened.input(submission_id, InputRequest("reject", "reject", {"reason": "valid rejection"},
+                                                       pending[0]["id"]))
+            terminal = wait_terminal(reopened, submission_id)
+            execute.assert_not_called()
+        self.assertEqual((terminal.status, terminal.answer), ("done", "valid rejection"))
+        self.assertFalse(terminal.pendingInputs)
+        self.assertEqual(store.get("tool_executions", str(submission_id)), {"call_orphan": orphan})
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires SIGKILL")
+    def test_oversized_saved_arguments_settle_without_a_recovery_pending(self) -> None:
+        config = self.make_config(pending=True)
+        store = FileStateStore(config.state_dir)
+        log = self.root / "oversized.jsonl"
+        call_id = "call_oversized"
+        arguments = {"path": "fixture.txt", "content": "字" * 3000}
+        self.script_crash_tool(call_id, "write", arguments)
+        self.crash_tool(config, "write", log)
+        key = next(iter(store.list("submissions")))
+        submission_id = int(key)
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result") as execute:
+            reopened = self.make_adapter(pending=True)
+            self.addCleanup(reopened.close)
+            terminal = wait_terminal(reopened, submission_id)
+            execute.assert_not_called()
+        self.assertEqual(terminal.status, "done")
+        self.assertTrue(terminal.answer.startswith("arguments_too_large:"))
+        self.assertFalse(store.load_checkpoint(submission_id)["pending"])
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires SIGKILL")
+    def test_retryable_uses_saved_key_or_restores_a_manual_decision(self) -> None:
+        call_id = "call_retryable"
+        arguments = {"path": "fixture.txt"}
+        for decision, has_key, current_policy in (
+            (None, True, "retryable"),
+            ("reject", False, "retryable"),
+            ("error", False, "retryable"),
+            ("reject", True, "idempotent"),
+        ):
+            with self.subTest(decision=decision, has_key=has_key, current_policy=current_policy):
+                case = f"{decision}-{has_key}"
+                config = replace(self.make_config(pending=True), state_dir=self.state_dir / case)
+                store = FileStateStore(config.state_dir)
+                log = self.root / f"retryable-{case}.jsonl"
+                self.script_crash_tool(call_id, "read", arguments)
+                self.crash_tool(config, "read", log, with_identity=has_key, retryable=True)
+                key = next(iter(store.list("submissions")))
+                submission_id = int(key)
+                self.workspace.joinpath("fixture.txt").write_text("read-result", encoding="utf-8")
+                with patch("vela_langgraph_adapter.graph.tool_recovery_policy", return_value=current_policy):
+                    reopened = LangGraphAdapter(config=config)
+                    self.addCleanup(reopened.close)
+
+                    def observe(name, args, *rest, **kwargs):
+                        _append_tool_invocation(log, args)
+                        return execute_local_tool_result(name, args, *rest, **kwargs)
+
+                    with patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=observe) as execute:
+                        reopened.open()
+                        if decision is not None:
+                            pending = wait_pending(reopened, submission_id).pendingInputs[0]
+                            self.assertEqual(pending["kind"], "tool_recovery")
+                            payload = {"reason": "skip"} if decision == "reject" else {
+                                "code": "expired", "message": "wait expired",
+                            }
+                            reopened.prepare_sleep()
+                            reopened.wake()
+                            with patch.object(reopened, "_schedule_resume_locked"):
+                                reopened.input(submission_id, InputRequest("decision", decision, payload, pending["id"]))
+                            reopened.close()
+                            reopened = LangGraphAdapter(config=config)
+                            self.addCleanup(reopened.close)
+                            reopened.open()
+                        terminal = wait_terminal(reopened, submission_id)
+                        self.assertEqual(execute.call_count, int(decision is None))
+                self.assertEqual(terminal.status, "done")
+                self.assertFalse(terminal.pendingInputs)
+                execution = store.get("tool_executions", key)[call_id]
+                self.assertEqual(execution["automaticReruns"], int(decision is None))
+                expected = expected_tool_context("tenant", _IDENTITY_AGENT, "group", "crash", call_id)
+                invocation = [call_id, expected.idempotency_key, arguments] if has_key else [None, None, arguments]
+                invocations = [json.loads(line) for line in log.read_text().splitlines()]
+                if decision is None:
+                    self.assertIn("read-result", terminal.answer)
+                    self.assertEqual(invocations, [invocation] * 2)
+                else:
+                    self.assertEqual(terminal.answer, "skip" if decision == "reject" else "expired: wait expired")
+                    self.assertEqual(invocations, [invocation])
+                reopened.close()
 
     def test_submit_usage_config_and_tool_history(self) -> None:
         adapter = self.make_adapter()

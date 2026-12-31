@@ -34,7 +34,8 @@ export function expireCodemodePendingOnTimeout(extension: Extension): Extension 
           () => api.memo(timeoutMemo, true, context),
           () => tool.execute(args, api, context),
         );
-        // Pi skips the sandbox entirely when the saved deadline has passed at restart.
+        // Pi 1.8 skips the sandbox on an expired restart and reports it only in the result text.
+        // The expired-restart regression in pending-pi.test.ts pins this behavior.
         const deadlinePassedBeforeStart = result.kind === undefined && result.isError
           && result.output?.some((item) => item.type === "text"
             && item.text === "Script timed out: its deadline passed while it was interrupted.");
