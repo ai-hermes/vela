@@ -1,8 +1,10 @@
 import { LiveDoc, type Extension } from "@earendil-works/pi-durable";
 import { hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import type { PiToolExecutions } from "./tool-executions.js";
 
 export interface PiToolScope extends ToolRuntimeIdentity {
   resolveAggregate(conversationId: number): Promise<string | undefined>;
+  executions?(): PiToolExecutions;
 }
 
 export function withPiToolContext(extension: Extension, scope?: PiToolScope): Extension {
@@ -33,7 +35,9 @@ export function withPiToolContext(extension: Extension, scope?: PiToolScope): Ex
           aggregateId,
           requestId,
           callId: api.callId,
-        }, () => tool.execute(args, api, context));
+        }, () => scope?.executions
+          ? scope.executions().execute(tool, args, api, context)
+          : tool.execute(args, api, context));
       },
     })),
   };
