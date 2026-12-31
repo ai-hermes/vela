@@ -70,5 +70,16 @@ func insertRequestRunBudget(ctx context.Context, tx pgx.Tx, requestID, revisionI
 VALUES ($1, $2, $3, $4)`, requestID, revisionID, override.Digest(), raw); err != nil {
 		return fmt.Errorf("insert pinned run budget: %w", err)
 	}
+	rows, err := tx.Exec(ctx, `
+INSERT INTO vela.request_pricing_pins (request_id, version, digest)
+SELECT $1, v.version, v.digest
+FROM vela.pricing_current c JOIN vela.pricing_versions v USING (version)
+WHERE c.singleton`, requestID)
+	if err != nil {
+		return fmt.Errorf("pin current request pricing: %w", err)
+	}
+	if rows.RowsAffected() != 1 {
+		return errors.New("cannot pin request pricing: current version missing")
+	}
 	return nil
 }

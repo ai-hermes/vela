@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -18,6 +19,22 @@ type PricingVersion struct {
 	Version   string
 	Canonical []byte
 	Digest    string
+}
+
+type PricingPin struct {
+	Version string
+	Digest  string
+}
+
+// GetRequestPricingPin returns pgx.ErrNoRows (wrapped) when the request has no
+// pin. Resolve its immutable JCS bytes with GetPricingVersion.
+func (s *Store) GetRequestPricingPin(ctx context.Context, requestID uuid.UUID) (PricingPin, error) {
+	var pin PricingPin
+	if err := s.pool.QueryRow(ctx, `
+SELECT version, digest FROM vela.request_pricing_pins WHERE request_id = $1`, requestID).Scan(&pin.Version, &pin.Digest); err != nil {
+		return PricingPin{}, fmt.Errorf("read request pricing pin: %w", err)
+	}
+	return pin, nil
 }
 
 func (s *Store) CurrentPricing(ctx context.Context) (PricingVersion, error) {
