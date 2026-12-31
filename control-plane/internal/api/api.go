@@ -233,6 +233,8 @@ func (a API) engine() *gin.Engine {
 	admin := router.Group("/admin/v1", a.authorizeAdmin, a.rateLimitAdmin(limiter))
 	a.registerEmergencyRoutes(admin)
 	a.registerEmergencyRoutes(router.Group("/admin", a.authorizeAdmin, a.rateLimitAdmin(limiter)))
+	admin.GET("/run-budget/pricing", a.getRunBudgetPricing)
+	admin.POST("/run-budget/pricing", a.publishRunBudgetPricing)
 	admin.GET("/actor-bindings/lookup", a.lookupActorBinding)
 	admin.POST("/tenants", a.createTenant)
 	admin.GET("/tenants", a.listTenants)
