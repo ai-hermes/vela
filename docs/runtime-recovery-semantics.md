@@ -809,31 +809,31 @@ On normal tool completion, the adapter commits the status, model-visible result 
 `ToolCallRecord`, then writes the `tools` history projection. A re-entry with a committed
 result reuses the model-visible output and fills a missing history projection. An
 existing history entry is reused. Cooperative cancellation or shutdown can leave a started-only
-entry and an aborted history row. A started-only entry blocks another body invocation.
+entry and an aborted history row.
 `FileStateStore` uses a temp file, `fsync` and `os.replace` per key. Graph checkpoints
 live in `langgraph_checkpoints`. The writes to the three namespaces commit independently.
 
-**Recovery behavior.** `_restore_nonterminal_locked` restores unresolved pending entries. A
-run in `ready_to_resume` or `resuming` with pending schedules `Command(resume=...)`. A
-non-pending active run becomes `unanswered` with `reason:"shutdown"` and its checkpoint is
-closed. A hard crash during an ordinary tool call is therefore not resumed today.
+**Recovery behavior.** On file-backed restart, the adapter restores unresolved pending
+entries or reconciles execution records with the saved tools step. It resumes from the
+checkpoint with `Command(resume=...)` for a saved interrupt or a continuation of the saved
+step for a direct call. A stale mid-model run settles `unanswered` with `reason:"shutdown"`.
+A started-only record without its original result slot is ineligible for dispatch or recovery
+approval. With no legitimate pending for the saved step, this settles `unanswered` with
+`reason:"error"`. Decisions for other calls with saved slots still reach the model.
 
-**Follow-up recovery branches.** Recovery will check the execution record before the
-ordinary shutdown branch. For a started-only record with an original result slot,
-check the marker before the tools node acts on a saved decision.
-With `recoveryAttempts: 1`, return a tool error with `code:"interrupted"` in the original
-slot and continue. With `recoveryAttempts: 0`, apply the policy and use the single `tr_<callId>`
-pending for manual recovery when pending is enabled. With pending disabled, manual
-recovery returns a tool error with `code:"interrupted"`.
-All three policies need a recovery path that re-enters the tools node from the saved
-model message with the same provider call ID, effective arguments, and key. The manual
-branch enters the node to park and resume the `tr_<callId>` pending before executing.
-The saved model message must contain a result slot for that call ID. If it does not, the
-adapter fails closed. Recovery reuses the persisted #180 key and original provider call ID,
-never recomputing the key from
-`call_missing_id` or a reissued model message. `MemoryStateStore` loses state on process exit
-and reports `durableResume:false`. Directory fsync is best effort, so the guarantee covers
-process crashes rather than power loss. This adapter has no MCP transport.
+**Recovery branches.** The tools node reuses the saved provider call ID, effective arguments,
+and #180 key. It replays committed results and applies the stricter of the stored and current
+policies to started-only records. Automatic reruns persist their count before dispatch and
+stop after four reruns. Current built-ins have no verified `retryable` key delivery path.
+Manual recovery uses `tr_<callIdentity>` as the pending ID and the original provider ID as
+its wire `callId`. Decisions match the saved call occurrence and pending kind, so an
+earlier `tool_approval` cannot authorize a recovery rerun. A recovery approval with edited
+arguments returns `400`. A successful recovery approval commits `recoveryAttempts: 1`
+before dispatch. A subsequent interruption, or manual recovery with pending disabled,
+returns a tool error with `code:"interrupted"` in the original slot. A saved rejection or
+timeout returns its tool error in that slot. `MemoryStateStore` reports `durableResume:false`.
+Directory fsync is best effort, so the guarantee covers process crashes. This adapter has
+no MCP transport.
 
 ### Follow-up PR plan and validation
 

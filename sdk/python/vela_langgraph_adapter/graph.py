@@ -29,6 +29,7 @@ from .tools import (
     cap_tool_output,
     execute_local_tool_result,
     pending_size_error,
+    tool_recovery_policy,
     validate_call_agent,
     validate_wait_for_event,
 )
@@ -43,6 +44,9 @@ class RunShutdown(Exception):
 
 
 _MESSAGE_ID_PREFIX = "vela-ai:"
+MAX_AUTOMATIC_RERUNS = 4
+_RECOVERY_POLICIES = ("idempotent", "retryable", "requiresManualResolution")
+_INTERRUPTED = "interrupted: execution started without a committed result"
 
 
 class AgentState(TypedDict, total=False):
@@ -129,11 +133,6 @@ def render_output(value: Any, artifacts: Any = None) -> str:
         return json_dumps_compact(value)
     except (TypeError, ValueError):
         return str(value)
-
-
-def _tool_message(call_id: str, name: str, content: str) -> ToolMessage:
-    bounded = cap_tool_output(content)
-    return ToolMessage(content=bounded.text, tool_call_id=call_id, name=name)
 
 
 def _classify_tool_call(
@@ -223,6 +222,47 @@ def _classify_tool_call(
     return {**base, "action": "error", "error": f"Validation failed: unknown tool {name}"}
 
 
+def saved_tool_plan(config: LangGraphConfig, state: AgentState) -> list[dict[str, Any]]:
+    messages = state.get("messages") or []
+    message = messages[-1] if messages else None
+    if not isinstance(message, AIMessage) or not message.id or not message.tool_calls:
+        raise ValueError("Tool node is missing its saved AI message")
+    return [
+        {**_classify_tool_call(config, call, message.id, position),
+         "legacy": not message.id.startswith(_MESSAGE_ID_PREFIX)}
+        for position, call in enumerate(message.tool_calls)
+    ]
+
+
+def _plan_recovery(
+    config: LangGraphConfig, item: dict[str, Any], execution: dict[str, Any],
+) -> None:
+    item.update(action="direct", execution=execution, arguments=execution["arguments"])
+    if execution["result"] is not None:
+        return
+    item.update(action="error", error=_INTERRUPTED)
+    if execution["recoveryAttempts"]:
+        return
+    stored = execution["recoveryPolicy"]
+    current = tool_recovery_policy(execution["name"])
+    policy = max((stored, current), key=_RECOVERY_POLICIES.index)
+    automatic = policy == "idempotent" or (
+        policy == "retryable" and current == "retryable" and execution["idempotencyKey"] is not None
+    )
+    if automatic:
+        if execution["automaticReruns"] < MAX_AUTOMATIC_RERUNS:
+            item.update(action="direct", attempt="automaticReruns")
+    elif config.durable_pending:
+        error = pending_size_error("tool_recovery", item["arguments"])
+        if error is not None:
+            item["error"] = error
+            return
+        item.update(action="pending", pending_kind="tool_recovery", attempt="recoveryAttempts")
+        item["summary"] = (
+            f'{item["name"]} may not have started or may have partially run and requires manual resolution'
+        )
+
+
 def _decision_text(decision: dict[str, Any]) -> str:
     payload = decision.get("payload")
     payload = payload if isinstance(payload, dict) else {}
@@ -283,17 +323,12 @@ def build_agent_graph(
 
     def tools_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)
-        messages = list(state.get("messages") or [])
-        last_ai = None
-        for message in reversed(messages):
-            if isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
-                last_ai = message
-                break
-        if last_ai is None or not last_ai.id:
-            raise ValueError("Tool node is missing its saved AI message")
-        legacy = not last_ai.id.startswith(_MESSAGE_ID_PREFIX)
-        plan = [_classify_tool_call(config, call, last_ai.id, index)
-                for index, call in enumerate(last_ai.tool_calls)]
+        plan = saved_tool_plan(config, state)
+        executions = adapter._tool_executions(run.submission_id)
+        for item in plan:
+            execution = executions.get(item["fingerprint"])
+            if execution is not None:
+                _plan_recovery(config, item, execution)
         descriptors = [
             {
                 "callId": item["callId"],
@@ -302,16 +337,24 @@ def build_agent_graph(
                 "arguments": item["arguments"],
                 "summary": item.get("summary"),
                 "fingerprint": item["fingerprint"],
-                "legacy": legacy,
+                "legacy": item["legacy"],
+                "recoveryId": (
+                    f'tr_{item["execution"]["callIdentity"]}'
+                    if item["pending_kind"] == "tool_recovery" else None
+                ),
             }
             for item in plan
             if item["action"] == "pending"
         ]
         if descriptors:
             adapter._register_pending_calls(run, descriptors)
-            decisions = interrupt({"callIds": [entry["callId"] for entry in descriptors]})
-        else:
-            decisions = None
+        # LangGraph may return a cached resume value from an earlier approval.
+        # Only the decisions stored for this batch and kind unlock the body.
+        while any(
+            adapter._decision_for_call(run.submission_id, entry["fingerprint"], entry["kind"]) is None
+            for entry in descriptors
+        ):
+            interrupt({"callIds": [entry["callId"] for entry in descriptors]})
         adapter._ensure_running(run)
 
         def execute_and_record(
@@ -322,6 +365,7 @@ def build_agent_graph(
             call_id, name = item["callId"], item["name"]
             execution = adapter._start_tool(
                 run, call_id, name, arguments, started_at, item["fingerprint"], tool_identity,
+                attempt=item.get("attempt"),
             )
             if execution["result"] is not None:
                 return ToolMessage(content=execution["modelContent"], tool_call_id=call_id, name=name)
@@ -332,7 +376,7 @@ def build_agent_graph(
                 with bind_tool_context(ToolContext(call_identity, key) if key is not None else None):
                     adapter._ensure_running(run)
                     if name == "publish_artifact":
-                        result = adapter._publish_artifact(run, call_identity, arguments, legacy=legacy)
+                        result = adapter._publish_artifact(run, call_identity, arguments, legacy=item["legacy"])
                     else:
                         result = execute_local_tool_result(
                             name,
@@ -396,130 +440,46 @@ def build_agent_graph(
 
         tool_messages: list[ToolMessage] = []
         for item in plan:
-            call_id = item["callId"]
-            name = item["name"]
+            call_id, name = item["callId"], item["name"]
             arguments = item["arguments"]
-            if item["action"] == "error":
-                error_text = str(item["error"])
-                started_at = adapter._now_ms()
-                adapter._record_tool_result(
-                    run,
-                    call_id=call_id,
-                    name=name,
-                    arguments=arguments,
-                    status="error",
-                    is_error=True,
-                    error=error_text,
-                    output_text=error_text,
-                    started_at=started_at,
-                )
-                tool_messages.append(_tool_message(call_id, name, error_text))
-                continue
+            execution = item.get("execution")
+            started_at = execution["startedAt"] if execution else adapter._now_ms()
             if item["action"] == "direct":
-                started_at = adapter._now_ms()
-                tool_messages.append(
-                    execute_and_record(item, arguments, started_at)
-                )
+                tool_messages.append(execute_and_record(item, arguments, started_at))
                 continue
 
-            # Pending tool call resumed with a decision.
-            decision = None
-            if isinstance(decisions, dict):
-                candidate = decisions.get(item["fingerprint"])
-                if isinstance(candidate, dict):
-                    decision = candidate
-            if decision is None:
-                decision = adapter._decision_for_call(run.submission_id, item["fingerprint"])
-            started_at = adapter._now_ms()
-            pending_kind = item["pending_kind"]
-            if pending_kind == "tool_approval":
-                if decision is None:
-                    text = "approval_required: pending decision missing"
-                    adapter._record_tool_result(
-                        run,
-                        call_id=call_id,
-                        name=name,
-                        arguments=arguments,
-                        status="error",
-                        is_error=True,
-                        error=text,
-                        output_text=text,
-                        started_at=started_at,
-                    )
-                    tool_messages.append(_tool_message(call_id, name, text))
-                    continue
-                decision_kind = decision.get("kind")
-                payload = decision.get("payload")
-                payload = payload if isinstance(payload, dict) else {}
-                if decision_kind == "approve":
-                    override = payload.get("arguments")
-                    final_arguments = override if isinstance(override, dict) else arguments
-                    tool_messages.append(
-                        execute_and_record(item, final_arguments, started_at)
-                    )
-                else:
-                    text = _decision_text(decision)
-                    adapter._record_tool_result(
-                        run,
-                        call_id=call_id,
-                        name=name,
-                        arguments=arguments,
-                        status="error",
-                        is_error=True,
-                        error=text,
-                        output_text=text,
-                        started_at=started_at,
-                    )
-                    tool_messages.append(_tool_message(call_id, name, text))
-                continue
-
-            # call_agent / wait_for_event
-            if decision is None:
-                text = "error: pending decision missing"
-                adapter._record_tool_result(
-                    run,
-                    call_id=call_id,
-                    name=name,
-                    arguments=arguments,
-                    status="error",
-                    is_error=True,
-                    error=text,
-                    output_text=text,
-                    started_at=started_at,
-                )
-                tool_messages.append(_tool_message(call_id, name, text))
-                continue
-            decision_kind = decision.get("kind")
-            if decision_kind == "result":
-                payload = decision.get("payload")
-                payload = payload if isinstance(payload, dict) else {}
-                text = render_output(payload.get("output"), payload.get("artifacts"))
-                adapter._record_tool_result(
-                    run,
-                    call_id=call_id,
-                    name=name,
-                    arguments=arguments,
-                    status="done",
-                    is_error=False,
-                    error=None,
-                    output_text=text,
-                    started_at=started_at,
-                )
-                tool_messages.append(_tool_message(call_id, name, text))
+            is_error = True
+            if item["action"] == "error":
+                content = str(item["error"])
             else:
-                text = _decision_text(decision)
-                adapter._record_tool_result(
-                    run,
-                    call_id=call_id,
-                    name=name,
-                    arguments=arguments,
-                    status="error",
-                    is_error=True,
-                    error=text,
-                    output_text=text,
-                    started_at=started_at,
-                )
-                tool_messages.append(_tool_message(call_id, name, text))
+                kind = item["pending_kind"]
+                decision = adapter._decision_for_call(run.submission_id, item["fingerprint"], kind)
+                assert decision is not None
+                if decision["kind"] == "approve":
+                    payload = decision.get("payload")
+                    if kind == "tool_approval" and isinstance(payload, dict):
+                        override = payload.get("arguments")
+                        if isinstance(override, dict):
+                            arguments = override
+                    tool_messages.append(execute_and_record(item, arguments, started_at))
+                    continue
+                content = _decision_text(decision)
+                is_error = decision["kind"] != "result"
+            model_content = cap_tool_output(content).text
+            adapter._record_tool_result(
+                run,
+                call_id=call_id,
+                name=name,
+                arguments=arguments,
+                status="error" if is_error else "done",
+                is_error=is_error,
+                error=content if is_error else None,
+                output_text=content,
+                started_at=started_at,
+                call_identity=execution["callIdentity"] if execution else None,
+                model_content=model_content if execution else None,
+            )
+            tool_messages.append(ToolMessage(content=model_content, tool_call_id=call_id, name=name))
         return {"messages": tool_messages}
 
     def route_after_agent(state: AgentState) -> str:
