@@ -305,6 +305,8 @@ queued 请求会挡住 idle suspend（`control-plane/queries/aggregate_bindings.
 使用允许 queued 的切换 claim。若 Actor 仍休眠，snapshot 变为 `COMPLETED` 后可重新检查。需要未挂载
 digest 的新请求保持 queued 并按 Q12 结算，它们不触发旧模板唤醒。若普通 resume 也失败，按下文恢复。
 
+Agent 通过 `call_agent` 调用另一 Agent 时，子请求的 pin 完全由目标 Agent 在该子请求准入时的 active revision 决定（如有）。
+
 每个入口在任何 wake RPC 前都按 pinned binding 检查 assignment 和所需 digest。
 
 | 入口 | assignment 决策 |

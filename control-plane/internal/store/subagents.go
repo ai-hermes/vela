@@ -368,6 +368,9 @@ func (d *subagentDispatcher) insertChild(args domain.CallAgentArguments, targetA
 	if !created {
 		return domain.SubagentDispatched{}, nil, fmt.Errorf("subagent request_id collision retries exhausted for wait %s parent %s", d.waitID, d.parent.ID)
 	}
+	if err := pinRequestConfigTx(d.ctx, d.tx, childID); err != nil {
+		return domain.SubagentDispatched{}, nil, err
+	}
 	if _, err := d.tx.Exec(d.ctx, `
 INSERT INTO vela.request_pricing_pins (request_id, version, digest)
 SELECT $1, version, digest FROM vela.request_pricing_pins WHERE request_id = $2`, childID, rootID); err != nil {

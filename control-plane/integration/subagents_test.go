@@ -305,6 +305,10 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 	// Active revision alias succeeds and creates the child + outbox in one tx.
 	activateSubagentAliases(t, server.URL, agentA.Agent.ID, "rev-active",
 		map[string]uuid.UUID{"analyst": agentB.Agent.ID})
+	targetRevision := createPinTestRevision(t, ctx, db, agentB.Agent.ID, "rev-child")
+	if _, err := db.ActivateConfigRevision(ctx, "integration", agentB.Agent.ID, targetRevision.RevisionID, "admin", nil); err != nil {
+		t.Fatal(err)
+	}
 	issued = dbClock(t, ctx, conn)
 	const secretPrompt = "TOP_SECRET_SUBAGENT_CHILD_PROMPT"
 	result := observeAt(t, ctx, db, conn, parent.ID, 500, issued,
@@ -318,6 +322,7 @@ func TestSubagentDispatchAliasValidationAndShape(t *testing.T) {
 		t.Fatalf("accepted subagent wait = %+v", waitOK)
 	}
 	childID := waitOK.ChildRequestID.UUID
+	assertConfigPin(t, ctx, db, childID, targetRevision)
 	child := loadSubagentChild(t, ctx, conn, childID)
 	expectedRequestID := "sub:" + waitID.String()
 	if child.TenantID != "integration" || child.Origin != "subagent" || child.Status != "queued" ||

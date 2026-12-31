@@ -29,6 +29,7 @@ var errBudgetAdmissionUnavailable = errors.New("budgeted dispatch awaiting prici
 type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 	GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error)
+	GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
@@ -229,6 +230,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "other", fmt.Errorf("read pinned run budget mode: %w", err))
 		return
 	}
+	config, err := d.Store.GetRequestConfigPin(ctx, id)
+	if err != nil {
+		d.recordError(ctx, message, request, "other", err)
+		return
+	}
 	// Re-read under the dispatcher's current state right before Submit so a
 	// cancel intent recorded while the Actor was waking prevents dispatch.
 	current, err := d.Store.GetRequestByID(ctx, id)
@@ -274,7 +280,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	input := actor.SubmitRequest{
 		RequestID: current.RequestID, Prompt: current.Prompt, AggregateID: current.AggregateID,
-		TenantID: binding.TenantID, AgentID: binding.AgentID,
+		TenantID: binding.TenantID, AgentID: binding.AgentID, Config: config,
 	}
 	submission, err := runtime.Submit(ctx, input)
 	if err != nil && dedicated {

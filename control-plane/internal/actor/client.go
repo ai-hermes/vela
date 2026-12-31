@@ -60,6 +60,7 @@ type Client struct {
 	harnessVerified          bool
 	submissionIdentity       bool
 	submissionIdentityWarned bool
+	configRevisionSupported  bool
 	// maxResponseBytes bounds JSON bodies read from /submissions/:id.
 	// A zero value falls back to defaultResponseMaxBytes.
 	maxResponseBytes int64
@@ -76,6 +77,8 @@ type SubmitRequest struct {
 	AggregateID string    `json:"aggregateId"`
 	TenantID    string    `json:"tenantId"`
 	AgentID     uuid.UUID `json:"agentId"`
+
+	Config *domain.ConfigReference `json:"config,omitempty"`
 }
 
 // defaultResponseMaxBytes bounds Actor JSON bodies when no explicit limit is
@@ -148,7 +151,8 @@ func (c *Client) Ready(ctx context.Context) error {
 			return err
 		}
 		if c.expectedHarness != "" {
-			return c.verifyHarness(ctx)
+			_, err := c.verifyHarness(ctx)
+			return err
 		}
 		return nil
 	}
@@ -185,7 +189,8 @@ func (c *Client) ReadyWithoutWake(ctx context.Context) error {
 		return err
 	}
 	if c.expectedHarness != "" {
-		return c.verifyHarness(ctx)
+		_, err := c.verifyHarness(ctx)
+		return err
 	}
 	return nil
 }
@@ -208,26 +213,28 @@ func (c *Client) validatePinnedHealth(health Health) error {
 	return nil
 }
 
-func (c *Client) verifyHarness(ctx context.Context) error {
+func (c *Client) verifyHarness(ctx context.Context) (bool, error) {
 	c.harnessMu.Lock()
-	verified := c.harnessVerified
+	verified, supportsConfig := c.harnessVerified, c.configRevisionSupported
 	c.harnessMu.Unlock()
 	if verified {
-		return nil
+		return supportsConfig, nil
 	}
 	capabilities, err := c.Capabilities(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if capabilities.Harness != c.expectedHarness {
+	if c.expectedHarness != "" && capabilities.Harness != c.expectedHarness {
 		c.Close()
-		return fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
+		return false, fmt.Errorf("%w: requested %q observed %q", ErrHarnessConflict, c.expectedHarness, capabilities.Harness)
 	}
+	supportsConfig = capabilities.Features.supportsConfigRevision()
 	c.harnessMu.Lock()
-	c.harnessVerified = true
+	c.harnessVerified = c.expectedHarness != ""
 	c.submissionIdentity = string(capabilities.Features.SubmissionIdentity) == "true"
+	c.configRevisionSupported = supportsConfig
 	c.harnessMu.Unlock()
-	return nil
+	return supportsConfig, nil
 }
 
 // ClaimMissingSubmissionIdentityWarning allows one advisory warning per client.
@@ -242,6 +249,15 @@ func (c *Client) ClaimMissingSubmissionIdentityWarning() bool {
 }
 
 func (c *Client) Submit(ctx context.Context, input SubmitRequest) (Submission, error) {
+	if input.Config != nil {
+		supported, err := c.verifyHarness(ctx)
+		if err != nil {
+			return Submission{}, err
+		}
+		if !supported {
+			input.Config = nil
+		}
+	}
 	body, err := json.Marshal(input)
 	if err != nil {
 		return Submission{}, err
@@ -468,6 +484,12 @@ type CapabilitiesFeatures struct {
 	RunBudget json.RawMessage `json:"runBudget,omitempty"`
 	// Ignore non-boolean values so this advisory capability cannot affect readiness.
 	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
+	ConfigRevision     json.RawMessage `json:"configRevision,omitempty"`
+}
+
+func (f CapabilitiesFeatures) supportsConfigRevision() bool {
+	var mode string
+	return json.Unmarshal(f.ConfigRevision, &mode) == nil && (mode == "echo" || mode == "verify")
 }
 
 func (f CapabilitiesFeatures) SupportsRunBudget(onExhausted string) bool {
