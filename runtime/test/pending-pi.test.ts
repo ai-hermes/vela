@@ -683,6 +683,64 @@ test("approval pending survives prepare-sleep/wake (gate re-run is idempotent)",
   }
 });
 
+test("codemode times out nested pendings durably before ending the parent", { timeout: 40000 }, async () => {
+  await db.query(`
+    CREATE TABLE "${schema}".nested_expiry_probe (task_id bigint PRIMARY KEY, code text NOT NULL);
+    CREATE FUNCTION "${schema}".record_nested_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      code text := NEW.record #>> '{memos,pi.signal.vela.pending-input/resolution,value,payload,code}';
+    BEGIN
+      IF code IS NOT NULL THEN
+        INSERT INTO "${schema}".nested_expiry_probe VALUES (NEW.id, code) ON CONFLICT DO NOTHING;
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER record_nested_expiry AFTER UPDATE ON "${schema}".tasks
+      FOR EACH ROW WHEN (NEW.harness_id = 'nested-timeout')
+      EXECUTE FUNCTION "${schema}".record_nested_expiry();
+  `);
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "parent", name: "codemode", arguments: {
+      code: [
+        '// @options: {"timeout_ms": 5000, "max_output_tokens": 0}',
+        'await Promise.all(["answered", "first", "second"].map(key => tools.wait_for_event({ source: "webhook", key })));',
+      ].join("\n"),
+    } }] },
+    { text: "continued" },
+  ]);
+  const harnessId = "nested-timeout";
+  const actor = await launch(harnessId, mock.url);
+  const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "wait" }, 202);
+  const path = `/submissions/${submissionId}/input`;
+  const { pendingInputs } = await actor.waitPending(submissionId, 3);
+  const answered = pendingInputs.find((pending: any) => pending.arguments.key === "answered");
+  const unanswered = pendingInputs.filter((pending: any) => pending !== answered);
+  const input = (target: string, idempotencyKey: string) => ({
+    target, idempotencyKey, kind: "result", payload: { output: "event delivered" },
+  });
+  const original = input(answered.id, "answer");
+  const receipt = await actor.api(path, original, 202);
+  await actor.waitDone(submissionId);
+
+  const { rows } = await db.query(`SELECT t.record #>> '{state,outcome,status}' AS status, p.code
+    FROM "${schema}".tasks t LEFT JOIN "${schema}".nested_expiry_probe p ON p.task_id = t.id
+    WHERE t.harness_id = $1 AND t.id = ANY($2::bigint[])`,
+    [harnessId, unanswered.map((pending: any) => pending.id.slice(3))]);
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.deepEqual(row, { status: "completed", code: "expired" });
+
+  await terminate(actor.child);
+  const restarted = await launch(harnessId, mock.url, {}, actor.workspace);
+  try {
+    assert.deepEqual(await restarted.api(path, original, 202), receipt);
+    for (const pending of unanswered) {
+      assert.deepEqual(await restarted.api(path, input(pending.id, "late"), 409), { error: "input already resolved" });
+    }
+  } finally {
+    await terminate(restarted.child);
+  }
+});
+
 test("prepare-sleep is still 409 while work is running", { timeout: 30000 }, async () => {
   const mock = await scriptedMock([
     { toolCalls: [{ id: "slow", name: "bash", arguments: { command: "sleep 2" } }] },
