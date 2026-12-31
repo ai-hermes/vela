@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -135,6 +135,19 @@ test("requires an exact version and digest path and verifies the content digest"
   const directory = { ...exampleRef, version: "p-3" };
   await mkdir(mount.path(directory), { recursive: true });
   assert.deepEqual(await mount.load(directory), { ok: false, reason: "pricing table is not a regular file" });
+});
+
+test("follows a symlink to a regular pricing snapshot", async (t) => {
+  const mount = await fixture(t);
+  const target = await mount.write(example, exampleRef);
+  const ref = { ...exampleRef, version: "file-link" };
+  const path = mount.path(ref);
+  await mkdir(dirname(path), { recursive: true });
+  await symlink(mount.path(target), path);
+
+  const result = await mount.load(ref);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(result.bytes, Buffer.from(example));
 });
 
 test("validates required wire fields before resolving a path", async (t) => {

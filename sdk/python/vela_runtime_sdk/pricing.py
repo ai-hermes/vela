@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -84,12 +83,9 @@ def lookup_price(table: PricingTable, provider: str, model: str) -> dict[str, in
 
 def _read_table_bytes(path: Path) -> bytes:
     # Nonblocking open lets fstat reject FIFOs without waiting for a writer.
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise ValueError("pricing table is not a regular file") from error
-        raise
+    nonblocking = getattr(os, "O_NONBLOCK", 0)
+    binary = getattr(os, "O_BINARY", 0)
+    fd = os.open(path, os.O_RDONLY | nonblocking | binary)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("pricing table is not a regular file")

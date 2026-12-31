@@ -115,19 +115,32 @@ class PricingSnapshotTests(unittest.TestCase):
             )
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX file types required")
-    def test_rejects_directory_fifo_and_file_symlink(self):
-        regular = self.snapshot_path(self.write_snapshot(_EXAMPLE["jcs"].encode("utf-8"), _REF))
-        for version, create in (
-            ("directory", Path.mkdir),
-            ("fifo", os.mkfifo),
-            ("symlink", lambda path: path.symlink_to(regular)),
-        ):
-            with self.subTest(version=version):
-                ref = {**_REF, "version": version}
-                path = self.snapshot_path(ref)
-                path.parent.mkdir(parents=True)
-                create(path)
-                self.assertEqual(load_pricing_snapshot(ref, self.config_dir), "pricing table is not a regular file")
+    def test_accepts_symlink_to_regular_snapshot(self):
+        data = _EXAMPLE["jcs"].encode("utf-8")
+        regular = self.snapshot_path(self.write_snapshot(data, _REF))
+        ref = {**_REF, "version": "file-link"}
+        link = self.snapshot_path(ref)
+        link.parent.mkdir(parents=True)
+        link.symlink_to(regular)
+        self.assertEqual(load_pricing_snapshot(ref, self.config_dir), (json.loads(data), data))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX file types required")
+    def test_rejects_directory_and_fifo_directly_and_through_symlinks(self):
+        for version, create in (("directory", Path.mkdir), ("fifo", os.mkfifo)):
+            direct_ref = {**_REF, "version": version}
+            target = self.snapshot_path(direct_ref)
+            target.parent.mkdir(parents=True)
+            create(target)
+
+            link_ref = {**_REF, "version": f"{version}-link"}
+            link = self.snapshot_path(link_ref)
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
+            for ref in (direct_ref, link_ref):
+                with self.subTest(ref=ref):
+                    self.assertEqual(
+                        load_pricing_snapshot(ref, self.config_dir), "pricing table is not a regular file",
+                    )
 
 
 if __name__ == "__main__":
