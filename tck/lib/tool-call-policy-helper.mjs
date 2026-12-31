@@ -145,10 +145,13 @@ export async function startPolicyReference() {
         return [409, { error: "input already resolved" }];
       }
       if (run.pending?.id !== payload.target) return [404, { error: "unknown pending" }];
+      if (!["approve", "reject", "error"].includes(payload.kind)) {
+        return [400, { error: "input kind does not match approval pending" }];
+      }
       if (payload.kind === "approve" && Object.keys(payload.payload).length) return [400, { error: "approval overrides forbidden" }];
       const { kind } = run.pending;
       delete run.pending;
-      if (payload.kind === "reject") await advance(run, true);
+      if (payload.kind !== "approve") await advance(run, true);
       else if (kind === "approval") await afterHook(run);
       else await advance(run);
       const response = { submissionId: run.id, inputId: randomUUID(), accepted: true };

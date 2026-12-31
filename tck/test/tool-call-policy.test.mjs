@@ -82,6 +82,19 @@ async function finish(client, id) {
   assertAnswerContains(record, ANSWER.text);
 }
 
+async function restart(runtime, features) {
+  if (features.suspend) {
+    assert.equal(body(await runtime.client.raw("POST", "/prepare-sleep", { body: {} })).state, "sleeping");
+  }
+  await runtime.restart();
+  const { client } = runtime;
+  if (features.suspend) {
+    assert.equal(body(await client.raw("POST", "/wake", { body: {} })).state, "ready");
+    body(await client.raw("GET", "/readyz"));
+  }
+  return client;
+}
+
 async function denied(runtime, id, call, file) {
   await finish(runtime.client, id);
   const messages = runtime.mock.calls.at(-1)?.body?.messages ?? [];
@@ -119,12 +132,14 @@ async function scenarios(t, runtime, root, features) {
     assert.equal(await effect(runtime, file), "x");
   });
 
-  await t.test("matching selector parks before allow, then executes once", async () => {
+  await t.test("ordinary hook allow executes once without a configured human approval", async () => {
     const file = effectFile();
     const call = appendCall(file, "x");
     const { client } = runtime;
     const { id } = await submit(runtime, plain, MATCH, call);
     const hook = await pending(client, id, "approval", call);
+    await resolve(client, id, decision(hook, "custom"), 400);
+    assert.deepEqual(await pending(client, id, "approval", call), hook);
     assert.equal(await effect(runtime, file), null);
     await resolve(client, id, decision(hook));
     await finish(client, id);
@@ -142,27 +157,39 @@ async function scenarios(t, runtime, root, features) {
     await denied(runtime, id, call, file);
   });
 
-  await t.test("D9/D10 hook allow opens human approval and preserves the evaluated arguments", async () => {
+  await t.test("D9/D10 configured human approval survives restart after hook allow", async () => {
     const file = effectFile();
     const call = appendCall(file, "x");
     const { client } = runtime;
     const { id } = await submit(runtime, human, MATCH, call);
     const hook = await pending(client, id, "approval", call);
     assert.equal(await effect(runtime, file), null);
-    await resolve(client, id, decision(hook));
+    const allow = decision(hook);
+    const hookReceipt = await resolve(client, id, allow);
     const manual = await pending(client, id, "tool_approval", call);
     assert.notEqual(manual.id, hook.id);
     assert.equal(await effect(runtime, file), null);
 
     const approve = decision(manual);
-    const changedCall = appendCall(file, "y").arguments;
-    await resolve(client, id, { ...approve, payload: { arguments: changedCall } }, 400);
     await resolve(client, id, { ...approve, payload: { arguments: {} } }, 400);
     assert.deepEqual(await pending(client, id, "tool_approval", call), manual);
     assert.equal(await effect(runtime, file), null);
-    await resolve(client, id, approve);
-    await finish(client, id);
+    const recovered = await restart(runtime, features);
+    assert.deepEqual(await pending(recovered, id, "tool_approval", call), manual);
+    assert.deepEqual(await resolve(recovered, id, allow), hookReceipt);
+    const changedCall = appendCall(file, "y").arguments;
+    await resolve(recovered, id, { ...approve, payload: { arguments: changedCall } }, 400);
+    assert.deepEqual(await pending(recovered, id, "tool_approval", call), manual);
+    assert.equal(await effect(runtime, file), null);
+
+    const manualReceipt = await resolve(recovered, id, approve);
+    await finish(recovered, id);
+    assert.deepEqual(await resolve(recovered, id, approve), manualReceipt);
     assert.equal(await effect(runtime, file), "x");
+  });
+
+  await t.test("hook-only require_approval opens human approval without static configuration", {
+    todo: "awaiting the approved webhook/callback decision and runtime /input mapping",
   });
 
   await t.test("restart preserves pending identity and receipts without repeating settled effects", async () => {
@@ -176,15 +203,7 @@ async function scenarios(t, runtime, root, features) {
     const waiting = await pending(runtime.client, id, "approval", second);
     assert.notEqual(waiting.id, hook.id);
     assert.equal(await effect(runtime, file), "a");
-    if (features.suspend) {
-      assert.equal(body(await runtime.client.raw("POST", "/prepare-sleep", { body: {} })).state, "sleeping");
-    }
-    await runtime.restart();
-    const { client } = runtime;
-    if (features.suspend) {
-      assert.equal(body(await client.raw("POST", "/wake", { body: {} })).state, "ready");
-      body(await client.raw("GET", "/readyz"));
-    }
+    const client = await restart(runtime, features);
 
     assert.deepEqual(await pending(client, id, "approval", second), waiting);
     const replay = body(await client.submit({ ...input, toolCallPolicy: {} }), 202);
