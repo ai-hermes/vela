@@ -193,7 +193,13 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 		if err := tx.Commit(ctx); err != nil {
 			return domain.AggregateClaim{}, err
 		}
-		return domain.AggregateClaim{Outcome: domain.AggregateClaimResume, BindingID: row.ActiveBindingID.UUID, Record: aggregateBindingRecordFromDB(resumed)}, nil
+		record.LeaseOwner = &owner
+		record.LeaseExpiresAt = &resumed.LeaseExpiresAt.Time
+		record.UpdatedAt = resumed.UpdatedAt.Time
+		return domain.AggregateClaim{
+			Outcome: domain.AggregateClaimResume, BindingID: row.ActiveBindingID.UUID,
+			Record: record, FenceEpoch: resumed.ConfigFenceEpoch,
+		}, nil
 	case "provisioning":
 		leaseValid := row.LeaseExpiresAt.Valid && row.LeaseExpiresAt.Time.After(now) &&
 			row.LeaseOwner.Valid && row.LeaseOwner.String != "" && row.LeaseOwner.String != owner
@@ -448,21 +454,35 @@ func (s *Store) FailAggregateBinding(ctx context.Context, tenantID string, agent
 	return err
 }
 
-func (s *Store) FailAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner, message string) error {
+func (s *Store) CheckAggregateResumeLease(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID, epoch int64) error {
+	live, err := s.queries.CheckAggregateResumeLease(ctx, db.CheckAggregateResumeLeaseParams{
+		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
+		ActiveBindingID: bindingID, LeaseOwner: owner, ConfigFenceEpoch: epoch,
+	})
+	if err != nil {
+		return fmt.Errorf("check aggregate resume lease: %w", err)
+	}
+	if !live {
+		return domain.ErrAggregateStateChanged
+	}
+	return nil
+}
+
+func (s *Store) FailAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID, epoch int64, message string) error {
 	if len([]rune(message)) > 1000 {
 		message = string([]rune(message)[:1000])
 	}
 	_, err := s.queries.FailAggregateResume(ctx, db.FailAggregateResumeParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		LeaseOwner: owner, LastError: message,
+		ActiveBindingID: bindingID, LeaseOwner: owner, ConfigFenceEpoch: epoch, LastError: message,
 	})
 	return err
 }
 
-func (s *Store) CommitAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID) error {
+func (s *Store) CommitAggregateResume(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID, owner string, bindingID uuid.UUID, epoch int64) error {
 	rows, err := s.queries.CommitAggregateResume(ctx, db.CommitAggregateResumeParams{
 		TenantID: tenantID, AgentID: agentID, AggregateID: aggregateID,
-		ActiveBindingID: bindingID, LeaseOwner: owner,
+		ActiveBindingID: bindingID, LeaseOwner: owner, ConfigFenceEpoch: epoch,
 	})
 	if err != nil {
 		return err

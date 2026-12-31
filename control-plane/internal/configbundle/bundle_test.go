@@ -30,11 +30,13 @@ func discardBundle(context.Context, db.UpsertConfigBundleParams) (db.VelaConfigB
 }
 
 func TestSpecVectors(t *testing.T) {
+	const legacy = `{"toolConfig":{"allow":["shell"],"deny":["shell"],"extension":{"x":1}}}`
 	for _, tt := range []struct {
 		name, config, digest, manifest string
 	}{
 		{"empty", "{}", "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
 			`{"schemaVersion":1,"configDigest":"%s","skills":[]}`},
+		{"legacy policy", legacy, digest(legacy), `{"schemaVersion":1,"configDigest":"%s","skills":[]}`},
 		{"demo", demoConfig, "sha256:38c4b5485e6c13db1a1bc9a91d4fc814bdd002a47f59685ff028d8d991575d03",
 			`{"schemaVersion":1,"configDigest":"%s","skills":[{"name":"demo","image":"` + demoImage + `","digest":"` + demoDigest + `","path":"skills/demo"}]}`},
 	} {

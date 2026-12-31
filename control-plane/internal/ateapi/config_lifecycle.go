@@ -22,14 +22,21 @@ const (
 // SuspendActorForConfigSwitch uses the caller's operation deadline to bound
 // suspension and polling. On snapshot failure it returns the last confirmed
 // suspended Actor, if any, so the caller can decide whether to resume normally.
-func (c *Client) SuspendActorForConfigSwitch(ctx context.Context, space, name, uid string) (*pb.Actor, *pb.Snapshot, error) {
+// checkLease must validate the pinned binding, lease owner, expiry and fence epoch.
+func (c *Client) SuspendActorForConfigSwitch(ctx context.Context, space, name, uid string, checkLease func(context.Context) error) (*pb.Actor, *pb.Snapshot, error) {
 	if !c.ImageVolumeSwapEnabled() {
 		return nil, nil, ErrImageVolumeSwapDisabled
+	}
+	if checkLease == nil {
+		return nil, nil, fmt.Errorf("%w: config suspend needs a lease check", ErrInvalidArgument)
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, nil, fmt.Errorf("%w: config suspend needs an operation deadline", ErrInvalidArgument)
 	}
 	ref := &pb.ObjectRef{Atespace: space, Name: name}
+	if err := checkLease(ctx); err != nil {
+		return nil, nil, fmt.Errorf("revalidate config lease before reading actor: %w", err)
+	}
 	current, err := c.readGuardedActor(ctx, ref, uid)
 	if err != nil {
 		return nil, nil, err
@@ -37,6 +44,9 @@ func (c *Client) SuspendActorForConfigSwitch(ctx context.Context, space, name, u
 	if current.GetStatus().GetState() != suspended {
 		if current.GetStatus().GetState() != pb.ActorState_ACTOR_STATE_RUNNING {
 			return nil, nil, fmt.Errorf("%w: actor is neither running nor suspended", ErrActorPrecondition)
+		}
+		if err := checkLease(ctx); err != nil {
+			return nil, nil, fmt.Errorf("revalidate config lease before suspending actor: %w", err)
 		}
 		response, err := c.rpc.SuspendActor(ctx, &pb.SuspendActorRequest{Actor: ref, Options: &pb.SuspendOptions{
 			Mode: pb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS, Uid: uid, Version: current.GetMetadata().GetVersion(),
@@ -63,6 +73,9 @@ func (c *Client) SuspendActorForConfigSwitch(ctx context.Context, space, name, u
 			return current, snapshot, fmt.Errorf("wait for durable snapshot %q: %w", id, ctx.Err())
 		case <-ticker.C:
 		}
+		if err := checkLease(ctx); err != nil {
+			return current, snapshot, fmt.Errorf("revalidate config lease before polling snapshot: %w", err)
+		}
 		latest, err := c.readGuardedActor(ctx, ref, uid)
 		if err != nil {
 			return nil, snapshot, err
@@ -82,12 +95,19 @@ func (c *Client) SuspendActorForConfigSwitch(ctx context.Context, space, name, u
 }
 
 // UpdateActorConfigImage repoints a suspended Actor only when the two template
-// definitions differ solely in the config image reference.
-func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, nextTemplate string) (Actor, error) {
+// definitions differ solely in the config image reference. checkLease must
+// validate the pinned binding, lease owner, expiry and fence epoch.
+func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, nextTemplate string, checkLease func(context.Context) error) (Actor, error) {
 	if !c.ImageVolumeSwapEnabled() {
 		return Actor{}, ErrImageVolumeSwapDisabled
 	}
+	if checkLease == nil {
+		return Actor{}, fmt.Errorf("%w: config image update needs a lease check", ErrInvalidArgument)
+	}
 	ref := &pb.ObjectRef{Atespace: space, Name: name}
+	if err := checkLease(ctx); err != nil {
+		return Actor{}, fmt.Errorf("revalidate config lease before reading actor: %w", err)
+	}
 	current, err := c.readGuardedActor(ctx, ref, uid)
 	if err != nil {
 		return Actor{}, err
@@ -99,9 +119,15 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 		return Actor{}, fmt.Errorf("%w: current snapshot is not durably completed", ErrActorPrecondition)
 	}
 	oldRef := current.GetActorTemplate()
+	if err := checkLease(ctx); err != nil {
+		return Actor{}, fmt.Errorf("revalidate config lease before reading current template: %w", err)
+	}
 	old, err := c.GetActorTemplate(ctx, oldRef.GetAtespace(), oldRef.GetName())
 	if err != nil {
 		return Actor{}, fmt.Errorf("read current actor template: %w", err)
+	}
+	if err := checkLease(ctx); err != nil {
+		return Actor{}, fmt.Errorf("revalidate config lease before reading next template: %w", err)
 	}
 	next, err := c.GetActorTemplate(ctx, space, nextTemplate)
 	if err != nil {
@@ -113,6 +139,9 @@ func (c *Client) UpdateActorConfigImage(ctx context.Context, space, name, uid, n
 	request := proto.CloneOf(current)
 	request.Status = nil
 	request.ActorTemplate = &pb.ObjectRef{Atespace: space, Name: nextTemplate}
+	if err := checkLease(ctx); err != nil {
+		return Actor{}, fmt.Errorf("revalidate config lease before updating actor: %w", err)
+	}
 	updated, err := c.rpc.UpdateActor(ctx, &pb.UpdateActorRequest{Actor: request})
 	if err != nil {
 		return Actor{}, mapActorGuardError(err)

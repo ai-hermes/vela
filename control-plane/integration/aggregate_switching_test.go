@@ -8,9 +8,56 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+func TestAggregateResumeLeaseRejectsStaleEpochAndExpiry(t *testing.T) {
+	ctx, store, conn := setupNotifyTest(t)
+	agentID, err := store.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tenant, aggregate, name, owner = "integration", "mem-resume-lease", "resume-lease", "old-owner"
+	insertDedicatedBinding(t, ctx, conn, agentID, name, "resume-uid", "suspended")
+	claim, err := store.ClaimAggregateBinding(ctx, tenant, agentID, aggregate, name, owner, time.Minute, 0)
+	if err != nil || claim.Outcome != domain.AggregateClaimResume {
+		t.Fatalf("resume claim = %+v, %v", claim, err)
+	}
+	check := func(epoch int64) error {
+		return store.CheckAggregateResumeLease(ctx, tenant, agentID, aggregate, owner, claim.BindingID, epoch)
+	}
+	if err := check(claim.FenceEpoch); err != nil {
+		t.Fatalf("live claim rejected: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = config_fence_epoch + 1
+		WHERE agent_id = $1 AND aggregate_id = $2`, agentID, aggregate); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("stale epoch lease check = %v", err)
+	}
+	if err := store.FailAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch + 1); err != nil {
+		t.Fatalf("stale failure write cleared the live lease: %v", err)
+	}
+	if err := store.CommitAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch); err == nil {
+		t.Fatal("resume committed with a stale epoch")
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
+		WHERE agent_id = $1 AND aggregate_id = $2`, agentID, aggregate); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch + 1); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("expired lease check = %v", err)
+	}
+	if err := store.CommitAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch+1); err == nil {
+		t.Fatal("resume committed with an expired lease")
+	}
+}
 
 func TestAggregateConfigSwitchingStateConstraints(t *testing.T) {
 	ctx, store, conn := setupNotifyTest(t)
