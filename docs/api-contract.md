@@ -539,6 +539,14 @@ request is live.
   applies; a live cursor from before that transition returns `400`. The
   control plane never calls `ResumeAggregate` on this endpoint. A request whose
   harvest is pending follows these same aggregate-state rules.
+- During a dedicated configuration switch, an awake pinned Actor can serve
+  live history while the drain allows new claims. The switch closes that
+  gate, waits for in-flight operations, and captures tool history before
+  calling `prepare-sleep`. A `200` in the same fence epoch publishes the
+  captured suspend snapshot. A failed or busy attempt discards its capture.
+  Until a current snapshot is available after the gate closes, a fresh
+  read returns `503`. A live cursor returns `400` when the active source
+  has switched to the snapshot.
 - If the live Actor is unavailable, not ready, does not implement tool history,
   or reports it no longer knows the submission (lost/rebuilt/retired), the
   response is `503 {"error":"tool history is unavailable"}` — never `500`.
