@@ -9,7 +9,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var ErrPricingConflict = errors.New("current pricing version changed")
+var (
+	ErrPricingConflict     = errors.New("current pricing version changed")
+	ErrInvalidPricingTable = errors.New("invalid pricing table")
+)
 
 type PricingVersion struct {
 	Version   string
@@ -41,7 +44,7 @@ func scanPricingVersion(row pgx.Row) (PricingVersion, error) {
 func (s *Store) PublishPricing(ctx context.Context, table []byte, expectedCurrent, actor string) (PricingVersion, error) {
 	canonical, digest, err := domain.ParsePricingTable(table)
 	if err != nil {
-		return PricingVersion{}, err
+		return PricingVersion{}, fmt.Errorf("%w: %w", ErrInvalidPricingTable, err)
 	}
 
 	var published PricingVersion

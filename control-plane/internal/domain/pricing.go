@@ -20,7 +20,7 @@ var ErrPricingTableTooLarge = errors.New("canonical pricing table exceeds 64 KiB
 func ParsePricingTable(raw []byte) (canonical []byte, digest string, err error) {
 	canonical, err = canonicalJSON(jcsParser{data: raw}, validatePricingTable)
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid pricing table: %w", err)
+		return nil, "", err
 	}
 	if len(canonical) > 64*1024 {
 		return nil, "", ErrPricingTableTooLarge
