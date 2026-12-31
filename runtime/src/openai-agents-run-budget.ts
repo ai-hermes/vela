@@ -85,11 +85,13 @@ export class OpenAIAgentsRunBudget {
    * bounds and a stable ID for this dispatch attempt. Supply no bounds if the
    * route cannot bound its input or enforce maxTokens for all billed output.
    * Only delegate an allowed request, after its reservation has been saved.
+   * Emit the missing-price warning when the allowed result signals it.
    */
   prepare(request: ModelRequest, turn: ModelBudgetRequest): Promise<Prepared> {
     return this.update((state, budget): Prepared => {
       if (state.terminal) return state.terminal;
-      if (!budget.pending && budget.limits.maxCostNanoUsd !== undefined
+      const { maxTokens, maxCostNanoUsd } = budget.limits;
+      if (!budget.pending && maxTokens === undefined && maxCostNanoUsd !== undefined
         && !state.pricedRoutes.includes(routeKey(turn.provider, turn.model))) {
         state.terminal = { status: "failed", reason: "pricing_unavailable" };
         return state.terminal;

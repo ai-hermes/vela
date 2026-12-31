@@ -97,25 +97,41 @@ test("clips a copy of every SDK request to the verified route, request, token an
   assert.equal(routeLimited.request.modelSettings.maxTokens, 50);
 });
 
-test("missing prices block cost-limited dispatch before upstream, even with a token limit", async () => {
-  for (const config of [{ maxCostNanoUsd: 40 }, { maxCostNanoUsd: 40, maxTokens: 50 }]) {
+test("missing prices fall back to tokens even when a cost limit is configured", async () => {
+  for (const config of [{ maxTokens: 26, maxCostNanoUsd: 18 }, { maxTokens: 26 }]) {
     const { gate, restore } = await fixture(config);
-    const unpriced = { ...turn("a"), model: "missing" };
-    const calls: ModelRequest[] = [];
-    const prepared = await gate.prepare(request, unpriced);
-    if (prepared.status === "allowed") calls.push(prepared.request);
-    const failure = { status: "failed", reason: "pricing_unavailable" };
-    assert.deepEqual(prepared, failure);
-    assert.equal(calls.length, 0);
+    assert.equal((await gate.prepare(request, turn("priced"))).status, "allowed");
+    await gate.settle("priced", usage);
+    assert.deepEqual(gate.view.charged, { tokens: 7n, knownCostNanoUsd: 9n, costCoverageIncomplete: false });
+
+    const unpriced = (callId: string) => ({ ...turn(callId), model: "missing" });
+    const prepared = await gate.prepare(request, unpriced("unpriced"));
+    assert.equal(prepared.status, "allowed");
+    assert.equal(prepared.request.modelSettings.maxTokens, 11);
+    assert.equal(prepared.missingPriceWarning, true);
+    assert.equal(gate.view.charged.costCoverageIncomplete, true);
+    assert.deepEqual(await gate.settle("unpriced", usage), { status: "settled" });
+
     const restored = await restore();
-    assert.deepEqual(restored.view.terminal, failure);
-    assert.deepEqual(await restored.prepare(request, turn("b")), failure);
+    assert.deepEqual(restored.view.charged, { tokens: 14n, knownCostNanoUsd: 9n, costCoverageIncomplete: true });
+    const next = await restored.prepare(request, unpriced("next"));
+    assert.equal(next.status, "allowed");
+    assert.equal(next.request.modelSettings.maxTokens, 4);
+    assert.equal(next.missingPriceWarning, false);
   }
-  const { gate } = await fixture({ maxTokens: 15 });
-  const result = await gate.prepare(request, { ...turn("a"), model: "missing" });
-  assert.equal(result.status, "allowed");
-  assert.equal(result.missingPriceWarning, true);
-  assert.equal(gate.view.charged.costCoverageIncomplete, true);
+});
+
+test("missing prices block a cost-only run before any upstream request", async (t) => {
+  const { gate, restore } = await fixture({ maxCostNanoUsd: 40 });
+  const upstream = t.mock.fn((_request: ModelRequest) => {});
+  const prepared = await gate.prepare(request, { ...turn("a"), model: "missing" });
+  if (prepared.status === "allowed") upstream(prepared.request);
+  const failure = { status: "failed", reason: "pricing_unavailable" };
+  assert.deepEqual(prepared, failure);
+  assert.equal(upstream.mock.callCount(), 0);
+  const restored = await restore();
+  assert.deepEqual(restored.view.terminal, failure);
+  assert.deepEqual(await restored.prepare(request, turn("b")), failure);
 });
 
 test("admission pins the budget and pricing against changes to their source objects", async () => {
