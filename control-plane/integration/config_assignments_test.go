@@ -67,6 +67,9 @@ func TestActorConfigAssignmentLeaseAndTransitions(t *testing.T) {
 	}
 	composite := "bundle-a-b"
 	mounted := store.AssignmentUpdate{MountedDigests: []string{"b", "a", "b"}, CompositeDigest: &composite}
+	assertWritten(false, func() (bool, error) {
+		return transition(store.AssignmentApplying, store.AssignmentReady, mounted)
+	})
 	if ok, err := transition(store.AssignmentPending, store.AssignmentReady, mounted); ok || !errors.Is(err, store.ErrAssignmentTransition) {
 		t.Fatalf("pending to ready = %t, %v", ok, err)
 	}
