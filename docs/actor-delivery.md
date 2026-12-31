@@ -55,7 +55,8 @@ tenant API admission -> pin active revision (revisionId, digest) on agent_reques
   -> runtime: requestId dedup -> verify digest only -> execute
 ```
 
-挂载布局如下。`VELA_CONFIG_DIR` 是 P0b 定义的 additive 契约，默认 `/run/vela/config`。
+挂载布局见 [v2 §7.3.1](runtime-protocol-v2.md#731-actor-配置挂载176)。`VELA_CONFIG_DIR`
+默认 `/run/vela/config`。
 
 ```text
 ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
@@ -93,7 +94,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - **verify 规则（H2 已批准，见 Q1）**。runtime 只接受“digest 格式合法、`revisions/sha256-<64hex>` 已挂载、
   且该目录 `config.json` 的精确字节 SHA-256 等于 digest”的新 admission。它不比较 `revisionId`。
   目录缺失、不可读、文件损坏或哈希不一致时返回 `409 {"error":"config mismatch"}`，不把 `/readyz`
-  置为失败，避免唤醒时 crash-loop。malformed digest 建议返回 400，见 Q8。
+  置为失败，避免唤醒时 crash-loop。格式错误的 digest 在配置文件访问前返回
+  `400 {"error":"invalid config"}`，见 Q8。
 - **新 admission 的配置快照**。verify 通过后，adapter 从同一份已校验的 `config.json` 读取该 run 的
   配置，并把 `config` 引用随 submission 持久化。重启和重放使用首次 admission 的引用，不读取当前
   active。
@@ -165,9 +167,9 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - **skills 许可**。只重新分发许可允许的 skill。不允许再分发时激活失败，不把内容打进 bundle。
 - **skills registry 凭据**。内部 registry 由平台运维，repository/path 按租户隔离。写凭据只给控制面，
   拉取凭据只给 Substrate worker。节点缓存隔离和 worker 可达性列在 Q5。
-- **体积上限**。除现有 config 与 skill 上限外，binding 级 mount 集合必须有上限。建议每 revision
-  解包后 ≤65 MiB（64 MiB skills 加 1 MiB config/manifest/元数据），每 binding 最多 8 个 revision
-  且 composite 解包总量 ≤512 MiB。达限语义见 Q9 与 §3.5。
+- **体积上限（Q9）**。除现有 config 与 skill 上限外，每 revision 解包后 ≤65 MiB（64 MiB skills
+  加 1 MiB config/manifest/元数据），每 binding 最多 8 个 revision，且 composite 解包总量
+  ≤512 MiB，含已挂载的平台价格层。达限语义见 §3.5。
 - 一个 ActorTemplate 只新增一个 config volume/mount，避免触及 32 个 volume/mount 上限
   （`control-plane/internal/ateapi/ateapipb/ateapi.proto:1595-1599`、`:1794-1799`）。
   首次配置挂载随 Actor 创建，后续切换复用同一个 volume/mount，见 §3.4。
@@ -213,7 +215,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   新 run 使用该引用指向的已物化配置，幂等重放沿用首次结果。wire 保持原有形状。控制面从同步和后台
   input receipt 记录的 `createdSubmissionId` 跟踪在途引用，见 `control-plane/internal/api/input.go:243-265`
   和 `control-plane/internal/worker/waits.go:698-715`。父 submission 进入终态也要保留子引用。
-  会话链可持续保留旧 digest。多个长链可能占满 binding 的 8 个 revision，达限策略留给 P0b/Q9 决定。
+  会话链可持续保留旧 digest。多个长链可能占满 binding 的 revision 容量，达限策略见 Q9。
 - **全量 dispatch fence**。只检查请求 digest ∈ `mounted_digests` 不足以阻止切换窗口。所有 verify
   binding 都需要一个持久化 switch fence 与 lease。切换 worker 在调用 `prepare-sleep` 前，先在同一
   DB 事务中取得租约、进入 `config_switching`/`switching` 状态并递增 `config_fence_epoch`。该 fence
@@ -372,12 +374,13 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
   的 `v1.2.0-imgvol.1` 镜像。上游合入后，仅放行确认包含该能力的发布版本。v1.1.0 和未知版本
   关闭该能力。P1–P3 可基于 fork 开工。见 [Q2 平台实测](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225647767)。
 
-**运行时状态位置（R6-1，方案 A）**。P0b 在控制面部署或 profile 中按实际 runtime 声明
-`runtimeStateLocation` 为 `snapshot` 或 `external`，缺省为 `snapshot`，以 binding 的部署配置为准。
+**运行时状态位置（R6-1，方案 A）**。控制面部署或 profile 按实际 runtime 声明 `runtimeStateLocation`
+为 `snapshot` 或 `external`，缺省为 `snapshot`，以 binding 的部署配置为准。
 OpenAI Agents 的文件状态放在 Actor 快照内，使用 `snapshot`。pi-durable 的实际 profile 声明
 `external`，持久状态在外部 PostgreSQL，若恢复时仍连接同一存储，Revert 只回滚工作区。
 声明是控制面配置，不新增 runtime wire 字段或 capability。
-见 `docs/dedicated-actors.md:70-77`、`docs/runtime-recovery-semantics.md:10-22`。
+见[部署契约](../control-plane/deploy/kubernetes/README.md#runtime-state-location-and-revert-176)、
+`docs/dedicated-actors.md:70-77`、`docs/runtime-recovery-semantics.md:10-22`。
 
 - `external`：租户只收到“工作区已回滚”的通知。wait、子 submission 和原请求仍在已验证的 binding
   上通过 GET 核对。全程不发 POST，不套用下文的消息丢失、重开 wait 或补偿 cancel；独立的 GET
@@ -530,10 +533,12 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   内容一致则重挂载，不一致则重建，不得归档 revision 或降级为 `echo`。
 - 配置镜像缺失/损坏时，`verify` runtime 按 v2 冻结错误返回 409 并记录原因。控制面限制重试次数，
   不把 `/readyz` 作为配置完整性探针。
-- **cap 达限语义**。建议不因单个 binding 容量不足拒绝 Agent 级 activation，而是把该 binding 标为
-  `blocked`/`capacity`，保留旧 mounted 集合，不执行不完整的 switch。新 digest 请求保持 queued，并按
-  Q12 有界失败。Operator 可取消旧请求、调整上限或等待其终态。备选是 activation 直接返回 409/503，
-  见 Q9。
+- **cap 达限语义（Q9）**。单个 binding 容量不足时，Agent 级 activation 仍可成功。必须将该
+  binding 标为 `blocked`/`capacity`，保留旧 mounted 集合并延期切换。新 digest 请求保持
+  `queued`，按 Q12 有界等待。到期且确认未受理时以 `config_revision_unavailable` 结算。
+  §6 会话链长期 pin 旧 digest 并触顶时沿用同一策略。必须保留所有未确认终态的引用，旧工作
+  正常终态或经现有 cancel 流程结算后再重试切换。首版不开放运营覆盖。Revision 个数只计
+  `revisions/`。
 - **deadline 与 retention**。`budget_deadline_at` 不能直接触发 digest 回收。请求或 runtime 创建的
   submission 仍为非终态时，其 digest 必须保留。当前自动到期取消只覆盖
   `origin='subagent'`（`control-plane/queries/subagents.sql:103-126`），其他请求需要显式 cancel 或
@@ -568,9 +573,9 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   Substrate 版本门控时启用。无 active revision 时不 pin、不发送 `config`、不构建空 bundle。
   dedicated egress 与 recover 的生命周期 fence 适用于所有 dedicated binding，独立于
   `configRevision`，包括缺失、`false` 与 `echo`。
-- P0b 的 custom-runtime 契约必须写明 `VELA_CONFIG_DIR`（默认 `/run/vela/config`）、manifest schema、
-  多 revision 目录、digest 格式与路径映射、仅比较 digest、缺失/损坏返回 409、`/readyz` 不因配置
-  缺失失败。
+- `VELA_CONFIG_DIR`（默认 `/run/vela/config`）、manifest schema、多 revision 目录、digest
+  格式与路径映射、校验失败返回 409 及 `/readyz` 行为见
+  [custom runtime 契约](custom-runtimes.md#actor-side-configuration-revisions)。
 - `VELA_CONFIG_DIR` 让黑盒 TCK 能注入匹配和不匹配的配置夹具，不需要在镜像里硬编码挂载路径。
 - **P9 可先于 P10**。旧 runtime 忽略未知顶层字段（`runtime/src/server.ts:397-414`、
   `sdk/python/vela_runtime_sdk/protocol.py:609`）。因此 #184 可先合入 P9（控制面发送身份），再由
@@ -589,15 +594,20 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 | Issue | 字段 | 通道与频率 | 推荐 |
 | --- | --- | --- | --- |
 | #185 工具策略 | `toolConfig` ≤16 KiB、`approvalConfig` ≤8 KiB | 随 revision 进入 bundle，低频 | admission 时冻结。`VELA_APPROVAL_TOOLS` 只做并集收紧。实测后声明 `toolPolicy` |
-| #186 单次 run 预算 | `modelParams` ≤16 KiB | 基线随 bundle。每请求下调高频且小 | 基线放 bundle。每请求上限另设 additive 字段。[D5 平台/共享版本化价格层](run-budget.md#323-物化通道) |
+| #186 单次 run 预算 | [`config.runBudget`](run-budget.md#21-revision-与单次覆盖d1d2) | 基线随 revision 进入 bundle。每请求可下调上限 | 控制面按覆盖值计算派发额度。[D5 平台/共享版本化价格层](run-budget.md#323-物化通道) |
 | #188 模型路由 | `modelParams` 中的模型别名 | 别名随 revision。租户路由表高频 | 别名放 bundle，由 AgentGateway/控制面解析为具体 provider/model。具体路由不随 submission 下发 |
 
 - #185 的字段已在 revision schema 中（`docs/agent-config-revisions.md:70-91`、
   `control-plane/internal/domain/config.go:22-36`），随 `config.digest` 固定，回滚 revision 即回滚策略。
-- #186 的 revision 基线 `runBudget` 放 `modelParams`。每请求下调上限是小字段但高频，必须另设
-  additive 字段并单独评审，不能随每次请求重建 bundle。子 Agent 用量计入父 run。单价表跨 Agent 共享，
-  变化频繁，不应塞进每个 revision layer，放平台/共享版本化层。
-  [预算基线字段 §2.1](run-budget.md#21-revision-与单次覆盖d1d2) · [单价快照 §3.2](run-budget.md#32-单价快照与缺价d5)
+- #186 将预算基线放在 revision `config` 顶层的 `config.runBudget`。单次请求的覆盖值只下调上限，
+  控制面据此计算派发额度，沿用已物化的 revision。子 Agent 用量计入父 run。
+  [预算基线与单次覆盖 §2.1](run-budget.md#21-revision-与单次覆盖d1d2)
+- D5 单价表只走方案 B，作为独立价格层挂载到 #176 bundle 的 `pricing/`，并计入 composite 容量。
+  #176 挂载与换卷上线前，预算派发沿用 `budget_unsupported`。已 opt-in 的 shared binding 常驻
+  最近 3 个已发布的价格版本。后代请求固定了更旧的版本时，才为该请求单独换卷，并记录仅因价格换卷
+  的指标。物化从请求创建起最多等待 10 分钟，超时且确认未受理时结算为
+  `failed` / `actor_failed` / `budget_unsupported`。实现与验收归 D5 卡 9–12。
+  [D5 维护者决定](https://github.com/ai-hermes/vela/issues/186#issuecomment-8242741313)
 - #188 的租户白名单与路由表留在控制面/AgentGateway。控制面在 admission 检查别名是否被租户允许。
   runtime 只读取中性别名，具体 provider/model 不经 submission 或 config wire 传输。这样不触发 v2
   §7.3 冲突，也避免高频路由变化导致 bundle 冷启动。剩余路由所有权、fallback 和观测决策见 Q14。
@@ -606,7 +616,7 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 
 先独立交付 #184，再交付 #176。P0a 合入后才做 P9/P10。P0b 是 P1–P8 的规格前置，Q2 是
 P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fork 镜像开工；P3 交付时
-默认关闭不支持版本的卷引用替换，P4 复用同一门控。P0a/P0b 是未来规格 PR。
+默认关闭不支持版本的卷引用替换，P4 复用同一门控。
 
 | 顺序 | PR | 内容 | 重点验证 |
 | --- | --- | --- | --- |
@@ -614,7 +624,7 @@ P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fo
 | 2 | P9（#184 control plane） | 从 pinned binding 派生身份并发送，断言与请求一致。旧 runtime 忽略未知字段 | shared/dedicated、重复请求、`/input` 不覆盖 |
 | 3 | P10a/b/c（#184 runtime） | Pi、OpenAI Agents、Python SDK/LangGraph 分别持久化身份并用于工具键，按 adapter 拆 ≤500 行 | 重启/重放稳定、旧记录 env/none、两 dedicated Agent 共用模板 |
 | 4 | P10d（#184 收尾） | `submissionIdentity` 能力翻转、TCK、文档与部署说明 | 能力实测、兼容降级 |
-| 5 | P0b（#176 spec） | `VELA_CONFIG_DIR`、manifest、多 revision 目录、digest 格式/路径、已批准 H2、§6 子 submission 的 config 继承、custom-runtime 契约。定义控制面部署/profile 的 `runtimeStateLocation`、两类 Revert 补偿边界；会话链触及 revision 上限的策略留待 Q9 决定。 | 保留 §4.2/§6 的收据语义、§4.7 的正常 wake 及 §7.3 生效边界、去重和 409 |
+| 5 | P0b（#176 spec，规格已交付） | [v2 §7.3 增补](runtime-protocol-v2.md#731-actor-配置挂载176)、custom-runtime 与部署契约。覆盖 `VELA_CONFIG_DIR`、manifest、多 revision、digest/H2、§6 继承、`runtimeStateLocation` 与两类 Revert。为 #209 平台价格层预留 `pricing/`。Q8/Q9 已决定。 | 保留 §4.2/§6 的收据语义、§4.7 的正常 wake 及 §7.3 生效边界、去重和 409 |
 | 6 | P1（前置接线） | `agent_requests` pin revision/digest。Dispatcher/Actor client 发送 `config`。先覆盖 echo | 新/旧请求边界、重复 `requestId` |
 | 7 | P2a | revision OCI layer builder、tenant-qualified content key/layer envelope、manifest、体积与 cap 校验 | 字节/digest、路径校验、租户隔离、无凭据 |
 | 8 | P2b | registry push、租户 path、同步 activation 超时/失败、不可变 layer 保存 | 4xx/503、原 active 保留、重试 |
@@ -632,11 +642,34 @@ P1–P3 的平台前置。Q2 的路线已决定，可基于 `v1.2.0-imgvol.1` fo
 表中斜杠分隔的编号表示独立 PR。每个实现 PR 控制在 ≤500 changed lines。P3c1/P3c2 共同满足
 active dedicated switch 的集成验收。超过行数时继续拆分，并保留对应的集成验收。
 
+#### 规格条款 → 实现卡
+
+P0b 按 [§5 决策表](#5-决策表)引用 Q1（H2）、Q2（平台门槛）、Q12（配置等待）、Q15（交付顺序）
+和 Q16（紧急抢占）。下表列出各条款的实现及验收归属。
+
+| 规格条款 | 实现卡 | 验收 |
+| --- | --- | --- |
+| §7.3.2 准入时固定 `config`，重发沿用原引用。缺能力或无 active 时省略引用 | P1 | 激活前后首次 pin、重复请求、无配置、echo 接线 |
+| §7.3.1 revision 层、JCS 原始字节、manifest、skill 路径、租户隔离及 Q9 容量上限 | P2a | 复算两个向量，校验 skill 路径、layer 隔离和体积界限，检查无凭据 |
+| §7.3.1 不可变 layer、registry 与 activation | P2b | 推送失败保留原 active，可重试 |
+| §7.3.1 只读根目录与首次挂载，Q2 换卷门控、同步快照及 guarded Revert 封装 | P3a | 运行时 mount/env 一致，同 UID 换卷，门控策略与 guard |
+| §7.3.3 非终态子引用与待核对 receipt 保留，计算多 revision 集合 | P3b1 | 父已终态仍保留子引用，未确认终态也保留 |
+| 派生 template 漂移收敛与 lazy shrink | P3b2、P4c | 收缩不单独触发冷启动 |
+| Q16、binding 级 fence 与投递 claim，结果未知按原 pin 与原 key 收敛 | P3c1、P4a | fence 延后不扣 attempts、同 key 单次受理、紧急抢占后旧 epoch 停止写入 |
+| §7.3.2 dedicated 切换、旧挂载的正常 wake、`runtimeStateLocation` 与两类 Revert 补偿 | P3c2 | 同 UID、旧 run 保留原配置，外部状态仅通知，快照状态 GET 核对后补偿，原收据稳定 |
+| §3.4 租户回滚通知 `rollbackNotices[]` | P3c2 补充 `docs/api-contract.md` 的 Request JSON 和 SSE | 请求详情和 `request` SSE 帧可选返回通知，终态后追加的通知可从详情读取 |
+| Shared opt-in 的挂载前置、binding 级 fence、切换和失败恢复 | P4a、P4b | 未 opt-in 沿用 echo，允许 interrupted，恢复时保留旧层 |
+| §7.3.2 typed `409`，Q9 达限策略、Q12 超时及对租户的失败映射 | P4c | 保留旧集合，配置等待与预算失败可区分，收敛结果未知的投递 |
+| §7.3.2/§7.3.3 adapter 去重、digest 路径、精确字节、Q8 格式校验、恢复与子继承 | P5（Pi）、P6（OpenAI Agents）、P7（Python/LangGraph） | 查重先于读盘，`echo`/`verify`、`400`/`409`、重启、唤醒、§6 首次受理及重放 |
+| §7.3.2 `verify` 能力实测后声明、能力矩阵及自定义 runtime 的 TCK 夹具 | P8 | 匹配与不匹配、dedup、恢复、readiness 及兼容退化 |
+| §7.3.1 `pricing/` 预留 | D5 卡 9–12，复用 P2a、P3a、P3c1/P3c2、P4a/P4b 的 bundle 与切换契约 | 独立价格层、旧版本挂载、精确引用派发 |
+
 验收用例如下。
 
-- 新 admission digest 一致返回 202 并回显 `config`。不一致返回精确
-  `409 {"error":"config mismatch"}`。同一 canonical 字节的不同 revision 不报错。malformed digest 的
-  状态码按 Q8 拍板后覆盖。缺失/损坏/不可读配置目录返回 409 且 `/readyz` 保持健康。
+- 新 `verify` admission 的 digest 一致时返回 202 并回显 `config`。格式错误时在读盘前返回
+  `400 {"error":"invalid config"}`。格式合法但哈希不一致、目录或文件缺失、损坏或不可读时，
+  返回 `409 {"error":"config mismatch"}`，`/readyz` 保持健康。同一 canonical 字节的不同
+  revision 不报错。`echo` 接受并回显任意非空 digest 字符串。
 - 重复 `requestId` 在配置切换后返回原 submission，不比较、不覆盖、不返回 409。Pi 的
   dedup → verify → insert 顺序可测，重复命中时不得先读 mount。
 - **interrupted → activate 新 revision → suspend/wake**。旧 run 恢复旧 digest，新 run 使用新 digest。
@@ -670,8 +703,9 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
   P0b 记录该责任边界及已批准的解释。
 - **Substrate 版本与模板限制**。v1.1.0 无法原地切换，Q2 已选定上游路线。fork 只支持替换既有卷的
   引用，首次挂载和 base 漂移的限制见 §3.4。上游合入前用已实测 fork 镜像进行实现与验证。
-- **#184/#176 都需要 additive 规格 PR**。本 PR 不改 `docs/runtime-protocol-v2.md` 冻结条款，也不
-  修改 `docs/custom-runtimes.md`。P0a/P0b 是后续独立规格 PR。
+- **Additive 规格**。#184 由 P0a 交付。#176 由 P0b 交付，见
+  [v2 §7.3 增补](runtime-protocol-v2.md#731-actor-配置挂载176)、
+  [custom runtime 契约](custom-runtimes.md#actor-side-configuration-revisions)及部署契约。
 - **#188 的冲突按别名方案收敛**。具体 provider/model 随 submission 下发与 v2 §7.3 冲突，推荐保留
   别名并在 AgentGateway/控制面解析，剩余决策等待 Q14。
 - **shared Actor 当前无状态机/lease**。必须 opt-in 并新增 fence/lease。未 opt-in 时保持 echo。
@@ -692,8 +726,8 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
 | Q5 | 内部 registry | 待确认 | 是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？ |
 | Q6 | #184 身份规则 | 已决定 | 只从 pinned binding 派生。新 admission 仅提供一个字段时返回 400，不与 env 拼接。完整请求身份优先，与完整环境变量身份不同时告警一次。P10 后保留 env/none 兼容回退，弃用时点另议。 |
 | Q7 | `submissionIdentity` 能力 | 已决定 | 控制面无法判断是否使用工具幂等键，因此所有缺能力的 dedicated Actor 都告警，每个 Actor client 实例最多一次。准入保持兼容并沿用 env/none。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
-| Q8 | malformed digest 状态码 | 待确认 | 建议 `verify` 对不匹配 `^sha256:[0-9a-f]{64}$` 的 digest 在任何文件访问前返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 是否继续容忍旧的任意非空字符串以保持兼容？ |
-| Q9 | cap 默认值与达限语义 | 待确认 | 是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，以及 binding 达限延期切换、Agent activation 仍可成功、新请求有界等待？是否允许运营覆盖上限？§6 会话链长期 pin 旧 digest 并触顶时的处理由 P0b 拍板。 |
+| Q8 | malformed digest 状态码 | 已决定 | `verify` 在配置文件访问前校验 `^sha256:[0-9a-f]{64}$`，格式错误返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 继续接受任意非空 digest 字符串。 |
+| Q9 | cap 上限与达限语义 | 已决定 | 每 revision 解包 ≤65 MiB，每 binding ≤8 个 revision 且 composite 解包 ≤512 MiB，含已挂载的平台价格层。binding 达限时保留旧 mounted 集合并延期切换，Agent activation 仍可成功，新 digest 请求按 Q12 有界等待，到期且确认未受理时以 `config_revision_unavailable` 结算。§6 会话链长期 pin 旧 digest 并触顶时同样处理，保留未确认终态的引用。首版不开放运营覆盖。 |
 | Q10 | deadline 与 retention | 待确认 | 是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？ |
 | Q11 | 同步 activation 与失败码 | 待确认 | 是否确认 activation 同步构建并推送 revision layer、设可配置超时（建议沿用现有 5 分钟预算）、layer ready 后才 active？无效/许可失败用 4xx，registry 网络/超时用 `503 {"error":"config bundle materialization failed"}`？每个 binding 的实际 switch 由 reconciler 异步收敛。 |
 | Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，reason 为 `config_revision_unavailable`，lastError 为 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
