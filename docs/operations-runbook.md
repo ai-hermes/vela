@@ -676,15 +676,18 @@ control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
 
 脚本行为：
 
-1. 在 postgres pod 内创建临时库
-   `vela_restore_drill_<UTC 时间戳>`（owner `vela`）；
-2. 目标集群预先创建归档中使用的迁移和运行角色。脚本根据归档中的 `vela`
-   schema 所有者设置 `pg_restore --no-owner --role=...`，保留对象授权和撤权；
+1. 在目标集群预先创建归档使用的迁移和运行角色。脚本在创建临时库之前检查
+   `vela` schema 所有者以及对象授权、默认授权和行级策略引用的角色。缺少角色时
+   列出名称并退出；
+2. 在 postgres pod 内创建临时库 `vela_restore_drill_<UTC 时间戳>`（owner `vela`）。
+   脚本以归档中的 `vela` schema 所有者执行 `pg_restore --no-owner --role=...`，
+   保留对象授权和撤权；
 3. 执行 sanity 查询并打印：
    - `SELECT COALESCE(max(version),0) FROM vela.schema_migrations;`
      （应与归档的 schema 版本一致）；
    - 对已拆分数据库角色的归档，校验 `vela_control_runtime` 有 `vela` schema
-     的 `USAGE` 权限；
+     的 `USAGE` 权限，并要求目标集群已创建 `vela_control_app` 登录角色。脚本在
+     临时库上给该登录角色显式授予数据库级 `CONNECT`；
    - `vela.agents`、`vela.agent_requests` 计数；
    - 可选 `vela.tenants`、`vela.aggregate_bindings`、`vela.console_sessions`
      计数（旧 schema 不存在时显示 `n/a`）；
@@ -727,6 +730,9 @@ kubectl --context kind-substrate -n vela-control-plane exec -c postgres pod/post
 
 - 若控制面 Deployment 仍有 replicas 或仍有 Running 的 control-plane pod，脚本
   拒绝执行（退出 2）；确实确认无写入时可显式 `--allow-running`（不推荐）。
+- 创建 staging 库前执行与演练相同的角色预检。若 `vela_control_app` 已配置，
+  在切换前显式授予 `CONNECT`，授权随 staging 库重命名生效。归档不包含数据库级
+  ACL，部署如限制了 `PUBLIC` 的访问，请在恢复后、重启应用前重应用该限制。
 - 不直接在线上库上恢复：先创建 staging 库
   `vela_restore_live_<时间戳>` 恢复并做 sanity 检查；通过后终止旧库连接，
   将旧 `vela` 重命名为 `vela_pre_restore_<时间戳>` 作为回滚备份，再把 staging
