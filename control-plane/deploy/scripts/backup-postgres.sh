@@ -106,7 +106,7 @@ FILE="${BACKUP_DIR%/}/vela-${TS}.dump"
 
 if (( DRY_RUN == 1 )); then
   echo "[dry-run] would back up database ${PG_DB} (user ${PG_USER}) from pod label app=${DEPLOY} in ${NAMESPACE} (context ${CONTEXT})"
-  echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} exec -i <pod> -c ${CONTAINER} -- pg_dump -U ${PG_USER} -d ${PG_DB} -Fc -Z 6 --no-owner --no-privileges > ${FILE}"
+  echo "[dry-run] would run: kubectl --context ${CONTEXT} -n ${NAMESPACE} exec -i <pod> -c ${CONTAINER} -- pg_dump -U ${PG_USER} -d ${PG_DB} -Fc -Z 6 --no-owner > ${FILE}"
   echo "[dry-run] would verify with pg_restore --list, chmod 600, prune to the newest ${KEEP} backup(s) in ${BACKUP_DIR}"
   exit 0
 fi
@@ -132,7 +132,7 @@ trap cleanup EXIT
 
 # Binary-safe: custom format goes from pod stdout straight to the host file.
 if ! kubectl --context "$CONTEXT" -n "$NAMESPACE" exec -i "$POD" -c "$CONTAINER" -- \
-    pg_dump -U "$PG_USER" -d "$PG_DB" -Fc -Z 6 --no-owner --no-privileges > "$TMP"; then
+    pg_dump -U "$PG_USER" -d "$PG_DB" -Fc -Z 6 --no-owner > "$TMP"; then
   die "pg_dump failed (partial file removed)"
 fi
 

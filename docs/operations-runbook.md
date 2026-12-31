@@ -646,7 +646,7 @@ control-plane/deploy/scripts/backup-postgres.sh
 脚本行为与验证点：
 
 - 在 `app=postgres` 的 Running pod（容器 `postgres`）内执行
-  `pg_dump -U vela -d vela -Fc -Z 6 --no-owner --no-privileges`，stdout 直接
+  `pg_dump -U vela -d vela -Fc -Z 6 --no-owner`，保留授权和撤权。stdout 直接
   重定向到宿主机文件（二进制安全）；先写临时文件，成功后才改名为
   `vela-<UTC timestamp>.dump`。
 - 校验文件非空，并在 pod 内用 `pg_restore --list` 验证归档可读；失败会清理
@@ -678,11 +678,13 @@ control-plane/deploy/scripts/restore-postgres.sh --drill "$DUMP"
 
 1. 在 postgres pod 内创建临时库
    `vela_restore_drill_<UTC 时间戳>`（owner `vela`）；
-2. 将 dump 通过 `kubectl exec -i ... pg_restore --no-owner --no-privileges
-   --exit-on-error` 恢复进临时库；
+2. 目标集群预先创建归档中使用的迁移和运行角色。脚本根据归档中的 `vela`
+   schema 所有者设置 `pg_restore --no-owner --role=...`，保留对象授权和撤权；
 3. 执行 sanity 查询并打印：
    - `SELECT COALESCE(max(version),0) FROM vela.schema_migrations;`
-     （当前应为 **21**）；
+     （应与归档的 schema 版本一致）；
+   - 对已拆分数据库角色的归档，校验 `vela_control_runtime` 有 `vela` schema
+     的 `USAGE` 权限；
    - `vela.agents`、`vela.agent_requests` 计数；
    - 可选 `vela.tenants`、`vela.aggregate_bindings`、`vela.console_sessions`
      计数（旧 schema 不存在时显示 `n/a`）；

@@ -174,16 +174,32 @@ cleanup() {
   exit "$rc"
 }
 
-restore_into() {
-  local pod="$1" db="$2" file="$3"
+pg_restore_pod() {
+  local pod="$1"; shift
   kubectl --context "$CONTEXT" -n "$NAMESPACE" exec -i "$pod" -c "$CONTAINER" -- \
-    pg_restore -U "$PG_USER" -d "$db" --no-owner --no-privileges --exit-on-error < "$file"
+    pg_restore -U "$PG_USER" "$@"
+}
+
+restore_into() {
+  local pod="$1" db="$2" file="$3" role
+  role="$(pg_restore_pod "$pod" --list < "$file" |
+    sed -nE 's/^[0-9]+; [0-9]+ [0-9]+ SCHEMA - vela (.+)$/\1/p')"
+  [[ -n "$role" && "$role" != *$'\n'* ]] || die "cannot identify the vela schema owner in the archive"
+  # With --no-owner, SET ROLE makes the migration owner own the restored objects.
+  if [[ "$role" != "$PG_USER" ]]; then
+    psql_pod "$pod" -d "$db" -c "GRANT CONNECT, CREATE ON DATABASE \"${db}\" TO \"${role//\"/\"\"}\";"
+  fi
+  pg_restore_pod "$pod" -d "$db" --no-owner --role="$role" --exit-on-error < "$file"
 }
 
 sanity_check() {
   local pod="$1" db="$2"
   local version agents requests tenants bindings sessions
   version="$(psql_pod "$pod" -d "$db" -At -c "SELECT COALESCE(max(version),0)::text FROM vela.schema_migrations;")"
+  if (( version >= 41 )); then
+    [[ "$(psql_pod "$pod" -d "$db" -At -c "SELECT has_schema_privilege('vela_control_runtime', 'vela', 'USAGE');")" == t ]] \
+      || die "restored schema lacks USAGE for vela_control_runtime; use an archive containing runtime grants"
+  fi
   agents="$(psql_pod "$pod" -d "$db" -At -c "SELECT count(*)::text FROM vela.agents;")"
   requests="$(psql_pod "$pod" -d "$db" -At -c "SELECT count(*)::text FROM vela.agent_requests;")"
   tenants="$(psql_pod "$pod" -d "$db" -At -c "SELECT count(*)::text FROM vela.tenants;" 2>/dev/null || echo "n/a")"
@@ -319,12 +335,12 @@ fi
 cat <<EOF
 
 Next steps:
+  - If the restored dump has an older schema than the running binary expects, run the migration Job
+    (control-plane/deploy/kubernetes/migrate.yaml) before starting the API/workers.
   - Scale the control-plane deployments back up (previous lab values: api=2, relay=1, dispatcher=2, reconciler=1):
       kubectl --context ${CONTEXT} -n ${NAMESPACE} scale deployment control-plane-api --replicas=2
       kubectl --context ${CONTEXT} -n ${NAMESPACE} scale deployment control-plane-relay --replicas=1
       kubectl --context ${CONTEXT} -n ${NAMESPACE} scale deployment control-plane-dispatcher --replicas=2
       kubectl --context ${CONTEXT} -n ${NAMESPACE} scale deployment control-plane-reconciler --replicas=1
-  - If the restored dump has an older schema than the running binary expects, run the migration Job
-    (control-plane/deploy/kubernetes/migrate.yaml) before starting the API/workers.
   - Verify: kubectl --context ${CONTEXT} -n ${NAMESPACE} rollout status deployment/control-plane-api
 EOF

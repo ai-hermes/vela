@@ -220,6 +220,9 @@ One-time migration (PostgreSQL backup/restore; reversible via dump):
    ```
    `backup-postgres.sh`/`restore-postgres.sh` select the postgres pod by
    `app=postgres`, so they work unchanged with the stable pod name `postgres-0`.
+   Provision the archive's migration and runtime roles in the target cluster
+   first. Restore preserves schema and object grants and revokes. It checks the
+   runtime group's schema access before promoting a backup that has the role split.
 5. Verify data and stable identity:
    ```bash
    kubectl --context kind-substrate -n vela-control-plane get statefulset,pvc,pod
@@ -344,8 +347,9 @@ v41 while skipping the grants. After provisioning the roles, apply
 owner. Check grants on tables and sequences created after 041 and add any
 missing permissions before switching the deployments to the runtime URL.
 
-The migration gives the runtime group default `SELECT` and `INSERT` on new
-tables in `vela` created by the migration login. Grant additional business DML
+The migration sets default privileges without `FOR ROLE`. Only future objects
+created by the login that executes it get those defaults, including
+`SELECT` and `INSERT` on new tables in `vela`. Grant additional business DML
 explicitly in the migration for the table that needs it. For protected tables,
 revoke inherited default grants from the group and grant only the documented
 access. The audit worker writes through the functions and has only restricted
