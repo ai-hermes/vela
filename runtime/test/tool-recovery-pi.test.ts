@@ -15,7 +15,7 @@ import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durabl
 import { withPiToolContext } from "../src/adapters/pi-durable/tool-context.js";
 import { LOCAL_DATABASE } from "../src/config.js";
 import { applyRuntimeMigrations } from "../src/migrate.js";
-import { derivePendingInputs } from "../src/pending.js";
+import { derivePendingInputs, expireNestedPendingInputs, PendingTombstoneDoc, PENDING_META_MEMO } from "../src/pending.js";
 import { createExecutionEnvironments } from "../src/runtime.js";
 import { currentToolContext, deriveToolContext } from "../src/tool-context.js";
 import { createProductionRegistry } from "../src/tools.js";
@@ -43,6 +43,62 @@ function toolApi(taskId: number, callId: string, readSignal = async (): Promise<
 const registration = defineTool({
   name: "test_tool", description: "Recovery fixture", parameters: obj({}),
   async execute() { return {}; },
+});
+
+test("codemode expiry uses the pending owner and settles waits with no submission owner", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const tasks = [
+    { id: 11, state: { status: "sleeping", checkpoint: { phase: "call" } },
+      memos: { [PENDING_META_MEMO]: { owner: 21, callId: "approval", name: "read", arguments: {} } } },
+    { id: 12, state: { status: "sleeping", checkpoint: { phase: "parked", checkpoint: {
+      phase: "parked", kind: "tool_recovery", callIdentity: "tool", callId: "tool", name: "bash", submissionId: 22,
+    } } } },
+    { id: 13, state: { status: "sleeping", checkpoint: { phase: "parked", checkpoint: {
+      phase: "parked", kind: "event", submissionId: null,
+    } } } },
+  ].map((record) => ({ ...record, kind: "pi.tool", conversationId: ROOT_CONVERSATION_ID }));
+  for (const liveOwner of [42, null]) {
+    const live = {
+      nestedTools: tasks.map(({ id }) => ({ taskId: id, parentTaskId: 10 })),
+      ...(liveOwner === null ? {} : { run: { inputs: [liveOwner] } }),
+    };
+    const expected = [[21, "pi_11"], [22, "tr_tool"], ...(liveOwner === null ? [] : [[liveOwner, "pi_13"]])] as [number, string][];
+    const tombstones: Record<string, Record<string, string>> = {};
+    const harness = {
+      inspect: async () => ({ tasks: tasks.map((record) => ({ record })) }),
+      snapshot: async (token: unknown) => token === LiveDoc ? live : undefined,
+    } as unknown as Harness;
+    for (const [owner, target] of expected) {
+      const pending = await derivePendingInputs(harness, owner, ROOT_CONVERSATION_ID, ctx);
+      assert.deepEqual(pending.map((entry) => entry.pending.id), [target]);
+    }
+    const sent: [number, string, string][] = [];
+    const waited: number[] = [];
+    const tracked = { ids: [] as number[] };
+    const tx = {
+      task: async (id: number) => tasks.find((record) => record.id === id),
+      signal: async (id: number, _token: unknown, key: string, value: { payload: { code: string } }) => {
+        sent.push([id, key, value.payload.code]);
+        return "delivered";
+      },
+      doc: async (token: unknown, key: string) => token === PendingTombstoneDoc
+        ? { entries: tombstones[key] ??= {} } : tracked,
+    };
+    const api = {
+      ...toolApi(10, "parent"),
+      snapshot: async (token: unknown) => token === LiveDoc ? live : undefined,
+      commit: async (write: (transaction: typeof tx) => Promise<unknown>) => write(tx),
+      waitForTask: async (id: number) => { waited.push(id); },
+    } as unknown as ToolExecutionApi;
+    await expireNestedPendingInputs(api, ctx);
+    assert.deepEqual(sent, [[11, "approval", "expired"], [12, "tool_recovery", "expired"], [13, "resolution", "expired"]]);
+    assert.deepEqual(waited, [11, 12, 13]);
+    assert.deepEqual(tracked.ids, waited);
+    assert.deepEqual(Object.keys(tombstones).sort(), expected.map(([owner]) => String(owner)));
+    for (const [owner, target] of expected) assert.deepEqual(Object.keys(tombstones[String(owner)]!), [target]);
+  }
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /nested_pending_expired_without_owner/);
 });
 
 test("Pi accepts only declared recovery policies with a verified path for retryable tools", () => {
@@ -155,6 +211,15 @@ test("Pi reserves distinct recovery IDs and keys concurrently and reuses them af
       token === LiveDoc ? { run: { inputs: [invocation.submissionId] } } : undefined } as unknown as Harness;
     const pending = await derivePendingInputs(harness, invocation.submissionId, ROOT_CONVERSATION_ID, ctx);
     assert.deepEqual(pending.map(({ pending }) => pending.id).sort(), identities.map((id) => `tr_${id}`));
+    const approved = toolApi(10, "reused-id", async () => ({
+      kind: "value", value: { kind: "approve", payload: {} },
+    }));
+    await recovered.execute({ ...registration, async execute(args: unknown) {
+      assert.deepEqual(args, {});
+      assert.equal(currentToolContext()?.idempotencyKey, before[0]?.idempotency_key);
+      assert.equal((await recovered.read(approved))?.recovery_attempts, 1);
+      return {};
+    } }, { changed: true }, approved, ctx, { ...invocation, agentId: "changed" });
   } finally { await storage.close(ctx); }
 });
 

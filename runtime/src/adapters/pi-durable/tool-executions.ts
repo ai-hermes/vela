@@ -1,9 +1,13 @@
 import type { Context } from "@earendil-works/chord/context";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
-import type { ToolDiagnostic, ToolExecutionApi, ToolExecutionResult, ToolRegistration } from "@earendil-works/pi-durable";
+import { NestedCallDoc, type ConversationId, type EntryId, type Harness, type TaskId, type ToolDiagnostic, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { PostgresStorageLeaseLostError, type PgDriver, type PgExecutor, type PgSchema, type PostgresStorage } from "pi-durable-pg";
 import { currentToolContext, deriveToolContext, withStoredToolContext, withToolContext, type ToolInvocation } from "../../tool-context.js";
 import { errorResult, toolRecoveryDecision } from "../../pending.js";
+
+function isJsonObject(value: JsonValue | undefined): value is Record<string, JsonValue> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 type RecoveryPolicy = "idempotent" | "retryable" | "requiresManualResolution";
 type Invocation = ToolInvocation & { submissionId?: number; firstEntryId?: number; durablePending?: boolean };
@@ -77,7 +81,7 @@ export class PiToolExecutions {
       SELECT call_id, call_identity, submission_id, name, policy, arguments, idempotency_key,
         recovery_attempts, started_at, settled_at, outcome
       FROM ${toolExecutionsTable(this.schema)}
-      WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3`, this.key(id));
+      WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3 AND abandoned_at IS NULL`, this.key(id));
     return rows[0];
   }
 
@@ -137,13 +141,16 @@ export class PiToolExecutions {
     });
   }
 
+  private async saveOutcome(id: ExecutionId, outcome: ToolOutcome): Promise<void> {
+    await this.write((tx) => tx.query(`UPDATE ${toolExecutionsTable(this.schema)}
+      SET outcome = $4::jsonb, settled_at = clock_timestamp()
+      WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3
+        AND settled_at IS NULL AND abandoned_at IS NULL`, [...this.key(id), JSON.stringify(outcome)]));
+  }
+
   private async settle(id: ExecutionId, outcome: ToolOutcome): Promise<void> {
     try {
-      await this.write((tx) => tx.query(`UPDATE ${toolExecutionsTable(this.schema)}
-        SET outcome = $4::jsonb, settled_at = clock_timestamp()
-        WHERE harness_id = $1 AND conversation_id = $2 AND task_id = $3 AND settled_at IS NULL`, [
-        ...this.key(id), JSON.stringify(outcome),
-      ]));
+      await this.saveOutcome(id, outcome);
     } catch (error) {
       if (error instanceof PostgresStorageLeaseLostError) throw error;
       // Let Pi commit the original outcome even if the Vela write fails.
@@ -153,6 +160,50 @@ export class PiToolExecutions {
         conversationId: id.conversationId,
         taskId: id.taskId,
       }));
+    }
+  }
+
+  async repair(harness: Harness, storage: Pick<PostgresStorage, "task" | "entry">, context: Context): Promise<void> {
+    const { harnessId } = this.lease;
+    const table = toolExecutionsTable(this.schema);
+    const { rows } = await this.write(async (tx) => {
+      await tx.query(`UPDATE ${table} e SET abandoned_at = clock_timestamp()
+        WHERE e.harness_id = $1 AND e.abandoned_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM ${this.schema.tables.tasks} t
+            WHERE t.harness_id = e.harness_id AND t.conversation_id = e.conversation_id
+              AND t.id = e.task_id AND t.kind = 'pi.tool')`, [harnessId]);
+      return tx.query<{ conversation_id: string; task_id: string }>(`SELECT conversation_id, task_id FROM ${table}
+        WHERE harness_id = $1 AND settled_at IS NULL AND abandoned_at IS NULL`, [harnessId]);
+    });
+    for (const row of rows) {
+      const conversationId = Number(row.conversation_id) as ConversationId;
+      const taskId = Number(row.task_id) as TaskId;
+      const task = await storage.task(taskId, context);
+      const receipt = task?.state.outcome?.result;
+      if (!task || !isJsonObject(receipt)) continue;
+      let result: ToolExecutionResult;
+      if (receipt.kind === "nested") {
+        const input = task.input;
+        if (!task.owner || !isJsonObject(input) || typeof input.key !== "string") continue;
+        const state = await harness.snapshot(NestedCallDoc, task.owner, input.key, context);
+        if (!state?.result || state.taskId !== taskId) continue;
+        const { structuredOutput, isError, details, diagnostics, usage } = state.result;
+        result = { structuredOutput, isError, details, diagnostics: [...diagnostics], usage };
+      } else {
+        if (typeof receipt.entryId !== "number") continue;
+        const stored = await storage.entry(conversationId, receipt.entryId as EntryId, context);
+        const message = stored?.entry.model?.[0];
+        if (stored?.entry.kind !== "pi.tool-result" || stored.entry.byTaskId !== taskId || message?.role !== "toolResult") continue;
+        const data = stored.entry.data;
+        const diagnostics = isJsonObject(data) && Array.isArray(data.diagnostics) ? data.diagnostics as ToolDiagnostic[] : [];
+        result = {
+          output: message.content, isError: message.isError, usage: message.usage, diagnostics,
+          details: message.details === undefined ? undefined : copyJson(message.details, { omitUndefinedProperties: true }),
+        };
+      }
+      await this.saveOutcome({ conversationId, taskId }, {
+        kind: "returned", result, diagnostics: [], retainedOutput: { text: "", truncated: false },
+      });
     }
   }
 

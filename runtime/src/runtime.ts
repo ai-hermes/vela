@@ -841,6 +841,7 @@ export class AgentRuntime {
         }
         this.harness = harness;
         const h = harness;
+        await this.toolExecutions.repair(h, storage, ctx);
         const root = await h.root(ctx, {
           agent: { model: { provider: selection.provider, modelId: selection.modelId } },
         });

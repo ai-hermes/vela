@@ -326,6 +326,16 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
   return undefined;
 }
 
+function pendingOwnerForRecord(record: StoredTask, kind: PendingInputKind, liveOwner: number | null): number | null {
+  const meta = record.memos?.[PENDING_META_MEMO];
+  if (kind === "tool_approval") {
+    return isPlainObject(meta) && typeof meta.owner === "number" ? meta.owner : liveOwner;
+  }
+  const checkpoint = record.state.checkpoint;
+  const inner = isPlainObject(checkpoint) ? checkpoint.checkpoint : undefined;
+  return isPlainObject(inner) && typeof inner.submissionId === "number" ? inner.submissionId : liveOwner;
+}
+
 /** Whether a task record is one of the durable Vela pending kinds (used by prepare-sleep/snapshot). */
 export function isVelaPendingRecord(record: StoredTask): boolean {
   return pendingKindForRecord(record) !== undefined;
@@ -334,16 +344,15 @@ export function isVelaPendingRecord(record: StoredTask): boolean {
 async function pendingFromRecord(
   harness: Harness,
   record: StoredTask,
+  pendingKind: PendingInputKind,
   context: Context,
-): Promise<Omit<DerivedPendingInput, "signalKey"> & { owner: number | null } | undefined> {
-  const pendingKind = pendingKindForRecord(record);
-  if (pendingKind === undefined) return undefined;
+): Promise<PendingInput | undefined> {
   const checkpoint = "checkpoint" in record.state && isPlainObject(record.state.checkpoint)
     ? record.state.checkpoint as Record<string, unknown>
     : {};
   const base = {
     id: pendingIdForRecord(record, pendingKind),
-    kind: pendingKind as PendingInputKind,
+    kind: pendingKind,
     createdAt: typeof record.startedAt === "number" ? record.startedAt : 0,
     expiresAt: null as number | null,
   };
@@ -369,32 +378,25 @@ async function pendingFromRecord(
       }
     }
     if (name === undefined) return undefined;
-    const owner = typeof meta?.owner === "number" ? meta.owner : null;
     const createdAt = typeof meta?.createdAt === "number" ? meta.createdAt : base.createdAt;
     return {
-      owner,
-      taskId: record.id,
-      pendingKind,
-      pending: {
-        ...base,
-        callId: callId ?? null,
-        name,
-        arguments: args ?? {},
-        summary: boundedSummary(`approval required for ${name}`),
-        createdAt,
-      },
+      ...base,
+      callId: callId ?? null,
+      name,
+      arguments: args ?? {},
+      summary: boundedSummary(`approval required for ${name}`),
+      createdAt,
     };
   }
   const inner = isPlainObject(checkpoint.checkpoint) ? checkpoint.checkpoint as Record<string, unknown> : {};
   if (pendingKind === "tool_recovery") {
-    if (typeof inner.submissionId !== "number" || typeof inner.name !== "string" || typeof inner.callId !== "string") {
+    if (typeof inner.name !== "string" || typeof inner.callId !== "string") {
       return undefined;
     }
     return {
-      owner: inner.submissionId, taskId: record.id, pendingKind,
-      pending: { ...base, callId: inner.callId, name: inner.name, arguments: toProtocolObject(inner.arguments),
-        createdAt: typeof inner.createdAt === "number" ? inner.createdAt : base.createdAt,
-        summary: boundedSummary(`${inner.name} may not have started or may have partially run and requires manual resolution`) },
+      ...base, callId: inner.callId, name: inner.name, arguments: toProtocolObject(inner.arguments),
+      createdAt: typeof inner.createdAt === "number" ? inner.createdAt : base.createdAt,
+      summary: boundedSummary(`${inner.name} may not have started or may have partially run and requires manual resolution`),
     };
   }
   let args = isPlainObject(checkpoint.arguments) ? toProtocolObject(checkpoint.arguments) : {};
@@ -409,7 +411,6 @@ async function pendingFromRecord(
     : pendingKind === "event"
       ? WAIT_FOR_EVENT_TOOL_NAME
       : typeof inner.name === "string" && inner.name !== "" ? inner.name : "clarification";
-  const owner = typeof inner.submissionId === "number" ? inner.submissionId : null;
   const createdAt = typeof inner.createdAt === "number" ? inner.createdAt : base.createdAt;
   let summary = name;
   if (pendingKind === "subagent_call" && typeof args.agent === "string") summary = `call agent ${args.agent}`;
@@ -422,17 +423,12 @@ async function pendingFromRecord(
     summary = question === "" ? "clarification requested" : question;
   }
   return {
-    owner,
-    taskId: record.id,
-    pendingKind,
-    pending: {
-      ...base,
-      callId,
-      name,
-      arguments: args,
-      summary: boundedSummary(summary),
-      createdAt,
-    },
+    ...base,
+    callId,
+    name,
+    arguments: args,
+    summary: boundedSummary(summary),
+    createdAt,
   };
 }
 
@@ -474,8 +470,7 @@ const ExpiredNestedTasksDoc = defineDoc<{ ids: number[] }>({
 /** Settle the pending children of a timed-out tool before Pi abandons its owned work. */
 export async function expireNestedPendingInputs(api: ToolExecutionApi, context: Context): Promise<void> {
   const live = await api.snapshot(LiveDoc, api.conversationId, context);
-  const owner = ownerFromLive(live);
-  if (owner === null) return;
+  const liveOwner = ownerFromLive(live);
   const parents = new Map(live?.nestedTools?.map((slot) => [slot.taskId, slot.parentTaskId]));
   const descendants: { id: TaskId; depth: number }[] = [];
   for (const id of parents.keys()) {
@@ -497,6 +492,7 @@ export async function expireNestedPendingInputs(api: ToolExecutionApi, context: 
       if (!record) return;
       const kind = pendingKindForRecord(record);
       if (kind === undefined) return;
+      const owner = pendingOwnerForRecord(record, kind, liveOwner);
       const target = pendingIdForRecord(record, kind);
       const signal = await tx.signal(id, PendingInputSignal, pendingSignalKey(kind), {
         kind: "error",
@@ -504,13 +500,22 @@ export async function expireNestedPendingInputs(api: ToolExecutionApi, context: 
         payload: { code: "expired", message: "parent tool timed out" },
       });
       if (signal !== "delivered") return;
-      const tombstones = await tx.doc(PendingTombstoneDoc, String(owner), null);
-      tombstones.entries[target] = kind;
+      if (owner !== null) {
+        const tombstones = await tx.doc(PendingTombstoneDoc, String(owner), null);
+        tombstones.entries[target] = kind;
+      }
       const expired = await tx.doc(ExpiredNestedTasksDoc, api.taskId);
       expired.ids.push(id);
-      return true;
+      return { owner };
     }, context);
-    if (delivered) await api.waitForTask(id, context);
+    if (!delivered) continue;
+    if (delivered.owner === null) {
+      console.warn(JSON.stringify({
+        event: "nested_pending_expired_without_owner",
+        conversationId: api.conversationId, parentTaskId: api.taskId, taskId: id,
+      }));
+    }
+    await api.waitForTask(id, context);
   }
 }
 
@@ -578,6 +583,7 @@ export function derivePendingInputs(
       return cached.value ?? [];
     }
     const promise = (async (): Promise<DerivedPendingInput[]> => {
+      const liveOwner = ownerFromLive(live);
       const resolved = new Set(Object.keys(tombstones?.entries ?? {}));
       for (const receipt of Object.values(receiptsDoc?.receipts ?? {})) {
         if (typeof receipt?.pendingId === "string") resolved.add(receipt.pendingId);
@@ -588,17 +594,15 @@ export function derivePendingInputs(
         const record = item.record;
         if (record.kind !== ToolTask.definition.name) continue;
         if (record.conversationId !== conversationId) continue;
-        const derived = await pendingFromRecord(harness, record, context);
-        if (!derived) continue;
-        if (resolved.has(derived.pending.id)) continue;
-        const owner = derived.owner ?? ownerFromLive(live);
-        if (owner !== submissionId) continue;
-        const signalKey = pendingSignalKey(derived.pendingKind);
+        const pendingKind = pendingKindForRecord(record);
+        if (pendingKind === undefined || pendingOwnerForRecord(record, pendingKind, liveOwner) !== submissionId) continue;
+        const pending = await pendingFromRecord(harness, record, pendingKind, context);
+        if (!pending || resolved.has(pending.id)) continue;
         out.push({
-          pending: derived.pending,
-          taskId: derived.taskId,
-          signalKey,
-          pendingKind: derived.pendingKind,
+          pending,
+          taskId: record.id,
+          signalKey: pendingSignalKey(pendingKind),
+          pendingKind,
         });
       }
       out.sort((a, b) => a.taskId - b.taskId);

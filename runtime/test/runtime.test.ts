@@ -25,11 +25,12 @@ import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapte
 import type { StoredSubmissionPricing } from "../src/adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durable/tool-executions.js";
 import { lookupPrice } from "../src/run-budget-pricing.js";
+import type { PendingInput } from "../src/protocol.js";
 import { currentToolContext } from "../src/tool-context.js";
-import { PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
+import { PendingInputSignal, PendingTombstoneDoc, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
-import type { Harness } from "@earendil-works/pi-durable";
+import type { Harness, Tx } from "@earendil-works/pi-durable";
 import fs, { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { EMPTY_CONFIG } from "./fixtures/submission-config.js";
 
@@ -378,7 +379,7 @@ test("Pi runtime refuses a version 1 schema and opens after the runtime migratio
     assert.equal(runtime.health().state, "failed");
     await Promise.all([1, 2].map(() => applyRuntimeMigrations(driver, upgrade.schemaName)));
     const versions = await db.query(`SELECT version FROM ${upgrade.tables.durableSchema} ORDER BY version`);
-    assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }, { version: 3 }]);
+    assert.deepEqual(versions.rows, [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
     const metadata = await db.query(`SELECT next_id, next_seq FROM ${upgrade.tables.durableMetadata} WHERE harness_id = 'existing'`);
     assert.deepEqual(metadata.rows, [{ next_id: "7", next_seq: "9" }]);
     await db.query(`SELECT task_id FROM ${toolExecutionsTable(upgrade)}`);
@@ -471,16 +472,61 @@ test("a failed started-record commit prevents Pi from entering the tool body", {
   } finally { await actor.stop(); }
 });
 
-test("Pi receives the original tool output when the settled write fails", { timeout: 30000 }, async () => {
+test("Pi receives the original output on a missed settle and repairs the execution record at startup", { timeout: 30000 }, async () => {
   const table = toolExecutionsTable(createPgSchema({ schema }));
-  await db.query(`ALTER TABLE ${table} ADD CHECK (harness_id <> 'settled-write-failure' OR settled_at IS NULL)`);
+  await db.query(`ALTER TABLE ${table} ADD CONSTRAINT fixture_deny_settle
+    CHECK (harness_id <> 'settled-write-failure' OR settled_at IS NULL)`);
   const actor = await launch("settled-write-failure");
+  let id: number;
   try {
     const run = await actor.api("/submissions", { requestId: "settled-write-failure", prompt: "hello" }, 202);
+    id = run.submissionId;
     assert.equal(answer(await done(actor, run.submissionId)), "length=5");
     const records = await db.query(`SELECT settled_at, outcome FROM ${table} WHERE harness_id = 'settled-write-failure'`);
     assert.deepEqual(records.rows, [{ settled_at: null, outcome: null }]);
   } finally { await actor.stop(); }
+  await db.query(`ALTER TABLE ${table} DROP CONSTRAINT fixture_deny_settle`);
+  await db.query(`INSERT INTO ${table} (harness_id, conversation_id, task_id, call_id, name, policy, arguments)
+    SELECT harness_id, conversation_id, task_id + 1000000, 'pruned', name, policy, arguments FROM ${table}
+    WHERE harness_id = 'settled-write-failure'`);
+  const restarted = await launch("settled-write-failure");
+  try {
+    assert.equal(answer(await done(restarted, id)), "length=5");
+    const read = async () => (await db.query(`SELECT settled_at, outcome, abandoned_at FROM ${table}
+      WHERE harness_id = 'settled-write-failure' ORDER BY task_id`)).rows;
+    const [repaired, pruned] = await read();
+    assert.ok(repaired.settled_at instanceof Date);
+    assert.equal(repaired.abandoned_at, null);
+    assert.deepEqual(repaired.outcome.result.output, [{ type: "text", text: "length=5" }]);
+    assert.ok(pruned.abandoned_at instanceof Date);
+    assert.equal(pruned.settled_at, null);
+    assert.equal(pruned.outcome, null);
+    assert.equal(restarted.events.some((event) => event.event === "tool-started"), false);
+    await restarted.api("/prepare-sleep", {});
+    await restarted.api("/wake", {});
+    assert.deepEqual(await read(), [repaired, pruned]);
+  } finally { await restarted.stop(); }
+});
+
+test("Pi resumes with a Vela-settled outcome when the Pi result never committed", { timeout: 30000 }, async () => {
+  const harnessId = "settled-before-pi";
+  const actor = await launch(harnessId, "tool");
+  let id: number;
+  try {
+    const run = await actor.api("/submissions", { requestId: harnessId, prompt: "hello" }, 202);
+    id = run.submissionId;
+    await eventually(async () => actor.events.find((event) => event.event === "tool-started"));
+  } finally { await actor.stop(); }
+  const result = { output: [{ type: "text", text: "committed-once" }] };
+  const outcome = { kind: "returned", result, retainedOutput: { text: "", truncated: false }, diagnostics: [] };
+  const { rowCount } = await db.query(`UPDATE ${toolExecutionsTable(createPgSchema({ schema }))}
+    SET settled_at = NOW(), outcome = $1 WHERE harness_id = $2 AND settled_at IS NULL`, [outcome, harnessId]);
+  assert.equal(rowCount, 1);
+  const restarted = await launch(harnessId);
+  try {
+    assert.equal(answer(await done(restarted, id)), "committed-once");
+    assert.equal(restarted.events.some((event) => event.event === "tool-started"), false);
+  } finally { await restarted.stop(); }
 });
 
 test("HTTP guards, concurrent duplicate admission, isolation, sleep/reopen preserves history", { timeout: 30000 }, async () => {
@@ -1030,6 +1076,40 @@ test("Pi reuses the submission key and execution record when a parked tool wakes
     const { settled_at, ...after } = await readRecord();
     assert.ok(settled_at instanceof Date);
     assert.deepEqual(after, { task_id: before.task_id, started_at: before.started_at, idempotency_key: key });
+  } finally { await runtime.close(); }
+});
+
+test("Pi input returns 409 if a pending task disappears after lookup with a tombstone", async (t) => {
+  const env: NodeJS.ProcessEnv = { ...process.env, VELA_WORKSPACE_ROOT: workspaceRoot };
+  for (const name of MODEL_ENV) delete env[name];
+  t.mock.property(process, "env", env);
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId: "pending-input-expiry-race", durablePending: true, approvalTools: ["echo"] });
+  try {
+    await runtime.open();
+    const { submissionId } = await runtime.submit("approval-request", "park");
+    const pending = await eventually(async () =>
+      ((await runtime.query(submissionId)).pendingInputs as PendingInput[] | undefined)?.[0]);
+    const { harness } = runtime as unknown as { harness: Harness };
+    const commit = harness.commit.bind(harness);
+    const race = t.mock.method(harness, "commit", async (deliver: (tx: Tx) => Promise<unknown>) => {
+      // The input has already seen the pending. Its signal now loses to expiry and task removal.
+      await commit(async (tx) => {
+        const tombstones = await tx.doc(PendingTombstoneDoc, String(submissionId), null);
+        tombstones.entries[pending.id] = pending.kind;
+      }, ctx);
+      return commit(async (tx) => {
+        t.mock.method(tx, "signal", async (taskId: TaskId) => {
+          assert.equal(pending.id, `pi_${taskId}`);
+          return "not_found" as const;
+        }, { times: 1 });
+        return deliver(tx);
+      }, ctx);
+    }, { times: 1 });
+    await assert.rejects(runtime.input(submissionId, {
+      idempotencyKey: "late", target: pending.id, kind: "approve", payload: {},
+    }), { status: 409, message: "input already resolved" });
+    assert.equal(race.mock.callCount(), 1);
   } finally { await runtime.close(); }
 });
 

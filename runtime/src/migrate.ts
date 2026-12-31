@@ -5,9 +5,10 @@ import { databaseConfig, schemaName } from "./config.js";
 // Vela 002 shares durable_schema with the vendored pi-durable-pg migrations. Check for version collisions when upgrading that package.
 const TOOL_EXECUTIONS_MIGRATION = 2;
 const TOOL_CALL_IDENTITY_MIGRATION = 3;
+const TOOL_ABANDONED_MIGRATION = 4;
 
 export async function assertRuntimeMigrations(driver: PgDriver, schema: PgSchema): Promise<void> {
-  const required = [TOOL_EXECUTIONS_MIGRATION, TOOL_CALL_IDENTITY_MIGRATION];
+  const required = [TOOL_EXECUTIONS_MIGRATION, TOOL_CALL_IDENTITY_MIGRATION, TOOL_ABANDONED_MIGRATION];
   const { rows } = await driver.reader.query<{ version: number }>(
     `SELECT version FROM ${schema.tables.durableSchema} WHERE version = ANY($1::integer[])`, [required]);
   const missing = required.find((version) => !rows.some((row) => row.version === version));
@@ -55,6 +56,15 @@ export async function applyRuntimeMigrations(driver: PgDriver, schemaName: strin
       ADD COLUMN call_identity TEXT,
       ADD UNIQUE (harness_id, submission_id, call_identity)`);
     await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_CALL_IDENTITY_MIGRATION]);
+  });
+
+  // 004: Keep pruned execution records for inspection without treating them as live.
+  await driver.writeTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", schema.migrationLockKey);
+    const existing = await tx.query(`SELECT 1 FROM ${schema.tables.durableSchema} WHERE version = $1`, [TOOL_ABANDONED_MIGRATION]);
+    if (existing.rows.length !== 0) return;
+    await tx.query(`ALTER TABLE ${toolExecutionsTable(schema)} ADD COLUMN abandoned_at TIMESTAMPTZ`);
+    await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_ABANDONED_MIGRATION]);
   });
 }
 
