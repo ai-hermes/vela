@@ -479,37 +479,53 @@ for (const crashAgain of [false, true]) {
   });
 }
 
-test("codemode resolves an interrupted nested tool with expired when its script deadline passes", { timeout: 40000 }, async () => {
-  const mock = await scriptedMock([
-    { toolCalls: [{ id: "code", name: "codemode", arguments: { code: [
-      '// @options: {"timeout_ms": 7000}',
-      'await tools.bash({command: "printf x >> nested-count; sleep 60"});',
-    ].join("\n") } }] },
-    { text: "continued" },
-  ]);
-  const harnessId = "nested-recovery-timeout";
-  const workspace = tempWorkspace();
-  let actor = await launch(harnessId, mock.url, {}, workspace);
-  try {
-    const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
-    const before = await actor.api(`/submissions/${submissionId}`);
-    const file = conversationFile(before, workspace, "nested-count");
-    await eventually(async () => existsSync(file) ? true : undefined);
-    await actor.stop();
-    actor = await launch(harnessId, mock.url, {}, workspace);
-    const { pendingInputs } = await actor.waitPending(submissionId);
-    assert.equal(pendingInputs[0].kind, "tool_recovery");
-    assert.equal(pendingInputs[0].id, "tr_code/c1");
-    await actor.waitDone(submissionId);
-    assert.equal(readFileSync(file, "utf8"), "x");
-    const { rows } = await db.query(`SELECT outcome FROM "${schema}".tool_executions
-      WHERE harness_id = $1 AND name = 'bash'`, [harnessId]);
-    assert.equal(rows[0].outcome.result.diagnostics[0].code, "expired");
-    await actor.api(`/submissions/${submissionId}/input`, {
-      target: pendingInputs[0].id, idempotencyKey: "late", kind: "approve", payload: {},
-    }, 409);
-  } finally { await actor.stop(); }
-});
+for (const resumeAfterDeadline of [false, true]) {
+  test(`codemode expires nested tool_recovery (deadline passed before restart: ${resumeAfterDeadline})`, { timeout: 40000 }, async () => {
+    const timeoutMs = 7000;
+    const mock = await scriptedMock([
+      { toolCalls: [{ id: "code", name: "codemode", arguments: { code: [
+        `// @options: {"timeout_ms": ${timeoutMs}}`,
+        'await tools.bash({command: "printf x >> nested-count; sleep 60"});',
+      ].join("\n") } }] },
+      { text: "continued" },
+    ]);
+    const harnessId = `nested-recovery-timeout-${resumeAfterDeadline}`;
+    const workspace = tempWorkspace();
+    let actor = await launch(harnessId, mock.url, {}, workspace);
+    try {
+      const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
+      const before = await actor.api(`/submissions/${submissionId}`);
+      const file = conversationFile(before, workspace, "nested-count");
+      await eventually(async () => existsSync(file) ? true : undefined);
+      const afterDeadline = Date.now() + timeoutMs + 50;
+      await actor.stop();
+      actor = await launch(harnessId, mock.url, {}, workspace);
+      const { pendingInputs } = await actor.waitPending(submissionId);
+      assert.equal(pendingInputs[0].kind, "tool_recovery");
+      assert.equal(pendingInputs[0].id, "tr_code/c1");
+      if (resumeAfterDeadline) {
+        await actor.stop();
+        await delay(Math.max(0, afterDeadline - Date.now()));
+        actor = await launch(harnessId, mock.url, {}, workspace);
+      }
+      await actor.waitDone(submissionId);
+      assert.equal(readFileSync(file, "utf8"), "x");
+      const { rows } = await db.query(`SELECT name, outcome FROM "${schema}".tool_executions
+        WHERE harness_id = $1 ORDER BY name`, [harnessId]);
+      assert.deepEqual(rows.map((row) => row.name), ["bash", "codemode"]);
+      assert.ok(rows[0].outcome, "expired nested recovery must settle before the parent ends");
+      assert.equal(rows[0].outcome.result.diagnostics[0].code, "expired");
+      if (resumeAfterDeadline) {
+        assert.deepEqual(rows[1].outcome.result.output, [
+          { type: "text", text: "Script timed out: its deadline passed while it was interrupted." },
+        ]);
+      }
+      await actor.api(`/submissions/${submissionId}/input`, {
+        target: pendingInputs[0].id, idempotencyKey: "late", kind: "approve", payload: {},
+      }, 409);
+    } finally { await actor.stop(); }
+  });
+}
 
 test("Pi startup repairs a nested result retained by a live codemode caller", { timeout: 30000 }, async () => {
   const mock = await scriptedMock([

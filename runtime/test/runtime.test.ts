@@ -25,11 +25,12 @@ import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapte
 import type { StoredSubmissionPricing } from "../src/adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durable/tool-executions.js";
 import { lookupPrice } from "../src/run-budget-pricing.js";
+import type { PendingInput } from "../src/protocol.js";
 import { currentToolContext } from "../src/tool-context.js";
-import { PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
+import { PendingInputSignal, PendingTombstoneDoc, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
-import type { Harness } from "@earendil-works/pi-durable";
+import type { Harness, Tx } from "@earendil-works/pi-durable";
 import fs, { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { EMPTY_CONFIG } from "./fixtures/submission-config.js";
 
@@ -1075,6 +1076,40 @@ test("Pi reuses the submission key and execution record when a parked tool wakes
     const { settled_at, ...after } = await readRecord();
     assert.ok(settled_at instanceof Date);
     assert.deepEqual(after, { task_id: before.task_id, started_at: before.started_at, idempotency_key: key });
+  } finally { await runtime.close(); }
+});
+
+test("Pi input returns 409 if a pending task disappears after lookup with a tombstone", async (t) => {
+  const env: NodeJS.ProcessEnv = { ...process.env, VELA_WORKSPACE_ROOT: workspaceRoot };
+  for (const name of MODEL_ENV) delete env[name];
+  t.mock.property(process, "env", env);
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId: "pending-input-expiry-race", durablePending: true, approvalTools: ["echo"] });
+  try {
+    await runtime.open();
+    const { submissionId } = await runtime.submit("approval-request", "park");
+    const pending = await eventually(async () =>
+      ((await runtime.query(submissionId)).pendingInputs as PendingInput[] | undefined)?.[0]);
+    const { harness } = runtime as unknown as { harness: Harness };
+    const commit = harness.commit.bind(harness);
+    const race = t.mock.method(harness, "commit", async (deliver: (tx: Tx) => Promise<unknown>) => {
+      // The input has already seen the pending. Its signal now loses to expiry and task removal.
+      await commit(async (tx) => {
+        const tombstones = await tx.doc(PendingTombstoneDoc, String(submissionId), null);
+        tombstones.entries[pending.id] = pending.kind;
+      }, ctx);
+      return commit(async (tx) => {
+        t.mock.method(tx, "signal", async (taskId: TaskId) => {
+          assert.equal(pending.id, `pi_${taskId}`);
+          return "not_found" as const;
+        }, { times: 1 });
+        return deliver(tx);
+      }, ctx);
+    }, { times: 1 });
+    await assert.rejects(runtime.input(submissionId, {
+      idempotencyKey: "late", target: pending.id, kind: "approve", payload: {},
+    }), { status: 409, message: "input already resolved" });
+    assert.equal(race.mock.callCount(), 1);
   } finally { await runtime.close(); }
 });
 
