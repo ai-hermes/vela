@@ -8,6 +8,7 @@ SDK :class:`StateStore`, so pending/interrupted runs survive process restarts.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -33,6 +34,7 @@ from vela_runtime_sdk.errors import (
     AdapterUnsupportedError,
     HttpError,
 )
+from vela_runtime_sdk.pricing import PricingRef, load_pricing_snapshot, validate_pricing_ref
 from vela_runtime_sdk.protocol import (
     TERMINAL_STATUSES,
     CancelRequest,
@@ -95,6 +97,7 @@ _REQUESTS_NS = "requests"
 _TOOLS_NS = "tools"
 _META_NS = "meta"
 _NEXT_ID_KEY = "nextSubmissionId"
+_PRICING_UNAVAILABLE = "budget pricing snapshot unavailable"
 
 
 class CheckpointPhase(str, Enum):
@@ -418,6 +421,9 @@ class LangGraphAdapter(HarnessAdapter):
                         requestId=request.requestId,
                         created=False,
                     )
+
+            snapshot = self._load_admission_pricing(request.runBudget)
+            if isinstance(existing, dict):
                 self._store.delete(_REQUESTS_NS, request.requestId)
 
             identity = validate_submission_identity(request)
@@ -441,6 +447,12 @@ class LangGraphAdapter(HarnessAdapter):
                 "createdAt": now,
                 "updatedAt": now,
             }
+            if snapshot is not None:
+                pricing, data = snapshot
+                record["pricingSnapshot"] = {
+                    **pricing,
+                    "bytesBase64": base64.b64encode(data).decode("ascii"),
+                }
             self._save_submission_locked(submission_id, record)
             request_record = {
                 "submissionId": submission_id,
@@ -466,6 +478,31 @@ class LangGraphAdapter(HarnessAdapter):
                 submissionId=submission_id,
                 requestId=request.requestId,
                 created=True,
+            )
+
+    def _load_admission_pricing(self, run_budget: object) -> tuple[PricingRef, bytes] | None:
+        config_dir = self._config.run_budget_pricing_dir
+        if config_dir is None or run_budget is Ellipsis:
+            return None
+        pricing = run_budget.get("pricing") if isinstance(run_budget, dict) else None
+        if not validate_pricing_ref(pricing):
+            raise HttpError(400, _PRICING_UNAVAILABLE)
+        snapshot = load_pricing_snapshot(pricing, config_dir)
+        if isinstance(snapshot, str):
+            raise HttpError(400, _PRICING_UNAVAILABLE)
+        _, data = snapshot
+        return {"version": pricing["version"], "digest": pricing["digest"]}, data
+
+    def pricing_snapshot(self, submission_id: int) -> tuple[PricingRef, bytes] | None:
+        """Return the pinned reference and exact bytes if the submission has a snapshot."""
+        with self._lock:
+            record = self._load_submission_locked(submission_id)
+            snapshot = record.get("pricingSnapshot") if record is not None else None
+            if snapshot is None:
+                return None
+            return (
+                {"version": snapshot["version"], "digest": snapshot["digest"]},
+                base64.b64decode(snapshot["bytesBase64"], validate=True),
             )
 
     def _warn_identity_mismatch_locked(self, tenant_id: str, agent_id: str) -> None:

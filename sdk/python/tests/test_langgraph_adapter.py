@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ import time
 import unittest
 import hashlib
 import http.client
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -57,11 +59,17 @@ if HAVE_LANGGRAPH:
         RuntimeServer,
         SubmitRequest,
     )
-    from vela_runtime_sdk.protocol import parse_input_request
+    from vela_runtime_sdk.pricing import load_pricing_snapshot
+    from vela_runtime_sdk.protocol import parse_input_request, parse_submit_request
 
 
 _IDENTITY_AGENT = "bD0F0698-fc0e-49f6-8920-bACc5eA23cBf"
 _OTHER_IDENTITY_AGENT = "7a1326f8-f4cc-422b-8df1-cb75a408d8f7"
+_PRICING_TABLE = (
+    b'{"providers":{"example":{"text-v1":{"inputNanoUsdPerMillion":1,'
+    b'"outputNanoUsdPerMillion":2}}},"schemaVersion":1}'
+)
+_LOAD_PRICING = "vela_langgraph_adapter.adapter.load_pricing_snapshot"
 
 
 def expected_tool_context(tenant_id, agent_id, aggregate_id, request_id, call_id):
@@ -208,6 +216,16 @@ def wait_pending(adapter: LangGraphAdapter, submission_id: int, count: int = 1):
 
 @unittest.skipUnless(HAVE_LANGGRAPH, "langgraph dependencies are not installed")
 class LangGraphConfigAndToolTests(unittest.TestCase):
+    def test_pricing_config_defaults(self) -> None:
+        env = {"VELA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "VELA_LLM_MODEL": "mock-model"}
+        self.assertIsNone(LangGraphConfig.from_env(env).run_budget_pricing_dir)
+        enabled = {**env, "VELA_RUN_BUDGET_PRICING": "1"}
+        self.assertEqual(LangGraphConfig.from_env(enabled).run_budget_pricing_dir, Path("/run/vela/config"))
+        self.assertEqual(
+            LangGraphConfig.from_env({**enabled, "VELA_CONFIG_DIR": ""}).run_budget_pricing_dir,
+            Path("/run/vela/config"),
+        )
+
     def test_config_parsing_and_capabilities(self) -> None:
         self.assertTrue(parse_bool("yes", name="x"))
         self.assertFalse(parse_bool("off", name="x"))
@@ -481,14 +499,12 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
 class LangGraphAdapterFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.workspace = self.root / "workspace"
         self.state_dir = self.root / "state"
         self.mock = ScriptedChatServer()
-
-    def tearDown(self) -> None:
-        self.mock.close()
-        self.temp.cleanup()
+        self.addCleanup(self.mock.close)
 
     def make_adapter(
         self,
@@ -498,6 +514,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         store=None,
         artifact_env=None,
         identity_env=None,
+        pricing: str | None = None,
     ):
         env = {
             "VELA_LLM_BASE_URL": self.mock.base_url,
@@ -507,7 +524,10 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             "VELA_STATE_DIR": str(self.state_dir),
             "VELA_DURABLE_PENDING": "1" if pending else "0",
             "VELA_APPROVAL_TOOLS": approvals,
+            "VELA_CONFIG_DIR": str(self.root / "config"),
         }
+        if pricing is not None:
+            env["VELA_RUN_BUDGET_PRICING"] = pricing
         env.update(artifact_env or {})
         env.update(identity_env or {})
         config = LangGraphConfig.from_env(
@@ -516,6 +536,130 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         adapter = LangGraphAdapter(config=config, store=store)
         adapter.open()
         return adapter
+
+    def mount_pricing(self, version, data=_PRICING_TABLE, *, digest=None):
+        digest = digest or "sha256:" + hashlib.sha256(data).hexdigest()
+        path = self.root / "config" / "pricing" / version / digest.replace(":", "-") / "table.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        return {"version": version, "digest": digest}, path
+
+    def test_pricing_http_admission_and_restart(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store, pending=True, approvals="bash", pricing="1")
+        self.addCleanup(adapter.close)
+        token = "test-token-1234567890"
+        server = RuntimeServer(adapter, token=token, port=0).start()
+        self.addCleanup(server.stop)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(connection.close)
+
+        def submit(request_id, run_budget):
+            body = {"requestId": request_id, "prompt": "run tools", "runBudget": run_budget}
+            connection.request(
+                "POST", "/submissions", json.dumps(body),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        ref, path = self.mount_pricing("valid")
+        missing_file, removed = self.mount_pricing("missing-file")
+        removed.unlink()
+        wrong_digest, _ = self.mount_pricing(
+            "wrong-digest", b'{"providers":{},"schemaVersion":1}', digest=ref["digest"],
+        )
+        invalid_table, _ = self.mount_pricing("invalid-table", b'{"providers":{},"schemaVersion":2}')
+        for label, budget in (
+            ("missing-version", {"pricing": {**ref, "version": "missing-version"}}),
+            ("missing-file", {"pricing": missing_file}),
+            ("wrong-digest", {"pricing": wrong_digest}),
+            ("invalid-table", {"pricing": invalid_table}),
+            ("invalid-version", {"pricing": {**ref, "version": "../valid"}}),
+            ("invalid-digest", {"pricing": {**ref, "digest": "sha256:abc"}}),
+            ("null", None),
+            ("array", []),
+            ("missing-ref", {}),
+            ("null-ref", {"pricing": None}),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    submit(label, budget), (400, {"error": "budget pricing snapshot unavailable"}),
+                )
+                self.assertEqual(store.list("requests"), {})
+                self.assertEqual(store.list("submissions"), {})
+                self.assertIsNone(store.get("meta", "nextSubmissionId"))
+
+        call = {"id": "call_pricing", "name": "bash", "arguments": {"command": "echo priced"}}
+        self.mock.set_script([{"toolCalls": [call]}])
+        with patch.object(store, "put", wraps=store.put) as put:
+            status, admission = submit("priced", {"pricing": {**ref, "ignored": True}})
+            self.assertEqual(status, 202, admission)
+            self.assertTrue(admission["created"])
+            submission_id = admission["submissionId"]
+            self.assertEqual(submission_id, 1)
+            first_write = next(write.args[2] for write in put.call_args_list if write.args[0] == "submissions")
+            self.assertEqual(first_write["pricingSnapshot"], {
+                **ref, "bytesBase64": base64.b64encode(_PRICING_TABLE).decode("ascii"),
+            })
+        pending = wait_pending(adapter, submission_id)
+        self.assertNotIn("pricingSnapshot", pending.to_dict())
+        self.assertNotIn("runBudget", adapter.capabilities().features)
+        path.unlink()
+        self.assertEqual(
+            submit("new-request", {"pricing": ref}),
+            (400, {"error": "budget pricing snapshot unavailable"}),
+        )
+
+        with patch(_LOAD_PRICING, side_effect=AssertionError("read pricing mount on replay")):
+            for budget in ({"pricing": ref}, None):
+                self.assertEqual(submit("priced", budget), (202, {**admission, "created": False}))
+            server.stop()
+            restarted = self.make_adapter(pending=True, approvals="bash", pricing="1")
+            self.addCleanup(restarted.close)
+            self.assertEqual(restarted.status(submission_id).pendingInputs, pending.pendingInputs)
+            self.assertEqual(restarted.pricing_snapshot(submission_id), (ref, _PRICING_TABLE))
+            replay = restarted.submit(SubmitRequest("priced", "retry", runBudget={"pricing": ref}))
+            self.assertEqual(replay.submissionId, submission_id)
+            self.assertFalse(replay.created)
+
+    def test_concurrent_priced_submissions_share_one_memory_record(self) -> None:
+        store = MemoryStateStore()
+        adapter = self.make_adapter(store=store, pricing="1")
+        self.addCleanup(adapter.close)
+        ref, _ = self.mount_pricing("concurrent")
+        request = SubmitRequest("same-request", "prompt", runBudget={"pricing": ref})
+        barrier = threading.Barrier(8, timeout=5)
+
+        def submit():
+            barrier.wait()
+            return adapter.submit(request)
+
+        with patch(_LOAD_PRICING, wraps=load_pricing_snapshot) as load:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [pool.submit(submit) for _ in range(8)]
+                admissions = [future.result(timeout=5) for future in futures]
+            load.assert_called_once_with(ref, self.root / "config")
+        submission_id = admissions[0].submissionId
+        self.assertEqual({admission.submissionId for admission in admissions}, {submission_id})
+        self.assertEqual(sum(admission.created for admission in admissions), 1)
+        self.assertEqual(set(store.list("requests")), {"same-request"})
+        self.assertEqual(set(store.list("submissions")), {str(submission_id)})
+        self.assertEqual(adapter.pricing_snapshot(submission_id), (ref, _PRICING_TABLE))
+
+    def test_unpriced_admission_skips_mount(self) -> None:
+        for toggle, budget_fields in ((None, {"runBudget": None}), ("0", {"runBudget": []}), ("1", {})):
+            with self.subTest(toggle=toggle):
+                adapter = self.make_adapter(store=MemoryStateStore(), pricing=toggle)
+                try:
+                    request = parse_submit_request({"requestId": "plain", "prompt": "p", **budget_fields})
+                    with patch(_LOAD_PRICING, side_effect=AssertionError("read pricing mount for plain run")):
+                        admission = adapter.submit(request)
+                        self.assertTrue(admission.created)
+                        self.assertIsNone(adapter.pricing_snapshot(admission.submissionId))
+                    self.assertEqual(wait_terminal(adapter, admission.submissionId).status, "done")
+                finally:
+                    adapter.close()
 
     def test_submit_usage_config_and_tool_history(self) -> None:
         adapter = self.make_adapter()

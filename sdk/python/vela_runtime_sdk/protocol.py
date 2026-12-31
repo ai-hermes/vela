@@ -509,6 +509,8 @@ class SubmitRequest:
     # Preserve raw JSON, including null, until an opted-in adapter checks admission.
     tenantId: Any = field(default=_SubmissionIdentityField.MISSING, repr=False)
     agentId: Any = field(default=_SubmissionIdentityField.MISSING, repr=False)
+    # Ellipsis distinguishes an omitted budget from explicit JSON null.
+    runBudget: Any = field(default=Ellipsis, repr=False)
 
 
 @dataclass
@@ -625,6 +627,7 @@ def parse_submit_request(parsed: Any) -> SubmitRequest:
         config=config,
         tenantId=parsed.get("tenantId", _SubmissionIdentityField.MISSING),
         agentId=parsed.get("agentId", _SubmissionIdentityField.MISSING),
+        runBudget=parsed.get("runBudget", Ellipsis),
     )
 
 
