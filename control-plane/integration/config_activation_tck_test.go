@@ -64,9 +64,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
@@ -113,33 +111,6 @@ func newSkillMaterializer(t *testing.T, registryURL string) *skills.Materializer
 	}
 }
 
-// countingRegistry records every request it receives; the switch-off baseline
-// asserts it receives none.
-type countingRegistry struct {
-	mu       sync.Mutex
-	server   *httptest.Server
-	requests int
-}
-
-func newCountingRegistry(t *testing.T) *countingRegistry {
-	t.Helper()
-	registry := &countingRegistry{}
-	registry.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		registry.mu.Lock()
-		registry.requests++
-		registry.mu.Unlock()
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(registry.server.Close)
-	return registry
-}
-
-func (r *countingRegistry) requestCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.requests
-}
-
 // TestConfigActivationFailurePreservesActiveAndRetrySucceeds is the reusable
 // fixture for VELA-71's acceptance item "4xx/503/保留原 active/重试":
 // a transient materialization failure must keep the original active revision
@@ -163,6 +134,10 @@ func TestConfigActivationFailurePreservesActiveAndRetrySucceeds(t *testing.T) {
 	if got := activeRevisionID(t, server.URL, agent.Agent.ID); got != "rev1" {
 		t.Fatalf("active after rev1 activation = %q", got)
 	}
+	// No-skills activation must not contact the wired registry at all.
+	if got := healthy.requestCount(); got != 0 {
+		t.Fatalf("no-skill activation contacted the wired registry %d times, want 0", got)
+	}
 
 	// rev2 declares a skill resolved against a registry that fails during
 	// materialization -> 503; the original active must survive and rev2 stays
@@ -181,6 +156,11 @@ func TestConfigActivationFailurePreservesActiveAndRetrySucceeds(t *testing.T) {
 		},
 	}, 201)
 	call(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/rev2/activate", adminToken, nil, 503, nil)
+	// The failure branch really went through the wired registry: the 503 must
+	// be caused by registry contact, not by a pre-registry rejection.
+	if got := failing.requestCount(); got == 0 {
+		t.Fatal("failed activation made no requests to the failing registry")
+	}
 	if got := activeRevisionID(t, server.URL, agent.Agent.ID); got != "rev1" {
 		t.Fatalf("failed activation replaced active: got %q want rev1", got)
 	}
@@ -198,6 +178,10 @@ func TestConfigActivationFailurePreservesActiveAndRetrySucceeds(t *testing.T) {
 	failing.status = 0
 	failing.mu.Unlock()
 	call(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/rev2/activate", adminToken, nil, 200, nil)
+	// The retry genuinely re-pulled from the healthy wired registry.
+	if got := healthy.requestCount(); got == 0 {
+		t.Fatal("successful retry made no requests to the healthy registry")
+	}
 	if got := activeRevisionID(t, server.URL, agent.Agent.ID); got != "rev2" {
 		t.Fatalf("active after retry = %q, want rev2", got)
 	}
@@ -237,25 +221,35 @@ func TestConfigActivationFailurePreservesActiveAndRetrySucceeds(t *testing.T) {
 }
 
 // TestConfigActivationSwitchOffBaseline pins the "switch off == today" contract
-// for VELA-71's default-off toggle: activation must not write config_bundles
-// rows and must not contact a config-bundle registry, while skill
-// materialization still talks only to the skill registry.
+// for VELA-71's default-off toggle. The skill registry is the ONLY registry
+// reachable from the served activation path on current main — it is wired
+// through the materializer's RegistryURL injection point (api.API.Skills ->
+// skills.Materializer.RegistryURL). Its request count is therefore the
+// discriminating probe: no-skills activation must contact no registry at all,
+// and a skills activation may contact exactly this one for materialization.
+// A config-bundle registry cannot be wired today because build+push is not
+// called anywhere on main; bundle-registry traffic assertions belong to the
+// switch-on tests at the new injection point (VELA-71).
 func TestConfigActivationSwitchOffBaseline(t *testing.T) {
 	ctx, db, conn := setupNotifyTest(t)
 	layer := buildIntegrationSkillLayer(t, "skill body")
 	skillRegistry := newIntegrationSkillRegistry(t, "skills/demo", layer)
-	bundleRegistry := newCountingRegistry(t)
 	materializer := newSkillMaterializer(t, skillRegistry.server.URL)
 	server := newConfigRevisionServer(t, ctx, db, materializer, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	agent := register(t, server.URL, "integration", "tck-switch-off-agent")
 
-	// Plain activation (no skills).
+	// Plain activation (no skills): zero registry traffic through the wired
+	// injection point.
 	createRevision(t, server.URL, agent.Agent.ID, map[string]any{
 		"revisionId": "plain", "config": map[string]any{"prompt": "p"},
 	}, 201)
 	call(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/plain/activate", adminToken, nil, 200, nil)
+	if got := skillRegistry.requestCount(); got != 0 {
+		t.Fatalf("no-skill activation contacted the wired registry %d times, want 0", got)
+	}
 
-	// Skill activation: only the skill registry may be contacted.
+	// Skill activation: the wired registry sees exactly the materialization
+	// pulls (manifest + blob) and nothing else.
 	createRevision(t, server.URL, agent.Agent.ID, map[string]any{
 		"revisionId": "with-skills",
 		"config": map[string]any{
@@ -264,15 +258,13 @@ func TestConfigActivationSwitchOffBaseline(t *testing.T) {
 		},
 	}, 201)
 	call(t, server.URL, "POST", revisionPath("integration", agent.Agent.ID)+"/with-skills/activate", adminToken, nil, 200, nil)
-
-	if got := bundleRegistry.requestCount(); got != 0 {
-		t.Fatalf("config-bundle registry received %d requests with switch off, want 0", got)
+	if got := skillRegistry.requestCount(); got == 0 {
+		t.Fatal("skills activation made no requests to the wired registry")
 	}
+
+	// Switch-off contract: no config bundle is persisted by any activation.
 	if got := countConfigBundles(t, conn, "integration"); got != 0 {
 		t.Fatalf("switch-off activation persisted %d config_bundles rows, want 0", got)
-	}
-	if got := skillRegistry.requestCount(); got == 0 {
-		t.Fatal("skill activation made no skill-registry requests")
 	}
 }
 
