@@ -1776,6 +1776,32 @@ for (const [policy, recovery] of [
   });
 }
 
+test("an orphan yields to saved SDK approval, rejection and expiry without a recovery pending", async (t) => {
+  const calls = ["approve", "reject", "error"].map((id) => ({
+    id, name: "bash", arguments: { command: `printf yes > ${id}.txt` },
+  }));
+  const f = await recoveryFixture(t, calls);
+  await f.seed({ id: "orphan", name: "bash", arguments: { command: "printf bad > orphan.txt" } });
+  const decisions = {
+    approve: recoveryDecision("approve"),
+    reject: recoveryDecision("reject", { reason: "declined" }),
+    error: recoveryDecision("error", { code: "expired", message: "timed out" }),
+  };
+  await f.arm(f.checkpoint.pending.map((pending) => ({
+    ...pending, decision: decisions[pending.callId as keyof typeof decisions],
+  })));
+  assert.equal((await waitTerminal(await f.open(), 1)).status, "done");
+  const outputs = Object.fromEntries(f.outputs().map(({ tool_call_id, content }) => [tool_call_id, content]));
+  assert.deepEqual(Object.keys(outputs).sort(), ["approve", "error", "orphan", "reject"]);
+  assert.match(outputs.reject!, /declined/);
+  assert.match(outputs.error!, /expired: timed out/);
+  assert.equal(JSON.parse(outputs.orphan!).error.code, "interrupted");
+  assert.equal(await readFile(join(f.store.cwd, "approve.txt"), "utf8"), "yes");
+  for (const name of ["reject", "error", "orphan"]) {
+    await assert.rejects(readFile(join(f.store.cwd, `${name}.txt`)), { code: "ENOENT" });
+  }
+});
+
 for (const scenario of ["before body", "H3", "two crashes"] as const) {
   test(`H3 requires a separate approval (${scenario})`, { timeout: 20000 }, async (t) => {
     const crashAgain = scenario === "two crashes";
