@@ -31,7 +31,7 @@ test("hook allow opens manual approval in series with a distinct target and the 
 
   gate = restart(gate);
   assert.deepEqual(gate.register(invocation, 20), parked);
-  const allowed = gate.resolvePolicy("policy_call_1", "allow", 30);
+  const allowed = gate.resolvePolicyInput("policy_call_1", { kind: "approve", payload: {} }, 30);
   assert.equal(allowed.status, 202);
   assert.equal(allowed.outcome.kind, "pending");
   assert.deepEqual(allowed.outcome.pending, {
@@ -47,10 +47,10 @@ test("hook allow opens manual approval in series with a distinct target and the 
   assert.deepEqual(gate.start(call.callId)?.arguments, call.arguments);
 });
 
-test("allow without a manual approval requirement permits execution after restart", () => {
+test("wire allow without configured manual approval permits execution after restart", () => {
   let gate = new OpenAIToolCallGate({ selectors: ["write"] });
   gate.register(call, 10);
-  const result = gate.resolvePolicy("policy_call_1", "allow", 20);
+  const result = gate.resolvePolicyInput("policy_call_1", { kind: "approve", payload: {} }, 20);
   assert.equal(result.status, 202);
   assert.equal(result.outcome.kind, "ready");
   gate = restart(gate);
@@ -58,26 +58,55 @@ test("allow without a manual approval requirement permits execution after restar
   assert.deepEqual(gate.start(call.callId), { callId: call.callId, name: call.name, arguments: call.arguments });
 });
 
-test("D10 requires an empty approval object after either policy decision that opens a manual wait", () => {
+test("unapproved wire encodings for require_approval leave the policy wait intact", () => {
+  const gate = new OpenAIToolCallGate({ matchAll: true });
+  const parked = gate.register(call, 10);
+  const decision = { decision: "require_approval" };
+  assert.deepEqual(gate.resolvePolicyInput("policy_call_1", { kind: "approve", payload: decision }, 20), { status: 400 });
+  assert.deepEqual(gate.resolvePolicyInput("policy_call_1", { kind: "custom", payload: decision }, 20), { status: 400 });
+  const restored = restart(gate);
+  assert.deepEqual(restored.register(call, 30), parked);
+  assert.equal(restored.start(call.callId), undefined);
+  const expired = restored.resolvePolicyInput("policy_call_1", {
+    kind: "error", payload: { code: "expired", message: "Policy decision expired" },
+  }, 40);
+  assert.equal(expired.status, 202);
+  assert.equal(expired.outcome.kind, "settled");
+  assert.equal(expired.outcome.isError, true);
+  assert.equal(restored.start(call.callId), undefined);
+});
+
+test("D10 survives restart when an internal decision adds manual approval to an unconfigured call", () => {
   const invalid: ProtocolJson[] = [
-    { arguments: {} }, { arguments: call.arguments }, { path: "different.txt" },
+    { arguments: {} }, { arguments: { ...call.arguments, path: "changed.txt" } }, { path: "different.txt" },
     { reason: "" }, JSON.parse('{"__proto__":{}}'), null, [], false, "",
   ];
   for (const decision of ["allow", "require_approval"] as const) {
-    const invocation = { ...call, manualApprovalRequired: decision === "allow" };
+    const invocation = decision === "allow" ? { ...call, manualApprovalRequired: true } : call;
     let gate = new OpenAIToolCallGate({ matchAll: true });
-    gate.register(invocation, 10);
+    const hook = gate.register(invocation, 10);
+    assert.equal(hook.kind, "pending");
+    gate = restart(gate);
     const manual = gate.resolvePolicy("policy_call_1", decision, 20);
     assert.equal(manual.status, 202);
     assert.equal(manual.outcome.kind, "pending");
+    assert.equal(manual.outcome.pending.kind, "tool_approval");
+    assert.equal(manual.outcome.pending.callId, hook.pending.callId);
+    assert.notEqual(manual.outcome.pending.id, hook.pending.id);
     gate = restart(gate);
+    assert.deepEqual(gate.resolvePolicyInput(hook.pending.id, { kind: "approve", payload: {} }, 30), { status: 409 });
     for (const payload of invalid) {
       assert.deepEqual(gate.resolveApproval(manual.outcome.pending.id, { kind: "approve", payload }), { status: 400 });
       assert.deepEqual(gate.register(invocation, 30), manual.outcome);
       assert.equal(gate.start(call.callId), undefined);
     }
     assert.equal(gate.resolveApproval(manual.outcome.pending.id, { kind: "approve", payload: {} }).status, 202);
-    assert.deepEqual(restart(gate).start(call.callId)?.arguments, call.arguments);
+    gate = restart(gate);
+    assert.deepEqual(gate.start(call.callId)?.arguments, call.arguments);
+    const settled = gate.settle(call.callId, "written");
+    gate = restart(gate);
+    assert.deepEqual(gate.register(invocation, 40), settled);
+    assert.equal(gate.start(call.callId), undefined);
   }
 });
 
@@ -87,7 +116,7 @@ test("static denial short-circuits the hook and either denial path stays settled
     const invocation = { ...call, staticDenied, manualApprovalRequired: true };
     const initial = gate.register(invocation, 10);
     assert.equal(initial.kind, staticDenied ? "settled" : "pending");
-    const decision = gate.resolvePolicy("policy_call_1", "deny", 20);
+    const decision = gate.resolvePolicyInput("policy_call_1", { kind: "reject", payload: { reason: "tck denied" } }, 20);
     assert.equal(decision.status, staticDenied ? 409 : 202);
     const resumed = restart(gate);
     assert.deepEqual(resumed.register(invocation, 30), {

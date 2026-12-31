@@ -1,5 +1,7 @@
 import { pendingIdForCall, serializedArgumentBytes, stableStringify } from "./adapters/openai-agents/pending.js";
-import { PENDING_ARGUMENTS_MAX_BYTES, type PendingInput, type ProtocolJson, type ProtocolObject } from "./protocol.js";
+import {
+  PENDING_ARGUMENTS_MAX_BYTES, type InputKind, type PendingInput, type ProtocolJson, type ProtocolObject,
+} from "./protocol.js";
 
 export type ToolCallPolicyInstruction =
   | { matchAll: true; selectors?: never }
@@ -161,6 +163,21 @@ export class OpenAIToolCallGate {
     return outcome(entry);
   }
 
+  /** Decode only the D8 hook resolution payloads. A producer must fail closed if it cannot convey its decision. */
+  resolvePolicyInput(target: string, input: { kind: InputKind; payload: ProtocolJson }, at: number): DecisionResult {
+    switch (input.kind) {
+      case "approve":
+        if (!isObject(input.payload) || Reflect.ownKeys(input.payload).length !== 0) return { status: 400 };
+        return this.resolvePolicy(target, "allow", at);
+      case "reject":
+      case "error":
+        return this.resolvePolicy(target, "deny", at);
+      default:
+        return { status: 400 };
+    }
+  }
+
+  /** Apply an internal decision. The current `/input` contract has no encoding for `require_approval`. */
   resolvePolicy(target: string, decision: PolicyDecision, at: number): DecisionResult {
     const entry = target.startsWith("policy_") ? this.entries.get(target.slice("policy_".length)) : undefined;
     if (!entry || entry.phase.kind !== "policy") return { status: 409 };
@@ -169,9 +186,11 @@ export class OpenAIToolCallGate {
         entry.phase = toolError("tool_denied", "Tool call denied by policy.");
         break;
       case "allow":
-      case "require_approval":
-        entry.phase = decision === "require_approval" || entry.call.manualApprovalRequired
+        entry.phase = entry.call.manualApprovalRequired
           ? waiting("manual", entry.call, at) : { kind: "ready" };
+        break;
+      case "require_approval":
+        entry.phase = waiting("manual", entry.call, at);
         break;
       default:
         return { status: 400 };
