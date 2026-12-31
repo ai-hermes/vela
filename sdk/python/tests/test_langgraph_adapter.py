@@ -1090,6 +1090,52 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.assertEqual(store.list("tool_executions"), {})
         self.assertEqual(adapter.tool_calls(admission.submissionId, 50).tools, [])
 
+    def test_saved_manual_start_recovers_only_into_its_original_slot(self) -> None:
+        dispatch = "vela_langgraph_adapter.graph.execute_local_tool_result"
+        for orphan in (False, True):
+            with self.subTest(orphan=orphan):
+                store = FileStateStore(self.state_dir / str(orphan))
+                adapter = self.make_adapter(store=store)
+                self.addCleanup(adapter.close)
+                call_id = "call_write"
+                calls_before = len(self.mock.calls)
+                self.mock.set_script([
+                    {"toolCalls": [{"id": call_id, "name": "write",
+                                    "arguments": {"path": "side-effect.txt", "content": "x"}}]},
+                    lambda body: {"text": next(
+                        message["content"] for message in body["messages"] if message.get("tool_call_id") == call_id
+                    )},
+                ])
+                start = adapter._start_tool
+
+                def stop_after_start(*args, **kwargs):
+                    start(*args, **kwargs)
+                    raise RunShutdown()
+
+                with patch.object(adapter, "_start_tool", side_effect=stop_after_start), patch(dispatch) as execute:
+                    submission_id = adapter.submit(SubmitRequest("saved-start", "write")).submissionId
+                    wait_for(lambda: not adapter._runs[submission_id].thread.is_alive())
+                    execute.assert_not_called()
+                adapter.close()
+                key = str(submission_id)
+                if orphan:
+                    store.delete("langgraph_checkpoints", key)
+                with patch(dispatch) as execute:
+                    reopened = self.make_adapter(store=store)
+                    self.addCleanup(reopened.close)
+                    terminal = wait_terminal(reopened, submission_id)
+                    execute.assert_not_called()
+                self.assertFalse(terminal.pendingInputs)
+                if orphan:
+                    self.assertEqual((terminal.status, terminal.reason), ("unanswered", "error"))
+                    self.assertEqual(len(self.mock.calls), calls_before + 1)
+                    self.assertIsNone(store.get("tool_executions", key)[call_id]["result"])
+                else:
+                    self.assertEqual(terminal.status, "done")
+                    self.assertTrue(terminal.answer.startswith("interrupted:"))
+                    result = store.get("tool_executions", key)[call_id]["result"]
+                    self.assertEqual((result["callId"], result["status"]), (call_id, "error"))
+
     def test_missing_provider_call_id_fails_before_dispatch(self) -> None:
         store = FileStateStore(self.state_dir)
         adapter = self.make_adapter(pending=True, approvals="write", store=store)

@@ -60,7 +60,7 @@ from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
 
 from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
-from .graph import RunCancelled, RunShutdown, build_agent_graph
+from .graph import MAX_AUTOMATIC_RERUNS, RunCancelled, RunShutdown, build_agent_graph, saved_tool_plan
 from .artifacts import ArtifactPublisher
 from .submission_config import load_config_snapshot
 from .tool_context import has_tool_runtime_identity, make_tool_context
@@ -118,6 +118,10 @@ class CheckpointPhase(str, Enum):
 
 class ToolExecutionInterrupted(Exception):
     code = "interrupted"
+
+
+class StaleGraphRun(Exception):
+    """A saved graph lacks work the adapter can safely resume."""
 
 
 def _now_iso() -> str:
@@ -906,6 +910,8 @@ class LangGraphAdapter(HarnessAdapter):
                 raise HttpError(409, "input already resolved")
             if record.get("status") in TERMINAL_STATUSES:
                 raise HttpError(409, "submission is closed")
+            if entry.get("kind") == "tool_recovery" and request.kind == "approve" and request.payload != {}:
+                raise HttpError(400, "tool recovery approval requires an empty payload")
 
             decision = {
                 "kind": request.kind,
@@ -948,11 +954,11 @@ class LangGraphAdapter(HarnessAdapter):
     @staticmethod
     def _validate_decision_kind(pending_kind: str, input_kind: str) -> None:
         if input_kind in ("approve", "reject"):
-            allowed = pending_kind == "tool_approval"
+            allowed = pending_kind in ("tool_approval", "tool_recovery")
         elif input_kind == "result":
             allowed = pending_kind in ("subagent_call", "event")
         elif input_kind == "error":
-            allowed = pending_kind in ("tool_approval", "subagent_call", "event")
+            allowed = pending_kind in ("tool_approval", "tool_recovery", "subagent_call", "event")
         elif input_kind == "message":
             allowed = pending_kind == "clarification"
         elif input_kind == "custom":
@@ -984,6 +990,10 @@ class LangGraphAdapter(HarnessAdapter):
             run.text = text
             self._bump_run_locked(run)
 
+    def _tool_executions(self, submission_id: int) -> dict[str, Any]:
+        executions = self._store.get(_TOOL_EXECUTIONS_NS, str(submission_id)) or {}
+        return {entry["fingerprint"]: entry for entry in executions.values()}
+
     def _start_tool(
         self,
         run: _Run,
@@ -993,6 +1003,8 @@ class LangGraphAdapter(HarnessAdapter):
         started_at: int,
         fingerprint: str,
         tool_identity: tuple[str | None, str | None],
+        *,
+        attempt: str | None = None,
     ) -> dict[str, Any]:
         """Commit a new start or read the result of the same graph invocation."""
         with self._lock, self._store._lock:
@@ -1000,11 +1012,20 @@ class LangGraphAdapter(HarnessAdapter):
             executions = self._store.get(_TOOL_EXECUTIONS_NS, key) or {}
             previous = next((entry for entry in executions.values() if entry.get("fingerprint") == fingerprint), None)
             if previous is not None:
-                if previous["result"] is None:
-                    raise ToolExecutionInterrupted("interrupted: execution started without a committed result")
-                if previous["result"] not in (self._store.get(_TOOLS_NS, key) or []):
-                    self._retain_tool_result_locked(run, previous["result"], deduplicate=False)
+                if previous["result"] is not None:
+                    if previous["result"] not in (self._store.get(_TOOLS_NS, key) or []):
+                        self._retain_tool_result_locked(run, previous["result"], deduplicate=False)
+                    return previous
+                if (
+                    attempt is None or previous["recoveryAttempts"]
+                    or (attempt == "automaticReruns" and previous[attempt] >= MAX_AUTOMATIC_RERUNS)
+                ):
+                    raise ToolExecutionInterrupted("interrupted: replay was not authorized")
+                previous[attempt] += 1
+                self._commit_tool_start_locked(run, executions, previous)
                 return previous
+            if attempt is not None:
+                raise ToolExecutionInterrupted("interrupted: saved execution is missing")
 
             call_identity, suffix = call_id, 2
             while call_identity in executions:
@@ -1030,19 +1051,23 @@ class LangGraphAdapter(HarnessAdapter):
                 "startedAt": started_at,
                 "result": None,
             }
-            executions[call_identity] = execution
-            self._store.put(_TOOL_EXECUTIONS_NS, key, executions)
-            run.tools[call_id] = {
-                "callId": call_id,
-                "name": name,
-                "kind": "model",
-                "parentCallId": None,
-                "status": "running",
-                "arguments": arguments,
-                "startedAt": started_at,
-            }
-            self._bump_run_locked(run)
+            self._commit_tool_start_locked(run, executions, execution)
             return execution
+
+    def _commit_tool_start_locked(self, run: _Run, executions: dict[str, Any], execution: dict[str, Any]) -> None:
+        executions[execution["callIdentity"]] = execution
+        self._store.put(_TOOL_EXECUTIONS_NS, str(run.submission_id), executions)
+        call_id = execution["callId"]
+        run.tools[call_id] = {
+            "callId": call_id,
+            "name": execution["name"],
+            "kind": "model",
+            "parentCallId": None,
+            "status": "running",
+            "arguments": execution["arguments"],
+            "startedAt": execution["startedAt"],
+        }
+        self._bump_run_locked(run)
 
     def _publish_artifact(
         self,
@@ -1105,10 +1130,11 @@ class LangGraphAdapter(HarnessAdapter):
                 for candidate in pending:
                     if (
                         isinstance(candidate, dict)
+                        and candidate.get("kind") == kind
                         and (
                             candidate.get("fingerprint") == fingerprint
                             or (descriptor["legacy"] and "fingerprint" not in candidate
-                                and candidate.get("callId") == call_id and candidate.get("kind") == kind)
+                                and candidate.get("callId") == call_id)
                         )
                     ):
                         existing = candidate
@@ -1117,11 +1143,14 @@ class LangGraphAdapter(HarnessAdapter):
                             changed = True
                         break
                 if existing is None:
-                    pending_id = f"pi_{call_id}"
+                    recovery_id = descriptor.get("recoveryId")
+                    pending_id = recovery_id or f"pi_{call_id}"
                     existing_ids = {
                         entry.get("id") for entry in pending if isinstance(entry, dict)
                     }
                     if pending_id in existing_ids:
+                        if recovery_id:
+                            raise ValueError("Recovery pending ID is already in use")
                         suffix = 2
                         while f"{pending_id}_{suffix}" in existing_ids:
                             suffix += 1
@@ -1153,7 +1182,7 @@ class LangGraphAdapter(HarnessAdapter):
                 self._save_checkpoint_locked(run.submission_id, checkpoint)
             self._bump_run_locked(run)
 
-    def _decision_for_call(self, submission_id: int, fingerprint: str) -> dict[str, Any] | None:
+    def _decision_for_call(self, submission_id: int, fingerprint: str, kind: str) -> dict[str, Any] | None:
         with self._lock:
             checkpoint = self._load_checkpoint_locked(submission_id)
             if not checkpoint:
@@ -1165,6 +1194,7 @@ class LangGraphAdapter(HarnessAdapter):
                 if (
                     isinstance(entry, dict)
                     and entry.get("fingerprint") == fingerprint
+                    and entry.get("kind") == kind
                     and isinstance(entry.get("decision"), dict)
                 ):
                     return dict(entry["decision"])
@@ -1293,22 +1323,42 @@ class LangGraphAdapter(HarnessAdapter):
         self._bump_run_locked(run)
         self._start_worker_locked(run, resume=True)
 
-    def _resume_decisions_locked(self, submission_id: int) -> dict[str, Any]:
-        checkpoint = self._load_checkpoint_locked(submission_id)
-        decisions: dict[str, Any] = {}
-        if not checkpoint:
-            return decisions
-        pending = checkpoint.get("pending")
-        if not isinstance(pending, list):
-            return decisions
-        for entry in pending:
-            if (
-                isinstance(entry, dict)
-                and isinstance(entry.get("callId"), str)
-                and isinstance(entry.get("decision"), dict)
-            ):
-                decisions[entry.get("fingerprint", entry["callId"])] = entry["decision"]
-        return decisions
+    def _resume_graph(self, graph, config: dict[str, Any], submission_id: int) -> dict[str, Any]:
+        snapshot = graph.get_state(config)
+        plan = saved_tool_plan(self._config, snapshot.values) if snapshot.next == ("tools",) else []
+        executions = self._tool_executions(submission_id)
+        slots = {item["fingerprint"] for item in plan}
+        orphan = any(row["result"] is None and fingerprint not in slots
+                     for fingerprint, row in executions.items())
+        with self._lock:
+            checkpoint = self._load_checkpoint_locked(submission_id) or {}
+        pending = [entry for entry in checkpoint.get("pending", []) if isinstance(entry, dict)]
+        pending_for_step = False
+        for item in plan:
+            fingerprint = item["fingerprint"]
+            execution = executions.get(fingerprint)
+            if execution is None:
+                kind = item.get("pending_kind")
+            elif execution["result"] is None and not execution["recoveryAttempts"]:
+                kind = "tool_recovery"
+            else:
+                continue
+            pending_for_step |= any(
+                entry.get("kind") == kind and (
+                    entry.get("fingerprint") == fingerprint or (
+                        item["legacy"] and "fingerprint" not in entry and entry.get("callId") == item["callId"]
+                    )
+                )
+                for entry in pending
+            )
+        if orphan and not pending_for_step:
+            raise ToolExecutionInterrupted("interrupted: saved execution has no original result slot")
+        if not pending_for_step and not slots.intersection(executions):
+            if not snapshot.next and snapshot.values and "answer" in snapshot.values:
+                return snapshot.values
+            raise StaleGraphRun()
+        resume = Command(resume=True) if snapshot.interrupts else None
+        return graph.invoke(resume, config, durability="sync")
 
     def _settle_interrupt_locked(
         self,
@@ -1371,9 +1421,7 @@ class LangGraphAdapter(HarnessAdapter):
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
-                with self._lock:
-                    decisions = self._resume_decisions_locked(run.submission_id)
-                result = graph.invoke(Command(resume=decisions), config, durability="sync")
+                result = self._resume_graph(graph, config, run.submission_id)
             else:
                 result = graph.invoke(
                     {
@@ -1437,13 +1485,15 @@ class LangGraphAdapter(HarnessAdapter):
                 self._bump_run_locked(run)
                 self._condition.notify_all()
         except BaseException as error:  # noqa: BLE001 - keep worker failures isolated
-            logger.error("langgraph run failed: %s", _safe_error_detail(error))
+            stale = isinstance(error, StaleGraphRun)
+            if not stale:
+                logger.error("langgraph run failed: %s", _safe_error_detail(error))
             with self._lock:
                 record = self._load_submission_locked(run.submission_id)
                 if record is not None and record.get("status") not in TERMINAL_STATUSES:
                     record["status"] = "unanswered"
                     record["answer"] = None
-                    record["reason"] = "error"
+                    record["reason"] = "shutdown" if stale else "error"
                     self._save_submission_locked(run.submission_id, record)
                 checkpoint = self._load_checkpoint_locked(run.submission_id)
                 if checkpoint is not None:
@@ -1473,6 +1523,10 @@ class LangGraphAdapter(HarnessAdapter):
             )
             checkpoint = self._load_checkpoint_locked(submission_id)
             if checkpoint is None:
+                if self._durable_resume and self._tool_executions(submission_id):
+                    self._runs[submission_id] = run
+                    self._schedule_resume_locked(run)
+                    continue
                 record["status"] = "unanswered"
                 record["answer"] = None
                 record["reason"] = "shutdown"
@@ -1498,7 +1552,10 @@ class LangGraphAdapter(HarnessAdapter):
                     self._save_checkpoint_locked(submission_id, checkpoint)
                 continue
             phase = checkpoint.get("phase")
-            if phase in (CheckpointPhase.READY_TO_RESUME, CheckpointPhase.RESUMING) and checkpoint.get("pending"):
+            if (
+                phase in (CheckpointPhase.READY_TO_RESUME, CheckpointPhase.RESUMING) and checkpoint.get("pending")
+                or self._durable_resume and self._tool_executions(submission_id)
+            ):
                 self._schedule_resume_locked(run)
                 continue
             # A non-pending in-flight run cannot be resumed mid-model; settle honestly.
