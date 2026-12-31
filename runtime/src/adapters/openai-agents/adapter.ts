@@ -45,6 +45,7 @@ import {
   PROTOCOL_VERSION,
   WAIT_FOR_EVENT_TOOL_NAME,
   validateConfigRef,
+  validateRunBudgetPricing,
   validateSubmissionIdentity,
   type CancelRequest,
   type CancelState,
@@ -69,6 +70,7 @@ import {
   normalizeCallAgentArguments,
   validateResultInputArtifacts,
 } from "../../artifacts.js";
+import { loadPricingSnapshot, type PricingTable } from "../../run-budget-pricing.js";
 import {
   DEFAULT_TOOL_PAGE_LIMIT,
   MAX_TOOL_PAGE_LIMIT,
@@ -2499,6 +2501,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       aggregateId = DEFAULT_AGGREGATE_ID,
       configRef?: ConfigRef,
       identityFields: SubmissionIdentityFields = {},
+      runBudget?: unknown,
     ): Promise<SubmitResult> {
       return serial(async () => {
         readyConfig();
@@ -2525,6 +2528,18 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         const checked = validateSubmissionIdentity(identityFields);
         if (checked.error !== undefined) throw new BadRequestError(checked.error);
 
+        let pricingSnapshot: SubmissionRecord["pricingSnapshot"];
+        if (env.VELA_RUN_BUDGET_PRICING === "1" && runBudget !== undefined) {
+          const pricing = validateRunBudgetPricing(runBudget);
+          const message = "budget pricing snapshot unavailable";
+          if (pricing === undefined) throw new BadRequestError(message);
+          const snapshot = await loadPricingSnapshot(pricing, {
+            configDir: env.VELA_CONFIG_DIR || "/run/vela/config",
+          });
+          if (!snapshot.ok) throw new BadRequestError(message);
+          pricingSnapshot = { ...pricing, bytesBase64: snapshot.bytes.toString("base64") };
+        }
+
         // For a new aggregate, the filesystem-safe aggregate id doubles as the conversation id.
         const conversationId = existingConversationId ?? aggregateId;
         if (existingConversationId === undefined) await workspace.resolveConversation(aggregateId, conversationId);
@@ -2543,6 +2558,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
           ...checked.identity,
+          ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
           model: config!.model,
           api: config!.api,
           createdAt: now(),
@@ -2557,6 +2573,15 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         run.completion = executeRun(run).catch(() => undefined);
         return { submissionId, requestId };
       });
+    },
+
+    async pricingTable(submissionId: number): Promise<PricingTable | undefined> {
+      const conversationId = await readyWorkspace().conversationOfSubmission(submissionId);
+      if (conversationId === undefined) return undefined;
+      const record = await conversationStore(conversationId).findBySubmissionId(submissionId);
+      const snapshot = record?.pricingSnapshot;
+      if (snapshot === undefined) return undefined;
+      return JSON.parse(Buffer.from(snapshot.bytesBase64, "base64").toString("utf8")) as PricingTable;
     },
 
     async cancel(submissionId: number, _options?: CancelRequest): Promise<{ state: CancelState }> {
@@ -2686,7 +2711,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const store = conversationStore(conversationId);
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      const { tenantId: _tenantId, agentId: _agentId, ...publicRecord } = record;
+      const { tenantId: _tenantId, agentId: _agentId, pricingSnapshot: _pricingSnapshot, ...publicRecord } = record;
       const statusRecord: SubmissionStatus = publicRecord;
       statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (isTerminalStatus(record.status)) return statusRecord;

@@ -343,8 +343,10 @@ export class FileSessionStore implements SessionStorePort {
   }
 
   async findByRequestId(requestId: string): Promise<SubmissionRecord | undefined> {
-    const records = await this.readSubmissions();
-    return records.find((entry) => entry.requestId === requestId);
+    // Admission deduplication must not create directories before validation.
+    const records = await readJsonFile<SubmissionRecord[]>(this.submissionsFile);
+    const record = records?.find((entry) => entry.requestId === requestId);
+    return record === undefined ? undefined : normalizeStoredSubmission(record);
   }
 
   async findBySubmissionId(submissionId: number): Promise<SubmissionRecord | undefined> {
