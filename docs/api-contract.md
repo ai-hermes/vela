@@ -1418,6 +1418,10 @@ Create request:
   lowercase letters/digits/hyphens (start/end alphanumeric), targets must exist in the same
   tenant and cannot equal the owning Agent. Validation failures return `400`; duplicate
   `revisionId` returns `409`.
+- `config.toolConfig` and `config.approvalConfig` are optional JSON objects with arbitrary
+  properties, as declared by `AgentConfig` in `/openapi.yaml`. Their canonical JSON is
+  limited to 16 KiB and 8 KiB, respectively. The same schema describes these fields in
+  revision responses, which can contain properties from previously stored revisions.
 - Initial status is `draft`, or `pending_approval` when `requireApproval:true`.
   `createdBy` is the admin principal (`admin-token:<hash-prefix>`, derived from
   the underlying admin credential fingerprint for both bearer and cookie
