@@ -18,6 +18,82 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func TestActiveRecoveryCarriesDispatchClaimAndDrainsOthers(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "active-recovery")
+	request, binding := dispatchClaimRequest(t, env, agent, "recover-owner")
+	other, _ := dispatchClaimRequest(t, env, agent, "recover-other")
+	own, err := env.db.ClaimDispatch(env.ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competing, err := env.db.ClaimDispatch(env.ctx, other, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEpoch := own.Epoch
+	_, before, _ := env.ate.counts()
+	result := make(chan error, 1)
+	go func() {
+		result <- env.provisioner.RecoverWithDispatchClaim(env.ctx, request.TenantID, request.AgentID, request.AggregateID, &own)
+	}()
+	eventually(t, 4*time.Second, func() bool {
+		select {
+		case err := <-result:
+			t.Fatalf("recovery returned before draining the other claim: %v", err)
+		default:
+		}
+		return env.aggregateRecord(t, request.AgentID, request.AggregateID).State == "config_switching"
+	})
+	if _, resumes, _ := env.ate.counts(); resumes != before {
+		t.Fatal("recovery issued a resume while another claim was pending")
+	}
+	if released, err := env.db.ReleaseDispatchClaim(env.ctx, competing); err != nil || !released {
+		t.Fatalf("drain other claim: %v, %v", released, err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-env.ctx.Done():
+		t.Fatal("recovery waited for its own dispatch claim")
+	}
+	if own.Epoch != oldEpoch+1 {
+		t.Fatalf("dispatch epoch after recovery = %d, originally %d", own.Epoch, oldEpoch)
+	}
+	if ok, err := env.db.UpdateClaimedDispatch(env.ctx, own, 0); err != nil || !ok {
+		t.Fatalf("continued dispatch under handed-off claim: %v, %v", ok, err)
+	}
+}
+
+func TestRecoveryTakeoverRetainsExpiredOriginForReplay(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "recovery-takeover")
+	request, binding := dispatchClaimRequest(t, env, agent, "recover-takeover")
+	own, err := env.db.ClaimDispatch(env.ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := env.db.UpdateClaimedDispatch(env.ctx, own, 0); err != nil || !ok {
+		t.Fatalf("record possible Submit: %v, %v", ok, err)
+	}
+	if _, err := env.db.ClaimRecoverySwitch(env.ctx, binding, "crashed", time.Minute, &own); err != nil {
+		t.Fatal(err)
+	}
+	env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp() WHERE active_binding_id = $1`, binding.ID)
+	env.exec(t, `UPDATE vela.dispatch_claims SET expires_at = clock_timestamp() WHERE request_id = $1`, request.ID)
+	if _, err := env.db.ClaimDispatchReplay(env.ctx, time.Minute); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("origin replay raced recovery: %v", err)
+	}
+	if err := env.maintainer(0).ReconcileRecovery(env.ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := env.db.ClaimDispatchReplay(env.ctx, time.Minute); err != nil || got.RequestID != request.ID {
+		t.Fatalf("origin claim unavailable for replay after recovery: %+v, %v", got, err)
+	}
+}
+
 func TestConfigDrainReplaysCancelsAndPublishesTools(t *testing.T) {
 	env := newPhase2Env(t, 0)
 	ctx := env.ctx

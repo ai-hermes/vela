@@ -854,7 +854,15 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 // RecoverAggregate force-resumes a dedicated Actor even when the DB still says
 // active, covering the race where an external suspend succeeded but its
 // conditional DB update missed. It validates UID/Harness before returning.
-func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) (resultErr error) {
+func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string) error {
+	return p.recoverAggregate(ctx, tenantID, agentID, aggregateID, nil)
+}
+
+func (p *Provisioner) RecoverWithDispatchClaim(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, dispatch *store.DispatchClaim) error {
+	return p.recoverAggregate(ctx, tenantID, agentID, aggregateID, dispatch)
+}
+
+func (p *Provisioner) recoverAggregate(ctx context.Context, tenantID string, agentID uuid.UUID, aggregateID string, dispatch *store.DispatchClaim) (resultErr error) {
 	if aggregateID == "" {
 		aggregateID = "default"
 	}
@@ -864,9 +872,6 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	}
 	if loaded == nil {
 		return fmt.Errorf("%w: aggregate binding does not exist", ErrProvisionFailed)
-	}
-	if loaded.State == "config_switching" {
-		return domain.ErrAggregateConfigSwitching
 	}
 	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
@@ -881,7 +886,7 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if record.State == "suspended" {
 		return p.ResumeAggregate(ctx, tenantID, agentID, aggregateID)
 	}
-	if record.State != "active" || record.ActiveBindingID == nil {
+	if (record.State != "active" && record.State != "config_switching") || record.ActiveBindingID == nil {
 		return fmt.Errorf("%w: aggregate binding state %s cannot be recovered", ErrProvisionFailed, record.State)
 	}
 	binding, err := p.Store.GetBinding(ctx, *record.ActiveBindingID)
@@ -891,6 +896,40 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if binding.ID != *record.ActiveBindingID || !bindingMatches(binding, tenantID, agentID, aggregateID, actorName, agentBinding) {
 		return fmt.Errorf("%w: active aggregate binding does not match aggregate mapping", ErrProvisionFailed)
 	}
+	s, ok := p.Store.(*store.Store)
+	if !ok {
+		return errors.New("aggregate recovery lease is unavailable")
+	}
+	l, err := s.ClaimRecoverySwitch(ctx, binding, p.owner(), p.lease(), dispatch)
+	if err != nil {
+		return err
+	}
+	var own store.DispatchClaim
+	if dispatch != nil {
+		own = *dispatch
+	}
+	opCtx, cancel := context.WithTimeout(ctx, min(p.operationTimeout(), p.lease()))
+	defer cancel()
+	check := func(ctx context.Context) error {
+		drained, err := s.CheckRecoverySwitch(ctx, l, own)
+		if err == nil && !drained {
+			return domain.ErrAggregateConfigSwitching
+		}
+		return err
+	}
+	timer := time.NewTicker(p.poll())
+	defer timer.Stop()
+	for err := check(opCtx); err != nil; err = check(opCtx) {
+		if !errors.Is(err, domain.ErrAggregateConfigSwitching) || dispatch == nil {
+			return err
+		}
+		select {
+		case <-opCtx.Done():
+			return errors.Join(domain.ErrAggregateConfigSwitching, opCtx.Err())
+		case <-timer.C:
+		}
+	}
+	opCtx = actor.WithLeaseCheck(opCtx, check)
 	defer func() {
 		outcome := "success"
 		result := audit.ResultSuccess
@@ -913,7 +952,7 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 		"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 		"actor_name", actorName,
 	)
-	resumed, _, err := ateClient.ResumeActor(ctx, binding.Atespace, binding.ActorName)
+	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
 		p.logCapacity(logger, tenantID, agentID, aggregateID, actorName, err)
 		return fmt.Errorf("%w: resume actor: %w", ErrProvisionFailed, err)
@@ -921,12 +960,18 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	if resumed.UID != binding.ActorUID {
 		return fmt.Errorf("%w: resume actor uid %q does not match bound uid %q", ErrProvisionFailed, resumed.UID, binding.ActorUID)
 	}
-	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
+	if err := check(opCtx); err != nil {
+		return err
+	}
+	probed, err := p.Prober.Probe(opCtx, registrationFor(binding, harnessAdapter))
 	if err != nil {
 		return fmt.Errorf("%w: probe actor: %w", ErrProvisionFailed, err)
 	}
 	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
 		return fmt.Errorf("%w: probed actor identity does not match pinned binding", ErrProvisionFailed)
+	}
+	if err := s.FinishRecoverySwitch(opCtx, l, own); err != nil {
+		return err
 	}
 	logger.Info("recovered dedicated actor", "actor_uid", binding.ActorUID, "binding_id", binding.ID)
 	return nil

@@ -449,6 +449,24 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 	return deleted, nil
 }
 
+func (m *Maintainer) ReconcileRecovery(ctx context.Context, limit int) error {
+	s, ok := m.Store.(*store.Store)
+	if !ok {
+		return nil
+	}
+	rows, err := s.ListExpiredRecoverySwitches(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		err := m.Provisioner.RecoverAggregate(ctx, row.TenantID, row.AgentID, row.AggregateID)
+		if err != nil && !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			m.logger().Warn("retry aggregate recovery", "aggregate_id", row.AggregateID, "error", err)
+		}
+	}
+	return nil
+}
+
 func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error) {
 	if m.Provisioner == nil {
 		return 0, errors.New("provisioner is not configured")

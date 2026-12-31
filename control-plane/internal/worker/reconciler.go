@@ -127,6 +127,13 @@ func (r *Reconciler) runLifecycle(ctx context.Context) {
 	} else if count > 0 {
 		logger.Info("updated dedicated actor egress policies", "count", count)
 	}
+	if recovery, ok := r.Lifecycle.(interface {
+		ReconcileRecovery(context.Context, int) error
+	}); ok {
+		if err := recovery.ReconcileRecovery(ctx, 20); err != nil {
+			logger.Error("scan expired aggregate recoveries", "error", err)
+		}
+	}
 	if count, err := r.Lifecycle.ReconcileIdentity(ctx, 20); err != nil {
 		logger.Error("reconcile dedicated actor identities", "error", err)
 	} else if count > 0 {

@@ -177,6 +177,14 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	claims, claimed := d.Store.(dispatchClaimStore)
 	claimed = claimed && dedicated
 	var claim store.DispatchClaim
+	recover := func() error {
+		if recoverer, ok := d.Resumer.(interface {
+			RecoverWithDispatchClaim(context.Context, string, uuid.UUID, string, *store.DispatchClaim) error
+		}); claimed && ok {
+			return recoverer.RecoverWithDispatchClaim(ctx, request.TenantID, request.AgentID, binding.AggregateID, &claim)
+		}
+		return d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID)
+	}
 	submitStarted := false
 	canCall := func() bool {
 		if !claimed {
@@ -265,7 +273,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			if !canCall() || d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 				return
 			}
-			if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
+			if recoverErr := recover(); recoverErr == nil {
 				if !canCall() || d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 					return
 				}
@@ -361,7 +369,7 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		if !begin() {
 			return
 		}
-		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
+		if recoverErr := recover(); recoverErr == nil {
 			if !begin() {
 				return
 			}
