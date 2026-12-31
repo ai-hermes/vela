@@ -231,8 +231,8 @@ func TestSubmissionInputHandlerFenceOrderAndStates(t *testing.T) {
 		}
 	})
 
-	t.Run("immediate delivery never wakes suspended or suspending aggregate", func(t *testing.T) {
-		for _, state := range []string{"suspended", "suspending"} {
+	t.Run("immediate delivery never wakes a fenced aggregate", func(t *testing.T) {
+		for _, state := range []string{"suspended", "suspending", "config_switching"} {
 			events := []string{}
 			store := newFenceStore(state, &events)
 			runtime := &fenceOrderRuntime{events: &events}
@@ -248,6 +248,9 @@ func TestSubmissionInputHandlerFenceOrderAndStates(t *testing.T) {
 			})
 			if !errors.Is(err, actor.ErrInputUnavailable) {
 				t.Fatalf("%s error = %v, want ErrInputUnavailable", state, err)
+			}
+			if !IsAggregateDeferred(err) {
+				t.Fatalf("%s consumed a delivery attempt: %v", state, err)
 			}
 			if len(events) != 2 || events[0] != "touch" || events[1] != "inspect" {
 				t.Fatalf("%s events = %v, want touch+inspect only", state, events)
@@ -525,6 +528,16 @@ func TestCancelerFenceSuspendingDefersWithoutRuntimeOrFailure(t *testing.T) {
 	}
 }
 
+func TestCancelerDefersConfigSwitch(t *testing.T) {
+	canceler, store, _, _, events := newFenceCanceler("config_switching")
+	if err := canceler.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.deferred != 1 || store.failures != 0 || !slices.Equal(*events, []string{"touch", "inspect", "defer"}) {
+		t.Fatalf("config switch cancel defer=%d failures=%d events=%v", store.deferred, store.failures, *events)
+	}
+}
+
 type r1ReconcileStore struct {
 	*reconcileStoreStub
 	record domain.AggregateBindingRecord
@@ -546,6 +559,28 @@ func (r *countingRuntime) Submit(context.Context, actor.SubmitRequest) (actor.Su
 func (r *countingRuntime) Query(context.Context, int64) (json.RawMessage, string, error) {
 	r.queryCalls++
 	return json.RawMessage(`{"status":"done"}`), "done", nil
+}
+
+func TestReconcilerDefersMixedGroupDuringConfigSwitch(t *testing.T) {
+	binding := uuid.New()
+	requests := admitted(binding, 11, 12)
+	requests[0].RuntimeState = "interrupted"
+	requests[1].RuntimeState = "running"
+	store := &r1ReconcileStore{
+		reconcileStoreStub: &reconcileStoreStub{requests: requests},
+		record:             domain.AggregateBindingRecord{State: "config_switching", ActiveBindingID: &binding},
+	}
+	runtime := &countingRuntime{}
+	r := &Reconciler{Store: store, Resolver: fixedRuntimeResolver{runtime}, Logger: slog.Default()}
+	r.reconcileGroup(context.Background(), requests)
+	if runtime.readyCalls != 0 || runtime.queryCalls != 0 {
+		t.Fatalf("config switch woke mixed group: ready=%d queries=%d", runtime.readyCalls, runtime.queryCalls)
+	}
+	store.record.State = "active"
+	r.reconcileGroup(context.Background(), requests)
+	if runtime.readyCalls != 1 || runtime.queryCalls != len(requests) {
+		t.Fatalf("released switch did not poll mixed group: ready=%d queries=%d", runtime.readyCalls, runtime.queryCalls)
+	}
 }
 
 func TestReconcilerR1SkipsSuspendedOrSuspendingInterruptedRequests(t *testing.T) {

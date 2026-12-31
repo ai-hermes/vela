@@ -18,6 +18,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/artifacts"
 	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/config"
+	"github.com/ai-hermes/vela/control-plane/internal/configbundle/registry"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
@@ -218,6 +219,17 @@ func main() {
 		dispatcher := &worker.Dispatcher{Store: db, Stream: redisStream, Resolver: resolver, Resumer: provisioner, MinIdle: cfg.PendingMinIdle, Logger: logger, MaxAttempts: cfg.DispatchMaxAttempts, RetryBase: cfg.DispatchRetryBase, RetryMax: cfg.DispatchRetryMax}
 		run("dispatcher", dispatcher.Run)
 	}
+	var materializer *skills.Materializer
+	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler" {
+		materializer = skills.NewMaterializer(cfg.SkillCacheDir)
+		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
+		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)
+		if credErr != nil {
+			logger.Error("invalid skill registry credentials configuration")
+			os.Exit(2)
+		}
+		materializer.Credentials = credentials
+	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
 		if cfg.AuditEventsEnabled {
 			run("audit-outbox", func(ctx context.Context) error {
@@ -232,7 +244,17 @@ func main() {
 			PrepareTimeout:       cfg.SuspendPrepareTimeout,
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
+		var pusher *registry.Pusher
+		if cfg.ConfigBundleRegistry != "" {
+			pusher, err = registry.NewPusher(cfg)
+			if err != nil {
+				logger.Error("configure config bundle publisher", "error", err)
+				os.Exit(2)
+			}
+		}
 		reconciler := &worker.Reconciler{
+			Config: &worker.ConfigReconciler{Store: db, Pusher: pusher, Skills: materializer, Logger: logger,
+				Profiles: profiles, BaseStale: provisioner.ConfigBaseStale},
 			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,
 			HarvestTimeout: cfg.HarvestTimeout, HarvestSteps: harvestSteps,
 		}
@@ -276,14 +298,6 @@ func main() {
 		run("callback-deliverer", callbackDeliverer.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
-		materializer := skills.NewMaterializer(cfg.SkillCacheDir)
-		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
-		credentials, credErr := skills.LoadCredentials(cfg.SkillCredentialsFile, cfg.SkillCredentials)
-		if credErr != nil {
-			logger.Error("invalid skill registry credentials configuration")
-			os.Exit(2)
-		}
-		materializer.Credentials = credentials
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{

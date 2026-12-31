@@ -158,7 +158,7 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 	}
 	record := aggregateBindingRecordFromDB(row)
 	switch row.State {
-	case "active":
+	case "active", "config_switching":
 		if !row.ActiveBindingID.Valid {
 			return domain.AggregateClaim{}, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
 		}
@@ -392,6 +392,11 @@ func (s *Store) CommitAggregateBinding(ctx context.Context, binding domain.Bindi
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("insert aggregate binding: %w", err)
 	}
+	if !binding.ConfigGate.MeasuredAt.IsZero() {
+		if err := observeBindingConfigGate(ctx, tx, binding, binding.ConfigGate); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	var quotaCharged int64
 	if row.ActiveBindingID.Valid && row.ActiveBindingID.UUID != binding.ID {
 		_, charged, settleErr := s.settleBindingRequestsTx(ctx, q, row.ActiveBindingID.UUID,
@@ -623,7 +628,7 @@ func (s *Store) RetireAggregateBinding(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
+	if row.State == "config_switching" || row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	if row.State == "retired" {
@@ -669,7 +674,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
+	if row.State == "config_switching" || row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "aggregate_reset", "aggregate reset")

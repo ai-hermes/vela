@@ -467,8 +467,10 @@ const ExpiredNestedTasksDoc = defineDoc<{ ids: number[] }>({
   checkpointWhen: () => true,
 });
 
-/** Settle the pending children of a timed-out tool before Pi abandons its owned work. */
-export async function expireNestedPendingInputs(api: ToolExecutionApi, context: Context): Promise<void> {
+/** Settle the pending children of an ending tool before Pi abandons its owned work. */
+export async function expireNestedPendingInputs(
+  api: ToolExecutionApi, context: Context, message = "parent tool timed out",
+): Promise<void> {
   const live = await api.snapshot(LiveDoc, api.conversationId, context);
   const liveOwner = ownerFromLive(live);
   const parents = new Map(live?.nestedTools?.map((slot) => [slot.taskId, slot.parentTaskId]));
@@ -497,8 +499,9 @@ export async function expireNestedPendingInputs(api: ToolExecutionApi, context: 
       const signal = await tx.signal(id, PendingInputSignal, pendingSignalKey(kind), {
         kind: "error",
         idempotencyKey: `expired_${target}`,
-        payload: { code: "expired", message: "parent tool timed out" },
+        payload: { code: "expired", message },
       });
+      // An external input can win the signal slot with its own durable receipt.
       if (signal !== "delivered") return;
       if (owner !== null) {
         const tombstones = await tx.doc(PendingTombstoneDoc, String(owner), null);

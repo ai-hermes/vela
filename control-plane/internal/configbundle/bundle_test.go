@@ -25,7 +25,7 @@ const demoDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef01234
 const demoImage = "registry.example/ns/skill@" + demoDigest
 const demoConfig = `{"prompt":"你好","skills":[{"image":"` + demoImage + `","name":"demo"}]}`
 
-func discardBundle(context.Context, string, string, int32, string, string) (db.VelaConfigBundle, error) {
+func discardBundle(context.Context, db.UpsertConfigBundleParams) (db.VelaConfigBundle, error) {
 	return db.VelaConfigBundle{}, nil
 }
 
@@ -162,12 +162,12 @@ func TestInvalidSkill(t *testing.T) {
 
 func TestConflictingSkillContent(t *testing.T) {
 	var recorded string
-	b := Builder{Record: func(_ context.Context, tenant, _ string, _ int32, _, diffID string) (db.VelaConfigBundle, error) {
-		if tenant == "tenant-a" {
-			if recorded != "" && recorded != diffID {
+	b := Builder{Record: func(_ context.Context, record db.UpsertConfigBundleParams) (db.VelaConfigBundle, error) {
+		if record.TenantID == "tenant-a" {
+			if recorded != "" && recorded != record.LayerDiffID {
 				return db.VelaConfigBundle{}, domain.ErrConfigConflict
 			}
-			recorded = diffID
+			recorded = record.LayerDiffID
 		}
 		return db.VelaConfigBundle{}, nil
 	}}
@@ -190,9 +190,33 @@ func TestConflictingSkillContent(t *testing.T) {
 	}
 }
 
+func TestSkillContentDigestIgnoresLayerEncoding(t *testing.T) {
+	config := fileEntry("revision/config.json", []byte("{}"))
+	skill := fileEntry("revision/skills/demo/SKILL.md", []byte("first"))
+	build := func(marker string) ([]byte, string) {
+		t.Helper()
+		config.header.PAXRecords = map[string]string{tenantPAXKey: marker}
+		layer, content, err := writeLayer(context.Background(), []archiveEntry{config, skill}, "revision/skills/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return layer, content
+	}
+	firstLayer, firstContent := build("format-1")
+	secondLayer, secondContent := build("format-2")
+	if bytes.Equal(firstLayer, secondLayer) || firstContent != secondContent {
+		t.Fatal("PAX changes must alter the layer and preserve the skill content digest")
+	}
+	skill.data = []byte("other")
+	_, changedContent := build("format-2")
+	if changedContent == firstContent {
+		t.Fatal("changed skill bytes retained the prior content digest")
+	}
+}
+
 func TestMaterializerCredentialsAndCacheStayOutOfBundle(t *testing.T) {
 	ctx := context.Background()
-	layer, err := writeLayer(ctx, []archiveEntry{fileEntry("SKILL.md", []byte("demo skill"))})
+	layer, _, err := writeLayer(ctx, []archiveEntry{fileEntry("SKILL.md", []byte("demo skill"))}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

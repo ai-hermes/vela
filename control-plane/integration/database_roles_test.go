@@ -11,16 +11,18 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
+	"github.com/ai-hermes/vela/control-plane/internal/db"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/migrations"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestControlPlaneDatabaseRoles(t *testing.T) {
-	for _, priorVersion := range []int{0, 38, 39, 40, 42, 43} {
+	for _, priorVersion := range []int{0, 38, 39, 40, 42, 43, 44, 45} {
 		scenario := "fresh"
 		if priorVersion != 0 {
 			scenario = fmt.Sprintf("upgrade_from_%03d", priorVersion)
@@ -86,6 +88,21 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			if priorVersion < 42 {
 				grantRuntime()
 			}
+			if priorVersion >= 44 {
+				var allowed bool
+				check(migrationConn.QueryRow(ctx, `SELECT has_column_privilege('vela_control_runtime', 'vela.config_bundles', 'layer_diff_id', 'UPDATE')`).Scan(&allowed))
+				if allowed {
+					t.Fatal("runtime could update layer_diff_id before migration 046")
+				}
+				exec(migrationConn, "INSERT INTO vela.tenants (id) VALUES ('pre-046')")
+				exec(migrationConn, `INSERT INTO vela.config_bundles (tenant_id, config_digest, schema_version, content_key,
+					status, layer_diff_id, layer_blob_digest, registry_repository, manifest_digest, size_bytes)
+					VALUES ('pre-046', 'config', 1, 'legacy', 'ready', 'diff-v1', 'blob-v1', 'old-repo', 'manifest-v1', 256)`)
+				exec(migrationConn, `INSERT INTO vela.config_bundles (tenant_id, config_digest, schema_version, content_key,
+					status, layer_diff_id, lease_owner, lease_expires_at, attempts)
+					VALUES ('pre-046', 'building-config', 1, 'legacy-building', 'building', 'diff-v1',
+						'worker', clock_timestamp() + interval '1 minute', 1)`)
+			}
 			if priorVersion == 43 {
 				exec(migrationConn, "INSERT INTO vela.tenants (id) VALUES ('pre-044')")
 				exec(migrationConn, `INSERT INTO vela.config_bundles
@@ -111,6 +128,9 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			check(err)
 			defer runtimeConn.Close(context.Background())
 			assertRuntimeDatabaseGrants(t, ctx, runtimeConn)
+			if priorVersion >= 44 {
+				testConfigBundleFormat(t, ctx, runtimeStore)
+			}
 			if priorVersion == 43 {
 				var status, diffID string
 				check(runtimeConn.QueryRow(ctx, `SELECT status, layer_diff_id FROM vela.config_bundles
@@ -207,7 +227,6 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"UPDATE vela.request_config_pins SET config_revision_id = config_revision_id",
 				"DELETE FROM vela.request_config_pins",
 				"TRUNCATE vela.request_config_pins",
-				"UPDATE vela.config_bundles SET layer_diff_id = layer_diff_id",
 				"UPDATE vela.config_bundles SET schema_version = schema_version",
 				"UPDATE vela.config_bundles SET composite_manifest_digest = NULL",
 				"DELETE FROM vela.config_bundles",
@@ -249,7 +268,7 @@ func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.St
 	read("pending", "", "")
 	claim := func(want error) store.ConfigBundleLease {
 		t.Helper()
-		lease, err := db.ClaimConfigBundle(ctx, tenant, key, "worker", time.Minute)
+		lease, err := db.ClaimConfigBundle(ctx, tenant, key, "diff", "worker", time.Minute)
 		check(err, want)
 		return lease
 	}
@@ -292,11 +311,80 @@ func testConfigBundleTransitions(t *testing.T, ctx context.Context, db *store.St
 	check(err, nil)
 
 	const emptyDigest = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
-	builder := configbundle.Builder{Record: db.UpsertConfigBundle}
+	builder := configbundle.Builder{Record: db.RecordConfigBundle}
 	bundle, err := builder.Build(ctx, tenant, []byte("{}"), emptyDigest, domain.ConfigMaterialization{})
 	check(err, nil)
 	_, err = other.UpsertConfigBundle(ctx, tenant, emptyDigest, 1, bundle.ContentKey, "different")
 	check(err, domain.ErrConfigConflict)
+}
+
+func testConfigBundleFormat(t *testing.T, ctx context.Context, bundles *store.Store) {
+	check := func(got, want error) {
+		t.Helper()
+		if !errors.Is(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	row, err := bundles.UpsertConfigBundle(ctx, "pre-046", "config", 1, "legacy", "diff-v1")
+	check(err, nil)
+	if row.Status != "ready" || row.LayerDiffID != "diff-v1" || row.BuilderVersion != 1 || row.SkillContentDigest.Valid ||
+		row.LayerBlobDigest.String != "blob-v1" || row.RegistryRepository.String != "old-repo" ||
+		row.ManifestDigest.String != "manifest-v1" || row.SizeBytes.Int64 != 256 {
+		t.Fatalf("migration did not preserve the legacy ready bundle: %+v", row)
+	}
+	v1 := db.UpsertConfigBundleParams{TenantID: "pre-046", ConfigDigest: "config", SchemaVersion: 1, ContentKey: "legacy",
+		LayerDiffID: "diff-v1", BuilderVersion: 1,
+		SkillContentDigest: pgtype.Text{String: "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", Valid: true}}
+	v2 := v1
+	v2.BuilderVersion, v2.LayerDiffID = 2, "diff-v2"
+	_, err = bundles.RecordConfigBundle(ctx, v2)
+	check(err, domain.ErrConfigConflict)
+	row, err = bundles.RecordConfigBundle(ctx, v1)
+	check(err, nil)
+	if row.Status != "ready" || row.SkillContentDigest != v1.SkillContentDigest {
+		t.Fatalf("legacy row was not pinned without changing its state: %+v", row)
+	}
+	drift := v2
+	drift.SkillContentDigest.String = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	_, err = bundles.RecordConfigBundle(ctx, drift)
+	check(err, domain.ErrConfigConflict)
+	row, err = bundles.RecordConfigBundle(ctx, v2)
+	check(err, nil)
+	if row.Status != "stale" || row.LayerDiffID != v2.LayerDiffID || row.BuilderVersion != 2 || row.ManifestDigest.Valid ||
+		row.LayerBlobDigest.Valid || row.RegistryRepository.Valid || row.SizeBytes.Valid {
+		t.Fatalf("unexpected row after format advance: %+v", row)
+	}
+	_, err = bundles.RecordConfigBundle(ctx, v1)
+	check(err, domain.ErrConfigConflict)
+	_, err = bundles.ClaimConfigBundle(ctx, v1.TenantID, v1.ContentKey, v1.LayerDiffID, "old", time.Minute)
+	check(err, domain.ErrConfigTransition)
+
+	building := v1
+	building.ConfigDigest, building.ContentKey = "building-config", "legacy-building"
+	lease := store.ConfigBundleLease{TenantID: building.TenantID, ContentKey: building.ContentKey, Owner: "worker", Attempt: 1}
+	check(bundles.RenewConfigBundle(ctx, lease, time.Minute), nil)
+	row, err = bundles.RecordConfigBundle(ctx, building)
+	check(err, nil)
+	if row.Status != "building" || row.LeaseOwner.String != lease.Owner || row.Attempts != lease.Attempt {
+		t.Fatalf("pinning the legacy bundle changed its lease: %+v", row)
+	}
+	building.BuilderVersion, building.LayerDiffID = v2.BuilderVersion, v2.LayerDiffID
+	row, err = bundles.RecordConfigBundle(ctx, building)
+	check(err, nil)
+	if row.Status != "stale" || row.LeaseOwner.Valid || row.LeaseExpiresAt.Valid {
+		t.Fatalf("format upgrade did not clear the legacy lease: %+v", row)
+	}
+	check(bundles.RenewConfigBundle(ctx, lease, time.Minute), domain.ErrConfigTransition)
+	newLease, err := bundles.ClaimConfigBundle(ctx, building.TenantID, building.ContentKey, building.LayerDiffID, lease.Owner, time.Minute)
+	check(err, nil)
+	check(bundles.RenewConfigBundle(ctx, lease, time.Minute), domain.ErrConfigTransition)
+	check(bundles.MarkConfigBundleReady(ctx, lease, "repo", "old-blob", "old-manifest", 256), domain.ErrConfigTransition)
+	check(bundles.MarkConfigBundleReady(ctx, newLease, "repo", "new-blob", "new-manifest", 512), nil)
+	row, err = bundles.RecordConfigBundle(ctx, building)
+	check(err, nil)
+	if row.Status != "ready" || row.ManifestDigest.String != "new-manifest" {
+		t.Fatalf("unexpected row after new format published: %+v", row)
+	}
 }
 
 func assertRuntimeDatabaseGrants(t *testing.T, ctx context.Context, conn *pgx.Conn) {

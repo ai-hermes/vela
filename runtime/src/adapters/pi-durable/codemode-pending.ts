@@ -24,7 +24,7 @@ export class PendingCodemodeSandbox extends CodemodeSandbox {
   }
 }
 
-export function expireCodemodePendingOnTimeout(extension: Extension): Extension {
+export function expireCodemodePendingOnExit(extension: Extension): Extension {
   return {
     ...extension,
     tools: extension.tools?.map((tool) => tool.name === CODEMODE_TOOL_NAME ? {
@@ -34,14 +34,16 @@ export function expireCodemodePendingOnTimeout(extension: Extension): Extension 
           () => api.memo(timeoutMemo, true, context),
           () => tool.execute(args, api, context),
         );
+        if (result.kind !== undefined) return result;
         // Pi 1.8 skips the sandbox on an expired restart and reports it only in the result text.
         // The expired-restart regression in pending-pi.test.ts pins this behavior.
-        const deadlinePassedBeforeStart = result.kind === undefined && result.isError
+        const deadlinePassedBeforeStart = result.isError
           && result.output?.some((item) => item.type === "text"
             && item.text === "Script timed out: its deadline passed while it was interrupted.");
-        if (deadlinePassedBeforeStart || await api.memo(timeoutMemo, context)) {
-          await expireNestedPendingInputs(api, context);
-        }
+        const timedOut = deadlinePassedBeforeStart || await api.memo(timeoutMemo, context);
+        // Pi abandons outstanding owned calls after execute returns. Settle registered waits first.
+        await expireNestedPendingInputs(api, context,
+          timedOut ? undefined : "parent tool exited before resolving the pending input");
         return result;
       },
     } : tool),

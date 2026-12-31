@@ -12,13 +12,14 @@ const hooks = fileURLToPath(new URL("../fixtures/crash-langgraph/", import.meta.
 const sdk = fileURLToPath(new URL("../../sdk/python/", import.meta.url));
 const write = { id: "call_write", name: "write", arguments: { path: "marker", content: "once" } };
 
-async function decide(client, id, expected, kind = "approve") {
+async function decide(client, id, expected, kind, beforeDecision) {
   const { pendingInputs } = await client.waitForPending(id);
   assert.equal(pendingInputs.length, 1);
   const [pending] = pendingInputs;
   assert.equal(pending.kind, expected);
   assert.equal(pending.callId, write.id);
   if (expected === "tool_recovery") assert.match(pending.id, /^tr_/);
+  beforeDecision?.();
   const payload = kind === "reject" ? { reason: "already visible" } : {};
   const response = await client.raw("POST", `/submissions/${id}/input`, {
     body: { idempotencyKey: unique(kind), target: pending.id, kind, payload },
@@ -64,7 +65,7 @@ function crashCase(cut, tool, mutation, approval) {
     });
     assert.equal(submitted.status, 202, submitted.text);
     const id = submitted.body.submissionId;
-    if (approval) await decide(runtime.client, id, "tool_approval");
+    if (approval) await decide(runtime.client, id, "tool_approval", "approve");
 
     await probe.killAtCut(runtime);
     assert.deepEqual(probe.counts(), { model: 1, tool, mutation });
@@ -82,8 +83,11 @@ function crashCase(cut, tool, mutation, approval) {
       return;
     }
     // An earlier approval must never authorize a second execution on its own.
-    if (cut === "tool") await decide(client, id, "tool_recovery");
-    if (cut === "mutation") await decide(client, id, "tool_recovery", "reject");
+    if (cut === "tool" || cut === "mutation") {
+      await decide(client, id, "tool_recovery", cut === "tool" ? "approve" : "reject", () => {
+        assert.deepEqual(probe.counts(), { model: 1, tool, mutation }, "counts before the recovery decision");
+      });
+    }
     const done = await client.waitForTerminal(id);
     assert.equal(done.status, "done");
     assert.equal(done.answer, "finished");

@@ -19,21 +19,33 @@ type ConfigBundleLease struct {
 }
 
 func (s *Store) UpsertConfigBundle(ctx context.Context, tenantID, configDigest string, schemaVersion int32, contentKey, diffID string) (db.VelaConfigBundle, error) {
-	bundle, err := s.queries.UpsertConfigBundle(ctx, db.UpsertConfigBundleParams{
-		TenantID: tenantID, ConfigDigest: configDigest, SchemaVersion: schemaVersion, ContentKey: contentKey, LayerDiffID: diffID,
+	return s.upsertConfigBundle(ctx, db.UpsertConfigBundleParams{
+		TenantID: tenantID, ConfigDigest: configDigest, SchemaVersion: schemaVersion, ContentKey: contentKey, LayerDiffID: diffID, BuilderVersion: 1,
 	})
+}
+
+// RecordConfigBundle pins skill content independently of how the builder encodes its layer.
+func (s *Store) RecordConfigBundle(ctx context.Context, record db.UpsertConfigBundleParams) (db.VelaConfigBundle, error) {
+	if record.BuilderVersion <= 0 || !record.SkillContentDigest.Valid {
+		return db.VelaConfigBundle{}, fmt.Errorf("%w: missing builder version or skill content digest", domain.ErrInvalidConfig)
+	}
+	return s.upsertConfigBundle(ctx, record)
+}
+
+func (s *Store) upsertConfigBundle(ctx context.Context, record db.UpsertConfigBundleParams) (db.VelaConfigBundle, error) {
+	bundle, err := s.queries.UpsertConfigBundle(ctx, record)
 	if errors.Is(err, pgx.ErrNoRows) || isUniqueViolation(err) {
 		return db.VelaConfigBundle{}, fmt.Errorf("%w: immutable revision bundle content changed", domain.ErrConfigConflict)
 	}
 	return bundle, bundleUpdated("upsert config bundle", err == nil, err)
 }
 
-func (s *Store) ClaimConfigBundle(ctx context.Context, tenantID, contentKey, owner string, ttl time.Duration) (ConfigBundleLease, error) {
+func (s *Store) ClaimConfigBundle(ctx context.Context, tenantID, contentKey, diffID, owner string, ttl time.Duration) (ConfigBundleLease, error) {
 	if owner == "" || ttl < time.Microsecond {
 		return ConfigBundleLease{}, fmt.Errorf("%w: invalid config bundle lease", domain.ErrConfigTransition)
 	}
 	attempt, err := s.queries.ClaimConfigBundle(ctx, db.ClaimConfigBundleParams{
-		TenantID: tenantID, ContentKey: contentKey, Owner: owner,
+		TenantID: tenantID, ContentKey: contentKey, DiffID: diffID, Owner: owner,
 		LeaseDuration: pgtype.Interval{Microseconds: ttl.Microseconds(), Valid: true},
 	})
 	return ConfigBundleLease{tenantID, contentKey, owner, attempt}, bundleUpdated("claim config bundle", attempt > 0, err)

@@ -7,7 +7,7 @@ import { createBashTool, createEditTool, createReadTool, createWriteTool, type B
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { DEFAULT_BASH_TIMEOUT_SECONDS, MAX_BASH_TIMEOUT_SECONDS, normalizeBashTimeoutSeconds } from "./bash-limits.js";
 import { withPiToolContext, type PiToolScope } from "./adapters/pi-durable/tool-context.js";
-import { expireCodemodePendingOnTimeout, PendingCodemodeSandbox } from "./adapters/pi-durable/codemode-pending.js";
+import { expireCodemodePendingOnExit, PendingCodemodeSandbox } from "./adapters/pi-durable/codemode-pending.js";
 import { createArtifactPublishExtension } from "./artifact-publish.js";
 import { sanitizedShellEnv } from "./safe-env.js";
 import { createToolAuditExtension } from "./tool-audit.js";
@@ -152,7 +152,7 @@ export async function createProductionRegistry(options: ProductionRegistryOption
     }),
     models: true,
   });
-  install(options.durablePending ? expireCodemodePendingOnTimeout(codemode) : codemode);
+  install(options.durablePending ? expireCodemodePendingOnExit(codemode) : codemode);
 
   // Install the MCP bridge before the audit extension so its tools are wrapped.
   const mcpToolNames = options.mcp?.toolNames ?? [];

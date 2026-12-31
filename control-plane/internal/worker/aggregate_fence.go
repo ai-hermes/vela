@@ -15,6 +15,11 @@ import (
 // suspend attempt to finish or its lease to be reclaimed.
 var ErrAggregateSuspending = errors.New("dedicated aggregate is suspending")
 
+// IsAggregateDeferred reports a temporary fence that should preserve retry attempts.
+func IsAggregateDeferred(err error) bool {
+	return errors.Is(err, ErrAggregateSuspending) || errors.Is(err, domain.ErrAggregateConfigSwitching)
+}
+
 // AggregateFenceStore is the aggregate_bindings touch/inspect surface used
 // before runtime calls. Shared Agents (empty AggregateID) never touch it.
 type AggregateFenceStore interface {
@@ -66,6 +71,11 @@ func fenceDedicatedAggregate(ctx context.Context, store BindingGetter, resumer D
 			return fmt.Errorf("resume dedicated actor: %w", err)
 		}
 		return nil
+	case "config_switching":
+		if !allowResume {
+			return fmt.Errorf("%w: %w", actor.ErrInputUnavailable, domain.ErrAggregateConfigSwitching)
+		}
+		return domain.ErrAggregateConfigSwitching
 	case "suspending":
 		if !allowResume {
 			return fmt.Errorf("%w: %w: actor aggregate is suspending", actor.ErrInputUnavailable, ErrAggregateSuspending)

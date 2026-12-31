@@ -51,6 +51,7 @@ type Reconciler struct {
 	Store     ReconcileStore
 	Resolver  actor.RequestResolver
 	Lifecycle Lifecycle
+	Config    *ConfigReconciler
 	Interval  time.Duration
 	Logger    *slog.Logger
 	// HarvestTimeout bounds all harvest steps for one request.
@@ -83,6 +84,11 @@ func (r *Reconciler) Run(ctx context.Context) error {
 func (r *Reconciler) once(ctx context.Context) {
 	r.reconcileAdmitted(ctx)
 	r.runLifecycle(ctx)
+	if r.Config != nil {
+		if err := r.Config.Reconcile(ctx); err != nil {
+			r.Logger.Error("scan config assignments", "error", err)
+		}
+	}
 }
 
 func (r *Reconciler) runLifecycle(ctx context.Context) {
@@ -176,8 +182,11 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 	// grouped Ready call). Delivery/cancel workers are the only wake source.
 	if getter, ok := r.Store.(aggregateBindingGetter); ok {
 		record, stateErr := getter.GetAggregateBinding(ctx, first.TenantID, first.AgentID, first.AggregateID)
-		if stateErr == nil && record.ActiveBindingID != nil && *record.ActiveBindingID == first.BindingID &&
-			(record.State == "suspending" || record.State == "suspended") {
+		pinned := stateErr == nil && record.ActiveBindingID != nil && *record.ActiveBindingID == first.BindingID
+		if pinned && record.State == "config_switching" {
+			return
+		}
+		if pinned && (record.State == "suspending" || record.State == "suspended") {
 			kept := requests[:0]
 			for _, request := range requests {
 				if request.RuntimeState == "interrupted" {
@@ -276,6 +285,16 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 			r.observe(ctx, logger, request, result)
 		}
 	}
+	if r.Config != nil && first.AggregateID != "" {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := r.Config.Store.ObserveConfigChildren(ctx, first.BindingID, func(id int64) bool {
+			_, status, err := runtime.Query(ctx, id)
+			return err == nil && (status == "done" || status == "failed" || status == "unanswered")
+		}); err != nil {
+			logger.Warn("observe config child submissions", "error", err)
+		}
+	}
 }
 
 func (r *Reconciler) fail(ctx context.Context, logger *slog.Logger, request domain.Request, result json.RawMessage, message string) {
@@ -305,7 +324,9 @@ func (r *Reconciler) stage(ctx context.Context, logger *slog.Logger, request dom
 			logger.Info("request harvest already staged", "request_id", request.ID)
 			return
 		}
-		logger.Error("stage request settlement", "request_id", request.ID, "error", err)
+		if !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			logger.Error("stage request settlement", "request_id", request.ID, "error", err)
+		}
 	}
 }
 
