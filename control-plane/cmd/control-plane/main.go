@@ -220,6 +220,7 @@ func main() {
 		run("dispatcher", dispatcher.Run)
 	}
 	var materializer *skills.Materializer
+	var publisher *registry.Publisher
 	if cfg.Mode == "all" || cfg.Mode == "api" || cfg.Mode == "reconciler" {
 		materializer = skills.NewMaterializer(cfg.SkillCacheDir)
 		materializer.RegistryAllowlist = cfg.SkillRegistryAllowlist
@@ -229,6 +230,15 @@ func main() {
 			os.Exit(2)
 		}
 		materializer.Credentials = credentials
+		runsReconciler := cfg.Mode == "all" || cfg.Mode == "reconciler"
+		if cfg.ConfigBundleActivationEnabled || (runsReconciler && cfg.ConfigBundleRegistry != "") {
+			pusher, err := registry.NewPusher(cfg)
+			if err != nil {
+				logger.Error("configure config bundle publisher", "error", err)
+				os.Exit(2)
+			}
+			publisher = &registry.Publisher{Store: db, Pusher: pusher, ApprovedSkills: cfg.ConfigBundleApprovedSkills}
+		}
 	}
 	if cfg.Mode == "all" || cfg.Mode == "reconciler" {
 		if cfg.AuditEventsEnabled {
@@ -244,16 +254,8 @@ func main() {
 			PrepareTimeout:       cfg.SuspendPrepareTimeout,
 			ProvisionTimeout:     cfg.ProvisionTimeout,
 		}
-		var pusher *registry.Pusher
-		if cfg.ConfigBundleRegistry != "" {
-			pusher, err = registry.NewPusher(cfg)
-			if err != nil {
-				logger.Error("configure config bundle publisher", "error", err)
-				os.Exit(2)
-			}
-		}
 		reconciler := &worker.Reconciler{
-			Config: &worker.ConfigReconciler{Store: db, Pusher: pusher, Skills: materializer, Logger: logger,
+			Config: &worker.ConfigReconciler{Store: db, Publisher: publisher, Skills: materializer, Logger: logger,
 				Profiles: profiles, BaseStale: provisioner.ConfigBaseStale},
 			Store: db, Resolver: resolver, Lifecycle: maintainer, Interval: cfg.ReconcileInterval, Logger: logger,
 			HarvestTimeout: cfg.HarvestTimeout, HarvestSteps: harvestSteps,
@@ -298,6 +300,15 @@ func main() {
 		run("callback-deliverer", callbackDeliverer.Run)
 	}
 	if cfg.Mode == "all" || cfg.Mode == "api" {
+		var activation *api.ConfigBundleActivation
+		if cfg.ConfigBundleActivationEnabled {
+			activation = &api.ConfigBundleActivation{Publisher: publisher, Timeout: cfg.ConfigBundleActivationTimeout}
+			for id, profile := range profiles {
+				if profile.SubstrateVersion == domain.ConfigImageVolumeVersion {
+					activation.Clusters = append(activation.Clusters, id)
+				}
+			}
+		}
 		server := &http.Server{
 			Addr: cfg.ListenAddr,
 			Handler: api.API{
@@ -305,7 +316,7 @@ func main() {
 				PolicyAllowlist: cfg.PolicyAllowlist, CallbackAllowlist: cfg.CallbackAllowlist,
 				Prober: resolver, Resolver: resolver,
 				Provisioner: provisioner, ProvisionTimeout: cfg.ProvisionTimeout, Logger: logger,
-				Skills: materializer, Artifacts: artifactService,
+				Skills: materializer, ConfigBundles: activation, Artifacts: artifactService,
 				SessionTTL: cfg.SessionTTL, SessionCookieSecure: cfg.SessionCookieSecure,
 				MetricsDisabled: cfg.APIMetricsDisabled(),
 				RateLimitRPS:    cfg.RateLimitRPS, RateLimitBurst: cfg.RateLimitBurst,

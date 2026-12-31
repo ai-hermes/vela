@@ -137,8 +137,13 @@ type MaterializedSkill struct {
 // ConfigMaterialization is the metadata recorded when a revision is
 // activated after its skills have been materialized read-only.
 type ConfigMaterialization struct {
-	Path   string
-	Skills []MaterializedSkill
+	ReadyBundle *ConfigBundleReference
+	Path        string
+	Skills      []MaterializedSkill
+}
+
+type ConfigBundleReference struct {
+	ContentKey, DiffID string
 }
 
 type ConfigRevision struct {

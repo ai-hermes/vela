@@ -9,7 +9,6 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/configassign"
-	"github.com/ai-hermes/vela/control-plane/internal/configbundle"
 	"github.com/ai-hermes/vela/control-plane/internal/configbundle/registry"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
@@ -20,7 +19,7 @@ import (
 
 type ConfigReconciler struct {
 	Store     *store.Store
-	Pusher    *registry.Pusher
+	Publisher *registry.Publisher
 	Skills    *skills.Materializer
 	Logger    *slog.Logger
 	Profiles  map[string]actor.Profile
@@ -62,6 +61,10 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	if err != nil || !gate.AllowsMaterialization(version) {
 		return err
 	}
+	epoch, err := r.Store.ConfigPlanEpoch(ctx, b)
+	if err != nil {
+		return err
+	}
 	rev, err := r.Store.GetActiveConfigRevision(ctx, b.TenantID, b.AgentID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -85,7 +88,7 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	decision, stale, err := r.evaluate(work, b, rev, assignment)
 	if err != nil {
 		return errors.Join(err, r.Store.SaveConfigPlan(ctx, lease, rev.Digest, decision.Desired,
-			store.AssignmentRetryWait, "config plan unavailable", version))
+			store.AssignmentRetryWait, "config plan unavailable", version, epoch))
 	}
 	status, reason := store.AssignmentPending, ""
 	switch {
@@ -96,7 +99,7 @@ func (r *ConfigReconciler) plan(ctx context.Context, id uuid.UUID) error {
 	case !decision.SwitchNeeded:
 		status = store.AssignmentReady
 	}
-	return r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version)
+	return r.Store.SaveConfigPlan(ctx, lease, rev.Digest, append([]string{}, decision.Desired...), status, reason, version, epoch)
 }
 
 func (r *ConfigReconciler) evaluate(ctx context.Context, b domain.Binding, rev domain.ConfigRevision, assignment store.ActorConfigAssignment) (configassign.Decision, bool, error) {
@@ -139,7 +142,7 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if status == "ready" && size > 0 {
 		return size, nil
 	}
-	if status == "failed" || r.Pusher == nil {
+	if status == "failed" || r.Publisher == nil {
 		return 0, errors.New("config layer unavailable")
 	}
 	canonical, err := r.Store.ConfigRevisionBytes(ctx, b, ref)
@@ -150,32 +153,13 @@ func (r *ConfigReconciler) ensureLayer(ctx context.Context, b domain.Binding, re
 	if err != nil {
 		return 0, err
 	}
+	if err := r.Publisher.ValidateSkills(config.Skills); err != nil {
+		return 0, err
+	}
 	materialized, err := r.Skills.Materialize(ctx, b.TenantID, b.AgentID, config.Skills)
 	if err != nil {
 		return 0, err
 	}
-	builder := configbundle.Builder{Record: r.Store.RecordConfigBundle}
-	bundle, err := builder.Build(ctx, b.TenantID, canonical, ref.Digest, materialized)
-	if err != nil {
-		return 0, err
-	}
-	if err := r.Store.SaveConfigLayerSize(ctx, b.TenantID, bundle.ContentKey, bundle.DiffID, bundle.UnpackedBytes); err != nil {
-		return 0, err
-	}
-	if !bundle.Ready {
-		lease, err := r.Store.ClaimConfigBundle(ctx, b.TenantID, bundle.ContentKey, bundle.DiffID, uuid.NewString(), time.Minute)
-		if err != nil {
-			return 0, err
-		}
-		result, err := r.Pusher.Push(ctx, bundle)
-		if err != nil {
-			var pushErr *registry.PushError
-			return 0, errors.Join(err, r.Store.FailConfigBundle(context.WithoutCancel(ctx), lease,
-				!errors.As(err, &pushErr) || pushErr.Kind != registry.PushPermanent))
-		}
-		if err := r.Store.MarkConfigBundleReady(ctx, lease, result.Repository, result.LayerBlobDigest, result.ManifestDigest, result.SizeBytes); err != nil {
-			return 0, err
-		}
-	}
-	return bundle.UnpackedBytes, nil
+	bundle, err := r.Publisher.Publish(ctx, b.TenantID, canonical, ref.Digest, materialized)
+	return bundle.UnpackedBytes, err
 }

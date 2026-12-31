@@ -259,6 +259,11 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if len(config.Skills) > 0 && (materialized == nil || len(materialized.Skills) == 0) {
 		return domain.ConfigRevision{}, domain.ErrSkillsNotMaterialized
 	}
+	if materialized != nil && materialized.ReadyBundle != nil {
+		if err := lockReadyConfigBundle(ctx, tx, tenantID, current.Digest, *materialized.ReadyBundle); err != nil {
+			return domain.ConfigRevision{}, err
+		}
+	}
 	if _, err := q.ArchiveActiveConfigRevision(ctx, db.ArchiveActiveConfigRevisionParams{
 		TenantID: tenantID, AgentID: agentID,
 	}); err != nil {
