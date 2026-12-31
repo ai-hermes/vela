@@ -760,11 +760,18 @@ persists the first free `callIdentity` in the submission from `callId`, `callId#
 and so on. Provider IDs `x`, `x`, `x#2` with distinct fingerprints get `x`, `x#2`, `x#2#2`.
 Matching fingerprints reuse the stored identity and #180 key.
 
-**Gaps.** Add the pre-resume scan for started-only records, including failed result commits.
-The scan checks the slot and applies the attempt marker and policy before SDK dispatch.
-Include the orphan scan in legacy `wake()` before `resumeUnfinishedLegacy()` can dispatch a run.
-The scan must run on
-both recovery paths because pending-disabled startup skips `recoverFromDisk()`.
+**Recovery entry points.** Durable resume and legacy `wake()` scan the execution journal
+before SDK dispatch. A matching retained result can repair a failed journal settle even
+for suffixed call identities. The adapter repairs missing tool history from a settled
+journal result. The journal and recovery scan supply replay results to both local and
+artifact tools through their shared execution sink.
+
+The built-in adapter has no `retryable` registration with verified downstream key delivery.
+It falls back to manual resolution for a stored `retryable` record with a result slot.
+Reruns use the persisted effective arguments and key. The counters are committed before
+the body starts, including when the process previously stopped between the commit and body.
+
+**Storage limits.**
 The file store assumes one writer process, and `compareAndSwapCheckpoint` is serialized by an
 in-process lock only. Multiple processes require a transactional store. Directory fsync is
 best effort, so the guarantee covers process crashes rather than power loss. This adapter has

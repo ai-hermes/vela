@@ -15,6 +15,8 @@ interface ToolInvocation extends ToolRuntimeIdentity {
   readonly aggregateId?: string;
   readonly requestId?: string;
   readonly callId?: string;
+  /** Recovery supplies the durable key, including null when the first attempt had no key. */
+  readonly persistedKey?: string | null;
 }
 
 const toolContext = new AsyncLocalStorage<ToolContext | undefined>();
@@ -44,14 +46,12 @@ export function withToolContext<T>(
   scope: ToolInvocation,
   execute: () => T,
 ): T {
-  const { tenantId, agentId, aggregateId, requestId, callId } = scope;
-  const invocation = hasToolRuntimeIdentity(scope) && requestId && callId
-    ? {
-        callId,
-        idempotencyKey: createHash("sha256")
-          .update(JSON.stringify([tenantId, agentId, aggregateId ?? null, requestId, callId]), "utf8")
-          .digest("hex"),
-      }
-    : undefined;
+  const { tenantId, agentId, aggregateId, requestId, callId, persistedKey } = scope;
+  const key = persistedKey === undefined && hasToolRuntimeIdentity(scope) && requestId && callId
+    ? createHash("sha256")
+      .update(JSON.stringify([tenantId, agentId, aggregateId ?? null, requestId, callId]), "utf8")
+      .digest("hex")
+    : persistedKey;
+  const invocation = callId && key ? { callId, idempotencyKey: key } : undefined;
   return toolContext.run(invocation, execute);
 }
