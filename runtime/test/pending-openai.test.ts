@@ -1797,7 +1797,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal(caps.features.subagentCalls, true);
     assert.equal(caps.features.eventWaits, true);
     assert.equal("inputInjection" in caps.features, false);
-    assert.equal("submissionIdentity" in caps.features, false);
+    assert.equal(caps.features.submissionIdentity, true);
     for (const identity of [
       { tenantId: REQUEST_IDENTITY.tenantId },
       { agentId: REQUEST_IDENTITY.agentId },

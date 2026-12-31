@@ -63,6 +63,7 @@ const OPTIONAL_V2_FEATURES = {
   runUsage: (value) => value === false || value === "final" || value === "live+final",
   artifacts: (value) => typeof value === "boolean",
   configRevision: (value) => value === false || value === "echo" || value === "verify",
+  submissionIdentity: (value) => typeof value === "boolean",
 };
 
 function isPlainObject(value) {

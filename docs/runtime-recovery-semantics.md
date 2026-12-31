@@ -138,6 +138,9 @@ The tool execution context exposes an idempotency key scoped to the tenant and A
 With [submission identity](runtime-protocol-v2.md#75-submission-identity), the runtime uses the
 control-plane identity stored at first admission for execution, restart recovery, and replay.
 Retries with the same `requestId` and calls to `/input` leave that identity intact.
+Pi, OpenAI Agents and file-backed LangGraph advertise `submissionIdentity: true` after
+TCK verification. LangGraph's memory store reports `false`, and the Python SDK reference
+adapter omits the capability.
 If a complete environment pair differs from the submitted pair, the runtime uses the
 submitted pair and warns once. The comparison ignores hex letter case in the Agent UUID
 and compares tenant IDs exactly. Tool keys use the original strings from the selected source.
@@ -157,10 +160,9 @@ encoded as `null`. The known default aggregate is encoded as `"default"`. Read i
 Pi uses the request ID of the first durable input of a harness run and the conversation's
 durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
 call ID. LangGraph uses the stored submission and the ID from the graph's saved model
-message. In existing environment-only runtimes, the Node and LangGraph servers log
-`tool_idempotency_disabled` once at startup when either binding ID is missing or blank.
-P10 will decide whether runtimes that support submission identity emit that startup
-warning when the environment pair is incomplete.
+message. The Node and LangGraph entrypoints log `tool_idempotency_disabled` once at startup
+when either environment binding ID is missing or blank. That warning describes the
+environment fallback for submissions without stored identity.
 The key is also omitted when the request or call ID is missing or a Pi metadata
 lookup throws. A fallback ID used for history does not supply a missing provider call
 ID. A model request issued again can return a new ID for the same intended action.
@@ -264,10 +266,9 @@ registration schema. The same metadata covers MCP tools loaded by the Vela bridg
 **Key identity and #195/#184.** The #180 key remains the SHA-256 of
 `[tenantId, agentId, aggregateId, requestId, toolCallId]` recorded above. Tenant and agent
 scoping follows v2 §11 isolation. A started record persists the key generated at first
-execution, and recovery reuses that value. PR #195 is the design for #184. After the #184
-implementation lands, `tenantId` and `agentId` come from the identity persisted with the
-submission, with environment variables only as the compatibility fallback. Until then,
-runtime environment configuration remains the source. Missing tenant, agent, request, or
+execution, and recovery reuses that value. PR #195 is the design for #184. The built-in
+adapters now use the identity persisted with the submission, with runtime environment
+variables as the compatibility fallback. Missing tenant, agent, request, or
 call ID omits the key. A recovery branch that needs a unique identity must fail closed
 instead of substituting a shared fallback. An unavailable aggregate is encoded as `null`. A
 `retryable` recovery without a persisted key falls back to `requiresManualResolution`.
@@ -971,8 +972,7 @@ persisted submission identity and are implemented separately.
 3. LangGraph must verify `durability="sync"` or the self-contained execution record and
    reconciliation path. A missing provider call ID must remain an error and cannot share a
    recovery identity.
-4. Land the #195 design and #184 implementation for persisted submission identity before
-   relying on per-submission `tenantId`/`agentId`. Keep the environment-variable compatibility
-   fallback until then.
+4. Use the persisted `tenantId`/`agentId` delivered by #184. Keep the environment-variable
+   compatibility fallback for submissions without stored identity.
 5. Decide after the step-3 TCK whether an optional additive tool-recovery capability flag is
    warranted. No capability key is added now.

@@ -197,6 +197,7 @@ class LangGraphAdapter(HarnessAdapter):
             "durableResume": self._durable_resume,
             "runUsage": "final",
             "configRevision": "echo",
+            "submissionIdentity": self._durable_resume,
             "artifacts": True,
         }
         if self._pending_enabled:
