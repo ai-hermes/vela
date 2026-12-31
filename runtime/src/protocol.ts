@@ -69,6 +69,7 @@ export interface CapabilitiesFeatures {
   runUsage?: false | "final" | "live+final";
   artifacts?: boolean;
   configRevision?: false | "echo" | "verify";
+  submissionIdentity?: boolean;
 }
 
 /** v2 §3.3: `cooperative` = accepted and best-effort; `abort` = model call is guaranteed interrupted. */
@@ -96,9 +97,8 @@ export function isValidAggregateId(value: unknown): value is string {
 }
 
 /**
- * The frozen v1 feature set. Do not add or remove fields without a protocol version bump: a
- * control plane keys its behaviour off these values, and unknown fields are ignored rather than
- * rejected so an additive change stays compatible.
+ * Pi's frozen v1 feature set plus optional v2 capabilities measured in the default configuration.
+ * Consumers ignore unknown features so additive changes stay compatible.
  */
 export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   toolCallArguments: "live+history",
@@ -116,6 +116,7 @@ export const CAPABILITIES_FEATURES: CapabilitiesFeatures = {
   durableResume: true,
   runUsage: "final",
   configRevision: "echo",
+  submissionIdentity: true,
 };
 
 export interface BuildCapabilitiesOptions {

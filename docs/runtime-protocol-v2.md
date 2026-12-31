@@ -833,7 +833,7 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
 | `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
-| `submissionIdentity` | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | env/none；所有缺能力的 dedicated Actor 告警，准入兼容（§7.5） |
+| `submissionIdentity` | `true`（PostgreSQL） | `true`（文件 store） | `true`（文件 store）；内存 store 为 `false` | env/none；所有缺能力的 dedicated Actor 告警，准入兼容（§7.5） |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
 - **诚实声明原则**：capabilities 的取值等于当前**实测**行为，不等于路线图。未实现/未验证的能力
@@ -845,6 +845,8 @@ payload 先重放原 `202`、`inputId` 和原 `createdSubmissionId`（含缺省�
   时声明（TCK 组 7 在该模式下覆盖）；默认单 agent 省略；`pi-durable` 未实现即不声明（缺席/false），
   TCK 组 7 校验缺席后跳过。LangGraph 的 `durableResume` 仅在配置 `VELA_STATE_DIR`（文件 store）时为
   `true`，内存 store 时为 `false`；其余挂起类能力仅在 `VELA_DURABLE_PENDING=1` 时声明。
+  三个内置 adapter 的持久化配置经 §7.5 TCK 验证后声明 `submissionIdentity: true`，此能力独立于挂起开关。
+  Python SDK 参考 adapter 省略此能力。
 - **降级一律 additive**：消费方先读 `features`，缺什么关什么 UI/路径，不能因为缺能力而报错或回退到
   不安全默认（例如无 approvals 时不能自动放行工具）。
 

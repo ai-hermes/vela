@@ -76,6 +76,7 @@ async function runGroup9(t, adapter) {
           || capabilities.features.artifacts === true
           || capabilities.features.artifacts === false,
         );
+        assert.equal(capabilities.features.submissionIdentity, true, "built-in adapter with durable state");
       }
     });
 

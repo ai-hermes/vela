@@ -46,6 +46,7 @@ test("capabilities honestly declare the SDK adapter's supported subset", () => {
     durableResume: true,
     runUsage: "final",
     configRevision: "echo",
+    submissionIdentity: true,
     artifacts: true,
   });
   assert.equal("handoff" in caps.features, false);

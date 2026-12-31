@@ -62,7 +62,10 @@ def main() -> int:
         print(
             json.dumps({
                 "event": "tool_idempotency_disabled",
-                "message": "Set VELA_TENANT_ID and VELA_AGENT_ID to enable scoped tool idempotency keys.",
+                "message": (
+                    "Tool idempotency uses submission identity (tenantId and agentId) from the control plane when available. "
+                    "The VELA_TENANT_ID and VELA_AGENT_ID fallback is unavailable for submissions without stored identity."
+                ),
             }),
             file=sys.stderr,
             flush=True,

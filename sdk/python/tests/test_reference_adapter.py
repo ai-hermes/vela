@@ -110,6 +110,7 @@ class ReferenceAdapterLifecycleTests(unittest.TestCase):
         ):
             self.assertNotIn(key, default_features)
         self.assertFalse(default_features["durableResume"])
+        self.assertNotIn("submissionIdentity", default_features)
 
     def test_capabilities_are_static_before_open(self) -> None:
         adapter = ReferenceAdapter()

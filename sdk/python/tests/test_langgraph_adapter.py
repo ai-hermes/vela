@@ -248,6 +248,7 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             self.assertEqual(adapter.capabilities().to_dict()["harness"], "langgraph")
             self.assertEqual(features["cancel"], "cooperative")
             self.assertTrue(features["durableResume"])
+            self.assertIs(features["submissionIdentity"], True)
             for key in (
                 "approvals",
                 "subagentCalls",
@@ -274,6 +275,7 @@ class LangGraphConfigAndToolTests(unittest.TestCase):
             self.assertTrue(p_features["subagentCalls"])
             self.assertTrue(p_features["eventWaits"])
             self.assertFalse(p_features["durableResume"])
+            self.assertIs(p_features["submissionIdentity"], False)
             self.assertNotIn("inputInjection", p_features)
             self.assertTrue(pending.supports_input())
 
@@ -794,7 +796,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(identity.keys().isdisjoint(view))
         _, capabilities = request("GET", "/capabilities")
-        self.assertNotIn("submissionIdentity", capabilities["features"])
+        self.assertIs(capabilities["features"]["submissionIdentity"], True)
 
     def test_approval_pending_modified_arguments_and_receipts(self) -> None:
         adapter = self.make_adapter(pending=True, approvals="bash")
