@@ -595,7 +595,9 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
                 parsed = json_loads_strict(raw)
             except (ValueError, TypeError):
                 raise HttpError(400, "Invalid JSON") from None
-            request = parse_submit_request(parsed)
+            request = parse_submit_request(
+                parsed, defer_config_validation=getattr(adapter, "defer_config_validation", False),
+            )
             admission = adapter.submit(request)
             _send_json(handler, 202, admission.to_dict())
             return

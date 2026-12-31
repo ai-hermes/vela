@@ -62,6 +62,7 @@ from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import RunCancelled, RunShutdown, build_agent_graph
 from .artifacts import ArtifactPublisher
+from .submission_config import load_config_snapshot
 from .tool_context import has_tool_runtime_identity
 from .tools import PUBLISH_ARTIFACT_TOOL_NAME, ToolExecutionResult, cap_tool_output
 
@@ -153,6 +154,8 @@ class _Run:
 
 class LangGraphAdapter(HarnessAdapter):
     """Real LangGraph agent adapter implementing the SDK ``HarnessAdapter`` seam."""
+
+    defer_config_validation = True
 
     def __init__(
         self,
@@ -466,6 +469,18 @@ class LangGraphAdapter(HarnessAdapter):
                         created=False,
                     )
 
+            verify_config = self._config.config_revision_mode == "verify"
+            try:
+                config = request.validated_config()
+            except HttpError:
+                if verify_config:
+                    raise HttpError(400, "invalid config") from None
+                raise
+            config_bytes = (
+                load_config_snapshot(self._config.config_dir, config.digest)
+                if verify_config and config is not None
+                else None
+            )
             snapshot = self._load_admission_pricing(request.runBudget)
             identity = validate_submission_identity(request)
 
@@ -474,7 +489,6 @@ class LangGraphAdapter(HarnessAdapter):
 
             submission_id = self._store.update(_META_NS, _NEXT_ID_KEY, allocate)
             now = self._next_timestamp_locked()
-            config = request.config.to_dict() if request.config is not None else None
             record: dict[str, Any] = {
                 "submissionId": submission_id,
                 "requestId": request.requestId,
@@ -483,11 +497,13 @@ class LangGraphAdapter(HarnessAdapter):
                 "status": "queued",
                 "answer": None,
                 "reason": None,
-                "config": config,
+                "config": config.to_dict() if config is not None else None,
                 "usage": None,
                 "createdAt": now,
                 "updatedAt": now,
             }
+            if config_bytes is not None:
+                record["configBytesBase64"] = base64.b64encode(config_bytes).decode("ascii")
             if snapshot is not None:
                 pricing, data = snapshot
                 record["pricingSnapshot"] = {
@@ -1271,7 +1287,15 @@ class LangGraphAdapter(HarnessAdapter):
                 if saver is None:
                     raise RuntimeError("adapter is not open")
                 identity = self._tool_identity_locked(run)
-            graph = build_agent_graph(self._config, saver, self, run, tool_identity=identity)
+                config_snapshot = record.get("configBytesBase64")
+            config_bytes = (
+                base64.b64decode(config_snapshot, validate=True)
+                if config_snapshot is not None
+                else None
+            )
+            graph = build_agent_graph(
+                self._config, saver, self, run, tool_identity=identity, config_bytes=config_bytes,
+            )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
                 with self._lock:

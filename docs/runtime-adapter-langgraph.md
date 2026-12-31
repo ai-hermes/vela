@@ -107,6 +107,12 @@ submission、工具历史和 workspace 文件。已清理内容的 content 路�
 
 ## 3. 挂起 / 持久化 / 重启
 
+- **配置引用**。内部测试可设置 `VELA_LANGGRAPH_CONFIG_REVISION=verify`。新准入在查重后校验
+  `VELA_CONFIG_DIR`（默认 `/run/vela/config`）中的精确配置字节，再校验价格快照。以上步骤与
+  requestId 索引预留和 submission 写入都在同一 store 锁内。配置引用和已校验字节写入同一
+  submission 记录。执行和恢复均从该快照读取，将非空 `instructions` 和
+  `prompt` 依次作为系统消息。默认模式 `echo` 仅记录和回显引用，`/capabilities` 声明
+  `configRevision:"echo"`。§7.3.3 的 follow-up 子 submission 继承由 Python SDK 参考适配器覆盖。
 - **checkpointer**：`StateStoreCheckpointSaver`（继承 LangGraph `InMemorySaver`）在每次
   `put`/`put_writes` 后把 LangGraph 序列化 checkpoint（typed bytes 经 base64）按 **thread 独立 key**
   写入 SDK `StateStore` 的 `langgraph_checkpoints` namespace（每次只重写受影响 thread，O(thread state)，

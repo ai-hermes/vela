@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from vela_runtime_sdk import (
     AdapterBusyError,
@@ -644,6 +645,7 @@ class ReferenceAdapterPendingTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 409)
         created = wait_terminal(slow, accepted.createdSubmissionId)
         self.assertEqual(created.answer, "slow")
+        self.assertNotIn("config", created.to_dict())
         slow.cancel(first.submissionId)
         slow.close()
         adapter.close()
@@ -711,6 +713,39 @@ class ReferenceAdapterPendingTests(unittest.TestCase):
 
 
 class ReferenceAdapterMessageAndSleepTests(unittest.TestCase):
+    def test_follow_up_inherits_config_and_replays_original_receipt_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            adapter = ReferenceAdapter(
+                enable_pending=True,
+                store=FileStateStore(temp),
+                script=[{"text": "slow", "delay": 2.0}],
+            )
+            adapter.open()
+            self.addCleanup(adapter.close)
+            config = ConfigRef(revisionId="rev_parent", digest="opaque digest")
+            parent = adapter.submit(SubmitRequest("parent", "original", config=config))
+            message = parse_input_request({
+                "idempotencyKey": "follow-up", "kind": "message", "payload": {"text": "child"},
+            })
+            receipt = adapter.input(parent.submissionId, message)
+            child = adapter.status(receipt.createdSubmissionId)
+            self.assertEqual(child.config, config.to_dict())
+            adapter.cancel(parent.submissionId)
+            adapter.cancel(receipt.createdSubmissionId)
+            adapter.close()
+
+            reopened = ReferenceAdapter(enable_pending=True, store=FileStateStore(temp))
+            reopened.open()
+            self.addCleanup(reopened.close)
+            explicit_mode = parse_input_request({
+                "idempotencyKey": "follow-up", "kind": "message",
+                "payload": {"text": "child", "mode": "followUp"},
+            })
+            with patch.object(reopened, "_submit_locked", side_effect=AssertionError):
+                self.assertEqual(reopened.input(parent.submissionId, explicit_mode), receipt)
+            self.assertEqual(reopened.status(receipt.createdSubmissionId).config, config.to_dict())
+            reopened.close()
+
     def test_message_is_gated_on_input_injection_capability(self) -> None:
         default = ReferenceAdapter()
         default.open()

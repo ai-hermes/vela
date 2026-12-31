@@ -89,6 +89,12 @@ Adapters implementing v2 §7.5 call `protocol.validate_submission_identity(reque
 after `requestId` deduplication. The helper returns the original pair or `None` when
 both fields were omitted. Other adapters can ignore these fields.
 
+To validate a config reference during admission, set `HarnessAdapter.defer_config_validation`
+to `True` and call `request.validated_config()` after `requestId` deduplication.
+The envelope validates config references by default and passes a typed `ConfigRef` to
+existing adapters. The reference adapter uses the addressed submission's config reference
+when a follow-up creates a new submission. Receipt replays return the original IDs.
+
 Error mapping (`map_adapter_error`):
 
 - `HttpError(status, message)` → that status (400/401/403/404/409/413/501 only)

@@ -77,6 +77,9 @@ class ArtifactContent:
 class HarnessAdapter(ABC):
     """One harness implementation behind the HTTP envelope."""
 
+    # Opt in when submit calls request.validated_config() after deduplication.
+    defer_config_validation = False
+
     @property
     @abstractmethod
     def harness_id(self) -> str:
