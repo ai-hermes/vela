@@ -13,11 +13,13 @@ import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { createNodePgDriver, createPgSchema } from "pi-durable-pg";
 import {
   AdapterUnsupportedError,
   HttpError,
   createAdapterFromEnv,
   mapAdapterError,
+  resolveHarnessAdapterKind,
   type AdapterHealth,
   type HarnessAdapter,
 } from "./harness/adapter.js";
@@ -33,8 +35,12 @@ import {
   type InputRequest,
 } from "./protocol.js";
 import { decodeToolCursor, DEFAULT_TOOL_PAGE_LIMIT, MAX_TOOL_PAGE_LIMIT, MIN_TOOL_PAGE_LIMIT } from "./tool-audit.js";
+import {
+  fileToolAuditStore, JOURNAL_ID, parseAuditSequence, postgresToolAuditStore, ToolAuditConflict, ToolAuditJournal,
+} from "./tool-audit-journal.js";
 import { validateArtifacts, validatePublishedArtifacts } from "./artifacts.js";
-import { workspaceRoot } from "./config.js";
+import { resolveStateRoot } from "./adapters/openai-agents/config.js";
+import { databaseConfig, schemaName, workspaceRoot } from "./config.js";
 import { warnMissingToolRuntimeIdentity } from "./tool-context.js";
 
 const token = process.env.VELA_API_TOKEN;
@@ -83,6 +89,11 @@ const runtime: HarnessAdapter = await (async () => {
   if (staticHarnessId) return newAdapter(staticHarnessId);
   return newAdapter(harnessIdForActor(actorIdentity()));
 })();
+
+const auditDriver = resolveHarnessAdapterKind() === "pi-durable" ? await createNodePgDriver(databaseConfig()) : undefined;
+const toolAudit = new ToolAuditJournal(auditDriver
+  ? postgresToolAuditStore(auditDriver, createPgSchema({ schema: schemaName() }), runtime.harnessId)
+  : fileToolAuditStore(resolveStateRoot(undefined, process.env), runtime.harnessId));
 
 warnMissingToolRuntimeIdentity();
 
@@ -357,6 +368,7 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
+    const auditPath = /^\/submissions\/([1-9]\d*)\/tool-audit(\/ack)?$/.exec(path);
     let result: unknown;
     let status = 200;
     if (actorMode && req.method === "GET" && path === "/readyz") {
@@ -380,6 +392,28 @@ const server = createServer(async (req, res) => {
         const current = adapter.health();
         result = current;
         status = current.state === "ready" ? 200 : 503;
+      } else if (auditPath && req.method === (auditPath[2] ? "POST" : "GET")) {
+        const id = Number(auditPath[1]);
+        if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
+        if (health().state !== "ready") throw new HttpError(503, "Runtime is not ready");
+        if (!await readyAdapter().status(id)) throw new HttpError(404, "Unknown submission");
+        if (req.method === "GET") {
+          const after = parseAuditSequence(url.searchParams.get("after") ?? "0");
+          const limit = Number(parseAuditSequence(url.searchParams.get("limit") ?? String(DEFAULT_TOOL_PAGE_LIMIT)));
+          if (after === undefined || !Number.isInteger(limit) || limit < MIN_TOOL_PAGE_LIMIT || limit > MAX_TOOL_PAGE_LIMIT) {
+            throw new HttpError(400, "Invalid tool audit query");
+          }
+          result = await toolAudit.page(id, after, limit);
+        } else {
+          const input: unknown = await body(req);
+          if (!isPlainObject(input) || Object.keys(input).length !== 2
+            || typeof input.journalId !== "string" || !JOURNAL_ID.test(input.journalId)) {
+            throw new HttpError(400, "Invalid tool audit acknowledgment");
+          }
+          const through = parseAuditSequence(input.through);
+          if (through === undefined) throw new HttpError(400, "Invalid tool audit acknowledgment");
+          result = await toolAudit.ack(id, input.journalId, through);
+        }
       } else if (req.method === "GET" && /^\/submissions\/[1-9]\d*\/tools$/.test(path)) {
         const id = Number(path.split("/").at(-2));
         if (!Number.isSafeInteger(id)) throw new HttpError(400, "Invalid submission ID");
@@ -580,7 +614,7 @@ const server = createServer(async (req, res) => {
       return;
     }
     res.writeHead(mapped.status, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: mapped.message }));
+    res.end(JSON.stringify({ error: mapped.message, ...(error instanceof ToolAuditConflict && error.metadata) }));
   }
 });
 server.requestTimeout = 15000;
@@ -600,7 +634,7 @@ async function stop() {
   server.close();
   const timeout = setTimeout(() => process.exit(1), 15000);
   timeout.unref();
-  try { await runtime.close(); }
+  try { await Promise.all([runtime.close(), auditDriver?.close()]); }
   catch { process.exitCode = 1; }
 }
 process.on("SIGTERM", () => { void stop(); });

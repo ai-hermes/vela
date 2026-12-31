@@ -1,6 +1,7 @@
 import { applyPgMigrations, createNodePgDriver, createPgSchema, type PgDriver, type PgSchema } from "pi-durable-pg";
 import { toolExecutionsTable } from "./adapters/pi-durable/tool-executions.js";
 import { databaseConfig, schemaName } from "./config.js";
+import { toolAuditTable } from "./tool-audit-journal.js";
 
 // Vela 002 shares durable_schema with the vendored pi-durable-pg migrations. Check for version collisions when upgrading that package.
 const TOOL_EXECUTIONS_MIGRATION = 2;
@@ -65,6 +66,16 @@ export async function applyRuntimeMigrations(driver: PgDriver, schemaName: strin
     if (existing.rows.length !== 0) return;
     await tx.query(`ALTER TABLE ${toolExecutionsTable(schema)} ADD COLUMN abandoned_at TIMESTAMPTZ`);
     await tx.query(`INSERT INTO ${schema.tables.durableSchema} (version) VALUES ($1)`, [TOOL_ABANDONED_MIGRATION]);
+  });
+  // The independent journal schema has no dependency on the shared pi-durable version ledger.
+  await driver.writeTransaction(async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", schema.migrationLockKey);
+    await tx.query(`CREATE TABLE IF NOT EXISTS ${toolAuditTable(schema)} (
+      harness_id TEXT NOT NULL,
+      submission_id BIGINT NOT NULL,
+      state JSONB NOT NULL,
+      PRIMARY KEY (harness_id, submission_id)
+    )`);
   });
 }
 
