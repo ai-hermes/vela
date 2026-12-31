@@ -1465,7 +1465,9 @@ export class AgentRuntime {
         return { inputId };
       }, ctx);
       if ("refused" in outcome) {
-        if (outcome.refused === "not_found") throw new HttpError(404, "pending input not found");
+        if (outcome.refused === "not_found" && await pendingTombstoneKind(h, id, target, ctx) === undefined) {
+          throw new HttpError(404, "pending input not found");
+        }
         if (outcome.refused === "invalid") throw new HttpError(400, "invalid input");
         throw new HttpError(409, "input already resolved");
       }

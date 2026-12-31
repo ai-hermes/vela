@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import {
+  defineDoc,
   defineDocFamily,
   defineExtension,
   defineSignal,
@@ -22,6 +23,7 @@ import {
   type Extension,
   type HookApi,
   type JsonObject,
+  type TaskId,
   type TaskRecord,
   type ToolExecutionApi,
   type ToolExecutionResult,
@@ -272,6 +274,14 @@ export interface DerivedPendingInput {
   pendingKind: PendingInputKind;
 }
 
+function pendingSignalKey(kind: PendingInputKind): DerivedPendingInput["signalKey"] {
+  return kind === "tool_approval" ? PENDING_SIGNAL_KEY_APPROVAL : PENDING_SIGNAL_KEY_RESOLUTION;
+}
+
+function pendingIdForRecord(record: StoredTask): string {
+  return `pi_${record.id}`;
+}
+
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 
 export function callIdFromTaskInput(input: unknown): string | null {
@@ -291,6 +301,7 @@ function assistantEntryFromTaskInput(input: unknown): number | undefined {
 
 function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined {
   const state = record.state;
+  if (state.status !== "sleeping" && state.status !== "running" && state.status !== "pending") return undefined;
   if (!("checkpoint" in state) || !isPlainObject(state.checkpoint)) return undefined;
   const checkpoint = state.checkpoint;
   if (checkpoint.phase === "call") {
@@ -308,8 +319,6 @@ function pendingKindForRecord(record: StoredTask): PendingInputKind | undefined 
 
 /** Whether a task record is one of the durable Vela pending kinds (used by prepare-sleep/snapshot). */
 export function isVelaPendingRecord(record: StoredTask): boolean {
-  const status = record.state.status;
-  if (status !== "sleeping" && status !== "running" && status !== "pending") return false;
   return pendingKindForRecord(record) !== undefined;
 }
 
@@ -318,15 +327,13 @@ async function pendingFromRecord(
   record: StoredTask,
   context: Context,
 ): Promise<Omit<DerivedPendingInput, "signalKey"> & { owner: number | null } | undefined> {
-  const status = record.state.status;
-  if (status !== "sleeping" && status !== "running" && status !== "pending") return undefined;
   const pendingKind = pendingKindForRecord(record);
   if (pendingKind === undefined) return undefined;
-  const checkpoint = isPlainObject(record.state.checkpoint)
+  const checkpoint = "checkpoint" in record.state && isPlainObject(record.state.checkpoint)
     ? record.state.checkpoint as Record<string, unknown>
     : {};
   const base = {
-    id: `pi_${record.id}`,
+    id: pendingIdForRecord(record),
     kind: pendingKind as PendingInputKind,
     createdAt: typeof record.startedAt === "number" ? record.startedAt : 0,
     expiresAt: null as number | null,
@@ -426,7 +433,7 @@ function cacheFor(harness: Harness): Map<number, PendingCacheEntry> {
   return entries;
 }
 
-/** Durable per-submission tombstones for pending inputs that were resolved by cancel (no receipt). */
+/** Durable per-submission tombstones for pending inputs resolved without an HTTP receipt. */
 export const PendingTombstoneDoc = defineDocFamily<{ entries: Record<string, PendingInputKind> }, null>({
   kind: "vela.pending-tombstone",
   version: 1,
@@ -435,6 +442,57 @@ export const PendingTombstoneDoc = defineDocFamily<{ entries: Record<string, Pen
   initial: () => ({ entries: {} }),
   checkpointWhen: () => true,
 });
+
+const ExpiredNestedTasksDoc = defineDoc<{ ids: number[] }>({
+  kind: "vela.expired-nested-tasks",
+  version: 1,
+  scope: "task",
+  initial: () => ({ ids: [] }),
+  checkpointWhen: () => true,
+});
+
+/** Settle the pending children of a timed-out tool before Pi abandons its owned work. */
+export async function expireNestedPendingInputs(api: ToolExecutionApi, context: Context): Promise<void> {
+  const live = await api.snapshot(LiveDoc, api.conversationId, context);
+  const owner = ownerFromLive(live);
+  if (owner === null) return;
+  const parents = new Map(live?.nestedTools?.map((slot) => [slot.taskId, slot.parentTaskId]));
+  const descendants: { id: TaskId; depth: number }[] = [];
+  for (const id of parents.keys()) {
+    let depth = 1;
+    for (let parent = parents.get(id); parent !== undefined; parent = parents.get(parent)) {
+      if (parent === api.taskId) {
+        descendants.push({ id, depth });
+        break;
+      }
+      depth += 1;
+    }
+  }
+  const expired = await api.snapshot(ExpiredNestedTasksDoc, api.taskId, context);
+  await Promise.all((expired?.ids ?? []).map((id) => api.waitForTask(id as TaskId, context)));
+  // A woken child can finish and abandon work it owns. Resolve those deeper waits first.
+  for (const { id } of descendants.sort((a, b) => b.depth - a.depth)) {
+    const delivered = await api.commit(async (tx) => {
+      const record = await tx.task(id);
+      if (!record) return;
+      const kind = pendingKindForRecord(record);
+      if (kind === undefined) return;
+      const target = pendingIdForRecord(record);
+      const signal = await tx.signal(id, PendingInputSignal, pendingSignalKey(kind), {
+        kind: "error",
+        idempotencyKey: `expired_${target}`,
+        payload: { code: "expired", message: "parent tool timed out" },
+      });
+      if (signal !== "delivered") return;
+      const tombstones = await tx.doc(PendingTombstoneDoc, String(owner), null);
+      tombstones.entries[target] = kind;
+      const expired = await tx.doc(ExpiredNestedTasksDoc, api.taskId);
+      expired.ids.push(id);
+      return true;
+    }, context);
+    if (delivered) await api.waitForTask(id, context);
+  }
+}
 
 export async function recordPendingTombstones(
   harness: Harness,
@@ -469,7 +527,7 @@ export function invalidatePendingInputs(harness: Harness, submissionId: number):
 /**
  * Derive the authoritative unresolved `pendingInputs` of one submission from durable task state.
  * Only the submission recorded as owner sees a pending (follow-up submissions merged into the same
- * run do not expose it). Pending ids with a stored `/input` receipt are already resolved.
+ * run do not expose it). Pending ids with a stored receipt or tombstone are already resolved.
  *
  * Concurrent callers share one in-flight derivation, and repeated calls with unchanged live doc +
  * receipt docs reuse the cached result instead of rescanning tasks (`h.inspect()`).
@@ -483,13 +541,16 @@ export function derivePendingInputs(
   const entries = cacheFor(harness);
   return (async () => {
     const receiptsDoc = await harness.snapshot(PendingInputReceiptDoc, String(submissionId), context);
+    const tombstones = await harness.snapshot(PendingTombstoneDoc, String(submissionId), context);
     const live = await harness.snapshot(LiveDoc, conversationId as never, context);
-    // Hash the two documents instead of retaining full live snapshots as cache keys (streaming
+    // Hash the documents instead of retaining full live snapshots as cache keys (streaming
     // agents can produce large LiveDoc JSON on every frame).
     const key = createHash("sha256")
       .update(JSON.stringify(live ?? null))
       .update("|")
       .update(JSON.stringify(receiptsDoc ?? null))
+      .update("|")
+      .update(JSON.stringify(tombstones ?? null))
       .digest("hex");
     const cached = entries.get(submissionId);
     if (cached && cached.key === key) {
@@ -497,7 +558,7 @@ export function derivePendingInputs(
       return cached.value ?? [];
     }
     const promise = (async (): Promise<DerivedPendingInput[]> => {
-      const resolved = new Set<string>();
+      const resolved = new Set(Object.keys(tombstones?.entries ?? {}));
       for (const receipt of Object.values(receiptsDoc?.receipts ?? {})) {
         if (typeof receipt?.pendingId === "string") resolved.add(receipt.pendingId);
       }
@@ -512,9 +573,7 @@ export function derivePendingInputs(
         if (resolved.has(derived.pending.id)) continue;
         const owner = derived.owner ?? ownerFromLive(live);
         if (owner !== submissionId) continue;
-        const signalKey = derived.pendingKind === "tool_approval"
-          ? PENDING_SIGNAL_KEY_APPROVAL
-          : PENDING_SIGNAL_KEY_RESOLUTION;
+        const signalKey = pendingSignalKey(derived.pendingKind);
         out.push({
           pending: derived.pending,
           taskId: derived.taskId,
@@ -579,6 +638,7 @@ export interface PendingExtensionOptions {
 
 const TOO_LARGE_MARKER = "arguments_too_large:";
 const APPROVAL_REQUIRED_MARKER = "approval_required:";
+const EXPIRED_MARKER = "approval error (expired):";
 
 async function parkForResolution(
   args: unknown,
@@ -704,7 +764,7 @@ export function createPendingExtension(options: PendingExtensionOptions = {}): E
       }
       const signalState = await api.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_APPROVAL, context);
       if (signalState !== undefined) {
-        if (signalState.kind === "expired") return { block: "approval expired" };
+        if (signalState.kind === "expired") return { block: `${EXPIRED_MARKER} pending input expired` };
         const value = signalState.value as PendingSignalValue;
         if (value.kind === "approve") {
           const payload = isPlainObject(value.payload) ? value.payload : {};
@@ -723,6 +783,7 @@ export function createPendingExtension(options: PendingExtensionOptions = {}): E
           const payload = isPlainObject(value.payload) ? value.payload : {};
           const code = typeof payload.code === "string" ? payload.code : "error";
           const message = typeof payload.message === "string" ? payload.message : "";
+          if (code === "expired") return { block: `${EXPIRED_MARKER} ${message || "pending input expired"}` };
           return { block: `approval error (${code})${message === "" ? "" : `: ${message}`}` };
         }
         return { block: `unsupported approval input: ${String(value.kind)}` };
@@ -748,6 +809,15 @@ export function createPendingExtension(options: PendingExtensionOptions = {}): E
     afterTool: (call: ToolHookCall, result: ToolExecutionResult, _api: HookApi) => {
       if (!approvalTools.has(call.name)) return undefined;
       const diagnostics = result.diagnostics ?? [];
+      const expired = diagnostics.find((diagnostic) =>
+        diagnostic.code === "blocked" && diagnostic.message.includes(EXPIRED_MARKER));
+      if (expired) {
+        const message = expired.message.slice(expired.message.indexOf(EXPIRED_MARKER) + EXPIRED_MARKER.length).trim();
+        return {
+          ...errorResult("expired", message),
+          output: [{ type: "text", text: `${EXPIRED_MARKER} ${message}` }],
+        };
+      }
       const index = diagnostics.findIndex((diagnostic) =>
         diagnostic.code === "blocked"
         && typeof diagnostic.message === "string"
