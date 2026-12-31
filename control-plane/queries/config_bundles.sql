@@ -1,15 +1,33 @@
 -- name: UpsertConfigBundle :one
-INSERT INTO vela.config_bundles AS b (tenant_id, config_digest, schema_version, content_key, layer_diff_id)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (tenant_id, content_key) DO UPDATE SET updated_at = b.updated_at
-WHERE b.config_digest = EXCLUDED.config_digest AND b.schema_version = EXCLUDED.schema_version AND b.layer_diff_id = EXCLUDED.layer_diff_id
+INSERT INTO vela.config_bundles AS b (tenant_id, config_digest, schema_version, content_key, layer_diff_id,
+    builder_version, skill_content_digest)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (tenant_id, content_key) DO UPDATE SET
+    skill_content_digest = COALESCE(b.skill_content_digest, EXCLUDED.skill_content_digest),
+    builder_version = EXCLUDED.builder_version,
+    layer_diff_id = EXCLUDED.layer_diff_id,
+    status = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.status ELSE 'stale' END,
+    layer_blob_digest = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.layer_blob_digest END,
+    registry_repository = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.registry_repository END,
+    manifest_digest = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.manifest_digest END,
+    size_bytes = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.size_bytes END,
+    lease_owner = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.lease_owner END,
+    lease_expires_at = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.lease_expires_at END,
+    retry_at = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.retry_at END,
+    last_error = CASE WHEN b.layer_diff_id = EXCLUDED.layer_diff_id THEN b.last_error ELSE 'builder format changed' END,
+    updated_at = CASE WHEN b.builder_version = EXCLUDED.builder_version THEN b.updated_at ELSE clock_timestamp() END
+WHERE b.config_digest = EXCLUDED.config_digest AND b.schema_version = EXCLUDED.schema_version
+    AND ((b.builder_version = EXCLUDED.builder_version AND b.layer_diff_id = EXCLUDED.layer_diff_id
+        AND (b.skill_content_digest IS NULL OR EXCLUDED.skill_content_digest IS NULL
+            OR b.skill_content_digest = EXCLUDED.skill_content_digest))
+        OR (b.builder_version < EXCLUDED.builder_version AND b.skill_content_digest = EXCLUDED.skill_content_digest))
 RETURNING *;
 
 -- name: ClaimConfigBundle :one
 UPDATE vela.config_bundles SET status = 'building', lease_owner = sqlc.arg(owner)::text,
     lease_expires_at = clock_timestamp() + sqlc.arg(lease_duration)::interval,
     attempts = attempts + 1, retry_at = NULL, last_error = NULL, updated_at = clock_timestamp()
-WHERE tenant_id = $1 AND content_key = $2 AND (
+WHERE tenant_id = $1 AND content_key = $2 AND layer_diff_id = sqlc.arg(diff_id)::text AND (
     (status IN ('pending', 'stale') AND (retry_at IS NULL OR retry_at <= clock_timestamp()))
     OR (status = 'building' AND lease_expires_at <= clock_timestamp())
 )
