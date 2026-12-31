@@ -158,7 +158,7 @@ func (s *Store) ClaimAggregateBinding(ctx context.Context, tenantID string, agen
 	}
 	record := aggregateBindingRecordFromDB(row)
 	switch row.State {
-	case "active":
+	case "active", "config_switching":
 		if !row.ActiveBindingID.Valid {
 			return domain.AggregateClaim{}, fmt.Errorf("aggregate binding state %s has no active binding", row.State)
 		}
@@ -623,7 +623,7 @@ func (s *Store) RetireAggregateBinding(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
+	if row.State == "config_switching" || row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	if row.State == "retired" {
@@ -669,7 +669,7 @@ func (s *Store) ResetAggregateBinding(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBindingRecord{}, err
 	}
-	if row.State == "emergency_stopping" || row.State == "emergency_failed" {
+	if row.State == "config_switching" || row.State == "emergency_stopping" || row.State == "emergency_failed" {
 		return domain.AggregateBindingRecord{}, domain.ErrAggregateStateChanged
 	}
 	updated, _, quotaCharged, err := s.resetAggregateBindingTx(ctx, tx, q, row, "aggregate_reset", "aggregate reset")

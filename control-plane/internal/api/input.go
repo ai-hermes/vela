@@ -526,7 +526,7 @@ func (a API) handleWaitDeliveryError(c *gin.Context, store inputStore, request d
 		c.JSON(failure.Status, gin.H{"error": failure.Message})
 	default:
 		writeCtx, cancel := inputWriteContext(c.Request.Context())
-		if errors.Is(err, worker.ErrAggregateSuspending) {
+		if worker.IsAggregateDeferred(err) {
 			_, _ = store.RetryWaitConflict(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
 		} else {
 			_, _ = store.RetryWaitDelivery(writeCtx, wait.ID, claimGen, time.Now().UTC(), err.Error())
@@ -556,7 +556,7 @@ func (a API) handleMessageDeliveryError(c *gin.Context, store inputStore, reques
 		return
 	}
 	writeCtx, cancel := inputWriteContext(c.Request.Context())
-	if errors.Is(err, worker.ErrAggregateSuspending) {
+	if worker.IsAggregateDeferred(err) {
 		_, _ = store.DeferMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())
 	} else {
 		_, _ = store.RetryMessageInput(writeCtx, receipt.ID, claimGen, time.Now().UTC(), err.Error())

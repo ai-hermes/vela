@@ -318,7 +318,11 @@ func (a API) resumeAggregateBinding(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"aggregateBinding": view})
 		return
 	case "suspended":
-		if err := a.Provisioner.ResumeAggregate(c.Request.Context(), tenantID, agentID, aggregateID); !a.writeAggregateAdminResult(c, err) {
+		err := a.Provisioner.ResumeAggregate(c.Request.Context(), tenantID, agentID, aggregateID)
+		if errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			err = domain.ErrAggregateNotSuspended
+		}
+		if !a.writeAggregateAdminResult(c, err) {
 			return
 		}
 		view, err = a.Store.GetAggregateBindingView(c.Request.Context(), tenantID, agentID, aggregateID)
