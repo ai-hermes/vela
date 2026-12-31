@@ -547,7 +547,7 @@ func (p *Provisioner) waitForClaim(ctx context.Context, tenantID string, agentID
 			return domain.AggregateClaim{}, fmt.Errorf("read aggregate binding: %w", err)
 		}
 		switch record.State {
-		case "active":
+		case "active", "config_switching":
 			if record.ActiveBindingID != nil {
 				return domain.AggregateClaim{Outcome: domain.AggregateClaimReuse, BindingID: *record.ActiveBindingID, Record: record}, nil
 			}
@@ -749,6 +749,9 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 	if existing == nil {
 		return fmt.Errorf("%w: aggregate binding does not exist", ErrProvisionFailed)
 	}
+	if existing.State == "config_switching" {
+		return domain.ErrAggregateConfigSwitching
+	}
 	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
 		return err
@@ -766,6 +769,8 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 			return fmt.Errorf("load aggregate binding: %w", err)
 		}
 		switch record.State {
+		case "config_switching":
+			return domain.ErrAggregateConfigSwitching
 		case "active":
 			if record.ActiveBindingID == nil {
 				return fmt.Errorf("%w: aggregate binding state active has no active binding", ErrProvisionFailed)
@@ -781,6 +786,9 @@ func (p *Provisioner) ResumeAggregate(ctx context.Context, tenantID string, agen
 			}
 			switch claim.Outcome {
 			case domain.AggregateClaimReuse:
+				if claim.Record.State == "config_switching" {
+					return domain.ErrAggregateConfigSwitching
+				}
 				return nil
 			case domain.AggregateClaimResume:
 				_, err := p.resumeClaimed(ctx, ateClient, profile, agentBinding, tenantID, agentID, aggregateID, actorName, owner, resolved.harnessAdapter, claim.BindingID)
@@ -820,6 +828,9 @@ func (p *Provisioner) RecoverAggregate(ctx context.Context, tenantID string, age
 	}
 	if loaded == nil {
 		return fmt.Errorf("%w: aggregate binding does not exist", ErrProvisionFailed)
+	}
+	if loaded.State == "config_switching" {
+		return domain.ErrAggregateConfigSwitching
 	}
 	resolved, err := p.resolveTarget(ctx, tenantID, agentID, aggregateID, generation)
 	if err != nil {
@@ -938,7 +949,7 @@ func (p *Provisioner) RetireAggregate(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.AggregateBinding{}, err
 	}
-	if record.State == "emergency_stopping" || record.State == "emergency_failed" {
+	if record.State == "config_switching" || record.State == "emergency_stopping" || record.State == "emergency_failed" {
 		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	actorName := record.DesiredActorName
@@ -1005,7 +1016,7 @@ func (p *Provisioner) ResetAggregate(ctx context.Context, tenantID string, agent
 	if err != nil {
 		return domain.AggregateBinding{}, err
 	}
-	if record.State == "emergency_stopping" || record.State == "emergency_failed" {
+	if record.State == "config_switching" || record.State == "emergency_stopping" || record.State == "emergency_failed" {
 		return domain.AggregateBinding{}, domain.ErrAggregateStateChanged
 	}
 	previousName := record.DesiredActorName

@@ -46,6 +46,12 @@ WITH due AS (
     FROM vela.agent_requests
     WHERE harvest_state = 'pending'
       AND status = 'admitted'
+      AND NOT EXISTS (
+          SELECT 1 FROM vela.aggregate_bindings b
+          WHERE b.active_binding_id = agent_requests.binding_id AND b.state = 'config_switching'
+            AND b.tenant_id = agent_requests.tenant_id AND b.agent_id = agent_requests.agent_id
+            AND b.aggregate_id = agent_requests.aggregate_id
+      )
       AND (harvest_lease_expires_at IS NULL OR harvest_lease_expires_at <= clock_timestamp())
     ORDER BY harvest_deadline_at, id
     FOR UPDATE SKIP LOCKED

@@ -60,6 +60,18 @@ func (a API) cancelRequest(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": message})
 		return
 	}
+	if request.AggregateID != "" {
+		binding, err := a.Store.GetAggregateBindingView(c.Request.Context(), request.TenantID, request.AgentID, request.AggregateID)
+		switching := binding.State == "config_switching" && binding.BindingID != nil && *binding.BindingID == request.BindingID
+		if switching || err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if switching {
+				err = domain.ErrAggregateConfigSwitching
+			}
+			a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", audit.Error(err))
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "cancel is unavailable"})
+			return
+		}
+	}
 	submissionID := *request.ActorSubmissionID
 	if a.Resolver == nil {
 		a.auditCancelRequest(c, audit.ResultFailure, request, "", "error", "resolver is not configured")

@@ -109,6 +109,14 @@ func (h *Harvester) once(ctx context.Context) {
 }
 
 func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
+	if getter, ok := h.Store.(aggregateBindingGetter); ok && claim.Request.AggregateID != "" {
+		request := claim.Request
+		binding, err := getter.GetAggregateBinding(ctx, request.TenantID, request.AgentID, request.AggregateID)
+		if err == nil && binding.State == "config_switching" && binding.ActiveBindingID != nil && *binding.ActiveBindingID == request.BindingID {
+			h.releaseHarvestClaim(ctx, claim)
+			return
+		}
+	}
 	started := time.Now()
 	stepCtx, cancel := h.stepContext(ctx, claim)
 	defer cancel()
@@ -137,7 +145,9 @@ func (h *Harvester) harvest(ctx context.Context, claim domain.HarvestClaim) {
 	// Use the parent context, not the cancelled step context.
 	settled, err := h.completeHarvest(ctx, claim, harvest, timedOut)
 	if err != nil {
-		h.logger().Error("complete request harvest", "request_id", claim.Request.ID, "error", err)
+		if !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			h.logger().Error("complete request harvest", "request_id", claim.Request.ID, "error", err)
+		}
 		if ctx.Err() == nil {
 			h.releaseHarvestClaim(ctx, claim)
 		}
@@ -156,7 +166,7 @@ func (h *Harvester) completeHarvest(ctx context.Context, claim domain.HarvestCla
 	var err error
 	for attempt := 1; attempt <= maxHarvestCompletionAttempts; attempt++ {
 		settled, err = h.Store.CompleteHarvest(ctx, claim, harvest, timedOut)
-		if err == nil || ctx.Err() != nil || attempt == maxHarvestCompletionAttempts {
+		if err == nil || errors.Is(err, domain.ErrAggregateConfigSwitching) || ctx.Err() != nil || attempt == maxHarvestCompletionAttempts {
 			return settled, err
 		}
 		timer := time.NewTimer(time.Duration(attempt) * harvestCompletionRetryDelay)

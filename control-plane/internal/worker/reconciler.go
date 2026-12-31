@@ -176,8 +176,11 @@ func (r *Reconciler) reconcileGroup(ctx context.Context, requests []domain.Reque
 	// grouped Ready call). Delivery/cancel workers are the only wake source.
 	if getter, ok := r.Store.(aggregateBindingGetter); ok {
 		record, stateErr := getter.GetAggregateBinding(ctx, first.TenantID, first.AgentID, first.AggregateID)
-		if stateErr == nil && record.ActiveBindingID != nil && *record.ActiveBindingID == first.BindingID &&
-			(record.State == "suspending" || record.State == "suspended") {
+		pinned := stateErr == nil && record.ActiveBindingID != nil && *record.ActiveBindingID == first.BindingID
+		if pinned && record.State == "config_switching" {
+			return
+		}
+		if pinned && (record.State == "suspending" || record.State == "suspended") {
 			kept := requests[:0]
 			for _, request := range requests {
 				if request.RuntimeState == "interrupted" {
@@ -305,7 +308,9 @@ func (r *Reconciler) stage(ctx context.Context, logger *slog.Logger, request dom
 			logger.Info("request harvest already staged", "request_id", request.ID)
 			return
 		}
-		logger.Error("stage request settlement", "request_id", request.ID, "error", err)
+		if !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			logger.Error("stage request settlement", "request_id", request.ID, "error", err)
+		}
 	}
 }
 

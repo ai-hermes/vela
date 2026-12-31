@@ -205,6 +205,9 @@ var ErrAggregateNotActive = errors.New("aggregate is not active")
 // aggregate is not in the suspended state.
 var ErrAggregateNotSuspended = errors.New("aggregate is not suspended")
 
+// ErrAggregateConfigSwitching reports a temporary configuration switch fence.
+var ErrAggregateConfigSwitching = errors.New("aggregate configuration switch in progress")
+
 // ErrAggregateStateChanged means a conditional aggregate update missed because
 // the row changed concurrently. The caller may retry or inspect the view.
 var ErrAggregateStateChanged = errors.New("aggregate state changed concurrently")
