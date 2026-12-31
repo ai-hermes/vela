@@ -163,6 +163,65 @@ Runtime TCK 按 `features.runBudget` 选测，使用纯文本路由 fixture 与�
 
 各 adapter 的单元测试验证拒绝、过期和其他错误的合成消息在恢复模型步骤前写回 run，文本在长度限制内并计入输入上界。TypeScript adapter 通过 `runtime/` 的 `npm test` 验证，LangGraph 通过 `sdk/python/` 的 `python3 -m unittest discover -s tests -v` 验证。
 
+### 6.1 `main` 上可复用的观测面
+
+以下盘点以 `1f7759e` 为基线。§6.2 的 fixture 和 §6.3 的线协议、遥测细节均为待评审提案。
+
+| 观测面 | 已实现，可复用 | 当前边界 |
+| --- | --- | --- |
+| HTTP / SSE | [`client.mjs`](../tck/lib/client.mjs) 可读 capability、状态和 `progress` 快照；[v2](runtime-protocol-v2.md) §4.1、§4.2、§4.7 的稳定 pending ID、输入收据和休眠接口已有 [TCK 用例](../tck/test/suspend.test.mjs)。§7.1 的 `usage` 可按声明能力对照 mock。 | 三个生产 adapter 均未声明 `features.runBudget`。现有 TCK 检查 progress 流结束，v2 §9 未规定预算终态 SSE 的原因字段；`usage` 只报告自身观测用量，也无法表示保守扣减或缺价。 |
+| 准入 | 三个 adapter 在 `VELA_RUN_BUDGET_PRICING=1` 时校验并持久化价格快照。已有 [Pi](../runtime/test/runtime.test.ts)、[OpenAI Agents](../runtime/test/openai-agents-server.test.ts)、[LangGraph](../sdk/python/tests/test_langgraph_adapter.py) HTTP 测试。可复用 §3.2.3 的挂载路径、[JCS / digest 向量](../tck/fixtures/run-budget-pricing/vectors.json) 及 [config mount](../tck/lib/config-mount.mjs) 的临时目录和摘要做法。 | 该开关只接入价格准入。`202`、价格文件校验或同键重放都不足以证明模型调用受预算控制。 |
+| 三个 gate | #330 的 [Pi](../runtime/src/pi-run-budget.ts) 有持久化预留、turn 恢复和内部 pending / 收据；#321 的 [OpenAI Agents](../runtime/src/openai-agents-run-budget.ts) 接收准备好的请求及上界，返回复制后的 `modelSettings.maxTokens`、缺价信号和待处理结果；#329 的 [LangGraph](../sdk/python/vela_langgraph_adapter/run_budget_gate.py) 可驱动单次 sender、结算 `length` 并生成内部 GET/progress 投影。 | 三个 gate 尚未接入生产模型循环和预算 HTTP/SSE 路径。Pi 的 pending 参数是 `dimensions/limit/ceiling/minimum`，LangGraph 投影是 `current/ceiling/minimum`；这些内部形状都尚未成为共享协议。 |
+| 子调用 / 模型 fixture | [子调用 TCK](../tck/test/subagent-event.test.mjs) 已通过 `callId` 关联 `subagent_call` 并注入 `result` / `error`。[mock provider](../tck/lib/mock-model.mjs) 捕获 Chat Completions 的最终请求体和调用顺序，可脚本化文本、工具调用和 usage。 | `budgetReservation` / `budgetSettlement` 尚无端到端接线；现有并行测试发一条 `call_agent` 和一条 `wait_for_event`。通用 mock 固定 `stop` / `tool_calls`，`usage` 缺省时会补默认值，无法直接模拟 `length` 或已发送但无 usage 的断连。外部目标的现有 mock 句柄为空实现。 |
+| metrics / 告警 | [本地进程 helper](../tck/lib/runtime-process.mjs) 捕获 stderr。Pi gate 有结构化 warning，OpenAI Agents gate 返回 `missingPriceWarning` 供调用方发出，LangGraph gate 有 Python 日志。 | 控制面的 [`/metrics`](../control-plane/internal/api/metrics.go) 是独立表面。Runtime 没有共享的预算 scrape 或告警采集约定，也没有可由 TCK 读取的 `vela_run_budget_exhausted_total`。 |
+
+### 6.2 黑盒例程（提案）
+
+测试只读取 Runtime HTTP/SSE、fixture 捕获的 provider 请求和约定的遥测。每例单独使用一份 run、aggregate、请求脚本和调用计数基线。先 `GET /capabilities`；无预算提交检查 `done`、答案和按 `runUsage` 协商的自身用量，预算专项只对 `"fail"` / `"fail+pending"` 执行。`"fail+pending"` 也执行 `onExhausted:"fail"` 用例；续批、休眠、子调用分别按 `runBudget`、组合 `suspend:true`、组合 `subagentCalls:true` 选测。`fail+pending` 的非终态 `state` 检查独立于其他挂起能力。
+
+**纯文本 fixture。** 建议提供两条仅用于测试的路由档案，沿用 `mock-model` Chat Completions peer。档案给出精确 `provider/model` 查价键、计费输出 cap 字段和默认上限 `P`（例如 64），以及最终请求的 framing 规则。第一条支持限制全部计费输出；第二条指向同一 mock，但显式声明无法强制全部计费输出的上限。这个声明由测试启动配置提供，不能靠把 mock 改成忽略 cap 来模拟。无需新增生产入口；对外部目标，由测试部署方提供同样可达的 peer、请求记录和所需的重启控制。声明预算能力但缺少必需 fixture 观测时，报告环境配置失败。
+
+建议上界档案对最终请求的每个 `messages[]` 元素和 `tools[]` 元素独立取 JCS UTF-8 字节数，另加每条消息 4 token 的 framing 和有工具时每次请求 2 token 的开销。完整元素包含 system、历史、工具调用及结果和工具 schema；fixture 无隐藏输入及多模态。`{"content":"汉🙂","role":"user"}` 为 35 字节，无工具时上界 `I=39`；再带 `{"function":{"name":"echo","parameters":{"type":"object"}},"type":"function"}` 时 `I=118`（35 + 4 + 77 + 2）。这些常量只定义 fixture，生产路由沿用 §3.1 的已验证上界。测试从捕获请求重算 `I`，对未发出的轮次用同一脚本、放宽预算的对照 run 预先捕获候选请求。各 run 使用同样的确定性上下文、工具结果和 mock call ID。输出上限以该档案指定的实际 provider 字段为准，例如 `max_tokens` 或 `max_completion_tokens`。若同时出现其他 cap 字段，须按档案规定的优先级核对实际生效值。
+
+建议提供预算 test 私有的脚本 peer，沿用现有 `calls` / `setScript` 模式，增加显式 `finish_reason:"length"`、省略 usage、接收请求后主动关闭连接，以及可控的恢复/重试触发点。确认一次 wire 请求对应一次可计账的尝试，禁用隐式重试，另行脚本化要验证的重试。子进程可用现有 `startRuntime(adapter, options)` 模式注入 env 和管理状态，私有 peer 由测试单独持有；同一断言函数先经独立的 HTTP/SSE reference fixture 自检，再用于满足前置条件的真实目标。
+
+**调用边界和零调用。** 令 `C` 为先前扣减、`H` 为在途预留、`L` 为有效 token 上限。原生 cap 未先约束时，每次实际调用应有 `cap = L - C - H - I`，一般情形取该值、`P` 和适用成本 cap 的最小值。脚本先返回工具调用及权威 usage，再捕获下一轮，使用实际用量而非首轮预留更新 `C`。单轮无工具时以 `I=39`、`L=45`、`minOutputTokens=2` 验证下发 6，mock 报 39 输入、6 输出并以 `stop` 回答，GET `done`。另用会产生工具调用的脚本，令 `L=I₁+6` 且首轮用量恰好耗完，给 `fail`（或固定上界也已耗尽的 `pending`）断言只收到一请求。裁剪用例以 `L=45`、`P>6` 模拟 `length`，即使上界允许续批，两种模式都终止且无预算 pending。以 `L=45`、`minOutputTokens=7`、不可提高的上界验证零调用；不能强制 cap 的路由则用充足预算验证零调用，并用可强制路由的相同请求作阳性对照。零调用在观察到确定的拒绝或终态后比较计数。
+
+**耗尽、等待和恢复。** GET 检查 `status:"unanswered"`、`reason:"budget_exhausted"` 以及无成功答案；SSE 检查该 submission 的 `progress` 快照和流正常结束，并与终态 GET 配对。SSE 独立验证原因依赖 §6.3。等待时在 GET/SSE 观察同一 `kind:"budget"` target，静止时为 `interrupted`。SSE 重连读取新快照，`seq` 仅在各自连接内比较。
+
+1. 用一次已结算的工具轮制造 `C>0`。初始额度至少足够第一轮，且 `L<C+I₂+minOutputTokens`，固定上界留足两次续批。取得 pending 后先试绝对额度 `C+I₂+minOutputTokens-1` 和比上界高 1 的值，均 `400`，target 和请求数不变。
+2. 支持 `suspend` 时，`prepare-sleep` → 同一持久存储重启 → `wake` → 等 `readyz`，再次读相同 `id/kind/arguments`。批准前无新调用。向该 target 发 `approve`，`payload.arguments.maxTokens=C+I₂+minOutputTokens`；这轮恰能发出请求，cap 等于最小输出，且之前的 `C` 仍计入。脚本让该轮再发工具，下一轮的最小所需额度超过已批准额度而仍在上界内，观察到新的稳定 target。
+3. 重放原批准的 key 和 payload 得相同 `202` 收据，新 target 与请求数不变。另测同 key 换载荷和已解决 target 换 key → `409`、未知 target → `404`、等待中的 target 用合法但不匹配的 `result` → `400`。在独立的历史不压缩例分别注入 `reject`、`error(expired)` 和另一合法 `error`，观察终态、无新 provider 请求、该轮只有原 pending ID。
+
+**未知用量。** 在 mock 记录首轮请求后断开连接且不给 usage。令首轮 `P` 可用，设 `L=I₁+P+I₂+minOutputTokens-1`。同一存储恢复后触发下一次尝试，扣除完整 `I₁+P` 时必须在发请求前拦截。用相同的恢复/重试步骤和更宽额度做阳性对照，确认该路径确实会尝试发下一轮；用权威 usage 小于首轮预留的对照确认差额可释放。预留扣减通过后续 cap 或调用边界判定，`usage` 仍按 §7.1 只报告实际观测值。
+
+**计价、缺价与快照。** 使用精确查价键，按 §3.2.2 写 JCS 快照并计算 digest。已报价用例设输入 / 缓存输入 / 输出单价为每百万 token `2_000_000 / 500_000 / 3_500_000` nanoUSD。首轮 mock 报 8 输入（其中 3 缓存）、4 输出（其中 2 推理），应扣 `ceil(5×2 + 3×0.5 + 4×3.5)=26` nanoUSD。第二轮设 cost-only `L=26+2×I₂+18`、`minOutputTokens=5`、`P>5`，须下发 cap 5；`L-1` 的对照须在第二轮零新增请求。这样同时验证预留取较高输入价、结算取缓存价、推理已含在输出、向上取整及成本边界。价格 pin 用在途等待的 run，移除旧挂载并安装同一查价键但单价不同的新版本；恢复后用能区分两张表的 cap 或调用边界验证旧价。相同 `requestId` 重放原 `202` 和 submission ID；用新 ID 引用旧快照得 `400 {"error":"budget pricing snapshot unavailable"}`，然后用该新 `requestId` 和有效引用提交，验证 `202`、新的 submission ID 和一次对应的模型调用；不依赖 `created`。
+
+缺价用匹配 digest 的有效空表。相同请求分别带（1）token 上限与足以让报价对照阻断调用的极低成本上限，（2）只有该成本上限。前者按 token 边界下发 cap，检查成功的 fixture 响应、缺价告警和成本覆盖不全标记；后者通过价格准入后零 provider 请求，须观察到非成功终态。成本覆盖标记和告警通道见 §6.3，当前 gate 的缺价内部终态取值不一致，例程以调用和结果为判据。缺少匹配快照的 `400` 独立验证。
+
+**并行子树。** Mock 在一轮内发两个有固定 `callId` 的 `call_agent`，配置并行上限 2，确认两个 `subagent_call` 同时未解决。按工具调用顺序在 GET/SSE 关联 ID 和预留。以父 `L=1000`、已用 250 为例，按 §四预留 250、250，合计 500 ≤ 父可用 750，留父 250。成本也可用独立维度重复同一公式，例如上限 200000、已用 50000，两次各留 50000。
+
+先对第一条发 `result`，`payload.output` 给子答案，直接子 `usage` 为 80 token，`budgetSettlement.chargedTokens=200`（含后代 120）。同 key 同载荷重放原 `202`，换 key 得 `409`。再用 `error` 回传 `code:"cancelled"` 和 `message`，对第二条按 250 全额结算。若 Runtime 在结算齐全之前另发模型请求，按当时尚未结算的预留计算 cap 上界。若当时额度放不下最小调用，须等待结算。
+
+两条结算后余额应为 `1000−250−200−250=300`，选能容纳实际父输入且 `P` 和成本 cap 都不约束的档案，断言下一轮 `cap=300-I`。如需容纳更大的工具请求，按比例放大示例中的 token 数。若中途发过额外模型请求，按权威 usage 更新父累计量，最后一轮再扣中途用量。成本维度用已知报价并把 token cap 放宽做同样的边界检查。余额过小可检出重复扣直接子节点 `usage`，过大可检出重复退款。Runtime TCK 注回已汇总结果，控制面跨节点汇总与派发事务由 §6.5 验证。
+
+### 6.3 最小待决观测约定（提案）
+
+| 待决项 | 推荐选项 |
+| --- | --- |
+| 终态原因 | GET 沿用 §7.4 的 `reason:"budget_exhausted"`。若按 §六要求 SSE 单独也可读原因，建议在流结束前的最后一条 `progress` 添加同名同值的可选字段，并让终态后新订阅也拿到该快照。沿用 `state` 词表。同时保留 SSE 正常结束与 GET 配对的断言；若评审接受只配对读取，可省去 SSE 字段。 |
+| 等待参数 | 统一为 `pendingInputs[].arguments:{current,ceiling,minimum}`，三个对象使用 `maxTokens` / `maxCostNanoUsd`，省略未配置或不可计算的维度。`minimum` 为可计算的受限维度所需的绝对额度；可从 `minimum > current` 派生触发维度。示例 `{"current":{"maxTokens":45},"ceiling":{"maxTokens":100},"minimum":{"maxTokens":50}}`。稳定 ID、审批阈值和恢复后的调用足以观察代次和余额，无需发布代次号或账本快照。 |
+| 子树字段 | 在 §7.4 已提议的 admission `runBudget` 内用 `maxParallel` 物化有效扇出；`pendingInputs[].budgetReservation` 复用 `{"maxTokens":250,"maxCostNanoUsd":50000}` 中适用的受限维度，保留在 pending 顶层。`result` / `error` 中沿用 §四 `payload.budgetSettlement:{chargedTokens,chargedCostNanoUsd}` 的含义，按 pending ID 与收据幂等；现有 `payload.usage` 口径不变。 |
+| D5 成本覆盖与告警 | 复用 §四拟议的终态 GET `budgetCharge` 表达**本 submission** 的扣减，建议 `chargedTokens`、可选 `chargedCostNanoUsd` 和 `costCoverageIncomplete`。全无报价时省略成本额；部分有价时可报告已知扣减小计并标 `true`；有价且实际为零才可按已知零呈现。告警通过 fixture 提供的日志采集做独立检查，建议复用 `run_budget_pricing_unavailable` 事件和 `provider/model`；隔离单 run，断言第一次放行的缺价路径至少发出一条匹配告警。现有日志格式可在 fixture 归一化，无需为告警新增 Runtime HTTP 字段。 |
+| 耗尽指标 | 若保留黑盒计数断言，为测试目标配置可 scrape 的 Runtime 运维指标采集面，读取现有设计名 `vela_run_budget_exhausted_total`，无需在 v2 增加通用 Runtime 路由。建议对同一隔离实例提供跨进程重启的持久累计视图。先读基线，首次持久耗尽（若登记等待，在登记时）`+1`，同代次拒绝/过期后终止、同键重放或重启均 `+0`；批准提高额度后再次耗尽 `+1`。不得用重启后的进程局部计数直接减旧基线。指标采集待落实期间，通过 HTTP/SSE 仅验证可观察的 pending/终态幂等。 |
+
+### 6.4 VELA-104 实现清单
+
+- **可立即实现。** 使用现有 HTTP/SSE client 编写能力门控、无预算答案和 `usage` 基线、终态状态及 pending ID 配对、通用 `/input` 收据矩阵和休眠/重启流程；用隔离 fixture 自检调用计数和脚本。对内置目标，D5 准入可按现有 `VELA_RUN_BUDGET_PRICING` 测价格匹配、缺快照 `400` 和同键重放，单独标为准入验证；未声明预算能力时模型预算用例明确 skip。对照 fixture 可先实现不绑定 wire 字段的 token / 成本算式、预算边界和请求数断言。
+- **需待决或接线。** 共享纯文本档案及断连/重试控制就绪后执行工具循环、`length`、零调用、未知用量和价格切换的真实 adapter 断言。预算终态原因、续批参数、子树预留和结算字段、D5 告警及成本覆盖、指标读口有了批准的契约和 adapter 接线后，才能执行对应的完整黑盒断言。自检 mock 通过仅证明 TCK 断言可执行；内置 adapter 通过相同断言后才声明对应预算能力。
+
+### 6.5 控制面集成测试
+
 控制面集成测试覆盖以下断言：
 
 - 预算 revision 静态不兼容时激活被拒绝。静态通过且合法提交返回 `202`，动态能力缺失时终态为 `failed` / `actor_failed` / `budget_unsupported`，没有向 runtime 派发。

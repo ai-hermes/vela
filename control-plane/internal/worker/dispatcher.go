@@ -12,6 +12,7 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/ai-hermes/vela/control-plane/internal/stream"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -35,6 +36,15 @@ type DispatchStore interface {
 	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
 	DeferDispatch(context.Context, domain.Request, time.Time) (bool, error)
 	SettleRequest(context.Context, domain.SettleRequestInput) error
+}
+
+const dispatchClaimTTL = 2 * time.Minute
+
+type dispatchClaimStore interface {
+	ClaimDispatch(context.Context, domain.Request, domain.Binding, string, time.Duration) (store.DispatchClaim, error)
+	DispatchClaimCurrent(context.Context, store.DispatchClaim) (bool, error)
+	UpdateClaimedDispatch(context.Context, store.DispatchClaim, int64) (bool, error)
+	ReleaseDispatchClaim(context.Context, store.DispatchClaim) (bool, error)
 }
 
 // DedicatedResumer resumes suspended per-aggregate Actors before dispatch.
@@ -164,9 +174,64 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	canWake := dedicated && d.Resumer != nil
 	logger := d.Logger.With("tenant_id", request.TenantID, "agent_id", request.AgentID,
 		"binding_id", request.BindingID, "request_id", request.ID)
+	claims, claimed := d.Store.(dispatchClaimStore)
+	claimed = claimed && dedicated
+	var claim store.DispatchClaim
+	recover := func() error {
+		if recoverer, ok := d.Resumer.(interface {
+			RecoverWithDispatchClaim(context.Context, string, uuid.UUID, string, *store.DispatchClaim) error
+		}); claimed && ok {
+			return recoverer.RecoverWithDispatchClaim(ctx, request.TenantID, request.AgentID, binding.AggregateID, &claim)
+		}
+		return d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID)
+	}
+	submitStarted := false
+	canCall := func() bool {
+		if !claimed {
+			return true
+		}
+		ok, err := claims.DispatchClaimCurrent(ctx, claim)
+		if err != nil {
+			logger.Warn("validate dispatch claim", "error", err)
+		}
+		return ok && err == nil && ctx.Err() == nil
+	}
 	if dedicated {
 		logger = logger.With("aggregate_id", binding.AggregateID)
 		if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+			return
+		}
+		if claimed {
+			version := ""
+			if profiles, ok := d.Resolver.(interface{ SubstrateVersion(string) string }); ok {
+				version = profiles.SubstrateVersion(binding.ClusterID)
+			}
+			budget := time.Now().Add(dispatchClaimTTL - time.Second)
+			claim, err = claims.ClaimDispatch(ctx, request, binding, version, dispatchClaimTTL)
+			if err != nil {
+				if errors.Is(err, store.ErrDispatchConfigNotMounted) || errors.Is(err, domain.ErrAggregateStateChanged) {
+					err = domain.ErrAggregateConfigSwitching
+				}
+				if !errors.Is(err, pgx.ErrNoRows) && !d.deferFencedDispatch(ctx, request, logger, err) {
+					logger.Warn("claim dedicated dispatch", "error", err)
+				}
+				return
+			}
+			cleanupParent := context.WithoutCancel(ctx)
+			defer func() {
+				if !submitStarted {
+					cleanup, cancel := context.WithTimeout(cleanupParent, 5*time.Second)
+					defer cancel()
+					if _, err := claims.ReleaseDispatchClaim(cleanup, claim); err != nil {
+						logger.Warn("release dispatch claim", "error", err)
+					}
+				}
+			}()
+			work, cancel := context.WithDeadline(ctx, budget)
+			defer cancel()
+			ctx = work
+		}
+		if !canCall() {
 			return
 		}
 		if _, ok := d.Store.(AggregateFenceStore); ok {
@@ -194,6 +259,9 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "resolve", fmt.Errorf("resolve pinned route: %w", err))
 		return
 	}
+	if !canCall() {
+		return
+	}
 	if readyErr := runtime.Ready(ctx); readyErr != nil {
 		if errors.Is(readyErr, actor.ErrHarnessConflict) {
 			// A harness mismatch is permanent for this Agent/Actor pair: do not
@@ -202,11 +270,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 			return
 		}
 		if canWake {
-			if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+			if !canCall() || d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 				return
 			}
-			if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
-				if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+			if recoverErr := recover(); recoverErr == nil {
+				if !canCall() || d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
 					return
 				}
 				readyErr = runtime.Ready(ctx)
@@ -227,10 +295,13 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.recordError(ctx, message, request, "other", fmt.Errorf("read pinned run budget mode: %w", err))
 		return
 	}
-	config, err := d.Store.GetRequestConfigPin(ctx, id)
-	if err != nil {
-		d.recordError(ctx, message, request, "other", err)
-		return
+	config := claim.Config
+	if !claimed {
+		config, err = d.Store.GetRequestConfigPin(ctx, id)
+		if err != nil {
+			d.recordError(ctx, message, request, "other", err)
+			return
+		}
 	}
 	// Re-read under the dispatcher's current state right before Submit so a
 	// cancel intent recorded while the Actor was waking prevents dispatch.
@@ -266,7 +337,21 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.gateBudgetedDispatch(ctx, message, current, runtime, budgetMode, logger)
 		return
 	}
-	if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
+	begin := func() bool {
+		if !claimed {
+			return d.beginDispatch(ctx, current, binding, message.ID, logger)
+		}
+		if !canCall() || d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+			return false
+		}
+		ok, err := claims.UpdateClaimedDispatch(ctx, claim, 0)
+		if err != nil {
+			logger.Warn("record possible Submit", "error", err)
+		}
+		submitStarted = submitStarted || ok
+		return ok && err == nil && ctx.Err() == nil
+	}
+	if !begin() {
 		return
 	}
 	if binding.AggregateID != "" {
@@ -281,11 +366,11 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 	}
 	submission, err := runtime.Submit(ctx, input)
 	if err != nil && canWake {
-		if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
+		if !begin() {
 			return
 		}
-		if recoverErr := d.Resumer.RecoverAggregate(ctx, request.TenantID, request.AgentID, binding.AggregateID); recoverErr == nil {
-			if !d.beginDispatch(ctx, current, binding, message.ID, logger) {
+		if recoverErr := recover(); recoverErr == nil {
+			if !begin() {
 				return
 			}
 			submission, err = runtime.Submit(ctx, input)
@@ -296,10 +381,20 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		}
 	}
 	if err != nil {
-		d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
+		if claimed {
+			logger.Warn("dedicated Submit outcome is unknown", "error", err)
+		} else {
+			d.recordError(ctx, message, request, "admission", fmt.Errorf("actor admission: %w", err))
+		}
 		return
 	}
-	if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
+	if claimed {
+		ok, err := claims.UpdateClaimedDispatch(ctx, claim, submission.SubmissionID)
+		if err != nil || !ok {
+			logger.Warn("record claimed admission", "error", err)
+			return
+		}
+	} else if err := d.Store.MarkAdmitted(ctx, id, submission.SubmissionID); err != nil {
 		if d.handleAdmissionRace(ctx, runtime, id, message, submission, logger) {
 			return
 		}

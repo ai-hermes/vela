@@ -249,6 +249,30 @@ VALUES ('integration', $1, 'agg-max', $2, 'failed', 5, clock_timestamp() - inter
 	}
 }
 
+func TestDedicatedEgressWaitsForDispatchClaim(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "egress-dispatch")
+	request, binding := dispatchClaimRequest(t, env, agent, "egress-dispatch")
+	claim, err := env.db.ClaimDispatch(env.ctx, request, binding, "", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.profiles["substrate"] = withPhase2Egress(env.profiles["substrate"], "drain.example.com")
+	maintainer := env.maintainer(0)
+	if updated, err := maintainer.ReconcileEgress(env.ctx, 10); err != nil || updated != 0 ||
+		env.actorStub.prepareCount() != 0 || env.aggregateRecord(t, request.AgentID, request.AggregateID).State != "config_switching" {
+		t.Fatalf("egress during in-flight dispatch: updated=%d err=%v prepare=%d", updated, err, env.actorStub.prepareCount())
+	}
+	if released, err := env.db.ReleaseDispatchClaim(env.ctx, claim); err != nil || !released {
+		t.Fatalf("release dispatch claim: %v, %v", released, err)
+	}
+	env.exec(t, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp() WHERE active_binding_id = $1`, binding.ID)
+	if updated, err := maintainer.ReconcileEgress(env.ctx, 10); err != nil || updated != 1 ||
+		env.actorStub.prepareCount() != 1 || env.aggregateRecord(t, request.AgentID, request.AggregateID).State != "active" {
+		t.Fatalf("egress after dispatch drain: updated=%d err=%v prepare=%d", updated, err, env.actorStub.prepareCount())
+	}
+}
+
 func TestDedicatedEgressTemplateReconciliation(t *testing.T) {
 	env := newPhase2Env(t, 0)
 	agent := env.registerDedicated(t, "dedicated-egress")

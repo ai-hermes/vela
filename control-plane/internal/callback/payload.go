@@ -3,6 +3,8 @@ package callback
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 )
 
 // RequestPayload is the safe list-shaped request object embedded in callback
@@ -28,6 +30,8 @@ type RequestPayload struct {
 	CallbackURL       *string         `json:"callbackUrl,omitempty"`
 	CreatedAt         time.Time       `json:"createdAt"`
 	UpdatedAt         time.Time       `json:"updatedAt"`
+
+	Cancellation *domain.RequestCancellation `json:"cancellation,omitempty"`
 }
 
 // PendingInputPayload is the human-actionable pending summary included only

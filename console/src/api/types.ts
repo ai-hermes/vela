@@ -149,6 +149,7 @@ export type PendingInputKind =
   | 'tool_approval'
   | 'tool_recovery'
   | 'clarification'
+  | 'budget'
   | 'subagent_call'
   | 'event'
   | 'custom'
@@ -191,6 +192,31 @@ export interface PendingInput {
   childRequestId?: string | null;
 }
 
+export interface RunBudgetLimit {
+  readonly maxTokens?: number;
+  readonly maxCostNanoUsd?: number;
+}
+
+export interface RunBudgetCharge {
+  readonly tokens?: number;
+  readonly costNanoUsd?: number;
+}
+
+/** Optional budget projection shared by GET detail and SSE `request` frames. */
+export interface RunBudgetSnapshot {
+  readonly limit: RunBudgetLimit;
+  readonly charged: RunBudgetCharge;
+  readonly costCoverageIncomplete?: boolean;
+}
+
+/** Display arguments for an open `kind: "budget"` wait. Minima are absolute limits. */
+export interface RunBudgetWait {
+  readonly dimensions: readonly (keyof RunBudgetCharge)[];
+  readonly limit: RunBudgetLimit;
+  readonly ceiling: RunBudgetLimit;
+  readonly minimum: RunBudgetLimit;
+}
+
 /** Control-plane Request object (docs/api-contract.md §2). */
 export interface Request {
   id: string;
@@ -215,6 +241,7 @@ export interface Request {
   waiting?: boolean;
   /** Additive: open submission_input waits; detail/SSE only (list responses carry `waiting`). */
   pendingInputs?: PendingInput[];
+  runBudget?: RunBudgetSnapshot;
   /** Additive: parent request for a request spawned by a `subagent_call` wait. */
   parentRequestId?: string | null;
   /** Own observed input plus output tokens, when available in child listings. */
@@ -297,6 +324,7 @@ export interface RuntimeCapabilities {
   features?: {
     cancel?: boolean | 'cooperative' | 'abort' | string;
     approvals?: boolean | 'live' | 'live+decisions' | string;
+    runBudget?: false | 'fail' | 'fail+pending';
     [key: string]: unknown;
   };
 }

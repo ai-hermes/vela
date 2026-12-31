@@ -27,6 +27,7 @@ const KIND_META: Record<string, PendingInputKindMeta> = {
   tool_approval: { label: '工具审批', variant: 'warning' },
   tool_recovery: { label: '工具恢复', variant: 'warning' },
   clarification: { label: '需要澄清', variant: 'secondary' },
+  budget: { label: '预算续批', variant: 'warning' },
   subagent_call: { label: '子 Agent 调用', variant: 'outline' },
   event: { label: '等待事件', variant: 'outline' },
   custom: { label: '自定义输入', variant: 'outline' },
@@ -243,7 +244,7 @@ export function buildToolApproveAction(input: PendingInput, editorText: string):
   };
 }
 
-export function buildToolRejectAction(input: PendingInput, reason = ''): PendingInputAction {
+export function buildRejectAction(input: PendingInput, reason = ''): PendingInputAction {
   const trimmed = reason.trim();
   return {
     input,

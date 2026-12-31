@@ -35,6 +35,8 @@ import { CallbackDeliveriesPanel } from '../components/CallbackDeliveriesPanel';
 import { ChildRequestsPanel } from '../components/ChildRequestsPanel';
 import { PendingInputsPanel } from '../components/PendingInputsPanel';
 import { ProducedArtifactsPanel } from '../components/ProducedArtifactsPanel';
+import { RequestFailure } from '../components/RequestFailure';
+import { RunBudgetSummary } from '../components/RunBudgetSummary';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -105,6 +107,7 @@ export function RequestDetailPage() {
   const [cancelState, setCancelState] = useState<CancelState | null>(null);
   const [cancelSupported, setCancelSupported] = useState(false);
   const [approvalDecisionsEnabled, setApprovalDecisionsEnabled] = useState(false);
+  const [budgetDecisionsEnabled, setBudgetDecisionsEnabled] = useState(false);
   const [submittingInputId, setSubmittingInputId] = useState<string | null>(null);
   const [pendingActionError, setPendingActionError] = useState('');
   const [pendingActionNotice, setPendingActionNotice] = useState('');
@@ -189,6 +192,7 @@ export function RequestDetailPage() {
   useEffect(() => {
     setCancelSupported(false);
     setApprovalDecisionsEnabled(false);
+    setBudgetDecisionsEnabled(false);
     if (!requestId || requestStatus !== 'admitted') return;
     const controller = new AbortController();
     void getRequestCapabilities(requestId, controller.signal)
@@ -197,6 +201,7 @@ export function RequestDetailPage() {
         const cancel = response.capabilities?.features?.cancel;
         setCancelSupported(cancel === true || cancel === 'cooperative' || cancel === 'abort');
         setApprovalDecisionsEnabled(isApprovalsDecisionsEnabled(response.capabilities));
+        setBudgetDecisionsEnabled(response.capabilities?.features?.runBudget === 'fail+pending');
       })
       .catch(() => {
         // Capability discovery is best-effort: missing/failed capabilities keep
@@ -204,6 +209,7 @@ export function RequestDetailPage() {
         if (!controller.signal.aborted) {
           setCancelSupported(false);
           setApprovalDecisionsEnabled(false);
+          setBudgetDecisionsEnabled(false);
         }
       });
     return () => controller.abort();
@@ -392,10 +398,13 @@ export function RequestDetailPage() {
                 {pendingActionNotice}
               </div>
             )}
+            <RunBudgetSummary budget={request.runBudget} />
             {request.pendingInputs && request.pendingInputs.length > 0 && (
               <PendingInputsPanel
                 pendingInputs={request.pendingInputs}
                 decisionsEnabled={approvalDecisionsEnabled}
+                budgetDecisionsEnabled={budgetDecisionsEnabled && request.status === 'admitted'}
+                budgetCharged={request.runBudget?.charged}
                 submittingId={submittingInputId}
                 onAction={onPendingInputAction}
               />
@@ -499,29 +508,7 @@ export function RequestDetailPage() {
               </div>
             )}
 
-            {request.status === 'failed' && (
-              <div className="space-y-2">
-                <div className="text-sm font-medium">Failure</div>
-                <div className="space-y-2 rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-900">
-                  {request.failure ? (
-                    <>
-                      <div>
-                        kind：<code className="rounded bg-red-100 px-1">{request.failure.kind}</code>
-                      </div>
-                      {request.failure.reason && (
-                        <div>
-                          reason：
-                          <code className="rounded bg-red-100 px-1">{request.failure.reason}</code>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <div>服务端未返回 failure 详情</div>
-                  )}
-                  {request.lastError && <div className="break-words">lastError：{request.lastError}</div>}
-                </div>
-              </div>
-            )}
+            <RequestFailure request={request} />
 
             {request.producedArtifacts && request.producedArtifacts.length > 0 && (
               <ProducedArtifactsPanel artifacts={request.producedArtifacts} />

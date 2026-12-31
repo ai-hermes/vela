@@ -26,12 +26,20 @@ RETURNING *;
 
 -- name: ClaimAggregateResumeLease :one
 UPDATE vela.aggregate_bindings
-SET lease_owner = $4,
-    lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
+SET lease_owner = sqlc.arg(lease_owner)::text,
+    lease_expires_at = clock_timestamp() + (sqlc.arg(lease_micros)::bigint * interval '1 microsecond'),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'suspended' AND active_binding_id IS NOT NULL
-RETURNING *;
+RETURNING lease_expires_at, updated_at, config_fence_epoch;
+
+-- name: CheckAggregateResumeLease :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.aggregate_bindings
+    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+      AND state = 'suspended' AND active_binding_id = sqlc.arg(active_binding_id)::uuid AND lease_owner = sqlc.arg(lease_owner)::text
+      AND config_fence_epoch = sqlc.arg(config_fence_epoch)::bigint AND lease_expires_at > clock_timestamp()
+);
 
 -- name: CountNonRetiredAggregateBindings :one
 SELECT count(*)::integer FROM vela.aggregate_bindings
@@ -71,16 +79,18 @@ SET state = 'active',
     last_activity_at = clock_timestamp(),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND state = 'suspended' AND active_binding_id = $4 AND lease_owner = $5;
+  AND state = 'suspended' AND active_binding_id = sqlc.arg(active_binding_id)::uuid AND lease_owner = sqlc.arg(lease_owner)::text
+  AND config_fence_epoch = sqlc.arg(config_fence_epoch)::bigint AND lease_expires_at > clock_timestamp();
 
 -- name: FailAggregateResume :execrows
 UPDATE vela.aggregate_bindings
 SET lease_owner = NULL,
     lease_expires_at = NULL,
-    last_error = $5,
+    last_error = sqlc.arg(last_error)::text,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND state = 'suspended' AND lease_owner = $4;
+  AND state = 'suspended' AND active_binding_id = sqlc.arg(active_binding_id)::uuid AND lease_owner = sqlc.arg(lease_owner)::text
+  AND config_fence_epoch = sqlc.arg(config_fence_epoch)::bigint AND lease_expires_at > clock_timestamp();
 
 -- name: FailAggregateBinding :execrows
 UPDATE vela.aggregate_bindings
@@ -159,6 +169,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 -- name: FailAggregateDelete :execrows
 UPDATE vela.aggregate_bindings
 SET last_error = $5,
+    lease_owner = NULL, lease_expires_at = NULL,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $4 AND state = 'deleting';
@@ -275,7 +286,8 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 
 -- name: ListEgressCandidates :many
 SELECT * FROM vela.aggregate_bindings
-WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+WHERE active_binding_id IS NOT NULL AND (state IN ('active', 'suspended') OR
+    (state = 'config_switching' AND switch_kind = 'egress' AND lease_expires_at <= clock_timestamp()))
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1;
 

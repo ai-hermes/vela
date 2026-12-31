@@ -8,9 +8,94 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
+	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+func TestAggregateLifecycleWritesRejectLostLease(t *testing.T) {
+	ctx, s, conn := setupNotifyTest(t)
+	agentID, err := s.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"provisioning", "suspending", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			insertDedicatedBinding(t, ctx, conn, agentID, state, state+"-uid", state)
+			l := domain.AggregateLease{TenantID: "integration", AgentID: agentID, AggregateID: "mem-" + state,
+				State: state, Owner: "original", Epoch: 1}
+			if err := conn.QueryRow(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = 1,
+				lease_owner = $2, lease_expires_at = clock_timestamp() + interval '1 minute'
+				WHERE aggregate_id = $1 RETURNING active_binding_id`, l.AggregateID, l.Owner).Scan(&l.BindingID); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CheckAggregateLease(ctx, l); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = 2
+				WHERE active_binding_id = $1`, l.BindingID); err != nil {
+				t.Fatal(err)
+			}
+			switch state {
+			case "provisioning":
+				err = s.FailAggregateBinding(ctx, l, "stale", time.Second, time.Minute)
+			case "suspending":
+				_, err = s.CommitAggregateSuspending(ctx, l)
+			case "deleting":
+				_, err = s.MarkAggregateRetired(ctx, l)
+			}
+			if !errors.Is(err, domain.ErrAggregateStateChanged) {
+				t.Fatalf("stale epoch write = %v", err)
+			}
+		})
+	}
+}
+
+func TestAggregateResumeLeaseRejectsStaleEpochAndExpiry(t *testing.T) {
+	ctx, store, conn := setupNotifyTest(t)
+	agentID, err := store.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tenant, aggregate, name, owner = "integration", "mem-resume-lease", "resume-lease", "old-owner"
+	insertDedicatedBinding(t, ctx, conn, agentID, name, "resume-uid", "suspended")
+	claim, err := store.ClaimAggregateBinding(ctx, tenant, agentID, aggregate, name, owner, time.Minute, 0)
+	if err != nil || claim.Outcome != domain.AggregateClaimResume {
+		t.Fatalf("resume claim = %+v, %v", claim, err)
+	}
+	check := func(epoch int64) error {
+		return store.CheckAggregateResumeLease(ctx, tenant, agentID, aggregate, owner, claim.BindingID, epoch)
+	}
+	if err := check(claim.FenceEpoch); err != nil {
+		t.Fatalf("live claim rejected: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET config_fence_epoch = config_fence_epoch + 1
+		WHERE agent_id = $1 AND aggregate_id = $2`, agentID, aggregate); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("stale epoch lease check = %v", err)
+	}
+	if err := store.FailAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch + 1); err != nil {
+		t.Fatalf("stale failure write cleared the live lease: %v", err)
+	}
+	if err := store.CommitAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch); err == nil {
+		t.Fatal("resume committed with a stale epoch")
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.aggregate_bindings SET lease_expires_at = clock_timestamp()
+		WHERE agent_id = $1 AND aggregate_id = $2`, agentID, aggregate); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(claim.FenceEpoch + 1); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("expired lease check = %v", err)
+	}
+	if err := store.CommitAggregateResume(ctx, tenant, agentID, aggregate, owner, claim.BindingID, claim.FenceEpoch+1); err == nil {
+		t.Fatal("resume committed with an expired lease")
+	}
+}
 
 func TestAggregateConfigSwitchingStateConstraints(t *testing.T) {
 	ctx, store, conn := setupNotifyTest(t)

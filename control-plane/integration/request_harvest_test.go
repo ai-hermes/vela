@@ -656,8 +656,8 @@ WHERE id=$1`, request.ID, submission.SubmissionID)
 				t.Fatalf("suspend claim won = %v err=%v", claimed, err)
 			}
 			if state == "suspended" {
-				if count, err := env.db.CommitAggregateSuspending(env.ctx, "integration", agent.Agent.ID,
-					requests[0].AggregateID, bindingID, "suspend-winner"); err != nil || count != 1 {
+				if count, err := env.db.CommitAggregateSuspending(env.ctx, domain.AggregateLease{TenantID: "integration", AgentID: agent.Agent.ID,
+					AggregateID: requests[0].AggregateID, BindingID: &bindingID, State: "suspending", Owner: "suspend-winner"}); err != nil || count != 1 {
 					t.Fatalf("commit suspend count=%d err=%v", count, err)
 				}
 			}

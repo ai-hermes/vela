@@ -528,6 +528,9 @@ func (c *Client) Capabilities(ctx context.Context) (Capabilities, error) {
 		return Capabilities{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := CheckLease(ctx); err != nil {
+		return Capabilities{}, err
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return Capabilities{}, err
@@ -572,6 +575,9 @@ func (c *Client) readHealth(ctx context.Context, path string, output *Health) er
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if err := CheckLease(ctx); err != nil {
+		return err
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return err

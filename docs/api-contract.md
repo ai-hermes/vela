@@ -136,6 +136,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `actorSubmissionId` | integer | Present once durably admitted to the Actor. |
 | `answer` | object | **New.** Present when `status = completed` **and** the Actor result has an `answerEntry` (section 3). May be absent. |
 | `failure` | object | **New.** Present when `status = failed` (section 3). |
+| `cancellation` | object | **New (additive).** `{"reason":"deadline_exceeded"}` when a request settles as failed through the persisted deadline cancellation intent. Omitted for all other outcomes. |
 | `result` | object | Raw Actor JSON, diagnostics only. Do not parse it in the UI. |
 | `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
 | `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
@@ -205,6 +206,14 @@ internals.
 - **Omitted** when the Actor result has no `answerEntry` (a completed request
   is not guaranteed to have a displayable answer; the UI shows an empty state,
   not an error).
+
+`cancellation` supplements the existing `failure` mapping on GET detail, list
+items, submit retries, and terminal SSE request frames. A confirmed local
+cancellation before admission keeps `actor_failed/cancelled`. An admitted
+submission that settles as aborted keeps `unanswered/aborted`. Both carry
+`cancellation.reason: "deadline_exceeded"` when the persisted cancellation
+reason is `deadline_exceeded`. A pending cancellation intent, natural
+completion, or other failure such as `cancel_unconfirmed` omits the field.
 
 `failure` (only when `status = failed`):
 
@@ -539,6 +548,14 @@ request is live.
   applies; a live cursor from before that transition returns `400`. The
   control plane never calls `ResumeAggregate` on this endpoint. A request whose
   harvest is pending follows these same aggregate-state rules.
+- During a dedicated configuration switch, an awake pinned Actor can serve
+  live history while the drain allows new claims. The switch closes that
+  gate, waits for in-flight operations, and captures tool history before
+  calling `prepare-sleep`. A `200` in the same fence epoch publishes the
+  captured suspend snapshot. A failed or busy attempt discards its capture.
+  Until a current snapshot is available after the gate closes, a fresh
+  read returns `503`. A live cursor returns `400` when the active source
+  has switched to the snapshot.
 - If the live Actor is unavailable, not ready, does not implement tool history,
   or reports it no longer knows the submission (lost/rebuilt/retired), the
   response is `503 {"error":"tool history is unavailable"}` — never `500`.
@@ -1120,11 +1137,14 @@ addresses are always blocked.
 
 `request.completed` callback payloads carry the settlement-time
 `producedArtifacts` snapshot in `request.producedArtifacts`, using the same
-`{artifact, ref}` shape as the request object. `request.failed` and
-`request.waiting` keep their existing payload shape. An oversized payload drops
+`{artifact, ref}` shape as the request object. An oversized payload drops
 optional `producedArtifacts` to stay within the 48 KiB encoding bound (the
 database column limit is 64 KiB); the durable snapshot remains available to
 terminal SSE replay.
+
+`request.failed` callback payloads carry `request.cancellation` when the
+request settles through deadline cancellation, using the same rule as the
+Request object. Retries and redrives reuse the settlement-time value.
 
 Tenant read-only API:
 
@@ -1284,10 +1304,16 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 - `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
   `config_switching` | `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
   `config_switching` temporarily fences Actor lifecycle operations while
-  admission can still queue requests on the pinned binding.
+  admission can still queue requests on the pinned binding. An active Actor's
+  egress update drains in-flight dispatch claims before preparing for sleep and
+  keeps the fence until the Actor resumes and passes its identity probe. An
+  already suspended Actor stays suspended after its egress update.
   `emergency_stopping` fences the current generation while the worker attempts
-  the stop; `emergency_failed` keeps the same fence after repeated delete
-  failures until an admin retries or force-resets the binding.
+  the stop. A due emergency stop can preempt a live lifecycle lease, including
+  `config_switching`, when the aggregate has a pinned Actor UID. An existing
+  emergency stop lease can be reclaimed after expiry. `emergency_failed` keeps
+  the same fence after repeated delete failures until an admin retries or
+  force-resets the binding.
 - `actorUid`, `bindingId`, `harnessId`, `lastActivityAt`, `lastError` are
   optional and omitted when no value exists yet (e.g. while `provisioning`).
 - `generation` (additive): dedicated Actor generation, starting at `1`,
@@ -1440,6 +1466,14 @@ Create request:
   `revisionId` returns `409`.
 - `config.modelParams` and `config.metadata` also accept caller-defined object properties,
   which are stored and returned as part of the canonical config.
+- `config.mcpServers` is optional and accepts up to eight lowercase DNS labels
+  mapped to HTTPS Streamable HTTP endpoints. Set `transport` to `"http"` and use
+  an `https://` URL with a lowercase DNS host and an explicit unescaped path.
+  Optional `auth` accepts exactly one non-secret `credentialRef` or OBO `audience`
+  of the form `provider:<id>`. `timeoutMs` (1–60000) and `maxRetries` (0 or 1)
+  accept only integer literals. Extra keys, headers, URL userinfo, queries and
+  fragments, and credential-shaped values are rejected with `400 {"error":"invalid mcpServers"}`.
+  Omission retains legacy adapter behavior and `{}` explicitly disables MCP with a distinct digest.
 - `config.toolConfig` and `config.approvalConfig` are optional JSON objects. Their canonical
   JSON, including unknown properties, is limited to 16 KiB and 8 KiB, respectively.
   Unknown properties contribute to the revision digest and are preserved in revision

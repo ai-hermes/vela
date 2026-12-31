@@ -97,6 +97,9 @@ func (c *Client) ToolCalls(ctx context.Context, submissionID int64, limit int, c
 		return ToolCallPage{}, fmt.Errorf("%w: %v", ErrToolHistoryUnavailable, err)
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
+	if err := CheckLease(ctx); err != nil {
+		return ToolCallPage{}, err
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		return ToolCallPage{}, fmt.Errorf("%w: %v", ErrToolHistoryUnavailable, err)

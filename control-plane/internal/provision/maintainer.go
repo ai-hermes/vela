@@ -12,7 +12,9 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type BindingResolver interface {
@@ -20,6 +22,7 @@ type BindingResolver interface {
 }
 
 type MaintainerStore interface {
+	aggregateLeaseStore
 	ReclaimExpiredProvisioning(context.Context, time.Duration, time.Duration) (int, error)
 	ReclaimExpiredSuspending(context.Context) (int, error)
 	ListRetryableFailed(context.Context, time.Time, int, int) ([]domain.AggregateBindingRecord, error)
@@ -27,15 +30,17 @@ type MaintainerStore interface {
 	ListEgressCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	ClaimAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string, time.Duration, *time.Time) (bool, error)
-	RestoreAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (bool, error)
-	CommitAggregateSuspending(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
-	UpdateAggregateEgressHash(context.Context, string, uuid.UUID, string, uuid.UUID, string) (int64, error)
+	RestoreAggregateSuspending(context.Context, domain.AggregateLease) (bool, error)
+	CommitAggregateSuspending(context.Context, domain.AggregateLease) (int64, error)
+	ClaimEgressSwitch(context.Context, domain.Binding, string, time.Duration) (store.ConfigSwitchLease, string, error)
+	CheckEgressSwitch(context.Context, store.ConfigSwitchLease) error
+	FinishEgressSwitch(context.Context, store.ConfigSwitchLease, string, *string) error
 	ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error)
 	ListDeleteCandidates(context.Context, time.Time, int) ([]domain.AggregateBindingRecord, error)
 	MarkAggregateBindingLost(context.Context, string, uuid.UUID, string, uuid.UUID, string, string, time.Duration, time.Duration) (int64, error)
-	ClaimAggregateDeleting(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
-	MarkAggregateRetired(context.Context, string, uuid.UUID, string, uuid.UUID) (int64, error)
-	FailAggregateDelete(context.Context, string, uuid.UUID, string, uuid.UUID, string) error
+	ClaimAggregateDeleting(context.Context, domain.AggregateLease, time.Duration) (int64, error)
+	MarkAggregateRetired(context.Context, domain.AggregateLease) (int64, error)
+	FailAggregateDelete(context.Context, domain.AggregateLease, string) error
 }
 
 // Maintainer runs the phase 2 background lifecycle tasks: provisioning lease
@@ -386,7 +391,9 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 			logger.Warn("resolve ate-api client for delete", "error", err)
 			continue
 		}
-		rows, err := m.Store.ClaimAggregateDeleting(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		l := domain.AggregateLease{TenantID: record.TenantID, AgentID: record.AgentID, AggregateID: record.AggregateID,
+			BindingID: &binding.ID, State: "deleting", Owner: m.Provisioner.owner()}
+		rows, err := m.Store.ClaimAggregateDeleting(ctx, l, m.Provisioner.lease())
 		if err != nil {
 			logger.Warn("claim aggregate for deletion", "error", err)
 			continue
@@ -395,10 +402,16 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 			continue
 		}
 		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
-		deleteErr := ateClient.DeleteActor(opCtx, binding.Atespace, binding.ActorName)
+		l.Epoch, err = m.Store.ReadAggregateLease(opCtx, l)
+		if err != nil {
+			cancel()
+			logger.Warn("read delete lease", "error", err)
+			continue
+		}
+		deleteErr := ateClient.DeleteActorWithUID(opCtx, binding.Atespace, binding.ActorName, binding.ActorUID)
 		cancel()
 		if deleteErr != nil && !errors.Is(deleteErr, ateapi.ErrNotFound) {
-			_ = m.Store.FailAggregateDelete(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, deleteErr.Error())
+			_ = m.Store.FailAggregateDelete(ctx, l, deleteErr.Error())
 			metrics.IncAggregateDelete("failed")
 			audit.Log(m.logger(), "aggregate.delete", audit.ResultFailure,
 				"tenant_id", record.TenantID, "agent_id", record.AgentID,
@@ -411,7 +424,7 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 		if errors.Is(deleteErr, ateapi.ErrNotFound) {
 			outcome = "not_found"
 		}
-		rows, err = m.Store.MarkAggregateRetired(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID)
+		rows, err = m.Store.MarkAggregateRetired(ctx, l)
 		if err != nil || rows == 0 {
 			cause := err
 			if cause == nil {
@@ -434,6 +447,24 @@ func (m *Maintainer) DeleteIdle(ctx context.Context, limit int) (int, error) {
 		deleted++
 	}
 	return deleted, nil
+}
+
+func (m *Maintainer) ReconcileRecovery(ctx context.Context, limit int) error {
+	s, ok := m.Store.(*store.Store)
+	if !ok {
+		return nil
+	}
+	rows, err := s.ListExpiredRecoverySwitches(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		err := m.Provisioner.RecoverAggregate(ctx, row.TenantID, row.AgentID, row.AggregateID)
+		if err != nil && !errors.Is(err, domain.ErrAggregateConfigSwitching) {
+			m.logger().Warn("retry aggregate recovery", "aggregate_id", row.AggregateID, "error", err)
+		}
+	}
+	return nil
 }
 
 func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error) {
@@ -475,7 +506,7 @@ func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error
 			logger.Warn("hash cluster egress template", "error", err)
 			continue
 		}
-		if record.EgressTemplateHash != nil && *record.EgressTemplateHash == desiredHash {
+		if record.State != "config_switching" && record.EgressTemplateHash != nil && *record.EgressTemplateHash == desiredHash {
 			continue
 		}
 		ateClient, err := m.Provisioner.ateFor(profile)
@@ -484,7 +515,7 @@ func (m *Maintainer) ReconcileEgress(ctx context.Context, limit int) (int, error
 			logger.Warn("resolve ate-api client for egress drift", "error", err)
 			continue
 		}
-		changed, err := m.reconcileEgressRecord(ctx, logger, record, binding, profile, ateClient, desiredHash)
+		changed, err := m.reconcileEgressRecord(ctx, record, binding, profile, ateClient, desiredHash)
 		if err != nil {
 			logger.Warn("reconcile aggregate egress policy", "error", err)
 			continue
@@ -517,108 +548,100 @@ func (m *Maintainer) recordEgress(record domain.AggregateBindingRecord, bindingI
 	audit.Log(m.logger(), "aggregate.egress_update", outcome, attrs...)
 }
 
-func (m *Maintainer) reconcileEgressRecord(ctx context.Context, logger *slog.Logger, record domain.AggregateBindingRecord, binding domain.Binding, profile actor.Profile, ateClient AteAPI, desiredHash string) (bool, error) {
-	if record.State == "suspended" {
-		opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
-		err := ateClient.UpdateActorEgressPolicy(opCtx, binding.Atespace, binding.ActorName, profile.EgressRules)
-		cancel()
-		if err != nil {
-			m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", err)
-			if errors.Is(err, ateapi.ErrNotFound) {
-				logger.Warn("egress actor is missing; skipping update", "error", err)
-				return false, nil
-			}
-			return false, err
-		}
-		rows, err := m.Store.UpdateAggregateEgressHash(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, desiredHash)
-		if err != nil {
-			m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", err)
-			return false, fmt.Errorf("update egress hash: %w", err)
-		}
-		if rows == 0 {
-			logger.Info("egress hash conditional update missed", "state", record.State)
-			return false, nil
-		}
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "success", nil)
-		logger.Info("updated suspended actor egress policy", "egress_template_hash", desiredHash)
-		return true, nil
-	}
-	if record.State != "active" {
+func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.AggregateBindingRecord, binding domain.Binding, profile actor.Profile, ateClient AteAPI, desiredHash string) (changed bool, resultErr error) {
+	lease, phase, err := m.Store.ClaimEgressSwitch(ctx, binding, m.Provisioner.owner(), m.Provisioner.lease())
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
-	client, err := m.Resolver.ClientForBinding(ctx, binding)
 	if err != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", err)
-		return false, fmt.Errorf("resolve active actor route: %w", err)
+		return false, fmt.Errorf("claim egress switch: %w", err)
 	}
-	prepareCtx, cancel := context.WithTimeout(ctx, m.prepareTimeout())
-	prepareErr := client.PrepareSleep(prepareCtx)
-	cancel()
-	if errors.Is(prepareErr, actor.ErrActorBusy) {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "busy", nil)
-		logger.Debug("egress update skipped: actor busy", "reason", "actor_busy")
-		return false, nil
-	}
-	if prepareErr != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", prepareErr)
-		return false, fmt.Errorf("prepare active actor for egress update: %w", prepareErr)
-	}
+	defer func() {
+		switch {
+		case resultErr != nil:
+			m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", resultErr)
+		case changed:
+			m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "success", nil)
+		}
+	}()
+
 	opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
 	defer cancel()
-	suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
-	if err != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", err)
-		if errors.Is(err, ateapi.ErrNotFound) {
-			logger.Warn("egress actor is missing; skipping update", "error", err)
-			return false, nil
+	check := func(ctx context.Context) error { return m.Store.CheckEgressSwitch(ctx, lease) }
+	opCtx = actor.WithLeaseCheck(opCtx, check)
+	finish := func(state string, updateErr error) (bool, error) {
+		var hash *string
+		if updateErr == nil {
+			hash = &desiredHash
 		}
-		return false, fmt.Errorf("suspend actor for egress update: %w", err)
+		err := m.Store.FinishEgressSwitch(ctx, lease, state, hash)
+		return err == nil && updateErr == nil, errors.Join(updateErr, err)
 	}
-	if suspended.UID != binding.ActorUID || suspended.State != "ACTOR_STATE_SUSPENDED" {
-		identityErr := fmt.Errorf("suspend actor returned unexpected identity or state: uid=%q state=%q", suspended.UID, suspended.State)
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", identityErr)
-		return false, identityErr
+
+	suspendedOnly := phase == "egress_suspended"
+	alreadySuspended := false
+	if phase == "prepared" {
+		if err := check(opCtx); err != nil {
+			return false, err
+		}
+		current, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
+		if err != nil {
+			return false, fmt.Errorf("inspect egress switch Actor: %w", err)
+		}
+		if current.UID != binding.ActorUID || (current.State != "ACTOR_STATE_RUNNING" && current.State != "ACTOR_STATE_SUSPENDED") {
+			return false, errors.New("egress switch Actor identity or state changed")
+		}
+		alreadySuspended = current.State == "ACTOR_STATE_SUSPENDED"
+	}
+	if !suspendedOnly && !alreadySuspended {
+		if err := m.Provisioner.PrepareConfigSwitch(opCtx, lease); err != nil {
+			if errors.Is(err, actor.ErrActorBusy) {
+				m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "busy", nil)
+				return false, m.Store.FinishEgressSwitch(ctx, lease, "active", nil)
+			}
+			return false, fmt.Errorf("prepare Actor for egress switch: %w", err)
+		}
+		if err := check(opCtx); err != nil {
+			return false, err
+		}
+		suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
+		if err != nil {
+			return false, fmt.Errorf("suspend Actor for egress switch: %w", err)
+		}
+		if suspended.UID != binding.ActorUID || suspended.State != "ACTOR_STATE_SUSPENDED" {
+			return false, errors.New("egress suspend returned unexpected Actor identity or state")
+		}
+	}
+	if err := check(opCtx); err != nil {
+		return false, err
 	}
 	updateErr := ateClient.UpdateActorEgressPolicy(opCtx, binding.Atespace, binding.ActorName, profile.EgressRules)
-	resumed, _, resumeErr := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
-	if resumeErr == nil && resumed.UID != binding.ActorUID {
-		resumeErr = fmt.Errorf("resume actor uid %q does not match bound uid %q", resumed.UID, binding.ActorUID)
+	if suspendedOnly {
+		return finish("suspended", updateErr)
 	}
-	if resumeErr == nil {
-		adapter, adapterErr := m.Provisioner.HarnessAdapter(ctx, record.TenantID, record.AgentID)
-		if adapterErr != nil {
-			resumeErr = fmt.Errorf("resolve harness adapter: %w", adapterErr)
-		} else {
-			probed, probeErr := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding, adapter))
-			if probeErr != nil {
-				resumeErr = fmt.Errorf("probe actor: %w", probeErr)
-			} else if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
-				resumeErr = fmt.Errorf("probed actor identity uid=%q harness=%q does not match pinned binding",
-					probed.ActorUID, probed.HarnessID)
-			}
-		}
+	if err := check(opCtx); err != nil {
+		return false, errors.Join(updateErr, err)
 	}
-	if updateErr != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", updateErr)
-		if resumeErr != nil {
-			logger.Warn("restore actor after failed egress update", "error", resumeErr)
-		}
-		return false, fmt.Errorf("update actor egress policy: %w", updateErr)
-	}
-	if resumeErr != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", resumeErr)
-		return false, fmt.Errorf("resume actor after egress update: %w", resumeErr)
-	}
-	rows, err := m.Store.UpdateAggregateEgressHash(ctx, record.TenantID, record.AgentID, record.AggregateID, binding.ID, desiredHash)
+	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
 	if err != nil {
-		m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "failed", err)
-		return false, fmt.Errorf("update egress hash: %w", err)
+		return false, errors.Join(updateErr, fmt.Errorf("resume Actor after egress switch: %w", err))
 	}
-	if rows == 0 {
-		logger.Info("egress hash conditional update missed", "state", record.State)
-		return false, nil
+	if resumed.UID != binding.ActorUID {
+		return false, errors.New("egress resume returned unexpected Actor UID")
 	}
-	m.recordEgress(record, &binding.ID, binding.ActorName, desiredHash, "success", nil)
-	logger.Info("updated active actor egress policy", "egress_template_hash", desiredHash)
-	return true, nil
+	adapter, err := m.Provisioner.HarnessAdapter(ctx, record.TenantID, record.AgentID)
+	if err != nil {
+		return false, err
+	}
+	if err := check(opCtx); err != nil {
+		return false, err
+	}
+	probed, err := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding, adapter))
+	if err != nil {
+		return false, fmt.Errorf("probe Actor after egress switch: %w", err)
+	}
+	if probed.ActorUID != binding.ActorUID || probed.HarnessID != binding.HarnessID {
+		return false, errors.New("egress probe did not match pinned Actor identity")
+	}
+	return finish("active", updateErr)
 }

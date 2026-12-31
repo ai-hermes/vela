@@ -12,6 +12,38 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkAggregateResumeLease = `-- name: CheckAggregateResumeLease :one
+SELECT EXISTS (
+    SELECT 1 FROM vela.aggregate_bindings
+    WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
+      AND state = 'suspended' AND active_binding_id = $4::uuid AND lease_owner = $5::text
+      AND config_fence_epoch = $6::bigint AND lease_expires_at > clock_timestamp()
+)
+`
+
+type CheckAggregateResumeLeaseParams struct {
+	TenantID         string    `json:"tenant_id"`
+	AgentID          uuid.UUID `json:"agent_id"`
+	AggregateID      string    `json:"aggregate_id"`
+	ActiveBindingID  uuid.UUID `json:"active_binding_id"`
+	LeaseOwner       string    `json:"lease_owner"`
+	ConfigFenceEpoch int64     `json:"config_fence_epoch"`
+}
+
+func (q *Queries) CheckAggregateResumeLease(ctx context.Context, arg CheckAggregateResumeLeaseParams) (bool, error) {
+	row := q.db.QueryRow(ctx, checkAggregateResumeLease,
+		arg.TenantID,
+		arg.AgentID,
+		arg.AggregateID,
+		arg.ActiveBindingID,
+		arg.LeaseOwner,
+		arg.ConfigFenceEpoch,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const claimAggregateBinding = `-- name: ClaimAggregateBinding :one
 UPDATE vela.aggregate_bindings
 SET state = 'provisioning',
@@ -65,12 +97,12 @@ func (q *Queries) ClaimAggregateBinding(ctx context.Context, arg ClaimAggregateB
 
 const claimAggregateResumeLease = `-- name: ClaimAggregateResumeLease :one
 UPDATE vela.aggregate_bindings
-SET lease_owner = $4,
+SET lease_owner = $4::text,
     lease_expires_at = clock_timestamp() + ($5::bigint * interval '1 microsecond'),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND state = 'suspended' AND active_binding_id IS NOT NULL
-RETURNING tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation, suspend_claimed_at
+RETURNING lease_expires_at, updated_at, config_fence_epoch
 `
 
 type ClaimAggregateResumeLeaseParams struct {
@@ -81,7 +113,13 @@ type ClaimAggregateResumeLeaseParams struct {
 	LeaseMicros int64     `json:"lease_micros"`
 }
 
-func (q *Queries) ClaimAggregateResumeLease(ctx context.Context, arg ClaimAggregateResumeLeaseParams) (VelaAggregateBinding, error) {
+type ClaimAggregateResumeLeaseRow struct {
+	LeaseExpiresAt   pgtype.Timestamptz `json:"lease_expires_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	ConfigFenceEpoch int64              `json:"config_fence_epoch"`
+}
+
+func (q *Queries) ClaimAggregateResumeLease(ctx context.Context, arg ClaimAggregateResumeLeaseParams) (ClaimAggregateResumeLeaseRow, error) {
 	row := q.db.QueryRow(ctx, claimAggregateResumeLease,
 		arg.TenantID,
 		arg.AgentID,
@@ -89,27 +127,8 @@ func (q *Queries) ClaimAggregateResumeLease(ctx context.Context, arg ClaimAggreg
 		arg.LeaseOwner,
 		arg.LeaseMicros,
 	)
-	var i VelaAggregateBinding
-	err := row.Scan(
-		&i.TenantID,
-		&i.AgentID,
-		&i.AggregateID,
-		&i.ActiveBindingID,
-		&i.DesiredActorName,
-		&i.State,
-		&i.LeaseOwner,
-		&i.LeaseExpiresAt,
-		&i.LastActivityAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RetryCount,
-		&i.NextRetryAt,
-		&i.EgressTemplateHash,
-		&i.SuspendedAt,
-		&i.Generation,
-		&i.SuspendClaimedAt,
-	)
+	var i ClaimAggregateResumeLeaseRow
+	err := row.Scan(&i.LeaseExpiresAt, &i.UpdatedAt, &i.ConfigFenceEpoch)
 	return i, err
 }
 
@@ -123,15 +142,17 @@ SET state = 'active',
     last_activity_at = clock_timestamp(),
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND state = 'suspended' AND active_binding_id = $4 AND lease_owner = $5
+  AND state = 'suspended' AND active_binding_id = $4::uuid AND lease_owner = $5::text
+  AND config_fence_epoch = $6::bigint AND lease_expires_at > clock_timestamp()
 `
 
 type CommitAggregateResumeParams struct {
-	TenantID        string    `json:"tenant_id"`
-	AgentID         uuid.UUID `json:"agent_id"`
-	AggregateID     string    `json:"aggregate_id"`
-	ActiveBindingID uuid.UUID `json:"active_binding_id"`
-	LeaseOwner      string    `json:"lease_owner"`
+	TenantID         string    `json:"tenant_id"`
+	AgentID          uuid.UUID `json:"agent_id"`
+	AggregateID      string    `json:"aggregate_id"`
+	ActiveBindingID  uuid.UUID `json:"active_binding_id"`
+	LeaseOwner       string    `json:"lease_owner"`
+	ConfigFenceEpoch int64     `json:"config_fence_epoch"`
 }
 
 func (q *Queries) CommitAggregateResume(ctx context.Context, arg CommitAggregateResumeParams) (int64, error) {
@@ -141,6 +162,7 @@ func (q *Queries) CommitAggregateResume(ctx context.Context, arg CommitAggregate
 		arg.AggregateID,
 		arg.ActiveBindingID,
 		arg.LeaseOwner,
+		arg.ConfigFenceEpoch,
 	)
 	if err != nil {
 		return 0, err
@@ -230,18 +252,21 @@ const failAggregateResume = `-- name: FailAggregateResume :execrows
 UPDATE vela.aggregate_bindings
 SET lease_owner = NULL,
     lease_expires_at = NULL,
-    last_error = $5,
+    last_error = $4::text,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
-  AND state = 'suspended' AND lease_owner = $4
+  AND state = 'suspended' AND active_binding_id = $5::uuid AND lease_owner = $6::text
+  AND config_fence_epoch = $7::bigint AND lease_expires_at > clock_timestamp()
 `
 
 type FailAggregateResumeParams struct {
-	TenantID    string    `json:"tenant_id"`
-	AgentID     uuid.UUID `json:"agent_id"`
-	AggregateID string    `json:"aggregate_id"`
-	LeaseOwner  string    `json:"lease_owner"`
-	LastError   string    `json:"last_error"`
+	TenantID         string    `json:"tenant_id"`
+	AgentID          uuid.UUID `json:"agent_id"`
+	AggregateID      string    `json:"aggregate_id"`
+	LastError        string    `json:"last_error"`
+	ActiveBindingID  uuid.UUID `json:"active_binding_id"`
+	LeaseOwner       string    `json:"lease_owner"`
+	ConfigFenceEpoch int64     `json:"config_fence_epoch"`
 }
 
 func (q *Queries) FailAggregateResume(ctx context.Context, arg FailAggregateResumeParams) (int64, error) {
@@ -249,8 +274,10 @@ func (q *Queries) FailAggregateResume(ctx context.Context, arg FailAggregateResu
 		arg.TenantID,
 		arg.AgentID,
 		arg.AggregateID,
-		arg.LeaseOwner,
 		arg.LastError,
+		arg.ActiveBindingID,
+		arg.LeaseOwner,
+		arg.ConfigFenceEpoch,
 	)
 	if err != nil {
 		return 0, err
@@ -430,7 +457,8 @@ type ListAggregateBindingsParams struct {
 
 const listEgressCandidates = `-- name: ListEgressCandidates :many
 SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation, suspend_claimed_at FROM vela.aggregate_bindings
-WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+WHERE active_binding_id IS NOT NULL AND (state IN ('active', 'suspended') OR
+    (state = 'config_switching' AND switch_kind = 'egress' AND lease_expires_at <= clock_timestamp()))
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1
 `
@@ -814,6 +842,7 @@ func (q *Queries) RetireAggregateBindingAfterDelete(ctx context.Context, arg Ret
 const failAggregateDelete = `-- name: FailAggregateDelete :execrows
 UPDATE vela.aggregate_bindings
 SET last_error = $5,
+    lease_owner = NULL, lease_expires_at = NULL,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $4 AND state = 'deleting'

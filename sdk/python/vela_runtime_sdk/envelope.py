@@ -7,6 +7,8 @@ Implements the v1 frozen endpoints and the additive v2 endpoints:
   ``GET /submissions/:id/tools?limit=&cursor=``
 - ``POST /submissions/:id/cancel``, ``POST /submissions/:id/input``
 - ``POST /prepare-sleep``, ``POST /wake``
+- ``GET /submissions/:id/tool-audit``, ``POST /submissions/:id/tool-audit/ack``
+  for adapters that attach a tool audit journal
 
 Endpoints require ``Authorization: Bearer <VELA_API_TOKEN>`` except for the
 Substrate Actor ``GET /readyz`` wakeup probe. Errors are JSON
@@ -52,10 +54,13 @@ from .protocol import (
     parse_input_request,
     parse_submit_request,
 )
+from .tool_audit import ToolAuditConflict, ToolAuditJournal, parse_audit_sequence
 
 logger = logging.getLogger("vela_runtime_sdk.envelope")
 
-_SUBMISSION_PATH = re.compile(r"^/submissions/([1-9]\d*)(?:/(stream|tools|cancel|input))?$")
+_SUBMISSION_PATH = re.compile(
+    r"^/submissions/([1-9]\d*)(?:/(stream|tools|cancel|input|tool-audit(?:/ack)?))?$"
+)
 _ARTIFACT_CONTENT_PATH = re.compile(
     r"^/submissions/([1-9]\d*)/artifacts/([A-Za-z0-9_-]{1,64})/content$"
 )
@@ -150,6 +155,8 @@ class RuntimeServer:
 
     An adapter factory receives the configured or derived harness ID in Actor mode
     and ``None`` in standalone mode. A prebuilt Actor adapter must use that same ID.
+    An opt-in adapter exposes a ``ToolAuditJournal`` as ``tool_audit_journal``.
+    The adapter owns settlement replay and declares the capability after verification.
     """
 
     def __init__(
@@ -184,6 +191,7 @@ class RuntimeServer:
         elif adapter is None or adapter_factory is not None:
             raise ValueError("Provide either adapter or adapter_factory")
         self.adapter = adapter
+        self._tool_audit_journal = getattr(adapter, "tool_audit_journal", None)
         self.token = resolved_token
         self.host = host
         self._requested_port = port
@@ -532,6 +540,45 @@ def _serve_stream(handler: BaseHTTPRequestHandler, runtime: RuntimeServer, submi
         thread.join(timeout=1.0)
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _serve_tool_audit(
+    handler: BaseHTTPRequestHandler, journal: ToolAuditJournal,
+    submission_id: int, action: str, query: dict[str, list[str]],
+) -> None:
+    if action == "tool-audit":
+        after = query.get("after", ["0"])
+        limit = query.get("limit", [str(DEFAULT_TOOL_PAGE_LIMIT)])
+        try:
+            if len(after) != 1 or len(limit) != 1:
+                raise ValueError
+            cursor = parse_audit_sequence(after[0])
+            page_size = parse_audit_sequence(limit[0])
+            if not MIN_TOOL_PAGE_LIMIT <= page_size <= MAX_TOOL_PAGE_LIMIT:
+                raise ValueError
+        except ValueError:
+            raise HttpError(400, "Invalid tool audit query") from None
+        _send_json(handler, 200, journal.read(submission_id, after=cursor, limit=page_size))
+        return
+    raw = _read_raw_body(handler, SUBMIT_BODY_MAX_BYTES, "64 KiB")
+    try:
+        body = json.loads(raw, object_pairs_hook=_unique_json_object)
+        if not isinstance(body, dict) or body.keys() != {"journalId", "through"}:
+            raise ValueError
+        journal_id = body["journalId"]
+        if not isinstance(journal_id, str) or not journal_id:
+            raise ValueError
+        through = parse_audit_sequence(body["through"])
+    except (ValueError, RecursionError):
+        raise HttpError(400, "Invalid tool audit acknowledgement") from None
+    _send_json(handler, 200, {"ackedThrough": journal.ack(submission_id, journal_id, through)})
+
+
 def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
     try:
         if handler.headers.get("Transfer-Encoding") is not None:
@@ -553,6 +600,7 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             raise HttpError(401, "Unauthorized")
 
         adapter = runtime.adapter
+        journal = runtime._tool_audit_journal
         if method == "GET" and path == "/health":
             health = runtime._health()
             if runtime._actor_mode and _query_first(query, "controlPlane") == "1":
@@ -567,6 +615,10 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
         if method == "GET" and path == "/capabilities":
             capabilities = adapter.capabilities()
             result = capabilities.to_dict() if hasattr(capabilities, "to_dict") else capabilities
+            features = result.get("features") if isinstance(result, dict) else None
+            if (isinstance(features, dict) and features.get("toolAuditJournal") is True
+                    and not isinstance(journal, ToolAuditJournal)):
+                result = {**result, "features": {**features, "toolAuditJournal": False}}
             _send_json(handler, 200, result)
             return
         artifact_content_route = _ARTIFACT_CONTENT_PATH.fullmatch(path)
@@ -621,6 +673,12 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
         submission_route = _parse_submission_path(path)
         if submission_route is not None:
             submission_id, action = submission_route
+            if (method, action) in (("GET", "tool-audit"), ("POST", "tool-audit/ack")):
+                if not isinstance(journal, ToolAuditJournal):
+                    raise HttpError(404, "Not found")
+                runtime._require_activated()
+                _serve_tool_audit(handler, journal, submission_id, action, query)
+                return
             if method == "GET" and action is None:
                 runtime._require_activated()
                 record = adapter.status(submission_id)
@@ -732,7 +790,8 @@ def _dispatch(handler: BaseHTTPRequestHandler, runtime: RuntimeServer) -> None:
             handler.close_connection = True
             return
         try:
-            _send_json(handler, mapped.status, {"error": mapped.message})
+            body = error.body if isinstance(error, ToolAuditConflict) else {"error": mapped.message}
+            _send_json(handler, mapped.status, body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 

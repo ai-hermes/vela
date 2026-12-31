@@ -1,0 +1,283 @@
+/** #185 S2 black-box TCK. TCK_TOOL_POLICY_VERIFY=1 opts spawned adapters into pre-advertisement verify. */
+import assert from "node:assert/strict";
+import { mkdtemp, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { assertAnswerContains, assertCapabilities, assertErrorResponse, assertPendingInputs, extractAnswerText } from "../lib/checks.mjs";
+import { fetchTools, hasPendingInputs, newAggregate, offeredToolNames, toolMessagesText, unique } from "../lib/flow.mjs";
+import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
+import { mountRevision, revisionDir, startPolicyFixture, startPolicyMcp, tools } from "../lib/tool-policy-helper.mjs";
+const [record, keep] = tools;
+const timeout = 120_000;
+const verify = process.env.TCK_TOOL_POLICY_VERIFY === "1";
+const verifyEnv = {
+  "pi-durable": "VELA_PI_CONFIG_REVISION",
+  "openai-agents": "VELA_OPENAI_CONFIG_REVISION",
+  langgraph: "VELA_LANGGRAPH_CONFIG_REVISION",
+};
+async function capabilities(runtime) {
+  const response = await runtime.client.raw("GET", "/capabilities");
+  assert.equal(response.status, 200, response.text);
+  const { features } = assertCapabilities(response.body, runtime.harness);
+  if (Object.hasOwn(features, "toolPolicy")) assert.equal(typeof features.toolPolicy, "boolean");
+  if (features.toolPolicy) assert.equal(features.configRevision, "verify", "D6 requires verified revisions");
+  return features;
+}
+
+async function submit(client, config, fields = {}) {
+  const response = await client.submit({ requestId: unique("policy"), aggregateId: newAggregate("policy"),
+    prompt: "Reply with ok", config, ...fields });
+  assert.equal(response.status, 202, response.text);
+  assert.ok(Number.isSafeInteger(response.body?.submissionId) && response.body.submissionId > 0, response.text);
+  return response.body;
+}
+
+async function done(client, id, expected = "policy-answer") {
+  const result = await client.waitForTerminal(id);
+  assert.equal(result.status, "done", JSON.stringify(result));
+  assert.equal(hasPendingInputs(result), false);
+  if (expected) assertAnswerContains(result, expected);
+  return result;
+}
+
+async function listing(runtime, config) {
+  const { client, mock } = runtime;
+  const before = mock.calls.length;
+  mock.setScript([{ text: "policy-answer" }]);
+  const { submissionId } = await submit(client, config);
+  assert.deepEqual((await done(client, submissionId)).config, config);
+  assert.equal(mock.calls.length, before + 1);
+  return offeredToolNames(mock.calls[before]).sort();
+}
+
+function toolCall(name) {
+  return { id: `call_${unique("policy").slice(0, 22)}`, name, arguments: { value: unique("side-effect") } };
+}
+
+function modelResult(modelRequest, id) {
+  const messages = modelRequest.body.messages.filter((message) => message.role === "tool" && message.tool_call_id === id);
+  assert.equal(messages.length, 1, `expected one model-visible result for ${id}`);
+  const result = toolMessagesText({ body: { messages } });
+  assert.ok(result, "tool result must contain text");
+  return result;
+}
+
+function assertDenied(entry, channel) {
+  assert.ok(entry, `${channel} must retain the original call ID`);
+  assert.equal(entry.status, "error", channel);
+  assert.equal(entry.isError, true, channel);
+  assert.deepEqual(entry.arguments, {}, channel);
+  assert.ok(entry.diagnostics?.some(({ code }) => code === "tool_denied"), channel);
+}
+
+async function pending(client, id, call) {
+  const result = await client.waitForPending(id);
+  assert.equal(result.state, "interrupted", JSON.stringify(result));
+  assertPendingInputs(result.pendingInputs);
+  assert.equal(result.pendingInputs.length, 1);
+  const [entry] = result.pendingInputs;
+  assert.equal(entry.kind, "tool_approval");
+  assert.equal(entry.name, call.name);
+  assert.equal(entry.callId, call.id);
+  assert.deepEqual(entry.arguments, call.arguments);
+  return entry;
+}
+
+async function approve(runtime, calls, id, entry, call, before) {
+  const { client, mock } = runtime;
+  assert.equal(calls.length, before, "tool must wait for approval before executing");
+  const body = { idempotencyKey: unique("approve"), target: entry.id, kind: "approve", payload: {} };
+  const input = () => client.raw("POST", `/submissions/${id}/input`, { body });
+  const accepted = await input();
+  assert.equal(accepted.status, 202, accepted.text);
+  assert.equal(accepted.body.accepted, true);
+  assert.equal(accepted.body.submissionId, id);
+  assert.ok(accepted.body.inputId);
+  const result = await done(client, id);
+  assert.match(modelResult(mock.calls.at(-1), call.id), new RegExp(call.arguments.value));
+  const history = (await fetchTools(client, id)).filter((tool) => tool.callId === call.id);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].status, "done");
+  const replay = await input();
+  assert.equal(replay.status, 202, replay.text);
+  assert.deepEqual(replay.body, accepted.body);
+  assert.deepEqual(calls.slice(before), [call.arguments.value], "approval and receipt replay execute the tool once");
+  return result;
+}
+
+async function approvalCases(runtime, root, calls, approvals) {
+  // Each source names a different tool. Both stay visible pending approval.
+  const config = await mountRevision(root, `{"approvalConfig":{"tools":["${keep.canonical}"]}}`);
+  const { client, mock } = runtime;
+  for (const { provider } of tools) {
+    const call = toolCall(provider);
+    const before = calls.length;
+    const first = mock.calls.length;
+    mock.setScript([{ toolCalls: [call] }, { text: "policy-answer" }]);
+    const { submissionId } = await submit(client, config);
+    await mock.waitForCalls(first + 1);
+    assert.ok(offeredToolNames(mock.calls[first]).includes(provider), "approval rules keep tools visible");
+    if (approvals) {
+      const entry = await pending(client, submissionId, call);
+      await approve(runtime, calls, submissionId, entry, call, before);
+    } else {
+      await done(client, submissionId);
+      assert.match(modelResult(mock.calls.at(-1), call.id), /\bapproval_required\b/);
+      assert.equal(calls.length, before, "approval without capability must block execution");
+    }
+  }
+}
+
+async function policyCases(t, runtime, root, calls, features) {
+  const { client, mock } = runtime;
+  const mount = (bytes) => mountRevision(root, bytes);
+  const empty = await mount('{"toolConfig":{"allow":[]}}');
+  await t.test("absent and empty allow, malformed legacy rules, and MCP deny precedence", async () => {
+    const baseline = await listing(runtime);
+    for (const { provider } of tools) assert.ok(baseline.includes(provider), `fixture must register ${provider}`);
+    assert.deepEqual(await listing(runtime, await mount('{"toolConfig":{"deny":[]}}')), baseline);
+    assert.deepEqual(await listing(runtime, empty), []);
+    assert.deepEqual(await listing(runtime, await mount('{"toolConfig":{"allow":null}}')), []);
+    for (const deny of [record.canonical, record.provider]) {
+      const config = await mount(`{"toolConfig":{"allow":["mcp:policy/*"],"deny":["${deny}"]}}`);
+      assert.deepEqual(await listing(runtime, config), [keep.provider]);
+    }
+  });
+
+  await t.test("forced denied call preserves ID, redacts both audit channels and differs from unknown", async () => {
+    const denied = toolCall(record.provider);
+    const unknown = toolCall("tck_unregistered");
+    const before = calls.length;
+    const first = mock.calls.length;
+    const gate = Promise.withResolvers();
+    mock.setScript([{ toolCalls: [denied, unknown] }, () => gate.promise]);
+    const { submissionId } = await submit(client, empty);
+    try {
+      await mock.waitForCalls(first + 2);
+      const followup = mock.calls[first + 1];
+      const { error } = JSON.parse(modelResult(followup, denied.id));
+      assert.equal(error.code, "tool_denied");
+      assert.ok(typeof error.message === "string" && error.message.trim());
+      assert.ok(!error.message.includes(denied.arguments.value));
+      const unknownResult = modelResult(followup, unknown.id);
+      assert.doesNotMatch(unknownResult, /tool_denied/);
+      assert.match(unknownResult, /unknown|unavailable|not[_ ](?:found|available|registered)|does not exist/i);
+      const frame = await client.waitForProgress(submissionId, (frame) => frame.tools?.some(
+        (entry) => entry.callId === denied.id && entry.status === "error"));
+      assertDenied(frame.tools.find((entry) => entry.callId === denied.id), "live progress");
+    } finally {
+      gate.resolve({ text: "policy-answer" });
+    }
+    await done(client, submissionId);
+    assertDenied((await fetchTools(client, submissionId)).find((entry) => entry.callId === denied.id), "/tools");
+    assert.equal(calls.length, before, "neither denied nor unknown calls can reach MCP");
+  });
+
+  await t.test(`revision and environment approval union (${features.approvals || "fail closed"})`, () =>
+    approvalCases(runtime, root, calls, features.approvals));
+
+  await t.test("in-flight policy stays pinned while new admissions switch and roll back", async () => {
+    const original = await mount(`{"toolConfig":{"allow":["${keep.canonical}"]}}`);
+    const dir = revisionDir(root, original.digest);
+    const held = `${dir}.unmounted`;
+    const first = mock.calls.length;
+    const before = calls.length;
+    const gate = Promise.withResolvers();
+    const call = toolCall(keep.provider);
+    mock.setScript([() => gate.promise, { text: "policy-answer" }]);
+    const { submissionId } = await submit(client, original);
+    try {
+      await mock.waitForCalls(first + 1);
+      assert.deepEqual(offeredToolNames(mock.calls[first]), [keep.provider]);
+      await rename(dir, held);
+    } finally {
+      gate.resolve({ toolCalls: [call] });
+    }
+    assert.deepEqual((await done(client, submissionId)).config, original);
+    assert.deepEqual(calls.slice(before), [call.arguments.value]);
+    assert.deepEqual(offeredToolNames(mock.calls[first + 1]), [keep.provider]);
+    assert.deepEqual(await listing(runtime, empty), []);
+    await rename(held, dir);
+    assert.deepEqual(await listing(runtime, original), [keep.provider]);
+  });
+
+  await t.test("restart resumes pinned policy after its revision is unmounted", {
+    skip: !features.approvals && "restart probe uses durable tool_approval",
+  }, async () => {
+    const original = await mount(`{"approvalConfig":{"tools":["${keep.canonical}"]},"toolConfig":{"allow":["${keep.canonical}"]}}`);
+    const call = toolCall(keep.provider);
+    const before = calls.length;
+    const fields = { requestId: unique("restart"), aggregateId: newAggregate("restart") };
+    mock.setScript([{ toolCalls: [call] }, { text: "policy-answer" }]);
+    const { submissionId } = await submit(client, original, fields);
+    const entry = await pending(client, submissionId, call);
+    await rename(revisionDir(root, original.digest), join(root, "unmounted-restart"));
+    if (features.suspend) {
+      const slept = await client.raw("POST", "/prepare-sleep", { body: {} });
+      assert.equal(slept.status, 200, slept.text);
+    }
+    await runtime.restart();
+    if (features.suspend) {
+      const woken = await runtime.client.raw("POST", "/wake", { body: {} });
+      assert.equal(woken.status, 200, woken.text);
+    }
+    const missing = await runtime.client.submit({ requestId: unique("unmounted"), prompt: "Reply with ok", config: original });
+    assertErrorResponse(missing, 409, "new admission cannot use the unmounted revision");
+    assert.equal((await submit(runtime.client, empty, fields)).submissionId, submissionId);
+    assert.deepEqual(await pending(runtime.client, submissionId, call), entry);
+    assert.deepEqual((await approve(runtime, calls, submissionId, entry, call, before)).config, original);
+    assert.deepEqual(offeredToolNames(mock.calls.at(-1)), [keep.provider]);
+    assert.deepEqual(await listing(runtime, empty), []);
+  });
+}
+
+async function tempRoot(t) {
+  const root = await mkdtemp(join(tmpdir(), "vela-tool-policy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+for (const adapter of configuredTargets()) {
+  test(`${adapter} tool policy`, { timeout }, async (t) => {
+    const runtime = await startRuntime(adapter);
+    let features;
+    try {
+      features = await capabilities(runtime);
+      await t.test("submission without config still completes", async () => {
+        if (!runtime.external) return listing(runtime);
+        const { submissionId } = await submit(runtime.client);
+        assert.ok(extractAnswerText(await done(runtime.client, submissionId, null)).trim());
+      });
+    } finally {
+      await runtime.stop();
+    }
+    const skip = runtime.external ? "external target owns the model, mount and process lifecycle"
+      : !features.toolPolicy && !verify ? "features.toolPolicy is absent or false" : false;
+    await t.test("verified tool policy", { skip }, async (t) => {
+      const root = await tempRoot(t);
+      const mcp = await startPolicyMcp(t, root);
+      const candidate = await startRuntime(adapter, { env: {
+        ...mcp.env, VELA_CONFIG_DIR: root, VELA_APPROVAL_TOOLS: record.provider, VELA_DURABLE_PENDING: "1",
+        ...(verify ? { [verifyEnv[adapter]]: "verify" } : {}),
+      } });
+      t.after(() => candidate.stop());
+      const enabled = await capabilities(candidate);
+      // Pre-P8 adapters can run internal verify while still advertising echo.
+      if (!verify) assert.equal(enabled.toolPolicy, true);
+      await policyCases(t, candidate, root, mcp.calls, enabled);
+    });
+  });
+}
+
+test("tool policy HTTP fixture exercises S2 with approvals on and off", { timeout }, async (t) => {
+  const root = await tempRoot(t);
+  const { runtime, calls } = await startPolicyFixture(t, root, true);
+  await policyCases(t, runtime, root, calls, await capabilities(runtime));
+  await t.test("approval fails closed with capability disabled", async (t) => {
+    const dir = await tempRoot(t);
+    const { runtime, calls } = await startPolicyFixture(t, dir, false);
+    assert.equal((await capabilities(runtime)).approvals, false);
+    await approvalCases(runtime, dir, calls, false);
+  });
+});

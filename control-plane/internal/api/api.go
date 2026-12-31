@@ -158,6 +158,8 @@ type API struct {
 	// Artifacts backs presigned artifact upload/download and metadata APIs.
 	// When nil all /v1/artifacts endpoints fail closed with 503.
 	Artifacts *artifacts.Service
+
+	AuditEventsEnabled bool
 }
 
 func (a API) Router() http.Handler { return a.engine() }
@@ -226,6 +228,7 @@ func (a API) engine() *gin.Engine {
 	v1.GET("/callback-deliveries", a.listTenantCallbackDeliveries)
 	v1.POST("/callback-deliveries/:id/redrive", a.redriveTenantCallbackDelivery)
 	v1.GET("/quota", a.getTenantQuota)
+	v1.GET("/audit-events", a.listAuditEvents)
 	// Presigned URLs are authenticated by their HMAC token, not by tenant
 	// bearer/cookie credentials or CSRF; keep them outside the /v1 auth group.
 	router.PUT("/v1/artifacts/upload/:token", a.uploadArtifact)

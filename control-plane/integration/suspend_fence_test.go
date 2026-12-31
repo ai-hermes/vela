@@ -93,8 +93,8 @@ func TestIdlePredicateAndSuspendFence(t *testing.T) {
 			t.Fatalf("%s: claim fence claimed=%v, want %v", name, claimed, wantIdle)
 		}
 		if claimed {
-			restored, err := env.db.RestoreAggregateSuspending(env.ctx, "integration", agent.Agent.ID,
-				aggregateID, bindingID, "test-owner")
+			restored, err := env.db.RestoreAggregateSuspending(env.ctx, domain.AggregateLease{TenantID: "integration", AgentID: agent.Agent.ID,
+				AggregateID: aggregateID, BindingID: &bindingID, State: "suspending", Owner: "test-owner"})
 			if err != nil || !restored {
 				t.Fatalf("%s: restore after claim: restored=%v err=%v", name, restored, err)
 			}
@@ -479,8 +479,8 @@ func TestSuspendDeliveryRaceIntegration(t *testing.T) {
 	if waitState != "resolved" || attempts != 0 || !lastError.Valid {
 		t.Fatalf("deferred wait = state:%s attempts:%d err:%+v", waitState, attempts, lastError)
 	}
-	if restored, err := env.db.RestoreAggregateSuspending(env.ctx, "integration", agent.Agent.ID,
-		"agg-suspend-race-2", binding2, "sleep-owner"); err != nil || !restored {
+	if restored, err := env.db.RestoreAggregateSuspending(env.ctx, domain.AggregateLease{TenantID: "integration", AgentID: agent.Agent.ID,
+		AggregateID: "agg-suspend-race-2", BindingID: &binding2, State: "suspending", Owner: "sleep-owner"}); err != nil || !restored {
 		t.Fatalf("restore suspending = %v err=%v", restored, err)
 	}
 	env.exec(t, `UPDATE vela.request_waits SET next_attempt_at=clock_timestamp() - interval '1 second' WHERE id=$1`, wait2)

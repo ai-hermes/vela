@@ -82,6 +82,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 }
 
 func (r *Reconciler) once(ctx context.Context) {
+	if err := r.replayDispatch(ctx); err != nil {
+		r.Logger.Error("reconcile unknown Submit", "error", err)
+	}
 	r.reconcileAdmitted(ctx)
 	r.runLifecycle(ctx)
 	if r.Config != nil {
@@ -123,6 +126,13 @@ func (r *Reconciler) runLifecycle(ctx context.Context) {
 		logger.Error("reconcile dedicated actor egress templates", "error", err)
 	} else if count > 0 {
 		logger.Info("updated dedicated actor egress policies", "count", count)
+	}
+	if recovery, ok := r.Lifecycle.(interface {
+		ReconcileRecovery(context.Context, int) error
+	}); ok {
+		if err := recovery.ReconcileRecovery(ctx, 20); err != nil {
+			logger.Error("scan expired aggregate recoveries", "error", err)
+		}
 	}
 	if count, err := r.Lifecycle.ReconcileIdentity(ctx, 20); err != nil {
 		logger.Error("reconcile dedicated actor identities", "error", err)

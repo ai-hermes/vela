@@ -237,6 +237,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   pinned binding 以相同 `requestId` 和原始 payload 重发 `POST /submissions`。按 v2 §7.3 去重，
   已受理时取回原 submission，未受理时按原配置受理。记录结果后按 §3.4 drain，仍不确定则保留
   fence。晚到的原请求沿用同一 key，不能产生第二个 submission。
+  有未收敛 claim 的 queued 请求保留级联取消意图，先收敛 admission，再走 admitted 取消路径
+  （[等待与取消](control-plane-waits.md) §5.1）。
 - **queued 新 digest 不阻塞切换**。配置切换使用独立 `ClaimAggregateConfigSwitching`，不使用拒绝任何
   queued 请求的 `ClaimAggregateSuspending`（`control-plane/queries/aggregate_bindings.sql:219-238`）。
   新 digest 请求可以保持 queued，等切换完成后派发。旧 digest 的非终态请求仍保留在 mounted 集合中。
@@ -271,9 +273,9 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
    （`docs/runtime-protocol-v2.md:489-499`）。
    Running 可结束或进入 `interrupted`；只剩等待 pending 的 run 时 `prepare-sleep` 必须成功，
    无需等 fence 拦住的输入（v2 §4.7，`docs/runtime-protocol-v2.md:422-431`）。
-   `prepare-sleep` 成功前允许 cancel 经同 epoch claim 投递到已确认 awake 的 pinned Actor，走
-   不唤醒的身份与 readiness 检查。成功时关闭 cancel 和租户 live 读取的 claim，等在途操作排空；
-   worker 在 suspend 前捕获本轮工具历史快照，供后续读取。
+   drain 入口开放时，cancel 和租户 live 读取通过同 epoch claim 访问已确认 awake 的 pinned Actor。
+   worker 关闭入口并排空在途操作后，在调用 `prepare-sleep` 前暂存本轮工具历史。只有同一 epoch
+   的 `prepare-sleep` 返回 200 才发布快照。收到 409 或其他失败时丢弃暂存结果。409 时重新开放 drain 入口。
 4. **同步 suspend（R4-8）**。`prepare-sleep` 成功后以
    `SuspendOptions.mode = DURABILITY_MODE_SYNCHRONOUS` 调用 `SuspendActor`。现有 wrapper 不传
    options，P3a 扩展 wrapper 并读取 snapshot 状态与标识，见
@@ -520,9 +522,9 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
 | Dispatcher，`control-plane/internal/worker/aggregate_fence.go:69-75`、`control-plane/internal/worker/dispatcher.go:163-182`、`:394-424` | 走 `DeferDispatch`，保持 queued，不增加 `dispatch_attempts`，不走 `recordError`。 |
 | Admission 与普通 resume，`control-plane/internal/provision/provision.go:474-503`、`:549-592`、`:782-795`、`control-plane/internal/store/aggregate.go:218-231` | `ClaimAggregateBinding` 与 `waitForClaim` 返回现有 `active_binding_id` 的 reuse，admission 立即入队，切换本身不导致 503。`ResumeAggregate` 及 `RecoverAggregate` 遇到 fence 返回可延后结果，不发 wake，见 `provision.go:834-839`。紧急停止的准入检查继续生效。 |
 | 分组 reconciler，`control-plane/internal/worker/reconciler.go:171-199` | 跳过 interrupted run；有其他 run 的分组也延后会唤醒 Actor 的 `Ready`，直到 fence 释放。drain 只依赖 `prepare-sleep` 报告的运行状态。 |
-| Tool history（R5-4），`control-plane/internal/api/tools.go:82-99`、`:213-238` | 对仍 awake 的 pinned Actor，drain 到 `prepare-sleep` 成功前沿用不唤醒的 live 读取，并在发送前复查 phase。成功后关闭 live read claim，等在途读取退出，再 suspend；后续请求走本轮 suspend snapshot。快照缺失、无效或 cursor 跨源时沿用现有响应；终态仍读取 final snapshot。 |
+| Tool history（R5-4），`control-plane/internal/api/tools.go` | drain 入口开放时以同 epoch claim 执行不唤醒的 live 读取，发送前复查 phase。入口关闭并排空后先暂存，再经同一 epoch 的 `prepare-sleep` 200 发布本轮 suspend snapshot。快照缺失、无效或 cursor 跨源时沿用现有响应；终态仍读取 final snapshot。 |
 | Harvest（R4-5），`control-plane/internal/store/harvest.go:56-83`、`:100-126`、`control-plane/internal/worker/artifact_import.go:127-139` | 锁定 aggregate 后发现 `config_switching` 时返回可重试错误，保持 admitted 和现有 harvest 状态。fence 释放后重试结算或导入，保留 artifact 获取机会。 |
-| `/input` 与 cancel，`control-plane/internal/worker/waits.go:130-160`、`:1107-1125`、`:1215-1245`、`control-plane/internal/api/cancel.go:77-102` | input 延后。cancel 仅按 §3.4 的 drain 例外投递，复用 `ReadyWithoutWake` 的检查（`control-plane/internal/actor/client.go:161-180`）。入口关闭后保留待投递 cancel 供重试，同步 cancel 沿用现有 503；终态短路保持原语义。 |
+| `/input` 与 cancel，`control-plane/internal/worker/waits.go`、`control-plane/internal/api/cancel.go` | input 延后。cancel 仅在 §3.4 drain 入口开放时按同 epoch claim 投递，复用 `ReadyWithoutWake`。入口关闭后保留待投递 cancel 供重试，同步 cancel 沿用现有 503；终态短路保持原语义。 |
 | 生命周期与管理面，`control-plane/queries/aggregate_bindings.sql:97-108`、`:219-238`、`:260-285`、`docs/api-contract.md:1244-1248`、`:1273-1298` | idle suspend、退役、重置、管理端 resume、identity/egress 调和均不得接管切换。管理端状态枚举及 resume 的既有 `409 aggregate is not suspended` 适用集合增量列出 `config_switching`。紧急终止按 §3.4 抢占。 |
 | DB schema，`control-plane/migrations/034_emergency_stop_claim.sql:1-7`、`control-plane/migrations/035_emergency_stop_recovery.sql:8-15` | 新 migration 扩展由 034 引入、035 更新的 state CHECK，并给该状态增加 `switch_kind`。保留全部现有状态（含 `emergency_failed`）及紧急终止约束。历史 migration 不改。 |
 
