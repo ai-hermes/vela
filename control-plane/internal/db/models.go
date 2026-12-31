@@ -207,6 +207,8 @@ type VelaConfigBundle struct {
 	LastError               pgtype.Text        `json:"last_error"`
 	CreatedAt               pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+	BuilderVersion          int32              `json:"builder_version"`
+	SkillContentDigest      pgtype.Text        `json:"skill_content_digest"`
 }
 
 type VelaConsoleSession struct {

@@ -22,10 +22,13 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const (
-	schemaVersion    = 1
+	schemaVersion = 1
+	// Increase when a new encoder changes the layer bytes for identical inputs.
+	builderVersion   = 1
 	maxSkillBytes    = 64 << 20
 	maxRevisionBytes = 65 << 20
 	tenantPAXKey     = "io.vela.tenant"
@@ -57,9 +60,9 @@ type manifestSkill struct {
 	Path   string `json:"path"`
 }
 
-// Builder records each successful build through Store.UpsertConfigBundle.
+// Builder records each successful build through Store.RecordConfigBundle.
 type Builder struct {
-	Record func(ctx context.Context, tenantID, configDigest string, schemaVersion int32, contentKey, diffID string) (db.VelaConfigBundle, error)
+	Record func(context.Context, db.UpsertConfigBundleParams) (db.VelaConfigBundle, error)
 }
 
 // Build takes saved JCS bytes and the result of a successful Materialize call
@@ -115,13 +118,16 @@ func (b *Builder) Build(ctx context.Context, tenantID string, canonical []byte, 
 	if err != nil {
 		return Bundle{}, err
 	}
-	layer, err := writeLayer(ctx, entries)
+	layer, skillContentDigest, err := writeLayer(ctx, entries, root+"/skills/")
 	if err != nil {
 		return Bundle{}, err
 	}
 
 	bundle := Bundle{Layer: layer, Manifest: manifestJSON, DiffID: digest(layer), ContentKey: digest(keyJSON), tenantPath: skills.TenantPathComponent(tenantID)}
-	if _, err := b.Record(ctx, tenantID, configDigest, schemaVersion, bundle.ContentKey, bundle.DiffID); err != nil {
+	if _, err := b.Record(ctx, db.UpsertConfigBundleParams{
+		TenantID: tenantID, ConfigDigest: configDigest, SchemaVersion: schemaVersion, ContentKey: bundle.ContentKey, LayerDiffID: bundle.DiffID,
+		BuilderVersion: builderVersion, SkillContentDigest: pgtype.Text{String: skillContentDigest, Valid: true},
+	}); err != nil {
 		return Bundle{}, fmt.Errorf("record config bundle: %w", err)
 	}
 	return bundle, nil
@@ -222,32 +228,39 @@ func collectSkill(ctx context.Context, source, target string, entries *[]archive
 	})
 }
 
-func writeLayer(ctx context.Context, entries []archiveEntry) ([]byte, error) {
+func writeLayer(ctx context.Context, entries []archiveEntry, skillRoot string) ([]byte, string, error) {
 	slices.SortFunc(entries, func(a, b archiveEntry) int { return strings.Compare(a.header.Name, b.header.Name) })
 	var output bytes.Buffer
 	archive := tar.NewWriter(&output)
+	skillHash := sha256.New()
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		entry.header.ModTime = time.Unix(0, 0).UTC()
 		entry.header.Format = tar.FormatPAX
 		if err := archive.WriteHeader(&entry.header); err != nil {
-			return nil, fmt.Errorf("write revision layer header: %w", err)
+			return nil, "", fmt.Errorf("write revision layer header: %w", err)
 		}
-		if err := entry.writeTo(archive); err != nil {
-			return nil, err
+		var payload io.Writer = archive
+		if name, ok := strings.CutPrefix(entry.header.Name, skillRoot); ok && name != "" {
+			// Frame logical paths and payload lengths independently of tar metadata.
+			fmt.Fprintf(skillHash, "%q %d %d\n", name, entry.header.Typeflag, entry.header.Size)
+			payload = io.MultiWriter(archive, skillHash)
+		}
+		if err := entry.writeTo(payload); err != nil {
+			return nil, "", err
 		}
 	}
 	if err := archive.Close(); err != nil {
-		return nil, fmt.Errorf("finish revision layer: %w", err)
+		return nil, "", fmt.Errorf("finish revision layer: %w", err)
 	}
-	return output.Bytes(), nil
+	return output.Bytes(), fmt.Sprintf("sha256:%x", skillHash.Sum(nil)), nil
 }
 
-func (entry archiveEntry) writeTo(archive *tar.Writer) error {
+func (entry archiveEntry) writeTo(payload io.Writer) error {
 	if entry.source == "" {
-		_, err := archive.Write(entry.data)
+		_, err := payload.Write(entry.data)
 		return err
 	}
 	file, err := os.Open(entry.source)
@@ -259,7 +272,7 @@ func (entry archiveEntry) writeTo(archive *tar.Writer) error {
 	if err != nil || !info.Mode().IsRegular() || info.Size() != entry.header.Size || !os.SameFile(entry.info, info) {
 		return fmt.Errorf("%w: materialized file changed during build", domain.ErrSkillUnsafeArchive)
 	}
-	if _, err := io.CopyN(archive, file, entry.header.Size); err != nil {
+	if _, err := io.CopyN(payload, file, entry.header.Size); err != nil {
 		return fmt.Errorf("%w: could not read materialized file", domain.ErrSkillInvalidArtifact)
 	}
 	return nil

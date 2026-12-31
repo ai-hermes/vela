@@ -31,7 +31,7 @@ func pushConfig(origin string) config.Config {
 
 func emptyBundle(t *testing.T, tenant string) configbundle.Bundle {
 	t.Helper()
-	b := configbundle.Builder{Record: func(context.Context, string, string, int32, string, string) (db.VelaConfigBundle, error) {
+	b := configbundle.Builder{Record: func(context.Context, db.UpsertConfigBundleParams) (db.VelaConfigBundle, error) {
 		return db.VelaConfigBundle{}, nil
 	}}
 	bundle, err := b.Build(context.Background(), tenant, []byte("{}"), digest([]byte("{}")), domain.ConfigMaterialization{})
