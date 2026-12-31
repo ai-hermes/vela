@@ -134,10 +134,21 @@ original submission and counts mock model requests in its duplicate-admission ca
 `(parentRequestId, pendingInputId)` (v2 §11). Those scopes do not identify an arbitrary
 tool's external operation.
 
-The tool execution context exposes an idempotency key scoped to the runtime's tenant and
-agent (v2 §11). Set `VELA_TENANT_ID` and `VELA_AGENT_ID` in the runtime environment to the
-tenant and agent IDs of its binding. Use the same IDs across restarts and for dedicated
-Actors of the same agent. The runtime takes these values from operator configuration.
+The tool execution context exposes an idempotency key scoped to the tenant and Agent (v2 §11).
+With [submission identity](runtime-protocol-v2.md#75-submission-identity), the runtime uses the
+control-plane identity stored at first admission for execution, restart recovery, and replay.
+Retries with the same `requestId` and calls to `/input` leave that identity intact.
+If a complete environment pair differs from the submitted pair, the runtime uses the
+submitted pair and warns once. The comparison ignores hex letter case in the Agent UUID
+and compares tenant IDs exactly. Tool keys use the original strings from the selected source.
+
+Older runtimes and submissions without stored identity, including records created before
+the upgrade, use the binding's `VELA_TENANT_ID` and `VELA_AGENT_ID` as the compatibility
+fallback. Keep those values stable across restarts and for dedicated Actors of the same
+Agent wherever the template serves only that tenant and Agent. Recovery of an old record
+never uses identity from a later request. If either environment value is missing or blank,
+tools on the fallback path run without a key.
+
 The key is the lowercase hex SHA-256 of the compact UTF-8 JSON array
 `[tenantId, agentId, aggregateId, requestId, toolCallId]`. An unavailable aggregate is
 encoded as `null`. The known default aggregate is encoded as `"default"`. Read it through
@@ -146,8 +157,10 @@ encoded as `null`. The known default aggregate is encoded as `"default"`. Read i
 Pi uses the request ID of the first durable input of a harness run and the conversation's
 durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
 call ID. LangGraph uses the stored submission and the ID from the graph's saved model
-message. The Node and LangGraph servers log `tool_idempotency_disabled` once at startup
-when either binding ID is missing or blank. Tools still execute and omit the key.
+message. In existing environment-only runtimes, the Node and LangGraph servers log
+`tool_idempotency_disabled` once at startup when either binding ID is missing or blank.
+P10 will decide whether runtimes that support submission identity emit that startup
+warning when the environment pair is incomplete.
 The key is also omitted when the request or call ID is missing or a Pi metadata
 lookup throws. A fallback ID used for history does not supply a missing provider call
 ID. A model request issued again can return a new ID for the same intended action.

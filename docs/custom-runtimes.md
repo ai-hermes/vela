@@ -33,6 +33,29 @@ Rules that are easy to miss:
 - **Credentials are Vela's.** The runtime receives only its bearer token and the model/tool egress
   configured on the Actor. Do not ship control-plane credentials in the image.
 
+### Submission identity for tool idempotency
+
+The control plane can send optional `tenantId` and `agentId` fields on `POST /submissions`.
+It derives both from the pinned binding for shared and dedicated Agents. Supporting runtimes
+check for an existing `requestId` before validating the new fields. On first admission, they
+validate the pair and store both strings with the submission. Recovery and replay reuse the
+stored values, and `/input`, including messages, cannot supply them. The wire rules are in
+[v2 §7.5](runtime-protocol-v2.md#75-submission-identity).
+
+Old runtimes ignore the new fields. For a submission without stored identity, including one
+created before the upgrade, use the existing `VELA_TENANT_ID` / `VELA_AGENT_ID` pair when
+both values are nonblank. Otherwise tools run without an idempotency key. A complete submission
+identity takes precedence over the environment pair, and the runtime warns once if the two
+differ. The comparison ignores hex letter case in the Agent UUID. Tool keys use the
+original strings from the selected source. See
+[recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency).
+
+Advertise `features.submissionIdentity: true` only after persisting the identity, using it
+for tool keys, and passing the corresponding TCK, including restart recovery and replay.
+Until then, leave the capability absent or set it to `false`. For dedicated Agents that use
+tool idempotency keys, the control plane warns when the capability is missing and continues
+admission with the existing fallback.
+
 ## Choose an integration path
 
 | Path | When | You write |
