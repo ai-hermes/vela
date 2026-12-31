@@ -730,12 +730,13 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/
 
 - 两种模式均须先按 `requestId` 查重。命中直接返回既有 submission，不读取挂载、不比较或
   覆盖 `config`，也不因传入的 `config` 返回 `409`。并发重复提交仍以首次受理结果为准。
-- `echo` 只持久化并回显引用，跳过挂载读取及 digest 比较。控制面可发送引用供 `echo` 回显，
-  这条路径无需物化配置。`configRevision` 缺省或为 `false`、或 Agent 无 active revision 时，
-  控制面省略 `config`。新 admission 未附 `config` 时沿用无配置引用行为，旧记录恢复时同样
-  保留引用缺省。
-- `verify` 的新 admission 在插入 submission 前必须校验 `config.digest` 符合
-  `^sha256:[0-9a-f]{64}$`，格式校验先于任何配置文件访问。只从已验证的十六进制部分构造
+- `echo` 必须接受任意非空 digest 字符串，只持久化并回显引用，跳过挂载读取及 digest 比较。
+  控制面可发送引用供 `echo` 回显，这条路径无需物化配置。`configRevision` 缺省或为 `false`、
+  或 Agent 无 active revision 时，控制面省略 `config`。新 admission 未附 `config` 时沿用无配置
+  引用行为，旧记录恢复时同样保留引用缺省。
+- **Digest 格式（Q8）**。`verify` 的新 admission 在插入 submission 前必须校验 `config.digest`
+  符合 `^sha256:[0-9a-f]{64}$`。格式错误时，必须在访问任何配置文件前返回
+  `400 {"error":"invalid config"}`。只从已验证的十六进制部分构造
   `revisions/sha256-<64hex>/config.json`，不得直接拼接 wire 字符串，也不得用 `revisionId`
   寻址。`revisionId` 用于审计与回显。
 - **H2（Q1）**。`verify` 必须读取请求引用的已挂载 `config.json`，对精确文件字节计算
@@ -746,9 +747,6 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/
 - `verify` 通过后，runtime 必须使用同一份已校验的配置字节，并将 `config` 引用与 submission
   一起持久化。重启、冷启动和正常 wake 继续使用原引用。§4.7 的 `prepare-sleep`、wake 后的
   `pendingInputs` 和 `wake` → `readyz` → `/input` 规则继续适用。
-- **Q8 待维护者确认。** 建议 `verify` 对格式错误的 digest 返回
-  `400 {"error":"invalid config"}`，`echo` 继续接受旧的任意非空 digest 字符串。
-  合法 digest 的物化错误适用上述 `409`。
 
 #### 7.3.3 输入创建的 submission
 
