@@ -171,6 +171,7 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 				"DELETE FROM vela.request_pricing_pins",
 				"UPDATE vela.request_config_pins SET config_revision_id = config_revision_id",
 				"DELETE FROM vela.request_config_pins",
+				"TRUNCATE vela.request_config_pins",
 				"UPDATE vela.runtime_privilege_probe SET id = DEFAULT",
 				"DELETE FROM vela.runtime_privilege_probe",
 				"TRUNCATE vela.runtime_privilege_probe",
