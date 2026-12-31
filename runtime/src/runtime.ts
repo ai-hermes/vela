@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
 import {
-  AssistantEntry, ConversationBusy, Harness, LiveDoc, defineDocFamily,
+  AssistantEntry, ConversationBusy, Harness, LiveDoc, ROOT_CONVERSATION_ID, defineDocFamily,
   type Conversation, type ConversationId, type Cursor, type DocumentWatch, type EntryRecord, type EnvTarget,
   type EntryId, type LiveState, type Registry, type Submission, type SubmissionId, type TaskId, type ToolSlot,
 } from "@earendil-works/pi-durable";
@@ -26,6 +26,7 @@ import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
   validateConfigRef,
+  validateRunBudgetPricing,
   validateSubmissionIdentity,
   type CancelRequest,
   type CancelState,
@@ -74,7 +75,9 @@ import {
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
+import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
+import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
 import { assertRuntimeMigrations } from "./migrate.js";
 import { hasToolRuntimeIdentity, type ToolRuntimeIdentity } from "./tool-context.js";
 import {
@@ -744,6 +747,7 @@ export class AgentRuntime {
     /** Bounded per-call MCP timeout; defaults to {@link MCP_DEFAULT_TIMEOUT_MS}. */
     mcpTimeoutMs?: number;
     artifactRetentionDays?: number;
+    runBudgetPricing?: { configDir: string };
   }) {
     const retentionDays = options.artifactRetentionDays ?? artifactRetentionDays();
     if (!Number.isSafeInteger(retentionDays) || retentionDays < 0) {
@@ -928,6 +932,7 @@ export class AgentRuntime {
     aggregateId: string = DEFAULT_AGGREGATE_ID,
     config?: ConfigRef,
     identityFields: SubmissionIdentityFields = {},
+    runBudget?: unknown,
   ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
@@ -936,6 +941,29 @@ export class AgentRuntime {
         if (checked.error !== undefined) throw new HttpError(400, checked.error);
       }
       const h = this.ready();
+      let pricingSnapshot: StoredSubmissionPricing | undefined;
+      if (this.options.runBudgetPricing !== undefined && runBudget !== undefined) {
+        // Resolve only existing state here. aggregateConversation can allocate a conversation,
+        // reconfigure it, or backfill the reverse mapping.
+        const conversationId = aggregateId === DEFAULT_AGGREGATE_ID
+          ? ROOT_CONVERSATION_ID
+          : (await h.snapshot(AggregateConversationDoc, aggregateId, ctx))?.conversationId as ConversationId | undefined;
+        if (conversationId !== undefined) {
+          const existing = await h.commit((tx) => tx.submissionByRequest(conversationId, requestId), ctx);
+          if (existing !== undefined) {
+            if (existing.type !== "input") {
+              throw new Error(`Request ${requestId} already identifies a submission of type ${existing.type}`);
+            }
+            return { submissionId: existing.id, requestId };
+          }
+        }
+        const errorMessage = "budget pricing snapshot unavailable";
+        const pricing = validateRunBudgetPricing(runBudget);
+        if (pricing === undefined) throw new HttpError(400, errorMessage);
+        const snapshot = await loadPricingSnapshot(pricing, this.options.runBudgetPricing);
+        if (!snapshot.ok) throw new HttpError(400, errorMessage);
+        pricingSnapshot = { ...pricing, bytesBase64: snapshot.bytes.toString("base64") };
+      }
       const conversation = aggregateId === DEFAULT_AGGREGATE_ID
         ? await h.root(ctx)
         : await this.aggregateConversation(h, aggregateId);
@@ -944,7 +972,8 @@ export class AgentRuntime {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       } as const;
       let submissionId: number;
-      if (config === undefined && identityFields.tenantId === undefined && identityFields.agentId === undefined) {
+      if (config === undefined && identityFields.tenantId === undefined && identityFields.agentId === undefined &&
+          pricingSnapshot === undefined) {
         const sub = await conversation.submit(draft, ctx);
         submissionId = sub.id;
       } else {
@@ -969,6 +998,9 @@ export class AgentRuntime {
               agentId: identity.agentId,
             });
           }
+          if (pricingSnapshot !== undefined) {
+            await tx.doc(SubmissionPricingDoc, String(id), pricingSnapshot);
+          }
           return { id, identity };
         }, ctx);
         submissionId = admitted.id;
@@ -986,6 +1018,13 @@ export class AgentRuntime {
       // submit resolves after durable admission; no wait for the model here.
       return { submissionId, requestId };
     });
+  }
+
+  /** Pricing for an admitted submission, including after reopen; older submissions have no snapshot. */
+  async pricingTable(submissionId: number): Promise<PricingTable | undefined> {
+    const snapshot = await this.ready().snapshot(SubmissionPricingDoc, String(submissionId), ctx);
+    if (snapshot === undefined) return undefined;
+    return JSON.parse(Buffer.from(snapshot.bytesBase64, "base64").toString("utf8")) as PricingTable;
   }
 
   /**
