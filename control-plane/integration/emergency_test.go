@@ -19,6 +19,7 @@ import (
 
 	"github.com/ai-hermes/vela/control-plane/internal/actor"
 	"github.com/ai-hermes/vela/control-plane/internal/api"
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/provision"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
@@ -422,6 +423,89 @@ func TestEmergencyOrphanCleanupDoesNotBlockNewStop(t *testing.T) {
 	}
 	if uid, _, found := env.ate.actorState(oldBinding.ActorName); !found || uid != oldBinding.ActorUID {
 		t.Fatalf("blocked orphan cleanup unexpectedly removed old Actor %s", oldBinding.ActorName)
+	}
+}
+
+type emergencyDuringSuspend struct {
+	provision.AteAPI
+	after func()
+}
+
+func (e emergencyDuringSuspend) SuspendActor(ctx context.Context, space, name string) (ateapi.Actor, error) {
+	suspended, err := e.AteAPI.SuspendActor(ctx, space, name)
+	if err == nil {
+		e.after()
+	}
+	return suspended, err
+}
+
+func TestEmergencyStopPreemptsEgressAndPreservesItsOwnLiveLease(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "emergency-egress")
+	request, binding := dispatchClaimRequest(t, env, agent, "emergency-egress")
+	if started, err := env.db.BeginEmergencyAwareDispatch(env.ctx, request, true); err != nil || !started {
+		t.Fatalf("record possible Submit: %t, %v", started, err)
+	}
+	var oldLease store.ConfigSwitchLease
+	env.provisioner.Ate = emergencyDuringSuspend{AteAPI: env.ate, after: func() {
+		record := env.aggregateRecord(t, request.AgentID, request.AggregateID)
+		if record.State != "config_switching" || record.LeaseOwner == nil {
+			t.Fatalf("missing egress fence: %+v", record)
+		}
+		oldLease = store.ConfigSwitchLease{BindingID: binding.ID, Owner: *record.LeaseOwner, Epoch: 1}
+		if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", true, "drill", "test"); err != nil {
+			t.Fatal(err)
+		}
+		candidates, err := env.db.ListEmergencyStops(env.ctx, uuid.Nil, 0, 10)
+		if err != nil || len(candidates) != 1 {
+			t.Fatalf("candidate under live ordinary lease: %+v, %v", candidates, err)
+		}
+		claim, err := env.db.ClaimEmergencyStop(env.ctx, candidates[0], 0, time.Minute)
+		if err != nil || claim == nil || claim.FenceEpoch != oldLease.Epoch+1 || claim.Owner == oldLease.Owner {
+			t.Fatalf("preempt ordinary egress lease: %+v, %v", claim, err)
+		}
+		if claim, err := env.db.ClaimEmergencyStop(env.ctx, record, 0, time.Minute); err != nil || claim != nil {
+			t.Fatalf("preempt live emergency lease: %+v, %v", claim, err)
+		}
+		if candidates, err := env.db.ListEmergencyStops(env.ctx, uuid.Nil, 0, 10); err != nil || len(candidates) != 0 {
+			t.Fatalf("scan returned live emergency lease: %+v, %v", candidates, err)
+		}
+	}}
+	env.profiles["substrate"] = withPhase2Egress(env.profiles["substrate"], "emergency.example.com")
+	_, beforeResume, _ := env.ate.counts()
+	if updated, err := env.maintainer(0).ReconcileEgress(env.ctx, 10); err != nil || updated != 0 {
+		t.Fatalf("preempted egress: %d, %v", updated, err)
+	}
+	if _, updates := env.ate.phase2Counts(); updates != 0 {
+		t.Fatalf("preempted worker updated egress %d times", updates)
+	}
+	if _, resumes, _ := env.ate.counts(); resumes != beforeResume {
+		t.Fatal("preempted worker resumed Actor")
+	}
+	if err := env.db.FinishEgressSwitch(env.ctx, oldLease, "active", nil); !errors.Is(err, domain.ErrAggregateStateChanged) {
+		t.Fatalf("preempted egress write: %v", err)
+	}
+}
+
+func TestEmergencyStopSkipsUnpinnedProvisioning(t *testing.T) {
+	env := newPhase2Env(t, 0)
+	agent := env.registerDedicated(t, "emergency-unpinned")
+	request, _ := dispatchClaimRequest(t, env, agent, "emergency-unpinned")
+	if started, err := env.db.BeginEmergencyAwareDispatch(env.ctx, request, true); err != nil || !started {
+		t.Fatalf("record possible Submit: %t, %v", started, err)
+	}
+	prior := env.aggregateRecord(t, request.AgentID, request.AggregateID)
+	env.exec(t, `UPDATE vela.aggregate_bindings SET active_binding_id = NULL, state = 'provisioning',
+		lease_owner = 'first-provision', lease_expires_at = clock_timestamp() + interval '1 minute'
+		WHERE active_binding_id = $1`, prior.ActiveBindingID)
+	if _, err := env.db.SetEmergencySwitch(env.ctx, "integration", true, "drill", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if candidates, err := env.db.ListEmergencyStops(env.ctx, uuid.Nil, 0, 10); err != nil || len(candidates) != 0 {
+		t.Fatalf("scan returned unpinned provisioning: %+v, %v", candidates, err)
+	}
+	if claim, err := env.db.ClaimEmergencyStop(env.ctx, prior, 0, time.Minute); err != nil || claim != nil {
+		t.Fatalf("stale candidate claimed unpinned provisioning: %+v, %v", claim, err)
 	}
 }
 

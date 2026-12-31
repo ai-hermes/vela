@@ -161,6 +161,7 @@ type EmergencyStopClaim struct {
 	Binding    Binding
 	Generation int
 	Owner      string
+	FenceEpoch int64
 }
 
 // AggregateBindingRecord is the internal aggregate_bindings row used by the
