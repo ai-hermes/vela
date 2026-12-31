@@ -169,13 +169,20 @@ Substrate are installed.
      create actor-template -f runtime/deploy/substrate/actor-template.json
    ```
 
-   Replace `<TENANT_ID>` and `<AGENT_ID>` with the bound tenant ID and Agent UUID
-   before using the template. For an existing Actor, use a new template name
+   For the environment fallback, replace `<TENANT_ID>` and `<AGENT_ID>` with the
+   bound tenant ID and Agent UUID. For an existing Actor, use a new template name
    and repoint the Actor to the rendered template. Each identity-configured
    template must serve only its configured tenant and Agent.
-   If multiple dedicated Agents use the same adapter template, remove both
-   `VELA_TENANT_ID` and `VELA_AGENT_ID` from it and expect the
-   `tool_idempotency_disabled` startup warning.
+
+   If multiple dedicated Agents use the same adapter template, omit both
+   `VELA_TENANT_ID` and `VELA_AGENT_ID`. On the existing environment-only runtime,
+   expect `tool_idempotency_disabled` at startup and no scoped tool keys.
+   Once the control plane sends identity and the runtime advertises
+   `features.submissionIdentity: true`, each new submission with identity uses
+   its own tenant and Agent even on a shared template. Older runtimes and
+   submissions without stored identity continue to use the environment pair
+   when available, or run tools without a key. See
+   [v2 §7.5](../../../docs/runtime-protocol-v2.md#75-submission-identity).
 
    ActorTemplate v1.1.0 `EnvVar` supports only literal `value` (there is no
    `secretKeyRef`). Keep `AGENTGATEWAY_API_KEY` in a mode-600 file or

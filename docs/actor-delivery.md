@@ -106,7 +106,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 
 | 候选 | 取舍 | 结论 |
 | --- | --- | --- |
-| A. submission 增加可选 `tenantId`、`agentId` | 控制面天然知道身份，shared/dedicated 统一，随 submission 恢复。需要 additive 协议批准 | **推荐** |
+| A. submission 增加可选 `tenantId`、`agentId` | 控制面天然知道身份，shared/dedicated 统一，随 submission 恢复 | **采用**（Q6，[v2 §7.5](runtime-protocol-v2.md#75-submission-identity)） |
 | B. 身份写进 ActorTemplate env 或镜像 | dedicated 多 Agent 共用 adapter 模板时静态值必错，换 binding 要重建模板 | 不采用 |
 
 字段与信任边界如下。
@@ -126,9 +126,9 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - 不新增 `GET /submissions/:id` 身份回显。控制面持有权威值，保持 wire 最小。
 - **升级路径**。P10 之前已持久化的 submission 没有身份字段。它们的恢复继续使用旧
   `VELA_TENANT_ID`/`VELA_AGENT_ID` 或 none 行为，绝不借用后续请求的身份。#184 之后工具键的来源改为
-  每个 submission 持久化的身份，见 `docs/runtime-recovery-semantics.md:137-164` 与
+  每个 submission 持久化的身份，见 [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency) 与
   [#194](https://github.com/ai-hermes/vela/issues/194)。
-- 请求身份与环境变量同时存在且不同时，推荐请求优先并告警一次。P10 后可弃用 env，见 Q6。
+- 完整请求身份与完整环境变量身份不同时，runtime 使用请求身份并告警一次。P10 后保留 env/none 兼容回退，见 Q6。
 - 新增实测 capability `features.submissionIdentity`。使用工具幂等键的 dedicated Agent 缺少
   该能力时，告警并沿用原有 env/none 行为，见 Q7。
 - `manifest.json` 是 per revision 内容，contentKey 不含 `agentId`，同一租户两个 Agent 配置相同时会
@@ -689,7 +689,7 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
 | Q3 | shared Actor 切换 | 待确认 | 是否批准仅对 opt-in shared 使用多 revision bundle，并复用 §3.4 的同步 suspend、版本门控、drain 与恢复规则？ |
 | Q4 | 派生模板 | 待确认 | 是否允许控制面在 profile/注册 opt-in 下克隆运维模板并派生新模板，未 opt-in 时保持 echo？派生模板按 base name/uid/version + `bundleDigest` 命名并由 reconciler 检测漂移。 |
 | Q5 | 内部 registry | 待确认 | 是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？ |
-| Q6 | #184 身份规则 | 待确认 | 是否确认只从 pinned binding 派生、请求优先并告警一次、仅一个字段时 400 且不与 env 拼接、P10 后弃用 env？ |
+| Q6 | #184 身份规则 | 已决定 | 只从 pinned binding 派生。新 admission 仅提供一个字段时返回 400，不与 env 拼接。完整请求身份优先，与完整环境变量身份不同时告警一次。P10 后保留 env/none 兼容回退，弃用时点另议。 |
 | Q7 | `submissionIdentity` 能力 | 已决定 | 新增实测 capability。对使用工具幂等键的 dedicated Agent，缺少该能力时告警并沿用 env/none，准入保持兼容。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
 | Q8 | malformed digest 状态码 | 待确认 | 建议 `verify` 对不匹配 `^sha256:[0-9a-f]{64}$` 的 digest 在任何文件访问前返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 是否继续容忍旧的任意非空字符串以保持兼容？ |
 | Q9 | cap 默认值与达限语义 | 待确认 | 是否批准每 revision ≤65 MiB、每 binding ≤8 revisions 且 ≤512 MiB，以及 binding 达限延期切换、Agent activation 仍可成功、新请求有界等待？是否允许运营覆盖上限？§6 会话链长期 pin 旧 digest 并触顶时的处理由 P0b 拍板。 |
@@ -698,5 +698,5 @@ active dedicated switch 的集成验收。超过行数时继续拆分，并保�
 | Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，reason 为 `config_revision_unavailable`，lastError 为 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
 | Q13 | echo 与无 active revision | 待确认 | 是否确认 `echo` 可以 pin 并回显 `config` 引用，但不构建 bundle、不派生模板、不因配置切换 fence？无 active revision 时所有 runtime 都不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle？ |
 | Q14 | #188 别名与剩余路由决策 | 待确认 | 是否确认只把模型别名放入 bundle，由 AgentGateway/控制面解析，不修改 v2 §7.3？请拍板租户路由表所有权、fallback 策略、别名白名单执行位置、实际 provider/model 的事件与用量观测，以及是否永久不需要 submission 级路由字段。 |
-| Q15 | 交付顺序与拆分 | 待确认 | 是否确认 #184 先（P0a → P9 → P10），再 #176（P0b → P1 → P2–P8），以 Q2 为 P1–P3 平台前置？P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
+| Q15 | 交付顺序与拆分 | 已决定 | 先交付 #184（P0a → P9 → P10），再交付 #176（P0b → P1–P8）。Q2 是 P1–P3 的平台前置。P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
 | Q16 | 紧急终止与 egress | 已决定 | 符合触发条件的紧急终止可抢占任意 aggregate lease，包括 config switch、egress 与 resume，并推进 epoch。P3c1 让 egress 使用带 fence 的 `config_switching`，以 `switch_kind` 区分。见 §3.4。 |

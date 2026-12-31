@@ -678,6 +678,26 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
   投递结果。§7.1 的 `usage[]` 继续只报告本 submission 用量。
   Runtime 只做本地检查、登记意图和消费控制面注回的数据。
 
+### 7.5 Submission identity
+
+#184 为 `POST /submissions` 增加可选的顶层字段 `tenantId` 和 `agentId`，用于工具幂等键的租户与 Agent 作用域。
+
+- **来源**。shared 和 dedicated 路径的 Dispatcher 都只从已加载的 pinned binding 派生这两个值，并在发送前
+  断言其与请求记录一致。请求沿用 runtime bearer 鉴权。租户请求体、prompt、query 和配置 manifest 均不提供这两个值。
+- **格式**。`tenantId` 是 UTF-8 编码不超过 128 字节的非空白字符串。`agentId` 是 UUID，控制面发送其规范小写
+  字符串。两个字段必须同时出现或同时省略。新 admission 仅提供其中一个字段时返回 `400`，不得从环境变量补齐。
+- **受理与恢复**。先按 `requestId` 去重，命中时直接返回原 submission，不校验、比较或覆盖身份。新 admission
+  将收到的两个字符串原样随 submission 持久化，恢复与重放使用首次持久化的身份。`/input`（含 `kind:"message"`）
+  不得携带或覆盖身份。`GET /submissions/:id` 不回显这两个字段。
+- **兼容回退**。完整的 submission 身份优先。两套身份均可用但不一致时，runtime 使用 submission 身份并告警一次。
+  两个字段均缺省的新请求和没有身份的旧记录沿用 `VELA_TENANT_ID` / `VELA_AGENT_ID` 回退。任一变量缺失或为空白时，
+  工具仍执行，但省略幂等键。恢复旧记录时不得借用后续请求的身份。工具键的构成见
+  [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency)。
+- **能力与升级**。`features.submissionIdentity` 为可选布尔值。runtime 只有在实现身份持久化、按持久化身份计算工具键，
+  并通过相应 TCK（含重启恢复与重放）后才声明 `true`。旧 runtime 按 §2 忽略新字段并继续使用 env/none，因此控制面
+  可先于 runtime 升级。使用工具幂等键的 dedicated Agent 缺少该能力（`false` 或缺省）时，控制面告警并保留兼容准入，
+  runtime 继续使用 env/none。
+
 ## 8. 能力矩阵 v2（建议取值与降级）
 
 | 能力 | pi-durable 建议 | OpenAI Agents 建议 | LangGraph（Python）实测 | 缺失时降级 |
@@ -692,6 +712,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 | `runUsage` | `"final"` | `"final"`（`RunResult` usage 聚合） | `"final"` | 不计量 / 不做配额 |
 | `artifacts` | `true`（D3a/D3b：`publish_artifact` + `GET` 本 submission 产出 + §7.2.3 content） | `true`（D3b：同一完整路径） | `true`（D3b：同一完整路径） | 不展示产物 |
 | `configRevision` | `"echo"`（物化校验随 `AgentConfigRevision` 升 `"verify"`） | `"echo"` | `"echo"` | 不记录配置版本 |
+| `submissionIdentity` | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | `false` / 缺省，待 P10d 验证 | env/none；使用工具幂等键的 dedicated Agent 告警，准入兼容（§7.5） |
 | `fullOutput`（可选） | 保持 `"path-only"`；若做下载另议 | 同 v1 | `"none"`（`toolCallFullOutput:"none"`） | 不提供下载 |
 
 - **诚实声明原则**：capabilities 的取值等于当前**实测**行为，不等于路线图。未实现/未验证的能力
@@ -720,6 +741,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 - `POST /prepare-sleep`：所有 in-flight run 均为 `interrupted` 时必须成功（§4.7）；有 `running` 仍 `409`。
 - `POST /submissions`：请求体增加可选 `config`（§7.3）；digest 不一致 `409`。
+- `POST /submissions`：请求体增加可选且成对的 `tenantId` / `agentId`（§7.5）；新 admission 仅提供其中一个时 `400`。
 - `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`state`（仅非终态，§4.1）、`usage`、
   `artifacts`、`config`。
 
@@ -735,6 +757,7 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 - `runUsage`：新增，`false` | `"final"` | `"live+final"`。
 - `artifacts`：新增，`false` | `true`（三个内置 adapter 在 D3a/D3b 后均声明 `true` 并实现 §7.2.1–7.2.3）。
 - `configRevision`：新增，`false` | `"echo"` | `"verify"`。
+- `submissionIdentity`：新增，`false` | `true`（§7.5）。
 - `suspend`：key 不变，v2 下含义扩展——同时声明任一挂起类能力时必须支持挂起态休眠（§4.7）。
 - 其余既有 key（`toolCall*`、`thinking`、`images`、`usage`、`durableResume`）取值与语义不变。
 
