@@ -18,6 +18,7 @@ Q7、Q12、Q16 及异常恢复路径的决定见[第四轮 review](https://githu
 R5-1 至 R5-8 见[第五轮复核](https://github.com/ai-hermes/vela/pull/195#issuecomment-8227510563)。R5-1 以维护者后续更正为准。
 R6-1 采用方案 A。见[第六轮复核与维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8228132517)。
 R7-1 至 R7-7 见[第七轮复核](https://github.com/ai-hermes/vela/pull/195#issuecomment-8228431012)。
+Q3、Q4、Q5、Q10、Q11、Q13 及 Q14 的别名方向见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。
 
 ## 0. 结论摘要
 
@@ -166,7 +167,7 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   维持 digest。解析后的凭据只存在于控制面。egress 规则继续由集群 profile / EgressPolicy 管理。
 - **skills 许可**。只重新分发许可允许的 skill。不允许再分发时激活失败，不把内容打进 bundle。
 - **skills registry 凭据**。内部 registry 由平台运维，repository/path 按租户隔离。写凭据只给控制面，
-  拉取凭据只给 Substrate worker。节点缓存隔离和 worker 可达性列在 Q5。
+  拉取凭据只给 Substrate worker。节点缓存按租户隔离，worker 必须能访问 registry。见 Q5。
 - **体积上限（Q9）**。除现有 config 与 skill 上限外，每 revision 解包后 ≤65 MiB（64 MiB skills
   加 1 MiB config/manifest/元数据），每 binding 最多 8 个 revision，且 composite 解包总量
   ≤512 MiB，含已挂载的平台价格层。达限语义见 §3.5。
@@ -199,10 +200,10 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 
 激活与派发规则如下。
 
-- **同步构建 revision layer，异步切换 binding**。Activation 在事务外同步构建并推送目标 revision
-  layer，设置超时预算。layer ready 后才把 revision 置为 active。失败时保留原 active。无效
-  skill/凭据/许可复用 `400 {"error":"invalid skill artifact"}` 或现有凭据错误。registry 网络或超时
-  返回 `503 {"error":"config bundle materialization failed"}`，可重试，见 Q11。
+- **同步构建 revision layer，异步切换 binding（Q11）**。需要物化的 activation 在事务外同步构建并
+  推送目标 revision layer，超时可配置，默认沿用现有 5 分钟预算。layer ready 后才把 revision 置为
+  active。失败时保留原 active。无效 skill/凭据/许可复用 `400 {"error":"invalid skill artifact"}`
+  或现有凭据错误。registry 网络故障或超时返回 `503 {"error":"config bundle materialization failed"}`，可重试。
 - **admission pin（R5-5）**。租户 API 的新 admission 与 active revision 切换串行化，在同一逻辑步骤
   固定当时 active revision 的 `(revisionId,digest)`。激活前已返回 202 的请求保持旧 digest，激活后
   新 admission 固定新 digest。§6 会话链沿用下文的继承规则。若 Agent 没有 active revision，则不 pin、
@@ -539,10 +540,10 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   §6 会话链长期 pin 旧 digest 并触顶时沿用同一策略。必须保留所有未确认终态的引用，旧工作
   正常终态或经现有 cancel 流程结算后再重试切换。首版不开放运营覆盖。Revision 个数只计
   `revisions/`。
-- **deadline 与 retention**。`budget_deadline_at` 不能直接触发 digest 回收。请求或 runtime 创建的
+- **deadline 与 retention（Q10）**。`budget_deadline_at` 不能直接触发 digest 回收。请求或 runtime 创建的
   submission 仍为非终态时，其 digest 必须保留。当前自动到期取消只覆盖
   `origin='subagent'`（`control-plane/queries/subagents.sql:103-126`），其他请求需要显式 cancel 或
-  正常终态。即使 deadline 已过，只要请求仍非终态，就不能 drop 其 digest。
+  正常终态。其他 origin 增加到期取消不在 #176 范围，单独追踪。
 - **lazy shrink 与 GC（R4-7）**。复用 §3.3 的保留集合，包含 `createdSubmissionId` 对应的非终态
   submission。未确认终态时保留引用，包括仍待核对的 input receipt。Reconciler 只在一次已经必要的
   switch 或 idle suspend 时收缩 mounted 集合。GC 还要验证无 composite manifest 或派生模板引用。
@@ -608,9 +609,8 @@ admission 等待和到期恢复语义运行。以下路径以 `origin/main` 为�
   的指标。物化从请求创建起最多等待 10 分钟，超时且确认未受理时结算为
   `failed` / `actor_failed` / `budget_unsupported`。实现与验收归 D5 卡 9–12。
   [D5 维护者决定](https://github.com/ai-hermes/vela/issues/186#issuecomment-8242741313)
-- #188 的租户白名单与路由表留在控制面/AgentGateway。控制面在 admission 检查别名是否被租户允许。
-  runtime 只读取中性别名，具体 provider/model 不经 submission 或 config wire 传输。这样不触发 v2
-  §7.3 冲突，也避免高频路由变化导致 bundle 冷启动。剩余路由所有权、fallback 和观测决策见 Q14。
+- Q14 已批准别名方向。runtime 只从 bundle 读取别名，AgentGateway 或控制面解析具体 provider/model。
+  路由表更新独立于 revision 物化。白名单执行位置等五项子决策见[模型路由提案](model-routing.md)。
 
 ### 3.8 (8) ≤500 行 PR 拆分与对应 TCK
 
@@ -706,11 +706,12 @@ P0b 按 [§5 决策表](#5-决策表)引用 Q1（H2）、Q2（平台门槛）、
 - **Additive 规格**。#184 由 P0a 交付。#176 由 P0b 交付，见
   [v2 §7.3 增补](runtime-protocol-v2.md#731-actor-配置挂载176)、
   [custom runtime 契约](custom-runtimes.md#actor-side-configuration-revisions)及部署契约。
-- **#188 的冲突按别名方案收敛**。具体 provider/model 随 submission 下发与 v2 §7.3 冲突，推荐保留
-  别名并在 AgentGateway/控制面解析，剩余决策等待 Q14。
-- **shared Actor 当前无状态机/lease**。必须 opt-in 并新增 fence/lease。未 opt-in 时保持 echo。
-- **内部 registry 依赖**。配置 layer 构建、推送、worker 拉取、租户仓库隔离、节点缓存隔离和 skill
-  许可需要基础设施与运营拍板。
+- **#188 已批准别名方向（Q14）**。具体 provider/model 随 submission 下发与 v2 §7.3 冲突。
+  bundle 只保存模型别名，由 AgentGateway 或控制面解析。剩余决策见[模型路由提案](model-routing.md)。
+- **shared Actor 切换与派生模板已决定（Q3、Q4）**。当前 shared Actor 无切换状态机或 lease。
+  opt-in 后新增 binding 级 fence/lease，并遵循 §3.4 的版本门控与恢复规则。未 opt-in 时保持 `echo`。
+- **内部 registry 方案已决定（Q5、Q11）**。物化依赖平台内部 registry 支持控制面构建并推送 layer、
+  worker 可达并拉取，以及租户仓库和节点缓存隔离。skill 须允许再分发。
 - **TCK 边界**。黑盒 TCK 只验证 runtime wire 行为，不能验证 Substrate 模板、lease、竞态 fence 或
   冷启动。这些由控制面集成测试与实验室测试覆盖。
 - **本次未运行模块测试**。本 PR 仅改 Markdown，不触碰 Go、TypeScript 或 Python 代码。
@@ -721,17 +722,17 @@ P0b 按 [§5 决策表](#5-决策表)引用 Q1（H2）、Q2（平台门槛）、
 | --- | --- | --- | --- |
 | Q1 | 多 revision `verify` | 已决定 | 维护者批准将已挂载 revision 的精确字节哈希校验作为冻结 v2 §7.3 的解释。控制面负责按准入时的 active revision pin。见[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。 |
 | Q2 | Substrate 平台路线 | 已决定 | 走上游 image volume 引用替换路线。P1–P3 可基于 fork `v1.2.0-imgvol.1` 开工。版本门控、同步 snapshot 与所有 resume 的回滚恢复见 §3.4。见[维护者决定](https://github.com/ai-hermes/vela/pull/195#issuecomment-8225842766)。 |
-| Q3 | shared Actor 切换 | 待确认 | 是否批准仅对 opt-in shared 使用多 revision bundle，并复用 §3.4 的同步 suspend、版本门控、drain 与恢复规则？ |
-| Q4 | 派生模板 | 待确认 | 是否允许控制面在 profile/注册 opt-in 下克隆运维模板并派生新模板，未 opt-in 时保持 echo？派生模板按 base name/uid/version + `bundleDigest` 命名并由 reconciler 检测漂移。 |
-| Q5 | 内部 registry | 待确认 | 是否采用平台拥有的 in-cluster registry、按租户 repository path、控制面写凭据/worker 拉取凭据分离，并让不允许再分发的 skill 在激活时直接失败？ |
+| Q3 | shared Actor 切换 | 已决定 | 仅对 opt-in shared Actor 使用多 revision bundle，沿用 §3.4 的同步 suspend、版本门控、drain 与恢复规则。未 opt-in 时保持 `echo`。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
+| Q4 | 派生模板 | 已决定 | 在 profile/注册 opt-in 下，控制面可克隆运维模板并创建派生模板。模板名由 base name/uid/version 和 `bundleDigest` 派生，reconciler 检测 base 漂移。未 opt-in 时保持 `echo`。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
+| Q5 | 内部 registry | 已决定 | 采用平台拥有的 in-cluster registry，repository path 按租户隔离。控制面持有推送凭据，Substrate worker 持有拉取凭据。不允许再分发的 skill 在激活时失败。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q6 | #184 身份规则 | 已决定 | 只从 pinned binding 派生。新 admission 仅提供一个字段时返回 400，不与 env 拼接。完整请求身份优先，与完整环境变量身份不同时告警一次。P10 后保留 env/none 兼容回退，弃用时点另议。 |
 | Q7 | `submissionIdentity` 能力 | 已决定 | 控制面无法判断是否使用工具幂等键，因此所有缺能力的 dedicated Actor 都告警，每个 Actor client 实例最多一次。准入保持兼容并沿用 env/none。P10d 在身份持久化、重启恢复和 TCK 验证后才声明支持。 |
 | Q8 | malformed digest 状态码 | 已决定 | `verify` 在配置文件访问前校验 `^sha256:[0-9a-f]{64}$`，格式错误返回 `400 {"error":"invalid config"}`。格式合法但目录缺失、不可读、文件损坏或哈希不一致返回 `409 {"error":"config mismatch"}`。`echo` 继续接受任意非空 digest 字符串。 |
 | Q9 | cap 上限与达限语义 | 已决定 | 每 revision 解包 ≤65 MiB，每 binding ≤8 个 revision 且 composite 解包 ≤512 MiB，含已挂载的平台价格层。binding 达限时保留旧 mounted 集合并延期切换，Agent activation 仍可成功，新 digest 请求按 Q12 有界等待，到期且确认未受理时以 `config_revision_unavailable` 结算。§6 会话链长期 pin 旧 digest 并触顶时同样处理，保留未确认终态的引用。首版不开放运营覆盖。 |
-| Q10 | deadline 与 retention | 待确认 | 是否确认所有非终态请求都保留其 digest，`budget_deadline_at` 只有在对应 origin 已实现到期取消并进入终态后才能释放？是否为其他 origin 增加到期取消？ |
-| Q11 | 同步 activation 与失败码 | 待确认 | 是否确认 activation 同步构建并推送 revision layer、设可配置超时（建议沿用现有 5 分钟预算）、layer ready 后才 active？无效/许可失败用 4xx，registry 网络/超时用 `503 {"error":"config bundle materialization failed"}`？每个 binding 的实际 switch 由 reconciler 异步收敛。 |
+| Q10 | deadline 与 retention | 已决定 | 所有非终态请求均保留其 digest。通过 `budget_deadline_at` 到期取消的请求，须等对应 origin 实现到期取消且请求进入终态才可释放其引用。其他 origin 增加到期取消不在 #176 范围，单独追踪。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
+| Q11 | 同步 activation 与失败码 | 已决定 | 需要物化的 activation 同步构建并推送 revision layer，超时可配置，默认沿用现有 5 分钟预算。layer ready 后才置为 active。无效配置或许可失败返回 4xx，registry 网络故障或超时返回 `503 {"error":"config bundle materialization failed"}`。各 binding 的切换由 reconciler 异步收敛。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q12 | 有界 queued 与错误原因 | 已决定 | 配置等待总上限为自请求创建起算的 10 分钟，计入 §3.4 的递增 drain 和退避。到期且确认未受理时按 §3.5 映射为 `failed` / `actor_failed`，reason 为 `config_revision_unavailable`，lastError 为 `config revision unavailable`。投递结果不明的请求先收敛 admission 结果。 |
-| Q13 | echo 与无 active revision | 待确认 | 是否确认 `echo` 可以 pin 并回显 `config` 引用，但不构建 bundle、不派生模板、不因配置切换 fence？无 active revision 时所有 runtime 都不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle？ |
-| Q14 | #188 别名与剩余路由决策 | 待确认 | 是否确认只把模型别名放入 bundle，由 AgentGateway/控制面解析，不修改 v2 §7.3？请拍板租户路由表所有权、fallback 策略、别名白名单执行位置、实际 provider/model 的事件与用量观测，以及是否永久不需要 submission 级路由字段。 |
+| Q13 | echo 与无 active revision | 已决定 | `echo` 可 pin 并回显 `config` 引用，不构建 bundle、不派生模板、不因配置切换 fence。无 active revision 时，所有 runtime 均沿用无配置引用行为，控制面不 pin、不发送 `config`、不因配置切换 fence、不构建空 bundle。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
+| Q14 | #188 别名与剩余路由决策 | 部分决定 | bundle 的路由信息只包含模型别名，由 AgentGateway 或控制面解析为具体 provider/model，沿用 v2 §7.3。剩余五项子决策见[模型路由提案](model-routing.md)。见[维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083)。 |
 | Q15 | 交付顺序与拆分 | 已决定 | 先交付 #184（P0a → P9 → P10），再交付 #176（P0b → P1–P8）。Q2 是 P1–P3 的平台前置。P0a/P0b 独立，每个实现 PR ≤500 行，P3c1/P3c2 保持同一 active dedicated switch 验收。 |
 | Q16 | 紧急终止与 egress | 已决定 | 符合触发条件的紧急终止可抢占任意 aggregate lease，包括 config switch、egress 与 resume，并推进 epoch。P3c1 让 egress 使用带 fence 的 `config_switching`，以 `switch_kind` 区分。见 §3.4。 |
