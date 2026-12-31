@@ -99,6 +99,7 @@ type Config struct {
 	// Console browser sessions.
 	SessionTTL          time.Duration
 	SessionCookieSecure string
+	AuditEventsEnabled  bool
 	// MetricsEnabled toggles GET /metrics on the HTTP API.
 	MetricsEnabled bool
 	// MetricsListenAddr, when non-empty, exposes /metrics on a dedicated
@@ -211,6 +212,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.MetricsEnabled, err = boolEnv("CONTROL_METRICS_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AuditEventsEnabled, err = boolEnv("CONTROL_AUDIT_EVENTS_ENABLED", false)
 	if err != nil {
 		return Config{}, err
 	}
