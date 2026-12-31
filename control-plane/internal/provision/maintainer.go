@@ -549,7 +549,8 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 
 	opCtx, cancel := context.WithTimeout(ctx, m.operationTimeout())
 	defer cancel()
-	check := func() error { return m.Store.CheckEgressSwitch(opCtx, lease) }
+	check := func(ctx context.Context) error { return m.Store.CheckEgressSwitch(ctx, lease) }
+	opCtx = actor.WithLeaseCheck(opCtx, check)
 	finish := func(state string, updateErr error) (bool, error) {
 		var hash *string
 		if updateErr == nil {
@@ -562,7 +563,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 	suspendedOnly := phase == "egress_suspended"
 	alreadySuspended := false
 	if phase == "prepared" {
-		if err := check(); err != nil {
+		if err := check(opCtx); err != nil {
 			return false, err
 		}
 		current, err := ateClient.GetActor(opCtx, binding.Atespace, binding.ActorName)
@@ -582,7 +583,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 			}
 			return false, fmt.Errorf("prepare Actor for egress switch: %w", err)
 		}
-		if err := check(); err != nil {
+		if err := check(opCtx); err != nil {
 			return false, err
 		}
 		suspended, err := ateClient.SuspendActor(opCtx, binding.Atespace, binding.ActorName)
@@ -593,14 +594,14 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 			return false, errors.New("egress suspend returned unexpected Actor identity or state")
 		}
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, err
 	}
 	updateErr := ateClient.UpdateActorEgressPolicy(opCtx, binding.Atespace, binding.ActorName, profile.EgressRules)
 	if suspendedOnly {
 		return finish("suspended", updateErr)
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, errors.Join(updateErr, err)
 	}
 	resumed, _, err := ateClient.ResumeActor(opCtx, binding.Atespace, binding.ActorName)
@@ -614,7 +615,7 @@ func (m *Maintainer) reconcileEgressRecord(ctx context.Context, record domain.Ag
 	if err != nil {
 		return false, err
 	}
-	if err := check(); err != nil {
+	if err := check(opCtx); err != nil {
 		return false, err
 	}
 	probed, err := m.Provisioner.Prober.Probe(opCtx, registrationFor(binding, adapter))

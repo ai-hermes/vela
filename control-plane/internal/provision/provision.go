@@ -716,9 +716,10 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 	markFailed := func(err error) {
 		p.markResumeFailed(tenantID, agentID, aggregateID, owner, bindingID, epoch, err)
 	}
-	checkLease := func() error {
+	checkLease := func(ctx context.Context) error {
 		return p.Store.CheckAggregateResumeLease(ctx, tenantID, agentID, aggregateID, owner, bindingID, epoch)
 	}
+	ctx = actor.WithLeaseCheck(ctx, checkLease)
 	binding, err := p.Store.GetBinding(ctx, bindingID)
 	if err != nil {
 		wrapped := fmt.Errorf("load suspended aggregate binding: %w", err)
@@ -731,7 +732,7 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
 	logger.Info("resuming dedicated actor")
-	if err := checkLease(); err != nil {
+	if err := checkLease(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("%w: revalidate lease before resume: %w", ErrProvisionFailed, err)
 	}
 	resumed, _, err := ateClient.ResumeActor(ctx, binding.Atespace, binding.ActorName)
@@ -746,7 +747,7 @@ func (p *Provisioner) resumeClaimed(ctx context.Context, ateClient AteAPI, profi
 		markFailed(wrapped)
 		return uuid.Nil, fmt.Errorf("%w: %w", ErrProvisionFailed, wrapped)
 	}
-	if err := checkLease(); err != nil {
+	if err := checkLease(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("%w: revalidate lease before probe: %w", ErrProvisionFailed, err)
 	}
 	probed, err := p.Prober.Probe(ctx, registrationFor(binding, harnessAdapter))
@@ -1307,7 +1308,7 @@ func (p *Provisioner) captureSuspendSnapshots(ctx context.Context, snapshots sus
 		if request.ActorSubmissionID == nil {
 			continue
 		}
-		captured, err := toolsnapshot.Capture(ctx, guardedSuspendSnapshot{client, check}, *request.ActorSubmissionID,
+		captured, err := toolsnapshot.Capture(ctx, client, *request.ActorSubmissionID,
 			p.toolSnapshotMaxRecords(), p.toolSnapshotMaxBytes())
 		if errors.Is(err, domain.ErrAggregateStateChanged) {
 			return
@@ -1335,18 +1336,6 @@ func (p *Provisioner) captureSuspendSnapshots(ctx context.Context, snapshots sus
 		}
 		metrics.IncToolSnapshot(domain.ToolSnapshotSuspend, result)
 	}
-}
-
-type guardedSuspendSnapshot struct {
-	suspendSnapshotSource
-	check func(context.Context) error
-}
-
-func (s guardedSuspendSnapshot) ToolCalls(ctx context.Context, submissionID int64, limit int, cursor string) (actor.ToolCallPage, error) {
-	if err := s.check(ctx); err != nil {
-		return actor.ToolCallPage{}, err
-	}
-	return s.suspendSnapshotSource.ToolCalls(ctx, submissionID, limit, cursor)
 }
 
 func (p *Provisioner) markAllSuspendSnapshotsStale(ctx context.Context, snapshots suspendSnapshotStore, bindingID uuid.UUID) {
