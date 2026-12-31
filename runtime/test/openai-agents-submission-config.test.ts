@@ -25,6 +25,7 @@ async function startServer(t: TestContext, mode?: "echo" | "verify") {
       apiKey: "k",
       model: "m",
       api: "chat_completions",
+      instructions: "deployment instructions",
       workspaceRoot: join(root, "workspace"),
       stateRoot: join(root, "state"),
       env: { VELA_OPENAI_CONFIG_REVISION: mode, VELA_CONFIG_DIR: configDir },
@@ -57,6 +58,38 @@ test("default echo accepts an opaque digest, and dedup precedes config validatio
   const accepted = await api("/submissions", 202, { ...request, config });
   assert.deepEqual(await api("/submissions", 202, { ...request, config: null }), accepted);
   assert.deepEqual((await api(`/submissions/${accepted.submissionId}`, 200)).config, config);
+});
+
+test("OpenAI Agents applies the revision text vectors to system instructions only", async (t) => {
+  const { api, configDir, mock } = await startServer(t, "verify");
+  const vectors = [
+    [{ instructions: "rules", prompt: "context", modelParams: { model: "fast", temperature: 1.7 } },
+      "\n\nrules\n\ncontext"],
+    [{ instructions: "rules" }, "\n\nrules"],
+    [{ instructions: "", prompt: "context" }, "\n\ncontext"],
+    [{ prompt: "" }, ""],
+    [{}, ""],
+    [{ instructions: " " }, "\n\n "],
+  ] as const;
+  for (const [index, [revision, suffix]] of vectors.entries()) {
+    const bytes = JSON.stringify(revision);
+    const hex = createHash("sha256").update(bytes).digest("hex");
+    const dir = join(configDir, "revisions", `sha256-${hex}`);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(join(dir, "config.json"), bytes);
+    await api("/submissions", 202, {
+      requestId: `vector-${index}`, aggregateId: `vector-${index}`, prompt: "user task",
+      config: { revisionId: "vector", digest: `sha256:${hex}` },
+    });
+    await mock.waitForCalls(index + 1);
+    const { body } = mock.calls[index]!;
+    assert.equal(body.model, "m");
+    assert.notEqual(body.temperature, 1.7);
+    assert.deepEqual(body.messages, [
+      { role: "system", content: `deployment instructions${suffix}` },
+      { role: "user", content: [{ type: "text", text: "user task" }] },
+    ]);
+  }
 });
 
 test("verify hashes exact bytes, validates before opening the mount, and only reads on fresh admission", async (t) => {
@@ -126,6 +159,7 @@ test("verify hashes exact bytes, validates before opening the mount, and only re
     const record = await api(`/submissions/${id}`, 200);
     assert.deepEqual(record.config, expected);
     assert.equal(Object.hasOwn(record, "configBytesBase64"), false);
+    assert.equal(Object.hasOwn(record, "configApplicationVersion"), false);
   }
   assert.equal(mock.calls.length, 4);
 });

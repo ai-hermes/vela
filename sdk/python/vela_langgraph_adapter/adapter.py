@@ -62,7 +62,7 @@ from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import MAX_AUTOMATIC_RERUNS, RunCancelled, RunShutdown, build_agent_graph, saved_tool_plan
 from .artifacts import ArtifactPublisher
-from .submission_config import load_config_snapshot
+from .submission_config import CONFIG_APPLICATION_VERSION, config_system_texts, load_config_snapshot
 from .tool_context import has_tool_runtime_identity, make_tool_context
 from .tools import (
     PUBLISH_ARTIFACT_TOOL_NAME,
@@ -518,6 +518,7 @@ class LangGraphAdapter(HarnessAdapter):
             }
             if config_bytes is not None:
                 record["configBytesBase64"] = base64.b64encode(config_bytes).decode("ascii")
+                record["configApplicationVersion"] = CONFIG_APPLICATION_VERSION
             if snapshot is not None:
                 pricing, data = snapshot
                 record["pricingSnapshot"] = {
@@ -1411,13 +1412,14 @@ class LangGraphAdapter(HarnessAdapter):
                     raise RuntimeError("adapter is not open")
                 identity = self._tool_identity_locked(run)
                 config_snapshot = record.get("configBytesBase64")
-            config_bytes = (
-                base64.b64decode(config_snapshot, validate=True)
+                config_version = record.get("configApplicationVersion")
+            system_texts = (
+                config_system_texts(base64.b64decode(config_snapshot, validate=True), config_version)
                 if config_snapshot is not None
-                else None
+                else []
             )
             graph = build_agent_graph(
-                self._config, saver, self, run, tool_identity=identity, config_bytes=config_bytes,
+                self._config, saver, self, run, tool_identity=identity, system_texts=system_texts,
             )
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:

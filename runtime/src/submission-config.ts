@@ -5,8 +5,9 @@ import { join } from "node:path";
 
 const MAX_CONFIG_BYTES = 128 * 1024;
 export const CONFIG_DIGEST = /^sha256:[0-9a-f]{64}$/;
+export const CONFIG_APPLICATION_VERSION = 1;
 
-function validateConfigBytes(bytes: Buffer): void {
+function decodeConfig(bytes: Buffer): { prompt?: string; instructions?: string } {
   const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("config must be an object");
@@ -16,6 +17,14 @@ function validateConfigBytes(bytes: Buffer): void {
       (instructions !== undefined && typeof instructions !== "string")) {
     throw new Error("invalid config text");
   }
+  return { prompt, instructions };
+}
+
+export function configSystemText(bytesBase64: string, version: number | undefined): string | undefined {
+  const { prompt, instructions } = decodeConfig(Buffer.from(bytesBase64, "base64"));
+  // Only Pi applied snapshot text before the version was recorded.
+  const fields = version === CONFIG_APPLICATION_VERSION ? [instructions, prompt] : [prompt, instructions];
+  return fields.filter(Boolean).join("\n\n") || undefined;
 }
 
 /** The caller has already validated the digest format. */
@@ -35,7 +44,7 @@ export async function loadConfigBytes(configDir: string, digest: string): Promis
     if (length > MAX_CONFIG_BYTES || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== digest) {
       throw new Error("config digest mismatch");
     }
-    validateConfigBytes(bytes);
+    decodeConfig(bytes);
     return bytes.toString("base64");
   } finally {
     await file.close();

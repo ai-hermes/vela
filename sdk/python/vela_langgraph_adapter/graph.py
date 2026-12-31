@@ -22,7 +22,6 @@ from langgraph.types import Command, interrupt
 from vela_runtime_sdk.protocol import json_dumps_compact, stable_stringify
 
 from .config import LangGraphConfig
-from .submission_config import config_system_texts
 from .tool_context import ToolContext, bind_tool_context
 from .tools import (
     build_tool_definitions,
@@ -286,9 +285,8 @@ def build_agent_graph(
     run: Any,
     *,
     tool_identity: tuple[str | None, str | None],
-    config_bytes: bytes | None,
+    system_texts: list[str],
 ):
-    system_texts = config_system_texts(config_bytes) if config_bytes is not None else []
     system_messages = [SystemMessage(content=text) for text in system_texts]
     llm = ChatOpenAI(
         model=config.llm_model,

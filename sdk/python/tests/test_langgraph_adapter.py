@@ -762,6 +762,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             status, record = request("GET", f"/submissions/{index}")
             self.assertEqual((status, record["config"]), (200, config))
             self.assertNotIn("configBytesBase64", record)
+            self.assertNotIn("configApplicationVersion", record)
 
         path.unlink()
         with patch(_OPEN_CONFIG, create=True, side_effect=PermissionError) as read:
@@ -863,6 +864,7 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             verify.assert_called_once()
         stored = store.get("submissions", str(admission.submissionId))
         self.assertEqual(base64.b64decode(stored["configBytesBase64"]), text_config)
+        self.assertEqual(stored["configApplicationVersion"], 1)
 
         adapter.prepare_sleep()
         adapter.close()
@@ -882,12 +884,53 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         self.assertEqual(done.answer, "resumed")
         self.assertEqual(done.config, config.to_dict())
         expected = [
-            {"role": "system", "content": "Keep the rules"},
-            {"role": "system", "content": "Fixed context"},
+            {"role": "system", "content": "Keep the rules\n\nFixed context"},
             {"role": "user", "content": "user message"},
         ]
         self.assertEqual(self.mock.calls[1]["body"]["messages"], expected)
-        self.assertEqual(self.mock.calls[2]["body"]["messages"][:3], expected)
+        self.assertEqual(self.mock.calls[2]["body"]["messages"][:len(expected)], expected)
+
+    def test_config_default_and_unversioned_snapshot_messages(self) -> None:
+        store = FileStateStore(self.state_dir)
+        adapter = self.make_adapter(store=store, pending=True, approvals="bash", config_mode="verify")
+        self.addCleanup(adapter.close)
+        vectors = (
+            (b"{}", []),
+            (b'{"instructions":"","prompt":""}', []),
+            (b'{"instructions":"  "}', [{"role": "system", "content": "  "}]),
+        )
+        self.mock.set_script([
+            *[{"text": "done"} for _ in vectors],
+            {"toolCalls": [{"id": "call_legacy_config", "name": "bash", "arguments": {"command": "echo fixed"}}]},
+            {"text": "resumed"},
+        ])
+        user = {"role": "user", "content": "user message"}
+        for index, (data, system_messages) in enumerate(vectors):
+            config, _ = self.mount_revision(data)
+            admitted = adapter.submit(SubmitRequest(f"vector-{index}", user["content"], config=config))
+            self.assertEqual(wait_terminal(adapter, admitted.submissionId).status, "done")
+            self.assertEqual(self.mock.calls[index]["body"]["messages"], [*system_messages, user])
+
+        config, path = self.mount_revision(b'{"instructions":"rules","prompt":"context"}')
+        admitted = adapter.submit(SubmitRequest("legacy", user["content"], config=config))
+        pending = wait_pending(adapter, admitted.submissionId).pendingInputs[0]
+        adapter.close()
+        key = str(admitted.submissionId)
+        record = store.get("submissions", key)
+        del record["configApplicationVersion"]
+        store.put("submissions", key, record)
+        path.unlink()
+
+        reopened = self.make_adapter(pending=True, approvals="bash", config_mode="verify")
+        self.addCleanup(reopened.close)
+        self.assertEqual(wait_pending(reopened, admitted.submissionId).config, config.to_dict())
+        reopened.input(admitted.submissionId, InputRequest("approve-legacy", "approve", {}, pending["id"]))
+        self.assertEqual(wait_terminal(reopened, admitted.submissionId).answer, "resumed")
+        self.assertEqual(self.mock.calls[-1]["body"]["messages"][:3], [
+            {"role": "system", "content": "rules"},
+            {"role": "system", "content": "context"},
+            user,
+        ])
 
     def test_pricing_http_admission_and_restart(self) -> None:
         store = FileStateStore(self.state_dir)

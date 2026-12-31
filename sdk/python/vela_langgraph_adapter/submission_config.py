@@ -13,9 +13,10 @@ from vela_runtime_sdk.protocol import json_loads_strict
 
 _DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
 _MAX_CONFIG_BYTES = 128 * 1024
+CONFIG_APPLICATION_VERSION = 1
 
 
-def config_system_texts(data: bytes) -> list[str]:
+def config_system_texts(data: bytes, application_version: int | None = None) -> list[str]:
     config = json_loads_strict(data.decode("utf-8"))
     if not isinstance(config, dict):
         raise ValueError("config must be an object")
@@ -27,6 +28,8 @@ def config_system_texts(data: bytes) -> list[str]:
         value.encode("utf-8")
         if value:
             texts.append(value)
+    if texts and application_version == CONFIG_APPLICATION_VERSION:
+        return ["\n\n".join(texts)]
     return texts
 
 

@@ -75,8 +75,9 @@ import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
 import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
 import {
-  CONFIG_DIGEST, loadConfigBytes, runConfig, SubmissionConfigDoc, submissionConfigExtension,
+  runConfig, SubmissionConfigDoc, submissionConfigExtension,
 } from "./adapters/pi-durable/submission-config.js";
+import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
@@ -990,7 +991,7 @@ export class AgentRuntime {
         await tx.doc(SubmissionConfigDoc, String(id), {
           ...config,
           steer: false,
-          ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+          ...(bytesBase64 === undefined ? {} : { bytesBase64, applicationVersion: CONFIG_APPLICATION_VERSION }),
         });
         if (identity !== undefined) {
           await tx.doc(SubmissionIdentityDoc, String(id), {
@@ -1339,6 +1340,8 @@ export class AgentRuntime {
         const bytesBase64 = inherited?.bytesBase64 ?? (
           !steer && ref ? await this.configBytes(ref.digest) : undefined
         );
+        // A steer stays in the active run. A separate child is a fresh admission.
+        const applicationVersion = steer ? inherited?.applicationVersion : CONFIG_APPLICATION_VERSION;
         const admitted = await conversation.admit(tx, {
           type: "input",
           content: payload.text,
@@ -1351,6 +1354,7 @@ export class AgentRuntime {
           ...ref,
           steer,
           ...(bytesBase64 === undefined ? {} : { bytesBase64 }),
+          ...(bytesBase64 === undefined || applicationVersion === undefined ? {} : { applicationVersion }),
         });
         const doc = await tx.doc(PendingInputReceiptDoc, String(submissionId), null);
         // Computed own property so keys like "__proto__" stay ordinary receipt entries.

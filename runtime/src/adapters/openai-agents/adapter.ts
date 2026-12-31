@@ -79,6 +79,7 @@ import {
   paginateByStartedAt,
 } from "../../tool-audit.js";
 import { deriveToolContext, hasToolRuntimeIdentity, withStoredToolContext, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
+import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, configSystemText, loadConfigBytes } from "../../submission-config.js";
 import {
   applyTracingPolicy,
   ConfigError,
@@ -87,7 +88,6 @@ import {
   resolveHandoffDemo,
   type ResolvedConfig,
 } from "./config.js";
-import { CONFIG_DIGEST, loadConfigBytes } from "./submission-config.js";
 import { agentIdentitiesFor, agentTopologyFor } from "./handoff.js";
 import { createFileSession, FileSession } from "./session.js";
 import { FileSessionStore, FileWorkspaceStore, KeyedLock, isValidAggregateId } from "./store.js";
@@ -1134,7 +1134,12 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
   /** Build the fixed multi-agent graph for one run, wiring each agent's tool sink and handoffs. */
   function buildAgent(run: LiveRun, store: SessionStore, runtime: ToolRuntime = {}): Agent {
     const cfg = config!;
-    const topology = agentTopologyFor(cfg.instructions, cfg.handoffDemo);
+    const { configBytesBase64, configApplicationVersion } = run.submission;
+    const systemText = configApplicationVersion === CONFIG_APPLICATION_VERSION && configBytesBase64 !== undefined
+      ? configSystemText(configBytesBase64, configApplicationVersion)
+      : undefined;
+    const instructions = systemText === undefined ? cfg.instructions : `${cfg.instructions}\n\n${systemText}`;
+    const topology = agentTopologyFor(instructions, cfg.handoffDemo);
     const agents = new Map<string, Agent>();
     for (const spec of topology.agents) {
       const tools = buildToolsForAgent(run, store, spec.name, runtime);
@@ -1962,9 +1967,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     const store = conversationStore(submission.conversationId);
     await store.ensure();
     const session = createFileSession(store.sessionFile, submission.conversationId);
-    const agent = buildAgent(run, store);
     let result: StreamedRun | undefined;
     try {
+      const agent = buildAgent(run, store);
       const history = await session.getItems();
       const input = [...history, userMessageItem(submission.prompt)];
       result = await startStream(agent, input, run);
@@ -2089,9 +2094,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       overrides: tables.overrides,
       injections: tables.injections,
     };
-    const agent = buildAgent(run, store, runtime);
+    let agent: Agent;
     let restored: RunState<unknown, Agent>;
     try {
+      agent = buildAgent(run, store, runtime);
       restored = await RunState.fromString(agent, checkpoint.runState);
     } catch (error) {
       if (signal.aborted || state !== "ready") return;
@@ -2242,9 +2248,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     }
     const run = makeLiveRun(record);
     const runtime: ToolRuntime = { replay, history: existingRecords };
-    const agent = buildAgent(run, store, runtime);
+    let agent: Agent;
     let result: StreamedRun;
     try {
+      agent = buildAgent(run, store, runtime);
       const restored = await RunState.fromString(agent, serialized);
       restoreRunAgentState(run, restored.currentAgent?.name, existingRecords);
       const plan = await scanRecovery(store, record.submissionId, restored, existingRecords, [], false, now(), false,
@@ -2688,7 +2695,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           answer: null,
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
-          ...(configBytesBase64 === undefined ? {} : { configBytesBase64 }),
+          ...(configBytesBase64 === undefined ? {} : {
+            configBytesBase64, configApplicationVersion: CONFIG_APPLICATION_VERSION,
+          }),
           ...checked.identity,
           ...(pricingSnapshot === undefined ? {} : { pricingSnapshot }),
           model: config!.model,
@@ -2847,6 +2856,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
         tenantId: _tenantId,
         agentId: _agentId,
         configBytesBase64: _configBytesBase64,
+        configApplicationVersion: _configApplicationVersion,
         pricingSnapshot: _pricingSnapshot,
         ...publicRecord
       } = record;
