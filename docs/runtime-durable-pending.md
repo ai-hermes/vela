@@ -167,6 +167,11 @@ pending 列表**由 pi-durable 状态推导**：submission 所在 run 下 `statu
 之前）。判定顺序按 §2.4：先查收据，再查 sleeping task（无 → `404`），最后看 signal 结果——
 `duplicate`/`closed` 只在**没有匹配收据**时才映射为 `409`。task 结束后收据保留。
 
+`codemode` 父调用返回、脚本抛错或超时时，adapter 在 Pi 清理未完成的子调用前，以 `error`（`code:"expired"`）
+结算其仍在等待输入的后代。提前结束与超时使用不同的错误消息。同一 pending 的外部输入和过期结算以先提交
+的 signal 为准。过期 signal 与已结算标记原子写入，重启后用新 key 投递仍返回 `409`，已有 `/input` 收据
+仍可重放。同一 submission 中的独立等待继续处理。
+
 **一个 pending 只属于一个 submission**：parked task 的 checkpoint 记录发起它的 `submissionId`，
 followUp 合并进同一 run 的其它 submission **不**在自己的 `pendingInputs` 中暴露它，避免控制面以两个父
 请求各派生一次子调用。
