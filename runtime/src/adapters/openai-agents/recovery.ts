@@ -156,7 +156,7 @@ export async function scanRecovery(
       } else if (durable) {
         if (serializedArgumentBytes(args) <= pendingArgumentsLimit("tool_recovery")) {
           if (!saved) manual.push({
-            id, kind: "tool_recovery", callId: callIdentity, name, arguments: args,
+            id, kind: "tool_recovery", callId, name, arguments: args,
             createdAt: at, expiresAt: null, decision: null,
             summary: `${name} may not have started or may have partially run and requires manual resolution`,
           });

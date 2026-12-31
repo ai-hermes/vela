@@ -643,8 +643,9 @@ identity, key, and pending ID.
 
 When the original result slot exists, recovery can use it:
 
-- `requiresManualResolution` uses the single `tr_<callId>` pending when pending is enabled
-  and the marker is `0`. The pre-resume check enforces the marker before the SDK can dispatch
+- `requiresManualResolution` uses the single `tr_<callIdentity>` pending when pending is enabled
+  and the marker is `0`. Its wire `callId` retains the provider ID for tool history correlation.
+  The pre-resume check enforces the marker before the SDK can dispatch
   the tool. With the marker at `1` and no committed result, recovery injects a tool
   error with `code:"interrupted"` into the exact slot and resumes. `reject` and `expired`
   likewise inject their error results and continue the run under v2 §4.2.
