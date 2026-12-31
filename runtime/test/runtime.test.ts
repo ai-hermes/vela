@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,7 +30,8 @@ import { PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pendin
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
 import type { Harness } from "@earendil-works/pi-durable";
-import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { EMPTY_CONFIG } from "./fixtures/submission-config.js";
 
 // Hardcoded isolated Compose endpoint. Neither DATABASE_URL nor VELA_DATABASE_URL
 // can redirect this suite to an existing business database.
@@ -633,6 +635,91 @@ async function admissionRowCounts(harnessId: string) {
   const { rows } = await db.query(counts.join(" UNION ALL ") + " ORDER BY table_name", [harnessId]);
   return rows;
 }
+
+test("Pi verify rejects config before admission and keeps readiness healthy", { timeout: 30000 }, async () => {
+  const harnessId = "verify-config";
+  const configDir = join(workspaceRoot, "verify-config");
+  const actor = await launch(harnessId, "", {
+    VELA_PI_CONFIG_REVISION: "verify", VELA_CONFIG_DIR: configDir, VELA_RUN_BUDGET_PRICING: "1",
+  });
+  try {
+    const config = { revisionId: "rev-1", digest: EMPTY_CONFIG.digest };
+    const request = { requestId: "first", prompt: "hello", aggregateId: "verify", config };
+    const baseline = await admissionRowCounts(harnessId);
+    assert.deepEqual(await actor.api("/submissions", { ...request, runBudget: {},
+      config: { ...config, digest: "sha256:bad" },
+    }, 400), { error: "invalid config" });
+    assert.deepEqual(await actor.api("/submissions", request, 409), { error: "config mismatch" });
+    const file = join(configDir, "revisions", EMPTY_CONFIG.digest.replace(":", "-"), "config.json");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, EMPTY_CONFIG.bytes + "\n");
+    assert.deepEqual(await actor.api("/submissions", request, 409), { error: "config mismatch" });
+    const corrupt = "{";
+    const corruptDigest = `sha256:${createHash("sha256").update(corrupt).digest("hex")}`;
+    const corruptPath = join(configDir, "revisions", corruptDigest.replace(":", "-"), "config.json");
+    await mkdir(dirname(corruptPath), { recursive: true });
+    await writeFile(corruptPath, corrupt);
+    assert.deepEqual(await actor.api("/submissions", { ...request,
+      config: { ...config, digest: corruptDigest },
+    }, 409), { error: "config mismatch" });
+    assert.deepEqual(await admissionRowCounts(harnessId), baseline);
+    assert.equal((await actor.api("/readyz")).state, "ready");
+    assert.equal((await actor.api("/capabilities")).features.configRevision, "echo");
+
+    await writeFile(file, EMPTY_CONFIG.bytes);
+    const first = await actor.api("/submissions", request, 202);
+    const alias = { ...config, revisionId: "../audit-only" };
+    const second = await actor.api("/submissions", { ...request, requestId: "second", config: alias }, 202);
+    assert.deepEqual((await done(actor, first.submissionId)).config, config);
+    assert.deepEqual((await done(actor, second.submissionId)).config, alias);
+    await unlink(file);
+    await mkdir(file);
+    assert.deepEqual(await actor.api("/submissions", request, 202), first);
+    assert.deepEqual(await actor.api("/submissions", { ...request, config: null, runBudget: {} }, 202), first);
+    assert.deepEqual(await actor.api("/submissions", { ...request, requestId: "unreadable" }, 409),
+      { error: "config mismatch" });
+  } finally { await actor.stop(); }
+});
+
+test("Pi opens no config file for malformed digests or duplicate requests", async (t) => {
+  const configDir = join(workspaceRoot, "no-config-read");
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId: "no-config-read", configVerificationDir: configDir });
+  const open = fs.open;
+  const reads: unknown[] = [];
+  const spy = t.mock.method(fs, "open", (...args: Parameters<typeof open>) => {
+    if (String(args[0]).startsWith(configDir)) reads.push(args[0]);
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await runtime.open();
+    await assert.rejects(runtime.submit("invalid", "hello", "default", {
+      revisionId: "rev", digest: EMPTY_CONFIG.digest + "\n",
+    }), { message: "invalid config", status: 400 });
+    assert.deepEqual(reads, []);
+    await assert.rejects(runtime.submit("missing", "hello", "default", {
+      revisionId: "rev", digest: EMPTY_CONFIG.digest,
+    }), { message: "config mismatch", status: 409 });
+    assert.equal(reads.length, 1);
+
+    const path = join(configDir, "revisions", EMPTY_CONFIG.digest.replace(":", "-"), "config.json");
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, EMPTY_CONFIG.bytes);
+    const config = { revisionId: "rev", digest: EMPTY_CONFIG.digest };
+    const [first, replay] = await Promise.all([
+      runtime.submit("concurrent", "first", "default", config),
+      runtime.submit("concurrent", "ignored", "default", null),
+    ]);
+    assert.deepEqual(replay, first);
+    assert.deepEqual((await runtime.query(first.submissionId)).config, config);
+    assert.equal(reads.length, 2);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+    await runtime.close();
+  }
+});
 
 test("Pi pricing rejects invalid snapshots without writes or conversation allocation", { timeout: 30000 }, async () => {
   const harnessId = "pricing-rejected";

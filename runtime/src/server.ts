@@ -402,18 +402,24 @@ const server = createServer(async (req, res) => {
         }
         const aggregateId = input.aggregateId === undefined ? DEFAULT_AGGREGATE_ID : input.aggregateId;
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
-        const parsedConfig = validateConfigRef((input as Record<string, unknown>).config);
-        if (parsedConfig.error !== undefined) throw new HttpError(400, parsedConfig.error);
-        const { tenantId, agentId, runBudget } = input as Record<string, unknown>;
-        const submission = await readyAdapter().submit({
+        const { tenantId, agentId, runBudget, config } = input as Record<string, unknown>;
+        const request = {
           requestId: input.requestId,
           prompt: input.prompt,
           aggregateId,
-          ...(parsedConfig.config === undefined ? {} : { config: parsedConfig.config }),
           ...(tenantId === undefined ? {} : { tenantId }),
           ...(agentId === undefined ? {} : { agentId }),
           ...(runBudget === undefined ? {} : { runBudget }),
-        });
+        };
+        const adapter = readyAdapter();
+        let submission;
+        if (typeof adapter.submitWithRawConfig === "function") {
+          submission = await adapter.submitWithRawConfig(request, config);
+        } else {
+          const parsedConfig = validateConfigRef(config);
+          if (parsedConfig.error !== undefined) throw new HttpError(400, parsedConfig.error);
+          submission = await adapter.submit({ ...request, ...parsedConfig });
+        }
         result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;
       } else if (req.method === "POST" && /^\/submissions\/[1-9]\d*\/cancel$/.test(path)) {
