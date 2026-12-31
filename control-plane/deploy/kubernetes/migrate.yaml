@@ -30,7 +30,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: control-plane-secrets
-                  key: database-url
+                  key: migrate-database-url
             - name: CONTROL_ACTOR_TOKEN
               valueFrom:
                 secretKeyRef:

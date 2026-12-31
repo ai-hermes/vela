@@ -1,0 +1,241 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/ai-hermes/vela/control-plane/internal/store"
+	"github.com/ai-hermes/vela/control-plane/migrations"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestControlPlaneDatabaseRoles(t *testing.T) {
+	for _, priorVersion := range []int{0, 38, 39, 40} {
+		scenario := "fresh"
+		if priorVersion != 0 {
+			scenario = fmt.Sprintf("upgrade_from_%03d", priorVersion)
+		}
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			resetInfrastructure(t, ctx)
+
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec := func(conn *pgx.Conn, sql string, args ...any) {
+				t.Helper()
+				_, err := conn.Exec(ctx, sql, args...)
+				check(err)
+			}
+
+			admin, err := pgx.Connect(ctx, testDatabaseURL)
+			check(err)
+			defer admin.Close(context.Background())
+			migrationURL := testDatabaseLogin(t, ctx, admin, "vela_control_migrate")
+			runtimeURL := testDatabaseLogin(t, ctx, admin, "vela_control_app")
+			defer func() {
+				for _, query := range []string{
+					"DROP SCHEMA IF EXISTS vela CASCADE",
+					"DROP OWNED BY vela_control_app, vela_control_runtime, vela_control_migrate",
+					"DROP ROLE IF EXISTS vela_control_app, vela_control_runtime, vela_control_migrate",
+				} {
+					if _, err := admin.Exec(context.Background(), query); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			database := pgx.Identifier{admin.Config().Database}.Sanitize()
+			exec(admin, "GRANT CONNECT, CREATE ON DATABASE "+database+" TO vela_control_migrate")
+			exec(admin, "GRANT CONNECT ON DATABASE "+database+" TO vela_control_app")
+
+			migrationConn, err := pgx.Connect(ctx, migrationURL)
+			check(err)
+			defer migrationConn.Close(context.Background())
+			if priorVersion != 0 {
+				// Apply the existing migrations without a runtime group, as on an unsplit installation.
+				exec(migrationConn, `CREATE SCHEMA vela;
+					CREATE TABLE vela.schema_migrations (version integer PRIMARY KEY,
+						applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`)
+				for i, file := range migrations.FileNames[:priorVersion] {
+					sql, err := migrations.Files.ReadFile(file)
+					check(err)
+					exec(migrationConn, string(sql))
+					exec(migrationConn, "INSERT INTO vela.schema_migrations(version) VALUES ($1)", i+1)
+				}
+			}
+			exec(admin, `CREATE ROLE vela_control_runtime NOLOGIN;
+				GRANT vela_control_runtime TO vela_control_app WITH INHERIT TRUE, SET FALSE`)
+			migrationStore, err := store.Open(ctx, migrationURL)
+			check(err)
+			defer migrationStore.Close()
+			check(migrationStore.Migrate(ctx))
+			check(migrationStore.Migrate(ctx))
+			exec(migrationConn, "CREATE TABLE vela.runtime_privilege_probe (id bigint GENERATED ALWAYS AS IDENTITY)")
+
+			runtimeStore, err := store.Open(ctx, runtimeURL)
+			check(err)
+			defer runtimeStore.Close()
+			check(runtimeStore.CheckSchema(ctx))
+			if privileged, err := runtimeStore.AuditStorePrivilegedRuntime(ctx); err != nil || privileged {
+				t.Fatalf("startup audit privilege check: privileged=%t err=%v", privileged, err)
+			}
+
+			runtimeConn, err := pgx.Connect(ctx, runtimeURL)
+			check(err)
+			defer runtimeConn.Close(context.Background())
+			assertRuntimeDatabaseGrants(t, ctx, runtimeConn)
+			bootstrap := testBootstrap()[0]
+			exec(runtimeConn, "INSERT INTO vela.tenants (id) VALUES ($1)", bootstrap.TenantID)
+			agent, err := runtimeStore.RegisterAgent(ctx, bootstrap.TenantID, bootstrap.Registration, bootstrap.Binding)
+			check(err)
+			seed, err := runtimeStore.CurrentPricing(ctx)
+			check(err)
+			_, err = runtimeStore.CreateConfigRevision(ctx, bootstrap.TenantID, agent.Agent.ID, "token-only",
+				[]byte(`{"runBudget":{"maxTokens":100}}`), "role-test", false)
+			check(err)
+			activateBudgetTestRevision(t, ctx, runtimeConn, agent.Agent.ID, "token-only")
+			request, created, err := runtimeStore.CreateRequest(ctx, bootstrap.TenantID, agent.Agent.ID, "role-test", "default", "hello")
+			if err != nil || !created {
+				t.Fatalf("create request as runtime login: created=%t err=%v", created, err)
+			}
+			got, err := runtimeStore.GetRequest(ctx, bootstrap.TenantID, request.ID)
+			if err != nil || got.Status != "queued" {
+				t.Fatalf("read request as runtime login: status=%q err=%v", got.Status, err)
+			}
+			assertRequestPricingPin(t, ctx, runtimeStore, request.ID, seed)
+			_, err = runtimeStore.SetAgentEnabled(ctx, bootstrap.TenantID, agent.Agent.ID, false)
+			check(err)
+
+			const table = `{"providers":{"p":{"m":{"inputNanoUsdPerMillion":0,"outputNanoUsdPerMillion":1}}},"schemaVersion":1}`
+			published, err := runtimeStore.PublishPricing(ctx, []byte(table), seed.Version, "role-test")
+			check(err)
+			current, err := runtimeStore.CurrentPricing(ctx)
+			check(err)
+			if current.Version == seed.Version || current.Version != published.Version ||
+				current.Digest != published.Digest || string(current.Canonical) != table {
+				t.Fatalf("current pricing after publication = %+v, want %+v", current, published)
+			}
+
+			tx, err := runtimeConn.Begin(ctx)
+			check(err)
+			defer tx.Rollback(context.Background())
+			check(store.EnqueueAuditEvent(ctx, tx, "roles-test", store.AuditEvent{
+				TenantID: &bootstrap.TenantID, Event: "audit.test", Actor: "system", Result: "success",
+			}))
+			check(tx.Commit(ctx))
+			if n, err := runtimeStore.AppendPendingAuditEvents(ctx, 1); err != nil || n != 1 {
+				t.Fatalf("append using audit functions: appended=%d err=%v", n, err)
+			}
+			var migrationOwnedFunctions int
+			check(admin.QueryRow(ctx, `SELECT count(*) FROM pg_proc
+				WHERE oid IN ('vela.claim_audit_event()'::regprocedure,
+					'vela.finish_audit_event(text,timestamptz,bytea,bytea)'::regprocedure)
+				AND prosecdef AND proowner = 'vela_control_migrate'::regrole`).Scan(&migrationOwnedFunctions))
+			if migrationOwnedFunctions != 2 {
+				t.Fatalf("migration-owned SECURITY DEFINER audit functions = %d, want 2", migrationOwnedFunctions)
+			}
+
+			var probeID int64
+			check(runtimeConn.QueryRow(ctx, "INSERT INTO vela.runtime_privilege_probe DEFAULT VALUES RETURNING id").Scan(&probeID))
+			if probeID != 1 {
+				t.Fatalf("probe id = %d, want 1", probeID)
+			}
+			for _, query := range []string{
+				"SET ROLE vela_control_migrate",
+				"ALTER TABLE vela.runtime_privilege_probe ADD COLUMN unexpected text",
+				"CREATE TABLE vela.runtime_owned (id integer)",
+				"INSERT INTO vela.schema_migrations (version) VALUES (100)",
+				"SELECT * FROM vela.audit_events",
+				"INSERT INTO vela.audit_events DEFAULT VALUES",
+				"UPDATE vela.audit_events SET event = 'changed'",
+				"DELETE FROM vela.audit_events",
+				"TRUNCATE vela.audit_events",
+				"DELETE FROM vela.pricing_current",
+				"DELETE FROM vela.pricing_versions",
+				"DELETE FROM vela.pricing_publications",
+				"TRUNCATE vela.pricing_current, vela.pricing_versions, vela.pricing_publications",
+				"UPDATE vela.request_pricing_pins SET version = version",
+				"DELETE FROM vela.request_pricing_pins",
+				"UPDATE vela.runtime_privilege_probe SET id = DEFAULT",
+				"DELETE FROM vela.runtime_privilege_probe",
+				"TRUNCATE vela.runtime_privilege_probe",
+			} {
+				_, err := runtimeConn.Exec(ctx, query)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+					t.Errorf("%s: want insufficient privilege, got %v", query, err)
+				}
+			}
+		})
+	}
+}
+
+func assertRuntimeDatabaseGrants(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+	t.Helper()
+	rows, err := conn.Query(ctx, `
+		WITH objects AS (
+			SELECT c.oid, c.relname, c.relkind FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'vela'
+		), business_tables AS (
+			SELECT oid, relname FROM objects WHERE relkind IN ('r', 'p', 'f')
+			AND relname NOT IN ('audit_events', 'audit_chain_heads', 'audit_outbox')
+		), sequences AS MATERIALIZED (
+			SELECT oid, relname FROM objects WHERE relkind = 'S'
+		)
+		SELECT format('SELECT on vela.%I', relname) FROM business_tables
+		WHERE NOT has_table_privilege(oid, 'SELECT')
+		UNION ALL
+		SELECT format('USAGE on vela.%I', seq.relname) FROM sequences seq
+		WHERE NOT has_sequence_privilege(seq.oid, 'USAGE')
+		AND (
+			EXISTS (
+				SELECT FROM pg_depend d JOIN pg_attrdef a ON d.objid = a.oid
+				JOIN business_tables t ON t.oid = a.adrelid
+				WHERE d.classid = 'pg_attrdef'::regclass
+				AND d.refclassid = 'pg_class'::regclass AND d.refobjid = seq.oid
+			) OR EXISTS (
+				SELECT FROM pg_depend d JOIN business_tables t ON t.oid = d.refobjid
+				WHERE d.classid = 'pg_class'::regclass AND d.objid = seq.oid
+				AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype = 'i'
+			)
+		)
+		ORDER BY 1`)
+	if err != nil {
+		t.Fatalf("check runtime grants: %v", err)
+	}
+	missing, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("read missing runtime grants: %v", err)
+	}
+	if len(missing) != 0 {
+		t.Errorf("runtime login is missing privileges: %v", missing)
+	}
+}
+
+func testDatabaseLogin(t *testing.T, ctx context.Context, admin *pgx.Conn, role string) string {
+	t.Helper()
+	loginURL, err := url.Parse(testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := uuid.NewString()
+	_, err = admin.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER PASSWORD '%s'",
+		pgx.Identifier{role}.Sanitize(), password))
+	if err != nil {
+		t.Fatalf("create login %s: %v", role, err)
+	}
+	loginURL.User = url.UserPassword(role, password)
+	return loginURL.String()
+}
