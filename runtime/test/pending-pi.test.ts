@@ -7,7 +7,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { test, before, after } from "node:test";
+import { test, before, after, describe } from "node:test";
 import { Pool } from "pg";
 import { fromPgPool } from "pi-durable-pg";
 import { LOCAL_DATABASE } from "../src/config.js";
@@ -19,7 +19,7 @@ import {
   parseApprovalTools,
   parseDurablePending,
 } from "../src/pending.js";
-import { pendingArgumentsMaxBytes } from "../src/protocol.js";
+import { pendingArgumentsMaxBytes, type PendingInput } from "../src/protocol.js";
 import { createMockModelServer, type ModelTurn, type MockModelServer } from "./openai-agents-mock.js";
 import { EMPTY_CONFIG, PROMPT_CONFIG } from "./fixtures/submission-config.js";
 
@@ -891,6 +891,189 @@ test("codemode times out nested pendings durably before ending the parent", { ti
   } finally {
     await terminate(restarted.child);
   }
+});
+
+describe("codemode non-timeout exit", () => {
+  const expiry = { code: "expired", message: "parent tool exited before resolving the pending input" };
+  const eventInput = (target: string, idempotencyKey: string) => ({
+    target, idempotencyKey, kind: "result", payload: { output: "event delivered" },
+  });
+
+  before(async () => {
+    // Terminal Pi tasks drop their signal memos. Record the committed decision for inspection.
+    await db.query(`
+      CREATE TABLE "${schema}".nested_exit_signals (
+        harness_id text NOT NULL, task_id bigint NOT NULL, value jsonb NOT NULL,
+        PRIMARY KEY (harness_id, task_id)
+      );
+      CREATE FUNCTION "${schema}".record_nested_exit_signal() RETURNS trigger LANGUAGE plpgsql AS $$
+      DECLARE
+        decision jsonb := COALESCE(
+          NEW.record #> '{memos,pi.signal.vela.pending-input/resolution,value}',
+          NEW.record #> '{memos,pi.signal.vela.pending-input/approval,value}',
+          NEW.record #> '{memos,pi.signal.vela.pending-input/tool_recovery,value}');
+      BEGIN
+        IF decision IS NOT NULL THEN
+          INSERT INTO "${schema}".nested_exit_signals VALUES (NEW.harness_id, NEW.id, decision) ON CONFLICT DO NOTHING;
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER record_nested_exit_signal AFTER UPDATE ON "${schema}".tasks
+        FOR EACH ROW WHEN (NEW.harness_id LIKE 'nested-exit-%')
+        EXECUTE FUNCTION "${schema}".record_nested_exit_signal();
+    `);
+  });
+
+  async function nestedDecision(harnessId: string, pending: PendingInput) {
+    const { rows } = await db.query(`SELECT t.record #>> '{state,outcome,status}' AS status, s.value
+      FROM "${schema}".tasks t LEFT JOIN "${schema}".nested_exit_signals s ON (s.harness_id, s.task_id) = (t.harness_id, t.id)
+      WHERE t.harness_id = $1 AND t.record #>> '{input,call,id}' = $2`, [harnessId, pending.callId]);
+    assert.equal(rows.length, 1);
+    return rows[0];
+  }
+
+  for (const kind of ["event", "tool_approval", "tool_recovery"] as const) {
+    for (const exit of ["return", "throw"] as const) {
+      test(`${exit} durably expires nested ${kind} across restart`, { timeout: 60000 }, async () => {
+        const harnessId = `nested-exit-${exit}-${kind}`;
+        const code = [
+          '// @options: {"timeout_ms": 30000}',
+          kind === "event" ? 'void tools.wait_for_event({source:"webhook",key:"nested"});'
+            : kind === "tool_approval" ? 'void tools.bash({command:"printf x >> marker"});'
+            : 'void tools.bash({command:"printf x >> marker; sleep 40"});',
+          'await tools.wait_for_event({source:"webhook",key:"gate"});',
+          exit === "return" ? 'return "early exit";' : 'throw new Error("script failed");',
+        ].join("\n");
+        const mock = await scriptedMock([{ toolCalls: [
+          { id: "code", name: "codemode", arguments: { code } },
+          { id: "peer", name: "wait_for_event", arguments: { source: "webhook", key: "peer" } },
+        ] }, { text: "continued" }]);
+        const workspace = tempWorkspace();
+        const start = () => launch(harnessId, mock.url,
+          { VELA_APPROVAL_TOOLS: kind === "tool_approval" ? "bash" : "" }, workspace);
+        let actor = await start();
+        try {
+          const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
+          const path = `/submissions/${submissionId}`;
+          const marker = conversationFile(await actor.api(path), workspace, "marker");
+          if (kind === "tool_recovery") {
+            await eventually(async () => existsSync(marker) ? true : undefined);
+            await actor.stop();
+            actor = await start();
+          }
+
+          const { pendingInputs } = await actor.waitPending(submissionId, 3) as { pendingInputs: PendingInput[] };
+          const gate = pendingInputs.find((p) => p.arguments.key === "gate");
+          const peer = pendingInputs.find((p) => p.arguments.key === "peer");
+          const child = pendingInputs.find((p) => p !== gate && p !== peer);
+          assert.ok(gate && peer && child);
+          assert.equal(child.kind, kind);
+          const original = eventInput(gate.id, "gate");
+          const receipt = await actor.api(path + "/input", original, 202);
+          const parent = await eventually(async () => {
+            const { rows } = await db.query(`SELECT outcome FROM "${schema}".tool_executions
+              WHERE harness_id = $1 AND name = 'codemode'`, [harnessId]);
+            return rows[0]?.outcome?.result;
+          });
+          assert.equal(Boolean(parent.isError), exit === "throw");
+          assert.match(allText(parent.output), exit === "throw" ? /script failed/ : /early exit/);
+          assert.deepEqual(await nestedDecision(harnessId, child), {
+            status: "completed",
+            value: { kind: "error", idempotencyKey: `expired_${child.id}`, payload: expiry },
+          });
+          const { rows: executions } = await db.query(`SELECT outcome, recovery_attempts
+            FROM "${schema}".tool_executions WHERE harness_id = $1 AND name = 'bash'`, [harnessId]);
+          if (kind === "tool_recovery") {
+            assert.equal(executions.length, 1);
+            assert.deepEqual(executions[0].outcome.result.diagnostics[0], { severity: "error", ...expiry });
+            assert.equal(executions[0].recovery_attempts, 0);
+            assert.equal(readFileSync(marker, "utf8"), "x");
+          } else {
+            assert.deepEqual(executions, []);
+            assert.equal(existsSync(marker), false);
+          }
+
+          const assertResolved = async (key: string) => {
+            const late = kind === "event" ? eventInput(child.id, key) : {
+              target: child.id, idempotencyKey: key, kind: "approve", payload: {},
+            };
+            assert.deepEqual(await actor.api(path + "/input", late, 409), { error: "input already resolved" });
+            assert.deepEqual(await actor.api(path + "/input", original, 202), receipt);
+          };
+          await assertResolved("before-restart");
+          await actor.stop();
+          actor = await start();
+          const reopened = await actor.waitPending(submissionId);
+          assert.equal(reopened.state, "interrupted");
+          assert.deepEqual(reopened.pendingInputs, [peer]);
+          await assertResolved("after-restart");
+          await actor.api(path + "/input", eventInput(peer.id, "peer"), 202);
+          assert.deepEqual((await actor.waitDone(submissionId)).pendingInputs ?? [], []);
+          await assertResolved("after-done");
+        } finally {
+          await actor.stop();
+        }
+      });
+    }
+  }
+
+  test("preserves the first committed input when an external result races parent expiry", { timeout: 40000 }, async () => {
+    const harnessId = "nested-exit-race";
+    const mock = await scriptedMock([{ toolCalls: [{ id: "code", name: "codemode", arguments: {
+      code: [
+        'void tools.wait_for_event({source:"webhook",key:"answered"});',
+        'void tools.wait_for_event({source:"webhook",key:"racing"});',
+        'await tools.wait_for_event({source:"webhook",key:"gate"});',
+        'return "early exit";',
+      ].join("\n"),
+    } }] }, { text: "continued" }]);
+    const workspace = tempWorkspace();
+    const start = () => launch(harnessId, mock.url, {}, workspace);
+    let actor = await start();
+    try {
+      const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
+      const path = `/submissions/${submissionId}/input`;
+      const { pendingInputs } = await actor.waitPending(submissionId, 3) as { pendingInputs: PendingInput[] };
+      const answered = pendingInputs.find((p) => p.arguments.key === "answered");
+      const racing = pendingInputs.find((p) => p.arguments.key === "racing");
+      const gate = pendingInputs.find((p) => p.arguments.key === "gate");
+      assert.ok(answered && racing && gate);
+      const original = eventInput(answered.id, "answer-first");
+      const receipt = await actor.api(path, original, 202);
+      const simultaneous = eventInput(racing.id, "answer-race");
+      const [, response] = await Promise.all([
+        actor.api(path, eventInput(gate.id, "gate"), 202),
+        fetch(actor.base + path, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify(simultaneous),
+          signal: AbortSignal.timeout(15000),
+        }),
+      ]);
+      const body = await response.json();
+      await actor.waitDone(submissionId);
+      const { target: _target, ...originalSignal } = original;
+      assert.deepEqual((await nestedDecision(harnessId, answered)).value, originalSignal);
+      const winningSignal = (await nestedDecision(harnessId, racing)).value;
+      await actor.stop();
+      actor = await start();
+      assert.deepEqual(await actor.api(path, original, 202), receipt);
+      assert.deepEqual(await actor.api(path, eventInput(racing.id, "new-key"), 409), { error: "input already resolved" });
+      if (response.status === 202) {
+        const { target: _racingTarget, ...sentSignal } = simultaneous;
+        assert.deepEqual(winningSignal, sentSignal);
+        assert.deepEqual(await actor.api(path, simultaneous, 202), body);
+      } else {
+        assert.equal(response.status, 409);
+        assert.deepEqual(body, { error: "input already resolved" });
+        assert.deepEqual(winningSignal, {
+          kind: "error", idempotencyKey: `expired_${racing.id}`, payload: expiry,
+        });
+      }
+    } finally {
+      await actor.stop();
+    }
+  });
 });
 
 test("prepare-sleep is still 409 while work is running", { timeout: 30000 }, async () => {
