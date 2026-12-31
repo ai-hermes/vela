@@ -16,6 +16,7 @@ import {
   type OpenAIAdapterOptions,
 } from "../src/adapters/openai-agents/index.js";
 import type { OpenAIHarnessAdapter, ProgressSnapshot, SubmissionStatus } from "../src/adapters/openai-agents/types.js";
+import type { SubmissionIdentity } from "../src/protocol.js";
 import { currentToolContext, type ToolContext } from "../src/tool-context.js";
 import { createMockModelServer, type MockModelServer } from "./openai-agents-mock.js";
 
@@ -23,6 +24,14 @@ const testDir = dirname(fileURLToPath(import.meta.url));
 const runtimeRoot = join(testDir, "..");
 const TOKEN = "test-token-at-least-16-chars";
 const TOOL_IDENTITY_ENV = { VELA_TENANT_ID: "tenant-1", VELA_AGENT_ID: "agent-1" };
+const REQUEST_IDENTITY = { tenantId: "tenant-1", agentId: "AbCd0000-0000-4000-8000-000000000001" };
+const OTHER_AGENT_ID = "abcd0000-0000-4000-8000-000000000002";
+
+function toolKey(identity: SubmissionIdentity, aggregateId: string, requestId: string, callId: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([identity.tenantId, identity.agentId, aggregateId, requestId, callId]))
+    .digest("hex");
+}
 
 function adapterOptions(
   mock: MockModelServer,
@@ -102,11 +111,12 @@ function spawnPendingChild(
   workspaceRoot: string,
   stateRoot: string,
   aggregateId = "default",
+  identity?: SubmissionIdentity,
 ): { child: ChildProcess; stderr: () => string } {
   let stderr = "";
   const child = spawn(
     process.execPath,
-    ["--import", "tsx", join(testDir, "openai-agents-crash-child.ts")],
+    ["--import", "tsx", join(testDir, "openai-agents-crash-child.ts"), JSON.stringify(identity ?? {})],
     {
       cwd: runtimeRoot,
       env: {
@@ -1304,9 +1314,9 @@ test("cancel waiting for a slow run does not block submit for another submission
   }
 });
 
-test("pending survives a real process restart; crash before/during resume recover", async () => {
-  // (0) waiting pending survives a new process.
-  {
+for (const env of [TOOL_IDENTITY_ENV, { ...TOOL_IDENTITY_ENV, VELA_AGENT_ID: "\u3000\t" }]) {
+  const hasEnvKey = env.VELA_AGENT_ID === TOOL_IDENTITY_ENV.VELA_AGENT_ID;
+  test(`legacy waiting submission recovers in a new process ${hasEnvKey ? "with an env key" : "without a key"}`, async () => {
     const mock = await createMockModelServer((call) =>
       call.index === 1
         ? { toolCalls: [{ id: "call_b", name: "bash", arguments: { command: "echo wait > wait.txt" } }] }
@@ -1323,7 +1333,7 @@ test("pending survives a real process restart; crash before/during resume recove
       assert.equal(saved.pending[0].callId, "call_b");
       const invocations: ToolContext[] = [];
       const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot, {
-        env: TOOL_IDENTITY_ENV,
+        env,
         now: () => {
           const invocation = currentToolContext();
           if (invocation) invocations.push(invocation);
@@ -1332,6 +1342,14 @@ test("pending survives a real process restart; crash before/during resume recove
       }));
       try {
         await adapter.open();
+        assert.deepEqual(
+          await adapter.submit("req-waiting", "retry", aggregateId, undefined, REQUEST_IDENTITY),
+          { submissionId: 1, requestId: "req-waiting" },
+        );
+        const stored = await new ConversationStore(workspaceRoot, stateRoot, aggregateId).findBySubmissionId(1);
+        assert.ok(stored);
+        assert.equal("tenantId" in stored, false);
+        assert.equal("agentId" in stored, false);
         const records = await new Promise<SubmissionStatus[]>(async (resolve) => {
           const end = Date.now() + 10000;
           while (Date.now() < end) {
@@ -1360,12 +1378,13 @@ test("pending survives a real process restart; crash before/during resume recove
         assert.equal(done.status, "done");
         assert.equal(done.answer, "waiting resumed");
         assert.equal((await adapter.toolCalls(1, 50)).tools[0]?.callId, saved.pending[0].callId);
-        const idempotencyKey = createHash("sha256")
-          .update(JSON.stringify(["tenant-1", "agent-1", aggregateId, "req-waiting", "call_b"]))
-          .digest("hex");
-        assert.ok(invocations.length > 0);
-        for (const invocation of invocations) {
-          assert.deepEqual(invocation, { callId: saved.pending[0].callId, idempotencyKey });
+        assert.equal(await readFile(join(workspaceRoot, aggregateId, "wait.txt"), "utf8"), "wait\n");
+        if (hasEnvKey) {
+          assert.ok(invocations.length > 0);
+          const idempotencyKey = toolKey({ tenantId: "tenant-1", agentId: "agent-1" }, aggregateId, "req-waiting", "call_b");
+          for (const invocation of invocations) assert.deepEqual(invocation, { callId: "call_b", idempotencyKey });
+        } else {
+          assert.deepEqual(invocations, []);
         }
       } finally {
         await adapter.close();
@@ -1375,8 +1394,53 @@ test("pending survives a real process restart; crash before/during resume recove
       await rm(workspaceRoot, { recursive: true, force: true });
       await rm(stateRoot, { recursive: true, force: true });
     }
-  }
+  });
+}
 
+test("persisted identity survives park, wake and a process exit at the start of an approved tool", { timeout: 30000 }, async () => {
+  const callId = "call_b";
+  const mock = await createMockModelServer((call) => call.index === 1
+    ? { toolCalls: [{ id: callId, name: "bash", arguments: { command: "echo once >> identity.txt" } }] }
+    : { text: "identity recovered" });
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "vela-identity-ws-"));
+  const stateRoot = await mkdtemp(join(tmpdir(), "vela-identity-st-"));
+  const { child, stderr } = spawnPendingChild("crash-in-tool", mock, workspaceRoot, stateRoot, "default", REQUEST_IDENTITY);
+  const invocations: ToolContext[] = [];
+  const adapter = createOpenAIHarnessAdapter(adapterOptions(mock, workspaceRoot, stateRoot, {
+    env: { VELA_TENANT_ID: "changed-tenant", VELA_AGENT_ID: OTHER_AGENT_ID },
+    now: () => {
+      const invocation = currentToolContext();
+      if (invocation) invocations.push(invocation);
+      return Date.now();
+    },
+  }));
+  try {
+    const [code] = await once(child, "exit");
+    assert.equal(code, 10, stderr());
+    const firstInvocation = JSON.parse(await readFile(join(stateRoot, "first-tool-context.json"), "utf8"));
+    assert.deepEqual(firstInvocation, {
+      callId,
+      idempotencyKey: toolKey(REQUEST_IDENTITY, "default", "req-crash-in-tool", callId),
+    });
+    assert.equal((await readCheckpoint(stateRoot, 1)).phase, "resuming");
+    assert.equal(existsSync(join(workspaceRoot, "default", "identity.txt")), false);
+    await adapter.open();
+    const done = await waitTerminal(adapter, 1);
+    assert.equal(done.status, "done");
+    assert.equal(done.answer, "identity recovered");
+    assert.ok(invocations.length > 0);
+    for (const invocation of invocations) assert.deepEqual(invocation, firstInvocation);
+    assert.equal(await readFile(join(workspaceRoot, "default", "identity.txt"), "utf8"), "once\n");
+  } finally {
+    await terminate(child);
+    await adapter.close();
+    await mock.close();
+    await rm(workspaceRoot, { recursive: true, force: true });
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test("crash before/during pending resume recovers", async () => {
   // (1) decision persisted (ready_to_resume), killed before resume starts.
   {
     const mock = await createMockModelServer((call) =>
@@ -1686,6 +1750,8 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     VELA_STATE_DIR: stateRoot,
     VELA_DURABLE_PENDING: "1",
     VELA_APPROVAL_TOOLS: "bash",
+    VELA_TENANT_ID: REQUEST_IDENTITY.tenantId,
+    VELA_AGENT_ID: REQUEST_IDENTITY.agentId.toLowerCase(),
   });
   const child = spawn(process.execPath, ["dist/server.js"], {
     cwd: runtimeRoot,
@@ -1731,8 +1797,31 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal(caps.features.subagentCalls, true);
     assert.equal(caps.features.eventWaits, true);
     assert.equal("inputInjection" in caps.features, false);
-    const submitted = await api("/submissions", { requestId: "http-pending-1", prompt: "run" }, 202);
+    assert.equal("submissionIdentity" in caps.features, false);
+    for (const identity of [
+      { tenantId: REQUEST_IDENTITY.tenantId },
+      { agentId: REQUEST_IDENTITY.agentId },
+      { ...REQUEST_IDENTITY, tenantId: 123 },
+      { ...REQUEST_IDENTITY, agentId: null },
+      { ...REQUEST_IDENTITY, tenantId: "" },
+      { ...REQUEST_IDENTITY, tenantId: "\u3000\t" },
+      { ...REQUEST_IDENTITY, tenantId: "租".repeat(43) },
+      { ...REQUEST_IDENTITY, agentId: "not-a-uuid" },
+    ]) {
+      await api("/submissions", { requestId: "invalid", aggregateId: "invalid", prompt: "run", ...identity }, 400);
+    }
+    assert.equal(existsSync(join(stateRoot, "openai-agents", "submissions-index.json")), false);
+    const conversations = JSON.parse(await readFile(join(stateRoot, "openai-agents", "conversations.json"), "utf8"));
+    assert.equal("invalid" in conversations, false);
+
+    const identityWarnings = () => stderr.split("\n").filter((line) => line.includes('"event":"submission_identity_mismatch"'));
+    const request = { requestId: "http-pending-1", prompt: "run" };
+    const submitted = await api("/submissions", { ...request, ...REQUEST_IDENTITY }, 202);
     const id = submitted.submissionId as number;
+    assert.equal(id, 1);
+    assert.deepEqual(await api("/submissions", { ...request, tenantId: 123 }, 202), submitted);
+    const otherIdentity = { tenantId: REQUEST_IDENTITY.tenantId, agentId: OTHER_AGENT_ID };
+    assert.deepEqual(await api("/submissions", { ...request, ...otherIdentity }, 202), submitted);
     const pendingRecord = await eventually(async () => {
       const record = await api(`/submissions/${id}`);
       return record.status === "placed" && (record.pendingInputs?.length ?? 0) > 0
@@ -1741,7 +1830,18 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     });
     assert.equal(pendingRecord.status, "placed");
     assert.equal(pendingRecord.pendingInputs[0].id, "pi_call_b");
+    assert.equal("tenantId" in pendingRecord || "agentId" in pendingRecord, false);
+    assert.equal(identityWarnings().length, 0, "Agent UUID comparison ignores case");
     assert.equal((await api("/capabilities")).features.suspend, true);
+    for (const input of [
+      { kind: "message", payload: { text: "override" } },
+      { kind: "approve", target: "pi_call_b", payload: {} },
+    ]) {
+      const rejected = await api(`/submissions/${id}/input`, {
+        idempotencyKey: `identity-${input.kind}`, ...input, ...otherIdentity,
+      }, 400);
+      assert.match(rejected.error, /tenantId/);
+    }
     const accepted = await api(
       `/submissions/${id}/input`,
       { idempotencyKey: "http-k", kind: "approve", target: "pi_call_b", payload: {} },
@@ -1758,6 +1858,9 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     });
     assert.equal(done.status, "done");
     assert.equal(done.answerEntry.model[0].content[0].text, "http pending done");
+    assert.equal("tenantId" in done || "agentId" in done, false);
+    const stored = await new ConversationStore(workspaceRoot, stateRoot, "default").findBySubmissionId(id);
+    assert.deepEqual({ tenantId: stored?.tenantId, agentId: stored?.agentId }, REQUEST_IDENTITY);
     const messageTarget = await api(
       `/submissions/${id}/input`,
       { idempotencyKey: "http-msg", kind: "message", target: "pi_call_b", payload: { text: "hi" } },
@@ -1770,6 +1873,13 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
       400,
     );
     assert.match(messageNoTarget.error, /message input is not supported/);
+
+    for (const requestId of ["mismatch-1", "mismatch-2"]) {
+      await api("/submissions", { requestId, prompt: "run", ...otherIdentity }, 202);
+    }
+    await eventually(async () => identityWarnings()[0]);
+    await terminate(child, "SIGTERM");
+    assert.equal(identityWarnings().length, 1);
   } finally {
     await terminate(child, "SIGTERM").catch(async () => {
       if (child.exitCode === null) await terminate(child, "SIGKILL");

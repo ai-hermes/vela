@@ -14,6 +14,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Callable, Optional
 
 from .errors import HttpError
@@ -75,6 +76,9 @@ SUBMISSION_STATUSES = ("queued", "placed", "done", "unanswered")
 RUN_STATES = ("running", "waiting", "interrupted")
 
 _AGGREGATE_ID_PATTERN = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_SUBMISSION_AGENT_ID_PATTERN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+# Unicode White_Space, matching Pi's \p{White_Space} rather than str.isspace().
+_NON_WHITE_SPACE = re.compile(r"[^\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]")
 _ARTIFACT_FIELDS = {"uri", "mediaType", "name", "size", "digest"}
 _RUN_USAGE_FIELDS = {
     "model",
@@ -492,12 +496,19 @@ class SubmissionRecord:
         return out
 
 
+class _SubmissionIdentityField(Enum):
+    MISSING = 0
+
+
 @dataclass
 class SubmitRequest:
     requestId: str
     prompt: str
     aggregateId: str = DEFAULT_AGGREGATE_ID
     config: ConfigRef | None = None
+    # Preserve raw JSON, including null, until an opted-in adapter checks admission.
+    tenantId: Any = field(default=_SubmissionIdentityField.MISSING, repr=False)
+    agentId: Any = field(default=_SubmissionIdentityField.MISSING, repr=False)
 
 
 @dataclass
@@ -612,7 +623,30 @@ def parse_submit_request(parsed: Any) -> SubmitRequest:
         prompt=prompt,
         aggregateId=aggregate_id,
         config=config,
+        tenantId=parsed.get("tenantId", _SubmissionIdentityField.MISSING),
+        agentId=parsed.get("agentId", _SubmissionIdentityField.MISSING),
     )
+
+
+def validate_submission_identity(request: SubmitRequest) -> tuple[str, str] | None:
+    """Return the original (tenantId, agentId) after requestId deduplication."""
+
+    tenant_id, agent_id = request.tenantId, request.agentId
+    missing = _SubmissionIdentityField.MISSING
+    if tenant_id is missing and agent_id is missing:
+        return None
+    if tenant_id is missing or agent_id is missing:
+        raise HttpError(400, "tenantId and agentId must be provided together")
+    tenant_error = "tenantId must be a non-blank string of at most 128 UTF-8 bytes"
+    if not isinstance(tenant_id, str) or not _NON_WHITE_SPACE.search(tenant_id):
+        raise HttpError(400, tenant_error)
+    # Match Node's UTF-8 byte count for JSON strings containing escaped surrogates.
+    utf16 = tenant_id.encode("utf-16-le", "surrogatepass")
+    if utf8_len(utf16.decode("utf-16-le", "replace")) > 128:
+        raise HttpError(400, tenant_error)
+    if not isinstance(agent_id, str) or not _SUBMISSION_AGENT_ID_PATTERN.fullmatch(agent_id):
+        raise HttpError(400, "agentId must be a UUID string")
+    return tenant_id, agent_id
 
 
 def parse_config_ref(value: Any) -> ConfigRef:

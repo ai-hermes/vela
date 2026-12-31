@@ -128,9 +128,10 @@ export function createOpenAIHarnessServer(options: OpenAIHarnessServerOptions): 
         if (!isValidAggregateId(aggregateId)) throw new AdapterHttpError(400, "invalid aggregateId");
         const parsedConfig = validateConfigRef(input.config);
         if (parsedConfig.error !== undefined) throw new AdapterHttpError(400, parsedConfig.error);
+        const { tenantId, agentId } = input;
         respond(
           202,
-          await adapter.submit(input.requestId, input.prompt, aggregateId, parsedConfig.config),
+          await adapter.submit(input.requestId, input.prompt, aggregateId, parsedConfig.config, { tenantId, agentId }),
         );
       } else if (req.method === "GET" && /^\/submissions\/\d+$/.test(path)) {
         const id = Number(path.split("/").at(-1));

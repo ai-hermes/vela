@@ -314,6 +314,7 @@ test('refreshes tools while the parent runs and once more when it becomes termin
   await page.clock.pauseAt(start);
   let rootStatus: RequestStatus = 'admitted';
   let rootUpdatedAt = '2026-12-28T00:00:03Z';
+  let rootReads = 0;
   let toolsRequests = 0;
   const secondMessage = 'rejection appeared on the second tools read';
   const terminalMessage = 'rejection appeared after the parent terminalized';
@@ -333,7 +334,10 @@ test('refreshes tools while the parent runs and once more when it becomes termin
   );
 
   await mockTree(page, () => ({ items: [], nextCursor: null }), {
-    root: () => request('root', rootStatus, { updatedAt: rootUpdatedAt }),
+    root: () => request('root', rootStatus, {
+      updatedAt: rootUpdatedAt,
+      requestId: `root-read-${++rootReads}`,
+    }),
     tools: ({ requestNumber }) => {
       if (requestNumber === 1) return { tools: [], nextCursor: null };
       if (requestNumber === 2) return { tools: [second], nextCursor: null };
@@ -349,7 +353,11 @@ test('refreshes tools while the parent runs and once more when it becomes termin
   expect(toolsRequests).toBe(1);
   await expect(tree.getByRole('heading', { name: '未创建的调用', exact: true })).toHaveCount(0);
 
-  await page.clock.runFor(2000);
+  for (let read = 2; read <= 4; read += 1) {
+    await page.clock.runFor(2000);
+    await expect(page.getByText(`root-read-${read}`, { exact: true })).toBeVisible();
+    if (read < 4) expect(toolsRequests).toBe(1);
+  }
   await expect.poll(() => toolsRequests).toBe(2);
   await expect(tree.getByText(secondMessage)).toBeVisible();
 
@@ -560,4 +568,113 @@ test('keeps loaded rejections and marks the tree incomplete when tool history fa
   await expect(incomplete).toContainText('503');
   await expect(toolsCard.getByText(/工具调用记录暂不可用（503）/)).toBeVisible();
   expect(toolsRequests).toBe(2);
+});
+
+test('keeps tool controls usable during a multi-page background refresh', async ({ page }) => {
+  const start = Date.parse(request('root').createdAt);
+  await page.clock.install({ time: start - 5000 });
+  await page.clock.pauseAt(start);
+  const background = Promise.withResolvers<void>();
+  const cursors: Array<string | null> = [];
+  let rootReads = 0;
+
+  await mockTree(page, () => ({ items: [], nextCursor: null }), {
+    root: () => request('root', 'admitted', { requestId: `root-read-${++rootReads}` }),
+    onTools: (cursor) => cursors.push(cursor),
+    tools: async ({ cursor, requestNumber }) => {
+      if (requestNumber === 3) await background.promise;
+      if (!cursor) return { tools: [], nextCursor: 'page-2' };
+      if (cursor === 'page-2') return { tools: [], nextCursor: 'page-3' };
+      return {
+        tools: [callAgentRejection('page-3-call', 'worker', 'forbidden', 'third-page rejection', 'prefix')],
+        nextCursor: null,
+      };
+    },
+  });
+
+  try {
+    await page.goto('/requests/root');
+    const tree = childRequestsCard(page);
+    const treeMore = tree.getByRole('button', { name: '加载更多工具历史' });
+    const toolsMore = toolCallsCard(page).getByRole('button', { name: '加载更多', exact: true });
+    const refresh = toolCallsRefreshButton(page);
+    await expect(tree.getByText(/仅加载了部分工具历史/)).toBeVisible();
+    await expect(tree.getByRole('heading', { name: '未创建的调用', exact: true })).toHaveCount(0);
+    await treeMore.click();
+    await expect.poll(() => cursors.length).toBe(2);
+    await expect(treeMore).toBeEnabled();
+
+    for (let read = 2; read <= 4; read += 1) {
+      await page.clock.runFor(2000);
+      await expect(page.getByText(`root-read-${read}`, { exact: true })).toBeVisible();
+    }
+    await expect.poll(() => cursors).toEqual([null, 'page-2', null]);
+    await expect(refresh).toBeEnabled();
+    await expect(refresh.locator('svg')).not.toHaveClass(/animate-spin/);
+    await expect(treeMore).toBeEnabled();
+    await expect(toolsMore).toBeEnabled();
+    await toolsMore.click();
+    await expect(tree.getByText('third-page rejection')).toBeVisible();
+    expect(cursors).toEqual([null, 'page-2', null, 'page-3']);
+  } finally {
+    background.resolve();
+  }
+});
+
+test('shows the unavailable history hint without an empty rejection heading', async ({ page }) => {
+  await mockTree(page, () => ({ items: [], nextCursor: null }), {
+    tools: () => ({ tools: [], nextCursor: null, status: 503 }),
+  });
+  await page.goto('/requests/root');
+  const tree = childRequestsCard(page);
+  await expect(tree.getByText(/工具历史不完整.*503/)).toBeVisible();
+  await expect(tree.getByRole('heading', { name: '未创建的调用', exact: true })).toHaveCount(0);
+});
+
+test('restarts from page one after invalid cursor and uses the fresh cursor', async ({ page }) => {
+  const cursors: Array<string | null> = [];
+  await mockTree(page, () => ({ items: [], nextCursor: null }), {
+    onTools: (cursor) => cursors.push(cursor),
+    tools: ({ cursor, requestNumber }) => {
+      if (cursor === 'old-cursor') {
+        return { tools: [], nextCursor: null, status: 400, error: 'invalid cursor' };
+      }
+      if (!cursor) return { tools: [], nextCursor: requestNumber === 1 ? 'old-cursor' : 'new-cursor' };
+      return {
+        tools: [callAgentRejection('fresh-call', 'worker', 'cycle', 'fresh rejection', 'prefix')],
+        nextCursor: null,
+      };
+    },
+  });
+  await page.goto('/requests/root');
+  const tree = childRequestsCard(page);
+  const more = tree.getByRole('button', { name: '加载更多工具历史' });
+  await more.click();
+  await expect.poll(() => cursors).toEqual([null, 'old-cursor', null]);
+  await more.click();
+  await expect(tree.getByText('fresh rejection')).toBeVisible();
+  expect(cursors).toEqual([null, 'old-cursor', null, 'new-cursor']);
+});
+
+test('restarts a multi-page refresh when its cursor becomes invalid', async ({ page }) => {
+  const cursors: Array<string | null> = [];
+  const old = callAgentRejection('old-call', 'worker', 'cycle', 'old history', 'prefix');
+  const fresh = callAgentRejection('fresh-call', 'worker', 'forbidden', 'fresh history', 'prefix');
+  await mockTree(page, () => ({ items: [], nextCursor: null }), {
+    onTools: (cursor) => cursors.push(cursor),
+    tools: ({ cursor, requestNumber }) => {
+      if (requestNumber === 2) return { tools: [old], nextCursor: null };
+      if (cursor) return { tools: [], nextCursor: null, status: 400, error: 'invalid cursor' };
+      if (requestNumber < 5) return { tools: [], nextCursor: 'old-cursor' };
+      return { tools: [fresh], nextCursor: null };
+    },
+  });
+  await page.goto('/requests/root');
+  const tree = childRequestsCard(page);
+  await tree.getByRole('button', { name: '加载更多工具历史' }).click();
+  await expect(tree.getByText('old history')).toBeVisible();
+  await toolCallsRefreshButton(page).click();
+  await expect(tree.getByText('fresh history')).toBeVisible();
+  await expect(tree.getByText('old history')).toHaveCount(0);
+  expect(cursors).toEqual([null, 'old-cursor', null, 'old-cursor', null]);
 });

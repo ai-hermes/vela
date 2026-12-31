@@ -23,6 +23,12 @@ PostgreSQL schema has migration `002` (tool execution records).
 Pi submission identity uses existing durable document tables and needs no
 additional schema migration.
 
+OpenAI Agents stores the optional `tenantId` and `agentId` from the first
+admission in `submissions.json` under `VELA_STATE_DIR`. Tool keys use that pair
+after restart and wake. Older records and requests without identity use
+`VELA_TENANT_ID` and `VELA_AGENT_ID` when both are set and non-blank. The file
+format is additive and needs no migration.
+
 ```bash
 npm ci --ignore-scripts
 npm run pg:up

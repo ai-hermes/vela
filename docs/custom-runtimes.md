@@ -33,6 +33,40 @@ Rules that are easy to miss:
 - **Credentials are Vela's.** The runtime receives only its bearer token and the model/tool egress
   configured on the Actor. Do not ship control-plane credentials in the image.
 
+### Actor-side configuration revisions
+
+`features.configRevision` selects how you handle the optional `config` reference on
+`POST /submissions`. With `echo`, accept any nonempty digest string. Store the original
+reference and return it on `GET /submissions/:id` without consulting the mount or
+comparing digests. With `verify`, apply the local checks below to new admissions
+that include a reference. In both modes, look up `requestId` first and return the
+original submission on a hit, even if its revision is no longer mounted. A retry
+never overwrites the reference or returns a config mismatch. Leave the capability
+`false` or absent if you do not support references.
+
+- Read `VELA_CONFIG_DIR`, defaulting to `/run/vela/config` if unset or empty. Multiple
+  revisions can coexist at `revisions/sha256-<64hex>/`, each with `config.json`,
+  `manifest.json` and optional `skills/<name>/`. The manifest has `schemaVersion:1`,
+  `configDigest` and `skills` (an array of `{name,image,digest,path}` entries, or `[]`).
+  See [v2 §7.3.1](runtime-protocol-v2.md#731-actor-配置挂载176) for the full schema and
+  reproducible byte vectors.
+- For `verify`, return `400 {"error":"invalid config"}` for a digest that does not match
+  `^sha256:[0-9a-f]{64}$` before accessing any config file. Build the directory name
+  using the validated hex. Use `revisionId` for audit and echo only.
+  Compare the SHA-256 of the exact `config.json` bytes, then execute
+  using those same verified bytes. If the revision is missing or unreadable, the config
+  is corrupt, or the hash differs, return `409 {"error":"config mismatch"}` before
+  creating a submission. Keep `/readyz` independent of per-revision validation.
+- Persist the reference with the submission. Keep using it on restart and normal wake.
+  If `/input` creates a submission and returns `createdSubmissionId`, persist the
+  addressed submission's config reference with the new submission, including when it is
+  absent. Replaying the input receipt returns the original IDs. See
+  [v2 §7.3.3](runtime-protocol-v2.md#733-输入创建的-submission).
+- Advertise `verify` after testing digest matches and mismatches, duplicate `requestId`,
+  restart and wake, and the applicable TCK cases. The TCK can point `VELA_CONFIG_DIR` at a
+  fixture mount. For deployment, declare where submission state lives using the
+  [control-plane profile contract](../control-plane/deploy/kubernetes/README.md#runtime-state-location-and-revert-176).
+
 ### Submission identity for tool idempotency
 
 The control plane can send optional `tenantId` and `agentId` fields on `POST /submissions`.

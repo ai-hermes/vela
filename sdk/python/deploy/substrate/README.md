@@ -54,13 +54,12 @@ use the UUID returned by registration to render the identity-configured
 template and repoint the same Actor before sending tool traffic.
 
 If multiple dedicated Agents use the same adapter template, omit both
-`VELA_TENANT_ID` and `VELA_AGENT_ID`. On the existing environment-only runtime,
-expect `tool_idempotency_disabled` at startup and no scoped tool keys.
-Once the control plane sends identity and the runtime advertises
-`features.submissionIdentity: true`, each new submission with identity uses
-its own tenant and Agent even on a shared template. Older runtimes and
-submissions without stored identity continue to use the environment pair
-when available, or run tools without a key. See
+`VELA_TENANT_ID` and `VELA_AGENT_ID`. LangGraph uses the identity persisted
+at first admission when the control plane sends `tenantId` and `agentId`,
+including after a restart. With no stored pair, LangGraph uses the
+environment fallback. If either variable is missing or blank, the startup
+event `tool_idempotency_disabled` applies to that fallback path.
+Advertising `features.submissionIdentity: true` is scheduled for P10d. See
 [v2 §7.5](../../../../docs/runtime-protocol-v2.md#75-submission-identity).
 
 The template projects `atespace`, `actor-name`, and `actor-uid` into `/run/ate`.

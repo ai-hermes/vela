@@ -45,6 +45,7 @@ import {
   PROTOCOL_VERSION,
   WAIT_FOR_EVENT_TOOL_NAME,
   validateConfigRef,
+  validateSubmissionIdentity,
   type CancelRequest,
   type CancelState,
   type AgentIdentity,
@@ -55,6 +56,7 @@ import {
   type PendingInput,
   type ProtocolJson,
   type ProtocolObject,
+  type SubmissionIdentityFields,
   type ToolCallContent,
   type RunUsage,
   type ToolCallDiagnostic,
@@ -75,7 +77,7 @@ import {
   decodeToolCursor,
   paginateByStartedAt,
 } from "../../tool-audit.js";
-import { withToolContext } from "../../tool-context.js";
+import { hasToolRuntimeIdentity, withToolContext, type ToolRuntimeIdentity } from "../../tool-context.js";
 import {
   applyTracingPolicy,
   resolveConfig,
@@ -179,6 +181,7 @@ export class BadRequestError extends AdapterHttpError {
 /** One in-flight (or just-finished) run, the source of live progress snapshots. */
 interface LiveRun {
   submission: SubmissionRecord;
+  toolIdentity: ToolRuntimeIdentity;
   text: string;
   thinking: string;
   tools: Map<string, ProgressTool>;
@@ -598,7 +601,12 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | und
  */
 export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = {}): OpenAIHarnessAdapter {
   const env = options.env ?? process.env;
-  const toolIdentity = { tenantId: env.VELA_TENANT_ID, agentId: env.VELA_AGENT_ID };
+  const { VELA_TENANT_ID: envTenantId, VELA_AGENT_ID: envAgentId } = env;
+  const envIdentity = envTenantId !== undefined && envAgentId !== undefined &&
+    /\P{White_Space}/u.test(envTenantId) && /\P{White_Space}/u.test(envAgentId)
+    ? { tenantId: envTenantId, agentId: envAgentId }
+    : undefined;
+  let warnedIdentityMismatch = false;
   const now = options.now ?? (() => Date.now());
   const harnessId = options.harnessId ?? env.VELA_HARNESS_ID ?? OPENAI_HARNESS;
   const pendingEnabled = resolveDurablePending(options.durablePending, env);
@@ -830,24 +838,26 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
     return config;
   }
 
-  async function resolveConversationId(aggregateId: string): Promise<string> {
-    const store = workspace;
-    if (!store) throw new AdapterHttpError(503, "Adapter is not ready");
-    const existing = await store.conversationFor(aggregateId);
-    if (existing !== undefined) return existing;
-    // aggregateId is a filesystem-safe token and doubles as the conversation id (decision B①:
-    // switching adapter creates new conversations; history is not migrated).
-    await store.resolveConversation(aggregateId, aggregateId);
-    return aggregateId;
-  }
-
   function makeLiveRun(submission: SubmissionRecord): LiveRun {
+    const { tenantId, agentId } = submission;
+    const submissionIdentity = { tenantId, agentId };
+    const hasSubmissionIdentity = hasToolRuntimeIdentity(submissionIdentity);
+    if (!warnedIdentityMismatch && hasSubmissionIdentity && envIdentity &&
+        (submissionIdentity.tenantId !== envIdentity.tenantId ||
+         submissionIdentity.agentId.toLowerCase() !== envIdentity.agentId.toLowerCase())) {
+      warnedIdentityMismatch = true;
+      console.warn(JSON.stringify({
+        event: "submission_identity_mismatch",
+        message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
+      }));
+    }
     const topology = agentTopologyFor(config?.instructions ?? "", config?.handoffDemo === true);
     const agentIdentities = agentIdentitiesFor(topology);
     const agentParentCallId = new Map<string, string | null>();
     for (const spec of topology.agents) agentParentCallId.set(spec.name, null);
     return {
       submission,
+      toolIdentity: hasSubmissionIdentity ? submissionIdentity : (envIdentity ?? {}),
       text: "",
       thinking: "",
       tools: new Map(),
@@ -1021,7 +1031,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       ...base,
       invoke(context, input, details) {
         return withToolContext({
-          ...toolIdentity,
+          ...run.toolIdentity,
           aggregateId: run.submission.aggregateId,
           requestId: run.submission.requestId,
           callId: details?.toolCall?.callId,
@@ -2487,6 +2497,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       prompt: string,
       aggregateId = DEFAULT_AGGREGATE_ID,
       configRef?: ConfigRef,
+      identityFields: SubmissionIdentityFields = {},
     ): Promise<SubmitResult> {
       return serial(async () => {
         readyConfig();
@@ -2502,15 +2513,23 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           if (checked.error !== undefined) throw new BadRequestError(checked.error);
         }
 
-        const conversationId = await resolveConversationId(aggregateId);
-        const store = conversationStore(conversationId);
-        await store.ensure();
+        const workspace = readyWorkspace();
+        const existingConversationId = await workspace.conversationFor(aggregateId);
         // Idempotent admission: the same (conversation, requestId) returns the original submission,
         // including after a process restart (the index lives in submissions.json).
-        const existing = await store.findByRequestId(requestId);
-        if (existing) return { submissionId: existing.submissionId, requestId };
+        if (existingConversationId !== undefined) {
+          const existing = await conversationStore(existingConversationId).findByRequestId(requestId);
+          if (existing) return { submissionId: existing.submissionId, requestId };
+        }
+        const checked = validateSubmissionIdentity(identityFields);
+        if (checked.error !== undefined) throw new BadRequestError(checked.error);
 
-        const submissionId = await readyWorkspace().allocateSubmission(conversationId);
+        // For a new aggregate, the filesystem-safe aggregate id doubles as the conversation id.
+        const conversationId = existingConversationId ?? aggregateId;
+        if (existingConversationId === undefined) await workspace.resolveConversation(aggregateId, conversationId);
+        const store = conversationStore(conversationId);
+        await store.ensure();
+        const submissionId = await workspace.allocateSubmission(conversationId);
         const record: SubmissionRecord = {
           submissionId,
           requestId,
@@ -2522,6 +2541,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           answer: null,
           error: null,
           ...(configRef === undefined ? {} : { config: configRef }),
+          ...checked.identity,
           model: config!.model,
           api: config!.api,
           createdAt: now(),
@@ -2665,7 +2685,8 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
       const store = conversationStore(conversationId);
       const record = await store.findBySubmissionId(submissionId);
       if (!record) throw new NotFoundError();
-      const statusRecord: SubmissionStatus = { ...record };
+      const { tenantId: _tenantId, agentId: _agentId, ...publicRecord } = record;
+      const statusRecord: SubmissionStatus = publicRecord;
       statusRecord.artifacts = await publishedArtifactRefs(store, submissionId);
       if (isTerminalStatus(record.status)) return statusRecord;
       let unresolved: ReturnType<typeof unresolvedPending> = [];

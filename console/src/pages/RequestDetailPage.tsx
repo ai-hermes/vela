@@ -39,6 +39,8 @@ import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 
+const TOOL_HISTORY_REFRESH_EVERY_POLLS = 3;
+
 function CopyButton({ value, label = '复制' }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -93,7 +95,8 @@ export function RequestDetailPage() {
   const authLoading = useAuthStore((s) => s.loading);
   const tenantId = tenantSession?.tenantId ?? '';
   const { id = '' } = useParams();
-  const [request, setRequest] = useState<VelaRequest | null>(null);
+  const [requestState, setRequestState] = useState<{ request: VelaRequest; silent?: boolean } | null>(null);
+  const request = requestState?.request ?? null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notFound, setNotFound] = useState(false);
@@ -110,7 +113,7 @@ export function RequestDetailPage() {
   const toolHistory = useRequestToolCalls(request?.id);
   const lastToolRefreshRequestRef = useRef<{
     id: string;
-    request: VelaRequest;
+    polls: number;
     terminal: boolean;
   } | null>(null);
   // Mark the active route id during render so an in-flight load for the
@@ -118,23 +121,21 @@ export function RequestDetailPage() {
   loadGuardRef.current.setActiveId(id);
 
   useEffect(() => {
-    if (!request) {
+    if (!requestState) {
       lastToolRefreshRequestRef.current = null;
       return;
     }
+    const { request, silent } = requestState;
     const terminal = isTerminalStatus(request.status);
     const previous = lastToolRefreshRequestRef.current;
-    lastToolRefreshRequestRef.current = { id: request.id, request, terminal };
-    if (
-      !previous ||
-      previous.id !== request.id ||
-      previous.request === request ||
-      previous.terminal
-    ) {
-      return;
-    }
-    void toolHistory.reload({ force: terminal });
-  }, [request, toolHistory.reload]);
+    const sameRequest = previous?.id === request.id;
+    const polls = silent && sameRequest
+      ? (previous.polls + 1) % TOOL_HISTORY_REFRESH_EVERY_POLLS
+      : 0;
+    lastToolRefreshRequestRef.current = { id: request.id, polls, terminal };
+    if (!sameRequest || previous.terminal || (!terminal && polls !== 0)) return;
+    void toolHistory.reload({ background: silent, force: terminal });
+  }, [requestState, toolHistory.reload]);
 
   const load = useCallback(
     async (signal?: AbortSignal, options: { silent?: boolean } = {}) => {
@@ -149,13 +150,13 @@ export function RequestDetailPage() {
       try {
         const response = await getRequest(id);
         if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
-        setRequest(response.request);
+        setRequestState({ request: response.request, silent });
       } catch (err) {
         if (signal?.aborted || !loadGuardRef.current.isCurrent(token)) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         // Background polling keeps the last good snapshot on transient errors.
         if (silent) return;
-        setRequest(null);
+        setRequestState(null);
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
         } else {
@@ -171,7 +172,7 @@ export function RequestDetailPage() {
   );
 
   useEffect(() => {
-    setRequest(null);
+    setRequestState(null);
     setCancelError('');
     setCancelState(null);
     setPendingActionError('');
@@ -240,7 +241,7 @@ export function RequestDetailPage() {
       if (!loadGuardRef.current.isActive(actionRequestId)) return;
       pendingKeyRef.current = outcome.keyState;
       if (!outcome.refreshed && outcome.response?.request) {
-        setRequest(outcome.response.request);
+        setRequestState({ request: outcome.response.request });
       }
       if (outcome.error) setPendingActionError(outcome.error);
       if (outcome.notice) setPendingActionNotice(outcome.notice);

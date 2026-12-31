@@ -234,7 +234,10 @@ def build_agent_graph(
     saver: Any,
     adapter: Any,
     run: Any,
+    *,
+    tool_identity: tuple[str | None, str | None],
 ):
+    tenant_id, agent_id = tool_identity
     llm = ChatOpenAI(
         model=config.llm_model,
         api_key=config.llm_api_key,
@@ -305,8 +308,8 @@ def build_agent_graph(
             try:
                 adapter._ensure_running(run)
                 with tool_context(
-                    tenant_id=config.tenant_id,
-                    agent_id=config.agent_id,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
                     aggregate_id=run.aggregate_id,
                     request_id=run.request_id,
                     call_id=provider_call_id,
