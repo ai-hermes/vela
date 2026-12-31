@@ -50,11 +50,10 @@ async function main(): Promise<void> {
 
   if (mode?.startsWith("recovery-")) {
     const isRead = mode === "recovery-read-first" || mode === "recovery-read";
-    const isFirst = mode === "recovery-first" || mode === "recovery-before-body" || mode === "recovery-read-first";
+    const isFirst = mode.startsWith("recovery-first") || mode === "recovery-before-body" || mode === "recovery-read-first";
     const originalSpawn = childProcess.spawn;
     Object.assign(childProcess, { spawn(...args: unknown[]) {
-      const invocation = currentToolContext();
-      if (invocation) writeFileSync(join(stateRoot, `${mode}.key.json`), JSON.stringify(invocation));
+      writeFileSync(join(stateRoot, `${mode}.key.json`), JSON.stringify(currentToolContext() ?? null));
       return Reflect.apply(originalSpawn, childProcess, args);
     } });
     syncBuiltinESMExports();
@@ -68,7 +67,8 @@ async function main(): Promise<void> {
     }
     const adapter = createOpenAIHarnessAdapter({
       workspaceRoot, stateRoot, api: "chat_completions", durablePending: true, approvalTools: [isRead ? "read" : "bash"],
-      env: { ...process.env, ...(mode === "recovery-second" ? { VELA_AGENT_ID: "changed-env-agent" } : {}) },
+      env: { ...process.env, ...(mode === "recovery-second" ? { VELA_AGENT_ID: "changed-env-agent" }
+        : mode === "recovery-first-no-key" ? { VELA_AGENT_ID: "" } : {}) },
       storage: {
         workspaceStore: () => new FileWorkspaceStore(join(stateRoot, "openai-agents")),
         sessionStore: (id) => new CrashAfterBody(workspaceRoot, stateRoot, id),

@@ -9,13 +9,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { Agent, RunContext, RunState, UserError } from "@openai/agents";
+import { Agent, RunContext, RunState, RunToolCallItem, RunToolCallOutputItem, UserError } from "@openai/agents";
 import { createOpenAISpikeHarnessAdapter as createOpenAIHarnessAdapter } from "../src/adapters/openai-agents/adapter.js";
 import { ConversationStore, WorkspaceStore } from "../src/adapters/openai-agents/store.js";
 import { frameworkSubmissionView } from "../src/adapters/openai-agents/framework-adapter.js";
 import { automaticRecovery, digestOriginalArguments } from "../src/adapters/openai-agents/recovery.js";
 import type { PendingDecision, PendingEntry, RunCheckpoint } from "../src/adapters/openai-agents/pending.js";
 import type { ToolExecutionStart } from "../src/adapters/openai-agents/storage.js";
+import { createLocalTools } from "../src/adapters/openai-agents/tools.js";
 import {
   inputDigest,
   type OpenAIAdapterOptions,
@@ -1713,6 +1714,36 @@ test("a retained result repairs a reused call identity after a failed settle com
   await assert.rejects(readFile(join(f.store.cwd, "marker.txt")), { code: "ENOENT" });
 });
 
+test("a mixed checkpoint never settles a reused ID with the preceding invocation's output", async (t) => {
+  const old = { id: "repeat", name: "bash", arguments: { command: "printf a >> effects.txt" } };
+  const next = { ...old, arguments: { command: "printf b >> effects.txt" } };
+  const f = await recoveryFixture(t, [next]);
+  await writeFile(join(f.store.cwd, "effects.txt"), "a");
+  await f.seed(old);
+  assert.equal((await f.seed(next))?.callIdentity, "repeat#2");
+  const agent = new Agent({
+    name: "vela", tools: createLocalTools({ cwd: f.store.cwd, approvalTools: new Set(["bash"]), sink: { settle() {} } }),
+  });
+  const state = await RunState.fromString(agent, f.checkpoint.runState);
+  state._generatedItems.unshift(
+    new RunToolCallItem({ type: "function_call", name: old.name, callId: old.id, arguments: JSON.stringify(old.arguments) }, agent),
+    new RunToolCallOutputItem({
+      type: "function_call_result", name: old.name, callId: old.id, status: "completed", output: "old result",
+    }, agent, "old result"),
+  );
+  await f.arm([], { runState: state.toString() });
+  const adapter = await f.open();
+  assert.deepEqual((await waitPending(adapter, 1)).pendingInputs?.map(({ id }) => id), ["tr_repeat#2"]);
+  const parked = await RunState.fromString(agent, (await f.store.readCheckpoint(1))!.runState);
+  assert.equal(parked._context.isToolApproved({ toolName: "bash", callId: "repeat" }), true);
+  const [completed, waiting] = await f.store.readToolExecutions(1);
+  assert.equal(completed?.status, "done");
+  assert.deepEqual(completed.result.output, [{ type: "text", text: "old result" }]);
+  assert.equal(waiting?.status, "started");
+  assert.equal(await readFile(join(f.store.cwd, "effects.txt"), "utf8"), "a");
+  assert.equal(f.mock.calls.length, 1);
+});
+
 for (const [policy, recovery] of [
   ["retryable", "undecided"],
   ["requiresManualResolution", "approve"],
@@ -1802,9 +1833,10 @@ test("an orphan yields to saved SDK approval, rejection and expiry without a rec
   }
 });
 
-for (const scenario of ["before body", "H3", "two crashes"] as const) {
+for (const scenario of ["before body", "H3", "two crashes", "two crashes without key"] as const) {
   test(`H3 requires a separate approval (${scenario})`, { timeout: 20000 }, async (t) => {
-    const crashAgain = scenario === "two crashes";
+    const crashAgain = scenario.startsWith("two crashes");
+    const withoutKey = scenario === "two crashes without key";
     const root = await mkdtemp(join(tmpdir(), "vela-h3-"));
     const workspaceRoot = join(root, "workspace");
     const stateRoot = join(root, "state");
@@ -1831,10 +1863,11 @@ for (const scenario of ["before body", "H3", "two crashes"] as const) {
       await rm(root, { recursive: true, force: true });
     });
     const beforeBody = scenario === "before body";
-    const key = await crash(beforeBody ? "recovery-before-body" : "recovery-first");
+    const key = await crash(beforeBody ? "recovery-before-body" : withoutKey ? "recovery-first-no-key" : "recovery-first");
     const [initial] = await store.readToolExecutions(1);
     assert.equal(initial?.status, "started");
-    if (!beforeBody) assert.deepEqual(key, { callId: "h3", idempotencyKey: initial.idempotencyKey });
+    if (withoutKey) assert.equal(initial.idempotencyKey, null);
+    if (!beforeBody) assert.deepEqual(key, withoutKey ? null : { callId: "h3", idempotencyKey: initial.idempotencyKey });
     await adapter.open();
     const pending = (await waitPending(adapter, 1)).pendingInputs!;
     assert.deepEqual(pending.map(({ id, arguments: args }) => [id, args]), [
