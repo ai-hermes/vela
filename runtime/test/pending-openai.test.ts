@@ -1818,6 +1818,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     VELA_STATE_DIR: stateRoot,
     VELA_DURABLE_PENDING: "1",
     VELA_OPENAI_CONFIG_REVISION: "verify",
+    VELA_RUN_BUDGET_PRICING: "1",
     VELA_CONFIG_DIR: join(stateRoot, "mount"),
     VELA_APPROVAL_TOOLS: "bash",
     VELA_TENANT_ID: REQUEST_IDENTITY.tenantId,
@@ -1886,19 +1887,33 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
 
     const identityWarnings = () => stderr.split("\n").filter((line) => line.includes('"event":"submission_identity_mismatch"'));
     const request = { requestId: "http-pending-1", prompt: "run" };
-    assert.deepEqual(await api("/submissions", { ...request, config: null }, 400), { error: "invalid config" });
+    assert.deepEqual(await api("/submissions", {
+      ...request, config: null, tenantId: 123, runBudget: null,
+    }, 400), { error: "invalid config" });
     const hex = createHash("sha256").update("{}").digest("hex");
     const config = { revisionId: "http-verify", digest: `sha256:${hex}` };
     const revision = join(stateRoot, "mount", "revisions", `sha256-${hex}`);
     await mkdir(revision, { recursive: true });
     await writeFile(join(revision, "config.json"), "{}");
-    const submitted = await api("/submissions", { ...request, ...REQUEST_IDENTITY, config }, 202);
+    assert.match((await api("/submissions", { ...request, config, tenantId: 123, runBudget: null }, 400)).error, /tenantId/);
+    assert.deepEqual(await api("/submissions", { ...request, config, runBudget: null }, 400), {
+      error: "budget pricing snapshot unavailable",
+    });
+    const pricingBytes = Buffer.from('{"providers":{},"schemaVersion":1}');
+    const priceHex = createHash("sha256").update(pricingBytes).digest("hex");
+    const pricing = { version: "v1", digest: `sha256:${priceHex}` };
+    const pricingDir = join(stateRoot, "mount", "pricing", pricing.version, `sha256-${priceHex}`);
+    await mkdir(pricingDir, { recursive: true });
+    await writeFile(join(pricingDir, "table.json"), pricingBytes);
+    const submission = { ...request, ...REQUEST_IDENTITY, config, runBudget: { pricing } };
+    const submitted = await api("/submissions", submission, 202);
     const id = submitted.submissionId as number;
     assert.equal(id, 1);
     await rm(revision, { recursive: true });
-    assert.deepEqual(await api("/submissions", { ...request, ...REQUEST_IDENTITY, config }, 202), submitted);
+    await rm(pricingDir, { recursive: true });
+    assert.deepEqual(await api("/submissions", submission, 202), submitted);
     assert.deepEqual(await api("/submissions", {
-      ...request, ...REQUEST_IDENTITY, requestId: "fresh-after-removal", config,
+      ...submission, requestId: "fresh-after-removal",
     }, 409), { error: "config mismatch" });
     assert.deepEqual(await api("/submissions", { ...request, config: null }, 202), submitted);
     assert.deepEqual(await api("/submissions", { ...request, tenantId: 123 }, 202), submitted);
@@ -1913,6 +1928,7 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal(pendingRecord.status, "placed");
     assert.deepEqual(pendingRecord.config, config);
     assert.equal(Object.hasOwn(pendingRecord, "configBytesBase64"), false);
+    assert.equal(Object.hasOwn(pendingRecord, "pricingSnapshot"), false);
     assert.equal(pendingRecord.pendingInputs[0].id, "pi_call_b");
     assert.equal("tenantId" in pendingRecord || "agentId" in pendingRecord, false);
     assert.equal(identityWarnings().length, 0, "Agent UUID comparison ignores case");
@@ -1945,6 +1961,8 @@ test("shared HTTP server /input route drives the framework shim and keeps v1 sta
     assert.equal("tenantId" in done || "agentId" in done, false);
     const stored = await new ConversationStore(workspaceRoot, stateRoot, "default").findBySubmissionId(id);
     assert.deepEqual({ tenantId: stored?.tenantId, agentId: stored?.agentId }, REQUEST_IDENTITY);
+    assert.equal(stored?.configBytesBase64, Buffer.from("{}").toString("base64"));
+    assert.deepEqual(stored?.pricingSnapshot, { ...pricing, bytesBase64: pricingBytes.toString("base64") });
     const messageTarget = await api(
       `/submissions/${id}/input`,
       { idempotencyKey: "http-msg", kind: "message", target: "pi_call_b", payload: { text: "hi" } },

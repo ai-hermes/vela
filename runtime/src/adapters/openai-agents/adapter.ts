@@ -2548,7 +2548,9 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
           const pricing = validateRunBudgetPricing(runBudget);
           const message = "budget pricing snapshot unavailable";
           if (pricing === undefined) throw new BadRequestError(message);
-          const snapshot = await loadPricingSnapshot(pricing, { configDir });
+          const snapshot = await loadPricingSnapshot(pricing, {
+            configDir: env.VELA_CONFIG_DIR || "/run/vela/config",
+          });
           if (!snapshot.ok) throw new BadRequestError(message);
           pricingSnapshot = { ...pricing, bytesBase64: snapshot.bytes.toString("base64") };
         }

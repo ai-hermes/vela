@@ -349,7 +349,8 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
   内部开关 `VELA_OPENAI_CONFIG_REVISION=verify` 启用精确字节校验，`VELA_CONFIG_DIR` 未设置或为空时
   使用 `/run/vela/config`。非法引用返回 `400 {"error":"invalid config"}`，无法读取、损坏或摘要不匹配
   返回 `409 {"error":"config mismatch"}`。两类失败均不创建 submission，且 `/readyz` 独立于配置校验。
-- **配置快照**。校验通过后，原始字节与引用随同一条 submission 记录持久化。重启和 wake 后保留原快照，
+- **配置快照**。配置校验后再校验身份和价格快照，并分配会话与 submission ID。原始配置与价格快照
+  随同一次 submission 写入持久化。重启和 wake 后保留原快照，
   `GET` 仅回显引用。revision 字段到 Agent run 的映射由后续交付，`features.configRevision` 的
   `verify` 声明和对应 TCK 由 P8 交付。
 - **输入继承（v2 §7.3.3）**。N/A。OpenAI Agents 未声明 `inputInjection`，其 `/input` 只处理原
