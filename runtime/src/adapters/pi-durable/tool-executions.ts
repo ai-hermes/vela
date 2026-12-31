@@ -40,7 +40,7 @@ export function toolExecutionsTable(schema: PgSchema): string {
   return `${schema.quotedSchema}.tool_executions`;
 }
 
-const idempotentTools = new Set(["read", "tool_search", "codemode", "publish_artifact", "echo"]);
+const idempotentTools = new Set(["read", "tool_search", "codemode", "publish_artifact"]);
 const parkTools = new Set(["call_agent", "wait_for_event"]);
 const policies: readonly RecoveryPolicy[] = ["idempotent", "retryable", "requiresManualResolution"];
 
@@ -104,7 +104,9 @@ export class PiToolExecutions {
         await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
           JSON.stringify([table, this.lease.harnessId, submissionId]),
         ]);
-        // Rows written before migration 003 keep their original key and reserve their raw ID in a surviving run.
+        // Legacy rows lack a submission ID. Pi mints entry and task IDs from the same increasing
+        // storage sequence. Its tool tasks are created after the run's first entry, and only one
+        // run is live in a conversation. Reserve their raw IDs without changing their stored keys.
         const { rows } = await tx.query<{ call_identity: string }>(`SELECT COALESCE(call_identity, call_id) AS call_identity FROM ${table}
           WHERE harness_id = $1 AND submission_id = $2
           UNION ALL
@@ -144,7 +146,7 @@ export class PiToolExecutions {
       ]));
     } catch (error) {
       if (error instanceof PostgresStorageLeaseLostError) throw error;
-      // Pi can commit the original outcome. The startup sweep can repair this record from it.
+      // Let Pi commit the original outcome even if the Vela write fails.
       console.warn(JSON.stringify({
         event: "tool_execution_settle_failed",
         harnessId: this.lease.harnessId,

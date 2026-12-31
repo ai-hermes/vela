@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type TaskId, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { ExecutionError, type ShellExecOptions } from "@earendil-works/pi-durable/env";
 import { obj } from "@earendil-works/pi-schema";
 import { Pool } from "pg";
 import { createPgSchema, createPostgresStoragePool, fromPgPool } from "pi-durable-pg";
@@ -11,7 +16,9 @@ import { withPiToolContext } from "../src/adapters/pi-durable/tool-context.js";
 import { LOCAL_DATABASE } from "../src/config.js";
 import { applyRuntimeMigrations } from "../src/migrate.js";
 import { derivePendingInputs } from "../src/pending.js";
+import { createExecutionEnvironments } from "../src/runtime.js";
 import { currentToolContext, deriveToolContext } from "../src/tool-context.js";
+import { createProductionRegistry } from "../src/tools.js";
 
 const db = new Pool({ connectionString: LOCAL_DATABASE, connectionTimeoutMillis: 3000 });
 const schema = createPgSchema({ schema: `vela_recovery_${randomUUID().replaceAll("-", "")}` });
@@ -42,6 +49,74 @@ test("Pi accepts only declared recovery policies with a verified path for retrya
   for (const recoveryPolicy of ["unknown", "retryable"]) {
     const extension = defineExtension({ name: "test", tools: [{ ...registration, recoveryPolicy }] });
     assert.throws(() => withPiToolContext(extension), /Invalid recoveryPolicy/);
+  }
+});
+
+test("Pi applies workspace and bash guards to the saved arguments of approved recoveries", async (t) => {
+  const harnessId = "recovery-hardening";
+  const storage = await pool.open(harnessId);
+  const executions = new PiToolExecutions(driver, schema, storage);
+  const root = await mkdtemp(join(tmpdir(), "vela-recovery-hardening-"));
+  const environments = createExecutionEnvironments(root);
+  try {
+    const registry = await createProductionRegistry({
+      durablePending: true,
+      toolScope: { durablePending: true, executions: () => executions, resolveAggregate: async () => "default" },
+    });
+    const env = await environments.get({ conversationId: ROOT_CONVERSATION_ID } as Parameters<typeof environments.get>[0]);
+    const seed = async (name: "write" | "bash", id: number, args: object) => {
+      const callId = `${name}-${id}`;
+      const api = {
+        ...toolApi(id, callId, async () => ({ kind: "value", value: { kind: "approve", payload: {} } })),
+        env, snapshot: async () => undefined,
+      } as ToolExecutionApi;
+      const registration = registry.snapshot().tools().find(({ tool }) => tool.name === name);
+      assert.ok(registration);
+      await db.query(`INSERT INTO ${toolExecutionsTable(schema)}
+        (harness_id, conversation_id, task_id, call_id, name, policy, arguments, submission_id, call_identity)
+        VALUES ($1,$2,$3,$4,$5,'requiresManualResolution',$6,$7,$4)`,
+      [harnessId, api.conversationId, api.taskId, callId, name, JSON.stringify(args), invocation.submissionId]);
+      return { api, execute: (provided: unknown) => registration.tool.execute(provided as never, api, ctx) };
+    };
+
+    const outside = join(root, "outside.txt");
+    const link = join(env.cwd, "link.txt");
+    await writeFile(outside, "sentinel");
+    await symlink(join(env.cwd, "original.txt"), link);
+    const write = await seed("write", 60, { path: "@link.txt", content: "saved" });
+    await unlink(link);
+    await symlink(outside, link);
+    await assert.rejects(() => write.execute({ path: "ignored.txt", content: "ignored" }), /outside the conversation workspace/);
+    assert.equal(await readFile(outside, "utf8"), "sentinel");
+    assert.equal(existsSync(join(env.cwd, "ignored.txt")), false);
+    assert.equal((await executions.read(write.api))?.recovery_attempts, 1);
+
+    t.mock.property(process, "env", { ...process.env, VELA_API_TOKEN: "fixture-secret" });
+    const shell = t.mock.method(env, "exec", async (_command: unknown, _options: ShellExecOptions) =>
+      ({ ok: false as const, error: new ExecutionError("timeout", "fixture") }));
+    for (const [index, timeout] of [undefined, 5000].entries()) {
+      const requested = { command: "printf saved", timeout };
+      const bash = await seed("bash", 61 + index, requested);
+      const expected = timeout === undefined ? 120 : 600;
+      await assert.rejects(() => bash.execute({ command: "printf ignored", timeout: 1 }),
+        new RegExp(`Command timed out after ${expected} seconds`));
+      const [command, settings] = shell.mock.calls[index]!.arguments;
+      assert.equal(command, requested.command);
+      assert.ok(settings);
+      assert.equal(settings.timeout, expected);
+      assert.equal(settings.inheritEnv, false);
+      assert.equal(settings.env?.VELA_API_TOKEN, undefined);
+      assert.deepEqual(settings.spill, { afterBytes: 50 * 1024, afterLines: 2000 });
+      assert.equal((await executions.read(bash.api))?.recovery_attempts, 1);
+    }
+    assert.equal(shell.mock.callCount(), 2);
+    shell.mock.restore();
+    const timed = await seed("bash", 63, { command: "sleep 5", timeout: 0.1 });
+    await assert.rejects(() => timed.execute({ command: "printf ignored", timeout: 1 }), /Command timed out after 0.1 seconds/);
+  } finally {
+    await storage.close(ctx);
+    await environments.cleanup(ctx);
+    await rm(root, { recursive: true, force: true });
   }
 });
 

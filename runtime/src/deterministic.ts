@@ -119,7 +119,7 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink, toolSc
   const registry = createRegistry();
   registry.install(withPiToolContext(canonicalizeExtensionToolSchemas(defineExtension({
     name: "vela",
-    tools: [defineTool({
+    tools: [{ ...defineTool({
       name: "echo",
       description: "Echo the length of the input text; pure and replay-safe, test/demo only",
       parameters: obj({ text: str() }),
@@ -129,7 +129,7 @@ export function createDeterministicRegistry(hold: Hold, event: EventSink, toolSc
         if (hold === "tool") await untilAborted(ctx.abortSignal);
         return { output: [{ type: "text", text: `length=${Array.from(text).length}` }] };
       },
-    })],
+    }), recoveryPolicy: "idempotent" as const }],
   })), toolScope));
   // Keep the deterministic demo honest about `features.artifacts`: the publish tool exists even
   // though the deterministic model never calls it.
