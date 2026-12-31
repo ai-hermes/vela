@@ -1,7 +1,7 @@
 package provision
 
 import (
-	"bytes"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -12,9 +12,10 @@ import (
 
 func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	base := &pb.ActorTemplate{
-		Metadata:   &pb.ResourceMetadata{Atespace: "ants", Name: "base", Uid: "uid", Version: 1},
-		Containers: []*pb.Container{{Name: "runtime"}},
-		Volumes:    []*pb.Volume{{Name: "system", SystemInfo: &pb.SystemInfoVolumeSource{}}},
+		Metadata:           &pb.ResourceMetadata{Atespace: "ants", Name: strings.Repeat("a", 63), Uid: "uid", Version: 1},
+		Containers:         []*pb.Container{{Name: "runtime"}},
+		Volumes:            []*pb.Volume{{Name: "system", SystemInfo: &pb.SystemInfoVolumeSource{}}},
+		GoldenEgressPolicy: &pb.EgressPolicyTemplate{},
 	}
 	system := base.Volumes[0].SystemInfo
 	unknown := protowire.AppendString(protowire.AppendTag(nil, 99, protowire.BytesType), "future field")
@@ -27,6 +28,11 @@ func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	name := derived.GetMetadata().GetName()
+	if again, err := deriveConfigTemplate(base, "runtime", image); err != nil || again.GetMetadata().GetName() != name ||
+		!regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).MatchString(name) {
+		t.Fatalf("derived name is invalid or unstable: %q, %v", name, err)
+	}
 	wire, err := proto.Marshal(&pb.CreateActorTemplateRequest{ActorTemplate: derived})
 	if err != nil {
 		t.Fatal(err)
@@ -35,8 +41,19 @@ func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	if err := proto.Unmarshal(wire, &got); err != nil {
 		t.Fatal(err)
 	}
-	roundTrip := got.GetActorTemplate().Volumes[0].SystemInfo
-	if !bytes.Equal(roundTrip.ProtoReflect().GetUnknown(), unknown) || !proto.Equal(roundTrip, system) {
+	created := got.GetActorTemplate()
+	roundTrip := created.Volumes[0].SystemInfo
+	if !proto.Equal(roundTrip, system) {
 		t.Fatalf("round trip changed system-info fields: %v", roundTrip)
+	}
+	if created.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != pb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED ||
+		created.GetGoldenEgressPolicy() != nil {
+		t.Fatalf("golden snapshots must be disabled and golden egress cleared: %v", created)
+	}
+	runtime := created.Containers[0]
+	mount, env := runtime.VolumeMounts[0], runtime.Env[0]
+	if mount.GetMountPath() != "/run/vela/config" || env.GetName() != "VELA_CONFIG_DIR" || env.GetValue() != mount.GetMountPath() ||
+		mount.GetName() != created.Volumes[1].GetName() || created.Volumes[1].GetImage().GetReference() != image || len(base.Volumes) != 1 {
+		t.Fatalf("invalid config volume, mount or env: %v, %v", mount, env)
 	}
 }
