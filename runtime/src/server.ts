@@ -404,11 +404,14 @@ const server = createServer(async (req, res) => {
         if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
         const parsedConfig = validateConfigRef((input as Record<string, unknown>).config);
         if (parsedConfig.error !== undefined) throw new HttpError(400, parsedConfig.error);
+        const { tenantId, agentId } = input as Record<string, unknown>;
         const submission = await readyAdapter().submit({
           requestId: input.requestId,
           prompt: input.prompt,
           aggregateId,
           ...(parsedConfig.config === undefined ? {} : { config: parsedConfig.config }),
+          ...(tenantId === undefined ? {} : { tenantId }),
+          ...(agentId === undefined ? {} : { agentId }),
         });
         result = { submissionId: submission.submissionId, requestId: input.requestId };
         status = 202;

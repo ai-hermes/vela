@@ -22,6 +22,8 @@ import { applyRuntimeMigrations } from "../src/migrate.js";
 import { AgentRuntime } from "../src/runtime.js";
 import { createPiDurableHarnessAdapter } from "../src/adapters/pi-durable/adapter.js";
 import { PiToolExecutions, toolExecutionsTable } from "../src/adapters/pi-durable/tool-executions.js";
+import { currentToolContext } from "../src/tool-context.js";
+import { PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION } from "../src/pending.js";
 import { ArtifactStore } from "../src/artifact-store.js";
 import { ArtifactDoc } from "../src/artifact-publish.js";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -289,7 +291,7 @@ const MODEL_ENV = [
   "VELA_LLM_MAX_TOKENS",
 ];
 
-async function launch(harnessId: string, hold = "") {
+async function launch(harnessId: string, hold = "", overrides: NodeJS.ProcessEnv = {}) {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     DATABASE_URL: "",
@@ -306,6 +308,7 @@ async function launch(harnessId: string, hold = "") {
     VELA_TEST_HOLD: hold,
     // Keep deterministic tool runs out of the real $HOME/workspace.
     VELA_WORKSPACE_ROOT: workspaceRoot,
+    ...overrides,
   };
   for (const name of MODEL_ENV) delete env[name];
   const child = spawn(process.execPath, ["dist/server.js"], {
@@ -342,7 +345,8 @@ async function launch(harnessId: string, hold = "") {
     assert.equal(res.status, expected, JSON.stringify(result));
     return result;
   }
-  return { child, base, events, api, ready, stop: () => terminate(child) };
+  const identityWarnings = () => stderr.split("\n").filter((line) => line.includes('"event":"submission_identity_mismatch"'));
+  return { child, base, events, api, ready, identityWarnings, stop: () => terminate(child) };
 }
 
 async function done(actor: Awaited<ReturnType<typeof launch>>, id: number) {
@@ -509,28 +513,123 @@ test("HTTP guards, concurrent duplicate admission, isolation, sleep/reopen prese
   } finally { await a.stop(); await b.stop(); }
 });
 
-for (const phase of ["model", "tool"]) {
-  test(`SIGKILL during ${phase}: new process resumes without resubmit; request ID survives`, { timeout: 30000 }, async () => {
-    const harnessId = `crash-${phase}`;
-    const request = { requestId: "crash-request", prompt: "restart", aggregateId: "team-crash" };
+const mixedCaseIdentity = { tenantId: "tenant-1", agentId: "9AbCdEf0-1234-4567-8aBb-0123456789AB" };
+const otherIdentity = { tenantId: "tenant-1", agentId: "9abcdef0-1234-4567-8abb-0123456789ac" };
+
+function toolKey(tenantId: string, agentId: string, aggregateId: string, requestId: string, callId: string): string {
+  return createHash("sha256").update(JSON.stringify([tenantId, agentId, aggregateId, requestId, callId])).digest("hex");
+}
+
+async function storedIdentities(harnessId: string) {
+  const { rows } = await db.query(`SELECT d.key_value AS submission_id, r.content
+    FROM "${schema}".documents d JOIN "${schema}".document_revisions r
+      ON d.harness_id = r.harness_id AND d.id = r.document_id
+    WHERE d.harness_id = $1 AND d.kind = 'vela.submission-identity'
+    ORDER BY d.created_at`, [harnessId]);
+  return rows.map(({ submission_id, content }) => ({
+    submissionId: Number(submission_id),
+    tenantId: JSON.parse(content.tenantIdJson),
+    agentId: content.agentId,
+  }));
+}
+
+test("Pi admits identity once and scopes tool keys for two Agents sharing a template", { timeout: 30000 }, async () => {
+  const tenantId = ` ${"é".repeat(63)} `;
+  const env = { VELA_TENANT_ID: tenantId, VELA_AGENT_ID: mixedCaseIdentity.agentId.toLowerCase(), VELA_DURABLE_PENDING: "1" };
+  const a = await launch("identity-a", "", env);
+  const b = await launch("identity-b", "", env);
+  try {
+    const request = { requestId: "shared", prompt: "hello", aggregateId: "team" };
+    const aIdentity = { tenantId, agentId: mixedCaseIdentity.agentId };
+    const bIdentity = { tenantId, agentId: otherIdentity.agentId };
+    const first = await a.api("/submissions", { ...request, ...aIdentity,
+      config: { revisionId: "rev-1", digest: "sha256:1" } }, 202);
+    const second = await b.api("/submissions", { ...request, ...bIdentity }, 202);
+    const firstRecord = await done(a, first.submissionId);
+    await done(b, second.submissionId);
+    assert.equal("tenantId" in firstRecord, false);
+    assert.equal("agentId" in firstRecord, false);
+    assert.deepEqual(firstRecord.config, { revisionId: "rev-1", digest: "sha256:1" });
+
+    const firstTool = a.events.find((event) => event.event === "tool-started");
+    const secondTool = b.events.find((event) => event.event === "tool-started");
+    assert.ok(firstTool && secondTool);
+    assert.equal(firstTool.callId, secondTool.callId);
+    assert.equal(firstTool.idempotencyKey, toolKey(tenantId, aIdentity.agentId, "team", "shared", firstTool.callId));
+    assert.equal(secondTool.idempotencyKey, toolKey(tenantId, bIdentity.agentId, "team", "shared", secondTool.callId));
+    assert.notEqual(firstTool.idempotencyKey, secondTool.idempotencyKey);
+    assert.deepEqual(a.identityWarnings(), []);
+
+    const input = { idempotencyKey: "identity-input", kind: "message", payload: { text: "hello" } };
+    for (const field of [{ tenantId }, { agentId: bIdentity.agentId }]) {
+      await a.api(`/submissions/${first.submissionId}/input`, { ...input, ...field }, 400);
+      await a.api(`/submissions/${first.submissionId}/input`, { ...input, payload: { ...input.payload, ...field } }, 400);
+    }
+    for (const identity of [bIdentity, { tenantId: null }, { agentId: "invalid" }]) {
+      assert.deepEqual(await a.api("/submissions", { ...request, ...identity }, 202), first);
+    }
+    assert.deepEqual(a.identityWarnings(), []);
+    assert.deepEqual(await storedIdentities("identity-a"), [{ submissionId: first.submissionId, ...aIdentity }]);
+
+    const thirdIdentity = { tenantId: "tenant\0\ud800", agentId: bIdentity.agentId };
+    const third = await b.api("/submissions", { ...request, requestId: "another", ...thirdIdentity }, 202);
+    await done(b, third.submissionId);
+    assert.equal(b.identityWarnings().length, 1);
+    assert.deepEqual(await storedIdentities("identity-b"), [
+      { submissionId: second.submissionId, ...bIdentity },
+      { submissionId: third.submissionId, ...thirdIdentity },
+    ]);
+  } finally { await a.stop(); await b.stop(); }
+});
+
+test("Pi rejects invalid identities before creating a new submission", { timeout: 30000 }, async () => {
+  const actor = await launch("identity-invalid");
+  try {
+    for (const identity of [
+      { tenantId: "tenant-1" }, { agentId: otherIdentity.agentId },
+      { ...otherIdentity, tenantId: null }, { ...otherIdentity, agentId: 123 },
+      { ...otherIdentity, tenantId: "" }, { ...otherIdentity, tenantId: "\t\n\u00a0" },
+      { ...otherIdentity, tenantId: "é".repeat(65) }, { ...otherIdentity, agentId: "" },
+      { ...otherIdentity, agentId: "not-a-uuid" }, { ...otherIdentity, agentId: `${otherIdentity.agentId} ` },
+    ]) {
+      await actor.api("/submissions", { requestId: "invalid", prompt: "hello", ...identity }, 400);
+    }
+    const { rows } = await db.query(`SELECT id FROM "${schema}".submissions WHERE harness_id = $1`, ["identity-invalid"]);
+    assert.deepEqual(rows, []);
+    assert.deepEqual(await storedIdentities("identity-invalid"), []);
+  } finally { await actor.stop(); }
+});
+
+for (const { phase, suffix, identity, noEnv } of [
+  { phase: "model", suffix: "" },
+  { phase: "tool", suffix: "" },
+  { phase: "tool", suffix: "-submission-identity", identity: mixedCaseIdentity },
+  { phase: "tool", suffix: "-no-env", noEnv: true },
+]) {
+  test(`SIGKILL during ${phase}${suffix}: new process resumes without resubmit; request ID survives`, { timeout: 30000 }, async () => {
+    const harnessId = `crash-${phase}${suffix}`;
+    const request = { requestId: "crash-request", prompt: "restart", aggregateId: "team-crash", ...identity };
+    const beforeEnv = noEnv || identity ? { VELA_AGENT_ID: " " } : {};
+    const afterEnv = identity ? { VELA_AGENT_ID: "different-after-restart" } : beforeEnv;
     const table = toolExecutionsTable(createPgSchema({ schema }));
     const records = () => db.query(`SELECT task_id, arguments, call_id, idempotency_key, started_at, settled_at, outcome
       FROM ${table} WHERE harness_id = $1`, [harnessId]);
-    const a = await launch(harnessId, phase);
+    const a = await launch(harnessId, phase, beforeEnv);
     const submitted = await a.api("/submissions", request, 202);
     const before = await eventually(async () => a.events.find((event) => event.event === `${phase}-started`));
     const beforeCrash = await records();
     if (phase === "tool") {
       assert.equal(beforeCrash.rowCount, 1);
       const started = beforeCrash.rows[0];
-      assert.equal(started.call_id, before.callId);
-      assert.equal(started.idempotency_key, before.idempotencyKey);
+      if (!noEnv) assert.equal(started.call_id, before.callId);
+      assert.equal(started.idempotency_key, before.idempotencyKey ?? null);
       assert.deepEqual(started.arguments, { text: "restart" });
       assert.equal(started.settled_at, null);
       assert.equal(started.outcome, null);
     } else {
       assert.equal(beforeCrash.rowCount, 0);
     }
+    assert.deepEqual(await a.api("/submissions", { ...request, ...otherIdentity }, 202), submitted);
     await a.api("/prepare-sleep", {}, 409);
     await terminate(a.child, "SIGKILL");
     await eventually(async () => {
@@ -540,7 +639,7 @@ for (const phase of ["model", "tool"]) {
       );
       return result.rows[0]?.expired ? true : undefined;
     });
-    const b = await launch(harnessId);
+    const b = await launch(harnessId, "", afterEnv);
     try {
       assert.ok(b.ready.epoch > a.ready.epoch);
       assert.equal(answer(await done(b, submitted.submissionId)), "length=7");
@@ -548,20 +647,21 @@ for (const phase of ["model", "tool"]) {
       assert.equal(duplicate.submissionId, submitted.submissionId);
       const after = b.events.find((event) => event.event === "tool-started");
       assert.ok(after);
-      const expected = createHash("sha256")
-        .update(JSON.stringify(["tenant-1", "agent-1", request.aggregateId, request.requestId, after.callId]))
-        .digest("hex");
+      const callId = noEnv ? beforeCrash.rows[0].call_id : after.callId;
+      const expected = noEnv ? undefined : toolKey(identity?.tenantId ?? "tenant-1",
+        identity?.agentId ?? "agent-1", request.aggregateId, request.requestId, callId);
       assert.equal(after.idempotencyKey, expected);
       const history = await b.api(`/submissions/${submitted.submissionId}/tools`);
-      assert.equal(history.tools[0].callId, after.callId);
+      assert.equal(history.tools[0].callId, callId);
       const afterCrash = await records();
       assert.equal(afterCrash.rowCount, 1);
       const settled = afterCrash.rows[0];
-      assert.equal(settled.idempotency_key, expected);
+      assert.equal(settled.idempotency_key, expected ?? null);
+      assert.deepEqual(await storedIdentities(harnessId), identity ? [{ submissionId: submitted.submissionId, ...identity }] : []);
       assert.ok(settled.settled_at instanceof Date);
       assert.deepEqual(settled.outcome.result.output, [{ type: "text", text: "length=7" }]);
       if (phase === "tool") {
-        assert.equal(after.callId, before.callId);
+        if (!noEnv) assert.equal(after.callId, before.callId);
         assert.equal(after.idempotencyKey, before.idempotencyKey);
         assert.equal(settled.task_id, beforeCrash.rows[0].task_id);
         assert.deepEqual(settled.started_at, beforeCrash.rows[0].started_at);
@@ -569,6 +669,67 @@ for (const phase of ["model", "tool"]) {
     } finally { await b.stop(); }
   });
 }
+
+test("Pi reuses the submission key and execution record when a parked tool wakes", { timeout: 30000 }, async (t) => {
+  const original = PiToolExecutions.prototype.execute;
+  const observed: ReturnType<typeof currentToolContext>[] = [];
+  // Make the deterministic tool wait on a durable signal after entering its tracked body.
+  t.mock.method(PiToolExecutions.prototype, "execute", function (
+    this: PiToolExecutions, ...[tool, args, api, context]: Parameters<typeof original>
+  ) {
+    return original.call(this, {
+      ...tool,
+      async execute(callArgs, call, ctx) {
+        observed.push(currentToolContext());
+        if (await call.readSignal(PendingInputSignal, PENDING_SIGNAL_KEY_RESOLUTION, ctx)) {
+          return tool.execute(callArgs, call, ctx);
+        }
+        return {
+          kind: "sleep",
+          signals: [PendingInputSignal.key(PENDING_SIGNAL_KEY_RESOLUTION)],
+          checkpoint: { phase: "parked", kind: "event" },
+        };
+      },
+    }, args, api, context);
+  });
+  const env: NodeJS.ProcessEnv = { ...process.env, VELA_WORKSPACE_ROOT: workspaceRoot };
+  for (const name of MODEL_ENV) delete env[name];
+  t.mock.property(process, "env", env);
+  const harnessId = "parked-execution-identity";
+  const runtime = new AgentRuntime({ connection: { connectionString: LOCAL_DATABASE }, schema,
+    harnessId, durablePending: true });
+  const table = toolExecutionsTable(createPgSchema({ schema }));
+  const readRecord = async () => {
+    const { rows } = await db.query(`SELECT task_id, started_at, settled_at, idempotency_key FROM ${table}
+      WHERE harness_id = $1`, [harnessId]);
+    assert.equal(rows.length, 1);
+    return rows[0];
+  };
+  try {
+    await runtime.open();
+    const { submissionId } = await runtime.submit("park-request", "park", "default", undefined, mixedCaseIdentity);
+    const pending = await eventually(async () => {
+      const status = await runtime.query(submissionId);
+      const pending = status.pendingInputs as { id: string }[] | undefined;
+      return status.state === "interrupted" ? pending?.[0] : undefined;
+    });
+    assert.ok(observed[0]);
+    const key = toolKey(mixedCaseIdentity.tenantId, mixedCaseIdentity.agentId, "default", "park-request", observed[0].callId);
+    const before = await readRecord();
+    assert.equal(before.idempotency_key, key);
+    assert.equal(before.settled_at, null);
+    assert.equal((await runtime.prepareSleep()).state, "sleeping");
+    await runtime.open();
+    await runtime.input(submissionId, { idempotencyKey: "wake", kind: "result", target: pending.id,
+      payload: { output: "ready" } });
+    await eventually(async () => (await runtime.query(submissionId)).status === "done" ? true : undefined);
+    assert.ok(observed.length >= 2);
+    for (const invocation of observed) assert.deepEqual(invocation, { callId: observed[0].callId, idempotencyKey: key });
+    const { settled_at, ...after } = await readRecord();
+    assert.ok(settled_at instanceof Date);
+    assert.deepEqual(after, { task_id: before.task_id, started_at: before.started_at, idempotency_key: key });
+  } finally { await runtime.close(); }
+});
 
 test("SIGTERM during a tool releases the lease; another process recovers queued turns", { timeout: 30000 }, async () => {
   const a = await launch("graceful-recovery", "tool");

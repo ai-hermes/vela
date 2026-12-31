@@ -20,6 +20,8 @@ When upgrading a Pi-durable runtime, rerun `npm run migrate` with the new
 runtime version before starting it. In the runtime image, use
 `node /app/dist/migrate.js`. The runtime cannot become ready until its
 PostgreSQL schema has migration `002` (tool execution records).
+Pi submission identity uses existing durable document tables and needs no
+additional schema migration.
 
 ```bash
 npm ci --ignore-scripts
@@ -470,8 +472,10 @@ real side effects and must be validated against a real model before they are tru
 - `VELA_HARNESS_ID`: required explicitly; must not change randomly across
   restarts.
 - `VELA_TENANT_ID` / `VELA_AGENT_ID`: set these to the binding's tenant ID
-  and Agent UUID. If either is missing or blank, startup emits
-  `tool_idempotency_disabled` and tools run without idempotency keys.
+  and Agent UUID for the compatibility fallback. Pi uses the identity saved
+  at first admission when a submission supplies one. If either variable is
+  missing or blank, startup emits `tool_idempotency_disabled` and submissions
+  that rely on the fallback run without idempotency keys.
 - `VELA_API_TOKEN`: at least 16 characters; this is an experiment API gate,
   not a tenant auth system.
 - `VELA_HOST` / `VELA_PORT`: default `127.0.0.1:8787`; the image listens on

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { defineExtension, defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, LiveDoc, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { obj } from "@earendil-works/pi-schema";
 import { withPiToolContext } from "../src/adapters/pi-durable/tool-context.js";
@@ -33,7 +33,7 @@ test("tool context survives async execution and clears inherited context for unk
 });
 
 test("Pi runs the tool without a key when a metadata lookup throws", async () => {
-  for (const failure of ["snapshot", "submission", "aggregate"]) {
+  for (const failure of ["snapshot", "submission", "identity", "aggregate"]) {
     const failAt = (step: string) => {
       if (failure === step) throw new Error(`unavailable ${step}`);
     };
@@ -62,7 +62,11 @@ test("Pi runs the tool without a key when a metadata lookup throws", async () =>
     const api = {
       conversationId: 42,
       callId: "call-1",
-      async snapshot() {
+      async snapshot(token: unknown) {
+        if (token !== LiveDoc) {
+          failAt("identity");
+          return undefined;
+        }
         failAt("snapshot");
         return { run: { inputs: [7] } };
       },

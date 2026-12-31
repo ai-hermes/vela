@@ -26,6 +26,7 @@ import {
   DEFAULT_AGGREGATE_ID,
   isValidAggregateId,
   validateConfigRef,
+  validateSubmissionIdentity,
   type CancelRequest,
   type CancelState,
   type ConfigRef,
@@ -36,6 +37,7 @@ import {
   type ProtocolJson,
   type ProtocolObject,
   type RunUsage,
+  type SubmissionIdentityFields,
   type ToolCallDiagnostic,
   type ToolCallPage,
   type ToolCallRecord,
@@ -71,9 +73,10 @@ import {
 } from "./artifact-publish.js";
 import { canonicalizeExtensionToolSchemas } from "./tool-schema.js";
 import { withPiToolContext } from "./adapters/pi-durable/tool-context.js";
+import { SubmissionIdentityDoc } from "./adapters/pi-durable/submission-identity.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
 import { assertRuntimeMigrations } from "./migrate.js";
-import type { ToolRuntimeIdentity } from "./tool-context.js";
+import { hasToolRuntimeIdentity, type ToolRuntimeIdentity } from "./tool-context.js";
 import {
   boundDiagnostics,
   boundProtocolJson,
@@ -722,6 +725,7 @@ export class AgentRuntime {
   private readonly cancels = new Map<number, Promise<CancelState>>();
   private readonly conversationAggregates = new Map<number, string>();
   private rootConversationId?: number;
+  private warnedIdentityMismatch = false;
   private stopArtifactRetention?: () => void;
   private readonly retentionDays: number;
 
@@ -923,6 +927,7 @@ export class AgentRuntime {
     prompt: string,
     aggregateId: string = DEFAULT_AGGREGATE_ID,
     config?: ConfigRef,
+    identityFields: SubmissionIdentityFields = {},
   ) {
     return this.serial(async () => {
       if (!isValidAggregateId(aggregateId)) throw new HttpError(400, "invalid aggregateId");
@@ -939,24 +944,44 @@ export class AgentRuntime {
         type: "input", content: prompt, requestId, whenBusy: "followUp",
       } as const;
       let submissionId: number;
-      if (config === undefined) {
+      if (config === undefined && identityFields.tenantId === undefined && identityFields.agentId === undefined) {
         const sub = await conversation.submit(draft, ctx);
         submissionId = sub.id;
       } else {
-        // Admit the submission and persist the §7.3 config reference in the
-        // same commit so a crash cannot leave an admitted submission without
-        // its audit/echo config (or vice versa).
-        submissionId = await h.commit(async (tx) => {
+        // Keep dedup, validation, admission, and metadata persistence on Pi's commit line.
+        const admitted = await h.commit(async (tx) => {
+          const existing = await tx.submissionByRequest(conversation.id, requestId);
+          // Let Pi enforce its submission-type check on duplicate IDs.
+          if (existing) return { id: await conversation.admit(tx, draft) };
+
+          const checked = validateSubmissionIdentity(identityFields);
+          if (checked.error !== undefined) throw new HttpError(400, checked.error);
+          const { identity } = checked;
           const id = await conversation.admit(tx, draft);
-          const doc = await tx.doc(SubmissionConfigDoc, String(id), null);
-          // A duplicate requestId returns the existing submission; keep its
-          // first-admission config reference (echo mode does not compare).
-          if (!doc.revisionId && !doc.digest) {
+          if (config !== undefined) {
+            const doc = await tx.doc(SubmissionConfigDoc, String(id), null);
             doc.revisionId = config.revisionId;
             doc.digest = config.digest;
           }
-          return id;
+          if (identity !== undefined) {
+            await tx.doc(SubmissionIdentityDoc, String(id), {
+              tenantIdJson: JSON.stringify(identity.tenantId),
+              agentId: identity.agentId,
+            });
+          }
+          return { id, identity };
         }, ctx);
+        submissionId = admitted.id;
+        const env = this.options.toolIdentity;
+        const identity = admitted.identity;
+        if (!this.warnedIdentityMismatch && identity && env && hasToolRuntimeIdentity(env) &&
+            (identity.tenantId !== env.tenantId || identity.agentId.toLowerCase() !== env.agentId.toLowerCase())) {
+          this.warnedIdentityMismatch = true;
+          console.warn(JSON.stringify({
+            event: "submission_identity_mismatch",
+            message: "Submission identity differs from the runtime environment. Tool keys use the persisted identity.",
+          }));
+        }
       }
       // submit resolves after durable admission; no wait for the model here.
       return { submissionId, requestId };
