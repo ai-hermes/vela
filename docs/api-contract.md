@@ -1440,6 +1440,14 @@ Create request:
   `revisionId` returns `409`.
 - `config.modelParams` and `config.metadata` also accept caller-defined object properties,
   which are stored and returned as part of the canonical config.
+- `config.mcpServers` is optional and accepts up to eight lowercase DNS labels
+  mapped to HTTPS Streamable HTTP endpoints. Set `transport` to `"http"` and use
+  an `https://` URL with a lowercase DNS host and an explicit unescaped path.
+  Optional `auth` accepts exactly one non-secret `credentialRef` or OBO `audience`
+  of the form `provider:<id>`. `timeoutMs` (1–60000) and `maxRetries` (0 or 1)
+  accept only integer literals. Extra keys, headers, URL userinfo, queries and
+  fragments, and credential-shaped values are rejected with `400 {"error":"invalid mcpServers"}`.
+  Omission retains legacy adapter behavior and `{}` explicitly disables MCP with a distinct digest.
 - `config.toolConfig` and `config.approvalConfig` are optional JSON objects. Their canonical
   JSON, including unknown properties, is limited to 16 KiB and 8 KiB, respectively.
   Unknown properties contribute to the revision digest and are preserved in revision

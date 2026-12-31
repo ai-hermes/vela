@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"regexp"
 	"strconv"
@@ -105,6 +104,7 @@ type AgentConfig struct {
 	Skills         []SkillRef        `json:"skills,omitempty"`
 	Subagents      map[string]string `json:"subagents,omitempty"`
 	Metadata       json.RawMessage   `json:"metadata,omitempty"`
+	MCPServers     json.RawMessage   `json:"mcpServers,omitempty"`
 }
 
 // NormalizedAgentConfig is the result of validating and canonicalizing a
@@ -301,7 +301,10 @@ type jcsParser struct {
 	data          []byte
 	pos, depth    int
 	auditIntegers bool
+	revision      bool
 }
+
+var errDuplicateJSONKey = errors.New("duplicate JSON object key")
 
 func (p *jcsParser) parseDocument() (any, error) {
 	value, err := p.parseValue()
@@ -386,8 +389,12 @@ func (p *jcsParser) parseObject() (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		mcpServers := p.revision && p.depth == 1 && strings.EqualFold(key, "mcpServers")
 		if _, duplicate := object[key]; duplicate {
-			return nil, errors.New("duplicate JSON object key")
+			if mcpServers {
+				return nil, ErrInvalidMCPServers
+			}
+			return nil, errDuplicateJSONKey
 		}
 		p.skipSpace()
 		if p.pos >= len(p.data) || p.data[p.pos] != ':' {
@@ -396,6 +403,9 @@ func (p *jcsParser) parseObject() (any, error) {
 		p.pos++
 		value, err := p.parseValue()
 		if err != nil {
+			if mcpServers && err == errDuplicateJSONKey {
+				return nil, ErrInvalidMCPServers
+			}
 			return nil, err
 		}
 		object[key] = value
@@ -776,30 +786,13 @@ func formatJCSNumber(value float64) (string, error) {
 // config. Agent-scoped alias self-targets are rejected here; alias target
 // existence in the tenant is verified by the store.
 func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAgentConfig, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: config is required", ErrInvalidConfig)
-	}
-	if len(raw) > MaxConfigBytes {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: config exceeds %d bytes", ErrInvalidConfig, MaxConfigBytes)
-	}
-	canonical, err := CanonicalJSON(raw)
+	canonical, err := canonicalRevisionConfig(raw)
 	if err != nil {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: config is not valid JSON: %v", ErrInvalidConfig, err)
+		return NormalizedAgentConfig{}, err
 	}
-	if len(canonical) > MaxConfigBytes {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: config exceeds %d bytes", ErrInvalidConfig, MaxConfigBytes)
-	}
-	if len(canonical) == 0 || canonical[0] != '{' {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: config must be a JSON object", ErrInvalidConfig)
-	}
-	var config AgentConfig
-	decoder := json.NewDecoder(bytes.NewReader(canonical))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
-	}
-	if err := ensureEOF(decoder); err != nil {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	config, err := decodeAgentConfig(canonical)
+	if err != nil {
+		return NormalizedAgentConfig{}, err
 	}
 	if len(config.Prompt) > MaxConfigPromptBytes || len(config.Instructions) > MaxConfigInstrBytes {
 		return NormalizedAgentConfig{}, fmt.Errorf("%w: prompt or instructions exceed bounds", ErrInvalidConfig)
@@ -828,29 +821,8 @@ func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAge
 	if err := validateJSONObject("metadata", config.Metadata, MaxConfigMetadataBytes); err != nil {
 		return NormalizedAgentConfig{}, err
 	}
-	if len(config.Skills) > MaxConfigSkills {
-		return NormalizedAgentConfig{}, fmt.Errorf("%w: too many skills (max %d)", ErrInvalidConfig, MaxConfigSkills)
-	}
-	skillNames := make(map[string]struct{}, len(config.Skills))
-	for i, skill := range config.Skills {
-		parsed, err := ParseSkillImage(skill.Image)
-		if err != nil {
-			return NormalizedAgentConfig{}, fmt.Errorf("%w: skills[%d]: %v", ErrInvalidConfig, i, err)
-		}
-		if skill.Name != "" && !ValidSkillName(skill.Name) {
-			return NormalizedAgentConfig{}, fmt.Errorf("%w: skills[%d].name must be a DNS-1123 label", ErrInvalidConfig, i)
-		}
-		if skill.CredentialRef != "" && !credentialPattern.MatchString(skill.CredentialRef) {
-			return NormalizedAgentConfig{}, fmt.Errorf("%w: skills[%d].credentialRef is invalid", ErrInvalidConfig, i)
-		}
-		name := skill.Name
-		if name == "" {
-			name = DefaultSkillName(parsed)
-		}
-		if _, duplicate := skillNames[name]; duplicate {
-			return NormalizedAgentConfig{}, fmt.Errorf("%w: duplicate skill name %q", ErrInvalidConfig, name)
-		}
-		skillNames[name] = struct{}{}
+	if err := validateConfigSkills(config.Skills); err != nil {
+		return NormalizedAgentConfig{}, err
 	}
 	if len(config.Subagents) > MaxConfigAliases {
 		return NormalizedAgentConfig{}, fmt.Errorf("%w: too many subagent aliases (max %d)", ErrInvalidConfig, MaxConfigAliases)
@@ -869,21 +841,38 @@ func NormalizeAgentConfig(raw json.RawMessage, agentID uuid.UUID) (NormalizedAge
 		}
 		aliases[alias] = targetID
 	}
-	sum := sha256.Sum256(canonical)
 	return NormalizedAgentConfig{
 		Canonical: canonical,
-		Digest:    "sha256:" + hex.EncodeToString(sum[:]),
+		Digest:    revisionConfigDigest(canonical),
 		Config:    config,
 		Aliases:   aliases,
 	}, nil
 }
 
-func ensureEOF(decoder *json.Decoder) error {
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errors.New("unexpected trailing JSON")
+func validateConfigSkills(skills []SkillRef) error {
+	if len(skills) > MaxConfigSkills {
+		return fmt.Errorf("%w: too many skills (max %d)", ErrInvalidConfig, MaxConfigSkills)
+	}
+	skillNames := make(map[string]struct{}, len(skills))
+	for i, skill := range skills {
+		parsed, err := ParseSkillImage(skill.Image)
+		if err != nil {
+			return fmt.Errorf("%w: skills[%d]: %v", ErrInvalidConfig, i, err)
 		}
-		return err
+		if skill.Name != "" && !ValidSkillName(skill.Name) {
+			return fmt.Errorf("%w: skills[%d].name must be a DNS-1123 label", ErrInvalidConfig, i)
+		}
+		if skill.CredentialRef != "" && !credentialPattern.MatchString(skill.CredentialRef) {
+			return fmt.Errorf("%w: skills[%d].credentialRef is invalid", ErrInvalidConfig, i)
+		}
+		name := skill.Name
+		if name == "" {
+			name = DefaultSkillName(parsed)
+		}
+		if _, duplicate := skillNames[name]; duplicate {
+			return fmt.Errorf("%w: duplicate skill name %q", ErrInvalidConfig, name)
+		}
+		skillNames[name] = struct{}{}
 	}
 	return nil
 }
@@ -907,20 +896,54 @@ func decodeConfigJSONObject(name string, raw json.RawMessage, max int) (map[stri
 	return object, nil
 }
 
-// DecodeAgentConfig decodes an already-canonical revision config without
-// applying creation-time validation.
-func DecodeAgentConfig(raw json.RawMessage) (AgentConfig, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return AgentConfig{}, errors.New("config is empty")
+func canonicalRevisionConfig(raw []byte) ([]byte, error) {
+	if len(raw) > MaxConfigBytes {
+		return nil, ErrInvalidConfig
 	}
+	canonical, err := canonicalJSON(jcsParser{data: raw, revision: true}, validateMCPServers)
+	if err == ErrInvalidMCPServers {
+		return nil, err
+	}
+	if err != nil || len(canonical) > MaxConfigBytes {
+		return nil, ErrInvalidConfig
+	}
+	return canonical, nil
+}
+
+func revisionConfigDigest(canonical []byte) string {
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// DecodeAgentConfig checks stored JCS bytes and MCP safety without applying
+// creation-time policy validation.
+func DecodeAgentConfig(raw json.RawMessage) (AgentConfig, error) {
+	canonical, err := canonicalRevisionConfig(raw)
+	if err != nil {
+		return AgentConfig{}, err
+	}
+	if !bytes.Equal(canonical, raw) {
+		return AgentConfig{}, ErrInvalidConfig
+	}
+	return decodeAgentConfig(raw)
+}
+
+// VerifyAgentConfigSnapshot verifies the digest and skill references before
+// a saved revision is materialized.
+func VerifyAgentConfigSnapshot(raw json.RawMessage, digest string) (AgentConfig, error) {
+	config, err := DecodeAgentConfig(raw)
+	if err != nil || revisionConfigDigest(raw) != digest || validateConfigSkills(config.Skills) != nil {
+		return AgentConfig{}, ErrInvalidConfig
+	}
+	return config, nil
+}
+
+func decodeAgentConfig(raw []byte) (AgentConfig, error) {
 	var config AgentConfig
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
-		return AgentConfig{}, err
-	}
-	if err := ensureEOF(decoder); err != nil {
-		return AgentConfig{}, err
+		return AgentConfig{}, ErrInvalidConfig
 	}
 	return config, nil
 }

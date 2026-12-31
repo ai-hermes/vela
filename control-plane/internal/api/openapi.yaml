@@ -4665,6 +4665,47 @@ components:
           additionalProperties:
             type: string
             format: uuid
+        mcpServers:
+          type: object
+          maxProperties: 8
+          description: Keys are 1–63 character lowercase DNS labels. Omit to retain legacy adapter behavior. An empty object disables MCP for this revision.
+          additionalProperties:
+            $ref: '#/components/schemas/ConfigMCPServer'
+    ConfigMCPServer:
+      type: object
+      required: [transport, url]
+      additionalProperties: false
+      properties:
+        transport:
+          type: string
+          enum: [http]
+          description: Streamable HTTP over HTTPS.
+        url:
+          type: string
+          maxLength: 2048
+          description: Exact HTTPS URL with a lowercase DNS hostname, optional decimal port, and required unescaped path. Userinfo, query and fragment are forbidden.
+        auth:
+          type: object
+          additionalProperties: false
+          oneOf:
+            - required: [credentialRef]
+            - required: [audience]
+          properties:
+            credentialRef:
+              type: string
+              pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+            audience:
+              type: string
+              pattern: '^provider:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+        timeoutMs:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          description: Optional decimal integer literal. Effective default is 5000.
+        maxRetries:
+          type: integer
+          enum: [0, 1]
+          description: Optional integer literal. Effective default is 0.
     ConfigToolSelectors:
       type: array
       maxItems: 64
