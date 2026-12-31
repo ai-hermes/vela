@@ -33,6 +33,9 @@ func (p *Provisioner) PrepareConfigSwitch(ctx context.Context, lease store.Confi
 	}
 	capture, cancel := context.WithTimeout(ctx, p.prepareTimeout())
 	defer cancel()
+	if err := s.CheckConfigDrainClosed(capture, lease); err != nil {
+		return err
+	}
 	if err := client.ReadyWithoutWake(capture); err != nil {
 		return err
 	}

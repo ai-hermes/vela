@@ -4,11 +4,16 @@ import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { defineDocFamily, defineExtension, LiveDoc, type SubmissionId } from "@earendil-works/pi-durable";
 import type { ConfigRef } from "../../protocol.js";
+import type { ToolPolicySnapshot } from "./tool-policy.js";
 
 const MAX_CONFIG_BYTES = 128 * 1024;
 export const CONFIG_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-type StoredSubmissionConfig = Partial<ConfigRef> & { bytesBase64?: string; steer?: boolean };
+export type StoredSubmissionConfig = Partial<ConfigRef> & {
+  bytesBase64?: string;
+  steer?: boolean;
+  toolPolicy?: ToolPolicySnapshot;
+};
 
 export const SubmissionConfigDoc = defineDocFamily<StoredSubmissionConfig, StoredSubmissionConfig>({
   kind: "vela.submission-config",
@@ -19,7 +24,7 @@ export const SubmissionConfigDoc = defineDocFamily<StoredSubmissionConfig, Store
   checkpointWhen: () => true,
 });
 
-function decodeConfig(bytes: Buffer): { prompt?: string; instructions?: string } {
+export function decodeConfig(bytes: Buffer): Record<string, unknown> & { prompt?: string; instructions?: string } {
   const config: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error("config must be an object");
@@ -29,7 +34,7 @@ function decodeConfig(bytes: Buffer): { prompt?: string; instructions?: string }
       (instructions !== undefined && typeof instructions !== "string")) {
     throw new Error("invalid config text");
   }
-  return { prompt, instructions };
+  return config as Record<string, unknown> & { prompt?: string; instructions?: string };
 }
 
 /** The caller has already checked CONFIG_DIGEST. Keep the verified bytes for execution and recovery. */

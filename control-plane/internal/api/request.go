@@ -42,6 +42,8 @@ type requestResponse struct {
 	Harvest           json.RawMessage        `json:"harvest,omitempty"`
 	CreatedAt         time.Time              `json:"createdAt"`
 	UpdatedAt         time.Time              `json:"updatedAt"`
+
+	Cancellation *domain.RequestCancellation `json:"cancellation,omitempty"`
 }
 
 type requestProducedArtifactsStore interface {
@@ -198,6 +200,14 @@ func presentRequestOptions(request domain.Request, includePrompt, includePending
 			}
 		}
 		response.Failure = failure
+		if request.CancelReason != nil {
+			response.Cancellation = domain.RequestCancellationFor(
+				request.Status,
+				*request.CancelReason,
+				request.ActorSubmissionID != nil,
+				request.Result,
+			)
+		}
 	}
 	return response
 }

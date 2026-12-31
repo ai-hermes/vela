@@ -70,7 +70,8 @@ func (s *Store) SetConfigDrainPhase(ctx context.Context, l ConfigSwitchLease, ph
     config_prepared_epoch = CASE WHEN $4 = 'prepared' THEN a.config_fence_epoch END,
     suspend_claimed_at = CASE WHEN $4 = 'preparing' THEN clock_timestamp() ELSE suspend_claimed_at END
 WHERE `+switchDrainOwner+`
-    AND (($4 = 'preparing' AND a.switch_phase IN ('claimed', 'draining', 'preparing'))
+    AND (($4 = 'preparing' AND (a.switch_phase IN ('claimed', 'draining', 'preparing')
+      OR (a.switch_kind = 'egress' AND a.switch_phase = 'prepared')))
       OR ($4 IN ('prepared', 'draining') AND a.switch_phase = 'preparing'))
     AND NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = $1)`, l.BindingID, l.Owner, l.Epoch, phase)
 	if err == nil && rows.RowsAffected() != 1 {

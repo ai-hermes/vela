@@ -164,9 +164,15 @@ func (a API) createConfigRevision(c *gin.Context) {
 	}
 	revision, err := store.CreateConfigRevision(c.Request.Context(), tenantID, agentID, input.RevisionID, input.Config, createdBy, input.RequireApproval)
 	if !a.writeConfigRevisionError(c, err) {
+		reason := "create_failed"
+		switch {
+		case errors.Is(err, domain.ErrInvalidMCPServers):
+			reason = "invalid_mcp_servers"
+		case errors.Is(err, domain.ErrInvalidConfig), errors.Is(err, domain.ErrInvalidAlias):
+			reason = "invalid_config"
+		}
 		audit.Log(a.logger(), "config_revision.create", audit.ResultFailure,
-			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", input.RevisionID,
-			"error", audit.Error(err))
+			"tenant_id", tenantID, "agent_id", agentID.String(), "reason", reason)
 		return
 	}
 	audit.Log(a.logger(), "config_revision.create", audit.ResultSuccess,
@@ -558,6 +564,8 @@ func (a API) writeConfigRevisionError(c *gin.Context, err error) bool {
 	case errors.Is(err, domain.ErrConfigConflict), errors.Is(err, domain.ErrConfigTransition),
 		errors.Is(err, domain.ErrSkillsNotMaterialized):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, domain.ErrInvalidMCPServers):
+		c.JSON(http.StatusBadRequest, gin.H{"error": domain.ErrInvalidMCPServers.Error()})
 	case errors.Is(err, domain.ErrInvalidConfig), errors.Is(err, domain.ErrInvalidRevisionID),
 		errors.Is(err, domain.ErrInvalidAlias):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
