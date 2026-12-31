@@ -30,7 +30,7 @@ export async function effect(runtime, file) {
     return await readFile(join(runtime.workspaceRoot, file), "utf8");
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
-    return "";
+    return null;
   }
 }
 

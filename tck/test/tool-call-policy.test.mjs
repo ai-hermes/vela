@@ -89,7 +89,7 @@ async function denied(runtime, id, call, file) {
   const result = JSON.parse(text);
   assert.equal(result.error?.code, "tool_denied");
   assert.ok(typeof result.error.message === "string" && result.error.message.length > 0);
-  assert.equal(await effect(runtime, file), "");
+  assert.equal(await effect(runtime, file), null);
 }
 
 async function invalidAdmission(client, config) {
@@ -125,7 +125,7 @@ async function scenarios(t, runtime, root, features) {
     const { client } = runtime;
     const { id } = await submit(runtime, plain, MATCH, call);
     const hook = await pending(client, id, "approval", call);
-    assert.equal(await effect(runtime, file), "");
+    assert.equal(await effect(runtime, file), null);
     await resolve(client, id, decision(hook));
     await finish(client, id);
     assert.equal(await effect(runtime, file), "x");
@@ -148,18 +148,18 @@ async function scenarios(t, runtime, root, features) {
     const { client } = runtime;
     const { id } = await submit(runtime, human, MATCH, call);
     const hook = await pending(client, id, "approval", call);
-    assert.equal(await effect(runtime, file), "");
+    assert.equal(await effect(runtime, file), null);
     await resolve(client, id, decision(hook));
     const manual = await pending(client, id, "tool_approval", call);
     assert.notEqual(manual.id, hook.id);
-    assert.equal(await effect(runtime, file), "");
+    assert.equal(await effect(runtime, file), null);
 
     const approve = decision(manual);
     const changedCall = appendCall(file, "y").arguments;
     await resolve(client, id, { ...approve, payload: { arguments: changedCall } }, 400);
     await resolve(client, id, { ...approve, payload: { arguments: {} } }, 400);
     assert.deepEqual(await pending(client, id, "tool_approval", call), manual);
-    assert.equal(await effect(runtime, file), "");
+    assert.equal(await effect(runtime, file), null);
     await resolve(client, id, approve);
     await finish(client, id);
     assert.equal(await effect(runtime, file), "x");
