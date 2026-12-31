@@ -684,14 +684,19 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 - **来源**。shared 和 dedicated 路径的 Dispatcher 都只从已加载的 pinned binding 派生这两个值，并在发送前
   断言其与请求记录一致。请求沿用 runtime bearer 鉴权。租户请求体、prompt、query 和配置 manifest 均不提供这两个值。
-- **格式**。`tenantId` 是 UTF-8 编码不超过 128 字节的非空白字符串。`agentId` 是 UUID，控制面发送其规范小写
-  字符串。两个字段必须同时出现或同时省略。新 admission 仅提供其中一个字段时返回 `400`，不得从环境变量补齐。
+- **格式与校验**。支持 §7.5 的 runtime 只在新 admission 校验身份。两个字段可同时省略。出现以下任一情况时返回 `400`。
+  - 只提供了一个字段。不得从环境变量补齐。
+  - 任一字段的 JSON 类型不是字符串。
+  - `tenantId` 为空、仅含空白字符，或 UTF-8 编码超过 128 字节。
+  - `agentId` 不是 UUID。
 - **受理与恢复**。先按 `requestId` 去重，命中时直接返回原 submission，不校验、比较或覆盖身份。新 admission
-  将收到的两个字符串原样随 submission 持久化，恢复与重放使用首次持久化的身份。`/input`（含 `kind:"message"`）
-  不得携带或覆盖身份。`GET /submissions/:id` 不回显这两个字段。
+  接受大小写及混合大小写的 UUID。控制面发送规范小写 UUID。runtime 将收到的两个字符串原样随 submission 持久化，
+  恢复与重放使用首次持久化的身份。`/input`（含 `kind:"message"`）不得携带或覆盖身份。
+  `GET /submissions/:id` 不回显这两个字段。
 - **兼容回退**。完整的 submission 身份优先。两套身份均可用但不一致时，runtime 使用 submission 身份并告警一次。
+  比较时 `tenantId` 按原字符串匹配，Agent UUID 的十六进制字母忽略大小写。用于持久化和工具键计算的值仍保留原样。
   两个字段均缺省的新请求和没有身份的旧记录沿用 `VELA_TENANT_ID` / `VELA_AGENT_ID` 回退。任一变量缺失或为空白时，
-  工具仍执行，但省略幂等键。恢复旧记录时不得借用后续请求的身份。工具键的构成见
+  工具仍执行，但省略幂等键。恢复旧记录时不得借用后续请求的身份。工具键的构成和启动告警见
   [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency)。
 - **能力与升级**。`features.submissionIdentity` 为可选布尔值。runtime 只有在实现身份持久化、按持久化身份计算工具键，
   并通过相应 TCK（含重启恢复与重放）后才声明 `true`。旧 runtime 按 §2 忽略新字段并继续使用 env/none，因此控制面
@@ -741,7 +746,10 @@ v1 只能把 handoff 塞进 `ToolCallRecord.details`（`kind` 仅 `"model" | "ne
 
 - `POST /prepare-sleep`：所有 in-flight run 均为 `interrupted` 时必须成功（§4.7）；有 `running` 仍 `409`。
 - `POST /submissions`：请求体增加可选 `config`（§7.3）；digest 不一致 `409`。
-- `POST /submissions`：请求体增加可选且成对的 `tenantId` / `agentId`（§7.5）；新 admission 仅提供其中一个时 `400`。
+- `POST /submissions` 增加可选且成对的 `tenantId` / `agentId`（§7.5）。支持 §7.5 的 runtime 只在新 admission
+  执行身份校验。仅提供一个字段、任一字段类型不是字符串、`tenantId` 为空或仅含空白字符或 UTF-8 编码超过 128 字节、
+  `agentId` 不是 UUID，均返回 `400`。runtime 接受 UUID 的大写和小写，并保留原字符串。重复 `requestId` 命中时
+  跳过这些校验。旧 runtime 按 §2 忽略这两个字段。
 - `GET /submissions/:id`：增加可选 `pendingInputs`（权威视图）、`state`（仅非终态，§4.1）、`usage`、
   `artifacts`、`config`。
 

@@ -46,7 +46,9 @@ Old runtimes ignore the new fields. For a submission without stored identity, in
 created before the upgrade, use the existing `VELA_TENANT_ID` / `VELA_AGENT_ID` pair when
 both values are nonblank. Otherwise tools run without an idempotency key. A complete submission
 identity takes precedence over the environment pair, and the runtime warns once if the two
-differ. See [recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency).
+differ. The comparison ignores hex letter case in the Agent UUID. Tool keys use the
+original strings from the selected source. See
+[recovery X1](runtime-recovery-semantics.md#x1-external-effects-and-idempotency).
 
 Advertise `features.submissionIdentity: true` only after persisting the identity, using it
 for tool keys, and passing the corresponding TCK, including restart recovery and replay.

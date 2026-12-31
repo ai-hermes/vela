@@ -139,7 +139,8 @@ With [submission identity](runtime-protocol-v2.md#75-submission-identity), the r
 control-plane identity stored at first admission for execution, restart recovery, and replay.
 Retries with the same `requestId` and calls to `/input` leave that identity intact.
 If a complete environment pair differs from the submitted pair, the runtime uses the
-submitted pair and warns once.
+submitted pair and warns once. The comparison ignores hex letter case in the Agent UUID
+and compares tenant IDs exactly. Tool keys use the original strings from the selected source.
 
 Older runtimes and submissions without stored identity, including records created before
 the upgrade, use the binding's `VELA_TENANT_ID` and `VELA_AGENT_ID` as the compatibility
@@ -156,8 +157,10 @@ encoded as `null`. The known default aggregate is encoded as `"default"`. Read i
 Pi uses the request ID of the first durable input of a harness run and the conversation's
 durable aggregate mapping. OpenAI Agents uses the stored submission and the SDK function
 call ID. LangGraph uses the stored submission and the ID from the graph's saved model
-message. For the existing environment-based path, the Node and LangGraph servers log
+message. In existing environment-only runtimes, the Node and LangGraph servers log
 `tool_idempotency_disabled` once at startup when either binding ID is missing or blank.
+P10 will decide whether runtimes that support submission identity emit that startup
+warning when the environment pair is incomplete.
 The key is also omitted when the request or call ID is missing or a Pi metadata
 lookup throws. A fallback ID used for history does not supply a missing provider call
 ID. A model request issued again can return a new ID for the same intended action.
