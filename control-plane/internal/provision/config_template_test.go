@@ -5,10 +5,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
 	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+const testConfigBundleImage = "registry.test/tenant/bundle@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
 func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	base := &pb.ActorTemplate{
@@ -23,13 +26,12 @@ func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	system.DataSources = []*pb.SystemInfoDataSource{{ActorMetadata: &pb.ActorMetadataDataSource{
 		Items: []*pb.ActorMetadataItem{{Field: 4, Path: "activation-uid"}}, // Fork's ACTIVATION_UID.
 	}}}
-	image := "registry.test/tenant/bundle@sha256:" + strings.Repeat("d", 64)
-	derived, err := deriveConfigTemplate(base, "runtime", image)
+	derived, err := deriveConfigTemplate(base, "runtime", testConfigBundleImage)
 	if err != nil {
 		t.Fatal(err)
 	}
 	name := derived.GetMetadata().GetName()
-	if again, err := deriveConfigTemplate(base, "runtime", image); err != nil || again.GetMetadata().GetName() != name ||
+	if again, err := deriveConfigTemplate(base, "runtime", testConfigBundleImage); err != nil || again.GetMetadata().GetName() != name ||
 		!regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).MatchString(name) {
 		t.Fatalf("derived name is invalid or unstable: %q, %v", name, err)
 	}
@@ -52,8 +54,9 @@ func TestDerivedConfigTemplatePreservesForkFields(t *testing.T) {
 	}
 	runtime := created.Containers[0]
 	mount, env := runtime.VolumeMounts[0], runtime.Env[0]
-	if mount.GetMountPath() != "/run/vela/config" || env.GetName() != "VELA_CONFIG_DIR" || env.GetValue() != mount.GetMountPath() ||
-		mount.GetName() != created.Volumes[1].GetName() || created.Volumes[1].GetImage().GetReference() != image || len(base.Volumes) != 1 {
+	if mount.GetName() != ateapi.ConfigVolumeName || mount.GetMountPath() != "/run/vela/config" || env.GetName() != "VELA_CONFIG_DIR" ||
+		env.GetValue() != mount.GetMountPath() || mount.GetName() != created.Volumes[1].GetName() ||
+		created.Volumes[1].GetImage().GetReference() != testConfigBundleImage || len(base.Volumes) != 1 {
 		t.Fatalf("invalid config volume, mount or env: %v, %v", mount, env)
 	}
 }
