@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -355,6 +356,14 @@ func (a API) activateConfigRevision(c *gin.Context) {
 	config, err := domain.DecodeAgentConfig(current.Config)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "stored config revision is invalid"})
+		return
+	}
+	if len(config.RunBudget) != 0 {
+		err := fmt.Errorf("%w: harness does not support run budgets", domain.ErrInvalidConfig)
+		audit.Log(a.logger(), "config_revision.activate", audit.ResultFailure,
+			"tenant_id", tenantID, "agent_id", agentID.String(), "revision_id", revisionID,
+			"digest", current.Digest, "error", audit.Error(err))
+		a.writeConfigRevisionError(c, err)
 		return
 	}
 	var materialized *domain.ConfigMaterialization
