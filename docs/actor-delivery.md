@@ -237,6 +237,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   pinned binding 以相同 `requestId` 和原始 payload 重发 `POST /submissions`。按 v2 §7.3 去重，
   已受理时取回原 submission，未受理时按原配置受理。记录结果后按 §3.4 drain，仍不确定则保留
   fence。晚到的原请求沿用同一 key，不能产生第二个 submission。
+  有未收敛 claim 的 queued 请求保留级联取消意图，先收敛 admission，再走 admitted 取消路径
+  （[等待与取消](control-plane-waits.md) §5.1）。
 - **queued 新 digest 不阻塞切换**。配置切换使用独立 `ClaimAggregateConfigSwitching`，不使用拒绝任何
   queued 请求的 `ClaimAggregateSuspending`（`control-plane/queries/aggregate_bindings.sql:219-238`）。
   新 digest 请求可以保持 queued，等切换完成后派发。旧 digest 的非终态请求仍保留在 mounted 集合中。

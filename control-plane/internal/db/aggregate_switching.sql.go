@@ -18,6 +18,7 @@ SET switch_phase = $4::text, updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $5::uuid AND state = 'config_switching'
   AND lease_owner = $6::text AND config_fence_epoch = $7::bigint
+  AND NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = active_binding_id)
   AND lease_expires_at > clock_timestamp()
 `
 
@@ -109,6 +110,7 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = $5::uuid AND state = 'config_switching'
   AND lease_owner = $6::text AND config_fence_epoch = $7::bigint
   AND lease_expires_at > clock_timestamp()
+  AND NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = active_binding_id)
   AND $4::text IN ('active', 'suspended')
 `
 

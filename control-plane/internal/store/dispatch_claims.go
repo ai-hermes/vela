@@ -96,6 +96,67 @@ RETURNING expires_at`, claim.RequestID, claim.BindingID, claim.Owner, claim.Epoc
 	return claim, nil
 }
 
+const dispatchOwnership = `c.request_id = $1 AND c.binding_id = $2 AND c.owner = $3 AND c.fence_epoch = $4
+  AND c.expires_at > clock_timestamp() AND a.active_binding_id = c.binding_id`
+
+func (s *Store) DispatchClaimCurrent(ctx context.Context, c DispatchClaim) (valid bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM vela.dispatch_claims c, vela.aggregate_bindings a
+WHERE `+dispatchOwnership+` AND a.config_fence_epoch = c.fence_epoch
+AND a.state IN ('active', 'suspended', 'config_switching')
+AND EXISTS (SELECT FROM vela.agent_requests r JOIN vela.tenants t ON t.id = r.tenant_id, vela.global_kill_switch g
+    WHERE r.id = c.request_id AND r.status = 'queued'
+    AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)))`,
+		c.RequestID, c.BindingID, c.Owner, c.Epoch).Scan(&valid)
+	return
+}
+
+// UpdateClaimedDispatch records a possible Submit before the RPC (submissionID zero),
+// or atomically commits its admission and releases the claim after a response.
+func (s *Store) UpdateClaimedDispatch(ctx context.Context, c DispatchClaim, submissionID int64) (updated bool, err error) {
+	err = s.pool.QueryRow(ctx, `WITH owned AS MATERIALIZED (
+    SELECT c.request_id FROM vela.dispatch_claims c, vela.aggregate_bindings a WHERE `+dispatchOwnership+`
+    AND ((a.state IN ('active', 'suspended') AND a.config_fence_epoch = c.fence_epoch)
+      OR ($5::bigint > 0 AND a.state = 'config_switching' AND a.config_fence_epoch >= c.fence_epoch))
+    FOR NO KEY UPDATE OF a
+), changed AS (
+    UPDATE vela.agent_requests r SET dedicated_dispatch_started = true,
+      actor_submission_id = NULLIF($5, 0), status = CASE WHEN $5 > 0 THEN 'admitted' ELSE r.status END,
+      last_error = CASE WHEN $5 > 0 THEN NULL ELSE r.last_error END, updated_at = clock_timestamp()
+    FROM owned WHERE r.id = owned.request_id AND r.status = 'queued'
+      AND ($5 > 0 OR r.cancel_requested_at IS NULL)
+    RETURNING r.id
+), released AS (
+    DELETE FROM vela.dispatch_claims WHERE request_id IN (SELECT id FROM changed) AND $5 > 0
+) SELECT EXISTS (SELECT FROM changed)`, c.RequestID, c.BindingID, c.Owner, c.Epoch, submissionID).Scan(&updated)
+	return
+}
+
+func (s *Store) ClaimDispatchReplay(ctx context.Context, ttl time.Duration) (DispatchClaim, error) {
+	c := DispatchClaim{Owner: uuid.New()}
+	_, err := s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims WHERE request_id IN (
+    SELECT r.id FROM vela.dispatch_claims c JOIN vela.agent_requests r ON r.id = c.request_id
+    WHERE c.expires_at <= clock_timestamp() AND (r.status <> 'queued' OR NOT r.dedicated_dispatch_started)
+    LIMIT 100
+) AND expires_at <= clock_timestamp()`)
+	if err != nil {
+		return c, err
+	}
+	err = s.pool.QueryRow(ctx, `WITH candidate AS MATERIALIZED (
+    SELECT c.request_id, a.config_fence_epoch FROM vela.dispatch_claims c
+    JOIN vela.agent_requests r ON r.id = c.request_id JOIN vela.aggregate_bindings a ON a.active_binding_id = c.binding_id
+    JOIN vela.tenants t ON t.id = r.tenant_id CROSS JOIN vela.global_kill_switch g
+    WHERE c.expires_at <= clock_timestamp() AND r.status = 'queued' AND r.dedicated_dispatch_started
+      AND a.state IN ('active', 'config_switching')
+      AND COALESCE(r.created_at > GREATEST(g.kill_cutoff, t.kill_cutoff), true)
+    ORDER BY c.expires_at LIMIT 1 FOR NO KEY UPDATE OF a SKIP LOCKED
+) UPDATE vela.dispatch_claims c SET owner = $1, fence_epoch = a.config_fence_epoch,
+    expires_at = clock_timestamp() + ($2::bigint * interval '1 microsecond')
+FROM candidate a WHERE c.request_id = a.request_id AND c.expires_at <= clock_timestamp()
+RETURNING c.request_id, c.binding_id, c.fence_epoch, c.expires_at`, c.Owner, ttl.Microseconds()).
+		Scan(&c.RequestID, &c.BindingID, &c.Epoch, &c.ExpiresAt)
+	return c, err
+}
+
 // ReleaseDispatchClaim is for an owner whose dispatch outcome is known.
 func (s *Store) ReleaseDispatchClaim(ctx context.Context, claim DispatchClaim) (bool, error) {
 	rows, err := s.pool.Exec(ctx, `DELETE FROM vela.dispatch_claims

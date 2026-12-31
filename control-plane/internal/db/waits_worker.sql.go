@@ -254,6 +254,8 @@ const dueQueuedCancellations = `-- name: DueQueuedCancellations :many
 SELECT id, tenant_id, agent_id, actor_submission_id, cancel_reason
 FROM vela.agent_requests
 WHERE cancel_requested_at IS NOT NULL AND status = 'queued'
+  AND (cancel_reason = 'emergency_stop' OR NOT EXISTS (
+      SELECT FROM vela.dispatch_claims c WHERE c.request_id = agent_requests.id))
 ORDER BY cancel_requested_at, id
 FOR UPDATE SKIP LOCKED
 LIMIT $1

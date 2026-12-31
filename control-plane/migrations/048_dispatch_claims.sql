@@ -11,7 +11,7 @@ CREATE INDEX dispatch_claims_binding_idx ON vela.dispatch_claims (binding_id);
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'vela_control_runtime') THEN
-        GRANT SELECT, INSERT, DELETE ON vela.dispatch_claims TO vela_control_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON vela.dispatch_claims TO vela_control_runtime;
     END IF;
 END;
 $$;

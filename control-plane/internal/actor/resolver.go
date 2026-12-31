@@ -37,6 +37,10 @@ type configGateObserver interface {
 	ObserveBindingConfigGate(context.Context, domain.Binding, domain.BindingConfigGate) error
 }
 
+func (r *Resolver) SubstrateVersion(clusterID string) string {
+	return r.profiles[clusterID].SubstrateVersion
+}
+
 // Profiles are operator-controlled; credential values are never read from PG.
 type Profile struct {
 	RouterAddr    string            `json:"routerAddr"`
