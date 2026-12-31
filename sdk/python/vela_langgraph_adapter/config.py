@@ -59,6 +59,7 @@ class LangGraphConfig:
     artifact_retention_days: int = 7
     tenant_id: str | None = None
     agent_id: str | None = None
+    run_budget_pricing_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -131,4 +132,9 @@ class LangGraphConfig:
             artifact_retention_days=int(raw_retention),
             tenant_id=source.get("VELA_TENANT_ID"),
             agent_id=source.get("VELA_AGENT_ID"),
+            run_budget_pricing_dir=(
+                Path(source.get("VELA_CONFIG_DIR") or "/run/vela/config")
+                if source.get("VELA_RUN_BUDGET_PRICING") == "1"
+                else None
+            ),
         )
