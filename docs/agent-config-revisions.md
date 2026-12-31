@@ -137,6 +137,105 @@ ResolveSubagentAlias(ctx, tenantID, agentID, alias) (uuid.UUID, error)
   与 `VELA_APPROVAL_TOOLS` 取并集。该环境变量在过渡期继续生效，计划在迁移到 revision 策略后废弃。
   当前控制面仅存储配置和执行创建校验，策略的下发和执行由后续工作实现。
 
+### 2.2 运行时应用语义
+
+本节定义 VELA-68 的运行时应用规则和验收要求，由后续实现 PR 接入三个 adapter。
+准入、去重、恢复和输入继承以 v2 §7.3 为准。[Runtime v2 §7.3](runtime-protocol-v2.md#73-config配置版本引用) ·
+[#250 维护者决定](https://github.com/ai-hermes/vela/pull/250#issuecomment-8257710051)
+
+#### 2.2.1 文本映射与缺省
+
+| 输入 | 用途 | 应用位置 |
+| --- | --- | --- |
+| revision `instructions` | Agent 的行为指令 | revision 系统文本的第一段 |
+| revision `prompt` | Agent 的固定任务上下文 | revision 系统文本的第二段，与 `instructions` 同一消息角色 |
+| 请求 `prompt` | 本次用户任务 | 沿用每个 adapter 的用户输入入口，作为本次新增的用户消息 |
+
+revision 文本按 `[instructions, prompt]` 取非空字符串，用两个 LF（`\n\n`）拼成一个系统段。
+缺省与空串等价，只有一项时直接使用原值，两项都缺省或为空时使用 adapter 原有默认行为。
+保留非空字符串的首尾空白，纯空白字符串也按原值保留。字符串类型继续按 §2 校验。
+
+两种 revision 字段都参与拼接，顺序固定，字段之间没有覆盖关系。系统段使用 SDK 的系统指令入口，
+请求 `prompt` 保持用户消息角色和已有校验规则。请求文本与 revision 文本都按原值传入各自入口，
+请求侧的 `prompt` 字段无法覆盖 revision 字段。段内顺序是输入契约，冲突时的模型输出由模型决定。
+
+| Adapter | revision 系统段的 SDK 入口 | 请求 `prompt` 的 SDK 入口 | 新规则对现有行为的调整 |
+| --- | --- | --- | --- |
+| OpenAI Agents | 保留根 Agent 的部署指令（含默认值），有 revision 段时用 `\n\n` 追加到根 `Agent.instructions`。显式 handoff demo 的目标 Agent 继续使用自身指令。 | 在历史之后追加一个 user item，传给 `Runner.run`。恢复走原 `RunState`。 | 按新规则准入的 submission 开始应用已保存的 revision 文本。 |
+| Pi | 将整个 revision 段放入现有 `vela-config` system prompt section。 | Pi submission 的用户消息。 | 当前顺序是 `prompt → instructions`，统一后调换顺序。 |
+| LangGraph | 将整个 revision 段放入一个 `SystemMessage`，置于模型调用的消息历史之前。 | 在 graph 初始输入中创建一个 `HumanMessage`。 | 当前按 `instructions → prompt` 分两条系统消息，统一后合为一条。 |
+
+系统指令在该 run 的模型调用中生效。继续沿用现有对话历史、工具和 handoff 边界。
+revision 文本的拼接发生在组装模型输入时，持久化的请求 `prompt` 与 canonical `config` 字节保持原值。
+
+#### 2.2.2 快照、恢复与升级
+
+- `verify` 新准入从 v2 §7.3.2 已通过校验的原始字节取值，并在受理时同时保存引用和字节。
+  执行、进程重启后的恢复、正常 wake 和继续处理 pending input 都从这次准入的持久化记录取值。
+  重复 `requestId` 返回首次准入结果。OpenAI Agents 在开始新 run 和用 SDK 恢复 `RunState`
+  时都使用该 run 的根 Agent 指令，恢复时沿用 checkpoint 中已记录的用户输入。
+- 仅有 echo 引用的记录继续回显原引用，执行使用 adapter 原有默认行为。没有引用的记录
+  继续使用原有默认行为，且回显省略 `config`。两种路径都不读配置挂载。
+- `steer` 和 targeted input 沿用当前 run 的快照。由 `/input` 创建的独立 submission 按
+  §7.3.3 继承引用，并在自己的准入时获取对应快照。跨 Agent 的 `call_agent` 由控制面固定目标
+  Agent 自己的 revision。[Runtime v2 §7.3.3](runtime-protocol-v2.md#733-输入创建的-submission) ·
+  [#176 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8248166959)
+- `verify` 准入记录必须固定应用规则的版本，执行和恢复使用首次准入时的版本。
+  实现上线前已受理且仍可恢复的快照记录沿用各 adapter 的旧规则。Pi 继续按 `prompt → instructions`
+  拼接，LangGraph 继续按 `instructions → prompt` 生成独立系统消息，OpenAI Agents 继续使用
+  根 Agent 的部署指令。以新规则受理的 run 在后续恢复中也继续使用该规则。
+
+#### 2.2.3 模型参数与 #188
+
+`modelParams` 仍按 §2 的 JSON object 保存，键名区分大小写。本轮实现只对齐文本，
+继续使用部署层现有模型和采样默认值。下列参数留待后续工作启用。
+
+| 键 | 预留用途 | 生效条件 |
+| --- | --- | --- |
+| `model` | 预留给 #188 的模型别名，例如 `"fast"`。别名键名（`model` 或 `alias`）和合法值由 #188 确定。 | #188 启用后，由 AgentGateway 或控制面解析别名。沿用 #188 的租户许可和缺省路由决策。 |
+| `temperature` | 有限 JSON number，范围 `[0, 2]`，`0` 为显式值。 | adapter 与所用模型组合经验证支持该键和该值时，将它映射到该 run 的 SDK 采样设置，覆盖该设置的现有默认值。首次准入固定生效设置，恢复沿用。 |
+
+缺省或 `{}` 时使用现有默认值。未知键、当前不支持的键以及已知采样键的无效值
+（例如 `null`、`"0.5"` 或 `-1`）原样保存，执行时忽略并使用相应默认值。这些字段不会新增
+admission `409`，v2 §7.3.2 的配置校验和错误语义继续适用。采样键支持情况按实测维护，
+供机器消费的能力若有需要再以独立的 additive 特性声明已验证支持的键。现有
+`features.configRevision` 只表达回显或 digest 校验，文本对齐阶段也不声明尚未实现的参数能力。
+
+按 #176 已批准的边界，bundle 中的路由信息只包含模型别名，具体 provider/model
+由 AgentGateway 或控制面解析。别名预留阶段沿用部署选模，`modelParams.model` 的旧值不直接用于 SDK 选模。
+启用 #188 前由其方案处理旧 revision 的键名和取值兼容。路由表版本、白名单、fallback、
+实际模型的可观测性以及是否新增路由字段由 #188 决定。v2 `config` 继续承载引用。
+[#176 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8247051083) ·
+[模型路由提案](model-routing.md)
+
+#### 2.2.4 维护者决定与备选
+
+| 决策 | 已确认规则 | 备选与取舍 |
+| --- | --- | --- |
+| 文本角色与顺序 | 同一系统段内按 `instructions → prompt` 用两个 LF 拼接，请求 `prompt` 保持独立用户消息。 | `prompt → instructions` 保留 Pi 的顺序。将 revision `prompt` 用作用户输入前缀可区分角色，但会改变两种既有系统输入的语义以及会话历史。 |
+| 缺省和空串 | 缺省与空串都省略，其他字符串原样保留。两项都省略时沿用 adapter 默认行为。 | 把显式空串作为清除默认指令的信号会改变已有空串配置的行为，并需要定义哪些默认指令可清除。 |
+| 参数范围与发布顺序 | 本轮对齐文本，预留 #188 别名和 `temperature`。参数支持随各 SDK 和模型组合的验证启用。 | 同轮交付 `temperature`，需同步覆盖参数对模型调用、缺省以及恢复的验证。 |
+| 未知或不支持的参数 | 保存原值，执行时回退默认值，能力按实测声明，沿用现有准入错误语义。 | 严格模式可在版本创建或绑定时校验。若希望对有效快照中尚未支持的参数返回 admission `409`，需要另行评审协议门控和错误语义，现有 `config mismatch` 不表达这类失败。 |
+| 升级时的非终态快照 | 按首次准入固定应用规则，旧记录按原有规则恢复。 | 切换前排空旧语义的在途 run 可免去兼容分支，但 pending run 可能延长切换时间。 |
+
+#### 2.2.5 验收向量
+
+下表假定 adapter 使用新规则和已校验的快照。系统段指追加到 adapter 系统入口的 revision 部分。
+
+| revision `instructions` | revision `prompt` | 请求 `prompt` | revision 系统段 | 新增用户消息 |
+| --- | --- | --- | --- | --- |
+| `"规则"` | `"上下文"` | `"任务"` | `"规则\n\n上下文"` | `"任务"` |
+| `"规则"` | 缺省 | `"任务"` | `"规则"` | `"任务"` |
+| `""` | `"上下文"` | `"任务"` | `"上下文"` | `"任务"` |
+| 缺省 | `""` | `"任务"` | 无 | `"任务"` |
+| 缺省 | 缺省 | `"任务"` | 无 | `"任务"` |
+| `" "` | 缺省 | `"任务"` | `" "` | `"任务"` |
+
+三个 adapter 分别断言实际 SDK 输入中的角色、原文、顺序和缺省。OpenAI Agents 在新 run 准入后替换
+或移除挂载，分别验证进程重启及正常 wake 后的模型输入仍由同一份快照生成。旧 echo-only 记录和
+无引用记录验证恢复时的模型输入和 `config` 回显。验证升级前后受理的 `verify` 记录分别按各自的
+首次准入规则恢复。
+
 ## 3. 生命周期、审批主体与事务
 
 | 动作 | 允许的前置状态 | 结果 |
