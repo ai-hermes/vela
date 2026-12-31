@@ -573,6 +573,7 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
                 "prompt": "hello",
                 "config": config,
                 "futureV2Field": {"optional": True},
+                "tenantId": None,  # ReferenceAdapter leaves §7.5 validation opt-in.
             },
         )
         self.assertEqual(first.status, 202)
@@ -617,6 +618,7 @@ class SubmissionAndStatusTests(EnvelopeTestBase):
         self.assertNotIn("state", record)
         self.assertNotIn("pendingInputs", record)
         self.assertNotIn("artifacts", record)
+        self.assertNotIn("tenantId", record)
         self.assertEqual(record["usage"][0]["model"], "reference-model")
 
     def test_unknown_status_404_and_nonterminal_state(self) -> None:

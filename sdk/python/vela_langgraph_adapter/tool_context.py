@@ -24,6 +24,10 @@ def current_tool_context() -> ToolContext | None:
     return _tool_context.get()
 
 
+def has_tool_runtime_identity(tenant_id: str | None, agent_id: str | None) -> bool:
+    return bool((tenant_id or "").strip(" \t\n\r\v\f") and (agent_id or "").strip(" \t\n\r\v\f"))
+
+
 @contextmanager
 def tool_context(
     *,
@@ -34,11 +38,7 @@ def tool_context(
     call_id: str | None,
 ) -> Iterator[None]:
     invocation = None
-    if (
-        tenant_id and tenant_id.strip(" \t\n\r\v\f")
-        and agent_id and agent_id.strip(" \t\n\r\v\f")
-        and request_id and call_id
-    ):
+    if has_tool_runtime_identity(tenant_id, agent_id) and request_id and call_id:
         # Escape lone surrogates as JSON.stringify does.
         payload = json_dumps_compact(
             [tenant_id, agent_id, aggregate_id, request_id, call_id]
