@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -207,12 +208,20 @@ func (s *fakeMaintainerStore) SuspendAggregateBinding(_ context.Context, _ strin
 	s.suspended = append(s.suspended, bindingID)
 	return 1, nil
 }
-func (s *fakeMaintainerStore) UpdateAggregateEgressHash(_ context.Context, _ string, _ uuid.UUID, _ string, bindingID uuid.UUID, hash string) (int64, error) {
-	if s.egressHashes == nil {
-		s.egressHashes = make(map[uuid.UUID]string)
+func (s *fakeMaintainerStore) ClaimEgressSwitch(_ context.Context, binding domain.Binding, owner string, _ time.Duration) (store.ConfigSwitchLease, string, error) {
+	return store.ConfigSwitchLease{BindingID: binding.ID, Owner: owner}, "egress_suspended", nil
+}
+func (s *fakeMaintainerStore) CheckEgressSwitch(context.Context, store.ConfigSwitchLease) error {
+	return nil
+}
+func (s *fakeMaintainerStore) FinishEgressSwitch(_ context.Context, lease store.ConfigSwitchLease, _ string, hash *string) error {
+	if hash != nil {
+		if s.egressHashes == nil {
+			s.egressHashes = make(map[uuid.UUID]string)
+		}
+		s.egressHashes[lease.BindingID] = *hash
 	}
-	s.egressHashes[bindingID] = hash
-	return 1, nil
+	return nil
 }
 
 func (s *fakeMaintainerStore) ListIdentityCandidates(context.Context, int) ([]domain.AggregateBindingRecord, error) {

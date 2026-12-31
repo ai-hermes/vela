@@ -275,7 +275,8 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
 
 -- name: ListEgressCandidates :many
 SELECT * FROM vela.aggregate_bindings
-WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+WHERE active_binding_id IS NOT NULL AND (state IN ('active', 'suspended') OR
+    (state = 'config_switching' AND switch_kind = 'egress' AND lease_expires_at <= clock_timestamp()))
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1;
 

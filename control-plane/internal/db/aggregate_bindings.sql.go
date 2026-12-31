@@ -430,7 +430,8 @@ type ListAggregateBindingsParams struct {
 
 const listEgressCandidates = `-- name: ListEgressCandidates :many
 SELECT tenant_id, agent_id, aggregate_id, active_binding_id, desired_actor_name, state, lease_owner, lease_expires_at, last_activity_at, last_error, created_at, updated_at, retry_count, next_retry_at, egress_template_hash, suspended_at, generation, suspend_claimed_at FROM vela.aggregate_bindings
-WHERE state IN ('active', 'suspended') AND active_binding_id IS NOT NULL
+WHERE active_binding_id IS NOT NULL AND (state IN ('active', 'suspended') OR
+    (state = 'config_switching' AND switch_kind = 'egress' AND lease_expires_at <= clock_timestamp()))
 ORDER BY updated_at, tenant_id, agent_id, aggregate_id
 LIMIT $1
 `

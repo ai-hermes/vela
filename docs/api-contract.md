@@ -1292,7 +1292,10 @@ GET /admin/v1/tenants/:tenantId/agents/:agentId/aggregate-bindings
 - `state`: `provisioning` | `active` | `suspending` | `suspended` | `deleting` |
   `config_switching` | `emergency_stopping` | `emergency_failed` | `failed` | `retired`.
   `config_switching` temporarily fences Actor lifecycle operations while
-  admission can still queue requests on the pinned binding.
+  admission can still queue requests on the pinned binding. An active Actor's
+  egress update drains in-flight dispatch claims before preparing for sleep and
+  keeps the fence until the Actor resumes and passes its identity probe. An
+  already suspended Actor stays suspended after its egress update.
   `emergency_stopping` fences the current generation while the worker attempts
   the stop; `emergency_failed` keeps the same fence after repeated delete
   failures until an admin retries or force-resets the binding.
