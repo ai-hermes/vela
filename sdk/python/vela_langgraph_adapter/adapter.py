@@ -8,6 +8,7 @@ SDK :class:`StateStore`, so pending/interrupted runs survive process restarts.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -51,6 +52,7 @@ from vela_runtime_sdk.protocol import (
     paginate_tool_records,
     run_state_for,
     stable_stringify,
+    validate_submission_identity,
 )
 from vela_runtime_sdk.store import FileStateStore, MemoryStateStore, StateStore
 
@@ -58,6 +60,7 @@ from .checkpoint import StateStoreCheckpointSaver
 from .config import HARNESS_LABEL, LangGraphConfig
 from .graph import RunCancelled, RunShutdown, build_agent_graph
 from .artifacts import ArtifactPublisher
+from .tool_context import has_tool_runtime_identity
 from .tools import PUBLISH_ARTIFACT_TOOL_NAME, ToolExecutionResult, cap_tool_output
 
 logger = logging.getLogger("vela_langgraph_adapter")
@@ -165,6 +168,7 @@ class LangGraphAdapter(HarnessAdapter):
         self._saver: StateStoreCheckpointSaver | None = None
         self._artifact_publisher: ArtifactPublisher | None = None
         self._last_ts = 0
+        self._warned_identity_mismatch = False
         self._retention_stop = threading.Event()
         self._retention_thread: threading.Thread | None = None
 
@@ -416,6 +420,8 @@ class LangGraphAdapter(HarnessAdapter):
                     )
                 self._store.delete(_REQUESTS_NS, request.requestId)
 
+            identity = validate_submission_identity(request)
+
             def allocate(previous: Any) -> int:
                 return (int(previous) if isinstance(previous, int) else 0) + 1
 
@@ -436,17 +442,21 @@ class LangGraphAdapter(HarnessAdapter):
                 "updatedAt": now,
             }
             self._save_submission_locked(submission_id, record)
-            self._store.put(
-                _REQUESTS_NS,
-                request.requestId,
-                {
-                    "submissionId": submission_id,
-                    "requestId": request.requestId,
-                    "digest": stable_stringify(
-                        {"prompt": request.prompt, "aggregateId": request.aggregateId}
-                    ),
-                },
-            )
+            request_record = {
+                "submissionId": submission_id,
+                "requestId": request.requestId,
+                "digest": stable_stringify(
+                    {"prompt": request.prompt, "aggregateId": request.aggregateId}
+                ),
+            }
+            if identity is not None:
+                tenant_id, agent_id = identity
+                # JSON-escape lone surrogates so the UTF-8 store preserves the exact value.
+                request_record["tenantIdJson"] = json.dumps(tenant_id)
+                request_record["agentId"] = agent_id
+            self._store.put(_REQUESTS_NS, request.requestId, request_record)
+            if identity is not None:
+                self._warn_identity_mismatch_locked(*identity)
             checkpoint = self._new_checkpoint(submission_id, request.prompt)
             self._save_checkpoint_locked(submission_id, checkpoint)
             run = _Run(submission_id, request.prompt, request.requestId, request.aggregateId)
@@ -457,6 +467,29 @@ class LangGraphAdapter(HarnessAdapter):
                 requestId=request.requestId,
                 created=True,
             )
+
+    def _warn_identity_mismatch_locked(self, tenant_id: str, agent_id: str) -> None:
+        env_tenant = self._config.tenant_id or ""
+        env_agent = self._config.agent_id or ""
+        if (
+            not self._warned_identity_mismatch
+            and has_tool_runtime_identity(env_tenant, env_agent)
+            and (tenant_id != env_tenant or agent_id.lower() != env_agent.lower())
+        ):
+            self._warned_identity_mismatch = True
+            logger.warning(
+                "submission_identity_mismatch: Submission identity differs from the runtime "
+                "environment. Tool keys use the persisted identity."
+            )
+
+    def _tool_identity_locked(self, run: _Run) -> tuple[str | None, str | None]:
+        if run.request_id:
+            request = self._store.get(_REQUESTS_NS, run.request_id)
+            if isinstance(request, dict) and request.get("submissionId") == run.submission_id:
+                tenant_json, agent_id = request.get("tenantIdJson"), request.get("agentId")
+                if isinstance(tenant_json, str) and isinstance(agent_id, str):
+                    return json.loads(tenant_json), agent_id
+        return self._config.tenant_id, self._config.agent_id
 
     def status(self, submission_id: int) -> SubmissionRecord | None:
         with self._lock:
@@ -1163,7 +1196,8 @@ class LangGraphAdapter(HarnessAdapter):
                 saver = self._saver
                 if saver is None:
                     raise RuntimeError("adapter is not open")
-            graph = build_agent_graph(self._config, saver, self, run)
+                identity = self._tool_identity_locked(run)
+            graph = build_agent_graph(self._config, saver, self, run, tool_identity=identity)
             config = {"configurable": {"thread_id": str(run.submission_id)}}
             if resume:
                 with self._lock:

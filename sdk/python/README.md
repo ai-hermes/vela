@@ -84,6 +84,11 @@ the adapter owns harness state and all harness work.
 | `supports_cancel()` / `cancel(id, CancelRequest)` | Optional v2 §3. `cancel` is cooperative/idempotent: terminal submission returns `CancelResult("settled")` (HTTP 200); in-flight returns `aborted`/`already_placed` (HTTP 202); unknown raises `AdapterNotFoundError`. Terminal state is `status:"unanswered"`, `reason:"aborted"` |
 | `supports_input()` / `input(id, InputRequest)` | Optional v2 §4.2/§6. Only advertised when implemented. Envelope validates the strict body and 256 KiB payload cap before calling; **untargeted** `kind:"message"` is rejected (501) unless capabilities advertise `inputInjection`; a **targeted** `message` reaches the adapter so target lookup/kind validation can answer 404/400 (matching the TS runtime), while adapters without `inputInjection` reject the unsupported message itself (e.g. 400). Adapters advertising `inputInjection` implement §6 semantics; unknown target/submission → `AdapterNotFoundError` (404); kind mismatch → `HttpError(400)`; replay/conflict/already-resolved/terminal message → `HttpError(409)`. Return `InputResult(inputId, createdSubmissionId?)`; replaying `(submissionId, idempotencyKey)` with the same normalized digest returns the same result |
 
+`SubmitRequest` carries the raw optional top-level `tenantId` and `agentId` fields.
+Adapters implementing v2 §7.5 call `protocol.validate_submission_identity(request)`
+after `requestId` deduplication. The helper returns the original pair or `None` when
+both fields were omitted. Other adapters can ignore these fields.
+
 Error mapping (`map_adapter_error`):
 
 - `HttpError(status, message)` → that status (400/401/403/404/409/413/501 only)
@@ -229,6 +234,12 @@ The real adapter lives in `vela_langgraph_adapter/` (full mapping and limitation
 - Approval-gated tools (`VELA_APPROVAL_TOOLS`) and park tools register pending entries and pause via
   LangGraph `interrupt()`; all pending decisions must resolve before `Command(resume=...)` resumes.
   Partial resolution keeps `state:"interrupted"` with the remaining `pendingInputs`.
+- For new admissions, LangGraph validates and saves the optional `tenantId` / `agentId` pair
+  with the `requestId` record. Tool idempotency keys use that pair for the submission's run
+  and its resumes. Requests and older records without a saved pair use `VELA_TENANT_ID` /
+  `VELA_AGENT_ID`, or run tools without a key if either fallback value is missing or blank.
+  When both pairs are available and differ, LangGraph logs `submission_identity_mismatch`
+  once per adapter instance. GET omits identity and `/input` rejects identity fields.
 - `StateStoreCheckpointSaver` persists LangGraph checkpoints (typed bytes base64) per thread key in
   the SDK `StateStore` (`langgraph_checkpoints` namespace), rewriting only the affected thread per
   `put`/`put_writes` and pruning each thread to its latest 32 checkpoints plus referenced writes/blobs;

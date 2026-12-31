@@ -113,6 +113,9 @@ class HarnessAdapter(ABC):
         The same ``requestId`` always returns the existing submission
         (``created=False``) regardless of prompt/aggregate/config (v2 §7.3 / decision J;
         the first admission's config wins and is never compared or overridden).
+        Adapters implementing §7.5 validate the raw identity with
+        ``validate_submission_identity`` only for a new admission and persist
+        the first identity with the request. Other adapters can ignore the fields.
         """
 
     @abstractmethod

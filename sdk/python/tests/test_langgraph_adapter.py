@@ -60,6 +60,19 @@ if HAVE_LANGGRAPH:
     from vela_runtime_sdk.protocol import parse_input_request
 
 
+_IDENTITY_AGENT = "bD0F0698-fc0e-49f6-8920-bACc5eA23cBf"
+_OTHER_IDENTITY_AGENT = "7a1326f8-f4cc-422b-8df1-cb75a408d8f7"
+
+
+def expected_tool_context(tenant_id, agent_id, aggregate_id, request_id, call_id):
+    payload = json.dumps(
+        [tenant_id, agent_id, aggregate_id, request_id, call_id],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8", "backslashreplace")
+    return ToolContext(call_id, hashlib.sha256(payload).hexdigest())
+
+
 def wait_for(predicate, timeout: float = 5.0, interval: float = 0.01):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -541,6 +554,104 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
         finally:
             adapter.close()
 
+    def test_submission_identity_http_admission_and_deduplication(self) -> None:
+        store = FileStateStore(self.state_dir)
+        tenant_id = " tenant-请求 "
+        adapter = self.make_adapter(
+            pending=True,
+            store=store,
+            identity_env={"VELA_TENANT_ID": tenant_id, "VELA_AGENT_ID": _IDENTITY_AGENT.lower()},
+        )
+        server = RuntimeServer(adapter, token="test-token-1234567890", port=0)
+        server.start()
+        self.addCleanup(server.stop)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        self.addCleanup(connection.close)
+
+        def request(method, path, body=None):
+            connection.request(
+                method, path, None if body is None else json.dumps(body),
+                headers={
+                    "Authorization": "Bearer test-token-1234567890",
+                    "Content-Type": "application/json",
+                },
+            )
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        body = {"requestId": "identity", "prompt": "run tools", "aggregateId": "group"}
+        identity = {"tenantId": tenant_id, "agentId": _IDENTITY_AGENT}
+        other_identity = {**identity, "agentId": _OTHER_IDENTITY_AGENT}
+        for fields, message in (
+            ({"tenantId": tenant_id}, "tenantId and agentId must be provided together"),
+            ({"agentId": _IDENTITY_AGENT}, "tenantId and agentId must be provided together"),
+            ({"tenantId": None}, "tenantId and agentId must be provided together"),
+            ({**identity, "tenantId": 5}, "tenantId must be a non-blank string of at most 128 UTF-8 bytes"),
+            ({**identity, "tenantId": "\u2000"}, "tenantId must be a non-blank string of at most 128 UTF-8 bytes"),
+            ({**identity, "tenantId": "😀" * 33}, "tenantId must be a non-blank string of at most 128 UTF-8 bytes"),
+            ({**identity, "agentId": None}, "agentId must be a UUID string"),
+            ({**identity, "agentId": "bad"}, "agentId must be a UUID string"),
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(request("POST", "/submissions", {**body, **fields}), (400, {"error": message}))
+        self.assertEqual(store.list("requests"), {})
+        self.assertEqual(store.list("submissions"), {})
+
+        call = {"id": "call_identity", "name": "bash", "arguments": {"command": "echo identity"}}
+        self.mock.set_script([{"toolCalls": [call]}, {"text": "done"}] * 3)
+        invocations = []
+
+        def capture_context(*args, **kwargs):
+            invocations.append(current_tool_context())
+            return execute_local_tool_result(*args, **kwargs)
+
+        with patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=capture_context):
+            with self.assertNoLogs("vela_langgraph_adapter", level="WARNING"):
+                status, admission = request("POST", "/submissions", {**body, **identity})
+                self.assertEqual(status, 202, admission)
+                submission_id = admission["submissionId"]
+                for fields in (other_identity, {"tenantId": [], "agentId": False}, {"agentId": None}):
+                    status, duplicate = request("POST", "/submissions", {**body, **fields})
+                    self.assertEqual((status, duplicate["submissionId"]), (202, submission_id))
+                    self.assertFalse(duplicate["created"])
+                self.assertEqual(wait_terminal(adapter, submission_id).status, "done")
+            with self.assertLogs("vela_langgraph_adapter", level="WARNING") as logs:
+                for request_id in ("identity-2", "identity-3"):
+                    status, admitted = request(
+                        "POST", "/submissions", {**body, **other_identity, "requestId": request_id}
+                    )
+                    self.assertEqual(status, 202, admitted)
+                    self.assertTrue(admitted["created"])
+                    self.assertEqual(wait_terminal(adapter, admitted["submissionId"]).status, "done")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("submission_identity_mismatch", logs.output[0])
+        saved = store.get("requests", "identity")
+        self.assertEqual(json.loads(saved["tenantIdJson"]), tenant_id)
+        self.assertEqual(saved["agentId"], _IDENTITY_AGENT)
+        self.assertEqual(invocations, [
+            expected_tool_context(tenant_id, agent_id, "group", request_id, "call_identity")
+            for request_id, agent_id in (
+                ("identity", _IDENTITY_AGENT),
+                ("identity-2", _OTHER_IDENTITY_AGENT),
+                ("identity-3", _OTHER_IDENTITY_AGENT),
+            )
+        ])
+
+        path = f"/submissions/{submission_id}"
+        for kind, payload in (("message", {"text": "hello"}), ("approve", {})):
+            for key in identity:
+                with self.subTest(kind=kind, key=key):
+                    self.assertEqual(request("POST", path + "/input", {
+                        "idempotencyKey": "overwrite", "kind": kind,
+                        "target": "p", "payload": payload, key: other_identity[key],
+                    }), (400, {"error": f"Unknown input request field: {key}"}))
+        self.assertEqual(store.get("requests", "identity"), saved)
+        status, view = request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertTrue(identity.keys().isdisjoint(view))
+        _, capabilities = request("GET", "/capabilities")
+        self.assertNotIn("submissionIdentity", capabilities["features"])
+
     def test_approval_pending_modified_arguments_and_receipts(self) -> None:
         adapter = self.make_adapter(pending=True, approvals="bash")
         try:
@@ -785,6 +896,61 @@ class LangGraphAdapterFlowTests(unittest.TestCase):
             reopened.wake()
         finally:
             reopened.close()
+
+    def test_submission_identity_tool_key_on_park_resume_and_file_store_replay(self) -> None:
+        tenant_id = " tenant-\ud800 "
+        for mode in ("wake", "restart", "replay", "legacy-without-env"):
+            with self.subTest(mode=mode):
+                legacy = mode == "legacy-without-env"
+                store = FileStateStore(self.root / mode)
+                adapter = self.make_adapter(pending=True, approvals="bash", store=store)
+                self.mock.set_script([
+                    {"toolCalls": [{"id": "call_replay", "name": "bash", "arguments": {"command": "echo ok"}}]},
+                    {"text": "later request"},
+                    {"text": "done"},
+                ])
+                fields = {} if legacy else {"tenantId": tenant_id, "agentId": _IDENTITY_AGENT}
+                invocations = []
+
+                def capture_context(*args, **kwargs):
+                    invocations.append(current_tool_context())
+                    return execute_local_tool_result(*args, **kwargs)
+
+                try:
+                    admission = adapter.submit(SubmitRequest("replay", "park", "group", **fields))
+                    submission_id = admission.submissionId
+                    pending = wait_pending(adapter, submission_id).pendingInputs[0]
+                    later = adapter.submit(SubmitRequest(
+                        "later", "later", tenantId="other-tenant", agentId=_OTHER_IDENTITY_AGENT,
+                    ))
+                    self.assertEqual(wait_terminal(adapter, later.submissionId).status, "done")
+                    adapter.prepare_sleep()
+                    decision = InputRequest("decision", "approve", {}, pending["id"])
+                    if mode == "replay":
+                        adapter.wake()
+                        # Leave the decision durably queued before the resume worker starts.
+                        with patch.object(adapter, "_schedule_resume_locked"):
+                            adapter.input(submission_id, decision)
+                    with patch("vela_langgraph_adapter.graph.execute_local_tool_result", side_effect=capture_context):
+                        if mode != "wake":
+                            adapter.close()
+                            identity_env = (
+                                {"VELA_TENANT_ID": "incomplete"}
+                                if legacy else {"VELA_TENANT_ID": "different", "VELA_AGENT_ID": _OTHER_IDENTITY_AGENT}
+                            )
+                            adapter = self.make_adapter(
+                                pending=True, approvals="bash", store=FileStateStore(store.root),
+                                identity_env=identity_env,
+                            )
+                        if mode != "replay":
+                            self.assertEqual(wait_pending(adapter, submission_id).pendingInputs[0], pending)
+                            adapter.wake()
+                            adapter.input(submission_id, decision)
+                        self.assertEqual(wait_terminal(adapter, submission_id).answer, "done")
+                    expected = expected_tool_context(tenant_id, _IDENTITY_AGENT, "group", "replay", "call_replay")
+                    self.assertEqual(invocations, [None if legacy else expected])
+                finally:
+                    adapter.close()
 
     def test_tool_context_uses_the_same_key_encoding_as_node(self) -> None:
         fixture = Path(__file__).resolve().parents[3] / "runtime/test/fixtures/tool-idempotency-keys.json"

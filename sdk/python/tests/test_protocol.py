@@ -46,6 +46,7 @@ from vela_runtime_sdk.protocol import (
     parse_input_request,
     parse_submit_request,
     validate_artifacts,
+    validate_submission_identity,
 )
 
 
@@ -108,6 +109,33 @@ class ProtocolValidationTests(unittest.TestCase):
         )
         with self.assertRaises(HttpError):
             parse_submit_request({"requestId": "r", "prompt": "x", "aggregateId": "UPPER"})
+
+    def test_submit_identity_validation_matches_pi(self) -> None:
+        agent_id = "bD0F0698-fc0e-49f6-8920-bACc5eA23cBf"
+        body = {"requestId": "r", "prompt": "p"}
+        self.assertIsNone(validate_submission_identity(parse_submit_request(body)))
+        for tenant_id in (" tenant ", "😀" * 32, "\ufeff", "\x1c", "\ud800" + "x" * 125):
+            with self.subTest(tenant_id=tenant_id):
+                request = parse_submit_request({**body, "tenantId": tenant_id, "agentId": agent_id})
+                self.assertEqual(validate_submission_identity(request), (tenant_id, agent_id))
+        for fields, message in (
+            ({"tenantId": None}, "tenantId and agentId must be provided together"),
+            ({"agentId": agent_id}, "tenantId and agentId must be provided together"),
+            *(
+                ({"tenantId": tenant_id, "agentId": agent_id},
+                 "tenantId must be a non-blank string of at most 128 UTF-8 bytes")
+                for tenant_id in (None, 1, {}, "", "\t\u0085\u3000", "😀" * 32 + "x", "\ud800" * 43)
+            ),
+            *(
+                ({"tenantId": "t", "agentId": invalid}, "agentId must be a UUID string")
+                for invalid in (None, [], 1, agent_id + "\n", agent_id.replace("-", ""))
+            ),
+        ):
+            with self.subTest(fields=fields):
+                request = parse_submit_request({**body, **fields})
+                with self.assertRaises(HttpError) as ctx:
+                    validate_submission_identity(request)
+                self.assertEqual((ctx.exception.status, str(ctx.exception)), (400, message))
 
     def test_config_ref_validation(self) -> None:
         config = parse_config_ref({"revisionId": "rev_1", "digest": "sha256:abc"})
