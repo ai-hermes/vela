@@ -15,14 +15,15 @@ import (
 
 type lifecycleFake struct {
 	pb.ControlClient
-	actor     *pb.Actor
-	templates map[string]*pb.ActorTemplate
-	reads     []*pb.Actor
-	suspend   *pb.SuspendOptions
-	updated   *pb.Actor
-	workerErr error
-	revert    *pb.RevertActorRequest_Options
-	reverted  *pb.Actor
+	actor        *pb.Actor
+	templates    map[string]*pb.ActorTemplate
+	lastTemplate string
+	reads        []*pb.Actor
+	suspend      *pb.SuspendOptions
+	updated      *pb.Actor
+	workerErr    error
+	revert       *pb.RevertActorRequest_Options
+	reverted     *pb.Actor
 }
 
 func (f *lifecycleFake) GetActor(context.Context, *pb.GetActorRequest, ...grpc.CallOption) (*pb.Actor, error) {
@@ -34,7 +35,8 @@ func (f *lifecycleFake) GetActor(context.Context, *pb.GetActorRequest, ...grpc.C
 	return f.actor, nil
 }
 func (f *lifecycleFake) GetActorTemplate(_ context.Context, req *pb.GetActorTemplateRequest, _ ...grpc.CallOption) (*pb.ActorTemplate, error) {
-	if template := f.templates[req.GetActorTemplate().GetName()]; template != nil {
+	f.lastTemplate = req.GetActorTemplate().GetName()
+	if template := f.templates[f.lastTemplate]; template != nil {
 		return template, nil
 	}
 	return nil, status.Error(codes.NotFound, "template missing")
@@ -67,11 +69,13 @@ func switchActor() *pb.Actor {
 	}
 }
 
+func liveConfigLease(context.Context) error { return nil }
+
 func TestUpdateActorConfigImage(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("SUBSTRATE_IMAGE_VOLUME_SWAP", "")
 	client := newClient(nil, "fake") // Any RPC would fail the test while the gate is off.
-	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next"); !errors.Is(err, ErrImageVolumeSwapDisabled) {
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease); !errors.Is(err, ErrImageVolumeSwapDisabled) {
 		t.Fatalf("default swap gate = %v", err)
 	}
 	if _, err := client.CreateActorTemplate(ctx, &pb.ActorTemplate{}); !errors.Is(err, ErrImageVolumeSwapDisabled) {
@@ -92,7 +96,7 @@ func TestUpdateActorConfigImage(t *testing.T) {
 	client.rpc = fake
 	rejectSwap := func(reason string) {
 		t.Helper()
-		if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next"); !errors.Is(err, ErrActorPrecondition) || fake.updated != nil {
+		if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease); !errors.Is(err, ErrActorPrecondition) || fake.updated != nil {
 			t.Fatalf("%s: want precondition error before UpdateActor, got %v", reason, err)
 		}
 	}
@@ -109,10 +113,21 @@ func TestUpdateActorConfigImage(t *testing.T) {
 	next.Volumes[1].Image.ProtoReflect().SetUnknown(nil)
 	rejectSwap("fork field loss")
 	next.Volumes[1].Image.ProtoReflect().SetUnknown(old.Volumes[1].Image.ProtoReflect().GetUnknown())
-	result, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next")
+	result, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", liveConfigLease)
 	if err != nil || result.UID != "uid" || fake.updated.GetMetadata().GetVersion() != 6 || fake.updated.GetActorTemplate().GetName() != "next" ||
 		old.Volumes[1].Image.Reference != "old-image" {
 		t.Fatalf("swap = %+v, %v, request: %v", result, err, fake.updated)
+	}
+	fake.updated, fake.lastTemplate = nil, ""
+	leaseLost := errors.New("lease lost")
+	checkLease := func(context.Context) error {
+		if fake.lastTemplate == "next" {
+			return leaseLost
+		}
+		return nil
+	}
+	if _, err := client.UpdateActorConfigImage(ctx, "space", "actor", "uid", "next", checkLease); !errors.Is(err, leaseLost) || fake.updated != nil {
+		t.Fatalf("lease lost after template reads: update %v, error %v", fake.updated, err)
 	}
 }
 
@@ -125,27 +140,38 @@ func TestSuspendActorForConfigSwitch(t *testing.T) {
 	running.Status.State = pb.ActorState_ACTOR_STATE_RUNNING
 	fake := &lifecycleFake{actor: pending, reads: []*pb.Actor{running, ready}}
 	client := &Client{rpc: fake, imageVolumeSwap: true}
-	_, snap, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid")
+	_, snap, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid", liveConfigLease)
 	if err != nil || snap.GetUuid() != "snapshot" || len(fake.reads) != 0 || fake.suspend.GetMode() != pb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS ||
 		fake.suspend.GetUid() != "uid" || fake.suspend.GetVersion() != 6 {
 		t.Fatalf("sync suspend = %v, %v, options: %v", snap, err, fake.suspend)
 	}
 	fake.suspend = nil
 	fake.actor = ready
-	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid"); err != nil || fake.suspend != nil {
+	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid", liveConfigLease); err != nil || fake.suspend != nil {
 		t.Fatalf("already suspended issued another suspend: %v", err)
 	}
 	ready.Status.Snapshots[0].DurableSnapshot.State = pb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_UNSPECIFIED
 	fake.reads = []*pb.Actor{pending}
-	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid"); !errors.Is(err, ErrActorPrecondition) {
+	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid", liveConfigLease); !errors.Is(err, ErrActorPrecondition) {
 		t.Fatalf("snapshot left PENDING without a usable durable copy: %v", err)
 	}
 	fake.actor = pending
 	deadline, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer stop()
-	if got, snap, err := client.SuspendActorForConfigSwitch(deadline, "space", "actor", "uid"); got != pending ||
+	if got, snap, err := client.SuspendActorForConfigSwitch(deadline, "space", "actor", "uid", liveConfigLease); got != pending ||
 		snap.GetUuid() != "snapshot" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("pending at deadline: actor %v, snapshot %v, error %v", got, snap, err)
+	}
+	fake.reads = []*pb.Actor{running}
+	leaseLost := errors.New("lease lost")
+	checkLease := func(context.Context) error {
+		if len(fake.reads) == 0 {
+			return leaseLost
+		}
+		return nil
+	}
+	if _, _, err := client.SuspendActorForConfigSwitch(ctx, "space", "actor", "uid", checkLease); !errors.Is(err, leaseLost) || fake.suspend != nil {
+		t.Fatalf("lease lost after actor read: suspend %v, error %v", fake.suspend, err)
 	}
 }
 
