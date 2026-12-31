@@ -155,6 +155,15 @@ test("Pi reserves distinct recovery IDs and keys concurrently and reuses them af
       token === LiveDoc ? { run: { inputs: [invocation.submissionId] } } : undefined } as unknown as Harness;
     const pending = await derivePendingInputs(harness, invocation.submissionId, ROOT_CONVERSATION_ID, ctx);
     assert.deepEqual(pending.map(({ pending }) => pending.id).sort(), identities.map((id) => `tr_${id}`));
+    const approved = toolApi(10, "reused-id", async () => ({
+      kind: "value", value: { kind: "approve", payload: {} },
+    }));
+    await recovered.execute({ ...registration, async execute(args: unknown) {
+      assert.deepEqual(args, {});
+      assert.equal(currentToolContext()?.idempotencyKey, before[0]?.idempotency_key);
+      assert.equal((await recovered.read(approved))?.recovery_attempts, 1);
+      return {};
+    } }, { changed: true }, approved, ctx, { ...invocation, agentId: "changed" });
   } finally { await storage.close(ctx); }
 });
 

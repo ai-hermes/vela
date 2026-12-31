@@ -479,6 +479,72 @@ for (const crashAgain of [false, true]) {
   });
 }
 
+test("codemode resolves an interrupted nested tool with expired when its script deadline passes", { timeout: 40000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "code", name: "codemode", arguments: { code: [
+      '// @options: {"timeout_ms": 7000}',
+      'await tools.bash({command: "printf x >> nested-count; sleep 60"});',
+    ].join("\n") } }] },
+    { text: "continued" },
+  ]);
+  const harnessId = "nested-recovery-timeout";
+  const workspace = tempWorkspace();
+  let actor = await launch(harnessId, mock.url, {}, workspace);
+  try {
+    const { submissionId } = await actor.api("/submissions", { requestId: harnessId, prompt: "run" }, 202);
+    const before = await actor.api(`/submissions/${submissionId}`);
+    const file = conversationFile(before, workspace, "nested-count");
+    await eventually(async () => existsSync(file) ? true : undefined);
+    await actor.stop();
+    actor = await launch(harnessId, mock.url, {}, workspace);
+    const { pendingInputs } = await actor.waitPending(submissionId);
+    assert.equal(pendingInputs[0].kind, "tool_recovery");
+    assert.equal(pendingInputs[0].id, "tr_code/c1");
+    await actor.waitDone(submissionId);
+    assert.equal(readFileSync(file, "utf8"), "x");
+    const { rows } = await db.query(`SELECT outcome FROM "${schema}".tool_executions
+      WHERE harness_id = $1 AND name = 'bash'`, [harnessId]);
+    assert.equal(rows[0].outcome.result.diagnostics[0].code, "expired");
+    await actor.api(`/submissions/${submissionId}/input`, {
+      target: pendingInputs[0].id, idempotencyKey: "late", kind: "approve", payload: {},
+    }, 409);
+  } finally { await actor.stop(); }
+});
+
+test("Pi startup repairs a nested result retained by a live codemode caller", { timeout: 30000 }, async () => {
+  const mock = await scriptedMock([
+    { toolCalls: [{ id: "nested", name: "codemode", arguments: { code: [
+      'await tools.bash({command: "printf completed"});',
+      'await tools.wait_for_event({source: "webhook", key: "continue"});',
+    ].join("\n") } }] },
+    { text: "continued" },
+  ]);
+  const table = `"${schema}".tool_executions`;
+  await db.query(`ALTER TABLE ${table} ADD CONSTRAINT fixture_nested_settle CHECK (
+    harness_id <> 'nested-startup-repair' OR name <> 'bash' OR settled_at IS NULL)`);
+  const workspace = tempWorkspace();
+  const start = () => launch("nested-startup-repair", mock.url, {}, workspace);
+  const read = async () => (await db.query(`SELECT settled_at, outcome FROM ${table}
+    WHERE harness_id = 'nested-startup-repair' AND name = 'bash'`)).rows[0];
+  let actor = await start();
+  try {
+    const { submissionId } = await actor.api("/submissions", { requestId: "nested-repair", prompt: "run" }, 202);
+    const { pendingInputs } = await actor.waitPending(submissionId);
+    assert.deepEqual(await read(), { settled_at: null, outcome: null });
+    await actor.stop();
+    await db.query(`ALTER TABLE ${table} DROP CONSTRAINT fixture_nested_settle`);
+    actor = await start();
+    const repaired = await read();
+    assert.ok(repaired.settled_at instanceof Date);
+    assert.deepEqual(repaired.outcome.result.structuredOutput, { output: "completed", exitCode: 0, truncated: false });
+    await actor.api(`/submissions/${submissionId}/input`, {
+      target: pendingInputs[0].id, idempotencyKey: "resume", kind: "result", payload: { output: "continue" },
+    }, 202);
+    await actor.waitDone(submissionId);
+    assert.deepEqual(await read(), repaired);
+  } finally { await actor.stop(); }
+});
+
 test("approval and park arguments over kind limits return arguments_too_large without parking", { timeout: 40000 }, async () => {
   const longApproval = "x".repeat(9 * 1024);
   const hugePrompt = "😀".repeat(32768);

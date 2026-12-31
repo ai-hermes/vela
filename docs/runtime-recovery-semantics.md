@@ -388,7 +388,7 @@ v2 §4.1 kind table with a one-row additive entry in a separate follow-up PR. Th
 edit v2. `tool_recovery` uses the existing tenant input kinds `approve` and `reject`. It
 avoids overloading `tool_approval` and avoids the undefined tenant `custom` path in §4.3.
 
-Recovery pendings use the independent ID namespace `tr_<callId>`, distinct
+Recovery pendings use the independent ID namespace `tr_<callId>` (`tr_<callIdentity>` in Pi), distinct
 from existing pre-execution approvals. Those use `pi_<callId>` in OpenAI Agents and
 LangGraph and `pi_<task>` in Pi. Reusing `pi_` after an approved call crashes mid-execution
 creates a second pending with the same ID, violates the v2 §4.1 submission uniqueness rule,
@@ -521,11 +521,8 @@ implemented.
 
 #### Pi-durable
 
-**Current execution and recovery.** The coding tool factories in
-[tools.ts](../runtime/src/tools.ts) do not set `replay`, so pi-durable applies `unsafe`. The
-MCP bridge explicitly sets `replay:"unsafe"` and drops server annotations.
-`tool_search`, `codemode`, `publish_artifact`, `call_agent`, and `wait_for_event` set
-`replay:"safe"`. In
+**Execution and recovery.** Vela assigns `replay` from the tool's recovery policy and
+the durable-pending setting. The MCP bridge ignores server annotations. In
 `@earendil-works/pi-durable@1.8.0`, `dist/harness/tool.js` commits
 `{ phase: "execute", arguments, replay }` through `commitIntent` before calling the tool
 body. On recovery, the `execute` phase reruns only when both the saved and current replay
@@ -601,20 +598,21 @@ uses it as the final input to #180's SHA-256 derivation. Recovery reads the stor
 and key. The MCP bridge sends the stored key in
 `_meta["io.github.ai-hermes.vela/idempotencyKey"]` and the `Idempotency-Key` header.
 
-**Proposed storage and schedule.** Keep Pi's durable `ToolTask` `execute` checkpoint as the
+**Storage and startup.** Pi's durable `ToolTask` `execute` checkpoint is the
 authoritative started intent and its terminal transcript result as the authoritative result.
-Add a conversation-scoped Vela execution record in PostgreSQL, committed before the body, for
+The wrapper commits a conversation-scoped Vela execution record in PostgreSQL before the body, with
 the Pi task ID, policy, effective arguments, key, and recovery-attempt marker. As soon as
 the body returns or throws, commit its tool result to the Vela record as settled before the
 wrapper returns to Pi. If a crash leaves Vela settled before Pi commits its result and Pi
 re-enters the wrapper, state 3 returns the stored result through normal Pi finalization.
 Treat `ToolCallDoc` as a projection only.
 
-Repair missed transitions in a Vela startup sweep under the harness lease, after opening
+Vela repairs missed transitions in a startup sweep under the harness lease, after opening
 the harness and before resuming its scheduler. The sweep matches started-only records to
 committed Pi results by task identity and copies those results into settled records
-idempotently. Mark residual records for pruned `ToolTask`s as `abandoned` and exclude
-them from recovery. Surviving tasks without committed results follow the recovery policy.
+idempotently. This includes nested results retained by their caller. The sweep marks records for
+pruned `ToolTask`s as `abandoned` and excludes them from recovery.
+Surviving tasks without committed results follow the recovery policy.
 A terminal `ToolTask` never enters `execute` again, and pi-durable 1.8.0 runs `afterTool`
 before the result commit (`dist/harness/tool.js` lines 416–417 and 786–788).
 [Harness startup](../runtime/src/runtime.ts#L822-L848)
