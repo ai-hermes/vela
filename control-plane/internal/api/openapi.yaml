@@ -3428,6 +3428,14 @@ components:
           $ref: '#/components/schemas/Answer'
         failure:
           $ref: '#/components/schemas/Failure'
+        cancellation:
+          type: object
+          required: [reason]
+          description: Present only when a failed request settled through deadline cancellation.
+          properties:
+            reason:
+              type: string
+              enum: [deadline_exceeded]
         result:
           type: object
           additionalProperties: true

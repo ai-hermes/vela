@@ -136,6 +136,7 @@ Returned by `POST` submit, `GET` detail, list items, and SSE `data`.
 | `actorSubmissionId` | integer | Present once durably admitted to the Actor. |
 | `answer` | object | **New.** Present when `status = completed` **and** the Actor result has an `answerEntry` (section 3). May be absent. |
 | `failure` | object | **New.** Present when `status = failed` (section 3). |
+| `cancellation` | object | **New (additive).** `{"reason":"deadline_exceeded"}` when a request settles as failed through the persisted deadline cancellation intent. Omitted for all other outcomes. |
 | `result` | object | Raw Actor JSON, diagnostics only. Do not parse it in the UI. |
 | `lastError` | string | Human-readable message. **Not** a terminal signal on its own (section 7). |
 | `waiting` | boolean | **New.** True when the request has any `open` wait (approval, clarification, sub-agent call, event, ...). Unrelated to progress `state:"waiting"`; a waiting request stays `status: "admitted"`. Present in list, detail, and SSE request frames. |
@@ -205,6 +206,14 @@ internals.
 - **Omitted** when the Actor result has no `answerEntry` (a completed request
   is not guaranteed to have a displayable answer; the UI shows an empty state,
   not an error).
+
+`cancellation` supplements the existing `failure` mapping on GET detail, list
+items, submit retries, and terminal SSE request frames. A confirmed local
+cancellation before admission keeps `actor_failed/cancelled`. An admitted
+submission that settles as aborted keeps `unanswered/aborted`. Both carry
+`cancellation.reason: "deadline_exceeded"` when the persisted cancellation
+reason is `deadline_exceeded`. A pending cancellation intent, natural
+completion, or other failure such as `cancel_unconfirmed` omits the field.
 
 `failure` (only when `status = failed`):
 
@@ -1120,11 +1129,14 @@ addresses are always blocked.
 
 `request.completed` callback payloads carry the settlement-time
 `producedArtifacts` snapshot in `request.producedArtifacts`, using the same
-`{artifact, ref}` shape as the request object. `request.failed` and
-`request.waiting` keep their existing payload shape. An oversized payload drops
+`{artifact, ref}` shape as the request object. An oversized payload drops
 optional `producedArtifacts` to stay within the 48 KiB encoding bound (the
 database column limit is 64 KiB); the durable snapshot remains available to
 terminal SSE replay.
+
+`request.failed` callback payloads carry `request.cancellation` when the
+request settles through deadline cancellation, using the same rule as the
+Request object. Retries and redrives reuse the settlement-time value.
 
 Tenant read-only API:
 

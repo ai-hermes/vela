@@ -115,9 +115,13 @@ X-Vela-Signature: v1=<hex(HMAC-SHA256(secret, timestamp + "." + rawBody))>
 `|now - timestamp| > 300s` 的请求。每次重试重新签名（新 timestamp），body 中只有 `attempt` 变化。
 
 `request.completed` 的 `request` 对象额外携带结算事务内固化的 `producedArtifacts` 快照（与请求对象
-同形的 `{artifact, ref}` 数组）；`request.failed` / `request.waiting` 保持原有载荷形状。序列化载荷
+同形的 `{artifact, ref}` 数组）。序列化载荷
 超过 48 KiB 编码上限（数据库列上限 64 KiB）时，按既有降级顺序丢弃可选的 `producedArtifacts`；
 快照仍保留在 `vela.request_produced_artifacts`，供终态 SSE 重放。
+
+到期取消结算后，`request.failed` 在内嵌的 `request` 对象中携带
+`cancellation: {"reason":"deadline_exceeded"}`，采用与租户 GET 和 SSE 相同的规则。
+其余事件省略该字段。该值随结算载荷固化，重试和重驱动沿用原快照。
 
 ### 5.3 出站安全
 
