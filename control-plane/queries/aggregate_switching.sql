@@ -22,6 +22,7 @@ SET switch_phase = sqlc.arg(next_phase)::text, updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = sqlc.arg(binding_id)::uuid AND state = 'config_switching'
   AND lease_owner = sqlc.arg(lease_owner)::text AND config_fence_epoch = sqlc.arg(fence_epoch)::bigint
+  AND NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = active_binding_id)
   AND lease_expires_at > clock_timestamp();
 
 -- name: ReleaseAggregateConfigSwitching :execrows
@@ -37,4 +38,5 @@ WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3
   AND active_binding_id = sqlc.arg(binding_id)::uuid AND state = 'config_switching'
   AND lease_owner = sqlc.arg(lease_owner)::text AND config_fence_epoch = sqlc.arg(fence_epoch)::bigint
   AND lease_expires_at > clock_timestamp()
+  AND NOT EXISTS (SELECT FROM vela.dispatch_claims WHERE binding_id = active_binding_id)
   AND sqlc.arg(target_state)::text IN ('active', 'suspended');

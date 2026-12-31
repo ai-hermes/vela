@@ -296,6 +296,8 @@ wait 进入 `open` 的同一事务内完成派发，不另起异步步骤：
      - `queued`：在 dispatcher 领取所用的同一行锁下直接置 `failed(cancelled)`；dispatcher 领取时
        也检查 `cancel_requested_at`，已置则不派发。这样「dispatcher 已读到 queued、随后父被取消」也会
        在派发前或派发后被收敛（派发后即落入下一条）；
+       有未收敛 dispatch claim 时保留取消意图，由 [R4-6](actor-delivery.md#33-3-激活派发写入与在途新-run-边界)
+       取得 submission ID 并转为 admitted 后执行下列取消路径。
      - `admitted`：唤醒（若休眠）→ runtime `cancel` → 等 reconciler 观测终态；runtime 受理/终态
       （`aborted` / `already_placed` / `settled`）记录 `cancel_accepted_at` 并停止重发，不计失败次数；
       只有失败计入 `cancel_attempts`，退避重试，超过 `CONTROL_CANCEL_MAX_ATTEMPTS` 后
