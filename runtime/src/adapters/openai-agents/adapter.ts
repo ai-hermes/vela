@@ -983,9 +983,10 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             policy: toolPolicy(name),
             recoveryAttempts: 0,
             automaticReruns: 0,
-          }, (id) => ({
-            startedAt: now(), idempotencyKey: deriveToolContext({ ...toolIdentity, callId: id })?.idempotencyKey ?? null,
-          }), retained !== undefined);
+          }, (id) => {
+            const context = deriveToolContext({ ...toolIdentity, callId: id });
+            return withStoredToolContext(context, () => ({ startedAt: now(), idempotencyKey: context?.idempotencyKey ?? null }));
+          }, retained !== undefined);
           const callIdentity = execution?.callIdentity ?? callId;
           let result: Pick<CapturedToolCall, "output"> | undefined = retained;
           if (execution?.status === "done" || execution?.status === "error") {
