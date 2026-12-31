@@ -62,6 +62,7 @@ var FileNames = []string{
 	"047_config_reconciliation.sql",
 	"048_dispatch_claims.sql",
 	"049_config_drain_claims.sql",
+	"050_audit_event_read_role.sql",
 }
 
-const Version = 49
+const Version = 50

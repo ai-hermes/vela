@@ -190,9 +190,33 @@ func TestControlPlaneDatabaseRoles(t *testing.T) {
 			check(store.EnqueueAuditEvent(ctx, tx, "roles-test", store.AuditEvent{
 				TenantID: &bootstrap.TenantID, Event: "audit.test", Actor: "system", Result: "success",
 			}))
+			otherTenant := "audit-other"
+			check(store.EnqueueAuditEvent(ctx, tx, "roles-test-other", store.AuditEvent{
+				TenantID: &otherTenant, Event: "audit.test", Actor: "system", Result: "success",
+			}))
 			check(tx.Commit(ctx))
-			if n, err := runtimeStore.AppendPendingAuditEvents(ctx, 1); err != nil || n != 1 {
+			if n, err := runtimeStore.AppendPendingAuditEvents(ctx, 4); err != nil || n != 3 {
 				t.Fatalf("append using audit functions: appended=%d err=%v", n, err)
+			}
+			var visible int
+			check(runtimeConn.QueryRow(ctx, "SELECT count(id) FROM vela.audit_events").Scan(&visible))
+			if visible != 0 {
+				t.Fatalf("unscoped runtime read saw %d audit events", visible)
+			}
+			check(pgx.BeginTxFunc(ctx, runtimeConn, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, "SELECT set_config('vela.audit_tenant_id', $1, true)", bootstrap.TenantID)
+				check(err)
+				var scopedTenant string
+				err = tx.QueryRow(ctx, "SELECT count(id), min(tenant_id) FROM vela.audit_events").Scan(&visible, &scopedTenant)
+				check(err)
+				if visible != 1 || scopedTenant != bootstrap.TenantID {
+					t.Fatalf("scoped runtime read saw %d audit events with tenant %q", visible, scopedTenant)
+				}
+				return nil
+			}))
+			check(runtimeConn.QueryRow(ctx, "SELECT count(id) FROM vela.audit_events").Scan(&visible))
+			if visible != 0 {
+				t.Fatalf("runtime read after commit saw %d audit events", visible)
 			}
 			var migrationOwnedFunctions int
 			check(admin.QueryRow(ctx, `SELECT count(*) FROM pg_proc
