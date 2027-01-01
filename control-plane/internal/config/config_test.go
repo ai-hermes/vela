@@ -47,6 +47,24 @@ func TestDedicatedPhase2ConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestConfigTemplateRecheckInterval(t *testing.T) {
+	const key = "CONTROL_CONFIG_TEMPLATE_RECHECK_INTERVAL"
+	t.Setenv(key, "")
+	cfg := loadDefaults(t)
+	if cfg.ConfigTemplateRecheckInterval != time.Minute {
+		t.Fatalf("default recheck interval = %v, want 1m", cfg.ConfigTemplateRecheckInterval)
+	}
+	t.Setenv(key, "15s")
+	cfg = loadDefaults(t)
+	if cfg.ConfigTemplateRecheckInterval != 15*time.Second {
+		t.Fatalf("configured recheck interval = %v, want 15s", cfg.ConfigTemplateRecheckInterval)
+	}
+	t.Setenv(key, "0s")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Fatalf("non-positive interval: %v", err)
+	}
+}
+
 func TestSessionConfigDefaultsAndOverrides(t *testing.T) {
 	cfg := loadDefaults(t)
 	if cfg.SessionTTL != 12*time.Hour {

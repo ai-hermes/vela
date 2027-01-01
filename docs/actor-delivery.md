@@ -353,6 +353,9 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
   Dedicated planner 用 Substrate 元数据复核已有 verify gate，无需唤醒 Actor。确认实际模板不兼容时，
   在同一事务中撤销被观测的 gate、标记 assignment 为 blocked 并保留 mounted 集合。
   Actor 或模板读取失败时保留观测，沿用计划重试退避。
+  兼容结果按 binding、Actor UID、gate 观测与 aggregate epoch 在进程内复用。
+  `CONTROL_CONFIG_TEMPLATE_RECHECK_INTERVAL` 设置最长复用时间，默认 `1m`，支持 Go duration 格式。
+  gate 或 epoch 变化时重新检查，写回继续核对数据库中的 gate 和 lease。
   [C1/C2 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281642927)
 - **同步 suspend**。切换遵循第 4 步的 snapshot 门槛，实测同步 suspend 耗时 0.1–0.4 s。
   配置镜像变化接受冷启动，已完成的 durable snapshot 保留 `/data`。

@@ -149,6 +149,7 @@ type Config struct {
 	ConfigBundleCredentialsFile, ConfigBundleCredentials string
 	ConfigBundleActivationEnabled                        bool
 	ConfigBundleActivationTimeout                        time.Duration
+	ConfigTemplateRecheckInterval                        time.Duration
 	ConfigBundleApprovedSkills                           []string
 	// Presigned artifacts (v2 batch 5.3). Signing key is optional; when absent
 	// artifact endpoints fail closed with 503 while the API still starts.
@@ -227,6 +228,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ConfigBundleActivationTimeout, err = positiveDuration("CONTROL_CONFIG_BUNDLE_ACTIVATION_TIMEOUT", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ConfigTemplateRecheckInterval, err = positiveDuration("CONTROL_CONFIG_TEMPLATE_RECHECK_INTERVAL", time.Minute)
 	if err != nil {
 		return Config{}, err
 	}
