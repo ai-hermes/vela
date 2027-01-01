@@ -154,8 +154,8 @@ func TestAgentConfigRevisionsLifecycleInvariantsAndMigration(t *testing.T) {
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)
 	}
-	if migrations.Version != 56 {
-		t.Fatalf("migrations.Version = %d, want 56", migrations.Version)
+	if migrations.Version != 57 {
+		t.Fatalf("migrations.Version = %d, want 57", migrations.Version)
 	}
 	agentA := register(t, server.URL, "integration", "config-agent-a")
 	agentB := register(t, server.URL, "integration", "config-agent-b")
@@ -927,4 +927,149 @@ func TestAgentConfigRevisionPaginationAndBatchAliases(t *testing.T) {
 	adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"?limit=101", adminToken, "", 400)
 	adminRaw(t, server.URL, "GET", revisionPath("integration", agentA.Agent.ID)+"?cursor=not-a-cursor", adminToken, "", 400)
 	adminRaw(t, server.URL, "GET", revisionPath("integration", uuid.New()), adminToken, "", 404)
+}
+
+func TestRestoreConfigRevision(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
+	server := httptest.NewServer(api.API{Store: db, AdminToken: adminToken, Prober: fakeProber{}, AuditEventsEnabled: true}.Router())
+	defer server.Close()
+	id := register(t, server.URL, "integration", "restore-agent").Agent.ID
+	child := register(t, server.URL, "integration", "restore-child").Agent.ID
+	path := revisionPath("integration", id)
+	src := createRevision(t, server.URL, id, map[string]any{
+		"revisionId": "src", "config": map[string]any{
+			"mcpServers": map[string]any{}, "subagents": map[string]string{"helper": child.String()},
+		},
+	}, 201)
+	key := uuid.NewString()
+	restore := func(base, token, target, k, body string, status int) multitenantResponse {
+		t.Helper()
+		r := multitenantDo(t, "POST", base+target+"/restore", map[string]string{
+			"Authorization": "Bearer " + token, "Idempotency-Key": k,
+		}, body)
+		if r.status != status || bytes.Contains(r.body, []byte(key)) {
+			t.Fatalf("restore status=%d want=%d body=%s", r.status, status, r.body)
+		}
+		return r
+	}
+	source := path + "/src"
+	restore(server.URL, adminToken, source, "", "", 400)
+	restore(server.URL, adminToken, source, key, "null", 400)
+	restore(server.URL, adminToken, source, key, `{"requireApproval":false}`, 400)
+	restore(server.URL, adminToken, source, key, "", 409)
+	call(t, server.URL, "POST", source+"/activate", adminToken, nil, 200, nil)
+	restore(server.URL, adminToken, source, key, "", 409)
+	call(t, server.URL, "POST", source+"/archive", adminToken, nil, 200, nil)
+	first := restore(server.URL, adminToken, source, key, "{}", 201)
+	var result struct {
+		Revision domain.ConfigRevision `json:"revision"`
+	}
+	if err := json.Unmarshal(first.body, &result); err != nil {
+		t.Fatal(err)
+	}
+	r := result.Revision
+	loc := first.headers.Get("Location")
+	if r.Status != "pending_approval" || r.RestoredFrom != "src" || !strings.HasPrefix(r.RevisionID, "rev_") ||
+		loc != path+"/"+r.RevisionID || r.Digest != src.Digest || !bytes.Equal(r.Config, src.Config) ||
+		len(r.Aliases) != 1 || r.Aliases[0].TargetAgentID != child || r.ActivatedAt != nil || r.ArchivedAt != nil {
+		t.Fatalf("unexpected restored copy %s at %s", first.body, loc)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE vela.agent_config_revisions SET restore_idempotency_key=gen_random_uuid()
+		WHERE tenant_id='integration' AND agent_id=$1 AND revision_id=$2`, id, r.RevisionID); err == nil {
+		t.Fatal("mutable restore key")
+	}
+	restore(server.URL, adminToken, path+"/missing", key, "", 404)
+	restore(server.URL, adminToken, revisionPath("other", id)+"/src", key, "", 404)
+	restore(server.URL, adminToken, revisionPath("integration", child)+"/src", key, "", 404)
+	conflict := restore(server.URL, adminToken, loc, key, "", 409)
+	if string(conflict.body) != `{"error":"idempotency key conflict"}` {
+		t.Fatal(string(conflict.body))
+	}
+	const otherToken = "integration-other-admin-token-32-chars"
+	other := newConfigRevisionServerWithToken(t, ctx, db, nil, nil, otherToken)
+	restore(other.URL, otherToken, source, key, "", 409)
+	call(t, server.URL, "POST", loc+"/activate", adminToken, nil, 403, nil)
+	call(t, other.URL, "POST", loc+"/activate", otherToken, nil, 200, nil)
+	replay := restore(server.URL, adminToken, source, key, "", 200)
+	if replay.headers.Get("Location") != loc || !bytes.Contains(replay.body, []byte(`"status":"active"`)) {
+		t.Fatal(string(replay.body))
+	}
+	for _, suffix := range []string{"", "/active", "/" + r.RevisionID} {
+		got := adminRaw(t, server.URL, "GET", path+suffix, adminToken, "", 200)
+		if !bytes.Contains(got.body, []byte(`"restoredFrom":"src"`)) {
+			t.Fatal(string(got.body))
+		}
+	}
+	cookie, login := loginAdmin(t, server.URL, adminToken)
+	headers := map[string]string{"Cookie": authCookieHeader(cookie), "Idempotency-Key": key}
+	if got := multitenantDo(t, "POST", server.URL+source+"/restore", headers, nil); got.status != 403 {
+		t.Fatalf("missing CSRF token: %d", got.status)
+	}
+	headers["X-CSRF-Token"] = login.CSRFToken
+	if got := multitenantDo(t, "POST", server.URL+source+"/restore", headers, nil); got.status != 200 || got.headers.Get("Location") != loc {
+		t.Fatalf("cookie replay: %d %s", got.status, got.body)
+	}
+	if _, err := db.AppendPendingAuditEvents(ctx, 50); err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Items []struct {
+			Event, Actor, Result string
+			Attrs                map[string]string
+		}
+	}
+	call(t, server.URL, "GET", "/v1/audit-events", testAPIToken, nil, 200, &page)
+	var successes, failures int
+	for _, e := range page.Items {
+		if e.Event != "config_revision.restore" {
+			continue
+		}
+		if e.Actor != "admin" || e.Attrs["agentId"] != id.String() {
+			t.Fatalf("invalid restore actor or agent: %+v", e)
+		}
+		if e.Result == "success" {
+			successes++
+			if len(e.Attrs) != 3 || e.Attrs["revisionId"] != r.RevisionID || e.Attrs["restoredFrom"] != "src" {
+				t.Fatalf("restore projection: %+v", e)
+			}
+		} else if e.Result == "failure" {
+			failures++
+			if len(e.Attrs) != 2 || (e.Attrs["restoredFrom"] != "src" && e.Attrs["restoredFrom"] != r.RevisionID) {
+				t.Fatalf("failure projection: %+v", e)
+			}
+		}
+	}
+	// Two ineligible states and two key conflicts. Missing sources stay private.
+	if successes != 1 || failures != 4 {
+		t.Fatalf("restore successes=%d failures=%d", successes, failures)
+	}
+	// A second key racing on the same archived source creates one additional copy.
+	newKey := uuid.New()
+	type outcome struct {
+		rev     domain.ConfigRevision
+		created bool
+		err     error
+	}
+	results := make(chan outcome, 4)
+	for range cap(results) {
+		go func() {
+			rev, created, err := db.RestoreConfigRevision(ctx, "integration", id, "src", r.CreatedBy, newKey)
+			results <- outcome{rev, created, err}
+		}()
+	}
+	var created int
+	var target string
+	for range cap(results) {
+		got := <-results
+		if got.err != nil || got.rev.RevisionID == r.RevisionID || target != "" && target != got.rev.RevisionID {
+			t.Fatalf("concurrent restore: %+v", got)
+		}
+		target = got.rev.RevisionID
+		if got.created {
+			created++
+		}
+	}
+	if created != 1 {
+		t.Fatalf("created %d copies", created)
+	}
 }

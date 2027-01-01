@@ -2282,6 +2282,67 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/restore:
+    post:
+      tags: [admin]
+      summary: Restore a previously active archived revision
+      description: |
+        Copies the snapshot and aliases into a new pending_approval revision.
+        Another admin must activate it. Reusing a key within this tenant and
+        agent for a different source or admin returns 409.
+      security:
+        - bearerAuth: []
+        - adminCookieAuth: []
+          csrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/RevisionId'
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '201':
+          description: Created copy awaiting approval
+          headers:
+            Location:
+              description: Admin GET path for the copy
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '200':
+          description: Replay with current copy state
+          headers:
+            Location:
+              description: Admin GET path for the copy
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigRevisionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /admin/v1/tenants/{tenantId}/agents/{agentId}/config-revisions/{revisionId}/archive:
     post:
       tags: [admin]
@@ -4776,6 +4837,9 @@ components:
           format: uuid
         revisionId:
           type: string
+        restoredFrom:
+          type: string
+          description: Immediate source revision ID for a restored copy
         digest:
           type: string
           pattern: '^sha256:[0-9a-f]{64}$'

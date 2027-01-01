@@ -259,6 +259,7 @@ func (a API) engine() *gin.Engine {
 	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/activate", a.activateConfigRevision)
 	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/reject", a.rejectConfigRevision)
 	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/archive", a.archiveConfigRevision)
+	admin.POST("/tenants/:tenantId/agents/:agentId/config-revisions/:revisionId/restore", a.restoreConfigRevision)
 	admin.GET("/tenants/:tenantId/agents/:agentId/aggregate-bindings", a.listAggregateBindings)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/retire", a.retireAggregateBinding)
 	admin.POST("/tenants/:tenantId/agents/:agentId/aggregate-bindings/:aggregateId/reset", a.resetAggregateBinding)

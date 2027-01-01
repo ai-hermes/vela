@@ -466,7 +466,8 @@ func configRevisionFromDB(row db.VelaAgentConfigRevision) (domain.ConfigRevision
 	revision := domain.ConfigRevision{
 		ID: row.ID, TenantID: row.TenantID, AgentID: row.AgentID,
 		RevisionID: row.RevisionID, Digest: row.Digest, Status: row.Status,
-		Config: append(json.RawMessage(nil), row.Config...), CreatedBy: row.CreatedBy,
+		RestoredFrom: row.RestoredFrom.String,
+		Config:       append(json.RawMessage(nil), row.Config...), CreatedBy: row.CreatedBy,
 	}
 	if row.CreatedAt.Valid {
 		revision.CreatedAt = row.CreatedAt.Time

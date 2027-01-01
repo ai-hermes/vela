@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -45,6 +46,7 @@ func revisionIDParam(c *gin.Context) (string, bool) {
 }
 
 type configRevisionJSON struct {
+	RestoredFrom       string                     `json:"restoredFrom,omitempty"`
 	TenantID           string                     `json:"tenantId"`
 	AgentID            uuid.UUID                  `json:"agentId"`
 	RevisionID         string                     `json:"revisionId"`
@@ -70,7 +72,8 @@ func marshalRevisionObject(revision domain.ConfigRevision) ([]byte, error) {
 		return nil, errors.New("stored config is empty")
 	}
 	meta, err := json.Marshal(configRevisionJSON{
-		TenantID: revision.TenantID, AgentID: revision.AgentID, RevisionID: revision.RevisionID,
+		RestoredFrom: revision.RestoredFrom,
+		TenantID:     revision.TenantID, AgentID: revision.AgentID, RevisionID: revision.RevisionID,
 		Digest: revision.Digest, Status: revision.Status, CreatedBy: revision.CreatedBy,
 		CreatedAt: revision.CreatedAt, UpdatedAt: revision.UpdatedAt,
 		ActivatedAt: revision.ActivatedAt, RejectedReason: revision.RejectedReason,
@@ -579,6 +582,7 @@ func (a API) writeConfigRevisionError(c *gin.Context, err error) bool {
 	case errors.Is(err, domain.ErrApprovalPrincipal):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, domain.ErrConfigConflict), errors.Is(err, domain.ErrConfigTransition),
+		errors.Is(err, domain.ErrRestoreSource), errors.Is(err, domain.ErrRestoreConflict),
 		errors.Is(err, domain.ErrSkillsNotMaterialized):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, domain.ErrInvalidMCPServers):
@@ -590,4 +594,59 @@ func (a API) writeConfigRevisionError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
 	}
 	return false
+}
+
+type revisionRestorer interface {
+	RestoreConfigRevision(context.Context, string, uuid.UUID, string, string, uuid.UUID) (domain.ConfigRevision, bool, error)
+}
+
+func (a API) restoreConfigRevision(c *gin.Context) {
+	agent, ok := pathUUID(c, "agentId")
+	if !ok {
+		return
+	}
+	source, ok := revisionIDParam(c)
+	if !ok {
+		return
+	}
+	principal := adminPrincipal(c)
+	if principal == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin principal is unavailable"})
+		return
+	}
+	raw := c.GetHeader("Idempotency-Key")
+	key, err := uuid.Parse(raw)
+	if len(c.Request.Header.Values("Idempotency-Key")) != 1 || err != nil || key.String() != raw || key.Version() != 4 || key.Variant() != uuid.RFC4122 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid idempotency key"})
+		return
+	}
+	body, err := io.ReadAll(c.Request.Body)
+	var obj map[string]json.RawMessage
+	if err != nil || len(body) > 0 && (json.Unmarshal(body, &obj) != nil || obj == nil || len(obj) != 0) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return
+	}
+	restorer, ok := a.Store.(revisionRestorer)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "operation unavailable"})
+		return
+	}
+	tenant := c.Param("tenantId")
+	copy, created, err := restorer.RestoreConfigRevision(c.Request.Context(), tenant, agent, source, principal, key)
+	if !a.writeConfigRevisionError(c, err) {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			audit.Log(a.logger(), "config_revision.restore", audit.ResultFailure,
+				"tenant_id", tenant, "agent_id", agent.String(), "restored_from", source, "principal", principal)
+		}
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+		audit.Log(a.logger(), "config_revision.restore", audit.ResultSuccess,
+			"tenant_id", tenant, "agent_id", agent.String(), "revision_id", copy.RevisionID,
+			"restored_from", source, "created_by", principal)
+	}
+	c.Header("Location", fmt.Sprintf("/admin/v1/tenants/%s/agents/%s/config-revisions/%s", url.PathEscape(tenant), agent, copy.RevisionID))
+	writeRevisionResponse(c, status, copy)
 }

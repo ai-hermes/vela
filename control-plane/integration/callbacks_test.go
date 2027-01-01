@@ -87,8 +87,8 @@ func TestCallbackEndpointsRegistrationRequestLinkageAndMigration(t *testing.T) {
 	if err := conn.QueryRow(ctx, `SELECT max(version) FROM vela.schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if migrations.Version != 56 {
-		t.Fatalf("migrations.Version = %d, want 56", migrations.Version)
+	if migrations.Version != 57 {
+		t.Fatalf("migrations.Version = %d, want 57", migrations.Version)
 	}
 	if version != migrations.Version {
 		t.Fatalf("schema version = %d, want %d", version, migrations.Version)

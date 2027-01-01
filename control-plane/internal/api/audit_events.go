@@ -128,7 +128,10 @@ func presentAuditEvent(row store.AuditEventRow) auditEventResponse {
 			}
 			item.Attrs["changedFields"] = allowed
 		}
-	case "config_revision.activate":
+	case "config_revision.activate", "config_revision.restore":
+		if row.Event == "config_revision.restore" {
+			copyAuditAttr[string](evidence, item.Attrs, "restoredFrom")
+		}
 		copyAuditAttr[uuid.UUID](evidence, item.Attrs, "agentId")
 		copyAuditAttr[string](evidence, item.Attrs, "revisionId")
 	case "request.policy", "policy.decision.resolve":
