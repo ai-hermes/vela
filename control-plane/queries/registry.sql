@@ -104,6 +104,25 @@ WHERE b.atespace = $1 AND b.actor_name = $2 AND b.actor_uid = $3
         AND ex.state IN ('retired', 'deleting')
   );
 
+-- name: ListOboBindingRows :many
+SELECT b.id, b.tenant_id, b.agent_id, b.atespace, b.actor_name, b.actor_uid,
+       b.aggregate_id, a.enabled AS agent_enabled, a.isolation_policy,
+       t.suspended_at AS tenant_suspended_at,
+       g.suspended_at AS global_suspended_at,
+       ab.active_binding_id, ab.state AS aggregate_state
+FROM vela.actor_bindings b
+JOIN vela.agents a
+  ON a.tenant_id = b.tenant_id AND a.id = b.agent_id
+JOIN vela.tenants t
+  ON t.id = b.tenant_id
+CROSS JOIN vela.global_kill_switch g
+LEFT JOIN vela.aggregate_bindings ab
+  ON b.aggregate_id IS NOT NULL
+ AND ab.tenant_id = b.tenant_id
+ AND ab.agent_id = b.agent_id
+ AND ab.aggregate_id = b.aggregate_id
+WHERE b.cluster_id = $1 AND b.actor_uid = $2;
+
 -- name: ActorNameInUse :one
 SELECT (
     EXISTS (

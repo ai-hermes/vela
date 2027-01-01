@@ -589,6 +589,81 @@ func (q *Queries) LookupActorBinding(ctx context.Context, arg LookupActorBinding
 	return i, err
 }
 
+const listOboBindingRows = `-- name: ListOboBindingRows :many
+SELECT b.id, b.tenant_id, b.agent_id, b.atespace, b.actor_name, b.actor_uid,
+       b.aggregate_id, a.enabled AS agent_enabled, a.isolation_policy,
+       t.suspended_at AS tenant_suspended_at,
+       g.suspended_at AS global_suspended_at,
+       ab.active_binding_id, ab.state AS aggregate_state
+FROM vela.actor_bindings b
+JOIN vela.agents a
+  ON a.tenant_id = b.tenant_id AND a.id = b.agent_id
+JOIN vela.tenants t
+  ON t.id = b.tenant_id
+CROSS JOIN vela.global_kill_switch g
+LEFT JOIN vela.aggregate_bindings ab
+  ON b.aggregate_id IS NOT NULL
+ AND ab.tenant_id = b.tenant_id
+ AND ab.agent_id = b.agent_id
+ AND ab.aggregate_id = b.aggregate_id
+WHERE b.cluster_id = $1 AND b.actor_uid = $2
+`
+
+type ListOboBindingRowsParams struct {
+	ClusterID string `json:"cluster_id"`
+	ActorUid  string `json:"actor_uid"`
+}
+
+type ListOboBindingRowsRow struct {
+	ID                uuid.UUID          `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	AgentID           uuid.UUID          `json:"agent_id"`
+	Atespace          string             `json:"atespace"`
+	ActorName         string             `json:"actor_name"`
+	ActorUid          string             `json:"actor_uid"`
+	AggregateID       pgtype.Text        `json:"aggregate_id"`
+	AgentEnabled      bool               `json:"agent_enabled"`
+	IsolationPolicy   string             `json:"isolation_policy"`
+	TenantSuspendedAt pgtype.Timestamptz `json:"tenant_suspended_at"`
+	GlobalSuspendedAt pgtype.Timestamptz `json:"global_suspended_at"`
+	ActiveBindingID   uuid.NullUUID      `json:"active_binding_id"`
+	AggregateState    pgtype.Text        `json:"aggregate_state"`
+}
+
+func (q *Queries) ListOboBindingRows(ctx context.Context, arg ListOboBindingRowsParams) ([]ListOboBindingRowsRow, error) {
+	rows, err := q.db.Query(ctx, listOboBindingRows, arg.ClusterID, arg.ActorUid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOboBindingRowsRow{}
+	for rows.Next() {
+		var i ListOboBindingRowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.AgentID,
+			&i.Atespace,
+			&i.ActorName,
+			&i.ActorUid,
+			&i.AggregateID,
+			&i.AgentEnabled,
+			&i.IsolationPolicy,
+			&i.TenantSuspendedAt,
+			&i.GlobalSuspendedAt,
+			&i.ActiveBindingID,
+			&i.AggregateState,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const actorNameInUse = `-- name: ActorNameInUse :one
 SELECT (
     EXISTS (

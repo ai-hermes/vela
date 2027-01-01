@@ -16,9 +16,12 @@ import (
 )
 
 var (
-	ErrAgentDisabled = errors.New("agent is disabled")
-	ErrConflict      = errors.New("registration conflicts with an existing resource")
-	ErrInvalid       = errors.New("invalid registry input")
+	ErrAgentDisabled       = errors.New("agent is disabled")
+	ErrConflict            = errors.New("registration conflicts with an existing resource")
+	ErrInvalid             = errors.New("invalid registry input")
+	ErrOboBindingNotFound  = errors.New("obo actor binding not found")
+	ErrOboBindingInactive  = errors.New("obo actor binding inactive")
+	ErrOboBindingAmbiguous = errors.New("obo actor binding ambiguous")
 )
 
 func registryError(err error) error {
@@ -265,6 +268,60 @@ func (s *Store) GetBinding(ctx context.Context, id uuid.UUID) (domain.Binding, e
 func (s *Store) GetAgentBinding(ctx context.Context, tenantID string, agentID uuid.UUID) (domain.Binding, error) {
 	row, err := s.queries.GetAgentBinding(ctx, db.GetAgentBindingParams{TenantID: tenantID, AgentID: agentID})
 	return bindingFromDB(row), err
+}
+
+// LookupOboBinding resolves verified gateway Actor coordinates (cluster,
+// atespace, actor name, UID) to the single authoritative OBO binding projection.
+// Unlike the admin sample lookup it strictly checks every coordinate, returns
+// the binding ID, rejects disabled Agents, suspended tenants or a suspended
+// global kill switch, and accepts a dedicated binding only when it is its
+// aggregate's current active binding in a serviceable state (active/suspended).
+// Historical duplicate ownership of the same physical Actor UID fails closed.
+func (s *Store) LookupOboBinding(ctx context.Context, clusterID, atespace, actorName, actorUID string) (domain.OboBinding, error) {
+	rows, err := s.queries.ListOboBindingRows(ctx, db.ListOboBindingRowsParams{
+		ClusterID: clusterID, ActorUid: actorUID,
+	})
+	if err != nil {
+		return domain.OboBinding{}, err
+	}
+	if len(rows) == 0 {
+		return domain.OboBinding{}, ErrOboBindingNotFound
+	}
+	if len(rows) > 1 {
+		return domain.OboBinding{}, ErrOboBindingAmbiguous
+	}
+	row := rows[0]
+	if row.Atespace != atespace || row.ActorName != actorName {
+		return domain.OboBinding{}, ErrOboBindingNotFound
+	}
+	if !row.AgentEnabled || row.TenantSuspendedAt.Valid || row.GlobalSuspendedAt.Valid {
+		return domain.OboBinding{}, ErrOboBindingInactive
+	}
+	switch row.IsolationPolicy {
+	case "shared":
+		if row.AggregateID.Valid {
+			return domain.OboBinding{}, ErrOboBindingInactive
+		}
+	case "dedicated":
+		if !row.AggregateID.Valid || !row.ActiveBindingID.Valid || row.ActiveBindingID.UUID != row.ID ||
+			!row.AggregateState.Valid || !serviceableOboAggregateState(row.AggregateState.String) {
+			return domain.OboBinding{}, ErrOboBindingInactive
+		}
+	default:
+		return domain.OboBinding{}, ErrOboBindingInactive
+	}
+	return domain.OboBinding{
+		TenantID: row.TenantID, AgentID: row.AgentID, BindingID: row.ID, ActorUID: row.ActorUid,
+	}, nil
+}
+
+func serviceableOboAggregateState(state string) bool {
+	switch state {
+	case "active", "suspended":
+		return true
+	default:
+		return false
+	}
 }
 
 func agentFromDB(row db.VelaAgent) domain.Agent {

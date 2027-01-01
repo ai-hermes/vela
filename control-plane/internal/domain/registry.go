@@ -110,6 +110,16 @@ type ActorBindingLookup struct {
 	Generation int `json:"generation,omitempty"`
 }
 
+// OboBinding is the OBO-specific authoritative binding projection. The proxy
+// resolves signed gateway Actor coordinates to these four identifiers and uses
+// BindingID/ActorUID as the verified identity for credential governance.
+type OboBinding struct {
+	TenantID  string    `json:"tenantId"`
+	AgentID   uuid.UUID `json:"agentId"`
+	BindingID uuid.UUID `json:"bindingId"`
+	ActorUID  string    `json:"actorUid"`
+}
+
 // Bootstrap is operator supplied, never accepted from tenant requests.
 type Bootstrap struct {
 	TenantID string `json:"tenantId"`
