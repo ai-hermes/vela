@@ -126,7 +126,7 @@ test('restores an archived revision, shows the pending copy and links to it', as
   expect(listCalls).toBeGreaterThanOrEqual(2);
 });
 
-test('reuses the idempotency key on replay after a materialization 503', async ({ page }) => {
+test('reuses the idempotency key on replay after a restore 503', async ({ page }) => {
   await restoreSession(page);
   await page.route('**/api/v1/agents', (route) => route.fulfill({ json: { agents: [agent] } }));
   let listCalls = 0;
@@ -135,7 +135,7 @@ test('reuses the idempotency key on replay after a materialization 503', async (
     const revisions = listCalls === 1
       ? [revision()]
       : [
-          revision({ revisionId: copyId, status: 'active', activatedAt: '2026-12-24T00:00:00Z', restoredFrom: sourceId }),
+          revision({ revisionId: copyId, status: 'pending_approval', activatedAt: null, restoredFrom: sourceId }),
           revision(),
         ];
     await route.fulfill({ json: { revisions, nextCursor: null } });
@@ -146,25 +146,109 @@ test('reuses the idempotency key on replay after a materialization 503', async (
     if (keys.length === 1) {
       return route.fulfill({
         status: 503,
-        headers: { Location: `${revisionsPath}/${copyId}` },
-        json: { error: 'config bundle materialization failed' },
+        json: { error: 'operation unavailable' },
       });
     }
-    await route.fulfill({ status: 200, json: { revision: { revisionId: copyId, status: 'active' } } });
+    await route.fulfill({ status: 200, json: { revision: { revisionId: copyId, status: 'pending_approval' } } });
   });
 
   await page.goto('/agents');
   await page.getByRole('button', { name: '查看 revisions' }).click();
   const source = page.locator(`#revision-${sourceId}`);
   await source.getByRole('button', { name: 'Restore', exact: true }).click();
-  await expect(source.getByRole('status')).toContainText('已创建恢复副本');
+  await expect(source.getByRole('status')).toContainText('副本状态未确认');
   await expect(source.getByRole('status')).toContainText('使用原幂等键重试');
   await source.getByRole('button', { name: '重试 Restore' }).click();
-  await expect(source.getByRole('status')).toContainText('已激活');
+  await expect(source.getByRole('status')).toContainText('待审批（pending_approval）');
   await expect(page.locator(`#revision-${copyId}`)).toBeVisible();
-  expect(keys[0]).toBeTruthy();
+  await expect(page.locator(`#revision-${copyId}`)).toContainText('pending_approval');
+  expect(keys[0]).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   expect(keys).toEqual([keys[0], keys[0]]);
 });
+
+for (const terminalStatus of ['rejected', 'archived'] as const) {
+  test(`starts a new restore operation after the copy is ${terminalStatus}`, async ({ page }) => {
+    await restoreSession(page);
+    await page.route('**/api/v1/agents', (route) => route.fulfill({ json: { agents: [agent] } }));
+    const secondCopyId = 'rev_cccccccccccccccccccccccccccccccc';
+    await page.route(listEndpoint, async (route) => {
+      await route.fulfill({ json: { revisions: [revision()], nextCursor: null } });
+    });
+    const keys: Array<string | undefined> = [];
+    await page.route(`**/api${revisionsPath}/${sourceId}/restore`, async (route) => {
+      keys.push(route.request().headers()['idempotency-key']);
+      if (keys.length === 1) {
+        return route.fulfill({
+          status: 201,
+          headers: { Location: `${revisionsPath}/${copyId}` },
+          json: { revision: { revisionId: copyId, status: 'pending_approval' } },
+        });
+      }
+      if (keys.length === 2) {
+        return route.fulfill({
+          status: 200,
+          headers: { Location: `${revisionsPath}/${copyId}` },
+          json: { revision: { revisionId: copyId, status: terminalStatus } },
+        });
+      }
+      return route.fulfill({
+        status: 201,
+        headers: { Location: `${revisionsPath}/${secondCopyId}` },
+        json: { revision: { revisionId: secondCopyId, status: 'pending_approval' } },
+      });
+    });
+
+    await page.goto('/agents');
+    await page.getByRole('button', { name: '查看 revisions' }).click();
+    const source = page.locator(`#revision-${sourceId}`);
+    const storedKeys = () => page.evaluate(
+      () => Object.keys(sessionStorage).filter((key) => key.startsWith('vela:restore:')),
+    );
+    await source.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(source.getByRole('status')).toContainText('待审批（pending_approval）');
+    expect(await storedKeys()).toHaveLength(1);
+
+    await source.getByRole('button', { name: '刷新审批状态' }).click();
+    await expect(source.getByRole('status')).toContainText(
+      terminalStatus === 'rejected' ? '已被拒绝' : '已归档',
+    );
+    await expect(source.getByRole('button', { name: 'Restore', exact: true })).toBeEnabled();
+    expect(await storedKeys()).toHaveLength(0);
+
+    await source.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(source.getByRole('status')).toContainText(`${secondCopyId} 待审批（pending_approval）`);
+    expect(keys).toHaveLength(3);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toBeTruthy();
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+}
+
+for (const error of ['config revision is not restorable', 'idempotency key conflict']) {
+  test(`reports a 409 restore failure (${error}) without changing the list`, async ({ page }) => {
+    await restoreSession(page);
+    await page.route('**/api/v1/agents', (route) => route.fulfill({ json: { agents: [agent] } }));
+    let listCalls = 0;
+    await page.route(listEndpoint, async (route) => {
+      listCalls++;
+      await route.fulfill({ json: { revisions: [revision()], nextCursor: null } });
+    });
+    await page.route(`**/api${revisionsPath}/${sourceId}/restore`, (route) => route.fulfill({
+      status: 409,
+      json: { error },
+    }));
+
+    await page.goto('/agents');
+    await page.getByRole('button', { name: '查看 revisions' }).click();
+    const source = page.locator(`#revision-${sourceId}`);
+    await expect(source).toBeVisible();
+    const listCallsBefore = listCalls;
+    await source.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(source.getByRole('alert')).toContainText('HTTP 409');
+    await expect(source).toBeVisible();
+    expect(listCalls).toBe(listCallsBefore);
+  });
+}
 
 test('clears the admin session and blocks the list when the revisions API returns 401', async ({ page }) => {
   await restoreSession(page);

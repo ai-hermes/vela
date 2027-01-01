@@ -118,28 +118,58 @@ test('reuses the same idempotency key after a timeout, a 503 and a page reload',
     if (keys.length === 2) {
       return route.fulfill({
         status: 503,
-        headers: { Location: `${revisionsPath}/${copyId}` },
-        json: { error: 'config bundle materialization failed' },
+        json: { error: 'operation unavailable' },
       });
     }
-    await route.fulfill({ status: 200, json: { revision: { revisionId: copyId, status: 'active' } } });
+    await route.fulfill({
+      status: 200,
+      json: { revision: { revisionId: copyId, status: 'pending_approval' } },
+    });
   });
 
   await render(page);
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('请求超时');
   await page.getByRole('button', { name: '重试 Restore' }).click();
-  await expect(page.getByRole('status')).toContainText('已创建恢复副本');
+  await expect(page.getByRole('status')).toContainText('副本状态未确认');
   await expect(page.getByRole('status')).toContainText('使用原幂等键重试');
   await expect(page.getByRole('button', { name: '重试 Restore' })).toBeEnabled();
 
   await page.reload();
   await render(page);
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
-  await expect(page.getByRole('status')).toHaveText(`恢复副本 ${copyId} 已激活。`);
+  await expect(page.getByRole('status')).toContainText(`${copyId} 待审批（pending_approval）`);
   expect(keys[0]).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   expect(keys).toEqual([keys[0], keys[0], keys[0]]);
 });
+
+for (const terminalStatus of ['rejected', 'archived'] as const) {
+  test(`generates a new idempotency key after ${terminalStatus === 'rejected' ? 'a rejected' : 'an archived'} replay`, async ({ page }) => {
+    const keys: Array<string | undefined> = [];
+    await page.route(`**${restorePath}`, async (route) => {
+      keys.push(route.request().headers()['idempotency-key']);
+      const first = keys.length === 1;
+      const status = first ? 'pending_approval' : keys.length === 2 ? terminalStatus : 'pending_approval';
+      await route.fulfill({
+        status: first ? 201 : 200,
+        json: { revision: { revisionId: copyId, status } },
+      });
+    });
+    await render(page);
+    await page.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(page.getByRole('status')).toContainText('待审批（pending_approval）');
+    await page.getByRole('button', { name: '刷新审批状态' }).click();
+    await expect(page.getByRole('status')).toContainText(
+      terminalStatus === 'rejected' ? '已被拒绝' : '已归档',
+    );
+    await page.getByRole('button', { name: 'Restore', exact: true }).click();
+    await expect(page.getByRole('status')).toContainText('待审批（pending_approval）');
+    expect(keys).toHaveLength(3);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).toBeTruthy();
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+}
 
 test('reports the second-admin action and refreshes approval with the original key', async ({ page }) => {
   const keys: Array<string | undefined> = [];
