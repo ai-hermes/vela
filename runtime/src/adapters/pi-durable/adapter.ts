@@ -62,6 +62,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
   readonly input?: (submissionId: number, request: InputRequest) => Promise<{ inputId: string }>;
   private readonly runtime: AgentRuntime;
   private readonly toolAuditEnabled: boolean;
+  private readonly configMode: "echo" | "verify";
 
   constructor(options: AdapterFactoryOptions) {
     const env = options.env ?? process.env;
@@ -74,6 +75,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
     if (configMode !== "echo" && configMode !== "verify") {
       throw new Error('VELA_PI_CONFIG_REVISION must be "echo" or "verify"');
     }
+    this.configMode = configMode;
     const configDir = env.VELA_CONFIG_DIR || "/run/vela/config";
     this.runtime = new AgentRuntime({
       connection: options.connection ?? databaseConfig(),
@@ -109,6 +111,7 @@ export class PiDurableHarnessAdapter implements HarnessAdapter {
       durablePending: this.input !== undefined,
       artifacts: true,
     });
+    capabilities.features.configRevision = this.configMode;
     if (this.toolAuditEnabled) capabilities.features.toolAuditJournal = true;
     return capabilities;
   }

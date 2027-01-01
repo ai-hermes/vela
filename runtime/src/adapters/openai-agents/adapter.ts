@@ -2737,7 +2737,7 @@ export function createOpenAISpikeHarnessAdapter(options: OpenAIAdapterOptions = 
             ? { handoff: "live+history" as const, agentIdentity: "live+history" as const }
             : {}),
           runUsage: "final",
-          configRevision: "echo",
+          configRevision: configMode,
           submissionIdentity: true,
           artifacts: true,
           ...(toolAudit ? { toolAuditJournal: true } : {}),
