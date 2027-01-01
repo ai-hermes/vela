@@ -23,6 +23,9 @@
 import type { ProtocolObject, ToolCallRecord } from "../../protocol.js";
 import type { RunCheckpoint } from "./pending.js";
 import type { CapturedToolCall, SubmissionRecord } from "./types.js";
+import type { ToolAuditSettlement } from "../../tool-audit-journal.js";
+
+export type StoredToolAuditSettlement = ToolAuditSettlement & { identity: string };
 
 export interface ToolExecutionStart {
   requestId: string;
@@ -103,6 +106,8 @@ export interface SessionStore {
   /** Read the retained tool records for one submission, oldest first. */
   readToolRecords(submissionId: number): Promise<ToolCallRecord[]>;
   readToolExecutions(submissionId: number): Promise<ToolExecutionRecord[]>;
+  readToolAuditSettlements(submissionId: number): Promise<StoredToolAuditSettlement[]>;
+  saveToolAuditSettlement(submissionId: number, settlement: StoredToolAuditSettlement): Promise<void>;
   /** Compare-and-set a started record before another body invocation or abandonment. */
   updateStartedExecution(submissionId: number, before: ToolExecutionRecord, after: ToolExecutionRecord): Promise<boolean>;
   /** Return or commit this invocation's record. Undefined means legacy history already settled it. */

@@ -261,7 +261,7 @@ async function startSpawnedRuntime(adapter, options, pythonServer) {
   let latestStdout = "";
   let stopped = false;
 
-  async function spawnProcess() {
+  async function spawnProcess(processEnv = env) {
     latestStderr = "";
     latestStdout = "";
     let stdoutBuffer = "";
@@ -278,13 +278,13 @@ async function startSpawnedRuntime(adapter, options, pythonServer) {
         const python = process.env.TCK_PYTHON?.trim() || process.env.PYTHON?.trim() || "python3";
         child = spawn(python, ["-B", pythonServer], {
           cwd: REPO_ROOT,
-          env,
+          env: processEnv,
           stdio: ["ignore", "pipe", "pipe"],
         });
       } else {
         child = spawn(process.execPath, ["dist/server.js"], {
           cwd: RUNTIME_DIR,
-          env,
+          env: processEnv,
           stdio: ["ignore", "pipe", "pipe"],
         });
       }
@@ -388,11 +388,11 @@ async function startSpawnedRuntime(adapter, options, pythonServer) {
     health: undefined,
     stderr: () => latestStderr,
     stdout: () => latestStdout,
-    async restart() {
+    async restart({ env: overrides } = {}) {
       if (stopped) throw new Error("runtime already stopped");
       await stopChild(currentChild);
       currentChild = null;
-      const launched = await spawnProcess();
+      const launched = await spawnProcess({ ...env, ...overrides });
       currentChild = launched.child;
       runtime.baseUrl = launched.baseUrl;
       runtime.client = launched.client;

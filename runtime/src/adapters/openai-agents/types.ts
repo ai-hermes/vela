@@ -52,6 +52,7 @@ export interface OpenAILocalToolRegistration extends ToolIdentity {
 
 /** Options accepted by {@link createOpenAISpikeHarnessAdapter}. Every field falls back to a Vela env var. */
 export interface OpenAIAdapterOptions {
+  toolAudit?: import("../../tool-audit-journal.js").ToolAuditJournal;
   /** `VELA_LLM_BASE_URL`: an OpenAI-compatible base URL (AgentGateway or a local lab endpoint). */
   baseURL?: string;
   /** `VELA_LLM_API_KEY`: the API key sent to the base URL. Required. */
@@ -235,6 +236,7 @@ export interface ProgressFeed {
  * admission, progress and history surface the future framework wires HTTP to.
  */
 export interface OpenAIHarnessAdapter {
+  syncToolAudit(submissionId: number): Promise<void>;
   capabilities(): Capabilities;
   open(): Promise<AdapterHealth>;
   close(): Promise<void>;
@@ -264,6 +266,7 @@ export interface OpenAIHarnessAdapter {
 
 /** A tool result captured by {@link ToolCallSink} before it is bounded and persisted. */
 export interface CapturedToolCall {
+  auditStatus?: import("../../protocol.js").ToolCallStatus;
   callId: string;
   name: string;
   /** Optional producing agent override; normally supplied by the per-agent tool sink. */

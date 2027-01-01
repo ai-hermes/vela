@@ -69,6 +69,7 @@ export interface FrameworkSubmission {
 
 /** The structural `HarnessAdapter` surface this shim implements. */
 export interface FrameworkCompatibleAdapter {
+  syncToolAudit(submissionId: number): Promise<void>;
   /** Stable harness identity; never changes across a process restart. */
   readonly harnessId: string;
   capabilities(): Capabilities;
@@ -94,6 +95,7 @@ export interface FrameworkCompatibleAdapter {
 
 /** Factory options the framework's loader passes; `connection` is ignored by this adapter. */
 export interface CreateFrameworkAdapterOptions {
+  toolAudit?: OpenAIAdapterOptions["toolAudit"];
   harnessId?: string;
   env?: NodeJS.ProcessEnv;
   workspaceRoot?: string;
@@ -186,6 +188,7 @@ export function createOpenAIHarnessAdapter(
   const harnessId = options.harnessId?.trim() || env.VELA_HARNESS_ID?.trim() || OPENAI_HARNESS;
   const spikeOptions: OpenAIAdapterOptions = {
     harnessId,
+    toolAudit: options.toolAudit,
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
     ...(options.localTools === undefined ? {} : { localTools: options.localTools }),
@@ -213,6 +216,7 @@ export function createOpenAIHarnessAdapter(
     harnessId,
 
     capabilities: () => spike.capabilities(),
+    syncToolAudit: (submissionId) => spike.syncToolAudit(submissionId),
 
     open: () => spike.open(),
 

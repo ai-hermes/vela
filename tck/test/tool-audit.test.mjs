@@ -2,8 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -78,7 +77,9 @@ function eventMatches(events, seq, tool) {
   const result = { blocked: "denied", done: tool.isError ? "failure" : "success" }[tool.status] ?? "failure";
   assert.ok(["done", "blocked", "error", "aborted", "interrupted", "unavailable"].includes(tool.status));
   assert.ok(event.endedAt === null || Number.isSafeInteger(event.endedAt));
-  assert.deepEqual(event, { seq, callId: tool.callId, name: tool.name, endedAt: tool.endedAt, status: tool.status, result });
+  assert.match(event.callId, /^call_[a-f0-9]{64}$/);
+  assert.notEqual(event.callId, tool.callId);
+  assert.deepEqual(event, { seq, callId: event.callId, name: tool.name, endedAt: tool.endedAt, status: tool.status, result });
 }
 
 async function authAndValidation(client, id, journalId) {
@@ -111,6 +112,7 @@ async function pagination({ client, mock }) {
   eventMatches(second.events, "2", tools.find((tool) => tool.callId === "call_audit_second" && tool.name === "bash"));
   assert.equal(first.events[0].result, "success");
   assert.equal(second.events[0].result, "failure");
+  assert.notEqual(first.events[0].callId, second.events[0].callId);
   assert.equal(second.journalId, first.journalId);
   assert.equal(second.finalSeq, first.finalSeq);
   assert.deepEqual(await page(client, id, "?after=0&limit=1"), first);
@@ -131,6 +133,7 @@ async function pagination({ client, mock }) {
   for (const through of ["1", "1", "0"]) {
     assert.deepEqual(body(await ack(client, id, journalId, through)), { ackedThrough: "1" });
   }
+  assert.deepEqual(body(await get(client, id, "?after=0"), 409), { error: "tool audit cursor was compacted" });
   const remaining = await page(client, id, "?after=1&limit=1");
   assert.deepEqual(remaining.events, second.events);
   assert.equal(remaining.finalSeq, "2");
@@ -227,40 +230,33 @@ async function capacity({ client, mock }) {
 }
 
 async function crashBeforeFlush(start) {
-  // restart() keeps its original env. Reopen the same isolated store with new overrides.
-  const store = await mkdtemp(join(tmpdir(), "vela-tck-audit-crash-"));
-  const schema = `tck_audit_${randomUUID().replaceAll("-", "")}`;
-  const env = { ...PARK, VELA_STATE_DIR: store, VELA_WORKSPACE_ROOT: store, VELA_HARNESS_ID: schema, VELA_AGENT_ID: schema };
-  let runtime;
-  const launch = async (fault) => {
-    await runtime?.stop();
-    runtime = await start({ schema, env: { ...env, VELA_TEST_AUDIT_FAULT: fault } });
-    return runtime;
-  };
+  const leaseMs = 1500;
+  const runtime = await start({
+    env: { ...PARK, VELA_LEASE_MS: String(leaseMs), VELA_TEST_AUDIT_FAULT: "fail_next_write" },
+  });
   try {
-    const initial = await launch("fail_next_write");
-    const { id, settled, pending } = await park({ ...initial, workspaceRoot: store });
+    const { id, settled, pending } = await park(runtime);
     assert.equal(settled.writeFailures, "1");
-    const crashing = await launch("crash_before_failure_flush");
-    crashing.mock.setScript([ANSWER]);
-    body(await state(crashing.client, "wake"));
-    const exited = once(crashing.child, "exit", { signal: AbortSignal.timeout(15000) });
-    const input = approve(crashing.client, id, pending).catch((error) => {
+    await runtime.restart({ env: { VELA_TEST_AUDIT_FAULT: "crash_before_failure_flush" } });
+    runtime.mock.setScript([ANSWER]);
+    body(await state(runtime.client, "wake"));
+    const exited = once(runtime.child, "exit", { signal: AbortSignal.timeout(15000) });
+    const input = approve(runtime.client, id, pending).catch((error) => {
       // The process may exit before the admitted input's HTTP response is sent.
       if (error.cause?.cause?.code !== "UND_ERR_SOCKET") throw error;
     });
     const [[code, signal]] = await Promise.all([exited, input]);
     assert.ok(signal || (code !== null && code !== 0), "fault must terminate the process");
-    const recovered = await launch(undefined);
-    recovered.mock.setScript([ANSWER]);
-    body(await state(recovered.client, "wake"));
-    const after = await page(recovered.client, id, "?limit=1");
+    if (runtime.adapter === "pi-durable") await delay(leaseMs);
+    await runtime.restart({ env: { VELA_TEST_AUDIT_FAULT: undefined } });
+    runtime.mock.setScript([ANSWER]);
+    body(await state(runtime.client, "wake"));
+    const after = await page(runtime.client, id, "?limit=1");
     assert.equal(after.journalId, settled.journalId);
     assert.equal(after.writeFailures, settled.writeFailures, "only the durable failure count survives");
     assert.deepEqual(after.events, settled.events);
   } finally {
-    await runtime?.stop();
-    await rm(store, { recursive: true, force: true });
+    await runtime.stop();
   }
 }
 
@@ -331,7 +327,10 @@ test("tool audit journal — HTTP reference self-check", { timeout: 120000 }, as
 
 for (const adapter of configuredTargets()) {
   test(`TCK tool audit journal — ${adapter}`, { timeout: 180000 }, async (t) => {
-    const start = (options) => startRuntime(adapter, options);
+    const start = (options = {}) => startRuntime(adapter, {
+      ...options,
+      env: { ...options.env, VELA_TOOL_AUDIT_ENABLED: "1" },
+    });
     const runtime = await start();
     let supported;
     try {
@@ -343,6 +342,9 @@ for (const adapter of configuredTargets()) {
         id = await compatibility(runtime, features);
       });
       supported = features.toolAuditJournal === true;
+      if (!external && ["pi-durable", "openai-agents"].includes(adapter)) {
+        assert.equal(supported, true, "enabled built-in runtime must advertise the journal");
+      }
       if (!supported) {
         await t.test("§12 tool audit endpoints", { skip: "target does not advertise toolAuditJournal" }, () => {});
       } else if (external) {

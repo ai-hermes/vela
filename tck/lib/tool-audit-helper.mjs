@@ -1,5 +1,5 @@
 // In-memory reference for checking the TCK driver over HTTP before any adapter advertises §12.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -42,7 +42,8 @@ export async function startAuditReference({ env = {} } = {}) {
       kind: "model", parentCallId: null, output: [], diagnostics: [], startedAt: endedAt, durationMs: 0, truncated: false });
     run.tail++;
     if (run.events.size < capacity) {
-      run.events.set(run.tail, { ...event, seq: String(run.tail), result: isError ? "failure" : "success" });
+      const callId = `call_${createHash("sha256").update(call.id).digest("hex")}`;
+      run.events.set(run.tail, { ...event, callId, seq: String(run.tail), result: isError ? "failure" : "success" });
     }
     return true;
   }
@@ -133,7 +134,11 @@ export async function startAuditReference({ env = {} } = {}) {
     runtime.client = createClient({ baseUrl: `http://127.0.0.1:${server.address().port}`, token });
   }
   const close = () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
-  runtime.restart = async () => { await close(); await listen(); };
+  runtime.restart = async ({ env: overrides } = {}) => {
+    await close();
+    if (overrides && Object.hasOwn(overrides, "VELA_TEST_AUDIT_FAULT")) fault = overrides.VELA_TEST_AUDIT_FAULT;
+    await listen();
+  };
   runtime.stop = async () => { await close(); await rm(workspaceRoot, { recursive: true, force: true }); };
   await listen();
   return runtime;

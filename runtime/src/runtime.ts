@@ -83,6 +83,8 @@ import { snapshotToolPolicy } from "./adapters/pi-durable/tool-policy.js";
 import { CONFIG_APPLICATION_VERSION, CONFIG_DIGEST, decodeConfig, loadConfigBytes } from "./submission-config.js";
 import { SubmissionPricingDoc, type StoredSubmissionPricing } from "./adapters/pi-durable/submission-pricing.js";
 import { PiToolExecutions } from "./adapters/pi-durable/tool-executions.js";
+import { PiToolAuditSource } from "./adapters/pi-durable/tool-audit-source.js";
+import type { ToolAuditJournal } from "./tool-audit-journal.js";
 import { loadPricingSnapshot, type PricingTable } from "./run-budget-pricing.js";
 import { assertRuntimeMigrations } from "./migrate.js";
 import { hasToolRuntimeIdentity, type ToolRuntimeIdentity } from "./tool-context.js";
@@ -741,6 +743,7 @@ export class AgentRuntime {
   private warnedIdentityMismatch = false;
   private stopArtifactRetention?: () => void;
   private readonly retentionDays: number;
+  private readonly toolAudit?: PiToolAuditSource;
 
   constructor(private options: {
     connection: PoolConfig;
@@ -759,12 +762,14 @@ export class AgentRuntime {
     artifactRetentionDays?: number;
     configVerificationDir?: string;
     runBudgetPricing?: { configDir: string };
+    toolAudit?: ToolAuditJournal;
   }) {
     const retentionDays = options.artifactRetentionDays ?? artifactRetentionDays();
     if (!Number.isSafeInteger(retentionDays) || retentionDays < 0) {
       throw new Error("VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days");
     }
     this.retentionDays = retentionDays;
+    if (options.toolAudit) this.toolAudit = new PiToolAuditSource(options.toolAudit);
   }
 
   // Serialize lifecycle and admission, NOT the duration of a submitted task.
@@ -804,6 +809,7 @@ export class AgentRuntime {
         dependencies.registry.install(createPiToolPolicyExtension(
           dependencies.registry, new Map(), approvalTools, durablePending, () => this.harness,
         ));
+        this.toolAudit?.install(dependencies.registry, () => this.harness);
         return dependencies;
       }
       const models = createModels();
@@ -819,6 +825,7 @@ export class AgentRuntime {
         [name, { server: config.name, segment: normalizeMcpToolSegment(rawName) }] as const)));
       const registry = await createProductionRegistry({ durablePending, mcp, toolScope });
       registry.install(createPiToolPolicyExtension(registry, aliases, approvalTools, durablePending, () => this.harness));
+      this.toolAudit?.install(registry, () => this.harness);
       return { models, registry };
     })();
     pending.catch(() => { if (this.dependencies === pending) this.dependencies = undefined; });
@@ -828,6 +835,10 @@ export class AgentRuntime {
 
   health() {
     return { state: this.state, harnessId: this.options.harnessId, epoch: this.epoch };
+  }
+
+  async syncToolAudit(submissionId: number): Promise<void> {
+    await this.toolAudit?.sync(this.ready(), submissionId, ctx);
   }
 
   open() {
