@@ -9,9 +9,11 @@ on:
 permissions:
   contents: read
 
+# Only pull requests cancel superseded runs. Jobs are scoped to the modules a push
+# changed, so a cancelled main run would leave its modules untested on main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -398,6 +400,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.images != '[]'
     runs-on: ubuntu-latest
+    # Main runs no longer cancel each other; queue image pushes per module so
+    # concurrent builds of different commits do not race on the branch and latest tags.
+    concurrency:
+      group: images-${{ matrix.module }}-${{ github.ref }}
+      cancel-in-progress: false
     # Pushing to ghcr.io needs packages: write. Pull requests (including forks)
     # still build, but never log in or push.
     permissions:
