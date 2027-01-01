@@ -3,13 +3,16 @@
 This directory automates and documents the lab end-to-end run for the two batch
 5.4 reference samples:
 
-- **Memory MCP** (`samples/memory-mcp` — design `docs/reference-samples-memory-mcp.md`)
+- **Memory MCP** (external service maintained in
+  [ai-hermes/vela-apps `apps/memory-mcp`](https://github.com/ai-hermes/vela-apps/tree/main/apps/memory-mcp);
+  pinned lab manifest `memory-mcp/deploy.yaml`; platform contract `docs/mcp-service-contract.md`)
 - **Credential/OBO Proxy** (`samples/obo-proxy` — design `docs/reference-samples-credential-obo-proxy.md`)
 
 It does **not** reimplement the normative design docs; it only packages the lab
 procedure, the `egressRules` fragments, a fake upstream fixture and a `--dry-run`
 -safe script. The normative sources of truth are `docs/reference-samples.md`
-(§3–§6), `docs/reference-samples-memory-mcp.md` §7 and
+(§3–§6), the Memory MCP design §7 in
+[vela-apps](https://github.com/ai-hermes/vela-apps/blob/main/apps/memory-mcp/docs/reference-samples-memory-mcp.md), `docs/mcp-service-contract.md` §3 and
 `docs/reference-samples-credential-obo-proxy.md` §6.
 
 ## Files
@@ -17,6 +20,7 @@ procedure, the `egressRules` fragments, a fake upstream fixture and a `--dry-run
 | Path | Purpose |
 | --- | --- |
 | `egress-rules.json` | Two `https` egress-rule fragments (memory MCP `actorJwt` + OBO upstream `tokenExchange`) to **append** to the control-plane profile `egressRules` (never replace existing rules). |
+| `memory-mcp/deploy.yaml` | Memory MCP manifest vendored from `ai-hermes/vela-apps` at a pinned commit (provenance in the file header); the script renders `MEMORY_IMAGE` over its `image:`. |
 | `run-lab-e2e.sh` | Idempotent, `--dry-run`-safe lab runner with per-step PASS/FAIL/SKIP/MANUAL summary. |
 | `fake-upstream/fake-upstream.py` | Stdlib-only fake OAuth IdP (`POST /token`) + upstream API (`GET /v1/me`) used to verify OBO token exchange. |
 | `fake-upstream/deploy.yaml` | Deployment + Service for the fake upstream (TLS on 443 → container 8443). |
@@ -49,23 +53,27 @@ Follow `runtime/deploy/substrate/README.md` and
 
 ## 1. Build and mirror the sample images
 
-Each sample has its own `Dockerfile`; manifests reference canonical images
-(`ghcr.io/ai-hermes/vela-samples/{memory-mcp,obo-proxy}:0.1.0`,
-`python:3.12-alpine`, `postgres:18-alpine`). Configure your own mirror with
+Memory MCP is built and released by
+[ai-hermes/vela-apps](https://github.com/ai-hermes/vela-apps) CI; do not build it
+from this repository. The script defaults `MEMORY_IMAGE` to the published digest
+`ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16`
+(tag `0.1.0`). obo-proxy has its own `Dockerfile` here. Manifests reference
+canonical images (`ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0`,
+`ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0`, `python:3.12-alpine`,
+`postgres:18-alpine`). Configure your own mirror with
 `IMAGE_REGISTRY` + `IMAGE_PREFIX` (the script rewrites canonical/ghcr refs via
 `scripts/image_refs.py`), or pass full explicit refs through `MEMORY_IMAGE` /
 `OBO_IMAGE` / `UPSTREAM_IMAGE` / `CP_TLS_PROXY_IMAGE` / `PG_IMAGE`:
 
 ```sh
 # Example: build and push into your registry under /container
-docker build -t memory-mcp:lab samples/memory-mcp
 docker build -t obo-proxy:lab samples/obo-proxy
-# docker tag memory-mcp:lab <registry>/<prefix>/vela-samples/memory-mcp:0.1.0
+# docker tag obo-proxy:lab <registry>/<prefix>/vela-samples/obo-proxy:0.1.0
 # docker push ...
 # Or mirror from ghcr / Docker Hub with skopeo:
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
-  docker://ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0 \
-  docker://<registry>/<prefix>/vela-samples/memory-mcp:0.1.0
+  docker://ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16 \
+  docker://<registry>/<prefix>/vela-apps/memory-mcp:0.1.0
 skopeo copy --override-os linux --override-arch amd64 --dest-tls-verify=false \
   docker://docker.io/python:3.12-alpine \
   docker://<registry>/<prefix>/python:3.12-alpine
@@ -181,8 +189,9 @@ operator steps).
 
 ## 3. Samples Postgres
 
-The two samples own separate schemas (`memory_mcp`, `obo`) and can share one
-Postgres instance. In the lab, deploy a small `postgres:18-alpine` Deployment in
+obo-proxy (schema `obo`) and the external Memory MCP service (schema
+`memory_mcp`, owned and migrated by the vela-apps image) can share one Postgres
+instance; switching the Memory MCP image does not require wiping the database. In the lab, deploy a small `postgres:18-alpine` Deployment in
 `vela-runtime` (database `samples`, user/password via a Secret) and point:
 
 - `MEMORY_DATABASE_URL` (in `memory-mcp-secrets`) at the `samples` database,
@@ -216,7 +225,7 @@ kubectl --context kind-substrate -n vela-runtime create secret generic obo-proxy
 `memory-mcp-secrets` also needs `control-plane-admin-token` (the same control
 plane admin bearer used by the lookup endpoint) and the control plane URL
 pointed at `control-plane.vela-control-plane.svc.cluster.local:8080` (or the lab
-internal URL) — see `samples/memory-mcp/deploy/kubernetes.yaml` for the
+internal URL) — see `memory-mcp/deploy.yaml` for the
 ConfigMap that references it.
 
 `samples/obo-proxy/deploy/kubernetes/configmap.example.yaml` is a **template**:
@@ -469,7 +478,7 @@ Use `--evidence-file` to write a JSON summary (request ids, `/status` counters,
 
 ## 10. Expected evidence (acceptance criteria)
 
-### Memory MCP (`docs/reference-samples-memory-mcp.md` §7)
+### Memory MCP ([vela-apps design §7](https://github.com/ai-hermes/vela-apps/blob/main/apps/memory-mcp/docs/reference-samples-memory-mcp.md), `docs/mcp-service-contract.md` §3.2)
 
 | Criterion | Evidence |
 | --- | --- |

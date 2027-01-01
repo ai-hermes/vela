@@ -41,7 +41,8 @@ FAKE_UPSTREAM_PY="$SCRIPT_DIR/fake-upstream/fake-upstream.py"
 FAKE_UPSTREAM_MANIFEST="$SCRIPT_DIR/fake-upstream/deploy.yaml"
 CP_TLS_PROXY_PY="$SCRIPT_DIR/cp-tls-proxy/proxy.py"
 CP_TLS_PROXY_MANIFEST="$SCRIPT_DIR/cp-tls-proxy/deploy.yaml"
-MEMORY_MANIFEST="$REPO_ROOT/samples/memory-mcp/deploy/kubernetes.yaml"
+# Pinned manifest vendored from ai-hermes/vela-apps (see header for provenance).
+MEMORY_MANIFEST="$SCRIPT_DIR/memory-mcp/deploy.yaml"
 OBO_CONFIGMAP="${OBO_CONFIGMAP:-$REPO_ROOT/samples/obo-proxy/deploy/kubernetes/configmap.example.yaml}"
 OBO_DEPLOYMENT="$REPO_ROOT/samples/obo-proxy/deploy/kubernetes/deployment.yaml"
 OBO_SERVICE="$REPO_ROOT/samples/obo-proxy/deploy/kubernetes/service.yaml"
@@ -64,7 +65,7 @@ MEMORY_HOST="${MEMORY_HOST:-memory-mcp.vela-runtime.svc.cluster.local}"
 UPSTREAM_HOST="${UPSTREAM_HOST:-fake-upstream.vela-runtime.svc.cluster.local}"
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-}"
-MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0}"
+MEMORY_IMAGE="${MEMORY_IMAGE:-ghcr.io/ai-hermes/vela-apps/memory-mcp@sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16}"
 OBO_IMAGE="${OBO_IMAGE:-ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0}"
 UPSTREAM_IMAGE="${UPSTREAM_IMAGE:-python:3.12-alpine}"
 CP_TLS_PROXY_IMAGE="${CP_TLS_PROXY_IMAGE:-python:3.12-alpine}"
@@ -790,7 +791,7 @@ step_samples_apply() {
   fi
   detail "applying sample manifests (idempotent; Secrets/TLS must already exist)"
   apply_rendered "$POSTGRES_MANIFEST" "postgres:18-alpine" "$PG_IMAGE" || return 1
-  apply_rendered "$MEMORY_MANIFEST" "ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0" "$MEMORY_IMAGE" || return 1
+  apply_rendered "$MEMORY_MANIFEST" "ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0" "$MEMORY_IMAGE" || return 1
   # The obo-proxy configmap.example.yaml carries a `control-plane.<domain>`
   # placeholder; applying it verbatim would make obo-proxy fail to reach the
   # control-plane lookup. Only apply when it has been customized (or a real

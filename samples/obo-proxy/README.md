@@ -68,7 +68,7 @@ docker push ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0
 ```
 
 The deployment manifest references `ghcr.io/ai-hermes/vela-samples/obo-proxy:0.1.0`
-(same `vela-samples` account/tag convention as `memory-mcp`); tag/push accordingly
+(`vela-samples` account/tag convention); tag/push accordingly
 or change/render the image reference to your registry (see
 `samples/e2e/README.md` §1 and `scripts/image_refs.py`). The runtime
 image runs as UID/GID `65532` with a read-only root filesystem.

@@ -66,6 +66,8 @@ lab 的 `ca-hot-reload` 要求 `--apply` 和 `--sample-ca-pem`。从真实 Actor
 
 以下改动用于 [Vela #179](https://github.com/ai-hermes/vela/issues/179)。开始删除前须确认 vela-apps 阶段 1 的发布与 lab 前置验证通过，核查快照见第四节。
 
+状态（2027-01-01）：仓库侧切换（下表全部条目）已完成。§3.2 的真实 lab 验收及 §3.3 的 `_meta` 兼容性仍待完成，由 lab 全量回归跟进。
+
 | 文件 | 切换动作 |
 | --- | --- |
 | `samples/memory-mcp/**` | 删除整个独立 Go 模块及其 Dockerfile、测试和本地部署清单。应用维护与独立 CI 已迁到 vela-apps 的 `apps/memory-mcp/`。 |

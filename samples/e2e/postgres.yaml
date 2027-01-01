@@ -1,6 +1,7 @@
-# Shared samples Postgres for the 5.4 reference samples (Memory MCP uses schema
-# `memory_mcp`, obo-proxy uses schema `obo`). Both services point their DSN at
-# this single database `samples`. Create the password Secret first (never commit
+# Shared samples Postgres for the 5.4 reference samples. obo-proxy uses schema
+# `obo`; the external Memory MCP service (ai-hermes/vela-apps) owns and migrates
+# its own `memory_mcp` schema. Both services point their DSN at this single
+# database `samples`. Create the password Secret first (never commit
 # values):
 #
 #   kubectl --context kind-substrate -n vela-runtime create secret generic \
