@@ -37,10 +37,11 @@ func (s *toolCallTestStore) TransactToolCall(_ context.Context, _ string, key To
 func newToolCallTest(t *testing.T) (*toolCallTestStore, ToolCallEvaluation) {
 	hook := testHook(t, "https://hook.example/test", 1000)
 	hook.Events = []string{ToolCallEvent}
-	return &toolCallTestStore{
+	store := &toolCallTestStore{
 		hook: &ToolCallHook{PolicyHook: hook, Generation: 7}, secret: []byte("test secret"),
 		saved: make(map[ToolCallDecisionKey]ToolCallDecision),
-	}, ToolCallEvaluation{
+	}
+	return store, ToolCallEvaluation{
 		Key:    ToolCallDecisionKey{RequestID: uuid.New(), WaitID: uuid.New(), HookID: hook.ID, Generation: 7},
 		CallID: "call_1", TenantID: hook.TenantID, AgentID: uuid.New(),
 		SubmissionID: 139, Target: "policy_call_1", CanonicalName: "mcp:memory/write", ManualApprovalRequired: true,
