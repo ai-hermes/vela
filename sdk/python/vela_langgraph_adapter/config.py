@@ -64,6 +64,10 @@ class LangGraphConfig:
     config_revision_mode: str = "echo"
     config_dir: Path = _DEFAULT_CONFIG_DIR
     test_tool_call_policy: bool = False
+    llm_provider: str = "openai"
+    test_run_budget: bool = False
+    test_run_budget_max_output_tokens: int = 4096
+    test_run_budget_unenforceable: bool = False
 
     def __post_init__(self) -> None:
         if self.config_revision_mode not in ("echo", "verify"):
@@ -76,6 +80,12 @@ class LangGraphConfig:
             raise ValueError(
                 "VELA_ARTIFACT_RETENTION_DAYS must be a non-negative integer number of days"
             )
+        if (
+            isinstance(self.test_run_budget_max_output_tokens, bool)
+            or not isinstance(self.test_run_budget_max_output_tokens, int)
+            or self.test_run_budget_max_output_tokens <= 0
+        ):
+            raise ValueError("VELA_TEST_RUN_BUDGET_MAX_OUTPUT_TOKENS must be a positive integer")
 
     @classmethod
     def from_env(
@@ -143,4 +153,10 @@ class LangGraphConfig:
             config_revision_mode=source.get("VELA_LANGGRAPH_CONFIG_REVISION", "echo"),
             config_dir=config_dir,
             test_tool_call_policy=source.get("VELA_TEST_TOOL_CALL_POLICY") == "1",
+            llm_provider=(source.get("VELA_LLM_PROVIDER") or "openai").strip() or "openai",
+            test_run_budget=source.get("VELA_TEST_RUN_BUDGET") == "1",
+            test_run_budget_max_output_tokens=int(
+                (source.get("VELA_TEST_RUN_BUDGET_MAX_OUTPUT_TOKENS") or "4096").strip() or "4096"
+            ),
+            test_run_budget_unenforceable=source.get("VELA_TEST_RUN_BUDGET_UNENFORCEABLE") == "1",
         )

@@ -9,6 +9,7 @@ pending inputs and resumes with ``Command(resume=...)``.
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 from typing import Annotated, Any, Mapping, TypedDict
 from uuid import uuid4
@@ -23,6 +24,7 @@ from vela_runtime_sdk.protocol import json_dumps_compact, stable_stringify
 from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
 
 from .config import LangGraphConfig
+from .run_budget_gate import ModelCallBlocked, PreparedModelCall
 from .tool_context import ToolContext, bind_tool_context
 from .tool_policy import ToolPolicy, permits
 from .tools import (
@@ -288,6 +290,17 @@ def _approved_arguments(item: dict[str, Any], decision: dict[str, Any]) -> dict[
     return override if isinstance(override, dict) else item["arguments"]
 
 
+def _canonical_json(value: Any) -> str:
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{json.dumps(key, ensure_ascii=False)}:{_canonical_json(value[key])}"
+            for key in sorted(value)
+        ) + "}"
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_agent_graph(
     config: LangGraphConfig,
     saver: Any,
@@ -316,11 +329,51 @@ def build_agent_graph(
         if policy is None or permits(policy, registry, definition["function"]["name"])
     ]
     bound_llm = llm.bind_tools(definitions) if definitions else llm
+    bound_kwargs = dict(getattr(bound_llm, "kwargs", {}) or {})
+
+    def invoke_model(messages: list[Any]) -> Any:
+        gate = adapter._budget_gate_for_run(run)
+        if gate is None:
+            return bound_llm.invoke(messages)
+        from .adapter import BudgetExhausted, BudgetRetry
+
+        while True:
+            payload = llm._get_request_payload(messages, **bound_kwargs)
+            raw_messages = payload.get("messages") or []
+            raw_tools = payload.get("tools") or []
+            items = tuple(_canonical_json(item) for item in [*raw_messages, *raw_tools])
+            framing = 4 * len(raw_messages) + (2 if raw_tools else 0)
+            unenforceable = config.test_run_budget_unenforceable
+            call = PreparedModelCall(
+                call_id=uuid4().hex,
+                provider=config.llm_provider,
+                model=config.llm_model,
+                input_items=items,
+                framing_tokens=None if unenforceable else framing,
+                provider_output_limit=config.test_run_budget_max_output_tokens,
+                output_parameter=None if unenforceable else "max_tokens",
+            )
+            try:
+                return gate.invoke(call, lambda **cap: bound_llm.invoke(messages, **cap))
+            except ModelCallBlocked as blocked:
+                if blocked.status == "budget_pending":
+                    pending = gate.projection()["pendingInputs"][0]
+                    adapter._budget_register_pending(run, pending)
+                    interrupt({"budget": pending["id"]})
+                    continue
+                if blocked.status == "pricing_unavailable":
+                    raise BudgetExhausted("pricing_unavailable") from None
+                raise BudgetExhausted("budget_exhausted") from None
+            except Exception:
+                raise BudgetRetry() from None
 
     def agent_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)
         messages = [*system_messages, *(state.get("messages") or [])]
-        response = bound_llm.invoke(messages)
+        resume_message = adapter._budget_resume_message(run)
+        if resume_message is not None:
+            messages.append(HumanMessage(content=resume_message))
+        response = invoke_model(messages)
         response.id = f"{_MESSAGE_ID_PREFIX}{uuid4().hex}"
         adapter._ensure_running(run)
         usage = _merge_usage(
@@ -351,6 +404,7 @@ def build_agent_graph(
                     f'tr_{item["execution"]["callIdentity"]}'
                     if item["pending_kind"] == "tool_recovery" else None
                 ),
+                "budgetReservation": item.get("budgetReservation"),
             }
             for item in plan
             if item["action"] == "pending"
@@ -379,6 +433,28 @@ def build_agent_graph(
                 )
             if execution is not None:
                 _plan_recovery(config, item, execution)
+        gate = adapter._budget_gate_for_run(run)
+        if gate is not None:
+            for item in plan:
+                if item["action"] != "pending" or item["pending_kind"] != "subagent_call":
+                    continue
+                pending_id = f"pi_{item['callId']}"
+                existing = adapter._budget_pending_entry(run, pending_id)
+                if existing is not None:
+                    if isinstance(existing.get("budgetReservation"), dict):
+                        item["budgetReservation"] = existing["budgetReservation"]
+                    continue
+                reservation = adapter._budget_reserve_child(run, pending_id)
+                if reservation == "budget_exceeded":
+                    item.update(
+                        action="error",
+                        error=json_dumps_compact({"error": {
+                            "code": "budget_exceeded", "message": "budget_exceeded",
+                        }}),
+                    )
+                    item.pop("pending_kind", None)
+                elif isinstance(reservation, dict):
+                    item["budgetReservation"] = reservation
         wait_for_decisions(plan)
 
         after_hook = []
