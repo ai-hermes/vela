@@ -253,9 +253,17 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	if err != nil {
 		return domain.ConfigRevision{}, fmt.Errorf("stored config is invalid: %w", err)
 	}
+	afterBudget, err := parseRevisionRunBudget(config.RunBudget)
+	if err != nil {
+		return domain.ConfigRevision{}, fmt.Errorf("stored config is invalid: %w", err)
+	}
 	// No harness implements either run budget mode yet.
 	if len(config.RunBudget) != 0 {
 		return domain.ConfigRevision{}, fmt.Errorf("%w: harness does not support run budgets", domain.ErrInvalidConfig)
+	}
+	beforeBudget, err := activeRevisionBudget(ctx, q, tenantID, agentID)
+	if err != nil {
+		return domain.ConfigRevision{}, err
 	}
 	if len(config.Skills) > 0 && (materialized == nil || len(materialized.Skills) == 0) {
 		return domain.ConfigRevision{}, domain.ErrSkillsNotMaterialized
@@ -303,6 +311,9 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 			map[string]any{"agentId": agentID, "revisionId": revisionID}); err != nil {
 			return domain.ConfigRevision{}, err
 		}
+		if err := s.enqueueRunBudgetAudit(ctx, tx, tenantID, agentID, revisionID, approver, beforeBudget, afterBudget); err != nil {
+			return domain.ConfigRevision{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		if s.businessAudit {
@@ -313,15 +324,24 @@ func (s *Store) ActivateConfigRevision(ctx context.Context, tenantID string, age
 	return revision, nil
 }
 
-func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID, reason string) (domain.ConfigRevision, error) {
-	if len(reason) > domain.MaxRejectedReasonLength {
-		return domain.ConfigRevision{}, fmt.Errorf("%w: rejected reason exceeds %d bytes", domain.ErrInvalidConfig, domain.MaxRejectedReasonLength)
+func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID, reason string, principal ...string) (result domain.ConfigRevision, opErr error) {
+	actor := ""
+	if len(principal) > 0 {
+		actor = principal[0]
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	scoped := false
+	beforeStatus := ""
+	defer func() {
+		_ = tx.Rollback(ctx)
+		if scoped && opErr != nil {
+			s.RecordAdminAuditFailure(ctx, tenantID, auditEventConfigRevisionReject, actor,
+				map[string]any{"agentId": agentID, "revisionId": revisionID, "beforeStatus": beforeStatus, "reason_length": len(reason)})
+		}
+	}()
 	q := s.queries.WithTx(tx)
 	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
 		return domain.ConfigRevision{}, err
@@ -331,6 +351,11 @@ func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agent
 	})
 	if err != nil {
 		return domain.ConfigRevision{}, err
+	}
+	scoped = true
+	beforeStatus = current.Status
+	if len(reason) > domain.MaxRejectedReasonLength {
+		return domain.ConfigRevision{}, fmt.Errorf("%w: rejected reason exceeds %d bytes", domain.ErrInvalidConfig, domain.MaxRejectedReasonLength)
 	}
 	if current.Status != domain.ConfigRevisionStatusDraft && current.Status != domain.ConfigRevisionStatusPendingApproval {
 		return domain.ConfigRevision{}, fmt.Errorf("%w: cannot reject revision in status %s", domain.ErrConfigTransition, current.Status)
@@ -359,18 +384,49 @@ func (s *Store) RejectConfigRevision(ctx context.Context, tenantID string, agent
 	if len(aliases) > 0 {
 		revision.Aliases = aliases
 	}
+	if s.businessAudit {
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, auditEventConfigRevisionReject, audit.ResultSuccess, actor,
+			map[string]any{
+				"agentId": agentID, "revisionId": revisionID,
+				"beforeStatus": beforeStatus, "afterStatus": revision.Status,
+				"reason_length": len(reason),
+			}); err != nil {
+			return domain.ConfigRevision{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
+		if s.businessAudit {
+			s.reportBusinessAuditFailure(auditEventConfigRevisionReject)
+		}
 		return domain.ConfigRevision{}, err
 	}
 	return revision, nil
 }
 
-func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID string) (domain.ConfigRevision, error) {
+func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agentID uuid.UUID, revisionID string, principal ...string) (result domain.ConfigRevision, opErr error) {
+	actor := ""
+	if len(principal) > 0 {
+		actor = principal[0]
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	scoped := false
+	beforeStatus := ""
+	var beforeBudget *domain.RunBudget
+	defer func() {
+		_ = tx.Rollback(ctx)
+		if !scoped || opErr == nil {
+			return
+		}
+		s.RecordAdminAuditFailure(ctx, tenantID, auditEventConfigRevisionArchive, actor,
+			map[string]any{"agentId": agentID, "revisionId": revisionID, "beforeStatus": beforeStatus})
+		if beforeBudget != nil {
+			s.RecordAdminAuditFailure(ctx, tenantID, auditEventAgentRunBudgetUpdate, actor,
+				map[string]any{"agentId": agentID, "revisionId": revisionID, "beforeRunBudget": beforeBudget})
+		}
+	}()
 	q := s.queries.WithTx(tx)
 	if _, err := q.LockAgentForUpdate(ctx, db.LockAgentForUpdateParams{TenantID: tenantID, ID: agentID}); err != nil {
 		return domain.ConfigRevision{}, err
@@ -381,8 +437,16 @@ func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agen
 	if err != nil {
 		return domain.ConfigRevision{}, err
 	}
+	scoped = true
+	beforeStatus = current.Status
 	if current.Status == domain.ConfigRevisionStatusArchived {
 		return domain.ConfigRevision{}, fmt.Errorf("%w: revision is already archived", domain.ErrConfigTransition)
+	}
+	if current.Status == domain.ConfigRevisionStatusActive {
+		beforeBudget, err = configRunBudget(current.Config)
+		if err != nil {
+			return domain.ConfigRevision{}, fmt.Errorf("stored config is invalid: %w", err)
+		}
 	}
 	row, err := q.ArchiveConfigRevision(ctx, db.ArchiveConfigRevisionParams{
 		TenantID: tenantID, AgentID: agentID, RevisionID: revisionID,
@@ -404,7 +468,22 @@ func (s *Store) ArchiveConfigRevision(ctx context.Context, tenantID string, agen
 	if len(aliases) > 0 {
 		revision.Aliases = aliases
 	}
+	if s.businessAudit {
+		if err := s.enqueueAdminAudit(ctx, tx, tenantID, auditEventConfigRevisionArchive, audit.ResultSuccess, actor,
+			map[string]any{
+				"agentId": agentID, "revisionId": revisionID,
+				"beforeStatus": beforeStatus, "afterStatus": revision.Status,
+			}); err != nil {
+			return domain.ConfigRevision{}, err
+		}
+		if err := s.enqueueRunBudgetAudit(ctx, tx, tenantID, agentID, revisionID, actor, beforeBudget, nil); err != nil {
+			return domain.ConfigRevision{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
+		if s.businessAudit {
+			s.reportBusinessAuditFailure(auditEventConfigRevisionArchive)
+		}
 		return domain.ConfigRevision{}, err
 	}
 	return revision, nil

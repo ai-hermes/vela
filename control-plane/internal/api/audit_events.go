@@ -128,12 +128,26 @@ func presentAuditEvent(row store.AuditEventRow) auditEventResponse {
 			}
 			item.Attrs["changedFields"] = allowed
 		}
-	case "config_revision.activate", "config_revision.restore":
+	case "config_revision.activate", "config_revision.restore", "config_revision.reject", "config_revision.archive":
 		if row.Event == "config_revision.restore" {
 			copyAuditAttr[string](evidence, item.Attrs, "restoredFrom")
 		}
 		copyAuditAttr[uuid.UUID](evidence, item.Attrs, "agentId")
 		copyAuditAttr[string](evidence, item.Attrs, "revisionId")
+	case "agent.run_budget.update":
+		copyAuditAttr[uuid.UUID](evidence, item.Attrs, "agentId")
+		copyAuditAttr[string](evidence, item.Attrs, "revisionId")
+		copyAuditEnum(evidence, item.Attrs, "changeType", "enabled", "disabled", "changed")
+		if fields := readAuditAttr[[]string](evidence["changedFields"]); fields != nil {
+			allowed := make([]string, 0, len(*fields))
+			for _, field := range *fields {
+				switch field {
+				case "maxTokens", "maxCostNanoUsd", "minOutputTokens", "onExhausted":
+					allowed = append(allowed, field)
+				}
+			}
+			item.Attrs["changedFields"] = allowed
+		}
 	case "request.policy", "policy.decision.resolve":
 		copyAuditAttr[uuid.UUID](evidence, item.Attrs, "requestId")
 		copyAuditAttr[string](evidence, item.Attrs, "policyDecisionId")
