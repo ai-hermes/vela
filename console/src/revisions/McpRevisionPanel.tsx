@@ -1,15 +1,26 @@
-import { useId, useRef, useState } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import { ApiError } from '../api/client.js';
 import { Button } from '../components/ui/button.js';
 import { useAuthStore } from '../stores/auth.js';
 import { restoreMcpRevision, type McpRevision, type RestoreResult } from './mcpRevisionApi.js';
 
-export function McpRevisionPanel({ revision }: { revision: McpRevision }) {
+export function McpRevisionPanel({ revision, onRestored }: {
+  revision: McpRevision;
+  /** Called after a restore response names a copy, so the list can refresh and anchor it. */
+  onRestored?: (revisionId: string) => void;
+}) {
+  const restoredFrom = revision.restoredFrom;
+
   const servers = revision.config.mcpServers;
   const entries = servers && Object.entries(servers);
   return (
     <section aria-label="Revision MCP 配置" className="space-y-3 rounded-md border p-4 text-sm">
       <h3 className="font-medium">MCP 服务</h3>
+      {restoredFrom && (
+        <p className="text-xs text-muted-foreground">
+          恢复自 <code>{restoredFrom}</code>
+        </p>
+      )}
       {entries === undefined ? (
         <p>未声明 MCP 服务，沿用运行环境默认配置。</p>
       ) : entries.length === 0 ? (
@@ -29,6 +40,7 @@ export function McpRevisionPanel({ revision }: { revision: McpRevision }) {
       <RestoreControl
         key={JSON.stringify([revision.tenantId, revision.agentId, revision.revisionId])}
         revision={revision}
+        onRestored={onRestored}
       />
     </section>
   );
@@ -40,26 +52,37 @@ function restoreDisabledReason({ status, activatedAt }: McpRevision): string | u
   if (!activatedAt) return '此归档 revision 从未激活，无法恢复。';
 }
 
-function resultMessage(result: RestoreResult): string {
+function resultMessage(result: RestoreResult): ReactNode {
   if (result.kind === 'unavailable') {
     return result.copyCreated
       ? '已创建恢复副本，但配置 bundle 暂时无法发布。请使用原幂等键重试。'
       : '恢复服务暂不可用，副本状态未确认。请使用原幂等键重试。';
   }
   const { revisionId, status } = result;
+  const link = (
+    <a
+      className="font-medium underline underline-offset-2"
+      href={`#revision-${revisionId}`}
+    >
+      {revisionId}
+    </a>
+  );
   switch (status) {
     case 'pending_approval':
-      return `恢复副本 ${revisionId} 待审批（pending_approval）。请由另一位管理员批准。`;
+      return <>恢复副本 {link} 待审批（pending_approval）。请由另一位管理员批准。</>;
     case 'active':
-      return `恢复副本 ${revisionId} 已激活。`;
+      return <>恢复副本 {link} 已激活。</>;
     case 'rejected':
-      return `恢复副本 ${revisionId} 已被拒绝。`;
+      return <>恢复副本 {link} 已被拒绝。</>;
     case 'archived':
-      return `恢复副本 ${revisionId} 已归档。`;
+      return <>恢复副本 {link} 已归档。</>;
   }
 }
 
-function RestoreControl({ revision }: { revision: McpRevision }) {
+function RestoreControl({ revision, onRestored }: {
+  revision: McpRevision;
+  onRestored?: (revisionId: string) => void;
+}) {
   const sessionToken = useAuthStore((state) => state.adminSession?.csrfToken);
   const reasonId = useId();
   const reason = restoreDisabledReason(revision) ?? (!sessionToken ? '请先登录管理员会话。' : undefined);
@@ -76,7 +99,9 @@ function RestoreControl({ revision }: { revision: McpRevision }) {
     requestInFlight.current = true;
     setBusy(true);
     try {
-      setOutcome({ sessionToken, result: await restoreMcpRevision(revision) });
+      const result = await restoreMcpRevision(revision);
+      setOutcome({ sessionToken, result });
+      if (result.kind === 'revision') onRestored?.(result.revisionId);
     } catch (error) {
       let message = '请求超时或未收到有效结果。请使用原幂等键重试。';
       if (error instanceof ApiError) {
