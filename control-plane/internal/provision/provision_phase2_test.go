@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-hermes/vela/control-plane/internal/ateapi"
+	pb "github.com/ai-hermes/vela/control-plane/internal/ateapi/ateapipb"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
@@ -126,6 +128,78 @@ func TestEnsureAggregateBindingResumeProbeMismatchFailsClosed(t *testing.T) {
 	}
 	if len(store.resumed) != 0 || len(store.failResumeLogs) != 1 {
 		t.Fatalf("probe mismatch not failed closed: resumed=%v failResume=%v", store.resumed, store.failResumeLogs)
+	}
+}
+
+type resumeConfigAte struct {
+	*fakeAte
+	template    *pb.ActorTemplate
+	templateErr error
+}
+
+func (a *resumeConfigAte) ResumeActor(ctx context.Context, space, name string) (ateapi.Actor, bool, error) {
+	resumed, changed, err := a.fakeAte.ResumeActor(ctx, space, name)
+	resumed.TemplateAtespace = space
+	resumed.TemplateName = "runtime-template"
+	return resumed, changed, err
+}
+
+func (a *resumeConfigAte) GetActorTemplate(context.Context, string, string) (*pb.ActorTemplate, error) {
+	return a.template, a.templateErr
+}
+
+type resumeLeaseStore struct {
+	*fakeStore
+	row domain.AggregateBindingRecord
+}
+
+func (s *resumeLeaseStore) ClaimAggregateBinding(_ context.Context, _ string, _ uuid.UUID, _, _, owner string, lease time.Duration, _ int) (domain.AggregateClaim, error) {
+	if s.row.LeaseOwner != nil {
+		return domain.AggregateClaim{Outcome: domain.AggregateClaimWait}, nil
+	}
+	expires := time.Now().Add(lease)
+	s.row.LeaseOwner, s.row.LeaseExpiresAt = &owner, &expires
+	return domain.AggregateClaim{Outcome: domain.AggregateClaimResume, BindingID: *s.row.ActiveBindingID}, nil
+}
+
+func (s *resumeLeaseStore) FailAggregateResume(_ context.Context, _ string, _ uuid.UUID, _, owner string, bindingID uuid.UUID, _ int64, message string) error {
+	if s.row.LeaseOwner == nil || *s.row.LeaseOwner != owner || *s.row.ActiveBindingID != bindingID {
+		return domain.ErrAggregateStateChanged
+	}
+	s.row.LastError = &message
+	s.row.LeaseOwner, s.row.LeaseExpiresAt = nil, nil
+	return nil
+}
+
+func TestEnsureAggregateBindingRetriesAfterResumeTemplateReadFailure(t *testing.T) {
+	bindingID := uuid.New()
+	tenantID, agentID, store, ate, prober, _ := suspendedFixture(t, bindingID)
+	leaseStore := &resumeLeaseStore{
+		fakeStore: store,
+		row:       domain.AggregateBindingRecord{State: "suspended", ActiveBindingID: &bindingID},
+	}
+	templateErr := errors.New("template read unavailable")
+	client := &resumeConfigAte{fakeAte: ate, template: readConfigTemplate(t, nodeTemplate), templateErr: templateErr}
+	prober.binding.ConfigGate = domain.BindingConfigGate{
+		Mode: "verify", SubstrateVersion: domain.ConfigImageVolumeVersion, MeasuredAt: time.Now(),
+	}
+	provisioner := testProvisioner(leaseStore, client, prober)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if got, err := provisioner.EnsureAggregateBinding(ctx, tenantID, agentID, "default"); got != uuid.Nil ||
+		!errors.Is(err, ErrProvisionFailed) || !errors.Is(err, templateErr) {
+		t.Fatalf("first resume = %s, %v, want template read failure", got, err)
+	}
+	if row := leaseStore.row; row.LastError == nil || !strings.Contains(*row.LastError, templateErr.Error()) ||
+		row.LeaseOwner != nil || row.LeaseExpiresAt != nil || len(store.resumed) != 0 {
+		t.Fatalf("resume failure must record the error and release the lease: row=%+v, commits=%v", row, store.resumed)
+	}
+
+	client.templateErr = nil
+	got, err := provisioner.EnsureAggregateBinding(ctx, tenantID, agentID, "default")
+	if err != nil || got != bindingID || len(store.resumed) != 1 || store.resumed[0] != bindingID {
+		t.Fatalf("immediate retry = %s, %v, commits=%v, want %s", got, err, store.resumed, bindingID)
 	}
 }
 

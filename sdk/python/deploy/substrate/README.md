@@ -35,15 +35,38 @@ workspace and artifact directories under `/var/lib/vela`. For file-backed
 checkpoints across process restarts, configure `VELA_STATE_DIR` on storage
 that the Actor can write and that survives those restarts.
 
+### Publish the config placeholder image
+
+The LangGraph and Node ActorTemplates use the same config placeholder image.
+From the repository root, set `CONFIG_PLACEHOLDER_IMAGE` to the registry host
+and repository path, without a tag or digest. Authenticate Docker to push
+there and ensure the workers can pull from that repository. Set
+`CONFIG_PLACEHOLDER_PLATFORM` to the WorkerPool's Linux platform, such as
+`linux/amd64`.
+
+```sh
+metadata=$(mktemp)
+docker buildx build --platform "$CONFIG_PLACEHOLDER_PLATFORM" --provenance=false \
+  --build-arg SOURCE_DATE_EPOCH=0 --output type=image,push=true,oci-mediatypes=true \
+  --metadata-file "$metadata" -t "$CONFIG_PLACEHOLDER_IMAGE:empty" - \
+  < runtime/deploy/substrate/Dockerfile.config-placeholder &&
+  CONFIG_PLACEHOLDER_IMAGE_DIGEST=$(jq -er '."containerimage.digest"' "$metadata") &&
+  printf '%s@%s\n' "$CONFIG_PLACEHOLDER_IMAGE" "$CONFIG_PLACEHOLDER_IMAGE_DIGEST" &&
+  rm -f "$metadata"
+```
+
+The image contains an empty `revisions/` directory, so the
+`/run/vela/config` mount initially has no revisions.
+
 ## Start a pre-provisioned Actor
 
 Copy [`actor-template.json`](actor-template.json) to an operator-only file
 outside the checkout with mode `0600`. In that copy, set the atespace and
 WorkerPool selector to match your installation, give the template a unique
 name, and set the `image` to the repository with the pushed `@sha256:…` digest.
-Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
-for the platform-published empty OCI image that the worker can pull. Later
-config switches reuse the `/run/vela/config` mount.
+Replace `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>` in the
+`vela-config` volume's `image.reference` with the reference printed above.
+Later config switches reuse the `/run/vela/config` mount.
 Set `VELA_API_TOKEN` to the runtime bearer token (at least 16 characters)
 resolved by the control plane's `credentialRef`. Set `VELA_LLM_BASE_URL` to
 your OpenAI-compatible HTTPS API base URL, for example

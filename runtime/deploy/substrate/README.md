@@ -164,9 +164,29 @@ Substrate are installed.
    `profiles.json`'s `actorTemplate`/`adapterTemplates` (the example file is
    named `runtime`).
 
-   Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
-   for the platform-published empty OCI image that the worker can pull. Later
-   config switches reuse the `/run/vela/config` mount.
+   Build and publish the config placeholder from the repository root with
+   Docker Buildx and `jq`. Set `CONFIG_PLACEHOLDER_IMAGE` to the registry host
+   and repository path, without a tag or digest. Authenticate Docker to push
+   there and ensure the workers can pull from that repository. Set
+   `CONFIG_PLACEHOLDER_PLATFORM` to the WorkerPool's Linux platform, such as
+   `linux/amd64`.
+
+   ```bash
+   metadata=$(mktemp)
+   docker buildx build --platform "$CONFIG_PLACEHOLDER_PLATFORM" --provenance=false \
+     --build-arg SOURCE_DATE_EPOCH=0 --output type=image,push=true,oci-mediatypes=true \
+     --metadata-file "$metadata" -t "$CONFIG_PLACEHOLDER_IMAGE:empty" - \
+     < runtime/deploy/substrate/Dockerfile.config-placeholder &&
+     CONFIG_PLACEHOLDER_IMAGE_DIGEST=$(jq -er '."containerimage.digest"' "$metadata") &&
+     printf '%s@%s\n' "$CONFIG_PLACEHOLDER_IMAGE" "$CONFIG_PLACEHOLDER_IMAGE_DIGEST" &&
+     rm -f "$metadata"
+   ```
+
+   Replace `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>` in
+   the `vela-config` volume's `image.reference` with the printed reference.
+   The image contains an empty `revisions/` directory, so the
+   `/run/vela/config` mount initially has no revisions. Later config switches
+   reuse this mount.
 
    ```bash
    kubectl-ate --context kind-substrate --token-file /root/.ate/token \

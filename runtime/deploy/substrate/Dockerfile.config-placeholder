@@ -1,0 +1,3 @@
+FROM scratch
+# The volume root is mounted at /run/vela/config.
+WORKDIR /revisions
