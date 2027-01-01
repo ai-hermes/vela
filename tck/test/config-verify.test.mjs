@@ -68,7 +68,6 @@ test("config mount uses §7.3.1 layout, RFC 8785 bytes and a matching manifest",
 for (const adapter of configuredTargets()) {
   test(`config verify admissions [${adapter}]`, { timeout: 120000 }, async (t) => {
     const mount = await createConfigMount(t);
-    const original = await mount.write("rev_tck");
     const verifyEnv = VERIFY_ENV[adapter];
     const runtime = await startRuntime(adapter, {
       env: {
@@ -89,6 +88,14 @@ for (const adapter of configuredTargets()) {
         t.skip("runtime does not advertise configRevision: verify");
         return;
       }
+
+      if (!runtime.external) {
+        await t.test("verify without a config reference accepts an empty placeholder mount", async () => {
+          const id = await assertAccepted(client, submission());
+          await client.waitForTerminal(id);
+        });
+      }
+      const original = await mount.write("rev_tck");
 
       await t.test("new admissions echo the digest under independent revision IDs", async () => {
         const firstId = await assertAccepted(client, submission(original.ref));

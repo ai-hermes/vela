@@ -162,7 +162,11 @@ Substrate are installed.
    TLS runtime DB URL and CA (`VELA_PG_CA_PEM` with the upstream image, or the
    derived image + `VELA_PG_CA_FILE`). Template names must match
    `profiles.json`'s `actorTemplate`/`adapterTemplates` (the example file is
-   named `runtime`):
+   named `runtime`).
+
+   Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
+   for the platform-published empty OCI image that the worker can pull. Later
+   config switches reuse the `/run/vela/config` mount.
 
    ```bash
    kubectl-ate --context kind-substrate --token-file /root/.ate/token \
@@ -170,8 +174,10 @@ Substrate are installed.
    ```
 
    For the environment fallback, replace `<TENANT_ID>` and `<AGENT_ID>` with the
-   bound tenant ID and Agent UUID. For an existing Actor, use a new template name
-   and repoint the Actor to the rendered template. Each identity-configured
+   bound tenant ID and Agent UUID. For an existing Actor with the same volume
+   layout, use a new template name and repoint the Actor to the rendered template.
+   Legacy Actors without a compatible config volume remain on their original
+   templates in echo mode. Each identity-configured
    template must serve only its configured tenant and Agent.
 
    If multiple dedicated Agents use the same adapter template, omit both
@@ -347,7 +353,8 @@ actor ready: actor identity does not match pinned binding:
 Requests stay `queued` with `lastError = "dispatch deferred; retrying the pinned
 Actor"` forever.
 
-Use a new template instead of recreating the Actor:
+For an Actor that already uses the config volume, use a new template with the
+same volume layout:
 
 ```bash
 kubectl-ate --context kind-substrate --token-file /root/.ate/token \

@@ -41,6 +41,9 @@ Copy [`actor-template.json`](actor-template.json) to an operator-only file
 outside the checkout with mode `0600`. In that copy, set the atespace and
 WorkerPool selector to match your installation, give the template a unique
 name, and set the `image` to the repository with the pushed `@sha256:…` digest.
+Set the `vela-config` volume reference using `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>`
+for the platform-published empty OCI image that the worker can pull. Later
+config switches reuse the `/run/vela/config` mount.
 Set `VELA_API_TOKEN` to the runtime bearer token (at least 16 characters)
 resolved by the control plane's `credentialRef`. Set `VELA_LLM_BASE_URL` to
 your OpenAI-compatible HTTPS API base URL, for example
@@ -51,7 +54,9 @@ literals. Keep the rendered file and the template contents private.
 For the environment fallback, set `VELA_TENANT_ID` and `VELA_AGENT_ID` in the
 template serving only that tenant and Agent. When registering a new Agent,
 use the UUID returned by registration to render the identity-configured
-template and repoint the same Actor before sending tool traffic.
+template and repoint the same Actor before sending tool traffic if it has the
+same volume layout. Legacy Actors without a compatible config volume remain on
+their original templates in echo mode.
 
 If multiple dedicated Agents use the same adapter template, omit both
 `VELA_TENANT_ID` and `VELA_AGENT_ID`. LangGraph uses the identity persisted

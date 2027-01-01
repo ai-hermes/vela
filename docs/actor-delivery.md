@@ -172,11 +172,14 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
 - **体积上限（Q9）**。除现有 config 与 skill 上限外，每 revision 解包后 ≤65 MiB（64 MiB skills
   加 1 MiB config/manifest/元数据），每 binding 最多 8 个 revision，且 composite 解包总量
   ≤512 MiB，含已挂载的平台价格层。达限语义见 §3.5。
-- 一个 ActorTemplate 只新增一个 config volume/mount，避免触及 32 个 volume/mount 上限
-  （`control-plane/internal/ateapi/ateapipb/ateapi.proto:1595-1599`、`:1794-1799`）。
-  首次配置挂载随 Actor 创建，后续切换复用同一个 volume/mount，见 §3.4。
-- 派生模板复制 base 的容器、资源与 snapshot 配置，并显式设置
-  `snapshotConfig.goldenSnapshotConfig.mode: GOLDEN_SNAPSHOT_MODE_DISABLED`，沿用当前 runtime 模板
+- **C1**。Node 和 Python 的基础 ActorTemplate 各声明一个只读 config image volume
+  `vela-config`，挂载到 `/run/vela/config`，并设置同路径的 `VELA_CONFIG_DIR`。创建模板时将
+  `<CONFIG_PLACEHOLDER_IMAGE>@<CONFIG_PLACEHOLDER_IMAGE_DIGEST>` 替换为 worker 可拉取、
+  平台发布的空 OCI 镜像及其 digest。Actor 创建时即具备卷和挂载，后续切换沿用原布局。
+  占位镜像对应空的已挂载 revision 集合。echo 跳过读取，verify 下省略 `config` 的请求沿用普通
+  准入语义。带配置 pin 的请求等所需 digest 真正挂载后才派发，v2 §7.3.2 的 409 规则照常适用。
+- 派生模板保留 base 的容器、资源与 snapshot 配置，基础 runtime 模板显式设置
+  `snapshotConfig.goldenSnapshotConfig.mode: GOLDEN_SNAPSHOT_MODE_DISABLED`
   （`runtime/deploy/substrate/README.md:241-243`）。启用 golden snapshot 会为每个集合创建 golden
   Actor，且该 Actor 没有 per-Actor egress policy，依赖 PostgreSQL 的 runtime 无法 ready。egress 继续
   由 profile/EgressPolicy 管理，不进入 bundle。
@@ -339,13 +342,14 @@ egress 的 resume 由持 lease 的 worker 在既有 mounted 集合上执行。
 - **所需能力**。在 `SUSPENDED` Actor 上，`UpdateActor` 只允许替换已有 config image volume 的
   `reference`。模板的其余字段保持不变，包括 mounts、卷名和类型、durable volumes 和 snapshot
   位置，且 Actor UID 保持不变。禁止删除旧模板后借 `errActorTemplateNotFound` 跳过卷检查。
-- **首次挂载**。新 dedicated Actor 先用普通模板创建，再 resume/probe。只有 probe 实测
-  `configRevision: "verify"` 才进入配置挂载流程，沿用 P3c2 的换卷路径。其他 probe 结果走 echo
-  路径，不写 binding gate。gate 证据来自本次 probe。shared opt-in 和没有兼容挂载的旧 Actor
-  同样先以 probe 取得实测结果。
-  [首次挂载决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281066394)
-  Q2 的换卷只允许替换已有卷引用。普通模板或旧 Actor 缺少兼容的卷和 mount 时，首次挂载仍需明确
-  如何满足该前置条件。base 漂移需要改变其它字段时，assignment 保持 `stale` 并暴露原因。
+- **首次挂载（C1）**。新 dedicated Actor 用 §3.2 的占位卷模板创建，再 resume/probe。
+  只有 probe 实测 `configRevision: "verify"` 才进入 P3c2 的换卷路径，仅替换配置卷的
+  `reference`。其他 probe 结果走 echo 路径，不写 binding gate。gate 证据来自本次 probe。
+  shared opt-in 同样先检查兼容卷，再取得实测结果。base 漂移需要改变其它字段时，assignment
+  保持 `stale` 并暴露原因。
+- **旧 Actor（C2）**。缺少兼容配置卷或 mount 的旧 dedicated/shared Actor 保持 echo，不写
+  binding gate，不做在线升级或删除重建。Reconciler 将其视为不具备配置切换资格，跳过重试。
+  [C1/C2 维护者决定](https://github.com/ai-hermes/vela/issues/176#issuecomment-8281642927)
 - **同步 suspend**。切换遵循第 4 步的 snapshot 门槛，实测同步 suspend 耗时 0.1–0.4 s。
   配置镜像变化接受冷启动，已完成的 durable snapshot 保留 `/data`。
 - **异常 resume 恢复触发（R5-7）**。若 `ResumeActor` 返回异常或 probe 连续失败，在现有操作预算内
