@@ -328,19 +328,30 @@ spec:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: actor-token
-            # Policy Hook / callback secret encryption key and its current version
-            # (docs/api-contract.md, docs/policy-hooks.md §1.1). They are read
+            # Policy Hook / callback secret encryption key and its current
+            # version (docs/api-contract.md, docs/policy-hooks.md §1.1), read
             # from control-plane-secrets so a rebuild from this file keeps them.
+            # All three are optional: without the key the API starts and hook
+            # creation fails closed with 503; the previous key is present only
+            # during rotation.
             - name: CONTROL_POLICY_SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: policy-secret-key
+                  optional: true
             - name: CONTROL_POLICY_SECRET_KEY_VERSION
               valueFrom:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: policy-secret-key-version
+                  optional: true
+            - name: CONTROL_POLICY_SECRET_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key-previous
+                  optional: true
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane
@@ -606,19 +617,30 @@ spec:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: actor-token
-            # Policy Hook / callback secret encryption key and its current version
-            # (docs/api-contract.md, docs/policy-hooks.md §1.1). They are read
+            # Policy Hook / callback secret encryption key and its current
+            # version (docs/api-contract.md, docs/policy-hooks.md §1.1), read
             # from control-plane-secrets so a rebuild from this file keeps them.
+            # All three are optional: without the key the API starts and hook
+            # creation fails closed with 503; the previous key is present only
+            # during rotation.
             - name: CONTROL_POLICY_SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: policy-secret-key
+                  optional: true
             - name: CONTROL_POLICY_SECRET_KEY_VERSION
               valueFrom:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: policy-secret-key-version
+                  optional: true
+            - name: CONTROL_POLICY_SECRET_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key-previous
+                  optional: true
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane

@@ -271,18 +271,22 @@ Create `control-plane-secrets` and `pg-tls` out of band:
     `openssl rand -base64 32` (or 64 hex chars). **Back it up**: it is not
     derivable from any other secret, and losing it makes existing hook/callback
     secrets undecryptable. The API and reconciler Deployments load it through
-    `secretKeyRef` (see `control-plane.yaml`), so a rebuild from this file
-    carries the key over instead of silently dropping it. See
+    `secretKeyRef` with `optional: true` (see `control-plane.yaml`), so a
+    rebuild from this file carries the key over instead of silently dropping
+    it. Without it the API starts normally but hook creation returns 503
+    `secret encryption unavailable` and existing hooks fail closed. See
     `docs/api-contract.md` (policy hooks) and `docs/policy-hooks.md` §1.1.
   - `policy-secret-key-version`: current key version
     (`CONTROL_POLICY_SECRET_KEY_VERSION`), a positive integer; the code default
     is `1` when unset.
   - `policy-secret-key-previous`: **optional** — previous 32-byte key used only
     during rotation (`CONTROL_POLICY_SECRET_KEY_PREVIOUS`). To rotate, set the
-    old key here, put the new key in `policy-secret-key`, bump
-    `policy-secret-key-version`, and restart the API and reconciler; drop
-    `policy-secret-key-previous` once all stored secrets are re-encrypted with
-    the current key.
+    old key here and the new key in `policy-secret-key`, then bump
+    `policy-secret-key-version` by **exactly one** (the previous key is
+    assigned `current - 1`), and restart the API and reconciler. The control
+    plane only re-encrypts a hook's secret when that hook's secret is replaced,
+    so keep `policy-secret-key-previous` until **every** stored hook/callback
+    secret has been replaced under the new version, then drop it.
 - `pg-tls` (same namespace, `vela-control-plane`): server certificate and key for
   the `postgres` pod, plus the CA the control-plane clients trust:
   - `server.crt`: postgres server certificate (SAN

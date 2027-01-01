@@ -9,12 +9,12 @@ data:
   OBO_TLS_KEY_FILE: "/etc/obo-proxy/tls/tls.key"
   OBO_ISSUER: "https://idp.ate-system.svc"
   OBO_ISSUER_CA_FILE: "/etc/obo-proxy/ca/issuer-ca.crt"
-  # Go's TLS stack reads SSL_CERT_FILE for TLS peers that verify against the
-  # system root pool — the upstream IdP token endpoint (SSRF-safe client) and
-  # PostgreSQL (`sslmode=require`). Point it at a CA bundle mounted from
-  # obo-proxy-ca when those use a private CA. The dedicated issuer and
-  # control-plane clients are covered separately by OBO_ISSUER_CA_FILE and
-  # OBO_CONTROL_PLANE_CA_FILE.
+  # Go's TLS stack reads SSL_CERT_FILE for TLS peers that verify certificates
+  # against the system root pool — the upstream IdP token endpoint (SSRF-safe
+  # client) and PostgreSQL connections in a verify-full mode. Point it at a CA
+  # bundle mounted from obo-proxy-ca when those use a private CA. The dedicated
+  # issuer and control-plane clients are covered separately by OBO_ISSUER_CA_FILE
+  # and OBO_CONTROL_PLANE_CA_FILE.
   SSL_CERT_FILE: "/etc/obo-proxy/ca/issuer-ca.crt"
   OBO_EXPECTED_AUDIENCE: "vela-obo"
   OBO_ATESPACE_ALLOWLIST: "vela-runtime"
