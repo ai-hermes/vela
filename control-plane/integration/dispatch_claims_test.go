@@ -122,8 +122,12 @@ func TestConfigDrainReplaysCancelsAndPublishesTools(t *testing.T) {
 	t.Cleanup(server.Close)
 	_, err = env.db.ActivateConfigRevision(ctx, "integration", agent.Agent.ID, rev.RevisionID, "test", nil)
 	must(err)
-	request, binding := dispatchClaimRequest(t, env, agent, "lost-response")
+	bindingID, err := env.provisioner.EnsureAggregateBinding(ctx, "integration", agent.Agent.ID, "default")
+	must(err)
+	binding, err := env.db.GetBinding(ctx, bindingID)
+	must(err)
 	must(env.db.ObserveBindingConfigGate(ctx, binding, domain.BindingConfigGate{Mode: "verify", SubstrateVersion: fork, MeasuredAt: time.Now()}))
+	request, binding := dispatchClaimRequest(t, env, agent, "lost-response")
 	if _, err := env.db.ClaimDispatch(ctx, request, binding, fork, time.Minute); !errors.Is(err, store.ErrDispatchConfigNotMounted) {
 		t.Fatalf("verify without mounted config: %v", err)
 	}

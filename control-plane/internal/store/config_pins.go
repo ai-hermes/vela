@@ -18,6 +18,7 @@ func pinRequestConfigTx(ctx context.Context, tx pgx.Tx, requestID uuid.UUID) err
 INSERT INTO vela.request_config_pins (request_id, config_revision_id)
 SELECT req.id, rev.id
 FROM vela.agent_requests req
+JOIN vela.binding_config_gates gate ON gate.binding_id = req.binding_id AND gate.mode = 'verify'
 JOIN vela.agent_config_revisions rev
     ON rev.tenant_id = req.tenant_id AND rev.agent_id = req.agent_id AND rev.status = 'active'
 WHERE req.id = $1`, requestID)

@@ -27,18 +27,24 @@ import (
 
 func TestConfigPinDispatchAndRetry(t *testing.T) {
 	ctx, db, api := newRegistry(t)
-	echo := register(t, api.URL, "integration", "pin-echo")
+	verified := register(t, api.URL, "integration", "pin-verify")
 	legacy := register(t, api.URL, "integration", "pin-legacy")
-	path := "/v1/agents/" + echo.Agent.ID.String() + "/requests"
+	conn, err := pgx.Connect(ctx, testDatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	setConfigGateFixture(t, ctx, conn, verified.Binding.ID, "verify")
+	path := "/v1/agents/" + verified.Agent.ID.String() + "/requests"
 	unpinned := postRequest(t, api.URL+path, "no-active", "hello")
 	activate := func(agentID uuid.UUID, name string) domain.ConfigRevision {
 		rev := createPinTestRevision(t, ctx, db, agentID, name)
 		call(t, api.URL, http.MethodPost, revisionPath("integration", agentID)+"/"+name+"/activate", adminToken, nil, 200, nil)
 		return rev
 	}
-	before := activate(echo.Agent.ID, "rev-before")
+	before := activate(verified.Agent.ID, "rev-before")
 	old := postRequest(t, api.URL+path, "old", "hello")
-	after := activate(echo.Agent.ID, "rev-after")
+	after := activate(verified.Agent.ID, "rev-after")
 	fresh := postRequest(t, api.URL+path, "new", "hello")
 	for key, orig := range map[string]uuid.UUID{"old": old.Request.ID, "no-active": unpinned.Request.ID} {
 		if replay := postRequest(t, api.URL+path, key, "hello"); replay.Created || replay.Request.ID != orig {
@@ -46,7 +52,26 @@ func TestConfigPinDispatchAndRetry(t *testing.T) {
 		}
 	}
 	legacyRevision := activate(legacy.Agent.ID, "rev-legacy")
-	legacyRequest := postRequest(t, api.URL+"/v1/agents/"+legacy.Agent.ID.String()+"/requests", "legacy", "hello")
+	legacyPath := "/v1/agents/" + legacy.Agent.ID.String() + "/requests"
+	legacyRequest := postRequest(t, api.URL+legacyPath, "legacy", "hello")
+	// A pin written by the old admission path remains even when the runtime cannot echo it.
+	if _, err := conn.Exec(ctx, `INSERT INTO vela.request_config_pins VALUES ($1, $2)`, legacyRequest.Request.ID, legacyRevision.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"", "false", "echo"} {
+		if mode != "" {
+			setConfigGateFixture(t, ctx, conn, legacy.Binding.ID, mode)
+		}
+		request := postRequest(t, api.URL+legacyPath, "unpinned-"+mode, "hello")
+		pin, err := db.GetRequestConfigPin(ctx, request.Request.ID)
+		if err != nil || pin != nil {
+			t.Fatalf("gate %q: pin=%+v, want nil, err=%v", mode, pin, err)
+		}
+	}
+	replay := postRequest(t, api.URL+legacyPath, "legacy", "hello")
+	if replay.Created || replay.Request.ID != legacyRequest.Request.ID {
+		t.Fatalf("historical admission was replaced: %+v", replay)
+	}
 	assertConfigPin(t, ctx, db, legacyRequest.Request.ID, legacyRevision)
 
 	var mu sync.Mutex
@@ -59,8 +84,8 @@ func TestConfigPinDispatchAndRetry(t *testing.T) {
 				"identity": map[string]string{"atespace": "test", "name": name, "uid": "uid-" + name}})
 		case "/capabilities":
 			features := map[string]any{}
-			if name == echo.Agent.Name {
-				features["configRevision"] = "echo"
+			if name == verified.Agent.Name {
+				features["configRevision"] = "verify"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"harness": "pi-durable", "features": features})
 		case "/submissions":
@@ -165,6 +190,11 @@ func TestConfigPinAdmissionSerializesWithRevisionSwitch(t *testing.T) {
 	if _, err := db.ActivateConfigRevision(ctx, "integration", agentID, before.RevisionID, "admin", nil); err != nil {
 		t.Fatal(err)
 	}
+	var bindingID uuid.UUID
+	if err := conn.QueryRow(ctx, `SELECT id FROM vela.actor_bindings WHERE agent_id = $1`, agentID).Scan(&bindingID); err != nil {
+		t.Fatal(err)
+	}
+	setConfigGateFixture(t, ctx, conn, bindingID, "verify")
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +267,17 @@ func createPinTestRevision(t *testing.T, ctx context.Context, db *store.Store, a
 		t.Fatal(err)
 	}
 	return rev
+}
+
+func setConfigGateFixture(t *testing.T, ctx context.Context, conn *pgx.Conn, bindingID uuid.UUID, mode string) {
+	t.Helper()
+	// Seed measured evidence without changing which binding types the prober observes.
+	if _, err := conn.Exec(ctx, `
+INSERT INTO vela.binding_config_gates (binding_id, mode, substrate_version, measured_at)
+VALUES ($1, $2, '', clock_timestamp())
+ON CONFLICT (binding_id) DO UPDATE SET mode = EXCLUDED.mode, measured_at = EXCLUDED.measured_at`, bindingID, mode); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertConfigPin(t *testing.T, ctx context.Context, db *store.Store, id uuid.UUID, rev domain.ConfigRevision) {
