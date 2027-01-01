@@ -1,7 +1,7 @@
 # Reference Samples（批次 5.4 设计稿）
 
 状态：**设计稿，决策已拍板（Q21，2026-12-24；Q22 修订，2026-12-24），待实现**。本文与两个子设计
-（`docs/reference-samples-memory-mcp.md`、`docs/reference-samples-credential-obo-proxy.md`）一起
+（`docs/reference-samples-memory-mcp.md`（已迁到 vela-apps，现为跳转页）、`docs/reference-samples-credential-obo-proxy.md`）一起
 定义批次 5.4 的两个参考样例：**Memory MCP** 与 **Credential/OBO Proxy**。
 
 本文不修改已冻结的 wire 契约（`docs/runtime-protocol.md` v1、`docs/runtime-protocol-v2.md` v2、
@@ -127,7 +127,7 @@ ate.dev egress credential injection 指南）：
 | --- | --- |
 | 5.4a | 控制面 `EgressRule.Https` + `replaceHeaders` 映射与校验；runtime 模板 trustBundle 与 Substrate 部署补丁（Q22-4）清单及文档；PoC 已完成（§6） |
 | 5.4b | 控制面 admin `actor-bindings/lookup`；runtime MCP bridge（pi-durable）；单元测试 |
-| 5.4c | `samples/memory-mcp`：JWT 验签 + 反查、remember / recall / search / forget、admin 清除、TTL、部署清单 |
+| 5.4c | Memory MCP（已迁到 [vela-apps `apps/memory-mcp`](https://github.com/ai-hermes/vela-apps/tree/main/apps/memory-mcp)，#179）：JWT 验签 + 反查、remember / recall / search / forget、admin 清除、TTL、部署清单；lab 清单 vendored 于 `samples/e2e/memory-mcp/deploy.yaml` |
 | 5.4d | `samples/obo-proxy`：RFC 8693 token 端点、provider 注册、client credentials、审计、部署清单 |
 | 5.4e | 实验室 e2e 脚本与 runbook；`egressRules` 片段 |
 

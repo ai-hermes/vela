@@ -1,3 +1,11 @@
+# Vendored from ai-hermes/vela-apps:apps/memory-mcp/deploy/kubernetes.yaml
+#   commit:  32efb55618fc8ad49cf6492277600c4d020b4a83
+#   version: 0.1.0
+#   digest:  sha256:d52a96979acc8405b46cb8b8037524812a68e6c774c491f5dc021cb546533c16
+#   local changes: this header only. run-lab-e2e.sh renders MEMORY_IMAGE
+#   (digest by default) over the image: line below.
+# Application source, CI and releases live in ai-hermes/vela-apps (apps/memory-mcp).
+#
 # Memory MCP reference sample deployment manifests.
 # Replace placeholder hostnames/tokens before applying. Secrets are NOT included:
 # create memory-mcp-secrets and memory-mcp-tls separately (see README.md); never
@@ -68,7 +76,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: memory-mcp
-          image: ghcr.io/ai-hermes/vela-samples/memory-mcp:0.1.0
+          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

@@ -27,7 +27,9 @@ Detailed docs and deployment manifests for the core modules live in their respec
 
 Design docs for the two batch 5.4 reference samples (external services, not core
 platform guarantees): [overview](docs/reference-samples.md),
-[Memory MCP](docs/reference-samples-memory-mcp.md),
+[Memory MCP](docs/reference-samples-memory-mcp.md) (moved to
+[ai-hermes/vela-apps](https://github.com/ai-hermes/vela-apps); platform contract in
+[docs/mcp-service-contract.md](docs/mcp-service-contract.md)),
 [Credential/OBO Proxy](docs/reference-samples-credential-obo-proxy.md).
 
 ## Local quick start
