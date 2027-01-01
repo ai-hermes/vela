@@ -485,6 +485,11 @@ type CapabilitiesFeatures struct {
 	// Ignore non-boolean values so this advisory capability cannot affect readiness.
 	SubmissionIdentity json.RawMessage `json:"submissionIdentity,omitempty"`
 	ConfigRevision     json.RawMessage `json:"configRevision,omitempty"`
+	// D6 A / D7 A: revision tool policy execution and the tool.call hook gate
+	// are measured capabilities; both stay false/absent until verified end to
+	// end (P8), so the dispatcher fails closed for pinned tool.call requests.
+	ToolPolicy     bool `json:"toolPolicy"`
+	ToolCallPolicy bool `json:"toolCallPolicy"`
 }
 
 func (f CapabilitiesFeatures) configGate(version string) domain.BindingConfigGate {
@@ -503,6 +508,15 @@ func (f CapabilitiesFeatures) configGate(version string) domain.BindingConfigGat
 func (f CapabilitiesFeatures) supportsConfigRevision() bool {
 	var mode string
 	return json.Unmarshal(f.ConfigRevision, &mode) == nil && (mode == "echo" || mode == "verify")
+}
+
+// SupportsToolCallPolicy reports whether a runtime may receive an admission
+// tool.call pin: D7 A requires toolCallPolicy with verify revisions and the
+// toolPolicy execution capability declared together before the gate is usable.
+func (f CapabilitiesFeatures) SupportsToolCallPolicy() bool {
+	var mode string
+	return f.ToolCallPolicy && f.ToolPolicy &&
+		json.Unmarshal(f.ConfigRevision, &mode) == nil && mode == "verify"
 }
 
 func (f CapabilitiesFeatures) SupportsRunBudget(onExhausted string) bool {

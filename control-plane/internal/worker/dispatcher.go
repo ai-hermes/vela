@@ -31,6 +31,7 @@ type DispatchStore interface {
 	GetRequestByID(context.Context, uuid.UUID) (domain.Request, error)
 	GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error)
 	GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error)
+	GetRequestToolCallPin(context.Context, uuid.UUID) (*domain.ToolCallRequestPin, error)
 	GetBinding(context.Context, uuid.UUID) (domain.Binding, error)
 	MarkAdmitted(context.Context, uuid.UUID, int64) error
 	RecordDispatchFailure(context.Context, domain.Request, string, time.Time) (int, error)
@@ -337,6 +338,14 @@ func (d *Dispatcher) process(ctx context.Context, message stream.Message) {
 		d.gateBudgetedDispatch(ctx, message, current, runtime, budgetMode, logger)
 		return
 	}
+	toolCallPin, err := d.Store.GetRequestToolCallPin(ctx, id)
+	if err != nil {
+		d.recordError(ctx, message, request, "other", fmt.Errorf("read tool.call pin: %w", err))
+		return
+	}
+	if toolCallPin != nil && d.gateToolCallDispatch(ctx, message, current, runtime, logger) {
+		return
+	}
 	begin := func() bool {
 		if !claimed {
 			return d.beginDispatch(ctx, current, binding, message.ID, logger)
@@ -464,6 +473,47 @@ func (d *Dispatcher) failUnsupportedBudget(ctx context.Context, message stream.M
 		return
 	}
 	d.ack(ctx, message.ID, logger, "ack unsupported budget request")
+}
+
+// gateToolCallDispatch fails closed before admission when the request carries
+// an admission-pinned tool.call subscription but the resolved runtime does not
+// declare the measured toolCallPolicy + toolPolicy + verify capability set
+// (D7 A). A pinned request must never be silently dispatched as if it had no
+// hook; it settles with a bounded failure until a compatible binding exists.
+// It returns true when the gate handled the request (bounded failure or
+// deferred retry) and false to proceed with admission.
+func (d *Dispatcher) gateToolCallDispatch(ctx context.Context, message stream.Message, request domain.Request,
+	runtime actor.Runtime, logger *slog.Logger) bool {
+	provider, ok := runtime.(capabilitiesRuntime)
+	if !ok {
+		d.recordError(ctx, message, request, "ready", errors.New("actor runtime does not expose capabilities"))
+		return true
+	}
+	capabilities, err := provider.Capabilities(ctx)
+	if err != nil {
+		d.recordError(ctx, message, request, "ready", fmt.Errorf("probe actor tool.call policy capability: %w", err))
+		return true
+	}
+	if d.skipEmergencyDispatch(ctx, request, message.ID, logger) {
+		return true
+	}
+	if capabilities.Features.SupportsToolCallPolicy() {
+		return false
+	}
+	metrics.IncDispatchFailure("admission")
+	d.failUnsupportedToolCallPolicy(ctx, message, request, logger)
+	return true
+}
+
+func (d *Dispatcher) failUnsupportedToolCallPolicy(ctx context.Context, message stream.Message, request domain.Request, logger *slog.Logger) {
+	if err := d.Store.SettleRequest(ctx, domain.SettleRequestInput{
+		ID: request.ID, Status: "failed", OnlyQueued: true,
+		Result: json.RawMessage(`{"status":"actor_failed","reason":"tool_call_policy_unsupported"}`),
+	}); err != nil {
+		logger.Error("settle request with unsupported tool.call policy actor", "error", err)
+		return
+	}
+	d.ack(ctx, message.ID, logger, "ack unsupported tool.call policy request")
 }
 
 func (d *Dispatcher) skipEmergencyDispatch(ctx context.Context, request domain.Request, messageID string, logger *slog.Logger) bool {

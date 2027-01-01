@@ -368,6 +368,81 @@ func TestDispatcherDoesNotACKTransientLoadFailure(t *testing.T) {
 	}
 }
 
+func TestDispatcherFailsToolCallPinnedRequestWithoutCapabilities(t *testing.T) {
+	request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+		RequestID: "req", AggregateID: "conversation", Status: "queued"}
+	binding := domain.Binding{ID: request.BindingID, TenantID: request.TenantID, AgentID: request.AgentID,
+		AggregateID: request.AggregateID}
+	store := &dispatchStoreStub{
+		request: request, binding: binding,
+		toolCallPin: &domain.ToolCallRequestPin{HookID: uuid.New(), Generation: 1, Selectors: []string{"write"}},
+	}
+	queue := &dispatchStreamStub{}
+	// The resolved runtime declares no toolCallPolicy capability: the pinned
+	// request settles with a bounded failure instead of dispatching hookless.
+	dispatcher := testDispatcher(store, queue, &capabilitiesActorStub{})
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+	})
+	if !store.failed || store.dispatchCalls != 0 || len(queue.acks) != 1 || queue.acks[0] != "1-0" {
+		t.Fatalf("pinned request without capability: failed=%t retries=%d acks=%v", store.failed, store.dispatchCalls, queue.acks)
+	}
+}
+
+func TestDispatcherDispatchesToolCallPinnedRequestWithCapabilities(t *testing.T) {
+	request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+		RequestID: "req", AggregateID: "conversation", Status: "queued"}
+	binding := domain.Binding{ID: request.BindingID, TenantID: request.TenantID, AgentID: request.AgentID,
+		AggregateID: request.AggregateID}
+	store := &dispatchStoreStub{
+		request: request, binding: binding,
+		toolCallPin: &domain.ToolCallRequestPin{HookID: uuid.New(), Generation: 1, Selectors: []string{"write"}},
+	}
+	queue := &dispatchStreamStub{}
+	runtime := &capabilitiesActorStub{capabilities: actor.Capabilities{
+		Features: actor.CapabilitiesFeatures{
+			ToolCallPolicy: true, ToolPolicy: true, ConfigRevision: json.RawMessage(`"verify"`),
+		},
+	}}
+	dispatcher := testDispatcher(store, queue, runtime)
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+	})
+	if !store.admitted || runtime.submitCalls != 1 {
+		t.Fatalf("pinned request with capability: admitted=%t submits=%d", store.admitted, runtime.submitCalls)
+	}
+}
+
+func TestDispatcherRetriesToolCallPinnedRequestWhenCapabilitiesUnavailable(t *testing.T) {
+	request := domain.Request{ID: uuid.New(), BindingID: uuid.New(), TenantID: "tenant", AgentID: uuid.New(),
+		RequestID: "req", AggregateID: "conversation", Status: "queued"}
+	binding := domain.Binding{ID: request.BindingID, TenantID: request.TenantID, AgentID: request.AgentID,
+		AggregateID: request.AggregateID}
+	store := &dispatchStoreStub{
+		request: request, binding: binding,
+		toolCallPin: &domain.ToolCallRequestPin{HookID: uuid.New(), Generation: 1, Selectors: []string{"write"}},
+	}
+	queue := &dispatchStreamStub{}
+	// The runtime does not expose a capabilities endpoint: defer and retry.
+	dispatcher := testDispatcher(store, queue, &actorStub{})
+	dispatcher.process(context.Background(), stream.Message{
+		ID: "1-0", Values: map[string]any{"aggregate_id": request.ID.String()},
+	})
+	if store.failed || store.admitted || store.dispatchCalls != 1 || len(queue.acks) != 0 {
+		t.Fatalf("pinned request with unprobeable capability: failed=%t admitted=%t retries=%d acks=%v",
+			store.failed, store.admitted, store.dispatchCalls, queue.acks)
+	}
+}
+
+type capabilitiesActorStub struct {
+	actorStub
+	capabilities actor.Capabilities
+}
+
+func (a *capabilitiesActorStub) Capabilities(context.Context) (actor.Capabilities, error) {
+	return a.capabilities, nil
+}
+
 type deduplicatingActor struct {
 	submissions map[string]int64
 	inputs      []actor.SubmitRequest
@@ -413,6 +488,7 @@ type dispatchStoreStub struct {
 	dispatchCalls  int
 	deferCalls     int
 	nextAttemptAt  time.Time
+	toolCallPin    *domain.ToolCallRequestPin
 }
 
 func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) (string, error) {
@@ -421,6 +497,10 @@ func (s *dispatchStoreStub) GetRequestRunBudgetMode(context.Context, uuid.UUID) 
 
 func (*dispatchStoreStub) GetRequestConfigPin(context.Context, uuid.UUID) (*domain.ConfigReference, error) {
 	return nil, nil
+}
+
+func (s *dispatchStoreStub) GetRequestToolCallPin(context.Context, uuid.UUID) (*domain.ToolCallRequestPin, error) {
+	return s.toolCallPin, nil
 }
 
 func (s *dispatchStoreStub) GetRequestByID(context.Context, uuid.UUID) (domain.Request, error) {

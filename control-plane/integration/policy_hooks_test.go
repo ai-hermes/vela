@@ -630,6 +630,100 @@ func TestPolicyHookToolCallSubscriptionAndToolFilter(t *testing.T) {
 	}
 }
 
+func TestPolicyToolCallPinAtAdmission(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	stub := newPolicyHookStub(t)
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	server := newPolicyInputTestServer(t, db, &inputTestRuntime{}, logger, stub.server.Client(), ring, nil)
+	agentID, err := db.DefaultAgent(ctx, "integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No tool.call subscription: admission produces no pin.
+	request, created, err := db.CreateRequest(ctx, "integration", agentID, "pin-nosub", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create unpinned request: created=%v err=%v", created, err)
+	}
+	var count int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM vela.request_tool_call_pins WHERE request_id=$1`, request.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("unexpected pin rows=%d", count)
+	}
+
+	// A tenant-default tool.call hook with a selector filter.
+	status, raw := createPolicyHookHTTP(t, server.URL, map[string]any{
+		"url": stub.server.URL, "events": []string{"tool.call"},
+		"toolFilter": []string{"write", "mcp:memory/*"}, "secret": "PIN_SECRET",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create tool.call hook status=%d raw=%s", status, raw)
+	}
+	var hook struct {
+		Hook struct {
+			ID uuid.UUID `json:"id"`
+		} `json:"hook"`
+	}
+	decodeBody(t, raw, &hook)
+
+	// Admission pins the selected hook id, its generation and the sorted
+	// selector instruction (D7/D12/D13 A).
+	request, created, err = db.CreateRequest(ctx, "integration", agentID, "pin-sub", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create pinned request: created=%v err=%v", created, err)
+	}
+	var pinHookID uuid.UUID
+	var generation int64
+	var matchAll bool
+	var selectors []string
+	if err := conn.QueryRow(ctx, `SELECT hook_id, generation, match_all, selectors FROM vela.request_tool_call_pins WHERE request_id=$1`, request.ID).
+		Scan(&pinHookID, &generation, &matchAll, &selectors); err != nil {
+		t.Fatalf("no pin for subscribed request: %v", err)
+	}
+	if pinHookID != hook.Hook.ID || generation != 1 || matchAll || !slices.Equal(selectors, []string{"mcp:memory/*", "write"}) {
+		t.Fatalf("pin = hook %s gen %d matchAll %t selectors %v", pinHookID, generation, matchAll, selectors)
+	}
+
+	// A later hook update bumps generation; the already-admitted pin keeps the
+	// old generation while a newly admitted request pins the new one (D13 A).
+	status, raw = policyJSONRequest(t, http.MethodPatch,
+		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+hook.Hook.ID.String(),
+		adminToken, map[string]any{"toolFilter": []string{"write"}}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("patch hook status=%d raw=%s", status, raw)
+	}
+	if err := conn.QueryRow(ctx, `SELECT generation FROM vela.request_tool_call_pins WHERE request_id=$1`, request.ID).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	if generation != 1 {
+		t.Fatalf("existing pin generation changed to %d", generation)
+	}
+	request2, created, err := db.CreateRequest(ctx, "integration", agentID, "pin-sub-2", "default", "hello")
+	if err != nil || !created {
+		t.Fatalf("create second pinned request: created=%v err=%v", created, err)
+	}
+	if err := conn.QueryRow(ctx, `SELECT generation, selectors FROM vela.request_tool_call_pins WHERE request_id=$1`, request2.ID).
+		Scan(&generation, &selectors); err != nil {
+		t.Fatal(err)
+	}
+	if generation != 2 || !slices.Equal(selectors, []string{"write"}) {
+		t.Fatalf("second pin generation=%d selectors=%v", generation, selectors)
+	}
+
+	// The store exposes the pinned instruction to the dispatcher gate.
+	pin, err := db.GetRequestToolCallPin(ctx, request2.ID)
+	if err != nil || pin == nil || pin.HookID != hook.Hook.ID || pin.Generation != 2 ||
+		pin.MatchAll || !slices.Equal(pin.Selectors, []string{"write"}) {
+		t.Fatalf("GetRequestToolCallPin = %+v err=%v", pin, err)
+	}
+	if pin, err := db.GetRequestToolCallPin(ctx, request.ID); err != nil || pin == nil {
+		t.Fatalf("first request pin = %+v err=%v", pin, err)
+	}
+}
+
 func TestToolRecoveryRejectsApproveArgumentsBeforeDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

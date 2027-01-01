@@ -277,6 +277,9 @@ func (s *Store) AdmitRequest(ctx context.Context, tenantID string, agentID uuid.
 		if err := pinRequestConfigTx(ctx, tx, id); err != nil {
 			return domain.Request{}, false, err
 		}
+		if err := pinRequestToolCallTx(ctx, tx, q, id, tenantID, agentID); err != nil {
+			return domain.Request{}, false, err
+		}
 		if err := insertRequestRunBudget(ctx, tx, id, revisionID, budget, override); err != nil {
 			return domain.Request{}, false, err
 		}
@@ -410,6 +413,9 @@ func (s *Store) AdmitRequestWithBinding(ctx context.Context, tenantID string, ag
 	created := rows == 1
 	if created {
 		if err := pinRequestConfigTx(ctx, tx, id); err != nil {
+			return domain.Request{}, false, err
+		}
+		if err := pinRequestToolCallTx(ctx, tx, q, id, tenantID, agentID); err != nil {
 			return domain.Request{}, false, err
 		}
 		if err := insertRequestRunBudget(ctx, tx, id, revisionID, budget, override); err != nil {
