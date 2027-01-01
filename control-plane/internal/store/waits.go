@@ -369,6 +369,16 @@ func (s *Store) observeRequestOnce(ctx context.Context, observation domain.Reque
 	if err != nil {
 		return domain.ObservationResult{}, fmt.Errorf("void missing submission waits: %w", err)
 	}
+	if voided > 0 {
+		if _, err := tx.Exec(ctx, `
+UPDATE vela.request_waits p SET state = 'void', resolution_source = 'runtime',
+    updated_at = clock_timestamp(), cleared_at = clock_timestamp()
+FROM vela.tool_call_evaluations e JOIN vela.request_waits w ON w.id = e.wait_id
+WHERE w.request_uuid = $1 AND w.state = 'void' AND p.id = e.policy_wait_id AND p.state = 'open'`,
+			observation.RequestID); err != nil {
+			return domain.ObservationResult{}, fmt.Errorf("void missing tool.call policy waits: %w", err)
+		}
+	}
 	cleared, err := q.ClearMissingSubmissionWaits(ctx, db.ClearMissingSubmissionWaitsParams{
 		RequestUUID: observation.RequestID, PendingIDs: pendingIDs, IssuedAt: issuedAt,
 	})

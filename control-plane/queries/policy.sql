@@ -72,7 +72,7 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref,
        last_rejection, last_rejection_status,
        created_at, updated_at, resolved_at, accepted_at, cleared_at
 FROM vela.request_waits
-WHERE subject_type = 'policy_decision' AND subject_ref = $1
+WHERE subject_type = 'policy_decision' AND kind = 'policy' AND subject_ref = $1
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
 

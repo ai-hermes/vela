@@ -5,13 +5,86 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/audit"
 	"github.com/ai-hermes/vela/control-plane/internal/domain"
 	"github.com/ai-hermes/vela/control-plane/internal/metrics"
 	"github.com/ai-hermes/vela/control-plane/internal/policy"
+	"github.com/ai-hermes/vela/control-plane/internal/store"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/errgroup"
 )
+
+type ToolCallEvaluator struct {
+	Store  *store.Store
+	Keys   *policy.KeyRing
+	Client *http.Client
+}
+
+func (e ToolCallEvaluator) run(ctx context.Context, interval time.Duration, logger *slog.Logger) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := e.Once(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("evaluate tool.call waits", "error", err)
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (e ToolCallEvaluator) Once(ctx context.Context) error {
+	candidates, err := e.Store.ListToolCallCandidates(ctx, 8)
+	if err != nil {
+		return err
+	}
+	var evaluations errgroup.Group
+	for _, candidate := range candidates {
+		evaluations.Go(func() error { return e.evaluate(ctx, candidate) })
+	}
+	return evaluations.Wait()
+}
+
+func (e ToolCallEvaluator) evaluate(ctx context.Context, candidate domain.ToolCallCandidate) error {
+	evaluation, arguments, gen, err := e.Store.ClaimToolCall(ctx, candidate)
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, policy.ErrToolCallDecisionConflict) || (err == nil && gen == 0) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	receipts := store.ToolCallEvaluations{Store: e.Store, Keys: e.Keys, ClaimGen: gen}
+	_, err = policy.EvaluateToolCall(ctx, receipts, e.Client, evaluation, arguments, nil)
+	if err == nil || errors.Is(err, policy.ErrToolCallDecisionConflict) || ctx.Err() != nil {
+		return nil
+	}
+	var failure *policy.EvalError
+	if !errors.As(err, &failure) {
+		return err
+	}
+	reason := "policy_unavailable"
+	if failure.Kind == "timeout" {
+		reason = "policy_timeout"
+	}
+	err = receipts.TransactToolCall(ctx, evaluation.TenantID, evaluation.Key,
+		func(_ *policy.ToolCallHook, _ []byte, saved *policy.ToolCallDecision) (*policy.ToolCallDecision, error) {
+			if saved != nil {
+				return nil, nil
+			}
+			return &policy.ToolCallDecision{Decision: "deny", Reason: reason}, nil
+		})
+	if errors.Is(err, policy.ErrToolCallDecisionConflict) {
+		return nil // The deadline scanner or a callback won.
+	}
+	return err
+}
 
 // PolicyDecisionStore is the control-plane persistence used to continue a
 // policy-allowed input action or record a policy-denied rejection.

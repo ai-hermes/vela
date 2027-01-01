@@ -52,6 +52,7 @@ type Reconciler struct {
 	Resolver  actor.RequestResolver
 	Lifecycle Lifecycle
 	Config    *ConfigReconciler
+	ToolCalls *ToolCallEvaluator
 	Interval  time.Duration
 	Logger    *slog.Logger
 	// HarvestTimeout bounds all harvest steps for one request.
@@ -68,6 +69,15 @@ type Reconciler struct {
 }
 
 func (r *Reconciler) Run(ctx context.Context) error {
+	// A persisted approval wait remains evaluable while the Actor is asleep.
+	if r.ToolCalls != nil {
+		evaluated := make(chan struct{})
+		go func() {
+			defer close(evaluated)
+			r.ToolCalls.run(ctx, r.Interval, r.Logger)
+		}()
+		defer func() { <-evaluated }()
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {

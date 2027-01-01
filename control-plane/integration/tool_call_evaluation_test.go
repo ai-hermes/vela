@@ -55,7 +55,7 @@ func TestToolCallEvaluationReceipt(t *testing.T) {
 				if got != nil || err != nil {
 					t.Fatalf("pending: %+v %v", got, err)
 				}
-				if _, err := db.LookupToolCallCallback(ctx, evaluation.Key.WaitID); err != nil {
+				if _, _, err := db.LookupToolCallCallback(ctx, evaluation.Key.WaitID); err != nil {
 					t.Fatalf("callback lookup: %v", err)
 				}
 				var subject, state string

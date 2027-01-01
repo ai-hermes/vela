@@ -159,13 +159,16 @@ func (s *Store) ResolveTenantInput(ctx context.Context, params domain.TenantInpu
 		}
 		return domain.TenantInputResult{}, fmt.Errorf("load target wait: %w", err)
 	}
+	if waitRow.Kind == "approval" {
+		return domain.TenantInputResult{}, domain.ErrWaitTargetNotFound
+	}
 	if waitRow.State != "open" {
 		return domain.TenantInputResult{}, domain.ErrInputAlreadyResolved
 	}
 	if request.Status != "admitted" {
 		return domain.TenantInputResult{}, domain.ErrInputAlreadyResolved
 	}
-	if err := domain.ValidateWaitInput(waitRow.Kind, params.Kind, params.Payload); err != nil {
+	if err := validateTenantWaitInput(ctx, tx, waitRow, params.Kind, params.Payload); err != nil {
 		return domain.TenantInputResult{}, err
 	}
 	receiptID := params.ReceiptID
@@ -530,7 +533,7 @@ func (s *Store) DeferMessageInput(ctx context.Context, id uuid.UUID, claimGen in
 
 // LookupSubmissionWaitForPolicy reads the target submission_input wait for
 // policy input validation before calling a hook. It does not lock or mutate.
-func (s *Store) LookupSubmissionWaitForPolicy(ctx context.Context, tenantID string, requestUUID uuid.UUID, pendingID string) (domain.RequestWait, error) {
+func (s *Store) LookupSubmissionWaitForPolicy(ctx context.Context, tenantID string, requestUUID uuid.UUID, pendingID, kind string, payload json.RawMessage) (domain.RequestWait, error) {
 	row, err := s.queries.LookupSubmissionWaitByPending(ctx, db.GetSubmissionWaitByPendingParams{
 		TenantID: tenantID, RequestUUID: requestUUID,
 		PendingID: pgtype.Text{String: pendingID, Valid: true},
@@ -538,7 +541,38 @@ func (s *Store) LookupSubmissionWaitForPolicy(ctx context.Context, tenantID stri
 	if err != nil {
 		return domain.RequestWait{}, err
 	}
+	if row.Kind == "approval" {
+		return domain.RequestWait{}, domain.ErrWaitTargetNotFound
+	}
+	if row.State == "open" {
+		if err := validateTenantWaitInput(ctx, s.pool, row, kind, payload); err != nil {
+			return domain.RequestWait{}, err
+		}
+	}
 	return waitFromDB(row), nil
+}
+
+func validateTenantWaitInput(ctx context.Context, dbtx db.DBTX, wait db.VelaRequestWait, kind string, payload json.RawMessage) error {
+	if err := domain.ValidateWaitInput(wait.Kind, kind, payload); err != nil {
+		return err
+	}
+	if wait.Kind != "tool_approval" || kind != "approve" || !domain.InputPayloadOverridesArguments(payload) || !wait.CallID.Valid {
+		return nil
+	}
+	var evaluated bool
+	err := dbtx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM vela.request_waits w JOIN vela.tool_call_evaluations e ON e.wait_id = w.id
+    WHERE w.request_uuid = $1 AND w.submission_id = $2 AND w.call_id = $3 AND w.name = $4
+      AND w.kind = 'approval' AND e.decision = 'allow'
+)`, wait.RequestUUID, wait.SubmissionID, wait.CallID, wait.Name).Scan(&evaluated)
+	if err != nil {
+		return fmt.Errorf("check prior tool.call decision: %w", err)
+	}
+	if evaluated {
+		return domain.ErrToolCallApprovalOverride
+	}
+	return nil
 }
 
 // GetRequestWaitView returns the tenant-visible waiting flag and the open

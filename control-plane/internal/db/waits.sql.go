@@ -745,7 +745,7 @@ const requestHasOpenWait = `-- name: RequestHasOpenWait :one
 SELECT EXISTS (
     SELECT 1 FROM vela.request_waits
     WHERE tenant_id = $1 AND request_uuid = $2
-      AND subject_type = 'submission_input' AND state = 'open'
+      AND subject_type = 'submission_input' AND state = 'open' AND kind <> 'approval'
 )::boolean
 `
 
@@ -770,7 +770,7 @@ SELECT id, tenant_id, agent_id, subject_type, request_uuid, subject_ref, submiss
        created_at, updated_at, resolved_at, accepted_at, cleared_at
 FROM vela.request_waits
 WHERE tenant_id = $1 AND request_uuid = $2
-  AND subject_type = 'submission_input' AND state = 'open'
+  AND subject_type = 'submission_input' AND state = 'open' AND kind <> 'approval'
 ORDER BY created_at, id
 `
 
@@ -803,7 +803,7 @@ const listRequestWaiting = `-- name: ListRequestWaiting :many
 SELECT DISTINCT request_uuid
 FROM vela.request_waits
 WHERE tenant_id = $1 AND request_uuid = ANY($2::uuid[])
-  AND subject_type = 'submission_input' AND state = 'open'
+  AND subject_type = 'submission_input' AND state = 'open' AND kind <> 'approval'
 `
 
 type ListRequestWaitingParams struct {

@@ -201,7 +201,7 @@ func (q *Queries) InsertPolicyWait(ctx context.Context, arg InsertPolicyWaitPara
 const lookupPolicyDecisionForCallback = `-- name: LookupPolicyDecisionForCallback :one
 SELECT ` + waitColumns + `
 FROM vela.request_waits
-WHERE subject_type = 'policy_decision' AND subject_ref = $1
+WHERE subject_type = 'policy_decision' AND kind = 'policy' AND subject_ref = $1
 ORDER BY created_at DESC, id DESC
 LIMIT 1
 `
