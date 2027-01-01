@@ -10,8 +10,15 @@ import (
 	"github.com/ai-hermes/vela/control-plane/internal/skills"
 )
 
-// PublishComposite publishes a digest-pinned image for a set of ready revision layers.
-func (p *Publisher) PublishComposite(ctx context.Context, tenant string, desired []string) (string, error) {
+// MountedPricingLayer describes an uncompressed OCI layer already in the tenant repository.
+type MountedPricingLayer struct {
+	Digest        string
+	SizeBytes     int64
+	UnpackedBytes int64
+}
+
+// PublishComposite publishes a digest-pinned image for ready revisions and retained pricing layers.
+func (p *Publisher) PublishComposite(ctx context.Context, tenant string, desired []string, pricing []MountedPricingLayer) (string, error) {
 	if tenant == "" || len(desired) == 0 {
 		return "", fmt.Errorf("%w: composite requires a tenant and at least one revision", domain.ErrInvalidConfig)
 	}
@@ -21,8 +28,8 @@ func (p *Publisher) PublishComposite(ctx context.Context, tenant string, desired
 	}
 	repository := p.Pusher.bundleRepository(skills.TenantPathComponent(tenant))
 	name := p.Pusher.origin.Host + "/" + repository
-	descriptors := make([]imageDescriptor, 0, len(layers))
-	diffIDs := make([]string, 0, len(layers))
+	descriptors := make([]imageDescriptor, 0, len(layers)+len(pricing))
+	diffIDs := make([]string, 0, cap(descriptors))
 	sizes := make([]int64, 0, len(layers))
 	for _, layer := range layers {
 		if _, err := domain.ParseSkillImage(name + "@" + layer.Digest); err != nil || layer.Repository != name {
@@ -32,7 +39,16 @@ func (p *Publisher) PublishComposite(ctx context.Context, tenant string, desired
 		diffIDs = append(diffIDs, layer.Digest) // Uncompressed layer digest equals its diffID.
 		sizes = append(sizes, layer.UnpackedBytes)
 	}
-	if err := configbundle.CheckCompositeCapacity(sizes, nil); err != nil {
+	pricingSizes := make([]int64, 0, len(pricing))
+	for _, layer := range pricing {
+		if _, err := domain.ParseSkillImage(name + "@" + layer.Digest); err != nil || layer.UnpackedBytes <= 0 || layer.SizeBytes < layer.UnpackedBytes {
+			return "", &PushError{Kind: PushPermanent, step: "mounted pricing layer validation"}
+		}
+		descriptors = append(descriptors, imageDescriptor{MediaType: layerType, Digest: layer.Digest, Size: layer.SizeBytes})
+		diffIDs = append(diffIDs, layer.Digest)
+		pricingSizes = append(pricingSizes, layer.UnpackedBytes)
+	}
+	if err := configbundle.CheckCompositeCapacity(sizes, pricingSizes); err != nil {
 		return "", err
 	}
 	base := p.Pusher.origin.String() + "/v2/" + repository

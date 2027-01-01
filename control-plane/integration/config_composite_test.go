@@ -64,7 +64,7 @@ func TestPublishConfigComposite(t *testing.T) {
 	repoPath := "/v2" + tenantPath
 
 	before := output.counts()
-	ref, err := publisher.PublishComposite(ctx, tenant, []string{second, first, second})
+	ref, err := publisher.PublishComposite(ctx, tenant, []string{second, first, second}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,13 +108,13 @@ func TestPublishConfigComposite(t *testing.T) {
 	if after.blobWrites != before.blobWrites+1 || after.manifests != before.manifests+1 {
 		t.Fatalf("expected only an image config and manifest write, registry counts before=%+v after=%+v", before, after)
 	}
-	repeat, err := publisher.PublishComposite(ctx, tenant, []string{first, second})
+	repeat, err := publisher.PublishComposite(ctx, tenant, []string{first, second}, nil)
 	if err != nil || repeat != ref || output.counts().blobWrites != after.blobWrites {
 		t.Fatalf("repeat must reuse all blobs and preserve the reference, got %q, %v", repeat, err)
 	}
 
 	before = output.counts()
-	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, otherOnly}); !errors.Is(err, store.ErrConfigBundleNotReady) {
+	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, otherOnly}, nil); !errors.Is(err, store.ErrConfigBundleNotReady) {
 		t.Fatalf("expected tenant-scoped lookup to reject the other tenant's layer, got %v", err)
 	}
 	update := func(query string, values ...any) {
@@ -124,23 +124,66 @@ func TestPublishConfigComposite(t *testing.T) {
 		}
 	}
 	update(`UPDATE vela.config_bundles SET unpacked_bytes = $1 WHERE tenant_id = $2 AND config_digest = $3`, 66<<20, tenant, second)
-	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}); !errors.Is(err, configbundle.ErrCompositeCapacity) {
+	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}, nil); !errors.Is(err, configbundle.ErrCompositeCapacity) {
 		t.Fatalf("expected Q9 capacity failure, got %v", err)
 	}
 	update(`UPDATE vela.config_bundles SET registry_repository = $1, unpacked_bytes = $2 WHERE tenant_id = $3 AND config_digest = $4`,
 		repository+"-different", layer2.UnpackedBytes, tenant, second)
 	var pushErr *registry.PushError
-	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}); !errors.As(err, &pushErr) || pushErr.Kind != registry.PushPermanent {
+	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}, nil); !errors.As(err, &pushErr) || pushErr.Kind != registry.PushPermanent {
 		t.Fatalf("expected foreign repository rejection, got %v", err)
 	}
 	if output.counts() != before {
 		t.Fatal("invalid composite contacted the registry")
 	}
 	update(`UPDATE vela.config_bundles SET registry_repository = $1 WHERE tenant_id = $2 AND config_digest = $3`, repository, tenant, second)
+
+	// Use an actual pricing tar and size metadata to test retention and Q9.
+	table, err := db.CurrentPricing(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pricing, err := configbundle.BuildPricingLayer(configbundle.PricingRef{Version: table.Version, Digest: table.Digest}, table.Canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted := []registry.MountedPricingLayer{{Digest: pricing.DiffID, SizeBytes: int64(len(pricing.Layer)), UnpackedBytes: pricing.UnpackedBytes}}
+	output.mu.Lock()
+	output.objects[repoPath+"/blobs/"+pricing.DiffID] = pricing.Layer
+	output.mu.Unlock()
+	withPricing, err := publisher.PublishComposite(ctx, tenant, []string{first, second}, mounted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pricingManifest := strings.TrimPrefix(withPricing, repository+"@")
+	if err := json.Unmarshal(output.object(repoPath+"/manifests/"+pricingManifest), &descriptor); err != nil {
+		t.Fatal(err)
+	}
+	if len(descriptor.Layers) != 3 || descriptor.Layers[2].Digest != pricing.DiffID {
+		t.Fatalf("expected the composite to retain the mounted pricing layer, got %+v", descriptor.Layers)
+	}
+
+	eight := []string{first, second}
+	for i := range 6 {
+		extra, _ := publish(tenant, fmt.Sprintf("extra %d", i))
+		eight = append(eight, extra)
+	}
+	update(`UPDATE vela.config_bundles SET unpacked_bytes = (64 << 20) WHERE tenant_id = $1`, tenant)
+	if _, err := publisher.PublishComposite(ctx, tenant, eight, nil); err != nil {
+		t.Fatalf("revision layers alone should fit at exactly 512 MiB: %v", err)
+	}
+	before = output.counts()
+	if _, err := publisher.PublishComposite(ctx, tenant, eight, mounted); !errors.Is(err, configbundle.ErrCompositeCapacity) {
+		t.Fatalf("expected mounted pricing to put the composite over 512 MiB, got %v", err)
+	}
+	if output.counts() != before {
+		t.Fatal("over-capacity composite contacted the registry")
+	}
+
 	output.mu.Lock()
 	delete(output.objects, repoPath+"/blobs/"+layer2.DiffID)
 	output.mu.Unlock()
-	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}); !errors.As(err, &pushErr) ||
+	if _, err := publisher.PublishComposite(ctx, tenant, []string{first, second}, nil); !errors.As(err, &pushErr) ||
 		pushErr.Kind != registry.PushRetryable || pushErr.Status != http.StatusNotFound {
 		t.Fatalf("expected missing registry layer to be retryable, got %v", err)
 	}
