@@ -266,6 +266,23 @@ Create `control-plane-secrets` and `pg-tls` out of band:
   - `database-url`: API, relay, dispatcher, and reconciler connection as the runtime login
   - `actor-token`: credential for the runtime Actor template
   - `admin-token`: independent random token, at least 32 characters
+  - `policy-secret-key`: independent 32-byte key for Policy Hook / callback
+    secret encryption (`CONTROL_POLICY_SECRET_KEY`). Generate it, e.g.
+    `openssl rand -base64 32` (or 64 hex chars). **Back it up**: it is not
+    derivable from any other secret, and losing it makes existing hook/callback
+    secrets undecryptable. The API and reconciler Deployments load it through
+    `secretKeyRef` (see `control-plane.yaml`), so a rebuild from this file
+    carries the key over instead of silently dropping it. See
+    `docs/api-contract.md` (policy hooks) and `docs/policy-hooks.md` §1.1.
+  - `policy-secret-key-version`: current key version
+    (`CONTROL_POLICY_SECRET_KEY_VERSION`), a positive integer; the code default
+    is `1` when unset.
+  - `policy-secret-key-previous`: **optional** — previous 32-byte key used only
+    during rotation (`CONTROL_POLICY_SECRET_KEY_PREVIOUS`). To rotate, set the
+    old key here, put the new key in `policy-secret-key`, bump
+    `policy-secret-key-version`, and restart the API and reconciler; drop
+    `policy-secret-key-previous` once all stored secrets are re-encrypted with
+    the current key.
 - `pg-tls` (same namespace, `vela-control-plane`): server certificate and key for
   the `postgres` pod, plus the CA the control-plane clients trust:
   - `server.crt`: postgres server certificate (SAN
@@ -373,9 +390,11 @@ outbox access. With `CONTROL_AUDIT_EVENTS_ENABLED=true`, verify
     `runtime/deploy/substrate/actor-template.json` is named `runtime`);
   - `adapterTemplates`: map of harness adapter to ActorTemplate name selected
     by an Agent's `harnessAdapter` (template names are
-    environment-configurable). The repo manifest's `runtime-v13` /
-    `runtime-openai-v1` values are stale examples; update the live ConfigMap
-    to match the templates created on the cluster;
+    environment-configurable). The `runtime-v13` / `runtime-openai-v1` values
+    in the manifest's `profiles.json` are **placeholders**: replace them per
+    environment with the ActorTemplate names actually created on your cluster
+    before use (the lab's live ConfigMap uses its own installed names — never
+    copy a lab value into the repository manifest);
   - `egressRules`: the per-Actor EgressPolicy template, two `tlsPassthrough`
     rules — PostgreSQL 5432 exact SNI
     `pg-direct-tls.vela-runtime.svc.cluster.local` and LLM host 443 exact

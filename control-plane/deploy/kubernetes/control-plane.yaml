@@ -243,6 +243,10 @@ data:
   CONTROL_RATE_LIMIT_BURST: "100"
   CONTROL_AUTH_RATE_LIMIT_RPS: "5"
   CONTROL_AUTH_RATE_LIMIT_BURST: "10"
+  # Persistent tenant audit events (#189): the documented deployment default is
+  # off (docs/audit-events.md; docs/api-contract.md returns 503 "audit events are
+  # disabled" while off). Set to "true" only where audit collection is wanted.
+  CONTROL_AUDIT_EVENTS_ENABLED: "false"
   # 6 long-lived processes × (12 pool + 1 listener) ≈ 78 < PostgreSQL max_connections=100.
   CONTROL_DB_MAX_CONNS: "12"
 ---
@@ -324,6 +328,19 @@ spec:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: actor-token
+            # Policy Hook / callback secret encryption key and its current version
+            # (docs/api-contract.md, docs/policy-hooks.md §1.1). They are read
+            # from control-plane-secrets so a rebuild from this file keeps them.
+            - name: CONTROL_POLICY_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key
+            - name: CONTROL_POLICY_SECRET_KEY_VERSION
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key-version
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane
@@ -589,6 +606,19 @@ spec:
                 secretKeyRef:
                   name: control-plane-secrets
                   key: actor-token
+            # Policy Hook / callback secret encryption key and its current version
+            # (docs/api-contract.md, docs/policy-hooks.md §1.1). They are read
+            # from control-plane-secrets so a rebuild from this file keeps them.
+            - name: CONTROL_POLICY_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key
+            - name: CONTROL_POLICY_SECRET_KEY_VERSION
+              valueFrom:
+                secretKeyRef:
+                  name: control-plane-secrets
+                  key: policy-secret-key-version
           volumeMounts:
             - name: routing
               mountPath: /etc/control-plane
