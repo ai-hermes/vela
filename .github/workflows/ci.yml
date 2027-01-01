@@ -158,6 +158,7 @@ jobs:
         run: node --test --test-concurrency=1 tck/test/*.test.mjs
         env:
           TCK_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55439/vela
+          TCK_TOOL_CALL_POLICY_VERIFY: "1"
 
   python-sdk:
     name: Python SDK (compile, unittest, Python ${{ matrix.python-version }})
@@ -214,6 +215,8 @@ jobs:
 
       - name: Runtime protocol TCK (LangGraph)
         run: TCK_ADAPTERS=langgraph TCK_PYTHON=python3 node --test --test-concurrency=1 tck/test/*.test.mjs
+        env:
+          TCK_TOOL_CALL_POLICY_VERIFY: "1"
 
       - name: Build and smoke test the stock LangGraph Actor image
         run: |

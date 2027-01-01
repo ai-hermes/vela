@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { assertAnswerContains } from "../lib/checks.mjs";
 import { fetchTools, toolMessagesText, newAggregate, unique } from "../lib/flow.mjs";
 import { configuredTargets, startRuntime } from "../lib/runtime-process.mjs";
@@ -250,6 +251,7 @@ async function scenarios(t, runtime, root, features) {
     assert.notEqual(waiting.id, hook.id);
     assert.equal(await effect(runtime, file, input.aggregateId), "a");
     runtime.child?.kill("SIGKILL");
+    if (runtime.adapter === "pi-durable") await delay(1500);
     const client = runtime.child ? (await runtime.restart()).client : await restart(runtime, features);
 
     assert.deepEqual(await pending(client, id, "approval", second), waiting);
@@ -279,7 +281,7 @@ for (const adapter of configuredTargets()) {
   test(`TCK tool.call policy — ${adapter}`, { timeout: 180000 }, async (t) => {
     const root = process.env.TCK_TARGET_URL?.trim() ? undefined
       : await mkdtemp(join(tmpdir(), "vela-tck-policy-revisions-"));
-    const testMode = root !== undefined && ["openai-agents", "langgraph"].includes(adapter) &&
+    const testMode = root !== undefined && ["pi-durable", "openai-agents", "langgraph"].includes(adapter) &&
       process.env.TCK_TOOL_CALL_POLICY_VERIFY === "1";
     let runtime;
     t.after(async () => {
@@ -297,6 +299,7 @@ for (const adapter of configuredTargets()) {
         VELA_LANGGRAPH_CONFIG_REVISION: "verify",
         VELA_DURABLE_PENDING: "1",
         VELA_TEST_TOOL_CALL_POLICY: testMode ? "1" : undefined,
+        VELA_LEASE_MS: testMode && adapter === "pi-durable" ? "1000" : undefined,
       },
     });
     const features = await capabilities(runtime);
