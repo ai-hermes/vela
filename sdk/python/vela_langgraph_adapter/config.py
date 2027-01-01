@@ -63,6 +63,7 @@ class LangGraphConfig:
     run_budget_pricing_dir: Path | None = None
     config_revision_mode: str = "echo"
     config_dir: Path = _DEFAULT_CONFIG_DIR
+    test_tool_call_policy: bool = False
 
     def __post_init__(self) -> None:
         if self.config_revision_mode not in ("echo", "verify"):
@@ -141,4 +142,5 @@ class LangGraphConfig:
             run_budget_pricing_dir=config_dir if source.get("VELA_RUN_BUDGET_PRICING") == "1" else None,
             config_revision_mode=source.get("VELA_LANGGRAPH_CONFIG_REVISION", "echo"),
             config_dir=config_dir,
+            test_tool_call_policy=source.get("VELA_TEST_TOOL_CALL_POLICY") == "1",
         )

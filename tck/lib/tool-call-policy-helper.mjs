@@ -25,9 +25,10 @@ export function appendCall(file, value) {
   return { id: `call_${randomUUID()}`, name: TOOL, arguments: { command: `printf '${value}' >> ${file}` } };
 }
 
-export async function effect(runtime, file) {
+export async function effect(runtime, file, aggregateId) {
   try {
-    return await readFile(join(runtime.workspaceRoot, file), "utf8");
+    const path = runtime.adapter === "openai-agents" ? [aggregateId, file] : [file];
+    return await readFile(join(runtime.workspaceRoot, ...path), "utf8");
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     return null;

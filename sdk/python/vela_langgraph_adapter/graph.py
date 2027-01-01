@@ -20,6 +20,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
 from vela_runtime_sdk.protocol import json_dumps_compact, stable_stringify
+from vela_runtime_sdk.tool_call_policy import ToolCallPolicy
 
 from .config import LangGraphConfig
 from .tool_context import ToolContext, bind_tool_context
@@ -215,16 +216,25 @@ def _protocol_pending(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 def saved_tool_plan(
     config: LangGraphConfig, state: AgentState, registry: Mapping[str, str], policy: ToolPolicy | None,
+    hook_policy: ToolCallPolicy | None = None,
 ) -> list[dict[str, Any]]:
     messages = state.get("messages") or []
     message = messages[-1] if messages else None
     if not isinstance(message, AIMessage) or not message.id or not message.tool_calls:
         raise ValueError("Tool node is missing its saved AI message")
-    return [
-        {**_classify_tool_call(config, call, message.id, position, registry, policy),
-         "legacy": not message.id.startswith(_MESSAGE_ID_PREFIX)}
-        for position, call in enumerate(message.tool_calls)
-    ]
+    plan = []
+    for position, call in enumerate(message.tool_calls):
+        item = _classify_tool_call(config, call, message.id, position, registry, policy)
+        item["legacy"] = not message.id.startswith(_MESSAGE_ID_PREFIX)
+        canonical = registry.get(item["name"])
+        if (hook_policy is not None and canonical is not None and item["action"] in ("direct", "pending")
+                and hook_policy.matches(item["name"], canonical)):
+            if pending_size_error("approval", item["arguments"]) is not None:
+                item.update(action="reject", rejection=("arguments_too_large", "Tool arguments exceed 8 KiB."))
+            else:
+                item.update(action="pending", afterHook=item.get("pending_kind"), pending_kind="approval")
+        plan.append(item)
+    return plan
 
 
 def _plan_recovery(
@@ -287,6 +297,7 @@ def build_agent_graph(
     tool_identity: tuple[str | None, str | None],
     system_texts: list[str],
     policy: ToolPolicy | None = None,
+    hook_policy: ToolCallPolicy | None = None,
 ):
     system_messages = [SystemMessage(content=text) for text in system_texts]
     llm = ChatOpenAI(
@@ -335,6 +346,7 @@ def build_agent_graph(
                 "summary": item.get("summary"),
                 "fingerprint": item["fingerprint"],
                 "legacy": item["legacy"],
+                "afterHook": item.get("afterHook") if item["pending_kind"] == "approval" else None,
                 "recoveryId": (
                     f'tr_{item["execution"]["callIdentity"]}'
                     if item["pending_kind"] == "tool_recovery" else None
@@ -356,7 +368,7 @@ def build_agent_graph(
 
     def tools_node(state: AgentState) -> dict[str, Any]:
         adapter._ensure_running(run)
-        plan = saved_tool_plan(config, state, registry, policy)
+        plan = saved_tool_plan(config, state, registry, policy, hook_policy)
         executions = adapter._tool_executions(run.submission_id)
         for item in plan:
             execution = executions.get(item["fingerprint"])
@@ -368,6 +380,27 @@ def build_agent_graph(
             if execution is not None:
                 _plan_recovery(config, item, execution)
         wait_for_decisions(plan)
+
+        after_hook = []
+        for item in plan:
+            if item["action"] != "pending" or item["pending_kind"] != "approval":
+                continue
+            decision = adapter._decision_for_call(run.submission_id, item["fingerprint"], "approval")
+            assert decision is not None
+            next_kind = item["afterHook"]
+            if decision["kind"] != "approve":
+                execution = adapter._start_tool(
+                    run, item["callId"], item["name"], {}, adapter._now_ms(),
+                    item["fingerprint"], tool_identity, rejection=_TOOL_DENIED,
+                )
+                _plan_recovery(config, item, execution)
+            elif next_kind is not None:
+                item["pending_kind"] = next_kind
+                after_hook.append(item)
+            else:
+                item["action"] = "direct"
+        if after_hook:
+            wait_for_decisions(after_hook)
 
         # An approved protocol tool may now register its own separate intent.
         protocol_intents = []

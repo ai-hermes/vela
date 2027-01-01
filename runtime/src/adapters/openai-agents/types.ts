@@ -35,6 +35,7 @@ import type {
   ToolCallStatus,
 } from "../../protocol.js";
 import type { PricingRef, PricingTable } from "../../run-budget-pricing.js";
+import type { ToolCallPolicy } from "../../tool-call-policy.js";
 import type { PersistenceError, StorageBackend } from "./storage.js";
 import type { ToolIdentity, ToolPolicySnapshot } from "./tool-policy.js";
 
@@ -175,6 +176,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
   configBytesBase64?: string;
   configApplicationVersion?: number;
   toolPolicy?: ToolPolicySnapshot;
+  toolCallPolicy?: ToolCallPolicy;
   pricingSnapshot?: PricingRef & { bytesBase64: string };
   model: string;
   api: OpenAIAdapterApi;
@@ -185,7 +187,7 @@ export interface SubmissionRecord extends Partial<SubmissionIdentity> {
 /** What `GET /submissions/:id` returns. `answer` is text (the spike does not emit entry ids). */
 export type SubmissionStatus = Omit<
   SubmissionRecord,
-  keyof SubmissionIdentity | "configBytesBase64" | "configApplicationVersion" | "pricingSnapshot" | "toolPolicy"
+  keyof SubmissionIdentity | "configBytesBase64" | "configApplicationVersion" | "pricingSnapshot" | "toolPolicy" | "toolCallPolicy"
 > & {
   pendingInputs?: PendingInput[];
   artifacts?: import("../../protocol.js").ArtifactRef[];
