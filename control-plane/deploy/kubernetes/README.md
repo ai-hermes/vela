@@ -277,8 +277,13 @@ Create `control-plane-secrets` and `pg-tls` out of band:
     `secret encryption unavailable` and existing hooks fail closed. See
     `docs/api-contract.md` (policy hooks) and `docs/policy-hooks.md` §1.1.
   - `policy-secret-key-version`: current key version
-    (`CONTROL_POLICY_SECRET_KEY_VERSION`), a positive integer; the code default
-    is `1` when unset.
+    (`CONTROL_POLICY_SECRET_KEY_VERSION`), a positive integer. It **requires**
+    `policy-secret-key` (`CONTROL_POLICY_SECRET_KEY`) to be configured as well;
+    setting it without the key makes the API and reconciler fail at startup
+    with `CONTROL_POLICY_SECRET_KEY_VERSION requires
+    CONTROL_POLICY_SECRET_KEY`. When unset, the default is `1` if only
+    `policy-secret-key` is set, or `2` if `policy-secret-key-previous` is also
+    set.
   - `policy-secret-key-previous`: **optional** — previous 32-byte key used only
     during rotation (`CONTROL_POLICY_SECRET_KEY_PREVIOUS`). To rotate, set the
     old key here and the new key in `policy-secret-key`, then bump
