@@ -18,7 +18,8 @@ import (
 func policyHookFromDB(row db.VelaPolicyHook) domain.PolicyHook {
 	hook := domain.PolicyHook{
 		ID: row.ID, TenantID: row.TenantID, URL: row.URL, Enabled: row.Enabled,
-		Events: append([]string(nil), row.Events...), TimeoutMS: int(row.TimeoutMs),
+		Events: append([]string(nil), row.Events...), ToolFilter: row.ToolFilter,
+		Generation: row.Generation, TimeoutMS: int(row.TimeoutMs),
 		HasSecret:        len(row.SecretCiphertext) > 0,
 		SecretCiphertext: append([]byte(nil), row.SecretCiphertext...),
 		SecretKeyVersion: int(row.SecretKeyVersion),
@@ -39,7 +40,7 @@ func policyHookFromDB(row db.VelaPolicyHook) domain.PolicyHook {
 func (s *Store) CreatePolicyHook(ctx context.Context, hook domain.PolicyHook) (domain.PolicyHook, error) {
 	params := db.InsertPolicyHookParams{
 		ID: hook.ID, TenantID: hook.TenantID, URL: hook.URL, Enabled: hook.Enabled,
-		Events: hook.Events, TimeoutMs: int32(hook.TimeoutMS),
+		Events: hook.Events, ToolFilter: hook.ToolFilter, TimeoutMs: int32(hook.TimeoutMS),
 		SecretCiphertext: hook.SecretCiphertext, SecretKeyVersion: int32(hook.SecretKeyVersion),
 	}
 	if hook.AgentID != nil {
@@ -75,7 +76,7 @@ func (s *Store) GetPolicyHook(ctx context.Context, tenantID string, id uuid.UUID
 func (s *Store) UpdatePolicyHook(ctx context.Context, hook domain.PolicyHook) (domain.PolicyHook, error) {
 	params := db.UpdatePolicyHookParams{
 		TenantID: hook.TenantID, ID: hook.ID, URL: hook.URL, Enabled: hook.Enabled,
-		Events: hook.Events, TimeoutMs: int32(hook.TimeoutMS),
+		Events: hook.Events, ToolFilter: hook.ToolFilter, TimeoutMs: int32(hook.TimeoutMS),
 		SecretCiphertext: hook.SecretCiphertext, SecretKeyVersion: int32(hook.SecretKeyVersion),
 	}
 	if hook.AgentID != nil {

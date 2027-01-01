@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -496,6 +497,201 @@ func TestPolicyHookAdminCRUDValidationSecretRedactionRotationAndEgress(t *testin
 	}
 	if _, err := db.ResolvePolicyHook(ctx, "other", agentID, "request.input"); err == nil {
 		t.Fatal("other tenant resolved a policy hook")
+	}
+}
+
+func TestPolicyHookToolCallSubscriptionAndToolFilter(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t)
+	stub := newPolicyHookStub(t)
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	ring := testPolicyKeyRing(t, 1, 0, 1)
+	server := newPolicyInputTestServer(t, db, &inputTestRuntime{}, logger, stub.server.Client(), ring, nil)
+
+	const secret = "TOOL_CALL_SECRET"
+	var created struct {
+		Hook struct {
+			ID         uuid.UUID `json:"id"`
+			Events     []string  `json:"events"`
+			Enabled    bool      `json:"enabled"`
+			ToolFilter []string  `json:"toolFilter"`
+		} `json:"hook"`
+	}
+	var patched struct {
+		Hook struct {
+			ToolFilter []string `json:"toolFilter"`
+		} `json:"hook"`
+	}
+
+	// Create a hook subscribing to tool.call with a selector filter (D12 A).
+	status, raw := createPolicyHookHTTP(t, server.URL, map[string]any{
+		"url": stub.server.URL, "events": []string{"tool.call", "request.input"},
+		"toolFilter": []string{"write", "mcp:memory/*"}, "secret": secret, "enabled": false,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create tool.call hook status=%d raw=%s", status, raw)
+	}
+	decodeBody(t, raw, &created)
+	if created.Hook.Enabled || !slices.Contains(created.Hook.Events, "tool.call") ||
+		!slices.Equal(created.Hook.ToolFilter, []string{"write", "mcp:memory/*"}) {
+		t.Fatalf("created hook = %+v", created.Hook)
+	}
+	var generation int64
+	var storedFilter []string
+	if err := conn.QueryRow(ctx, `SELECT generation, tool_filter FROM vela.policy_hooks WHERE id=$1`, created.Hook.ID).
+		Scan(&generation, &storedFilter); err != nil {
+		t.Fatal(err)
+	}
+	if generation != 1 || !slices.Equal(storedFilter, []string{"write", "mcp:memory/*"}) {
+		t.Fatalf("stored generation=%d filter=%v", generation, storedFilter)
+	}
+
+	// An explicit empty filter is stored as an empty array and read back as []
+	// (reads distinguish null default from [] matches-nothing).
+	status, raw = policyJSONRequest(t, http.MethodPatch,
+		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+created.Hook.ID.String(),
+		adminToken, map[string]any{"toolFilter": []string{}}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("patch empty filter status=%d raw=%s", status, raw)
+	}
+	decodeBody(t, raw, &patched)
+	if patched.Hook.ToolFilter == nil || len(patched.Hook.ToolFilter) != 0 {
+		t.Fatalf("empty filter lost (nil=%v): %+v", patched.Hook.ToolFilter == nil, patched.Hook)
+	}
+	var cardinality int
+	if err := conn.QueryRow(ctx, `SELECT cardinality(tool_filter) FROM vela.policy_hooks WHERE id=$1`, created.Hook.ID).
+		Scan(&cardinality); err != nil {
+		t.Fatal(err)
+	}
+	if cardinality != 0 {
+		t.Fatalf("stored empty filter cardinality=%d", cardinality)
+	}
+
+	// Explicit null clears the filter back to the match-all default.
+	status, raw = policyJSONRequest(t, http.MethodPatch,
+		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+created.Hook.ID.String(),
+		adminToken, map[string]any{"toolFilter": nil}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("patch null filter status=%d raw=%s", status, raw)
+	}
+	decodeBody(t, raw, &patched)
+	if patched.Hook.ToolFilter != nil {
+		t.Fatalf("null filter not cleared: %+v", patched.Hook)
+	}
+	var isNull bool
+	if err := conn.QueryRow(ctx, `SELECT tool_filter IS NULL FROM vela.policy_hooks WHERE id=$1`, created.Hook.ID).
+		Scan(&isNull); err != nil {
+		t.Fatal(err)
+	}
+	if !isNull {
+		t.Fatal("null filter not stored as NULL")
+	}
+
+	// Dropping the tool.call subscription clears the stored filter (D12 A);
+	// generation bumps on every admin update (D13 A).
+	status, raw = policyJSONRequest(t, http.MethodPatch,
+		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+created.Hook.ID.String(),
+		adminToken, map[string]any{"events": []string{"request.input"}}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("patch drop tool.call status=%d raw=%s", status, raw)
+	}
+	decodeBody(t, raw, &patched)
+	if patched.Hook.ToolFilter != nil {
+		t.Fatalf("filter survived dropping tool.call: %+v", patched.Hook)
+	}
+	if err := conn.QueryRow(ctx, `SELECT generation FROM vela.policy_hooks WHERE id=$1`, created.Hook.ID).Scan(&generation); err != nil {
+		t.Fatal(err)
+	}
+	if generation != 4 {
+		t.Fatalf("generation=%d, want 4 after three updates", generation)
+	}
+
+	// Invalid filters are rejected on create; a filter requires tool.call.
+	tooMany := make([]string, 65)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("tool-%d", i)
+	}
+	for name, body := range map[string]map[string]any{
+		"duplicate":          {"url": stub.server.URL, "secret": "s", "events": []string{"tool.call"}, "enabled": false, "toolFilter": []string{"write", "write"}},
+		"blank":              {"url": stub.server.URL, "secret": "s", "events": []string{"tool.call"}, "enabled": false, "toolFilter": []string{""}},
+		"malformed_mcp":      {"url": stub.server.URL, "secret": "s", "events": []string{"tool.call"}, "enabled": false, "toolFilter": []string{"mcp:memory/read/extra"}},
+		"too_many":           {"url": stub.server.URL, "secret": "s", "events": []string{"tool.call"}, "enabled": false, "toolFilter": tooMany},
+		"filter_without_sub": {"url": stub.server.URL, "secret": "s", "events": []string{"request.input"}, "toolFilter": []string{"write"}},
+		"non_string_filter":  {"url": stub.server.URL, "secret": "s", "events": []string{"tool.call"}, "enabled": false, "toolFilter": []any{1}},
+	} {
+		if status, raw := createPolicyHookHTTP(t, server.URL, body); status != http.StatusBadRequest {
+			t.Fatalf("%s status=%d want=400 raw=%s", name, status, raw)
+		}
+	}
+	// PATCH cannot add a filter while dropping the tool.call subscription.
+	status, raw = policyJSONRequest(t, http.MethodPatch,
+		server.URL+"/admin/v1/tenants/integration/policy-hooks/"+created.Hook.ID.String(),
+		adminToken, map[string]any{"events": []string{"request.input"}, "toolFilter": []string{"write"}}, nil)
+	if status != http.StatusBadRequest || !strings.Contains(string(raw), "toolFilter requires the tool.call event") {
+		t.Fatalf("patch filter without subscription status=%d raw=%s", status, raw)
+	}
+}
+
+func TestPolicyHookToolCallStaging(t *testing.T) {
+	_, db, _ := setupNotifyTest(t)
+	stub := newPolicyHookStub(t)
+	server := newPolicyInputTestServer(
+		t, db, &inputTestRuntime{}, nil, stub.server.Client(), testPolicyKeyRing(t, 1, 0, 1), nil,
+	)
+	const stagingError = "tool.call hooks must be disabled until policy delivery is available"
+	for _, test := range []struct {
+		name    string
+		enabled any
+	}{
+		{name: "default enabled"},
+		{name: "explicitly enabled", enabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := map[string]any{
+				"url": stub.server.URL, "secret": "staging-test",
+				"events": []string{"tool.call", "request.input"}, "toolFilter": []string{},
+			}
+			if test.enabled != nil {
+				body["enabled"] = test.enabled
+			}
+			status, raw := createPolicyHookHTTP(t, server.URL, body)
+			if status != http.StatusBadRequest || !strings.Contains(string(raw), stagingError) {
+				t.Fatalf("create enabled tool.call hook: status=%d raw=%s", status, raw)
+			}
+		})
+	}
+
+	status, raw := createPolicyHookHTTP(t, server.URL, map[string]any{
+		"url": stub.server.URL, "secret": "staging-test",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create request.input hook: status=%d raw=%s", status, raw)
+	}
+	var created struct {
+		Hook struct {
+			ID      uuid.UUID `json:"id"`
+			Enabled bool      `json:"enabled"`
+		} `json:"hook"`
+	}
+	decodeBody(t, raw, &created)
+	if !created.Hook.Enabled {
+		t.Fatal("request.input hook is disabled by default")
+	}
+	hookURL := server.URL + "/admin/v1/tenants/integration/policy-hooks/" + created.Hook.ID.String()
+	for _, test := range []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{"add tool.call to enabled hook", map[string]any{"events": []string{"tool.call"}}, http.StatusBadRequest},
+		{"add tool.call and disable", map[string]any{"events": []string{"tool.call"}, "enabled": false}, http.StatusOK},
+		{"enable staged hook", map[string]any{"enabled": true}, http.StatusBadRequest},
+		{"keep staged hook disabled", map[string]any{"timeoutMs": 1000}, http.StatusOK},
+		{"remove tool.call and enable", map[string]any{"events": []string{"request.input"}, "enabled": true}, http.StatusOK},
+	} {
+		status, raw := policyJSONRequest(t, http.MethodPatch, hookURL, adminToken, test.body, nil)
+		if status != test.want || (test.want == http.StatusBadRequest && !strings.Contains(string(raw), stagingError)) {
+			t.Fatalf("%s: patch status=%d want=%d raw=%s", test.name, status, test.want, raw)
+		}
 	}
 }
 

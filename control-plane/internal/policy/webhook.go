@@ -306,7 +306,8 @@ func ValidateHookURL(raw string) bool {
 	return true
 }
 
-// ValidateEventList validates configured hook event names.
+// ValidateEventList validates configured hook event names. tool.call is
+// accepted since the D7/D12 admin increment; request.input stays the default.
 func ValidateEventList(events []string) ([]string, bool) {
 	if len(events) == 0 || len(events) > 8 {
 		return nil, false
@@ -314,7 +315,7 @@ func ValidateEventList(events []string) ([]string, bool) {
 	seen := make(map[string]struct{}, len(events))
 	result := make([]string, 0, len(events))
 	for _, event := range events {
-		if event != "request.input" {
+		if event != "request.input" && event != "tool.call" {
 			return nil, false
 		}
 		if _, duplicate := seen[event]; duplicate {

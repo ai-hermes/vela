@@ -10,13 +10,13 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const policyHookColumns = `id, tenant_id, agent_id, url, enabled, events, timeout_ms,
-       secret_ciphertext, secret_key_version, created_at, updated_at`
+const policyHookColumns = `id, tenant_id, agent_id, url, enabled, events, tool_filter, generation,
+       timeout_ms, secret_ciphertext, secret_key_version, created_at, updated_at`
 
 const insertPolicyHook = `-- name: InsertPolicyHook :one
 INSERT INTO vela.policy_hooks
-    (id, tenant_id, agent_id, url, enabled, events, timeout_ms, secret_ciphertext, secret_key_version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    (id, tenant_id, agent_id, url, enabled, events, tool_filter, timeout_ms, secret_ciphertext, secret_key_version)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING ` + policyHookColumns + `
 `
 
@@ -27,6 +27,7 @@ type InsertPolicyHookParams struct {
 	URL              string        `json:"url"`
 	Enabled          bool          `json:"enabled"`
 	Events           []string      `json:"events"`
+	ToolFilter       []string      `json:"tool_filter"`
 	TimeoutMs        int32         `json:"timeout_ms"`
 	SecretCiphertext []byte        `json:"secret_ciphertext"`
 	SecretKeyVersion int32         `json:"secret_key_version"`
@@ -35,8 +36,8 @@ type InsertPolicyHookParams struct {
 func scanPolicyHook(row interface{ Scan(...any) error }) (VelaPolicyHook, error) {
 	var i VelaPolicyHook
 	err := row.Scan(
-		&i.ID, &i.TenantID, &i.AgentID, &i.URL, &i.Enabled, &i.Events, &i.TimeoutMs,
-		&i.SecretCiphertext, &i.SecretKeyVersion, &i.CreatedAt, &i.UpdatedAt,
+		&i.ID, &i.TenantID, &i.AgentID, &i.URL, &i.Enabled, &i.Events, &i.ToolFilter, &i.Generation,
+		&i.TimeoutMs, &i.SecretCiphertext, &i.SecretKeyVersion, &i.CreatedAt, &i.UpdatedAt,
 	)
 	return i, err
 }
@@ -44,7 +45,7 @@ func scanPolicyHook(row interface{ Scan(...any) error }) (VelaPolicyHook, error)
 func (q *Queries) InsertPolicyHook(ctx context.Context, arg InsertPolicyHookParams) (VelaPolicyHook, error) {
 	row := q.db.QueryRow(ctx, insertPolicyHook,
 		arg.ID, arg.TenantID, arg.AgentID, arg.URL, arg.Enabled, arg.Events,
-		arg.TimeoutMs, arg.SecretCiphertext, arg.SecretKeyVersion,
+		arg.ToolFilter, arg.TimeoutMs, arg.SecretCiphertext, arg.SecretKeyVersion,
 	)
 	return scanPolicyHook(row)
 }
@@ -98,9 +99,11 @@ SET agent_id = $3,
     url = $4,
     enabled = $5,
     events = $6,
-    timeout_ms = $7,
-    secret_ciphertext = $8,
-    secret_key_version = $9,
+    tool_filter = $7,
+    generation = generation + 1,
+    timeout_ms = $8,
+    secret_ciphertext = $9,
+    secret_key_version = $10,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND id = $2
 RETURNING ` + policyHookColumns + `
@@ -113,6 +116,7 @@ type UpdatePolicyHookParams struct {
 	URL              string        `json:"url"`
 	Enabled          bool          `json:"enabled"`
 	Events           []string      `json:"events"`
+	ToolFilter       []string      `json:"tool_filter"`
 	TimeoutMs        int32         `json:"timeout_ms"`
 	SecretCiphertext []byte        `json:"secret_ciphertext"`
 	SecretKeyVersion int32         `json:"secret_key_version"`
@@ -121,7 +125,7 @@ type UpdatePolicyHookParams struct {
 func (q *Queries) UpdatePolicyHook(ctx context.Context, arg UpdatePolicyHookParams) (VelaPolicyHook, error) {
 	row := q.db.QueryRow(ctx, updatePolicyHook,
 		arg.TenantID, arg.ID, arg.AgentID, arg.URL, arg.Enabled, arg.Events,
-		arg.TimeoutMs, arg.SecretCiphertext, arg.SecretKeyVersion,
+		arg.ToolFilter, arg.TimeoutMs, arg.SecretCiphertext, arg.SecretKeyVersion,
 	)
 	return scanPolicyHook(row)
 }

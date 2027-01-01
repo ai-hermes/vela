@@ -1180,24 +1180,37 @@ URL, or signing secret.
 
 ### New: policy hooks (admin only)
 
-Per-agent and tenant-default policy hooks for `event:"request.input"` (full
+Per-agent and tenant-default policy hooks. The `request.input` delivery
 protocol, webhook headers/signature, request-body `permissionDelta`,
-pending/callback, secret key rotation and egress semantics in
-`docs/policy-hooks.md`):
+pending/callback, secret key rotation and egress semantics are described in
+`docs/policy-hooks.md`.
 
 | Method / path | Behavior |
 | --- | --- |
-| `POST /admin/v1/tenants/:tenantId/policy-hooks` | Create hook; `201 {"hook":PolicyHook}`. Body `{agentId?, url, enabled?, events?, timeoutMs?, secret}`; `secret` is required and non-empty. `agentId` omitted/null = tenant default. |
+| `POST /admin/v1/tenants/:tenantId/policy-hooks` | Create hook; `201 {"hook":PolicyHook}`. Body `{agentId?, url, enabled?, events?, timeoutMs?, toolFilter?, secret}`; `secret` is required and non-empty. `agentId` omitted/null = tenant default. |
 | `GET /admin/v1/tenants/:tenantId/policy-hooks` | `{"hooks":[PolicyHook]}` (secrets redacted). |
 | `GET /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | `{"hook":PolicyHook}`; unknown/cross-tenant `404`. |
 | `PATCH /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | Partial update; omit `secret` to preserve, non-empty string replaces (encrypted with current key version); `secret:null`/empty rejected `400`; `200 {"hook":PolicyHook}`. |
 | `DELETE /admin/v1/tenants/:tenantId/policy-hooks/:hookId` | `204`. |
 | `POST /admin/v1/tenants/:tenantId/policy-hooks/:hookId/test` | Sends signed `event:"policy.test"` webhook via the same https-only, dial-time IP-filtered, no-redirect/no-proxy client; `200 {"ok":bool,"decision"?,"reason"?,"statusCode"?,"error"?}` with only safe low-cardinality fields. |
 
-`PolicyHook` response: `{id, tenantId, agentId?, url, enabled, events, timeoutMs,
+Until `tool.call` wait delivery is available, POST and PATCH return `400` if
+the resulting hook subscribes to `tool.call` and has `enabled: true`, even when
+its filter is empty or it also subscribes to `request.input`. On POST, omitting
+`enabled` defaults to `true`, so creating a `tool.call` hook requires
+`enabled: false`. On PATCH, omitted fields retain their current values. To
+enable a staged hook, remove `tool.call` in the same update.
+
+`PolicyHook` response: `{id, tenantId, agentId?, url, enabled, events, toolFilter, timeoutMs,
 hasSecret, createdAt, updatedAt}` — plaintext secret is never returned or
 logged. Validation: URL must be `https` without userinfo (≤2048; plaintext
-http rejected); `events` non-empty subset of `["request.input"]`; `timeoutMs`
+http rejected); `events` non-empty subset of `["request.input","tool.call"]`;
+`toolFilter` (optional, requires subscribing to `tool.call`) is a list of at
+most 64 tool selectors, each ≤128 bytes with the S1 allow/deny syntax (name or
+`mcp:<server>/<tool>` with `mcp:<server>/*` wildcard), no duplicates; omitted/
+null means the selected hook matches all tools, an explicit `[]` matches none,
+and dropping the `tool.call` subscription clears the stored filter;
+`timeoutMs`
 100..30000 (default 3000); `secret` 1..512 bytes required. There is no
 Unused credential references and fail-open policies are not part of the schema.
 Outbound egress rejects private/loopback/
