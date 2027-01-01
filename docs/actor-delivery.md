@@ -156,6 +156,8 @@ ${VELA_CONFIG_DIR:-/run/vela/config}/revisions/sha256-<64hex>/
   `:1879-1894`、`:2142-2175`、`:2242-2259` 与 `docs/agent-config-revisions.md:220-235`。
 `ImageVolumeSource` 只读挂载且更换 image 会使 snapshot 失效，因此设计接受配置集合变化时冷启动。
 每个 revision 一个 OCI layer，binding composite 只改 manifest 引用，避免切换时重新打包配置。
+合成镜像发布前，控制面从同一租户的 bundle repository 确认 desired 集合的每个 revision layer 已可用，
+按 config digest 排序引用这些 layer，并返回以 manifest digest 固定的镜像引用。
 
 物化与安全规则如下。
 

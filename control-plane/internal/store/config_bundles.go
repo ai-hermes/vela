@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ai-hermes/vela/control-plane/internal/db"
@@ -13,6 +14,37 @@ import (
 )
 
 var ErrConfigBundleNotReady = errors.New("config bundle is no longer ready")
+
+type ConfigRevisionLayer struct {
+	Repository    string
+	Digest        string
+	SizeBytes     int64
+	UnpackedBytes int64
+}
+
+// ReadyConfigLayers returns the complete set in config digest order.
+func (s *Store) ReadyConfigLayers(ctx context.Context, tenant string, desired []string) ([]ConfigRevisionLayer, error) {
+	digests := slices.Clone(desired)
+	slices.Sort(digests)
+	digests = slices.Compact(digests)
+	rows, err := s.pool.Query(ctx, `SELECT registry_repository, layer_blob_digest, size_bytes, unpacked_bytes
+FROM vela.config_bundles
+WHERE tenant_id = $1 AND config_digest = ANY($2::text[]) AND schema_version = 1 AND status = 'ready'
+  AND registry_repository IS NOT NULL AND manifest_digest IS NOT NULL AND size_bytes > 0
+  AND layer_blob_digest = layer_diff_id AND unpacked_diff_id = layer_diff_id AND unpacked_bytes > 0
+ORDER BY config_digest COLLATE "C"`, tenant, digests)
+	if err != nil {
+		return nil, fmt.Errorf("load ready config layers: %w", err)
+	}
+	layers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ConfigRevisionLayer])
+	if err != nil {
+		return nil, fmt.Errorf("load ready config layers: %w", err)
+	}
+	if len(layers) != len(digests) {
+		return nil, ErrConfigBundleNotReady
+	}
+	return layers, nil
+}
 
 func lockReadyConfigBundle(ctx context.Context, tx pgx.Tx, tenant, digest string, bundle domain.ConfigBundleReference) error {
 	var ready bool
