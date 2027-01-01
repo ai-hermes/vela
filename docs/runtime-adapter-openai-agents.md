@@ -357,6 +357,32 @@ checkpoint 恢复，`wake()` 走 legacy `running` 恢复/降级，approval 工�
 - **输入继承（v2 §7.3.3）**。N/A。OpenAI Agents 未声明 `inputInjection`，其 `/input` 只处理原
   submission 的 targeted 决策，不创建子 submission。
 
+### 0.13 静态工具策略（#185）
+
+仅在内部 `VELA_OPENAI_CONFIG_REVISION=verify` 准入路径读取已验证 `config.json` 的 `toolConfig`
+和 `approvalConfig`，按 S1 规则解析后把 allow/deny、审批列表及准入时的 `VELA_APPROVAL_TOOLS`
+并集固定到 submission。恢复、`/wake` 和 targeted input 继续使用该快照；之后删除配置目录、
+切换 revision 或修改环境变量不改变已准入 run。`echo`、缺省配置或没有配置块的 submission 保持
+原有工具和审批行为；未知字段被忽略，非法或历史遗留的已知规则按 fail-closed 禁止该 submission
+的工具。
+
+- **工具身份与基线**：每个 Agent 以 Vela function tools、用户/SDK 增加的可拦截 function tools
+  和 client-side MCP 注册为基线；MCP 同时匹配 canonical `mcp:<server>/<tool>` 与已登记 provider
+  别名。`allow` 缺省为整个基线，`[]` 表示无工具；`deny` 优先；`approvalConfig.tools ∪
+  VELA_APPROVAL_TOOLS` 命中需要人工审批。
+- **清单与执行**：`buildToolsForAgent` 在把工具交给 SDK 前过滤每个 Agent（含 handoff 目标 Agent）
+  的注册；强行调用在工具边界以原 call ID 返回
+  `{"error":{"code":"tool_denied","message":"Tool call denied by policy."}}`，不执行实现，
+  工具历史记录 `status:"error"`、`isError:true`、`arguments:{}`、`diagnostics[].code:"tool_denied"`
+  及 revision 引用。未协商 `features.approvals` 或审批不可用时以 `approval_required` fail-closed；
+  未注册工具仍走 SDK 的未知工具错误。受策略约束的 `Runner` 使用
+  `toolNotFoundBehavior:"return_error_to_model"` 与 `toolErrorFormatter`，在 output-item
+  settle 分支用原 call ID 持久化合成结果。
+- **能力与验证**：不声明 `features.toolPolicy`（待 P8 实测后声明），`configRevision` 默认仍为
+  `echo`。`runtime/test/openai-tool-policy.test.ts` 覆盖多 Agent 清单过滤、deny/别名强行调用
+  审计、审批并集跨重启及 targeted input 重放、空/非法/缺省策略与缺审批能力、重复 canonical
+  注册拒绝。
+
 ---
 
 ## 1. 目标与非目标
