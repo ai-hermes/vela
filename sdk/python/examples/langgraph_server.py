@@ -13,6 +13,8 @@ Environment:
 - ``VELA_LLM_BASE_URL`` / ``VELA_LLM_API_KEY`` / ``VELA_LLM_MODEL``
 - ``VELA_APPROVAL_TOOLS`` (comma-separated local tools needing approval)
 - ``VELA_DURABLE_PENDING`` (``1|true|yes|on`` enables pending/approval capabilities)
+- ``VELA_TOOL_AUDIT_ENABLED`` (``1`` enables the Runtime Protocol v2 §12 tool audit
+  journal; requires ``VELA_STATE_DIR``; mirrors the TypeScript runtime's switch)
 
 Usage::
 
@@ -34,7 +36,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vela_langgraph_adapter import HARNESS_LABEL, LangGraphAdapter  # noqa: E402
+from vela_langgraph_adapter.tool_audit_bridge import AuditedLangGraphAdapter  # noqa: E402
 from vela_runtime_sdk import RuntimeServer  # noqa: E402
+
+
+def _build_adapter(harness_id: str | None) -> LangGraphAdapter:
+    """Build the production adapter, attaching the audit journal via the TS-side switch.
+
+    ``VELA_TOOL_AUDIT_ENABLED=1`` mirrors ``runtime/src/server.ts``: settlements are
+    journaled only when the operator enables it. Audited mode needs a persistent state
+    store (``VELA_STATE_DIR``); without one the adapter refuses to start so a deployment
+    cannot silently drop audit records.
+    """
+    if os.environ.get("VELA_TOOL_AUDIT_ENABLED") == "1":
+        return AuditedLangGraphAdapter(harness_id=harness_id)
+    return LangGraphAdapter(harness_id=harness_id)
 
 
 def main() -> int:
@@ -47,7 +63,7 @@ def main() -> int:
     try:
         port = int(raw_port)
         server = RuntimeServer(
-            adapter_factory=lambda harness_id: LangGraphAdapter(harness_id=harness_id),
+            adapter_factory=_build_adapter,
             token=token,
             host=host,
             port=port,

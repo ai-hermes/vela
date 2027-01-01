@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from hashlib import sha256
 from typing import Any
@@ -26,15 +25,18 @@ _LOCAL_NAMES = frozenset(tool["function"]["name"] for tool in LOCAL_TOOL_DEFINIT
 _SETTLED = frozenset({"done", "blocked", "error", "aborted"})
 _RECOVERABLE = frozenset({"interrupted", "unavailable"})
 _DENIAL_CODES = frozenset({"tool_denied", "approval_required"})
-_SAFE_ID = re.compile(r"[A-Za-z0-9_.:/-]{1,256}")
-_HASH_PREFIX = "lg-sha256:"
+_CALL_ID_PREFIX = "call_"
 _logger = logging.getLogger(__name__)
 
 
-def _safe_call_id(identity: str) -> str:
-    if _SAFE_ID.fullmatch(identity) and not identity.startswith(_HASH_PREFIX):
-        return identity
-    return _HASH_PREFIX + sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
+def _journal_call_id(identity: str) -> str:
+    """Stable opaque call ID matching the TypeScript runtime's journal format.
+
+    The TypeScript adapters settle with ``call_<sha256(identity)>`` (see
+    ``runtime/src/tool-audit-journal.ts``); the TCK requires that shape for every
+    audited target, and user-data-derived identities must never leak verbatim.
+    """
+    return _CALL_ID_PREFIX + sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _call_identity(submission_id: int, row: dict[str, Any]) -> str:
@@ -181,7 +183,7 @@ class AuditedLangGraphAdapter(LangGraphAdapter):
             if name not in _LOCAL_NAMES or status not in eligible:
                 continue
             identity = _call_identity(submission_id, row)
-            call_id = _safe_call_id(identity)
+            call_id = _journal_call_id(identity)
             prior = records.get(call_id)
             if prior is not None and (prior.status in _SETTLED or status in _RECOVERABLE):
                 continue
@@ -205,6 +207,6 @@ class AuditedLangGraphAdapter(LangGraphAdapter):
                 name = entry.get("name")
                 if name in _LOCAL_NAMES:
                     execution = executions.get(entry.get("fingerprint")) or entry
-                    call_id = _safe_call_id(execution.get("callIdentity") or entry["callId"])
+                    call_id = _journal_call_id(execution.get("callIdentity") or entry["callId"])
                     records.setdefault(call_id, ToolCallRecord(callId=call_id, name=name, status="interrupted"))
         return sorted(records.values(), key=lambda record: (record.endedAt is None, record.endedAt or 0))
