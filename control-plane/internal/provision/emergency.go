@@ -37,8 +37,8 @@ type emergencyOrphanStore interface {
 }
 
 type emergencyRecoveryStore interface {
-	RetryEmergencyStop(context.Context, string, uuid.UUID, string) error
-	ForceResetEmergencyAggregate(context.Context, string, uuid.UUID, string) (store.EmergencyForceResetResult, error)
+	RetryEmergencyStop(context.Context, string, uuid.UUID, string, string, string) error
+	ForceResetEmergencyAggregate(context.Context, string, uuid.UUID, string, string, string) (store.EmergencyForceResetResult, error)
 }
 
 type EmergencyStops struct {
@@ -299,7 +299,7 @@ func (p *Provisioner) RetryEmergencyStop(ctx context.Context, tenantID string, a
 	if record.ActiveBindingID != nil {
 		bindingID = *record.ActiveBindingID
 	}
-	if err := recoveryStore.RetryEmergencyStop(ctx, tenantID, agentID, aggregateID); err != nil {
+	if err := recoveryStore.RetryEmergencyStop(ctx, tenantID, agentID, aggregateID, operator, reason); err != nil {
 		audit.Log(p.logger(), "aggregate.emergency_stop", audit.ResultFailure,
 			"tenant_id", tenantID, "agent_id", agentID, "aggregate_id", aggregateID,
 			"binding_id", bindingID, "actor", operator, "reason", reason, "action", "retry",
@@ -349,7 +349,7 @@ func (p *Provisioner) ForceResetEmergencyAggregate(ctx context.Context, tenantID
 	if previousBinding.ID != uuid.Nil && previousBinding.ActorName != "" {
 		previousActorName = previousBinding.ActorName
 	}
-	resetResult, err := recoveryStore.ForceResetEmergencyAggregate(ctx, tenantID, agentID, aggregateID)
+	resetResult, err := recoveryStore.ForceResetEmergencyAggregate(ctx, tenantID, agentID, aggregateID, operator, reason)
 	if err != nil {
 		metrics.IncAggregateReset("failed")
 		audit.Log(p.logger(), "aggregate.reset", audit.ResultFailure,

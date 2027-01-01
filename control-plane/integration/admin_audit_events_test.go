@@ -135,3 +135,40 @@ func TestQuotaAndRevisionActivationAudit(t *testing.T) {
 		t.Fatalf("previous revision after activation = %q, want archived, err = %v", previous.Status, err)
 	}
 }
+
+func TestQuotaAuditReadsLockedOverride(t *testing.T) {
+	ctx, db, conn := setupNotifyTest(t, store.WithBusinessAudit(true))
+	patch := domain.TenantQuotaPatch{RPM: domain.TenantQuotaOverridePatch{Set: true, Value: int64Ptr(60)}}
+	if _, err := db.UpdateTenantQuota(ctx, "integration", patch, "admin-first"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE vela.tenant_quotas SET rpm = 61 WHERE tenant_id = 'integration'`); err != nil {
+		t.Fatal(err)
+	}
+	updated := make(chan error, 1)
+	go func() {
+		patch.RPM.Value = int64Ptr(61)
+		_, err := db.UpdateTenantQuota(ctx, "integration", patch, "admin-second")
+		updated <- err
+	}()
+	waitForBlockedEmergencySQL(t, ctx, "LockTenantQuotaOverrides")
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	var changedFields string
+	if err := conn.QueryRow(ctx, `SELECT attrs->>'changedFields' FROM vela.audit_outbox
+		WHERE event = 'tenant_quota.update' AND attrs->>'admin_principal' = 'admin-second'`).Scan(&changedFields); err != nil {
+		t.Fatal(err)
+	}
+	if changedFields != "[]" {
+		t.Fatalf("changedFields = %s, want [] after the locked update commits", changedFields)
+	}
+}
